@@ -24,7 +24,9 @@ use std::collections::HashMap;
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::error::RenderError;
-use crate::frame::{AlphaMode, SamplerOptions, TextureFilter, TextureWrap, UvTransform};
+use crate::frame::{
+    AlphaMode, MaterialLayers, SamplerOptions, TextureFilter, TextureWrap, UvTransform,
+};
 use crate::gltf_physics::{self, GltfNodePhysics};
 use crate::image_data::{Rgba8Image, decode_base64, decode_rgba8_limited};
 use crate::mesh::{MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
@@ -98,6 +100,9 @@ pub struct GltfMaterial {
     /// Filtering and wrapping of each texture slot, from its texture's glTF sampler (same
     /// order as `uv_transforms`; slots without a texture keep the default).
     pub samplers: [SamplerOptions; 5],
+    /// `KHR_materials_clearcoat`, `_sheen`, `_specular` and `_ior` factors (their textures
+    /// are not read).
+    pub layers: MaterialLayers,
 }
 
 impl Default for GltfMaterial {
@@ -121,6 +126,7 @@ impl Default for GltfMaterial {
             alpha_mode: AlphaMode::Opaque,
             uv_transforms: [UvTransform::IDENTITY; 5],
             samplers: [SamplerOptions::default(); 5],
+            layers: MaterialLayers::default(),
         }
     }
 }
@@ -265,6 +271,140 @@ pub struct GltfScene {
     pub animations: Vec<GltfAnimation>,
     /// Problems that did not fail the import (ignored skins, ...), for user-facing logs.
     pub warnings: Vec<String>,
+}
+
+impl GltfScene {
+    /// Bakes a uniform `scale` and a `rotation` (about the model's origin) into the scene:
+    /// every root node's transform, and every animation channel that drives a root node,
+    /// is pre-multiplied by them. The whole model then loads turned and scaled (meshes,
+    /// child nodes, skins, morph targets and root motion all follow their root), while node
+    /// indices, mesh data and everything below the roots stay as in the file.
+    ///
+    /// This is how an import scale or up-axis fix becomes part of the asset (like a DCC
+    /// tool's export scale) instead of a transform every placed instance has to carry.
+    /// Non-finite or non-positive scales are ignored (treated as 1).
+    pub fn bake_root_transform(&mut self, rotation: Quat, scale: f32) {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let rotation = if rotation.is_finite() {
+            rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        if scale == 1.0 && rotation == Quat::IDENTITY {
+            return;
+        }
+        let n = self.nodes.len();
+        let roots: Vec<bool> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, node)| node.parent.is_none_or(|p| p >= n || p == i))
+            .collect();
+        for (node, _) in self.nodes.iter_mut().zip(&roots).filter(|(_, r)| **r) {
+            node.translation = rotation * node.translation * scale;
+            node.rotation = (rotation * node.rotation).normalize();
+            node.scale *= scale;
+        }
+        for animation in &mut self.animations {
+            for channel in &mut animation.channels {
+                if !roots.get(channel.node).copied().unwrap_or(false) {
+                    continue;
+                }
+                // Every output (cubic-spline tangents included) is mapped by the same linear
+                // map as the values, so interpolation commutes with the bake.
+                match channel.path {
+                    GltfAnimationPath::Translation => {
+                        for v in channel.values.as_chunks_mut::<3>().0 {
+                            let t = rotation * Vec3::from_array(*v) * scale;
+                            *v = t.to_array();
+                        }
+                    }
+                    GltfAnimationPath::Rotation => {
+                        for v in channel.values.as_chunks_mut::<4>().0 {
+                            let q = rotation * Quat::from_array(*v);
+                            *v = q.to_array();
+                        }
+                    }
+                    GltfAnimationPath::Scale => {
+                        for v in &mut channel.values {
+                            *v *= scale;
+                        }
+                    }
+                    GltfAnimationPath::Weights => {}
+                }
+            }
+        }
+    }
+
+    /// The model-space bounds of every mesh (node transforms applied from the roots down;
+    /// skinned meshes in their bind pose), `None` without geometry.
+    #[must_use]
+    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        let parents: Vec<Option<usize>> = self.nodes.iter().map(|n| n.parent).collect();
+        let locals: Vec<Mat4> = self
+            .nodes
+            .iter()
+            .map(|n| Mat4::from_scale_rotation_translation(n.scale, n.rotation, n.translation))
+            .collect();
+        let worlds = node_world_matrices(&parents, &locals);
+        let mut out: Option<(Vec3, Vec3)> = None;
+        for (node, world) in self.nodes.iter().zip(&worlds) {
+            let Some(prims) = node.mesh.and_then(|m| self.meshes.get(m)) else {
+                continue;
+            };
+            for prim in prims {
+                let Some(aabb) = prim.mesh.aabb() else {
+                    continue;
+                };
+                let b = aabb.transformed(world);
+                let (lo, hi) = (b.min, b.max);
+                out = Some(match out {
+                    Some((a, b)) => (a.min(lo), b.max(hi)),
+                    None => (lo, hi),
+                });
+            }
+        }
+        out
+    }
+}
+
+/// The world matrix of every node from its parent index and local matrix (parents applied
+/// from the roots down; out-of-range parents and cycles count as roots).
+#[must_use]
+pub fn node_world_matrices(parents: &[Option<usize>], locals: &[Mat4]) -> Vec<Mat4> {
+    let n = parents.len().min(locals.len());
+    let mut out: Vec<Option<Mat4>> = vec![None; n];
+    for start in 0..n {
+        if out[start].is_some() {
+            continue;
+        }
+        // Walk up to a resolved ancestor, a root or a cycle.
+        let mut chain = vec![start];
+        let mut base = Mat4::IDENTITY;
+        let mut current = start;
+        while let Some(p) = parents[current].filter(|&p| p < n) {
+            if let Some(resolved) = out[p] {
+                base = resolved;
+                break;
+            }
+            if chain.contains(&p) {
+                break;
+            }
+            chain.push(p);
+            current = p;
+        }
+        for &i in chain.iter().rev() {
+            base *= locals[i];
+            out[i] = Some(base);
+        }
+    }
+    out.into_iter()
+        .map(|m| m.unwrap_or(Mat4::IDENTITY))
+        .collect()
 }
 
 /// What [`parse_gltf_with_options`] decodes and how it processes the geometry.
@@ -491,6 +631,7 @@ pub(crate) fn parse_gltf_with_budget(
                 .filter(|s| s.is_finite())
                 .map_or(1.0, |s| s.clamp(0.0, MAX_HALF)),
             double_sided: material.double_sided(),
+            layers: material_layers(|name| material.extension_value(name)),
             ..GltfMaterial::default()
         };
         m.alpha_mode = match material.alpha_mode() {
@@ -925,6 +1066,56 @@ where
         animations.push(GltfAnimation { name, channels });
     }
     Ok(animations)
+}
+
+/// The clearcoat, sheen and specular layers of a material from its
+/// `KHR_materials_clearcoat`, `KHR_materials_sheen`, `KHR_materials_specular` and
+/// `KHR_materials_ior` extension objects (`ext` looks one up by name). Factors only;
+/// missing, malformed or non-finite values keep glTF's defaults and the others are clamped
+/// to their ranges.
+fn material_layers<'a>(ext: impl Fn(&str) -> Option<&'a gltf::json::Value>) -> MaterialLayers {
+    let mut layers = MaterialLayers::default();
+    let number = |obj: Option<&gltf::json::Value>, key: &str| {
+        obj.and_then(|o| o.get(key))
+            .and_then(gltf::json::Value::as_f64)
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+    };
+    let color = |obj: Option<&gltf::json::Value>, key: &str| {
+        let a = obj.and_then(|o| o.get(key))?.as_array()?;
+        let c: Vec<f32> = a
+            .iter()
+            .filter_map(|v| v.as_f64().map(|v| v as f32))
+            .collect();
+        (c.len() == 3 && c.iter().all(|v| v.is_finite())).then(|| Vec3::new(c[0], c[1], c[2]))
+    };
+    let coat = ext("KHR_materials_clearcoat");
+    if let Some(v) = number(coat, "clearcoatFactor") {
+        layers.clearcoat = v.clamp(0.0, 1.0);
+    }
+    if let Some(v) = number(coat, "clearcoatRoughnessFactor") {
+        layers.clearcoat_roughness = v.clamp(0.0, 1.0);
+    }
+    let sheen = ext("KHR_materials_sheen");
+    if let Some(c) = color(sheen, "sheenColorFactor") {
+        layers.sheen_color = c.clamp(Vec3::ZERO, Vec3::ONE);
+    }
+    if let Some(v) = number(sheen, "sheenRoughnessFactor") {
+        layers.sheen_roughness = v.clamp(0.0, 1.0);
+    }
+    let specular = ext("KHR_materials_specular");
+    if let Some(v) = number(specular, "specularFactor") {
+        layers.specular = v.clamp(0.0, 1.0);
+    }
+    if let Some(c) = color(specular, "specularColorFactor") {
+        layers.specular_color = c.clamp(Vec3::ZERO, Vec3::splat(10.0));
+    }
+    if let Some(v) = number(ext("KHR_materials_ior"), "ior") {
+        // 0 means "no refraction" in the extension; this renderer has no transmission, so
+        // it reads as the default reflectance.
+        layers.ior = if v >= 1.0 { v.min(5.0) } else { 1.5 };
+    }
+    layers
 }
 
 fn finite_unit(v: f32, fallback: f32) -> f32 {
@@ -2146,6 +2337,45 @@ mod tests {
     }
 
     #[test]
+    fn clearcoat_sheen_specular_and_ior_are_imported() {
+        let json = r#"{"asset":{"version":"2.0"},
+            "extensionsUsed":["KHR_materials_clearcoat","KHR_materials_sheen","KHR_materials_specular","KHR_materials_ior"],
+            "materials":[
+              {"name":"car_paint","extensions":{
+                "KHR_materials_clearcoat":{"clearcoatFactor":1,"clearcoatRoughnessFactor":0.04},
+                "KHR_materials_sheen":{"sheenColorFactor":[0.5,0.25,1],"sheenRoughnessFactor":0.3},
+                "KHR_materials_specular":{"specularFactor":0.5,"specularColorFactor":[1,0.5,2]},
+                "KHR_materials_ior":{"ior":1.33}}},
+              {"name":"bad","extensions":{
+                "KHR_materials_clearcoat":{"clearcoatFactor":7,"clearcoatRoughnessFactor":"x"},
+                "KHR_materials_sheen":{"sheenColorFactor":[1,2],"sheenRoughnessFactor":-1},
+                "KHR_materials_specular":{"specularFactor":1e30,"specularColorFactor":[1e30,1,1]},
+                "KHR_materials_ior":{"ior":0}}},
+              {"name":"plain"}]}"#;
+        let scene = parse_gltf(json.as_bytes(), &no_loader).unwrap();
+        let paint = scene.materials[0].layers;
+        assert_eq!(paint.clearcoat, 1.0);
+        assert_eq!(paint.clearcoat_roughness, 0.04);
+        assert_eq!(paint.sheen_color, Vec3::new(0.5, 0.25, 1.0));
+        assert_eq!(paint.sheen_roughness, 0.3);
+        assert_eq!(paint.specular, 0.5);
+        assert_eq!(paint.specular_color, Vec3::new(1.0, 0.5, 2.0));
+        assert_eq!(paint.ior, 1.33);
+        // Out-of-range values are clamped, malformed ones keep the defaults, and an IOR of
+        // 0 (refraction off) reads as the default reflectance.
+        let bad = scene.materials[1].layers;
+        let d = MaterialLayers::default();
+        assert_eq!(bad.clearcoat, 1.0);
+        assert_eq!(bad.clearcoat_roughness, d.clearcoat_roughness);
+        assert_eq!(bad.sheen_color, d.sheen_color);
+        assert_eq!(bad.sheen_roughness, 0.0);
+        assert_eq!(bad.specular, 1.0);
+        assert_eq!(bad.specular_color, Vec3::new(10.0, 1.0, 1.0));
+        assert_eq!(bad.ior, 1.5);
+        assert_eq!(scene.materials[2].layers, d);
+    }
+
+    #[test]
     fn alpha_modes_are_imported() {
         let mut b = GlbBuilder::new();
         let modes = [AlphaMode::Opaque, AlphaMode::Mask(0.3), AlphaMode::Blend];
@@ -2876,5 +3106,104 @@ mod tests {
         let plain = parse_gltf(&glb, &no_loader).unwrap();
         assert!(plain.nodes.iter().all(|n| n.physics.is_none()));
         assert!(plain.warnings.is_empty());
+    }
+
+    fn node(name: &str, parent: Option<usize>, translation: Vec3, mesh: Option<usize>) -> GltfNode {
+        GltfNode {
+            name: name.into(),
+            parent,
+            translation,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+            mesh,
+            skin: None,
+            weights: Vec::new(),
+            visible: true,
+            physics: None,
+        }
+    }
+
+    /// Baking an import scale and up-axis turn changes the roots (and their animation)
+    /// only: children and meshes stay as in the file, and the model's bounds follow.
+    #[test]
+    fn root_transform_bakes_into_roots_and_their_channels() {
+        let mut scene = GltfScene {
+            nodes: vec![
+                node("root", None, Vec3::new(0.0, 0.0, 10.0), None),
+                node("child", Some(0), Vec3::new(0.0, 5.0, 0.0), Some(0)),
+                node("other_root", None, Vec3::new(100.0, 0.0, 0.0), Some(0)),
+            ],
+            meshes: vec![vec![GltfPrimitive {
+                mesh: MeshData::cuboid(Vec3::splat(100.0)),
+                material: None,
+            }]],
+            animations: vec![GltfAnimation {
+                name: "walk".into(),
+                channels: vec![
+                    GltfChannel {
+                        node: 0,
+                        path: GltfAnimationPath::Translation,
+                        interpolation: GltfInterpolation::Linear,
+                        times: vec![0.0, 1.0],
+                        values: vec![0.0, 0.0, 10.0, 0.0, 0.0, 20.0],
+                    },
+                    GltfChannel {
+                        node: 0,
+                        path: GltfAnimationPath::Scale,
+                        interpolation: GltfInterpolation::Step,
+                        times: vec![0.0],
+                        values: vec![2.0, 2.0, 2.0],
+                    },
+                    GltfChannel {
+                        node: 1,
+                        path: GltfAnimationPath::Translation,
+                        interpolation: GltfInterpolation::Linear,
+                        times: vec![0.0],
+                        values: vec![0.0, 5.0, 0.0],
+                    },
+                ],
+            }],
+            ..GltfScene::default()
+        };
+        let (lo, hi) = scene.bounds().unwrap();
+        assert!((hi.x - lo.x - 200.0).abs() < 1e-3, "{lo} {hi}");
+        let z_up = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        scene.bake_root_transform(z_up, 0.01);
+        let eps = 1e-5;
+        // -90 degrees about X turns the file's +Z (up in a Z-up file) into +Y.
+        assert!((scene.nodes[0].translation - Vec3::new(0.0, 0.1, 0.0)).length() < eps);
+        assert!((scene.nodes[0].scale - Vec3::splat(0.01)).length() < eps);
+        assert!((scene.nodes[2].translation - Vec3::new(1.0, 0.0, 0.0)).length() < eps);
+        assert_eq!(
+            scene.nodes[1].translation,
+            Vec3::new(0.0, 5.0, 0.0),
+            "children keep theirs"
+        );
+        let ch = &scene.animations[0].channels;
+        assert!((Vec3::from_slice(&ch[0].values[3..6]) - Vec3::new(0.0, 0.2, 0.0)).length() < eps);
+        assert!((ch[1].values[0] - 0.02).abs() < eps);
+        assert_eq!(
+            ch[2].values,
+            vec![0.0, 5.0, 0.0],
+            "child channels untouched"
+        );
+        let (lo, hi) = scene.bounds().unwrap();
+        assert!((hi.x - lo.x - 2.0).abs() < 1e-3, "{lo} {hi}");
+        // Identity, invalid scales: nothing changes.
+        let before = scene.clone();
+        scene.bake_root_transform(Quat::IDENTITY, 1.0);
+        scene.bake_root_transform(Quat::IDENTITY, f32::NAN);
+        scene.bake_root_transform(Quat::IDENTITY, -2.0);
+        assert_eq!(scene, before);
+    }
+
+    #[test]
+    fn world_matrices_survive_cycles_and_bad_parents() {
+        let locals = vec![Mat4::from_translation(Vec3::X); 4];
+        let w = node_world_matrices(&[None, Some(0), Some(3), Some(2)], &locals);
+        assert_eq!(w[1].transform_point3(Vec3::ZERO), Vec3::new(2.0, 0.0, 0.0));
+        assert!(w[2].is_finite() && w[3].is_finite());
+        let w = node_world_matrices(&[Some(9)], &locals[..1]);
+        assert_eq!(w[0], locals[0]);
     }
 }

@@ -184,8 +184,6 @@ pub enum Action {
     },
     /// Frame the selected entities.
     FrameSelection,
-    /// Drop the selected entities onto the surface below them.
-    DropToFloor,
     /// Import a glTF model as an entity hierarchy at a position.
     ImportModel(String, Option<Vec3>),
     /// An asset was dropped on the viewport at a viewport-local position.
@@ -488,6 +486,9 @@ pub struct ViewOptions {
     pub follow_player: bool,
     /// The axis widget in the view's corner.
     pub orientation: bool,
+    /// Draw every irradiance volume's probes (coloured by their baked light) and every
+    /// reflection probe's capture point and box (see `gui::probe_view`).
+    pub probes: bool,
 }
 
 impl Default for ViewOptions {
@@ -507,6 +508,7 @@ impl Default for ViewOptions {
             dimensions: true,
             follow_player: false,
             orientation: true,
+            probes: false,
         }
     }
 }
@@ -561,6 +563,8 @@ pub struct UiState {
     pub snap: bool,
     /// Viewport overlays.
     pub view: ViewOptions,
+    /// The light probe overlay's cached data and geometry.
+    pub probe_view: super::probe_view::ProbeView,
     /// Open script documents by path.
     pub scripts: BTreeMap<String, ScriptDoc>,
     /// Status message: (text, is_error, when).
@@ -828,6 +832,7 @@ impl Default for UiState {
             gizmo_space: GizmoSpace::World,
             snap: false,
             view: ViewOptions::default(),
+            probe_view: super::probe_view::ProbeView::default(),
             scripts: BTreeMap::new(),
             status: None,
             toasts: Vec::new(),

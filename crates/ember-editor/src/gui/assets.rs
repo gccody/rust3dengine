@@ -736,6 +736,14 @@ fn asset_context_menu(
         if k == AssetKind::Model {
             model_context_items(m, core, ui, path);
         }
+        if k == AssetKind::Material
+            && m.button(format!("{}  Create material instance", icons::LINK))
+                .on_hover_text("A new material that inherits every value from this one until you change it on the instance: retune this material and every instance follows")
+                .clicked()
+        {
+            create_material_instance(core, ui, path);
+            m.close();
+        }
         if k == AssetKind::Hdri
             && m.button(format!("{}  Light previews with this sky", icons::SUN))
                 .on_hover_text("Material and model thumbnails and the material inspector use this sky (the Sun menu above the files switches back)")
@@ -838,11 +846,23 @@ fn preview_lighting_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
 }
 
+/// Creates a material instance of `parent` next to it and opens it in the inspector.
+pub fn create_material_instance(core: &mut EditorCore, ui: &mut UiState, parent: &str) {
+    match core.create_material_instance(parent, None) {
+        Ok(path) => {
+            refresh(core, ui, true);
+            open_material(core, ui, &path);
+            ui.status(format!("Created {path}, an instance of {parent}"));
+        }
+        Err(e) => ui.error(e.to_string()),
+    }
+}
+
 /// Material and import entries of a model's context menu.
 fn model_context_items(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if m.button(format!("{}  Extract materials", icons::PALETTE))
         .on_hover_text(
-            "Write the model's materials as .material.ron assets (textures as PNG files next to the model) and use them on every instance in this scene and on later placements",
+            "Write the model's materials as .material.ron assets (textures as PNG files next to the model) and make them the model's materials: every instance, in every scene, uses them",
         )
         .clicked()
     {
@@ -850,10 +870,17 @@ fn model_context_items(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path
         m.close();
     }
     if m.button(format!("{}  Import settings…", icons::SLIDERS_HORIZONTAL))
-        .on_hover_text("Placement (scale, up axis, colliders) and geometry (normals, tangents, optimisation, levels of detail)")
+        .on_hover_text("Scale, up axis and size check, the materials every instance uses, colliders, and geometry (normals, tangents, optimisation, levels of detail)")
         .clicked()
     {
         super::import_dialog::open_settings(core, ui, path);
+        m.close();
+    }
+    if m.button(format!("{}  Split into separate models", icons::STACK))
+        .on_hover_text("One prefab per top-level object of the file (a kit of vehicles or props authored at the origin), in a <model>_parts folder")
+        .clicked()
+    {
+        super::import_dialog::split_model(core, ui, path);
         m.close();
     }
 }

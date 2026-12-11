@@ -53,6 +53,13 @@ pub struct BloomSettings {
     pub intensity: f32,
     /// Upsample tent filter radius in texels (larger = wider glow).
     pub radius: f32,
+    /// How much each coarser (wider) level of the blur chain adds relative to the finer
+    /// one, clamped to 0.25–2: below 1 a tight halo, above 1 a wide haze. The glow is
+    /// normalized so its total stays the same.
+    pub spread: f32,
+    /// Strength of the lens dirt texture ([`crate::Renderer::set_lens_dirt`]) multiplying
+    /// the glow: the glow becomes `glow × (1 + dirt × dirt_intensity)`.
+    pub dirt_intensity: f32,
 }
 
 impl Default for BloomSettings {
@@ -63,6 +70,8 @@ impl Default for BloomSettings {
             knee: 0.5,
             intensity: 0.25,
             radius: 1.0,
+            spread: 1.0,
+            dirt_intensity: 1.0,
         }
     }
 }
@@ -600,6 +609,8 @@ mod tests {
                 knee: 0.1,
                 intensity: 0.9,
                 radius: 2.0,
+                spread: 1.5,
+                dirt_intensity: 0.5,
             },
             ssao: SsaoSettings {
                 enabled: false,

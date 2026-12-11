@@ -40,7 +40,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "camera.frame",
         params: "ids?: [int] (default: the selection)",
-        doc: "Frame the objects (their meshes' bounds, or their origins) like F in the scene view. Returns camera.get.",
+        doc: "Frame the objects (the meshes of their whole subtrees, or their origins) like F in the scene view. A level perspective view tilts down to look at them from above, keeping its heading; other views keep their angle. Returns camera.get.",
     },
     MethodDoc {
         name: "camera.bookmark_save",
@@ -490,6 +490,13 @@ mod tests {
         assert!(call(&mut core, "level.bounds", json!({"ids": [999999]})).is_err());
         let f = call(&mut core, "camera.frame", json!({})).unwrap();
         assert!(f["distance"].as_f64().unwrap() > 0.0);
+        // Front view, back to perspective (Alt+H, Alt+G): the view is level,
+        // and framing tilts it down instead of looking along the floor.
+        call(&mut core, "camera.view", json!({"view": "front"})).unwrap();
+        call(&mut core, "camera.view", json!({"view": "perspective"})).unwrap();
+        let f = call(&mut core, "camera.frame", json!({})).unwrap();
+        assert_eq!(f["ortho"], json!(false));
+        assert!(f["pitch_degrees"].as_f64().unwrap() > 20.0, "{f}");
         core.selection.clear();
         assert!(call(&mut core, "camera.frame", json!({})).is_err());
         let m = call(

@@ -213,6 +213,47 @@ fn irradiance_volume_bounces_sunlight_into_a_room() {
     assert!(with.total_luma() > without.total_luma());
 }
 
+/// The reference for the bake's scale: inside a closed room whose walls glow with radiance
+/// `L` (black, so nothing bounces), the irradiance is `π L` from every direction, so a
+/// probe must store `L` (the renderer's irradiance / π convention) facing any way. A bake
+/// that lost energy here would make bounce light too faint everywhere.
+#[test]
+fn a_probe_in_a_glowing_room_stores_its_radiance() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let glow = Vec3::new(1.0, 0.5, 0.25);
+    let mut items = room(cube, false);
+    for item in &mut items {
+        item.material = MaterialParams {
+            emissive: glow,
+            emissive_strength: 1.0,
+            ..MaterialParams::color(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0)
+        };
+    }
+    let settings = dark_settings();
+    let frame = FrameDesc {
+        draws: &items,
+        ..FrameDesc::new(room_camera(), &settings)
+    };
+    let data = bake(&ctx, &mut renderer, &frame, [1, 1, 1], interior());
+    let probe = &data.probes[0];
+    assert!(probe.validity > 0.99, "{probe:?}");
+    for n in [
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Y,
+        Vec3::NEG_Y,
+        Vec3::Z,
+        Vec3::NEG_Z,
+    ] {
+        let e = probe.irradiance(n);
+        let error = ((e - glow) / glow).abs().max_element();
+        assert!(error < 0.1, "facing {n}: {e} vs {glow}");
+    }
+}
+
 #[test]
 fn captures_render_their_shadows_once_for_all_six_faces() {
     let Some((ctx, mut renderer)) = setup() else {

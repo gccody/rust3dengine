@@ -35,6 +35,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
+use ember_runtime::core::Material;
 use ember_runtime::core::assets::{AssetSource, FsAssetSource, resolve_relative};
 use ember_runtime::renderer::GpuContext;
 
@@ -180,6 +181,8 @@ pub struct Previews {
     /// Fingerprint of the current lighting of material and model previews (`None` until
     /// the first [`Self::sync_stage`]).
     stage: Option<u64>,
+    /// Unsaved material values by path (see [`Self::set_draft`]).
+    drafts: HashMap<String, Material>,
 }
 
 impl std::fmt::Debug for Previews {
@@ -220,18 +223,20 @@ impl Previews {
     }
 
     /// The files a preview of `path` depends on and their modification times: the asset, a
-    /// material's textures; for a model its import settings, its extracted materials and
+    /// material's parents and textures; for a model its import settings, its extracted materials and
     /// their textures, and a `.gltf`'s external buffers and images.
     pub fn signature(&mut self, core: &EditorCore, path: &str) -> Signature {
         let mut files = vec![path.to_string()];
         let material_files = |files: &mut Vec<String>, material: &str| {
-            files.push(material.to_string());
+            files.extend(core.material_files(material));
             if let Ok(m) = core.cached_material(material) {
                 files.extend(m.texture_paths().map(str::to_string));
             }
         };
         match PreviewKind::of(path) {
             Some(PreviewKind::Material) => {
+                // A material instance's parents too.
+                files.extend(core.material_files(path).into_iter().skip(1));
                 if let Ok(m) = core.cached_material(path) {
                     files.extend(m.texture_paths().map(str::to_string));
                 }
@@ -341,6 +346,20 @@ impl Previews {
             .and_then(|e| e.error.as_deref())
     }
 
+    /// Shows the unsaved values `draft` in the previews of the material `path` (the
+    /// material editor while a colour or slider is dragged; `None` once they are saved or
+    /// dropped). Previews render again when the draft changes.
+    pub fn set_draft(&mut self, path: &str, draft: Option<&Material>) {
+        if self.drafts.get(path) == draft {
+            return;
+        }
+        match draft {
+            Some(m) => self.drafts.insert(path.to_string(), m.clone()),
+            None => self.drafts.remove(path),
+        };
+        self.invalidate(path);
+    }
+
     /// Renders every cached size of `path` again (its file was just written by the editor;
     /// waiting for the periodic check would show the old picture for a moment).
     pub fn invalidate(&mut self, path: &str) {
@@ -371,9 +390,10 @@ impl Previews {
         while let Some(key) = self.queue.pop_front() {
             self.queued.remove(&key);
             let (path, size) = key;
-            let Ok(job) = PreviewJob::for_asset(core, &path, size) else {
+            let Ok(mut job) = PreviewJob::for_asset(core, &path, size) else {
                 continue;
             };
+            job.draft = self.drafts.get(&path).cloned();
             let signature = self.signature(core, &path);
             let stage = job.stage.fingerprint(core.assets.as_ref());
             return Some(PreviewTask {
@@ -588,6 +608,61 @@ mod tests {
         assert!(!p.has_work());
         p.invalidate("m.material.ron");
         assert!(p.has_work(), "a write by the editor renders right away");
+    }
+
+    /// While the material editor drags a value, the preview renders the unsaved values.
+    #[test]
+    fn drafts_render_the_unsaved_values() {
+        let (_dir, mut core) = editor_with_crate();
+        core.create_material("m.material.ron", None, false).unwrap();
+        let ctx = egui::Context::default();
+        let mut p = Previews::default();
+        p.request(&core, "m.material.ron", 16);
+        let job = p.next_job(&core).unwrap();
+        assert!(job.job.draft.is_none());
+        p.finish(&ctx, job, Ok(vec![255; 16 * 16 * 4]));
+        let red = Material {
+            base_color: glam::Vec4::new(1.0, 0.0, 0.0, 1.0),
+            ..Material::default()
+        };
+        p.set_draft("m.material.ron", Some(&red));
+        let job = p.next_job(&core).expect("rendered again");
+        assert_eq!(job.job.draft.as_ref(), Some(&red));
+        p.finish(&ctx, job, Ok(vec![255; 16 * 16 * 4]));
+        p.set_draft("m.material.ron", Some(&red));
+        assert!(!p.has_work(), "the same draft renders once");
+        p.set_draft("m.material.ron", None);
+        assert!(
+            p.next_job(&core).unwrap().job.draft.is_none(),
+            "the file again"
+        );
+    }
+
+    /// A material instance looks like its parent, so a change to the parent renders the
+    /// instance's picture again.
+    #[test]
+    fn instance_previews_follow_their_parent() {
+        let (dir, mut core) = editor_with_crate();
+        core.create_material("m.material.ron", None, false).unwrap();
+        let inst = core
+            .create_material_instance("m.material.ron", None)
+            .unwrap();
+        assert_eq!(
+            core.material_files(&inst),
+            vec![inst.clone(), "m.material.ron".to_string()]
+        );
+        let ctx = egui::Context::default();
+        let mut p = Previews::default();
+        p.request(&core, &inst, 16);
+        let job = p.next_job(&core).unwrap();
+        p.finish(&ctx, job, Ok(vec![255; 16 * 16 * 4]));
+        age(&mut p);
+        p.request(&core, &inst, 16);
+        assert!(!p.has_work(), "nothing changed");
+        touch(&dir.path().join("m.material.ron"));
+        age(&mut p);
+        p.request(&core, &inst, 16);
+        assert!(p.has_work(), "the parent changed");
     }
 
     /// A model's picture depends on its `.gltf` buffers and images and on the materials

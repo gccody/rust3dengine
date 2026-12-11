@@ -23,7 +23,7 @@ use std::time::SystemTime;
 use egui::{RichText, Ui};
 use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{Vec2, Vec3};
-use ember_runtime::core::lookdev::{MaterialOverrides, UvTransform};
+use ember_runtime::core::lookdev::{self, MaterialOverrides, UvTransform};
 use ember_runtime::core::{AlphaMode, EntityId, Material, MeshRenderer, MeshSource};
 
 use super::field_hints::MATERIAL_EXT;
@@ -38,13 +38,13 @@ use crate::core::{EditorCore, EffectiveMaterial, MaterialSource, ModelMaterials}
 /// An operation the material section asks the inspector to run after the frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MaterialRequest {
-    /// Extract a model's materials and assign them to these mesh entities.
+    /// Extract a model's materials and bind them to the model (every instance uses them).
     Extract {
         /// The glTF model.
         model: String,
-        /// The entities to assign the extracted materials to (the model instance).
-        ids: Vec<EntityId>,
     },
+    /// Open the import settings of a model (its material remap is edited there).
+    ModelSettings(String),
     /// Show a material asset in the inspector.
     EditAsset(String),
     /// Copy a built-in shader preset into the project and give the entity's material the
@@ -57,8 +57,9 @@ pub enum MaterialRequest {
     },
 }
 
-/// Extracts a model's materials and assigns them to `only` (or every instance in the
-/// scene), reporting the result and selecting the first material in the Assets panel.
+/// Extracts a model's materials and binds them to the model (every instance renders with
+/// them), also assigning them as per-instance slots of `only` when given; reports the
+/// result and selects the first material in the Assets panel.
 pub fn extract_materials(
     core: &mut EditorCore,
     ui: &mut UiState,
@@ -66,13 +67,22 @@ pub fn extract_materials(
     only: Option<&[EntityId]>,
 ) {
     let r = core.extract_and_assign_materials(model, None, false, only);
+    let name = model.rsplit('/').next().unwrap_or(model).to_string();
     if let Some((out, _)) = ui.report(r, |(out, assigned)| {
-        format!(
-            "Extracted {} material(s) and {} texture(s); {} mesh(es) use them",
-            out.materials.len(),
-            out.textures.len(),
-            assigned.len()
-        )
+        if only.is_some() {
+            format!(
+                "Extracted {} material(s) and {} texture(s); {} mesh(es) use them",
+                out.materials.len(),
+                out.textures.len(),
+                assigned.len()
+            )
+        } else {
+            format!(
+                "Extracted {} material(s) and {} texture(s); every instance of {name} uses them",
+                out.materials.len(),
+                out.textures.len(),
+            )
+        }
     }) && let Some(first) = out.materials.first()
     {
         super::assets::refresh(core, ui, true);
@@ -90,8 +100,11 @@ pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
 
 /// Closes the material asset editor, saving edits that are still pending.
 pub fn close_asset(core: &mut EditorCore, ui: &mut UiState) {
-    if let Some(mut edit) = ui.material_asset.take()
-        && !edit.path.is_empty()
+    let Some(mut edit) = ui.material_asset.take() else {
+        return;
+    };
+    ui.previews.set_draft(&edit.path, None);
+    if !edit.path.is_empty()
         && let Err(e) = edit.save(core)
     {
         ui.error(format!("{}: {e}", edit.path));
@@ -104,6 +117,7 @@ pub fn source_label(source: MaterialSource) -> &'static str {
         MaterialSource::Slot => "Slot material",
         MaterialSource::Asset => "Material asset",
         MaterialSource::Inline => "Inline values",
+        MaterialSource::Remap => "The model's material asset (import settings)",
         MaterialSource::Model => "The model's material",
     }
 }
@@ -208,7 +222,12 @@ fn shader_row_visible(has_asset: bool, inline_shader: Option<&str>) -> bool {
 fn inline_shader_hint(effective: &[EffectiveMaterial]) -> Option<&'static str> {
     let assets: Vec<&EffectiveMaterial> = effective
         .iter()
-        .filter(|e| matches!(e.source, MaterialSource::Asset | MaterialSource::Slot))
+        .filter(|e| {
+            matches!(
+                e.source,
+                MaterialSource::Asset | MaterialSource::Slot | MaterialSource::Remap
+            )
+        })
         .collect();
     if assets.is_empty() {
         return None;
@@ -247,6 +266,8 @@ fn slot_rows(
     if !prims.is_empty() {
         let mut slots = primitive_slots(&info, mr, node);
         let assigned = slots.iter().filter(|s| s.is_some()).count();
+        let remap = core.model_material_remap(model, &info);
+        let inherited = |gltf: Option<usize>| gltf.and_then(|g| remap.get(g).cloned().flatten());
         egui::CollapsingHeader::new(
             RichText::new(format!(
                 "{}  Material slots ({assigned}/{})",
@@ -262,8 +283,12 @@ fn slot_rows(
                 let name = gltf
                     .and_then(|g| info.names.get(g).cloned())
                     .unwrap_or_else(|| "default material".into());
+                let from_model = inherited(*gltf);
                 let tip = format!(
-                    "Primitive {i} (glTF material \"{name}\"). A material asset here replaces the model's material for this primitive only; empty uses the model's (or the asset above)."
+                    "Primitive {i} (glTF material \"{name}\"). A material asset here overrides the model's material for this instance only; empty uses the model's{}.",
+                    from_model
+                        .as_deref()
+                        .map_or(String::new(), |p| format!(" ({p}, from its import settings)"))
                 );
                 if row_with_tip(u, &name, Some(&tip), |u| {
                     reflect::asset_field(
@@ -276,6 +301,25 @@ fn slot_rows(
                 }) {
                     c = true;
                 }
+                if slots[i].is_none()
+                    && let Some(p) = &from_model
+                {
+                    u.horizontal(|u| {
+                        u.add_space(16.0);
+                        u.label(
+                            RichText::new(format!(
+                                "{}  from the model: {}",
+                                icons::LINK,
+                                p.rsplit('/').next().unwrap_or(p)
+                            ))
+                            .small()
+                            .color(PALETTE.text_faint),
+                        )
+                        .on_hover_text(format!(
+                            "{p}: set in the model's import settings; every instance uses it unless it picks its own here."
+                        ));
+                    });
+                }
             }
         });
         if c {
@@ -283,23 +327,33 @@ fn slot_rows(
         }
     }
     u.horizontal(|u| {
-        if u.button(format!("{}  Extract materials", icons::EXPORT))
+        if remap_is_empty(core, model)
+            && u.button(format!("{}  Extract materials", icons::EXPORT))
+                .on_hover_text(
+                    "Write this model's materials as .material.ron assets (textures as PNG files next to the model) and make them the model's materials: every instance of it, in every scene, uses them. Edit the assets to change the look; a slot above overrides one for this instance only.",
+                )
+                .clicked()
+        {
+            requests.push(MaterialRequest::Extract {
+                model: model.to_string(),
+            });
+        }
+        if u.button(format!("{}  Model materials…", icons::CUBE_TRANSPARENT))
             .on_hover_text(
-                "Write this model's materials as .material.ron assets (textures as PNG files next to the model) and use them on this instance. Edit the assets to change the look; models placed later get them too.",
+                "Open the model's import settings: choose the material every instance of it uses, per material slot.",
             )
             .clicked()
         {
-            let mut ids = core.model_instance_meshes(id);
-            if ids.is_empty() {
-                ids.push(id);
-            }
-            requests.push(MaterialRequest::Extract {
-                model: model.to_string(),
-                ids,
-            });
+            requests.push(MaterialRequest::ModelSettings(model.to_string()));
         }
     });
     c
+}
+
+/// Whether the model's import settings bind none of its materials to assets.
+fn remap_is_empty(core: &EditorCore, model: &str) -> bool {
+    core.model_import_settings(model)
+        .map_or(true, |s| s.materials.iter().all(Option::is_none))
 }
 
 /// The slot asset of each primitive of `node`, as the inspector lists them (found by the
@@ -356,10 +410,13 @@ fn effective_view(
             .show(u, |u| {
                 row(u, "Source", |u| {
                     u.label(RichText::new(source_label(e.source)).color(PALETTE.text_faint));
-                    if matches!(e.source, MaterialSource::Slot | MaterialSource::Asset)
-                        && u.small_button(format!("{}  Edit", icons::PENCIL_SIMPLE))
-                            .on_hover_text(format!("Edit {}", e.label))
-                            .clicked()
+                    if matches!(
+                        e.source,
+                        MaterialSource::Slot | MaterialSource::Asset | MaterialSource::Remap
+                    ) && u
+                        .small_button(format!("{}  Edit", icons::PENCIL_SIMPLE))
+                        .on_hover_text(format!("Edit {}", e.label))
+                        .clicked()
                     {
                         requests.push(MaterialRequest::EditAsset(e.label.clone()));
                     }
@@ -375,7 +432,7 @@ fn effective_view(
 
 fn source_icon(source: MaterialSource) -> &'static str {
     match source {
-        MaterialSource::Slot | MaterialSource::Asset => icons::PALETTE,
+        MaterialSource::Slot | MaterialSource::Asset | MaterialSource::Remap => icons::PALETTE,
         MaterialSource::Inline => icons::SLIDERS_HORIZONTAL,
         MaterialSource::Model => icons::CUBE_TRANSPARENT,
     }
@@ -778,6 +835,7 @@ pub fn material_fields(u: &mut Ui, salt: u64, m: &mut Material, ctx: &mut FieldC
             "Lower the alpha of Base color to make the surface see-through.",
         );
     }
+    c |= super::inspector_render::layers_ui(u, salt, &mut m.layers);
     c |= super::inspector_render::stylized_ui(u, salt, &mut m.stylized);
     c
 }
@@ -800,6 +858,22 @@ pub struct MaterialAssetEdit {
     pub pending: bool,
     /// The last load or save error.
     pub error: Option<String>,
+    /// For a material instance: the values when it was read or last saved (what an edit
+    /// is compared with to find the fields it overrides), the files of its parents with
+    /// their modification times (it reloads when one changes), and why its parents could
+    /// not be applied.
+    pub instance: Option<InstanceState>,
+}
+
+/// What the asset editor keeps about a material instance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstanceState {
+    /// The shown values when read or last saved.
+    pub baseline: Material,
+    /// The parents' files and their modification times.
+    pub parents: Vec<(String, Option<SystemTime>)>,
+    /// Why the parents were not applied.
+    pub warning: Option<String>,
 }
 
 impl MaterialAssetEdit {
@@ -812,7 +886,22 @@ impl MaterialAssetEdit {
             modified: None,
             pending: false,
             error: None,
+            instance: None,
         }
+    }
+
+    /// The unsaved values renderers should show while an edit is pending (a colour or
+    /// slider being dragged is written when it is let go): the normalized path and the
+    /// values as shown, which already include an instance's parents.
+    pub fn draft(&self) -> Option<(String, Material)> {
+        if !self.pending {
+            return None;
+        }
+        let mut m = self.material.clone()?;
+        m.parent = None;
+        m.overrides.clear();
+        let path = lookdev::material_path(&self.path).ok()?;
+        Some((path, m))
     }
 
     /// Whether the asset editor still applies (the entity selection did not change).
@@ -826,20 +915,43 @@ impl MaterialAssetEdit {
             return;
         }
         let modified = core.assets.modified(&self.path);
-        if self.material.is_some() && modified == self.modified {
+        let parents_fresh = self
+            .instance
+            .as_ref()
+            .is_none_or(|i| i.parents.iter().all(|(f, t)| core.assets.modified(f) == *t));
+        if self.material.is_some() && modified == self.modified && parents_fresh {
             return;
         }
-        match core.read_material(&self.path) {
-            Ok(m) => {
-                self.material = Some(m);
+        // Instances show their values with the parents applied.
+        match core.load_material(&self.path) {
+            Ok(loaded) => {
+                self.instance = loaded.own.parent.is_some().then(|| InstanceState {
+                    baseline: loaded.material.clone(),
+                    parents: loaded.files[1..]
+                        .iter()
+                        .map(|f| (f.clone(), core.assets.modified(f)))
+                        .collect(),
+                    warning: loaded.warning.clone(),
+                });
+                self.material = Some(loaded.material);
                 self.error = None;
             }
             Err(e) => {
                 self.material = None;
+                self.instance = None;
                 self.error = Some(e.to_string());
             }
         }
         self.modified = modified;
+    }
+
+    /// Marks the fields edited since the last read or save as overridden (instances).
+    fn mark_overrides(&mut self) {
+        if let (Some(m), Some(inst)) = (&mut self.material, &self.instance) {
+            for f in ember_runtime::core::material_instance::changed_fields(&inst.baseline, m) {
+                m.overrides.insert(f);
+            }
+        }
     }
 
     /// Writes pending edits. Returns the error message when saving failed.
@@ -848,12 +960,21 @@ impl MaterialAssetEdit {
             return Ok(());
         }
         self.pending = false;
+        self.mark_overrides();
         let Some(m) = &self.material else {
             return Ok(());
         };
-        let value = serde_json::to_value(m).map_err(|e| e.to_string())?;
+        let mut value = serde_json::to_value(m).map_err(|e| e.to_string())?;
+        // The overrides are written as they are (also when empty), so the write does not
+        // take every field of the patch for an override.
+        if let serde_json::Value::Object(map) = &mut value {
+            map.insert("overrides".into(), serde_json::json!(m.overrides));
+        }
         match core.write_material(&self.path, value) {
             Ok(saved) => {
+                if let Some(inst) = &mut self.instance {
+                    inst.baseline = saved.clone();
+                }
                 self.material = Some(saved);
                 self.modified = core.assets.modified(&self.path);
                 self.error = None;
@@ -945,6 +1066,10 @@ pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let salt = path_salt(&edit.path);
     let assets = core.assets.clone();
     let mut copy = None;
+    let mut open_parent = None;
+    if instance_rows(u, core, &mut open_parent, &mut edit) {
+        edit.pending = true;
+    }
     if let Some(m) = &mut edit.material {
         egui::ScrollArea::vertical()
             .id_salt("material_asset_fields")
@@ -989,10 +1114,18 @@ pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     let idle =
         u.ctx().input(|i| !i.pointer.any_down()) && u.ctx().memory(|m| m.focused().is_none());
+    // Until it is written, the inspector preview shows the edit as it happens (the
+    // viewport takes the same draft from `MaterialAssetEdit::draft`).
+    if !(edit.pending && idle) {
+        let draft = edit.draft();
+        ui.previews
+            .set_draft(&edit.path, draft.as_ref().map(|(_, m)| m));
+    }
     if edit.pending && idle {
         let path = edit.path.clone();
         match edit.save(core) {
             Ok(()) => {
+                ui.previews.set_draft(&path, None);
                 ui.previews.invalidate(&path);
                 u.ctx().request_repaint();
                 ui.status(format!("Saved {path}"));
@@ -1000,7 +1133,128 @@ pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             Err(e) => ui.error(format!("{path}: {e}")),
         }
     }
+    if let Some(parent) = open_parent {
+        ui.previews.set_draft(&edit.path, None);
+        if let Err(e) = edit.save(core) {
+            ui.error(format!("{}: {e}", edit.path));
+        }
+        ui.assets.selected = Some(parent.clone());
+        edit = MaterialAssetEdit::new(&parent, core.selection.ids());
+    }
     ui.material_asset = Some(edit);
+}
+
+/// The header of a material instance in the asset editor: its parent (with a button
+/// opening it), why the parent could not be applied, and the fields it overrides, each
+/// with a reset arrow that makes it inherit the parent's value again. Returns true when an
+/// override was reset (the caller saves).
+fn instance_rows(
+    u: &mut Ui,
+    core: &EditorCore,
+    open: &mut Option<String>,
+    edit: &mut MaterialAssetEdit,
+) -> bool {
+    let Some(inst) = &edit.instance else {
+        return false;
+    };
+    let Some(m) = &mut edit.material else {
+        return false;
+    };
+    let Some(parent) = m.parent.clone() else {
+        return false;
+    };
+    let mut changed = false;
+    u.horizontal(|u| {
+        u.label(RichText::new(format!("{}  Instance of", icons::LINK)).color(PALETTE.text_dim));
+        if u.link(&parent)
+            .on_hover_text("Open the parent material: every field this instance does not override comes from it")
+            .clicked()
+        {
+            *open = Some(parent.clone());
+        }
+    });
+    if let Some(w) = &inst.warning {
+        u.label(RichText::new(format!("{}  {w}", icons::WARNING)).color(PALETTE.warning));
+    }
+    // Fields edited since the last save count as overridden already.
+    let mut shown = m.overrides.clone();
+    shown.extend(ember_runtime::core::material_instance::changed_fields(
+        &inst.baseline,
+        m,
+    ));
+    if shown.is_empty() {
+        widgets::hint(
+            u,
+            "Every value comes from the parent. Change one here to override it on this instance.",
+        );
+        return false;
+    }
+    u.label(
+        RichText::new("Overridden here:")
+            .small()
+            .color(PALETTE.text_dim),
+    );
+    let mut reset = None;
+    u.horizontal_wrapped(|u| {
+        for field in &shown {
+            if u.small_button(format!(
+                "{}  {}",
+                icons::ARROW_COUNTER_CLOCKWISE,
+                field_label(field)
+            ))
+            .on_hover_text(format!(
+                "Inherit {} from {parent} again",
+                field_label(field)
+            ))
+            .clicked()
+            {
+                reset = Some(field.clone());
+            }
+        }
+        if shown.len() > 1
+            && u.small_button("Reset all")
+                .on_hover_text("Inherit every value from the parent again")
+                .clicked()
+        {
+            reset = Some(String::new());
+        }
+    });
+    if let Some(field) = reset {
+        // Back to the parent's value: the values with the parent applied, without this
+        // field's override.
+        let Ok(p) = core.load_material(&parent) else {
+            return false;
+        };
+        let mut own = m.clone();
+        if field.is_empty() {
+            own.overrides.clear();
+        } else {
+            own.overrides.remove(&field);
+        }
+        // Edits not saved yet stay overridden (apart from the field being reset).
+        for f in ember_runtime::core::material_instance::changed_fields(&inst.baseline, m) {
+            if !field.is_empty() && f != field {
+                own.overrides.insert(f);
+            }
+        }
+        let resolved = ember_runtime::core::material_instance::apply_overrides(&p.material, &own);
+        *m = resolved.clone();
+        if let Some(inst) = &mut edit.instance {
+            inst.baseline = resolved;
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// A material field's name as the editor shows it ("base_color" → "Base color").
+fn field_label(field: &str) -> String {
+    let mut out = field.replace('_', " ");
+    if let Some(first) = out.get(..1) {
+        let upper = first.to_uppercase();
+        out.replace_range(..1, &upper);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1048,18 +1302,13 @@ mod tests {
             shader: Some("builtin:toon".into()),
             ..Material::default()
         };
-        let layered = ember_runtime::core::lookdev::layer_material(
-            &Material::default(),
-            &inline,
-            &Default::default(),
-        );
+        let layered = lookdev::layer_material(&Material::default(), &inline, &Default::default());
         assert_eq!(layered.shader.as_deref(), Some("builtin:toon"));
         let own = Material {
             shader: Some("shaders/wind.wgsl".into()),
             ..Material::default()
         };
-        let layered =
-            ember_runtime::core::lookdev::layer_material(&own, &inline, &Default::default());
+        let layered = lookdev::layer_material(&own, &inline, &Default::default());
         assert_eq!(layered.shader.as_deref(), Some("shaders/wind.wgsl"));
     }
 
@@ -1185,6 +1434,25 @@ mod tests {
 
     /// Opening another material (or closing the editor) saves edits that were still
     /// waiting for the end of an interaction; each save is one undo step.
+    #[test]
+    fn pending_edits_are_drafts_for_renderers() {
+        let mut edit = MaterialAssetEdit::new("./m/a.material.ron", &[]);
+        assert!(edit.draft().is_none(), "nothing loaded");
+        edit.material = Some(Material {
+            parent: Some("m/p.material.ron".into()),
+            overrides: ["roughness".to_string()].into(),
+            roughness: 0.25,
+            ..Material::default()
+        });
+        assert!(edit.draft().is_none(), "nothing pending");
+        edit.pending = true;
+        let (path, m) = edit.draft().unwrap();
+        assert_eq!(path, "m/a.material.ron");
+        // The shown values already include the parents.
+        assert!(m.parent.is_none() && m.overrides.is_empty());
+        assert_eq!(m.roughness, 0.25);
+    }
+
     #[test]
     fn switching_materials_saves_pending_edits_as_undo_steps() {
         let dir = tempfile::tempdir().unwrap();

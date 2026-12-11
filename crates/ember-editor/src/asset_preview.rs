@@ -28,7 +28,7 @@ use ember_runtime::asset_import::{self, ModelDetail};
 use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{EulerRot, Quat, Vec3, Vec4};
 use ember_runtime::core::import_settings::TextureUse;
-use ember_runtime::core::lookdev::{self, MATERIAL_EXTENSION};
+use ember_runtime::core::lookdev::MATERIAL_EXTENSION;
 use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{
     DirectionalLight, Material, MeshRenderer, MeshSource, Primitive, Transform, World,
@@ -95,7 +95,9 @@ pub struct PreviewJob {
     pub size: u32,
     /// What to draw.
     pub kind: PreviewKind,
-    /// Rotation of a model's root from its import settings (Z-up models stand up).
+    /// Rotation of a model's root from older import settings that apply the up-axis fix to
+    /// placed instances ([`crate::core::ModelImportSettings::placement_transform`]); newer
+    /// settings bake it into the model itself, and this is the identity.
     pub root_rotation: Quat,
     /// A model's extracted material assets by glTF material index (its import settings):
     /// the preview shows what placing the model shows.
@@ -106,6 +108,9 @@ pub struct PreviewJob {
     pub material_names: Vec<String>,
     /// How materials and models are lit (HDRI previews light with their own sky).
     pub stage: PreviewStage,
+    /// For a material: unsaved values to show instead of the file's (the material editor
+    /// while a value is dragged).
+    pub draft: Option<Material>,
 }
 
 impl PreviewJob {
@@ -130,10 +135,13 @@ impl PreviewJob {
             path,
             size: size.clamp(SIZE_RANGE.0, SIZE_RANGE.1),
             kind,
-            root_rotation: settings.rotation(),
+            root_rotation: settings
+                .placement_transform()
+                .map_or(Quat::IDENTITY, |(rotation, _)| rotation),
             materials: settings.materials,
             material_names: settings.material_names,
             stage,
+            draft: None,
         })
     }
 
@@ -448,15 +456,14 @@ pub fn prepare_with_skies(
     Ok(prepared)
 }
 
-/// Reads a material asset (bounded).
+/// Reads a material asset (bounded) with its parents applied.
 fn read_material(assets: &dyn AssetSource, path: &str) -> Result<Material, String> {
-    let path = lookdev::material_path(path).map_err(|e| e.to_string())?;
-    let bytes = assets.read(&path).map_err(|e| format!("{path}: {e}"))?;
-    if bytes.len() > lookdev::MAX_MATERIAL_BYTES {
-        return Err(format!("{path} is too large"));
-    }
-    let text = String::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8 text"))?;
-    lookdev::parse_material(&text).map_err(|e| format!("{path}: {e}"))
+    // Instances preview with their parents applied.
+    ember_runtime::core::material_instance::load_material(path, &mut |f| {
+        assets.read(f).map_err(|e| e.to_string())
+    })
+    .map(|l| l.material)
+    .map_err(|e| format!("{path}: {e}"))
 }
 
 /// Decodes textures for upload (or reads their stored compressed version; a preview never
@@ -493,7 +500,10 @@ pub fn prepare(assets: &dyn AssetSource, job: &PreviewJob) -> Result<Prepared, S
             if !assets.exists(&job.path) {
                 return Err(format!("{} does not exist", job.path));
             }
-            let material = read_material(assets, &job.path)?;
+            let material = match &job.draft {
+                Some(draft) => draft.clone(),
+                None => read_material(assets, &job.path)?,
+            };
             let mut textures = BTreeSet::new();
             add_material_textures(&material, &mut textures);
             out.decoded = decode_textures(assets, textures);
@@ -766,7 +776,11 @@ mod tests {
         .unwrap();
         let job = PreviewJob::for_asset(&core, "models/crate.glb", 5000).unwrap();
         assert_eq!(job.size, SIZE_RANGE.1);
-        assert_ne!(job.root_rotation, Quat::IDENTITY, "Z-up stands up");
+        assert_eq!(
+            job.root_rotation,
+            Quat::IDENTITY,
+            "Z-up stands up in the model itself"
+        );
         assert!(PreviewJob::for_asset(&core, "../x.glb", 64).is_err());
         assert!(PreviewJob::for_asset(&core, "a.png", 64).is_err());
     }

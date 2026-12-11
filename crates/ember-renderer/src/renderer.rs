@@ -1107,6 +1107,8 @@ pub struct Renderer {
     lighting_group: Option<wgpu::BindGroup>,
     sky_group: Option<wgpu::BindGroup>,
     tonemap_group: Option<wgpu::BindGroup>,
+    /// The lens dirt texture of the bloom ([`Renderer::set_lens_dirt`]).
+    lens_dirt: Option<TextureHandle>,
     readback: Option<Readback>,
     scratch: Scratch,
     /// The draws and shadows of reflection probe captures, swapped with the main view's
@@ -1406,6 +1408,7 @@ impl Renderer {
             lighting_group: None,
             sky_group: None,
             tonemap_group: None,
+            lens_dirt: None,
             readback: None,
             scratch: Scratch::default(),
             capture_storage,
@@ -1958,6 +1961,7 @@ impl Renderer {
             sampler: crate::frame::SamplerOptions::default(),
             texture_samplers: m.samplers.map(Some),
             stylized: crate::effects::StylizedShading::default(),
+            layers: m.layers,
             custom: None,
         };
         let default_material = to_params(&GltfMaterial::default(), &[]);
@@ -2590,6 +2594,17 @@ impl Renderer {
         self.tonemap_dof_group = None;
     }
 
+    /// Sets the lens dirt texture of the bloom (a texture made with this renderer, e.g.
+    /// [`Self::create_texture_from_bytes`] in sRGB), stretched over the view and multiplying
+    /// the glow by `1 + dirt × BloomSettings::dirt_intensity`; `None` removes it.
+    pub fn set_lens_dirt(&mut self, dirt: Option<TextureHandle>) {
+        if self.lens_dirt != dirt {
+            self.lens_dirt = dirt;
+            self.tonemap_group = None;
+            self.tonemap_dof_group = None;
+        }
+    }
+
     /// Whether the depth-of-field targets exist. They are created the first time a frame
     /// uses the effect (a full-resolution HDR image and two small tile images) and then kept
     /// with the view's other size-dependent targets.
@@ -2823,6 +2838,10 @@ impl Renderer {
             && self.targets.as_ref().is_some_and(|t| t.dof.is_some());
         if self.tonemap_group.is_none() || dof_missing {
             let targets = self.targets.as_ref().expect("targets exist before tonemap");
+            let dirt = self
+                .lens_dirt
+                .and_then(|h| self.textures.get(h.index, h.generation))
+                .map_or_else(|| self.black_view.clone(), |t| t.view.clone());
             let group = |label: &str, source: &wgpu::TextureView| {
                 bind_group(
                     device,
@@ -2838,6 +2857,7 @@ impl Renderer {
                         wgpu::BindingResource::TextureView(
                             self.tony_lut_view.as_ref().unwrap_or(&self.lut_view),
                         ),
+                        wgpu::BindingResource::TextureView(&dirt),
                     ],
                 )
             };

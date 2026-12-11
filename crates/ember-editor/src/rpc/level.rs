@@ -50,8 +50,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "level.arrange",
-        params: "ids: [int], op: \"align_x\"|\"align_y\"|\"align_z\"|\"distribute_x\"|\"distribute_y\"|\"distribute_z\"|\"snap_to_grid\"|\"align_to_surface\", step?: float (snap_to_grid; 1)",
-        doc: "Edit › Arrange: align the objects' origins on an axis to the first object's, space them evenly along an axis between the outermost two (order kept), round each origin (pivot) to the grid of `step`, or rest each object's lowest point on the surface under its pivot turned to its slope. Align and distribute need two objects. Objects move rigidly with their children. One undo step. Returns {moved}.",
+        params: "ids: [int], op: \"align_x\"|\"align_y\"|\"align_z\"|\"distribute_x\"|\"distribute_y\"|\"distribute_z\"|\"snap_to_grid\"|\"align_to_surface\"|\"drop_to_floor\", step?: float (snap_to_grid; 1)",
+        doc: "Edit › Arrange: align the objects' origins on an axis to the first object's, space them evenly along an axis between the outermost two (order kept), round each origin (pivot) to the grid of `step`, rest each object's lowest point on the surface under its pivot turned to its slope, or drop it straight down (keeping its rotation) onto the highest surface under its footprint. Surfaces count from the object's top down, so one it is sunk into is the one below; with no surface below it is an error. Align and distribute need two objects. Objects move rigidly with their children. One undo step. Returns {moved}.",
     },
     MethodDoc {
         name: "play.from_here",

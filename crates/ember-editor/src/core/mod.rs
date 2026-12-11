@@ -2030,12 +2030,17 @@ pub use export_text::{export_summary, identifier_message};
 mod navigation;
 pub use navigation::{NavBakeReport, default_navmesh_path, default_navmesh_path_for};
 mod import;
+mod model_info;
+mod model_transform;
 pub use import::{
     CollisionImport, ColorSpace, IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES,
     ModelImportSettings, NormalsImport, TEXTURE_SIZES, TangentsImport, TextureCompression,
     TextureImportSettings, TextureInfo, UpAxis, collect_folder, default_import_dir,
     gltf_dependencies, has_import_settings, is_import_settings, is_model_path, is_texture_path,
     settings_path as import_settings_path,
+};
+pub use model_info::{
+    ModelDimensions, ModelPart, ScaleSuggestion, file_dimensions, metres as format_metres,
 };
 mod materials;
 pub(crate) use materials::lod_level_nodes;

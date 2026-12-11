@@ -778,6 +778,8 @@ impl Pipelines {
                     wgpu::TextureSampleType::Float { filterable: true },
                     wgpu::TextureViewDimension::D3,
                 ),
+                // Lens dirt.
+                float_texture(7, FS, true),
             ],
         });
         let exposure_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

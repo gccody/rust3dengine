@@ -256,6 +256,8 @@ pub struct MaterialParams {
     pub texture_samplers: [Option<SamplerOptions>; 5],
     /// Toon bands, rim light and outline (plain PBR by default).
     pub stylized: StylizedShading,
+    /// Clearcoat, sheen and specular layers (none by default).
+    pub layers: MaterialLayers,
     /// A custom material shader and its parameters (`None`: the built-in shading). A
     /// destroyed or failed shader falls back to the built-in shading.
     pub custom: Option<crate::custom_shader::CustomShading>,
@@ -284,8 +286,90 @@ impl Default for MaterialParams {
             sampler: SamplerOptions::default(),
             texture_samplers: [None; 5],
             stylized: StylizedShading::default(),
+            layers: MaterialLayers::default(),
             custom: None,
         }
+    }
+}
+
+/// Clearcoat, sheen and specular layers of a material, glTF's `KHR_materials_clearcoat`,
+/// `KHR_materials_sheen`, `KHR_materials_specular` and `KHR_materials_ior` (factors only).
+/// The default is the core glTF material: no coat, no sheen, a dielectric reflecting 4 %
+/// head-on (IOR 1.5). Shaded by the forward pass and the area lights (`mesh.wgsl`,
+/// `area.wgsl`): the coat is a second GGX lobe with a fixed 4 % Fresnel that dims the
+/// layers under it, the sheen a Charlie lobe (Estevez and Kulla) with Neubelt's visibility.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaterialLayers {
+    /// Clearcoat strength in `[0, 1]`.
+    pub clearcoat: f32,
+    /// Perceptual roughness of the clearcoat in `[0, 1]`.
+    pub clearcoat_roughness: f32,
+    /// Linear sheen color (black: no sheen).
+    pub sheen_color: Vec3,
+    /// Perceptual roughness of the sheen in `[0, 1]`.
+    pub sheen_roughness: f32,
+    /// Strength of a dielectric's reflection in `[0, 1]`.
+    pub specular: f32,
+    /// Linear tint of a dielectric's head-on reflection.
+    pub specular_color: Vec3,
+    /// Index of refraction of a dielectric (`[1, 5]`).
+    pub ior: f32,
+}
+
+impl Default for MaterialLayers {
+    fn default() -> Self {
+        Self {
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.0,
+            sheen_color: Vec3::ZERO,
+            sheen_roughness: 0.0,
+            specular: 1.0,
+            specular_color: Vec3::ONE,
+            ior: 1.5,
+        }
+    }
+}
+
+impl MaterialLayers {
+    /// The layers as the shader reads them (`DrawData::coat`, `sheen`, `specular`):
+    /// clearcoat, clearcoat roughness, sheen roughness; the sheen color; the dielectric's
+    /// head-on reflectance `((ior − 1) / (ior + 1))² × specular_color` (at most 1) and the
+    /// specular strength. Non-finite values fall back to the defaults and everything is
+    /// clamped to its range, so the shader never sees NaN.
+    #[must_use]
+    pub fn packed(&self) -> [[f32; 4]; 3] {
+        let unit = |v: f32, fallback: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                fallback
+            }
+        };
+        let color = |c: Vec3, fallback: Vec3, hi: f32| {
+            if c.is_finite() {
+                c.clamp(Vec3::ZERO, Vec3::splat(hi))
+            } else {
+                fallback
+            }
+        };
+        let ior = if self.ior.is_finite() {
+            self.ior.clamp(1.0, 5.0)
+        } else {
+            1.5
+        };
+        let r = (ior - 1.0) / (ior + 1.0);
+        let f0 = (color(self.specular_color, Vec3::ONE, 10.0) * (r * r)).min(Vec3::ONE);
+        let sheen = color(self.sheen_color, Vec3::ZERO, 1.0);
+        [
+            [
+                unit(self.clearcoat, 0.0),
+                unit(self.clearcoat_roughness, 0.0),
+                unit(self.sheen_roughness, 0.0),
+                0.0,
+            ],
+            [sheen.x, sheen.y, sheen.z, 0.0],
+            [f0.x, f0.y, f0.z, unit(self.specular, 1.0)],
+        ]
     }
 }
 
@@ -655,6 +739,12 @@ pub enum DebugView {
     Unlit,
     /// Full lighting on a neutral grey material (textures and colors ignored).
     LightingOnly,
+    /// Only the indirect diffuse light (baked irradiance volumes, or the sky where none
+    /// covers the surface) on the neutral grey material: where global illumination lands.
+    IndirectLighting,
+    /// Only the reflected surroundings (reflection probes, screen-space reflections, sky)
+    /// as each material picks them up.
+    Reflections,
     /// World-space shading normals mapped to colors (`n × 0.5 + 0.5`).
     Normals,
     /// Perceptual roughness as greyscale.
@@ -672,8 +762,9 @@ pub enum DebugView {
 }
 
 impl DebugView {
-    /// Every view, in menu order.
-    pub const ALL: [Self; 10] = [
+    /// Every view. New views are appended, so an index into this list (the editor stores
+    /// one per project) keeps naming the same view.
+    pub const ALL: [Self; 12] = [
         Self::Lit,
         Self::Unlit,
         Self::LightingOnly,
@@ -684,6 +775,8 @@ impl DebugView {
         Self::Wireframe,
         Self::Overdraw,
         Self::LightComplexity,
+        Self::IndirectLighting,
+        Self::Reflections,
     ];
 
     /// Snake-case name used by RPC and the editor (`"lit"`, `"normals"`, ...).
@@ -693,6 +786,8 @@ impl DebugView {
             Self::Lit => "lit",
             Self::Unlit => "unlit",
             Self::LightingOnly => "lighting_only",
+            Self::IndirectLighting => "indirect_lighting",
+            Self::Reflections => "reflections",
             Self::Normals => "normals",
             Self::Roughness => "roughness",
             Self::Metallic => "metallic",
@@ -709,9 +804,23 @@ impl DebugView {
         Self::ALL.into_iter().find(|v| v.name() == name)
     }
 
-    /// Shader-side identifier (the index in [`Self::ALL`]).
+    /// Shader-side identifier (the `VIEW_*` constants of `mesh.wgsl` and `tonemap.wgsl`).
+    /// Fixed per view, independent of the menu order of [`Self::ALL`].
     pub(crate) fn shader_id(self) -> u32 {
-        Self::ALL.iter().position(|v| *v == self).unwrap_or(0) as u32
+        match self {
+            Self::Lit => 0,
+            Self::Unlit => 1,
+            Self::LightingOnly => 2,
+            Self::Normals => 3,
+            Self::Roughness => 4,
+            Self::Metallic => 5,
+            Self::AmbientOcclusion => 6,
+            Self::Wireframe => 7,
+            Self::Overdraw => 8,
+            Self::LightComplexity => 9,
+            Self::IndirectLighting => 10,
+            Self::Reflections => 11,
+        }
     }
 
     /// Views that show raw data: no lighting, fog or post-processing (values are written
@@ -1512,10 +1621,15 @@ mod tests {
 
     #[test]
     fn debug_view_names_round_trip() {
-        for (i, v) in DebugView::ALL.into_iter().enumerate() {
+        let mut ids = std::collections::BTreeSet::new();
+        for v in DebugView::ALL {
             assert_eq!(DebugView::from_name(v.name()), Some(v));
-            assert_eq!(v.shader_id() as usize, i);
+            assert!(ids.insert(v.shader_id()), "{v:?} has its own shader id");
         }
+        assert_eq!(ids.len(), DebugView::ALL.len());
+        assert!(
+            !DebugView::IndirectLighting.is_data_view() && !DebugView::Reflections.is_data_view()
+        );
         assert_eq!(DebugView::from_name("bogus"), None);
         assert!(!DebugView::Lit.is_data_view() && !DebugView::Wireframe.is_data_view());
         assert!(DebugView::Normals.is_data_view());

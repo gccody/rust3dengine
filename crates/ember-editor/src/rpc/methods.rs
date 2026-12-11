@@ -625,12 +625,22 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "material.read",
         params: "path: string",
-        doc: "Read a material asset. Returns {path, material}.",
+        doc: "Read a material asset. Returns {path, material, resolved, warning}: `material` as the file stores it (for an instance: its `parent` and `overrides`), `resolved` with its parents applied (what renders), `warning` why they could not be (null when fine).",
+    },
+    MethodDoc {
+        name: "material.create_instance",
+        params: "parent: string, path?: string",
+        doc: "Create a material instance of the material asset `parent`: a new .material.ron that inherits every field it does not override (written to `path`, default `<parent name>_instance.material.ron` next to it). Returns {path}.",
+    },
+    MethodDoc {
+        name: "material.reset_override",
+        params: "path: string, field: string",
+        doc: "Make a material instance inherit `field` from its parent again (one undo step). Returns {path, material} (with its parents applied).",
     },
     MethodDoc {
         name: "material.write",
         params: "path: string, material: object",
-        doc: "Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}.",
+        doc: "Patch a material asset with the given fields (running renderers hot-reload it). On a material instance the fields set become overrides unless the patch lists `overrides` itself. Returns {path, material}.",
     },
     MethodDoc {
         name: "shader.presets",
@@ -655,7 +665,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "material.extract_gltf",
         params: "path: string, out_dir?: string, overwrite?: bool, assign?: bool | int[]",
-        doc: "Extract a glTF model's materials to .material.ron files and its textures to PNGs. With `assign` (true: every instance in the scene, or a list of entity ids) the model remembers them for later placements and they become the instances' per-primitive material slots (one undo step; existing files are reused unless `overwrite`). Returns {materials, textures, assigned}.",
+        doc: "Extract a glTF model's materials to .material.ron files and its textures to PNGs. With `assign` the model's import settings bind them (its material remap: every instance in every scene renders with them unless it sets a slot of its own); a list of entity ids also makes them those instances' per-primitive material slots (one undo step). Existing files are reused unless `overwrite`. Returns {materials, textures, assigned} (the entities given slots).",
     },
     MethodDoc {
         name: "asset.preview",
@@ -670,7 +680,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "material.effective",
         params: "id: int",
-        doc: "The material each primitive of an entity's mesh renderer renders with: [{source: slot|asset|inline|model, label, material, warning}] (values after overrides and tint).",
+        doc: "The material each primitive of an entity's mesh renderer renders with: [{source: slot|asset|inline|remap|model, label, material, warning}] (values after overrides and tint; remap: the model's material asset from its import settings).",
     },
     MethodDoc {
         name: "asset.import",
@@ -680,12 +690,22 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "model.import_settings",
         params: "path: string",
-        doc: "A model's import settings: {scale, up_axis, materials, collision, normals, smoothing_angle, tangents, optimize, lod_count, lod_reduction, texture_max_size, texture_compression}. Scale, up axis, materials and collision (\"None\"|\"Box\"|\"ConvexHull\"|\"Mesh\") apply when it is placed in a scene; normals (\"Import\"|\"Smooth\"|\"Flat\"), tangents (\"Import\"|\"Generate\"), optimize, generated levels of detail (`<node>_LOD<n>` nodes) and the embedded images' texture_max_size (int|null) and texture_compression (\"Auto\"|\"Off\") apply every time it loads.",
+        doc: "A model's import settings: {scale, up_axis, baked, materials, material_names, collision, normals, smoothing_angle, tangents, optimize, lod_count, lod_reduction, texture_max_size, texture_compression}. Scale and up axis are part of the asset (`baked`: false only in settings files written before that, which applied them to placed instances' roots); materials are the model's material remap (by glTF material, every instance uses them unless it sets a slot); collision (\"None\"|\"Box\"|\"ConvexHull\"|\"Mesh\") applies when it is placed in a scene; normals (\"Import\"|\"Smooth\"|\"Flat\"), tangents (\"Import\"|\"Generate\"), optimize, generated levels of detail (`<node>_LOD<n>` nodes) and the embedded images' texture_max_size (int|null) and texture_compression (\"Auto\"|\"Off\") apply every time it loads.",
     },
     MethodDoc {
         name: "model.set_import_settings",
         params: "path: string, settings: {scale?, up_axis?, materials?, collision?, normals?, smoothing_angle?, tangents?, optimize?, lod_count?, lod_reduction?, texture_max_size?, texture_compression?}",
-        doc: "Change a model's import settings (missing fields keep their values; values are clamped: smoothing_angle 0-180, lod_count 0-4, lod_reduction 0.1-0.9). Placement settings affect placements made afterwards, geometry settings reload the model everywhere and rewrite the `lod` of its instances in the open scene (one undo step) and in other scenes and prefabs (on disk). Returns the stored settings.",
+        doc: "Change a model's import settings (missing fields keep their values; values are clamped: smoothing_angle 0-180, lod_count 0-4, lod_reduction 0.1-0.9). Scale, up axis, materials and geometry settings reload the model everywhere; a scale or up-axis change re-bases the root nodes of its placed instances in the open scene (one undo step) and in other scenes and prefabs (on disk), keeping parts moved by hand where they were; collision applies to placements made afterwards; geometry settings rewrite the `lod` of its instances in the open scene (one undo step) and in other scenes and prefabs (on disk). Returns the stored settings.",
+    },
+    MethodDoc {
+        name: "model.dimensions",
+        params: "path: string",
+        doc: "A model's size and parts: {min, max (file units, as authored), size (metres at its import scale and up axis), parts: [{node, name, min, max}] (top-level nodes with geometry), stacked (several similar parts overlapping at the origin: a kit that can be split), suggestion: {scale, message, severe}|null (a better import scale when the size is implausible)}.",
+    },
+    MethodDoc {
+        name: "model.split",
+        params: "path: string, dir?: string",
+        doc: "Split a model whose top-level parts are separate objects into one prefab per part (into `dir`, default `<model>_parts` next to it; existing files are never overwritten). The parts keep using the model's meshes and import settings. Animated models are kept whole (error). Returns {prefabs: string[]}.",
     },
     MethodDoc {
         name: "texture.import_settings",
@@ -2141,6 +2161,28 @@ pub fn dispatch(
         "material.read" => {
             let path = req_str(p, "path")?;
             let material = core.read_material(path).map_err(from_editor)?;
+            let loaded = core.load_material(path).map_err(from_editor)?;
+            Ok(json!({
+                "path": path,
+                "material": material,
+                "resolved": loaded.material,
+                "warning": loaded.warning,
+            }))
+        }
+        "material.create_instance" => {
+            let parent = req_str(p, "parent")?;
+            let path = param(p, "path").and_then(Value::as_str);
+            let path = core
+                .create_material_instance(parent, path)
+                .map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
+        "material.reset_override" => {
+            let path = req_str(p, "path")?;
+            let field = req_str(p, "field")?;
+            let material = core
+                .reset_material_override(path, field)
+                .map_err(from_editor)?;
             Ok(json!({"path": path, "material": material}))
         }
         "material.write" => {
@@ -2284,6 +2326,25 @@ pub fn dispatch(
                 .set_model_import_settings(path, settings)
                 .map_err(from_editor)?;
             serde_json::to_value(&stored).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "model.dimensions" => {
+            let path = req_str(p, "path")?;
+            let dims = core.model_dimensions(path).map_err(from_editor)?;
+            let settings = core.model_import_settings(path).unwrap_or_default();
+            Ok(json!({
+                "min": dims.min,
+                "max": dims.max,
+                "size": dims.size(&settings),
+                "parts": dims.parts,
+                "stacked": dims.stacked(),
+                "suggestion": dims.suggestion(&settings),
+            }))
+        }
+        "model.split" => {
+            let path = req_str(p, "path")?;
+            let dir = opt_str(p, "dir")?;
+            let prefabs = core.split_model(path, dir).map_err(from_editor)?;
+            Ok(json!({"prefabs": prefabs}))
         }
         "texture.import_settings" => {
             let path = req_str(p, "path")?;
@@ -3145,7 +3206,7 @@ mod tests {
             .is_err()
         );
 
-        // Place it: the import settings scale the root.
+        // Place it: the import scale is part of the model, the root keeps a scale of 1.
         let root = rpc(
             &mut core,
             "model.import",
@@ -3157,7 +3218,29 @@ mod tests {
             .world
             .get::<ember_runtime::core::Transform>(root)
             .unwrap();
-        assert!((t.scale.x - 0.5).abs() < 1e-6, "{t:?}");
+        assert!((t.scale - glam::Vec3::ONE).length() < 1e-6, "{t:?}");
+        let dims = rpc(
+            &mut core,
+            "model.dimensions",
+            json!({"path": "art/textured_crate.glb"}),
+        )
+        .unwrap();
+        // Z up at half size: the file's height (Y) becomes the depth.
+        let file_height = dims["max"][1].as_f64().unwrap() - dims["min"][1].as_f64().unwrap();
+        assert!(
+            (dims["size"][2].as_f64().unwrap() - file_height * 0.5).abs() < 1e-4,
+            "{dims}"
+        );
+        assert!(dims["suggestion"].is_null() && dims["stacked"] == json!(false));
+        assert!(
+            rpc(
+                &mut core,
+                "model.split",
+                json!({"path": "art/textured_crate.glb"})
+            )
+            .is_err(),
+            "one part: nothing to split"
+        );
         let mesh = core
             .world
             .entities()
@@ -3178,9 +3261,9 @@ mod tests {
             json!({"path": "art/textured_crate.glb", "assign": true}),
         )
         .unwrap();
-        assert!(out["assigned"].as_array().unwrap().contains(&json!(mesh.0)));
+        assert!(out["assigned"].as_array().unwrap().is_empty());
         let after = rpc(&mut core, "material.effective", json!({"id": mesh.0})).unwrap();
-        assert_eq!(after[0]["source"], json!("slot"));
+        assert_eq!(after[0]["source"], json!("remap"));
         assert_eq!(after[0]["label"], out["materials"][0]);
         assert!(after[0]["material"]["base_color_texture"].is_string());
         assert!(
@@ -3713,6 +3796,58 @@ mod tests {
             .is_err()
         );
         assert!(rpc(&mut core, "material.read", json!({"path": "nope.png"})).is_err());
+
+        // Instances: inherit the parent, override what is written, reset back.
+        let inst = rpc(
+            &mut core,
+            "material.create_instance",
+            json!({"parent": "assets/m/gold.material.ron"}),
+        )
+        .unwrap();
+        assert_eq!(inst["path"], "assets/m/gold_instance.material.ron");
+        let inst = json!({"path": "assets/m/gold_instance.material.ron"});
+        rpc(
+            &mut core,
+            "material.write",
+            json!({"path": inst["path"], "material": {"metallic": 0.25}}),
+        )
+        .unwrap();
+        rpc(
+            &mut core,
+            "material.write",
+            json!({"path": "assets/m/gold.material.ron", "material": {"roughness": 0.7}}),
+        )
+        .unwrap();
+        let read = rpc(&mut core, "material.read", inst.clone()).unwrap();
+        assert_eq!(read["material"]["parent"], "assets/m/gold.material.ron");
+        assert_eq!(read["material"]["overrides"], json!(["metallic"]));
+        assert_eq!(read["resolved"]["metallic"], json!(0.25));
+        assert!((read["resolved"]["roughness"].as_f64().unwrap() - 0.7).abs() < 1e-6);
+        assert!(read["warning"].is_null());
+        let reset = rpc(
+            &mut core,
+            "material.reset_override",
+            json!({"path": inst["path"], "field": "metallic"}),
+        )
+        .unwrap();
+        assert_eq!(reset["material"]["metallic"], json!(1.0));
+        assert!(
+            rpc(
+                &mut core,
+                "material.reset_override",
+                json!({"path": inst["path"], "field": "metallic"})
+            )
+            .is_err(),
+            "nothing to reset"
+        );
+        assert!(
+            rpc(
+                &mut core,
+                "material.create_instance",
+                json!({"parent": "assets/m/missing.material.ron"})
+            )
+            .is_err()
+        );
 
         let glb = ember_runtime::renderer::samples::crate_glb().unwrap();
         core.write_asset_bytes("assets/crate.glb", &glb).unwrap();

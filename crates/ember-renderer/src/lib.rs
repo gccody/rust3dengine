@@ -86,9 +86,9 @@ pub use error::RenderError;
 pub use frame::{
     AlphaMode, CameraDesc, DECAL_LAYER_COUNT, DEFAULT_DECAL_LAYERS, DebugLine, DebugTriangle,
     DebugView, DecalDesc, Deform, DirectionalLightDesc, DrawChanges, DrawItem, DrawLod, FrameDesc,
-    InstanceBatch, JointMatrix, MaterialParams, MeshHandle, MeshInstance, PointLightDesc,
-    SamplerOptions, SpotLightDesc, TextureFilter, TextureHandle, TextureWrap, UvTransform,
-    sanitized_fade,
+    InstanceBatch, JointMatrix, MaterialLayers, MaterialParams, MeshHandle, MeshInstance,
+    PointLightDesc, SamplerOptions, SpotLightDesc, TextureFilter, TextureHandle, TextureWrap,
+    UvTransform, sanitized_fade,
 };
 pub use lighting::{
     AreaLightDesc, AreaLightShape, BakeProgress, BakeStatus, IrradianceBakeSettings,

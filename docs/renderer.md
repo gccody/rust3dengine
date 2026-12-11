@@ -193,7 +193,7 @@ strip parsing).
 | 4 | Forward PBR + fog + sky + transparents | `Rgba16Float` HDR (multisampled with MSAA, resolved at the end), depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. Sun with 16-tap Poisson PCF over blended cascades; up to 4 extra directional lights; up to 64 point + 64 spot lights in one loop (spot cone `saturate(cos θ · scale + offset)²`), atlas shadows with 16-tap PCF clamped to the tile. Both filters stop after five taps (the four outermost and one at the centre) when those agree, so only penumbra fragments pay for all sixteen; the centre tap keeps the shadows of casters narrower than the kernel. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera), environment rotated and tinted; inside reflection probe volumes the probes replace the sky (see *Reflection probes*). SSAO and occlusion textures affect ambient and IBL light plus specular occlusion; `direct_lighting_strength` of the SSAO also darkens direct light. Fog is applied per fragment (see *Fog*). Toon and rim shading are part of this shader; outline hulls are drawn right after the opaque batches (see *Stylised materials*). The sky is a fullscreen triangle at depth 0 with the same rotation, tint and (height-integrated) fog. Alpha-blended draws follow in the same pass (see *Transparency*). With screen-space reflections and volumetric fog both on, the pass is split after the sky: the reflection history is taken there, before the fog (see *Indirect, area and volumetric lighting*) |
 | 4a | Particles and trails | `Rgba16Float` HDR (multisampled with MSAA, then resolved), scene depth as a load/store attachment (never written: the pipelines have depth writes off) | A fullscreen pass first copies the scene depth into an `R32Float` image (each pixel's farthest sample with MSAA) for the soft fade, so the particle pass never samples its own depth attachment. Billboards and trail strips then draw in one pass, interleaved back to front. With MSAA they draw into the multisampled colour before its resolve, so silhouettes in front of them stay anti-aliased (see *Particles*). Skipped when there are no particle or trail draws and in the overdraw view |
 | 4b | Eye adaptation | Compute (one 16×16 workgroup) | Only when enabled: see *Eye adaptation* |
-| 5 | Bloom | Half-resolution `Rgba16Float` mip chain (≤ 6 levels) | Prefilter: 13-tap downsample with Karis average, exposure (incl. eye adaptation) and soft-knee threshold. Downsample: 13-tap (Call of Duty: Advanced Warfare). Upsample: 9-tap tent, additive blend |
+| 5 | Bloom | Half-resolution `Rgba16Float` mip chain (≤ 6 levels) | Prefilter: 13-tap downsample with Karis average, exposure (incl. eye adaptation) and soft-knee threshold. Downsample: 13-tap (Call of Duty: Advanced Warfare). Upsample: 9-tap tent, additive blend, each coarser level weighted by `BloomSettings::spread` (0.25–2; the tonemap divides the glow by the chain's total weight, so the spread changes the glow's size, not its amount). Tonemap adds the glow times `1 + lens dirt × dirt_intensity` (`Renderer::set_lens_dirt`, a texture stretched over the view; scene setting `bloom_lens_dirt`, `bloom.size`, `bloom.lens_dirt_intensity`) |
 | 5b | Depth of field | `R16Float` near-blur tiles (1/16 size) ×2, full-resolution `Rgba16Float`; all allocated on first use | Only when the view's depth of field is enabled, the camera is perspective and the view is not a data debug view (see *Depth of field*). Three passes: near-field tile maximum, tile dilation, gather. Tonemapping then reads this image instead of the forward result; bloom is built from the sharp image |
 | 6 | Tonemap + grading | Output format, or `Rgba8Unorm` when FXAA is on | See *Color grading*. sRGB is encoded in the shader for non-sRGB targets (`override ENCODE_SRGB`) |
 | 6b | FXAA | Output format | Runs on the sRGB-encoded image. It decodes to linear when the target is an sRGB format |
@@ -388,13 +388,27 @@ anti-alias shading or alpha-tested edges (alpha-to-coverage is not used).
 ### Debug views
 
 `FrameDesc::debug_view` selects, per render call: `Lit`, `Unlit` (albedo), `LightingOnly`
-(neutral 0.6 grey material, all lights), `Normals` (world normal × 0.5 + 0.5), `Roughness`,
-`Metallic`, `AmbientOcclusion` (SSAO combined with occlusion textures), `Wireframe` (lit image
-plus edges; edge lists are built from the index buffer the first time a mesh is shown, read back
-once), `Overdraw` (every opaque and transparent surface adds one, no depth test; heat map blue 1
-→ green 4 → red 8+) and `LightComplexity` (point/spot lights reaching each pixel, same heat map).
-Data views write display values directly and skip fog, bloom, eye adaptation, grading and
-FXAA; the sky is black in them.
+(neutral 0.6 grey material, all lights), `IndirectLighting` (only the indirect diffuse light,
+baked irradiance volumes or the sky's irradiance, on the same grey material: where global
+illumination lands), `Reflections` (only the reflected surroundings, reflection probes,
+screen-space reflections and the sky, as each material picks them up, clear coat included),
+`Normals` (world normal × 0.5 + 0.5), `Roughness`, `Metallic`, `AmbientOcclusion` (SSAO combined
+with occlusion textures), `Wireframe` (lit image plus edges; edge lists are built from the index
+buffer the first time a mesh is shown, read back once), `Overdraw` (every opaque and transparent
+surface adds one, no depth test; heat map blue 1 → green 4 → red 8+) and `LightComplexity`
+(point/spot lights reaching each pixel, same heat map). Data views write display values directly
+and skip fog, bloom, eye adaptation, grading and FXAA; the sky is black in them.
+
+`Lit`, `LightingOnly`, `Wireframe`, `IndirectLighting` and `Reflections` are radiance and go
+through exposure and tonemapping like the final image (the last two skip fog). `DebugView::ALL`
+only ever grows at the end, because the editor stores an index into it; each view's shader id is
+fixed (`shader_id`), so the menu order is free (the editor's View › Render mode groups the
+lighting views first). The editor's View › *Light probes* overlay (`gui/probe_view.rs`) draws
+every active irradiance volume's probes as small diamonds whose faces show the light baked from
+that direction (red crosses: probes the bake found inside geometry, grey crosses: a volume not
+baked yet) and every reflection probe's capture point and box. The bake's scale is checked
+against an analytic reference (`tests/lighting.rs`, a probe in a room of glowing walls stores
+their radiance).
 
 ### Cameras
 
@@ -569,6 +583,39 @@ premultiplied by alpha and written into the HDR target before bloom, so emissive
 ghosts still glow. Consecutive back-to-front draws with the same mesh, texture set and
 pipeline still merge into one instanced call (instance order is draw order). Double-sided and
 mirrored variants exist for every mode.
+
+### Clearcoat, sheen and specular
+
+`MaterialParams::layers` (`MaterialLayers`; on scene materials `Material::layers`, written to
+files only when set) carries glTF's `KHR_materials_clearcoat`, `KHR_materials_sheen`,
+`KHR_materials_specular` and `KHR_materials_ior` factors. glTF import reads them (malformed
+values keep the defaults, out-of-range ones are clamped; the extensions' textures are not
+read), material extraction keeps them, and the material editor shows them under
+*Clearcoat, sheen and specular*. The defaults are the core glTF material, and they travel in
+three extra `vec4`s of the draw data (`DrawData::coat`, `sheen`, `specular`), packed and
+sanitized by `MaterialLayers::packed`.
+
+- **Specular and IOR.** A dielectric reflects `((ior − 1) / (ior + 1))² × specular_color`
+  head-on (0.04 at IOR 1.5), computed on the CPU. `specular` scales the base layer's whole
+  Fresnel term (head-on and grazing alike, as the extension's `f90 = specular` does), mixed
+  towards 1 by metalness; it scales the split-sum image-based terms the same way.
+- **Clearcoat.** A second GGX lobe at the coat's roughness with a fixed 4 % Fresnel and
+  Kelemen's visibility, on the shading normal; where it reflects (`Fc`, by `v · h` for
+  lights, by `n · v` for the environment) it dims everything under it by `1 − Fc`. Its
+  environment reflection is a second probe/sky lookup at the coat's roughness, with its own
+  screen-space reflection trace, so a rough paint under a glossy coat shows sharp reflections.
+- **Sheen.** A Charlie lobe (Estevez and Kulla) with Neubelt's visibility, tinted by
+  `sheen_color`; the layers under it are dimmed by `1 − max(sheen_color) × 0.157` (a constant
+  directional albedo instead of a lookup table), and its environment light is that albedo
+  times the diffuse irradiance.
+- **Area lights** (`area.wgsl`) apply the specular strength to their LTC lobe, light the
+  sheen like the diffuse term and evaluate the clearcoat as a second LTC lobe (one more table
+  lookup per pixel, one more form factor per light, coated materials only). Toon materials
+  and the irradiance relight ignore the layers.
+
+`tests/material_layers.rs` renders a floor under the sun, a rectangle light and the sky: a
+glossy coat adds a sharp highlight, specular 0 removes the reflection, a higher IOR
+strengthens it, and a white sheen brightens grazing light.
 
 ### Stylised materials
 
@@ -1053,6 +1100,10 @@ The module docs of `lighting.rs` explain the choices; in short:
   light's; `range` is measured from the nearest point of the shape, so a long strip lights
   its whole length. At most 16 area lights shade a frame (`MAX_AREA_LIGHTS`, those whose
   reach, range plus half diagonal, comes closest to the camera).
+  In the editor, **Create → Light** makes a 2 × 1 m **Area Light**, a 1 m **Disc
+  Light** or a 2 m × 5 cm **Light Strip**, hanging 2.5 m above the spot and shining
+  down onto it; a selected area light shows its outline and arrows the way it shines
+  (both ways when two-sided).
 
   **Area light shadows.** A light with `cast_shadows` joins the local shadow budget (ranked
   like point and spot lights, by its colour × intensity and its reach) and takes one
@@ -1389,10 +1440,37 @@ material's filter and wrap for every textured slot, off by default (the slot fol
 material); on, the slot gets its own filter and wrap rows.
 
 **Models** (`.glb`/`.gltf`; the *Import settings…* dialog of the asset's context menu, over RPC
-`model.import_settings` / `model.set_import_settings`). Placement settings are applied when the
-model is placed in a scene (`scale`, `up_axis`, extracted `materials`, and `collision`: a box
-fitted to each mesh's bounds, its convex hull or its exact triangles, on every mesh entity
-except skinned ones). Geometry settings are applied by the glTF importer on every load
+`model.import_settings` / `model.set_import_settings`).
+
+* **Scale and up axis are part of the asset**, like Unreal's import uniform scale: every load
+  bakes them into the model's root nodes and their animation channels
+  (`GltfScene::bake_root_transform`, after geometry processing so the cache does not depend on
+  them), so every instance (placed before or after, by the editor, `world.spawn_model` or a
+  prefab) shows the model at its import size with a root scale of 1. Placed instances keep a
+  copy of each node's transform, so saving a new scale or axis in the editor re-bases the root
+  nodes of the model's instances in the open scene (one undo step) and in the project's other
+  scenes and prefabs on disk (`new × old⁻¹ × current`, so parts moved by hand keep their
+  offset). Settings files written before this (`baked: false`, the field is absent) applied the
+  transform to each placed instance's root and keep doing so until saved again, which moves
+  the transform from the instance roots onto the root nodes.
+* **Size check.** glTF is metres by specification, but centimetre and millimetre files are
+  common. The import dialog lists each model's size, and the import settings show the size at
+  the chosen scale; a model larger than 50 m or smaller than 1 cm gets a one-click suggestion
+  (*This model is 154 m long. Import at 0.01 (1.5 m)?*), one over 10 m a gentler one
+  (`model.dimensions`).
+* **Materials** (`materials`, by glTF material, matched by name) are the model's material
+  remap: the extracted (or picked) material asset that replaces each of the model's own
+  materials for every instance in every scene. An instance can still override a primitive
+  with a slot of its own (`MeshRenderer::material_slots`) or the whole mesh with a material
+  asset; precedence: slot, material asset, inline override, remap, the model's own.
+* **Separate parts.** A file holding several separate models at the origin (a vehicle kit)
+  can be split into one prefab per top-level part (*Split into separate models* in the import
+  settings and the asset's context menu, `model.split`); the prefabs keep using the model's
+  meshes and settings.
+* `collision` (a box fitted to each mesh's bounds, its convex hull or its exact triangles, on
+  every mesh entity except skinned ones) is added when the model is placed.
+
+Geometry settings are applied by the glTF importer on every load
 (`ParseOptions::processing`, `mesh_process`):
 
 | Setting | Effect |
@@ -1583,6 +1661,16 @@ of the lights uniform, so they cost nothing per draw.
   every 0.5 s as part of `SceneRenderer::reload_changed_assets`, alongside textures, models and
   the color LUT, or forced with `reload_changed_materials`);
   broken files are reported once through `take_errors` and the inline material is used.
+- Material instances: a material asset with `parent` (a project path to another
+  `.material.ron`) inherits every field from it except those named in `overrides`
+  (`ember_core::material_instance`). The file still stores a full snapshot of its values,
+  so tools that ignore `parent` read sensible values, but renderers resolve the chain (up to
+  8 parents deep) when loading, so editing the parent updates every instance; the cache
+  watches every file of the chain. A missing parent, a cycle or a chain that is too deep
+  is reported once and the instance falls back to its own values. The editor creates
+  instances from the Assets panel ("Create material instance") or `material.create_instance`;
+  a field edited on an instance becomes an override, and the inspector lists the
+  overridden fields with a reset arrow each (`material.reset_override`).
 - The color LUT asset is re-uploaded only when `environment.color_lut` or the file changes.
 - Particles: the runtime simulates every `particle_emitter` on the CPU
   (`ember_runtime::particles`: `ParticleSystem` in the game loop, a preview system in the

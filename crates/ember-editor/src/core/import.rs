@@ -207,7 +207,7 @@ pub fn file_stem(name: &str) -> &str {
 
 /// A free project path `dir/name`, numbering the name on collision (`taken` also counts as
 /// occupied). Collisions are checked on the normalized path, the one that is written.
-fn free_path(
+pub(crate) fn free_path(
     core: &EditorCore,
     dir: &str,
     name: &str,
@@ -422,7 +422,7 @@ pub fn collect_folder(root: &Path, limit: usize) -> (Vec<PathBuf>, bool) {
 /// Reads a file an `.obj` or `.mtl` names, relative to the model's folder: a path that is
 /// absolute or leaves the folder (exporters write full paths of the machine they ran on)
 /// is looked up by its file name in the folder instead.
-fn read_beside(src_dir: &Path, rel: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_beside(src_dir: &Path, rel: &str) -> Result<Vec<u8>, String> {
     let rel = rel.replace('\\', "/");
     let safe = normalize_path(&rel).ok().filter(|_| !rel.starts_with('/'));
     let mut candidates: Vec<String> = safe.into_iter().collect();
@@ -473,12 +473,17 @@ impl EditorCore {
     }
 
     /// Stores a model's import settings (deleting the file when they are the defaults).
-    /// Placement settings (scale, up axis, materials, colliders) apply to placements made
-    /// afterwards; geometry settings (normals, tangents, optimisation, levels of detail)
-    /// apply to every load, so instances already in scenes reload with them. The [`Lod`]
-    /// components of the model's instances in the open scene (and in closed scenes and
-    /// prefabs, [`EditorCore::sync_model_lods_in_files`]) are rewritten to the new
-    /// levels of detail ([`EditorCore::sync_model_lods`]).
+    ///
+    /// The scale and up axis are part of the asset ([`ModelImportSettings::baked`], always
+    /// on in what this writes): every instance loads at the new size, and the root-node
+    /// entities of the instances in the open scene (one undo step) and in the project's other
+    /// scenes and prefabs are re-based to it ([`EditorCore::rebase_model_instances`]).
+    /// Geometry settings (normals, tangents, optimisation, levels of detail) apply to every
+    /// load too; the [`Lod`] components of the model's instances are rewritten to the new
+    /// levels of detail ([`EditorCore::sync_model_lods`],
+    /// [`EditorCore::sync_model_lods_in_files`]). Material and collider settings apply when
+    /// the model is placed; extracted materials also reach existing instances through the
+    /// model's material remap (see `MeshRenderer::material_slots`).
     pub fn set_model_import_settings(
         &mut self,
         model: &str,
@@ -491,9 +496,17 @@ impl EditorCore {
         if !self.assets.exists(&model) {
             return Err(invalid(format!("`{model}` does not exist")));
         }
-        let settings = settings.sanitized();
+        let old =
+            ember_runtime::core::import_settings::model_settings(self.assets.as_ref(), &model)
+                .unwrap_or_default();
+        let settings = ModelImportSettings {
+            baked: true,
+            ..settings
+        }
+        .sanitized();
         let header = format!("Import settings of {model}, applied when it is loaded or placed.");
         self.write_import_settings(&model, settings.is_default(), &header, &settings)?;
+        self.rebase_model_instances(&model, &old, &settings);
         match self.sync_model_lods(&model) {
             Ok(0) => {}
             Ok(n) => {
@@ -520,6 +533,57 @@ impl EditorCore {
             );
         }
         Ok(settings)
+    }
+
+    /// Re-bases the instances of `model` from the import transform of `old` to that of
+    /// `new` (see [`super::model_transform`]): in the open scene as one undo step, and in the
+    /// project's other scenes and prefabs on disk. Problems are reported to the console.
+    fn rebase_model_instances(
+        &mut self,
+        model: &str,
+        old: &ModelImportSettings,
+        new: &ModelImportSettings,
+    ) {
+        let Some(change) = super::model_transform::rebase(old, new) else {
+            return;
+        };
+        let layout = match ember_runtime::render::load_model_nodes(self.assets.as_ref(), model) {
+            Ok(layout) => layout,
+            Err(e) => {
+                self.log.warn(
+                    "editor",
+                    format!("could not update the placed instances of {model}: {e}"),
+                );
+                return;
+            }
+        };
+        let parents: Vec<Option<usize>> = layout.nodes.iter().map(|n| n.parent).collect();
+        let plan =
+            super::model_transform::rebase_world(self.active_world(), model, &parents, change);
+        if !plan.is_empty() {
+            let r = self.edit(&format!("Rescale instances of {model}"), |w, _| {
+                for (id, t) in &plan {
+                    w.insert(*id, *t).map_err(|e| invalid(e.to_string()))?;
+                }
+                w.update_global_transforms();
+                Ok(())
+            });
+            if let Err(e) = r {
+                self.log.warn(
+                    "editor",
+                    format!("could not update the placed instances of {model}: {e}"),
+                );
+            }
+        }
+        let files = self.rewrite_model_files(model, |doc| {
+            super::model_transform::rebase_records(doc, model, &parents, change)
+        });
+        if !files.is_empty() {
+            self.log.info(
+                "editor",
+                format!("updated the instances of {model} in {}", files.join(", ")),
+            );
+        }
     }
 
     /// Rewrites the [`Lod`] components of `model`'s instances in the open scene to the
@@ -581,6 +645,19 @@ impl EditorCore {
             }
         };
         let groups = ember_runtime::lod::lod_groups(&layout.nodes);
+        self.rewrite_model_files(model, |records| sync_records(model, &groups, records))
+    }
+
+    /// Rewrites the scenes and prefabs that mention `model` and are not open: `f` changes
+    /// their entity records and returns how many changed; changed files are written
+    /// (atomically, not undoable; the files the editor has open are left to it). A file
+    /// that cannot be read or parsed is skipped with a console warning. Returns the
+    /// rewritten paths, sorted.
+    pub(crate) fn rewrite_model_files(
+        &mut self,
+        model: &str,
+        mut f: impl FnMut(&mut [ember_runtime::core::world::EntityRecord]) -> usize,
+    ) -> Vec<String> {
         let mut open = vec![self.scene_path.clone()];
         open.extend(self.waiting_scene_path());
         open.extend(self.prefab_mode.as_ref().map(|m| m.path.clone()));
@@ -607,8 +684,7 @@ impl EditorCore {
             }
             let rewritten = if scene {
                 SceneFile::from_ron(&text).and_then(|mut doc| {
-                    let n = sync_records(model, &groups, &mut doc.entities);
-                    if n == 0 {
+                    if f(&mut doc.entities) == 0 {
                         Ok(None)
                     } else {
                         doc.to_ron().map(Some)
@@ -616,8 +692,7 @@ impl EditorCore {
                 })
             } else {
                 Prefab::from_ron(&text).and_then(|mut doc| {
-                    let n = sync_records(model, &groups, &mut doc.entities);
-                    if n == 0 {
+                    if f(&mut doc.entities) == 0 {
                         Ok(None)
                     } else {
                         doc.to_ron().map(Some)
@@ -634,15 +709,13 @@ impl EditorCore {
                     Err(e) => {
                         self.log.warn(
                             "editor",
-                            format!("could not update the levels of detail in {file}: {e}"),
+                            format!("could not update {file} for {model}: {e}"),
                         );
                     }
                 },
                 Err(e) => {
-                    self.log.warn(
-                        "editor",
-                        format!("levels of detail of {model} not updated in {file}: {e}"),
-                    );
+                    self.log
+                        .warn("editor", format!("{file} not updated for {model}: {e}"));
                 }
             }
         }
@@ -1107,16 +1180,20 @@ impl EditorCore {
         Ok(())
     }
 
-    /// The root transform a placed instance of `model` gets from its import settings:
-    /// `base` (where it is placed) turned and scaled by the settings.
+    /// The root transform a placed instance of `model` gets from its import settings: `base`
+    /// (where it is placed), turned and scaled only for older settings whose import
+    /// transform is not baked into the model ([`ModelImportSettings::placement_transform`]).
     pub(crate) fn imported_root_transform(
         settings: &ModelImportSettings,
         base: ember_runtime::core::Transform,
     ) -> ember_runtime::core::Transform {
-        ember_runtime::core::Transform {
-            translation: base.translation,
-            rotation: base.rotation * settings.rotation(),
-            scale: base.scale * Vec3::splat(settings.scale),
+        match settings.placement_transform() {
+            Some((rotation, scale)) => ember_runtime::core::Transform {
+                translation: base.translation,
+                rotation: base.rotation * rotation,
+                scale: base.scale * Vec3::splat(scale),
+            },
+            None => base,
         }
     }
 
@@ -1647,7 +1724,7 @@ mod tests {
     }
 
     #[test]
-    fn up_axis_and_scale_transform_the_root() {
+    fn up_axis_and_scale_transform_the_root_only_in_older_settings() {
         let s = ModelImportSettings {
             scale: 0.5,
             up_axis: UpAxis::Z,
@@ -1655,6 +1732,9 @@ mod tests {
         };
         assert!(s.changes_transform());
         let base = ember_runtime::core::Transform::from_translation(Vec3::new(1.0, 2.0, 3.0));
+        // Baked into the model: the instance's root is left alone.
+        assert_eq!(EditorCore::imported_root_transform(&s, base), base);
+        let s = ModelImportSettings { baked: false, ..s };
         let t = EditorCore::imported_root_transform(&s, base);
         assert_eq!(t.translation, base.translation);
         assert_eq!(t.scale, Vec3::splat(0.5));

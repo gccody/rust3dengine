@@ -967,8 +967,15 @@ pub fn run_material_request(
 ) {
     use super::material_ui::MaterialRequest;
     match request {
-        MaterialRequest::Extract { model, ids } => {
-            super::material_ui::extract_materials(core, ui, &model, Some(&ids));
+        MaterialRequest::Extract { model } => {
+            super::material_ui::extract_materials(core, ui, &model, None);
+        }
+        MaterialRequest::ModelSettings(model) => {
+            if ui.dialog.is_none() {
+                super::import_dialog::open_settings(core, ui, &model);
+            } else {
+                ui.error("Close the open dialog first");
+            }
         }
         MaterialRequest::EditAsset(path) => super::material_ui::open_asset(core, ui, &path),
         MaterialRequest::CopyShader { id, preset } => {
@@ -1794,7 +1801,7 @@ fn animator_ui(
         }
         return c;
     }
-    // Preview (edit mode): pose the model at a clip time; undoable.
+    // Preview (edit mode): pose the model at a clip time, or play it; undoable.
     if !core.is_playing() {
         egui::CollapsingHeader::new(
             RichText::new(format!("{}  Preview", icons::PLAY)).color(PALETTE.text_dim),
@@ -1803,33 +1810,72 @@ fn animator_ui(
         .default_open(true)
         .show(u, |u| {
             let key = u.make_persistent_id(("anim_prev_state", id.0));
-            let (mut ci, mut t): (usize, f32) = u.data_mut(|d| d.get_temp(key)).unwrap_or((0, 0.0));
-            ci = ci.min(clips.len() - 1);
-            let cnames: Vec<&str> = clips.iter().map(|(n, _)| n.as_str()).collect();
-            let mut changed =
-                widgets::combo_row(u, "Clip", ("anim_prev_clip", id.0), &mut ci, &cnames);
-            let dur = clips[ci].1.max(0.0) as f32;
+            let mut p: ClipPreview = u.data_mut(|d| d.get_temp(key)).unwrap_or_default();
+            p.clip = p.clip.min(clips.len() - 1);
+            let mut changed = false;
+            // Every clip with its length; clicking one previews it.
+            for (i, (name, duration)) in clips.iter().enumerate() {
+                let text = format!("{name}  ·  {duration:.2} s");
+                if u.selectable_label(i == p.clip, text).clicked() && i != p.clip {
+                    p.clip = i;
+                    p.time = 0.0;
+                    changed = true;
+                }
+            }
+            let dur = clips[p.clip].1.max(0.0) as f32;
+            u.horizontal(|u| {
+                let (icon, tip) = if p.playing {
+                    (icons::PAUSE, "Pause")
+                } else {
+                    (icons::PLAY, "Play the clip on the model")
+                };
+                if u.button(icon).on_hover_text(tip).clicked() {
+                    p.playing = !p.playing;
+                    if p.playing && !p.looping && p.time >= dur {
+                        p.time = 0.0;
+                    }
+                }
+                u.checkbox(&mut p.looping, "Loop")
+                    .on_hover_text("Start over at the end (otherwise stop there)");
+                u.label(RichText::new("Speed").color(PALETTE.text_dim));
+                u.add(
+                    egui::DragValue::new(&mut p.speed)
+                        .range(-4.0..=4.0)
+                        .speed(0.01)
+                        .suffix("×"),
+                )
+                .on_hover_text("Playback speed of the preview (negative plays backwards)");
+            });
             changed |= row(u, "Time", |u| {
                 u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
                 u.add(
-                    egui::Slider::new(&mut t, 0.0..=dur.max(0.001))
+                    egui::Slider::new(&mut p.time, 0.0..=dur.max(0.001))
                         .suffix(" s")
                         .max_decimals(2),
                 )
                 .changed()
             });
-            u.data_mut(|d| d.insert_temp(key, (ci, t)));
+            if p.playing {
+                let dt = u.input(|i| i.stable_dt).min(0.1);
+                let (time, playing) = advance_preview(p.time, dt, p.speed, dur, p.looping);
+                p.time = time;
+                p.playing = playing;
+                changed = true;
+                u.ctx().request_repaint();
+            }
             if changed {
                 actions.push(InspectorAction::PreviewAnimation(
-                    Some(clips[ci].0.clone()),
-                    t,
+                    Some(clips[p.clip].0.clone()),
+                    p.time,
                 ));
             }
             if u.small_button(format!("{}  Rest pose", icons::ARROW_COUNTER_CLOCKWISE))
                 .clicked()
             {
+                p.playing = false;
                 actions.push(InspectorAction::PreviewAnimation(None, 0.0));
             }
+            u.data_mut(|d| d.insert_temp(key, p));
         });
     }
     c
@@ -1849,6 +1895,53 @@ fn unset_entity_note(u: &mut Ui, name: &str) {
     .on_hover_text(format!(
         "Until an entity is assigned, `{name}.send(...)` reaches no one and reading `{name}.position` stops the hook with an error."
     ));
+}
+
+/// The animator inspector's clip preview: which clip, where, and whether it plays.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClipPreview {
+    clip: usize,
+    time: f32,
+    playing: bool,
+    looping: bool,
+    speed: f32,
+}
+
+impl Default for ClipPreview {
+    fn default() -> Self {
+        Self {
+            clip: 0,
+            time: 0.0,
+            playing: false,
+            looping: true,
+            speed: 1.0,
+        }
+    }
+}
+
+/// Advances a playing clip preview by `dt` seconds at `speed` within a clip of `duration`:
+/// the new time and whether it still plays (a clip that does not loop stops at its end, or
+/// its start when playing backwards).
+fn advance_preview(time: f32, dt: f32, speed: f32, duration: f32, looping: bool) -> (f32, bool) {
+    let (dt, speed) = (finite(dt), finite(speed));
+    if duration <= 0.0 || !duration.is_finite() {
+        return (0.0, false);
+    }
+    let t = finite(time) + dt * speed;
+    if looping {
+        (t.rem_euclid(duration), true)
+    } else if t >= duration {
+        (duration, false)
+    } else if t <= 0.0 && speed < 0.0 {
+        (0.0, false)
+    } else {
+        (t.max(0.0), true)
+    }
+}
+
+/// `v`, or 0 when it is not finite.
+fn finite(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
 }
 
 fn joint_ui(u: &mut Ui, id: EntityId, j: &mut Joint, ctx: &mut FieldCtx<'_>) -> bool {
@@ -2552,6 +2645,24 @@ fn rolloff_label(model: ember_runtime::core::AudioRolloff) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_previews_play_loop_and_stop() {
+        // Plays forward at the speed.
+        assert_eq!(advance_preview(0.5, 0.1, 2.0, 2.0, false), (0.7, true));
+        // Without loop it stops at the end, with loop it wraps.
+        assert_eq!(advance_preview(1.95, 0.1, 1.0, 2.0, false), (2.0, false));
+        let (t, playing) = advance_preview(1.95, 0.1, 1.0, 2.0, true);
+        assert!(playing && (t - 0.05).abs() < 1e-5, "{t}");
+        // Backwards: wraps to the end with loop, stops at the start without.
+        let (t, _) = advance_preview(0.05, 0.1, -1.0, 2.0, true);
+        assert!((t - 1.95).abs() < 1e-5, "{t}");
+        assert_eq!(advance_preview(0.05, 0.1, -1.0, 2.0, false), (0.0, false));
+        // Empty clips and bad numbers never play or produce NaN.
+        assert_eq!(advance_preview(0.0, 0.1, 1.0, 0.0, true), (0.0, false));
+        let (t, _) = advance_preview(f32::NAN, f32::INFINITY, 1.0, 2.0, true);
+        assert!(t.is_finite());
+    }
 
     #[test]
     fn an_added_particle_emitter_starts_visible_not_from_the_data_default() {

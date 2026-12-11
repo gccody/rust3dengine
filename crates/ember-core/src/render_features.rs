@@ -9,6 +9,10 @@
 //! * [`StylizedShading`] (on [`crate::components::Material`]) turns a PBR material into a
 //!   toon material (banded light, hard highlight), adds a fresnel rim light and an
 //!   inverted-hull outline.
+//! * [`MaterialLayers`] (on [`crate::components::Material`]) adds a clearcoat (car paint,
+//!   varnish), a sheen (velvet, cloth) and the dielectric's reflectance (specular strength
+//!   and tint, index of refraction), glTF's `KHR_materials_clearcoat`, `_sheen`, `_specular`
+//!   and `_ior`.
 //! * [`DepthOfField`] (on [`crate::components::Camera`]) is a thin-lens blur.
 //! * A [`ReflectionProbe`] entity captures its surroundings into a cubemap (when the scene
 //!   loads, when the probe moves, or on request; [`ProbeUpdate`] adds recaptures when its
@@ -104,6 +108,76 @@ impl StylizedShading {
     pub fn is_active(&self) -> bool {
         let s = self.sanitized();
         s.toon_bands > 0 || s.rim_strength > 0.0 || s.outline_width > 0.0
+    }
+}
+
+/// Clearcoat, sheen and specular layers of a material: glTF's `KHR_materials_clearcoat`,
+/// `KHR_materials_sheen`, `KHR_materials_specular` and `KHR_materials_ior` (their factors;
+/// the extensions' textures are not read). The default is the core glTF material: no coat,
+/// no sheen, a dielectric that reflects 4 % head-on (index of refraction 1.5).
+///
+/// * The **clearcoat** is a thin glossy dielectric layer on top of the material (car paint,
+///   lacquered wood, varnish): a second, sharper highlight and reflection that darkens what
+///   is under it where it reflects.
+/// * **Sheen** is the soft glow of fibres at grazing angles (velvet, cloth, dust).
+/// * **Specular** scales (and tints) the reflection of non-metals, and the **IOR** sets
+///   how strong it is head-on (1.5: 4 %, water 1.33: 2 %, diamond 2.4: 17 %).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaterialLayers {
+    /// Clearcoat strength (0 = none, 1 = a full coat).
+    pub clearcoat: f32,
+    /// Perceptual roughness of the clearcoat (0 mirror … 1 rough).
+    pub clearcoat_roughness: f32,
+    /// Linear sheen color (black = no sheen).
+    pub sheen_color: Vec3,
+    /// Perceptual roughness of the sheen (low: a thin rim at grazing angles, high: broad).
+    pub sheen_roughness: f32,
+    /// Strength of a non-metal's reflection (0 = none, 1 = as its IOR says).
+    pub specular: f32,
+    /// Linear tint of a non-metal's head-on reflection.
+    pub specular_color: Vec3,
+    /// Index of refraction of a non-metal (1–5; 1.5 is typical).
+    pub ior: f32,
+}
+
+impl Default for MaterialLayers {
+    fn default() -> Self {
+        Self {
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.0,
+            sheen_color: Vec3::ZERO,
+            sheen_roughness: 0.0,
+            specular: 1.0,
+            specular_color: Vec3::ONE,
+            ior: DEFAULT_IOR,
+        }
+    }
+}
+
+/// glTF's default index of refraction (4 % reflectance head-on).
+pub const DEFAULT_IOR: f32 = 1.5;
+
+impl MaterialLayers {
+    /// A copy with every value finite and inside its range.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        Self {
+            clearcoat: finite_or(self.clearcoat, 0.0).clamp(0.0, 1.0),
+            clearcoat_roughness: finite_or(self.clearcoat_roughness, 0.0).clamp(0.0, 1.0),
+            sheen_color: finite_vec(self.sheen_color, Vec3::ZERO).clamp(Vec3::ZERO, Vec3::ONE),
+            sheen_roughness: finite_or(self.sheen_roughness, 0.0).clamp(0.0, 1.0),
+            specular: finite_or(self.specular, 1.0).clamp(0.0, 1.0),
+            specular_color: finite_vec(self.specular_color, Vec3::ONE)
+                .clamp(Vec3::ZERO, Vec3::splat(10.0)),
+            ior: finite_or(self.ior, DEFAULT_IOR).clamp(1.0, 5.0),
+        }
+    }
+
+    /// Whether this is the plain glTF material (what scenes and materials leave unwritten).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -951,6 +1025,49 @@ mod tests {
     use glam::Quat;
 
     use super::*;
+
+    #[test]
+    fn material_layers_are_sanitized_and_only_written_when_set() {
+        let bad = MaterialLayers {
+            clearcoat: 3.0,
+            clearcoat_roughness: f32::NAN,
+            sheen_color: Vec3::splat(-1.0),
+            sheen_roughness: f32::INFINITY,
+            specular: -2.0,
+            specular_color: Vec3::NAN,
+            ior: 0.2,
+        }
+        .sanitized();
+        assert_eq!(bad.clearcoat, 1.0);
+        assert_eq!(bad.clearcoat_roughness, 0.0);
+        assert_eq!(bad.sheen_color, Vec3::ZERO);
+        assert_eq!(bad.sheen_roughness, 0.0);
+        assert_eq!(bad.specular, 0.0);
+        assert_eq!(bad.specular_color, Vec3::ONE);
+        assert_eq!(bad.ior, 1.0);
+
+        // Materials without layers keep their files; older files load with none.
+        let plain = crate::components::Material::default();
+        let text = ron::to_string(&plain).unwrap();
+        assert!(!text.contains("layers"), "{text}");
+        let back: crate::components::Material = ron::from_str(&text).unwrap();
+        assert!(back.layers.is_default());
+        let coated = crate::components::Material {
+            layers: MaterialLayers {
+                clearcoat: 1.0,
+                ..MaterialLayers::default()
+            },
+            ..plain
+        };
+        let text = ron::to_string(&coated).unwrap();
+        assert!(text.contains("clearcoat"), "{text}");
+        let back: crate::components::Material = ron::from_str(&text).unwrap();
+        assert_eq!(back.layers.clearcoat, 1.0);
+        // A partial layers block fills the rest with defaults.
+        let partial: MaterialLayers = ron::from_str("(sheen_color: (1.0, 0.0, 0.0))").unwrap();
+        assert_eq!(partial.ior, DEFAULT_IOR);
+        assert_eq!(partial.sheen_color, Vec3::X);
+    }
 
     #[test]
     fn stylized_shading_is_sanitized() {

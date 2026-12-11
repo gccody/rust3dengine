@@ -8,8 +8,8 @@ override ENCODE_SRGB: bool = false;
 
 struct TonemapParams {
     // x: exposure, y: tonemapper (0 ACES, 1 AgX, 2 none, 3 probe capture, 4 hue-preserving,
-    // 5 Tony McMapface), z: bloom intensity divided by the
-    // number of bloom mips (the upsample chain sums all levels), w: bloom enabled.
+    // 5 Tony McMapface), z: bloom intensity divided by the weight of the bloom chain
+    // (the upsample sums all levels, each coarser one times the spread), w: bloom enabled.
     params: vec4<f32>,
     // Columns of the white balance matrix.
     wb0: vec4<f32>,
@@ -27,7 +27,7 @@ struct TonemapParams {
     misc: vec4<f32>,
     // rgb: LUT domain minimum, w: LUT input (0 display values, 1 ACEScct scene values).
     lut_min: vec4<f32>,
-    // rgb: 1 / LUT domain size.
+    // rgb: 1 / LUT domain size, w: lens dirt intensity (0 without dirt).
     lut_scale: vec4<f32>,
 };
 
@@ -40,6 +40,8 @@ struct TonemapParams {
 @group(0) @binding(5) var<storage, read> exposure_state: array<f32, 4>;
 // Tony McMapface's 48³ LUT (a 2³ placeholder until the tone mapper is first used).
 @group(0) @binding(6) var t_tony: texture_3d<f32>;
+// Lens dirt (black without one), stretched over the view, multiplying the bloom glow.
+@group(0) @binding(7) var t_dirt: texture_2d<f32>;
 
 const VIEW_OVERDRAW: u32 = 8u;
 
@@ -174,7 +176,9 @@ fn fs_tonemap(in: FullscreenOut) -> @location(0) vec4<f32> {
     if debug_view == VIEW_OVERDRAW {
         return output(tm_srgb_decode(heat_map(textureLoad(t_hdr, px, 0).r)));
     }
-    if debug_view != 0u && debug_view != 2u && debug_view != 7u {
+    // Lit (0), lighting only (2), wireframe (7), indirect lighting (10) and reflections (11)
+    // are HDR radiance and tonemapped; every other view is data.
+    if debug_view != 0u && debug_view != 2u && debug_view != 7u && debug_view != 10u && debug_view != 11u {
         // Data views wrote display values already.
         return output(clamp(textureLoad(t_hdr, px, 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
     }
@@ -201,7 +205,9 @@ fn fs_tonemap(in: FullscreenOut) -> @location(0) vec4<f32> {
     var c = hdr * exposure;
     if tonemap.params.w > 0.5 {
         // The bloom chain is already exposed (its prefilter applies the same exposure).
-        c += textureSampleLevel(t_bloom, s_linear, in.uv, 0.0).rgb * tonemap.params.z;
+        let glow = textureSampleLevel(t_bloom, s_linear, in.uv, 0.0).rgb * tonemap.params.z;
+        let dirt = textureSampleLevel(t_dirt, s_linear, in.uv, 0.0).rgb;
+        c += glow * (vec3<f32>(1.0) + dirt * tonemap.lut_scale.w);
     }
     c = clamp(c, vec3<f32>(0.0), vec3<f32>(65504.0));
 

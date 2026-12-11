@@ -190,7 +190,7 @@ fn rs_shade(world_pos: vec3<f32>, eye: vec3<f32>, base: u32, pixel: vec2<f32>) -
             }
         }
     }
-    direct += area_lighting(world_pos, n, n, pixel, v, diffuse_color, f0, a, vec4<f32>(0.0), highlight, &reaching);
+    direct += area_lighting(world_pos, n, n, pixel, v, diffuse_color, f0, a, Layers(1.0, 0.0, 1.0, 1.0, vec3<f32>(0.0)), vec4<f32>(0.0), highlight, &reaching);
 
     let r = reflect(-v, n);
     let ambient = ambient_light(world_pos, n, r, perceptual_roughness);

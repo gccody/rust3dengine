@@ -278,6 +278,8 @@ const VIEW_ROUGHNESS: u32 = 4u;
 const VIEW_METALLIC: u32 = 5u;
 const VIEW_AO: u32 = 6u;
 const VIEW_LIGHT_COMPLEXITY: u32 = 9u;
+const VIEW_INDIRECT: u32 = 10u;
+const VIEW_REFLECTIONS: u32 = 11u;
 
 struct LocalLight {
     // xyz: position, w: range.
@@ -524,6 +526,84 @@ fn brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, diffuse_color: vec3<f32>, f0: 
     let specular = d * vis * f;
     let diffuse = (vec3<f32>(1.0) - f) * diffuse_color / PI;
     return (diffuse + specular) * n_dot_l;
+}
+
+// Clearcoat, sheen and specular layers of a draw (`MaterialLayers::packed`).
+struct Layers {
+    // Specular strength (KHR_materials_specular), 1 for metals: scales the base layer's
+    // Fresnel, so a dielectric with strength 0 reflects nothing even at grazing angles.
+    spec_weight: f32,
+    clearcoat: f32,
+    // Clearcoat alpha (perceptual roughness squared).
+    coat_a: f32,
+    // Perceptual sheen roughness, kept off 0 where the Charlie lobe is singular.
+    sheen_rough: f32,
+    sheen: vec3<f32>,
+}
+
+fn draw_layers(d: DrawData, metallic: f32) -> Layers {
+    let coat_rough = clamp(d.coat.y, 0.03, 1.0);
+    return Layers(
+        mix(clamp(d.specular.w, 0.0, 1.0), 1.0, metallic),
+        clamp(d.coat.x, 0.0, 1.0),
+        coat_rough * coat_rough,
+        clamp(d.coat.z, 0.07, 1.0),
+        clamp(d.sheen.rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
+    );
+}
+
+// Directional albedo of the sheen lobe, roughly (its average over view angles and
+// roughness): how much light the sheen takes from the layers under it.
+const SHEEN_ALBEDO: f32 = 0.157;
+
+// "Charlie" sheen distribution (Estevez and Kulla, 2017).
+fn d_charlie(n_dot_h: f32, rough: f32) -> f32 {
+    let inv_a = 1.0 / (rough * rough);
+    let sin2 = max(1.0 - n_dot_h * n_dot_h, 0.0078125);
+    return (2.0 + inv_a) * pow(sin2, inv_a * 0.5) / (2.0 * PI);
+}
+
+// Neubelt and Pettineo's visibility term for the sheen lobe.
+fn v_neubelt(n_dot_v: f32, n_dot_l: f32) -> f32 {
+    return 1.0 / max(4.0 * (n_dot_l + n_dot_v - n_dot_l * n_dot_v), 1e-4);
+}
+
+// Kelemen's visibility term for the clearcoat lobe.
+fn v_kelemen(l_dot_h: f32) -> f32 {
+    return 0.25 / max(l_dot_h * l_dot_h, 1e-4);
+}
+
+// The clearcoat's Fresnel: a 4 % dielectric (IOR 1.5).
+fn f_coat(cos_theta: f32, clearcoat: f32) -> f32 {
+    return (0.04 + 0.96 * pow(1.0 - cos_theta, 5.0)) * clearcoat;
+}
+
+// How much of the layers under the sheen is left.
+fn sheen_scaling(sheen: vec3<f32>) -> f32 {
+    return 1.0 - max(sheen.r, max(sheen.g, sheen.b)) * SHEEN_ALBEDO;
+}
+
+// `brdf` with the material's layers: the base layer's Fresnel scaled by the specular
+// strength, a sheen lobe that dims the base, and a clearcoat lobe on top that dims both
+// where it reflects.
+fn brdf_layers(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, diffuse_color: vec3<f32>, f0: vec3<f32>, a: f32, ly: Layers) -> vec3<f32> {
+    let h = normalize(v + l);
+    let n_dot_l = clamp(dot(n, l), 0.0, 1.0);
+    let n_dot_v = max(abs(dot(n, v)), 1e-4);
+    let n_dot_h = clamp(dot(n, h), 0.0, 1.0);
+    let v_dot_h = clamp(dot(v, h), 0.0, 1.0);
+    let f = f_schlick(v_dot_h, f0) * ly.spec_weight;
+    let specular = d_ggx(n_dot_h, a) * v_smith_ggx_correlated(n_dot_v, n_dot_l, a) * f;
+    let diffuse = (vec3<f32>(1.0) - f) * diffuse_color / PI;
+    var c = diffuse + specular;
+    if any(ly.sheen > vec3<f32>(0.0)) {
+        c = c * sheen_scaling(ly.sheen) + ly.sheen * (d_charlie(n_dot_h, ly.sheen_rough) * v_neubelt(n_dot_v, n_dot_l));
+    }
+    if ly.clearcoat > 0.0 {
+        let fc = f_coat(v_dot_h, ly.clearcoat);
+        c = c * (1.0 - fc) + vec3<f32>(d_ggx(n_dot_h, ly.coat_a) * v_kelemen(v_dot_h) * fc);
+    }
+    return c * n_dot_l;
 }
 
 // World direction -> environment direction (the environment is rotated around +Y).
@@ -1167,7 +1247,7 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     if debug_view == VIEW_METALLIC {
         return vec4<f32>(srgb_decode(vec3<f32>(metallic)), alpha);
     }
-    if debug_view == VIEW_LIGHTING_ONLY {
+    if debug_view == VIEW_LIGHTING_ONLY || debug_view == VIEW_INDIRECT {
         base_color = vec3<f32>(0.6);
         metallic = 0.0;
     }
@@ -1190,7 +1270,9 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let v = view_dir_to_camera(in.world_pos);
     let n_dot_v = max(dot(n, v), 1e-4);
     let diffuse_color = base_color * (1.0 - metallic);
-    let f0 = mix(vec3<f32>(0.04), base_color, metallic);
+    // The dielectric's reflectance comes from its IOR and specular tint (0.04 by default).
+    let f0 = mix(d.specular.rgb, base_color, metallic);
+    let ly = draw_layers(d, metallic);
     let view_depth = -(view.view * vec4<f32>(in.world_pos, 1.0)).z;
     let toon = d.toon;
     let is_toon = toon.x > 0.5;
@@ -1221,7 +1303,7 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
             if is_toon {
                 direct += toon_light(n, v, l, diffuse_color, highlight, a, shadow, toon) * lights.sun_color.rgb;
             } else {
-                direct += brdf(n, v, l, diffuse_color, f0, a) * lights.sun_color.rgb * shadow;
+                direct += brdf_layers(n, v, l, diffuse_color, f0, a, ly) * lights.sun_color.rgb * shadow;
             }
         }
     }
@@ -1236,7 +1318,7 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
             if is_toon {
                 direct += toon_light(n, v, dl.direction.xyz, diffuse_color, highlight, a, 1.0, toon) * dl.color.rgb;
             } else {
-                direct += brdf(n, v, dl.direction.xyz, diffuse_color, f0, a) * dl.color.rgb;
+                direct += brdf_layers(n, v, dl.direction.xyz, diffuse_color, f0, a, ly) * dl.color.rgb;
             }
         }
     }
@@ -1263,14 +1345,14 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
                     if is_toon {
                         direct += toon_light(n, v, l, diffuse_color, highlight, a, shadow, toon) * ll.color_shadow.rgb * falloff;
                     } else {
-                        direct += brdf(n, v, l, diffuse_color, f0, a) * ll.color_shadow.rgb * (falloff * shadow);
+                        direct += brdf_layers(n, v, l, diffuse_color, f0, a, ly) * ll.color_shadow.rgb * (falloff * shadow);
                     }
                 }
             }
         }
     }
     // Rectangle and disc lights.
-    direct += area_lighting(in.world_pos, n, geo_n, in.clip.xy, v, diffuse_color, f0, a, toon, highlight, &reaching);
+    direct += area_lighting(in.world_pos, n, geo_n, in.clip.xy, v, diffuse_color, f0, a, ly, toon, highlight, &reaching);
     if debug_view == VIEW_LIGHT_COMPLEXITY {
         return vec4<f32>(srgb_decode(heat(reaching)), alpha);
     }
@@ -1291,7 +1373,8 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let f_ab = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, perceptual_roughness), 0, 0.0).rg;
     let fr = max(vec3<f32>(1.0 - perceptual_roughness), f0) - f0;
     let k_s = f0 + fr * pow(1.0 - n_dot_v, 5.0);
-    let fss_ess = k_s * f_ab.x + f_ab.y;
+    // The specular strength scales the single- and multiple-scattering terms alike.
+    let fss_ess = (k_s * f_ab.x + f_ab.y) * ly.spec_weight;
     let ess = f_ab.x + f_ab.y;
     let ems = 1.0 - ess;
     let f_avg = f0 + (vec3<f32>(1.0) - f0) / 21.0;
@@ -1300,7 +1383,38 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let k_d = diffuse_color * (vec3<f32>(1.0) - fss_ess - fms_ems);
 
     let specular_ao = clamp(pow(n_dot_v + ao, exp2(-16.0 * a - 1.0)) - 1.0 + ao, 0.0, 1.0);
-    var color = direct + (fss_ess * radiance) * specular_ao + (fms_ems + k_d) * irradiance * ao;
+    let indirect_diffuse = (fms_ems + k_d) * irradiance * ao;
+    if debug_view == VIEW_INDIRECT {
+        return vec4<f32>(clamp(indirect_diffuse, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), alpha);
+    }
+    var reflected = (fss_ess * radiance) * specular_ao;
+    var indirect = reflected + indirect_diffuse;
+    if !is_toon {
+        if any(ly.sheen > vec3<f32>(0.0)) {
+            // The sheen reflects the surroundings softly, like a rough lobe.
+            let scaling = sheen_scaling(ly.sheen);
+            indirect = indirect * scaling + ly.sheen * (SHEEN_ALBEDO * ao) * irradiance;
+            reflected *= scaling;
+        }
+        if ly.clearcoat > 0.0 {
+            // The coat reflects the surroundings at its own (usually low) roughness, with
+            // screen-space reflections where they hit, and dims what is under it.
+            let coat_rough = sqrt(ly.coat_a);
+            var coat_radiance = ambient_light(in.world_pos, n, r, coat_rough).radiance;
+            let coat_traced = ssr_trace(in.world_pos, r, coat_rough, in.clip.xy);
+            if coat_traced.a > 0.0 {
+                coat_radiance = mix(coat_radiance, coat_traced.rgb, coat_traced.a);
+            }
+            let fc = f_coat(n_dot_v, ly.clearcoat);
+            let coat_ao = clamp(pow(n_dot_v + ao, exp2(-16.0 * ly.coat_a - 1.0)) - 1.0 + ao, 0.0, 1.0);
+            indirect = indirect * (1.0 - fc) + coat_radiance * (fc * coat_ao);
+            reflected = reflected * (1.0 - fc) + coat_radiance * (fc * coat_ao);
+        }
+    }
+    if debug_view == VIEW_REFLECTIONS {
+        return vec4<f32>(clamp(reflected, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), alpha);
+    }
+    var color = direct + indirect;
 
     if debug_view != VIEW_LIGHTING_ONLY {
         color += s.emissive;

@@ -129,52 +129,71 @@ impl EffectPreset {
                 blend: ParticleBlend::Alpha,
                 ..base
             },
+            // Many small, short-lived tongues rather than a few big puffs: the soft dots
+            // overlap into a flame whose hot yellow base tapers to red tips, rising faster
+            // as they go (buoyancy) and spinning so no dot keeps its outline.
             Self::Fire => ParticleEmitter {
-                rate: 45.0,
+                rate: 90.0,
                 prewarm: true,
-                lifetime: FloatRange::new(0.6, 1.1),
-                speed: FloatRange::new(0.6, 1.4),
+                lifetime: FloatRange::new(0.5, 0.95),
+                speed: FloatRange::new(0.4, 1.0),
                 shape: EmitterShape::Cone {
-                    angle: 12.0,
-                    radius: 0.25,
+                    angle: 8.0,
+                    radius: 0.18,
                 },
-                size: FloatRange::new(0.45, 0.75),
-                angular_velocity: FloatRange::new(-90.0, 90.0),
-                color: Vec4::new(1.0, 0.22, 0.02, 1.0),
-                color_alt: Some(Vec4::new(1.0, 0.45, 0.04, 1.0)),
-                intensity: 2.0,
-                gravity: Vec3::new(0.0, 1.5, 0.0),
-                size_over_lifetime: ParticleCurve::from_keys(&[(0.0, 0.6), (0.3, 1.0), (1.0, 0.2)]),
+                direction_randomness: 0.05,
+                size: FloatRange::new(0.26, 0.42),
+                angular_velocity: FloatRange::new(-140.0, 140.0),
+                color: Vec4::new(1.0, 0.72, 0.28, 1.0),
+                color_alt: Some(Vec4::new(1.0, 0.55, 0.16, 1.0)),
+                intensity: 4.0,
+                gravity: Vec3::new(0.0, 2.4, 0.0),
+                drag: 0.6,
+                size_over_lifetime: ParticleCurve::from_keys(&[
+                    (0.0, 0.5),
+                    (0.15, 1.0),
+                    (0.6, 0.65),
+                    (1.0, 0.1),
+                ]),
                 color_over_lifetime: ParticleGradient::from_keys(&[
                     (0.0, Vec4::new(1.0, 1.0, 1.0, 0.0)),
-                    (0.1, Vec4::ONE),
-                    (0.6, Vec4::new(1.0, 0.6, 0.4, 0.8)),
-                    (1.0, Vec4::new(0.6, 0.3, 0.2, 0.0)),
+                    (0.08, Vec4::new(1.0, 1.0, 1.0, 0.95)),
+                    (0.4, Vec4::new(1.0, 0.7, 0.45, 0.8)),
+                    (0.75, Vec4::new(0.9, 0.4, 0.25, 0.45)),
+                    (1.0, Vec4::new(0.5, 0.2, 0.15, 0.0)),
                 ]),
                 blend: ParticleBlend::Alpha,
-                soft_distance: 0.2,
+                soft_distance: 0.25,
                 ..base
             },
+            // Light grey, thin puffs that grow a lot and overlap: a dark, opaque puff
+            // reads as a blob against a dark room, a light thin one as smoke against both
+            // a room and the sky.
             Self::Smoke => ParticleEmitter {
-                rate: 12.0,
+                rate: 10.0,
                 prewarm: true,
-                lifetime: FloatRange::new(3.0, 4.5),
-                speed: FloatRange::new(0.5, 0.9),
+                lifetime: FloatRange::new(3.5, 5.0),
+                speed: FloatRange::new(0.35, 0.7),
                 shape: EmitterShape::Cone {
-                    angle: 15.0,
-                    radius: 0.3,
+                    angle: 10.0,
+                    radius: 0.25,
                 },
-                direction_randomness: 0.1,
-                size: FloatRange::new(0.6, 0.9),
-                angular_velocity: FloatRange::new(-25.0, 25.0),
-                color: Vec4::new(0.32, 0.32, 0.35, 1.0),
-                color_alt: Some(Vec4::new(0.5, 0.5, 0.53, 1.0)),
-                gravity: Vec3::new(0.0, 0.35, 0.0),
-                drag: 0.3,
-                size_over_lifetime: ParticleCurve::from_keys(&[(0.0, 1.0), (1.0, 2.8)]),
-                color_over_lifetime: fade(0.65, 0.15),
+                direction_randomness: 0.15,
+                size: FloatRange::new(0.5, 0.8),
+                angular_velocity: FloatRange::new(-20.0, 20.0),
+                color: Vec4::new(0.55, 0.55, 0.57, 1.0),
+                color_alt: Some(Vec4::new(0.7, 0.7, 0.72, 1.0)),
+                gravity: Vec3::new(0.0, 0.25, 0.0),
+                drag: 0.4,
+                size_over_lifetime: ParticleCurve::from_keys(&[(0.0, 0.8), (1.0, 3.2)]),
+                color_over_lifetime: ParticleGradient::from_keys(&[
+                    (0.0, Vec4::new(1.0, 1.0, 1.0, 0.0)),
+                    (0.2, Vec4::new(1.0, 1.0, 1.0, 0.6)),
+                    (0.6, Vec4::new(1.0, 1.0, 1.0, 0.35)),
+                    (1.0, Vec4::new(1.0, 1.0, 1.0, 0.0)),
+                ]),
                 blend: ParticleBlend::Alpha,
-                soft_distance: 0.5,
+                soft_distance: 0.6,
                 lit: 1.0,
                 ..base
             },
@@ -266,6 +285,40 @@ mod tests {
                 assert!(e.intensity >= 2.0, "{name}");
             }
         }
+    }
+
+    /// Fire reads as a flame, not a pile of orange balls: many small particles whose hot
+    /// yellow base cools to red tips and tapers as it rises. Smoke is light and thin, so
+    /// it does not read as a dark blob in a dim room.
+    #[test]
+    fn fire_tapers_and_cools_and_smoke_is_thin() {
+        let fire = EffectPreset::Fire.emitter();
+        let tint = |e: &ParticleEmitter, t: f32| e.color * e.color_over_lifetime.evaluate(t);
+        let (young, old) = (tint(&fire, 0.1), tint(&fire, 0.8));
+        assert!(
+            young.y / young.x > 2.0 * old.y / old.x,
+            "yellow base, red tips: {young} -> {old}"
+        );
+        assert!(
+            fire.size_over_lifetime.evaluate(1.0) < 0.3 * fire.size_over_lifetime.evaluate(0.15)
+        );
+        assert!(fire.gravity.y > 0.0, "flames rise faster as they go");
+        assert!(
+            fire.rate >= 60.0 && fire.size.max <= 0.5,
+            "many small tongues"
+        );
+        assert!(fire.soft_distance > 0.0);
+
+        let smoke = EffectPreset::Smoke.emitter();
+        let peak = (0..=20)
+            .map(|i| smoke.color_over_lifetime.evaluate(i as f32 / 20.0).w)
+            .fold(0.0_f32, f32::max);
+        assert!(peak <= 0.65, "thin puffs: {peak}");
+        assert!(smoke.color.x >= 0.5, "light grey: {}", smoke.color);
+        assert!(
+            smoke.size_over_lifetime.evaluate(1.0) >= 3.0 * smoke.size_over_lifetime.evaluate(0.0)
+        );
+        assert!(smoke.soft_distance >= 0.5);
     }
 
     #[test]

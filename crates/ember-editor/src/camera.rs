@@ -130,6 +130,11 @@ const PITCH_LIMIT: f32 = 1.55;
 /// Axis views look exactly straight down or up; interactive turning stops
 /// at [`PITCH_LIMIT`] to keep the controls predictable.
 const AXIS_PITCH: f32 = std::f32::consts::FRAC_PI_2;
+/// Views flatter than this (about 11°) count as level when framing.
+const LEVEL_PITCH: f32 = 0.2;
+/// The downward tilt (about 26°, the default view's) framing gives a level
+/// perspective view.
+pub const FRAME_PITCH: f32 = 0.45;
 
 impl EditorCamera {
     /// Rotation of the camera.
@@ -260,11 +265,22 @@ impl EditorCamera {
     }
 
     /// Frames a sphere so it fills about half the view, leaving context
-    /// around it.
+    /// around it. A perspective view keeps its direction unless it looks
+    /// (almost) level: then it tilts down to [`FRAME_PITCH`], keeping the
+    /// heading, so a floor is not seen edge-on and the eye does not end up
+    /// at floor height inside a large model (a level view is what an axis
+    /// view leaves behind after switching back to perspective).
+    /// Orthographic views keep their axis.
     pub fn frame(&mut self, center: Vec3, radius: f32) {
+        if !center.is_finite() || !radius.is_finite() {
+            return;
+        }
+        if !self.ortho && self.pitch.abs() < LEVEL_PITCH {
+            self.pitch = FRAME_PITCH;
+        }
         self.focus = center;
         let r = radius.max(0.6);
-        self.distance = (r / (self.fov_y_degrees.to_radians() * 0.5).sin() * 2.2)
+        self.distance = (r / (self.fov_y_degrees.to_radians() * 0.5).sin() * 1.6)
             .clamp(MIN_DISTANCE, MAX_DISTANCE);
     }
 
@@ -665,5 +681,42 @@ mod tests {
         c.frame(Vec3::new(5.0, 0.0, 0.0), 2.0);
         assert_eq!(c.focus, Vec3::new(5.0, 0.0, 0.0));
         assert!(c.distance > 2.0);
+    }
+
+    #[test]
+    fn framing_a_level_view_looks_down_on_the_object() {
+        // Front (orthographic), then back to perspective: the view is level.
+        let mut c = EditorCamera::default();
+        c.set_axis_view(AxisView::Front, true);
+        c.ortho = false;
+        c.yaw = 1.0;
+        c.frame(Vec3::new(0.0, 0.0, 0.0), 10.0);
+        assert_eq!(c.pitch, FRAME_PITCH);
+        assert_eq!(c.yaw, 1.0, "the heading stays");
+        // The eye is above the object's bounding sphere, outside it.
+        let eye = c.position();
+        assert!(eye.y > 10.0, "{eye}");
+        assert!(eye.length() > 10.0);
+
+        // A view that already looks down (or up) keeps its angle.
+        let mut c = EditorCamera {
+            pitch: -0.8,
+            ..EditorCamera::default()
+        };
+        c.frame(Vec3::ZERO, 1.0);
+        assert_eq!(c.pitch, -0.8);
+
+        // Orthographic axis views keep their axis.
+        let mut c = EditorCamera::default();
+        c.set_axis_view(AxisView::Front, true);
+        c.frame(Vec3::ZERO, 1.0);
+        assert_eq!(c.axis_view(), Some(AxisView::Front));
+
+        // Bad input changes nothing.
+        let before = EditorCamera::default();
+        let mut c = before;
+        c.frame(Vec3::NAN, 1.0);
+        c.frame(Vec3::ZERO, f32::INFINITY);
+        assert_eq!(c, before);
     }
 }

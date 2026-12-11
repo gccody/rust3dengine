@@ -38,8 +38,8 @@ use ember_core::lighting::AreaLight;
 use ember_core::lookdev::ColorGradingSettings;
 use ember_core::lookdev::SpotLight;
 use ember_core::render_features::{
-    self, DepthOfField, DofQuality, PostProcessVolume, ProbeUpdate, ReflectionProbe,
-    StylizedShading,
+    self, DepthOfField, DofQuality, MaterialLayers, PostProcessVolume, ProbeUpdate,
+    ReflectionProbe, StylizedShading,
 };
 use ember_core::{EntityId, GlobalTransform, World, world::Uid};
 use ember_renderer::{
@@ -85,6 +85,36 @@ pub fn stylized(s: &StylizedShading) -> ember_renderer::StylizedShading {
         outline_width: s.outline_width,
         outline_color: s.outline_color,
     }
+}
+
+/// The renderer's clearcoat, sheen and specular layers for a material's (sanitized).
+#[must_use]
+pub fn material_layers(l: &MaterialLayers) -> ember_renderer::MaterialLayers {
+    let l = l.sanitized();
+    ember_renderer::MaterialLayers {
+        clearcoat: l.clearcoat,
+        clearcoat_roughness: l.clearcoat_roughness,
+        sheen_color: l.sheen_color,
+        sheen_roughness: l.sheen_roughness,
+        specular: l.specular,
+        specular_color: l.specular_color,
+        ior: l.ior,
+    }
+}
+
+/// The scene-side layers of an imported glTF material's.
+#[must_use]
+pub fn scene_material_layers(l: &ember_renderer::MaterialLayers) -> MaterialLayers {
+    MaterialLayers {
+        clearcoat: l.clearcoat,
+        clearcoat_roughness: l.clearcoat_roughness,
+        sheen_color: l.sheen_color,
+        sheen_roughness: l.sheen_roughness,
+        specular: l.specular,
+        specular_color: l.specular_color,
+        ior: l.ior,
+    }
+    .sanitized()
 }
 
 /// The renderer's depth of field for a camera's (`None` when disabled).
@@ -644,6 +674,28 @@ mod tests {
     use ember_core::glam::Quat;
 
     use super::*;
+
+    #[test]
+    fn material_layers_map_both_ways_sanitized() {
+        let scene = MaterialLayers {
+            clearcoat: 2.0,
+            clearcoat_roughness: 0.1,
+            sheen_color: Vec3::new(0.2, 0.3, 0.4),
+            sheen_roughness: 0.5,
+            specular: 0.7,
+            specular_color: Vec3::new(1.0, 0.5, 0.25),
+            ior: f32::NAN,
+        };
+        let r = material_layers(&scene);
+        assert_eq!(r.clearcoat, 1.0, "clamped");
+        assert_eq!(r.ior, 1.5, "NaN falls back");
+        assert_eq!(r.sheen_color, scene.sheen_color);
+        assert_eq!(scene_material_layers(&r), scene.sanitized());
+        assert_eq!(
+            material_layers(&MaterialLayers::default()),
+            ember_renderer::MaterialLayers::default()
+        );
+    }
 
     #[test]
     fn stylized_and_dof_mapping() {

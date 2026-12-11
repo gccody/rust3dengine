@@ -342,6 +342,95 @@ fn bloom_spreads_emissive_glow() {
     assert!(on.luma(64, 64) > 200.0 && off.luma(64, 64) > 200.0);
 }
 
+/// The bloom scene with `spread` and, when `dirt` is set, a lens dirt texture whose left
+/// half is white and right half black at that intensity.
+fn bloom_variant(spread: f32, dirt: Option<f32>) -> Option<Image> {
+    let (ctx, mut renderer) = setup()?;
+    let sphere = renderer.create_mesh(&ctx, &MeshData::uv_sphere(0.5, 32, 16));
+    let mut settings = plain_settings();
+    settings.bloom.enabled = true;
+    settings.bloom.intensity = 0.5;
+    settings.bloom.spread = spread;
+    settings.show_skybox = false;
+    settings.clear_color = Vec3::ZERO;
+    settings.ibl_intensity = 0.0;
+    if let Some(intensity) = dirt {
+        settings.bloom.dirt_intensity = intensity;
+        let (w, h) = (16u32, 16u32);
+        let pixels: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                if i % w < w / 2 {
+                    [255; 4]
+                } else {
+                    [0, 0, 0, 255]
+                }
+            })
+            .collect();
+        let tex = renderer
+            .create_texture_rgba8(&ctx, w, h, &pixels, true)
+            .unwrap();
+        renderer.set_lens_dirt(Some(tex));
+    }
+    let material = MaterialParams {
+        emissive: Vec3::new(1.0, 0.6, 0.2),
+        emissive_strength: 30.0,
+        ..MaterialParams::color(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0)
+    };
+    let draws = [draw(sphere, material, Mat4::IDENTITY, false)];
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.8, 0.1, 100.0);
+    let frame = FrameDesc {
+        draws: &draws,
+        ..FrameDesc::new(camera, &settings)
+    };
+    Some(render(&mut renderer, &ctx, &frame, 128, 128))
+}
+
+#[test]
+fn bloom_size_spreads_the_glow_and_lens_dirt_lights_it() {
+    let Some(tight) = bloom_variant(0.25, None) else {
+        return;
+    };
+    let wide = bloom_variant(2.0, None).unwrap();
+    tight.save("bloom_tight");
+    wide.save("bloom_wide");
+    // Far from the sphere (radius ~22 px) a wide glow reaches, a tight one does not; the
+    // tight one still glows right at the edge.
+    let at = |img: &Image, r: u32| {
+        [(64, 64 - r), (64, 64 + r), (64 - r, 64), (64 + r, 64)]
+            .iter()
+            .map(|&(x, y)| img.mean_luma(x, y, 1))
+            .sum::<f32>()
+            / 4.0
+    };
+    let (near_t, near_w) = (at(&tight, 25), at(&wide, 25));
+    let (far_t, far_w) = (at(&tight, 50), at(&wide, 50));
+    assert!(far_w > far_t + 5.0, "far: wide {far_w} vs tight {far_t}");
+    assert!(far_t < 10.0, "a tight glow stays close: {far_t}");
+    assert!(
+        near_t > 20.0 && near_w > near_t,
+        "near: tight {near_t}, wide {near_w}"
+    );
+
+    // Lens dirt white on the left: the glow left of the sphere outshines the right.
+    let plain = bloom_variant(1.0, None).unwrap();
+    let dirty = bloom_variant(1.0, Some(3.0)).unwrap();
+    dirty.save("bloom_dirt");
+    let (l, r) = (
+        dirty.mean_luma(64 - 32, 64, 1),
+        dirty.mean_luma(64 + 32, 64, 1),
+    );
+    assert!(l > r + 10.0, "dirt left {l} vs right {r}");
+    let (pl, pr) = (
+        plain.mean_luma(64 - 32, 64, 1),
+        plain.mean_luma(64 + 32, 64, 1),
+    );
+    assert!(
+        (pl - pr).abs() < 10.0 && l > pl + 10.0,
+        "without dirt both sides alike: {pl} vs {pr} (dirt left {l})"
+    );
+    assert!((r - pr).abs() < 3.0, "black dirt adds nothing: {r} vs {pr}");
+}
+
 #[test]
 fn tonemappers_differ_and_stay_in_range() {
     let Some((ctx, mut renderer)) = setup() else {

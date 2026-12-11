@@ -403,7 +403,15 @@ impl SceneRenderer {
                 *time = *before;
             }
         }
-        self.models.insert(f.path, CachedModel { model, files });
+        let remap = super::material_remap(assets.as_ref(), &f.path, model.as_deref());
+        self.models.insert(
+            f.path,
+            CachedModel {
+                model,
+                files,
+                remap,
+            },
+        );
         // Draws cached without the model (or with its previous version) resolve again.
         self.draw_epoch += 1;
         true

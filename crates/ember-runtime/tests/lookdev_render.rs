@@ -94,6 +94,80 @@ fn cube_world(asset: Option<&str>) -> World {
 }
 
 #[test]
+fn material_instances_render_their_parent_and_follow_it() {
+    let Some(ctx) = gpu() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let parent = "materials/master.material.ron";
+    let child = "materials/variant.material.ron";
+    write(
+        dir.path(),
+        parent,
+        "(base_color: (0.0, 0.0, 0.0, 1.0), emissive: (1.0, 0.0, 0.0))",
+    );
+    // The instance stores stale values (green) for the emissive it does not override.
+    write(
+        dir.path(),
+        child,
+        "(parent: \"materials/master.material.ron\", overrides: [\"roughness\"], \
+         base_color: (0.0, 0.0, 0.0, 1.0), emissive: (0.0, 1.0, 0.0), roughness: 0.9)",
+    );
+    let assets = FsAssetSource::new(dir.path());
+    let settings = dark_settings();
+    let world = cube_world(Some(child));
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let red = shoot(&mut renderer, &ctx, &world, &settings, &assets);
+    assert!(
+        red[0] > 200 && red[1] < 20,
+        "inherited from the parent: {red:?}"
+    );
+    assert!(renderer.take_errors().is_empty());
+    // Retuning the parent retunes the instance.
+    write(
+        dir.path(),
+        parent,
+        "(base_color: (0.0, 0.0, 0.0, 1.0), emissive: (0.0, 0.0, 1.0))",
+    );
+    touch_later(dir.path(), parent, 10);
+    assert_eq!(
+        renderer.reload_changed_materials(&assets),
+        1,
+        "the instance"
+    );
+    let blue = shoot(&mut renderer, &ctx, &world, &settings, &assets);
+    assert!(
+        blue[2] > 200 && blue[0] < 20,
+        "followed the parent: {blue:?}"
+    );
+    // An unsaved draft of the parent (an editor dragging its colour) shows at once, in
+    // its instances too, and dropping it shows the file again.
+    let draft = ember_runtime::core::lookdev::parse_material(
+        "(base_color: (0.0, 0.0, 0.0, 1.0), emissive: (0.0, 1.0, 0.0))",
+    )
+    .unwrap();
+    renderer.set_material_drafts(&[(parent.to_string(), draft)].into());
+    let drafted = shoot(&mut renderer, &ctx, &world, &settings, &assets);
+    assert!(
+        drafted[1] > 200 && drafted[2] < 20,
+        "the draft: {drafted:?}"
+    );
+    renderer.set_material_drafts(&Default::default());
+    let saved = shoot(&mut renderer, &ctx, &world, &settings, &assets);
+    assert!(saved[2] > 200 && saved[1] < 20, "the file again: {saved:?}");
+    // A lost parent leaves the instance's stored values and says why.
+    std::fs::remove_file(dir.path().join(parent)).unwrap();
+    renderer.reload_changed_materials(&assets);
+    let green = shoot(&mut renderer, &ctx, &world, &settings, &assets);
+    assert!(green[1] > 200 && green[2] < 20, "stored values: {green:?}");
+    let errors = renderer.take_errors();
+    assert!(
+        errors.len() == 1 && errors[0].contains("master.material.ron"),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn material_assets_render_hot_reload_and_report_errors() {
     let Some(ctx) = gpu() else {
         return;

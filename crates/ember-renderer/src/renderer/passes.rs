@@ -1752,6 +1752,12 @@ impl Renderer {
             .and_then(|t| t.bloom.as_ref())
             .map_or(0, |b| b.mip_views.len());
         let bloom_active = bloom.enabled && bloom_levels > 0 && !data_view;
+        let spread = finite_or(bloom.spread, 1.0).clamp(0.25, 2.0);
+        let dirt = if self.lens_dirt.is_some() {
+            finite_or(bloom.dirt_intensity, 0.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
         queue.write_buffer(
             &self.bloom_buffer,
             0,
@@ -1762,7 +1768,7 @@ impl Renderer {
                     finite_or(bloom.radius, 1.0).clamp(0.0, 8.0),
                     exposure,
                 ],
-                auto: [if auto_exposure { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                auto: [if auto_exposure { 1.0 } else { 0.0 }, spread, 0.0, 0.0],
             }),
         );
         if auto_exposure {
@@ -1813,7 +1819,8 @@ impl Renderer {
                 } else {
                     settings.tonemapper.shader_id() as f32
                 },
-                finite_or(bloom.intensity, 0.0).max(0.0) / bloom_levels.max(1) as f32,
+                finite_or(bloom.intensity, 0.0).max(0.0)
+                    / crate::uniforms::bloom_chain_weight(bloom_levels, spread),
                 if bloom_active { 1.0 } else { 0.0 },
             ],
             white_balance: [col(0), col(1), col(2)],
@@ -1839,7 +1846,7 @@ impl Renderer {
                 debug.shader_id() as f32,
             ],
             lut_min: lut_min.extend(lut_input).to_array(),
-            lut_scale: lut_scale.extend(0.0).to_array(),
+            lut_scale: lut_scale.extend(dirt).to_array(),
         };
         queue.write_buffer(&self.tonemap_buffer, 0, bytemuck::bytes_of(&tonemap));
         PostState {

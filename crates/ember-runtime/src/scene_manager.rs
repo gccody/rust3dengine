@@ -35,7 +35,6 @@ use std::time::SystemTime;
 use ember_audio::DecodedClip;
 use ember_core::assets::{AssetSource, normalize_path};
 use ember_core::import_settings::TextureUse;
-use ember_core::lookdev;
 use ember_core::prefab::PrefabCache;
 use ember_core::scene::{SceneFile, SceneSettings};
 use ember_core::{
@@ -357,19 +356,11 @@ pub fn material_asset_textures(
 ) -> BTreeSet<(String, TextureUse)> {
     let mut out = BTreeSet::new();
     for path in materials {
-        let Ok(path) = lookdev::material_path(path) else {
-            continue;
-        };
-        let Ok(bytes) = assets.read(&path) else {
-            continue;
-        };
-        if bytes.len() > lookdev::MAX_MATERIAL_BYTES {
-            continue;
-        }
-        if let Some(m) = String::from_utf8(bytes)
-            .ok()
-            .and_then(|t| lookdev::parse_material(&t).ok())
-        {
+        // With its parents applied: an instance uses the textures it inherits.
+        if let Ok(loaded) = ember_core::material_instance::load_material(path, &mut |f| {
+            assets.read(f).map_err(|e| e.to_string())
+        }) {
+            let m = loaded.material;
             add_material_textures(&m, &mut out);
             out.extend(crate::material_shaders::shader_texture_uses(assets, &m));
         }

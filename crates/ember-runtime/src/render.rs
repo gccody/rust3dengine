@@ -45,7 +45,7 @@
 //! not grow across scene changes.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -177,6 +177,31 @@ fn files_changed(assets: &dyn AssetSource, files: &FileTimes) -> bool {
 struct CachedModel {
     model: Option<Arc<ImportedModel>>,
     files: FileTimes,
+    /// The model's material remap ([`material_remap`]).
+    remap: Arc<[Option<String>]>,
+}
+
+/// The material asset that replaces each of a model's own materials (by glTF material
+/// index) for every instance: the materials extracted or assigned in its import settings
+/// ([`ember_core::import_settings::ModelImportSettings::extracted_materials`], matched by
+/// material name). Instances still override them per primitive
+/// ([`MeshRenderer::material_slots`]) or as a whole ([`MeshRenderer::material_asset`]).
+/// Empty when the settings name none (or cannot be read; that problem is reported where
+/// the model loads).
+fn material_remap(
+    assets: &dyn AssetSource,
+    path: &str,
+    model: Option<&ImportedModel>,
+) -> Arc<[Option<String>]> {
+    let Some(model) = model else {
+        return Arc::from(Vec::new());
+    };
+    let (settings, _) = crate::asset_import::model_settings(assets, path);
+    if settings.materials.is_empty() {
+        return Arc::from(Vec::new());
+    }
+    let keys = ember_core::material_slot_keys(&model.material_names);
+    Arc::from(settings.extracted_materials(&keys))
 }
 
 /// A cached texture (`None` when loading failed).
@@ -207,6 +232,8 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
     s.bloom.enabled = env.bloom.enabled;
     s.bloom.threshold = env.bloom.threshold;
     s.bloom.intensity = env.bloom.intensity;
+    s.bloom.spread = env.bloom.size;
+    s.bloom.dirt_intensity = env.bloom.lens_dirt_intensity;
     s.ssao.enabled = env.ssao.enabled;
     s.ssao.radius = env.ssao.radius;
     s.ssao.intensity = env.ssao.intensity;
@@ -1183,6 +1210,9 @@ pub struct SceneRenderer {
     reloaded: Vec<String>,
     /// Parsed `.material.ron` assets by normalized path, with the file time they were read at.
     material_assets: HashMap<String, CachedMaterial>,
+    /// Unsaved material asset values by normalized path (see
+    /// [`SceneRenderer::set_material_drafts`]).
+    material_drafts: BTreeMap<String, Material>,
     /// Path and input of the color LUT currently uploaded (`Some((None, _))`: no LUT).
     lut: Option<(Option<String>, ColorLutInput)>,
     /// Modification time of the uploaded LUT file.
@@ -1558,7 +1588,9 @@ impl std::fmt::Debug for SceneRenderer {
 #[derive(Debug, Clone)]
 struct CachedMaterial {
     material: Option<Material>,
-    modified: Option<SystemTime>,
+    /// Every file the material was read from (its own and its parents', see
+    /// `ember_core::material_instance`) with its modification time then.
+    files: Vec<(String, Option<SystemTime>)>,
 }
 
 impl SceneRenderer {
@@ -1579,6 +1611,7 @@ impl SceneRenderer {
             last_poll: None,
             reloaded: Vec::new(),
             material_assets: HashMap::new(),
+            material_drafts: BTreeMap::new(),
             lut: None,
             lut_files: Vec::new(),
             debug_view: DebugView::Lit,
@@ -1726,6 +1759,25 @@ impl SceneRenderer {
         }
     }
 
+    /// Unsaved values of material assets (an editor's material editor while a colour or
+    /// slider is dragged): each path in `drafts` (normalized) renders with that material
+    /// instead of its file, also as the parent of instances. Replaces the previous set; the
+    /// materials whose drafts changed, appeared or went away are read again.
+    pub fn set_material_drafts(&mut self, drafts: &BTreeMap<String, Material>) {
+        if self.material_drafts == *drafts {
+            return;
+        }
+        let changed: BTreeSet<&String> = drafts
+            .keys()
+            .chain(self.material_drafts.keys())
+            .filter(|k| drafts.get(*k) != self.material_drafts.get(*k))
+            .collect();
+        self.material_assets
+            .retain(|_, cached| !cached.files.iter().any(|(f, _)| changed.contains(f)));
+        self.material_drafts.clone_from(drafts);
+        self.draw_epoch += 1;
+    }
+
     /// Makes level-of-detail cross-fades advance by `step` seconds per live frame instead
     /// of the time between frames (`None`), for reproducible captures and tests.
     pub fn set_lod_fade_step(&mut self, step: Option<f32>) {
@@ -1754,7 +1806,8 @@ impl SceneRenderer {
         let stale: Vec<String> = self
             .material_assets
             .iter()
-            .filter(|(path, cached)| assets.modified(path) != cached.modified)
+            // An instance reloads when any of its parents changes too.
+            .filter(|(_, cached)| cached.files.iter().any(|(f, t)| assets.modified(f) != *t))
             .map(|(path, _)| path.clone())
             .collect();
         for path in &stale {
@@ -1774,33 +1827,53 @@ impl SceneRenderer {
         if let Some(cached) = self.material_assets.get(&key) {
             return cached.material.clone();
         }
-        let modified = assets.modified(&key);
+        let drafts = &self.material_drafts;
         let result = normalized.map_err(|e| e.to_string()).and_then(|p| {
-            let bytes = assets.read(&p).map_err(|e| e.to_string())?;
-            if bytes.len() > lookdev::MAX_MATERIAL_BYTES {
-                return Err(lookdev::MaterialAssetError::TooLarge(bytes.len()).to_string());
-            }
-            let text = String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())?;
-            lookdev::parse_material(&text).map_err(|e| e.to_string())
+            ember_core::material_instance::load_material(&p, &mut |f| match drafts.get(f) {
+                Some(draft) => lookdev::material_to_ron(draft)
+                    .map(String::into_bytes)
+                    .map_err(|e| e.to_string()),
+                None => assets.read(f).map_err(|e| e.to_string()),
+            })
+            .map_err(|e| e.to_string())
         });
-        let material = match result {
-            Ok(m) => Some(m),
+        let (material, files) = match result {
+            Ok(loaded) => {
+                if let Some(w) = &loaded.warning {
+                    self.errors.push(format!("{path}: {w}"));
+                }
+                (Some(loaded.material), loaded.files)
+            }
             Err(e) => {
                 self.errors.push(format!("{path}: {e}"));
-                None
+                (None, vec![key.clone()])
             }
         };
+        let files = files
+            .into_iter()
+            .map(|f| {
+                let t = assets.modified(&f);
+                (f, t)
+            })
+            .collect();
         self.material_assets.insert(
             key,
             CachedMaterial {
                 material: material.clone(),
-                modified,
+                files,
             },
         );
         material
     }
 
     /// Uploads the color LUT named by the environment when it changed.
+    /// Hands the bloom's lens dirt texture (loaded and hot-reloaded like any colour
+    /// texture) to the renderer.
+    fn sync_lens_dirt(&mut self, ctx: &GpuContext, assets: &dyn AssetSource, path: Option<&str>) {
+        let dirt = path.and_then(|p| self.texture(ctx, assets, p, TextureUse::Color));
+        self.renderer.set_lens_dirt(dirt);
+    }
+
     fn sync_lut(
         &mut self,
         ctx: &GpuContext,
@@ -2024,7 +2097,15 @@ impl SceneRenderer {
                         }
                     };
                     let files = file_times(assets, files);
-                    self.models.insert(path, CachedModel { model, files });
+                    let remap = material_remap(assets, &path, model.as_deref());
+                    self.models.insert(
+                        path,
+                        CachedModel {
+                            model,
+                            files,
+                            remap,
+                        },
+                    );
                 }
             }
         }
@@ -2105,11 +2186,13 @@ impl SceneRenderer {
             }
         };
         let files = file_times(assets, files);
+        let remap = material_remap(assets, path, entry.as_deref());
         self.models.insert(
             path.to_string(),
             CachedModel {
                 model: entry.clone(),
                 files,
+                remap,
             },
         );
         entry
@@ -2287,6 +2370,7 @@ impl SceneRenderer {
             sampler: sampler_options(m),
             texture_samplers: slot_samplers(m),
             stylized: crate::render_effects::stylized(&m.stylized),
+            layers: crate::render_effects::material_layers(&m.layers),
             custom: None,
         };
         self.shaders.apply(
@@ -3506,8 +3590,13 @@ impl SceneRenderer {
                 let Some(n) = model.nodes.get(*node) else {
                     return;
                 };
+                let remap = self
+                    .models
+                    .get(path.as_str())
+                    .map_or_else(|| Arc::from(Vec::new()), |c| Arc::clone(&c.remap));
                 // Precedence: the primitive's slot asset, the material asset, the inline
-                // override, then the glTF's own (see `MeshRenderer::material_slots`).
+                // override, the model's material remap, then the glTF's own (see
+                // `MeshRenderer::material_slots`).
                 let override_material = match self.asset_material(assets, mr) {
                     Some(m) => Some(self.material(ctx, assets, &m)),
                     None => mr.material.override_asset.then(|| {
@@ -3528,7 +3617,19 @@ impl SceneRenderer {
                 for (index, (mesh, asset_material)) in n.primitives.iter().enumerate() {
                     let slot = slot_asset(&model, mr, path, *node, index)
                         .and_then(|p| self.slot_material(assets, mr, p));
-                    let material = match (slot, &override_material) {
+                    // Below the instance's own choices: the model's material remap
+                    // (its import settings), then the glTF's own material.
+                    let remapped = if slot.is_none() && override_material.is_none() {
+                        n.primitive_materials
+                            .get(index)
+                            .copied()
+                            .flatten()
+                            .and_then(|g| remap.get(g).cloned().flatten())
+                            .and_then(|p| self.slot_material(assets, mr, &p))
+                    } else {
+                        None
+                    };
+                    let material = match (slot.or(remapped), &override_material) {
                         (Some(m), _) => self.material(ctx, assets, &m),
                         (None, Some(m)) => *m,
                         (None, None) => {
@@ -3806,6 +3907,7 @@ impl SceneRenderer {
             settings.environment.color_lut.as_ref(),
             settings.environment.color_lut_input,
         );
+        self.sync_lens_dirt(ctx, assets, settings.environment.bloom_lens_dirt.as_deref());
         drop(extract);
         let render_settings = render_settings(&settings.environment);
         let mode = crate::render_effects::CaptureMode::Live;
@@ -3964,6 +4066,7 @@ impl SceneRenderer {
             settings.environment.color_lut.as_ref(),
             settings.environment.color_lut_input,
         );
+        self.sync_lens_dirt(ctx, assets, settings.environment.bloom_lens_dirt.as_deref());
         let render_settings = render_settings(&settings.environment);
         // Screenshots capture every due probe now: never a stale or missing reflection.
         let mode = crate::render_effects::CaptureMode::Immediate;
@@ -4657,17 +4760,27 @@ pub fn instantiate_model(
     path: &str,
     name: &str,
 ) -> EntityId {
+    instantiate_model_nodes(world, layout, path, name).0
+}
+
+/// [`instantiate_model`], also returning the entity of every node (by node index;
+/// [`EntityId::INVALID`] for the coarser LOD levels that get no entity).
+pub fn instantiate_model_nodes(
+    world: &mut World,
+    layout: &ModelLayout,
+    path: &str,
+    name: &str,
+) -> (EntityId, Vec<EntityId>) {
     let nodes = &layout.nodes;
     let groups = crate::lod::lod_groups(nodes);
     let lod_nodes = crate::lod::lod_level_nodes(&groups);
-    let joints: std::collections::BTreeSet<usize> = nodes
+    let joints: BTreeSet<usize> = nodes
         .iter()
         .filter_map(|n| n.skin.as_ref())
         .flatten()
         .copied()
         .collect();
-    let parents: std::collections::BTreeSet<usize> =
-        nodes.iter().filter_map(|n| n.parent).collect();
+    let parents: BTreeSet<usize> = nodes.iter().filter_map(|n| n.parent).collect();
     let skipped = |i: usize| {
         lod_nodes.contains(&i)
             && layout.animations.is_empty()
@@ -4733,10 +4846,10 @@ pub fn instantiate_model(
         }
     }
     if !layout.animations.is_empty() {
-        let _ = world.insert(root, Animator::new(path, ids));
+        let _ = world.insert(root, Animator::new(path, ids.clone()));
     }
     world.update_global_transforms();
-    root
+    (root, ids)
 }
 
 /// Converts a world-space debug line color helper.
@@ -5150,6 +5263,8 @@ mod tests {
         };
         env.shadows.cascades = 9;
         env.bloom.enabled = false;
+        env.bloom.size = 1.5;
+        env.bloom.lens_dirt_intensity = 2.0;
         env.fog.enabled = true;
         env.fog.mode = FogMode::ExponentialSquared;
         env.fog.density = 0.3;
@@ -5171,6 +5286,7 @@ mod tests {
         assert_eq!(s.exposure, 2.0);
         assert_eq!(s.shadows.cascades, 4);
         assert!(!s.bloom.enabled);
+        assert_eq!((s.bloom.spread, s.bloom.dirt_intensity), (1.5, 2.0));
         assert!(s.fog.enabled && s.fog.density == 0.3);
         assert_eq!(s.fog.mode, ember_renderer::FogMode::ExponentialSquared);
         assert_eq!(s.grading.saturation, 0.5);

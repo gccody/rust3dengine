@@ -11,6 +11,8 @@ use ember_runtime::core::{
 };
 
 use ember_runtime::core::assets::AssetSource;
+use ember_runtime::core::lighting::{AreaLight, AreaLightShape, IrradianceVolume};
+use ember_runtime::core::render_features::{PostProcessVolume, ReflectionProbe};
 
 use super::icons;
 use super::modal_transform::{self, ModalKind};
@@ -163,6 +165,8 @@ pub enum Command {
     ToggleGameUi,
     /// Toggle the navmesh overlay.
     ToggleNavMesh,
+    /// Toggle the light probe overlay (irradiance volume probes and reflection probes).
+    ToggleLightProbes,
     /// Bake the scene's navmesh.
     NavBake,
     /// Delete the scene's baked navmesh.
@@ -342,6 +346,7 @@ impl Command {
         Command::ToggleDrawTiming,
         Command::ToggleGameUi,
         Command::ToggleNavMesh,
+        Command::ToggleLightProbes,
         Command::NavBake,
         Command::NavClear,
         Command::UiNativeSize,
@@ -450,6 +455,7 @@ impl Command {
             Command::ToggleDrawTiming => "Toggle Per-Draw GPU Timings",
             Command::ToggleGameUi => "Toggle Game UI in Scene View",
             Command::ToggleNavMesh => "Toggle Navigation Mesh",
+            Command::ToggleLightProbes => "Toggle Light Probes in Scene View",
             Command::NavBake => "Bake Navigation Mesh",
             Command::NavClear => "Clear Baked Navigation Mesh",
             Command::UiNativeSize => "Set UI Image to Native Size",
@@ -622,6 +628,7 @@ impl Command {
             Command::ToggleDrawTiming => icons::GAUGE,
             Command::ToggleGameUi => icons::SQUARES_FOUR,
             Command::ToggleNavMesh => icons::MOUNTAINS,
+            Command::ToggleLightProbes => icons::LIGHTBULB,
             Command::NavBake => icons::FIRE,
             Command::NavClear => icons::TRASH,
             Command::UiNativeSize => icons::FRAME_CORNERS,
@@ -1111,7 +1118,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::DistributeX => align_selection(core, ui, Arrange::Distribute(0)),
         Command::DistributeY => align_selection(core, ui, Arrange::Distribute(1)),
         Command::DistributeZ => align_selection(core, ui, Arrange::Distribute(2)),
-        Command::DropToFloor => ui.actions.push(Action::DropToFloor),
+        Command::DropToFloor => align_selection(core, ui, Arrange::DropToFloor),
         Command::SnapToGrid => {
             let step = ui.prefs.snap_translate;
             align_selection(core, ui, Arrange::SnapToGrid(step))
@@ -1177,6 +1184,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::ToggleGameUi => ui.view.game_ui = !ui.view.game_ui,
         Command::ToggleNavMesh => ui.view.navmesh = !ui.view.navmesh,
+        Command::ToggleLightProbes => ui.view.probes = !ui.view.probes,
         Command::NavBake => super::nav_tools::bake(core, ui),
         Command::NavClear => super::nav_tools::clear(core, ui),
         Command::UiNativeSize => super::ui_tools::set_native_size(core, ui),
@@ -2176,6 +2184,8 @@ pub const PRESETS: &[(&str, &str, &[(&str, &str)])] = &[
             ("Point Light", icons::LIGHTBULB),
             ("Spot Light", icons::FLASHLIGHT),
             ("Area Light", icons::SQUARE),
+            ("Disc Light", icons::CIRCLE),
+            ("Light Strip", icons::MINUS),
         ],
     ),
     (
@@ -2424,13 +2434,13 @@ pub fn create_preset_nested(
         ground + Vec3::new(0.0, 6.0, 0.0)
     } else if matches!(preset, "Point Light") {
         ground + up * 2.0
-    } else if matches!(preset, "Spot Light" | "Area Light") {
+    } else if matches!(preset, "Spot Light") {
         ground + up * 3.0
-    } else if matches!(preset, "Post-process Volume" | "Reflection Probe") {
-        // The 10 m box stands on the surface.
-        ground + up * 5.0
-    } else if preset == "Irradiance Volume" {
-        ground + up * 2.0
+    } else if area_light_preset(preset).is_some() {
+        ground + up * 2.5
+    } else if let Some(height) = volume_preset_height(preset) {
+        // The box stands on the ground around the spot.
+        ground + up * (height * 0.5)
     } else {
         ground + up * lift
     };
@@ -2459,9 +2469,9 @@ pub fn create_preset_nested(
             t = Transform::from_translation(pos)
                 .looking_at(ground + Vec3::new(-0.4, 0.0, -0.6), Vec3::Y);
         }
-        if matches!(preset, "Spot Light" | "Decal" | "Area Light") {
+        if preset == "Spot Light" || preset == "Decal" || area_light_preset(preset).is_some() {
             // Shining back onto the spot it was placed at (straight down on
-            // a floor); spot lights and decals project along their -Z.
+            // a floor); spot and area lights and decals project along their -Z.
             t.rotation = Quat::from_rotation_arc(Vec3::NEG_Z, -up);
         }
         w.insert(id, t)
@@ -2536,6 +2546,11 @@ pub fn create_preset_nested(
             "Directional Light" => {
                 let _ = w.insert(id, DirectionalLight::default());
             }
+            p if area_light_preset(p).is_some() => {
+                if let Some(light) = area_light_preset(p) {
+                    let _ = w.insert(id, light);
+                }
+            }
             "Camera" => {
                 let primary = !w.ecs().query::<&Camera>().iter().any(|c| c.primary);
                 let _ = w.insert(
@@ -2554,26 +2569,14 @@ pub fn create_preset_nested(
                 // sides of it.
                 let _ = w.insert(id, ember_runtime::core::Decal::default());
             }
-            "Area Light" => {
-                let _ = w.insert(id, ember_runtime::core::lighting::AreaLight::default());
-            }
             "Post-process Volume" => {
-                let _ = w.insert(
-                    id,
-                    ember_runtime::core::render_features::PostProcessVolume::default(),
-                );
+                let _ = w.insert(id, PostProcessVolume::default());
             }
             "Reflection Probe" => {
-                let _ = w.insert(
-                    id,
-                    ember_runtime::core::render_features::ReflectionProbe::default(),
-                );
+                let _ = w.insert(id, ReflectionProbe::default());
             }
             "Irradiance Volume" => {
-                let _ = w.insert(
-                    id,
-                    ember_runtime::core::lighting::IrradianceVolume::default(),
-                );
+                let _ = w.insert(id, IrradianceVolume::default());
             }
             "NavMesh Surface" => {
                 let _ = w.insert(id, ember_runtime::core::NavMeshSurface::default());
@@ -2598,6 +2601,34 @@ pub fn create_preset_nested(
     core.selection.set(Some(id));
     super::hierarchy::reveal(core.active_world(), ui, id);
     Some(id)
+}
+
+/// Height of the box of a Create › Volumes preset (its default size), which
+/// is placed standing on the ground; `None` for other presets.
+fn volume_preset_height(preset: &str) -> Option<f32> {
+    match preset {
+        "Post-process Volume" => Some(PostProcessVolume::default().size.y),
+        "Reflection Probe" => Some(ReflectionProbe::default().size.y),
+        "Irradiance Volume" => Some(IrradianceVolume::default().size.y),
+        _ => None,
+    }
+}
+
+/// The area light a Create-menu preset makes: a 2 × 1 m panel, a 1 m disc or a
+/// 2 m strip (a thin panel, like a fluorescent tube or an LED strip).
+pub fn area_light_preset(preset: &str) -> Option<AreaLight> {
+    let (shape, width, height) = match preset {
+        "Area Light" => (AreaLightShape::Rectangle, 2.0, 1.0),
+        "Disc Light" => (AreaLightShape::Disc, 1.0, 1.0),
+        "Light Strip" => (AreaLightShape::Rectangle, 2.0, 0.05),
+        _ => return None,
+    };
+    Some(AreaLight {
+        shape,
+        width,
+        height,
+        ..AreaLight::default()
+    })
 }
 
 /// Creates a ready-made particle effect at `at`: sparkles float at chest height, fire,
@@ -2745,7 +2776,9 @@ pub fn align_selection(core: &mut EditorCore, ui: &mut UiState, how: Arrange) {
         return;
     }
     let r = core.arrange(&ids, how);
+    let resting = matches!(how, Arrange::DropToFloor | Arrange::AlignToSurface);
     ui.report(r, |n| match n {
+        0 if resting => "Already resting on the surface below".to_string(),
         0 => "Already in place".to_string(),
         1 => format!("{}: moved 1 object", how.label()),
         n => format!("{}: moved {n} objects", how.label()),
@@ -3422,12 +3455,7 @@ mod tests {
             "nothing to bake without probes"
         );
         let id = core.world.spawn_named("Probe");
-        core.world
-            .insert(
-                id,
-                ember_runtime::core::render_features::ReflectionProbe::default(),
-            )
-            .unwrap();
+        core.world.insert(id, ReflectionProbe::default()).unwrap();
         assert!(Command::BakeReflectionProbes.enabled(&core));
         let before = core.probe_bake_generation();
         run(Command::BakeReflectionProbes, &ctx, &mut core, &mut ui);
@@ -3445,12 +3473,7 @@ mod tests {
             assert!(!c.enabled(&core), "{c:?}: nothing to bake yet");
         }
         let id = core.world.spawn_named("GI");
-        core.world
-            .insert(
-                id,
-                ember_runtime::core::lighting::IrradianceVolume::default(),
-            )
-            .unwrap();
+        core.world.insert(id, IrradianceVolume::default()).unwrap();
         assert!(Command::BakeLighting.enabled(&core));
         run(Command::BakeLighting, &ctx, &mut core, &mut ui);
         assert_eq!(
@@ -3865,6 +3888,46 @@ mod tests {
                 .skip(1)
                 .all(|(g, icon, items)| { !g.is_empty() && !icon.is_empty() && items.len() <= 8 })
         );
+        // Area lights hang above the spot and shine down onto it.
+        for (name, shape, width, height) in [
+            ("Area Light", AreaLightShape::Rectangle, 2.0, 1.0),
+            ("Disc Light", AreaLightShape::Disc, 1.0, 1.0),
+            ("Light Strip", AreaLightShape::Rectangle, 2.0, 0.05),
+        ] {
+            create_preset(&mut core, &mut ui, name, None);
+            let id = core.selection.primary().unwrap();
+            let l = *core.world.get::<AreaLight>(id).unwrap();
+            assert_eq!(
+                (l.shape, l.width, l.height),
+                (shape, width, height),
+                "{name}"
+            );
+            let t = *core.world.get::<Transform>(id).unwrap();
+            assert!((t.rotation * Vec3::NEG_Z).abs_diff_eq(Vec3::NEG_Y, 1e-5));
+            assert!(t.translation.y > 2.0, "{name} is above the ground");
+        }
+        assert!(area_light_preset("Spot Light").is_none());
+        // Create › Volumes: boxes standing on the ground around the spot.
+        let ground = spawn_point_snapped(&core, ui.prefs.snap_translate);
+        for (name, height) in [
+            ("Post-process Volume", 10.0),
+            ("Reflection Probe", 10.0),
+            ("Irradiance Volume", 4.0),
+        ] {
+            create_preset(&mut core, &mut ui, name, None);
+            let id = core.selection.primary().unwrap();
+            let has = match name {
+                "Post-process Volume" => core.world.has::<PostProcessVolume>(id),
+                "Reflection Probe" => core.world.has::<ReflectionProbe>(id),
+                _ => core.world.has::<IrradianceVolume>(id),
+            };
+            assert!(has, "{name}");
+            let t = core.world.get::<Transform>(id).unwrap().translation;
+            assert!(
+                (t.y - (ground.y + height * 0.5)).abs() < 1e-4,
+                "{name}: {t}"
+            );
+        }
         // A decal projects down onto the ground it was placed on.
         create_preset(&mut core, &mut ui, "Decal", None);
         let id = core.selection.primary().unwrap();

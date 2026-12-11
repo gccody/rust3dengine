@@ -104,10 +104,12 @@ pub fn effective_gizmo_space(
     }
 }
 
-/// Whether an entity is a light whose rotation aims it (directional or
-/// spot).
+/// Whether an entity is a light whose rotation aims it (directional, spot
+/// or area).
 pub fn is_aimed_light(world: &World, id: EntityId) -> bool {
-    world.has::<DirectionalLight>(id) || world.has::<SpotLight>(id)
+    world.has::<DirectionalLight>(id)
+        || world.has::<SpotLight>(id)
+        || world.has::<ember_runtime::core::lighting::AreaLight>(id)
 }
 
 /// The Elevation / Azimuth rows editing a light's transform. `local` is the
@@ -161,6 +163,10 @@ fn kelvin_swatch(kelvin: f32) -> egui::Color32 {
 pub fn temperature_row(u: &mut Ui, use_temperature: &mut bool, kelvin: &mut f32) -> bool {
     let differs = *use_temperature || prop_rows::differs(*kelvin, DEFAULT_TEMPERATURE);
     let before = *kelvin;
+    // While a value is typed it passes through partial numbers ("3" on the way to
+    // "3800"); clamping those would rewrite the text being typed, so the range is applied
+    // once the field is left.
+    let (mut typing, mut committed) = (false, false);
     let (mut changed, reset) = prop_rows::prop(
         u,
         "Temperature",
@@ -194,7 +200,7 @@ pub fn temperature_row(u: &mut Ui, use_temperature: &mut bool, kelvin: &mut f32)
                         // The value box ("20000 K") needs about 84 points; in
                         // a narrow panel the slider gives way to the box alone.
                         let room = u.available_width() - 84.0;
-                        c |= if room >= 40.0 {
+                        let r = if room >= 40.0 {
                             u.spacing_mut().slider_width = room;
                             u.add(
                                 egui::Slider::new(kelvin, MIN_KELVIN..=20000.0)
@@ -212,8 +218,10 @@ pub fn temperature_row(u: &mut Ui, use_temperature: &mut bool, kelvin: &mut f32)
                                     .suffix(" K")
                                     .fixed_decimals(0),
                             )
-                        }
-                        .changed();
+                        };
+                        c |= r.changed();
+                        typing = r.has_focus();
+                        committed = r.lost_focus();
                     });
                 });
             });
@@ -229,8 +237,10 @@ pub fn temperature_row(u: &mut Ui, use_temperature: &mut bool, kelvin: &mut f32)
         *kelvin = before;
         return false;
     }
-    if changed {
-        *kelvin = kelvin.clamp(MIN_KELVIN, MAX_KELVIN);
+    if (changed && !typing) || committed {
+        let clamped = kelvin.clamp(MIN_KELVIN, MAX_KELVIN);
+        changed |= clamped != *kelvin;
+        *kelvin = clamped;
     }
     changed
 }
@@ -365,11 +375,15 @@ pub fn spot_ui(
 }
 
 /// The hierarchy icon of the light types without one of their own there
-/// (spot lights).
+/// (spot and area lights).
 pub fn entity_icon(world: &World, id: EntityId) -> Option<(&'static str, egui::Color32)> {
-    world
-        .has::<SpotLight>(id)
-        .then_some((icons::FLASHLIGHT, light_icon_color()))
+    if world.has::<SpotLight>(id) {
+        Some((icons::FLASHLIGHT, light_icon_color()))
+    } else if world.has::<ember_runtime::core::lighting::AreaLight>(id) {
+        Some((icons::SQUARE, light_icon_color()))
+    } else {
+        None
+    }
 }
 
 /// The hierarchy colour of light icons.
@@ -473,6 +487,11 @@ mod tests {
             );
         }
         assert!(entity_icon(&w, spot).is_some() && entity_icon(&w, sun).is_none());
+        let panel = w.spawn_named("panel");
+        w.insert(panel, ember_runtime::core::lighting::AreaLight::default())
+            .unwrap();
+        assert!(is_aimed_light(&w, panel));
+        assert_eq!(entity_icon(&w, panel).map(|(i, _)| i), Some(icons::SQUARE));
     }
 
     #[test]
@@ -503,5 +522,53 @@ mod tests {
         local.rotation = parent.inverse() * want;
         let (e, a) = direction_of(parent * local.rotation);
         assert!(close(e, 35.0) && close(a, 120.0));
+    }
+
+    /// Typing a temperature goes through partial numbers ("3", "38", ...) below the
+    /// minimum; the row must not clamp them while typing (which rewrote the text: typing
+    /// 3800 ended at 10000 K or more), only when the field is left.
+    #[test]
+    fn typed_temperatures_are_kept() {
+        let key_with = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let key = |key| key_with(key, egui::Modifiers::NONE);
+        let mut results = Vec::new();
+        for width in [90.0, 400.0] {
+            // Tab through the row until the typed digits reach the value box.
+            let typed = (1..=6).find_map(|tabs| {
+                let ctx = egui::Context::default();
+                let (mut on, mut kelvin) = (true, 6500.0);
+                let mut frame = |events: Vec<egui::Event>| {
+                    let input = egui::RawInput {
+                        events,
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |u| {
+                        u.allocate_ui(egui::vec2(width, 20.0), |u| {
+                            temperature_row(u, &mut on, &mut kelvin);
+                        });
+                    });
+                    out.textures_delta.clear();
+                };
+                frame(Vec::new());
+                for _ in 0..tabs {
+                    frame(vec![key(egui::Key::Tab)]);
+                }
+                frame(vec![key_with(egui::Key::A, egui::Modifiers::COMMAND)]);
+                for c in ["3", "8", "0", "0"] {
+                    frame(vec![egui::Event::Text(c.into())]);
+                }
+                frame(vec![key(egui::Key::Enter)]);
+                frame(Vec::new());
+                (kelvin != 6500.0).then_some(kelvin)
+            });
+            results.push(typed);
+        }
+        assert_eq!(results, vec![Some(3800.0); 2]);
     }
 }
