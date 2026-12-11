@@ -1,0 +1,295 @@
+# Editor cheat sheet
+
+Everything the editor's panels, keys and dialogs can do, in one place. New to
+Ember? Start with the [Getting started](getting-started.md) tutorial (or
+**Help → Interactive Tutorial** in the editor) and come back here when you
+want the details. Every key below is the default: **Help → Keyboard
+Shortcuts** changes them.
+
+## The panels
+
+| Panel | What it is for |
+|-------|----------------|
+| **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another (hold the drag near the top or bottom edge to scroll). **Create → Folder** and **Entity → Move to New Folder** organise objects in folders that never move them; the lock icon on a row (shown on hover) stops the scene view picking that object and everything under it, handy for floors and walls you build around. Imported models and prefab instances start collapsed. |
+| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag (or Alt+left-drag, or Alt+middle-drag where the desktop takes Alt+left-drag; **File → Preferences → Orbit modifier** can make it Ctrl+Alt or Shift+Alt instead) orbits, the wheel zooms, **F** frames the selection. A click on part of an imported model, a prefab instance, a blockout piece or a **Ctrl+G** group selects the whole first; click again to select the part (the status bar says so; **File → Preferences → Click selects: Object** selects the part at once, as in Godot). Parts of plain parents and of hierarchy folders are picked directly, and locked objects (the lock icon on a hierarchy row) are never picked. The hierarchy scrolls to what you pick. |
+| **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. Click a number to type a new value. The link icon in front of **Scale** keeps the proportions (changing one axis scales all three; holding **Ctrl** does the same once). A card you fold stays folded on every object of that kind; rarely used options sit under **Advanced**. |
+| **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. |
+| **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. **Delete** moves a file into the project's trash (`.ember/trash`, emptied after a week): **Undo** puts it back. |
+| **Starter Content** (bottom, next to Assets) | Free models, materials, sounds and music that come with the editor (all CC0). Search or pick a category; sounds play from their tile. Drag a tile into the scene, onto an object or onto an inspector field, or double-click it: a model is placed in front of the camera, a material goes onto the selected objects, a sound plays. What you use is copied into your project (`assets/starter/…`) and exported with your game; **Add to project** only copies. A drag dropped on nothing copies nothing. |
+| **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line and see the whole message in the details pane below the list (hovering shows it too; **Wrap** shows every line in full). **Collapse** shows an error reported by many entities, or the same error at one script line with other values (`index 178`, `index 179`), once with a count; expand it to see (and select) the entities. A script that keeps failing the same way reports it at most every two seconds. |
+| **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. **Ctrl+Shift+H** (or the ⇄ button) replaces: the results preview every change, untick a file to leave it out, and the whole replacement is one **Undo**. |
+
+## Window layout
+
+The editor window opens maximized with the Hierarchy and the Inspector in
+full-height columns, sized for your screen (a 1366×768 laptop included).
+Drag any splitter or tab to rearrange the panels: the layout is kept per
+project. **View → Layout** switches to the **compact layout** (a bigger
+Scene view with every other panel in a column on the right) or back to the
+default, and **Save Layout As…** keeps your own arrangement under a name,
+listed in that menu in every project (**Delete Layout** removes one).
+Double-click any panel's tab, or press **Shift+Space** over
+the Scene view, to maximize it; a maximized Scene view floats a small
+inspector with the selection's position, rotation, scale and blockout
+parameters. While flying, the mouse wheel changes the fly speed, and flying
+slows down close to what you look at.
+
+## Building a level
+
+The **Place** strip under the Scene view (toolbar
+button, **B** places again) puts walls, walls with a door or window,
+platforms, ramps, stairs and lights where you click. Pieces face away from
+you, so stairs and ramps climb away from the camera; **.** (period) turns the
+next ones a quarter turn, and turning off **Face camera** on the strip makes
+them arrive world-aligned. A new piece goes to the end of the scene (or into
+the selected hierarchy folder, where the next pieces you stamp follow it)
+with a numbered name (`Wall (2)`), selected, and the Hierarchy scrolls to it;
+**F2** names it at once (in the maximized Scene view, right in the floating
+inspector). The Hierarchy's right-click **Create child** menu creates under
+an object.
+
+Ramps and stairs are set by their **Height** (the rise) and **Length** (the
+run), with the pivot on the low edge, so a 1 m ramp placed on a 1 m platform's
+edge meets its top. Doors are 2.3 m high and the default player is 1.8 m tall,
+so it walks through them and up the default ramps and stairs. Blockout pieces
+and plain walls are parametric (sizes in the inspector, not scale) and use a
+world-space grid material whose 1 m squares stay square however a piece is
+stretched; drag a piece's arrow handles to lengthen it from either end.
+
+While you move pieces, **snap to objects** (the box toolbar button, **Tools →
+Toggle Snap to Objects**) pulls the moving piece's faces, edges and centre
+onto its neighbours' within a few pixels: a cyan outline shows the contact
+("X touching"), and a yellow line measures the gap to the nearest piece
+("0.50 m to Platform"). Hold **V** and drag to move a piece by the corner
+under the cursor onto another piece's corner (blockout pieces included).
+With the **Resize** tool (**T**), drag a face to move just that side, or
+**Shift+drag** a face to extrude a new block from it; after either, type an
+exact size in the field at the bottom left and press **Enter**.
+
+**Tools → Scatter Props** (or the brush on the Place strip) paints prefabs
+onto surfaces: tick the prefabs, set the radius, density, size range, random
+rotation and alignment to the surface, and drag; **Shift+drag** erases.
+Each stroke is one **Undo**, and the props go into a "Scatter: …" folder.
+A **prefab variant** (right-click a prefab in Assets → **Create variant**,
+or **Variant…** on a prefab instance in the inspector) is a new prefab that
+inherits everything from its base: change the variant freely, and later
+edits of the base still reach it and its instances.
+
+**Alt+drag** a move, rotate or scale gizmo handle to duplicate the selection
+and drag the copies (Shift+drag does the same with the move tool). For exact moves press
+**G** (grab), **Shift+E** (rotate) or **Shift+R** (scale) over the Scene
+view, then **X**, **Y** or **Z** to lock an axis (twice for the object's own
+axis), type a number such as `2` or `-90`, and **Enter** (or a click) to
+confirm; **Escape** or a right-click cancels. Hold **Ctrl** to toggle
+snapping. Scaling never goes below 0.01, and a world-axis lock scales the
+object along that world axis even when it is turned. In a text field these
+Shift keys just type capitals. These keys can be changed like every other. **Edit → Arrange**
+lines up, distributes (also along Y), snaps pivots to the grid and sets
+objects' bottoms down on the surface below. **File → Preferences → Handle
+size** makes the gizmo and the blockout handles bigger. To try a jump you
+just built, right-click the spot in the Scene view and choose **Play from
+here** (or press **Ctrl+Shift+F5** with the mouse over it): the player
+starts there. **Play → Editor camera follows the player** keeps the Scene
+view on the player while you play.
+
+## The script editor
+
+In a script, **Ctrl+F** finds, **Ctrl+H** replaces and **Ctrl+W** closes the
+tab; typing `.` after a value lists what that value has (`len` on arrays,
+`get` on maps, the fields of your structs, …). In the suggestion list
+**Tab** always takes the highlighted entry; **Enter** takes it when you have
+typed the start of a longer name (`ret` → `return`) or picked it with the
+arrow keys, and is a plain new line when the word is already complete.
+A new line starts at the indentation of the one above (one step further
+after `{`); if you type your own indentation there (spaces or Tab) it
+replaces that, so code typed from the tutorial keeps its shape, and a `}`
+on such a line moves back a step. Pasted code keeps its indentation, moved
+as a block to where you paste it. **Tab** and **Shift+Tab** indent or
+outdent the selected lines. Code blocks in the documentation window have a
+**Copy** button, and Spark examples a **New script** button that puts the
+example in a new script and opens it.
+
+Prefer VS Code, Rider or another editor? **File → Preferences → External
+script editor** opens scripts there instead (double-click in Assets, console
+errors, the inspector's script button). Editors installed on your computer
+(VS Code, Zed, Sublime Text, Kate, Neovim in a terminal, …) are listed first.
+When that editor saves a script, Ember checks it and reports the result in
+the console; a tab of the same script with unsaved edits here asks which
+version to keep.
+
+**Problems in a script.** If you make a mistake, the code is underlined with
+a red wavy line and the problem is listed below the code; click it to jump
+there. Hover the underlined code to read the message. Misspell a name — say
+`self.positon` — and Spark suggests the one you meant ("did you mean
+`position`?"): click **Change to position** under the code to fix it. Yellow
+underlines are warnings: the script still runs, but something looks wrong,
+such as a hook named `on_fixed_updat` that the engine would never call. A
+variable that is never used is drawn faded; its problem line offers
+**Change to _name** (keep it, on purpose) or **Remove** (delete the
+statement, offered when that changes nothing else).
+
+## Debugging scripts
+
+To see what a script does while it runs, click a line number in the script
+editor (or press **F9** on a line): a red dot marks a breakpoint. Press
+**Play**; when the game reaches that line it stops, the line is highlighted
+and the **Debug** panel shows the call stack, the local variables and the
+script's variables. Hover a name in the paused script to see its value;
+click a long value in the Debug panel to read all of it. Step with **F10**
+(over), **F11** (into) and **Shift+F11** (out), continue with **F5**. A step
+past the end of a hook stops at the next line the game runs, and the Debug
+panel says where that is ("Now in camera.spk · on_update of Camera");
+stepping *out* of a hook simply continues. Right-click a line number for
+**Add Conditional Breakpoint…** (stop only when an expression such as
+`hp <= 0` is true, or only on some hits) and **Add Logpoint…** (write a
+message such as `hit by {other.name}, hp {hp}` to the console instead of
+stopping); the Breakpoints list edits them too. Add expressions such as `score`,
+`items[i].hp`, `hp < MAX_HP` or `other.name` to the watch list (expressions
+as you write them in the script: variables, constants, enum variants,
+operators and builtins that only read; calls that could change the game and
+array or struct literals are not evaluated), click a frame of the call stack to look at
+its caller, and use **Copy stack** to paste the stack into a bug report.
+A watch over a name the paused line cannot see (a local of another
+function) shows a grey "not in scope" rather than an error.
+Tick **Pause on errors** to stop at a script's runtime error instead of
+only logging it (it also stops right after a `target.send(...)` whose
+target is not set, which would otherwise only warn); errors in the console
+link to their line. An entity field (`export var target: entity`) that the
+script uses but that has no entity assigned shows a yellow "not set" note in
+the inspector.
+
+## Commands and shortcuts
+
+Every command is in the menus and in the command palette (**Ctrl+K**), which
+also finds files, entities and components to add to the selection. It knows
+the names other engines use: "profiler" or "fps" finds the statistics
+overlay, "outliner" the hierarchy, "build" the export, "toolbox" the Starter
+Content.
+**Help → Keyboard Shortcuts** lists all shortcuts and lets you change them:
+click a key to record a new one, **+** adds a second key, and a key that
+another command already uses asks before it moves. Presets make the editor
+feel like **Unity** (Ctrl+P plays), **Godot** (F5 plays, F8 stops) or
+**Unreal** (Alt+P plays, Ctrl+W duplicates, End drops to the floor); each
+preset keeps its own changes, so trying another one loses nothing. Your
+changes are saved with your preferences and every menu shows the keys you
+chose. Ctrl+C, Ctrl+X and Ctrl+V are the system clipboard keys and cannot be
+recorded (they run whatever is bound to them, Copy, Cut and Paste by
+default); the hierarchy's arrow keys, the scene view's held V (vertex snap)
+and S (drop onto a surface) and the script editor's Ctrl+Space and Ctrl+/ are
+fixed. A plain letter on **Pause Scripts (Break)** gets a warning: it works
+while the game has the keyboard, so the game would never see that key. The camera views (Alt+J/H/K, Alt+G), saved views (Ctrl+1..9, 1..9),
+the ruler (M), placing again (B) and the grid height (Page Up / Page Down)
+are scene commands like the others and can be changed the same way. The **Help** menu also opens the tutorial, the
+**Interactive Tutorial** (the guided tour; **Don't show again** on its first
+card turns it off, this menu brings it back) and the other guides in a
+documentation window inside the editor.
+
+## Which panel gets the keys
+
+The panel you last clicked owns the keyboard, and an undocked panel is no
+different. Scene commands — Select All, Delete, Duplicate, the W/E/R/T
+tools, F to frame, H to hide — work while the Scene view or the Hierarchy
+has it (or the mouse is over them), so a stray Ctrl+A after clicking next
+to an inspector field, or inside a window floating over the scene, cannot
+select the whole scene. When
+Select All did select everything, the inspector says so in a yellow banner,
+because an edit then changes every entity.
+
+While playing, click the Scene view to give the game the keyboard and mouse
+(that click only hands the input over: it does not reach the game or select
+anything); **Shift+Esc**, or a click on any other panel or a script tab,
+gives them back to the editor.
+
+## Saving and recovery
+
+* **Ctrl+S** saves the scene (and, in a script tab, the script). The editor
+  asks before closing if you have unsaved changes. The dot after the scene
+  name means unsaved changes; undoing back to the saved state clears it.
+* If the scene changes on disk while you have unsaved changes (another
+  program, a teammate, a version-control update), a banner offers
+  **Reload from disk** (Undo brings your version back, and a banner then
+  reminds you that saving replaces the version on disk), **Keep mine** or
+  **Compare…**. Saving over a newer file always asks first, and so does
+  **Save Scene As…** onto a file that exists. A script tab works the same
+  way: saving a script changed elsewhere since you opened it shows **Reload
+  from disk** / **Keep my version** in the tab (keeping yours, the next save
+  replaces the file).
+* Unsaved work (scene, prefab, script tabs) is copied every 30 seconds to
+  the project's `.ember/recovery` folder, never over your files. If the
+  editor crashes, the next start offers to **Restore** it; **File → Recover
+  Unsaved Work…** offers it again later.
+* A prefab moved or deleted outside the editor marks its instances with a
+  warning icon in the hierarchy; the inspector offers **Relink…** (files
+  with the same name are listed first) and **Unpack**.
+
+## Exporting in detail
+
+**File → Export Game…** builds a standalone game that runs without the
+editor: an executable plus a `.pak` file with your assets (on macOS, one
+`.app` bundle). Each system gets its own output folder next to the project,
+`<project>-build/linux`, `<project>-build/windows`, …, so exports for
+different systems never mix. **File → Project Settings** sets the game's
+name, its version and what Escape does in the exported game.
+
+Every target needs an `ember-player` built for that system. Editors
+downloaded as a package (built with `tools/build_dist.py`; the Windows
+package is cross-built on Linux with `--os windows`) bring players
+for Linux and Windows in their `players/` folder, and the dialog finds them
+automatically: choose a target and click **Export** — no Rust toolchain
+needed. The dialog shows the player it will ship, what kind of build it is
+and how big the game will be, or what is missing in plain words; the
+commands for people who build Ember from source are under **Details for
+developers**:
+
+| Target | Player |
+|--------|--------|
+| Any target the editor package includes | Found in `players/<target>/` next to the editor. |
+| The system the editor runs on, from the Ember sources | Found in cargo's target folder (`cargo build --profile dist -p ember-runtime --bin ember-player` builds it). |
+| Windows, from Linux or macOS, from the Ember sources | Cross-compiled: `rustup target add x86_64-pc-windows-gnu`, install MinGW-w64 (`sudo apt install gcc-mingw-w64-x86-64`, `brew install mingw-w64`, …), then `cargo build --profile dist -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu`. The dialog finds the result and can copy the command for you. |
+| macOS, from another system | Needs Apple's SDK, so build `ember-player` on a Mac and choose it in the **Player** field. |
+| Any target | A prebuilt `ember-player` for that system, chosen in the **Player** field. The editor remembers it per target and refuses a player built for another system. |
+
+**Game size.** A release player (cargo's `dist` profile: whole-program
+optimisation, no debug information; function names are kept so crash
+reports are readable) is about 40 MB (16 MB zipped); a debug build
+of the same player is about 233 MB and much slower. Every player records
+how it was built, and the dialog (like `ember-editor export` and the
+`export.game` RPC) warns before shipping a debug player, says how big it
+is and where to get a release one. It also records which engine sources it
+was built from: when several players are around, the one built from the
+same sources as the editor wins, and a stale one (say, an old
+`target/release` build) gets a warning.
+
+When the export is done the dialog shows where the game is, its size and
+anything left to do, with **Open Folder** and, for the system the editor
+runs on, **Play**. **Create .zip** packs the game and its `.pak` (or the
+macOS app) into `<game>-<system>.zip` next to the system's folder (for
+example `my_game-build/my-game-windows.zip`; inside the folder when you
+typed another one), with the executable permission Linux and macOS need
+recorded inside, whichever system you export on. The zip is made in the
+background: you can close the result page meanwhile, the status bar says
+when it is done, and exporting into the same folder waits until then. From
+the command line:
+`ember-editor export --project my_game --out dist/my_game --target windows --zip`.
+
+**Native scripts.** An export also compiles your scripts to native code
+with a C compiler (any `cc`, `clang` or `gcc` for your own system; MinGW-w64
+to export for Windows from Linux or macOS). The library ships next to the
+game and makes script-heavy games faster from the first frame. If no
+compiler is found, the export still works, the scripts run as they do in
+the editor, and the export notes say what to install. See
+[spark/aot.md](spark/aot.md).
+
+**Escape in your game.** Exported games pause on Escape with a small
+Resume / Quit menu, so players can always leave, unless your scripts use
+Escape themselves (for example `input.key_pressed("escape")` for your own
+pause menu); then Escape is yours. The export result says which it is and
+why (for example "left to the game because scripts/pause.spk line 12 calls
+`input.key_pressed("escape")`"). Only literal key names are detected: if
+your script builds the name at run time, decide yourself in **File →
+Project Settings**: untick **Escape opens the pause menu** (Escape always
+goes to your scripts; `player: (escape_menu: Off)` in `ember.project.ron`)
+or tick **Even when my scripts use Escape** (`player: (escape_menu:
+Always)`). A click on **Quit game** quits at once; with the keyboard it
+takes two steps (select **Quit game** with the arrow keys or Tab, then press
+Enter), so a stray key never ends the game.

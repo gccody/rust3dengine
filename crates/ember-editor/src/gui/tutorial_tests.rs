@@ -564,3 +564,188 @@ fn an_untagged_player_is_named_by_the_checks_and_the_hazard_hints_once() {
         hints[0]
     );
 }
+
+/// Puts `id` at `at`, keeping the scale its preset gave it.
+fn place(core: &mut EditorCore, id: EntityId, at: Vec3) {
+    core.edit("Move", |w, _| {
+        w.get_mut::<Transform>(id).unwrap().translation = at;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Creates a Create menu preset and places it, as "set its **Position** to …" in the
+/// obby track. The position must be written in the tutorial exactly so.
+fn obby_piece(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    doc: &str,
+    preset: &str,
+    at: [f32; 3],
+) -> EntityId {
+    let typed = format!("`{}`, `{}`, `{}`", at[0], at[1], at[2]);
+    assert!(
+        doc.contains(&typed),
+        "the obby track no longer puts a {preset} at {typed}: update this test"
+    );
+    create_preset(core, ui, preset, None);
+    let id = core.selection.primary().unwrap();
+    place(core, id, Vec3::from(at));
+    id
+}
+
+/// Moves an entity of the running game, as a script setting `position` would.
+fn teleport(core: &mut EditorCore, name: &str, to: Vec3) {
+    let w = game(core);
+    let id = w.find_by_name(name).unwrap();
+    w.get_mut::<Transform>(id).unwrap().translation = to;
+}
+
+fn export_of(core: &EditorCore, name: &str, field: &str) -> Value {
+    let sim = &core.play.as_ref().unwrap().sim;
+    let id = sim.state.world.find_by_name(name).unwrap();
+    sim.state.script_export(id, field).unwrap()
+}
+
+/// Steps until the spawn point counted `n` respawns (at most five seconds).
+fn until_respawns(core: &mut EditorCore, n: i64) {
+    for _ in 0..300 {
+        if export_of(core, "Spawn Point", "respawns") == Value::Int(n) {
+            return;
+        }
+        core.step(1, DT).unwrap();
+    }
+    panic!(
+        "still {:?} respawns, wanted {n}",
+        export_of(core, "Spawn Point", "respawns")
+    );
+}
+
+#[test]
+fn the_first_obby_is_built_from_gameplay_pieces_and_plays() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    let mut ui = UiState::default();
+    let doc = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/getting-started.md"),
+    )
+    .unwrap();
+    let doc = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+    let doc = &doc[doc.find("## Your first obby").unwrap()..];
+
+    // The start: no floor, a spawn pad, the player and its camera.
+    for name in ["Floor", "Cube"] {
+        let id = core.world.find_by_name(name).unwrap();
+        core.delete_entity(id).unwrap();
+    }
+    obby_piece(&mut core, &mut ui, doc, "Spawn Point", [0.0, 0.0, 0.0]);
+    let player = make_player(&mut core, &mut ui, PlayerKind::Capsule);
+    let id = core.world.find_by_name(player).unwrap();
+    assert!(doc.contains("**Position** to `0`, `1`, `0`, on the pad"));
+    place(&mut core, id, Vec3::new(0.0, 1.0, 0.0));
+    let camera = core.world.find_by_name("Main Camera").unwrap();
+    attach_suggested(&mut core, &mut ui, camera, "Follow camera");
+
+    // The course.
+    obby_piece(&mut core, &mut ui, doc, "Platform", [0.0, -0.25, -4.0]);
+    obby_piece(&mut core, &mut ui, doc, "Platform", [0.0, 0.75, -9.0]);
+    obby_piece(&mut core, &mut ui, doc, "Checkpoint", [0.0, 1.0, -9.0]);
+    obby_piece(
+        &mut core,
+        &mut ui,
+        doc,
+        "Moving Platform",
+        [0.0, 0.75, -17.5],
+    );
+    obby_piece(&mut core, &mut ui, doc, "Platform", [0.0, 0.75, -21.5]);
+    let kill = obby_piece(&mut core, &mut ui, doc, "Kill Zone", [0.0, 1.15, -20.5]);
+    assert!(doc.contains("**Scale** `4`, `0.3`, `1`"));
+    core.edit("Scale", |w, _| {
+        w.get_mut::<Transform>(kill).unwrap().scale = Vec3::new(4.0, 0.3, 1.0);
+        Ok(())
+    })
+    .unwrap();
+    obby_piece(&mut core, &mut ui, doc, "Goal", [0.0, 1.0, -23.0]);
+
+    // Coins and rules.
+    let coins = [
+        [0.0, 1.0, -4.0],
+        [1.2, 2.0, -9.0],
+        [0.0, 2.5, -15.0],
+        [-1.2, 2.0, -22.5],
+    ];
+    for at in coins {
+        obby_piece(&mut core, &mut ui, doc, "Coin", at);
+    }
+    create_preset(&mut core, &mut ui, "Game Rules + HUD", None);
+    assert_eq!(
+        core.world.name(core.selection.primary().unwrap()),
+        "Game Rules"
+    );
+
+    // Nothing for the checks to complain about: triggers reach the player, and the only
+    // body a script moves is Kinematic.
+    assert!(
+        core.trigger_problems().is_empty(),
+        "{:?}",
+        core.trigger_problems()
+    );
+    assert!(core.static_movers().is_empty());
+
+    core.start_play().unwrap();
+    core.step(30, DT).unwrap();
+    // The player stands on the pad.
+    let at = position(&mut core, player);
+    assert!(at.x.abs() < 0.3 && at.z.abs() < 0.3 && at.y > 0.0, "{at}");
+    let score = text(&mut core, "Score Text").0;
+    assert!(score.contains("Coins 0 / 4"), "{score}");
+    // The moving platform moves.
+    let platform_start = position(&mut core, "Moving Platform");
+    core.step(60, DT).unwrap();
+    assert!(
+        (position(&mut core, "Moving Platform") - platform_start).length() > 0.5,
+        "the moving platform stays put"
+    );
+
+    // Falling off brings the player back to the pad.
+    teleport(&mut core, player, Vec3::new(10.0, 0.0, 10.0));
+    until_respawns(&mut core, 1);
+    let at = position(&mut core, player);
+    assert!(at.x.abs() < 0.3 && at.z.abs() < 0.3, "back at {at}");
+
+    // After the checkpoint, falling brings it back there…
+    teleport(&mut core, player, Vec3::new(0.0, 2.0, -9.0));
+    core.step(20, DT).unwrap();
+    assert_eq!(export_of(&core, "Checkpoint", "reached"), Value::Bool(true));
+    teleport(&mut core, player, Vec3::new(10.0, 0.0, 10.0));
+    until_respawns(&mut core, 2);
+    let at = position(&mut core, player);
+    assert!((at.z + 9.0).abs() < 0.5, "back at {at}");
+    // …and so does the kill zone.
+    teleport(&mut core, player, Vec3::new(0.0, 1.8, -20.5));
+    until_respawns(&mut core, 3);
+    let at = position(&mut core, player);
+    assert!((at.z + 9.0).abs() < 0.5, "back at {at}");
+
+    // Every coin counts; the goal wins.
+    for at in coins {
+        // From the left, clear of the goal next to the last coin.
+        teleport(&mut core, player, Vec3::from(at) - Vec3::new(0.5, 0.3, 0.0));
+        core.step(10, DT).unwrap();
+    }
+    let score = text(&mut core, "Score Text").0;
+    assert!(score.contains("Coins 4 / 4"), "{score}");
+    assert_eq!(export_of(&core, "Game Rules", "won"), Value::Bool(false));
+    teleport(&mut core, player, Vec3::new(0.0, 2.0, -23.0));
+    core.step(20, DT).unwrap();
+    assert_eq!(export_of(&core, "Game Rules", "won"), Value::Bool(true));
+    let (message, shown) = text(&mut core, "Message Text");
+    assert!(shown && message.contains("win"), "{message:?}");
+    let errors: Vec<_> = core
+        .log
+        .entries()
+        .filter(|e| e.level == ember_runtime::LogLevel::Error)
+        .map(|e| e.message.clone())
+        .collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+}

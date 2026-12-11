@@ -1,0 +1,91 @@
+// Goal: the finish line. Touching it wins the level. Make its collider a
+// trigger (Is trigger) so the player runs through it.
+// With `need_all_coins` on, it only counts once every coin is collected
+// (coins are entities tagged `coin_tag`; the Collectible template tags its
+// entity "coin"), and until then it says how many are left.
+// With Game rules in the level (an entity tagged "game_rules"), the goal
+// tells them (they show the message, stop the game and restart it).
+// Without them, the goal shows "You win!" itself and R restarts.
+export var target_tag: str = "player"
+export var need_all_coins: bool = false
+export var coin_tag: str = "coin"
+// The key that restarts the level after winning (without Game rules).
+export var restart_key: str = "R"
+// Set when the player reached the goal (other scripts can read it).
+export var reached: bool = false
+
+// The tag of the Game rules (the Game rules template adds it).
+const RULES_TAG = "game_rules"
+
+// A short message on screen ("Collect all the coins first") and how long
+// it stays.
+var note = ""
+var note_for = 0.0
+// The goal shows "You win!" itself (there are no Game rules).
+var show_win = false
+// Set once the console was told about a missing player tag.
+var hinted = false
+
+fn on_collision(other: entity) {
+    if not other.has_tag(target_tag) {
+        hint(other)
+        return
+    }
+    if reached {
+        return
+    }
+    if need_all_coins {
+        let left = world.find_all(coin_tag).len()
+        if left > 0 {
+            note = f"Collect all the coins first ({left} left)"
+            note_for = 2.0
+            print(note)
+            return
+        }
+    }
+    reached = true
+    print("You win!")
+    let rules = world.find_tagged(RULES_TAG)
+    if rules.valid() {
+        rules.set_bool("won", true)
+    } else {
+        show_win = true
+    }
+}
+
+fn on_update(dt: float) {
+    let size = ui.screen_size()
+    let middle = size.x * 0.5
+    if note_for > 0.0 {
+        note_for -= dt
+        ui.text_centered(note, vec2(middle, size.y * 0.2), 32.0, vec3(1, 0.85, 0.3))
+    }
+    if show_win {
+        ui.text_centered("You win!", vec2(middle, size.y * 0.3), 64.0, vec3(1, 0.85, 0.3))
+        ui.text_centered("Press " + restart_key + " to play again", vec2(middle, size.y * 0.3 + 80.0), 28.0, vec3(1, 1, 1))
+        if input.key_pressed(restart_key) {
+            restart()
+        }
+    }
+}
+
+// Loads the running level again, from the start.
+fn restart() {
+    let level = scene.current()
+    if level == "" {
+        print("Goal: this scene was never saved, so it cannot be restarted. Save it (Ctrl+S) first.")
+        show_win = false
+        return
+    }
+    scene.load(level)
+}
+
+// Says once why touching the goal does nothing when nothing in the game
+// carries `target_tag` (an untagged player, or a typo in Target Tag).
+fn hint(other: entity) {
+    if hinted or world.find_tagged(target_tag).valid() {
+        return
+    }
+    hinted = true
+    print(other.name + " touched the goal, but nothing is tagged \"" + target_tag + "\", so nothing happens: select the player and add the tag (+ add tag in the inspector), or change Target Tag.")
+}

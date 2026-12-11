@@ -16,4 +16,5 @@ pub mod rpc;
 pub mod script_templates;
 pub mod selection;
 pub mod snapping;
+pub mod starter_content;
 pub mod templates;

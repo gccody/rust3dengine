@@ -1,0 +1,55 @@
+// Kill zone: touching it sends the player back to the last checkpoint, like
+// a kill brick, deadly lava or the void under an obby. Use it as a trigger
+// (tick Is trigger: a big invisible box under the level) or as a solid
+// object the player walks on (a glowing red floor).
+// The Spawn point does the respawning (Create > Gameplay > Spawn Point).
+// Without one, touching the zone restarts the whole level instead.
+// (The Hazard template only hurts; this one is instant.)
+export var target_tag: str = "player"
+
+// The tag of the Spawn point (the Spawn point template adds it).
+const SPAWN_TAG = "spawn_point"
+
+// Set once the console was told about a missing player tag or spawn point.
+var hinted = false
+var told_restart = false
+
+fn on_collision(other: entity) {
+    if not other.has_tag(target_tag) {
+        hint(other)
+        return
+    }
+    let spawn = world.find_tagged(SPAWN_TAG)
+    if spawn.valid() {
+        // The spawn point moves the player back at its next update.
+        spawn.set_bool("respawn_now", true)
+        return
+    }
+    if not told_restart {
+        told_restart = true
+        print("Kill zone: there is no Spawn point, so the level restarts. Add one (Create > Gameplay > Spawn Point) to send the player back to the last checkpoint instead.")
+    }
+    restart()
+}
+
+// Loads the running level again, from the start.
+fn restart() {
+    let level = scene.current()
+    if level == "" {
+        print("Kill zone: this scene was never saved, so it cannot be restarted. Save it (Ctrl+S) first.")
+        return
+    }
+    // A paused game (a "game over" screen) must run again after the restart.
+    time.set_scale(1.0)
+    scene.load(level)
+}
+
+// Says once why touching the kill zone does nothing when nothing in the game
+// carries `target_tag` (an untagged player, or a typo in Target Tag).
+fn hint(other: entity) {
+    if hinted or world.find_tagged(target_tag).valid() {
+        return
+    }
+    hinted = true
+    print(other.name + " touched a kill zone, but nothing is tagged \"" + target_tag + "\", so nothing happens: select the player and add the tag (+ add tag in the inspector), or change Target Tag.")
+}

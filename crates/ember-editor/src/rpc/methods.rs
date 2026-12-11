@@ -228,6 +228,16 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Merge a partial SceneSettings object (gravity, environment...); unsupported values (MSAA 3, 5 cascades, non-finite numbers) are refused.",
     },
     MethodDoc {
+        name: "project.settings",
+        params: "",
+        doc: "The settings of File > Project Settings: {name, version, escape_menu} (escape_menu: \"Auto\" (the built-in pause menu unless the game uses Escape), \"Always\" or \"Off\").",
+    },
+    MethodDoc {
+        name: "project.set_settings",
+        params: "name?: string, version?: string, escape_menu?: string",
+        doc: "Change project settings (omitted ones are kept) and save ember.project.ron. The name must not be empty; names and versions are at most 120 characters. Returns the settings and {changed}.",
+    },
+    MethodDoc {
         name: "physics.layers",
         params: "",
         doc: "The project's named collision layers: {layers: [name], bits: {name: bit}}.",
@@ -500,7 +510,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "ui.create",
         params: "preset: string, parent?: int",
-        doc: "Create a UI element from a preset (canvas, world_canvas, panel, text, image, button, toggle, slider, text_field, dropdown, scroll_view, vertical_layout, horizontal_layout, grid_layout). Non-canvas presets go under `parent` if it is a canvas or UI element, else under the first screen canvas (created if missing). Undoable. Returns {id}.",
+        doc: "Create a UI element from a preset (canvas, world_canvas, panel, text, hud_text (a big outlined score text in the top-left corner), image, button, toggle, slider, text_field, dropdown, scroll_view, vertical_layout, horizontal_layout, grid_layout). Non-canvas presets go under `parent` if it is a canvas or UI element, else under the first screen canvas (created if missing). Undoable. Returns {id}.",
     },
     MethodDoc {
         name: "ui.layout",
@@ -1209,6 +1219,36 @@ pub fn dispatch(
             })
             .map_err(from_editor)?;
             serde_json::to_value(&settings).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "project.settings" => Ok(core.project_settings().to_json()),
+        "project.set_settings" => {
+            let mut settings = core.project_settings();
+            let text = |name: &str| -> Result<Option<String>, RpcError> {
+                match param(p, name) {
+                    None => Ok(None),
+                    Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| {
+                        RpcError::invalid_params(format!("`{name}` must be a string"))
+                    }),
+                }
+            };
+            if let Some(name) = text("name")? {
+                settings.name = name;
+            }
+            if let Some(version) = text("version")? {
+                settings.version = version;
+            }
+            if let Some(m) = text("escape_menu")? {
+                settings.escape_menu = crate::core::project_settings::parse_escape_menu(&m)
+                    .ok_or_else(|| {
+                        RpcError::invalid_params(
+                            "`escape_menu` must be \"Auto\", \"Always\" or \"Off\"",
+                        )
+                    })?;
+            }
+            let changed = core.set_project_settings(settings).map_err(from_editor)?;
+            let mut out = core.project_settings().to_json();
+            out["changed"] = json!(changed);
+            Ok(out)
         }
         "physics.layers" => Ok(layers_json(core.collision_layers())),
         "physics.set_layers" => {

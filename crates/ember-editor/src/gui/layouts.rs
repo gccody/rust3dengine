@@ -116,7 +116,7 @@ pub fn default_layout_for(screen: Vec2) -> DockState<Tab> {
     let _ = tree.split_below(
         centre,
         1.0 - bottom / dock_height,
-        vec![Tab::Assets, Tab::Console],
+        vec![Tab::Assets, Tab::Library, Tab::Console],
     );
     dock
 }
@@ -135,7 +135,11 @@ pub fn compact_layout() -> DockState<Tab> {
         COMPACT_SCENE_SHARE,
         vec![Tab::Inspector, Tab::World],
     );
-    let _ = tree.split_above(right, 0.38, vec![Tab::Hierarchy, Tab::Assets, Tab::Console]);
+    let _ = tree.split_above(
+        right,
+        0.38,
+        vec![Tab::Hierarchy, Tab::Assets, Tab::Library, Tab::Console],
+    );
     dock
 }
 
@@ -397,6 +401,7 @@ mod tests {
             Tab::Inspector,
             Tab::World,
             Tab::Assets,
+            Tab::Library,
             Tab::Console,
         ] {
             assert!(dock.iter_all_tabs().any(|(_, x)| *x == t), "{t:?}");

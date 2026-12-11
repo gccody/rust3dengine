@@ -231,6 +231,20 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Where the plain-language part of a player warning ends and the technical part
+/// (commands, build tools) begins; the editor shows the second part behind a "Details
+/// for developers" expander ([`split_details`]).
+pub const DEVELOPER_DETAILS: &str = "\n\nFor developers: ";
+
+/// A warning's plain-language part and its technical details, if any
+/// ([`DEVELOPER_DETAILS`]).
+pub fn split_details(warning: &str) -> (&str, Option<&str>) {
+    match warning.split_once(DEVELOPER_DETAILS) {
+        Some((plain, details)) => (plain, Some(details)),
+        None => (warning, None),
+    }
+}
+
 /// Plain-language warnings about shipping the player at `path` (built as
 /// `build` says, `size` bytes): a debug build, debug info, an unusually
 /// large file, a player from another engine version than `editor`, or one
@@ -249,20 +263,23 @@ pub fn player_warnings(
 ) -> Vec<String> {
     let mut out = Vec::new();
     let mb = format_size(size);
-    let fix = "Ship a release player: editors from `tools/build_dist.py` include one for every target in their `players/` folder, or build one with `cargo build --profile dist -p ember-runtime --bin ember-player`.";
+    let fix = format!(
+        "{DEVELOPER_DETAILS}Ship a release player: editors packaged with `tools/build_dist.py` include one for every target in their `players/` folder, or build one with `cargo build --profile dist -p ember-runtime --bin ember-player`."
+    );
+    let works = "Your game works, but it is many times bigger than it needs to be and runs slower. The official Ember download comes with fast release players, so you only see this in an editor built from source code. You can still export to try your game.";
     match build {
         Some(b) if b.is_debug() => out.push(format!(
-            "This player is a debug build ({mb}): unoptimised and full of debug information, so the game is many times larger than it needs to be and runs much slower. {fix}"
+            "This player is a debug build ({mb}), the kind made while developing Ember itself. {works}{fix}"
         )),
         Some(b) if b.debuginfo && size > LARGE_PLAYER_BYTES => out.push(format!(
-            "This player was built with debug information ({mb}, {} profile), which players do not need. {fix}",
+            "This player was built with debug information ({mb}, {} profile), which games do not need: it is much bigger than it should be. The official Ember download comes with small release players.{fix}",
             b.profile
         )),
         None if cargo_debug_dir => out.push(format!(
-            "This player comes from cargo's debug folder ({mb}): a debug build, many times larger and much slower than a release build. {fix}"
+            "This player comes from cargo's debug folder ({mb}): a debug build. {works}{fix}"
         )),
         None if size > LARGE_PLAYER_BYTES => out.push(format!(
-            "This player is unusually large ({mb}); it probably carries debug information. {fix}"
+            "This player is unusually large ({mb}); it probably carries debug information, which games do not need.{fix}"
         )),
         _ => {}
     }
@@ -440,6 +457,13 @@ mod tests {
         assert_eq!(w.len(), 1);
         assert!(w[0].contains("debug build (243 MB)"), "{w:?}");
         assert!(w[0].contains("players/"), "{w:?}");
+        // The plain part speaks to someone who downloaded the editor; the commands are
+        // developer details.
+        let (plain, details) = split_details(&w[0]);
+        assert!(!plain.contains("cargo") && !plain.contains('`'), "{plain}");
+        assert!(plain.contains("official Ember download"), "{plain}");
+        assert!(details.is_some_and(|d| d.contains("cargo build")));
+        assert_eq!(split_details("plain"), ("plain", None));
 
         let fat_release = BuildInfo {
             debuginfo: true,

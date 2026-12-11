@@ -155,6 +155,8 @@ pub struct GameState {
     pub(crate) send_warned: BTreeSet<(String, u32, u32, u64)>,
     /// The queue overflowed since the last delivery (warned once).
     pub(crate) message_queue_overflowed: bool,
+    /// Static bodies scripts move (warned once each, see [`MovedStatics`]).
+    pub(crate) moved_statics: MovedStatics,
     /// Parameter declarations of the custom shaders scripts set parameters of.
     pub(crate) shader_infos: crate::material_shaders::InfoCache,
 }
@@ -232,6 +234,7 @@ impl GameState {
             message_warned: BTreeSet::new(),
             send_warned: BTreeSet::new(),
             message_queue_overflowed: false,
+            moved_statics: MovedStatics::default(),
             shader_infos: crate::material_shaders::InfoCache::default(),
         }
     }
@@ -481,5 +484,66 @@ impl GameState {
                 )),
             },
         }
+    }
+}
+
+/// Warns once per entity when a script moves a Static rigid body step after
+/// step (a moving platform left Static): physics teleports such a body
+/// instead of moving it, so it carries nothing standing on it and the game
+/// just looks broken. A single move (putting a static object somewhere once)
+/// is fine and says nothing.
+#[derive(Debug, Default)]
+pub(crate) struct MovedStatics {
+    /// Moved in the previous fixed step.
+    last: BTreeSet<EntityId>,
+    /// Already warned about.
+    warned: BTreeSet<EntityId>,
+}
+
+impl MovedStatics {
+    /// Nothing moved in the previous step (a step without moves has nothing to do).
+    pub(crate) fn is_idle(&self) -> bool {
+        self.last.is_empty()
+    }
+
+    /// Notes the static bodies moved in this fixed step; returns those moved in the
+    /// previous step too that were not warned about yet (now marked warned).
+    pub(crate) fn step(&mut self, moved: Vec<EntityId>) -> Vec<EntityId> {
+        let moved: BTreeSet<EntityId> = moved.into_iter().collect();
+        let warn: Vec<EntityId> = moved
+            .iter()
+            .copied()
+            .filter(|id| self.last.contains(id) && self.warned.insert(*id))
+            .collect();
+        self.last = moved;
+        warn
+    }
+}
+
+/// The console warning for a Static body named `name` that a script moves.
+pub(crate) fn moved_static_message(name: &str) -> String {
+    format!(
+        "\"{name}\" has a Static rigid body, but a script moves it every step. Static objects \
+         are meant to stay put: moved by a script they jump from place to place, so they don't \
+         carry the player or push things. Set its Rigid Body type to Kinematic (the inspector \
+         offers a one-click fix)."
+    )
+}
+
+#[cfg(test)]
+mod moved_statics_tests {
+    use super::*;
+
+    #[test]
+    fn warns_once_when_moved_in_consecutive_steps() {
+        let (a, b) = (EntityId(1), EntityId(2));
+        let mut m = MovedStatics::default();
+        assert!(m.step(vec![a]).is_empty(), "one move is fine");
+        assert!(m.step(vec![]).is_empty());
+        assert!(m.is_idle());
+        assert!(m.step(vec![a, b]).is_empty());
+        assert_eq!(m.step(vec![a, a, b]), [a, b], "moved two steps in a row");
+        assert!(m.step(vec![a, b]).is_empty(), "once each");
+        assert!(moved_static_message("Mover").contains("\"Mover\" has a Static rigid body"));
     }
 }

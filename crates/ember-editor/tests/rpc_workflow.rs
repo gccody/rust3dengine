@@ -3537,6 +3537,63 @@ fn agent_adds_effects_dresses_the_player_and_fixes_a_trigger_nobody_touches() {
             let err = c.call("script.attach", bad).unwrap().unwrap_err();
             assert_eq!(err.code, codes::INVALID_PARAMS);
         }
+        // A platform on a Static body with a script that moves it: reported, then fixed.
+        let slab = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Slab", "components": {
+                "rigid_body": {"body_type": "Fixed"}, "collider": {}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/slide.spk",
+                   "source": "fn on_update(dt: float) { self.position.x += dt }\n"}),
+        );
+        let r = call(
+            &mut c,
+            "script.attach",
+            json!({"id": slab, "path": "scripts/slide.spk"}),
+        );
+        assert_eq!(r["body_type"], Value::Null, "not a template: left alone");
+        let movers = call(&mut c, "physics.static_movers", json!({}));
+        assert_eq!(movers.as_array().unwrap().len(), 1, "{movers}");
+        assert_eq!(movers[0]["id"], json!(slab));
+        assert_eq!(movers[0]["body"], "fixed");
+        let r = call(&mut c, "physics.make_kinematic", json!({"id": slab}));
+        assert_eq!(r["changed"], true);
+        assert_eq!(call(&mut c, "physics.static_movers", json!({})), json!([]));
+        assert_eq!(
+            call(&mut c, "physics.make_kinematic", json!({"id": slab}))["changed"],
+            false
+        );
+        // The Moving platform template sets the body itself.
+        let lift = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Lift", "components": {
+                "rigid_body": {"body_type": "Fixed"}, "collider": {}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/lift.spk",
+                   "source": include_str!("../templates/scripts/moving_platform.spk")}),
+        );
+        let r = call(
+            &mut c,
+            "script.attach",
+            json!({"id": lift, "path": "scripts/lift.spk"}),
+        );
+        assert_eq!(r["body_type"], "kinematic_position");
+        // Leave the scene as it was for the rest of the scenario.
+        for _ in 0..5 {
+            call(&mut c, "history.undo", json!({}));
+        }
         // Now a tagged moving body could wear a model too; an untagged one cannot.
         let crate_ = call(
             &mut c,

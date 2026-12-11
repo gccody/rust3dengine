@@ -1,0 +1,566 @@
+//! **Create → Gameplay**: the pieces every first game is made of, ready to play.
+//!
+//! A beginner building an obby or a coin hunt needs a spawn point, checkpoints, kill
+//! bricks, a finish line, coins, a moving platform, an enemy and the rules that tie them
+//! together (score, timer, win and lose, restart). Each one is a primitive shape with the
+//! right physics (a solid pad, a trigger that reaches up so a walking character touches
+//! it, a kinematic platform) and the script template that plays it already attached —
+//! the template is written to `scripts/<name>.spk` the first time (an existing file of
+//! that name is kept, edited or not), so the user opens and changes it like any script.
+//! Each object is created as one undo step; the templates find each other through the
+//! tags they add (`spawn_point`, `game_rules`, `coin`, see [`crate::script_templates`]).
+
+use ember_runtime::core::assets::AssetSource;
+use ember_runtime::core::glam::{Quat, Vec3, Vec4};
+use ember_runtime::core::ui::{UiHAlign, UiRect, UiText};
+use ember_runtime::core::{
+    BodyType, CharacterController, Collider, ColliderShape, EntityId, Material, MeshRenderer,
+    Primitive, RigidBody, Script, Tags, Transform, World,
+};
+
+use super::{EditorCore, EditorResult, invalid};
+use crate::script_templates;
+
+/// The objects of Create → Gameplay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameplayPreset {
+    /// Where the player starts and respawns: a solid pad with the Spawn point template.
+    SpawnPoint,
+    /// A pad that becomes the respawn point when the player walks over it.
+    Checkpoint,
+    /// A red slab that sends the player back to the last checkpoint.
+    KillZone,
+    /// The finish line: a trigger pad that wins the game.
+    Goal,
+    /// A spinning coin the player collects.
+    Coin,
+    /// A kinematic platform moving back and forth.
+    MovingPlatform,
+    /// A red capsule that chases the player and hurts on touch.
+    Enemy,
+    /// The rules (score, timer, win, lose, restart) and the HUD texts they fill.
+    GameRules,
+}
+
+impl GameplayPreset {
+    /// Every preset, in menu order.
+    pub const ALL: [GameplayPreset; 8] = [
+        GameplayPreset::SpawnPoint,
+        GameplayPreset::Checkpoint,
+        GameplayPreset::KillZone,
+        GameplayPreset::Goal,
+        GameplayPreset::Coin,
+        GameplayPreset::MovingPlatform,
+        GameplayPreset::Enemy,
+        GameplayPreset::GameRules,
+    ];
+
+    /// Menu label (also the new entity's name, except for the rules).
+    pub fn label(self) -> &'static str {
+        match self {
+            GameplayPreset::SpawnPoint => "Spawn Point",
+            GameplayPreset::Checkpoint => "Checkpoint",
+            GameplayPreset::KillZone => "Kill Zone",
+            GameplayPreset::Goal => "Goal",
+            GameplayPreset::Coin => "Coin",
+            GameplayPreset::MovingPlatform => "Moving Platform",
+            GameplayPreset::Enemy => "Enemy",
+            GameplayPreset::GameRules => "Game Rules + HUD",
+        }
+    }
+
+    /// snake_case name used over RPC.
+    pub fn name(self) -> &'static str {
+        match self {
+            GameplayPreset::SpawnPoint => "spawn_point",
+            GameplayPreset::Checkpoint => "checkpoint",
+            GameplayPreset::KillZone => "kill_zone",
+            GameplayPreset::Goal => "goal",
+            GameplayPreset::Coin => "coin",
+            GameplayPreset::MovingPlatform => "moving_platform",
+            GameplayPreset::Enemy => "enemy",
+            GameplayPreset::GameRules => "game_rules",
+        }
+    }
+
+    /// Parses [`GameplayPreset::name`] or the label (case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|p| p.name() == name || p.label().eq_ignore_ascii_case(name))
+    }
+
+    /// One line for the menu's tooltip.
+    pub fn description(self) -> &'static str {
+        match self {
+            GameplayPreset::SpawnPoint => {
+                "Where the player starts, and comes back to after falling or touching a kill zone (until a checkpoint is reached)."
+            }
+            GameplayPreset::Checkpoint => "Touching it makes it the place the player respawns at.",
+            GameplayPreset::KillZone => {
+                "Touching it sends the player back to the last checkpoint (a kill brick)."
+            }
+            GameplayPreset::Goal => "The finish line: touching it wins the game.",
+            GameplayPreset::Coin => "A spinning coin the player collects.",
+            GameplayPreset::MovingPlatform => {
+                "Moves back and forth and carries the player (a Kinematic body)."
+            }
+            GameplayPreset::Enemy => "Chases the player when it comes near and hurts on touch.",
+            GameplayPreset::GameRules => {
+                "Score, timer, win and lose messages and R to restart, with the HUD texts they fill."
+            }
+        }
+    }
+
+    /// The script template it carries and the file it is written to.
+    pub fn template(self) -> (&'static str, &'static str) {
+        match self {
+            GameplayPreset::SpawnPoint => ("Spawn point", "scripts/spawn_point.spk"),
+            GameplayPreset::Checkpoint => ("Checkpoint", "scripts/checkpoint.spk"),
+            GameplayPreset::KillZone => ("Kill zone", "scripts/kill_zone.spk"),
+            GameplayPreset::Goal => ("Goal", "scripts/goal.spk"),
+            GameplayPreset::Coin => ("Collectible", "scripts/coin.spk"),
+            GameplayPreset::MovingPlatform => ("Moving platform", "scripts/moving_platform.spk"),
+            GameplayPreset::Enemy => ("Enemy chaser", "scripts/enemy.spk"),
+            GameplayPreset::GameRules => ("Game rules", "scripts/game_rules.spk"),
+        }
+    }
+}
+
+fn err(e: impl ToString) -> super::EditorError {
+    invalid(e.to_string())
+}
+
+fn mesh(p: Primitive, rgb: Vec3, emissive: Vec3) -> MeshRenderer {
+    let mut m = Material::color(rgb);
+    m.emissive = emissive;
+    MeshRenderer::primitive(p, m)
+}
+
+fn fixed_body() -> RigidBody {
+    RigidBody {
+        body_type: BodyType::Fixed,
+        ..RigidBody::default()
+    }
+}
+
+/// A trigger box `size` wide and `height` tall standing on the entity's origin.
+fn standing_trigger(size: f32, height: f32) -> Collider {
+    Collider {
+        shape: ColliderShape::Box {
+            half_extents: Vec3::new(size * 0.5, height * 0.5, size * 0.5),
+        },
+        offset: Vec3::new(0.0, height * 0.5, 0.0),
+        is_sensor: true,
+        ..Collider::default()
+    }
+}
+
+/// A child of `parent` drawing a primitive at `at`, scaled by `scale`.
+fn visual(
+    w: &mut World,
+    parent: EntityId,
+    name: &str,
+    at: Transform,
+    mesh: MeshRenderer,
+) -> EditorResult<EntityId> {
+    let e = w.spawn_named(name);
+    w.insert(e, at).map_err(err)?;
+    w.insert(e, mesh).map_err(err)?;
+    w.set_parent(e, Some(parent)).map_err(err)?;
+    Ok(e)
+}
+
+/// A HUD text on `canvas` (see `UiPreset::HudText`), anchored at `anchor` with `pivot`.
+fn hud_text(
+    w: &mut World,
+    canvas: EntityId,
+    name: &str,
+    text: &str,
+    anchor: [f32; 2],
+    position: [f32; 2],
+    size: [f32; 2],
+    font: f32,
+    align: UiHAlign,
+) -> EditorResult<EntityId> {
+    use ember_runtime::core::glam::Vec2;
+    let e = w.spawn_named(name);
+    w.set_parent(e, Some(canvas)).map_err(err)?;
+    let anchor = Vec2::from(anchor);
+    w.insert(
+        e,
+        UiRect {
+            anchor_min: anchor,
+            anchor_max: anchor,
+            pivot: anchor,
+            position: Vec2::from(position),
+            size: Vec2::from(size),
+            ..UiRect::default()
+        },
+    )
+    .map_err(err)?;
+    w.insert(
+        e,
+        UiText {
+            text: text.into(),
+            size: font,
+            align,
+            valign: ember_runtime::core::ui::UiVAlign::Middle,
+            wrap: false,
+            outline_width: 4.0,
+            outline_color: Vec4::new(0.0, 0.0, 0.0, 0.9),
+            shadow_offset: Vec2::splat(3.0),
+            shadow_color: Vec4::new(0.0, 0.0, 0.0, 0.45),
+            ..UiText::default()
+        },
+    )
+    .map_err(err)?;
+    Ok(e)
+}
+
+impl EditorCore {
+    /// Creates a Create → Gameplay object standing at `at` (under `parent` when given,
+    /// keeping its world placement), writing its script template to its file first when
+    /// that file does not exist yet. The object is one undo step. Returns the new
+    /// entity (for [`GameplayPreset::GameRules`], the entity holding the rules).
+    ///
+    /// # Errors
+    /// An unknown parent, a non-finite position, or a script file that cannot be
+    /// written.
+    pub fn create_gameplay(
+        &mut self,
+        preset: GameplayPreset,
+        at: Vec3,
+        parent: Option<EntityId>,
+    ) -> EditorResult<EntityId> {
+        if !at.is_finite() {
+            return Err(invalid("the position must be finite"));
+        }
+        if let Some(p) = parent
+            && !self.active_world().contains(p)
+        {
+            return Err(invalid(format!("entity {p} does not exist")));
+        }
+        let (template_name, path) = preset.template();
+        let template = script_templates::SCRIPT_TEMPLATES
+            .iter()
+            .find(|t| t.name == template_name)
+            .ok_or_else(|| invalid(format!("no script template called {template_name}")))?;
+        if !self.assets.exists(path) {
+            self.write_script(path, template.source, true)?;
+        }
+        let tags: Vec<String> = template.tags.iter().map(|t| (*t).to_string()).collect();
+        let script = Script {
+            path: path.to_string(),
+            ..Script::default()
+        };
+        let label = preset.label();
+        self.edit(&format!("Create {label}"), move |w, _| {
+            let name = match preset {
+                GameplayPreset::GameRules => "Game Rules",
+                p => p.label(),
+            };
+            let id = w.spawn_named(name);
+            let mut t = Transform::from_translation(at);
+            match preset {
+                GameplayPreset::SpawnPoint => {
+                    // A solid blue pad, 2 m across, to stand on.
+                    t.translation.y += 0.05;
+                    t.scale = Vec3::new(2.0, 0.1, 2.0);
+                    w.insert(
+                        id,
+                        mesh(
+                            Primitive::Cylinder,
+                            Vec3::new(0.2, 0.55, 1.0),
+                            Vec3::new(0.05, 0.15, 0.4),
+                        ),
+                    )
+                    .map_err(err)?;
+                    w.insert(id, fixed_body()).map_err(err)?;
+                    w.insert(
+                        id,
+                        Collider {
+                            shape: ColliderShape::Cylinder {
+                                half_height: 0.5,
+                                radius: 0.5,
+                            },
+                            ..Collider::default()
+                        },
+                    )
+                    .map_err(err)?;
+                }
+                GameplayPreset::Checkpoint | GameplayPreset::Goal => {
+                    // An invisible trigger 2 m tall over a thin pad (its child), so a
+                    // character walking over the pad is inside it.
+                    w.insert(id, standing_trigger(2.0, 2.0)).map_err(err)?;
+                    let (rgb, glow) = if preset == GameplayPreset::Goal {
+                        (Vec3::new(0.3, 0.9, 0.35), Vec3::new(0.1, 0.5, 0.15))
+                    } else {
+                        (Vec3::new(1.0, 0.8, 0.2), Vec3::ZERO)
+                    };
+                    visual(
+                        w,
+                        id,
+                        "Pad",
+                        Transform::from_translation(Vec3::new(0.0, 0.05, 0.0))
+                            .with_scale(Vec3::new(2.0, 0.1, 2.0)),
+                        mesh(Primitive::Cylinder, rgb, glow),
+                    )?;
+                    // A pole marks it from afar.
+                    visual(
+                        w,
+                        id,
+                        "Pole",
+                        Transform::from_translation(Vec3::new(0.0, 1.0, -0.8))
+                            .with_scale(Vec3::new(0.08, 2.0, 0.08)),
+                        mesh(Primitive::Cylinder, Vec3::splat(0.85), Vec3::ZERO),
+                    )?;
+                    visual(
+                        w,
+                        id,
+                        "Flag",
+                        Transform::from_translation(Vec3::new(0.3, 1.75, -0.8))
+                            .with_scale(Vec3::new(0.6, 0.4, 0.04)),
+                        mesh(Primitive::Cube, rgb, glow),
+                    )?;
+                }
+                GameplayPreset::KillZone => {
+                    // A glowing red slab whose top stands 0.3 m off the ground, so a
+                    // character walking onto it touches it.
+                    t.translation.y += 0.15;
+                    t.scale = Vec3::new(4.0, 0.3, 4.0);
+                    w.insert(
+                        id,
+                        mesh(
+                            Primitive::Cube,
+                            Vec3::new(0.9, 0.12, 0.08),
+                            Vec3::new(1.2, 0.15, 0.05),
+                        ),
+                    )
+                    .map_err(err)?;
+                    w.insert(
+                        id,
+                        Collider {
+                            is_sensor: true,
+                            ..Collider::default()
+                        },
+                    )
+                    .map_err(err)?;
+                }
+                GameplayPreset::Coin => {
+                    // The entity spins around its up axis; the disc standing upright is
+                    // its child, so it turns like a coin.
+                    t.translation.y += 1.0;
+                    w.insert(
+                        id,
+                        Collider {
+                            shape: ColliderShape::Sphere { radius: 0.45 },
+                            is_sensor: true,
+                            ..Collider::default()
+                        },
+                    )
+                    .map_err(err)?;
+                    let mut gold = Material::color(Vec3::new(1.0, 0.78, 0.25));
+                    gold.metallic = 1.0;
+                    gold.roughness = 0.3;
+                    gold.emissive = Vec3::new(0.25, 0.17, 0.02);
+                    visual(
+                        w,
+                        id,
+                        "Disc",
+                        Transform::default()
+                            .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2))
+                            .with_scale(Vec3::new(0.6, 0.08, 0.6)),
+                        MeshRenderer::primitive(Primitive::Cylinder, gold),
+                    )?;
+                }
+                GameplayPreset::MovingPlatform => {
+                    t.translation.y += 0.25;
+                    t.scale = Vec3::new(3.0, 0.5, 3.0);
+                    w.insert(
+                        id,
+                        mesh(Primitive::Cube, Vec3::new(0.95, 0.55, 0.2), Vec3::ZERO),
+                    )
+                    .map_err(err)?;
+                    w.insert(
+                        id,
+                        RigidBody {
+                            body_type: BodyType::KinematicPosition,
+                            ..RigidBody::default()
+                        },
+                    )
+                    .map_err(err)?;
+                    w.insert(id, Collider::default()).map_err(err)?;
+                }
+                GameplayPreset::Enemy => {
+                    // A red capsule standing on its feet, moved by the character motor.
+                    t.translation.y += 1.0;
+                    w.insert(
+                        id,
+                        mesh(Primitive::Capsule, Vec3::new(0.9, 0.2, 0.2), Vec3::ZERO),
+                    )
+                    .map_err(err)?;
+                    w.insert(
+                        id,
+                        RigidBody {
+                            body_type: BodyType::KinematicPosition,
+                            ..RigidBody::default()
+                        },
+                    )
+                    .map_err(err)?;
+                    w.insert(
+                        id,
+                        Collider {
+                            shape: ColliderShape::Capsule {
+                                half_height: 0.5,
+                                radius: 0.5,
+                            },
+                            ..Collider::default()
+                        },
+                    )
+                    .map_err(err)?;
+                    w.insert(id, CharacterController::default()).map_err(err)?;
+                }
+                GameplayPreset::GameRules => {
+                    // The rules live on an empty entity; the texts on a screen canvas.
+                    let canvas = w.spawn_named("HUD");
+                    w.insert(canvas, ember_runtime::core::ui::UiCanvas::default())
+                        .map_err(err)?;
+                    hud_text(
+                        w,
+                        canvas,
+                        "Score Text",
+                        "Coins: 0",
+                        [0.0, 0.0],
+                        [32.0, 24.0],
+                        [560.0, 72.0],
+                        56.0,
+                        UiHAlign::Left,
+                    )?;
+                    hud_text(
+                        w,
+                        canvas,
+                        "Timer Text",
+                        "0:00",
+                        [1.0, 0.0],
+                        [-32.0, 24.0],
+                        [360.0, 72.0],
+                        56.0,
+                        UiHAlign::Right,
+                    )?;
+                    hud_text(
+                        w,
+                        canvas,
+                        "Message Text",
+                        "",
+                        [0.5, 0.5],
+                        [0.0, 0.0],
+                        [1200.0, 240.0],
+                        72.0,
+                        UiHAlign::Center,
+                    )?;
+                }
+            }
+            w.insert(id, t).map_err(err)?;
+            w.insert(id, script).map_err(err)?;
+            if !tags.is_empty() {
+                w.insert(id, Tags(tags)).map_err(err)?;
+            }
+            if let Some(p) = parent {
+                w.set_parent_keep_world(id, Some(p)).map_err(err)?;
+            }
+            Ok(id)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_round_trip_and_templates_exist() {
+        for p in GameplayPreset::ALL {
+            assert_eq!(GameplayPreset::from_name(p.name()), Some(p));
+            assert_eq!(GameplayPreset::from_name(p.label()), Some(p));
+            let (template, path) = p.template();
+            assert!(
+                !script_templates::source(template).is_empty(),
+                "{template} is a template"
+            );
+            assert!(path.starts_with("scripts/") && path.ends_with(".spk"));
+            assert!(!p.description().is_empty());
+        }
+        assert_eq!(GameplayPreset::from_name("nope"), None);
+    }
+
+    #[test]
+    fn every_gameplay_object_is_one_undo_step_with_its_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        for p in GameplayPreset::ALL {
+            let before = core.world.entities().len();
+            let id = core
+                .create_gameplay(p, Vec3::new(1.0, 0.0, 2.0), None)
+                .unwrap();
+            let (template, path) = p.template();
+            assert_eq!(
+                core.world.get::<Script>(id).map(|s| s.path.clone()),
+                Some(path.to_string()),
+                "{p:?}"
+            );
+            let source = core.assets.read_string(path).unwrap();
+            assert_eq!(source, script_templates::source(template));
+            for tag in script_templates::SCRIPT_TEMPLATES[script_templates::index(template)].tags {
+                assert!(
+                    core.world
+                        .get::<Tags>(id)
+                        .is_some_and(|t| t.0.iter().any(|x| x == tag)),
+                    "{p:?} carries {tag}"
+                );
+            }
+            // A moving object is never left Static.
+            assert!(core.static_mover(id).is_none(), "{p:?}");
+            assert_eq!(
+                core.history.undo_label(),
+                Some(format!("Create {}", p.label()).as_str())
+            );
+            core.undo().unwrap();
+            assert_eq!(core.world.entities().len(), before, "{p:?}: one undo step");
+            core.redo().unwrap();
+        }
+        // Triggers reach up far enough for a walking character to touch them.
+        let player = core.create_entity("Player", None, None).unwrap();
+        core.world
+            .insert(player, Tags(vec!["player".into()]))
+            .unwrap();
+        let problems = core.trigger_problems();
+        assert!(
+            problems.iter().all(|p| !p.never_fires()),
+            "{:?}",
+            problems
+                .iter()
+                .map(|p| p.message(&core.world))
+                .collect::<Vec<_>>()
+        );
+        // An edited script file is kept, not overwritten.
+        core.write_script("scripts/coin.spk", "// mine\nfn on_start() {}\n", true)
+            .unwrap();
+        core.create_gameplay(GameplayPreset::Coin, Vec3::ZERO, None)
+            .unwrap();
+        assert!(
+            core.assets
+                .read_string("scripts/coin.spk")
+                .unwrap()
+                .starts_with("// mine")
+        );
+        assert!(
+            core.create_gameplay(GameplayPreset::Coin, Vec3::NAN, None)
+                .is_err()
+        );
+        assert!(
+            core.create_gameplay(GameplayPreset::Coin, Vec3::ZERO, Some(EntityId(999_999)))
+                .is_err()
+        );
+    }
+}

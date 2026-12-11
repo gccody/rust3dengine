@@ -1,6 +1,8 @@
 //! The inspector's notes under a collider: a trigger that can never fire (in red, with
 //! the one-click fix when there is one), and the collider's size in metres when the
-//! entity is scaled.
+//! entity is scaled; and under the rigid body (or the collider of a body-less entity), a
+//! script that moves a Static object, with the one-click fix
+//! ([`crate::core::static_movers`]).
 //!
 //! The checks live in [`crate::core::trigger_check`]; this draws their verdict where the
 //! user is looking when they make the trigger, so "the ball is on the lava and nothing
@@ -15,6 +17,7 @@ use ember_runtime::core::{Collider, ColliderShape, EntityId, World};
 use super::icons;
 use super::theme::PALETTE;
 use crate::core::EditorCore;
+use crate::core::static_movers::MAKE_KINEMATIC_LABEL;
 use crate::core::trigger_check::{DEFAULT_REACH, TriggerProblem};
 
 /// The label of the fix button.
@@ -63,6 +66,38 @@ pub fn show(u: &mut Ui, core: &EditorCore, id: EntityId) -> bool {
                     ))
                     .clicked();
             }
+        });
+    clicked
+}
+
+/// Draws the note of a script moving the Static object `id`, if there is one. Returns
+/// `true` when the user clicked [`MAKE_KINEMATIC_LABEL`].
+pub fn show_static_mover(u: &mut Ui, core: &EditorCore, id: EntityId) -> bool {
+    let Some(problem) = core.static_mover(id) else {
+        return false;
+    };
+    let mut clicked = false;
+    u.add_space(2.0);
+    egui::Frame::new()
+        .fill(PALETTE.accent_bg)
+        .corner_radius(4)
+        .inner_margin(6)
+        .show(u, |u| {
+            u.add(
+                egui::Label::new(
+                    RichText::new(format!("{}  {}", icons::WARNING, problem.message()))
+                        .small()
+                        .color(PALETTE.warning),
+                )
+                .wrap(),
+            );
+            clicked = u
+                .small_button(MAKE_KINEMATIC_LABEL)
+                .on_hover_text(
+                    "Set the Rigid Body type to Kinematic: moved by its script, it slides \
+                     smoothly, carries what stands on it and pushes the player. Undo restores it.",
+                )
+                .clicked();
         });
     clicked
 }

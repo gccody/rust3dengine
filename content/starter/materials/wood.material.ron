@@ -1,0 +1,6 @@
+// Starter Content: warm wood. CC0.
+(
+  base_color: (0.47, 0.29, 0.13, 1.0),
+  metallic: 0.0,
+  roughness: 0.7,
+)

@@ -278,6 +278,20 @@ pub const COMMAND: &str = "\u{E1C4}";
 pub const RECORD: &str = "\u{E3EE}";
 /// Phosphor `flag`.
 pub const FLAG: &str = "\u{E244}";
+/// Phosphor `map_pin`.
+pub const MAP_PIN: &str = "\u{E316}";
+/// Phosphor `skull`.
+pub const SKULL: &str = "\u{E916}";
+/// Phosphor `flag_checkered`.
+pub const FLAG_CHECKERED: &str = "\u{EA38}";
+/// Phosphor `coins`.
+pub const COINS: &str = "\u{E78E}";
+/// Phosphor `arrows_horizontal`.
+pub const ARROWS_HORIZONTAL: &str = "\u{EB06}";
+/// Phosphor `ghost`.
+pub const GHOST: &str = "\u{E62A}";
+/// Phosphor `trophy`.
+pub const TROPHY: &str = "\u{E67E}";
 /// Phosphor `diamond`.
 pub const DIAMOND: &str = "\u{E1EC}";
 /// Phosphor `hexagon`.

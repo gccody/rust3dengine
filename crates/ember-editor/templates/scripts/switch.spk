@@ -1,0 +1,90 @@
+// Switch: a button or pressure plate. `pressed` is on while the player
+// stands on it, or, with `toggle` on, flips on every step onto it (on, off,
+// on...). It sinks a little and changes colour while pressed.
+// Other scripts read `pressed`; the Door template opens with it (drag this
+// entity onto the door's Switch field):
+//     if world.find("Switch").get_bool("pressed") { ... }
+// Made for a flat cube (a plate on the floor): it watches the space just
+// above it, so it works as a solid plate or a trigger.
+export var target_tag: str = "player"
+export var toggle: bool = false
+export var pressed: bool = false
+// How far it sinks when pressed (m).
+export var sink: float = 0.05
+export var pressed_color: vec3 = vec3(0.3, 1.0, 0.4)
+
+var base_position = vec3(0, 0, 0)
+var base_color = vec3(1, 1, 1)
+var has_mesh = false
+// The player was on it at the last step (a toggle flips when this changes).
+var was_on = false
+// How far down it is drawn: 0 up, 1 pressed.
+var shown = 0.0
+var checked = false
+
+fn on_start() {
+    base_position = self.position
+    has_mesh = self.has_component("mesh_renderer")
+    if has_mesh {
+        base_color = self.color
+    }
+}
+
+fn on_fixed_update(dt: float) {
+    if not checked {
+        checked = true
+        hint()
+    }
+    let on = player_on_top()
+    if toggle {
+        // Flip when the player steps on (not while it stays there).
+        if on and not was_on {
+            pressed = not pressed
+        }
+    } else {
+        pressed = on
+    }
+    if on != was_on and on {
+        print(self.name + " pressed: " + str(pressed))
+    }
+    was_on = on
+    // Sink smoothly (in a tenth of a second) and change colour.
+    var target = 0.0
+    if pressed {
+        target = 1.0
+    }
+    if shown == target {
+        return
+    }
+    shown += math.clamp(target - shown, -10.0 * dt, 10.0 * dt)
+    self.position = base_position - vec3(0, sink * shown, 0)
+    if has_mesh {
+        self.color = base_color.lerp(pressed_color, shown)
+    }
+}
+
+// Whether something tagged `target_tag` is in the space just above the
+// switch (its size: a 1 m cube scaled like this entity), measured from
+// where it started, so sinking does not let go of the player.
+fn player_on_top() -> bool {
+    let size = self.scale
+    let up = 0.25
+    let start = self.world_position + (base_position - self.position)
+    let centre = start + vec3(0, up, 0)
+    let half = vec3(size.x * 0.5, size.y * 0.5 + up, size.z * 0.5)
+    for e in physics.overlap_box(centre, half, self.rotation, physics.mask("all")) {
+        if e != self and (e.has_tag(target_tag) or (e.parent.valid() and e.parent.has_tag(target_tag))) {
+            return true
+        }
+    }
+    return false
+}
+
+// Says once why nothing can press the switch when nothing in the game
+// carries `target_tag` (an untagged player, or a typo in Target Tag).
+fn hint() {
+    if world.find_tagged(target_tag).valid() {
+        return
+    }
+    print(self.name + ": nothing is tagged \"" + target_tag + "\", so nothing can press it: select the player and add the tag (+ add tag in the inspector), or change Target Tag.")
+}

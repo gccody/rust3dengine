@@ -115,6 +115,14 @@ impl EditorCore {
         if bytes.len() > MAX_PREVIEW_BYTES {
             return Err(too_large(bytes.len()));
         }
+        self.preview_sound_bytes(&path, bytes)
+    }
+
+    /// Plays `bytes` (a sound file's contents, at most the preview limit) as the clip
+    /// called `path` (stopping any other preview): the asset browser's files and the
+    /// Starter Content library's. Returns the clip's length in seconds.
+    pub(crate) fn preview_sound_bytes(&mut self, path: &str, bytes: Vec<u8>) -> EditorResult<f64> {
+        let path = path.to_string();
         let enabled = self.audio_enabled;
         let preview = &mut self.sound_preview;
         let audio = preview.audio.get_or_insert_with(|| {
