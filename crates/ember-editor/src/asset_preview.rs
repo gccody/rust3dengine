@@ -108,6 +108,9 @@ pub struct PreviewJob {
     pub material_names: Vec<String>,
     /// How materials and models are lit (HDRI previews light with their own sky).
     pub stage: PreviewStage,
+    /// For a material: unsaved values to show instead of the file's (the material editor
+    /// while a value is dragged).
+    pub draft: Option<Material>,
 }
 
 impl PreviewJob {
@@ -138,6 +141,7 @@ impl PreviewJob {
             materials: settings.materials,
             material_names: settings.material_names,
             stage,
+            draft: None,
         })
     }
 
@@ -496,7 +500,10 @@ pub fn prepare(assets: &dyn AssetSource, job: &PreviewJob) -> Result<Prepared, S
             if !assets.exists(&job.path) {
                 return Err(format!("{} does not exist", job.path));
             }
-            let material = read_material(assets, &job.path)?;
+            let material = match &job.draft {
+                Some(draft) => draft.clone(),
+                None => read_material(assets, &job.path)?,
+            };
             let mut textures = BTreeSet::new();
             add_material_textures(&material, &mut textures);
             out.decoded = decode_textures(assets, textures);

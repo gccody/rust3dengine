@@ -700,74 +700,6 @@ impl App {
         (min.is_finite() && max.is_finite()).then_some((min, max))
     }
 
-    /// Moves each selected object straight down until its bounds rest on the
-    /// first surface below (or the ground plane), as one undo step.
-    fn drop_to_floor(&mut self) {
-        let roots = self.core.selection.roots(&self.core.world);
-        let mut moves: Vec<(EntityId, f32)> = Vec::new();
-        for root in roots {
-            let Some((min, max)) = self.subtree_bounds(root).or_else(|| {
-                let p = self.core.world.global_transform(root).translation();
-                Some((p, p))
-            }) else {
-                continue;
-            };
-            let subtree: Vec<EntityId> = std::iter::once(root)
-                .chain(self.core.world.descendants(root))
-                .collect();
-            let origin = Vec3::new((min.x + max.x) * 0.5, min.y + 1e-3, (min.z + max.z) * 0.5);
-            let mut best: Option<f32> = if origin.y > 0.0 { Some(0.0) } else { None };
-            if let Some(gpu) = &mut self.gpu {
-                let world = &self.core.world;
-                for id in world.entities() {
-                    if subtree.contains(&id)
-                        || world
-                            .get::<ember_runtime::core::MeshRenderer>(id)
-                            .is_none_or(|m| !m.visible)
-                    {
-                        continue;
-                    }
-                    let Some(b) =
-                        gpu.scene
-                            .local_bounds(&gpu.ctx, self.core.assets.as_ref(), world, id)
-                    else {
-                        continue;
-                    };
-                    let m = world.global_transform(id).matrix();
-                    if let Some(t) = ray_obb(origin, Vec3::NEG_Y, m, b) {
-                        let y = origin.y - t;
-                        if best.is_none_or(|by| y > by) {
-                            best = Some(y);
-                        }
-                    }
-                }
-            }
-            if let Some(y) = best {
-                moves.push((root, y - min.y));
-            }
-        }
-        if moves.is_empty() {
-            self.ui.status("Nothing below the selection");
-            return;
-        }
-        let r = self.core.edit("Drop to floor", |w, _| {
-            for (id, dy) in &moves {
-                if let Some(mut t) = w.get::<ember_runtime::core::Transform>(*id).map(|t| *t) {
-                    let parent = w.parent(*id).map(|p| w.global_transform(p).0);
-                    let world_pos = w.global_transform(*id).translation() + Vec3::Y * *dy;
-                    t.translation = match parent {
-                        Some(p) => p.inverse().transform_point3(world_pos),
-                        None => world_pos,
-                    };
-                    let _ = w.insert(*id, t);
-                }
-            }
-            w.update_global_transforms();
-            Ok(())
-        });
-        self.ui.report(r, |_| "Dropped to floor".into());
-    }
-
     /// Lifts a freshly placed object so its bottom rests at height `y`.
     fn rest_on(&mut self, root: EntityId, y: f32) {
         let Some((min, _)) = self.subtree_bounds(root) else {
@@ -817,7 +749,6 @@ impl App {
                         None => self.core.selection.clear(),
                     }
                 }
-                Action::DropToFloor => self.drop_to_floor(),
                 Action::FrameSelection => {
                     // The whole of each selected subtree (a model instance's root has no
                     // mesh of its own), the same bounds `camera.frame` uses over RPC.
@@ -1295,6 +1226,16 @@ impl App {
             gpu.scene
                 .set_draw_timing(self.ui.view.stats && self.ui.view.draw_timing);
             gpu.scene.set_lod_overrides(self.core.lod_previews());
+            // A material asset being dragged in the inspector shows before it is saved.
+            gpu.scene.set_material_drafts(
+                &self
+                    .ui
+                    .material_asset
+                    .as_ref()
+                    .and_then(material_ui::MaterialAssetEdit::draft)
+                    .into_iter()
+                    .collect(),
+            );
             gpu.scene
                 .sync_probe_bakes(self.core.probe_bake_generation());
             // Models load on worker threads: a big import never freezes the editor.

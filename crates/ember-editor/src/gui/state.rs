@@ -180,8 +180,6 @@ pub enum Action {
     },
     /// Frame the selected entities.
     FrameSelection,
-    /// Drop the selected entities onto the surface below them.
-    DropToFloor,
     /// Import a glTF model as an entity hierarchy at a position.
     ImportModel(String, Option<Vec3>),
     /// An asset was dropped on the viewport at a viewport-local position.

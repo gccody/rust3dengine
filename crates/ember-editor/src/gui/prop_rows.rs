@@ -214,21 +214,29 @@ fn slider_impl(
 ) -> bool {
     let before = *v;
     let d = differs(*v, default);
-    let changed = prop_value(u, label, tip, d, v, default, |u, v| {
+    let (mut typing, mut committed) = (false, false);
+    let mut changed = prop_value(u, label, tip, d, v, default, |u, v| {
         u.spacing_mut().slider_width = (u.available_width() - 70.0).max(40.0);
         // egui never clamps here; edits are clamped to `limits` below, so
         // a stored value outside them survives being displayed.
-        u.add(
+        let r = u.add(
             egui::Slider::new(v, range)
                 .clamping(egui::SliderClamping::Never)
                 .logarithmic(logarithmic)
                 .suffix(unit)
                 .max_decimals(decimals),
-        )
-        .changed()
+        );
+        typing = r.has_focus();
+        committed = r.lost_focus();
+        r.changed()
     });
-    if changed && v.is_finite() {
-        *v = v.clamp(*limits.start(), *limits.end());
+    // A typed value passes through partial numbers ("3" on the way to "3800"): clamping
+    // those would rewrite the text being typed, so typed values are clamped when the
+    // field is left.
+    if ((changed && !typing) || committed) && v.is_finite() {
+        let clamped = v.clamp(*limits.start(), *limits.end());
+        changed |= clamped != *v;
+        *v = clamped;
     }
     keep_finite(v, before, changed)
 }

@@ -45,7 +45,7 @@
 //! not grow across scene changes.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -1208,6 +1208,9 @@ pub struct SceneRenderer {
     reloaded: Vec<String>,
     /// Parsed `.material.ron` assets by normalized path, with the file time they were read at.
     material_assets: HashMap<String, CachedMaterial>,
+    /// Unsaved material asset values by normalized path (see
+    /// [`SceneRenderer::set_material_drafts`]).
+    material_drafts: BTreeMap<String, Material>,
     /// Path and input of the color LUT currently uploaded (`Some((None, _))`: no LUT).
     lut: Option<(Option<String>, ColorLutInput)>,
     /// Modification time of the uploaded LUT file.
@@ -1606,6 +1609,7 @@ impl SceneRenderer {
             last_poll: None,
             reloaded: Vec::new(),
             material_assets: HashMap::new(),
+            material_drafts: BTreeMap::new(),
             lut: None,
             lut_files: Vec::new(),
             debug_view: DebugView::Lit,
@@ -1753,6 +1757,25 @@ impl SceneRenderer {
         }
     }
 
+    /// Unsaved values of material assets (an editor's material editor while a colour or
+    /// slider is dragged): each path in `drafts` (normalized) renders with that material
+    /// instead of its file, also as the parent of instances. Replaces the previous set; the
+    /// materials whose drafts changed, appeared or went away are read again.
+    pub fn set_material_drafts(&mut self, drafts: &BTreeMap<String, Material>) {
+        if self.material_drafts == *drafts {
+            return;
+        }
+        let changed: BTreeSet<&String> = drafts
+            .keys()
+            .chain(self.material_drafts.keys())
+            .filter(|k| drafts.get(*k) != self.material_drafts.get(*k))
+            .collect();
+        self.material_assets
+            .retain(|_, cached| !cached.files.iter().any(|(f, _)| changed.contains(f)));
+        self.material_drafts.clone_from(drafts);
+        self.draw_epoch += 1;
+    }
+
     /// Makes level-of-detail cross-fades advance by `step` seconds per live frame instead
     /// of the time between frames (`None`), for reproducible captures and tests.
     pub fn set_lod_fade_step(&mut self, step: Option<f32>) {
@@ -1802,9 +1825,13 @@ impl SceneRenderer {
         if let Some(cached) = self.material_assets.get(&key) {
             return cached.material.clone();
         }
+        let drafts = &self.material_drafts;
         let result = normalized.map_err(|e| e.to_string()).and_then(|p| {
-            ember_core::material_instance::load_material(&p, &mut |f| {
-                assets.read(f).map_err(|e| e.to_string())
+            ember_core::material_instance::load_material(&p, &mut |f| match drafts.get(f) {
+                Some(draft) => lookdev::material_to_ron(draft)
+                    .map(String::into_bytes)
+                    .map_err(|e| e.to_string()),
+                None => assets.read(f).map_err(|e| e.to_string()),
             })
             .map_err(|e| e.to_string())
         });
@@ -4736,14 +4763,13 @@ pub fn instantiate_model_nodes(
     let nodes = &layout.nodes;
     let groups = crate::lod::lod_groups(nodes);
     let lod_nodes = crate::lod::lod_level_nodes(&groups);
-    let joints: std::collections::BTreeSet<usize> = nodes
+    let joints: BTreeSet<usize> = nodes
         .iter()
         .filter_map(|n| n.skin.as_ref())
         .flatten()
         .copied()
         .collect();
-    let parents: std::collections::BTreeSet<usize> =
-        nodes.iter().filter_map(|n| n.parent).collect();
+    let parents: BTreeSet<usize> = nodes.iter().filter_map(|n| n.parent).collect();
     let skipped = |i: usize| {
         lod_nodes.contains(&i)
             && layout.animations.is_empty()

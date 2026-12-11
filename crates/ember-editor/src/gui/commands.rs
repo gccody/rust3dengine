@@ -886,7 +886,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::DistributeX => align_selection(core, ui, Arrange::Distribute(0)),
         Command::DistributeY => align_selection(core, ui, Arrange::Distribute(1)),
         Command::DistributeZ => align_selection(core, ui, Arrange::Distribute(2)),
-        Command::DropToFloor => ui.actions.push(Action::DropToFloor),
+        Command::DropToFloor => align_selection(core, ui, Arrange::DropToFloor),
         Command::SnapToGrid => {
             let step = ui.prefs.snap_translate;
             align_selection(core, ui, Arrange::SnapToGrid(step))
@@ -2307,7 +2307,9 @@ pub fn align_selection(core: &mut EditorCore, ui: &mut UiState, how: Arrange) {
         return;
     }
     let r = core.arrange(&ids, how);
+    let resting = matches!(how, Arrange::DropToFloor | Arrange::AlignToSurface);
     ui.report(r, |n| match n {
+        0 if resting => "Already resting on the surface below".to_string(),
         0 => "Already in place".to_string(),
         1 => format!("{}: moved 1 object", how.label()),
         n => format!("{}: moved {n} objects", how.label()),

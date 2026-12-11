@@ -140,6 +140,21 @@ fn material_instances_render_their_parent_and_follow_it() {
         blue[2] > 200 && blue[0] < 20,
         "followed the parent: {blue:?}"
     );
+    // An unsaved draft of the parent (an editor dragging its colour) shows at once, in
+    // its instances too, and dropping it shows the file again.
+    let draft = ember_runtime::core::lookdev::parse_material(
+        "(base_color: (0.0, 0.0, 0.0, 1.0), emissive: (0.0, 1.0, 0.0))",
+    )
+    .unwrap();
+    renderer.set_material_drafts(&[(parent.to_string(), draft)].into());
+    let drafted = shoot(&mut renderer, &ctx, &world, &settings, &assets);
+    assert!(
+        drafted[1] > 200 && drafted[2] < 20,
+        "the draft: {drafted:?}"
+    );
+    renderer.set_material_drafts(&Default::default());
+    let saved = shoot(&mut renderer, &ctx, &world, &settings, &assets);
+    assert!(saved[2] > 200 && saved[1] < 20, "the file again: {saved:?}");
     // A lost parent leaves the instance's stored values and says why.
     std::fs::remove_file(dir.path().join(parent)).unwrap();
     renderer.reload_changed_materials(&assets);

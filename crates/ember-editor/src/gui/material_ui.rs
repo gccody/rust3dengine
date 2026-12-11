@@ -23,7 +23,7 @@ use std::time::SystemTime;
 use egui::{RichText, Ui};
 use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{Vec2, Vec3};
-use ember_runtime::core::lookdev::{MaterialOverrides, UvTransform};
+use ember_runtime::core::lookdev::{self, MaterialOverrides, UvTransform};
 use ember_runtime::core::{AlphaMode, EntityId, Material, MeshRenderer, MeshSource};
 
 use super::field_hints::MATERIAL_EXT;
@@ -100,8 +100,11 @@ pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
 
 /// Closes the material asset editor, saving edits that are still pending.
 pub fn close_asset(core: &mut EditorCore, ui: &mut UiState) {
-    if let Some(mut edit) = ui.material_asset.take()
-        && !edit.path.is_empty()
+    let Some(mut edit) = ui.material_asset.take() else {
+        return;
+    };
+    ui.previews.set_draft(&edit.path, None);
+    if !edit.path.is_empty()
         && let Err(e) = edit.save(core)
     {
         ui.error(format!("{}: {e}", edit.path));
@@ -887,6 +890,20 @@ impl MaterialAssetEdit {
         }
     }
 
+    /// The unsaved values renderers should show while an edit is pending (a colour or
+    /// slider being dragged is written when it is let go): the normalized path and the
+    /// values as shown, which already include an instance's parents.
+    pub fn draft(&self) -> Option<(String, Material)> {
+        if !self.pending {
+            return None;
+        }
+        let mut m = self.material.clone()?;
+        m.parent = None;
+        m.overrides.clear();
+        let path = lookdev::material_path(&self.path).ok()?;
+        Some((path, m))
+    }
+
     /// Whether the asset editor still applies (the entity selection did not change).
     pub fn still_current(&self, selection: &[EntityId]) -> bool {
         self.selection == selection
@@ -1097,10 +1114,18 @@ pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     let idle =
         u.ctx().input(|i| !i.pointer.any_down()) && u.ctx().memory(|m| m.focused().is_none());
+    // Until it is written, the inspector preview shows the edit as it happens (the
+    // viewport takes the same draft from `MaterialAssetEdit::draft`).
+    if !(edit.pending && idle) {
+        let draft = edit.draft();
+        ui.previews
+            .set_draft(&edit.path, draft.as_ref().map(|(_, m)| m));
+    }
     if edit.pending && idle {
         let path = edit.path.clone();
         match edit.save(core) {
             Ok(()) => {
+                ui.previews.set_draft(&path, None);
                 ui.previews.invalidate(&path);
                 u.ctx().request_repaint();
                 ui.status(format!("Saved {path}"));
@@ -1109,6 +1134,7 @@ pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     }
     if let Some(parent) = open_parent {
+        ui.previews.set_draft(&edit.path, None);
         if let Err(e) = edit.save(core) {
             ui.error(format!("{}: {e}", edit.path));
         }
@@ -1276,18 +1302,13 @@ mod tests {
             shader: Some("builtin:toon".into()),
             ..Material::default()
         };
-        let layered = ember_runtime::core::lookdev::layer_material(
-            &Material::default(),
-            &inline,
-            &Default::default(),
-        );
+        let layered = lookdev::layer_material(&Material::default(), &inline, &Default::default());
         assert_eq!(layered.shader.as_deref(), Some("builtin:toon"));
         let own = Material {
             shader: Some("shaders/wind.wgsl".into()),
             ..Material::default()
         };
-        let layered =
-            ember_runtime::core::lookdev::layer_material(&own, &inline, &Default::default());
+        let layered = lookdev::layer_material(&own, &inline, &Default::default());
         assert_eq!(layered.shader.as_deref(), Some("shaders/wind.wgsl"));
     }
 
@@ -1413,6 +1434,25 @@ mod tests {
 
     /// Opening another material (or closing the editor) saves edits that were still
     /// waiting for the end of an interaction; each save is one undo step.
+    #[test]
+    fn pending_edits_are_drafts_for_renderers() {
+        let mut edit = MaterialAssetEdit::new("./m/a.material.ron", &[]);
+        assert!(edit.draft().is_none(), "nothing loaded");
+        edit.material = Some(Material {
+            parent: Some("m/p.material.ron".into()),
+            overrides: ["roughness".to_string()].into(),
+            roughness: 0.25,
+            ..Material::default()
+        });
+        assert!(edit.draft().is_none(), "nothing pending");
+        edit.pending = true;
+        let (path, m) = edit.draft().unwrap();
+        assert_eq!(path, "m/a.material.ron");
+        // The shown values already include the parents.
+        assert!(m.parent.is_none() && m.overrides.is_empty());
+        assert_eq!(m.roughness, 0.25);
+    }
+
     #[test]
     fn switching_materials_saves_pending_edits_as_undo_steps() {
         let dir = tempfile::tempdir().unwrap();
