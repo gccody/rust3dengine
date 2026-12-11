@@ -7,6 +7,13 @@
 //! asking for that command: such commands rank above assets and entities
 //! that only match letter by letter.
 //!
+//! Questions work too: "how do i make a coin" or just "coin" lists the
+//! Create menu items it names (Create › Gameplay › Coin creates one) and
+//! the documentation sections whose headings it names (opened at that
+//! heading), as Unity's and Godot's search do, so users who do not know
+//! where a thing lives find it by asking. Filler words ("how", "do", "i",
+//! "make", "a") are dropped for those matches.
+//!
 //! Building the list is separate from drawing it so the ranking and the
 //! actions are unit tested; [`super::dialogs::palette`] only draws rows and
 //! handles the keyboard.
@@ -25,6 +32,54 @@ pub const MAX_ENTRIES: usize = 40;
 /// Score added to a command whose label the query names word by word
 /// (more than any letter-by-letter match of a short query scores).
 const COMMAND_WORD_BONUS: i32 = 200;
+
+/// Score added to a Create menu item the query names (a little below a
+/// command, so "export" still means the command).
+const CREATE_WORD_BONUS: i32 = COMMAND_WORD_BONUS - 5;
+
+/// Score added to a documentation section whose heading a question
+/// ("how do i make a coin") names: a question asks for explanations.
+const DOC_QUESTION_BONUS: i32 = COMMAND_WORD_BONUS - 20;
+
+/// Score added to a documentation section whose heading a plain word
+/// names: below the project's own files and objects of that name.
+const DOC_WORD_BONUS: i32 = -10;
+
+/// Most documentation sections listed for one query.
+const MAX_DOC_ROWS: usize = 8;
+
+/// Words a question is made of rather than what it asks about: dropped
+/// when matching Create items and documentation headings.
+const FILLER: &[&str] = &[
+    "a", "an", "the", "how", "do", "does", "did", "i", "you", "we", "can", "could", "should", "to",
+    "make", "create", "add", "new", "what", "is", "are", "where", "my", "me", "in", "into", "of",
+    "for", "with", "on", "some", "put", "place", "get", "want", "need", "please", "help", "?",
+];
+
+/// The words of `query` that say what it is about (see [`FILLER`]),
+/// joined by spaces; empty when it is all filler.
+pub fn content_words(query: &str) -> String {
+    query
+        .split(|c: char| c.is_whitespace() || c == '?' || c == ',')
+        .map(str::trim)
+        .filter(|w| !w.is_empty() && !FILLER.contains(&w.to_lowercase().as_str()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How much of `label` the query's words cover, 0–30: "export" names half
+/// of "Export Game…" and a third of "Export Profiler Trace", so the
+/// former ranks first (the letter-by-letter score alone preferred the
+/// latter, whose "Trace" starts a word for the final "t").
+fn coverage(query: &str, label: &str) -> i32 {
+    let words = label
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .count()
+        .max(1);
+    let asked = query.split_whitespace().count().min(words);
+    (30 * asked / words) as i32
+}
 
 /// Does every word of `query` start a word of `label` (case-insensitive)?
 /// "snap" names "Toggle Snapping", "tog snap" too; "sn" names nothing that
@@ -59,6 +114,15 @@ pub enum PaletteAction {
     SelectEntity(EntityId),
     /// Add a component to every selected entity that lacks it.
     AddComponent(ComponentKind),
+    /// Create a Create menu preset (its label in [`commands::PRESETS`]).
+    Create(&'static str),
+    /// Open a documentation page at a heading.
+    OpenDoc {
+        /// Page under `docs/`.
+        page: String,
+        /// The heading's text.
+        heading: String,
+    },
 }
 
 /// One palette row.
@@ -87,7 +151,7 @@ pub fn entries(
     for &c in Command::ALL {
         let by_label = fuzzy_score(query, c.label()).map(|s| {
             if names_words_of(query, c.label()) {
-                s + COMMAND_WORD_BONUS
+                s + COMMAND_WORD_BONUS + coverage(query, c.label())
             } else {
                 s
             }
@@ -122,6 +186,12 @@ pub fn entries(
             hint,
             action: PaletteAction::Command(c),
         });
+    }
+    let asked = content_words(query);
+    if !asked.is_empty() {
+        create_entries(&asked, &mut out);
+        let question = asked.split_whitespace().count() < query.split_whitespace().count();
+        doc_entries(&asked, question, &mut out);
     }
     if !query.trim().is_empty() {
         for f in &ui.assets.files {
@@ -193,6 +263,110 @@ pub fn entries(
     out
 }
 
+/// The Create menu items `asked` names: "coin" finds Create › Gameplay ›
+/// Coin, "light" every light.
+fn create_entries(asked: &str, out: &mut Vec<PaletteEntry>) {
+    for (group, _, items) in commands::PRESETS {
+        for &(name, icon) in *items {
+            let words = format!("{group} {name}");
+            if !names_words_of(asked, &words) {
+                continue;
+            }
+            let Some(s) = fuzzy_score(asked, name).or_else(|| fuzzy_score(asked, &words)) else {
+                continue;
+            };
+            let path = if group.is_empty() {
+                format!("Create › {name}")
+            } else {
+                format!("Create › {group} › {name}")
+            };
+            out.push(PaletteEntry {
+                score: s + CREATE_WORD_BONUS + coverage(asked, name),
+                label: format!("{icon}  {path}"),
+                hint: "create".into(),
+                action: PaletteAction::Create(name),
+            });
+        }
+    }
+}
+
+/// A documentation section: page, page title, heading.
+#[derive(Clone, Debug)]
+struct DocSection {
+    page: &'static str,
+    title: String,
+    heading: String,
+}
+
+/// The sections of the Help menu's pages, read once.
+fn doc_sections() -> &'static [DocSection] {
+    static SECTIONS: std::sync::OnceLock<Vec<DocSection>> = std::sync::OnceLock::new();
+    SECTIONS.get_or_init(|| {
+        let mut out = Vec::new();
+        for &(title, page) in super::doc_viewer::HELP_PAGES {
+            let Ok((text, _)) = super::doc_viewer::load(page) else {
+                continue;
+            };
+            for block in super::doc_viewer::parse(&text) {
+                if let super::doc_viewer::Block::Heading(level, heading) = block
+                    && level >= 2
+                {
+                    out.push(DocSection {
+                        page,
+                        title: title.to_string(),
+                        heading,
+                    });
+                }
+            }
+        }
+        out
+    })
+}
+
+/// A heading as shown in a row: without its section number ("6. Add
+/// coins to collect" → "Add coins to collect").
+fn plain_heading(heading: &str) -> &str {
+    let t = heading.trim();
+    match t.split_once(". ") {
+        Some((n, rest)) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '.') => {
+            rest
+        }
+        _ => t,
+    }
+}
+
+/// The documentation sections whose headings `asked` names (ranked high
+/// when the query was a `question`).
+fn doc_entries(asked: &str, question: bool, out: &mut Vec<PaletteEntry>) {
+    let bonus = if question {
+        DOC_QUESTION_BONUS
+    } else {
+        DOC_WORD_BONUS
+    };
+    let mut rows: Vec<PaletteEntry> = doc_sections()
+        .iter()
+        .filter_map(|d| {
+            let heading = plain_heading(&d.heading);
+            if !names_words_of(asked, heading) {
+                return None;
+            }
+            let s = fuzzy_score(asked, heading)?;
+            Some(PaletteEntry {
+                score: s + bonus + coverage(asked, heading),
+                label: format!("{}  {} › {heading}", super::icons::BOOK_OPEN, d.title),
+                hint: "docs".into(),
+                action: PaletteAction::OpenDoc {
+                    page: d.page.to_string(),
+                    heading: d.heading.clone(),
+                },
+            })
+        })
+        .collect();
+    rows.sort_by_key(|e| std::cmp::Reverse(e.score));
+    rows.truncate(MAX_DOC_ROWS);
+    out.extend(rows);
+}
+
 /// Performs a palette row's action.
 pub fn run(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, action: PaletteAction) {
     match action {
@@ -212,6 +386,18 @@ pub fn run(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, action:
             let targets: Vec<EntityId> = core.selection.ids().to_vec();
             add_component_to(core, ui, &targets, k);
             ui.focus_tab(super::state::Tab::Inspector);
+        }
+        PaletteAction::Create(name) => {
+            commands::create_preset_at(core, ui, name, None, None);
+        }
+        PaletteAction::OpenDoc { page, heading } => {
+            super::doc_viewer::open(ui, &page);
+            if let Some(v) = &mut ui.doc_viewer
+                && v.page == page
+            {
+                v.scroll_to = v.find_anchor(&heading);
+                v.reset_scroll = false;
+            }
         }
     }
 }
@@ -402,6 +588,77 @@ mod tests {
             !entries(&ctx, &core, &ui, "prefab instance")
                 .iter()
                 .any(|e| matches!(e.action, PaletteAction::AddComponent(k) if hidden_kind(k)))
+        );
+    }
+
+    #[test]
+    fn export_means_the_game_first() {
+        let (_d, core, ui) = setup();
+        let ctx = crate::gui::ran_context();
+        let e = entries(&ctx, &core, &ui, "export");
+        assert_eq!(
+            e.first().map(|e| &e.action),
+            Some(&PaletteAction::Command(Command::Export)),
+            "{e:?}"
+        );
+        let profiler = e
+            .iter()
+            .position(|e| e.action == PaletteAction::Command(Command::ProfilerExport))
+            .expect("still listed");
+        assert!(profiler > 0);
+    }
+
+    #[test]
+    fn questions_find_create_items_and_documentation() {
+        let (_d, mut core, mut ui) = setup();
+        let ctx = crate::gui::ran_context();
+        assert_eq!(content_words("How do I make a coin?"), "coin");
+        assert_eq!(content_words("how do i"), "");
+        let coin = |e: &[PaletteEntry]| {
+            e.iter()
+                .position(|e| e.action == PaletteAction::Create("Coin"))
+        };
+        for q in ["coin", "how do i make a coin", "create coin", "add a coin?"] {
+            let e = entries(&ctx, &core, &ui, q);
+            let at = coin(&e).unwrap_or_else(|| panic!("{q}: {e:?}"));
+            assert_eq!(at, 0, "{q}: the Create item first: {e:?}");
+            assert!(e[at].label.contains("Create › Gameplay › Coin"));
+            let doc = e
+                .iter()
+                .find(|e| matches!(&e.action, PaletteAction::OpenDoc { .. }))
+                .unwrap_or_else(|| panic!("{q}: a documentation section: {e:?}"));
+            assert!(doc.label.contains("coins"), "{}", doc.label);
+        }
+        // Filler alone finds no Create items.
+        let e = entries(&ctx, &core, &ui, "how do i");
+        assert!(
+            !e.iter()
+                .any(|e| matches!(e.action, PaletteAction::Create(_)))
+        );
+        // Choosing the rows creates the coin and opens the doc there.
+        let e = entries(&ctx, &core, &ui, "how do i make a coin");
+        let before = core.active_world().entities().len();
+        run(
+            &ctx,
+            &mut core,
+            &mut ui,
+            e[coin(&e).unwrap()].action.clone(),
+        );
+        assert!(core.active_world().entities().len() > before);
+        let id = core.selection.primary().unwrap();
+        assert_eq!(core.active_world().name(id), "Coin");
+        let doc = e
+            .iter()
+            .find(|e| matches!(&e.action, PaletteAction::OpenDoc { .. }))
+            .unwrap();
+        run(&ctx, &mut core, &mut ui, doc.action.clone());
+        let v = ui.doc_viewer.as_ref().expect("the doc is open");
+        assert_eq!(v.page, "getting-started.md");
+        let at = v.scroll_to.expect("scrolls to the section");
+        assert!(
+            matches!(&v.blocks[at], super::super::doc_viewer::Block::Heading(_, t) if t.contains("coins")),
+            "{:?}",
+            v.blocks[at]
         );
     }
 

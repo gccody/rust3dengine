@@ -226,7 +226,9 @@ Every command is in the menus and in the command palette (**Ctrl+K**), which
 also finds files, entities and components to add to the selection. It knows
 the names other engines use: "profiler" finds the Profiler, "fps" the
 statistics overlay, "outliner" the hierarchy, "build" the export, "toolbox" the Starter
-Content.
+Content. You can also ask it: "coin" or "how do I make a coin" lists
+**Create › Gameplay › Coin** (Enter creates one) and the documentation
+sections about coins (Enter opens the page at that section).
 **Help → Keyboard Shortcuts** lists all shortcuts and lets you change them:
 click a key to record a new one, **+** adds a second key, and a key that
 another command already uses asks before it moves. Presets make the editor

@@ -1544,7 +1544,7 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     let r = widgets::search_field(
                         a,
                         &mut st.query,
-                        "Type a command, asset, entity or component name…",
+                        "Type a command, asset or object name, or ask (\"how do I make a coin\")…",
                     );
                     r.request_focus();
                     if r.changed() {
