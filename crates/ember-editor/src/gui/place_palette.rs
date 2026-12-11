@@ -541,6 +541,18 @@ pub fn strip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, band:
                                 }
                             }
                         });
+                        let brush = widgets::icon_toggle(
+                            a,
+                            ui.view_tools.scatter.on,
+                            icons::PAINT_BRUSH,
+                            &commands::Command::ScatterTool.tip(
+                                a.ctx(),
+                                "Scatter brush: paint prefabs onto surfaces (Shift erases)",
+                            ),
+                        );
+                        if brush.clicked() {
+                            super::scatter_tool::toggle(core, ui);
+                        }
                         a.separator();
                         let mut snapped = !ui.view_tools.palette_free;
                         if a.checkbox(&mut snapped, "Grid")
@@ -590,6 +602,7 @@ pub fn strip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, band:
 /// Arms (or with `None` disarms) a piece; the ruler ends while placing.
 pub fn arm(ui: &mut UiState, item: Option<PaletteItem>) {
     if let Some(it) = &item {
+        ui.view_tools.scatter.on = false;
         ui.view_tools.ruler_on = false;
         ui.view_tools.ruler = None;
         ui.status(format!(

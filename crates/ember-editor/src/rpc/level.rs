@@ -59,6 +59,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Extrude a face of a box (a cube primitive without children) into a new box `distance` metres thick, attached flush to that face with the same section, orientation, material and physics. One undo step. Returns {id} of the new box.",
     },
     MethodDoc {
+        name: "level.scatter",
+        params: "prefabs: [string], points: [[x,y,z]] (brush centres on surfaces), normal?: [x,y,z] ([0,1,0]), radius?: float (3), density?: float (0.5 per m²), random_rotation?: bool (true), scale_min?: float (0.8), scale_max?: float (1.2), align_to_normal?: bool (false), seed?: int (0), erase?: bool (false)",
+        doc: "The scatter brush as one stroke (one undo step): at each point, place prefab instances at random spots of the disc, each resting on the surface under it, at least the density's spacing apart (also from props already there), turned and sized at random; they go into a scene-root folder tagged `scatter` (\"Scatter: <prefab>\"). With `erase`, remove instead the scattered instances of those prefabs (of any when `prefabs` is empty) within the disc. The same seed gives the same result. Returns {placed: [int], erased: int}.",
+    },
+    MethodDoc {
         name: "level.arrange",
         params: "ids: [int], op: \"align_x\"|\"align_y\"|\"align_z\"|\"distribute_x\"|\"distribute_y\"|\"distribute_z\"|\"snap_to_grid\"|\"align_to_surface\"|\"drop_to_floor\", step?: float (snap_to_grid; 1)",
         doc: "Edit › Arrange: align the objects' origins on an axis to the first object's, space them evenly along an axis between the outermost two (order kept), round each origin (pivot) to the grid of `step`, rest each object's lowest point on the surface under its pivot turned to its slope, or drop it straight down (keeping its rotation) onto the highest surface under its footprint. Surfaces count from the object's top down, so one it is sunk into is the one below; with no surface below it is an error. Align and distribute need two objects. Objects move rigidly with their children. One undo step. Returns {moved}.",
@@ -230,6 +235,76 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 .ok_or_else(|| RpcError::invalid_params("missing number `distance`"))?;
             let block = core.extrude_face(id, face, distance).map_err(from_editor)?;
             Ok(json!({ "id": block.0 }))
+        })(),
+        "level.scatter" => (|| {
+            let mut settings = crate::core::scatter::ScatterSettings::default();
+            if let Some(list) = param(p, "prefabs") {
+                let list = list.as_array().ok_or_else(|| {
+                    RpcError::invalid_params("`prefabs` must be an array of asset paths")
+                })?;
+                settings.prefabs = list
+                    .iter()
+                    .map(|v| {
+                        v.as_str().map(str::to_string).ok_or_else(|| {
+                            RpcError::invalid_params("`prefabs` must be an array of asset paths")
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+            }
+            if let Some(v) = finite_param(p, "radius")? {
+                settings.radius = v;
+            }
+            if let Some(v) = finite_param(p, "density")? {
+                settings.density = v;
+            }
+            if let Some(v) = finite_param(p, "scale_min")? {
+                settings.scale_min = v;
+            }
+            if let Some(v) = finite_param(p, "scale_max")? {
+                settings.scale_max = v;
+            }
+            if let Some(v) = opt_bool(p, "random_rotation")? {
+                settings.random_rotation = v;
+            }
+            if let Some(v) = opt_bool(p, "align_to_normal")? {
+                settings.align_to_normal = v;
+            }
+            let normal = vec3_param(p, "normal")?
+                .map(|v| finite3(v, "normal"))
+                .transpose()?
+                .unwrap_or(Vec3::Y);
+            let points = param(p, "points")
+                .and_then(Value::as_array)
+                .ok_or_else(|| RpcError::invalid_params("missing array `points`"))?;
+            if points.len() > 10_000 {
+                return Err(RpcError::invalid_params("at most 10000 points per stroke"));
+            }
+            let dabs = points
+                .iter()
+                .map(|v| {
+                    let a = v
+                        .as_array()
+                        .filter(|a| a.len() == 3)
+                        .and_then(|a| {
+                            Some(Vec3::new(
+                                a[0].as_f64()? as f32,
+                                a[1].as_f64()? as f32,
+                                a[2].as_f64()? as f32,
+                            ))
+                        })
+                        .ok_or_else(|| RpcError::invalid_params("points are [x,y,z] arrays"))?;
+                    Ok((finite3(a, "points")?, normal))
+                })
+                .collect::<Result<Vec<_>, RpcError>>()?;
+            let seed = param(p, "seed").and_then(Value::as_u64).unwrap_or(0);
+            let erase = opt_bool(p, "erase")?.unwrap_or(false);
+            let (placed, erased) = core
+                .scatter(&settings, &dabs, seed, erase)
+                .map_err(from_editor)?;
+            Ok(json!({
+                "placed": placed.iter().map(|e| e.0).collect::<Vec<_>>(),
+                "erased": erased,
+            }))
         })(),
         "level.arrange" => (|| {
             let ids = id_list(p, "ids")?;

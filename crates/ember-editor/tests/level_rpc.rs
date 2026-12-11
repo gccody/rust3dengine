@@ -305,3 +305,46 @@ fn brush_edits_resize_a_face_and_extrude_a_new_box() {
         .is_err()
     );
 }
+
+#[test]
+fn scatter_paints_and_erases_prefabs_one_stroke_per_step() {
+    let (_d, mut core) = project();
+    let rock = ok(
+        &mut core,
+        "entity.create",
+        json!({"name": "Rock", "components": {"mesh_renderer": {"mesh": {"Primitive": "Cube"}}}}),
+    )["id"]
+        .as_u64()
+        .unwrap();
+    let path = core
+        .create_prefab(EntityId(rock), "prefabs/rock.prefab.ron")
+        .unwrap();
+    let undo = core.history.undo_len();
+    let r = ok(
+        &mut core,
+        "level.scatter",
+        json!({"prefabs": [path], "points": [[20, 0, 0], [22, 0, 0]], "radius": 2, "density": 1, "seed": 4}),
+    );
+    let placed = r["placed"].as_array().unwrap().len();
+    assert!(placed >= 10, "{r}");
+    assert_eq!(core.history.undo_len(), undo + 1);
+    let r = ok(
+        &mut core,
+        "level.scatter",
+        json!({"prefabs": [path], "points": [[20, 0, 0]], "radius": 30, "erase": true}),
+    );
+    assert_eq!(r["erased"].as_u64().unwrap() as usize, placed, "{r}");
+    assert!(
+        core.world.contains(EntityId(rock)),
+        "the original is not scattered"
+    );
+    assert!(call(&mut core, "level.scatter", json!({"prefabs": [path]})).is_err());
+    assert!(
+        call(
+            &mut core,
+            "level.scatter",
+            json!({"prefabs": [path], "points": [[0, 0, 0]], "radius": -1})
+        )
+        .is_err()
+    );
+}

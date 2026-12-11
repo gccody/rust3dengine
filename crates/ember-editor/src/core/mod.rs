@@ -33,6 +33,7 @@ mod effects;
 mod find_lint;
 mod gameplay;
 mod input_actions;
+pub mod scatter;
 mod script_attach;
 mod sound_log;
 pub use sound_log::{PlayingSound, SOUND_LOG_SOURCE};
@@ -684,6 +685,19 @@ impl EditorCore {
             // or returned to the saved state, leaves it clean).
             self.sync_dirty();
             self.log_prefab_warnings();
+        }
+    }
+
+    /// Abandons a long edit started with [`EditorCore::begin_edit`]: what
+    /// changed since is reverted and no undo step is recorded.
+    pub fn cancel_edit(&mut self) {
+        if let Some((label, before)) = self.pending.take() {
+            let after = Snapshot::capture(&self.world, &self.settings);
+            if let Some(change) = Change::diff(label, &before, &after) {
+                change.revert(&mut self.world, &mut self.settings);
+            }
+            self.world.update_global_transforms();
+            self.prune_selection();
         }
     }
 

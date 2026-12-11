@@ -141,6 +141,8 @@ pub enum Command {
     ToggleSurfaceSnap,
     /// Toggle snapping moved objects to their neighbours' faces and edges.
     ToggleObjectSnap,
+    /// Turn the prop scatter brush on or off.
+    ScatterTool,
     /// Duplicate the selection several times with an offset.
     DuplicateArray,
     /// Open the command palette.
@@ -310,6 +312,7 @@ impl Command {
         Command::SnapStepDouble,
         Command::ToggleSurfaceSnap,
         Command::ToggleObjectSnap,
+        Command::ScatterTool,
         Command::ToggleGrid,
         Command::View(ViewCmd::Axis(AxisView::Top)),
         Command::View(ViewCmd::Axis(AxisView::Front)),
@@ -446,6 +449,7 @@ impl Command {
             Command::SnapStepDouble => "Double Snap Step",
             Command::ToggleSurfaceSnap => "Toggle Surface Snapping",
             Command::ToggleObjectSnap => "Toggle Snap to Objects",
+            Command::ScatterTool => "Scatter Props",
             Command::DuplicateArray => "Duplicate Array…",
             Command::Palette => "Command Palette…",
             Command::ResetLayout => "Default Layout",
@@ -620,6 +624,7 @@ impl Command {
             Command::ToggleSnap | Command::SnapStepHalve | Command::SnapStepDouble => icons::MAGNET,
             Command::ToggleSurfaceSnap => icons::STACK_SIMPLE,
             Command::ToggleObjectSnap => icons::BOUNDING_BOX,
+            Command::ScatterTool => icons::PAINT_BRUSH,
             Command::DuplicateArray => icons::DOTS_THREE,
             Command::Palette => icons::MAGNIFYING_GLASS,
             Command::ResetLayout => icons::SQUARES_FOUR,
@@ -830,6 +835,7 @@ impl Command {
             | Command::SnapStepDouble
             | Command::ToggleSurfaceSnap
             | Command::ToggleObjectSnap
+            | Command::ScatterTool
             | Command::UiNativeSize
             | Command::UiAnchorPreset(..)
             // Camera views, bookmarks, ruler, placement, grid height.
@@ -1163,6 +1169,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             ui.prefs.surface_snap = !ui.prefs.surface_snap;
             ui.prefs_dirty = true;
         }
+        Command::ScatterTool => super::scatter_tool::toggle(core, ui),
         Command::ToggleObjectSnap => {
             ui.prefs.snap_to_objects = !ui.prefs.snap_to_objects;
             ui.prefs_dirty = true;

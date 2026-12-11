@@ -214,15 +214,18 @@ const DIGITS: [Key; BOOKMARK_SLOTS] = [
 /// any modifier. Returns whether a tool ended.
 pub fn cancel_tools(ctx: &egui::Context, ui: &mut UiState) -> bool {
     let t = &ui.view_tools;
-    if !(t.ruler_on || t.placing.is_some()) || !consume_cancel(ctx, ui) {
+    if !(t.ruler_on || t.placing.is_some() || t.scatter.on) || !consume_cancel(ctx, ui) {
         return false;
     }
     let t = &mut ui.view_tools;
-    let msg = if t.ruler_on {
+    let msg = if t.scatter.on {
+        "Scatter brush off"
+    } else if t.ruler_on {
         "Ruler off"
     } else {
         "Placement ended"
     };
+    t.scatter.on = false;
     t.ruler_on = false;
     t.ruler = None;
     t.ruler_drag = false;
@@ -647,6 +650,8 @@ pub struct ViewToolsState {
     pub handle_drag: Option<super::blockout_handles::HandleDrag>,
     /// The side resized last, whose exact size the view lets you type.
     pub last_resize: Option<super::brush_tools::LastResize>,
+    /// The prop scatter brush.
+    pub scatter: super::scatter_tool::ScatterToolState,
     /// The box a Shift+drag is extruding and the box it grows from.
     pub extruding: Option<(EntityId, EntityId)>,
     /// Where the scene view's context menu creates objects (the surface

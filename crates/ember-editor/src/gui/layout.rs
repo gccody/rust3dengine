@@ -398,6 +398,25 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             let parent = None;
             commands::create_menu(m, core, ui, parent);
         });
+        // Level-design tools of the scene view.
+        m.menu_button("Tools", |m| {
+            for c in [
+                Command::ScatterTool,
+                Command::View(super::view_tools::ViewCmd::Palette),
+                Command::View(super::view_tools::ViewCmd::Ruler),
+                Command::DuplicateArray,
+            ] {
+                commands::menu_item(m, c, core, ui);
+            }
+            m.separator();
+            for c in [
+                Command::ToggleObjectSnap,
+                Command::ToggleSurfaceSnap,
+                Command::ToggleSnap,
+            ] {
+                commands::menu_item(m, c, core, ui);
+            }
+        });
         m.menu_button("View", |m| {
             for c in [
                 Command::ShowScene,
