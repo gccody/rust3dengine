@@ -789,9 +789,11 @@ impl<C> HostRegistry<C> {
 * **Stepping** (`Resume`) is relative to the paused frame: `StepOver` stops
   at the next line of this function or a caller (calls run through),
   `StepInto` at the next line executed anywhere, `StepOut` at the next line
-  of a caller. A step that runs past the end of the top-level call stays
-  pending and stops at the first line of the next debuggable call on the
-  VM. A breakpoint hit while stepping reports `PauseReason::Breakpoint`.
+  of a caller. A `StepOver` or `StepInto` that runs past the end of the
+  top-level call stays pending and stops at the first line of the next
+  debuggable call on the VM (the next script line executed); a `StepOut`
+  past the end of the top-level call has no script caller and ends like
+  `Continue`. A breakpoint hit while stepping reports `PauseReason::Breakpoint`.
   Any pause ends the pending step, and stepping from an error pause (which
   fails the call) leaves no step behind.
 * **Pause on error.** With `set_pause_on_error(true)` a runtime fault

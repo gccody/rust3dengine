@@ -677,3 +677,48 @@ fn watches_read_the_scripts_constants_and_enums() {
     inst.resume(&mut vm, &mut ctx, Resume::Continue).unwrap();
     assert_eq!(ctx.log, vec!["2"]);
 }
+
+#[test]
+fn step_out_of_the_top_level_call_continues_instead_of_stopping_elsewhere() {
+    let s = build(
+        "fn on_start() {\n    game.log(\"start\")\n}\nfn on_update(dt: float) {\n    game.log(\"update\")\n}\n",
+    );
+    let mut ctx = Ctx::default();
+    let mut vm = Vm::new();
+    let mut inst = instance(&s, &mut vm, &mut ctx);
+    vm.set_debugger(Some(debugger("main.spk", &[5])));
+    let args = [Value::Float(0.1)];
+    assert_eq!(
+        inst.call_hook_debuggable(&mut vm, s.update, &args, &mut ctx)
+            .unwrap(),
+        CallOutcome::Paused
+    );
+    vm.debugger_mut().unwrap().clear_breakpoints();
+    // Out of `on_update`: no script caller, so the step is over...
+    inst.resume(&mut vm, &mut ctx, Resume::StepOut).unwrap();
+    assert!(!vm.debugger().unwrap().is_stepping());
+    // ...and the next hook runs through instead of pausing.
+    assert_eq!(
+        inst.call_hook_debuggable(&mut vm, s.start, &[], &mut ctx)
+            .unwrap(),
+        CallOutcome::Done(Value::Unit)
+    );
+    // A step over past the end still stops at the next line that runs.
+    vm.debugger_mut()
+        .unwrap()
+        .set_breakpoints("main.spk", [5])
+        .unwrap();
+    assert_eq!(
+        inst.call_hook_debuggable(&mut vm, s.update, &args, &mut ctx)
+            .unwrap(),
+        CallOutcome::Paused
+    );
+    vm.debugger_mut().unwrap().clear_breakpoints();
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
+    assert_eq!(
+        inst.call_hook_debuggable(&mut vm, s.start, &[], &mut ctx)
+            .unwrap(),
+        CallOutcome::Paused
+    );
+    assert_eq!(line(&inst, &vm), 2);
+}

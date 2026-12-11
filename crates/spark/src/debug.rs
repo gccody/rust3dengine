@@ -281,11 +281,15 @@ impl Debugger {
     }
 
     /// A debuggable call finished while a step was pending: the step can no
-    /// longer refer to its frames, so it stops at the next line of whatever
-    /// script code runs next.
+    /// longer refer to its frames. A step over stops at the next line of
+    /// whatever script code runs next (the next line executed); a step out
+    /// of the top-level call has no script caller to return to, so it ends
+    /// like Continue instead of stopping in some unrelated script.
     pub(crate) fn call_finished(&mut self) {
-        if matches!(self.step, Some(Step::Over(_) | Step::Out(_))) {
-            self.step = Some(Step::Any);
+        match self.step {
+            Some(Step::Over(_)) => self.step = Some(Step::Any),
+            Some(Step::Out(_)) => self.step = None,
+            _ => {}
         }
     }
 }
