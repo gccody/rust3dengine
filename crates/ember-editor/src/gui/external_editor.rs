@@ -489,8 +489,9 @@ fn file_mtime(core: &EditorCore, path: &str) -> Option<SystemTime> {
 }
 
 /// Reports scripts the external editor saved: one console line each with
-/// the check's result (errors and warnings follow as clickable lines), and
-/// the status bar. Built-in tabs of those scripts are handled by the
+/// the check's result (errors and warnings follow as clickable lines, see
+/// [`EditorCore::report_script_problems`]: listed once, gone once fixed),
+/// and the status bar. Built-in tabs of those scripts are handled by the
 /// script editor's disk check (a clean tab reloads, an edited one shows
 /// its conflict banner); the status says so for an edited one.
 pub fn report_external_saves(core: &mut EditorCore, ui: &mut UiState) {
@@ -500,18 +501,10 @@ pub fn report_external_saves(core: &mut EditorCore, ui: &mut UiState) {
         let summary = super::script_diagnostics::summary(&save.diagnostics);
         let errors = save.diagnostics.iter().any(|d| d.is_error());
         let msg = format!("{path} saved in the external editor: {summary}");
-        if errors {
-            core.log.warn("editor", msg.clone());
-        } else {
-            core.log.info("editor", msg.clone());
-        }
-        for d in &save.diagnostics {
-            if d.is_error() {
-                core.log.error("script", d.to_string());
-            } else {
-                core.log.warn("script", d.to_string());
-            }
-        }
+        // The event itself is news, not a problem: the problems follow as
+        // their own lines and leave the console once fixed.
+        core.log.info("editor", msg.clone());
+        core.report_script_problems(path, &save.diagnostics);
         let edited = ui.scripts.get(path).is_some_and(|d| d.dirty());
         if edited {
             ui.toast(

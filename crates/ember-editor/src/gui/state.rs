@@ -215,6 +215,8 @@ pub struct ScriptDoc {
     /// The project's names and tags the diagnostics were checked against
     /// (`EditorCore::project_names_version`).
     pub names_version: u64,
+    /// [`crate::core::EditorCore::scripts_version`] at the last check.
+    pub scripts_version: u64,
     /// Disk modification time when loaded/saved (external-change detection).
     pub disk_mtime: Option<std::time::SystemTime>,
     /// The file changed on disk while this document had unsaved edits.

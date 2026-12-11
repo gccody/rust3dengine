@@ -1475,3 +1475,57 @@ fn volume_gradings_set_their_overrides() {
         Some(GradingOverrides::all())
     );
 }
+
+#[test]
+fn console_lists_each_compile_problem_once_and_drops_it_when_fixed() {
+    let (_dir, mut core) = project();
+    core.set_audio_enabled(false);
+    let good =
+        "export var speed: float = 1.0\nfn on_update(dt: float) { self.position.x += speed * dt }";
+    let bad = "export var speed: float = 1.0\nfn on_update(dt: float) { self.position.x += speed + \"fast\" }";
+    core.write_script("scripts/mover.spk", good, false).unwrap();
+    let cube = core.world.find_by_name("Cube").unwrap();
+    core.edit("Add script", |w, _| {
+        w.insert(cube, ember_runtime::core::Script::new("scripts/mover.spk"))
+            .map_err(|e| EditorError::Invalid(e.to_string()))
+    })
+    .unwrap();
+    core.start_play().unwrap();
+    core.step(2, 1.0 / 60.0).unwrap();
+    let errors = |core: &EditorCore| core.log.error_count();
+    assert_eq!(errors(&core), 0);
+    // Saved with an error while playing: the editor lists it, the game's
+    // reload (which fails on the same text) does not list it again.
+    core.write_script("scripts/mover.spk", bad, true).unwrap();
+    assert_eq!(errors(&core), 1, "{:?}", core.log.since(0));
+    core.reload_changed_scripts();
+    core.step(2, 1.0 / 60.0).unwrap();
+    core.reload_changed_scripts();
+    assert_eq!(errors(&core), 1, "reported once: {:?}", core.log.since(0));
+    let entry = core
+        .log
+        .entries()
+        .find(|e| e.level == LogLevel::Error)
+        .unwrap();
+    assert_eq!(entry.source, "scripts/mover.spk");
+    assert!(entry.message.starts_with("error"), "{}", entry.message);
+    // Fixed: the error leaves the console, so its count is what is wrong now.
+    core.write_script("scripts/mover.spk", good, false).unwrap();
+    core.step(2, 1.0 / 60.0).unwrap();
+    assert_eq!(errors(&core), 0, "{:?}", core.log.since(0));
+    // Another program saves it broken: the game's reload reports it, once.
+    std::fs::write(core.project_dir.join("scripts/mover.spk"), bad).unwrap();
+    core.reload_changed_scripts();
+    core.step(2, 1.0 / 60.0).unwrap();
+    assert_eq!(errors(&core), 1);
+    core.report_script_problems(
+        "scripts/mover.spk",
+        &core.lint_script_source("scripts/mover.spk", bad),
+    );
+    assert_eq!(errors(&core), 1, "the editor's check adds no second line");
+    // ...and the game's successful reload of the fix clears it.
+    std::fs::write(core.project_dir.join("scripts/mover.spk"), good).unwrap();
+    core.reload_changed_scripts();
+    core.step(2, 1.0 / 60.0).unwrap();
+    assert_eq!(errors(&core), 0, "{:?}", core.log.since(0));
+}

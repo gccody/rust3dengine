@@ -14,7 +14,8 @@ use ember_runtime::core::scene::{Prefab, SceneFile, SceneSettings};
 use ember_runtime::core::{EntityId, Name, OutsideRefs, Transform, World};
 use ember_runtime::export::{ExportOptions, ExportReport, ExportTarget, export_game};
 use ember_runtime::export_zip::{ZipReport, default_zip_path, zip_export};
-use ember_runtime::{EngineLog, ScriptDiagnostic, ScriptRuntime, Simulation};
+use ember_runtime::log::is_compile_problem;
+use ember_runtime::{EngineLog, LogLevel, ScriptDiagnostic, ScriptRuntime, Simulation};
 
 use crate::camera::EditorCamera;
 use crate::history::{Change, History, Snapshot};
@@ -1360,6 +1361,22 @@ impl EditorCore {
             .watch(self.assets.as_ref(), &self.project_dir)
     }
 
+    /// Changes whenever a script file may have changed: the editor wrote,
+    /// renamed or deleted one, or another program did
+    /// ([`EditorCore::scripts_changed_on_disk`]). Open script tabs check
+    /// themselves again when it moves, so a change to a module they import
+    /// (a new enum variant, a removed function) shows at once.
+    pub fn scripts_version(&self) -> u64 {
+        SCRIPT_FILES_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Tells the editor that script files changed on disk (the GUI's
+    /// watcher saw it; renames and deletes made by the editor count too):
+    /// moves [`EditorCore::scripts_version`] on.
+    pub fn scripts_changed_on_disk(&self) {
+        script_files_changed();
+    }
+
     /// Changes whenever the project's names or tags as the script checker
     /// knows them change (see [`EditorCore::watch_project_names`]).
     pub fn project_names_version(&self) -> u64 {
@@ -1407,6 +1424,9 @@ impl EditorCore {
         let before = self.assets.read_string(&path).ok();
         self.write_asset_text(&path, source)?;
         self.script_saved(&path);
+        // The console lists what the saved version has (nothing when it
+        // compiles: earlier errors of the script are removed).
+        self.report_script_problems(&path, &diags);
         // Breakpoints stay on their statements.
         if let Some(before) = before {
             self.rebase_breakpoints(&path, &before, source);
@@ -1752,10 +1772,62 @@ impl EditorCore {
         if let Some(play) = &self.play {
             for e in play.sim.state.log.since(self.play_log_seq) {
                 self.play_log_seq = e.seq;
+                if is_compile_problem(&e, &e.source) && self.has_problem_entry(&e) {
+                    // Already listed (the editor reported the same save).
+                    continue;
+                }
+                if e.level == LogLevel::Info && e.message.starts_with("hot reloaded") {
+                    // It compiles again: its old compile errors are history.
+                    let path = e.source.clone();
+                    self.log.retain(|old| !is_compile_problem(old, &path));
+                }
                 self.log.push_quiet(e.level, e.source, e.message);
             }
         }
         self.log_new_sounds();
+    }
+
+    /// Is this compile problem already in the console?
+    fn has_problem_entry(&self, entry: &ember_runtime::LogEntry) -> bool {
+        self.log.entries().any(|old| {
+            old.level == entry.level && old.source == entry.source && old.message == entry.message
+        })
+    }
+
+    /// Makes the console list `diags` as the compile problems `path` has now
+    /// (call after a save checked it, in the editor or another program):
+    /// its earlier compile errors and warnings that are gone are removed, so
+    /// the console's error count is the project's current problems, and one
+    /// already listed is not logged again (the running game's hot reload
+    /// reports the same save). Entries look like the game's own: the
+    /// script as source, the checker's rendered text with its excerpt.
+    pub fn report_script_problems(&mut self, path: &str, diags: &[ScriptDiagnostic]) {
+        let current: Vec<(LogLevel, &str)> = diags
+            .iter()
+            .map(|d| {
+                let level = if d.is_error() {
+                    LogLevel::Error
+                } else {
+                    LogLevel::Warn
+                };
+                (level, d.rendered.as_str())
+            })
+            .collect();
+        self.log.retain(|e| {
+            !is_compile_problem(e, path)
+                || current
+                    .iter()
+                    .any(|(l, m)| *l == e.level && *m == e.message)
+        });
+        for (level, message) in current {
+            let listed = self
+                .log
+                .entries()
+                .any(|e| e.level == level && e.source == path && e.message == message);
+            if !listed {
+                self.log.push(level, path, message);
+            }
+        }
     }
 
     /// Hot-reloads assets changed on disk: scripts (and sounds, models,
@@ -1945,13 +2017,27 @@ pub(crate) fn write_project_file(
     let written = ember_runtime::core::fsutil::atomic_write(&full, bytes)
         .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())));
     find_lint::project_files_changed();
+    if path.ends_with(".spk") {
+        script_files_changed();
+    }
     written
+}
+
+/// Bumped whenever a script file may have changed (see
+/// [`EditorCore::scripts_version`]).
+static SCRIPT_FILES_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn script_files_changed() {
+    SCRIPT_FILES_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Deletes a project file (missing files are fine).
 pub(crate) fn remove_project_file(assets: &FsAssetSource, path: &str) -> EditorResult<()> {
     let (_, full) = writable_path(assets, path)?;
     find_lint::project_files_changed();
+    if path.ends_with(".spk") {
+        script_files_changed();
+    }
     match std::fs::remove_file(&full) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

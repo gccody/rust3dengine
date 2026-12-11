@@ -276,8 +276,12 @@ pub fn open(core: &mut EditorCore, ui: &mut UiState, path: &str) {
 /// panel, RPC). Cheap when nothing changed: no copies, one comparison.
 pub fn refresh_doc(core: &EditorCore, path: &str, doc: &mut ScriptDoc) {
     let edited = doc.text != doc.last_checked;
-    // Another script, scene or prefab changed the names and tags there are.
-    if edited || doc.names_version != core.project_names_version() {
+    // Another script, scene or prefab changed the names and tags there are,
+    // or a script changed (an imported module's exports may have).
+    let scripts = core.scripts_version();
+    if edited || doc.names_version != core.project_names_version() || doc.scripts_version != scripts
+    {
+        doc.scripts_version = scripts;
         if edited {
             doc.breakpoints = shift_breakpoints(&doc.last_checked, &doc.text, &doc.breakpoints);
         }

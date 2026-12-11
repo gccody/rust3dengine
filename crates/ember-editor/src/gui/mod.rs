@@ -1029,6 +1029,11 @@ impl App {
         if self.core.watch_project_names() {
             self.egui_ctx.request_repaint();
         }
+        // A changed module: the scripts importing it are checked again.
+        if changes.everything || changes.paths.iter().any(|p| p.ends_with(".spk")) {
+            self.core.scripts_changed_on_disk();
+            self.egui_ctx.request_repaint();
+        }
         assets::refresh(&self.core, &mut self.ui, true);
         self.thumbs.forget(&changes);
         self.ui.previews.recheck_all();

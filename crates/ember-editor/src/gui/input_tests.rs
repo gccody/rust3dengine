@@ -995,3 +995,38 @@ fn long_problem_messages_wrap_inside_the_problems_strip() {
     );
     assert!(row.height() > 20.0, "it wrapped onto more lines: {row:?}");
 }
+
+#[test]
+fn an_open_script_is_checked_again_when_a_module_it_imports_changes() {
+    let mut h = Harness::new();
+    let combat = "enum Msg { Damage(int), Heal(int) }\n";
+    let player = "import \"scripts/combat.spk\"\n\nfn on_message(m: combat.Msg) {\n    match m {\n        Damage(n) => { print(n) }\n        Heal(n) => { print(n) }\n    }\n}\n";
+    h.core
+        .write_script("scripts/combat.spk", combat, false)
+        .unwrap();
+    h.core
+        .write_script("scripts/player.spk", player, false)
+        .unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, "scripts/player.spk");
+    h.idle();
+    let errors = |h: &Harness| {
+        h.ui.scripts["scripts/player.spk"]
+            .diagnostics
+            .iter()
+            .filter(|d| d.is_error())
+            .count()
+    };
+    assert_eq!(errors(&h), 0);
+    // Saved elsewhere (another tab, RPC): the player tab knows at once.
+    let stun = "enum Msg { Damage(int), Heal(int), Stun(float) }\n";
+    h.core
+        .write_script("scripts/combat.spk", stun, false)
+        .unwrap();
+    h.idle();
+    assert_eq!(errors(&h), 1, "the new variant is not covered");
+    // Saved by another program: the watcher's report does the same.
+    std::fs::write(h.core.project_dir.join("scripts/combat.spk"), combat).unwrap();
+    h.core.scripts_changed_on_disk();
+    h.idle();
+    assert_eq!(errors(&h), 0);
+}
