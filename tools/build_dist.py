@@ -296,7 +296,8 @@ def readme(version: str, host: str, targets: list[str], skipped: dict[str, str])
         f"  ember-editor{sfx} export --project <game folder> --out <folder> --target windows",
         "",
         "Exported games pause on Escape with a small Resume / Quit menu unless the game",
-        "uses Escape itself; see 'Save and share' in docs/getting-started.md.",
+        "uses Escape itself (File > Project Settings changes that); see 'Exporting in",
+        "detail' in docs/editor-reference.md.",
         "",
     ]
     return "\n".join(lines)

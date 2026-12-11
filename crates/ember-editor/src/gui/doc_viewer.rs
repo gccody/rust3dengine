@@ -38,6 +38,10 @@ const EMBEDDED: &[(&str, &str)] = &[
         include_str!("../../../../docs/getting-started.md"),
     ),
     (
+        "editor-reference.md",
+        include_str!("../../../../docs/editor-reference.md"),
+    ),
+    (
         "scripting-api.md",
         include_str!("../../../../docs/scripting-api.md"),
     ),
@@ -48,6 +52,10 @@ const EMBEDDED: &[(&str, &str)] = &[
     (
         "spark/coming-from-lua.md",
         include_str!("../../../../docs/spark/coming-from-lua.md"),
+    ),
+    (
+        "spark/aot.md",
+        include_str!("../../../../docs/spark/aot.md"),
     ),
     ("rpc.md", include_str!("../../../../docs/rpc.md")),
     ("ui.md", include_str!("../../../../docs/ui.md")),
@@ -68,6 +76,7 @@ const MAX_DOC_BYTES: u64 = 4 * 1024 * 1024;
 /// Help menu entries: (label, page).
 pub const HELP_PAGES: &[(&str, &str)] = &[
     ("Getting Started tutorial", "getting-started.md"),
+    ("Editor cheat sheet", "editor-reference.md"),
     ("Sound & Effects", "sound.md"),
     ("Scripting API reference", "scripting-api.md"),
     ("Spark language reference", "spark/spec.md"),
@@ -1327,6 +1336,48 @@ mod tests {
         assert_eq!(v.page, "getting-started.md", "a failed link keeps the page");
         assert!(DocViewer::open("../secrets.md").is_err());
         assert!(DocViewer::open("getting-started.txt").is_err());
+    }
+
+    #[test]
+    fn the_tutorial_and_the_cheat_sheet_link_to_sections_that_exist() {
+        for page in ["getting-started.md", "editor-reference.md"] {
+            let v = DocViewer::open(page).unwrap();
+            let mut links = Vec::new();
+            for block in &v.blocks {
+                if let Block::Paragraph(spans) | Block::Item(_, _, spans) | Block::Quote(spans) =
+                    block
+                {
+                    for span in spans {
+                        if let Span::Link { target, .. } = span {
+                            links.push(target.clone());
+                        }
+                    }
+                }
+            }
+            assert!(!links.is_empty(), "{page} has links");
+            for link in links {
+                if link.starts_with("http") {
+                    continue;
+                }
+                let (target, anchor) = match link.split_once('#') {
+                    Some((t, a)) => (t, Some(a)),
+                    None => (link.as_str(), None),
+                };
+                let dest = if target.is_empty() {
+                    v.clone()
+                } else {
+                    let mut w = v.clone();
+                    assert!(w.follow(target).is_ok(), "{page}: {link}");
+                    w
+                };
+                if let Some(a) = anchor {
+                    assert!(
+                        dest.find_anchor(a).is_some(),
+                        "{page}: {link} names a section that does not exist"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
