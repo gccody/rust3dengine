@@ -188,13 +188,67 @@ pub fn overridden_rows(
             _ => Vec::new(),
         })
         .filter(|f| !f.is_empty())
-        .map(|f| {
-            // The row shows the last named part (a script field, `Range`).
-            let name = field_name(kind.name(), &f);
-            let last = name.rsplit(" › ").next().unwrap_or(&name).to_lowercase();
-            (last, f)
-        })
+        .map(|f| (row_label(kind.name(), &f), f))
         .collect()
+}
+
+/// The inspector row label (lower case) that edits the field at `path` of a
+/// `component`: the last named part of the path (a script field, `Range`), or
+/// the hand-made inspector's own wording where it differs from the field name
+/// (`linear_damping` is edited as "Drag"). Used to mark overridden and mixed rows.
+pub fn row_label(component: &str, path: &str) -> String {
+    let key = path
+        .split('/')
+        .rev()
+        .find(|seg| {
+            !seg.is_empty()
+                && seg.parse::<usize>().is_err()
+                && !seg.chars().next().is_some_and(char::is_uppercase)
+        })
+        .unwrap_or("");
+    let alias = match (component, key) {
+        ("camera", "fov_y_degrees") => Some("Field of view"),
+        ("camera", "near") => Some("Near clip"),
+        ("camera", "far") => Some("Far clip"),
+        ("rigid_body", "body_type") => Some("Type"),
+        ("rigid_body", "additional_mass") => Some("Extra mass"),
+        ("rigid_body", "linear_damping") => Some("Drag"),
+        ("rigid_body", "angular_damping") => Some("Spin drag"),
+        ("rigid_body", "lock_rotations") => Some("Stay upright"),
+        ("rigid_body", "ccd") => Some("Fast-moving"),
+        ("rigid_body", "can_sleep") => Some("Sleep when resting"),
+        ("rigid_body", "lock_translation") => Some("Freeze position"),
+        ("rigid_body", "lock_rotation") => Some("Freeze rotation"),
+        ("collider", "half_extents") => Some("Size"),
+        ("collider", "half_height") => Some("Height"),
+        ("collider", "offset") => Some("Center offset"),
+        ("collider", "is_sensor") => Some("Is trigger"),
+        ("collider", "restitution") => Some("Bounciness"),
+        ("collider", "contact_force_threshold") => Some("Contact threshold"),
+        ("collider", "layers") => Some("Belongs to"),
+        ("collider", "mask") => Some("Collides with"),
+        ("audio_source", "spatial") => Some("Spatial (3D)"),
+        ("audio_source", "rolloff") => Some("Falloff"),
+        ("audio_source", "rolloff_factor") => Some("Falloff factor"),
+        ("audio_source", "cone_inner_angle") => Some("Cone inner"),
+        ("audio_source", "cone_outer_angle") => Some("Cone outer"),
+        ("audio_source", "cone_outer_volume") => Some("Outer volume"),
+        ("animator", "unscaled_time") => Some("Ignore pause"),
+        ("animator", "root_motion_yaw") => Some("Turn with root"),
+        ("animator", "root_motion_manual") => Some("Script applies"),
+        ("script", "disabled") => Some("Enabled"),
+        ("script", "path") => Some("Script"),
+        (_, "looping") => Some("Loop"),
+        (_, "translation") => Some("Position"),
+        _ => None,
+    };
+    match alias {
+        Some(a) => a.to_lowercase(),
+        None => {
+            let name = field_name(component, path);
+            name.rsplit(" › ").next().unwrap_or(&name).to_lowercase()
+        }
+    }
 }
 
 /// Human title of a component name (`rigid_body` → `Rigid Body`).

@@ -120,7 +120,8 @@ pub fn intensity_row(u: &mut Ui, quantity: LightQuantity, intensity: &mut f32) -
         if physical {
             let mut shown = lookdev::physical_from_intensity(*intensity);
             let speed = (shown.abs() * 0.01).max(0.01);
-            if u.add(
+            if widgets::number(
+                u,
                 egui::DragValue::new(&mut shown)
                     .speed(speed)
                     .range(0.0..=lookdev::physical_from_intensity(1e6))

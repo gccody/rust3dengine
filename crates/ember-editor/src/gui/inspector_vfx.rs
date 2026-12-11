@@ -262,7 +262,10 @@ fn preview_strip(
         {
             action = Some(ParticleAction::Burst(count.min(MAX_BURST_COUNT)));
         }
-        u.add(egui::DragValue::new(&mut count).range(1..=MAX_BURST_COUNT));
+        widgets::number(
+            u,
+            egui::DragValue::new(&mut count).range(1..=MAX_BURST_COUNT),
+        );
         u.data_mut(|d| d.insert_temp(key, count));
         if widgets::icon_button(u, icons::TRASH, "Remove the live particles").clicked() {
             action = Some(ParticleAction::Clear);
@@ -299,7 +302,7 @@ pub(super) fn particle_emitter_ui(
         u,
         "Play on start",
         Some("Start emitting when the game starts (otherwise a script calls play_particles)."),
-        |u| u.checkbox(&mut e.play_on_start, "").changed(),
+        |u| widgets::checkbox(u, &mut e.play_on_start).changed(),
     );
     c |= widgets::bool_row(u, "Looping", &mut e.looping);
     c |= row_with_tip(
@@ -313,7 +316,7 @@ pub(super) fn particle_emitter_ui(
             u,
             "Prewarm",
             Some("Start fully developed, as if the effect had already run one cycle."),
-            |u| u.checkbox(&mut e.prewarm, "").changed(),
+            |u| widgets::checkbox(u, &mut e.prewarm).changed(),
         );
     }
     c |= row_with_tip(
@@ -337,8 +340,11 @@ pub(super) fn particle_emitter_ui(
         "Max particles",
         Some("Hard cap of live particles (memory is reserved for this many)."),
         |u| {
-            u.add(egui::DragValue::new(&mut e.max_particles).range(1..=MAX_PARTICLES))
-                .changed()
+            widgets::number(
+                u,
+                egui::DragValue::new(&mut e.max_particles).range(1..=MAX_PARTICLES),
+            )
+            .changed()
         },
     );
     c |= bursts_editor(u, id, &mut e.bursts);
@@ -361,7 +367,7 @@ pub(super) fn particle_emitter_ui(
                 "Angle",
                 Some("Half angle around the entity's up (+Y) axis; 0 = straight up."),
                 |u| {
-                    u.add(egui::Slider::new(angle, 0.0..=180.0).suffix("°"))
+                    widgets::add_slider(u, egui::Slider::new(angle, 0.0..=180.0).suffix("°"))
                         .changed()
                 },
             );
@@ -376,7 +382,7 @@ pub(super) fn particle_emitter_ui(
         "Spread",
         Some("Blend each direction towards a random one (0 = the shape's direction, 1 = any)."),
         |u| {
-            u.add(egui::Slider::new(&mut e.direction_randomness, 0.0..=1.0))
+            widgets::add_slider(u, egui::Slider::new(&mut e.direction_randomness, 0.0..=1.0))
                 .changed()
         },
     );
@@ -449,7 +455,7 @@ pub(super) fn particle_emitter_ui(
         u,
         "Random between",
         Some("Pick each particle's colour between Color and a second colour."),
-        |u| u.checkbox(&mut two, "").changed(),
+        |u| widgets::checkbox(u, &mut two).changed(),
     ) {
         e.color_alt = two.then_some(e.color);
         c = true;
@@ -521,10 +527,10 @@ pub(super) fn particle_emitter_ui(
             "Detail",
             Some("Layers of finer swirls on top of the broad ones."),
             |u| {
-                u.add(egui::Slider::new(
-                    &mut e.noise.octaves,
-                    1..=MAX_NOISE_OCTAVES,
-                ))
+                widgets::add_slider(
+                    u,
+                    egui::Slider::new(&mut e.noise.octaves, 1..=MAX_NOISE_OCTAVES),
+                )
                 .changed()
             },
         );
@@ -630,7 +636,7 @@ pub(super) fn particle_emitter_ui(
         ),
         |u| {
             u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-            u.add(egui::Slider::new(&mut e.lit, 0.0..=1.0).max_decimals(2))
+            widgets::add_slider(u, egui::Slider::new(&mut e.lit, 0.0..=1.0).max_decimals(2))
                 .changed()
         },
     );
@@ -643,13 +649,13 @@ pub(super) fn particle_emitter_ui(
         u,
         "Seed",
         Some("Random seed; the same seed replays the same effect. 0 derives one from the entity."),
-        |u| u.add(egui::DragValue::new(&mut e.seed)).changed(),
+        |u| widgets::number(u, egui::DragValue::new(&mut e.seed)).changed(),
     );
     c |= row_with_tip(
         u,
         "Ignore pause",
         Some("Simulate on real time while the game is paused (time scale 0), e.g. for menus."),
-        |u| u.checkbox(&mut e.unscaled_time, "").changed(),
+        |u| widgets::checkbox(u, &mut e.unscaled_time).changed(),
     );
 
     if c && let Ok(v) = serde_json::to_value(&e) {
@@ -843,10 +849,7 @@ pub(super) fn mesh_source_ui(
                 u,
                 "Node",
                 Some("Index of the glTF node whose mesh this level draws."),
-                |u| {
-                    u.add(egui::DragValue::new(node).range(0..=65_535))
-                        .changed()
-                },
+                |u| widgets::number(u, egui::DragValue::new(node).range(0..=65_535)).changed(),
             );
         }
         #[allow(unreachable_patterns)]
@@ -925,7 +928,8 @@ pub(super) fn lod_ui(
                 "Below size",
                 Some("Used once the object covers less than this fraction of the view height."),
                 |u| {
-                    u.add(
+                    widgets::add_slider(
+                        u,
                         egui::Slider::new(&mut level.screen_size, 0.0..=1.0)
                             .logarithmic(true)
                             .max_decimals(3),
@@ -957,7 +961,8 @@ pub(super) fn lod_ui(
             "Draw nothing once the object covers less than this fraction of the view (0 = never).",
         ),
         |u| {
-            u.add(
+            widgets::add_slider(
+                u,
                 egui::Slider::new(&mut lod.cull_screen_size, 0.0..=0.5)
                     .logarithmic(true)
                     .max_decimals(4),
@@ -977,10 +982,7 @@ pub(super) fn lod_ui(
         Some(
             "How much larger an object must get before a finer level returns; stops flickering at a threshold.",
         ),
-        |u| {
-            u.add(egui::Slider::new(&mut lod.hysteresis, 0.0..=1.0))
-                .changed()
-        },
+        |u| widgets::add_slider(u, egui::Slider::new(&mut lod.hysteresis, 0.0..=1.0)).changed(),
     );
     c |= row_with_tip(
         u,

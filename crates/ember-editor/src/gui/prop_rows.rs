@@ -219,7 +219,8 @@ fn slider_impl(
         u.spacing_mut().slider_width = (u.available_width() - 70.0).max(40.0);
         // egui never clamps here; edits are clamped to `limits` below, so
         // a stored value outside them survives being displayed.
-        let r = u.add(
+        let r = widgets::add_slider(
+            u,
             egui::Slider::new(v, range)
                 .clamping(egui::SliderClamping::Never)
                 .logarithmic(logarithmic)
@@ -256,7 +257,9 @@ pub fn drag(
     let before = *v;
     let d = differs(*v, default);
     let changed = prop_value(u, label, tip, d, v, default, |u, v| {
-        u.add(
+        let m = super::mixed::next_field(u);
+        widgets::add_number(
+            u,
             egui::DragValue::new(v)
                 .speed(speed)
                 .range(range)
@@ -264,6 +267,7 @@ pub fn drag(
                 .max_decimals(widgets::decimals(speed))
                 .suffix(unit)
                 .update_while_editing(false),
+            (m != 0).then_some(m),
         )
         .changed()
     });
@@ -281,7 +285,8 @@ pub fn drag_u32(
 ) -> bool {
     let d = *v != default;
     prop_value(u, label, tip, d, v, default, |u, v| {
-        u.add(
+        widgets::number(
+            u,
             egui::DragValue::new(v)
                 .range(range)
                 .clamp_existing_to_range(false),
@@ -294,7 +299,7 @@ pub fn drag_u32(
 pub fn toggle(u: &mut Ui, label: &str, tip: &str, v: &mut bool, default: bool) -> bool {
     let d = *v != default;
     prop_value(u, label, tip, d, v, default, |u, v| {
-        u.checkbox(v, "").changed()
+        widgets::checkbox(u, v).changed()
     })
 }
 

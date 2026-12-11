@@ -50,6 +50,8 @@ pub mod inspector_mesh_collider;
 pub mod inspector_particles;
 pub mod inspector_render;
 pub mod inspector_script;
+#[cfg(test)]
+mod inspector_tests;
 pub mod inspector_vfx;
 pub mod keymap;
 pub mod keymap_ui;
@@ -66,6 +68,7 @@ pub mod lighting_ui;
 mod lookdev_tests;
 pub mod material_ui;
 pub mod mini_inspector;
+pub mod mixed;
 pub mod modal_transform;
 pub mod native_dialog;
 pub mod nav_tools;

@@ -479,7 +479,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .show(u, |u| {
             u.horizontal(|u| {
                 let mut active = rec.inactive.is_none();
-                if u.checkbox(&mut active, "")
+                if widgets::checkbox(u, &mut active)
                     .on_hover_text("Active: inactive entities (and everything under them) are not drawn, simulated or scripted")
                     .changed()
                 {
@@ -557,10 +557,19 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         entities: &entities,
     };
     let can_paste_kind = ui.component_clipboard.as_ref().map(|(k, _)| k.clone());
+    // Mixed fields the user set while several objects were selected, per card.
+    let mut touched: Vec<(
+        ComponentKind,
+        Vec<super::mixed::Touch>,
+        super::mixed::MixedRows,
+    )> = Vec::new();
 
+    // Each entity keeps its own scroll position: a newly selected object starts
+    // at the top (its Transform in view, so typed numbers land where the user
+    // looks), going back to one returns to where it was scrolled.
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .id_salt("inspector_scroll")
+        .id_salt(("inspector_scroll", id.0))
         .show(u, |u| {
             let folder = core.active_world().is_folder(id);
             if folder {
@@ -581,6 +590,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let mut open = !ui.prefs.collapsed_components.contains(kind.name());
                 let mut scale_linked = ui.prefs.scale_linked;
                 let was_open = open;
+                let mixed_rows = (!others.is_empty())
+                    .then(|| card_mixed_rows(core, id, &others, kind, json_before.get(&kind)));
+                super::mixed::set_rows(u.ctx(), mixed_rows.clone());
+                super::mixed::take_touched(u.ctx());
                 let card = component_card(
                     u,
                     ("component", id.0, kind.name()),
@@ -627,6 +640,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         )
                     },
                 );
+                let touches = super::mixed::take_touched(u.ctx());
+                super::mixed::set_rows(u.ctx(), None);
+                if !touches.is_empty()
+                    && let Some(rows) = mixed_rows
+                {
+                    touched.push((kind, touches, rows));
+                }
                 // A field's own Apply / Revert (its label's context menu).
                 if let Some(m) = &membership {
                     if let Some((field, apply)) = widgets::take_override_pick(u.ctx()) {
@@ -708,7 +728,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         return;
     }
     let mut changed = rec != original || json_after != json_before;
-    if !remove.is_empty() || !reset.is_empty() || paste.is_some() {
+    if !remove.is_empty() || !reset.is_empty() || paste.is_some() || !touched.is_empty() {
         changed = true;
     }
     for a in &actions {
@@ -778,33 +798,62 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         for k in &remove {
             let _ = world.remove_component(id, *k);
         }
-        // Propagate the primary's changes to the rest of the selection.
+        // Propagate the primary's changes to the rest of the selection: only the
+        // fields that changed, plus the mixed fields the user set (even to the
+        // primary's own value).
         if !others.is_empty() {
             for k in json_before.keys() {
                 let Ok(now) = world.get_component_json(id, *k) else {
                     continue;
                 };
-                let Some(patch) = reflect::diff_patch(&json_before[k], &now) else {
+                let (touches, rows) = touched
+                    .iter()
+                    .find(|(tk, _, _)| tk == k)
+                    .map(|(_, t, r)| (t.as_slice(), Some(r)))
+                    .unwrap_or((&[], None));
+                if now == json_before[k] && touches.is_empty() {
                     continue;
-                };
+                }
                 // Transforms change relatively: every selected object moves,
                 // turns or scales by the same amount instead of snapping to
-                // the primary's values.
+                // the primary's values; a value typed into a mixed axis sets
+                // that axis on all of them.
                 if k.name() == "transform"
                     && let (Some(before), Some(after)) =
                         (original.transform, world.get::<Transform>(id).map(|t| *t))
                 {
                     for &o in &others {
                         if let Some(t) = world.get::<Transform>(o).map(|t| *t) {
-                            let n = relative_transform(&before, &after, &t);
-                            let _ = world.insert(o, n);
+                            let n = typed_transform_axes(
+                                relative_transform(&before, &after, &t),
+                                &after,
+                                touches,
+                            );
+                            if n != t {
+                                let _ = world.insert(o, n);
+                            }
                         }
                     }
                     continue;
                 }
+                let changes = super::mixed::leaf_changes(&json_before[k], &now);
+                let forced: Vec<String> = match rows {
+                    Some(r) => touches
+                        .iter()
+                        .flat_map(|t| r.paths_for(&t.label, t.mask))
+                        .collect(),
+                    None => Vec::new(),
+                };
                 for &o in &others {
-                    if world.has_component(o, *k) {
-                        let _ = world.patch_component_json(o, *k, patch.clone());
+                    let Ok(mut oj) = world.get_component_json(o, *k) else {
+                        continue;
+                    };
+                    let before_o = oj.clone();
+                    super::mixed::apply_changes(&mut oj, &changes, &forced, &now);
+                    if oj != before_o
+                        && let Err(e) = world.set_component_json(o, *k, oj)
+                    {
+                        log::warn!("inspector: {e}");
                     }
                 }
             }
@@ -1041,11 +1090,12 @@ pub fn merge_tag_edit(current: &[String], before: &[String], after: &[String]) -
     out
 }
 
-/// For the transform rows (position, rotation, scale): do the other
-/// selected entities hold different values than the primary?
-fn mixed_transform_rows(core: &EditorCore, id: EntityId, t: &Transform) -> [bool; 3] {
+/// For the transform rows (position, rotation, scale): which axes of the
+/// other selected entities hold different values than the primary's (bit `i`
+/// = axis `i`; rotation compared as the Euler angles the inspector shows).
+fn mixed_transform_rows(core: &EditorCore, id: EntityId, t: &Transform) -> [u8; 3] {
     let world = core.active_world();
-    let mut out = [false; 3];
+    let mut out = [0u8; 3];
     let e = t.euler_degrees();
     for &o in core.selection.ids() {
         if o == id {
@@ -1054,11 +1104,104 @@ fn mixed_transform_rows(core: &EditorCore, id: EntityId, t: &Transform) -> [bool
         let Some(ot) = world.get::<Transform>(o).map(|x| *x) else {
             continue;
         };
-        out[0] |= !ot.translation.abs_diff_eq(t.translation, 1e-4);
-        out[1] |= !ot.euler_degrees().abs_diff_eq(e, 1e-3);
-        out[2] |= !ot.scale.abs_diff_eq(t.scale, 1e-4);
+        let oe = ot.euler_degrees();
+        for i in 0..3 {
+            if (ot.translation[i] - t.translation[i]).abs() > 1e-4 {
+                out[0] |= 1 << i;
+            }
+            if (oe[i] - e[i]).abs() > 1e-3 {
+                out[1] |= 1 << i;
+            }
+            if (ot.scale[i] - t.scale[i]).abs() > 1e-4 {
+                out[2] |= 1 << i;
+            }
+        }
     }
     out
+}
+
+/// The fields of component `kind` whose values differ between the primary
+/// entity `id` (JSON `primary`) and the `others` selected with it.
+fn card_mixed_rows(
+    core: &EditorCore,
+    id: EntityId,
+    others: &[EntityId],
+    kind: ComponentKind,
+    primary: Option<&Json>,
+) -> super::mixed::MixedRows {
+    use super::mixed::{MixedRow, MixedRows};
+    let world = core.active_world();
+    if kind.name() == "transform" {
+        let Some(t) = world.get::<Transform>(id).map(|t| *t) else {
+            return MixedRows::default();
+        };
+        let m = mixed_transform_rows(core, id, &t);
+        let rows = ["position", "rotation", "scale"]
+            .iter()
+            .zip(m)
+            .filter(|(_, mask)| *mask != 0)
+            .map(|(label, mask)| MixedRow {
+                label: (*label).to_string(),
+                mask,
+                paths: Vec::new(),
+            })
+            .collect();
+        return MixedRows { rows };
+    }
+    let Some(primary) = primary else {
+        return MixedRows::default();
+    };
+    let script = kind.name() == "script";
+    let effective = |j: &Json| {
+        if script {
+            super::inspector_script::effective_json(core, j)
+        } else {
+            j.clone()
+        }
+    };
+    let others: Vec<Json> = others
+        .iter()
+        .filter_map(|&o| world.get_component_json(o, kind).ok())
+        .map(|j| effective(&j))
+        .collect();
+    super::mixed::mixed_rows(&effective(primary), &others, |path| {
+        Some(super::prefab_ui::row_label(kind.name(), path))
+    })
+}
+
+/// A transform after a multi-object edit, with the axes the user typed into a
+/// mixed Position, Rotation or Scale row set to the primary's values (`after`)
+/// instead of offset.
+fn typed_transform_axes(
+    mut t: Transform,
+    after: &Transform,
+    touches: &[super::mixed::Touch],
+) -> Transform {
+    let axes = |mask: u8| (0..3).filter(move |i| super::mixed::axis_mixed(mask, *i as u8));
+    for touch in touches.iter().filter(|t| t.typed) {
+        match touch.label.as_str() {
+            "position" => {
+                for i in axes(touch.mask) {
+                    t.translation[i] = after.translation[i];
+                }
+            }
+            "rotation" => {
+                let mut e = t.euler_degrees();
+                let ea = after.euler_degrees();
+                for i in axes(touch.mask) {
+                    e[i] = ea[i];
+                }
+                t.set_euler_degrees(e);
+            }
+            "scale" => {
+                for i in axes(touch.mask) {
+                    t.scale[i] = after.scale[i];
+                }
+            }
+            _ => {}
+        }
+    }
+    t
 }
 
 /// Applies the change `before -> after` (made on the primary entity) to
@@ -1167,35 +1310,19 @@ fn component_body(
     match kind.name() {
         "transform" => {
             if let Some(t) = &mut rec.transform {
-                // With several objects selected, flag rows whose values
-                // differ: edits there offset each object (see
-                // `relative_transform`) instead of copying the value.
-                let mixed = mixed_transform_rows(core, id, t);
-                let label = |name: &str, m: bool| {
-                    if m {
-                        format!("{name}  ≠")
-                    } else {
-                        name.to_string()
-                    }
-                };
-                const MIXED_TIP: &str = "The selected objects have different values here. Dragging or typing moves each of them by the same amount.";
+                // With several objects selected, rows whose values differ
+                // show "—" (see `card_mixed_rows`); edits there offset each
+                // object (see `relative_transform`), typed values set it.
                 clean_vec(&mut t.translation);
                 let before_t = t.translation;
-                c |= row_with_tip(
-                    u,
-                    &label("Position", mixed[0]),
-                    mixed[0].then_some(MIXED_TIP),
-                    |u| widgets::vec3_fields(u, &mut t.translation, 0.02),
-                );
+                c |= row(u, "Position", |u| {
+                    widgets::vec3_fields(u, &mut t.translation, 0.02)
+                });
                 let mut euler = t.euler_degrees();
                 clean_vec(&mut euler);
                 let before = euler;
-                if row_with_tip(
-                    u,
-                    &label("Rotation", mixed[1]),
-                    mixed[1].then_some(MIXED_TIP),
-                    |u| widgets::vec3_fields(u, &mut euler, 0.5),
-                ) && euler != before
+                if row(u, "Rotation", |u| widgets::vec3_fields(u, &mut euler, 0.5))
+                    && euler != before
                     && euler.is_finite()
                 {
                     t.set_euler_degrees(euler);
@@ -1203,15 +1330,18 @@ fn component_body(
                 }
                 let mut s = t.scale;
                 clean_vec(&mut s);
-                if row_with_tip(
-                    u,
-                    &label("Scale", mixed[2]),
-                    mixed[2].then_some(MIXED_TIP),
-                    |u| widgets::scale_fields(u, &mut s, scale_linked),
-                ) && s.is_finite()
+                if row(u, "Scale", |u| {
+                    widgets::scale_fields(u, &mut s, scale_linked)
+                }) && s.is_finite()
                 {
                     t.scale = s;
                     c = true;
+                }
+                if let Some(note) = zero_scale_note(t.scale) {
+                    u.horizontal_wrapped(|u| {
+                        u.add_space(widgets::label_width(u.available_width()) + 6.0);
+                        u.label(RichText::new(note).small().color(PALETTE.warning));
+                    });
                 }
                 if !t.translation.is_finite() {
                     t.translation = before_t;
@@ -1225,7 +1355,8 @@ fn component_body(
                     "Field of view",
                     Some("Vertical field of view in degrees."),
                     |u| {
-                        u.add(
+                        widgets::add_slider(
+                            u,
                             egui::Slider::new(&mut cam.fov_y_degrees, 10.0..=150.0)
                                 .suffix("°")
                                 .max_decimals(1),
@@ -1239,7 +1370,7 @@ fn component_body(
                     u,
                     "Primary",
                     Some("The primary camera renders the game when playing."),
-                    |u| u.checkbox(&mut cam.primary, "").changed(),
+                    |u| widgets::checkbox(u, &mut cam.primary).changed(),
                 );
                 c |= super::inspector_render::depth_of_field_ui(u, id, &mut cam.depth_of_field);
                 camera_buttons(u, core, actions);
@@ -1273,7 +1404,7 @@ fn component_body(
                     u,
                     "Visible",
                     Some("Hidden meshes are not drawn (H in the hierarchy)."),
-                    |u| u.checkbox(&mut mr.visible, "").changed(),
+                    |u| widgets::checkbox(u, &mut mr.visible).changed(),
                 );
                 let blended = matches!(mr.material.alpha_mode, AlphaMode::Blend);
                 c |= row_with_tip(
@@ -1400,19 +1531,19 @@ fn component_body(
                         u,
                         "Stay upright",
                         Some("Never tips over or spins (lock rotation): typical for characters."),
-                        |u| u.checkbox(&mut rb.lock_rotations, "").changed(),
+                        |u| widgets::checkbox(u, &mut rb.lock_rotations).changed(),
                     );
                     c |= row_with_tip(
                         u,
                         "Fast-moving",
                         Some("Continuous collision: stops fast objects (bullets) from passing through thin walls. Costs more."),
-                        |u| u.checkbox(&mut rb.ccd, "").changed(),
+                        |u| widgets::checkbox(u, &mut rb.ccd).changed(),
                     );
                     c |= row_with_tip(
                         u,
                         "Sleep when resting",
                         Some("Resting bodies stop simulating until something touches them (saves time)."),
-                        |u| u.checkbox(&mut rb.can_sleep, "").changed(),
+                        |u| widgets::checkbox(u, &mut rb.can_sleep).changed(),
                     );
                 });
                 egui::CollapsingHeader::new(
@@ -1453,7 +1584,7 @@ fn component_body(
                         "Custom center of mass",
                         Some("Off: computed from the colliders."),
                         |u| {
-                            let ch = u.checkbox(&mut has_com, "").changed();
+                            let ch = widgets::checkbox(u, &mut has_com).changed();
                             if ch {
                                 rb.center_of_mass = has_com.then_some(Vec3::ZERO);
                             }
@@ -1467,7 +1598,7 @@ fn component_body(
                         u,
                         "Interpolate",
                         Some("Smooths motion between physics steps on high-refresh displays."),
-                        |u| u.checkbox(&mut rb.interpolate, "").changed(),
+                        |u| widgets::checkbox(u, &mut rb.interpolate).changed(),
                     );
                 });
                 if rec.collider.is_none() && !has_child_collider(core.active_world(), id) {
@@ -1556,7 +1687,7 @@ fn component_body(
                     u,
                     "Spatial (3D)",
                     Some("Volume and panning follow the listener's position."),
-                    |u| u.checkbox(&mut a.spatial, "").changed(),
+                    |u| widgets::checkbox(u, &mut a.spatial).changed(),
                 );
                 if a.spatial {
                     c |= widgets::f32_row(u, "Max distance", &mut a.max_distance, 0.1, 0.1..=1e4);
@@ -1594,12 +1725,12 @@ fn component_body(
                 egui::CollapsingHeader::new(RichText::new(format!("{}  Playback", icons::SLIDERS)).color(PALETTE.text_dim))
                     .id_salt(("audio_more", id.0))
                     .show(u, |u| {
-                        c |= row_with_tip(u, "Stream", Some("Stream from disk instead of decoding into memory (long music/ambience). Long clips stream automatically."), |u| u.checkbox(&mut a.stream, "").changed());
+                        c |= row_with_tip(u, "Stream", Some("Stream from disk instead of decoding into memory (long music/ambience). Long clips stream automatically."), |u| widgets::checkbox(u, &mut a.stream).changed());
                         c |= row_with_tip(u, "Priority", Some("-1000..1000. Past the voice limit, new sounds replace the lowest-priority, oldest voice."), |u| {
-                            u.add(egui::DragValue::new(&mut a.priority).range(-1000..=1000)).changed()
+                            widgets::number(u, egui::DragValue::new(&mut a.priority).range(-1000..=1000)).changed()
                         });
                         c |= row_with_tip(u, "Max instances", Some("Most simultaneous copies of this clip (0 = unlimited); one more recycles the oldest."), |u| {
-                            u.add(egui::DragValue::new(&mut a.max_instances).range(0..=256)).changed()
+                            widgets::number(u, egui::DragValue::new(&mut a.max_instances).range(0..=256)).changed()
                         });
                         if a.max_instances > 0 {
                             c |= row_with_tip(u, "Over limit", Some("What happens when one more copy starts: recycle the oldest copy, or refuse the new one."), |u| {
@@ -1857,14 +1988,14 @@ fn animator_ui(
         Some(
             "Move the entity by the root bone's horizontal motion instead of animating it in place.",
         ),
-        |u| u.checkbox(&mut a.root_motion, "").changed(),
+        |u| widgets::checkbox(u, &mut a.root_motion).changed(),
     );
     if a.root_motion {
         c |= row_with_tip(
             u,
             "Turn with root",
             Some("Also turn the entity by the root bone's rotation around the up axis."),
-            |u| u.checkbox(&mut a.root_motion_yaw, "").changed(),
+            |u| widgets::checkbox(u, &mut a.root_motion_yaw).changed(),
         );
         c |= row_with_tip(
             u,
@@ -1872,7 +2003,7 @@ fn animator_ui(
             Some(
                 "Compute the motion but don't move the entity: scripts read root_motion_delta() and move it themselves (character controllers, physics).",
             ),
-            |u| u.checkbox(&mut a.root_motion_manual, "").changed(),
+            |u| widgets::checkbox(u, &mut a.root_motion_manual).changed(),
         );
     }
     c |= row_with_tip(
@@ -1881,7 +2012,7 @@ fn animator_ui(
         Some(
             "Keep animating with real time while the game is paused (time scale 0), e.g. for pause menus.",
         ),
-        |u| u.checkbox(&mut a.unscaled_time, "").changed(),
+        |u| widgets::checkbox(u, &mut a.unscaled_time).changed(),
     );
     if !a.events.is_empty() && core.is_playing() {
         widgets::hint(
@@ -1935,7 +2066,7 @@ fn animator_ui(
                 u.checkbox(&mut p.looping, "Loop")
                     .on_hover_text("Start over at the end (otherwise stop there)");
                 u.label(RichText::new("Speed").color(PALETTE.text_dim));
-                u.add(
+                widgets::number(u,
                     egui::DragValue::new(&mut p.speed)
                         .range(-4.0..=4.0)
                         .speed(0.01)
@@ -1945,7 +2076,7 @@ fn animator_ui(
             });
             changed |= row(u, "Time", |u| {
                 u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-                u.add(
+                widgets::add_slider(u,
                     egui::Slider::new(&mut p.time, 0.0..=dur.max(0.001))
                         .suffix(" s")
                         .max_decimals(2),
@@ -2007,6 +2138,24 @@ fn animator_ui(
         });
     }
     c
+}
+
+/// The warning under a scale with an axis at 0 (the object is flattened to
+/// nothing: invisible, and its collider stops working), if it has one.
+pub(super) fn zero_scale_note(scale: Vec3) -> Option<String> {
+    let zero: Vec<&str> = ["X", "Y", "Z"]
+        .iter()
+        .zip(scale.to_array())
+        .filter(|(_, v)| v.abs() < 1e-6)
+        .map(|(a, _)| *a)
+        .collect();
+    (!zero.is_empty()).then(|| {
+        format!(
+            "{}  Scale {} is 0: the object is flattened to nothing (invisible, and its collider stops working). Use a small value such as 0.01.",
+            icons::WARNING,
+            zero.join(", ")
+        )
+    })
 }
 
 /// The yellow "not set" line under an entity field the script uses while
@@ -2152,7 +2301,7 @@ fn joint_ui(u: &mut Ui, id: EntityId, j: &mut Joint, ctx: &mut FieldCtx<'_>) -> 
                 "Limits",
                 Some("Hinge: angles in radians. Slider: distances in metres."),
                 |u| {
-                    let ch = u.checkbox(&mut has, "").changed();
+                    let ch = widgets::checkbox(u, &mut has).changed();
                     if ch {
                         *limits = has.then_some([-1.0, 1.0]);
                     }
@@ -2397,7 +2546,7 @@ fn collider_ui(u: &mut Ui, id: EntityId, col: &mut Collider, layer_names: &[Stri
         u,
         "Is trigger",
         Some("Triggers (sensors) report overlaps (on_collision) but don't block movement."),
-        |u| u.checkbox(&mut col.is_sensor, "").changed(),
+        |u| widgets::checkbox(u, &mut col.is_sensor).changed(),
     );
     egui::CollapsingHeader::new(
         RichText::new(format!("{}  Surface", icons::SLIDERS)).color(PALETTE.text_dim),
@@ -2456,7 +2605,9 @@ pub(super) fn value_edit(
     let label = reflect::pretty(name);
     match (ty, value) {
         (Type::Bool, Value::Bool(b)) => widgets::bool_row(u, &label, b),
-        (Type::Int, Value::Int(i)) => row(u, &label, |u| u.add(egui::DragValue::new(i)).changed()),
+        (Type::Int, Value::Int(i)) => row(u, &label, |u| {
+            widgets::number(u, egui::DragValue::new(i)).changed()
+        }),
         (Type::Float, Value::Float(f)) => {
             let mut x = *f as f32;
             let ch = row(u, &label, |u| {
@@ -2788,9 +2939,10 @@ mod tests {
             .unwrap();
         core.selection.set_many([b, a]);
         let t = *core.world.get::<Transform>(a).unwrap();
-        assert_eq!(mixed_transform_rows(&core, a, &t), [true, false, false]);
+        // X and Y of the position differ, Z does not.
+        assert_eq!(mixed_transform_rows(&core, a, &t), [0b011, 0, 0]);
         core.selection.set(Some(a));
-        assert_eq!(mixed_transform_rows(&core, a, &t), [false, false, false]);
+        assert_eq!(mixed_transform_rows(&core, a, &t), [0, 0, 0]);
     }
 
     #[test]

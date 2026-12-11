@@ -40,7 +40,7 @@ fn mesh_ui(u: &mut Ui, id: EntityId, e: &mut ParticleEmitter, ctx: &mut FieldCtx
         Some(
             "Draw a mesh per particle instead of a billboard (debris, leaves, shards): lit, shadowed and turning in 3D. Size scales the mesh.",
         ),
-        |u| u.checkbox(&mut on, "").changed(),
+        |u| widgets::checkbox(u, &mut on).changed(),
     ) {
         e.mesh = on.then(ParticleMesh::default);
         c = true;
@@ -96,7 +96,7 @@ fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCt
         u,
         "Trails",
         Some("Draw a strip behind the particles (sparks, magic, tracers, ribbons)."),
-        |u| u.checkbox(&mut t.enabled, "").changed(),
+        |u| widgets::checkbox(u, &mut t.enabled).changed(),
     );
     if !t.enabled {
         return c;
@@ -123,8 +123,11 @@ fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCt
             "Points",
             Some("Most points kept per trail (more = smoother curves, more memory)."),
             |u| {
-                u.add(egui::DragValue::new(&mut t.max_points).range(2..=MAX_TRAIL_POINTS))
-                    .changed()
+                widgets::number(
+                    u,
+                    egui::DragValue::new(&mut t.max_points).range(2..=MAX_TRAIL_POINTS),
+                )
+                .changed()
             },
         );
         c |= row_with_tip(
@@ -147,7 +150,7 @@ fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCt
         u,
         "Width × size",
         Some("Multiply the width by the particle's current size."),
-        |u| u.checkbox(&mut t.inherit_size, "").changed(),
+        |u| widgets::checkbox(u, &mut t.inherit_size).changed(),
     );
     egui::CollapsingHeader::new(RichText::new("Width over trail").color(PALETTE.text_dim))
         .id_salt(("pt_width_curve", id.0))
@@ -165,7 +168,7 @@ fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCt
         Some(
             "Multiply the trail colour by the particle's colour (start colour, colour over lifetime, intensity).",
         ),
-        |u| u.checkbox(&mut t.inherit_color, "").changed(),
+        |u| widgets::checkbox(u, &mut t.inherit_color).changed(),
     );
     egui::CollapsingHeader::new(RichText::new("Colour over trail").color(PALETTE.text_dim))
         .id_salt(("pt_color_grad", id.0))
@@ -216,7 +219,7 @@ fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCt
         u,
         "Show particles",
         Some("Keep drawing the particles themselves; off shows only the trails."),
-        |u| u.checkbox(&mut t.show_particles, "").changed(),
+        |u| widgets::checkbox(u, &mut t.show_particles).changed(),
     );
     c
 }
@@ -232,7 +235,7 @@ fn collision_ui(u: &mut Ui, id: EntityId, col: &mut ParticleCollision, layers: &
         Some(
             "Particles bounce off planes and, during play, the physics colliders (rain on the ground, sparks off walls).",
         ),
-        |u| u.checkbox(&mut col.enabled, "").changed(),
+        |u| widgets::checkbox(u, &mut col.enabled).changed(),
     );
     if !col.enabled {
         return c;
@@ -243,7 +246,7 @@ fn collision_ui(u: &mut Ui, id: EntityId, col: &mut ParticleCollision, layers: &
         Some(
             "Also hit the physics colliders on the layers below (one ray per particle and frame; the edit-mode preview only shows planes).",
         ),
-        |u| u.checkbox(&mut col.colliders, "").changed(),
+        |u| widgets::checkbox(u, &mut col.colliders).changed(),
     );
     if col.colliders {
         c |= super::inspector::layer_mask_row(
@@ -294,8 +297,11 @@ fn collision_ui(u: &mut Ui, id: EntityId, col: &mut ParticleCollision, layers: &
         "Bounce",
         Some("Share of the speed into the surface kept after a hit (0 = no bounce, 1 = elastic)."),
         |u| {
-            u.add(egui::Slider::new(&mut col.bounce, 0.0..=1.0).max_decimals(2))
-                .changed()
+            widgets::add_slider(
+                u,
+                egui::Slider::new(&mut col.bounce, 0.0..=1.0).max_decimals(2),
+            )
+            .changed()
         },
     );
     c |= row_with_tip(
@@ -303,8 +309,11 @@ fn collision_ui(u: &mut Ui, id: EntityId, col: &mut ParticleCollision, layers: &
         "Friction",
         Some("Share of the speed along the surface lost per hit."),
         |u| {
-            u.add(egui::Slider::new(&mut col.friction, 0.0..=1.0).max_decimals(2))
-                .changed()
+            widgets::add_slider(
+                u,
+                egui::Slider::new(&mut col.friction, 0.0..=1.0).max_decimals(2),
+            )
+            .changed()
         },
     );
     c |= row_with_tip(
@@ -312,15 +321,18 @@ fn collision_ui(u: &mut Ui, id: EntityId, col: &mut ParticleCollision, layers: &
         "Lifetime loss",
         Some("Share of the particle's lifetime lost per impact (sparks dying as they bounce)."),
         |u| {
-            u.add(egui::Slider::new(&mut col.lifetime_loss, 0.0..=1.0).max_decimals(2))
-                .changed()
+            widgets::add_slider(
+                u,
+                egui::Slider::new(&mut col.lifetime_loss, 0.0..=1.0).max_decimals(2),
+            )
+            .changed()
         },
     );
     c |= row_with_tip(
         u,
         "Kill on hit",
         Some("Particles die when they touch a surface (rain drops, bullets)."),
-        |u| u.checkbox(&mut col.kill_on_hit, "").changed(),
+        |u| widgets::checkbox(u, &mut col.kill_on_hit).changed(),
     );
     c
 }
@@ -374,23 +386,29 @@ fn sub_emitters_ui(
             c = true;
         }
         c |= row_with_tip(u, "Count", Some("Particles spawned per event."), |u| {
-            u.add(egui::DragValue::new(&mut sub.count).range(0..=MAX_SUB_EMITTER_COUNT))
-                .changed()
+            widgets::number(
+                u,
+                egui::DragValue::new(&mut sub.count).range(0..=MAX_SUB_EMITTER_COUNT),
+            )
+            .changed()
         });
         c |= row_with_tip(
             u,
             "Inherit velocity",
             Some("Share of the triggering particle's velocity the new particles start with."),
             |u| {
-                u.add(egui::Slider::new(&mut sub.inherit_velocity, 0.0..=1.0).max_decimals(2))
-                    .changed()
+                widgets::add_slider(
+                    u,
+                    egui::Slider::new(&mut sub.inherit_velocity, 0.0..=1.0).max_decimals(2),
+                )
+                .changed()
             },
         );
         c |= row_with_tip(
             u,
             "Inherit colour",
             Some("Multiply the new particles' start colour by the triggering particle's."),
-            |u| u.checkbox(&mut sub.inherit_color, "").changed(),
+            |u| widgets::checkbox(u, &mut sub.inherit_color).changed(),
         );
     }
     if let Some(i) = remove {
