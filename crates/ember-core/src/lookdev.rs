@@ -639,7 +639,16 @@ pub enum MaterialAssetError {
     /// The shader reference inside the material is invalid.
     #[error("invalid shader `{0}` in material asset (expected builtin:<name> or a .wgsl path)")]
     BadShader(String),
+    /// The parent of a material instance is not a material asset path.
+    #[error("invalid parent `{0}` in material asset (expected a .material.ron path)")]
+    BadParent(String),
+    /// The file could not be read.
+    #[error("{0}")]
+    Read(String),
 }
+
+/// Most fields a material instance may list as overridden.
+pub const MAX_MATERIAL_OVERRIDES: usize = 64;
 
 /// Validates and normalizes a material asset path.
 pub fn material_path(path: &str) -> Result<String, MaterialAssetError> {
@@ -681,6 +690,17 @@ pub fn parse_material(text: &str) -> Result<Material, MaterialAssetError> {
     }
     crate::material_shader::sanitize_params(&mut material.shader_params);
     crate::material_shader::sanitize_textures(&mut material.shader_textures);
+    if let Some(parent) = material.parent.as_mut() {
+        *parent =
+            material_path(parent).map_err(|_| MaterialAssetError::BadParent(parent.clone()))?;
+    }
+    // Override names are field names: short, and bounded in number.
+    material.overrides.retain(|f| {
+        !f.is_empty() && f.len() <= 64 && f.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    });
+    while material.overrides.len() > MAX_MATERIAL_OVERRIDES {
+        material.overrides.pop_last();
+    }
     Ok(material)
 }
 

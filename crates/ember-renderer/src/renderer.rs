@@ -1958,6 +1958,7 @@ impl Renderer {
             sampler: crate::frame::SamplerOptions::default(),
             texture_samplers: m.samplers.map(Some),
             stylized: crate::effects::StylizedShading::default(),
+            layers: m.layers,
             custom: None,
         };
         let default_material = to_params(&GltfMaterial::default(), &[]);

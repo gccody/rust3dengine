@@ -328,7 +328,9 @@ const MAX_CACHED_INFOS: usize = 64;
 pub struct InfoCache {
     entries: HashMap<String, (Option<SystemTime>, Result<CustomShaderInfo, String>)>,
     /// The shader reference of material assets by path (`None`: no shader or unreadable).
-    assets: HashMap<String, (Option<SystemTime>, Option<String>)>,
+    /// The shader of each material asset, with the files it was read from (its own and its
+    /// parents') and their modification times.
+    assets: HashMap<String, (Vec<(String, Option<SystemTime>)>, Option<String>)>,
 }
 
 impl InfoCache {
@@ -345,23 +347,30 @@ impl InfoCache {
             .filter(|p| !p.is_empty())
             .and_then(|path| {
                 let path = ember_core::lookdev::material_path(path).ok()?;
-                let modified = assets.modified(&path);
                 let fresh = self
                     .assets
                     .get(&path)
-                    .is_some_and(|(time, _)| *time == modified);
+                    .is_some_and(|(files, _)| files.iter().all(|(f, t)| assets.modified(f) == *t));
                 if !fresh {
                     if self.assets.len() >= MAX_CACHED_INFOS {
                         self.assets.clear();
                     }
-                    let shader = assets
-                        .read(&path)
-                        .ok()
-                        .filter(|b| b.len() <= ember_core::lookdev::MAX_MATERIAL_BYTES)
-                        .and_then(|b| String::from_utf8(b).ok())
-                        .and_then(|t| ember_core::lookdev::parse_material(&t).ok())
-                        .and_then(|m| m.shader);
-                    self.assets.insert(path.clone(), (modified, shader));
+                    // Instances take the shader of their parents unless they override it.
+                    let loaded = ember_core::material_instance::load_material(&path, &mut |f| {
+                        assets.read(f).map_err(|e| e.to_string())
+                    })
+                    .ok();
+                    let files = loaded
+                        .as_ref()
+                        .map_or_else(|| vec![path.clone()], |l| l.files.clone())
+                        .into_iter()
+                        .map(|f| {
+                            let t = assets.modified(&f);
+                            (f, t)
+                        })
+                        .collect();
+                    let shader = loaded.and_then(|l| l.material.shader);
+                    self.assets.insert(path.clone(), (files, shader));
                 }
                 self.assets.get(&path).and_then(|(_, s)| s.clone())
             });

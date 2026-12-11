@@ -832,6 +832,7 @@ pub fn material_fields(u: &mut Ui, salt: u64, m: &mut Material, ctx: &mut FieldC
             "Lower the alpha of Base color to make the surface see-through.",
         );
     }
+    c |= super::inspector_render::layers_ui(u, salt, &mut m.layers);
     c |= super::inspector_render::stylized_ui(u, salt, &mut m.stylized);
     c
 }
@@ -854,6 +855,22 @@ pub struct MaterialAssetEdit {
     pub pending: bool,
     /// The last load or save error.
     pub error: Option<String>,
+    /// For a material instance: the values when it was read or last saved (what an edit
+    /// is compared with to find the fields it overrides), the files of its parents with
+    /// their modification times (it reloads when one changes), and why its parents could
+    /// not be applied.
+    pub instance: Option<InstanceState>,
+}
+
+/// What the asset editor keeps about a material instance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InstanceState {
+    /// The shown values when read or last saved.
+    pub baseline: Material,
+    /// The parents' files and their modification times.
+    pub parents: Vec<(String, Option<SystemTime>)>,
+    /// Why the parents were not applied.
+    pub warning: Option<String>,
 }
 
 impl MaterialAssetEdit {
@@ -866,6 +883,7 @@ impl MaterialAssetEdit {
             modified: None,
             pending: false,
             error: None,
+            instance: None,
         }
     }
 
@@ -880,20 +898,43 @@ impl MaterialAssetEdit {
             return;
         }
         let modified = core.assets.modified(&self.path);
-        if self.material.is_some() && modified == self.modified {
+        let parents_fresh = self
+            .instance
+            .as_ref()
+            .is_none_or(|i| i.parents.iter().all(|(f, t)| core.assets.modified(f) == *t));
+        if self.material.is_some() && modified == self.modified && parents_fresh {
             return;
         }
-        match core.read_material(&self.path) {
-            Ok(m) => {
-                self.material = Some(m);
+        // Instances show their values with the parents applied.
+        match core.load_material(&self.path) {
+            Ok(loaded) => {
+                self.instance = loaded.own.parent.is_some().then(|| InstanceState {
+                    baseline: loaded.material.clone(),
+                    parents: loaded.files[1..]
+                        .iter()
+                        .map(|f| (f.clone(), core.assets.modified(f)))
+                        .collect(),
+                    warning: loaded.warning.clone(),
+                });
+                self.material = Some(loaded.material);
                 self.error = None;
             }
             Err(e) => {
                 self.material = None;
+                self.instance = None;
                 self.error = Some(e.to_string());
             }
         }
         self.modified = modified;
+    }
+
+    /// Marks the fields edited since the last read or save as overridden (instances).
+    fn mark_overrides(&mut self) {
+        if let (Some(m), Some(inst)) = (&mut self.material, &self.instance) {
+            for f in ember_runtime::core::material_instance::changed_fields(&inst.baseline, m) {
+                m.overrides.insert(f);
+            }
+        }
     }
 
     /// Writes pending edits. Returns the error message when saving failed.
@@ -902,12 +943,21 @@ impl MaterialAssetEdit {
             return Ok(());
         }
         self.pending = false;
+        self.mark_overrides();
         let Some(m) = &self.material else {
             return Ok(());
         };
-        let value = serde_json::to_value(m).map_err(|e| e.to_string())?;
+        let mut value = serde_json::to_value(m).map_err(|e| e.to_string())?;
+        // The overrides are written as they are (also when empty), so the write does not
+        // take every field of the patch for an override.
+        if let serde_json::Value::Object(map) = &mut value {
+            map.insert("overrides".into(), serde_json::json!(m.overrides));
+        }
         match core.write_material(&self.path, value) {
             Ok(saved) => {
+                if let Some(inst) = &mut self.instance {
+                    inst.baseline = saved.clone();
+                }
                 self.material = Some(saved);
                 self.modified = core.assets.modified(&self.path);
                 self.error = None;
@@ -999,6 +1049,10 @@ pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let salt = path_salt(&edit.path);
     let assets = core.assets.clone();
     let mut copy = None;
+    let mut open_parent = None;
+    if instance_rows(u, core, &mut open_parent, &mut edit) {
+        edit.pending = true;
+    }
     if let Some(m) = &mut edit.material {
         egui::ScrollArea::vertical()
             .id_salt("material_asset_fields")
@@ -1054,7 +1108,127 @@ pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             Err(e) => ui.error(format!("{path}: {e}")),
         }
     }
+    if let Some(parent) = open_parent {
+        if let Err(e) = edit.save(core) {
+            ui.error(format!("{}: {e}", edit.path));
+        }
+        ui.assets.selected = Some(parent.clone());
+        edit = MaterialAssetEdit::new(&parent, core.selection.ids());
+    }
     ui.material_asset = Some(edit);
+}
+
+/// The header of a material instance in the asset editor: its parent (with a button
+/// opening it), why the parent could not be applied, and the fields it overrides, each
+/// with a reset arrow that makes it inherit the parent's value again. Returns true when an
+/// override was reset (the caller saves).
+fn instance_rows(
+    u: &mut Ui,
+    core: &EditorCore,
+    open: &mut Option<String>,
+    edit: &mut MaterialAssetEdit,
+) -> bool {
+    let Some(inst) = &edit.instance else {
+        return false;
+    };
+    let Some(m) = &mut edit.material else {
+        return false;
+    };
+    let Some(parent) = m.parent.clone() else {
+        return false;
+    };
+    let mut changed = false;
+    u.horizontal(|u| {
+        u.label(RichText::new(format!("{}  Instance of", icons::LINK)).color(PALETTE.text_dim));
+        if u.link(&parent)
+            .on_hover_text("Open the parent material: every field this instance does not override comes from it")
+            .clicked()
+        {
+            *open = Some(parent.clone());
+        }
+    });
+    if let Some(w) = &inst.warning {
+        u.label(RichText::new(format!("{}  {w}", icons::WARNING)).color(PALETTE.warning));
+    }
+    // Fields edited since the last save count as overridden already.
+    let mut shown = m.overrides.clone();
+    shown.extend(ember_runtime::core::material_instance::changed_fields(
+        &inst.baseline,
+        m,
+    ));
+    if shown.is_empty() {
+        widgets::hint(
+            u,
+            "Every value comes from the parent. Change one here to override it on this instance.",
+        );
+        return false;
+    }
+    u.label(
+        RichText::new("Overridden here:")
+            .small()
+            .color(PALETTE.text_dim),
+    );
+    let mut reset = None;
+    u.horizontal_wrapped(|u| {
+        for field in &shown {
+            if u.small_button(format!(
+                "{}  {}",
+                icons::ARROW_COUNTER_CLOCKWISE,
+                field_label(field)
+            ))
+            .on_hover_text(format!(
+                "Inherit {} from {parent} again",
+                field_label(field)
+            ))
+            .clicked()
+            {
+                reset = Some(field.clone());
+            }
+        }
+        if shown.len() > 1
+            && u.small_button("Reset all")
+                .on_hover_text("Inherit every value from the parent again")
+                .clicked()
+        {
+            reset = Some(String::new());
+        }
+    });
+    if let Some(field) = reset {
+        // Back to the parent's value: the values with the parent applied, without this
+        // field's override.
+        let Ok(p) = core.load_material(&parent) else {
+            return false;
+        };
+        let mut own = m.clone();
+        if field.is_empty() {
+            own.overrides.clear();
+        } else {
+            own.overrides.remove(&field);
+        }
+        // Edits not saved yet stay overridden (apart from the field being reset).
+        for f in ember_runtime::core::material_instance::changed_fields(&inst.baseline, m) {
+            if !field.is_empty() && f != field {
+                own.overrides.insert(f);
+            }
+        }
+        let resolved = ember_runtime::core::material_instance::apply_overrides(&p.material, &own);
+        *m = resolved.clone();
+        if let Some(inst) = &mut edit.instance {
+            inst.baseline = resolved;
+        }
+        changed = true;
+    }
+    changed
+}
+
+/// A material field's name as the editor shows it ("base_color" → "Base color").
+fn field_label(field: &str) -> String {
+    let mut out = field.replace('_', " ");
+    if let Some(first) = out.get(..1) {
+        let upper = first.to_uppercase();
+        out.replace_range(..1, &upper);
+    }
+    out
 }
 
 #[cfg(test)]

@@ -16,8 +16,9 @@ use ember_runtime::core::EntityId;
 use ember_runtime::core::lookdev::ColorGradingSettings;
 use ember_runtime::core::render_features::{
     DepthOfField, DofQuality, GRADING_PROFILE_EXTENSION, GradingField, GradingOverrides,
-    GradingPreset, MAX_OUTLINE_WIDTH, MAX_TOON_BANDS, MAX_VOLUME_SIZE, PROBE_RESOLUTIONS,
-    PostProcessVolume, ProbeUpdate, ReflectionProbe, StylizedShading, nearest_resolution,
+    GradingPreset, MAX_OUTLINE_WIDTH, MAX_TOON_BANDS, MAX_VOLUME_SIZE, MaterialLayers,
+    PROBE_RESOLUTIONS, PostProcessVolume, ProbeUpdate, ReflectionProbe, StylizedShading,
+    nearest_resolution,
 };
 use serde_json::Value as Json;
 
@@ -187,6 +188,64 @@ pub fn stylized_ui(u: &mut Ui, salt: u64, s: &mut StylizedShading) -> bool {
         u.add_enabled_ui(outline, |u| {
             c |= widgets::color3_row(u, "Outline color", &mut s.outline_color);
         });
+    });
+    c
+}
+
+/// The clearcoat, sheen and specular rows of a material, in a collapsible block (open when
+/// the material uses any of them). Returns true when a value changed.
+pub fn layers_ui(u: &mut Ui, salt: u64, l: &mut MaterialLayers) -> bool {
+    let mut c = false;
+    egui::CollapsingHeader::new(
+        RichText::new(format!("{}  Clearcoat, sheen and specular", icons::STACK))
+            .color(PALETTE.text_dim),
+    )
+    .id_salt(("layers", salt))
+    .default_open(!l.is_default())
+    .show(u, |u| {
+        c |= slider(
+            u,
+            "Clearcoat",
+            "A thin glossy varnish on top (car paint, lacquer): a second, sharp reflection. 0 = none.",
+            &mut l.clearcoat,
+            0.0..=1.0,
+        );
+        // Rows that need a non-zero value above stay visible but disabled, so the card
+        // never reflows under the cursor.
+        u.add_enabled_ui(l.clearcoat > 0.0, |u| {
+            c |= slider(
+                u,
+                "Coat roughness",
+                "0 = a mirror-like coat, 1 = a satin one.",
+                &mut l.clearcoat_roughness,
+                0.0..=1.0,
+            );
+        });
+        // The soft glow of fibres at grazing angles (velvet, cloth); black = none.
+        c |= widgets::color3_row(u, "Sheen color", &mut l.sheen_color);
+        u.add_enabled_ui(l.sheen_color.max_element() > 0.0, |u| {
+            c |= slider(
+                u,
+                "Sheen roughness",
+                "Low: a thin rim of light at grazing angles. High: a broad, soft sheen.",
+                &mut l.sheen_roughness,
+                0.0..=1.0,
+            );
+        });
+        c |= slider(
+            u,
+            "Specular",
+            "How strongly a non-metal reflects (1 = as its IOR says, 0 = no reflection at all).",
+            &mut l.specular,
+            0.0..=1.0,
+        );
+        c |= widgets::color3_row(u, "Specular tint", &mut l.specular_color);
+        c |= row_with_tip(
+            u,
+            "IOR",
+            Some("Index of refraction of a non-metal: 1.5 is typical (4 % reflection head-on), water 1.33, glass 1.5–1.9, diamond 2.4."),
+            |u| widgets::drag_f32(u, &mut l.ior, 0.01, 1.0..=5.0).changed(),
+        );
     });
     c
 }
@@ -528,6 +587,30 @@ fn override_rows(u: &mut Ui, overrides: &mut GradingOverrides) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_rows_draw_and_open_for_layered_materials() {
+        // The rows a material's layers show (closed for plain materials, open with the
+        // clearcoat rows for coated ones); nothing changes without input.
+        let shown = |mut l: MaterialLayers| {
+            let ctx = egui::Context::default();
+            let mut changed = true;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |u| {
+                changed = layers_ui(u, 7, &mut l);
+            });
+            out.textures_delta.clear();
+            assert!(!changed);
+            format!("{:?}", out.shapes)
+        };
+        assert!(!shown(MaterialLayers::default()).contains("Coat roughness"));
+        assert!(
+            shown(MaterialLayers {
+                clearcoat: 1.0,
+                ..MaterialLayers::default()
+            })
+            .contains("Coat roughness")
+        );
+    }
 
     #[test]
     fn editing_a_volume_value_overrides_just_that_field() {

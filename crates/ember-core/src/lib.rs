@@ -46,6 +46,8 @@
 //! * [`decal`] — projected box decals.
 //! * [`material_shader`] — references to custom material shaders and their
 //!   parameter values.
+//! * [`material_instance`] — material assets that inherit from a parent material and
+//!   override some of its fields.
 //! * [`lighting`] — baked irradiance volumes, area lights, volumetric fog and
 //!   screen-space reflection settings.
 //! * [`profiler`] — the frame profiler (CPU scopes, GPU pass times,
@@ -72,6 +74,7 @@ pub mod input_labels;
 pub mod lighting;
 pub mod lod;
 pub mod lookdev;
+pub mod material_instance;
 pub mod material_shader;
 pub mod navigation;
 pub mod pak;

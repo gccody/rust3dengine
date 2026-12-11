@@ -625,12 +625,22 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "material.read",
         params: "path: string",
-        doc: "Read a material asset. Returns {path, material}.",
+        doc: "Read a material asset. Returns {path, material, resolved, warning}: `material` as the file stores it (for an instance: its `parent` and `overrides`), `resolved` with its parents applied (what renders), `warning` why they could not be (null when fine).",
+    },
+    MethodDoc {
+        name: "material.create_instance",
+        params: "parent: string, path?: string",
+        doc: "Create a material instance of the material asset `parent`: a new .material.ron that inherits every field it does not override (written to `path`, default `<parent name>_instance.material.ron` next to it). Returns {path}.",
+    },
+    MethodDoc {
+        name: "material.reset_override",
+        params: "path: string, field: string",
+        doc: "Make a material instance inherit `field` from its parent again (one undo step). Returns {path, material} (with its parents applied).",
     },
     MethodDoc {
         name: "material.write",
         params: "path: string, material: object",
-        doc: "Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}.",
+        doc: "Patch a material asset with the given fields (running renderers hot-reload it). On a material instance the fields set become overrides unless the patch lists `overrides` itself. Returns {path, material}.",
     },
     MethodDoc {
         name: "shader.presets",
@@ -2145,6 +2155,28 @@ pub fn dispatch(
         "material.read" => {
             let path = req_str(p, "path")?;
             let material = core.read_material(path).map_err(from_editor)?;
+            let loaded = core.load_material(path).map_err(from_editor)?;
+            Ok(json!({
+                "path": path,
+                "material": material,
+                "resolved": loaded.material,
+                "warning": loaded.warning,
+            }))
+        }
+        "material.create_instance" => {
+            let parent = req_str(p, "parent")?;
+            let path = param(p, "path").and_then(Value::as_str);
+            let path = core
+                .create_material_instance(parent, path)
+                .map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
+        "material.reset_override" => {
+            let path = req_str(p, "path")?;
+            let field = req_str(p, "field")?;
+            let material = core
+                .reset_material_override(path, field)
+                .map_err(from_editor)?;
             Ok(json!({"path": path, "material": material}))
         }
         "material.write" => {
@@ -3758,6 +3790,58 @@ mod tests {
             .is_err()
         );
         assert!(rpc(&mut core, "material.read", json!({"path": "nope.png"})).is_err());
+
+        // Instances: inherit the parent, override what is written, reset back.
+        let inst = rpc(
+            &mut core,
+            "material.create_instance",
+            json!({"parent": "assets/m/gold.material.ron"}),
+        )
+        .unwrap();
+        assert_eq!(inst["path"], "assets/m/gold_instance.material.ron");
+        let inst = json!({"path": "assets/m/gold_instance.material.ron"});
+        rpc(
+            &mut core,
+            "material.write",
+            json!({"path": inst["path"], "material": {"metallic": 0.25}}),
+        )
+        .unwrap();
+        rpc(
+            &mut core,
+            "material.write",
+            json!({"path": "assets/m/gold.material.ron", "material": {"roughness": 0.7}}),
+        )
+        .unwrap();
+        let read = rpc(&mut core, "material.read", inst.clone()).unwrap();
+        assert_eq!(read["material"]["parent"], "assets/m/gold.material.ron");
+        assert_eq!(read["material"]["overrides"], json!(["metallic"]));
+        assert_eq!(read["resolved"]["metallic"], json!(0.25));
+        assert!((read["resolved"]["roughness"].as_f64().unwrap() - 0.7).abs() < 1e-6);
+        assert!(read["warning"].is_null());
+        let reset = rpc(
+            &mut core,
+            "material.reset_override",
+            json!({"path": inst["path"], "field": "metallic"}),
+        )
+        .unwrap();
+        assert_eq!(reset["material"]["metallic"], json!(1.0));
+        assert!(
+            rpc(
+                &mut core,
+                "material.reset_override",
+                json!({"path": inst["path"], "field": "metallic"})
+            )
+            .is_err(),
+            "nothing to reset"
+        );
+        assert!(
+            rpc(
+                &mut core,
+                "material.create_instance",
+                json!({"parent": "assets/m/missing.material.ron"})
+            )
+            .is_err()
+        );
 
         let glb = ember_runtime::renderer::samples::crate_glb().unwrap();
         core.write_asset_bytes("assets/crate.glb", &glb).unwrap();

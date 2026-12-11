@@ -1583,7 +1583,9 @@ impl std::fmt::Debug for SceneRenderer {
 #[derive(Debug, Clone)]
 struct CachedMaterial {
     material: Option<Material>,
-    modified: Option<SystemTime>,
+    /// Every file the material was read from (its own and its parents', see
+    /// `ember_core::material_instance`) with its modification time then.
+    files: Vec<(String, Option<SystemTime>)>,
 }
 
 impl SceneRenderer {
@@ -1779,7 +1781,8 @@ impl SceneRenderer {
         let stale: Vec<String> = self
             .material_assets
             .iter()
-            .filter(|(path, cached)| assets.modified(path) != cached.modified)
+            // An instance reloads when any of its parents changes too.
+            .filter(|(_, cached)| cached.files.iter().any(|(f, t)| assets.modified(f) != *t))
             .map(|(path, _)| path.clone())
             .collect();
         for path in &stale {
@@ -1799,27 +1802,36 @@ impl SceneRenderer {
         if let Some(cached) = self.material_assets.get(&key) {
             return cached.material.clone();
         }
-        let modified = assets.modified(&key);
         let result = normalized.map_err(|e| e.to_string()).and_then(|p| {
-            let bytes = assets.read(&p).map_err(|e| e.to_string())?;
-            if bytes.len() > lookdev::MAX_MATERIAL_BYTES {
-                return Err(lookdev::MaterialAssetError::TooLarge(bytes.len()).to_string());
-            }
-            let text = String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())?;
-            lookdev::parse_material(&text).map_err(|e| e.to_string())
+            ember_core::material_instance::load_material(&p, &mut |f| {
+                assets.read(f).map_err(|e| e.to_string())
+            })
+            .map_err(|e| e.to_string())
         });
-        let material = match result {
-            Ok(m) => Some(m),
+        let (material, files) = match result {
+            Ok(loaded) => {
+                if let Some(w) = &loaded.warning {
+                    self.errors.push(format!("{path}: {w}"));
+                }
+                (Some(loaded.material), loaded.files)
+            }
             Err(e) => {
                 self.errors.push(format!("{path}: {e}"));
-                None
+                (None, vec![key.clone()])
             }
         };
+        let files = files
+            .into_iter()
+            .map(|f| {
+                let t = assets.modified(&f);
+                (f, t)
+            })
+            .collect();
         self.material_assets.insert(
             key,
             CachedMaterial {
                 material: material.clone(),
-                modified,
+                files,
             },
         );
         material
@@ -2322,6 +2334,7 @@ impl SceneRenderer {
             sampler: sampler_options(m),
             texture_samplers: slot_samplers(m),
             stylized: crate::render_effects::stylized(&m.stylized),
+            layers: crate::render_effects::material_layers(&m.layers),
             custom: None,
         };
         self.shaders.apply(

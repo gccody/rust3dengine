@@ -697,6 +697,14 @@ fn asset_context_menu(
         if k == AssetKind::Model {
             model_context_items(m, core, ui, path);
         }
+        if k == AssetKind::Material
+            && m.button(format!("{}  Create material instance", icons::LINK))
+                .on_hover_text("A new material that inherits every value from this one until you change it on the instance: retune this material and every instance follows")
+                .clicked()
+        {
+            create_material_instance(core, ui, path);
+            m.close();
+        }
         if k == AssetKind::Hdri
             && m.button(format!("{}  Light previews with this sky", icons::SUN))
                 .on_hover_text("Material and model thumbnails and the material inspector use this sky (the Sun menu above the files switches back)")
@@ -796,6 +804,18 @@ fn preview_lighting_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             set_preview_environment(core, ui, env);
             m.close();
         }
+    }
+}
+
+/// Creates a material instance of `parent` next to it and opens it in the inspector.
+pub fn create_material_instance(core: &mut EditorCore, ui: &mut UiState, parent: &str) {
+    match core.create_material_instance(parent, None) {
+        Ok(path) => {
+            refresh(core, ui, true);
+            open_material(core, ui, &path);
+            ui.status(format!("Created {path}, an instance of {parent}"));
+        }
+        Err(e) => ui.error(e.to_string()),
     }
 }
 

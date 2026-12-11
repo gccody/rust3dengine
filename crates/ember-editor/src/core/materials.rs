@@ -19,6 +19,7 @@ use ember_runtime::core::lookdev::{
     self, TextureFilter, TextureSamplers, TextureSampling, TextureTransforms, TextureWrap,
     UvTransform,
 };
+use ember_runtime::core::material_instance::{self, LoadedMaterial};
 use ember_runtime::core::{AlphaMode, EntityId, Material, MeshRenderer, MeshSource};
 use ember_runtime::renderer::gltf_import::{GltfMaterial, parse_gltf};
 use serde::Serialize;
@@ -139,8 +140,13 @@ pub(crate) fn lod_level_nodes(
 #[derive(Debug, Default)]
 pub(crate) struct ModelMaterialCache {
     map: HashMap<String, (Option<SystemTime>, Result<Arc<ModelMaterials>, String>)>,
-    assets: HashMap<String, (Option<SystemTime>, Result<Material, String>)>,
+    /// Material assets with their parents applied, with the files read (its own and its
+    /// parents') and their modification times.
+    assets: HashMap<String, (CachedFiles, Result<Material, String>)>,
 }
+
+/// Files a cached value was read from, with their modification times then.
+type CachedFiles = Vec<(String, Option<SystemTime>)>;
 
 /// Entries kept per cache map before it is emptied (bounded memory).
 const CACHE_ENTRIES: usize = 64;
@@ -237,21 +243,9 @@ fn material_from_json(base: &Material, patch: Value) -> EditorResult<Material> {
         return Err(invalid("`material` must be a JSON object"));
     }
     let mut value = serde_json::to_value(base).map_err(|e| EditorError::Io(e.to_string()))?;
-    // Every slot sampler and a shader texture set, so the shape lists the fields an empty
-    // one does not write.
-    let full = TextureSampling::default();
-    let shape = serde_json::to_value(Material {
-        texture_samplers: TextureSamplers {
-            base_color: Some(full),
-            metallic_roughness: Some(full),
-            normal: Some(full),
-            occlusion: Some(full),
-            emissive: Some(full),
-        },
-        shader_textures: [(String::from("name"), String::from("path"))].into(),
-        ..Material::default()
-    })
-    .map_err(|e| EditorError::Io(e.to_string()))?;
+    // Every optional field set, so the shape lists the fields a default one does not write.
+    let shape = serde_json::to_value(material_instance::full_material())
+        .map_err(|e| EditorError::Io(e.to_string()))?;
     check_material_json(&patch, &shape, "")?;
     merge(&mut value, patch);
     let material: Material =
@@ -376,6 +370,7 @@ fn gltf_to_material(m: &GltfMaterial, textures: &[Option<String>]) -> Material {
         wrap_u: sampling.wrap_u,
         wrap_v: sampling.wrap_v,
         texture_samplers,
+        layers: ember_runtime::render_effects::scene_material_layers(&m.layers),
         ..Material::default()
     }
 }
@@ -478,23 +473,124 @@ impl EditorCore {
         result.map_err(invalid)
     }
 
-    /// A material asset as [`EditorCore::read_material`] returns it, cached until the file
-    /// changes (the inspector shows effective values every frame).
+    /// A material asset as it renders (with its parents applied, see
+    /// [`EditorCore::load_material`]), cached until it or one of its parents changes (the
+    /// inspector shows effective values every frame).
     pub fn cached_material(&self, path: &str) -> EditorResult<Material> {
         let path = lookdev::material_path(path).map_err(|e| invalid(e.to_string()))?;
-        let modified = self.assets.modified(&path);
-        if let Some((t, m)) = self.model_materials.borrow().assets.get(&path)
-            && *t == modified
+        if let Some((files, m)) = self.model_materials.borrow().assets.get(&path)
+            && files.iter().all(|(f, t)| self.assets.modified(f) == *t)
         {
             return m.clone().map_err(invalid);
         }
-        let result = self.read_material(&path).map_err(|e| e.to_string());
+        let loaded = self.load_material(&path);
+        let files = loaded
+            .as_ref()
+            .map_or_else(|_| vec![path.clone()], |l| l.files.clone())
+            .into_iter()
+            .map(|f| {
+                let t = self.assets.modified(&f);
+                (f, t)
+            })
+            .collect();
+        let result = loaded.map(|l| l.material).map_err(|e| e.to_string());
         let mut cache = self.model_materials.borrow_mut();
         if cache.assets.len() >= CACHE_ENTRIES {
             cache.assets.clear();
         }
-        cache.assets.insert(path, (modified, result.clone()));
+        cache.assets.insert(path, (files, result.clone()));
         result.map_err(invalid)
+    }
+
+    /// The files the material asset `path` is made of: the asset and, for a material
+    /// instance, its parents (also a missing one, so its appearance is noticed). Just the
+    /// path when it cannot be read.
+    pub fn material_files(&self, path: &str) -> Vec<String> {
+        let Ok(path) = lookdev::material_path(path) else {
+            return vec![path.to_string()];
+        };
+        // Refreshes the cache entry when one of the files changed.
+        let _ = self.cached_material(&path);
+        self.model_materials.borrow().assets.get(&path).map_or_else(
+            || vec![path.clone()],
+            |(files, _)| files.iter().map(|(f, _)| f.clone()).collect(),
+        )
+    }
+
+    /// Reads a material asset and applies its parents (a material instance takes every
+    /// field it does not override from its parent). Fails only when the asset itself cannot
+    /// be read; a missing or circular parent leaves its stored values and a warning.
+    pub fn load_material(&self, path: &str) -> EditorResult<LoadedMaterial> {
+        let assets = self.assets.clone();
+        material_instance::load_material(path, &mut |f| assets.read(f).map_err(|e| e.to_string()))
+            .map_err(|e| invalid(format!("{path}: {e}")))
+    }
+
+    /// Creates a material instance of the material asset `parent`: a new
+    /// `.material.ron` that inherits every field from it until one is changed on the
+    /// instance. Written to `path`, or next to the parent as `<name>_instance.material.ron`
+    /// (numbered when taken). Returns the new asset's path.
+    pub fn create_material_instance(
+        &mut self,
+        parent: &str,
+        path: Option<&str>,
+    ) -> EditorResult<String> {
+        let parent = lookdev::material_path(parent).map_err(|e| invalid(e.to_string()))?;
+        let loaded = self.load_material(&parent)?;
+        let path = match path {
+            Some(p) => {
+                let p = lookdev::material_path(p).map_err(|e| invalid(e.to_string()))?;
+                if self.assets.exists(&p) {
+                    return Err(invalid(format!("material asset `{p}` already exists")));
+                }
+                p
+            }
+            None => {
+                let (dir, file) = parent.rsplit_once('/').unwrap_or(("", &parent));
+                let stem = &file[..file.len() - lookdev::MATERIAL_EXTENSION.len()];
+                super::import::free_path(
+                    self,
+                    dir,
+                    &format!("{stem}_instance{}", lookdev::MATERIAL_EXTENSION),
+                    &BTreeSet::new(),
+                )?
+            }
+        };
+        if path == parent {
+            return Err(invalid("a material cannot be an instance of itself"));
+        }
+        // It starts as a copy of the parent's values (what it looks like until the parent
+        // changes), with nothing overridden.
+        let material = Material {
+            parent: Some(parent.clone()),
+            overrides: BTreeSet::new(),
+            ..loaded.material
+        };
+        self.save_material(&path, &material)?;
+        self.log.info(
+            "editor",
+            format!("created material instance {path} of {parent}"),
+        );
+        Ok(path)
+    }
+
+    /// Stops a material instance overriding `field`: it inherits its parent's value again.
+    /// One undo step. Returns the instance with its parents applied.
+    pub fn reset_material_override(&mut self, path: &str, field: &str) -> EditorResult<Material> {
+        let own = self.read_material(path)?;
+        if own.parent.is_none() {
+            return Err(invalid(format!("`{path}` is not a material instance")));
+        }
+        if !own.overrides.contains(field) {
+            return Err(invalid(format!(
+                "`{path}` does not override `{field}` (it overrides: {})",
+                own.overrides.iter().cloned().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        let mut overrides = own.overrides.clone();
+        overrides.remove(field);
+        self.write_material(path, serde_json::json!({ "overrides": overrides }))?;
+        Ok(self.load_material(path)?.material)
     }
 
     /// How many entities of the active world use the material asset `path` (as their
@@ -999,8 +1095,34 @@ impl EditorCore {
     /// previous file); a patch that changes nothing writes nothing.
     pub fn write_material(&mut self, path: &str, patch: Value) -> EditorResult<Material> {
         let current = self.read_material(path)?;
-        let material = material_from_json(&current, patch)?;
+        // A patch of an instance that does not list its overrides overrides the fields it
+        // sets.
+        let patched: Vec<String> = match &patch {
+            Value::Object(map) if !map.contains_key("overrides") => {
+                map.keys().filter(|k| *k != "parent").cloned().collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut material = material_from_json(&current, patch)?;
         let path = lookdev::material_path(path).map_err(|e| invalid(e.to_string()))?;
+        if let Some(parent) = material.parent.clone() {
+            if parent == path {
+                return Err(invalid("a material cannot be an instance of itself"));
+            }
+            material.overrides.extend(patched);
+            // The stored values of inherited fields follow the parent, so the file reads
+            // right even where parents are not applied.
+            if let Ok(p) = self.load_material(&parent) {
+                if p.files.contains(&path) {
+                    return Err(invalid(format!(
+                        "`{parent}` inherits from `{path}`: it cannot also be its parent"
+                    )));
+                }
+                if p.warning.is_none() {
+                    material = material_instance::apply_overrides(&p.material, &material);
+                }
+            }
+        }
         if material == current {
             return Ok(material);
         }
@@ -1155,6 +1277,86 @@ mod tests {
     }
 
     #[test]
+    fn material_instances_inherit_override_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let master = core
+            .create_material(
+                "assets/m/rock.material.ron",
+                Some(json!({"roughness": 0.8, "metallic": 0.1})),
+                false,
+            )
+            .unwrap();
+        let inst = core.create_material_instance(&master, None).unwrap();
+        assert_eq!(inst, "assets/m/rock_instance.material.ron");
+        let second = core.create_material_instance(&master, None).unwrap();
+        assert_ne!(second, inst, "a free name");
+        let raw = core.read_material(&inst).unwrap();
+        assert_eq!(raw.parent.as_deref(), Some(master.as_str()));
+        assert!(raw.overrides.is_empty());
+        assert_eq!(raw.roughness, 0.8, "starts as a copy");
+
+        // Patching an instance overrides what it sets; the rest follows the parent.
+        core.write_material(&inst, json!({"roughness": 0.2}))
+            .unwrap();
+        core.write_material(&master, json!({"roughness": 0.9, "metallic": 0.5}))
+            .unwrap();
+        let loaded = core.load_material(&inst).unwrap();
+        assert_eq!(loaded.material.roughness, 0.2);
+        assert_eq!(loaded.material.metallic, 0.5, "inherited");
+        assert_eq!(core.cached_material(&inst).unwrap().metallic, 0.5);
+        assert!(
+            core.read_material(&inst)
+                .unwrap()
+                .overrides
+                .contains("roughness")
+        );
+
+        // Reset: the parent's value again, as one undo step.
+        let reset = core.reset_material_override(&inst, "roughness").unwrap();
+        assert_eq!(reset.roughness, 0.9);
+        assert!(core.read_material(&inst).unwrap().overrides.is_empty());
+        assert!(core.reset_material_override(&inst, "roughness").is_err());
+        assert!(core.reset_material_override(&master, "roughness").is_err());
+        core.undo().unwrap();
+        assert!(
+            core.read_material(&inst)
+                .unwrap()
+                .overrides
+                .contains("roughness")
+        );
+
+        // No cycles, no self-parenting, no instances of missing materials.
+        assert!(
+            core.write_material(&master, json!({"parent": inst.clone()}))
+                .is_err()
+        );
+        assert!(
+            core.write_material(&inst, json!({"parent": inst.clone()}))
+                .is_err()
+        );
+        assert!(
+            core.create_material_instance("assets/m/none.material.ron", None)
+                .is_err()
+        );
+        assert!(
+            core.create_material_instance(&master, Some(&master))
+                .is_err()
+        );
+
+        // An entity using the instance shows the inherited values as effective.
+        let id = core.create_entity("Rock", None, None).unwrap();
+        core.edit("mesh", |w, _| {
+            w.insert(id, MeshRenderer::default())
+                .map_err(|e| invalid(e.to_string()))
+        })
+        .unwrap();
+        core.assign_material(id, &inst).unwrap();
+        let eff = core.effective_materials(id).unwrap();
+        assert_eq!(eff[0].material.metallic, 0.5);
+    }
+
+    #[test]
     fn material_json_is_validated() {
         let base = Material::default();
         let m = material_from_json(
@@ -1170,6 +1372,13 @@ mod tests {
             "typo"
         );
         assert!(material_from_json(&base, json!({"uv_transform": {"scael": 1}})).is_err());
+        // Layers are written only when set, yet always editable, a field at a time.
+        let coated = material_from_json(&base, json!({"layers": {"clearcoat": 0.8}})).unwrap();
+        assert_eq!(coated.layers.clearcoat, 0.8);
+        assert_eq!(coated.layers.ior, 1.5);
+        let both = material_from_json(&coated, json!({"layers": {"ior": 1.33}})).unwrap();
+        assert_eq!((both.layers.clearcoat, both.layers.ior), (0.8, 1.33));
+        assert!(material_from_json(&base, json!({"layers": {"clearcot": 1}})).is_err());
         assert!(material_from_json(&base, json!({"roughness": 1e300})).is_err());
         assert!(material_from_json(&base, json!({"roughness": "x"})).is_err());
         assert!(material_from_json(&base, json!(5)).is_err());
@@ -1251,6 +1460,21 @@ mod tests {
         let bare = gltf_to_material(&GltfMaterial::default(), &[]);
         assert_eq!(bare.sampling(), TextureSampling::default());
         assert!(bare.texture_samplers.is_empty());
+        assert!(bare.layers.is_default());
+        // Extracted materials keep the model's clearcoat (car paint).
+        let paint = gltf_to_material(
+            &GltfMaterial {
+                layers: ember_runtime::renderer::MaterialLayers {
+                    clearcoat: 0.8,
+                    clearcoat_roughness: 0.05,
+                    ..Default::default()
+                },
+                ..GltfMaterial::default()
+            },
+            &[],
+        );
+        assert_eq!(paint.layers.clearcoat, 0.8);
+        assert_eq!(paint.layers.clearcoat_roughness, 0.05);
     }
 
     /// Entities with a mesh renderer below (and including) `root`, ascending.

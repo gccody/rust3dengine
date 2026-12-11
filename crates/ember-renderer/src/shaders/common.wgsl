@@ -41,6 +41,12 @@ struct DrawData {
     outline: vec4<f32>,
     // Parameters of the material's custom shader (packed by `CustomShaderInfo::pack`).
     custom: array<vec4<f32>, 4>,
+    // Layers (`MaterialLayers::packed`): x clearcoat, y clearcoat roughness, z sheen roughness.
+    coat: vec4<f32>,
+    // rgb: sheen color.
+    sheen: vec4<f32>,
+    // rgb: dielectric head-on reflectance (0.04 for IOR 1.5), w: specular strength.
+    specular: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> view: View;

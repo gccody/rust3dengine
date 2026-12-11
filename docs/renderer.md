@@ -570,6 +570,39 @@ ghosts still glow. Consecutive back-to-front draws with the same mesh, texture s
 pipeline still merge into one instanced call (instance order is draw order). Double-sided and
 mirrored variants exist for every mode.
 
+### Clearcoat, sheen and specular
+
+`MaterialParams::layers` (`MaterialLayers`; on scene materials `Material::layers`, written to
+files only when set) carries glTF's `KHR_materials_clearcoat`, `KHR_materials_sheen`,
+`KHR_materials_specular` and `KHR_materials_ior` factors. glTF import reads them (malformed
+values keep the defaults, out-of-range ones are clamped; the extensions' textures are not
+read), material extraction keeps them, and the material editor shows them under
+*Clearcoat, sheen and specular*. The defaults are the core glTF material, and they travel in
+three extra `vec4`s of the draw data (`DrawData::coat`, `sheen`, `specular`), packed and
+sanitized by `MaterialLayers::packed`.
+
+- **Specular and IOR.** A dielectric reflects `((ior − 1) / (ior + 1))² × specular_color`
+  head-on (0.04 at IOR 1.5), computed on the CPU. `specular` scales the base layer's whole
+  Fresnel term (head-on and grazing alike, as the extension's `f90 = specular` does), mixed
+  towards 1 by metalness; it scales the split-sum image-based terms the same way.
+- **Clearcoat.** A second GGX lobe at the coat's roughness with a fixed 4 % Fresnel and
+  Kelemen's visibility, on the shading normal; where it reflects (`Fc`, by `v · h` for
+  lights, by `n · v` for the environment) it dims everything under it by `1 − Fc`. Its
+  environment reflection is a second probe/sky lookup at the coat's roughness, with its own
+  screen-space reflection trace, so a rough paint under a glossy coat shows sharp reflections.
+- **Sheen.** A Charlie lobe (Estevez and Kulla) with Neubelt's visibility, tinted by
+  `sheen_color`; the layers under it are dimmed by `1 − max(sheen_color) × 0.157` (a constant
+  directional albedo instead of a lookup table), and its environment light is that albedo
+  times the diffuse irradiance.
+- **Area lights** (`area.wgsl`) apply the specular strength to their LTC lobe, light the
+  sheen like the diffuse term and evaluate the clearcoat as a second LTC lobe (one more table
+  lookup per pixel, one more form factor per light, coated materials only). Toon materials
+  and the irradiance relight ignore the layers.
+
+`tests/material_layers.rs` renders a floor under the sun, a rectangle light and the sky: a
+glossy coat adds a sharp highlight, specular 0 removes the reflection, a higher IOR
+strengthens it, and a white sheen brightens grazing light.
+
 ### Stylised materials
 
 `MaterialParams::stylized` (`StylizedShading`, sanitized on upload: bands ≤ 16, outline ≤ 32
@@ -1614,6 +1647,16 @@ of the lights uniform, so they cost nothing per draw.
   every 0.5 s as part of `SceneRenderer::reload_changed_assets`, alongside textures, models and
   the color LUT, or forced with `reload_changed_materials`);
   broken files are reported once through `take_errors` and the inline material is used.
+- Material instances: a material asset with `parent` (a project path to another
+  `.material.ron`) inherits every field from it except those named in `overrides`
+  (`ember_core::material_instance`). The file still stores a full snapshot of its values,
+  so tools that ignore `parent` read sensible values, but renderers resolve the chain (up to
+  8 parents deep) when loading, so editing the parent updates every instance; the cache
+  watches every file of the chain. A missing parent, a cycle or a chain that is too deep
+  is reported once and the instance falls back to its own values. The editor creates
+  instances from the Assets panel ("Create material instance") or `material.create_instance`;
+  a field edited on an instance becomes an override, and the inspector lists the
+  overridden fields with a reset arrow each (`material.reset_override`).
 - The color LUT asset is re-uploaded only when `environment.color_lut` or the file changes.
 - Particles: the runtime simulates every `particle_emitter` on the CPU
   (`ember_runtime::particles`: `ParticleSystem` in the game loop, a preview system in the

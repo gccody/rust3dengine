@@ -6,7 +6,7 @@
 //! computed [`GlobalTransform`]) is not serialized.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{Affine3A, EulerRot, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ use crate::lookdev::{
     ColorGradingSettings, DEFAULT_TEMPERATURE, MaterialOverrides, TextureFilter, TextureSamplers,
     TextureSampling, TextureTransforms, TextureWrap, UvTransform,
 };
-use crate::render_features::{DepthOfField, StylizedShading};
+use crate::render_features::{DepthOfField, MaterialLayers, StylizedShading};
 
 /// Human readable entity name.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +318,15 @@ impl AlphaMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Material {
+    /// Material instances: the `.material.ron` asset this material inherits every field
+    /// it does not override from (see [`crate::material_instance`]). `None`: a standalone
+    /// material. Only material assets use it. Not written when unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The fields (top-level names, such as `"roughness"`) a material instance sets itself;
+    /// the others come from `parent`. Not written when empty.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub overrides: BTreeSet<String>,
     /// Linear RGBA base color (multiplied with the base color texture).
     pub base_color: Vec4,
     /// Metalness in `[0, 1]`.
@@ -366,6 +375,10 @@ pub struct Material {
     pub texture_samplers: TextureSamplers,
     /// Toon bands, rim light and outlines (plain PBR by default).
     pub stylized: StylizedShading,
+    /// Clearcoat, sheen and specular layers (none by default). Not written when they are
+    /// the defaults, so materials without them keep their files unchanged.
+    #[serde(skip_serializing_if = "MaterialLayers::is_default")]
+    pub layers: MaterialLayers,
     /// Custom material shader: `builtin:<id>` (a preset such as `builtin:dissolve`) or a
     /// project `.wgsl` file (see [`crate::material_shader`] and `docs/custom-shaders.md`).
     /// `None`: the built-in shading.
@@ -383,6 +396,8 @@ pub struct Material {
 impl Default for Material {
     fn default() -> Self {
         Self {
+            parent: None,
+            overrides: BTreeSet::new(),
             base_color: Vec4::ONE,
             metallic: 0.0,
             roughness: 0.5,
@@ -405,6 +420,7 @@ impl Default for Material {
             wrap_v: TextureWrap::Repeat,
             texture_samplers: TextureSamplers::default(),
             stylized: StylizedShading::default(),
+            layers: MaterialLayers::default(),
             shader: None,
             shader_params: BTreeMap::new(),
             shader_textures: BTreeMap::new(),

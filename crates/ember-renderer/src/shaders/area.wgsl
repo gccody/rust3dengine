@@ -381,7 +381,7 @@ fn area_shadow_view(light: AreaLight, tile: ShadowTile, centre: vec3<f32>, hr: v
 // Reflected radiance of all area lights at a surface point (PBR materials) with shading
 // normal `n` and geometric normal `geo_n`, drawn at framebuffer position `pixel`. `count`
 // is incremented for every light reaching the point (light complexity view).
-fn area_lighting(p: vec3<f32>, n: vec3<f32>, geo_n: vec3<f32>, pixel: vec2<f32>, v: vec3<f32>, diffuse_color: vec3<f32>, f0: vec3<f32>, a: f32, toon: vec4<f32>, highlight: vec3<f32>, count: ptr<function, f32>) -> vec3<f32> {
+fn area_lighting(p: vec3<f32>, n: vec3<f32>, geo_n: vec3<f32>, pixel: vec2<f32>, v: vec3<f32>, diffuse_color: vec3<f32>, f0: vec3<f32>, a: f32, ly: Layers, toon: vec4<f32>, highlight: vec3<f32>, count: ptr<function, f32>) -> vec3<f32> {
     var out = vec3<f32>(0.0);
     let lights = min(area_lights.count.x, MAX_AREA);
     if lights == 0u {
@@ -390,8 +390,21 @@ fn area_lighting(p: vec3<f32>, n: vec3<f32>, geo_n: vec3<f32>, pixel: vec2<f32>,
     // The lobe's frame depends only on the surface: one lookup for all lights.
     let ltc = ltc_frame(n, v, sqrt(a));
     let identity = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
-    let k_f = f_schlick(clamp(dot(n, v), 0.0, 1.0), f0);
-    let spec_color = f0 * ltc.magnitude_fresnel.x + (vec3<f32>(1.0) - f0) * ltc.magnitude_fresnel.y;
+    let n_dot_v = clamp(dot(n, v), 0.0, 1.0);
+    let k_f = f_schlick(n_dot_v, f0) * ly.spec_weight;
+    let spec_color = (f0 * ltc.magnitude_fresnel.x + (vec3<f32>(1.0) - f0) * ltc.magnitude_fresnel.y) * ly.spec_weight;
+    // Layers: the sheen as a soft lobe lit like the diffuse term, the clearcoat as a second
+    // LTC lobe at its own roughness (a second frame lookup only for coated materials).
+    let has_sheen = any(ly.sheen > vec3<f32>(0.0));
+    let base_scale = select(1.0, sheen_scaling(ly.sheen), has_sheen);
+    var coat = ltc;
+    var fc = 0.0;
+    var coat_color = 0.0;
+    if ly.clearcoat > 0.0 {
+        coat = ltc_frame(n, v, sqrt(ly.coat_a));
+        fc = f_coat(n_dot_v, ly.clearcoat);
+        coat_color = (0.04 * coat.magnitude_fresnel.x + 0.96 * coat.magnitude_fresnel.y) * ly.clearcoat;
+    }
     for (var i = 0u; i < lights; i++) {
         let light = area_lights.lights[i];
         let window = area_window(light, p);
@@ -414,11 +427,20 @@ fn area_lighting(p: vec3<f32>, n: vec3<f32>, geo_n: vec3<f32>, pixel: vec2<f32>,
             continue;
         }
         // Diffuse: (albedo / pi) * L * (pi * form factor).
-        out += (vec3<f32>(1.0) - k_f) * diffuse_color * radiance * area_clipped(f, n);
+        let diffuse_ff = area_clipped(f, n);
+        var lit = (vec3<f32>(1.0) - k_f) * diffuse_color * radiance * diffuse_ff;
         // Specular: the form factor of the polygon in the lobe's cosine space, whose
         // normal is z.
         let f_spec = area_form_factor(light, p, ltc.m, front);
-        out += spec_color * radiance * area_clipped(f_spec, vec3<f32>(0.0, 0.0, 1.0));
+        lit += spec_color * radiance * area_clipped(f_spec, vec3<f32>(0.0, 0.0, 1.0));
+        if has_sheen {
+            lit = lit * base_scale + ly.sheen * (SHEEN_ALBEDO * diffuse_ff) * radiance;
+        }
+        if ly.clearcoat > 0.0 {
+            let f_coat_ff = area_form_factor(light, p, coat.m, front);
+            lit = lit * (1.0 - fc) + coat_color * radiance * area_clipped(f_coat_ff, vec3<f32>(0.0, 0.0, 1.0));
+        }
+        out += lit;
     }
     return out;
 }

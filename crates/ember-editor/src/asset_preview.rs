@@ -28,7 +28,7 @@ use ember_runtime::asset_import::{self, ModelDetail};
 use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{EulerRot, Quat, Vec3, Vec4};
 use ember_runtime::core::import_settings::TextureUse;
-use ember_runtime::core::lookdev::{self, MATERIAL_EXTENSION};
+use ember_runtime::core::lookdev::MATERIAL_EXTENSION;
 use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{
     DirectionalLight, Material, MeshRenderer, MeshSource, Primitive, Transform, World,
@@ -452,15 +452,14 @@ pub fn prepare_with_skies(
     Ok(prepared)
 }
 
-/// Reads a material asset (bounded).
+/// Reads a material asset (bounded) with its parents applied.
 fn read_material(assets: &dyn AssetSource, path: &str) -> Result<Material, String> {
-    let path = lookdev::material_path(path).map_err(|e| e.to_string())?;
-    let bytes = assets.read(&path).map_err(|e| format!("{path}: {e}"))?;
-    if bytes.len() > lookdev::MAX_MATERIAL_BYTES {
-        return Err(format!("{path} is too large"));
-    }
-    let text = String::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8 text"))?;
-    lookdev::parse_material(&text).map_err(|e| format!("{path}: {e}"))
+    // Instances preview with their parents applied.
+    ember_runtime::core::material_instance::load_material(path, &mut |f| {
+        assets.read(f).map_err(|e| e.to_string())
+    })
+    .map(|l| l.material)
+    .map_err(|e| format!("{path}: {e}"))
 }
 
 /// Decodes textures for upload (or reads their stored compressed version; a preview never

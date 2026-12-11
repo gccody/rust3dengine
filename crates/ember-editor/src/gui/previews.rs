@@ -220,18 +220,20 @@ impl Previews {
     }
 
     /// The files a preview of `path` depends on and their modification times: the asset, a
-    /// material's textures; for a model its import settings, its extracted materials and
+    /// material's parents and textures; for a model its import settings, its extracted materials and
     /// their textures, and a `.gltf`'s external buffers and images.
     pub fn signature(&mut self, core: &EditorCore, path: &str) -> Signature {
         let mut files = vec![path.to_string()];
         let material_files = |files: &mut Vec<String>, material: &str| {
-            files.push(material.to_string());
+            files.extend(core.material_files(material));
             if let Ok(m) = core.cached_material(material) {
                 files.extend(m.texture_paths().map(str::to_string));
             }
         };
         match PreviewKind::of(path) {
             Some(PreviewKind::Material) => {
+                // A material instance's parents too.
+                files.extend(core.material_files(path).into_iter().skip(1));
                 if let Ok(m) = core.cached_material(path) {
                     files.extend(m.texture_paths().map(str::to_string));
                 }
@@ -588,6 +590,33 @@ mod tests {
         assert!(!p.has_work());
         p.invalidate("m.material.ron");
         assert!(p.has_work(), "a write by the editor renders right away");
+    }
+
+    /// A material instance looks like its parent, so a change to the parent renders the
+    /// instance's picture again.
+    #[test]
+    fn instance_previews_follow_their_parent() {
+        let (dir, mut core) = editor_with_crate();
+        core.create_material("m.material.ron", None, false).unwrap();
+        let inst = core
+            .create_material_instance("m.material.ron", None)
+            .unwrap();
+        assert_eq!(
+            core.material_files(&inst),
+            vec![inst.clone(), "m.material.ron".to_string()]
+        );
+        let ctx = egui::Context::default();
+        let mut p = Previews::default();
+        p.request(&core, &inst, 16);
+        let job = p.next_job(&core).unwrap();
+        p.finish(&ctx, job, Ok(vec![255; 16 * 16 * 4]));
+        age(&mut p);
+        p.request(&core, &inst, 16);
+        assert!(!p.has_work(), "nothing changed");
+        touch(&dir.path().join("m.material.ron"));
+        age(&mut p);
+        p.request(&core, &inst, 16);
+        assert!(p.has_work(), "the parent changed");
     }
 
     /// A model's picture depends on its `.gltf` buffers and images and on the materials
