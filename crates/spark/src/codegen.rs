@@ -20,8 +20,9 @@ use crate::bytecode::{
     ExportInfo, ExportSlot, Function, GlobalInfo, GlobalInit, HostImport, ImportFn, Instr,
     LocalDebug, MessageHandler, Module, Reg,
 };
+use crate::check::{ImportKey, ScriptImportKey};
 use crate::diagnostic::Diagnostic;
-use crate::host::HostRegistry;
+use crate::host::{HostRegistry, ScriptOp};
 use crate::modules::Dependency;
 use crate::span::Span;
 use crate::tir::{
@@ -74,7 +75,8 @@ pub(crate) fn generate<C>(
     let mut fn_map = HashMap::new();
     for &i in &program.root_functions {
         if let Some(f) = functions.get(i as usize) {
-            fn_map.insert(f.name.to_string(), i);
+            // The first of several message handlers keeps the name.
+            fn_map.entry(f.name.to_string()).or_insert(i);
         }
     }
 
@@ -125,25 +127,46 @@ pub(crate) fn generate<C>(
     }
 
     let mut imports = Vec::with_capacity(program.imports.len());
-    for (id, instance) in &program.imports {
-        let Some(entry) = registry.entry(*id) else {
-            errors.push(Diagnostic::error(
-                "internal error: unknown host import",
-                whole_file,
-            ));
-            continue;
-        };
-        let (params, ret) = entry.instantiate(instance.as_ref());
-        let func = match (&entry.generic, instance) {
-            (Some(generic), Some(ty)) => ImportFn::Generic(Rc::clone(&generic.func), ty.clone()),
-            _ => ImportFn::Plain(Rc::clone(&entry.func)),
-        };
-        imports.push(HostImport {
-            name: Rc::from(entry.name.as_str()),
-            argc: params.len(),
-            ret,
-            func,
-        });
+    for key in &program.imports {
+        match key {
+            ImportKey::Host(id, instance) => {
+                let Some(entry) = registry.entry(*id) else {
+                    errors.push(Diagnostic::error(
+                        "internal error: unknown host import",
+                        whole_file,
+                    ));
+                    continue;
+                };
+                let (params, ret) = entry.instantiate(instance.as_ref());
+                let func = match (&entry.generic, instance) {
+                    (Some(generic), Some(ty)) => {
+                        ImportFn::Generic(Rc::clone(&generic.func), ty.clone())
+                    }
+                    _ => ImportFn::Plain(Rc::clone(&entry.func)),
+                };
+                imports.push(HostImport {
+                    name: Rc::from(entry.name.as_str()),
+                    argc: params.len(),
+                    ret,
+                    func,
+                });
+            }
+            ImportKey::Script(op) => {
+                let Some(host) = registry.script_host() else {
+                    errors.push(Diagnostic::error(
+                        "internal error: script handles are not enabled",
+                        whole_file,
+                    ));
+                    continue;
+                };
+                imports.push(HostImport {
+                    name: Rc::from(script_import_name(op).as_str()),
+                    argc: script_import_argc(op),
+                    ret: op.ret.clone(),
+                    func: ImportFn::Script(Rc::clone(host), Box::new(op.clone())),
+                });
+            }
+        }
     }
 
     if !errors.is_empty() {
@@ -185,20 +208,57 @@ pub(crate) fn generate<C>(
         variant_ctors: program.variant_ctors,
         consts: program.consts,
         enums: program.enums,
-        message_handler: program.message_handler.map(|h| MessageHandler {
-            func: h.func,
-            ty: h.ty,
-            with_sender: h.with_sender,
-        }),
+        message_handlers: program
+            .message_handlers
+            .into_iter()
+            .map(|h| MessageHandler {
+                func: h.func,
+                ty: h.ty,
+                with_sender: h.with_sender,
+            })
+            .collect(),
         dependencies,
         fn_map,
         hook_table,
         hook_names,
         warnings,
+        interface: program.interface,
     };
     // Ahead-of-time code from a loaded library, if one has code for it.
     crate::jit::attach_aot(&module);
     Ok(module)
+}
+
+/// The name a script-handle import is shown with in errors and
+/// disassembly (`health.damage`, `health.hp =`, `emit opened`).
+fn script_import_name(op: &ScriptImportKey) -> String {
+    let script = crate::types::ScriptType::new(&op.script);
+    let s = script.name();
+    match &op.op {
+        ScriptOp::Valid => format!("{s}.valid"),
+        ScriptOp::Get(v) => format!("{s}.{v}"),
+        ScriptOp::Set(v) => format!("{s}.{v} ="),
+        ScriptOp::Call(f) => format!("{s}.{f}"),
+        ScriptOp::Emit(sig) => format!("{s}: emit {sig}"),
+        ScriptOp::Connect {
+            signal, function, ..
+        } => format!("{s}.{signal}.connect({function})"),
+        ScriptOp::Disconnect {
+            signal, function, ..
+        } => {
+            format!("{s}.{signal}.disconnect({function})")
+        }
+    }
+}
+
+/// Number of arguments of a script-handle import (see
+/// [`crate::host::ScriptOp`]).
+fn script_import_argc(op: &ScriptImportKey) -> usize {
+    match &op.op {
+        ScriptOp::Valid | ScriptOp::Get(_) => 1,
+        ScriptOp::Set(_) | ScriptOp::Connect { .. } | ScriptOp::Disconnect { .. } => 2,
+        ScriptOp::Call(_) | ScriptOp::Emit(_) => 1 + op.params.len(),
+    }
 }
 
 /// Lists the exported leaves of a global: the global itself, or for a
@@ -2058,7 +2118,8 @@ impl FnGen {
                 let src = self.expr_any(msg);
                 self.emit(Instr::Broadcast { src }, span);
             }
-            TExprKind::Error => {}
+            // Consumed by the checker; an error was reported if one remains.
+            TExprKind::Error | TExprKind::SignalRef(_) | TExprKind::FnRef(_) => {}
         }
         self.next_reg = mark;
     }
@@ -2258,6 +2319,8 @@ fn has_effects(e: &TExpr) -> bool {
         | TExprKind::Local(_)
         | TExprKind::Global(_)
         | TExprKind::SelfEntity
+        | TExprKind::SignalRef(_)
+        | TExprKind::FnRef(_)
         | TExprKind::Error => false,
         TExprKind::IntToFloat(a)
         | TExprKind::Unary(_, a)

@@ -550,8 +550,11 @@ impl<C> Instance<C> {
     /// The handler function and arguments for a message, or why it is not
     /// delivered.
     fn message_call(&self, message: &Message) -> Result<(u32, Vec<Value>), Delivery> {
-        let Some(handler) = &self.module.message_handler else {
+        if self.module.message_handlers.is_empty() {
             return Err(Delivery::NoHandler);
+        }
+        let Some(handler) = self.module.message_handler_for(&message.value) else {
+            return Err(Delivery::TypeMismatch);
         };
         let Some(value) = message.value.clone().coerce_to(&handler.ty) else {
             return Err(Delivery::TypeMismatch);

@@ -124,8 +124,9 @@ pub fn members_at<C>(
     };
     let offset = u32::try_from(offset).ok()?;
     let (program, diags) = parser::parse(text);
-    let graph = modules::load(path, text, program, diags, resolver);
-    check::probe_members(&graph, registry, offset)
+    let mut graph = modules::load(path, text, program, diags, resolver);
+    let interfaces = crate::interface::extract_all(&mut graph, registry, resolver);
+    check::probe_members(&graph, registry, interfaces, offset)
 }
 
 #[cfg(test)]

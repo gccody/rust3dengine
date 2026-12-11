@@ -15,6 +15,36 @@ pub struct Program {
     pub imports: Vec<ImportDecl>,
     /// `struct` and `enum` declarations in source order.
     pub types: Vec<TypeDecl>,
+    /// `signal` declarations in source order.
+    pub signals: Vec<SignalDecl>,
+}
+
+impl Program {
+    /// Is the file a *script* — something attached to entities, with
+    /// per-instance state — rather than a module of shared functions,
+    /// constants and types? A script declares a variable (`var`,
+    /// `export var`, `pub var`), a `signal` or a `pub fn`. Importing a
+    /// script gives the importer its handle type instead of its code.
+    #[must_use]
+    pub fn is_script(&self) -> bool {
+        !self.signals.is_empty()
+            || self.items.iter().any(|i| match i {
+                Item::Fn(f) => f.public,
+                Item::Global(g) => !g.constant && (g.mutable || g.export || g.public),
+            })
+    }
+}
+
+/// `signal name(params)`: an event the script emits (`name.emit(...)`) and
+/// other scripts connect functions to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignalDecl {
+    /// Signal name.
+    pub name: Ident,
+    /// Parameters passed to connected functions.
+    pub params: Vec<Param>,
+    /// Span of the whole declaration.
+    pub span: Span,
 }
 
 /// A top-level function or variable.
@@ -168,6 +198,9 @@ pub enum TypeExprKind {
 /// A function declaration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FnDecl {
+    /// `pub fn`: callable through the script's handle by other scripts
+    /// (top-level functions of scripts only).
+    pub public: bool,
     /// Function name.
     pub name: Ident,
     /// Parameters (types are mandatory).
@@ -194,6 +227,10 @@ pub struct Param {
 pub struct GlobalDecl {
     /// `export var` — visible to and editable by the host/editor.
     pub export: bool,
+    /// `pub var` / `pub let` — readable (and, for `var`, writable) by other
+    /// scripts through the script's handle. Exported variables are public
+    /// too.
+    pub public: bool,
     /// `var` (true) or `let`/`const` (false).
     pub mutable: bool,
     /// `const`: the initializer must be a compile-time constant.

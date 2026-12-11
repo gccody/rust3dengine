@@ -29,9 +29,10 @@ pub(super) struct Probe {
 pub(crate) fn probe_members<C>(
     graph: &Graph,
     registry: &HostRegistry<C>,
+    interfaces: crate::interface::Interfaces,
     offset: u32,
 ) -> Option<MemberList> {
-    let mut checker = Checker::new(registry, graph);
+    let mut checker = Checker::new(registry, graph, interfaces);
     checker.probe = Some(Probe {
         offset,
         result: None,

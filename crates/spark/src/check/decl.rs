@@ -758,6 +758,9 @@ impl<'r, C> Checker<'r, C> {
                     self.sym_named_type(&nt, t.span);
                     return Some(nt.ty());
                 }
+                if let Some(st) = self.script_named(name) {
+                    return Some(Type::Script(st));
+                }
                 self.unknown_type(name, None, t.span);
                 None
             }

@@ -255,6 +255,23 @@ pub fn registry() -> (HostRegistry<World>, StandardHooks) {
         },
     )
     .unwrap();
+    // Script handles answer from the call's types and log every
+    // operation, so the tiers' host traffic can be compared.
+    r.enable_script_handles(|w, call, args| {
+        let args: Vec<String> = args.iter().map(|a| format!("{a:?}")).collect();
+        w.log
+            .push(format!("{} {:?} {}", call.script, call.op, args.join(",")));
+        if w.keys_down.iter().any(|k| k == "fail") {
+            return Err("no such script".into());
+        }
+        Ok(match call.ret {
+            Type::Bool => Value::Bool(true),
+            Type::Int => Value::Int(41),
+            Type::Float => Value::Float(1.5),
+            Type::Entity => Value::Entity(OTHER),
+            _ => Value::Unit,
+        })
+    });
     let hooks = r.register_standard_hooks().unwrap();
     (r, hooks)
 }

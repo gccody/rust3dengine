@@ -27,8 +27,12 @@ pub(super) struct Recorder {
 
 /// Runs the checker over `graph` and returns the symbol index of its root
 /// unit (occurrences not sorted yet).
-pub(crate) fn index_symbols<C>(graph: &Graph, registry: &HostRegistry<C>) -> SymbolIndex {
-    let mut checker = Checker::new(registry, graph);
+pub(crate) fn index_symbols<C>(
+    graph: &Graph,
+    registry: &HostRegistry<C>,
+    interfaces: crate::interface::Interfaces,
+) -> SymbolIndex {
+    let mut checker = Checker::new(registry, graph, interfaces);
     checker.symbols = Some(Box::default());
     let _ = checker.run(graph);
     checker.symbols.map(|r| r.index).unwrap_or_default()

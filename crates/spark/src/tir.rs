@@ -149,6 +149,14 @@ pub(crate) enum TExprKind {
     Send(Box<TExpr>, Box<TExpr>),
     /// `broadcast(message)`.
     Broadcast(Box<TExpr>),
+    /// A signal as the receiver of `emit`/`connect`/`disconnect`: an index
+    /// into the checker's pending signal references. Consumed by the
+    /// method call; never reaches code generation.
+    SignalRef(u32),
+    /// A function as the argument of `connect`: an index into the
+    /// checker's pending function references (never reaches code
+    /// generation).
+    FnRef(u32),
     /// Placeholder for an expression that failed to type check.
     Error,
 }
@@ -338,15 +346,19 @@ pub(crate) struct TProgram {
     /// order.
     pub(crate) root_functions: Vec<u32>,
     /// Registry entry ids (and, for generic functions, the type the call is
-    /// instantiated at), indexed by module import index.
-    pub(crate) imports: Vec<(u32, Option<Type>)>,
+    /// instantiated at) or script-handle operations, indexed by module
+    /// import index.
+    pub(crate) imports: Vec<crate::check::ImportKey>,
+    /// What other scripts see of the root script.
+    pub(crate) interface: crate::interface::ScriptInterface,
     /// `(hook id, function index)` for every hook the script defines.
     pub(crate) hooks: Vec<(u32, u32)>,
     /// Struct types referenced by `NewStruct`, by index.
     pub(crate) struct_types: Vec<Rc<StructType>>,
     /// Enum variant constructors referenced by `NewVariant`, by index.
     pub(crate) variant_ctors: Vec<(Rc<EnumType>, u32)>,
-    pub(crate) message_handler: Option<TMessageHandler>,
+    /// The message handlers (one per message type), in declaration order.
+    pub(crate) message_handlers: Vec<TMessageHandler>,
     /// The root script's constants by name (sorted), for watch expressions:
     /// uses are inlined, so nothing else keeps them.
     pub(crate) consts: Vec<(String, Value)>,

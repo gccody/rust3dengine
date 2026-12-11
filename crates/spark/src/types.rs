@@ -54,6 +54,61 @@ pub enum Type {
     Struct(Rc<StructType>),
     /// A user-declared `enum` (value semantics).
     Enum(Rc<EnumType>),
+    /// A script type: a typed handle to the instance of a script (an
+    /// imported `.spk` file that declares variables, signals or `pub fn`s)
+    /// attached to an entity. Represented at run time as the entity
+    /// ([`Value::Entity`]); its members are reached through the host
+    /// (see [`HostRegistry::enable_script_handles`](crate::HostRegistry::enable_script_handles)).
+    Script(Rc<ScriptType>),
+}
+
+/// Descriptor of a [`Type::Script`]: the script file a handle refers to.
+/// Two descriptors are the same type when they name the same file.
+#[derive(Clone, Debug)]
+pub struct ScriptType {
+    pub(crate) path: Rc<str>,
+    pub(crate) name: String,
+}
+
+impl ScriptType {
+    /// The descriptor of the script at `path` (its canonical path, as the
+    /// host's import resolver returns it).
+    #[must_use]
+    pub fn new(path: &str) -> Self {
+        let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let name = file.split('.').next().unwrap_or(file).to_string();
+        Self {
+            path: Rc::from(path),
+            name,
+        }
+    }
+
+    /// The script's path.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The name the type is shown with: the file stem (`health` for
+    /// `scripts/health.spk`).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl PartialEq for ScriptType {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl Eq for ScriptType {}
+
+impl Hash for ScriptType {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.path.hash(state);
+    }
 }
 
 /// One field of a [`StructType`].
@@ -420,6 +475,10 @@ fn type_fingerprint(t: &Type) -> u64 {
     match t {
         Type::Struct(s) => return s.fingerprint,
         Type::Enum(e) => return e.fingerprint,
+        Type::Script(s) => {
+            h.write_str("script");
+            h.write_str(&s.path);
+        }
         Type::Array(e) => {
             h.write_str("[]");
             h.write_u64(type_fingerprint(e));
@@ -525,7 +584,15 @@ impl Type {
                 | Type::Vec3
                 | Type::Quat
                 | Type::Entity
+                | Type::Script(_)
         )
+    }
+
+    /// Returns `true` for types whose run-time values are entity handles
+    /// (`entity` and script types).
+    #[must_use]
+    pub fn is_entity_like(&self) -> bool {
+        matches!(self, Type::Entity | Type::Script(_))
     }
 
     /// Returns `true` if `==` is defined for the type: scalars, strings,
@@ -594,7 +661,7 @@ impl Type {
             Type::Vec2 => Value::Vec2(glam::Vec2::ZERO),
             Type::Vec3 => Value::Vec3(glam::Vec3::ZERO),
             Type::Quat => Value::from(glam::Quat::IDENTITY),
-            Type::Entity => Value::Entity(crate::INVALID_ENTITY),
+            Type::Entity | Type::Script(_) => Value::Entity(crate::INVALID_ENTITY),
             Type::Array(_) => Value::array(Vec::new()),
             Type::Map(..) => Value::empty_map(),
             Type::Struct(s) => s.default_value(),
@@ -623,6 +690,7 @@ impl Type {
             Type::Map(kv) => format!("{{{}: {}}}", kv.0.qualified(), kv.1.qualified()),
             Type::Struct(s) => qualified_name(&s.module, &s.name),
             Type::Enum(e) => qualified_name(&e.module, &e.name),
+            Type::Script(s) => s.path.to_string(),
             other => other.to_string(),
         }
     }
@@ -655,6 +723,7 @@ impl fmt::Display for Type {
             Type::Map(kv) => write!(f, "{{{}: {}}}", kv.0, kv.1),
             Type::Struct(s) => f.write_str(&s.name),
             Type::Enum(e) => f.write_str(&e.name),
+            Type::Script(s) => f.write_str(&s.name),
         }
     }
 }
