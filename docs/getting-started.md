@@ -95,7 +95,9 @@ the console; a tab of the same script with unsaved edits here asks which
 version to keep.
 
 Every command is in the menus and in the command palette (**Ctrl+K**), which
-also finds files, entities and components to add to the selection.
+also finds files, entities and components to add to the selection. It knows
+the names other engines use: "profiler" or "fps" finds the statistics
+overlay, "outliner" the hierarchy, "build" the export.
 **Help → Keyboard Shortcuts** lists all shortcuts and lets you change them:
 click a key to record a new one, **+** adds a second key, and a key that
 another command already uses asks before it moves. Presets make the editor

@@ -467,6 +467,78 @@ impl Command {
         }
     }
 
+    /// Other names the command palette finds this command by: the words
+    /// people bring from other engines and tools ("profiler", "outliner",
+    /// "build"), so they land on the command instead of on files whose
+    /// names merely contain the letters.
+    pub fn keywords(self) -> &'static [&'static str] {
+        match self {
+            Command::SaveAs => &["save scene", "save level"],
+            Command::RecoverWork => &["autosave", "backup", "crash", "restore"],
+            Command::NewScene => &["level", "map", "create scene"],
+            Command::NewScript => &["create script", "code", "add script"],
+            Command::Export => &["build", "package", "publish", "ship", "release"],
+            Command::Import => &["add asset", "model", "gltf", "glb", "fbx", "obj"],
+            Command::NewMaterial => &["create material", "shader"],
+            Command::Quit => &["exit", "close editor"],
+            Command::Duplicate => &["clone", "instance"],
+            Command::Delete => &["remove", "destroy"],
+            Command::Frame => &["focus", "zoom to selection", "look at"],
+            Command::Group => &["parent", "empty", "folder"],
+            Command::PlayToggle => &["run", "start game", "test game"],
+            Command::ToolMove => &["translate", "position"],
+            Command::ModalMove => &["grab"],
+            Command::ToggleSpace => &["local", "global", "pivot", "coordinates"],
+            Command::ToggleMaximize => &["fullscreen", "maximise"],
+            Command::ResetLayout => &["reset layout", "windows", "panels"],
+            Command::CompactLayout => &["small screen", "laptop"],
+            Command::Preferences => &["settings", "options", "config", "editor settings"],
+            Command::Shortcuts => &["keymap", "hotkeys", "keybindings", "key bindings"],
+            Command::InputActions => &["input map", "controls", "bindings", "gamepad"],
+            Command::ToggleStats => &[
+                "profiler",
+                "performance",
+                "perf",
+                "fps",
+                "frame rate",
+                "frame time",
+                "stats",
+                "monitor",
+            ],
+            Command::ToggleDrawTiming => &["profiler", "performance", "perf", "gpu", "draw calls"],
+            Command::ToggleNavMesh => &["navmesh", "pathfinding"],
+            Command::NavBake => &["navmesh", "pathfinding", "ai"],
+            Command::NavClear => &["navmesh"],
+            Command::BakeLighting => &["lightmap", "gi", "global illumination", "irradiance"],
+            Command::BakeReflectionProbes => &["cubemap", "reflections"],
+            Command::ShowScene => &["viewport", "3d view"],
+            Command::ShowHierarchy => &["outliner", "scene tree", "entities"],
+            Command::ShowInspector => &["details", "properties", "components"],
+            Command::ShowWorld => &[
+                "environment",
+                "world settings",
+                "sky",
+                "fog",
+                "post processing",
+            ],
+            Command::ShowAssets => &["project", "content browser", "filesystem", "files"],
+            Command::ShowConsole => &["log", "output", "errors", "messages"],
+            Command::ShowDebug => &["breakpoints", "watch", "call stack", "variables"],
+            Command::DebugToggleBreakpoint => &["break"],
+            Command::DebugPause => &["break all"],
+            Command::FindUsages => &["references", "used by", "dependencies"],
+            Command::GoToLine => &["line number"],
+            Command::GoToDefinition => &["declaration", "peek"],
+            Command::FindReferences => &["usages", "callers"],
+            Command::RenameSymbol => &["refactor"],
+            Command::SignatureHelp => &["parameter hints", "arguments"],
+            Command::ToggleComment => &["comment out", "uncomment"],
+            Command::GettingStarted => &["tutorial", "help", "learn", "docs"],
+            Command::Palette => &["search", "commands"],
+            _ => &[],
+        }
+    }
+
     /// Icon shown in menus and the palette.
     pub fn icon(self) -> &'static str {
         match self {
@@ -2699,7 +2771,12 @@ pub fn file_title(path: &str) -> String {
 }
 
 /// Search score for the command palette (None = no match). Characters must
-/// appear in order; contiguous and word-start matches score higher.
+/// appear in order, in runs: the first run may start anywhere (a plain
+/// substring matches), every later run must start a word ("ns" finds
+/// "New Script", "cf" finds "camera_follow", "gp" finds "getPos"). Letters
+/// scattered through unrelated words do not match ("perf" is not in
+/// "prefabs/crate.prefab.ron"). Contiguous and word-start matches score
+/// higher; of several alignments the best scores.
 pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
     let q: Vec<char> = query
         .to_lowercase()
@@ -2709,24 +2786,55 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
     if q.is_empty() {
         return Some(0);
     }
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    let mut score = 0;
-    let mut qi = 0;
-    let mut prev: Option<usize> = None;
-    for (i, &c) in t.iter().enumerate() {
-        if qi < q.len() && c == q[qi] {
-            score += 10;
-            if prev == Some(i.wrapping_sub(1)) {
-                score += 15;
+    let orig: Vec<char> = text.chars().collect();
+    // Lowercase per char so indices line up with `orig`.
+    let t: Vec<char> = orig
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let starts: Vec<bool> = (0..t.len())
+        .map(|i| {
+            i == 0
+                || !orig[i - 1].is_alphanumeric()
+                || (orig[i - 1].is_lowercase() && orig[i].is_uppercase())
+                || (orig[i - 1].is_alphabetic() && orig[i].is_numeric())
+        })
+        .collect();
+    // best[qi][ti][run]: best score for q[qi..] in t[ti..], `run` = the
+    // previous query char matched t[ti - 1]. Filled backwards.
+    let (n, m) = (q.len(), t.len());
+    let idx = |qi: usize, ti: usize, run: usize| (qi * (m + 1) + ti) * 2 + run;
+    let mut best: Vec<Option<i32>> = vec![None; (n + 1) * (m + 1) * 2];
+    for ti in 0..=m {
+        best[idx(n, ti, 0)] = Some(0);
+        best[idx(n, ti, 1)] = Some(0);
+    }
+    for qi in (0..n).rev() {
+        for ti in (0..m).rev() {
+            for run in 0..2 {
+                let in_run = run == 1;
+                // Skipping a character ends the current run.
+                let mut b = best[idx(qi, ti + 1, 0)];
+                // The first run may start anywhere; later ones at words.
+                let may_start = in_run || starts[ti] || qi == 0;
+                if t[ti] == q[qi]
+                    && may_start
+                    && let Some(rest) = best[idx(qi + 1, ti + 1, 1)]
+                {
+                    let mut s = 10 + rest;
+                    if in_run {
+                        s += 15;
+                    }
+                    if starts[ti] {
+                        s += 20;
+                    }
+                    b = Some(b.map_or(s, |x| x.max(s)));
+                }
+                best[idx(qi, ti, run)] = b;
             }
-            if i == 0 || !t[i - 1].is_alphanumeric() {
-                score += 20;
-            }
-            prev = Some(i);
-            qi += 1;
         }
     }
-    (qi == q.len()).then(|| score - t.len() as i32 / 4)
+    best[idx(0, 0, 0)].map(|s| s - m as i32 / 4)
 }
 
 #[cfg(test)]
@@ -3295,6 +3403,17 @@ mod tests {
         let b = fuzzy_score("ns", "Pan Settings").unwrap();
         assert!(a > b, "{a} vs {b}");
         assert_eq!(fuzzy_score("", "anything"), Some(0));
+        // Runs after the first start words (or camelCase humps).
+        assert!(fuzzy_score("cf", "camera_follow").is_some());
+        assert!(fuzzy_score("gp", "getPos").is_some());
+        assert!(fuzzy_score("spk", "scripts/a.spk").is_some());
+        assert!(fuzzy_score("ollow", "camera_follow").is_some(), "substring");
+        assert!(fuzzy_score("perf", "prefabs/crate.prefab.ron").is_none());
+        assert!(fuzzy_score("perf", "scripts/camera_follow.spk").is_none());
+        // The best alignment wins: the word-start "s" of "spk".
+        let a = fuzzy_score("sp", "x.spk").unwrap();
+        let b = fuzzy_score("sp", "xs.p").unwrap_or(i32::MIN);
+        assert!(a > b);
     }
 
     #[test]

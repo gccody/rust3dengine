@@ -2,9 +2,10 @@
 //! the entities of the active world and "Add Component" for the selection.
 //!
 //! A query whose words start words of a command's label ("snap", "tog
-//! grid") is taken as asking for that command: such commands rank above
-//! assets and entities that only match letter by letter (a script called
-//! `nav_probe.spk` also contains s-n-a-p).
+//! grid") or of one of its other names ([`Command::keywords`]: "profiler"
+//! finds the statistics overlay, "outliner" the hierarchy) is taken as
+//! asking for that command: such commands rank above assets and entities
+//! that only match letter by letter.
 //!
 //! Building the list is separate from drawing it so the ranking and the
 //! actions are unit tested; [`super::dialogs::palette`] only draws rows and
@@ -84,19 +85,43 @@ pub fn entries(
 ) -> Vec<PaletteEntry> {
     let mut out: Vec<PaletteEntry> = Vec::new();
     for &c in Command::ALL {
-        if let Some(s) = fuzzy_score(query, c.label()) {
-            let bonus = if names_words_of(query, c.label()) {
-                COMMAND_WORD_BONUS
+        let by_label = fuzzy_score(query, c.label()).map(|s| {
+            if names_words_of(query, c.label()) {
+                s + COMMAND_WORD_BONUS
             } else {
-                0
-            };
-            out.push(PaletteEntry {
-                score: s + 5 + bonus,
-                label: format!("{}  {}", c.icon(), c.label()),
-                hint: c.shortcut_text(ctx),
-                action: PaletteAction::Command(c),
-            });
-        }
+                s
+            }
+        });
+        // Another name for it ("profiler" for the statistics overlay):
+        // ranked like a word match of the label, a little below one.
+        let keyword = c
+            .keywords()
+            .iter()
+            .find(|k| names_words_of(query, k))
+            .copied();
+        let by_keyword =
+            keyword.and_then(|k| fuzzy_score(query, k).map(|s| s + COMMAND_WORD_BONUS - 10));
+        let Some(s) = by_label.max(by_keyword) else {
+            continue;
+        };
+        let shortcut = c.shortcut_text(ctx);
+        // Say why a keyword match is listed.
+        let hint = match keyword {
+            Some(k) if by_keyword > by_label => {
+                if shortcut.is_empty() {
+                    format!("\"{k}\"")
+                } else {
+                    format!("\"{k}\"  {shortcut}")
+                }
+            }
+            _ => shortcut,
+        };
+        out.push(PaletteEntry {
+            score: s + 5,
+            label: format!("{}  {}", c.icon(), c.label()),
+            hint,
+            action: PaletteAction::Command(c),
+        });
     }
     if !query.trim().is_empty() {
         for f in &ui.assets.files {
@@ -266,6 +291,63 @@ mod tests {
         assert!(names_words_of("tog snap", "Toggle Snapping"));
         assert!(!names_words_of("napping", "Toggle Snapping"));
         assert!(!names_words_of("  ", "Toggle Snapping"));
+    }
+
+    #[test]
+    fn other_engines_words_find_the_command_and_not_unrelated_files() {
+        let (_d, core, mut ui) = setup();
+        // The round-1 project's files: "perf" used to list them all.
+        ui.assets.files = vec![
+            "scripts/camera_follow.spk".into(),
+            "prefabs/crate.prefab.ron".into(),
+            "prefabs/ui_probe.prefab.ron".into(),
+            "prefabs/crate_pair.prefab.ron".into(),
+            "prefabs/platedoor.prefab.ron".into(),
+        ];
+        let ctx = crate::gui::ran_context();
+        for q in ["perf", "profil", "profiler", "fps"] {
+            let e = entries(&ctx, &core, &ui, q);
+            assert_eq!(
+                e.first().map(|e| &e.action),
+                Some(&PaletteAction::Command(Command::ToggleStats)),
+                "{q}: {e:?}"
+            );
+            assert!(
+                e.iter()
+                    .all(|e| matches!(e.action, PaletteAction::Command(_))),
+                "{q} lists no unrelated files: {e:?}"
+            );
+        }
+        let e = entries(&ctx, &core, &ui, "perf");
+        assert!(e[0].hint.contains("perf"), "says why: {:?}", e[0].hint);
+        let first = |q: &str| {
+            entries(&ctx, &core, &ui, q)
+                .first()
+                .map(|e| e.action.clone())
+        };
+        assert_eq!(
+            first("outliner"),
+            Some(PaletteAction::Command(Command::ShowHierarchy))
+        );
+        assert_eq!(
+            first("build"),
+            Some(PaletteAction::Command(Command::Export))
+        );
+        assert_eq!(
+            first("keybind"),
+            Some(PaletteAction::Command(Command::Shortcuts))
+        );
+        // Files still match by substring and by word starts.
+        assert_eq!(
+            first("follow"),
+            Some(PaletteAction::OpenAsset("scripts/camera_follow.spk".into()))
+        );
+        assert_eq!(
+            first("cpair"),
+            Some(PaletteAction::OpenAsset(
+                "prefabs/crate_pair.prefab.ron".into()
+            ))
+        );
     }
 
     #[test]
