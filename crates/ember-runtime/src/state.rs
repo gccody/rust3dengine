@@ -51,6 +51,24 @@ pub(crate) struct InstanceSlot {
     pub(crate) failed: bool,
 }
 
+/// A top-level variable of a running script instance (see
+/// [`GameState::script_variables_at`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptVariable {
+    /// Variable name.
+    pub name: String,
+    /// Declared type, as the script writes it.
+    pub ty: String,
+    /// Current value.
+    pub value: spark::Value,
+    /// Declared `export var` (edited in the inspector).
+    pub exported: bool,
+    /// Visible to other scripts (`pub` or `export`).
+    pub public: bool,
+    /// `var` (true) or `let` (false).
+    pub mutable: bool,
+}
+
 /// A signal emitted by a script, waiting to be delivered right after the
 /// call that emitted it (see [`crate::signals`]).
 #[derive(Clone, Debug)]
@@ -571,6 +589,40 @@ impl GameState {
         self.instance_mut_with(id, |inst| inst.get_export(name).is_some())?
             .set_export(name, value)
             .map_err(|e| e.to_string())
+    }
+
+    /// Every top-level variable of the script at `index` of the entity's
+    /// `Script` list, if it runs: exports, `pub var`s, private `var`s and
+    /// `let`s, in declaration order with their current values (the
+    /// inspector shows them live in play mode, Unity's debug inspector
+    /// style). Constants folded at compile time are not variables.
+    pub fn script_variables_at(&self, id: EntityId, index: usize) -> Vec<ScriptVariable> {
+        let Some(slot) = self
+            .instances
+            .get(&id)
+            .and_then(|slots| slots.iter().find(|s| s.source == index))
+        else {
+            return Vec::new();
+        };
+        let Some(inst) = self.slot_instance(id, slot) else {
+            return Vec::new();
+        };
+        let module = inst.module();
+        let interface = module.interface();
+        module
+            .globals()
+            .iter()
+            .filter_map(|g| {
+                Some(ScriptVariable {
+                    name: g.name.clone(),
+                    ty: g.ty.to_string(),
+                    value: inst.get_global(&g.name)?.clone(),
+                    exported: g.exported,
+                    public: g.exported || interface.variable(&g.name).is_some(),
+                    mutable: g.mutable,
+                })
+            })
+            .collect()
     }
 
     /// Writes an export of the script at `index` of the entity's `Script`

@@ -345,3 +345,45 @@ fn a_handle_field_on_an_entity_without_the_script_warns() {
     point_at(&mut h, door);
     assert!(h.find_containing("does not run").is_none());
 }
+
+#[test]
+fn play_mode_shows_every_script_variable_live_and_read_only() {
+    let mut h = Harness::new();
+    h.core
+        .write_script(
+            "scripts/hp.spk",
+            "export var speed: float = 2.0\npub var health: int = 10\nvar mood: str = \"calm\"\nlet LIMIT: int = 3\nfn on_update(dt: float) {\n    health -= 1\n    mood = \"angry\"\n}\n",
+            false,
+        )
+        .unwrap();
+    let id = with_scripts(&mut h, "Hero", &["scripts/hp.spk"]);
+    h.core.start_play().unwrap();
+    h.core.tick(1.0 / 60.0);
+    h.core.tick(1.0 / 60.0);
+    show(&mut h, id);
+    assert!(
+        h.find_containing("Variables (3, read-only)").is_some(),
+        "{:?}",
+        h.texts_containing("Variables")
+    );
+    for (name, kind) in [
+        ("health", "pub var int"),
+        ("mood", "var str"),
+        ("LIMIT", "let int"),
+    ] {
+        assert!(h.find(name).is_some(), "{name} listed");
+        assert!(h.find(kind).is_some(), "{kind} shown");
+    }
+    assert!(h.find("8").is_some(), "health is live: {:?}", h.texts());
+    assert!(h.find("\"angry\"").is_some());
+    // The next frame's value shows without touching anything.
+    h.core.tick(1.0 / 60.0);
+    h.idle();
+    assert!(h.find("7").is_some());
+    h.core.stop_play();
+    h.idle();
+    assert!(
+        h.find_containing("read-only").is_none(),
+        "edit mode shows exports only"
+    );
+}

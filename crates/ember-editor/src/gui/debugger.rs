@@ -571,7 +571,10 @@ fn call_stack(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, p: &DebugPaus
     }
 }
 
-fn var_tree(u: &mut Ui, v: &DebugVar, id: egui::Id) {
+/// One variable as an expandable tree row (name, type, value; arrays,
+/// maps and structs open into their elements). Used by the Debug panel and
+/// the inspector's live script variables.
+pub(crate) fn var_tree(u: &mut Ui, v: &DebugVar, id: egui::Id) {
     // Name and type first, the value last: a long value is what gets cut
     // (with the full text on hover, and a click on a leaf's value shows it
     // wrapped below the row).

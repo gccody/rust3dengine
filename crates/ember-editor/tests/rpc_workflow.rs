@@ -380,6 +380,19 @@ fn agent_builds_and_plays_a_game() {
         assert!((x - 3.0).abs() < 0.05, "moved 6 m/s for 0.5 s: x = {x}");
         let fields = call(&mut c, "script.fields", json!({"id": paddle}));
         assert!((fields["moved"].as_f64().unwrap() - 3.0).abs() < 0.05);
+        // Every variable of the running script, with what it is.
+        let vars = call(&mut c, "script.variables", json!({"id": paddle}));
+        let names: Vec<&str> = vars
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["speed", "moved"]);
+        assert_eq!(vars[0]["type"], "float");
+        assert_eq!(vars[0]["exported"], true);
+        assert_eq!(vars[1]["mutable"], true);
+        assert!((vars[1]["value"].as_f64().unwrap() - 3.0).abs() < 0.05);
 
         // Live fields can be set to stage a situation (typed by the field).
         call(

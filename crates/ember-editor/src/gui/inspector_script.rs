@@ -207,6 +207,10 @@ fn fields_ui(
     let mut c = false;
     let exports = core.script_exports(&entry.path);
     if exports.is_empty() {
+        if core.is_playing() {
+            runtime_variables(u, core, id, index);
+            return false;
+        }
         if core
             .script_interface(&entry.path)
             .is_none_or(|i| i.signals.is_empty())
@@ -253,6 +257,7 @@ fn fields_ui(
             unset_note(u, &e.name, &v);
             handle_note(u, core, &e.ty, &v);
         }
+        runtime_variables(u, core, id, index);
         return false;
     }
     for e in &exports {
@@ -295,6 +300,54 @@ fn fields_ui(
         .retain(|k, _| exports.iter().any(|e| &e.name == k));
     c |= entry.fields.len() != before;
     c
+}
+
+/// The script's other variables while the game runs (`pub var`, private
+/// `var`s and `let`s, everything but the exports above), read-only and
+/// live: watching `hp` or `state` change needs no `print` and no
+/// breakpoint (Unity's debug inspector, Godot's remote tree).
+fn runtime_variables(u: &mut Ui, core: &EditorCore, id: EntityId, index: usize) {
+    let Some(play) = &core.play else {
+        return;
+    };
+    let vars: Vec<_> = play
+        .sim
+        .state
+        .script_variables_at(id, index)
+        .into_iter()
+        .filter(|v| !v.exported)
+        .collect();
+    if vars.is_empty() {
+        return;
+    }
+    egui::CollapsingHeader::new(
+        RichText::new(format!(
+            "{}  Variables ({}, read-only)",
+            icons::EYE,
+            vars.len()
+        ))
+        .color(PALETTE.text_dim),
+    )
+    .id_salt(("script_runtime_vars", id.0, index))
+    .default_open(true)
+    .show(u, |u| {
+        let base = egui::Id::unique(("script_runtime_vars_rows", id.0, index));
+        for (i, v) in vars.iter().enumerate() {
+            let kind = match (v.public, v.mutable) {
+                (true, true) => "pub var",
+                (true, false) => "pub let",
+                (false, true) => "var",
+                (false, false) => "let",
+            };
+            let node: ember_runtime::scripts::DebugVar =
+                spark::VarNode::build(&v.name, Some(&format!("{kind} {}", v.ty)), &v.value).into();
+            super::debugger::var_tree(u, &node, base.with(i));
+        }
+    })
+    .header_response
+    .on_hover_text(
+        "Every other variable of the running script, updated each frame. Only `export var`s are edited here; the debugger can change the others while paused.",
+    );
 }
 
 /// The warning under a script-handle field (`export var door: door`)

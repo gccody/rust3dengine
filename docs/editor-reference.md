@@ -165,7 +165,11 @@ only logging it (it also stops right after a `target.send(...)` whose
 target is not set, which would otherwise only warn); errors in the console
 link to their line. An entity field (`export var target: entity`) that the
 script uses but that has no entity assigned shows a yellow "not set" note in
-the inspector. While the game runs, the Debug panel's **Signals** list shows
+the inspector. While the game runs, the inspector shows each script's
+fields live (editable) and, under **Variables**, every other variable of
+the script (`pub var`, private `var`s and `let`s) live and read-only, so
+watching `health` or `state` change needs no breakpoint (`script.variables`
+over RPC). While the game runs, the Debug panel's **Signals** list shows
 the latest signals delivered (`Switch.turned_on → Door.open_door()`), newest
 first; an entity destroyed since keeps the name it had, marked
 "(destroyed)". Long watch expressions are cut to half the row so their

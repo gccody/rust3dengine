@@ -403,6 +403,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Live exported field values of an entity's scripts (play mode) or their overrides; with `index`, of the script at that position of its list only (a name two scripts export is reported from the first otherwise).",
     },
     MethodDoc {
+        name: "script.variables",
+        params: "id: int, index?: int (0)",
+        doc: "Every top-level variable of the running script at `index` of an entity's list (play mode): [{name, type, value, exported, public, mutable}] in declaration order, private `var`s and `let`s included (what the inspector shows live).",
+    },
+    MethodDoc {
         name: "script.set_field",
         params: "id: int, name: string, value: any, index?: int",
         doc: "Set a live exported field of a running script (play mode), e.g. to stage a test: of the script at `index` of the entity's list, or the first that exports `name`.",
@@ -1720,6 +1725,39 @@ pub fn dispatch(
                 }
             };
             Ok(Value::Object(fields))
+        }
+        "script.variables" => {
+            let id = req_id(p, "id")?;
+            let index = match param(p, "index") {
+                None => 0,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or_else(|| {
+                        RpcError::invalid_params("`index` must be a non-negative integer")
+                    })?,
+            };
+            let play = core
+                .play
+                .as_ref()
+                .ok_or_else(|| RpcError::app("not playing (play.start first)"))?;
+            let vars: Vec<Value> = play
+                .sim
+                .state
+                .script_variables_at(id, index)
+                .iter()
+                .map(|v| {
+                    json!({
+                        "name": v.name,
+                        "type": v.ty,
+                        "value": script_value_json(&v.value),
+                        "exported": v.exported,
+                        "public": v.public,
+                        "mutable": v.mutable,
+                    })
+                })
+                .collect();
+            Ok(Value::Array(vars))
         }
         "script.set_field" => {
             let id = req_id(p, "id")?;
