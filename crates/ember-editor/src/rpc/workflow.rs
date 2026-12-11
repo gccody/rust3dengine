@@ -1,6 +1,7 @@
 //! JSON-RPC methods behind the editor's workflow tools: find usages of an
 //! asset, sound preview, find and replace in files, type-aware script completion,
-//! grouped console messages and grouping entities. Each mirrors a GUI
+//! grouped console messages, grouping entities and organising the hierarchy
+//! (folders, pick locks). Each mirrors a GUI
 //! feature (asset browser, script editor, console, hierarchy) so agents and
 //! tests can use them without a window. Kept separate from
 //! [`super::methods`] so each area owns its table.
@@ -77,6 +78,16 @@ pub const METHODS: &[MethodDoc] = &[
         name: "entity.group",
         params: "ids: [int], name?: string (\"Group\")",
         doc: "Group entities under a new entity placed at the centre of their world positions, under the first entity's parent (one undo step). Returns {id}.",
+    },
+    MethodDoc {
+        name: "entity.create_folder",
+        params: "name?: string (\"Folder\", numbered), parent?: int (a folder; scene root when omitted), ids?: [int] (moved in, keeping their world placement)",
+        doc: "Create a hierarchy folder: an organisational entity with no position or components that moves nothing (one undo step); selects it. Returns {id}.",
+    },
+    MethodDoc {
+        name: "entity.set_flags",
+        params: "ids: [int], locked?: bool, select_as_group?: bool",
+        doc: "Set editor flags (one undo step): `locked` keeps the scene view from picking the entities and everything under them; `select_as_group` makes a click on a part select the entity first. Omitted flags are unchanged. Returns {flags: [{id, folder, locked, select_as_group}]}.",
     },
 ];
 
@@ -322,6 +333,71 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             let id = core.group_entities(&list, name).map_err(from_editor)?;
             core.selection.set(Some(id));
             Ok(json!({"id": id.0}))
+        })(),
+        "entity.create_folder" => (|| {
+            let name = match param(p, "name") {
+                None => "",
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| RpcError::invalid_params("`name` must be a string"))?,
+            };
+            let parent = match param(p, "parent") {
+                None => None,
+                Some(v) => Some(EntityId(v.as_u64().ok_or_else(|| {
+                    RpcError::invalid_params("`parent` must be an entity id")
+                })?)),
+            };
+            let contents = match param(p, "ids") {
+                None => Vec::new(),
+                Some(_) => ids(p, "ids")?,
+            };
+            let id = core
+                .create_scene_folder(name, parent, &contents)
+                .map_err(from_editor)?;
+            core.selection.set(Some(id));
+            Ok(json!({"id": id.0}))
+        })(),
+        "entity.set_flags" => (|| {
+            let list = ids(p, "ids")?;
+            let flag = |name: &str| -> Result<Option<bool>, RpcError> {
+                match param(p, name) {
+                    None => Ok(None),
+                    Some(v) => v.as_bool().map(Some).ok_or_else(|| {
+                        RpcError::invalid_params(format!("`{name}` must be a boolean"))
+                    }),
+                }
+            };
+            let locked = flag("locked")?;
+            let group = flag("select_as_group")?;
+            let label = match (locked, group) {
+                (Some(true), _) => "Lock Picking",
+                (Some(false), _) => "Unlock Picking",
+                (None, Some(_)) => "Select as Group",
+                (None, None) => "Set Editor Flags",
+            };
+            core.set_editor_flags(&list, label, |f| {
+                if let Some(l) = locked {
+                    f.locked = l;
+                }
+                if let Some(g) = group {
+                    f.select_as_group = g;
+                }
+            })
+            .map_err(from_editor)?;
+            let world = core.active_world();
+            let flags: Vec<Value> = list
+                .iter()
+                .map(|&id| {
+                    let f = world.editor_flags(id);
+                    json!({
+                        "id": id.0,
+                        "folder": f.folder,
+                        "locked": f.locked,
+                        "select_as_group": f.select_as_group,
+                    })
+                })
+                .collect();
+            Ok(json!({"flags": flags}))
         })(),
         _ => return None,
     };

@@ -50,7 +50,8 @@ pub enum PrefabAction {
     Reveal(String),
     /// Select the instance root.
     SelectRoot(EntityId),
-    /// Apply overrides to the prefab (`key`/`component` narrow the set).
+    /// Apply overrides to the prefab (`key`/`component`/`field` narrow
+    /// the set).
     Apply {
         /// An entity of the instance.
         id: EntityId,
@@ -58,6 +59,8 @@ pub enum PrefabAction {
         key: Option<String>,
         /// Component.
         component: Option<ComponentKind>,
+        /// One overridden field of the component (an override path).
+        field: Option<String>,
     },
     /// Revert overrides (same selection as `Apply`).
     Revert {
@@ -67,6 +70,8 @@ pub enum PrefabAction {
         key: Option<String>,
         /// Component.
         component: Option<ComponentKind>,
+        /// One overridden field of the component (an override path).
+        field: Option<String>,
     },
     /// Apply every visible override (see
     /// [`crate::core::visible_overrides`]).
@@ -118,7 +123,8 @@ pub fn short_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// A one-line description of an override, e.g. `Transform: position, rotation`.
+/// A one-line description of an override in the words of the inspector,
+/// e.g. `Script › Open Height, Speed` or `Transform › Scale`.
 pub fn describe(o: &OverrideInfo) -> String {
     let what = o
         .component
@@ -127,17 +133,66 @@ pub fn describe(o: &OverrideInfo) -> String {
         .unwrap_or_default();
     match &o.kind {
         OverrideKind::Modified { fields } => {
-            let fields: Vec<&str> = fields
-                .iter()
-                .map(|f| if f.is_empty() { "value" } else { f.as_str() })
-                .collect();
-            format!("{what}: {}", fields.join(", "))
+            let component = o.component.as_deref().unwrap_or("");
+            let fields: Vec<String> = fields.iter().map(|f| field_name(component, f)).collect();
+            format!("{what} › {}", fields.join(", "))
         }
         OverrideKind::Added => format!("{what} added"),
         OverrideKind::Removed => format!("{what} removed"),
         OverrideKind::EntityRemoved => "entity deleted".to_string(),
         OverrideKind::EntityAdded => "entity added".to_string(),
     }
+}
+
+/// The inspector's name of an override field path of `component`:
+/// `fields/open_height` of a script → "Open Height", `translation` →
+/// "Position", `material/base_color` → "Material › Base Color". Array
+/// indices and enum variant tags are left out.
+pub fn field_name(component: &str, path: &str) -> String {
+    let parts: Vec<String> = path
+        .split('/')
+        .enumerate()
+        .filter(|(i, seg)| {
+            !seg.is_empty()
+                && seg.parse::<usize>().is_err()
+                && !seg.chars().next().is_some_and(char::is_uppercase)
+                // A script's exported fields live in its `fields` map.
+                && !(*i == 0 && component == "script" && *seg == "fields")
+        })
+        .map(|(_, seg)| match seg {
+            "translation" => "Position".to_string(),
+            other => component_title(other),
+        })
+        .collect();
+    if parts.is_empty() {
+        "Value".to_string()
+    } else {
+        parts.join(" › ")
+    }
+}
+
+/// The overridden fields of `kind` on entity `id` with the label of their
+/// inspector row (lower-case, for matching: see [`widgets::OverrideRows`])
+/// and their override path.
+pub fn overridden_rows(
+    id: EntityId,
+    kind: ComponentKind,
+    list: &[OverrideInfo],
+) -> Vec<(String, String)> {
+    list.iter()
+        .filter(|o| o.entity == Some(id) && o.component.as_deref() == Some(kind.name()))
+        .flat_map(|o| match &o.kind {
+            OverrideKind::Modified { fields } => fields.clone(),
+            _ => Vec::new(),
+        })
+        .filter(|f| !f.is_empty())
+        .map(|f| {
+            // The row shows the last named part (a script field, `Range`).
+            let name = field_name(kind.name(), &f);
+            let last = name.rsplit(" › ").next().unwrap_or(&name).to_lowercase();
+            (last, f)
+        })
+        .collect()
 }
 
 /// Human title of a component name (`rigid_body` → `Rigid Body`).
@@ -290,29 +345,56 @@ fn overrides_list(
                 .filter(|e| core.active_world().contains(*e))
                 .map(|e| core.active_world().name(e))
                 .unwrap_or_else(|| format!("prefab entity {}", o.key));
-            u.horizontal(|u| {
-                u.vertical(|u| {
-                    u.label(RichText::new(who).strong());
-                    u.label(RichText::new(describe(o)).small().color(PALETTE.text_dim));
+            let component = o.component.as_deref().and_then(ComponentKind::from_name);
+            // A modified component lists each field with its own Apply and
+            // Revert; anything else is one entry.
+            let rows: Vec<(String, Option<String>)> = match &o.kind {
+                OverrideKind::Modified { fields } if fields.iter().all(|f| !f.is_empty()) => {
+                    let title = o
+                        .component
+                        .as_deref()
+                        .map(component_title)
+                        .unwrap_or_default();
+                    fields
+                        .iter()
+                        .map(|f| {
+                            let c = o.component.as_deref().unwrap_or("");
+                            (format!("{title} › {}", field_name(c, f)), Some(f.clone()))
+                        })
+                        .collect()
+                }
+                _ => vec![(describe(o), None)],
+            };
+            u.label(RichText::new(who).strong());
+            for (text, field) in rows {
+                u.horizontal(|u| {
+                    u.label(RichText::new(text).small().color(PALETTE.text_dim));
+                    u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                        if u.small_button("Revert")
+                            .on_hover_text("Back to the prefab's value")
+                            .clicked()
+                        {
+                            actions.push(PrefabAction::Revert {
+                                id,
+                                key: Some(o.key.clone()),
+                                component,
+                                field: field.clone(),
+                            });
+                        }
+                        if u.small_button("Apply")
+                            .on_hover_text("Write it into the prefab (updates all instances)")
+                            .clicked()
+                        {
+                            actions.push(PrefabAction::Apply {
+                                id,
+                                key: Some(o.key.clone()),
+                                component,
+                                field: field.clone(),
+                            });
+                        }
+                    });
                 });
-                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                    let component = o.component.as_deref().and_then(ComponentKind::from_name);
-                    if u.small_button("Revert").clicked() {
-                        actions.push(PrefabAction::Revert {
-                            id,
-                            key: Some(o.key.clone()),
-                            component,
-                        });
-                    }
-                    if u.small_button("Apply").clicked() {
-                        actions.push(PrefabAction::Apply {
-                            id,
-                            key: Some(o.key.clone()),
-                            component,
-                        });
-                    }
-                });
-            });
+            }
             u.separator();
         }
     });
@@ -336,11 +418,11 @@ pub fn override_strip(
     };
     let text = match &o.kind {
         OverrideKind::Modified { fields } => {
-            let f: Vec<&str> = fields
-                .iter()
-                .map(|f| if f.is_empty() { "value" } else { f.as_str() })
-                .collect();
-            format!("Overridden: {}", f.join(", "))
+            let f: Vec<String> = fields.iter().map(|f| field_name(kind.name(), f)).collect();
+            format!(
+                "Overridden: {} (right-click a field to apply or revert it alone)",
+                f.join(", ")
+            )
         }
         OverrideKind::Added => "Added in this instance".to_string(),
         _ => describe(o),
@@ -368,6 +450,7 @@ pub fn override_strip(
                             id,
                             key: target.0.clone(),
                             component: target.1,
+                            field: None,
                         });
                     }
                     if apply.clicked() {
@@ -375,6 +458,7 @@ pub fn override_strip(
                             id,
                             key: target.0,
                             component: target.1,
+                            field: None,
                         });
                     }
                 });
@@ -393,15 +477,25 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PrefabAction) {
             core.selection.set(Some(root));
             super::hierarchy::reveal(core.active_world(), ui, root);
         }
-        PrefabAction::Apply { id, key, component } => {
-            let r = core.apply_prefab_overrides(id, key.as_deref(), component);
+        PrefabAction::Apply {
+            id,
+            key,
+            component,
+            field,
+        } => {
+            let r = core.apply_prefab_field(id, key.as_deref(), component, field.as_deref());
             ui.report(r, |n| match n {
                 1 => "Applied 1 override to the prefab".to_string(),
                 n => format!("Applied {n} overrides to the prefab"),
             });
         }
-        PrefabAction::Revert { id, key, component } => {
-            let r = core.revert_prefab_overrides(id, key.as_deref(), component);
+        PrefabAction::Revert {
+            id,
+            key,
+            component,
+            field,
+        } => {
+            let r = core.revert_prefab_field(id, key.as_deref(), component, field.as_deref());
             ui.report(r, |n| match n {
                 1 => "Reverted 1 override".to_string(),
                 n => format!("Reverted {n} overrides"),
@@ -606,6 +700,7 @@ mod tests {
                 id,
                 key: None,
                 component: None,
+                field: None,
             },
         );
         assert!(overrides(&mut core, &mut ui, m.root, 2.0).is_empty());
@@ -619,6 +714,55 @@ mod tests {
             },
         );
         assert!(membership(&core, id).is_none());
+    }
+
+    #[test]
+    fn overrides_read_like_the_inspector_and_revert_one_field() {
+        assert_eq!(field_name("script", "fields/open_height"), "Open Height");
+        assert_eq!(field_name("transform", "translation"), "Position");
+        assert_eq!(
+            field_name("mesh_renderer", "material/base_color"),
+            "Material › Base Color"
+        );
+        assert_eq!(
+            field_name("collider", "shape/Box/half_extents"),
+            "Shape › Half Extents"
+        );
+        let (_dir, mut core, mut ui, id) = project_with_instance();
+        // A child with a light whose range and intensity are overridden.
+        let m = membership(&core, id).unwrap();
+        core.edit("Scale and turn", |w, _| {
+            if let Some(mut t) = w.get_mut::<ember_runtime::core::Transform>(id) {
+                t.scale = glam::Vec3::splat(2.0);
+                t.rotation = glam::Quat::from_rotation_y(1.0);
+            }
+            Ok(())
+        })
+        .unwrap();
+        ui.prefab.invalidate();
+        let list = overrides(&mut core, &mut ui, m.root, 0.0);
+        let text: Vec<String> = list.iter().map(describe).collect();
+        assert!(text.iter().any(|t| t == "Transform › Scale"), "{text:?}");
+        let kind = ComponentKind::from_name("transform").unwrap();
+        let rows = overridden_rows(id, kind, &list);
+        assert_eq!(rows, vec![("scale".to_string(), "scale".to_string())]);
+        // Revert just the scale.
+        perform(
+            &mut core,
+            &mut ui,
+            PrefabAction::Revert {
+                id,
+                key: Some(m.key.clone()),
+                component: Some(kind),
+                field: Some("scale".into()),
+            },
+        );
+        let t = *core
+            .world
+            .get::<ember_runtime::core::Transform>(id)
+            .unwrap();
+        assert_eq!(t.scale, glam::Vec3::ONE);
+        assert!(overrides(&mut core, &mut ui, m.root, 5.0).is_empty());
     }
 
     #[test]
@@ -699,7 +843,7 @@ mod tests {
                     fields: vec!["position".into(), "".into()]
                 }
             )),
-            "Transform: position, value"
+            "Transform › Position, Value"
         );
         assert_eq!(
             describe(&o(Some("collider"), OverrideKind::Added)),

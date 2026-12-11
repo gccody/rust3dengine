@@ -588,10 +588,24 @@ impl EditorCore {
         key: Option<&str>,
         component: Option<ComponentKind>,
     ) -> EditorResult<usize> {
+        self.apply_prefab_field(id, key, component, None)
+    }
+
+    /// [`EditorCore::apply_prefab_overrides`] narrowed to one overridden
+    /// `field` of the component (an override path such as `range` or
+    /// `fields/speed`, see [`OverrideFilter::field`]) when given.
+    pub fn apply_prefab_field(
+        &mut self,
+        id: EntityId,
+        key: Option<&str>,
+        component: Option<ComponentKind>,
+        field: Option<&str>,
+    ) -> EditorResult<usize> {
         let root = self.instance_root(id)?;
         let filter = OverrideFilter {
             key: key.map(str::to_string),
             component,
+            field: field.map(str::to_string),
         };
         if self
             .prefab_mode
@@ -631,10 +645,23 @@ impl EditorCore {
         key: Option<&str>,
         component: Option<ComponentKind>,
     ) -> EditorResult<usize> {
+        self.revert_prefab_field(id, key, component, None)
+    }
+
+    /// [`EditorCore::revert_prefab_overrides`] narrowed to one overridden
+    /// `field` when given (see [`EditorCore::apply_prefab_field`]).
+    pub fn revert_prefab_field(
+        &mut self,
+        id: EntityId,
+        key: Option<&str>,
+        component: Option<ComponentKind>,
+        field: Option<&str>,
+    ) -> EditorResult<usize> {
         let root = self.instance_root(id)?;
         let filter = OverrideFilter {
             key: key.map(str::to_string),
             component,
+            field: field.map(str::to_string),
         };
         self.edit_assets("Revert prefab overrides", |w, prefabs, _| {
             prefabs.revert(w, root, &filter).map_err(prefab_error)

@@ -149,6 +149,10 @@ fn a_click_on_an_object_in_the_viewport_reveals_it_in_the_hierarchy() {
                 .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
         })
         .unwrap();
+    // The group is picked as one object (like an imported model).
+    h.core
+        .set_editor_flags(&[ids[100]], "Select as group", |f| f.select_as_group = true)
+        .unwrap();
     h.ui.hierarchy.collapsed.insert(ids[100]);
     h.idle();
     let panel = h.panel(&Tab::Hierarchy);
@@ -306,8 +310,11 @@ fn replace_in_files_previews_skips_unticked_files_and_undoes() {
 #[test]
 fn the_direct_pick_preference_selects_the_part_itself() {
     let mut h = Harness::new();
-    // An empty group (like an imported model's root) with a mesh part.
+    // A selection root (like an imported model's root) with a mesh part.
     let group = h.core.create_entity("Model", None, None).unwrap();
+    h.core
+        .set_editor_flags(&[group], "Select as group", |f| f.select_as_group = true)
+        .unwrap();
     let part = h.core.create_entity("Wheel", Some(group), None).unwrap();
     h.core
         .edit("mesh", |w, _| {
@@ -437,4 +444,185 @@ fn an_unset_entity_field_the_script_uses_says_so_in_the_inspector() {
     h.idle();
     h.idle();
     assert!(h.find_containing("`target` is not set").is_none());
+fn dragging_a_row_to_the_bottom_edge_scrolls_to_far_rows() {
+    use egui::{Event, PointerButton};
+    let mut h = Harness::new();
+    let ids: Vec<_> = (0..150)
+        .map(|i| {
+            h.core
+                .create_entity(&format!("Row {i:03}"), None, None)
+                .unwrap()
+        })
+        .collect();
+    h.idle();
+    let panel = h.panel(&Tab::Hierarchy);
+    let from = h.find_in("Row 000", panel).unwrap().center();
+    assert!(h.find_in("Row 120", panel).is_none(), "off screen at first");
+    h.hover(from);
+    h.press_at(from, PointerButton::Primary);
+    // Down to the bottom edge of the list, and hold there.
+    let edge = egui::pos2(from.x, panel.max.y - 6.0);
+    for i in 1..=6 {
+        let p = from + (edge - from) * (i as f32 / 6.0);
+        h.frame(vec![Event::PointerMoved(p)]);
+    }
+    // Held until the list's end shows (scrolling stops there).
+    for _ in 0..400 {
+        h.frame(vec![Event::PointerMoved(edge)]);
+        if h.find_in("Row 149", panel).is_some() {
+            break;
+        }
+    }
+    assert!(
+        h.find_in("Row 149", panel).is_some(),
+        "the list scrolled while the drag held at its edge"
+    );
+    // Away from the edge the list stops; drop onto the middle of a far
+    // row: it becomes the parent.
+    let mut target = h.find_in("Row 140", panel).unwrap().center();
+    for _ in 0..4 {
+        h.frame(vec![Event::PointerMoved(target)]);
+        target = h.find_in("Row 140", panel).unwrap().center();
+    }
+    h.release_at(target, PointerButton::Primary);
+    h.idle();
+    assert_eq!(h.core.world.parent(ids[0]), Some(ids[140]));
+    // The other roots kept their order.
+    let mut roots = h.core.world.roots_ordered();
+    roots.retain(|r| ids.contains(r));
+    assert_eq!(roots, ids[1..].to_vec());
+}
+
+#[test]
+fn folders_and_locks_in_the_hierarchy() {
+    use super::commands::Command;
+    use ember_runtime::core::glam::Vec3;
+    use ember_runtime::core::{MeshRenderer, Transform};
+    let mut h = Harness::new();
+    let a = h.core.create_entity("Rock A", None, None).unwrap();
+    let b = h.core.create_entity("Rock B", None, None).unwrap();
+    let c = h.core.create_entity("Hero", None, None).unwrap();
+    h.core
+        .edit("place", |w, _| {
+            w.insert(a, Transform::from_translation(Vec3::new(3.0, 0.0, 1.0)))
+                .unwrap();
+            w.insert(a, MeshRenderer::default()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    h.core.selection.set_many(vec![a, b]);
+    h.idle();
+    // Move to New Folder: a folder at the root holding both rocks, renamed
+    // right away, nothing moved.
+    super::commands::run(
+        Command::MoveToNewFolder,
+        &h.ctx.clone(),
+        &mut h.core,
+        &mut h.ui,
+    );
+    h.idle();
+    let folder = h.core.world.parent(a).expect("in a folder");
+    assert!(h.core.world.is_folder(folder));
+    assert_eq!(h.core.world.parent(b), Some(folder));
+    assert_eq!(h.core.world.parent(c), None);
+    assert!(
+        h.core
+            .world
+            .global_transform(a)
+            .translation()
+            .abs_diff_eq(Vec3::new(3.0, 0.0, 1.0), 1e-5)
+    );
+    assert!(matches!(&h.ui.renaming, Some((id, _)) if *id == folder));
+    h.type_text("Scenery");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(h.core.world.name(folder), "Scenery");
+    // The folder row's lock locks both rocks against picking; one undo.
+    let panel = h.panel(&Tab::Hierarchy);
+    let row = h.find_in("Scenery", panel).unwrap();
+    let lock = egui::pos2(panel.max.x - 34.0 - 4.0, row.center().y);
+    h.hover(lock);
+    h.click(lock);
+    h.idle();
+    assert!(
+        h.core.world.editor_flags(folder).locked,
+        "{:?}",
+        h.ui.status
+    );
+    assert!(h.core.world.is_pick_locked(a) && h.core.world.is_pick_locked(b));
+    assert!(!h.core.world.is_pick_locked(c));
+    h.core.undo().unwrap();
+    assert!(!h.core.world.is_pick_locked(a));
+}
+
+#[test]
+fn model_and_prefab_insides_start_collapsed() {
+    let mut h = Harness::new();
+    let model = h.core.create_entity("Truck", None, None).unwrap();
+    h.core
+        .set_editor_flags(&[model], "Select as group", |f| f.select_as_group = true)
+        .unwrap();
+    h.core.create_entity("Wheel FL", Some(model), None).unwrap();
+    let plain = h.core.create_entity("Player", None, None).unwrap();
+    h.core
+        .create_entity("Camera Rig", Some(plain), None)
+        .unwrap();
+    h.idle();
+    let panel = h.panel(&Tab::Hierarchy);
+    assert!(h.find_in("Truck", panel).is_some());
+    assert!(
+        h.find_in("Wheel FL", panel).is_none(),
+        "the model starts collapsed"
+    );
+    assert!(
+        h.find_in("Camera Rig", panel).is_some(),
+        "plain parents start open"
+    );
+    // Opening it sticks; selecting a part reveals it.
+    super::hierarchy::set_open(&mut h.ui, model, true);
+    h.idle();
+    assert!(h.find_in("Wheel FL", panel).is_some());
+    super::hierarchy::set_open(&mut h.ui, model, false);
+    h.idle();
+    assert!(h.find_in("Wheel FL", panel).is_none());
+}
+
+#[test]
+fn an_overridden_inspector_row_applies_or_reverts_alone() {
+    use ember_runtime::core::Transform;
+    use ember_runtime::core::glam::{EulerRot, Quat, Vec3};
+    let mut h = Harness::new();
+    let id = h.core.create_entity("Crate", None, None).unwrap();
+    h.core
+        .create_prefab(id, "prefabs/crate.prefab.ron")
+        .unwrap();
+    h.core
+        .edit("Scale and turn", |w, _| {
+            if let Some(mut t) = w.get_mut::<Transform>(id) {
+                t.scale = Vec3::splat(2.0);
+                t.rotation = Quat::from_rotation_y(1.0);
+            }
+            Ok(())
+        })
+        .unwrap();
+    h.core.selection.set(Some(id));
+    h.ui.prefab.invalidate();
+    for _ in 0..3 {
+        h.idle();
+    }
+    let inspector = h.panel(&Tab::Inspector);
+    let label = h.find_in("Scale", inspector).expect("scale row");
+    h.click_with(label.center(), egui::PointerButton::Secondary);
+    h.idle();
+    let revert = h
+        .find_containing("Revert to prefab")
+        .expect("the row's prefab menu");
+    h.click(revert.center());
+    h.idle();
+    let t = *h.core.world.get::<Transform>(id).unwrap();
+    assert_eq!(t.scale, Vec3::ONE, "the scale went back");
+    assert!(
+        (t.rotation.to_euler(EulerRot::YXZ).0 - 1.0).abs() < 1e-4,
+        "the instance root's rotation is its placement and stays"
+    );
 }

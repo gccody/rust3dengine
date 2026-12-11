@@ -1,5 +1,5 @@
 //! Whole-editor tests of level design on a small laptop screen (1366×768):
-//! the compact layout, quick flicks on the gizmo, dock tabs and the
+//! the default layout's columns, quick flicks on the gizmo, dock tabs and the
 //! scene view's hints, driven through [`super::harness::Harness`].
 
 use egui::{Event, Modifiers, PointerButton, Pos2, Vec2};
@@ -162,22 +162,34 @@ fn laptop() -> Harness {
 }
 
 #[test]
-fn a_laptop_gets_the_compact_layout_with_a_big_scene_view() {
+fn a_laptop_gets_full_height_hierarchy_and_inspector_columns() {
     let mut h = laptop();
     let view = h.ui.viewport_rect;
-    assert!(
-        view.width() >= LAPTOP.x * 0.7,
-        "scene view {view:?} is at least 70 % of the width"
-    );
-    assert!(
-        view.area() >= LAPTOP.x * LAPTOP.y * 0.55,
-        "scene image {view:?} covers most of the screen"
-    );
-    // The inspector is narrow but its rows fit.
+    let hierarchy = h.panel(&Tab::Hierarchy);
     let inspector = h.panel(&Tab::Inspector);
+    let assets = h.panel(&Tab::Assets);
+    // Unity/Godot arrangement: hierarchy | scene | inspector, assets below
+    // the scene only.
+    assert!(
+        hierarchy.max.x <= view.min.x + 1.0,
+        "{hierarchy:?} {view:?}"
+    );
+    assert!(
+        inspector.min.x >= view.max.x - 1.0,
+        "{inspector:?} {view:?}"
+    );
+    assert!(assets.min.y >= view.max.y - 1.0 && assets.min.x >= hierarchy.max.x - 1.0);
+    // Both columns run (almost) the full height: a real scene shows
+    // twenty rows or more, not six.
+    for (name, r) in [("hierarchy", hierarchy), ("inspector", inspector)] {
+        assert!(r.height() >= LAPTOP.y - 140.0, "{name} {r:?}");
+    }
+    assert!(hierarchy.width() >= 200.0, "{hierarchy:?}");
     assert!(inspector.width() >= 300.0, "{inspector:?}");
-    // Every panel is still one click away.
-    for t in [Tab::Hierarchy, Tab::Assets, Tab::Console, Tab::World] {
+    // The scene view keeps most of the centre.
+    assert!(view.width() >= LAPTOP.x * 0.55, "{view:?}");
+    assert!(view.height() >= 360.0, "{view:?}");
+    for t in [Tab::Console, Tab::World] {
         assert!(h.ui.has_tab(&t), "{t:?}");
     }
     // The placement strip has its own band below the image.
@@ -186,15 +198,33 @@ fn a_laptop_gets_the_compact_layout_with_a_big_scene_view() {
     h.idle();
     let band = h.ui.view_tools.place_band.expect("strip band");
     assert!(band.min.y >= h.ui.viewport_rect.max.y - 0.5, "{band:?}");
-    // No orientation widget over the image in the compact layout.
-    assert!(!h.ui.view.orientation);
-    // A big screen keeps the default layout.
+    // A big screen gets the same arrangement with wider columns.
     let mut big = Harness::with_screen(Vec2::new(1920.0, 1080.0));
     big.ui.layout_auto = true;
     big.idle();
     big.idle();
     assert!(big.ui.view.orientation);
     assert!(big.panel(&Tab::Hierarchy).max.x <= big.ui.viewport_rect.min.x + 1.0);
+    assert!(big.panel(&Tab::Inspector).width() > inspector.width());
+}
+
+/// A drag on the splitter between the hierarchy and the scene view moves
+/// it, and the new width is still there frames later.
+#[test]
+fn dragging_a_splitter_sticks() {
+    let mut h = laptop();
+    let before = h.panel(&Tab::Hierarchy);
+    let x = (before.max.x + h.ui.viewport_rect.min.x) / 2.0;
+    let y = before.center().y;
+    h.drag(Pos2::new(x, y), Pos2::new(x + 80.0, y), 8);
+    for _ in 0..5 {
+        h.idle();
+    }
+    let after = h.panel(&Tab::Hierarchy);
+    assert!(
+        after.width() > before.width() + 40.0,
+        "{before:?} -> {after:?}"
+    );
 }
 
 #[test]
@@ -291,7 +321,9 @@ fn capital_letters_in_a_name_field_start_no_modal_transform() {
         );
     }
     let typed = h.ui.renaming.as_ref().map(|(_, t)| t.clone());
-    assert_eq!(typed.as_deref(), Some("FloorEWR"), "the letters were typed");
+    // The old name starts selected (typing replaces it, as in every
+    // editor's rename).
+    assert_eq!(typed.as_deref(), Some("EWR"), "the letters were typed");
     assert!(!h.core.is_editing());
     // Outside the field the same chord still rotates.
     h.key(egui::Key::Escape, Modifiers::NONE);

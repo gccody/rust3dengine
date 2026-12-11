@@ -204,6 +204,10 @@ struct App {
     last_reload_check: Instant,
     last_disk_check: Instant,
     last_session_save: Instant,
+    /// The session text written last (unchanged sessions are not rewritten).
+    last_session_text: String,
+    /// Last periodic preferences save.
+    last_prefs_save: Instant,
     /// Last copy of unsaved work to the recovery folder.
     last_autosave: Instant,
     /// The window title last set (setting it every frame costs a window
@@ -223,7 +227,8 @@ struct App {
 }
 
 /// What a click in the scene view on the object `id` selects. By default
-/// the group root first, then the part (the rule box selection uses too,
+/// the model, prefab instance or group it is part of first, then the part
+/// (the rule box selection uses too,
 /// see [`crate::core::viewport::pick_target`]); with the "click selects
 /// objects directly" preference (`direct`, as in Godot) the object itself.
 pub fn click_target(
@@ -241,9 +246,10 @@ pub fn click_target(
 
 /// Selects what a viewport click hit and reveals it in the hierarchy: the
 /// part of [`Action::Pick`] after the GPU ray test (`hit`, the nearest
-/// object under the cursor). The group root is preferred over one of its
-/// parts unless the root is already selected ([`click_target`]); with no
-/// object hit, `fallback` (a game-UI element) is selected; `add` toggles.
+/// object under the cursor). The model or group root is preferred over one
+/// of its parts unless the root is already selected ([`click_target`]),
+/// and the status bar says how to reach the part; with no object hit,
+/// `fallback` (a game-UI element) is selected; `add` toggles.
 pub(crate) fn apply_pick(
     core: &mut EditorCore,
     ui: &mut UiState,
@@ -251,6 +257,7 @@ pub(crate) fn apply_pick(
     add: bool,
     fallback: Option<EntityId>,
 ) {
+    let part = hit;
     let hit = hit
         .map(|id| {
             click_target(
@@ -261,6 +268,17 @@ pub(crate) fn apply_pick(
             )
         })
         .or(fallback);
+    if let (Some(part), Some(picked)) = (part, hit)
+        && part != picked
+        && !add
+    {
+        let world = core.active_world();
+        ui.status(format!(
+            "Selected {} — click again to select {}",
+            inspector::entity_label(world, picked),
+            inspector::entity_label(world, part)
+        ));
+    }
     if hit.is_some() {
         ui.entity_clicked();
     }
@@ -483,7 +501,8 @@ pub fn load_session(project: &Path) -> ProjectSession {
         .unwrap_or_default()
 }
 
-fn save_session(core: &EditorCore, ui: &UiState) {
+/// The session as saved text (see [`save_session`]).
+fn session_text(core: &EditorCore, ui: &UiState) -> Option<String> {
     let s = ProjectSession {
         // While the scene view is maximized, remember the full layout.
         layout: Some(ui.maximized.clone().unwrap_or_else(|| ui.dock.clone())),
@@ -492,11 +511,25 @@ fn save_session(core: &EditorCore, ui: &UiState) {
         view: ui.view,
         asset_dir: ui.assets.dir.clone(),
     };
-    if let Ok(text) = ron::to_string(&s)
-        && let Err(e) = write_atomic(&session_path(&core.project_dir), text.as_bytes())
-    {
-        log::warn!("cannot save the editor layout: {e}");
+    ron::to_string(&s).ok()
+}
+
+/// Saves the per-project session (layout, camera, view options) unless
+/// it equals `last` (the text saved last). Returns the text saved.
+fn save_session_if_changed(core: &EditorCore, ui: &UiState, last: &str) -> Option<String> {
+    let text = session_text(core, ui)?;
+    if text == last {
+        return None;
     }
+    if let Err(e) = write_atomic(&session_path(&core.project_dir), text.as_bytes()) {
+        log::warn!("cannot save the editor layout: {e}");
+        return None;
+    }
+    Some(text)
+}
+
+fn save_session(core: &EditorCore, ui: &UiState) {
+    let _ = save_session_if_changed(core, ui, "");
 }
 
 // ---------------------------------------------------------------- GPU helpers
@@ -547,6 +580,7 @@ fn pick_hit(gpu: &mut Gpu, core: &EditorCore, origin: Vec3, dir: Vec3) -> Option
             world
                 .get::<ember_runtime::core::MeshRenderer>(id)
                 .is_some_and(|m| m.visible)
+                && !world.is_pick_locked(id)
         })
         .collect();
     ids.sort_unstable();
@@ -568,6 +602,11 @@ fn pick_hit(gpu: &mut Gpu, core: &EditorCore, origin: Vec3, dir: Vec3) -> Option
 }
 
 impl App {
+    /// A mouse button is held (a splitter or panel may be mid-drag).
+    fn ctx_pointer_down(&self) -> bool {
+        self.egui_ctx.input(|i| i.pointer.any_down())
+    }
+
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         // Fit the window on the screen (laptops, small monitors).
         let mut size: LogicalSize<f64> = LogicalSize::new(1600.0, 960.0);
@@ -587,6 +626,11 @@ impl App {
             .with_maximized(true)
             .with_min_inner_size(LogicalSize::new(720.0, 480.0));
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
+        // Some window managers ignore the maximized state of a window that
+        // is not mapped yet: ask again now that it exists.
+        if !window.is_maximized() {
+            window.set_maximized(true);
+        }
         let (ctx, surface) = create_window_gpu(event_loop, window.clone(), true, false)
             .map_err(|e| e.to_string())?;
         let egui_renderer = egui_wgpu::Renderer::new(
@@ -1125,9 +1169,20 @@ impl App {
             self.last_autosave = now;
             data_safety::autosave(&mut self.core, &mut self.ui);
         }
-        if now.duration_since(self.last_session_save) > Duration::from_secs(20) {
+        // A dragged splitter or moved panel is kept within seconds (not
+        // only on a clean exit): the session is written when it changed.
+        if now.duration_since(self.last_session_save) > Duration::from_secs(2) {
             self.last_session_save = now;
-            save_session(&self.core, &self.ui);
+            if !self.ui.layout_auto
+                && !self.ctx_pointer_down()
+                && let Some(text) =
+                    save_session_if_changed(&self.core, &self.ui, &self.last_session_text)
+            {
+                self.last_session_text = text;
+            }
+        }
+        if now.duration_since(self.last_prefs_save) > Duration::from_secs(20) {
+            self.last_prefs_save = now;
             if self.ui.prefs_dirty {
                 self.ui.prefs_dirty = false;
                 save_prefs(&mut self.ui);
@@ -1292,8 +1347,12 @@ impl App {
                             self.ui.game_scale,
                         );
                         let view = Vec2::new(wanted.0 as f32, wanted.1 as f32);
-                        let (layout, mut cmds) =
-                            self.core.ui_preview_with(map.screen, map.dpi, &camera);
+                        let (layout, mut cmds) = self.core.ui_preview_with(
+                            map.screen,
+                            map.dpi,
+                            &camera,
+                            self.ui.view.text_placeholders,
+                        );
                         let alpha = ui_preview::preview_alpha(
                             &self.core.world,
                             self.core.selection.primary(),
@@ -1632,6 +1691,8 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         last_reload_check: Instant::now(),
         last_disk_check: Instant::now(),
         last_session_save: Instant::now(),
+        last_session_text: String::new(),
+        last_prefs_save: Instant::now(),
         last_autosave: Instant::now(),
         last_title: String::new(),
         error: None,

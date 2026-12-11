@@ -265,8 +265,10 @@ In the GUI editor:
 * **Empty texts.** A new Text element starts empty, since scores and
   messages are usually set by a script (`ui.set_text`). In the editor, an
   empty text (other than the text a Text Field shows) displays its entity
-  name as a faint placeholder (`‹Score›`) so it can be found and placed; the game
-  draws nothing. The inspector's Text box says so too.
+  name as a faint placeholder (`‹Score›`, at most 28 units high so a big
+  message text does not cover the view) so it can be found and placed; the game
+  draws nothing. The inspector's Text box says so too, and View › Placeholders
+  for empty texts switches them off.
 * **Selecting.** Clicking a UI element selects it. A click on a widget's
   part (a button's label, a slider's handle) selects the widget first, and a
   second click selects the part. Invisible elements (a faded-out UI Group,

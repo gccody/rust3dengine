@@ -33,18 +33,22 @@ game, as in the launcher.)
 
 | Panel | What it is for |
 |-------|----------------|
-| **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another. |
-| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag (or Alt+left-drag, or Alt+middle-drag where the desktop takes Alt+left-drag) orbits, the wheel zooms, **F** frames the selection. A click on part of an imported model or a level folder selects the whole group first; click again to select the part (**File → Preferences → Click selects: Object** selects the part at once, as in Godot). The hierarchy scrolls to what you pick. |
-| **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. Click a number to type a new value. |
+| **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another (hold the drag near the top or bottom edge to scroll). **Create → Folder** and **Entity → Move to New Folder** organise objects in folders that never move them; the lock icon on a row (shown on hover) stops the scene view picking that object and everything under it, handy for floors and walls you build around. Imported models and prefab instances start collapsed. |
+| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag (or Alt+left-drag, or Alt+middle-drag where the desktop takes Alt+left-drag) orbits, the wheel zooms, **F** frames the selection. A click on part of an imported model, a prefab instance, a blockout piece or a **Ctrl+G** group selects the whole first; click again to select the part (the status bar says so; **File → Preferences → Click selects: Object** selects the part at once, as in Godot). Parts of plain parents and of hierarchy folders are picked directly, and locked objects (the lock icon on a hierarchy row) are never picked. The hierarchy scrolls to what you pick. |
+| **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. Click a number to type a new value. The link icon in front of **Scale** keeps the proportions (changing one axis scales all three; holding **Ctrl** does the same once). A card you fold stays folded on every object of that kind; rarely used options sit under **Advanced**. |
 | **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. |
 | **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. **Delete** moves a file into the project's trash (`.ember/trash`, emptied after a week): **Undo** puts it back. |
 | **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line and see the whole message in the details pane below the list (hovering shows it too; **Wrap** shows every line in full). **Collapse** shows an error reported by many entities, or the same error at one script line with other values (`index 178`, `index 179`), once with a count; expand it to see (and select) the entities. A script that keeps failing the same way reports it at most every two seconds. |
 | **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. **Ctrl+Shift+H** (or the ⇄ button) replaces: the results preview every change, untick a file to leave it out, and the whole replacement is one **Undo**. |
 
-On a small screen (a 1366×768 laptop) the editor opens in the **compact
-layout**: a big Scene view, with the Inspector and the other panels in a
-narrow column on the right (**View → Layout** switches between it and the
-default layout). Double-click any panel's tab, or press **Shift+Space** over
+The editor window opens maximized with the Hierarchy and the Inspector in
+full-height columns, sized for your screen (a 1366×768 laptop included).
+Drag any splitter or tab to rearrange the panels: the layout is kept per
+project. **View → Layout** switches to the **compact layout** (a bigger
+Scene view with every other panel in a column on the right) or back to the
+default, and **Save Layout As…** keeps your own arrangement under a name,
+listed in that menu in every project (**Delete Layout** removes one).
+Double-click any panel's tab, or press **Shift+Space** over
 the Scene view, to maximize it; a maximized Scene view floats a small
 inspector with the selection's position, rotation, scale and blockout
 parameters. While flying, the mouse wheel changes the fly speed, and flying
@@ -55,8 +59,9 @@ button, **B** places again) puts walls, walls with a door or window,
 platforms, ramps, stairs and lights where you click. Pieces arrive
 world-aligned; **.** (period) turns the next ones a quarter turn, and **Face
 camera** on the strip makes them rise away from you instead. A new piece goes
-into the selected group (or next to the selected object) with a numbered
-name (`Wall (2)`) and the Hierarchy scrolls to it. For exact moves press
+to the end of the scene (or into the selected hierarchy folder) with a
+numbered name (`Wall (2)`), selected, and the Hierarchy scrolls to it; the
+Hierarchy's right-click **Create child** menu creates under an object. For exact moves press
 **G** (grab), **Shift+E** (rotate) or **Shift+R** (scale) over the Scene
 view, then **X**, **Y** or **Z** to lock an axis (twice for the object's own
 axis), type a number such as `2` or `-90`, and **Enter** (or a click) to
@@ -279,8 +284,10 @@ everything it can do.
 1. **Create → Game UI → Text.** This adds a `Canvas` with a `Text` inside
    it. Rename the text to `Score`. A new text is empty — the script below
    fills it — so the Scene view shows its name as a faint placeholder,
-   `‹Score›`, in the middle of the view. The placeholder is only drawn in
-   the editor; the game shows nothing until the script sets the text.
+   `‹Score›`, in the middle of the view (small, whatever the text's size).
+   The placeholder is only drawn in the editor; the game shows nothing until
+   the script sets the text. **View → Placeholders for empty texts** hides
+   them.
 2. Pin it to the top-left corner. In **UI Rect**, open **Anchors, pivot &
    rotation** and set **Anchor min** and **Anchor max** to `0`, `0` (the
    top-left of the screen) and **Pivot** to `0`, `0` (the text's own

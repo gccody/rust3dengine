@@ -250,6 +250,19 @@ impl ImportDialog {
     }
 }
 
+/// Where File › Import starts browsing: the folder imported from last when it
+/// still exists, otherwise the project folder (never the home folder's recent
+/// files, where the system dialog lands without a start folder).
+#[must_use]
+pub fn start_dir(last: Option<&Path>, project_dir: &Path) -> PathBuf {
+    match last {
+        Some(dir) if dir.is_dir() => dir.to_path_buf(),
+        _ => project_dir
+            .canonicalize()
+            .unwrap_or_else(|_| project_dir.to_path_buf()),
+    }
+}
+
 /// Runs the import and reports it. Returns the imported files.
 pub fn run_import(
     core: &mut EditorCore,
@@ -551,6 +564,11 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
     }
     ui.dialog = None;
     let options = d.options();
+    // The next import starts where this one browsed.
+    if ui.prefs.last_import_dir.as_ref() != Some(&d.browse_dir) {
+        ui.prefs.last_import_dir = Some(d.browse_dir.clone());
+        ui.prefs_dirty = true;
+    }
     if run_import(core, ui, &d.files, &options).is_none() {
         // Keep the dialog open so the choice can be corrected.
         ui.dialog = Some(Dialog::Import(Box::new(d)));
@@ -849,6 +867,79 @@ mod tests {
         assert_eq!(d.files, picked);
         assert_eq!(d.browse_dir, dir.path());
         assert!(d.has_models());
+    }
+
+    /// File › Import starts in the project folder, then where the last import
+    /// browsed (the system dialog is asked for the same folder).
+    #[test]
+    fn import_starts_in_the_project_then_the_last_used_folder() {
+        use crate::gui::commands::{Command, run};
+        use crate::gui::native_dialog::NativeDialogs;
+        use std::sync::{Arc, Mutex};
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kit = outside.path().join("kit");
+        std::fs::create_dir(&kit).unwrap();
+        std::fs::write(kit.join("a.png"), b"png").unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let mut core = EditorCore::open(project.path(), true).unwrap();
+        let mut ui = UiState {
+            native_dialogs: NativeDialogs::with_opener(Box::new(move |_kind, dir, _parent| {
+                seen.lock().unwrap().push(dir.to_path_buf());
+                Box::new(|| None)
+            })),
+            ..UiState::default()
+        };
+        let ctx = egui::Context::default();
+        let open = |core: &mut EditorCore, ui: &mut UiState| {
+            run(Command::Import, &ctx, core, ui);
+            ui.native_dialogs.launch(None);
+            ui.native_dialogs.wait();
+            ui.native_dialogs.take_result();
+            match ui.dialog.take() {
+                Some(Dialog::Import(d)) => *d,
+                _ => panic!("the Import dialog opens"),
+            }
+        };
+        let home = project.path().canonicalize().unwrap();
+        let mut d = open(&mut core, &mut ui);
+        assert_eq!(d.browse_dir, home, "the first import starts in the project");
+        assert_eq!(asked.lock().unwrap().last(), Some(&home));
+
+        // Browse elsewhere, pick a file and confirm: that folder is remembered.
+        d.browse(kit.clone());
+        d.add(kit.join("a.png"));
+        let mut pending = Some(d);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |root| {
+                if let Some(d) = pending.take() {
+                    show(&root.ctx().clone(), &mut core, &mut ui, d);
+                }
+            },
+        );
+        out.textures_delta.clear();
+        assert!(ui.dialog.is_none(), "Enter imports and closes the dialog");
+        assert_eq!(ui.prefs.last_import_dir.as_deref(), Some(kit.as_path()));
+        assert!(ui.prefs_dirty, "the choice is saved with the preferences");
+
+        let d = open(&mut core, &mut ui);
+        assert_eq!(d.browse_dir, kit, "the next import starts there");
+        assert_eq!(asked.lock().unwrap().last(), Some(&kit));
+
+        // A remembered folder that is gone falls back to the project.
+        std::fs::remove_dir_all(&kit).unwrap();
+        assert_eq!(open(&mut core, &mut ui).browse_dir, home);
     }
 
     #[test]

@@ -388,13 +388,18 @@ pub struct OverrideInfo {
     pub kind: OverrideKind,
 }
 
-/// Selects overrides by entity key and/or component (`None` = all).
+/// Selects overrides by entity key, component and field (`None` = all).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OverrideFilter {
     /// Prefab entity key.
     pub key: Option<String>,
     /// Component.
     pub component: Option<ComponentKind>,
+    /// One field of the component: an override path as
+    /// [`OverrideKind::Modified`] lists it (`translation`, `fields/speed`),
+    /// covering the leaves below it too. Only modified fields are selected
+    /// this way (an added or removed component is applied as a whole).
+    pub field: Option<String>,
 }
 
 impl OverrideFilter {
@@ -404,7 +409,20 @@ impl OverrideFilter {
     }
 
     fn is_all(&self) -> bool {
-        self.key.is_none() && self.component.is_none()
+        self.key.is_none() && self.component.is_none() && self.field.is_none()
+    }
+
+    /// Does the override leaf at `path` fall under the field filter?
+    fn path_matches(&self, path: &str) -> bool {
+        match self.field.as_deref() {
+            None => true,
+            Some(f) => {
+                path == f
+                    || path
+                        .strip_prefix(f)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+        }
     }
 
     fn key_matches(&self, key: &str) -> bool {
@@ -1216,6 +1234,21 @@ impl PrefabCache {
             if !filter.key_matches(key) {
                 continue;
             }
+            if filter.field.is_some() {
+                // One field: only its leaves of modified components.
+                for (name, leaves) in ov.set.iter_mut() {
+                    let matches =
+                        ComponentKind::from_name(name).is_some_and(|k| filter.component_matches(k));
+                    if !matches || leaves.contains_key("") {
+                        continue;
+                    }
+                    let before = leaves.len();
+                    leaves.retain(|path, _| !filter.path_matches(path));
+                    count += before - leaves.len();
+                }
+                ov.set.retain(|_, leaves| !leaves.is_empty());
+                continue;
+            }
             let before = ov.set.len() + ov.removed.len();
             ov.set.retain(|name, _| {
                 ComponentKind::from_name(name).is_some_and(|k| !filter.component_matches(k))
@@ -1226,7 +1259,7 @@ impl PrefabCache {
             count += before - ov.set.len() - ov.removed.len();
         }
         inst.overrides.retain(|_, ov| !ov.is_empty());
-        if filter.component.is_none() {
+        if filter.component.is_none() && filter.field.is_none() {
             let before = inst.removed.len();
             inst.removed.retain(|k| !filter.key_matches(k));
             count += before - inst.removed.len();
@@ -1483,6 +1516,39 @@ impl PrefabCache {
                     || structural(kind, is_root)
                     || (is_root && kind == ComponentKind::Name)
                 {
+                    continue;
+                }
+                if let Some(field) = &filter.field {
+                    // One field: copy only its leaves into the prefab's
+                    // component (a modified component on both sides).
+                    let leaves = ov.set.get(name.as_str());
+                    if leaves.is_none_or(|l| l.contains_key("")) {
+                        continue;
+                    }
+                    if is_root && kind == ComponentKind::Transform && field != "scale" {
+                        // The root's placement stays the instance's.
+                        continue;
+                    }
+                    let (Some(from), Some(to)) = (mapped.get_json(kind), target.get_json(kind))
+                    else {
+                        continue;
+                    };
+                    let (from, mut to) = (from?, to?);
+                    let mut copied = 0;
+                    for path in leaves.into_iter().flat_map(|l| l.keys()) {
+                        if !filter.path_matches(path) {
+                            continue;
+                        }
+                        if let Some(v) = value_at_path(&from, path)
+                            && set_at_path(&mut to, path, v.clone(), true)
+                        {
+                            copied += 1;
+                        }
+                    }
+                    if copied > 0 {
+                        target.set_json(kind, Some(to))?;
+                        applied += copied;
+                    }
                     continue;
                 }
                 if is_root && kind == ComponentKind::Transform {
@@ -2399,7 +2465,9 @@ fn diff_records(
                     for (path, v) in leaves.iter_mut() {
                         normalize_floats(v, kind, last_segment(path));
                     }
-                    ov.set.insert(kind.name().to_string(), leaves);
+                    if !leaves.is_empty() {
+                        ov.set.insert(kind.name().to_string(), leaves);
+                    }
                 }
             }
             (Some(_), None) => {
@@ -2454,8 +2522,31 @@ fn is_keyed_map_entry(kind: ComponentKind, path: &str) -> bool {
     segments.len() == 2 && is_keyed_map(kind, &escape_segment(&segments[0]))
 }
 
+/// Do two JSON values differ only by float rounding? Numbers within a
+/// millionth (relative) of each other are equal: placing an instance under
+/// a rotated parent and back turns a prefab's `0.6` scale into
+/// `0.6000001`, and a freshly placed instance must not show an override.
+fn nearly_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() <= 1e-6 * x.abs().max(y.abs()).max(1.0),
+            _ => x == y,
+        },
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| nearly_equal(a, b))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| nearly_equal(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
 /// Collects the leaves at which `target` differs from `base` (see the
-/// module docs for when objects and arrays are descended into).
+/// module docs for when objects and arrays are descended into). Values
+/// that differ only by float rounding are not differences.
 fn diff_json(
     kind: ComponentKind,
     base: &Value,
@@ -2463,7 +2554,7 @@ fn diff_json(
     path: String,
     out: &mut BTreeMap<String, Value>,
 ) {
-    if base == target {
+    if base == target || nearly_equal(base, target) {
         return;
     }
     match (base, target) {
@@ -2494,6 +2585,19 @@ fn diff_json(
             out.insert(path, target.clone());
         }
     }
+}
+
+/// The value at a field path (object keys and array indices), if any.
+fn value_at_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cursor = v;
+    for seg in split_path(path) {
+        cursor = match cursor {
+            Value::Object(map) => map.get(&seg)?,
+            Value::Array(items) => items.get(seg.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cursor)
 }
 
 /// Sets the value at an existing field path (object keys and array

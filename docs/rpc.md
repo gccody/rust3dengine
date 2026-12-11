@@ -355,9 +355,10 @@ Alt+Shift+J/H/K; Alt+G back to perspective),
 views are saved per project in `.ember/viewport.ron`), `camera.frame` is F.
 `viewport.grid` sets the grid height, which is also where new objects land
 when nothing is under the cursor. `selection.box` selects through the editor
-camera exactly like dragging a box (groups are selected whole only when all
-of their parts are inside; a selected group drills one level down, like
-clicking does). `level.placement_point` and `level.place_prefab` are
+camera exactly like dragging a box (models, prefab instances and other
+selection roots are selected whole only when all of their parts are inside;
+a selected one drills down to the next, like clicking does; locked entities
+are skipped). `level.placement_point` and `level.place_prefab` are
 the placement palette: the surface under a ray, rounded to the grid within
 the surface. `level.bounds` and `level.measure` answer what the dimension
 labels and the ruler (M) show.
@@ -436,6 +437,8 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `entity.cut` | `ids: [int]` | Cut entity subtrees: like entity.copy followed by deleting them (one undo step), but the text also remembers the entities' ids, so the first entity.paste of it into the same scene moves them back with their ids and every reference to them stays valid. Returns {text}. |
 | `entity.find` | `name?: string, tag?: string` | Ids of entities by exact name or tag. |
 | `entity.group` | `ids: [int], name?: string ("Group")` | Group entities (descendants of other listed entities stay with their parent) under a new entity placed at the centre of their current world positions, under the first entity's parent; world transforms are kept; one undo step; selects the group. Returns {id}. |
+| `entity.create_folder` | `name?: string ("Folder", numbered), parent?: int (a folder; scene root when omitted), ids?: [int]` | Create a hierarchy folder: an organisational entity with no position or components (it always stays at the origin) that groups objects in the Hierarchy without moving them. `ids` are moved in keeping their world placement. Folders go at the scene root or in other folders. One undo step; selects the folder. Returns {id}. |
+| `entity.set_flags` | `ids: [int], locked?: bool, select_as_group?: bool` | Set editor flags as one undo step: `locked` keeps the scene view from picking the entities and everything under them (hierarchy lock icon); `select_as_group` makes a click on a part in the scene view select the entity first (imported models and Ctrl+G groups have it). Omitted flags are unchanged. Returns {flags: [{id, folder, locked, select_as_group}]}. |
 | `component.list` | — | All component kinds with their default values. |
 | `component.get` | `id: int, component: string` | Read one component. |
 | `component.set` | `id: int, component: string, value: object` | Replace a component (missing fields use defaults). |
@@ -449,8 +452,8 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `prefab.instantiate` | `path: string, parent?: int, position?: [x,y,z], unique_name?: bool (false)` | Instantiate a prefab: a linked instance in edit mode, a plain copy in play mode. With `unique_name` the instance is named `Name (2)`, `Name (3)`, ... when the name is taken (as the editor does for instances dropped from Assets). Returns {id}. |
 | `prefab.info` | `id: int` | Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities; `overrides` counts what the inspector shows, see `prefab.overrides`). |
 | `prefab.overrides` | `id: int, all?: bool` | Overrides of the instance the entity belongs to: [{key, entity, component, kind (modified\|added\|removed\|entity_removed\|entity_added), fields}]. The root's translation and rotation are its placement and never listed, nor is the numbered name (`Crate (2)`) an instance gets when the prefab's root name is taken; a non-unit root scale and a typed name are normal overrides. `all: true` lists every override, the root's translation, rotation and numbered name included. |
-| `prefab.apply` | `id: int, key?: string, component?: string` | Write the instance's overrides (all, one prefab entity's, and/or one component's) into the prefab and update every instance. The root's placement (translation, rotation) is never written into the prefab. Undoable (the prefab file too). Returns {applied}. |
-| `prefab.revert` | `id: int, key?: string, component?: string` | Revert the instance's overrides (same selection as prefab.apply); reverting everything also restores deleted and removes added entities. The root keeps its placement. Undoable. Returns {reverted}. |
+| `prefab.apply` | `id: int, key?: string, component?: string, field?: string` | Write the instance's overrides (all, one prefab entity's, one component's, and/or one field's: an override path from `prefab.overrides` such as `range` or `fields/speed`, which needs `component`) into the prefab and update every instance. The root's placement (translation, rotation) is never written into the prefab. Undoable (the prefab file too). Returns {applied}. |
+| `prefab.revert` | `id: int, key?: string, component?: string, field?: string` | Revert the instance's overrides (same selection as prefab.apply); reverting everything also restores deleted and removes added entities. The root keeps its placement. Undoable. Returns {reverted}. |
 | `prefab.unpack` | `id: int, completely?: bool` | Break the link of an instance root. Nested prefabs stay linked unless `completely`. Undoable. Returns {nested}. |
 | `prefab.instances` | `path: string` | Instance roots in the edited world using the prefab: [{id, direct}] (`direct: false` = through a nested prefab). |
 | `prefab.edit` | `path: string` | Open a prefab for editing (the scene waits with its undo history); scene.save saves the prefab and updates the scene's instances. Returns {root}. |

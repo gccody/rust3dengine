@@ -324,12 +324,12 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "prefab.apply",
-        params: "id: int, key?: string, component?: string",
-        doc: "Write the instance's overrides (all, one prefab entity's, and/or one component's) into the prefab and update every instance. Undoable (the prefab file too). Returns {applied}.",
+        params: "id: int, key?: string, component?: string, field?: string",
+        doc: "Write the instance's overrides (all, one prefab entity's, one component's, and/or one field's: an override path from prefab.overrides such as `range` or `fields/speed`) into the prefab and update every instance. Undoable (the prefab file too). Returns {applied}.",
     },
     MethodDoc {
         name: "prefab.revert",
-        params: "id: int, key?: string, component?: string",
+        params: "id: int, key?: string, component?: string, field?: string",
         doc: "Revert the instance's overrides (same selection as prefab.apply); reverting everything also restores deleted and removes added entities. Undoable. Returns {reverted}.",
     },
     MethodDoc {
@@ -1434,14 +1434,20 @@ pub fn dispatch(
                 Some(_) => Some(component_kind(p)?),
                 None => None,
             };
+            let field = opt_str(p, "field")?;
+            if field.is_some() && component.is_none() {
+                return Err(RpcError::invalid_params(
+                    "`field` needs the `component` it belongs to",
+                ));
+            }
             if method == "prefab.apply" {
                 let n = core
-                    .apply_prefab_overrides(id, key, component)
+                    .apply_prefab_field(id, key, component, field)
                     .map_err(from_editor)?;
                 Ok(json!({"applied": n}))
             } else {
                 let n = core
-                    .revert_prefab_overrides(id, key, component)
+                    .revert_prefab_field(id, key, component, field)
                     .map_err(from_editor)?;
                 Ok(json!({"reverted": n}))
             }

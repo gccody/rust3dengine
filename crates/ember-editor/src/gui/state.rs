@@ -46,17 +46,11 @@ impl Tab {
     }
 }
 
-/// The default dock layout: hierarchy left, scene centre, inspector and
-/// world settings right, assets and console at the bottom.
+/// The default dock layout (hierarchy column left, scene centre with the
+/// assets and console below, inspector column right) proportioned for a
+/// 1600×900 window; see `gui::layouts::default_layout_for`.
 pub fn default_layout() -> DockState<Tab> {
-    let mut dock = DockState::new(vec![Tab::Scene]);
-    let tree = dock.main_surface_mut();
-    let root = egui_dock::NodeIndex::root();
-    let [center, right] = tree.split_right(root, 0.76, vec![Tab::Inspector, Tab::World]);
-    let _ = right;
-    let [center, _left] = tree.split_left(center, 0.2, vec![Tab::Hierarchy]);
-    let [_scene, _bottom] = tree.split_below(center, 0.7, vec![Tab::Assets, Tab::Console]);
-    dock
+    super::layouts::default_layout_for(super::layouts::REFERENCE_SCREEN)
 }
 
 /// Modal dialogs.
@@ -113,6 +107,11 @@ pub enum Dialog {
         path: String,
         /// Where it is still referenced.
         usages: Vec<crate::core::AssetUsage>,
+    },
+    /// Save the dock layout under a name (View › Layout).
+    SaveLayout {
+        /// Layout name.
+        name: String,
     },
     /// Create a folder under a directory.
     NewFolder {
@@ -309,8 +308,9 @@ pub struct Prefs {
     /// of the point the camera looks at.
     pub orbit_selection: bool,
     /// A click in the scene view selects the object under the cursor
-    /// itself (Godot) instead of its group first (Unity; click again to
-    /// drill down).
+    /// itself (Godot) instead of the model, prefab instance or group it is
+    /// part of first (Unity; click again to drill down: see
+    /// `crate::core::viewport::pick_target`).
     pub direct_pick: bool,
     /// What a middle-button drag does in the scene view.
     pub middle_drag: super::view_tools::MiddleDrag,
@@ -336,6 +336,18 @@ pub struct Prefs {
     /// Size of the gizmo and blockout handles on screen and of their hit
     /// areas (1 = default; bigger for touchpads and high-DPI laptops).
     pub handle_scale: f32,
+    /// Dock layouts the user saved by name (View › Layout › Save Layout
+    /// As…), as RON text (dock layouts hold infinite floats JSON cannot).
+    pub layouts: BTreeMap<String, String>,
+    /// Inspector cards the user collapsed, by component kind (`rigid_body`):
+    /// a kind folded once stays folded on every object.
+    pub collapsed_components: std::collections::BTreeSet<String>,
+    /// The transform inspector's scale link: typing or dragging one scale
+    /// axis scales all three in proportion.
+    pub scale_linked: bool,
+    /// The folder File › Import browsed last: the next import starts there
+    /// (the project folder before the first one).
+    pub last_import_dir: Option<PathBuf>,
 }
 
 impl Default for Prefs {
@@ -363,6 +375,10 @@ impl Default for Prefs {
             physical_light_units: false,
             place_facing_camera: false,
             handle_scale: 1.0,
+            layouts: BTreeMap::new(),
+            collapsed_components: Default::default(),
+            scale_linked: false,
+            last_import_dir: None,
         }
     }
 }
@@ -389,6 +405,23 @@ impl Prefs {
             .retain(|name, path| known(name) && !path.as_os_str().is_empty());
         self.keymap.sanitize();
         self.external_editor.sanitize();
+        super::layouts::sanitize_saved(&mut self.layouts);
+        // Component kind names: short identifiers, a bounded set.
+        self.collapsed_components.retain(|k| {
+            !k.is_empty()
+                && k.len() <= 64
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        while self.collapsed_components.len() > 256 {
+            self.collapsed_components.pop_last();
+        }
+        if self
+            .last_import_dir
+            .as_ref()
+            .is_some_and(|d| d.as_os_str().is_empty() || d.is_relative())
+        {
+            self.last_import_dir = None;
+        }
     }
 
     /// Records a project as most recently used.
@@ -442,6 +475,9 @@ pub struct ViewOptions {
     /// Fade that preview while a 3D object (not a UI element) is selected, so the level
     /// shows through a full-screen menu.
     pub fade_game_ui: bool,
+    /// Empty game-UI texts show a small faint `‹Name›` placeholder in the
+    /// scene view, so texts a script fills stay visible and pickable.
+    pub text_placeholders: bool,
     /// Always draw the navmesh (it is also shown while a navigation component is
     /// selected).
     pub navmesh: bool,
@@ -466,6 +502,7 @@ impl Default for ViewOptions {
             debug_view: 0,
             game_ui: true,
             fade_game_ui: true,
+            text_placeholders: true,
             navmesh: false,
             dimensions: true,
             follow_player: false,
@@ -634,6 +671,12 @@ pub struct UiState {
     /// No layout was saved for this project: the first frame chooses one
     /// for the screen size (see `gui::layouts::auto_choose`).
     pub layout_auto: bool,
+    /// Progress of the automatic layout (see `gui::layouts::auto_choose`).
+    pub layout_auto_state: super::layouts::AutoLayout,
+    /// This frame's dock tab buttons (see `gui::layouts::reveal_active_tabs`).
+    pub dock_tab_rects: Vec<(Tab, Rect)>,
+    /// The tabs that were active in their tab bars last frame.
+    pub dock_active: Vec<Tab>,
     /// Script debugger panel state.
     pub debug: super::debugger::DebugUi,
     /// Game UI handles in the scene view.
@@ -750,10 +793,22 @@ pub struct HierarchyState {
     pub anchor: Option<EntityId>,
     /// Scroll the primary selection into view on the next frame.
     pub reveal: bool,
-    /// Collapsed entities (everything else is expanded).
+    /// Entities the user collapsed.
     pub collapsed: std::collections::HashSet<EntityId>,
+    /// Entities the user expanded that start collapsed (imported models,
+    /// prefab instances: see `hierarchy::starts_collapsed`); everything
+    /// else not in `collapsed` is expanded.
+    pub expanded: std::collections::HashSet<EntityId>,
     /// Entities being dragged.
     pub dragging: Option<Vec<EntityId>>,
+    /// The rename (`UiState::renaming`) is typed in a small window over
+    /// the scene view instead of the hierarchy row (the hierarchy is
+    /// closed, or the scene view maximized).
+    pub rename_popup: bool,
+    /// The renamed entity's row was drawn this frame.
+    pub rename_drawn: bool,
+    /// Frames in a row the renamed entity's row was not drawn.
+    pub rename_missed: u8,
 }
 
 /// Command palette state.
@@ -823,6 +878,9 @@ impl Default for UiState {
             tab_close_requests: Vec::new(),
             maximized: None,
             layout_auto: false,
+            layout_auto_state: Default::default(),
+            dock_tab_rects: Vec::new(),
+            dock_active: Vec::new(),
             maximize_request: None,
             debug: Default::default(),
             ui_tools: Default::default(),
@@ -1062,7 +1120,7 @@ impl UiState {
             .filter(|(_, t)| matches!(t, Tab::Script(_)))
             .map(|(_, t)| t.clone())
             .collect();
-        self.dock = default_layout();
+        self.dock = super::layouts::default_layout_for(self.screen);
         for s in scripts {
             self.open_tab_now(s);
         }

@@ -1009,11 +1009,16 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         m.menu_button(format!("{}  Create here", icons::PLUS), |m| {
             commands::create_menu_at(m, core, ui, None, at)
         });
-        if let Some(at) = at
-            && Command::PlayFromHere.enabled(core)
-            && m.button(format!("{}  Play from here", icons::PERSON_SIMPLE_RUN))
-                .on_hover_text("Start the game with the player standing on this spot")
-                .clicked()
+        // Always listed (disabled off the ground or while playing), so the
+        // entries below keep their places.
+        if m.add_enabled(
+            at.is_some() && Command::PlayFromHere.enabled(core),
+            egui::Button::new(format!("{}  Play from here", icons::PERSON_SIMPLE_RUN)),
+        )
+        .on_hover_text("Start the game with the player standing on this spot")
+        .on_disabled_hover_text("Right-click a surface (not while playing)")
+        .clicked()
+            && let Some(at) = at
         {
             commands::play_from_spot(core, ui, at.ground);
             m.close();

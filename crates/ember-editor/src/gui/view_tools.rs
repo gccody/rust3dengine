@@ -470,6 +470,70 @@ pub fn fmt_m(v: f32) -> String {
     }
 }
 
+/// `v` metres in centimetres (`in_cm`) or metres, without switching
+/// unit by size: labels shown together use one unit (see
+/// [`dimension_unit_cm`]).
+pub fn fmt_len(v: f32, in_cm: bool) -> String {
+    if in_cm {
+        format!("{:.1} cm", v * 100.0)
+    } else {
+        format!("{v:.2} m")
+    }
+}
+
+/// Do the dimension labels of a box of `size` speak centimetres? Only
+/// when every side is under a metre (a small prop): one unit for the set.
+pub fn dimension_unit_cm(size: Vec3) -> bool {
+    size.max_element() < 1.0
+}
+
+/// Places label boxes of `sizes` centred at `wanted` points, pushed along
+/// their `away` directions (unit or zero) until they overlap neither each
+/// other nor the `keep_clear` rectangles, within `bounds`. Returns each
+/// label's box, or `None` when it found no free spot (dropped rather than
+/// drawn over another).
+pub fn place_labels(
+    wanted: &[(Pos2, egui::Vec2, egui::Vec2)],
+    keep_clear: &[Rect],
+    bounds: Rect,
+) -> Vec<Option<Rect>> {
+    let mut placed: Vec<Rect> = Vec::new();
+    let mut out = Vec::with_capacity(wanted.len());
+    for &(at, away, size) in wanted {
+        let away = if away.length() > 1e-3 {
+            away.normalized()
+        } else {
+            egui::vec2(0.0, -1.0)
+        };
+        // Along the outward direction, then sideways either way.
+        let side = egui::vec2(-away.y, away.x);
+        let mut spot = None;
+        'search: for step in 0..8 {
+            let push = away * (step as f32 * 10.0);
+            for shift in [0.0, 1.0, -1.0] {
+                let centre = at + push + side * shift * (size.y + 4.0) * (step.min(3) as f32);
+                let r = Rect::from_center_size(centre, size);
+                let free = placed
+                    .iter()
+                    .chain(keep_clear)
+                    .all(|o| !o.expand(2.0).intersects(r));
+                if free && bounds.contains_rect(r) {
+                    spot = Some(r);
+                    break 'search;
+                }
+                if step == 0 {
+                    break;
+                }
+            }
+        }
+        if let Some(r) = spot {
+            placed.push(r);
+        }
+        out.push(spot);
+    }
+    out
+}
+
 // ------------------------------------------------------------------ state
 
 /// The selection's world bounds, recomputed only when [`selection_key`]
@@ -935,8 +999,12 @@ pub fn draw_dimensions(
     };
     let colors = [PALETTE.axis_x, PALETTE.axis_y, PALETTE.axis_z];
     let names = ["W", "H", "D"];
-    // Labels sit just outside the box, away from its centre on screen.
+    let in_cm = dimension_unit_cm(hi - lo);
+    // Labels sit just outside the box, away from its centre on screen,
+    // never over each other or the gizmo's centre.
     let centre = to_screen((lo + hi) * 0.5);
+    let mut wanted = Vec::new();
+    let mut galleys = Vec::new();
     for (a, b, axis) in dimension_edges(lo, hi, cam.position) {
         let len = (b - a).abs()[axis];
         if len < 1e-3 {
@@ -958,9 +1026,23 @@ pub fn draw_dimensions(
         if !rect.contains(mid) {
             continue;
         }
-        let text = format!("{} {}", names[axis], fmt_m(len));
+        let text = format!("{} {}", names[axis], fmt_len(len, in_cm));
         let g = painter.layout_no_wrap(text, FontId::monospace(11.0), Color32::WHITE);
-        let r = Rect::from_center_size(mid, g.size() + egui::vec2(8.0, 4.0));
+        wanted.push((mid, out, g.size() + egui::vec2(8.0, 4.0)));
+        galleys.push((g, axis));
+    }
+    // The move gizmo's centre handle sits on the primary object's origin.
+    let gizmo = core
+        .selection
+        .primary()
+        .filter(|&id| core.active_world().contains(id))
+        .and_then(|id| to_screen(core.active_world().global_transform(id).translation()))
+        .map(|c| Rect::from_center_size(c, egui::vec2(28.0, 28.0)));
+    let spots = place_labels(&wanted, gizmo.as_slice(), rect);
+    for ((g, axis), spot) in galleys.into_iter().zip(spots) {
+        let Some(r) = spot else {
+            continue;
+        };
         painter.rect_filled(r, 3.0, Color32::from_black_alpha(170));
         painter.rect_stroke(
             r,
@@ -1321,6 +1403,31 @@ mod tests {
         assert_eq!(fmt_m(2.5), "2.50 m");
         assert_eq!(fmt_m(0.25), "25.0 cm");
         assert_eq!(fmt_m(0.0), "0.00 m");
+        // One unit for a set of labels: metres unless every side is small.
+        assert!(!dimension_unit_cm(Vec3::new(2.17, 0.25, 1.0)));
+        assert!(dimension_unit_cm(Vec3::new(0.5, 0.25, 0.1)));
+        assert_eq!(fmt_len(0.25, false), "0.25 m");
+        assert_eq!(fmt_len(0.25, true), "25.0 cm");
+        // Overlapping labels are pushed apart, never drawn over each other.
+        let bounds = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let size = egui::vec2(60.0, 16.0);
+        let spots = place_labels(
+            &[
+                (Pos2::new(100.0, 100.0), egui::vec2(0.0, 1.0), size),
+                (Pos2::new(110.0, 104.0), egui::vec2(1.0, 0.0), size),
+                (Pos2::new(5.0, 5.0), egui::vec2(-1.0, 0.0), size),
+            ],
+            &[Rect::from_center_size(
+                Pos2::new(200.0, 200.0),
+                egui::vec2(28.0, 28.0),
+            )],
+            bounds,
+        );
+        let a = spots[0].unwrap();
+        let b = spots[1].unwrap();
+        assert!(!a.intersects(b), "{a:?} {b:?}");
+        assert_eq!(a.center(), Pos2::new(100.0, 100.0), "the first stays put");
+        assert!(spots[2].is_none_or(|r| bounds.contains_rect(r)));
         let (main, detail) = ruler_text(Vec3::ZERO, Vec3::new(3.0, 0.0, 4.0));
         assert_eq!(main, "5.00 m");
         assert!(detail.contains("Δz 4.00") && detail.contains("horizontal 5.00"));

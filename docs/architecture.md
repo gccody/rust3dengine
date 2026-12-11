@@ -922,8 +922,12 @@ focus is cut off; the orbit distance sizes the view. What the
 scene view and automation share lives in `ember_editor::core::viewport`:
 axis views, saved views and the grid height (per project in
 `.ember/viewport.ron`, written atomically), what a click or a box selects
-(`pick_target`: the top group first, then one level down per click; a box
-takes a group only when all its parts are inside), grid-snapped
+(`pick_target`: the outermost *selection root* first (prefab instance,
+imported model, animated character, blockout piece or a group marked
+"select as group", see `is_selection_root`), then the next one down per
+click; plain parents and hierarchy folders are never picked for their
+parts, and pick-locked entities not at all; a box takes a group only when
+all its parts are inside), grid-snapped
 placement points and prefab placement resting on a surface, selection
 bounds and measurements; the `camera.*`, `viewport.grid`, `selection.box`
 and `level.place*`/`bounds`/`measure` RPC methods call these functions.
@@ -934,8 +938,8 @@ selection sync with the hierarchy and inspector), `gui::place_palette`
 handles and uphill arrows of ramps and stairs, which edit the `blockout`
 parameters rather than the scale); their math is in plain tested
 functions and every operation is a `gui::commands` command. Where a new
-piece goes (into the selected group or next to the selection, numbered)
-is `core::placement`; Edit → Arrange is `core::arrange` (`level.arrange`).
+piece goes (the end of the scene root or the selected hierarchy folder,
+numbered) is `core::placement`; Edit → Arrange is `core::arrange` (`level.arrange`).
 The modal grab/rotate/scale (`gui::modal_transform`) is a keymap command
 that opens one long edit and then owns the viewport's keys and pointer
 until it is confirmed or cancelled, so it records one undo step and
@@ -959,7 +963,9 @@ opens the system file dialog first when the desktop has one
 run time and no GTK, `zenity` when no portal answers, the platform dialogs on
 Windows and macOS; `EMBER_FILE_DIALOG=builtin|system` overrides the probe);
 the Import dialog's built-in browser stays next to it and is the only one on a
-bare X session. Models keep *import settings* next to them
+bare X session. Both start in the folder the last import browsed (the
+`last_import_dir` preference), or in the project folder
+(`import_dialog::start_dir`). Models keep *import settings* next to them
 (`<model>.import.ron`: scale, up axis, extracted materials and generated
 colliders, which every later placement applies to the instance; normals,
 tangents, optimisation and generated levels of detail, which every load

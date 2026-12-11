@@ -36,6 +36,9 @@ pub struct InspectorState {
     editing: bool,
     new_tag: String,
     add_filter: String,
+    /// Rename (F2 while the inspector has the keyboard): focus the name
+    /// field of this entity with its text selected.
+    pub focus_name: Option<EntityId>,
 }
 
 impl InspectorState {
@@ -238,8 +241,104 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
 pub fn hidden_kind(kind: ComponentKind) -> bool {
     matches!(
         kind.name(),
-        "name" | "tags" | "parent" | "sibling_order" | "prefab_instance" | "inactive"
+        "name"
+            | "tags"
+            | "parent"
+            | "sibling_order"
+            | "prefab_instance"
+            | "inactive"
+            | "editor_flags"
     )
+}
+
+/// The rigid body types as the inspector names them, with what each is
+/// for (in [`BodyType`] order: dynamic, fixed, kinematic by position, by
+/// velocity).
+pub const BODY_TYPE_NAMES: [(&str, &str); 4] = [
+    (
+        "Dynamic — moved by physics",
+        "Falls, gets pushed and bounces (crates, balls, debris).",
+    ),
+    (
+        "Static — never moves",
+        "Like an anchored part: floors, walls and scenery that others collide with.",
+    ),
+    (
+        "Kinematic — moved by script",
+        "Moves only where a script or animation puts it and pushes dynamic bodies aside (platforms, doors, characters).",
+    ),
+    (
+        "Kinematic — script sets velocity",
+        "A kinematic body a script drives by setting its velocity (conveyors, elevators).",
+    ),
+];
+
+/// Where a component's card goes in the inspector (lower first): the
+/// parameters that define what an object *is* (a blockout piece's shape)
+/// come before its transform, so on a small screen they are in view
+/// without scrolling; everything else follows in its usual order.
+pub fn card_rank(kind: &str) -> u8 {
+    match kind {
+        "blockout" => 0,
+        "transform" => 1,
+        _ => 2,
+    }
+}
+
+/// The blockout piece whose generated part `id` is, if it is one.
+pub fn blockout_owner(world: &World, id: EntityId) -> Option<EntityId> {
+    let parent = world.parent(id)?;
+    (world.has::<ember_runtime::core::Blockout>(parent)
+        && crate::core::blockout::parts(world, parent).contains(&id))
+    .then_some(parent)
+}
+
+/// A generated blockout part: its shape is edited on the piece.
+fn blockout_part_banner(u: &mut Ui, core: &mut EditorCore, owner: EntityId) {
+    egui::Frame::new()
+        .fill(PALETTE.accent_bg.gamma_multiply(0.5))
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(u, |u| {
+            u.horizontal_wrapped(|u| {
+                u.label(
+                    RichText::new(format!(
+                        "{}  Part of {}: its size and steps are set on the piece.",
+                        icons::STACK,
+                        entity_label(core.active_world(), owner)
+                    ))
+                    .color(PALETTE.text),
+                );
+                if u.button("Select piece").clicked() {
+                    core.selection.set(Some(owner));
+                }
+            });
+        });
+    u.add_space(4.0);
+}
+
+/// The inspector of a hierarchy folder: what it is, instead of a
+/// transform (folders stay at the origin) and components.
+fn folder_card(u: &mut Ui) {
+    egui::Frame::new()
+        .fill(PALETTE.bg_raised)
+        .corner_radius(4)
+        .inner_margin(egui::Margin::same(8))
+        .show(u, |u| {
+            u.label(
+                RichText::new(format!("{}  Folder", icons::FOLDER))
+                    .text_style(super::theme::heading_style()),
+            );
+            widgets::hint(
+                u,
+                "Folders organise the Hierarchy. They have no position and no \
+                 components: objects moved in or out keep their place in the scene, \
+                 and a click in the scene view picks the object, not the folder. \
+                 Lock a folder in the Hierarchy to stop the scene view picking \
+                 anything inside it.",
+            );
+        });
+    u.add_space(4.0);
 }
 
 /// Entity display label for the hierarchy and pickers.
@@ -395,6 +494,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         .hint_text("Unnamed entity")
                         .desired_width(u.available_width() - 64.0),
                 );
+                if ui.inspector.focus_name.take_if(|e| *e == id).is_some() {
+                    let len = name.chars().count();
+                    super::dialogs::autofocus(u, &r, Some(0..len));
+                }
                 if r.changed() {
                     rec.name = Some(Name(name));
                 }
@@ -459,12 +562,25 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .auto_shrink([false, false])
         .id_salt("inspector_scroll")
         .show(u, |u| {
-            let mut order: Vec<ComponentKind> =
-                kinds.iter().copied().filter(|k| !hidden_kind(*k)).collect();
-            order.sort_by_key(|k| if k.name() == "transform" { 0 } else { 1 });
+            let folder = core.active_world().is_folder(id);
+            if folder {
+                folder_card(u);
+            }
+            let mut order: Vec<ComponentKind> = kinds
+                .iter()
+                .copied()
+                .filter(|k| !hidden_kind(*k) && !(folder && k.name() == "transform"))
+                .collect();
+            order.sort_by_key(|k| card_rank(k.name()));
+            if let Some(owner) = blockout_owner(core.active_world(), id) {
+                blockout_part_banner(u, core, owner);
+            }
             for kind in order {
                 let info = component_info(kind);
                 let can_paste = can_paste_kind.as_deref() == Some(kind.name());
+                let mut open = !ui.prefs.collapsed_components.contains(kind.name());
+                let mut scale_linked = ui.prefs.scale_linked;
+                let was_open = open;
                 let card = component_card(
                     u,
                     ("component", id.0, kind.name()),
@@ -472,6 +588,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     &info.title,
                     kind.name() != "transform",
                     can_paste,
+                    &mut open,
                     |u| {
                         if !info.description.is_empty() {
                             // Shown on hover of the card body's first line.
@@ -485,6 +602,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                                 kind,
                                 &prefab_overrides,
                             ));
+                            let fields =
+                                super::prefab_ui::overridden_rows(id, kind, &prefab_overrides);
+                            widgets::set_override_rows(
+                                u.ctx(),
+                                (!fields.is_empty()).then_some(widgets::OverrideRows {
+                                    fields,
+                                    picked: None,
+                                }),
+                            );
                         }
                         component_body(
                             u,
@@ -497,9 +623,48 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                             &mut ctx,
                             &mut live_fields,
                             &mut actions,
+                            &mut scale_linked,
                         )
                     },
                 );
+                // A field's own Apply / Revert (its label's context menu).
+                if let Some(m) = &membership {
+                    if let Some((field, apply)) = widgets::take_override_pick(u.ctx()) {
+                        let (key, component) = (Some(m.key.clone()), Some(kind));
+                        prefab_actions.push(if apply {
+                            super::prefab_ui::PrefabAction::Apply {
+                                id,
+                                key,
+                                component,
+                                field: Some(field),
+                            }
+                        } else {
+                            super::prefab_ui::PrefabAction::Revert {
+                                id,
+                                key,
+                                component,
+                                field: Some(field),
+                            }
+                        });
+                    }
+                    widgets::set_override_rows(u.ctx(), None);
+                }
+                if scale_linked != ui.prefs.scale_linked {
+                    ui.prefs.scale_linked = scale_linked;
+                    ui.prefs_dirty = true;
+                }
+                if open != was_open {
+                    // Remembered per kind (every object's card of this
+                    // kind), like Unity.
+                    if open {
+                        ui.prefs.collapsed_components.remove(kind.name());
+                    } else {
+                        ui.prefs
+                            .collapsed_components
+                            .insert(kind.name().to_string());
+                    }
+                    ui.prefs_dirty = true;
+                }
                 if card.remove {
                     remove.push(kind);
                 }
@@ -519,7 +684,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 u.add_space(4.0);
             }
             u.add_space(6.0);
-            add = add_component_button(u, &rec, &mut ui.inspector.add_filter);
+            if !folder {
+                add = add_component_button(u, &rec, &mut ui.inspector.add_filter);
+            }
             u.add_space(40.0);
         });
 
@@ -565,7 +732,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     if changed {
         if !ui.inspector.editing && core.play.is_none() {
-            core.begin_edit("Inspector edit");
+            core.begin_edit(crate::history::DESCRIBED_EDIT);
             ui.inspector.editing = true;
         }
         // Planned before the world is borrowed for writing: a floor made of a mesh
@@ -952,6 +1119,7 @@ fn component_body(
     ctx: &mut FieldCtx<'_>,
     live_fields: &mut Vec<(String, Value)>,
     actions: &mut Vec<InspectorAction>,
+    scale_linked: &mut bool,
 ) -> bool {
     let mut c = false;
     match kind.name() {
@@ -997,7 +1165,7 @@ fn component_body(
                     u,
                     &label("Scale", mixed[2]),
                     mixed[2].then_some(MIXED_TIP),
-                    |u| widgets::vec3_fields(u, &mut s, 0.01),
+                    |u| widgets::scale_fields(u, &mut s, scale_linked),
                 ) && s.is_finite()
                 {
                     t.scale = s;
@@ -1142,59 +1310,62 @@ fn component_body(
                     BodyType::KinematicPosition,
                     BodyType::KinematicVelocity,
                 ];
-                let names = [
-                    "Dynamic",
-                    "Static (fixed)",
-                    "Kinematic (position)",
-                    "Kinematic (velocity)",
-                ];
+                let names = BODY_TYPE_NAMES.map(|(name, _)| name);
                 let mut idx = types.iter().position(|t| *t == rb.body_type).unwrap_or(0);
                 if widgets::combo_row(u, "Type", ("bodytype", id.0), &mut idx, &names) {
                     rb.body_type = types[idx];
                     c = true;
                 }
-                c |= row_with_tip(
-                    u,
-                    "Extra mass",
-                    Some("Added to the mass computed from the colliders' density (kg)."),
-                    |u| widgets::drag_f32(u, &mut rb.additional_mass, 0.05, 0.0..=1e6).changed(),
-                );
-                c |= row_with_tip(
-                    u,
-                    "Linear damping",
-                    Some("Slows movement over time (air resistance). 0 = none."),
-                    |u| widgets::drag_f32(u, &mut rb.linear_damping, 0.01, 0.0..=100.0).changed(),
-                );
-                c |= row_with_tip(
-                    u,
-                    "Angular damping",
-                    Some("Slows rotation over time."),
-                    |u| widgets::drag_f32(u, &mut rb.angular_damping, 0.01, 0.0..=100.0).changed(),
-                );
-                c |= row_with_tip(
-                    u,
-                    "Gravity scale",
-                    Some("1 = normal gravity, 0 = floats, negative = falls up."),
-                    |u| widgets::drag_f32(u, &mut rb.gravity_scale, 0.05, -100.0..=100.0).changed(),
-                );
-                c |= row_with_tip(
-                    u,
-                    "Lock rotation",
-                    Some("Keeps the body upright (typical for characters)."),
-                    |u| u.checkbox(&mut rb.lock_rotations, "").changed(),
-                );
-                c |= row_with_tip(
-                    u,
-                    "Continuous collision",
-                    Some("Prevents fast objects from tunnelling through thin walls (costs more)."),
-                    |u| u.checkbox(&mut rb.ccd, "").changed(),
-                );
-                c |= row_with_tip(
-                    u,
-                    "Can sleep",
-                    Some("Resting bodies stop simulating until something touches them."),
-                    |u| u.checkbox(&mut rb.can_sleep, "").changed(),
-                );
+                // What the chosen type means, in the words of the games it is for.
+                if let Some((_, what)) = BODY_TYPE_NAMES.get(idx) {
+                    widgets::hint(u, what);
+                }
+                // Forces only move dynamic bodies: the rest is disabled, not hidden.
+                let dynamic = rb.body_type == BodyType::Dynamic;
+                u.add_enabled_ui(dynamic, |u| {
+                    c |= row_with_tip(
+                        u,
+                        "Extra mass",
+                        Some("Added to the mass computed from the colliders' density (kg)."),
+                        |u| widgets::drag_f32(u, &mut rb.additional_mass, 0.05, 0.0..=1e6).changed(),
+                    );
+                    c |= row_with_tip(
+                        u,
+                        "Drag",
+                        Some("Slows movement over time, like air resistance (linear damping). 0 = none."),
+                        |u| widgets::drag_f32(u, &mut rb.linear_damping, 0.01, 0.0..=100.0).changed(),
+                    );
+                    c |= row_with_tip(
+                        u,
+                        "Spin drag",
+                        Some("Slows rotation over time (angular damping). 0 = spins forever."),
+                        |u| widgets::drag_f32(u, &mut rb.angular_damping, 0.01, 0.0..=100.0).changed(),
+                    );
+                    c |= row_with_tip(
+                        u,
+                        "Gravity scale",
+                        Some("1 = normal gravity, 0 = floats, negative = falls up."),
+                        |u| widgets::drag_f32(u, &mut rb.gravity_scale, 0.05, -100.0..=100.0).changed(),
+                    );
+                    c |= row_with_tip(
+                        u,
+                        "Stay upright",
+                        Some("Never tips over or spins (lock rotation): typical for characters."),
+                        |u| u.checkbox(&mut rb.lock_rotations, "").changed(),
+                    );
+                    c |= row_with_tip(
+                        u,
+                        "Fast-moving",
+                        Some("Continuous collision: stops fast objects (bullets) from passing through thin walls. Costs more."),
+                        |u| u.checkbox(&mut rb.ccd, "").changed(),
+                    );
+                    c |= row_with_tip(
+                        u,
+                        "Sleep when resting",
+                        Some("Resting bodies stop simulating until something touches them (saves time)."),
+                        |u| u.checkbox(&mut rb.can_sleep, "").changed(),
+                    );
+                });
                 egui::CollapsingHeader::new(
                     RichText::new(format!("{}  Constraints & mass", icons::LOCK))
                         .color(PALETTE.text_dim),

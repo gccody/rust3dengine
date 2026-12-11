@@ -995,6 +995,39 @@ fn agent_works_with_linked_prefabs() {
             ),
             codes::INVALID_PARAMS
         );
+        // One field alone: the range goes back, the intensity stays.
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": flag, "component": "point_light", "value": {"range": 5.0, "intensity": 3.0}}),
+        );
+        let reverted = call(
+            &mut c,
+            "prefab.revert",
+            json!({"id": flag, "component": "point_light", "field": "range"}),
+        );
+        assert_eq!(reverted["reverted"], 1);
+        let light = call(
+            &mut c,
+            "component.get",
+            json!({"id": flag, "component": "point_light"}),
+        );
+        assert_eq!(light["range"], json!(9.0));
+        assert_eq!(light["intensity"], json!(3.0));
+        assert_eq!(
+            err(
+                &mut c,
+                "prefab.revert",
+                json!({"id": flag, "field": "range"})
+            ),
+            codes::INVALID_PARAMS,
+            "a field needs its component"
+        );
+        call(
+            &mut c,
+            "prefab.revert",
+            json!({"id": flag, "component": "point_light"}),
+        );
 
         // Edit the prefab itself; saving updates both instances.
         let root = call(&mut c, "prefab.edit", json!({"path": path}))["root"]
@@ -2009,6 +2042,47 @@ fn agent_searches_finds_usages_and_groups() {
             c.call("entity.group", json!({"ids": [999_999]}))
                 .unwrap()
                 .is_err()
+        );
+        // A group is picked as one object; flags change in one call.
+        let flags = call(
+            &mut c,
+            "entity.set_flags",
+            json!({"ids": [g], "locked": true}),
+        );
+        assert_eq!(flags["flags"][0]["select_as_group"], json!(true));
+        assert_eq!(flags["flags"][0]["locked"], json!(true));
+        assert!(
+            c.call("entity.set_flags", json!({"ids": [g], "locked": "yes"}))
+                .unwrap()
+                .is_err()
+        );
+
+        // Folders organise without moving anything.
+        let folder = id(&call(
+            &mut c,
+            "entity.create_folder",
+            json!({"name": "Props", "ids": [g]}),
+        ));
+        assert_eq!(
+            call(&mut c, "entity.children", json!({"id": folder}))["ids"],
+            json!([g])
+        );
+        let gv = call(&mut c, "entity.get", json!({"id": g}));
+        assert_eq!(gv["transform"]["translation"], json!([3.0, 0.0, 1.0]));
+        // Only folders (or the root) hold folders.
+        assert!(
+            c.call("entity.create_folder", json!({"parent": a}))
+                .unwrap()
+                .is_err()
+        );
+        let inner = id(&call(
+            &mut c,
+            "entity.create_folder",
+            json!({"parent": folder}),
+        ));
+        assert_eq!(
+            call(&mut c, "entity.get", json!({"id": inner}))["name"],
+            json!("Folder")
         );
 
         // Sound preview.

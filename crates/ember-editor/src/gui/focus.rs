@@ -243,6 +243,23 @@ pub fn scene_keys_active(ctx: &egui::Context, ui: &UiState) -> bool {
     }
 }
 
+/// May the selection's edit commands (Duplicate, Delete, Copy, Cut,
+/// Paste, Frame, Rename; see `Command::works_from_inspector`) run from the
+/// keyboard? Wherever scene keys work, and also while the Inspector, which
+/// shows that selection, owns the keyboard or is under the pointer: once a
+/// typed value is committed, Ctrl+D duplicates the inspected object as in
+/// Unity. (A focused text field still keeps its own keys.)
+pub fn selection_keys_active(ctx: &egui::Context, ui: &UiState) -> bool {
+    if scene_keys_active(ctx, ui) {
+        return true;
+    }
+    match hovered(ctx, ui) {
+        Some(None) => false,
+        Some(Some(Tab::Inspector)) => true,
+        _ => ui.focus.scope == Some(Tab::Inspector),
+    }
+}
+
 /// A short name of the panel owning the keyboard, for hints.
 pub fn scope_name(ui: &UiState) -> &'static str {
     match &ui.focus.scope {

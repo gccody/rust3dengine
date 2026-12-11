@@ -59,10 +59,9 @@ fn near_miss_in_the_inspector_keeps_scene_keys_away() {
         "{}",
         status(&h)
     );
-    // Typing on: no viewport tool switches, nothing is deleted.
+    // Typing on: no viewport tool switches.
     h.key(Key::R, Modifiers::NONE);
-    h.key(Key::Delete, Modifiers::NONE);
-    h.key(Key::D, Modifiers::COMMAND);
+    h.key(Key::W, Modifiers::NONE);
     assert_eq!(h.ui.gizmo_mode, mode);
     assert_eq!(entity_count(&h), before);
 
@@ -83,6 +82,43 @@ fn near_miss_in_the_inspector_keeps_scene_keys_away() {
         "banner missing: {:?}",
         h.texts_containing("selected")
     );
+}
+
+/// After a value typed in an inspector field is committed with Enter, the
+/// edit shortcuts act on the inspected object (Ctrl+D duplicates it, F
+/// frames it, Delete deletes it) as in Unity; the tool keys and Select
+/// All stay with the scene view and the hierarchy.
+#[test]
+fn edit_shortcuts_work_after_an_inspector_field_is_committed() {
+    let mut h = harness_with_entities();
+    let alpha = h.core.selection.primary().unwrap();
+    let before = entity_count(&h);
+    let mode = h.ui.gizmo_mode;
+    let inspector = h.panel(&Tab::Inspector);
+    let pos = h.find_in("Position", inspector).expect("position row");
+    // The X field of the position row.
+    let field = Pos2::new(inspector.max.x - 150.0, pos.center().y);
+    h.click(field);
+    h.idle();
+    assert!(h.ctx.memory(|m| m.focused()).is_some(), "a field has focus");
+    h.type_text("3");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert!(h.ctx.memory(|m| m.focused()).is_none(), "committed");
+    assert_eq!(h.ui.focus.scope, Some(Tab::Inspector));
+    // Off the scene view (over the inspector), as after typing.
+    h.hover(field);
+    h.key(Key::D, Modifiers::COMMAND);
+    assert_eq!(entity_count(&h), before + 1, "Ctrl+D duplicated");
+    let copy = h.core.selection.primary().unwrap();
+    assert_ne!(copy, alpha);
+    h.key(Key::A, Modifiers::COMMAND);
+    assert_eq!(h.core.selection.len(), 1, "Select All stays with the scene");
+    h.key(Key::R, Modifiers::NONE);
+    assert_eq!(h.ui.gizmo_mode, mode, "tool keys stay with the scene");
+    h.key(Key::Delete, Modifiers::NONE);
+    assert_eq!(entity_count(&h), before, "Delete removed the copy");
+    assert!(!h.core.active_world().contains(copy));
 }
 
 #[test]
@@ -1162,5 +1198,154 @@ fn the_gutter_menu_makes_conditional_breakpoints_and_logpoints() {
             .is_some(),
         "{:?}",
         h.texts()
+/// F2 over the scene view while a hierarchy search hides the selection:
+/// the search is cleared so the row shows its rename field, and what is
+/// typed next (Ctrl+A to select the old name, Shift+R for a capital R) is
+/// the name, never Select All or the modal scale of the scene.
+#[test]
+fn f2_with_a_filtered_hierarchy_renames_and_keeps_keys_from_the_scene() {
+    let mut h = harness_with_entities();
+    let alpha = h.core.selection.primary().unwrap();
+    h.ui.hierarchy.filter = "Gamma".into();
+    h.idle();
+    let centre = h.panel(&Tab::Scene).center();
+    h.hover(centre);
+    h.key(Key::F2, Modifiers::NONE);
+    assert!(h.ui.renaming.is_some(), "renaming");
+    assert!(h.ui.hierarchy.filter.is_empty(), "the search was cleared");
+    // Keys typed right away, before the field has appeared.
+    h.key(Key::A, Modifiers::COMMAND);
+    assert_eq!(h.core.selection.len(), 1, "Ctrl+A did not select the scene");
+    h.idle();
+    h.idle();
+    assert!(h.ctx.memory(|m| m.focused()).is_some(), "the row's field");
+    h.key(Key::A, Modifiers::COMMAND);
+    h.burst(vec![
+        egui::Event::ModifiersChanged(Modifiers::SHIFT),
+        Harness::key_event(Key::R, Modifiers::SHIFT),
+        egui::Event::Text("R".into()),
+    ]);
+    h.frame(vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    h.type_text("oom");
+    assert!(h.ui.view_tools.modal.is_none(), "no modal scale");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(h.core.active_world().name(alpha), "Room");
+    assert_eq!(h.core.selection.len(), 1);
+}
+
+/// With the scene view maximized (no hierarchy), F2 opens a rename window
+/// over the scene view.
+#[test]
+fn f2_in_a_maximized_scene_view_opens_a_rename_window() {
+    let mut h = harness_with_entities();
+    let alpha = h.core.selection.primary().unwrap();
+    let centre = h.panel(&Tab::Scene).center();
+    h.hover(centre);
+    h.key(Key::Space, Modifiers::SHIFT);
+    assert!(h.ui.maximized.is_some());
+    h.hover(centre);
+    h.key(Key::F2, Modifiers::NONE);
+    h.idle();
+    h.idle();
+    assert!(h.ui.hierarchy.rename_popup, "rename window");
+    assert!(h.find_containing("Enter renames").is_some());
+    h.key(Key::A, Modifiers::COMMAND);
+    h.type_text("Door");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(h.core.active_world().name(alpha), "Door");
+    assert!(h.ui.renaming.is_none() && !h.ui.hierarchy.rename_popup);
+    assert_eq!(h.core.selection.len(), 1, "nothing else happened");
+    // Escape cancels.
+    h.hover(centre);
+    h.key(Key::F2, Modifiers::NONE);
+    h.idle();
+    h.type_text("X");
+    h.key(Key::Escape, Modifiers::NONE);
+    h.idle();
+    assert_eq!(h.core.active_world().name(alpha), "Door");
+}
+
+/// F2 while the inspector has the keyboard renames in its name field.
+#[test]
+fn f2_in_the_inspector_focuses_its_name_field() {
+    let mut h = harness_with_entities();
+    let alpha = h.core.selection.primary().unwrap();
+    let spot = empty_spot(&h, &Tab::Inspector);
+    h.click(spot);
+    h.key(Key::F2, Modifiers::NONE);
+    h.idle();
+    assert!(h.ui.renaming.is_none(), "not the hierarchy");
+    assert!(
+        h.ctx.memory(|m| m.focused()).is_some(),
+        "name field focused"
+    );
+    h.type_text("Lamp");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(h.core.active_world().name(alpha), "Lamp");
+}
+
+/// The scale link: clicked on, typing one scale axis scales all three in
+/// proportion; off, only that axis changes unless Ctrl is held.
+#[test]
+fn the_scale_link_scales_every_axis_in_proportion() {
+    use ember_runtime::core::Transform;
+    use ember_runtime::core::glam::Vec3;
+    let mut h = harness_with_entities();
+    let alpha = h.core.selection.primary().unwrap();
+    h.core
+        .edit("scale", |w, _| {
+            let mut t = w.get::<Transform>(alpha).map(|t| *t).unwrap_or_default();
+            t.scale = Vec3::new(1.0, 2.0, 4.0);
+            w.insert(alpha, t)
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    let scale = |h: &Harness| h.core.active_world().get::<Transform>(alpha).unwrap().scale;
+    // The link icon (unlinked) sits in front of the scale fields.
+    let link = h
+        .find_in(super::icons::LINK_BREAK, inspector)
+        .expect("the scale link toggle");
+    h.click(link.center());
+    h.idle();
+    assert!(h.ui.prefs.scale_linked, "linked");
+    assert!(h.find_in(super::icons::LINK, inspector).is_some());
+    let row = h.find_in("Scale", inspector).expect("scale row");
+    let x_field = Pos2::new(inspector.max.x - 150.0, row.center().y);
+    h.click(x_field);
+    h.idle();
+    h.key(Key::A, Modifiers::COMMAND);
+    h.type_text("3");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert!(
+        scale(&h).abs_diff_eq(Vec3::new(3.0, 6.0, 12.0), 1e-4),
+        "{}",
+        scale(&h)
+    );
+    // The undo step says what changed.
+    let name = h.core.active_world().name(alpha);
+    assert_eq!(
+        h.core.history.undo_label(),
+        Some(format!("Set {name} › Transform › Scale").as_str())
+    );
+    // Unlinked: one axis only.
+    h.click(h.find_in(super::icons::LINK, inspector).unwrap().center());
+    h.idle();
+    assert!(!h.ui.prefs.scale_linked);
+    h.click(x_field);
+    h.idle();
+    h.key(Key::A, Modifiers::COMMAND);
+    h.type_text("1");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert!(
+        scale(&h).abs_diff_eq(Vec3::new(1.0, 6.0, 12.0), 1e-4),
+        "{}",
+        scale(&h)
     );
 }

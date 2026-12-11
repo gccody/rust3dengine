@@ -313,6 +313,7 @@ fn deleting_a_prefab_entity_in_an_instance_is_an_override() {
             &OverrideFilter {
                 key: Some("2".into()),
                 component: None,
+                field: None,
             },
         )
         .unwrap();
@@ -469,6 +470,7 @@ fn apply_and_revert_per_component() {
     let filter = OverrideFilter {
         key: Some("1".into()),
         component: Some(ComponentKind::MeshRenderer),
+        field: None,
     };
     let applied = cache.apply_to_prefab(&mut w, a, &filter).unwrap();
     assert_eq!(applied.applied, 1);
@@ -492,6 +494,7 @@ fn apply_and_revert_per_component() {
             &OverrideFilter {
                 key: None,
                 component: Some(ComponentKind::PointLight),
+                field: None,
             },
         )
         .unwrap();
@@ -506,6 +509,52 @@ fn apply_and_revert_per_component() {
     assert_eq!(w.name(a), "Lamp");
     cache.sync_instance(&mut w, a).unwrap();
     assert!(w.get::<PrefabInstance>(a).unwrap().overrides.is_empty());
+}
+
+#[test]
+fn apply_and_revert_one_field() {
+    let (assets, mut cache) = setup();
+    let path = write_lamp(&assets, &mut cache);
+    let mut w = World::new();
+    let a = cache.instantiate(&mut w, &path, None, None, true).unwrap();
+    let b = cache.instantiate(&mut w, &path, None, None, true).unwrap();
+    let bulb = member(&w, a, "2");
+    {
+        let mut l = w.get_mut::<PointLight>(bulb).unwrap();
+        l.range = 42.0;
+        l.intensity = 7.0;
+    }
+    cache.sync_instance(&mut w, a).unwrap();
+    let one = |field: &str| OverrideFilter {
+        key: Some("2".into()),
+        component: Some(ComponentKind::PointLight),
+        field: Some(field.into()),
+    };
+    // Apply the range only: the other instance gets it, the intensity
+    // stays an override of `a`.
+    let applied = cache.apply_to_prefab(&mut w, a, &one("range")).unwrap();
+    assert_eq!(applied.applied, 1);
+    assets.write(&applied.path, &applied.text);
+    cache.finish_apply(&mut w, a, &applied).unwrap();
+    let bulb_b = member(&w, b, "2");
+    assert_eq!(w.get::<PointLight>(bulb_b).unwrap().range, 42.0);
+    assert_ne!(w.get::<PointLight>(bulb_b).unwrap().intensity, 7.0);
+    cache.sync_instance(&mut w, a).unwrap();
+    let set = &inst_of(&w, a).overrides["2"].set["point_light"];
+    assert!(set.contains_key("intensity") && !set.contains_key("range"));
+    // Revert the intensity only.
+    let n = cache.revert(&mut w, a, &one("intensity")).unwrap();
+    assert_eq!(n, 1);
+    let bulb = member(&w, a, "2");
+    assert_eq!(
+        w.get::<PointLight>(bulb).unwrap().intensity,
+        w.get::<PointLight>(bulb_b).unwrap().intensity
+    );
+    assert_eq!(w.get::<PointLight>(bulb).unwrap().range, 42.0);
+    cache.sync_instance(&mut w, a).unwrap();
+    assert!(!inst_of(&w, a).overrides.contains_key("2"));
+    // A field that is not overridden changes nothing.
+    assert_eq!(cache.revert(&mut w, a, &one("color")).unwrap(), 0);
 }
 
 #[test]
@@ -935,6 +984,30 @@ fn unchanged_files_are_not_reported_as_changed() {
     assert!(cache.changed_paths().is_empty());
     assets.write(&lamp, &text.replace("Lamp", "Lantern"));
     assert_eq!(cache.changed_paths(), vec![lamp]);
+}
+
+/// A freshly placed instance whose values differ from the prefab only by
+/// float rounding (a scale of `0.6000001` after a reparent) has no
+/// overrides; a real change still is one.
+#[test]
+fn rounding_noise_is_not_an_override() {
+    let (assets, mut cache) = setup();
+    let lamp = write_lamp(&assets, &mut cache);
+    let mut w = World::new();
+    let a = cache.instantiate(&mut w, &lamp, None, None, true).unwrap();
+    let mut t = *w.get::<Transform>(a).unwrap();
+    t.scale *= 1.0 + 1e-7;
+    w.insert(a, t).unwrap();
+    cache.sync_instance(&mut w, a).unwrap();
+    assert!(
+        w.get::<PrefabInstance>(a).unwrap().overrides.is_empty(),
+        "{:?}",
+        w.get::<PrefabInstance>(a).unwrap().overrides
+    );
+    t.scale *= 1.5;
+    w.insert(a, t).unwrap();
+    cache.sync_instance(&mut w, a).unwrap();
+    assert!(!w.get::<PrefabInstance>(a).unwrap().overrides.is_empty());
 }
 
 mod regressions;

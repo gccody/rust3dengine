@@ -16,6 +16,7 @@ use crate::changes::{ChangeCursor, ChangeLog, Changes, ContentChanges, ContentCu
 use crate::compact::{CaptureError, Node};
 use crate::components::*;
 use crate::decal::Decal;
+use crate::editor_flags::EditorFlags;
 use crate::global_pass::GlobalPass;
 use crate::hierarchy::SiblingOrder;
 use crate::lighting::{AreaLight, IrradianceVolume};
@@ -412,6 +413,7 @@ define_components! {
     AreaLight => area_light: AreaLight,
     Vehicle => vehicle: Vehicle,
     VehicleWheel => vehicle_wheel: VehicleWheel,
+    EditorFlags => editor_flags: EditorFlags,
 }
 
 /// What [`World::instantiate_records`] does with entity references (parent

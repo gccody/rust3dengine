@@ -627,16 +627,18 @@ impl EditorCore {
         dpi: f32,
         camera: &CameraDesc,
     ) -> Vec<UiCommand> {
-        self.ui_preview_with(screen, dpi, camera).1
+        self.ui_preview_with(screen, dpi, camera, true).1
     }
 
     /// [`EditorCore::ui_preview_commands_with`] plus the layout it drew, so the GUI can
-    /// reuse it for handles and picking instead of laying the UI out again.
+    /// reuse it for handles and picking instead of laying the UI out again; without
+    /// `placeholders` empty texts stay empty (the scene view's View menu option).
     pub fn ui_preview_with(
         &self,
         screen: Vec2,
         dpi: f32,
         camera: &CameraDesc,
+        placeholders: bool,
     ) -> (ComputedLayout, Vec<UiCommand>) {
         let mut res = self.ui_resources.borrow_mut();
         ember_runtime::ui::preview(
@@ -646,7 +648,7 @@ impl EditorCore {
             screen.max(Vec2::ONE),
             dpi,
             camera,
-            true,
+            placeholders,
         )
     }
 
