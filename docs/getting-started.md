@@ -261,8 +261,10 @@ everything it can do.
 1. **Create → Game UI → Text.** This adds a `Canvas` with a `Text` inside
    it. Rename the text to `Score`. A new text is empty — the script below
    fills it — so the Scene view shows its name as a faint placeholder,
-   `‹Score›`, in the middle of the view. The placeholder is only drawn in
-   the editor; the game shows nothing until the script sets the text.
+   `‹Score›`, in the middle of the view (small, whatever the text's size).
+   The placeholder is only drawn in the editor; the game shows nothing until
+   the script sets the text. **View → Placeholders for empty texts** hides
+   them.
 2. Pin it to the top-left corner. In **UI Rect**, open **Anchors, pivot &
    rotation** and set **Anchor min** and **Anchor max** to `0`, `0` (the
    top-left of the screen) and **Pivot** to `0`, `0` (the text's own

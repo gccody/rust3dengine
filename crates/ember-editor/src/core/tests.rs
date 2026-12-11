@@ -967,6 +967,14 @@ fn every_ui_preset_builds_a_laid_out_element() {
         !game_texts.iter().any(|t| t.contains('\u{2039}')),
         "{game_texts:?}"
     );
+    // The View menu can switch the placeholders off in the scene view.
+    let camera = ember_runtime::render::game_camera(core.active_world());
+    let (_, hidden) = core.ui_preview_with(screen, 1.0, &camera, false);
+    assert!(
+        !hidden.iter().any(|c| matches!(c,
+            ember_runtime::hud::UiCommand::TextBox(t) if t.style.text().contains('\u{2039}'))),
+        "no placeholder with the option off"
+    );
     // ... and clicking that placeholder in the scene view selects the text.
     let layout = core.ui_layout(screen, 1.0);
     let r = layout.node(score).unwrap().rect;

@@ -38,6 +38,14 @@ pub fn contents(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 &mut ui.view.fade_game_ui,
                 "Fade game UI while editing 3D objects",
             );
+            m.add_enabled(
+                ui.view.game_ui,
+                egui::Checkbox::new(
+                    &mut ui.view.text_placeholders,
+                    "Placeholders for empty texts",
+                ),
+            )
+            .on_hover_text("Texts a script fills at run time show as a small faint ‹Name› while editing");
             m.checkbox(&mut ui.view.game_camera, "Game camera while playing");
             m.checkbox(&mut ui.view.follow_player, "Editor camera follows the player");
         });

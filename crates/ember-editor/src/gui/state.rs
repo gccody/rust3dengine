@@ -326,6 +326,9 @@ pub struct Prefs {
     /// The transform inspector's scale link: typing or dragging one scale
     /// axis scales all three in proportion.
     pub scale_linked: bool,
+    /// The folder File › Import browsed last: the next import starts there
+    /// (the project folder before the first one).
+    pub last_import_dir: Option<PathBuf>,
 }
 
 impl Default for Prefs {
@@ -356,6 +359,7 @@ impl Default for Prefs {
             layouts: BTreeMap::new(),
             collapsed_components: Default::default(),
             scale_linked: false,
+            last_import_dir: None,
         }
     }
 }
@@ -391,6 +395,13 @@ impl Prefs {
         });
         while self.collapsed_components.len() > 256 {
             self.collapsed_components.pop_last();
+        }
+        if self
+            .last_import_dir
+            .as_ref()
+            .is_some_and(|d| d.as_os_str().is_empty() || d.is_relative())
+        {
+            self.last_import_dir = None;
         }
     }
 
@@ -445,6 +456,9 @@ pub struct ViewOptions {
     /// Fade that preview while a 3D object (not a UI element) is selected, so the level
     /// shows through a full-screen menu.
     pub fade_game_ui: bool,
+    /// Empty game-UI texts show a small faint `‹Name›` placeholder in the
+    /// scene view, so texts a script fills stay visible and pickable.
+    pub text_placeholders: bool,
     /// Always draw the navmesh (it is also shown while a navigation component is
     /// selected).
     pub navmesh: bool,
@@ -469,6 +483,7 @@ impl Default for ViewOptions {
             debug_view: 0,
             game_ui: true,
             fade_game_ui: true,
+            text_placeholders: true,
             navmesh: false,
             dimensions: true,
             follow_player: false,

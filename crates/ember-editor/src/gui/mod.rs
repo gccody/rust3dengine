@@ -1339,8 +1339,12 @@ impl App {
                             self.ui.game_scale,
                         );
                         let view = Vec2::new(wanted.0 as f32, wanted.1 as f32);
-                        let (layout, mut cmds) =
-                            self.core.ui_preview_with(map.screen, map.dpi, &camera);
+                        let (layout, mut cmds) = self.core.ui_preview_with(
+                            map.screen,
+                            map.dpi,
+                            &camera,
+                            self.ui.view.text_placeholders,
+                        );
                         let alpha = ui_preview::preview_alpha(
                             &self.core.world,
                             self.core.selection.primary(),

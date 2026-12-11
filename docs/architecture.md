@@ -963,7 +963,9 @@ opens the system file dialog first when the desktop has one
 run time and no GTK, `zenity` when no portal answers, the platform dialogs on
 Windows and macOS; `EMBER_FILE_DIALOG=builtin|system` overrides the probe);
 the Import dialog's built-in browser stays next to it and is the only one on a
-bare X session. Models keep *import settings* next to them
+bare X session. Both start in the folder the last import browsed (the
+`last_import_dir` preference), or in the project folder
+(`import_dialog::start_dir`). Models keep *import settings* next to them
 (`<model>.import.ron`: scale, up axis, extracted materials and generated
 colliders, which every later placement applies to the instance; normals,
 tangents, optimisation and generated levels of detail, which every load

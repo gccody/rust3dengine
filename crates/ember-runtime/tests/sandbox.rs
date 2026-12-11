@@ -159,6 +159,43 @@ fn sandbox_plays_without_test_output() {
     );
 }
 
+/// The mixer demo's readout is a debug overlay: hidden while playing until
+/// H shows it, and H hides it again.
+#[test]
+fn the_mixer_readout_starts_hidden_and_h_toggles_it() {
+    use ember_runtime::core::input::Key;
+    use ember_runtime::hud::UiCommand;
+    let dir = sandbox_dir();
+    let manifest = ProjectManifest::load(&dir).unwrap();
+    let assets: Arc<dyn AssetSource> = Arc::new(FsAssetSource::new(&dir));
+    let mut sim = Simulation::from_scene_path(
+        &manifest.startup_scene,
+        assets,
+        Audio::silent(),
+        &manifest.simulation,
+    )
+    .unwrap();
+    sim.configure_audio(&manifest.audio);
+    sim.start();
+    let readout = |sim: &Simulation| {
+        sim.hud_commands()
+            .iter()
+            .any(|c| matches!(c, UiCommand::Text { text, .. } if text.starts_with("Mixer")))
+    };
+    sim.step_frames(20, 1.0 / 60.0);
+    assert!(!readout(&sim), "the readout is off by default");
+    let press = |sim: &mut Simulation| {
+        sim.state.input.press_key(Key::H);
+        sim.step_frames(1, 1.0 / 60.0);
+        sim.state.input.release_key(Key::H);
+        sim.step_frames(1, 1.0 / 60.0);
+    };
+    press(&mut sim);
+    assert!(readout(&sim), "H shows the readout");
+    press(&mut sim);
+    assert!(!readout(&sim), "H hides it again");
+}
+
 /// Type-checks every ```spark block of a Markdown file against the engine's
 /// API and returns how many there were. Blocks without a function are API
 /// listings and are wrapped in an `on_update` hook.

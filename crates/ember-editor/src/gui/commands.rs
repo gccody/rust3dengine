@@ -883,7 +883,11 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         // The system file dialog (when there is one) opens right away over the Import
         // dialog, whose built-in browser stays usable.
         Command::Import => {
-            let d = super::import_dialog::ImportDialog::new(Vec::new(), "");
+            let mut d = super::import_dialog::ImportDialog::new(Vec::new(), "");
+            d.browse(super::import_dialog::start_dir(
+                ui.prefs.last_import_dir.as_deref(),
+                &core.project_dir,
+            ));
             ui.native_dialogs
                 .request(super::native_dialog::PickKind::Files, &d.browse_dir);
             ui.dialog = Some(Dialog::Import(Box::new(d)))
