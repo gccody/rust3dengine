@@ -389,3 +389,52 @@ fn new_script_from_a_folders_context_menu_lands_in_that_folder() {
         "the browser shows it"
     );
 }
+
+#[test]
+fn an_unset_entity_field_the_script_uses_says_so_in_the_inspector() {
+    let mut h = Harness::new();
+    let src = "export var target: entity\nexport var spare: entity\nfn on_update(dt: float) {\n    target.send(1)\n}\n";
+    h.core
+        .write_script("scripts/sender.spk", src, false)
+        .unwrap();
+    let id = h.core.create_entity("Sender", None, None).unwrap();
+    h.core
+        .edit("script", |w, _| {
+            w.insert(id, ember_runtime::core::Script::new("scripts/sender.spk"))
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+    assert_eq!(
+        h.core.script_used_entity_exports("scripts/sender.spk"),
+        ["target".to_string()].into_iter().collect()
+    );
+    h.core.selection.set(Some(id));
+    h.ui.focus_tab(Tab::Inspector);
+    h.idle();
+    h.idle();
+    assert!(
+        h.find_containing("`target` is not set").is_some(),
+        "the used field warns"
+    );
+    assert!(
+        h.find_containing("`spare` is not set").is_none(),
+        "an unused one does not"
+    );
+    // Assigned: the note goes away.
+    let other = h.core.create_entity("Target", None, None).unwrap();
+    h.core
+        .edit("assign", |w, _| {
+            let mut s: ember_runtime::core::Script =
+                (*w.get::<ember_runtime::core::Script>(id).unwrap()).clone();
+            s.fields.insert(
+                "target".into(),
+                ember_runtime::core::FieldValue::Entity(other),
+            );
+            w.insert(id, s)
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+    h.idle();
+    h.idle();
+    assert!(h.find_containing("`target` is not set").is_none());
+}

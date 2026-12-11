@@ -1664,6 +1664,22 @@ fn animator_ui(
     c
 }
 
+/// The yellow "not set" line under an entity field the script uses while
+/// no entity is assigned to it.
+fn unset_entity_note(u: &mut Ui, name: &str) {
+    u.label(
+        RichText::new(format!(
+            "{}  `{name}` is not set: the script uses it. Pick an entity (or drag one here from the hierarchy).",
+            icons::WARNING
+        ))
+        .small()
+        .color(PALETTE.warning),
+    )
+    .on_hover_text(format!(
+        "Until an entity is assigned, `{name}.send(...)` reaches no one and reading `{name}.position` stops the hook with an error."
+    ));
+}
+
 fn joint_ui(u: &mut Ui, id: EntityId, j: &mut Joint, ctx: &mut FieldCtx<'_>) -> bool {
     use ember_runtime::core::{JointKind, JointMotor};
     let mut c = false;
@@ -2150,14 +2166,25 @@ fn script_ui(
         })
         .color(PALETTE.text_dim),
     );
+    // Entity fields the code uses: unset, they are a bug waiting to
+    // happen (`target.send(...)` reaches no one), so they say so.
+    let used_entities = core.script_used_entity_exports(&script.path);
+    let unset_note = |u: &mut Ui, name: &str, v: &Value| {
+        if matches!(v, Value::Entity(e) if *e == spark::INVALID_ENTITY)
+            && used_entities.contains(name)
+        {
+            unset_entity_note(u, name);
+        }
+    };
     for e in &exports {
         if let Some(play) = &core.play {
             let Some(mut v) = play.sim.state.script_export(id, &e.name) else {
                 continue;
             };
             if value_edit(u, id, &e.name, &e.ty, &mut v, ctx) {
-                live.push((e.name.clone(), v));
+                live.push((e.name.clone(), v.clone()));
             }
+            unset_note(u, &e.name, &v);
             continue;
         }
         let mut v = script
@@ -2190,6 +2217,7 @@ fn script_ui(
                 c = true;
             }
         });
+        unset_note(u, &e.name, &v);
     }
     let before = script.fields.len();
     script

@@ -112,6 +112,11 @@ pub enum PauseReason {
     /// The call raised a runtime error (with [`Debugger::set_pause_on_error`]
     /// enabled). Resuming fails the call with this error.
     Error(RuntimeError),
+    /// The call did something that has no effect and is almost certainly a
+    /// mistake ([`crate::vm::UNSET_TARGET_WARNING`]: a `send` to an entity
+    /// that is not set), with [`Debugger::set_pause_on_error`] enabled. It
+    /// pauses right after that statement; resuming goes on normally.
+    Warning(RuntimeError),
 }
 
 impl fmt::Display for PauseReason {
@@ -121,6 +126,7 @@ impl fmt::Display for PauseReason {
             PauseReason::Step => f.write_str("step"),
             PauseReason::Requested => f.write_str("pause"),
             PauseReason::Error(e) => write!(f, "error: {}", e.message),
+            PauseReason::Warning(e) => write!(f, "warning: {}", e.message),
         }
     }
 }

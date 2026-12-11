@@ -438,6 +438,7 @@ impl ScriptRuntime {
             Some(PauseReason::Step) => ("step", None),
             Some(PauseReason::Requested) => ("pause", None),
             Some(PauseReason::Error(e)) => ("error", Some(e.message.clone())),
+            Some(PauseReason::Warning(e)) => ("warning", Some(e.message.clone())),
             None => ("pause", None),
         };
         let frames = instance

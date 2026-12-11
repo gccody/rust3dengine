@@ -143,7 +143,7 @@ writing each other's fields:
 
 | Call | Description |
 |------|-------------|
-| `target.send(value)` | Queue `value` for `target`'s `on_message`. Any value type except `unit`. |
+| `target.send(value)` | Queue `value` for `target`'s `on_message`. Any value type except `unit`. A `target` that is not set (an `export var` with no entity assigned, a variable never assigned) reaches no one: the console warns once per call and sending entity. |
 | `broadcast(value)` | Queue `value` for every script whose `on_message` accepts its type. |
 
 ```spark

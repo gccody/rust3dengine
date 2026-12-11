@@ -207,7 +207,11 @@ operators and builtins that only read; calls that could change the game and
 array or struct literals are not evaluated), click a frame of the call stack to look at
 its caller, and use **Copy stack** to paste the stack into a bug report.
 Tick **Pause on errors** to stop at a script's runtime error instead of
-only logging it; errors in the console link to their line.
+only logging it (it also stops right after a `target.send(...)` whose
+target is not set, which would otherwise only warn); errors in the console
+link to their line. An entity field (`export var target: entity`) that the
+script uses but that has no entity assigned shows a yellow "not set" note in
+the inspector.
 
 ## 5. Make the camera follow the player
 

@@ -316,9 +316,11 @@ fn message_hook(&self) -> Option<&str>;
 
 * Scripts get `target.send(value)` (a builtin method of `entity`) and
   `broadcast(value)` for any non-`unit` value. Each call deep-copies the
-  value and queues a `Message { sender, target, value }` on the `Vm`
+  value and queues a `Message { sender, target, value, site }` on the `Vm`
   (`sender` is the calling instance's `self`; `target` is
-  `MessageTarget::Entity(id)` or `MessageTarget::Broadcast`).
+  `MessageTarget::Entity(id)` or `MessageTarget::Broadcast`; `site` is the
+  `send` call's `SendSite { path, line, col }`, `None` for broadcasts, so
+  the host can report a message that reaches no one where it was sent).
 * A script may define the handler `fn on_message(msg: T)` or
   `fn on_message(msg: T, from: entity)` for **one** type `T` (checked at
   compile time; `Module::message_type()` reports it). Scripts share message
@@ -796,7 +798,11 @@ impl<C> HostRegistry<C> {
   (including budget and memory faults) pauses *before* the frames are
   unwound, with `PauseReason::Error(err)`, so the faulting frame's locals
   can be inspected. Resuming such a call (any `Resume`) returns the
-  `RuntimeError` exactly as an undebugged call would have.
+  `RuntimeError` exactly as an undebugged call would have. It also pauses
+  right *after* a `send` whose target is the null entity
+  (`INVALID_ENTITY`: an unset `entity` variable), with
+  `PauseReason::Warning(err)` (`err.message` is `UNSET_TARGET_WARNING`);
+  resuming such a pause continues the call normally.
 * **Budgets.** The instruction budget of a top-level call is kept across a
   pause: time spent paused is not charged, and a resumed call continues
   with what it had left.

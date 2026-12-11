@@ -751,6 +751,9 @@ impl Simulation {
                     let id = EntityId(raw);
                     if !self.state.is_alive(id) {
                         self.state.message_stats.dropped_dead += 1;
+                        if !id.is_valid() {
+                            crate::messages::warn_unset_target(&mut self.state, &msg);
+                        }
                         continue;
                     }
                     if !self.state.world.is_active(id) {

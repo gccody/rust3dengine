@@ -18,9 +18,10 @@ use crate::meter::Meter;
 use crate::rng::Rng;
 use crate::value::{Array, StructValue, Value};
 use crate::vm::{
-    self, MAX_PENDING_MESSAGES, Message, MessageTarget, OutputBuffer, call_host, concat, concat_n,
-    for_each, for_map, get_index, get_index_field, get_map, map_fault, map_has, map_lookup,
-    map_remove, new_array, new_map, new_struct, new_variant, put, set_index, set_index_field,
+    self, MAX_PENDING_MESSAGES, Message, MessageTarget, OutputBuffer, SendSite, call_host, concat,
+    concat_n, for_each, for_map, get_index, get_index_field, get_map, map_fault, map_has,
+    map_lookup, map_remove, new_array, new_map, new_struct, new_variant, put, set_index,
+    set_index_field,
 };
 use std::rc::Rc;
 
@@ -558,6 +559,11 @@ pub(super) fn exec<C>(s: &mut St<'_, C>, f: &Function, pc: usize) -> Step {
                 sender: s.self_entity,
                 target,
                 value: value.deep_clone(),
+                site: f.spans.get(pc).map(|sp| SendSite {
+                    path: f.path.clone(),
+                    line: sp.line,
+                    col: sp.col,
+                }),
             });
         }
         Instr::Broadcast { src } => {
@@ -572,6 +578,7 @@ pub(super) fn exec<C>(s: &mut St<'_, C>, f: &Function, pc: usize) -> Step {
                 sender: s.self_entity,
                 target: MessageTarget::Broadcast,
                 value: value.deep_clone(),
+                site: None,
             });
         }
         Instr::CheckSame { a, b } => {

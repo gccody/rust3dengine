@@ -124,6 +124,8 @@ struct CachedExports {
     hash: u64,
     deps: Vec<(String, u64)>,
     exports: Vec<spark::ExportInfo>,
+    /// Entity exports the script reads somewhere (computed on first ask).
+    used_entities: Option<std::collections::BTreeSet<String>>,
 }
 
 /// The editor model.
@@ -1503,9 +1505,55 @@ impl EditorCore {
                 hash,
                 deps,
                 exports: exports.clone(),
+                used_entities: None,
             },
         );
         exports
+    }
+
+    /// The `export var name: entity` fields of a script that its code uses
+    /// (reads or calls methods on anywhere besides the declaration). The
+    /// inspector marks such a field "not set" while no entity is assigned:
+    /// `target.send(...)` on it would reach no one. Cached with
+    /// [`EditorCore::script_exports`].
+    pub fn script_used_entity_exports(&self, path: &str) -> std::collections::BTreeSet<String> {
+        let exports = self.script_exports(path);
+        let entity: Vec<&str> = exports
+            .iter()
+            .filter(|e| e.ty == spark::Type::Entity)
+            .map(|e| e.name.as_str())
+            .collect();
+        if entity.is_empty() {
+            return Default::default();
+        }
+        if let Some(used) = self
+            .export_cache
+            .borrow()
+            .get(path)
+            .and_then(|c| c.used_entities.clone())
+        {
+            return used;
+        }
+        let Ok(source) = self.assets.read_string(path) else {
+            return Default::default();
+        };
+        let index = self.script_symbols(path, &source, &std::collections::HashMap::new());
+        let used: std::collections::BTreeSet<String> = entity
+            .into_iter()
+            .filter(|name| {
+                index.occurrences.iter().any(|o| {
+                    !o.declaration
+                        && o.key.kind == spark::symbols::SymbolKind::Global
+                        && o.key.name == *name
+                        && o.key.file == path
+                })
+            })
+            .map(str::to_string)
+            .collect();
+        if let Some(c) = self.export_cache.borrow_mut().get_mut(path) {
+            c.used_entities = Some(used.clone());
+        }
+        used
     }
 
     /// The project's named collision layers (bit `i` is the name at index

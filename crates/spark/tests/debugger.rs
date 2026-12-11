@@ -502,6 +502,7 @@ fn message_handlers_can_pause() {
         sender: 3,
         target: MessageTarget::Entity(7),
         value: Value::Int(41),
+        site: None,
     };
     assert_eq!(
         inst.deliver_message_debuggable(&mut vm, &msg, &mut ctx)

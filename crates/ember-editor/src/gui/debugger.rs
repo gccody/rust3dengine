@@ -81,6 +81,10 @@ pub fn pause_summary(p: &DebugPause) -> String {
             "Paused on error: {}",
             p.error.as_deref().unwrap_or("runtime error")
         ),
+        "warning" => format!(
+            "Paused on warning (Continue goes on): {}",
+            p.error.as_deref().unwrap_or("a statement had no effect")
+        ),
         _ => "Paused".to_string(),
     };
     format!("{why} · {} ({})", p.entity_name, p.entity)
@@ -272,6 +276,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 Some(p) => {
                     let color = if p.reason == "error" {
                         PALETTE.error
+                    } else if p.reason == "warning" {
+                        PALETTE.warning
                     } else {
                         EXEC_ARROW
                     };
@@ -323,7 +329,7 @@ fn toolbar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, ctx: &egui::Cont
         let mut on = core.debug_settings().pause_on_error;
         if u.checkbox(&mut on, "Pause on errors")
             .on_hover_text(
-                "Stop at a script's runtime error to inspect it (instead of only logging it)",
+                "Stop at a script's runtime error to inspect it (instead of only logging it), and right after a `send` to an entity that is not set",
             )
             .changed()
         {

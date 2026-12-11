@@ -150,6 +150,9 @@ pub struct GameState {
     pub(crate) message_stats: MessageStats,
     /// `(script path, message type)` pairs already warned about.
     pub(crate) message_warned: BTreeSet<(String, String)>,
+    /// `send` calls (script, line, column, sending entity) already warned
+    /// about for a target that is not set or was destroyed.
+    pub(crate) send_warned: BTreeSet<(String, u32, u32, u64)>,
     /// The queue overflowed since the last delivery (warned once).
     pub(crate) message_queue_overflowed: bool,
     /// Parameter declarations of the custom shaders scripts set parameters of.
@@ -227,6 +230,7 @@ impl GameState {
             messages: VecDeque::new(),
             message_stats: MessageStats::default(),
             message_warned: BTreeSet::new(),
+            send_warned: BTreeSet::new(),
             message_queue_overflowed: false,
             shader_infos: crate::material_shaders::InfoCache::default(),
         }

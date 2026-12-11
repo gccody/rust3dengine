@@ -207,6 +207,40 @@ fn on_update(dt: float) {
 }
 
 #[test]
+fn sends_to_an_unset_entity_are_warned_once_per_call_and_sender() {
+    // `target` is an export nobody assigned in the inspector.
+    let sender = "\
+export var target: entity
+fn on_update(dt: float) {
+    target.send(1)
+}";
+    let scene = scene(&[("A", "s.spk"), ("B", "s.spk"), ("Target", "t.spk")]);
+    let mut s = sim_with(
+        &scene,
+        assets(&[
+            ("s.spk", sender),
+            ("t.spk", "fn on_message(n: int) { print(\"got\") }"),
+        ]),
+    );
+    s.step_frames(5, DT);
+    let warnings = log_lines(&s, LogLevel::Warn);
+    let unset: Vec<&String> = warnings.iter().filter(|l| l.contains("not set")).collect();
+    assert_eq!(
+        unset.len(),
+        2,
+        "one per sender, not per frame: {warnings:?}"
+    );
+    assert!(
+        unset[0].contains("s.spk:3:5"),
+        "names the call: {}",
+        unset[0]
+    );
+    assert!(unset.iter().any(|l| l.contains("(A)")));
+    assert!(unset.iter().any(|l| l.contains("(B)")));
+    assert!(log_lines(&s, LogLevel::Error).is_empty());
+}
+
+#[test]
 fn messages_to_inactive_entities_are_dropped() {
     // A pooled (inactive) entity gets neither direct messages nor
     // broadcasts, and nothing is replayed when it is reactivated.

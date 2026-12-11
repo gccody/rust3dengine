@@ -269,6 +269,35 @@ fn on_update(dt: float) {
 }
 
 #[test]
+fn pause_on_error_stops_after_a_send_to_an_unset_entity_and_continue_goes_on() {
+    let src = "export var target: entity
+export var after: int = 0
+fn on_update(dt: float) {
+    target.send(1)
+    after += 1
+}
+";
+    let (sc, ids) = scene(1, "e.spk");
+    let mut s = sim(&sc, &[("e.spk", src)]);
+    s.set_pause_on_error(true);
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    let p = s.debug_pause().unwrap();
+    assert_eq!(p.reason, "warning");
+    assert!(p.error.as_deref().unwrap().contains("not set"), "{p:?}");
+    assert_eq!(p.frames[0].line, 4);
+    // Continue runs the rest of the hook.
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, ids[0], "after"), 1);
+    assert!(errors(&s).is_empty());
+    // Without the option the game only warns.
+    s.set_pause_on_error(false);
+    s.frame(DT);
+    assert!(!s.is_debug_paused());
+    assert_eq!(int(&s, ids[0], "after"), 2);
+}
+
+#[test]
 fn hot_reload_waits_for_the_paused_frame() {
     let (sc, ids) = scene(1, "c.spk");
     let mut s = sim(&sc, &[("c.spk", COUNTER)]);

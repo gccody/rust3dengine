@@ -543,7 +543,7 @@ impl EditorCore {
                 .map(|f| format!("{}:{}:{}", f.path, f.line, f.col))
                 .unwrap_or_default();
             let msg = match &p.error {
-                Some(e) => format!("paused on error at {at}: {e}"),
+                Some(e) => format!("paused on {} at {at}: {e}", p.reason),
                 None => format!(
                     "paused ({}) at {at} in entity {} ({})",
                     p.reason, p.entity, p.entity_name

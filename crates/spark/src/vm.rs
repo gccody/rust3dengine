@@ -48,7 +48,26 @@ pub struct Message {
     /// The message value (a deep copy: it shares no mutable state with the
     /// sender).
     pub value: Value,
+    /// The `send` call that queued it (`None` for broadcasts): a message
+    /// that reaches no one because its target is not set or was destroyed
+    /// is reported at this place.
+    pub site: Option<SendSite>,
 }
+
+/// Where a `target.send(value)` call is in the source.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SendSite {
+    /// Script path of the function that sent it.
+    pub path: Rc<str>,
+    /// 1-based line.
+    pub line: u32,
+    /// 1-based column.
+    pub col: u32,
+}
+
+/// The warning for a `send` whose target is not set (see
+/// [`PauseReason::Warning`]): the message reaches no one.
+pub const UNSET_TARGET_WARNING: &str = "`send` to an entity that is not set: the message reaches no one (an `export var` with no entity assigned in the inspector, a variable that was never assigned, or a `world.find` that found nothing)";
 
 /// Limits applied to every top-level call into the VM.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2236,11 +2255,42 @@ impl Vm {
                             "message queue full ({MAX_PENDING_MESSAGES} messages are waiting to be delivered)"
                         ));
                     }
+                    let span = f.spans.get(pc - 1).copied();
+                    let unset = target == MessageTarget::Entity(crate::INVALID_ENTITY);
                     outbox.push(Message {
                         sender: self_entity,
                         target,
                         value: value.deep_clone(),
+                        site: span.map(|s| SendSite {
+                            path: f.path.clone(),
+                            line: s.line,
+                            col: s.col,
+                        }),
                     });
+                    // "Pause on errors" stops here too: the call would
+                    // silently do nothing. Continuing goes on after it.
+                    if unset && pause_on_error {
+                        meter.fuel = budget;
+                        let err = build_error(
+                            module,
+                            frames,
+                            cur,
+                            pc - 1,
+                            UNSET_TARGET_WARNING.to_string(),
+                        );
+                        return Ok(Exit::Pause(Box::new(PausePoint {
+                            pos: Pos {
+                                cur,
+                                pc,
+                                base,
+                                critical,
+                                line: span.map_or(0, |s| s.line),
+                            },
+                            deferred: deferred.take(),
+                            at: pc - 1,
+                            reason: PauseReason::Warning(err),
+                        })));
+                    }
                 }
                 Instr::Broadcast { src } => {
                     let value = &reg!(src);
@@ -2254,6 +2304,7 @@ impl Vm {
                         sender: self_entity,
                         target: MessageTarget::Broadcast,
                         value: value.deep_clone(),
+                        site: None,
                     });
                 }
 

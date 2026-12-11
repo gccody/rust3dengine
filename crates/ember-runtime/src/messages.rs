@@ -26,6 +26,14 @@
 //! react to a minute-old "hit" — so a script that needs to reach a pooled
 //! entity reactivates it first (the hierarchy change is applied before
 //! delivery).
+//!
+//! A message to an entity that is *not set* (an `export var target: entity`
+//! nobody assigned in the inspector, a variable never assigned) reaches no
+//! one and is always a mistake, so it is reported once per `send` call and
+//! sending entity, as a warning at the call ([`spark::Message::site`]).
+//! (A target destroyed since is normal gameplay — the enemy died this
+//! frame — and stays silent.) With the debugger's "Pause on errors"
+//! a `send` to an unset entity pauses right after the call.
 
 use serde::Serialize;
 use spark::{Delivery, HostRegistry, Message, MessageTarget};
@@ -70,6 +78,35 @@ pub struct MessageStats {
 pub(crate) fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     r.enable_messages(MESSAGE_HOOK)
         .map_err(|e| format!("{MESSAGE_HOOK}: {e}"))
+}
+
+/// Most distinct `send` calls warned about in one game (each is listed
+/// once; beyond this they are only counted).
+const MAX_SEND_WARNINGS: usize = 256;
+
+/// Warns (once per `send` call and sending entity) about a message whose
+/// target entity is not set.
+pub(crate) fn warn_unset_target(state: &mut GameState, msg: &Message) {
+    let Some(site) = &msg.site else {
+        return;
+    };
+    if state.send_warned.len() >= MAX_SEND_WARNINGS {
+        return;
+    }
+    let key = (site.path.to_string(), site.line, site.col, msg.sender);
+    if !state.send_warned.insert(key) {
+        return;
+    }
+    let why = spark::UNSET_TARGET_WARNING;
+    let sender = EntityId(msg.sender);
+    let name = state.world.name(sender);
+    state.log.warn(
+        site.path.to_string(),
+        format!(
+            "entity {sender} ({name}): {}:{}:{}: {why}",
+            site.path, site.line, site.col
+        ),
+    );
 }
 
 impl ScriptRuntime {
@@ -123,6 +160,9 @@ impl ScriptRuntime {
                     let id = EntityId(raw);
                     if !state.is_alive(id) {
                         state.message_stats.dropped_dead += 1;
+                        if !id.is_valid() {
+                            warn_unset_target(state, &msg);
+                        }
                         continue;
                     }
                     if !state.world.is_active(id) {

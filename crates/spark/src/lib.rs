@@ -110,7 +110,8 @@ pub use value::{
 };
 pub use vm::{
     DEFAULT_MESSAGE_LIMIT, JitMode, MAX_BUFFERED_OUTPUT, MAX_PENDING_MESSAGES, Message,
-    MessageTarget, RuntimeError, TRACE_INNER_FRAMES, TRACE_OUTER_FRAMES, TraceFrame, Vm, VmConfig,
+    MessageTarget, RuntimeError, SendSite, TRACE_INNER_FRAMES, TRACE_OUTER_FRAMES, TraceFrame,
+    UNSET_TARGET_WARNING, Vm, VmConfig,
 };
 
 /// Maximum number of diagnostics reported by a single compilation.
