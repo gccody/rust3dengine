@@ -1,4 +1,4 @@
-//! Look-development data: the spot light component, per-material texture transforms and
+//! Look-development data: the spot light component, light profiles and cookies, per-material texture transforms and
 //! samplers, fog, color grading and eye adaptation settings, and `.material.ron` assets.
 //!
 //! These types mirror the renderer's settings but live here because scenes, prefabs and
@@ -91,6 +91,73 @@ impl Default for SpotLight {
             cast_shadows: true,
             use_temperature: false,
             temperature: DEFAULT_TEMPERATURE,
+        }
+    }
+}
+
+/// An IES photometric profile shaping the point or spot light on the same entity, the
+/// way a real luminaire spreads its light (a downlight's cone, a wall washer's fan). The
+/// light's intensity stays its peak: the profile only shapes it. Points aim the profile's
+/// nadir (0°) along the entity's local −Y, spots along their axis; the entity's rotation
+/// turns asymmetric profiles.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LightProfile {
+    /// The `.ies` file (project path); empty for none.
+    pub ies: String,
+}
+
+impl LightProfile {
+    /// The profile file, normalised; `None` when empty or invalid.
+    #[must_use]
+    pub fn file(&self) -> Option<String> {
+        (!self.ies.trim().is_empty())
+            .then(|| normalize_path(&self.ies).ok())
+            .flatten()
+    }
+}
+
+/// Default world size of a directional light's cookie, in metres.
+pub const DEFAULT_COOKIE_SIZE: f32 = 10.0;
+
+/// An image projected by the spot light on the same entity (a gobo: a window frame,
+/// leaves) or tiled under the directional light on it (cloud shadows). Colours tint the
+/// light; alpha masks it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LightCookie {
+    /// The image (project path, PNG or JPEG); empty for none.
+    pub texture: String,
+    /// Directional lights: world size of one repeat of the image, in metres. Moving the
+    /// light's entity scrolls it (drifting clouds).
+    pub size: f32,
+}
+
+impl Default for LightCookie {
+    fn default() -> Self {
+        Self {
+            texture: String::new(),
+            size: DEFAULT_COOKIE_SIZE,
+        }
+    }
+}
+
+impl LightCookie {
+    /// The image file, normalised; `None` when empty or invalid.
+    #[must_use]
+    pub fn file(&self) -> Option<String> {
+        (!self.texture.trim().is_empty())
+            .then(|| normalize_path(&self.texture).ok())
+            .flatten()
+    }
+
+    /// [`Self::size`] made usable (finite, 0.01–100 000 m).
+    #[must_use]
+    pub fn size_clamped(&self) -> f32 {
+        if self.size.is_finite() {
+            self.size.clamp(0.01, 100_000.0)
+        } else {
+            DEFAULT_COOKIE_SIZE
         }
     }
 }
@@ -762,6 +829,33 @@ pub fn material_to_ron(material: &Material) -> Result<String, MaterialAssetError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_profiles_and_cookies_name_valid_files() {
+        assert_eq!(LightProfile::default().file(), None);
+        let p = LightProfile {
+            ies: "lights/./down.ies".into(),
+        };
+        assert_eq!(p.file().as_deref(), Some("lights/down.ies"));
+        assert_eq!(
+            LightProfile {
+                ies: "../x.ies".into()
+            }
+            .file(),
+            None
+        );
+        let mut c = LightCookie::default();
+        assert_eq!((c.file(), c.size_clamped()), (None, DEFAULT_COOKIE_SIZE));
+        c.texture = "gobo.png".into();
+        c.size = f32::NAN;
+        assert_eq!(c.file().as_deref(), Some("gobo.png"));
+        assert_eq!(c.size_clamped(), DEFAULT_COOKIE_SIZE);
+        c.size = -3.0;
+        assert_eq!(c.size_clamped(), 0.01);
+        // Old scenes without the components' fields still load.
+        let c: LightCookie = ron::from_str("(texture: \"a.png\")").unwrap();
+        assert_eq!(c.size, DEFAULT_COOKIE_SIZE);
+    }
 
     #[test]
     fn sky_gradient_follows_godots_curves() {

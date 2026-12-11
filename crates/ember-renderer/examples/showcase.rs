@@ -220,6 +220,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             intensity: 8.0,
             range: 6.0,
             cast_shadows: lookdev,
+            ..Default::default()
         },
         PointLightDesc {
             position: Vec3::new(-4.5, 0.6, 2.5),
@@ -227,6 +228,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             intensity: 3.0,
             range: 4.0,
             cast_shadows: false,
+            ..Default::default()
         },
     ];
 
@@ -278,6 +280,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             inner_angle: 18f32.to_radians(),
             outer_angle: 28f32.to_radians(),
             cast_shadows: true,
+            ..Default::default()
         },
         SpotLightDesc {
             position: Vec3::new(2.5, 3.0, 2.0),
@@ -288,6 +291,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             inner_angle: 10f32.to_radians(),
             outer_angle: 20f32.to_radians(),
             cast_shadows: true,
+            ..Default::default()
         },
     ];
     let fill = [DirectionalLightDesc {
@@ -295,6 +299,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         color: Vec3::new(0.4, 0.5, 1.0),
         intensity: 0.4,
         cast_shadows: false,
+        ..Default::default()
     }];
     if lookdev {
         settings.fog.enabled = true;
@@ -335,6 +340,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             color: Vec3::new(1.0, 0.95, 0.88),
             intensity: 3.5,
             cast_shadows: true,
+            ..Default::default()
         }),
         point_lights: &point_lights,
         draws: &draws,

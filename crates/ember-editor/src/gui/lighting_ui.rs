@@ -48,6 +48,18 @@ pub fn component_info(
             "Rendering",
             "Soft light from a rectangle or disc (windows, light panels, screens). Faces the entity's -Z.",
         )),
+        "light_profile" => Some((
+            "IES Light Profile",
+            icons::LIGHTBULB,
+            "Rendering",
+            "Shapes the point or spot light on this object like a real lamp, from a manufacturer's .ies file (downlights, wall washers, sconces).",
+        )),
+        "light_cookie" => Some((
+            "Light Cookie",
+            icons::FLASHLIGHT,
+            "Rendering",
+            "An image the spot light on this object projects (window frames, leaves, a logo), or that the sun tiles over the world (cloud shadows).",
+        )),
         _ => None,
     }
 }
@@ -515,6 +527,134 @@ pub fn irradiance_volume_ui(
 }
 
 /// The area light section. Returns whether it changed.
+/// Which light on the entity a profile or cookie applies to, or why none does:
+/// `(applies, note)`.
+pub fn light_texture_target(world: &World, id: EntityId, cookie: bool) -> (bool, &'static str) {
+    let point = world.get::<ember_runtime::core::PointLight>(id).is_some();
+    let spot = world.get::<ember_runtime::core::SpotLight>(id).is_some();
+    let sun = world
+        .get::<ember_runtime::core::DirectionalLight>(id)
+        .is_some();
+    match (cookie, point, spot, sun) {
+        (false, _, true, _) => (
+            true,
+            "Shapes the spot light inside its cone; the light's intensity is the profile's peak.",
+        ),
+        (false, true, _, _) => (
+            true,
+            "Shapes the point light: the profile's 0° (nadir) points along the object's -Y (down at no rotation); rotate the object to aim it.",
+        ),
+        (false, ..) => (false, "Needs a Point Light or Spot Light on this object."),
+        (true, _, true, _) => (
+            true,
+            "Projected through the spot light's cone: the image fills the square around the outer angle; turn the object around its axis to turn the image.",
+        ),
+        (true, _, _, true) => (
+            true,
+            "Tiled over the world along the sun's direction, one image per Size; move the object to slide it (animate the position for drifting clouds).",
+        ),
+        (true, true, ..) => (
+            false,
+            "Point lights take no cookie: use a Spot Light (or an IES profile to shape the point light).",
+        ),
+        (true, ..) => (
+            false,
+            "Needs a Spot Light or Directional Light on this object.",
+        ),
+    }
+}
+
+/// The IES profile section. Returns whether the component changed.
+pub fn light_profile_ui(
+    u: &mut Ui,
+    world: &World,
+    id: EntityId,
+    json: &mut Json,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
+    let Ok(mut p) = serde_json::from_value::<ember_runtime::core::LightProfile>(json.clone())
+    else {
+        return reflect::edit_object(u, "light_profile", json, ctx);
+    };
+    let mut file = p.file();
+    let c = row_with_tip(
+        u,
+        "Profile",
+        Some(
+            "An IES LM-63 photometric file (.ies), as lighting manufacturers publish them. Drop one here from the Assets panel.",
+        ),
+        |u| reflect::asset_field(u, ("light_profile", id.0), &mut file, &[".ies"], ctx),
+    );
+    let (applies, note) = light_texture_target(world, id, false);
+    if applies {
+        widgets::hint(u, note);
+    } else {
+        u.label(RichText::new(format!("{}  {note}", icons::WARNING)).color(PALETTE.warning));
+    }
+    if c {
+        p.ies = file.unwrap_or_default();
+        if let Ok(v) = serde_json::to_value(&p) {
+            *json = v;
+        }
+    }
+    c
+}
+
+/// The light cookie section. Returns whether the component changed.
+pub fn light_cookie_ui(
+    u: &mut Ui,
+    world: &World,
+    id: EntityId,
+    json: &mut Json,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
+    let Ok(mut cookie) = serde_json::from_value::<ember_runtime::core::LightCookie>(json.clone())
+    else {
+        return reflect::edit_object(u, "light_cookie", json, ctx);
+    };
+    let mut file = cookie.file();
+    let mut c = row_with_tip(
+        u,
+        "Image",
+        Some(
+            "A PNG or JPEG: white lets the light through, black blocks it, colours tint it (stained glass) and transparent pixels block it.",
+        ),
+        |u| {
+            reflect::asset_field(
+                u,
+                ("light_cookie", id.0),
+                &mut file,
+                &[".png", ".jpg", ".jpeg"],
+                ctx,
+            )
+        },
+    );
+    let sun = world
+        .get::<ember_runtime::core::DirectionalLight>(id)
+        .is_some();
+    if sun {
+        c |= row_with_tip(
+            u,
+            "Size",
+            Some("World size of one repeat of the image, in metres."),
+            |u| widgets::drag_f32(u, &mut cookie.size, 0.1, 0.01..=100_000.0).changed(),
+        );
+    }
+    let (applies, note) = light_texture_target(world, id, true);
+    if applies {
+        widgets::hint(u, note);
+    } else {
+        u.label(RichText::new(format!("{}  {note}", icons::WARNING)).color(PALETTE.warning));
+    }
+    if c {
+        cookie.texture = file.unwrap_or_default();
+        if let Ok(v) = serde_json::to_value(&cookie) {
+            *json = v;
+        }
+    }
+    c
+}
+
 pub fn area_light_ui(u: &mut Ui, id: EntityId, json: &mut Json, ctx: &mut FieldCtx<'_>) -> bool {
     let Ok(mut l) = serde_json::from_value::<AreaLight>(json.clone()) else {
         return reflect::edit_object(u, "area_light", json, ctx);
@@ -596,12 +736,41 @@ mod tests {
 
     #[test]
     fn components_have_inspector_info() {
-        for kind in ["irradiance_volume", "area_light"] {
+        for kind in [
+            "irradiance_volume",
+            "area_light",
+            "light_profile",
+            "light_cookie",
+        ] {
             let (title, _, category, description) = component_info(kind).unwrap();
             assert!(!title.is_empty() && !description.is_empty());
             assert_eq!(category, "Rendering");
         }
         assert!(component_info("point_light").is_none());
+    }
+
+    #[test]
+    fn profiles_and_cookies_say_which_light_they_shape() {
+        use ember_runtime::core::lookdev::SpotLight;
+        use ember_runtime::core::{DirectionalLight, PointLight};
+        let mut w = World::new();
+        let bare = w.spawn_named("Bare");
+        let point = w.spawn_named("Point");
+        w.insert(point, PointLight::default()).unwrap();
+        let spot = w.spawn_named("Spot");
+        w.insert(spot, SpotLight::default()).unwrap();
+        let sun = w.spawn_named("Sun");
+        w.insert(sun, DirectionalLight::default()).unwrap();
+        // Profiles: point and spot lights.
+        assert!(light_texture_target(&w, point, false).0);
+        assert!(light_texture_target(&w, spot, false).0);
+        assert!(!light_texture_target(&w, sun, false).0);
+        assert!(!light_texture_target(&w, bare, false).0);
+        // Cookies: spot and directional lights; a point light is told to use a spot.
+        assert!(light_texture_target(&w, spot, true).0);
+        assert!(light_texture_target(&w, sun, true).0);
+        let (ok, note) = light_texture_target(&w, point, true);
+        assert!(!ok && note.contains("Spot Light"));
     }
 
     #[test]

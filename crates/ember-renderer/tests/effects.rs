@@ -36,6 +36,7 @@ fn sun(direction: Vec3, intensity: f32) -> DirectionalLightDesc {
         color: Vec3::ONE,
         intensity,
         cast_shadows: false,
+        ..Default::default()
     }
 }
 
@@ -1160,6 +1161,7 @@ fn lit_particles_take_the_scene_light() {
         intensity: 20.0,
         range: 5.0,
         cast_shadows: false,
+        ..Default::default()
     }];
     let batches = [ParticleBatch {
         count: 1,
@@ -1188,6 +1190,7 @@ fn lit_particles_take_the_scene_light() {
             intensity: 40.0,
             range: 8.0,
             cast_shadows: true,
+            ..Default::default()
         }];
         let at = if blocked {
             Vec3::X * 1.4

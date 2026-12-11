@@ -1401,6 +1401,8 @@ pub struct SceneRenderer {
     /// Baked irradiance volumes and area lights (see
     /// [`crate::render_lighting::LightingCache`]).
     lighting: crate::render_lighting::LightingCache,
+    /// IES profiles and cookies of the lights.
+    light_textures: crate::light_textures::LightTextureCache,
     /// The irradiance bake in progress (see [`Self::step_irradiance_bake`]).
     baker: crate::render_lighting::IrradianceBaker,
     /// Resolved draws of static mesh renderers by entity (see [`CachedDraws`]).
@@ -1768,6 +1770,7 @@ impl SceneRenderer {
             shaders: crate::material_shaders::ShaderCache::default(),
             time: 0.0,
             lighting: crate::render_lighting::LightingCache::default(),
+            light_textures: crate::light_textures::LightTextureCache::default(),
             baker: crate::render_lighting::IrradianceBaker::default(),
             draw_cache: IdMap::default(),
             draw_epoch: 0,
@@ -2753,13 +2756,27 @@ impl SceneRenderer {
             .environment
             .physical_sky
             .filter(|_| settings.environment.hdri.is_none());
+        let wanted = crate::light_textures::wanted(world, &|id| !inactive.contains(&id));
+        self.light_textures
+            .update(ctx, &mut self.renderer, assets, &wanted);
+        self.errors.extend(self.light_textures.take_errors());
         for (i, (id, l)) in suns.iter().enumerate() {
-            let rot = drawn(*id).to_transform().rotation;
+            let g = drawn(*id).to_transform();
+            let rot = g.rotation;
             let mut desc = DirectionalLightDesc {
                 direction: rot * Vec3::NEG_Z,
                 color: light_color(l.color, l.use_temperature, l.temperature),
                 intensity: l.intensity,
                 cast_shadows: l.cast_shadows && i == primary,
+                cookie: self
+                    .light_textures
+                    .cookie_of(world, *id)
+                    .map(|(texture, size)| ember_renderer::SunCookie {
+                        texture,
+                        size,
+                        origin: g.translation,
+                        rotation: rot,
+                    }),
             };
             if i == primary
                 && let Some(sky) = &atmosphere
@@ -2778,12 +2795,15 @@ impl SceneRenderer {
         }
 
         for (id, l) in scene.point_lights {
+            let g = drawn(id).to_transform();
             self.point_lights.push(PointLightDesc {
-                position: drawn(id).translation(),
+                position: g.translation,
                 color: light_color(l.color, l.use_temperature, l.temperature),
                 intensity: l.intensity,
                 range: l.range,
                 cast_shadows: l.cast_shadows,
+                rotation: g.rotation,
+                profile: self.light_textures.profile_of(world, id),
             });
         }
         for (id, l) in scene.spot_lights {
@@ -2797,6 +2817,9 @@ impl SceneRenderer {
                 inner_angle: l.inner_angle.to_radians(),
                 outer_angle: l.outer_angle.to_radians(),
                 cast_shadows: l.cast_shadows,
+                rotation: g.rotation,
+                profile: self.light_textures.profile_of(world, id),
+                cookie: self.light_textures.cookie_of(world, id).map(|(t, _)| t),
             });
         }
         self.lines.extend(extra_lines.iter().map(|l| RDebugLine {

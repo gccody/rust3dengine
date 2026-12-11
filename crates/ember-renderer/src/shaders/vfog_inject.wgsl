@@ -77,7 +77,7 @@ fn cs_inject(@builtin(global_invocation_id) id: vec3<u32>) {
     if lights.sun_direction.w > 0.5 && vfog.intensity.x > 0.0 {
         let l = lights.sun_direction.xyz;
         let shadow = vfog_sun_shadow(p, depth);
-        light += lights.sun_color.rgb * (shadow * vfog_phase(dot(ray, l), g) * vfog.intensity.x);
+        light += lights.sun_color.rgb * sun_cookie(p) * (shadow * vfog_phase(dot(ray, l), g) * vfog.intensity.x);
     }
     if vfog.intensity.y > 0.0 {
         let local_count = min(lights.counts.x, MAX_LOCAL_LIGHTS);
@@ -91,7 +91,7 @@ fn cs_inject(@builtin(global_invocation_id) id: vec3<u32>) {
                 if cone > 0.0 {
                     let shadow = local_shadow_taps(ll, p, l, l, 1u);
                     let falloff = range_attenuation(dist, ll.position_range.w) * cone;
-                    light += ll.color_shadow.rgb * (falloff * shadow * vfog_phase(dot(ray, l), g) * vfog.intensity.y);
+                    light += ll.color_shadow.rgb * light_cookie(ll, l) * (falloff * shadow * vfog_phase(dot(ray, l), g) * vfog.intensity.y);
                 }
             }
         }

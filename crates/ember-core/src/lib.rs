@@ -110,7 +110,7 @@ pub use editor_flags::EditorFlags;
 pub use hierarchy::SiblingOrder;
 pub use id::{EntityId, IdMap, IdSet};
 pub use lod::{Lod, LodChoice, LodLevel};
-pub use lookdev::SpotLight;
+pub use lookdev::{LightCookie, LightProfile, SpotLight};
 pub use navigation::{
     NavAgent, NavArea, NavAreaShape, NavGeometrySource, NavLink, NavLinkKind, NavMeshSurface,
     NavObstacle, NavObstacleShape,

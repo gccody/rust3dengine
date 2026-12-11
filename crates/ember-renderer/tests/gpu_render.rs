@@ -69,6 +69,7 @@ fn lit_cube_face_is_brighter_than_unlit_face() {
             color: Vec3::ONE,
             intensity: 4.0,
             cast_shadows: false,
+            ..Default::default()
         }),
         draws: &draws,
         ..FrameDesc::new(camera, &settings)
@@ -111,6 +112,7 @@ fn shadow_scene(enabled: bool, cascades: u32) -> Option<(f32, f32, Image)> {
             color: Vec3::ONE,
             intensity: 4.0,
             cast_shadows: true,
+            ..Default::default()
         }),
         draws: &draws,
         ..FrameDesc::new(camera, &settings)
@@ -187,6 +189,7 @@ fn shadow_edges_are_filtered_into_a_smooth_penumbra() {
             color: Vec3::ONE,
             intensity: 4.0,
             cast_shadows: true,
+            ..Default::default()
         }),
         draws: &draws,
         ..FrameDesc::new(camera, &settings)
@@ -920,6 +923,7 @@ fn garbage_frame_values_do_not_break_rendering() {
         intensity: 1.0,
         range: 1.0,
         cast_shadows: false,
+        ..Default::default()
     }];
     let camera = CameraDesc {
         view: Mat4::IDENTITY,
@@ -964,6 +968,7 @@ fn point_lights_illuminate_nearby_surfaces() {
             intensity: 2.0,
             range: 1.5,
             cast_shadows: false,
+            ..Default::default()
         })
         .collect();
     let camera = CameraDesc::look_at(Vec3::new(0.0, 8.0, 6.0), Vec3::ZERO, 1.2, 0.1, 50.0);
@@ -1152,6 +1157,7 @@ fn shadows_touch_casters_without_acne() {
         color: Vec3::ONE,
         intensity: 4.0,
         cast_shadows: true,
+        ..Default::default()
     };
     let camera = CameraDesc::look_at(
         Vec3::new(1.0, 3.0, 5.0),
@@ -1223,6 +1229,7 @@ fn cascades_cover_near_and_far_shadows() {
         color: Vec3::ONE,
         intensity: 4.0,
         cast_shadows: true,
+        ..Default::default()
     };
     let camera = CameraDesc::look_at(
         Vec3::new(4.0, 14.0, 8.0),
@@ -1315,6 +1322,7 @@ fn mirrored_transforms_render_outside_faces() {
         color: Vec3::ONE,
         intensity: 4.0,
         cast_shadows: false,
+        ..Default::default()
     };
     let mut images = Vec::new();
     for transform in [
@@ -1369,6 +1377,7 @@ fn huge_emissive_stays_finite() {
             intensity: light_intensity,
             range: 2.0,
             cast_shadows: false,
+            ..Default::default()
         }];
         let frame = FrameDesc {
             sun: Some(DirectionalLightDesc {
@@ -1498,6 +1507,7 @@ fn roof_shadow(
         inner_angle: 0.6,
         outer_angle: 0.8,
         cast_shadows: true,
+        ..Default::default()
     }];
     let frame = FrameDesc {
         sun: (!spot).then_some(DirectionalLightDesc {
@@ -1505,6 +1515,7 @@ fn roof_shadow(
             color: Vec3::ONE,
             intensity: 4.0,
             cast_shadows: true,
+            ..Default::default()
         }),
         spot_lights: if spot { &spots } else { &[] },
         draws: &draws,
@@ -1588,6 +1599,7 @@ fn double_sided_materials_keep_both_shadow_faces() {
             color: Vec3::ONE,
             intensity: 4.0,
             cast_shadows: true,
+            ..Default::default()
         }),
         draws: &draws,
         ..FrameDesc::new(camera, &settings)

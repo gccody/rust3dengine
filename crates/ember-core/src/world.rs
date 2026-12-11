@@ -21,7 +21,7 @@ use crate::global_pass::GlobalPass;
 use crate::hierarchy::SiblingOrder;
 use crate::lighting::{AreaLight, IrradianceVolume};
 use crate::lod::Lod;
-use crate::lookdev::SpotLight;
+use crate::lookdev::{LightCookie, LightProfile, SpotLight};
 use crate::navigation::{NavAgent, NavArea, NavLink, NavMeshSurface, NavObstacle};
 use crate::par_write::WriteTargets;
 use crate::particles::ParticleEmitter;
@@ -411,6 +411,8 @@ define_components! {
     Decal => decal: Decal,
     IrradianceVolume => irradiance_volume: IrradianceVolume,
     AreaLight => area_light: AreaLight,
+    LightProfile => light_profile: LightProfile,
+    LightCookie => light_cookie: LightCookie,
     Vehicle => vehicle: Vehicle,
     VehicleWheel => vehicle_wheel: VehicleWheel,
     EditorFlags => editor_flags: EditorFlags,

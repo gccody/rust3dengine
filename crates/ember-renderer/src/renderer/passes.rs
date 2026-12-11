@@ -1596,6 +1596,15 @@ impl Renderer {
             fog.sun_direction = (-dir).extend(1.0).to_array();
             fog.sun_color = color.extend(0.0).to_array();
         }
+        lights.sun_cookie = [-1.0, 0.0, 0.0, 0.0];
+        if let Some((cookie, dir)) = input.sun.and_then(|(s, dir)| Some((s.cookie?, dir)))
+            && let Some((u, v)) =
+                crate::lights::sun_cookie_rows(&cookie, dir, self.light_textures.count)
+        {
+            lights.sun_cookie_u = u;
+            lights.sun_cookie_v = v;
+            lights.sun_cookie = [cookie.texture.0 as f32, 0.0, 0.0, 0.0];
+        }
         let mut splits = [f32::MAX; 4];
         let mut texels = [0.0; 4];
         let mut biases = [0.0; 4];
@@ -1655,6 +1664,10 @@ impl Renderer {
         ];
         lights.dir_lights[..dirs.len()].copy_from_slice(&dirs);
         lights.local_lights[..input.local.lights.len()].copy_from_slice(&input.local.lights);
+        crate::lights::drop_missing_textures(
+            &mut lights.local_lights[..input.local.lights.len()],
+            self.light_textures.count,
+        );
         lights.shadow_tiles[..input.local.tiles.len()].copy_from_slice(&input.local.tiles);
         ctx.queue
             .write_buffer(&self.lights_buffer, 0, bytemuck::bytes_of(&lights));

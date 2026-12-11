@@ -46,6 +46,7 @@ pub mod frame_pacing;
 pub mod gamepad;
 pub mod hud;
 pub mod input_map;
+pub mod light_textures;
 pub mod lod;
 pub mod log;
 pub mod logfile;

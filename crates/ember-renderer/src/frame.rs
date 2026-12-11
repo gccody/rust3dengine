@@ -4,7 +4,7 @@
 //! The renderer is decoupled from the ECS: each frame the runtime extracts cameras, lights and
 //! draw items into a [`FrameDesc`]. Nothing here is retained between frames.
 
-use glam::{Affine3A, Mat3, Mat4, Vec2, Vec3, Vec4};
+use glam::{Affine3A, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::effects::{ReflectionProbeDesc, StylizedShading};
 use crate::settings::{ColorGradingSettings, DepthOfFieldSettings, RenderSettings};
@@ -625,6 +625,8 @@ pub struct DirectionalLightDesc {
     /// Renders cascaded shadow maps for this light (primary sun only, if enabled in the
     /// settings).
     pub cast_shadows: bool,
+    /// A cookie tiled over the world (cloud shadows); primary sun only.
+    pub cookie: Option<SunCookie>,
 }
 
 impl Default for DirectionalLightDesc {
@@ -634,8 +636,28 @@ impl Default for DirectionalLightDesc {
             color: Vec3::ONE,
             intensity: 3.0,
             cast_shadows: true,
+            cookie: None,
         }
     }
+}
+
+/// A light texture (IES profile or cookie): its index in the list last given to
+/// [`crate::Renderer::set_light_textures`]. An index past that list is ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LightTextureId(pub u32);
+
+/// A cookie the primary sun projects along its direction, repeated every `size` metres
+/// (Unity's directional cookie): cloud shadows, a canopy of leaves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SunCookie {
+    /// The cookie texture.
+    pub texture: LightTextureId,
+    /// World size of one repeat of the image, in metres.
+    pub size: f32,
+    /// A point of the light; moving it scrolls the cookie (drifting clouds).
+    pub origin: Vec3,
+    /// The light's rotation: its local X and Y axes are the image's right and up.
+    pub rotation: Quat,
 }
 
 /// Point light with inverse-square falloff and a smooth window reaching zero at `range`.
@@ -654,6 +676,11 @@ pub struct PointLightDesc {
     pub range: f32,
     /// Requests a shadow map (six atlas tiles) within the frame's local shadow budget.
     pub cast_shadows: bool,
+    /// The light's rotation, which orients its IES profile: the profile's nadir (0°
+    /// vertical) points along local −Y and its 0° horizontal angle along local +X.
+    pub rotation: Quat,
+    /// An IES profile shaping the light (see [`crate::ies`]); `intensity` is its peak.
+    pub profile: Option<LightTextureId>,
 }
 
 impl Default for PointLightDesc {
@@ -664,6 +691,8 @@ impl Default for PointLightDesc {
             intensity: 10.0,
             range: 10.0,
             cast_shadows: false,
+            rotation: Quat::IDENTITY,
+            profile: None,
         }
     }
 }
@@ -690,6 +719,15 @@ pub struct SpotLightDesc {
     pub outer_angle: f32,
     /// Requests a shadow map (one atlas tile) within the frame's local shadow budget.
     pub cast_shadows: bool,
+    /// The light's rotation, which turns its cookie and IES profile around the axis:
+    /// local +X is the cookie's right and the profile's 0° horizontal angle (the profile's
+    /// nadir is `direction`).
+    pub rotation: Quat,
+    /// An IES profile shaping the light inside its cone; `intensity` is its peak.
+    pub profile: Option<LightTextureId>,
+    /// An image projected through the cone (a gobo): it fills the cone's square around
+    /// the outer angle.
+    pub cookie: Option<LightTextureId>,
 }
 
 impl Default for SpotLightDesc {
@@ -703,6 +741,9 @@ impl Default for SpotLightDesc {
             inner_angle: 20f32.to_radians(),
             outer_angle: 30f32.to_radians(),
             cast_shadows: true,
+            rotation: Quat::IDENTITY,
+            profile: None,
+            cookie: None,
         }
     }
 }
@@ -1405,7 +1446,7 @@ mod tests {
     fn joint_matrices_keep_the_affine_part() {
         let m = Mat4::from_scale_rotation_translation(
             Vec3::new(1.0, 2.0, -0.5),
-            glam::Quat::from_euler(glam::EulerRot::XYZ, 0.3, -1.1, 2.0),
+            Quat::from_euler(glam::EulerRot::XYZ, 0.3, -1.1, 2.0),
             Vec3::new(4.0, -5.0, 6.0),
         );
         let j = JointMatrix::from_mat4(&m);

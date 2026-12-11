@@ -238,8 +238,13 @@ pub(crate) struct GpuLocalLight {
     /// xyz: spot axis (direction the light shines), w: 0 point, 1 spot.
     pub direction_kind: [f32; 4],
     /// x: cone scale `1 / (cos inner − cos outer)`, y: cone offset `−cos outer × scale`
-    /// (point lights: 0 and 1, so the cone factor is always 1).
+    /// (point lights: 0 and 1, so the cone factor is always 1), z: IES profile layer, w:
+    /// cookie layer (light texture indices, −1 for none).
     pub cone: [f32; 4],
+    /// xyz: the light's right axis (the profile's 0° horizontal angle, the cookie's +u),
+    /// square to `direction_kind.xyz` (the profile's nadir: the spot axis, a point
+    /// light's local −Y); w: `1 / tan(outer angle)` (cookie projection).
+    pub basis: [f32; 4],
 }
 
 /// Additional (unshadowed) directional light.
@@ -292,6 +297,12 @@ pub(crate) struct LightsUniform {
     pub counts: [u32; 4],
     /// x: local PCF radius (atlas texels), y: 1 / atlas size.
     pub local_shadow: [f32; 4],
+    /// The primary sun's cookie: u = dot(world, xyz) + w.
+    pub sun_cookie_u: [f32; 4],
+    /// v = dot(world, xyz) + w.
+    pub sun_cookie_v: [f32; 4],
+    /// x: cookie layer (light texture index, −1 for none).
+    pub sun_cookie: [f32; 4],
     pub dir_lights: [GpuDirLight; MAX_DIRECTIONAL_LIGHTS],
     pub local_lights: [GpuLocalLight; MAX_LOCAL_LIGHTS],
     pub shadow_tiles: [GpuShadowTile; MAX_SHADOW_TILES],
@@ -638,17 +649,17 @@ mod tests {
         assert_eq!(size_of::<ViewUniform>(), 368);
         assert_eq!(size_of::<GpuDraw>(), 368);
         assert_eq!(size_of::<UvTransformUniform>(), 160);
-        assert_eq!(size_of::<GpuLocalLight>(), 64);
+        assert_eq!(size_of::<GpuLocalLight>(), 80);
         assert_eq!(size_of::<GpuDirLight>(), 32);
         assert_eq!(size_of::<GpuShadowTile>(), 96);
-        // Must match `struct Lights` in mesh.wgsl: 2 + 16 + 5 + 7 vec4s, then the arrays.
+        // Must match `struct Lights` in mesh.wgsl: 2 + 16 + 5 + 10 vec4s, then the arrays.
         assert_eq!(
             size_of::<LightsUniform>(),
             32 + 256
                 + 5 * 16
-                + 7 * 16
+                + 10 * 16
                 + MAX_DIRECTIONAL_LIGHTS * 32
-                + MAX_LOCAL_LIGHTS * 64
+                + MAX_LOCAL_LIGHTS * 80
                 + MAX_SHADOW_TILES * 96
         );
         // Uniform blocks stay below the guaranteed 64 KiB binding size.

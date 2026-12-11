@@ -34,6 +34,7 @@ fn sun() -> DirectionalLightDesc {
         color: Vec3::ONE,
         intensity: 2.0,
         cast_shadows: false,
+        ..Default::default()
     }
 }
 

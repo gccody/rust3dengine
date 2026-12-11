@@ -1779,6 +1779,16 @@ fn component_body(
                 c |= super::lighting_ui::area_light_ui(u, id, j, ctx);
             }
         }
+        "light_profile" => {
+            if let Some(j) = json.get_mut(&kind) {
+                c |= super::lighting_ui::light_profile_ui(u, core.active_world(), id, j, ctx);
+            }
+        }
+        "light_cookie" => {
+            if let Some(j) = json.get_mut(&kind) {
+                c |= super::lighting_ui::light_cookie_ui(u, core.active_world(), id, j, ctx);
+            }
+        }
         "post_process_volume" => {
             if let Some(j) = json.get_mut(&kind) {
                 let name = core.active_world().name(id);

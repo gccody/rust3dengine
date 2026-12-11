@@ -49,6 +49,7 @@ fn down_spot(cast_shadows: bool) -> SpotLightDesc {
         inner_angle: 15f32.to_radians(),
         outer_angle: 25f32.to_radians(),
         cast_shadows,
+        ..Default::default()
     }
 }
 
@@ -85,6 +86,118 @@ fn spot_light_cone_falls_off_between_inner_and_outer_angle() {
     assert!(inner > mid && mid > outside, "{inner} > {mid} > {outside}");
     assert!(mid > 10.0 && mid < inner - 10.0, "smooth falloff: {mid}");
     assert!(outside < 2.0, "no light outside the cone: {outside}");
+}
+
+/// IES profiles shape point lights, cookies project through spot lights and tile under
+/// the sun, and an index past the renderer's light textures is ignored.
+#[test]
+fn light_textures_shape_point_spot_and_sun_light() {
+    use ember_renderer::image_data::Rgba8Image;
+    use ember_renderer::{IesProfile, LightTexture, LightTextureId, SunCookie};
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    // Full intensity to 30° from the nadir, half at 45°, dark from 60°.
+    let downlight = IesProfile::parse(
+        b"TILT=NONE\n1 1000 1 5 1 1 2 0 0 0\n1 1 50\n0 30 45 60 90\n0\n400 400 200 0 0\n",
+    )
+    .unwrap();
+    // Left half white, right half black.
+    let halves = Rgba8Image {
+        width: 2,
+        height: 1,
+        pixels: vec![255, 255, 255, 255, 0, 0, 0, 255],
+    };
+    renderer
+        .set_light_textures(
+            &ctx,
+            &[
+                LightTexture::Profile(downlight),
+                LightTexture::Cookie(halves),
+            ],
+        )
+        .unwrap();
+    assert_eq!(renderer.light_texture_count(), 2);
+    let floor = ground(&mut renderer, &ctx, 30.0);
+    let settings = dark_settings();
+    let draws = [draw(floor, gray(1.0, 1.0), Mat4::IDENTITY, false)];
+    let camera = top_down_camera();
+    let (w, h) = (200, 200);
+    let shot = |renderer: &mut ember_renderer::Renderer,
+                points: &[PointLightDesc],
+                spots: &[SpotLightDesc],
+                sun: Option<DirectionalLightDesc>| {
+        let frame = FrameDesc {
+            draws: &draws,
+            point_lights: points,
+            spot_lights: spots,
+            sun,
+            ..FrameDesc::new(camera, &settings)
+        };
+        render(renderer, &ctx, &frame, w, h)
+    };
+    let luma = |img: &Image, p: Vec3| {
+        let (x, y) = project(&camera, w, h, p);
+        img.mean_luma(x, y, 1)
+    };
+    // A point light 2 m up: the same below it, dark beyond 60° with the profile.
+    let point = |profile| PointLightDesc {
+        position: Vec3::new(0.0, 2.0, 0.0),
+        intensity: 8.0,
+        range: 30.0,
+        profile,
+        ..Default::default()
+    };
+    let bare = shot(&mut renderer, &[point(None)], &[], None);
+    let shaped = shot(&mut renderer, &[point(Some(LightTextureId(0)))], &[], None);
+    let below = Vec3::ZERO;
+    let wide = Vec3::new(2.0 * 70f32.to_radians().tan(), 0.0, 0.0);
+    assert!((luma(&bare, below) - luma(&shaped, below)).abs() < 3.0);
+    assert!(luma(&bare, wide) > 10.0, "{}", luma(&bare, wide));
+    assert!(luma(&shaped, wide) < 2.0, "{}", luma(&shaped, wide));
+    // A missing texture leaves the light unshaped.
+    let missing = shot(&mut renderer, &[point(Some(LightTextureId(7)))], &[], None);
+    assert!((luma(&missing, wide) - luma(&bare, wide)).abs() < 2.0);
+    // A spot cookie: the image's left half lights the floor on the light's -X side
+    // (rotation identity, looking down: right is +X, so the left half falls on -X).
+    let spot = SpotLightDesc {
+        cookie: Some(LightTextureId(1)),
+        ..down_spot(false)
+    };
+    let img = shot(&mut renderer, &[], &[spot], None);
+    img.save("spot_cookie");
+    let (left, right) = (
+        luma(&img, Vec3::new(-1.2, 0.0, 0.0)),
+        luma(&img, Vec3::new(1.2, 0.0, 0.0)),
+    );
+    assert!(left > 40.0 && right < 3.0, "left {left}, right {right}");
+    // The sun's cookie repeats every 2 m along +X: lit on [0, 0.5], dark on [1.5, 2]
+    // (the two pixels blend in between).
+    let sun = DirectionalLightDesc {
+        direction: Vec3::NEG_Y,
+        intensity: 2.0,
+        cast_shadows: false,
+        cookie: Some(SunCookie {
+            texture: LightTextureId(1),
+            size: 2.0,
+            origin: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+        }),
+        ..Default::default()
+    };
+    let img = shot(&mut renderer, &[], &[], Some(sun));
+    img.save("sun_cookie");
+    for x in [0.5, 2.5, -1.5] {
+        let (lit, dark) = (
+            luma(&img, Vec3::new(x - 0.25, 0.0, 0.3)),
+            luma(&img, Vec3::new(x + 1.25, 0.0, 0.3)),
+        );
+        assert!(lit > 40.0 && dark < 3.0, "at {x}: lit {lit}, dark {dark}");
+    }
+    // Clearing the textures drops every cookie.
+    renderer.set_light_textures(&ctx, &[]).unwrap();
+    let img = shot(&mut renderer, &[], &[spot], None);
+    assert!(luma(&img, Vec3::new(1.2, 0.0, 0.0)) > 40.0);
 }
 
 /// Floor lit by a shadow-casting local light with a cube hovering between them. Returns the

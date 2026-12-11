@@ -299,6 +299,42 @@ migrate_legacy_exposure`, logged once), and saving writes only `exposure_ev`. Th
 light intensities in Ember units or, with the unit toggle next to the field, in lux/cd
 (stored values stay Ember units), and the exposure slider shows the matching EV100.
 
+### IES profiles and cookies
+
+A point or spot light can be shaped by an **IES profile** (`ember_renderer::ies::IesProfile`,
+IES LM-63 type C files from 1986 to 2019; `TILT=INCLUDE` data is skipped; type A and B
+photometry is rejected), and a spot light or the primary sun by a **cookie** image. Both are
+layers of one texture array: `Renderer::set_light_textures(ctx, &[LightTexture])` (at most
+`MAX_LIGHT_TEXTURES` = 32) appends them, 256 × 256 half-float layers, after the split-sum
+and LTC tables in the array the lighting group already binds, so they cost no extra binding
+(the forward shader is at WebGPU's 16 sampled textures). Lights refer to a layer by its index
+(`LightTextureId`): `PointLightDesc::profile`, `SpotLightDesc::{profile, cookie}`,
+`DirectionalLightDesc::cookie` (`SunCookie`: texture, world `size` of one repeat, `origin`
+and `rotation`, which slide and turn it). An index past the set is dropped at upload, so a
+light never samples a wrong layer.
+
+- **Profiles** are stored as relative intensity over the vertical angle (x, 0–180° from the
+  nadir) and horizontal angle (y, 0–360°), the file's symmetry filled in (0° only: round;
+  0–90°: quadrants; 0–180° and 90–270°: bilateral), normalised to the file's peak. The
+  light's intensity is therefore the peak intensity, and a profile only redistributes it
+  (Unreal's default, without "use IES brightness"). Points aim the nadir along their local
+  −Y, spots along their axis; local +X is the 0° horizontal angle. `cone_attenuation`
+  multiplies the cone by the profile, so mesh lighting, lit particles, volumetric fog and
+  irradiance relighting all follow it.
+- **Spot cookies** are projected through the cone (the image fills the square around the
+  outer angle; the light's +X is the image's right, +Y its top). **Sun cookies** repeat
+  every `size` metres in the plane square to the sun, so a scrolling `origin` drifts cloud
+  shadows. Cookies are sRGB colour times alpha: white passes, black blocks, colours tint.
+  They are sampled without mipmaps (256² bilinear), fine for gobos and soft cloud masks;
+  very fine repeating patterns seen from far away alias.
+
+The runtime gathers the files of active lights (`light_textures::LightTextureCache`):
+components `light_profile` (`ies`: an `.ies` path) on point and spot lights and
+`light_cookie` (`texture`, `size`) on spot and directional lights. It reloads the set when
+it or a file changes on disk; a file that fails is reported once (until it changes) and
+its light renders unshaped. The editor adds them from **Add Component › Rendering** (*IES
+Light Profile*, *Light Cookie*) with file pickers and a note saying which light they shape.
+
 ### Fog
 
 `RenderSettings::fog` (`FogSettings`) applies analytically per fragment and to the sky:
