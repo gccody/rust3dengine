@@ -27,7 +27,11 @@ pub struct Animator {
     /// The entity animated by each node of `source`, indexed by glTF node index
     /// (`EntityId::INVALID` for nodes without an entity). Filled in by model instantiation.
     pub nodes: Vec<EntityId>,
-    /// Clip started on the base layer when the game starts (empty: none).
+    /// Animation graph (`.animgraph.ron` state machine) that decides what plays; empty:
+    /// none (clips are started by `autoplay` and scripts).
+    pub graph: String,
+    /// Clip started on the base layer when the game starts (empty: none; ignored when a
+    /// `graph` is set).
     pub autoplay: String,
     /// Whether clips started by `autoplay` and `play_animation` loop.
     pub looping: bool,
@@ -58,6 +62,7 @@ impl Default for Animator {
         Self {
             source: String::new(),
             nodes: Vec::new(),
+            graph: String::new(),
             autoplay: String::new(),
             looping: true,
             speed: 1.0,
@@ -122,6 +127,7 @@ mod tests {
         let full = Animator {
             source: "models/arm.glb".into(),
             nodes: vec![EntityId(3), EntityId::INVALID],
+            graph: "anim/fox.animgraph.ron".into(),
             autoplay: "wave".into(),
             looping: false,
             speed: 0.5,

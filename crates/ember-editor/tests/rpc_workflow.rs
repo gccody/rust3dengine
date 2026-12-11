@@ -160,6 +160,127 @@ fn agent_imports_and_animates_a_rigged_model() {
 }
 
 #[test]
+fn agent_builds_an_animation_graph_and_drives_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+    let b64 = ember_runtime::renderer::glb::encode_base64(&glb);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        call(
+            &mut c,
+            "asset.write",
+            json!({"path": "models/arm.glb", "base64": b64}),
+        );
+        let root = call(&mut c, "model.import", json!({"path": "models/arm.glb"}))["id"]
+            .as_u64()
+            .unwrap();
+        let clips = call(
+            &mut c,
+            "animgraph.clips",
+            json!({"model": "models/arm.glb"}),
+        );
+        assert_eq!(clips["clips"][1]["name"], "bend");
+        // The arm has a walk but no run: one state per clip, the first is the entry.
+        let created = call(
+            &mut c,
+            "animgraph.create",
+            json!({"path": "anim/arm.animgraph.ron", "model": "models/arm.glb"}),
+        );
+        let mut graph = created["graph"].clone();
+        assert_eq!(graph["layers"][0]["states"].as_array().unwrap().len(), 3);
+        // Add a trigger and an any-state transition into "bend", written whole.
+        graph["parameters"] = json!([{"name": "bow", "kind": "Trigger", "default": 0.0}]);
+        graph["layers"][0]["entry"] = json!("wave");
+        graph["layers"][0]["transitions"] = json!([
+            {"from": "Any State", "to": "bend", "duration": 0.1,
+             "conditions": [{"parameter": "bow", "op": "IsTrue", "value": 0.0}]}
+        ]);
+        let w = call(
+            &mut c,
+            "animgraph.set",
+            json!({"path": "anim/arm.animgraph.ron", "graph": graph, "label": "Add bow"}),
+        );
+        assert_eq!(w["changed"], true);
+        assert_eq!(w["issues"].as_array().unwrap().len(), 0, "{w}");
+        // Problems come back; typos in field names are refused.
+        let mut broken = graph.clone();
+        broken["layers"][0]["transitions"][0]["to"] = json!("fly");
+        let w = call(
+            &mut c,
+            "animgraph.set",
+            json!({"path": "anim/broken.animgraph.ron", "graph": broken}),
+        );
+        assert!(
+            w["issues"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("\"fly\"")
+        );
+        let mut typo = graph.clone();
+        typo["layers"][0]["statez"] = json!([]);
+        let err = c
+            .call(
+                "animgraph.set",
+                json!({"path": "anim/t.animgraph.ron", "graph": typo}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        let checked = call(
+            &mut c,
+            "animgraph.check",
+            json!({"path": "anim/arm.animgraph.ron"}),
+        );
+        assert_eq!(checked["issues"], json!([]));
+
+        call(
+            &mut c,
+            "animgraph.assign",
+            json!({"id": root, "path": "anim/arm.animgraph.ron"}),
+        );
+        let users = call(
+            &mut c,
+            "animgraph.users",
+            json!({"path": "anim/arm.animgraph.ron"}),
+        );
+        assert_eq!(users["ids"], json!([root]));
+        let err = c
+            .call("animgraph.state", json!({"id": root}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::APP_ERROR, "not playing yet");
+
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "play.step", json!({"frames": 5}));
+        let s = call(&mut c, "animgraph.state", json!({"id": root}));
+        assert_eq!(s["layers"][0]["state"], "wave");
+        let s = call(
+            &mut c,
+            "animgraph.set_parameter",
+            json!({"id": root, "name": "bow", "value": true}),
+        );
+        assert_eq!(s["parameters"][0]["value"], 1.0);
+        call(&mut c, "play.step", json!({"frames": 2}));
+        let s = call(&mut c, "animgraph.state", json!({"id": root}));
+        assert_eq!(s["layers"][0]["state"], "bend");
+        assert_eq!(s["layers"][0]["transition"]["to"], "bend");
+        assert_eq!(s["parameters"][0]["value"], 0.0, "the trigger was consumed");
+        let err = c
+            .call(
+                "animgraph.set_parameter",
+                json!({"id": root, "name": "nope", "value": 1}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.contains("bow"), "{err:?}");
+        call(&mut c, "play.stop", json!({}));
+    });
+}
+
+#[test]
 fn agent_builds_and_plays_a_game() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = EditorCore::open(dir.path(), true).unwrap();
@@ -3797,5 +3918,192 @@ fn agent_changes_editor_preferences() {
         assert_eq!(e.code, codes::INVALID_PARAMS);
         let r = call(&mut c, "prefs.external_editors", json!({}));
         assert!(r["presets"].as_array().unwrap().len() >= 5);
+    });
+}
+
+#[test]
+fn agent_runs_several_scripts_and_wires_signals() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        for (path, source) in [
+            (
+                "scripts/switch.spk",
+                "signal pressed(by: entity)\nvar done = false\nfn on_update(dt: float) {\n    if not done {\n        done = true\n        pressed.emit(self)\n    }\n}\n",
+            ),
+            (
+                "scripts/lamp.spk",
+                "export var level: int = 0\nexport var presser: entity\npub fn power(by: entity, amount: int) {\n    level += amount\n    presser = by\n}\n",
+            ),
+            ("scripts/glow.spk", "export var glow: float = 0.5\n"),
+        ] {
+            call(
+                &mut c,
+                "script.write",
+                json!({"path": path, "source": source}),
+            );
+        }
+        let make = |c: &mut RpcClient, name: &str| {
+            call(c, "entity.create", json!({"name": name}))["id"]
+                .as_u64()
+                .unwrap()
+        };
+        let switch = make(&mut c, "Switch");
+        let lamp = make(&mut c, "Lamp");
+        assert_eq!(
+            call(
+                &mut c,
+                "script.add",
+                json!({"id": switch, "path": "scripts/switch.spk"})
+            )["index"],
+            0
+        );
+        call(
+            &mut c,
+            "script.add",
+            json!({"id": lamp, "path": "scripts/lamp.spk"}),
+        );
+        let r = call(
+            &mut c,
+            "script.add",
+            json!({"id": lamp, "path": "scripts/glow.spk"}),
+        );
+        assert_eq!(r["index"], 1);
+        let list = call(&mut c, "script.list", json!({"id": lamp}));
+        assert_eq!(list[0]["path"], "scripts/lamp.spk");
+        assert_eq!(list[1]["path"], "scripts/glow.spk");
+        assert_eq!(list[1]["enabled"], true);
+        // Glow runs first from now on.
+        call(
+            &mut c,
+            "script.move",
+            json!({"id": lamp, "from": 1, "to": 0}),
+        );
+        assert_eq!(
+            call(&mut c, "script.list", json!({"id": lamp}))[0]["path"],
+            "scripts/glow.spk"
+        );
+
+        let i = call(
+            &mut c,
+            "script.interface",
+            json!({"path": "scripts/lamp.spk"}),
+        );
+        assert_eq!(i["functions"][0]["name"], "power");
+        assert_eq!(
+            i["functions"][0]["params"][1],
+            json!({"name": "amount", "type": "int"})
+        );
+        assert_eq!(i["variables"][0]["exported"], true);
+        let i = call(
+            &mut c,
+            "script.interface",
+            json!({"path": "scripts/switch.spk"}),
+        );
+        assert_eq!(i["signals"][0]["name"], "pressed");
+
+        let fns = call(
+            &mut c,
+            "signal.functions",
+            json!({"id": switch, "signal": "pressed", "target": lamp}),
+        );
+        assert_eq!(fns[0]["function"], "power");
+        assert_eq!(fns[0]["takes_signal_values"], true);
+        assert_eq!(fns[0]["signature"], "(by: entity, amount: int)");
+
+        for bad in [
+            json!({"id": switch, "signal": "pressed", "target": lamp, "function": "nope"}),
+            json!({"id": switch, "signal": "pressed", "target": lamp, "function": "power", "args": ["x"]}),
+            json!({"id": switch, "signal": "pressed", "target": lamp, "function": "power", "args": [1, 2, 3]}),
+            json!({"id": switch, "signal": "nah", "target": lamp, "function": "power", "args": [1]}),
+            json!({"id": switch, "index": 4, "signal": "pressed", "target": lamp, "function": "power", "args": [1]}),
+            json!({"id": switch, "signal": "pressed", "target": 99999, "function": "power", "args": [1]}),
+        ] {
+            let err = c.call("signal.connect", bad.clone()).unwrap().unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}: {err:?}");
+        }
+        let r = call(
+            &mut c,
+            "signal.connect",
+            json!({"id": switch, "signal": "pressed", "target": lamp, "function": "power", "args": [3]}),
+        );
+        assert_eq!(r["connection"], 0);
+        let list = call(&mut c, "script.list", json!({"id": switch}));
+        assert_eq!(list[0]["connections"][0]["args"], json!([3]));
+        assert_eq!(list[0]["problems"], json!([]));
+        assert_eq!(call(&mut c, "signal.problems", json!({})), json!([]));
+
+        // Played: the switch's signal runs the lamp's function.
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "play.step", json!({"frames": 3}));
+        let fields = call(&mut c, "script.fields", json!({"id": lamp, "index": 1}));
+        assert_eq!(fields["level"], 3);
+        assert_eq!(fields["presser"], json!({"entity": switch}));
+        let glow = call(&mut c, "script.fields", json!({"id": lamp, "index": 0}));
+        assert_eq!(glow.get("level"), None, "each script has its own fields");
+        call(
+            &mut c,
+            "script.set_field",
+            json!({"id": lamp, "index": 0, "name": "glow", "value": 2.0}),
+        );
+        assert_eq!(
+            call(&mut c, "script.fields", json!({"id": lamp, "index": 0}))["glow"],
+            2.0
+        );
+        let s = call(&mut c, "debug.signals", json!({}));
+        assert_eq!(s["recent"][0]["signal"], "pressed");
+        assert_eq!(s["recent"][0]["function"], "power");
+        assert_eq!(s["recent"][0]["editor"], true);
+        assert_eq!(s["recent"][0]["target"], json!(lamp));
+        call(&mut c, "play.stop", json!({}));
+        assert!(c.call("debug.signals", json!({})).unwrap().is_err());
+
+        // The lamp loses its function: the connection is reported.
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/lamp.spk", "source": "export var level: int = 0\n"}),
+        );
+        let problems = call(&mut c, "signal.problems", json!({}));
+        assert_eq!(problems.as_array().unwrap().len(), 1, "{problems}");
+        assert_eq!(problems[0]["id"], json!(switch));
+        assert_eq!(problems[0]["signal"], "pressed");
+        assert!(problems[0]["message"].as_str().unwrap().contains("power"));
+        call(
+            &mut c,
+            "signal.disconnect",
+            json!({"id": switch, "connection": 0}),
+        );
+        assert_eq!(call(&mut c, "signal.problems", json!({})), json!([]));
+
+        call(
+            &mut c,
+            "script.set_enabled",
+            json!({"id": lamp, "index": 0, "enabled": false}),
+        );
+        assert_eq!(
+            call(&mut c, "script.list", json!({"id": lamp}))[0]["enabled"],
+            false
+        );
+        call(&mut c, "script.remove", json!({"id": lamp, "index": 0}));
+        let list = call(&mut c, "script.list", json!({"id": lamp}));
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["path"], "scripts/lamp.spk");
+        let err = c
+            .call("script.remove", json!({"id": lamp, "index": 3}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "script.list", json!({"id": lamp}))
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     });
 }

@@ -9,7 +9,7 @@
 
 use crate::builtins::Builtin;
 use crate::diagnostic::Diagnostic;
-use crate::host::{GenericHostFn, HookId, HostFn};
+use crate::host::{GenericHostFn, HookId, HostFn, ScriptCall, ScriptHostFn};
 use crate::modules::Dependency;
 use crate::span::Span;
 use crate::types::{EnumType, StructType, Type};
@@ -989,6 +989,8 @@ pub(crate) enum ImportFn<C> {
     Plain(HostFn<C>),
     /// A generic function and the type this import instantiates it at.
     Generic(GenericHostFn<C>, Type),
+    /// A script-handle operation, answered by the host's script handler.
+    Script(ScriptHostFn<C>, Box<crate::check::ScriptImportKey>),
 }
 
 impl<C> HostImport<C> {
@@ -998,7 +1000,23 @@ impl<C> HostImport<C> {
         match &self.func {
             ImportFn::Plain(f) => f(ctx, args),
             ImportFn::Generic(f, ty) => f(ctx, args, ty),
+            ImportFn::Script(f, op) => f(
+                ctx,
+                &ScriptCall {
+                    script: &op.script,
+                    op: &op.op,
+                    params: &op.params,
+                    ret: &op.ret,
+                },
+                args,
+            ),
         }
+    }
+
+    /// Is this a script-handle operation? Its errors are the host's whole
+    /// message (they describe the script and entity themselves).
+    pub(crate) fn is_script(&self) -> bool {
+        matches!(self.func, ImportFn::Script(..))
     }
 }
 
@@ -1062,7 +1080,8 @@ pub struct Module<C> {
     pub(crate) consts: Vec<(String, Value)>,
     /// The script's enum types by name (sorted), for watch expressions.
     pub(crate) enums: Vec<Rc<EnumType>>,
-    pub(crate) message_handler: Option<MessageHandler>,
+    /// The message handlers, one per message type, in declaration order.
+    pub(crate) message_handlers: Vec<MessageHandler>,
     pub(crate) dependencies: Vec<Dependency>,
     pub(crate) fn_map: HashMap<String, u32>,
     /// Script function implementing each registry hook (by hook id).
@@ -1077,6 +1096,8 @@ pub struct Module<C> {
     /// Hotness counters and machine code of the native-code tier (released
     /// with the module).
     pub(crate) jit: crate::jit::JitState<C>,
+    /// What other scripts see of this script.
+    pub(crate) interface: crate::interface::ScriptInterface,
 }
 
 /// Counters of what the native-code tier did for one module
@@ -1274,11 +1295,44 @@ impl<C> Module<C> {
         &self.dependencies
     }
 
-    /// The type of message the script's message handler accepts, if it
-    /// defines one (see [`HostRegistry::enable_messages`](crate::HostRegistry::enable_messages)).
+    /// The type of message the script's first message handler accepts, if
+    /// it defines one (see [`HostRegistry::enable_messages`](crate::HostRegistry::enable_messages)
+    /// and [`Module::message_types`]).
     #[must_use]
     pub fn message_type(&self) -> Option<&Type> {
-        self.message_handler.as_ref().map(|h| &h.ty)
+        self.message_handlers.first().map(|h| &h.ty)
+    }
+
+    /// What other scripts see of this script through its handle: public
+    /// variables, `pub fn`s and signals (see [`crate::interface`]).
+    #[must_use]
+    pub fn interface(&self) -> &crate::interface::ScriptInterface {
+        &self.interface
+    }
+
+    /// Is `name` a `pub fn` of the script?
+    #[must_use]
+    pub fn is_public_function(&self, name: &str) -> bool {
+        self.interface.function(name).is_some()
+    }
+
+    /// The message types the script handles: one `on_message` handler per
+    /// type, in declaration order.
+    pub fn message_types(&self) -> impl Iterator<Item = &Type> {
+        self.message_handlers.iter().map(|h| &h.ty)
+    }
+
+    /// The handler a message value is delivered to: the one declared for
+    /// exactly its type, else (for an `int`) a `float` handler.
+    pub(crate) fn message_handler_for(&self, value: &Value) -> Option<&MessageHandler> {
+        self.message_handlers
+            .iter()
+            .find(|h| value.matches_type(&h.ty))
+            .or_else(|| {
+                matches!(value, Value::Int(_))
+                    .then(|| self.message_handlers.iter().find(|h| h.ty == Type::Float))
+                    .flatten()
+            })
     }
 
     /// The lines of file `path` (the script or one of its imports) where a
@@ -1319,6 +1373,15 @@ impl<C> Module<C> {
     #[must_use]
     pub fn has_function(&self, name: &str) -> bool {
         self.fn_map.contains_key(name)
+    }
+
+    /// The parameter types of the top-level function `name`.
+    #[must_use]
+    pub fn function_params(&self, name: &str) -> Option<&[Type]> {
+        let index = *self.fn_map.get(name)?;
+        self.functions
+            .get(index as usize)
+            .map(|f| f.params.as_slice())
     }
 
     /// Returns `true` if the script implements the hook.

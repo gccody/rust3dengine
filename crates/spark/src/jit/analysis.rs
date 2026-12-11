@@ -124,7 +124,7 @@ impl Class {
             Type::Vec2 => Class::Vec2,
             Type::Vec3 => Class::Vec3,
             Type::Quat => Class::Quat,
-            Type::Entity => Class::Entity,
+            Type::Entity | Type::Script(_) => Class::Entity,
             _ => return None,
         })
     }

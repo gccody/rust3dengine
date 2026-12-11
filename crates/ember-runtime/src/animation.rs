@@ -48,6 +48,7 @@ use ember_animation::{
     crossed_ordered, evaluate, evaluate_with, marker_order, root_motion_delta,
     root_motion_yaw_delta, wrap_time,
 };
+use ember_core::anim_graph::{AnimGraph, parse_graph};
 use ember_core::assets::AssetSource;
 use ember_core::glam::{Affine3A, Quat, Vec3};
 use ember_core::{
@@ -57,6 +58,7 @@ use ember_core::{
 use ember_renderer::gltf_import::{GltfAnimation, GltfAnimationPath, GltfInterpolation, GltfScene};
 use serde::Serialize;
 
+use crate::anim_graph::{CompiledGraph, GraphRuntime, GraphSnapshot};
 use crate::log::EngineLog;
 use crate::state::GameState;
 
@@ -454,6 +456,10 @@ struct ClipMarkers {
 #[derive(Debug)]
 pub(crate) struct AnimatorRuntime {
     source: String,
+    /// The animator's `graph` this runtime was made for (empty: none).
+    graph_path: String,
+    /// The running animation graph, when the animator has one that loaded.
+    pub(crate) graph: Option<GraphRuntime>,
     pub(crate) library: Arc<ClipLibrary>,
     pub(crate) player: AnimationPlayer,
     /// The entity animated by each node of the library (validated, rebound by name).
@@ -541,16 +547,19 @@ impl AnimatorRuntime {
         self.player.motion_duration(motion, self.library.clips())
     }
 
+    /// Rebuilds the prepared markers from the animator's `events` and the graph's.
     fn rebuild_markers(&mut self, events: &[AnimationEvent]) {
         self.events.clear();
         self.events.extend_from_slice(events);
         self.markers.clear();
-        if events.is_empty() {
+        let graph_events = self.graph.as_ref().map_or(&[][..], |g| &g.graph.events[..]);
+        if events.is_empty() && graph_events.is_empty() {
             return;
         }
         for clip in self.library.clips() {
             let markers: Vec<EventMarker> = events
                 .iter()
+                .chain(graph_events)
                 .filter(|e| e.clip == clip.name())
                 .map(|e| EventMarker {
                     time: e.time,
@@ -574,6 +583,10 @@ impl AnimatorRuntime {
 pub struct Animations {
     /// Loaded libraries by asset path (`None` after a load error, reported once).
     libraries: HashMap<String, Option<Arc<ClipLibrary>>>,
+    /// Loaded animation graphs by asset path (`None` after a load error, reported once).
+    graphs: HashMap<String, Option<Arc<AnimGraph>>>,
+    /// Graphs compiled for a model, by (graph path, model path).
+    compiled: HashMap<(String, String), Arc<CompiledGraph>>,
     players: BTreeMap<EntityId, AnimatorRuntime>,
     /// Scratch list of the animators and their ECS handles, reused every frame.
     animators: Vec<(EntityId, hecs::Entity)>,
@@ -616,6 +629,43 @@ impl Animations {
         entry
     }
 
+    /// The animation graph `path` compiled for the clips of `library` (`source`), loaded
+    /// on first use; its problems are logged once.
+    pub fn compiled_graph(
+        &mut self,
+        assets: &dyn AssetSource,
+        path: &str,
+        source: &str,
+        library: &ClipLibrary,
+        log: &mut EngineLog,
+    ) -> Option<Arc<CompiledGraph>> {
+        let key = (path.to_owned(), source.to_owned());
+        if let Some(c) = self.compiled.get(&key) {
+            return Some(c.clone());
+        }
+        let graph = match self.graphs.get(path) {
+            Some(entry) => entry.clone()?,
+            None => {
+                let loaded = load_graph(assets, path);
+                let entry = match loaded {
+                    Ok(g) => Some(Arc::new(g)),
+                    Err(e) => {
+                        log.error(LOG_SOURCE, e);
+                        None
+                    }
+                };
+                self.graphs.insert(path.to_owned(), entry.clone());
+                entry?
+            }
+        };
+        let compiled = Arc::new(CompiledGraph::compile(&graph, library));
+        for w in &compiled.warnings {
+            log.warn(LOG_SOURCE, format!("{path}: {w}"));
+        }
+        self.compiled.insert(key, compiled.clone());
+        Some(compiled)
+    }
+
     /// The player of an animator, if it has started.
     #[must_use]
     pub fn player(&self, id: EntityId) -> Option<&AnimationPlayer> {
@@ -637,6 +687,8 @@ impl Animations {
     /// their clip indices refer to the old libraries).
     pub fn reload_assets(&mut self) {
         self.libraries.clear();
+        self.graphs.clear();
+        self.compiled.clear();
         self.players.clear();
     }
 
@@ -764,7 +816,7 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
     if !state.world.contains(id) {
         return Err(format!("entity {id} does not exist"));
     }
-    let (source, autoplay, looping, nodes, events) = {
+    let (source, graph_path, autoplay, looping, nodes, events) = {
         let animator = state
             .world
             .get::<Animator>(id)
@@ -778,12 +830,13 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
             .animation
             .players
             .get(&id)
-            .is_some_and(|r| r.source == animator.source)
+            .is_some_and(|r| r.source == animator.source && r.graph_path == animator.graph)
         {
             return Ok(());
         }
         (
             animator.source.clone(),
+            animator.graph.clone(),
             animator.autoplay.clone(),
             animator.looping,
             animator.nodes.clone(),
@@ -797,7 +850,21 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
     let bindings = bind_nodes(&state.world, id, &nodes, &library, &source, &mut state.log);
     rebind_skins(&mut state.world, id, &bindings, &library, &mut state.log);
     let mut player = AnimationPlayer::new();
-    if !autoplay.is_empty() {
+    let compiled = if graph_path.is_empty() {
+        None
+    } else {
+        state.animation.compiled_graph(
+            state.assets.as_ref(),
+            &graph_path,
+            &source,
+            &library,
+            &mut state.log,
+        )
+    };
+    let mut blend_names = Vec::new();
+    let graph = compiled
+        .map(|c| GraphRuntime::new(&graph_path, c, &mut player, &mut blend_names, &library));
+    if graph.is_none() && !autoplay.is_empty() {
         match library.clip_index(&autoplay) {
             Some(clip) => {
                 if let Some(layer) = player.layer_mut(0) {
@@ -814,6 +881,8 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
     }
     let mut runtime = AnimatorRuntime {
         source,
+        graph_path,
+        graph,
         library,
         player,
         bindings,
@@ -835,7 +904,7 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
         root_local: None,
         root_delta: Vec3::ZERO,
         root_yaw: 0.0,
-        blend_names: Vec::new(),
+        blend_names,
     };
     runtime.rebuild_markers(&events);
     state.animation.players.insert(id, runtime);
@@ -892,6 +961,8 @@ impl Default for Animations {
     fn default() -> Self {
         Self {
             libraries: HashMap::new(),
+            graphs: HashMap::new(),
+            compiled: HashMap::new(),
             players: BTreeMap::new(),
             animators: Vec::new(),
             unscheduled: Vec::new(),
@@ -1210,7 +1281,7 @@ fn schedule_runtime(
     epoch: Option<u64>,
 ) -> bool {
     if epoch.is_none() || runtime.checked != epoch {
-        if a.source.is_empty() || runtime.source != a.source {
+        if a.source.is_empty() || runtime.source != a.source || runtime.graph_path != a.graph {
             return false;
         }
         if runtime.events != a.events {
@@ -1243,7 +1314,13 @@ impl AnimatorRuntime {
         // reference count would be a cache line all of the pool's threads write to.
         let library = &*self.library;
         let clips = library.clips();
+        if let Some(graph) = &mut self.graph {
+            graph.step(&mut self.player);
+        }
         self.player.advance(dt * settings.speed, clips);
+        if let Some(graph) = &mut self.graph {
+            graph.after_advance(&self.player, dt * settings.speed, clips);
+        }
 
         // Events: the dominant playback of every audible layer (see `Layer::event_playback`).
         self.fired.clear();
@@ -1643,6 +1720,105 @@ pub fn root_motion(state: &GameState, id: EntityId) -> (Vec3, f32) {
         .players
         .get(&id)
         .map_or((Vec3::ZERO, 0.0), |r| (r.root_delta, r.root_yaw))
+}
+
+/// Loads and parses the animation graph `path` (normalized, size-checked).
+///
+/// # Errors
+/// The path is not a graph path, the file cannot be read or is not a valid graph.
+pub fn load_graph(assets: &dyn AssetSource, path: &str) -> Result<AnimGraph, String> {
+    let path = ember_core::anim_graph::graph_path(path).map_err(|e| e.to_string())?;
+    let bytes = assets
+        .read_prefix(&path, ember_core::anim_graph::MAX_GRAPH_BYTES + 1)
+        .map_err(|e| format!("animation graph `{path}`: {e}"))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("animation graph `{path}` is not UTF-8 text"))?;
+    parse_graph(&text).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Re-reads the animation graph `path` (after the editor saved it) and restarts it on the
+/// running animators that use it, keeping their parameter values and current states by name.
+pub fn reload_graph(state: &mut GameState, path: &str) {
+    state.animation.graphs.remove(path);
+    state.animation.compiled.retain(|(g, _), _| g != path);
+    let ids: Vec<EntityId> = state
+        .animation
+        .players
+        .iter()
+        .filter(|(_, r)| r.graph_path == path)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        let Some(old) = state.animation.players.remove(&id) else {
+            continue;
+        };
+        if ensure_runtime(state, id).is_err() {
+            continue;
+        }
+        if let (Some(runtime), Some(old_graph)) =
+            (state.animation.players.get_mut(&id), old.graph.as_ref())
+            && let Some(graph) = &mut runtime.graph
+        {
+            graph.restore_from(old_graph, &mut runtime.player);
+        }
+    }
+}
+
+/// The state of `id`'s animation graph in the running game (`None`: the animator has no
+/// running graph).
+#[must_use]
+pub fn graph_snapshot(state: &GameState, id: EntityId) -> Option<GraphSnapshot> {
+    let runtime = state.animation.players.get(&id)?;
+    let graph = runtime.graph.as_ref()?;
+    Some(graph.snapshot(&runtime.player, runtime.library.clips()))
+}
+
+/// Sets parameter `name` of `id`'s animation graph to `value`, converted to the
+/// parameter's type (bools and triggers: non-zero is on), for tools, RPC and tests
+/// (scripts use the typed `set_anim_*` bindings).
+///
+/// # Errors
+/// No animator, no graph, or an unknown parameter.
+pub fn set_graph_parameter(
+    state: &mut GameState,
+    id: EntityId,
+    name: &str,
+    value: f32,
+) -> Result<(), String> {
+    with_graph(state, id, |g, _| {
+        let i = g.param(name)?;
+        let kind = g.graph.params[i].kind;
+        g.set(name, kind, value)
+    })
+}
+
+/// Runs `f` on the animation graph of `id`'s animator (started on demand) and its player.
+///
+/// # Errors
+/// The entity has no animator, the animator no graph, or the graph could not be loaded;
+/// or `f` fails.
+pub(crate) fn with_graph<T>(
+    state: &mut GameState,
+    id: EntityId,
+    f: impl FnOnce(&mut GraphRuntime, &mut AnimationPlayer) -> Result<T, String>,
+) -> Result<T, String> {
+    with_runtime(state, id, |runtime, _| {
+        let AnimatorRuntime {
+            graph,
+            player,
+            graph_path,
+            ..
+        } = runtime;
+        match graph {
+            Some(g) => f(g, player),
+            None if graph_path.is_empty() => Err(format!(
+                "entity {id}'s animator has no animation graph (set its Graph field to an .animgraph.ron)"
+            )),
+            None => Err(format!(
+                "the animation graph `{graph_path}` of entity {id} could not be loaded (see the log)"
+            )),
+        }
+    })
 }
 
 /// Parses a layer blend mode name for scripts and RPC.

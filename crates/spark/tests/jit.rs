@@ -649,6 +649,71 @@ fn ordinary_code_computes_the_same_in_every_mode() {
 }
 
 #[test]
+fn script_handles_are_the_same_in_every_mode() {
+    let src = r#"
+import "test.spark"
+pub var hp = 3
+signal hurt(by: entity, amount: int)
+var seen: [test] = []
+pub fn hit(n: int) -> int { return n * 2 }
+fn on_hurt(by: entity, amount: int) { }
+fn handles() -> int {
+    var total = 0
+    for i in 0..20 {
+        let h = self.script(test)
+        if h.valid() {
+            h.hp += i
+            total += h.hp + h.hit(i)
+            seen.push(h)
+        }
+        hurt.emit(h.entity, i)
+    }
+    hurt.connect(on_hurt)
+    return total + seen.len()
+}
+fn failing() -> int { return self.script(test).hit(1) + 1 }
+"#;
+    let out = same(src, "handles", &[], 3, &unlimited);
+    assert!(out[0].result.starts_with("ok: Int("), "{}", out[0].result);
+    assert!(
+        out[0].log.iter().any(|l| l.contains("Emit")),
+        "{:?}",
+        out[0].log
+    );
+    // A host error inside native code reports the same as interpreted.
+    let failing = |_: &mut VmConfig| {};
+    let reference = {
+        let module = compile_ok(src);
+        let mut vm = Vm::new();
+        let mut world = World::new();
+        world.keys_down.push("fail".into());
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        failing(vm.config_mut());
+        inst.call(&mut vm, "failing", &[], &mut world)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(reference.contains("no such script"), "{reference}");
+    for mode in [JitMode::Auto, JitMode::Eager] {
+        let module = compile_ok(src);
+        let mut vm = Vm::new();
+        vm.config_mut().jit = mode;
+        let mut world = World::new();
+        world.keys_down.push("fail".into());
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        for _ in 0..3 {
+            let got = inst
+                .call(&mut vm, "failing", &[], &mut world)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(got, reference, "{mode:?}");
+        }
+    }
+}
+
+#[test]
 fn faults_are_the_same_in_every_mode() {
     let src = program();
     let cases: [(&str, Vec<Value>, &str); 7] = [

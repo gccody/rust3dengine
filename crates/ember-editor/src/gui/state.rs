@@ -41,12 +41,20 @@ pub enum Tab {
     Library,
     /// The Profiler: frame timeline, call tree and hot spots.
     Profiler,
+    /// An animation graph (`.animgraph.ron`) open in the graph editor.
+    AnimGraph(String),
 }
 
 impl Tab {
     /// Panels that cannot be closed (they can still be moved).
     pub fn is_permanent(&self) -> bool {
         matches!(self, Tab::Scene)
+    }
+
+    /// A tab showing a project file (a script or an animation graph): such tabs belong to
+    /// the project, so saved layouts leave them out and layout changes keep them open.
+    pub fn is_document(&self) -> bool {
+        matches!(self, Tab::Script(_) | Tab::AnimGraph(_))
     }
 }
 
@@ -93,6 +101,17 @@ pub enum Dialog {
         dir: String,
         /// Material name (the file name is derived from it).
         name: String,
+    },
+    /// Create an animation graph.
+    NewAnimGraph {
+        /// Folder (project-relative, "" for the root).
+        dir: String,
+        /// Graph name (the file name is derived from it).
+        name: String,
+        /// Model whose clips the graph starts with ("" for an empty graph).
+        model: String,
+        /// Assign the new graph to this entity's animator.
+        attach_to: Option<EntityId>,
     },
     /// Save an entity subtree as a prefab.
     CreatePrefab(EntityId, String),
@@ -591,6 +610,8 @@ pub struct UiState {
     pub probe_view: super::probe_view::ProbeView,
     /// Open script documents by path.
     pub scripts: BTreeMap<String, ScriptDoc>,
+    /// Open animation graphs by path (see `gui::anim_graph_ui`).
+    pub anim_graphs: BTreeMap<String, super::anim_graph_ui::GraphDoc>,
     /// Status message: (text, is_error, when).
     pub status: Option<(String, bool, Instant)>,
     /// Toasts.
@@ -869,6 +890,7 @@ impl Default for UiState {
             view: ViewOptions::default(),
             probe_view: super::probe_view::ProbeView::default(),
             scripts: BTreeMap::new(),
+            anim_graphs: BTreeMap::new(),
             status: None,
             toasts: Vec::new(),
             dialog: None,
@@ -1049,6 +1071,9 @@ impl UiState {
             if let Tab::Script(p) = &t {
                 self.scripts.remove(p);
             }
+            if let Tab::AnimGraph(p) = &t {
+                self.anim_graphs.remove(p);
+            }
             self.tab_requests.retain(|r| *r != t);
             let path = self
                 .dock
@@ -1090,7 +1115,7 @@ impl UiState {
             return;
         }
         let near = match &tab {
-            Tab::Script(_) | Tab::Scene => Some(Tab::Scene),
+            Tab::Script(_) | Tab::AnimGraph(_) | Tab::Scene => Some(Tab::Scene),
             Tab::Inspector | Tab::World | Tab::Debug => Some(Tab::Inspector),
             Tab::Assets | Tab::Console | Tab::Search | Tab::Library | Tab::Profiler => {
                 Some(Tab::Console)
@@ -1100,7 +1125,9 @@ impl UiState {
         let target = near.and_then(|n| {
             self.dock
                 .iter_all_tabs()
-                .find(|(_, t)| **t == n || matches!((&n, t), (Tab::Scene, Tab::Script(_))))
+                .find(|(_, t)| {
+                    **t == n || matches!((&n, t), (Tab::Scene, Tab::Script(_) | Tab::AnimGraph(_)))
+                })
                 .map(|(p, _)| p.node_path())
         });
         match target {
@@ -1117,7 +1144,7 @@ impl UiState {
                 let scene = self
                     .dock
                     .iter_all_tabs()
-                    .find(|(_, t)| matches!(t, Tab::Scene | Tab::Script(_)))
+                    .find(|(_, t)| matches!(t, Tab::Scene | Tab::Script(_) | Tab::AnimGraph(_)))
                     .map(|(p, _)| p.node_path())
                     .filter(|p| p.surface == egui_dock::SurfaceIndex::main());
                 match scene {
@@ -1159,12 +1186,12 @@ impl UiState {
         super::focus::validate_scope(self);
     }
 
-    /// Resets the dock layout (keeping open script tabs).
+    /// Resets the dock layout (keeping open script and graph tabs).
     pub fn reset_layout(&mut self) {
         let scripts: Vec<Tab> = self
             .dock
             .iter_all_tabs()
-            .filter(|(_, t)| matches!(t, Tab::Script(_)))
+            .filter(|(_, t)| t.is_document())
             .map(|(_, t)| t.clone())
             .collect();
         self.dock = super::layouts::default_layout_for(self.screen);

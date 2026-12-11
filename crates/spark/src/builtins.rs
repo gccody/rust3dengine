@@ -428,9 +428,10 @@ fn sortable(elem: &Type) -> bool {
 }
 
 /// Names of builtin methods available on `ty` (used to reject conflicting
-/// host registrations). `entity.send` is reserved for messages.
+/// host registrations). `entity.send` is reserved for messages and
+/// `entity.script` for script handles.
 pub(crate) fn has_method(ty: &Type, name: &str) -> bool {
-    method(ty, name).is_some() || (*ty == Type::Entity && name == "send")
+    method(ty, name).is_some() || (*ty == Type::Entity && matches!(name, "send" | "script"))
 }
 
 /// Returns `true` if `name` is a component field of `ty` (`x`, `y`, ...).

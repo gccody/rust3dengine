@@ -208,21 +208,30 @@ fn errors_in_imported_modules_are_reported_at_the_import() {
 }
 
 #[test]
-fn imported_modules_cannot_hold_per_instance_state() {
+fn files_with_variables_are_scripts_not_modules() {
+    // Variables make a file a script: per-instance state attached to
+    // entities. Importing it gives its handle type, not its functions.
     let mut files = SourceMap::new().with(
         "lib/state.spk",
-        "var count = 0\nexport var speed = 1.0\nlet ok = 3\nlet bad = [1]",
+        "var count = 0\nexport var speed = 1.0\nfn helper() -> int { return 1 }",
     );
-    let d = build_err("import \"lib/state.spk\"", &mut files);
+    let d = build_err(
+        "import \"lib/state.spk\"\nfn f() -> int { return state.helper() }",
+        &mut files,
+    );
+    assert!(d[0].message.contains("`state` is a script"), "{d:?}");
+    let m = build_ok(
+        "import \"lib/state.spk\"\nfn f(e: entity) -> float { return e.script(state).speed }",
+        &mut files,
+    );
+    assert!(m.dependencies().iter().any(|d| d.path == "lib/state.spk"));
+}
+
+#[test]
+fn imported_module_constants_must_be_plain_values() {
+    let mut files = SourceMap::new().with("lib/consts.spk", "let ok = 3\nlet bad = [1]");
+    let d = build_err("import \"lib/consts.spk\"", &mut files);
     let notes = d[0].notes.join("\n");
-    assert!(
-        notes.contains("imported modules cannot declare variables (`count`)"),
-        "{notes}"
-    );
-    assert!(
-        notes.contains("imported modules cannot declare variables (`speed`)"),
-        "{notes}"
-    );
     assert!(
         notes.contains("constant `bad` cannot be an array or a map"),
         "{notes}"

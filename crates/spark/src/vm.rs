@@ -2713,6 +2713,7 @@ pub(crate) fn host_result_error<C>(
             v.kind_name(),
             imp.ret
         )),
+        Err(msg) if imp.is_script() => Err(msg),
         Err(msg) => Err(format!("host function `{}` failed: {msg}", imp.name)),
     }
 }

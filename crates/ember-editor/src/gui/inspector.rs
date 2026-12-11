@@ -12,7 +12,6 @@
 use std::collections::BTreeMap;
 
 use egui::{RichText, Ui};
-use ember_runtime::bindings::{field_value, value_to_field};
 use ember_runtime::core::glam::{EulerRot, Quat, Vec3};
 use ember_runtime::core::scene::EntityRecord;
 use ember_runtime::core::{
@@ -458,7 +457,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let mut remove: Vec<ComponentKind> = Vec::new();
     let mut reset: Vec<ComponentKind> = Vec::new();
     let mut add: Option<ComponentKind> = None;
-    let mut live_fields: Vec<(String, Value)> = Vec::new();
+    let mut live_fields: Vec<super::inspector_script::LiveField> = Vec::new();
     let mut paste: Option<(ComponentKind, Json)> = None;
     let mut copy: Option<(ComponentKind, Json)> = None;
     let mut actions: Vec<InspectorAction> = Vec::new();
@@ -717,12 +716,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             a,
             InspectorAction::OpenScript(_)
                 | InspectorAction::NewScript
+                | InspectorAction::AddScript(_)
                 | InspectorAction::LookThrough
                 | InspectorAction::Command(_)
                 | InspectorAction::Particles(_)
                 | InspectorAction::LodPreview(_)
                 | InspectorAction::Material(_)
                 | InspectorAction::Grading(_)
+                | InspectorAction::OpenAnimGraph(_)
+                | InspectorAction::NewAnimGraph(_)
                 // Previews manage their own (replacing) undo step; wrapping
                 // them in an inspector edit stacked "Inspector edit" steps.
                 | InspectorAction::PreviewAnimation(..)
@@ -911,9 +913,24 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     attach_to: Some(id),
                 })
             }
+            InspectorAction::AddScript(path) => {
+                if ui.inspector.editing {
+                    core.end_edit();
+                    ui.inspector.editing = false;
+                }
+                commands::attach_script(core, ui, id, &path);
+            }
             InspectorAction::PreviewAnimation(clip, t) => {
                 let r = core.preview_animation(id, clip.as_deref(), t);
                 ui.report(r.map(|_| ()), |_| String::new());
+            }
+            InspectorAction::OpenAnimGraph(path) => super::anim_graph_ui::open(ui, &path),
+            InspectorAction::NewAnimGraph(model) => {
+                ui.dialog = Some(super::dialogs::new_anim_graph(
+                    &super::dialogs::default_anim_graph_dir(&ui.assets.dir),
+                    &model,
+                    Some(id),
+                ));
             }
             InspectorAction::LookThrough => {
                 let g = core.active_world().global_transform(id).to_transform();
@@ -962,8 +979,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     }
     if let Some(play) = &mut core.play {
-        for (name, v) in live_fields {
-            let _ = play.sim.state.set_script_export(id, &name, v);
+        for (index, name, v) in live_fields {
+            let _ = play.sim.state.set_script_export_at(id, index, &name, v);
         }
     }
     end_if_idle(u, core, ui);
@@ -1091,7 +1108,7 @@ fn rec_kind_known(k: ComponentKind) -> bool {
     )
 }
 
-enum InspectorAction {
+pub(super) enum InspectorAction {
     FitCollider,
     AddFittedCollider,
     /// Stretch a flat trigger so things over it touch it.
@@ -1100,6 +1117,8 @@ enum InspectorAction {
     MakeKinematic,
     OpenScript(String),
     NewScript,
+    /// Add a project script to the end of the entity's list (its own undo step).
+    AddScript(String),
     AlignWithView(Transform),
     PreviewAnimation(Option<String>, f32),
     LookThrough,
@@ -1115,6 +1134,10 @@ enum InspectorAction {
     Material(super::material_ui::MaterialRequest),
     /// Load or save a post-process volume's grading profile (its own undo step).
     Grading(super::inspector_render::GradingAction),
+    /// Open an animation graph in its editor.
+    OpenAnimGraph(String),
+    /// Create an animation graph for the entity's model and assign it.
+    NewAnimGraph(String),
 }
 
 /// The collider shape that matches an entity's primitive mesh.
@@ -1136,7 +1159,7 @@ fn component_body(
     rec: &mut EntityRecord,
     json: &mut BTreeMap<ComponentKind, Json>,
     ctx: &mut FieldCtx<'_>,
-    live_fields: &mut Vec<(String, Value)>,
+    live_fields: &mut Vec<super::inspector_script::LiveField>,
     actions: &mut Vec<InspectorAction>,
     scale_linked: &mut bool,
 ) -> bool {
@@ -1507,7 +1530,7 @@ fn component_body(
         }
         "script" => {
             if let Some(s) = &mut rec.script {
-                c |= script_ui(u, core, id, s, ctx, live_fields, actions);
+                c |= super::inspector_script::script_ui(u, core, id, s, ctx, live_fields, actions);
             }
         }
         "audio_source" => {
@@ -1744,6 +1767,42 @@ fn animator_ui(
         a.source = src.unwrap_or_default();
         c = true;
     }
+    let mut graph = (!a.graph.is_empty()).then(|| a.graph.clone());
+    if row_with_tip(
+        u,
+        "Graph",
+        Some(
+            "An animation graph (state machine) that picks and blends the clips from parameters scripts set. Without one, scripts play clips directly.",
+        ),
+        |u| {
+            reflect::asset_field(
+                u,
+                ("anim_graph", id.0),
+                &mut graph,
+                &[ember_runtime::core::anim_graph::ANIM_GRAPH_EXTENSION],
+                ctx,
+            )
+        },
+    ) {
+        a.graph = graph.unwrap_or_default();
+        c = true;
+    }
+    if !a.graph.is_empty() {
+        row(u, "", |u| {
+            if widgets::icon_text_button(u, icons::GRAPH, "Open graph editor").clicked() {
+                actions.push(InspectorAction::OpenAnimGraph(a.graph.clone()));
+            }
+        });
+    } else if !a.source.is_empty() {
+        row(u, "", |u| {
+            if widgets::icon_text_button(u, icons::PLUS, "New graph…")
+                .on_hover_text("Create a state machine with a state per clip (and a locomotion blend space when the model walks and runs) and use it here")
+                .clicked()
+            {
+                actions.push(InspectorAction::NewAnimGraph(a.source.clone()));
+            }
+        });
+    }
     // Clip list from the model.
     let clips: Vec<(String, f64)> = core
         .animation_clips(id)
@@ -1765,20 +1824,27 @@ fn animator_ui(
         .position(|(n, _)| *n == a.autoplay)
         .map_or(0, |i| i + 1);
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    if row_with_tip(
-        u,
-        "Autoplay",
-        Some("Clip that starts when the game starts."),
-        |u| widgets::combo(u, ("autoplay", id.0), &mut idx, &refs),
-    ) {
-        a.autoplay = if idx == 0 {
-            String::new()
-        } else {
-            clips[idx - 1].0.clone()
-        };
-        c = true;
+    if a.graph.is_empty() {
+        if row_with_tip(
+            u,
+            "Autoplay",
+            Some("Clip that starts when the game starts."),
+            |u| widgets::combo(u, ("autoplay", id.0), &mut idx, &refs),
+        ) {
+            a.autoplay = if idx == 0 {
+                String::new()
+            } else {
+                clips[idx - 1].0.clone()
+            };
+            c = true;
+        }
+        c |= widgets::bool_row(u, "Loop", &mut a.looping);
+    } else {
+        widgets::hint(
+            u,
+            "The graph picks and loops the clips (Autoplay and Loop are not used).",
+        );
     }
-    c |= widgets::bool_row(u, "Loop", &mut a.looping);
     c |= row_with_tip(
         u,
         "Speed",
@@ -1817,11 +1883,11 @@ fn animator_ui(
         ),
         |u| u.checkbox(&mut a.unscaled_time, "").changed(),
     );
-    if !a.events.is_empty() {
+    if !a.events.is_empty() && core.is_playing() {
         widgets::hint(
             u,
             &format!(
-                "{} animation event marker(s) — edit them in the scene file or via scripts.",
+                "{} animation event marker(s): stop the game to edit them on the clip's timeline.",
                 a.events.len()
             ),
         );
@@ -1906,6 +1972,37 @@ fn animator_ui(
                 p.playing = false;
                 actions.push(InspectorAction::PreviewAnimation(None, 0.0));
             }
+            // Event markers (notifies) of the previewed clip on its timeline; the
+            // playhead is the preview time.
+            u.add_space(6.0);
+            u.label(
+                RichText::new(format!("{}  Events on {}", icons::FLAG, clips[p.clip].0))
+                    .color(PALETTE.text_dim),
+            )
+            .on_hover_text("Crossing a marker calls the script hook on_animation_event(name) on this entity: footsteps, sounds, hit frames");
+            let tkey = u.make_persistent_id(("anim_events_timeline", id.0));
+            let mut t: super::anim_graph_ui::TimelineState =
+                u.data_mut(|d| d.get_temp(tkey)).unwrap_or_default();
+            t.playhead = p.time;
+            if super::anim_graph_ui::notify_timeline(
+                u,
+                ("anim_events", id.0),
+                &mut a.events,
+                &clips[p.clip].0,
+                dur,
+                &mut t,
+            ) {
+                c = true;
+            }
+            if (t.playhead - p.time).abs() > 1e-6 {
+                p.time = t.playhead;
+                p.playing = false;
+                actions.push(InspectorAction::PreviewAnimation(
+                    Some(clips[p.clip].0.clone()),
+                    p.time,
+                ));
+            }
+            u.data_mut(|d| d.insert_temp(tkey, t));
             u.data_mut(|d| d.insert_temp(key, p));
         });
     }
@@ -1914,7 +2011,7 @@ fn animator_ui(
 
 /// The yellow "not set" line under an entity field the script uses while
 /// no entity is assigned to it.
-fn unset_entity_note(u: &mut Ui, name: &str) {
+pub(super) fn unset_entity_note(u: &mut Ui, name: &str) {
     u.label(
         RichText::new(format!(
             "{}  `{name}` is not set: the script uses it. Pick an entity (or drag one here from the hierarchy).",
@@ -2346,7 +2443,9 @@ fn collider_ui(u: &mut Ui, id: EntityId, col: &mut Collider, layer_names: &[Stri
     c
 }
 
-fn value_edit(
+/// A script value's inspector row (an exported field or a connection
+/// argument). Returns whether it changed.
+pub(super) fn value_edit(
     u: &mut Ui,
     id: EntityId,
     name: &str,
@@ -2383,7 +2482,7 @@ fn value_edit(
                 | widgets::drag_f32(u, &mut v.y, 0.05, f32::MIN..=f32::MAX).changed()
         }),
         (Type::Vec3, Value::Vec3(v)) => widgets::vec3_row(u, &label, v, 0.05),
-        (Type::Entity, Value::Entity(e)) => {
+        (Type::Entity | Type::Script(_), Value::Entity(e)) => {
             let mut sel = (*e != spark::INVALID_ENTITY).then_some(EntityId(*e));
             let ch = row(u, &label, |u| {
                 reflect::entity_field(u, ("efield", id.0, name), &mut sel, ctx)
@@ -2400,126 +2499,6 @@ fn value_edit(
             false
         }
     }
-}
-
-fn script_ui(
-    u: &mut Ui,
-    core: &EditorCore,
-    id: EntityId,
-    script: &mut ember_runtime::core::Script,
-    ctx: &mut FieldCtx<'_>,
-    live: &mut Vec<(String, Value)>,
-    actions: &mut Vec<InspectorAction>,
-) -> bool {
-    let mut c = false;
-    let mut p = (!script.path.is_empty()).then(|| script.path.clone());
-    if row(u, "Script", |u| {
-        reflect::asset_field(u, ("script", id.0), &mut p, &[".spk"], ctx)
-    }) {
-        script.path = p.unwrap_or_default();
-        script.fields.clear();
-        c = true;
-    }
-    u.horizontal(|u| {
-        u.add_space(widgets::label_width(u.available_width()) + 6.0);
-        if !script.path.is_empty() {
-            if u.small_button(format!("{}  Edit", icons::PENCIL_SIMPLE))
-                .clicked()
-            {
-                actions.push(InspectorAction::OpenScript(script.path.clone()));
-            }
-        } else if u
-            .small_button(format!("{}  New script…", icons::FILE_PLUS))
-            .clicked()
-        {
-            actions.push(InspectorAction::NewScript);
-        }
-    });
-    c |= row_with_tip(u, "Enabled", Some("Disabled scripts don't run."), |u| {
-        let mut en = !script.disabled;
-        let ch = u.checkbox(&mut en, "").changed();
-        script.disabled = !en;
-        ch
-    });
-    if script.path.is_empty() {
-        return c;
-    }
-    let exports = core.script_exports(&script.path);
-    if exports.is_empty() {
-        widgets::hint(
-            u,
-            "Declare `export var name: type = value` in the script to edit values here.",
-        );
-        return c;
-    }
-    u.add_space(2.0);
-    u.label(
-        RichText::new(if core.is_playing() {
-            format!("{}  Fields (live)", icons::PLAY)
-        } else {
-            format!("{}  Fields", icons::SLIDERS_HORIZONTAL)
-        })
-        .color(PALETTE.text_dim),
-    );
-    // Entity fields the code uses: unset, they are a bug waiting to
-    // happen (`target.send(...)` reaches no one), so they say so.
-    let used_entities = core.script_used_entity_exports(&script.path);
-    let unset_note = |u: &mut Ui, name: &str, v: &Value| {
-        if matches!(v, Value::Entity(e) if *e == spark::INVALID_ENTITY)
-            && used_entities.contains(name)
-        {
-            unset_entity_note(u, name);
-        }
-    };
-    for e in &exports {
-        if let Some(play) = &core.play {
-            let Some(mut v) = play.sim.state.script_export(id, &e.name) else {
-                continue;
-            };
-            if value_edit(u, id, &e.name, &e.ty, &mut v, ctx) {
-                live.push((e.name.clone(), v.clone()));
-            }
-            unset_note(u, &e.name, &v);
-            continue;
-        }
-        let mut v = script
-            .fields
-            .get(&e.name)
-            .map(field_value)
-            .and_then(|v| v.coerce_to(&e.ty))
-            .unwrap_or_else(|| e.default.clone());
-        let overridden = script.fields.contains_key(&e.name);
-        u.horizontal(|u| {
-            let w = u.available_width();
-            u.vertical(|u| {
-                u.set_width(w - if overridden { 26.0 } else { 0.0 });
-                if value_edit(u, id, &e.name, &e.ty, &mut v, ctx)
-                    && let Some(f) = value_to_field(&v)
-                {
-                    script.fields.insert(e.name.clone(), f);
-                    c = true;
-                }
-            });
-            if overridden
-                && widgets::icon_button(
-                    u,
-                    icons::ARROW_COUNTER_CLOCKWISE,
-                    "Reset to the script's default",
-                )
-                .clicked()
-            {
-                script.fields.remove(&e.name);
-                c = true;
-            }
-        });
-        unset_note(u, &e.name, &v);
-    }
-    let before = script.fields.len();
-    script
-        .fields
-        .retain(|k, _| exports.iter().any(|e| &e.name == k));
-    c |= script.fields.len() != before;
-    c
 }
 
 fn add_component_button(

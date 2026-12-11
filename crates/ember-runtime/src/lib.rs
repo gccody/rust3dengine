@@ -12,6 +12,7 @@
 //! devices), and the shipping helpers [`logfile`] (rotating log files) and
 //! [`crash`] (crash reports).
 
+pub mod anim_graph;
 pub mod animation;
 pub mod asset_import;
 pub mod bindings;
@@ -55,6 +56,7 @@ pub mod movie;
 pub mod navigation;
 pub mod particle_collisions;
 pub mod particle_meshes;
+pub mod particle_textures;
 pub mod particle_trails;
 pub mod particles;
 pub mod pause_menu;
@@ -67,6 +69,7 @@ mod save_values;
 pub mod scene_manager;
 pub mod scripts;
 pub mod settings;
+pub mod signals;
 pub mod simulation;
 pub mod state;
 pub mod submit;

@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ember_runtime::core::glam::{Mat4, Quat, Vec3};
 use ember_runtime::core::{
     CollisionPlane, EmitterShape, EntityId, FloatRange, ParticleBurst, ParticleCollision,
-    ParticleEmitter, ParticleMesh, ParticleTrails, SimulationSpace, SubEmitter, SubEmitterTrigger,
-    TrailMode, Transform, World,
+    ParticleCurve, ParticleEmitter, ParticleMesh, ParticleNoise, ParticleTrails, SimulationSpace,
+    SubEmitter, SubEmitterTrigger, TrailMode, Transform, World,
 };
 use ember_runtime::particle_collisions::{ColliderHit, ParticleColliders};
 use ember_runtime::particle_meshes::{self, MeshExtraction};
@@ -89,6 +89,13 @@ fn allocations(n: usize, frames: usize) -> usize {
             half_extents: Vec3::splat(0.5),
         },
     ];
+    let curve = |on: bool| {
+        if on {
+            ParticleCurve::from_keys(&[(0.0, 0.2), (0.3, 1.5), (1.0, 0.5)])
+        } else {
+            ParticleCurve::default()
+        }
+    };
     let mut ids = Vec::new();
     for i in 0..n {
         let id = world.spawn_named(format!("Emitter{i}"));
@@ -125,6 +132,16 @@ fn allocations(n: usize, frames: usize) -> usize {
                     },
                     mesh: (i % 4 == 3).then(ParticleMesh::default),
                     gravity: Vec3::new(0.0, -9.81, 0.0),
+                    // Lifetime curves, the rate curve and turbulence on half the emitters.
+                    rate_over_time: curve(i % 2 == 0),
+                    speed_over_lifetime: curve(i % 2 == 0),
+                    spin_over_lifetime: curve(i % 2 == 1),
+                    alpha_over_lifetime: curve(i % 2 == 0),
+                    noise: ParticleNoise {
+                        strength: if i % 2 == 0 { 2.0 } else { 0.0 },
+                        octaves: 4,
+                        ..ParticleNoise::default()
+                    },
                     collision: ParticleCollision {
                         enabled: i % 2 == 1,
                         planes: vec![CollisionPlane {

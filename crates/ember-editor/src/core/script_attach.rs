@@ -15,7 +15,7 @@
 //! ([`script_templates::ScriptTemplate::body`]), in the same undo step, and says so.
 
 use ember_runtime::core::assets::{AssetSource, normalize_path};
-use ember_runtime::core::{BodyType, Collider, EntityId, RigidBody, Script, Tags};
+use ember_runtime::core::{BodyType, Collider, EntityId, RigidBody, Script, ScriptEntry, Tags};
 
 use super::{EditorCore, EditorResult, invalid};
 use crate::script_templates;
@@ -88,6 +88,19 @@ impl EditorCore {
     /// # Errors
     /// An unknown entity or an invalid path.
     pub fn attach_script(&mut self, id: EntityId, path: &str) -> EditorResult<AttachOutcome> {
+        self.attach(id, path, AttachMode::Replace)
+            .map(|(_, out)| out)
+    }
+
+    /// Attaches a script the way [`EditorCore::attach_script`] does, either
+    /// in place of the entity's first script or added to the end of its
+    /// list. Returns the script's position and what else changed.
+    pub(super) fn attach(
+        &mut self,
+        id: EntityId,
+        path: &str,
+        mode: AttachMode,
+    ) -> EditorResult<(usize, AttachOutcome)> {
         let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
         if !self.active_world().contains(id) {
             return Err(invalid(format!("entity {id} does not exist")));
@@ -112,15 +125,36 @@ impl EditorCore {
             })
             .unwrap_or_default();
         let body = template.and_then(|t| t.body);
-        self.edit("Attach script", move |w, _| {
+        let label = match mode {
+            AttachMode::Replace => "Attach script".to_string(),
+            AttachMode::Add => format!("Add Script {}", path.rsplit('/').next().unwrap_or(&path)),
+        };
+        self.edit(&label, move |w, _| {
             let mut s = w
                 .get::<Script>(id)
                 .map(|s| (*s).clone())
                 .unwrap_or_default();
-            if s.path != path {
-                s.path = path;
-                s.fields.clear();
-            }
+            let index = match mode {
+                // An empty script component (added from Add Component, no
+                // file picked yet) takes the script in its first place.
+                AttachMode::Add if !(s.path.is_empty() && s.more.is_empty()) => {
+                    if s.len() >= super::script_list::MAX_SCRIPTS_PER_ENTITY {
+                        return Err(invalid(format!(
+                            "an entity runs at most {} scripts",
+                            super::script_list::MAX_SCRIPTS_PER_ENTITY
+                        )));
+                    }
+                    s.push(ScriptEntry::new(&path));
+                    s.len() - 1
+                }
+                _ => {
+                    if s.path != path {
+                        s.path = path;
+                        s.fields.clear();
+                    }
+                    0
+                }
+            };
             w.insert(id, s).map_err(|e| invalid(e.to_string()))?;
             let mut tags = w.get::<Tags>(id).map(|t| t.0.clone()).unwrap_or_default();
             let added: Vec<String> = needs.into_iter().filter(|t| !tags.contains(t)).collect();
@@ -160,12 +194,24 @@ impl EditorCore {
                     _ => {}
                 }
             }
-            Ok(AttachOutcome {
-                tags_added: added,
-                body_changed,
-            })
+            Ok((
+                index,
+                AttachOutcome {
+                    tags_added: added,
+                    body_changed,
+                },
+            ))
         })
     }
+}
+
+/// Where [`EditorCore::attach`] puts the script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AttachMode {
+    /// In place of the entity's first script.
+    Replace,
+    /// At the end of the entity's script list.
+    Add,
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ Shortcuts** changes them.
 | **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. **Delete** moves a file into the project's trash (`.ember/trash`, emptied after a week): **Undo** puts it back. |
 | **Starter Content** (bottom, next to Assets) | Free models, materials, sounds and music that come with the editor (all CC0). Search or pick a category; sounds play from their tile. Drag a tile into the scene, onto an object or onto an inspector field, or double-click it: a model is placed in front of the camera, a material goes onto the selected objects, a sound plays. What you use is copied into your project (`assets/starter/…`) and exported with your game; **Add to project** only copies. A drag dropped on nothing copies nothing. |
 | **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line and see the whole message in the details pane below the list (hovering shows it too; **Wrap** shows every line in full). **Collapse** shows an error reported by many entities, or the same error at one script line with other values (`index 178`, `index 179`), once with a count; expand it to see (and select) the entities. A script that keeps failing the same way reports it at most every two seconds. |
+| **Animation graph** (next to Scene, opens on demand) | The state machine of an `.animgraph.ron` file (double-click it in Assets, or **Open graph editor** in an Animator). Parameters left, states and transitions in the middle (Shift+drag from a state to another draws a transition, right-click creates states, the wheel zooms, F frames), the selection's details right: blend spaces with a preview point, conditions, crossfades, layers and notifies. While the game runs it shows the character's current state and live parameters. See [animation.md](animation.md). |
 | **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. **Ctrl+Shift+H** (or the ⇄ button) replaces: the results preview every change, untick a file to leave it out, and the whole replacement is one **Undo**. |
 
 ## Window layout
@@ -162,7 +163,24 @@ only logging it (it also stops right after a `target.send(...)` whose
 target is not set, which would otherwise only warn); errors in the console
 link to their line. An entity field (`export var target: entity`) that the
 script uses but that has no entity assigned shows a yellow "not set" note in
-the inspector.
+the inspector. While the game runs, the Debug panel's **Signals** list shows
+the latest signals delivered (`Switch.turned_on → Door.open_door()`), newest
+first.
+
+## Several scripts and Events
+
+An entity can run several scripts: **Add Script** under the Script section
+adds a project script (or a new one), and dropping a script from Assets on an
+entity that already runs others adds it too. Each script has its own file,
+**Enabled** switch and fields; the arrows change the order (scripts run top
+to bottom) and **×** removes one. A script that declares signals
+(`signal opened()`) shows an **Events** block: **Connect** adds a
+connection, pick the entity that should react and one of its scripts'
+`pub fn`s (the list only offers functions that fit the signal), and fill in
+constant arguments if the function takes any. A connection that stops
+working (the function was renamed, the entity deleted) shows a yellow note
+saying why, and the game warns about it once when it starts. The selected
+entity draws purple arrows to the entities its signals reach.
 
 **Where does the time go?** **View → Profiler** records frames (**Record**,
 then play): a timeline of frame times split into scripts, physics,

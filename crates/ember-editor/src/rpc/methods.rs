@@ -399,13 +399,13 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "script.fields",
-        params: "id: int",
-        doc: "Live exported field values of an entity's script (play mode) or its overrides.",
+        params: "id: int, index?: int",
+        doc: "Live exported field values of an entity's scripts (play mode) or their overrides; with `index`, of the script at that position of its list only (a name two scripts export is reported from the first otherwise).",
     },
     MethodDoc {
         name: "script.set_field",
-        params: "id: int, name: string, value: any",
-        doc: "Set a live exported field of a running script (play mode), e.g. to stage a test.",
+        params: "id: int, name: string, value: any, index?: int",
+        doc: "Set a live exported field of a running script (play mode), e.g. to stage a test: of the script at `index` of the entity's list, or the first that exports `name`.",
     },
     MethodDoc {
         name: "script.api",
@@ -848,7 +848,7 @@ pub(super) fn param<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
     params.get(name).filter(|v| !v.is_null())
 }
 
-fn req_str<'a>(params: &'a Value, name: &str) -> Result<&'a str, RpcError> {
+pub(super) fn req_str<'a>(params: &'a Value, name: &str) -> Result<&'a str, RpcError> {
     param(params, name)
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::invalid_params(format!("missing string parameter `{name}`")))
@@ -902,7 +902,7 @@ pub(super) fn opt_bool(params: &Value, name: &str) -> Result<Option<bool>, RpcEr
     }
 }
 
-fn req_bool(params: &Value, name: &str) -> Result<bool, RpcError> {
+pub(super) fn req_bool(params: &Value, name: &str) -> Result<bool, RpcError> {
     param(params, name)
         .and_then(Value::as_bool)
         .ok_or_else(|| RpcError::invalid_params(format!("missing bool parameter `{name}`")))
@@ -996,7 +996,7 @@ fn entity_summary(world: &World, id: EntityId) -> Value {
     })
 }
 
-fn require_entity(world: &World, id: EntityId) -> Result<(), RpcError> {
+pub(super) fn require_entity(world: &World, id: EntityId) -> Result<(), RpcError> {
     if world.contains(id) {
         Ok(())
     } else {
@@ -1006,7 +1006,7 @@ fn require_entity(world: &World, id: EntityId) -> Result<(), RpcError> {
     }
 }
 
-fn script_value_json(v: &spark::Value) -> Value {
+pub(super) fn script_value_json(v: &spark::Value) -> Value {
     use spark::Value as V;
     match v {
         V::Unit => Value::Null,
@@ -1050,7 +1050,7 @@ fn script_value_json(v: &spark::Value) -> Value {
 
 /// Converts JSON (in the shapes [`script_value_json`] produces) to a script
 /// value of the same type as `like`. `None` if the shapes do not match.
-fn json_script_value(v: &Value, like: &spark::Value) -> Option<spark::Value> {
+pub(super) fn json_script_value(v: &Value, like: &spark::Value) -> Option<spark::Value> {
     use spark::Value as V;
     let floats = |n: usize| -> Option<Vec<f32>> {
         let a = v.as_array()?;
@@ -1681,24 +1681,43 @@ pub fn dispatch(
         "script.fields" => {
             let id = req_id(p, "id")?;
             require_entity(core.active_world(), id)?;
-            let fields: Map<String, Value> = match &core.play {
-                Some(play) => play
+            let index = match param(p, "index") {
+                None => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .and_then(|i| usize::try_from(i).ok())
+                        .ok_or_else(|| {
+                            RpcError::invalid_params("`index` must be a non-negative integer")
+                        })?,
+                ),
+            };
+            let fields: Map<String, Value> = match (&core.play, index) {
+                (Some(play), None) => play
                     .sim
                     .state
                     .script_exports(id)
                     .iter()
                     .map(|(k, v)| (k.clone(), script_value_json(v)))
                     .collect(),
-                None => core
-                    .world
-                    .get::<ember_runtime::core::Script>(id)
-                    .map(|s| {
-                        s.fields
-                            .iter()
-                            .map(|(k, v)| (k.clone(), script_value_json(&field_value(v))))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                (Some(play), Some(i)) => play
+                    .sim
+                    .state
+                    .script_exports_at(id, i)
+                    .iter()
+                    .map(|(k, v)| (k.clone(), script_value_json(v)))
+                    .collect(),
+                (None, _) => {
+                    let mut out = Map::new();
+                    if let Some(s) = core.world.get::<ember_runtime::core::Script>(id) {
+                        for slot in s.slots().filter(|s| index.is_none_or(|i| i == s.index)) {
+                            for (k, v) in slot.fields {
+                                out.entry(k.clone())
+                                    .or_insert_with(|| script_value_json(&field_value(v)));
+                            }
+                        }
+                    }
+                    out
+                }
             };
             Ok(Value::Object(fields))
         }
@@ -1707,14 +1726,45 @@ pub fn dispatch(
             let name = req_str(p, "name")?;
             let value = param(p, "value")
                 .ok_or_else(|| RpcError::invalid_params("missing parameter `value`"))?;
-            let current = core.script_field(id, name).map_err(from_editor)?;
+            let index = match param(p, "index") {
+                None => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .and_then(|i| usize::try_from(i).ok())
+                        .ok_or_else(|| {
+                            RpcError::invalid_params("`index` must be a non-negative integer")
+                        })?,
+                ),
+            };
+            let current = match (index, &core.play) {
+                (Some(i), Some(play)) => play
+                    .sim
+                    .state
+                    .script_exports_at(id, i)
+                    .into_iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v)
+                    .ok_or_else(|| {
+                        RpcError::invalid_params(format!(
+                            "script {i} of entity {id} has no running field `{name}`"
+                        ))
+                    })?,
+                _ => core.script_field(id, name).map_err(from_editor)?,
+            };
             let new = json_script_value(value, &current).ok_or_else(|| {
                 RpcError::invalid_params(format!(
                     "`value` does not match the field's current value {}",
                     script_value_json(&current)
                 ))
             })?;
-            core.set_script_field(id, name, new).map_err(from_editor)?;
+            match (index, &mut core.play) {
+                (Some(i), Some(play)) => play
+                    .sim
+                    .state
+                    .set_script_export_at(id, i, name, new)
+                    .map_err(RpcError::invalid_params)?,
+                _ => core.set_script_field(id, name, new).map_err(from_editor)?,
+            }
             Ok(json!({"id": id.0, "name": name, "value": value}))
         }
         "script.api" => Ok(json!({"markdown": SCRIPT_API_DOC})),
@@ -2722,6 +2772,8 @@ pub fn dispatch(
             .or_else(|| super::rendering::dispatch(core, method, p))
             .or_else(|| super::lighting::dispatch(core, method, p))
             .or_else(|| super::authoring::dispatch(core, method, p))
+            .or_else(|| super::anim_graph::dispatch(core, method, p))
+            .or_else(|| super::behaviours::dispatch(core, method, p))
             .unwrap_or_else(|| {
                 Err(RpcError::new(
                     codes::METHOD_NOT_FOUND,
@@ -2776,6 +2828,8 @@ pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
         .chain(super::rendering::METHODS)
         .chain(super::lighting::METHODS)
         .chain(super::authoring::METHODS)
+        .chain(super::anim_graph::METHODS)
+        .chain(super::behaviours::METHODS)
         .chain(super::prefs::METHODS)
 }
 

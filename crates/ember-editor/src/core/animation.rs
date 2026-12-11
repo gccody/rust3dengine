@@ -42,7 +42,7 @@ pub(crate) struct PreviewState {
 
 impl EditorCore {
     /// The clip library of `path`, cached until the file changes.
-    fn preview_library(&self, path: &str) -> EditorResult<Arc<ClipLibrary>> {
+    pub(crate) fn preview_library(&self, path: &str) -> EditorResult<Arc<ClipLibrary>> {
         let (size, modified) = self
             .assets
             .full_path(path)
@@ -113,7 +113,7 @@ impl EditorCore {
     }
 
     /// The animator of an entity of the active world.
-    fn animator(&self, id: EntityId) -> EditorResult<Animator> {
+    pub(crate) fn animator(&self, id: EntityId) -> EditorResult<Animator> {
         let world = self.active_world();
         if !world.contains(id) {
             return Err(invalid(format!("entity {id} does not exist")));
@@ -194,8 +194,21 @@ impl EditorCore {
             Some(name) => format!("Preview {name} at {time:.2}s"),
             None => "Rest pose".to_string(),
         };
+        let written = self.apply_preview_pose(id, &animator, label, &pose)?;
+        Ok(json!({"clip": clip, "time": time, "playing": false, "nodes": written}))
+    }
+
+    /// Writes an edit-mode preview `pose` into the nodes of `id`'s `animator` as an undoable
+    /// change labelled `label`, replacing the previous preview of the same animator instead
+    /// of stacking history entries. Returns the number of nodes written.
+    pub(crate) fn apply_preview_pose(
+        &mut self,
+        id: EntityId,
+        animator: &Animator,
+        label: String,
+        pose: &ember_runtime::ember_animation::Pose,
+    ) -> EditorResult<usize> {
         let nodes = animator.nodes.clone();
-        // Replace the previous preview of the same animator instead of stacking entries.
         let replaces = self
             .animation_preview
             .last
@@ -204,9 +217,9 @@ impl EditorCore {
         if replaces {
             self.history.undo(&mut self.world, &mut self.settings);
         }
-        let written = self.edit(&label, |w, _| Ok(apply_pose(w, &nodes, &pose)))?;
+        let written = self.edit(&label, |w, _| Ok(apply_pose(w, &nodes, pose)))?;
         self.animation_preview.last = Some((id, label));
-        Ok(json!({"clip": clip, "time": time, "playing": false, "nodes": written}))
+        Ok(written)
     }
 
     /// The playback state of an animator in play mode (layers, clips, times, weights).

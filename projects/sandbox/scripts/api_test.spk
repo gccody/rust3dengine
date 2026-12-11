@@ -14,6 +14,12 @@
 // build and on a 240 Hz display. Physics-driven checks count fixed steps.
 
 import "scripts/lib/api_types.spk" as types
+// Scripts: importing one gives its handle type (`e.script(spinning)`).
+import "scripts/spinner.spk" as spinning
+
+// Signals: emitted in `on_start`, delivered right after it returns.
+signal pinged(n: int)
+var signal_hits = 0
 
 export var failures: int = 0
 export var checks: int = 0
@@ -304,6 +310,20 @@ fn on_start() {
     spinner.set_float("speed", 2.0)
     check(near(spinner.get_float("speed"), 2.0), "set_float field")
     check(spinner.get_vec3("glow").x > 0.0, "get_vec3 field")
+    check(spinner.has_field("speed") and not spinner.has_field("no_such_field"), "has_field")
+    check(not world.find("Ramp").has_field("speed"), "has_field without a script")
+
+    // ---- script handles and signals
+    let sh = spinner.script(spinning)
+    check(sh.valid() and sh.entity == spinner, "script handle valid")
+    check(near(sh.speed, 2.0), "handle reads an export")
+    sh.speed = 2.5
+    check(near(spinner.get_float("speed"), 2.5), "handle writes an export")
+    check(not world.find("Ramp").script(spinning).valid(), "handle of an entity without the script")
+    check(not self.script(spinning).valid(), "handle of another script of self")
+    pinged.connect(on_pinged)
+    pinged.emit(5)
+    check(signal_hits == 0, "signals are delivered after the emitting call")
 
     // ---- lights
     let lamp = world.find("Lamp A")
@@ -758,6 +778,7 @@ fn on_update(dt: float) {
         // Sent in `on_start`; the message to the destroyed entity was dropped.
         check(pings == 3 and ping_from == self, "messages: send and sender")
         check(pongs == 1, "messages: broadcast")
+        check(signal_hits == 5, "signal connected in code")
     }
     if not completed and lab_checked and tick >= 120 {
         check(spawned.position.y < 5.0, "spawned body falls")
@@ -1155,6 +1176,26 @@ fn animation_checks_start() {
     arm.stop_animation_layer(2, 0.0)
     check(arm.animation_layer_clip(5) == "", "empty layer clip")
     check(arm.root_motion_delta().length() == 0.0 and near(arm.root_motion_yaw(), 0.0), "root_motion_delta / root_motion_yaw without root motion")
+    // Animation graph (assets/anim/arm.animgraph.ron) on a second arm.
+    let ga = world.spawn_model("assets/models/rigged_arm.glb", vec3(-9, 0, -7))
+    ga.name = "Graph Arm"
+    ga.animation_graph = "assets/anim/arm.animgraph.ron"
+    check(ga.animation_graph == "assets/anim/arm.animgraph.ron", "animation_graph")
+    check(ga.anim_state(0) == "Idle", "anim_state (entry state)")
+    check(ga.animation_clip() == "bend", "graph plays the entry state's clip")
+    ga.set_anim_float("speed", 1.5)
+    check(near(ga.anim_float("speed"), 1.5), "set_anim_float / anim_float")
+    ga.set_anim_bool("armed", true)
+    check(ga.anim_bool("armed"), "set_anim_bool / anim_bool")
+    ga.set_anim_int("combo", 3)
+    check(ga.anim_int("combo") == 3, "set_anim_int / anim_int")
+    ga.set_anim_trigger("wave")
+    ga.reset_anim_trigger("wave")
+    check(not ga.anim_bool("wave"), "set_anim_trigger / reset_anim_trigger")
+    check(near(ga.anim_state_time(0), 0.0) and not ga.anim_in_transition(0), "anim_state_time / anim_in_transition")
+    ga.play_anim_state(0, "Wave", 0.0)
+    check(ga.anim_state(0) == "Wave" and ga.animation_clip() == "wave", "play_anim_state")
+    ga.play_anim_state(0, "Idle", 0.0)
     let cube = world.find("Morph Cube")
     check(cube.animation_clip() == "pulse", "morph cube autoplay")
     let shape = world.find("MorphCube")
@@ -1173,6 +1214,22 @@ fn animation_checks_start() {
 
 fn animation_checks_update() {
     let arm = world.find("Rigged Arm")
+    let ga = world.find("Graph Arm")
+    if at(10) {
+        // speed 1.5 > 0.5 moved the graph into the blend space.
+        check(ga.anim_state(0) == "Move" and ga.animation_clip() == "Move", "graph transition by a float condition")
+        check(ga.anim_state_time(0) > 0.0, "anim_state_time advances")
+        ga.set_anim_trigger("wave")
+    }
+    if at(12) {
+        check(ga.anim_state(0) == "Wave", "graph any-state transition by a trigger")
+        check(not ga.anim_bool("wave"), "triggers are consumed")
+        ga.set_anim_float("speed", 0.0)
+    }
+    if at(140) {
+        // The 2 s wave left at its exit time, back to Idle (speed is 0).
+        check(ga.anim_state(0) == "Idle", "graph exit-time transition")
+    }
     if at(119) {
         // Seek the crossfaded "bend" clip to its 90° peak; the pose lands this frame.
         arm.animation_time = 0.5
@@ -2004,4 +2061,10 @@ fn gameplay_services_checks() {
     group.active = true
     check(member.active_in_hierarchy, "entity reactivated")
     world.destroy(group)
+}
+
+// Connected to `pinged` in `on_start`.
+fn on_pinged(n: int) {
+    signal_hits += n
+    pinged.disconnect(on_pinged)
 }

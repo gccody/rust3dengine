@@ -86,7 +86,7 @@ pub fn instance(
 ) -> MeshInstance {
     let t = p.t();
     let size = (p.size * e.size_over_lifetime.evaluate(t)).max(0.0);
-    let color = p.color * e.color_over_lifetime.evaluate(t);
+    let color = p.color * e.lifetime_color(t);
     let mut rotation = orientation(align, p);
     let mut position = p.position;
     if let Some(m) = local {

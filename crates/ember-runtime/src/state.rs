@@ -34,11 +34,60 @@ pub struct DebugLine {
 }
 
 /// A script instance attached to an entity. The instance is temporarily
-/// taken out (`None`) while one of its hooks is executing.
+/// taken out (`None`) while one of its hooks is executing; a script that
+/// failed to load or compile keeps a slot without an instance (`failed`)
+/// so it is not retried every frame.
 pub(crate) struct InstanceSlot {
+    /// Identifies the slot for its whole life (a call paused in the
+    /// debugger, a running nested call), whatever happens to the order of
+    /// the entity's scripts meanwhile.
+    pub(crate) serial: u64,
+    /// Position of the script in the entity's `Script` component list.
+    pub(crate) source: usize,
     pub(crate) path: String,
     pub(crate) instance: Option<spark::Instance<GameState>>,
     pub(crate) started: bool,
+    /// The script did not load or compile: no instance will appear.
+    pub(crate) failed: bool,
+}
+
+/// A signal emitted by a script, waiting to be delivered right after the
+/// call that emitted it (see [`crate::signals`]).
+#[derive(Clone, Debug)]
+pub(crate) struct PendingSignal {
+    /// The emitting entity.
+    pub(crate) source: EntityId,
+    /// The emitting script.
+    pub(crate) script: String,
+    /// The signal.
+    pub(crate) signal: String,
+    /// The values passed to `emit`.
+    pub(crate) args: Vec<spark::Value>,
+}
+
+/// A connection made in code (`h.signal.connect(f)`), kept until the game
+/// ends or either entity is destroyed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CodeConnection {
+    pub(crate) source: EntityId,
+    /// Script declaring the signal.
+    pub(crate) script: String,
+    pub(crate) signal: String,
+    pub(crate) target: EntityId,
+    /// Script declaring `function`.
+    pub(crate) target_script: String,
+    pub(crate) function: String,
+}
+
+/// Spare VMs for calls through script handles (one per nesting level), so
+/// a handle call never re-enters the VM of the call that made it.
+#[derive(Default)]
+pub(crate) struct NestedVms {
+    pub(crate) spare: Vec<spark::Vm>,
+    /// Handle calls currently running inside each other.
+    pub(crate) depth: usize,
+    /// Instruction budget of each nested call.
+    pub(crate) budget: Option<u64>,
 }
 
 /// The file name ending of prefab documents: strings ending in it are preloaded (see
@@ -117,11 +166,29 @@ pub struct GameState {
     pub(crate) text_input_owner: Option<EntityId>,
     /// The entity whose script started each voice.
     pub(crate) voice_owners: HashMap<VoiceId, EntityId>,
-    pub(crate) instances: BTreeMap<EntityId, InstanceSlot>,
+    /// The script instances of every scripted entity, in the order of the
+    /// entity's `Script` list (hooks run in ascending entity order, then
+    /// list order).
+    pub(crate) instances: BTreeMap<EntityId, Vec<InstanceSlot>>,
+    /// Next [`InstanceSlot::serial`].
+    pub(crate) next_serial: u64,
     /// The instance whose hook is paused in the script debugger (taken out
-    /// of its slot like any running instance, see `scripts::debug`); kept
-    /// here so its exports stay readable while the game is paused.
-    pub(crate) parked: Option<(EntityId, spark::Instance<GameState>)>,
+    /// of its slot like any running instance, see `scripts::debug`) with
+    /// its slot's serial; kept here so its exports stay readable while the
+    /// game is paused.
+    pub(crate) parked: Option<(EntityId, u64, spark::Instance<GameState>)>,
+    /// Signals emitted and not yet delivered.
+    pub(crate) signals: VecDeque<PendingSignal>,
+    /// Connections made in code, in the order they were made.
+    pub(crate) code_connections: Vec<CodeConnection>,
+    /// Connection problems already warned about (once per play).
+    pub(crate) connection_warned: BTreeSet<String>,
+    /// VMs for calls through script handles.
+    pub(crate) nested: NestedVms,
+    /// Connected-function calls signals made this frame.
+    pub(crate) signal_calls: usize,
+    /// The last signal calls, for the debugger.
+    pub(crate) signal_log: VecDeque<crate::signals::SignalRecord>,
     pub(crate) pending_destroy: BTreeSet<EntityId>,
     pub(crate) last_hit: Option<RayHit>,
     /// Every hit of the last query (`physics.hit_*_at`).
@@ -216,7 +283,14 @@ impl GameState {
             text_input_owner: None,
             voice_owners: HashMap::new(),
             instances: BTreeMap::new(),
+            next_serial: 1,
             parked: None,
+            signals: VecDeque::new(),
+            code_connections: Vec::new(),
+            connection_warned: BTreeSet::new(),
+            nested: NestedVms::default(),
+            signal_calls: 0,
+            signal_log: VecDeque::new(),
             pending_destroy: BTreeSet::new(),
             last_hit: None,
             last_hits: Vec::new(),
@@ -389,32 +463,86 @@ impl GameState {
         self.instances.keys().copied().collect()
     }
 
-    /// Script path running on an entity.
+    /// Path of the first script running on an entity.
     pub fn script_path(&self, id: EntityId) -> Option<&str> {
-        self.instances.get(&id).map(|s| s.path.as_str())
+        self.instances
+            .get(&id)
+            .and_then(|slots| slots.first())
+            .map(|s| s.path.as_str())
     }
 
-    /// The script instance of an entity, also while its hook is paused in
-    /// the debugger. `None` while a hook of it runs.
-    fn instance_of(&self, id: EntityId) -> Option<&spark::Instance<GameState>> {
-        match self.instances.get(&id)?.instance.as_ref() {
+    /// Paths of every script running on an entity, in run order.
+    pub fn script_paths(&self, id: EntityId) -> Vec<&str> {
+        self.instances
+            .get(&id)
+            .map(|slots| slots.iter().map(|s| s.path.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The instance of a slot, also while its hook is paused in the
+    /// debugger. `None` while a hook of it runs.
+    fn slot_instance<'a>(
+        &'a self,
+        id: EntityId,
+        slot: &'a InstanceSlot,
+    ) -> Option<&'a spark::Instance<GameState>> {
+        match slot.instance.as_ref() {
             Some(inst) => Some(inst),
             None => self
                 .parked
                 .as_ref()
-                .filter(|(parked, _)| *parked == id)
-                .map(|(_, inst)| inst),
+                .filter(|(parked, serial, _)| *parked == id && *serial == slot.serial)
+                .map(|(_, _, inst)| inst),
         }
     }
 
-    /// Reads a script export of a running instance.
-    pub fn script_export(&self, id: EntityId, name: &str) -> Option<spark::Value> {
-        self.instance_of(id)?.get_export(name).cloned()
+    /// The script instances of an entity in run order (those not running
+    /// a hook right now).
+    fn instances_of(&self, id: EntityId) -> impl Iterator<Item = &spark::Instance<GameState>> {
+        self.instances
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter_map(move |slot| self.slot_instance(id, slot))
     }
 
-    /// All exports (name, value) of a running instance.
+    /// Reads a script export of a running instance (the first of the
+    /// entity's scripts that exports `name`).
+    pub fn script_export(&self, id: EntityId, name: &str) -> Option<spark::Value> {
+        self.instances_of(id)
+            .find_map(|inst| inst.get_export(name))
+            .cloned()
+    }
+
+    /// All exports (name, value) of an entity's running scripts, in run
+    /// order (a name exported by two scripts is listed once, from the
+    /// first).
     pub fn script_exports(&self, id: EntityId) -> Vec<(String, spark::Value)> {
-        let Some(inst) = self.instance_of(id) else {
+        let mut out: Vec<(String, spark::Value)> = Vec::new();
+        for inst in self.instances_of(id) {
+            for e in inst.module().exports() {
+                if out.iter().any(|(n, _)| *n == e.name) {
+                    continue;
+                }
+                if let Some(v) = inst.get_export(&e.name) {
+                    out.push((e.name.clone(), v.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The exports of the script at `index` of the entity's `Script` list,
+    /// if it runs.
+    pub fn script_exports_at(&self, id: EntityId, index: usize) -> Vec<(String, spark::Value)> {
+        let Some(slot) = self
+            .instances
+            .get(&id)
+            .and_then(|slots| slots.iter().find(|s| s.source == index))
+        else {
+            return Vec::new();
+        };
+        let Some(inst) = self.slot_instance(id, slot) else {
             return Vec::new();
         };
         inst.module()
@@ -427,31 +555,55 @@ impl GameState {
             .collect()
     }
 
-    /// Writes a script export of a running instance, also while one of
-    /// its hooks is paused in the debugger (the paused call continues with
-    /// the new value).
+    /// Writes a script export of a running instance (the first script of
+    /// the entity that exports `name`), also while one of its hooks is
+    /// paused in the debugger (the paused call continues with the new
+    /// value).
     pub fn set_script_export(
         &mut self,
         id: EntityId,
         name: &str,
         value: spark::Value,
     ) -> Result<(), String> {
-        self.instance_mut_of(id)?
+        self.instance_mut_with(id, |inst| inst.get_export(name).is_some())?
+            .set_export(name, value)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Writes an export of the script at `index` of the entity's `Script`
+    /// list.
+    pub fn set_script_export_at(
+        &mut self,
+        id: EntityId,
+        index: usize,
+        name: &str,
+        value: spark::Value,
+    ) -> Result<(), String> {
+        let serial = self
+            .instances
+            .get(&id)
+            .and_then(|slots| slots.iter().find(|s| s.source == index))
+            .map(|s| s.serial)
+            .ok_or_else(|| format!("entity {id} runs no script at position {index}"))?;
+        self.slot_instance_mut(id, serial)?
             .set_export(name, value)
             .map_err(|e| e.to_string())
     }
 
     /// Reads any top-level variable of a running instance, exported or not
-    /// (`var` and `let`). Tests and tools use it to observe script state
-    /// that is not meant for the inspector, as Godot code reads any
-    /// property of a node.
+    /// (`var` and `let`), from the first of the entity's scripts that has
+    /// it. Tests and tools use it to observe script state that is not
+    /// meant for the inspector, as Godot code reads any property of a node.
     pub fn script_global(&self, id: EntityId, name: &str) -> Option<spark::Value> {
-        self.instance_of(id)?.get_global(name).cloned()
+        self.instances_of(id)
+            .find_map(|inst| inst.get_global(name))
+            .cloned()
     }
 
     /// Writes any mutable top-level variable (`var`, exported or not) of a
-    /// running instance, also while one of its hooks is paused in the
-    /// debugger; `int` values are accepted for `float` variables.
+    /// running instance (the first of the entity's scripts that has it),
+    /// also while one of its hooks is paused in the debugger; `int` values
+    /// are accepted for `float` variables.
     ///
     /// # Errors
     ///
@@ -463,27 +615,72 @@ impl GameState {
         name: &str,
         value: spark::Value,
     ) -> Result<(), String> {
-        self.instance_mut_of(id)?
+        self.instance_mut_with(id, |inst| inst.get_global(name).is_some())?
             .set_global(name, value)
             .map_err(|e| e.to_string())
     }
 
-    /// The script instance of an entity for writing, also while its hook
-    /// is paused in the debugger.
-    fn instance_mut_of(&mut self, id: EntityId) -> Result<&mut spark::Instance<GameState>, String> {
+    /// The first instance of an entity for which `has` holds (or its first
+    /// instance), for writing, also while its hook is paused in the
+    /// debugger.
+    fn instance_mut_with(
+        &mut self,
+        id: EntityId,
+        has: impl Fn(&spark::Instance<GameState>) -> bool,
+    ) -> Result<&mut spark::Instance<GameState>, String> {
+        let slots = self
+            .instances
+            .get(&id)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("entity {id} has no running script"))?;
+        let serial = slots
+            .iter()
+            .find(|slot| self.slot_instance(id, slot).is_some_and(&has))
+            .unwrap_or(&slots[0])
+            .serial;
+        self.slot_instance_mut(id, serial)
+    }
+
+    /// The instance of slot `serial` of an entity for writing, also while
+    /// its hook is paused in the debugger.
+    fn slot_instance_mut(
+        &mut self,
+        id: EntityId,
+        serial: u64,
+    ) -> Result<&mut spark::Instance<GameState>, String> {
         let slot = self
             .instances
             .get_mut(&id)
+            .and_then(|slots| slots.iter_mut().find(|s| s.serial == serial))
             .ok_or_else(|| format!("entity {id} has no running script"))?;
         match slot.instance.as_mut() {
             Some(inst) => Ok(inst),
             None => match self.parked.as_mut() {
-                Some((parked, inst)) if *parked == id => Ok(inst),
+                Some((parked, s, inst)) if *parked == id && *s == serial => Ok(inst),
+                _ if slot.failed => Err(format!(
+                    "entity {id}'s script {} failed to compile",
+                    slot.path
+                )),
                 _ => Err(format!(
                     "entity {id}'s script is executing; access its fields directly"
                 )),
             },
         }
+    }
+
+    /// The slot of entity `id` with serial `serial`.
+    pub(crate) fn slot_mut(&mut self, id: EntityId, serial: u64) -> Option<&mut InstanceSlot> {
+        self.instances
+            .get_mut(&id)?
+            .iter_mut()
+            .find(|s| s.serial == serial)
+    }
+
+    /// A new [`InstanceSlot::serial`].
+    pub(crate) fn new_serial(&mut self) -> u64 {
+        let s = self.next_serial;
+        self.next_serial += 1;
+        s
     }
 }
 

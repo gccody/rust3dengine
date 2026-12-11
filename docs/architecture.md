@@ -80,8 +80,9 @@ there is no unit factor.
    budget (`ember_runtime::messages`); messages to inactive entities are
    dropped like every other hook; if any handler ran, a second lifecycle
    pass applies the spawns and destructions it caused.
-5. Animation (`animation::update`): every `Animator` advances by `dt` (entity-id
-   order), crossed event markers call `on_animation_event(name)`, root motion
+5. Animation (`animation::update`): animators with an animation graph first
+   evaluate it (`anim_graph.rs`: transitions, blend parameters), then every
+   `Animator` advances by `dt` (entity-id order), crossed event markers call `on_animation_event(name)`, root motion
    moves the animator entity (unless manual) and the blended pose is written
    into the bound entities' `Transform`s and `MorphWeights`; then
    `on_late_update(dt)` runs for every script and a lifecycle pass settles
@@ -491,6 +492,15 @@ saving a scene never captures a half-played clip and script hot reload never
 resets one. Clip math lives in `ember-animation` and is unit-tested in
 isolation; `ember-renderer` imports raw keyframes and deforms vertices but
 never sees clips, and the runtime glues the two together.
+
+Animation graphs (`.animgraph.ron`, `ember_core::anim_graph`) are data the
+runtime compiles once per graph and model (`ember_runtime::anim_graph`:
+names become clip, state and parameter indices) and evaluates per animator in
+front of its player, so the player stays unaware of state machines. The
+editor's graph panel (`gui/anim_graph_ui.rs`, geometry in
+`gui/anim_graph_view.rs`) edits the file through `EditorCore::write_anim_graph`
+(one undo step per interaction; a running game reloads it). See
+[animation.md](animation.md).
 
 Crowds animate in parallel: with 64 or more playing animators, advancing the
 players, finding crossed event markers and sampling the poses runs on rayon's

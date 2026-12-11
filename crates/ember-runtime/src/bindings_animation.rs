@@ -10,6 +10,11 @@
 //! Blend spaces (`define_blend_space`, `set_blend_position`) are defined by scripts on the
 //! running animator and then played by name like clips.
 //!
+//! Animators with an animation graph (`.animgraph.ron`, see [`crate::anim_graph`]) are
+//! driven through the graph's parameters: `set_anim_float`, `set_anim_int`, `set_anim_bool`
+//! and `set_anim_trigger` (one per parameter type, so a typo'd type is a clear error),
+//! read back with `anim_float` and friends; `anim_state(layer)` names the current state.
+//!
 //! Every argument is validated: entities must be alive, floats finite, layers in range and
 //! clip names known (errors list the available clips).
 
@@ -22,8 +27,11 @@ use ember_core::{AnimationEvent, Animator, EntityId, MeshRenderer, MeshSource, M
 use ember_renderer::MAX_MORPH_TARGETS;
 use spark::{HostRegistry, Type, Value};
 
-use crate::animation::{AnimatorRuntime, MAX_SPEED, blend_mode, clip_index, with_runtime};
+use crate::animation::{
+    AnimatorRuntime, MAX_SPEED, blend_mode, clip_index, with_graph, with_runtime,
+};
 use crate::state::GameState;
+use ember_core::anim_graph::{ParamKind, graph_path};
 
 /// Name of the script hook called when playback crosses an animation event.
 pub const ANIMATION_EVENT_HOOK: &str = "on_animation_event";
@@ -224,6 +232,7 @@ pub fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     register_playback(r)?;
     register_layers(r)?;
     register_blend_spaces(r)?;
+    register_graph(r)?;
     register_queries(r)?;
     register_settings(r)?;
     register_tween(r)?;
@@ -669,6 +678,199 @@ fn register_blend_spaces(r: &mut HostRegistry<GameState>) -> Result<(), String> 
                     .sum::<f32>())
             })?;
             Ok(Value::Float(f64::from(weight)))
+        }
+    ));
+    Ok(())
+}
+
+/// Sets graph parameter `name` of `id`'s animator.
+fn set_param(state: &mut GameState, id: EntityId, name: &str, kind: ParamKind, value: f32) -> R {
+    alive(state, id)?;
+    with_graph(state, id, |g, _| g.set(name, kind, value))?;
+    unit()
+}
+
+/// Reads graph parameter `name` of `id`'s animator.
+fn get_param(state: &mut GameState, id: EntityId, name: &str) -> Result<f32, String> {
+    alive(state, id)?;
+    with_graph(state, id, |g, _| g.get(name))
+}
+
+/// A graph layer index argument (`0..MAX_LAYERS`).
+fn graph_layer(args: &[Value], i: usize) -> Result<usize, String> {
+    layer_index(args, i)
+}
+
+fn register_graph(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    let e = Type::Entity;
+    reg!(r.property(
+        e.clone(),
+        "animation_graph",
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let graph = s
+                .world
+                .get::<Animator>(id)
+                .map(|a| a.graph.clone())
+                .ok_or_else(|| format!("entity {id} has no animator"))?;
+            Ok(Value::str(&graph))
+        },
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let path = string(a, 1)?;
+            let path = if path.is_empty() {
+                String::new()
+            } else {
+                graph_path(path).map_err(|e| e.to_string())?
+            };
+            edit_animator(s, id, |an| an.graph = path)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_anim_float",
+        &[Type::Str, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = float(a, 2, "parameter value")?;
+            set_param(s, entity(a, 0)?, string(a, 1)?, ParamKind::Float, v)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_anim_int",
+        &[Type::Str, Type::Int],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = int(a, 2)?;
+            let max = ember_core::anim_graph::MAX_INT_PARAMETER;
+            let v = v.clamp(-max, max) as f32;
+            set_param(s, entity(a, 0)?, string(a, 1)?, ParamKind::Int, v)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_anim_bool",
+        &[Type::Str, Type::Bool],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = if boolean(a, 2)? { 1.0 } else { 0.0 };
+            set_param(s, entity(a, 0)?, string(a, 1)?, ParamKind::Bool, v)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_anim_trigger",
+        &[Type::Str],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            set_param(s, entity(a, 0)?, string(a, 1)?, ParamKind::Trigger, 1.0)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "reset_anim_trigger",
+        &[Type::Str],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            set_param(s, entity(a, 0)?, string(a, 1)?, ParamKind::Trigger, 0.0)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "anim_float",
+        &[Type::Str],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let v = get_param(s, entity(a, 0)?, string(a, 1)?)?;
+            Ok(Value::Float(f64::from(v)))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "anim_int",
+        &[Type::Str],
+        Type::Int,
+        |s: &mut GameState, a: &[Value]| {
+            let v = get_param(s, entity(a, 0)?, string(a, 1)?)?;
+            Ok(Value::Int(v.round() as i64))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "anim_bool",
+        &[Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let v = get_param(s, entity(a, 0)?, string(a, 1)?)?;
+            Ok(Value::Bool(v != 0.0))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "anim_state",
+        &[Type::Int],
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let layer = graph_layer(a, 1)?;
+            alive(s, id)?;
+            let name = with_graph(s, id, |g, _| Ok(g.state_name(layer).to_string()))?;
+            Ok(Value::str(&name))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "anim_state_time",
+        &[Type::Int],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let layer = graph_layer(a, 1)?;
+            alive(s, id)?;
+            let t = with_graph(s, id, |g, _| {
+                Ok(g.layers.get(layer).map_or(0.0, |l| l.normalized))
+            })?;
+            Ok(Value::Float(f64::from(t)))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "anim_in_transition",
+        &[Type::Int],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let layer = graph_layer(a, 1)?;
+            alive(s, id)?;
+            let t = with_graph(s, id, |g, _| {
+                Ok(g.layers.get(layer).is_some_and(|l| l.transition.is_some()))
+            })?;
+            Ok(Value::Bool(t))
+        }
+    ));
+    reg!(r.method(
+        e,
+        "play_anim_state",
+        &[Type::Int, Type::Str, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let layer = graph_layer(a, 1)?;
+            let name = string(a, 2)?.to_owned();
+            let fade = float(a, 3, "fade")?;
+            if fade < 0.0 {
+                return Err(format!("fade must be >= 0, got {fade}"));
+            }
+            alive(s, id)?;
+            with_graph(s, id, |g, player| {
+                let state = g.state_index(layer, &name)?;
+                g.force_state(player, layer, state, fade);
+                Ok(())
+            })?;
+            unit()
         }
     ));
     Ok(())

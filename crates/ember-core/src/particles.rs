@@ -986,6 +986,211 @@ pub struct ParticleEmitter {
     pub collision: ParticleCollision,
     /// Other emitters fired by this one's particles (births, deaths, hits).
     pub sub_emitters: Vec<SubEmitter>,
+    /// Emission rate multiplier over each cycle (`t` = time in the cycle / duration):
+    /// a fire that flares up, a fountain that sputters out. No keys: 1.
+    pub rate_over_time: ParticleCurve,
+    /// Speed multiplier over each particle's life (sparks that shoot out and stall). No
+    /// keys: 1.
+    pub speed_over_lifetime: ParticleCurve,
+    /// Spin multiplier over each particle's life (smoke that turns slower as it spreads).
+    /// No keys: 1.
+    pub spin_over_lifetime: ParticleCurve,
+    /// Opacity multiplier over each particle's life, on top of the colour gradient's alpha.
+    /// No keys: 1.
+    pub alpha_over_lifetime: ParticleCurve,
+    /// Turbulence: a smooth random force field that makes smoke curl and dust swirl (off
+    /// by default).
+    pub noise: ParticleNoise,
+}
+
+/// Turbulence of a [`ParticleEmitter`]: a smooth, deterministic random acceleration field
+/// (value noise, a few octaves) the particles move through, scrolling over time.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParticleNoise {
+    /// Strongest acceleration (m/s²); 0 = off.
+    pub strength: f32,
+    /// Spatial frequency (features per metre): low = broad swirls, high = jitter.
+    pub frequency: f32,
+    /// How fast the field changes (per second).
+    pub scroll: f32,
+    /// Detail layers (1 to [`MAX_NOISE_OCTAVES`]), each twice as fine and half as strong.
+    pub octaves: u32,
+}
+
+/// Most octaves of [`ParticleNoise`].
+pub const MAX_NOISE_OCTAVES: u32 = 4;
+
+impl Default for ParticleNoise {
+    fn default() -> Self {
+        Self {
+            strength: 0.0,
+            frequency: 0.8,
+            scroll: 0.4,
+            octaves: 2,
+        }
+    }
+}
+
+impl ParticleNoise {
+    /// Whether the noise moves particles (a finite, non-zero strength).
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.strength.is_finite() && self.strength != 0.0
+    }
+
+    /// The acceleration (m/s²) at `position` and field time `time` (seconds). Smooth in both,
+    /// each component in `-strength..=strength`; non-finite settings or inputs count as 0.
+    /// Never allocates (the simulation calls it for every particle every step).
+    #[must_use]
+    pub fn acceleration(&self, position: Vec3, time: f32) -> Vec3 {
+        if !self.active() {
+            return Vec3::ZERO;
+        }
+        let strength = self.strength.clamp(-1000.0, 1000.0);
+        let freq = finite_or(self.frequency, 0.0).clamp(0.0, 100.0);
+        let scroll = finite_or(self.scroll, 0.0).clamp(-100.0, 100.0);
+        let p = if position.is_finite() {
+            position
+        } else {
+            Vec3::ZERO
+        };
+        let w = finite_or(time, 0.0) * scroll;
+        let mut sum = Vec3::ZERO;
+        let mut amp = 1.0;
+        let mut norm = 0.0;
+        let mut f = freq;
+        for octave in 0..self.octaves.clamp(1, MAX_NOISE_OCTAVES) {
+            let q = p * f;
+            // One field per axis, decorrelated by large offsets; the time moves each
+            // field along a different diagonal so the motion does not look like a slide.
+            let o = octave as f32 * 17.31;
+            sum += amp
+                * Vec3::new(
+                    value_noise(q + Vec3::new(w + o, 0.0, 0.0)),
+                    value_noise(q + Vec3::new(31.7, w + 47.2 + o, 0.0)),
+                    value_noise(q + Vec3::new(0.0, 59.3, w + 13.9 + o)),
+                );
+            norm += amp;
+            amp *= 0.5;
+            f *= 2.0;
+        }
+        sum / norm * strength
+    }
+}
+
+/// Smooth value noise in `-1..=1` (trilinear between hashed lattice values, smoothstep
+/// weights): deterministic on every platform, no allocation. Drives [`ParticleNoise`] and
+/// the built-in particle textures. Non-finite points give 0.
+#[must_use]
+pub fn value_noise(p: Vec3) -> f32 {
+    if !p.is_finite() {
+        return 0.0;
+    }
+    // Far coordinates lose precision; wrap them (the field repeats every 4096 units).
+    let p = Vec3::new(p.x % 4096.0, p.y % 4096.0, p.z % 4096.0);
+    let i = p.floor();
+    let f = p - i;
+    let u = f * f * (Vec3::splat(3.0) - 2.0 * f);
+    let (x, y, z) = (i.x as i32, i.y as i32, i.z as i32);
+    let h = |dx: i32, dy: i32, dz: i32| lattice(x + dx, y + dy, z + dz);
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let x00 = lerp(h(0, 0, 0), h(1, 0, 0), u.x);
+    let x10 = lerp(h(0, 1, 0), h(1, 1, 0), u.x);
+    let x01 = lerp(h(0, 0, 1), h(1, 0, 1), u.x);
+    let x11 = lerp(h(0, 1, 1), h(1, 1, 1), u.x);
+    lerp(lerp(x00, x10, u.y), lerp(x01, x11, u.y), u.z)
+}
+
+/// A random value in `-1..=1` for a lattice point.
+fn lattice(x: i32, y: i32, z: i32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(0x8da6_b343)
+        ^ (y as u32).wrapping_mul(0xd816_3841)
+        ^ (z as u32).wrapping_mul(0xcb1a_b31f);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297a_2d39);
+    h ^= h >> 15;
+    (h >> 8) as f32 / ((1u32 << 24) - 1) as f32 * 2.0 - 1.0
+}
+
+/// Prefix of the engine's built-in particle textures (`builtin:smoke`); see
+/// [`BuiltinParticleTexture`].
+pub const BUILTIN_TEXTURE_PREFIX: &str = "builtin:";
+
+/// A particle texture the engine generates itself, so the effect presets look like fire
+/// and smoke without any image in the project. Referenced as `builtin:<id>` in
+/// [`ParticleEmitter::texture`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltinParticleTexture {
+    /// A soft round glow (like no texture, with a softer edge).
+    Soft,
+    /// A wispy, uneven smoke puff.
+    Smoke,
+    /// Flame tongues: a 4×4 flipbook of flickering frames.
+    Flame,
+    /// A four-pointed glint with a hot centre (sparkles, magic).
+    Spark,
+    /// A small irregular speck (dust, debris, snow).
+    Dust,
+}
+
+impl BuiltinParticleTexture {
+    /// Every built-in texture, in menu order.
+    pub const ALL: [Self; 5] = [
+        Self::Soft,
+        Self::Smoke,
+        Self::Flame,
+        Self::Spark,
+        Self::Dust,
+    ];
+
+    /// The id after `builtin:`.
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Soft => "soft",
+            Self::Smoke => "smoke",
+            Self::Flame => "flame",
+            Self::Spark => "spark",
+            Self::Dust => "dust",
+        }
+    }
+
+    /// Name shown in menus.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Soft => "Soft glow",
+            Self::Smoke => "Smoke puff",
+            Self::Flame => "Flame (flipbook)",
+            Self::Spark => "Spark",
+            Self::Dust => "Dust speck",
+        }
+    }
+
+    /// The reference stored in [`ParticleEmitter::texture`] (`builtin:smoke`).
+    #[must_use]
+    pub fn path(self) -> String {
+        format!("{BUILTIN_TEXTURE_PREFIX}{}", self.id())
+    }
+
+    /// The flipbook grid the texture is laid out in (`(1, 1)`: a single image).
+    #[must_use]
+    pub fn grid(self) -> (u32, u32) {
+        match self {
+            Self::Flame => (4, 4),
+            _ => (1, 1),
+        }
+    }
+
+    /// The built-in texture `path` names, if it names one.
+    #[must_use]
+    pub fn from_path(path: &str) -> Option<Self> {
+        let id = path.strip_prefix(BUILTIN_TEXTURE_PREFIX)?;
+        Self::ALL.into_iter().find(|t| t.id() == id)
+    }
 }
 
 impl Default for ParticleEmitter {
@@ -1029,6 +1234,11 @@ impl Default for ParticleEmitter {
             trails: ParticleTrails::default(),
             collision: ParticleCollision::default(),
             sub_emitters: Vec::new(),
+            rate_over_time: ParticleCurve::default(),
+            speed_over_lifetime: ParticleCurve::default(),
+            spin_over_lifetime: ParticleCurve::default(),
+            alpha_over_lifetime: ParticleCurve::default(),
+            noise: ParticleNoise::default(),
         }
     }
 }
@@ -1144,6 +1354,29 @@ impl ParticleEmitter {
     #[must_use]
     pub fn max_lifetime(&self) -> f32 {
         self.lifetime_at(0.0).max(self.lifetime_at(1.0))
+    }
+
+    /// The colour multiplier at normalized age `t`: the colour gradient with its alpha
+    /// scaled by the opacity curve (never negative).
+    #[must_use]
+    pub fn lifetime_color(&self, t: f32) -> Vec4 {
+        let mut c = self.color_over_lifetime.evaluate(t);
+        if !self.alpha_over_lifetime.keys.is_empty() {
+            c.w *= self.alpha_over_lifetime.evaluate(t).max(0.0);
+        }
+        c
+    }
+
+    /// The emission rate (particles per second) at `t` in `0..=1` of the cycle: the rate
+    /// scaled by the rate curve (never negative).
+    #[must_use]
+    pub fn rate_at(&self, t: f32) -> f32 {
+        let rate = self.rate_clamped();
+        if self.rate_over_time.keys.is_empty() {
+            rate
+        } else {
+            (rate * self.rate_over_time.evaluate(t).max(0.0)).min(MAX_RATE)
+        }
     }
 }
 
@@ -1517,5 +1750,100 @@ mod tests {
         assert_eq!(e.active_sub_emitters().count(), MAX_SUB_EMITTERS);
         let text = ron::to_string(&e).unwrap();
         assert_eq!(ron::from_str::<ParticleEmitter>(&text).unwrap(), e);
+    }
+
+    #[test]
+    fn lifetime_curves_default_to_no_change_and_scale_when_set() {
+        let mut e = ParticleEmitter::default();
+        assert_eq!(e.lifetime_color(0.5), e.color_over_lifetime.evaluate(0.5));
+        assert_eq!(e.rate_at(0.3), e.rate_clamped());
+        e.alpha_over_lifetime = ParticleCurve::from_keys(&[(0.0, 1.0), (1.0, 0.0)]);
+        let c = e.lifetime_color(0.75);
+        assert!((c.w - e.color_over_lifetime.evaluate(0.75).w * 0.25).abs() < 1e-5);
+        e.alpha_over_lifetime = ParticleCurve::from_keys(&[(0.0, -3.0)]);
+        assert_eq!(e.lifetime_color(0.2).w, 0.0, "negative alpha clamps");
+        e.rate = 40.0;
+        e.rate_over_time = ParticleCurve::from_keys(&[(0.0, 0.0), (1.0, 2.0)]);
+        assert!((e.rate_at(0.5) - 40.0).abs() < 1e-4);
+        assert_eq!(e.rate_at(0.0), 0.0);
+        e.rate_over_time = ParticleCurve::from_keys(&[(0.0, 1e30)]);
+        assert_eq!(
+            e.rate_at(0.5),
+            MAX_RATE,
+            "the multiplied rate stays bounded"
+        );
+    }
+
+    #[test]
+    fn noise_is_off_by_default_smooth_bounded_and_deterministic() {
+        let off = ParticleNoise::default();
+        assert!(!off.active());
+        assert_eq!(off.acceleration(Vec3::ONE, 3.0), Vec3::ZERO);
+        let n = ParticleNoise {
+            strength: 2.0,
+            frequency: 1.3,
+            scroll: 0.7,
+            octaves: 3,
+        };
+        let mut seen_nonzero = false;
+        let mut prev = n.acceleration(Vec3::ZERO, 0.0);
+        for i in 1..400 {
+            let p = Vec3::new(i as f32 * 0.01, i as f32 * 0.007, -(i as f32) * 0.013);
+            let a = n.acceleration(p, i as f32 * 0.01);
+            assert!(a.is_finite());
+            assert!(a.abs().max_element() <= 2.0 + 1e-4, "bounded: {a}");
+            assert!((a - prev).length() < 0.5, "smooth between nearby samples");
+            assert_eq!(a, n.acceleration(p, i as f32 * 0.01), "deterministic");
+            seen_nonzero |= a.length() > 0.2;
+            prev = a;
+        }
+        assert!(seen_nonzero, "the field actually pushes");
+        // The time scrolls the field.
+        let p = Vec3::new(0.3, 0.2, 0.1);
+        assert_ne!(n.acceleration(p, 0.0), n.acceleration(p, 1.0));
+        // Garbage in: still finite.
+        let bad = ParticleNoise {
+            strength: 1.0,
+            frequency: f32::NAN,
+            scroll: f32::INFINITY,
+            octaves: 99,
+        };
+        assert!(
+            bad.acceleration(Vec3::splat(f32::NAN), f32::NAN)
+                .is_finite()
+        );
+        assert!(n.acceleration(Vec3::splat(1e30), 1e30).is_finite());
+        let nan = ParticleNoise {
+            strength: f32::NAN,
+            ..n
+        };
+        assert!(!nan.active());
+    }
+
+    #[test]
+    fn builtin_textures_round_trip_their_paths() {
+        for t in BuiltinParticleTexture::ALL {
+            assert_eq!(BuiltinParticleTexture::from_path(&t.path()), Some(t));
+        }
+        assert_eq!(BuiltinParticleTexture::Flame.grid(), (4, 4));
+        assert_eq!(BuiltinParticleTexture::from_path("builtin:nope"), None);
+        assert_eq!(
+            BuiltinParticleTexture::from_path("textures/smoke.png"),
+            None
+        );
+    }
+
+    #[test]
+    fn old_emitters_load_with_the_new_fields_defaulted() {
+        let text = "(rate: 12.0)";
+        let e: ParticleEmitter = ron::from_str(text).unwrap();
+        assert!(e.speed_over_lifetime.keys.is_empty());
+        assert!(e.alpha_over_lifetime.keys.is_empty());
+        assert!(!e.noise.active());
+        let mut e = e;
+        e.noise.strength = 1.5;
+        e.spin_over_lifetime = ParticleCurve::from_keys(&[(0.0, 1.0), (1.0, 0.2)]);
+        let back: ParticleEmitter = ron::from_str(&ron::to_string(&e).unwrap()).unwrap();
+        assert_eq!(back, e);
     }
 }

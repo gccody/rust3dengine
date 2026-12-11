@@ -39,8 +39,7 @@ var start_health = -1.0
 var health_read = false
 // Seconds of protection left after a respawn.
 var protect_for = 0.0
-// See `player_health`.
-var reading_health = false
+// The player has no `health` field (said once, see `player_health`).
 var no_health = false
 // Set once the console was told about a missing player (see `hint`).
 var hinted = false
@@ -117,24 +116,16 @@ fn move_player() {
     }
 }
 
-// The player's `health`, or -1 when its script has none. Reading a field
-// another script does not have is an error that stops this hook; when that
-// happens `reading_health` is still true on the next call, so we stop asking
-// (after one error and a hint) instead of failing every frame.
+// The player's `health`, or -1 when none of its scripts has one.
 fn player_health() -> float {
-    if no_health or not player.has_component("script") {
+    if not player.has_field("health") {
+        if not no_health {
+            no_health = true
+            print("Spawn point: " + player.name + " has no `health` field, so it is only respawned when it falls or touches a kill zone.")
+        }
         return -1.0
     }
-    if reading_health {
-        reading_health = false
-        no_health = true
-        print("Spawn point: " + player.name + "'s script has no `health` field, so it is only respawned when it falls or touches a kill zone.")
-        return -1.0
-    }
-    reading_health = true
-    let health = player.get_float("health")
-    reading_health = false
-    return health
+    return player.get_float("health")
 }
 
 // Says once why nobody is respawned when nothing carries `target_tag` (an

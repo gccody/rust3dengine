@@ -179,7 +179,9 @@ true false and or not self struct enum match import const
 Type names (`int`, `float`, `bool`, `str`, `vec2`, `vec3`, `quat`, `entity`,
 `unit`) are not keywords; they are resolved by context. `step` (after a
 range in `for`), `as` (after an import path), `mut` (before `fn` in a type
-body) and `this` (inside methods) are *contextual*: they keep their meaning
+body), `pub` (before a top-level `fn`, `var` or `let`), `signal` (at the
+start of a top-level item followed by a name) and `this` (inside methods)
+are *contextual*: they keep their meaning
 as ordinary names everywhere else.
 
 ### 2.4 Literals
@@ -240,10 +242,11 @@ EBNF. `NL` is a newline token, `term` a statement terminator.
 
 ```ebnf
 program      = { NL | ";" | item } EOF ;
-item         = fn_decl | global_decl | const_decl | import_decl
-             | struct_decl | enum_decl ;
+item         = [ "pub" ] fn_decl | global_decl | const_decl | import_decl
+             | struct_decl | enum_decl | signal_decl ;
 
-global_decl  = [ "export" ] ( "var" | "let" ) ident [ ":" type ] [ "=" expr ] term ;
+global_decl  = [ "export" | "pub" ] ( "var" | "let" ) ident [ ":" type ] [ "=" expr ] term ;
+signal_decl  = "signal" ident "(" [ param { "," param } [ "," ] ] ")" term ;
 const_decl   = "const" ident [ ":" type ] "=" expr term ;
 import_decl  = "import" string [ "as" ident ] term ;
 fn_decl      = "fn" ident "(" [ param { "," param } [ "," ] ] ")"
@@ -254,7 +257,7 @@ field        = ident ":" type [ "=" expr ] ;          (* ends at NL, ";", "," or
 enum_decl    = "enum" ident "{" { NL | ";" | "," | variant | method } "}" ;
 variant      = ident [ "(" [ type { "," type } [ "," ] ] ")" ] ;
 method       = [ "mut" ] fn_decl ;
-type         = ident                    (* built-in, struct or enum name *)
+type         = ident                    (* built-in, struct, enum or imported script name *)
              | ident "." ident          (* type of an imported module *)
              | "[" type "]"
              | "{" type ":" type "}" ;  (* map *)
@@ -610,17 +613,86 @@ fn on_message(h: combat.Hit) { ... }
 * Imports are not transitive: a module only sees what it imports itself.
   A file imported along several paths is loaded once, so its types are the
   same everywhere.
-* Import cycles (`a` imports `b` imports `a`) are errors naming the cycle.
+* Import cycles between modules (`a` imports `b` imports `a`) are errors
+  naming the cycle. Scripts may import each other (and themselves), because
+  importing a script only needs its declarations.
   At most 256 modules per compilation and import chains of at most 32.
-* An imported module may only declare functions, constants (`const`, or
-  `let` with a constant initializer) and types; `var` and `export var` are
-  errors there (per-entity state belongs to the script attached to the
-  entity). Hooks in an imported module are ordinary functions.
+* A file that declares a variable (`var`, `export var`, `pub var`, a
+  `pub let`), a `signal` or a `pub fn` is a **script**, not a module:
+  importing it does not link its functions but makes its name a *script
+  type* for handles (§5.9). A module only declares functions, constants
+  (`const`, or `let` with a constant initializer) and types. Hooks in an
+  imported module are ordinary functions.
 * Errors inside an imported module are reported at the `import` that brought
   it in, with the module's own locations in the notes.
 * Imported functions are compiled into the importing script (static
   linking). When an imported file changes, the scripts that import it are
   recompiled (the engine does this automatically on hot reload).
+
+### 5.9 Scripts, handles and signals
+
+An entity can run several scripts. They talk to each other through
+**handles**: typed references to the instance of a script on an entity.
+
+```spark
+// scripts/health.spk
+export var hp = 10.0          // public: shown in the editor, readable and writable
+pub let max = 20.0            // public, read-only for other scripts
+var regen = 0.5               // private
+signal died(by: entity)       // other scripts and the editor connect to it
+
+pub fn damage(amount: float, by: entity) {
+    hp -= amount
+    if hp <= 0.0 { died.emit(by) }
+}
+
+// scripts/sword.spk
+import "scripts/health.spk"   // `health` is now a script type
+
+fn on_collision(other: entity) {
+    let h = other.script(health)          // a `health` handle
+    if h.valid() { h.damage(5.0, self) }  // calls the instance on `other`
+}
+```
+
+* **Public members.** `export var` and `pub var` variables can be read and
+  assigned through a handle, `pub let` ones only read; `pub fn` functions
+  can be called. Everything else (plain `var`/`let`, functions without
+  `pub`) is private to the script. Using a member that is not public, or
+  with the wrong types, is a compile error naming the member.
+* **Getting a handle.** `e.script(name)` on an `entity` (`self` included)
+  returns a handle of type `name`; it does not check anything at that
+  point. `h.valid()` is `true` while `h.entity` exists and runs the
+  script. Reading, assigning or calling through a handle whose entity does
+  not run the script is a runtime error naming the script and the entity.
+  If an entity runs the same script twice, a handle refers to the first.
+* **Handle values.** A script type works like any other type: in
+  variables, parameters, arrays, maps and `export var` (the editor then
+  offers a picker of entities running the script). Handles compare with
+  `==` (same entity), `h.entity` gives the entity back, and the default
+  value is the null entity.
+* **Calls are synchronous** and run in the other instance with its own
+  `self` and globals. A call that would re-enter an instance that is
+  already running (`a` calls `b` which calls back into `a`) is a runtime
+  error; use a signal or a message for that direction instead. Calls
+  through handles may nest at most 32 deep.
+* **The script's own type.** A script that needs handles to its own type
+  imports itself: `import "scripts/health.spk"` inside `health.spk`.
+* **Signals.** `signal name(params)` declares an event the script emits
+  with `name.emit(args)`; only the declaring script can emit it. Other
+  code subscribes functions with `h.name.connect(f)` (and removes them
+  with `disconnect`), where `f` is a function of the connecting script or
+  `other_handle.f` for a `pub fn` of another; the editor's Events section
+  connects them without code and can add constant arguments. A connected
+  function takes exactly the signal's parameters, followed by the bound
+  constant arguments if any, or only the bound arguments (an `int` value
+  may go to a `float` parameter); anything else is a compile error (in
+  code) or a warning in the editor and once at play (in a scene). Emitting
+  queues the call: connected functions run, in connection order, right
+  after the call that emitted returns, as ordinary calls of their
+  instances. A signal is not a value: it can only be emitted, connected or
+  disconnected.
+
 
 ---
 
@@ -833,13 +905,16 @@ like any other function. A function whose name is a near miss of a hook
 
 **Messages.** If the host enables messages (the Ember engine does), scripts
 can send any non-`unit` value to another entity with `target.send(value)` or
-to every script with `broadcast(value)`, and receive values with a handler
-`fn on_message(msg: T)` or `fn on_message(msg: T, from: entity)` for one
-message type `T` of the script's choosing — usually an enum shared through
-an imported module, matched with `match`. Messages are queued (values are
-deep-copied) and delivered by the host; a handler only receives values of
-exactly its type `T`. A single call may send at most 1024 messages by
-default.
+to every script with `broadcast(value)`, and receive values with handlers
+`fn on_message(msg: T)` or `fn on_message(msg: T, from: entity)` — one per
+message type `T`, so a script can define several `on_message` functions as
+long as their message types differ (usually enums or structs shared
+through an imported module). Messages are queued (values are deep-copied)
+and delivered by the host to every script of the target with a handler for
+the value's exact type (an `int` reaches a `float` handler when no `int`
+handler exists). Calling `on_message(...)` directly picks the handler by
+the static type of its first argument. A single call may send at most 1024
+messages by default.
 
 `self` is an implicit `entity` bound to the entity the instance belongs to.
 It cannot be assigned.

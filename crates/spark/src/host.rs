@@ -43,6 +43,65 @@ pub type GenericHostFn<C> = Rc<dyn Fn(&mut C, &[Value], &Type) -> Result<Value, 
 /// for `T`; `Err` holds the reason, reported at the call.
 pub type GenericFilter = fn(&Type) -> Result<(), String>;
 
+/// What a script-handle operation does (see
+/// [`HostRegistry::enable_script_handles`]). The compiler creates one
+/// import per distinct operation a module uses, so at run time a handle
+/// access is an ordinary indexed host call.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ScriptOp {
+    /// `h.valid()`: does entity `args[0]` run the script? Returns `bool`.
+    Valid,
+    /// Reads the public variable: `args = [entity]`, returns its value.
+    Get(Rc<str>),
+    /// Assigns the public variable: `args = [entity, value]`.
+    Set(Rc<str>),
+    /// Calls the `pub fn`: `args = [entity, arguments...]`, returns its
+    /// result.
+    Call(Rc<str>),
+    /// `signal.emit(...)` in the script itself: `args = [the emitting
+    /// entity, values...]`.
+    Emit(Rc<str>),
+    /// `source.signal.connect(target.function)`: `args = [source entity,
+    /// target entity]`. `target` is the target function's script.
+    Connect {
+        /// The signal.
+        signal: Rc<str>,
+        /// Path of the script declaring `function`.
+        target: Rc<str>,
+        /// The connected function.
+        function: Rc<str>,
+    },
+    /// `source.signal.disconnect(target.function)` (as for `Connect`).
+    Disconnect {
+        /// The signal.
+        signal: Rc<str>,
+        /// Path of the script declaring `function`.
+        target: Rc<str>,
+        /// The disconnected function.
+        function: Rc<str>,
+    },
+}
+
+/// One script-handle operation as the host receives it.
+#[derive(Clone, Copy, Debug)]
+pub struct ScriptCall<'a> {
+    /// Path of the script the operation is about: the handle's script, or
+    /// for `Emit` the emitting script and for `Connect`/`Disconnect` the
+    /// script declaring the signal.
+    pub script: &'a str,
+    /// The operation.
+    pub op: &'a ScriptOp,
+    /// For `Call` the function's parameter types, for `Emit`, `Connect`
+    /// and `Disconnect` the signal's, for `Set` the variable's type.
+    pub params: &'a [Type],
+    /// The result type (`unit` except for `Valid`, `Get` and `Call`).
+    pub ret: &'a Type,
+}
+
+/// The host side of script handles: receives the host context, the
+/// operation and its arguments.
+pub type ScriptHostFn<C> = Rc<dyn Fn(&mut C, &ScriptCall<'_>, &[Value]) -> Result<Value, String>>;
+
 /// Identifies a registered host function (or property accessor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HostFnId(pub(crate) u32);
@@ -217,6 +276,7 @@ pub struct HostRegistry<C> {
     hooks: Vec<HookDecl>,
     hook_map: HashMap<String, u32>,
     message_hook: Option<String>,
+    script_host: Option<ScriptHostFn<C>>,
 }
 
 impl<C> Default for HostRegistry<C> {
@@ -268,9 +328,9 @@ fn check_value_type(ty: &Type, what: &str) -> Result<(), RegistryError> {
             }
             check_value_type(v, what)
         }
-        Type::Struct(_) | Type::Enum(_) => Err(RegistryError::InvalidType(format!(
-            "{what} cannot have the script-declared type `{ty}`"
-        ))),
+        Type::Struct(_) | Type::Enum(_) | Type::Script(_) => Err(RegistryError::InvalidType(
+            format!("{what} cannot have the script-declared type `{ty}`"),
+        )),
         _ => Ok(()),
     }
 }
@@ -295,6 +355,7 @@ impl<C> HostRegistry<C> {
             hooks: Vec::new(),
             hook_map: HashMap::new(),
             message_hook: None,
+            script_host: None,
         }
     }
 
@@ -675,6 +736,27 @@ impl<C> HostRegistry<C> {
         }
         self.message_hook = Some(hook.to_string());
         Ok(())
+    }
+
+    /// Turns on script handles: scripts may then `import` other scripts
+    /// (files with variables, signals or `pub fn`s) to get their handle
+    /// type, reach the instance attached to an entity with
+    /// `e.script(name)`, read and write its public variables, call its
+    /// `pub fn`s, and declare, emit and connect signals. Every such
+    /// operation is a host call to `f` with a [`ScriptCall`] describing it;
+    /// the host finds the instance and runs it (see `abi.md` §3.7).
+    /// Without it these are compile errors.
+    pub fn enable_script_handles<F>(&mut self, f: F)
+    where
+        F: Fn(&mut C, &ScriptCall<'_>, &[Value]) -> Result<Value, String> + 'static,
+    {
+        self.script_host = Some(Rc::new(f));
+    }
+
+    /// The script-handle host, if script handles are enabled.
+    #[must_use]
+    pub(crate) fn script_host(&self) -> Option<&ScriptHostFn<C>> {
+        self.script_host.as_ref()
     }
 
     /// The message handler name, if messages are enabled.

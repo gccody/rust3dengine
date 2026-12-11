@@ -12,12 +12,16 @@
 //! and sizes that are visible from the default camera distance. Presets only set fields
 //! that matter for the effect and take the rest from the data default, so fields added to
 //! the emitter later keep their defaults here too.
+//!
+//! The presets draw the engine's generated textures (`builtin:flame`, `builtin:smoke`,
+//! `builtin:spark`; see [`BuiltinParticleTexture`]) so they look like the real thing in a
+//! project without any images, and use the lifetime curves and turbulence to move like it.
 
 use glam::{Vec3, Vec4};
 
 use crate::particles::{
-    EmitterShape, FloatRange, ParticleBlend, ParticleBurst, ParticleCurve, ParticleEmitter,
-    ParticleGradient,
+    BuiltinParticleTexture, EmitterShape, Flipbook, FloatRange, ParticleBlend, ParticleBurst,
+    ParticleCurve, ParticleEmitter, ParticleGradient, ParticleNoise,
 };
 
 /// A ready-made particle effect.
@@ -100,7 +104,11 @@ impl EffectPreset {
                 gravity: Vec3::new(0.0, -1.5, 0.0),
                 size_over_lifetime: ParticleCurve::from_keys(&[(0.0, 1.0), (1.0, 0.3)]),
                 color_over_lifetime: fade(1.0, 0.1),
+                // Shoot out, then float.
+                speed_over_lifetime: ParticleCurve::from_keys(&[(0.0, 1.0), (0.6, 0.45)]),
+                angular_velocity: FloatRange::new(-90.0, 90.0),
                 blend: ParticleBlend::Alpha,
+                texture: Some(BuiltinParticleTexture::Spark.path()),
                 ..base
             },
             Self::SparkleBurst => ParticleEmitter {
@@ -126,44 +134,61 @@ impl EffectPreset {
                 drag: 1.5,
                 size_over_lifetime: ParticleCurve::from_keys(&[(0.0, 1.0), (1.0, 0.0)]),
                 color_over_lifetime: fade(1.0, 0.05),
+                angular_velocity: FloatRange::new(-180.0, 180.0),
                 blend: ParticleBlend::Alpha,
+                texture: Some(BuiltinParticleTexture::Spark.path()),
                 ..base
             },
-            // Many small, short-lived tongues rather than a few big puffs: the soft dots
-            // overlap into a flame whose hot yellow base tapers to red tips, rising faster
-            // as they go (buoyancy) and spinning so no dot keeps its outline.
+            // Large, upright flame tongues from the built-in flipbook (each starts on a
+            // random frame, so neighbours never flicker in step) overlapping into one fire
+            // (small separate tongues read as a cluster of candles) whose hot
+            // yellow base cools to red tips, rising faster as they go (buoyancy) and swayed
+            // by a fine, fast turbulence.
             Self::Fire => ParticleEmitter {
-                rate: 90.0,
+                rate: 45.0,
                 prewarm: true,
-                lifetime: FloatRange::new(0.5, 0.95),
-                speed: FloatRange::new(0.4, 1.0),
+                lifetime: FloatRange::new(0.55, 0.9),
+                speed: FloatRange::new(0.35, 0.8),
                 shape: EmitterShape::Cone {
-                    angle: 8.0,
-                    radius: 0.18,
+                    angle: 6.0,
+                    radius: 0.14,
                 },
                 direction_randomness: 0.05,
-                size: FloatRange::new(0.26, 0.42),
-                angular_velocity: FloatRange::new(-140.0, 140.0),
-                color: Vec4::new(1.0, 0.72, 0.28, 1.0),
-                color_alt: Some(Vec4::new(1.0, 0.55, 0.16, 1.0)),
-                intensity: 4.0,
-                gravity: Vec3::new(0.0, 2.4, 0.0),
+                size: FloatRange::new(0.6, 0.95),
+                rotation: FloatRange::new(-8.0, 8.0),
+                color: Vec4::new(1.0, 0.6, 0.2, 1.0),
+                color_alt: Some(Vec4::new(1.0, 0.45, 0.12, 1.0)),
+                intensity: 2.2,
+                gravity: Vec3::new(0.0, 2.0, 0.0),
                 drag: 0.6,
+                noise: ParticleNoise {
+                    strength: 1.6,
+                    frequency: 1.6,
+                    scroll: 1.2,
+                    octaves: 2,
+                },
                 size_over_lifetime: ParticleCurve::from_keys(&[
-                    (0.0, 0.5),
-                    (0.15, 1.0),
-                    (0.6, 0.65),
-                    (1.0, 0.1),
+                    (0.0, 0.55),
+                    (0.2, 1.0),
+                    (0.65, 0.75),
+                    (1.0, 0.2),
                 ]),
                 color_over_lifetime: ParticleGradient::from_keys(&[
                     (0.0, Vec4::new(1.0, 1.0, 1.0, 0.0)),
-                    (0.08, Vec4::new(1.0, 1.0, 1.0, 0.95)),
-                    (0.4, Vec4::new(1.0, 0.7, 0.45, 0.8)),
-                    (0.75, Vec4::new(0.9, 0.4, 0.25, 0.45)),
+                    (0.12, Vec4::new(1.0, 1.0, 1.0, 0.8)),
+                    (0.45, Vec4::new(1.0, 0.65, 0.4, 0.65)),
+                    (0.8, Vec4::new(0.9, 0.35, 0.2, 0.3)),
                     (1.0, Vec4::new(0.5, 0.2, 0.15, 0.0)),
                 ]),
                 blend: ParticleBlend::Alpha,
                 soft_distance: 0.25,
+                texture: Some(BuiltinParticleTexture::Flame.path()),
+                flipbook: Flipbook {
+                    columns: 4,
+                    rows: 4,
+                    fps: 18.0,
+                    random_start: true,
+                },
                 ..base
             },
             // Light grey, thin puffs that grow a lot and overlap: a dark, opaque puff
@@ -186,6 +211,15 @@ impl EffectPreset {
                 gravity: Vec3::new(0.0, 0.25, 0.0),
                 drag: 0.4,
                 size_over_lifetime: ParticleCurve::from_keys(&[(0.0, 0.8), (1.0, 3.2)]),
+                // Slows its spin as it spreads; curls on broad, slow turbulence.
+                spin_over_lifetime: ParticleCurve::from_keys(&[(0.0, 1.0), (1.0, 0.25)]),
+                noise: ParticleNoise {
+                    strength: 0.35,
+                    frequency: 0.5,
+                    scroll: 0.3,
+                    octaves: 2,
+                },
+                texture: Some(BuiltinParticleTexture::Smoke.path()),
                 color_over_lifetime: ParticleGradient::from_keys(&[
                     (0.0, Vec4::new(1.0, 1.0, 1.0, 0.0)),
                     (0.2, Vec4::new(1.0, 1.0, 1.0, 0.6)),
@@ -220,6 +254,15 @@ impl EffectPreset {
                 drag: 3.0,
                 size_over_lifetime: ParticleCurve::from_keys(&[(0.0, 0.6), (1.0, 2.2)]),
                 color_over_lifetime: fade(0.8, 0.08),
+                // Thrown out, then hanging in the air and drifting.
+                speed_over_lifetime: ParticleCurve::from_keys(&[(0.0, 1.0), (0.5, 0.35)]),
+                noise: ParticleNoise {
+                    strength: 0.5,
+                    frequency: 0.7,
+                    scroll: 0.4,
+                    octaves: 2,
+                },
+                texture: Some(BuiltinParticleTexture::Smoke.path()),
                 blend: ParticleBlend::Alpha,
                 soft_distance: 0.3,
                 lit: 1.0,
@@ -287,7 +330,7 @@ mod tests {
         }
     }
 
-    /// Fire reads as a flame, not a pile of orange balls: many small particles whose hot
+    /// Fire reads as a flame, not a pile of orange balls: overlapping flipbook flame tongues whose hot
     /// yellow base cools to red tips and tapers as it rises. Smoke is light and thin, so
     /// it does not read as a dark blob in a dim room.
     #[test]
@@ -304,10 +347,17 @@ mod tests {
         );
         assert!(fire.gravity.y > 0.0, "flames rise faster as they go");
         assert!(
-            fire.rate >= 60.0 && fire.size.max <= 0.5,
-            "many small tongues"
+            fire.rate >= 30.0 && fire.size.max <= 1.0,
+            "many overlapping tongues"
         );
         assert!(fire.soft_distance > 0.0);
+        // Animated flame tongues that stay upright.
+        let flame = BuiltinParticleTexture::Flame;
+        assert_eq!(fire.texture.as_deref(), Some(flame.path().as_str()));
+        assert_eq!(fire.flipbook.grid(), flame.grid());
+        assert!(fire.flipbook.fps > 0.0 && fire.flipbook.random_start);
+        assert!(fire.rotation.min.abs() <= 15.0 && fire.rotation.max.abs() <= 15.0);
+        assert_eq!(fire.angular_velocity, FloatRange::constant(0.0));
 
         let smoke = EffectPreset::Smoke.emitter();
         let peak = (0..=20)
@@ -319,6 +369,21 @@ mod tests {
             smoke.size_over_lifetime.evaluate(1.0) >= 3.0 * smoke.size_over_lifetime.evaluate(0.0)
         );
         assert!(smoke.soft_distance >= 0.5);
+        assert!(smoke.noise.active(), "smoke curls");
+    }
+
+    /// Every preset draws a built-in texture (they look real in a project without images).
+    #[test]
+    fn presets_use_builtin_textures() {
+        for p in EffectPreset::ALL {
+            let e = p.emitter();
+            let texture = e.texture.as_deref().unwrap_or_default();
+            assert!(
+                BuiltinParticleTexture::from_path(texture).is_some(),
+                "{}: {texture}",
+                p.label()
+            );
+        }
     }
 
     #[test]

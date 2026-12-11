@@ -117,6 +117,8 @@ pub enum KeyAxis {
     Age,
     /// Position along a trail (width and colour over the trail).
     Trail,
+    /// Time in the emitter's cycle (emission rate over time).
+    Cycle,
 }
 
 impl KeyAxis {
@@ -125,6 +127,7 @@ impl KeyAxis {
         match self {
             Self::Age => "Particle age (0 = born, 1 = dies)",
             Self::Trail => "Position along the trail (0 = head, 1 = tail)",
+            Self::Cycle => "Time in the emission cycle (0 = start, 1 = end of Duration)",
         }
     }
 
@@ -133,6 +136,7 @@ impl KeyAxis {
         match self {
             Self::Age => "Multiplier at that age",
             Self::Trail => "Multiplier at that point of the trail",
+            Self::Cycle => "Rate multiplier at that time of the cycle",
         }
     }
 }
@@ -732,6 +736,8 @@ mod tests {
         assert!(KeyAxis::Trail.time_tip().contains("trail"));
         assert!(!KeyAxis::Trail.time_tip().contains("age"));
         assert!(!KeyAxis::Trail.value_tip().contains("age"));
+        assert!(KeyAxis::Cycle.time_tip().contains("cycle"));
+        assert!(!KeyAxis::Cycle.value_tip().contains("age"));
     }
 
     #[test]

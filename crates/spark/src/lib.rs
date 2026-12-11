@@ -62,6 +62,7 @@ pub mod diagnostic;
 pub mod format;
 mod host;
 mod instance;
+pub mod interface;
 #[cfg(spark_jit)]
 mod jit;
 #[cfg(not(spark_jit))]
@@ -91,9 +92,12 @@ pub use debug::{
 pub use diagnostic::{Diagnostic, Severity, render_all};
 pub use host::{
     GenericFilter, GenericHostFn, HookDecl, HookId, HostFn, HostFnId, HostRegistry, RegistryError,
-    StandardHooks,
+    ScriptCall, ScriptHostFn, ScriptOp, StandardHooks,
 };
 pub use instance::{Delivery, ExportError, Instance, MigrationReport};
+pub use interface::{
+    PublicFn, PublicVar, ScriptInterface, SignalInfo, connectable, script_interface,
+};
 pub use map::SparkMap;
 pub use modules::{
     Dependency, ImportResolver, MAX_IMPORT_DEPTH, MAX_MODULES, MAX_TOTAL_SOURCE, ResolvedImport,
@@ -104,7 +108,7 @@ pub use rng::DEFAULT_SEED;
 pub use span::Span;
 pub use suggest::did_you_mean;
 pub use symbols::{Occurrence, Symbol, SymbolIndex, SymbolKey, SymbolKind, index_symbols};
-pub use types::{EnumType, FieldDef, StructType, Type, VariantDef};
+pub use types::{EnumType, FieldDef, ScriptType, StructType, Type, VariantDef};
 pub use value::{
     Array, ArrayKind, ArrayRef, EnumValue, INVALID_ENTITY, MapKey, MapRef, PackedQuat, StructValue,
     Value,
@@ -170,15 +174,19 @@ pub fn compile_with_imports<C>(
     }
     let (program, diags) = parser::parse(source);
     let mut graph = modules::load(path, source, program, diags, resolver);
+    let interfaces = interface::extract_all(&mut graph, registry, resolver);
     if graph.has_errors() {
         return Err(finish_diagnostics(graph.into_root_diagnostics()));
     }
-    let (typed, unit_diags) = check::check(&graph, registry);
+    let mut dependencies = graph.dependencies();
+    dependencies.extend(interfaces.deps.iter().filter(|d| d.path != path).cloned());
+    dependencies.sort_by(|a, b| a.path.cmp(&b.path));
+    dependencies.dedup_by(|a, b| a.path == b.path);
+    let (typed, unit_diags) = check::check(&graph, registry, interfaces);
     for (unit, diags) in graph.units.iter_mut().zip(unit_diags) {
         unit.diags.extend(diags);
     }
     let failed = graph.has_errors();
-    let dependencies = graph.dependencies();
     let diags = graph.into_root_diagnostics();
     if failed {
         return Err(finish_diagnostics(diags));
