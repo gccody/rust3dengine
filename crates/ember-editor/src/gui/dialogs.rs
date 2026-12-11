@@ -30,7 +30,43 @@ pub(super) fn modal<R>(
     width: f32,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
-    let resp = egui::Modal::new(egui::Id::unique(id))
+    modal_at(ctx, id, title, icon, width, false, body)
+}
+
+/// Top margin of a dialog shown with [`modal_top`].
+pub(super) const MODAL_TOP: f32 = 40.0;
+
+/// [`modal`] hanging from near the top of the window instead of centred: a dialog whose
+/// height changes as it is used (the Import dialog growing with each file added) keeps its
+/// controls where they were, so the next click lands on what the pointer is over.
+pub(super) fn modal_top<R>(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    icon: &str,
+    width: f32,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    modal_at(ctx, id, title, icon, width, true, body)
+}
+
+fn modal_at<R>(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    icon: &str,
+    width: f32,
+    top: bool,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    let uid = egui::Id::unique(id);
+    let mut modal = egui::Modal::new(uid);
+    if top {
+        modal = modal.area(
+            egui::Modal::default_area(uid).anchor(Align2::CENTER_TOP, egui::vec2(0.0, MODAL_TOP)),
+        );
+    }
+    let resp = modal
         .backdrop_color(Color32::from_black_alpha(140))
         .frame(
             egui::Frame::popup(&ctx.global_style())

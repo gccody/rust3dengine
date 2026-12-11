@@ -688,6 +688,21 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Make a material instance inherit `field` from its parent again (one undo step). Returns {path, material} (with its parents applied).",
     },
     MethodDoc {
+        name: "material.parameters",
+        params: "path: string",
+        doc: "The parameters a material instance of `path` shows (the list its root material exposes, or the standard PBR fields when it exposes none). Returns {parameters: [{field, name, group, overridden}]}; `field` is a material field or an entry such as `shader_params.tint`.",
+    },
+    MethodDoc {
+        name: "material.set_parameters",
+        params: "path: string, parameters: [{field, name?, group?}]",
+        doc: "Expose parameters of a (non-instance) material to its instances, with the names and groups their inspectors show (like Unreal's material parameters; one undo step). Returns {parameters}.",
+    },
+    MethodDoc {
+        name: "material.instance_for",
+        params: "id: int, primitive?: int",
+        doc: "Give one object its own variation of its material: creates a material instance of the asset `primitive` (default: the first drawn with an asset) renders with, named after the entity, and assigns it there (a model's embedded material is extracted first). Returns {path}.",
+    },
+    MethodDoc {
         name: "material.write",
         params: "path: string, material: object",
         doc: "Patch a material asset with the given fields (running renderers hot-reload it). On a material instance the fields set become overrides unless the patch lists `overrides` itself. Returns {path, material}.",
@@ -2499,6 +2514,45 @@ pub fn dispatch(
                 .map_err(from_editor)?;
             Ok(json!({"path": path}))
         }
+        "material.parameters" => {
+            let list = core
+                .material_parameters(req_str(p, "path")?)
+                .map_err(from_editor)?;
+            let parameters: Vec<Value> = list
+                .into_iter()
+                .map(|(m, on)| {
+                    json!({"field": m.field, "name": m.label(), "group": m.group_label(), "overridden": on})
+                })
+                .collect();
+            Ok(json!({"parameters": parameters}))
+        }
+        "material.set_parameters" => {
+            let path = req_str(p, "path")?;
+            let list: Vec<ember_runtime::core::material_instance::MaterialParameter> =
+                serde_json::from_value(param(p, "parameters").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| {
+                        RpcError::invalid_params(format!(
+                            "`parameters` must be [{{field, name?, group?}}]: {e}"
+                        ))
+                    })?;
+            let stored = core
+                .set_material_parameters(path, list)
+                .map_err(from_editor)?;
+            Ok(json!({"parameters": stored}))
+        }
+        "material.instance_for" => {
+            let id = req_id(p, "id")?;
+            let primitive = match param(p, "primitive") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64().map(|x| x as usize).ok_or_else(|| {
+                    RpcError::invalid_params("`primitive` must be a non-negative integer")
+                })?),
+            };
+            let path = core
+                .make_material_instance_for(id, primitive)
+                .map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
         "material.reset_override" => {
             let path = req_str(p, "path")?;
             let field = req_str(p, "field")?;
@@ -4100,6 +4154,81 @@ mod tests {
                 &mut core,
                 "material.write",
                 json!({"path": "m/burn.material.ron", "material": {"shader": "../escape.wgsl"}}),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn material_parameters_and_instances_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let paint = "m/paint.material.ron";
+        rpc(&mut core, "material.create", json!({"path": paint})).unwrap();
+        let set = rpc(
+            &mut core,
+            "material.set_parameters",
+            json!({"path": paint, "parameters": [{"field": "base_color", "name": "Paint", "group": "Car"}, {"field": "roughness"}]}),
+        )
+        .unwrap();
+        assert_eq!(set["parameters"][0]["name"], "Paint");
+        assert!(
+            rpc(
+                &mut core,
+                "material.set_parameters",
+                json!({"path": paint, "parameters": [{"field": "nope"}]})
+            )
+            .is_err()
+        );
+        assert!(
+            rpc(
+                &mut core,
+                "material.set_parameters",
+                json!({"path": paint, "parameters": 3})
+            )
+            .is_err()
+        );
+        let inst = rpc(
+            &mut core,
+            "material.create_instance",
+            json!({"parent": paint}),
+        )
+        .unwrap();
+        let inst = inst["path"].as_str().unwrap().to_string();
+        rpc(
+            &mut core,
+            "material.write",
+            json!({"path": inst, "material": {"roughness": 0.1}}),
+        )
+        .unwrap();
+        let params = rpc(&mut core, "material.parameters", json!({"path": inst})).unwrap();
+        assert_eq!(
+            params["parameters"],
+            json!([
+                {"field": "base_color", "name": "Paint", "group": "Car", "overridden": false},
+                {"field": "roughness", "name": "Roughness", "group": "Parameters", "overridden": true}
+            ])
+        );
+        // An object gets its own instance of the material it uses.
+        let id = core.create_entity("Car", None, None).unwrap();
+        core.edit("mesh", |w, _| {
+            w.insert(id, ember_runtime::core::MeshRenderer::default())
+                .map_err(|e| EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+        core.assign_material(id, paint).unwrap();
+        let own = rpc(&mut core, "material.instance_for", json!({"id": id.0})).unwrap();
+        assert_eq!(own["path"], "m/paint_car.material.ron");
+        assert!(
+            rpc(
+                &mut core,
+                "material.instance_for",
+                json!({"id": id.0, "primitive": -1})
             )
             .is_err()
         );

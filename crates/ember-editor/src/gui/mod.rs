@@ -64,6 +64,7 @@ pub mod light_units;
 pub mod lighting_ui;
 #[cfg(test)]
 mod lookdev_tests;
+pub mod material_params;
 pub mod material_ui;
 pub mod mini_inspector;
 pub mod modal_transform;
@@ -1326,15 +1327,15 @@ impl App {
                 .set_draw_timing(self.ui.view.stats && self.ui.view.draw_timing);
             gpu.scene.set_lod_overrides(self.core.lod_previews());
             // A material asset being dragged in the inspector shows before it is saved.
-            gpu.scene.set_material_drafts(
-                &self
-                    .ui
-                    .material_asset
-                    .as_ref()
-                    .and_then(material_ui::MaterialAssetEdit::draft)
-                    .into_iter()
-                    .collect(),
-            );
+            let mut drafts: Vec<(String, ember_runtime::core::Material)> = self
+                .ui
+                .material_asset
+                .as_ref()
+                .and_then(material_ui::MaterialAssetEdit::draft)
+                .into_iter()
+                .collect();
+            drafts.extend(material_ui::inline_drafts(&self.egui_ctx));
+            gpu.scene.set_material_drafts(&drafts.into_iter().collect());
             gpu.scene
                 .sync_probe_bakes(self.core.probe_bake_generation());
             // Models load on worker threads: a big import never freezes the editor.

@@ -186,6 +186,21 @@ pub struct EffectiveMaterial {
     pub warning: Option<String>,
 }
 
+/// A file-name stem made from an entity name ("Red Car (2)" → "red_car_2"; "object" when
+/// nothing usable is left).
+fn project_file_stem(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars().take(48) {
+        if c.is_ascii_alphanumeric() || c == '-' {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    let out = out.trim_end_matches('_').to_string();
+    if out.is_empty() { "object".into() } else { out }
+}
+
 /// Recursively merges `patch` into `target` (objects key by key, other values replace).
 fn merge(target: &mut Value, patch: Value) {
     match (target, patch) {
@@ -574,23 +589,158 @@ impl EditorCore {
         Ok(path)
     }
 
-    /// Stops a material instance overriding `field`: it inherits its parent's value again.
-    /// One undo step. Returns the instance with its parents applied.
+    /// Stops a material instance overriding `field` (a field, or an entry such as
+    /// `shader_params.tint`): it inherits its parent's value again. Resetting an entry of a
+    /// field the instance overrides whole keeps the field's other entries overridden. One
+    /// undo step. Returns the instance with its parents applied.
     pub fn reset_material_override(&mut self, path: &str, field: &str) -> EditorResult<Material> {
         let own = self.read_material(path)?;
         if own.parent.is_none() {
             return Err(invalid(format!("`{path}` is not a material instance")));
         }
-        if !own.overrides.contains(field) {
+        if !material_instance::is_overridden(&own.overrides, field) {
             return Err(invalid(format!(
                 "`{path}` does not override `{field}` (it overrides: {})",
                 own.overrides.iter().cloned().collect::<Vec<_>>().join(", ")
             )));
         }
         let mut overrides = own.overrides.clone();
-        overrides.remove(field);
+        material_instance::remove_override(&mut overrides, &own, field);
         self.write_material(path, serde_json::json!({ "overrides": overrides }))?;
         Ok(self.load_material(path)?.material)
+    }
+
+    /// Sets the parameters a material exposes to its instances (names and groups shown in
+    /// their inspectors; see [`material_instance::MaterialParameter`]). Instances inherit
+    /// the list, so it is set on the material they come from. One undo step. Returns the
+    /// stored list (invalid fields refused, duplicates dropped).
+    pub fn set_material_parameters(
+        &mut self,
+        path: &str,
+        parameters: Vec<material_instance::MaterialParameter>,
+    ) -> EditorResult<Vec<material_instance::MaterialParameter>> {
+        let own = self.read_material(path)?;
+        if let Some(parent) = &own.parent {
+            return Err(invalid(format!(
+                "`{path}` is an instance: it shows the parameters of `{parent}`; expose them there"
+            )));
+        }
+        if parameters.len() > material_instance::MAX_MATERIAL_PARAMETERS {
+            return Err(invalid(format!(
+                "at most {} parameters",
+                material_instance::MAX_MATERIAL_PARAMETERS
+            )));
+        }
+        let known = material_instance::overridable_fields();
+        for p in &parameters {
+            let top = p.field.split_once('.').map_or(p.field.as_str(), |(t, _)| t);
+            let entry_ok =
+                !p.field.contains('.') || material_instance::PER_ENTRY_FIELDS.contains(&top);
+            if !material_instance::valid_field_name(&p.field)
+                || !known.iter().any(|k| k == top)
+                || !entry_ok
+            {
+                return Err(invalid(format!("`{}` is not a material field", p.field)));
+            }
+        }
+        let value = serde_json::to_value(&parameters).map_err(|e| invalid(e.to_string()))?;
+        Ok(self
+            .write_material(path, serde_json::json!({ "parameters": value }))?
+            .parameters)
+    }
+
+    /// The parameters an instance of the material `path` shows: the list exposed by its
+    /// root material (or [`material_instance::standard_parameters`] when it exposes none),
+    /// each with whether `path` overrides it.
+    pub fn material_parameters(
+        &self,
+        path: &str,
+    ) -> EditorResult<Vec<(material_instance::MaterialParameter, bool)>> {
+        let loaded = self.load_material(path)?;
+        let list = if loaded.material.parameters.is_empty() {
+            material_instance::standard_parameters()
+        } else {
+            loaded.material.parameters.clone()
+        };
+        Ok(list
+            .into_iter()
+            .map(|p| {
+                let on = loaded.own.parent.is_some()
+                    && material_instance::is_overridden(&loaded.own.overrides, &p.field);
+                (p, on)
+            })
+            .collect())
+    }
+
+    /// Gives one object its own variation of the material it renders with: creates a
+    /// material instance of the asset that applies to `primitive` (default: the first one
+    /// drawn with an asset), named after the entity, and assigns it to that primitive (as
+    /// its slot, or as the entity's material asset when that is where the material came
+    /// from). A model's own (embedded) material is extracted into an asset first. Returns
+    /// the new instance's path.
+    pub fn make_material_instance_for(
+        &mut self,
+        id: EntityId,
+        primitive: Option<usize>,
+    ) -> EditorResult<String> {
+        let mut effective = self.effective_materials(id)?;
+        let pick = |eff: &[EffectiveMaterial]| -> EditorResult<usize> {
+            match primitive {
+                Some(i) if i < eff.len() => Ok(i),
+                Some(i) => Err(invalid(format!("there is no primitive {i}"))),
+                None => Ok(eff
+                    .iter()
+                    .position(|e| e.source != MaterialSource::Inline)
+                    .unwrap_or(0)),
+            }
+        };
+        let mut index = pick(&effective)?;
+        if effective[index].source == MaterialSource::Model {
+            let model = match &self
+                .active_world()
+                .get::<MeshRenderer>(id)
+                .map(|m| m.mesh.clone())
+            {
+                Some(MeshSource::Gltf { path, .. }) => path.clone(),
+                _ => return Err(invalid("the material is not a model's")),
+            };
+            self.extract_and_assign_materials(&model, None, false, None)?;
+            effective = self.effective_materials(id)?;
+            index = pick(&effective)?;
+        }
+        let e = &effective[index];
+        if e.source == MaterialSource::Inline {
+            return Err(invalid(
+                "this object draws with its inline values: save them as a material asset first",
+            ));
+        }
+        let parent = e.label.clone();
+        let from_asset = e.source == MaterialSource::Asset;
+        let name = project_file_stem(&self.active_world().name(id));
+        let parent_path = lookdev::material_path(&parent).map_err(|x| invalid(x.to_string()))?;
+        let (dir, file) = parent_path.rsplit_once('/').unwrap_or(("", &parent_path));
+        let stem = &file[..file.len() - lookdev::MATERIAL_EXTENSION.len()];
+        let target = super::import::free_path(
+            self,
+            dir,
+            &format!("{stem}_{name}{}", lookdev::MATERIAL_EXTENSION),
+            &BTreeSet::new(),
+        )?;
+        let path = self.create_material_instance(&parent_path, Some(&target))?;
+        if from_asset {
+            self.edit("Use material instance", {
+                let path = path.clone();
+                move |w, _| {
+                    if let Some(mut mr) = w.get_mut::<MeshRenderer>(id) {
+                        mr.material_asset = Some(path);
+                    }
+                    Ok(())
+                }
+            })?;
+        } else {
+            self.assign_material_slot(id, index, &path)?;
+        }
+        Ok(path)
     }
 
     /// How many entities of the active world use the material asset `path` (as their
@@ -1097,10 +1247,20 @@ impl EditorCore {
         let current = self.read_material(path)?;
         // A patch of an instance that does not list its overrides overrides the fields it
         // sets.
+        // Entries of per-entry fields (`shader_params`) are overridden one by one.
         let patched: Vec<String> = match &patch {
-            Value::Object(map) if !map.contains_key("overrides") => {
-                map.keys().filter(|k| *k != "parent").cloned().collect()
-            }
+            Value::Object(map) if !map.contains_key("overrides") => map
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "parent" | "parameters"))
+                .flat_map(|(k, v)| match v {
+                    Value::Object(entries)
+                        if material_instance::PER_ENTRY_FIELDS.contains(&k.as_str()) =>
+                    {
+                        entries.keys().map(|e| format!("{k}.{e}")).collect()
+                    }
+                    _ => vec![k.clone()],
+                })
+                .collect(),
             _ => Vec::new(),
         };
         let mut material = material_from_json(&current, patch)?;
@@ -1873,6 +2033,115 @@ mod tests {
             "cached"
         );
         assert!(core.model_materials("missing.glb").is_err());
+    }
+
+    #[test]
+    fn exposed_parameters_and_entry_overrides() {
+        use material_instance::MaterialParameter;
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let master = core
+            .create_material(
+                "m/paint.material.ron",
+                Some(json!({"shader_params": {"flake": [1, 0, 0, 0], "gloss": [0.5, 0, 0, 0]}})),
+                false,
+            )
+            .unwrap();
+        let inst = core.create_material_instance(&master, None).unwrap();
+        // Without an exposed list an instance shows the standard fields.
+        let standard = core.material_parameters(&inst).unwrap();
+        assert_eq!(
+            standard.len(),
+            material_instance::standard_parameters().len()
+        );
+        assert!(standard.iter().all(|(_, on)| !on));
+        let list = vec![
+            MaterialParameter::new("base_color", "Paint colour", "Paint"),
+            MaterialParameter::new("shader_params.flake", "Flakes", "Paint"),
+        ];
+        assert_eq!(
+            core.set_material_parameters(&master, list.clone()).unwrap(),
+            list
+        );
+        assert!(
+            core.set_material_parameters(&inst, list.clone()).is_err(),
+            "set on the root"
+        );
+        for bad in ["nope", "roughness.x", "shader_params.", "parent"] {
+            assert!(
+                core.set_material_parameters(&master, vec![MaterialParameter::new(bad, "", "")])
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        // An instance edits one shader parameter: only that entry is overridden.
+        core.write_material(&inst, json!({"shader_params": {"flake": [0, 1, 0, 0]}}))
+            .unwrap();
+        let raw = core.read_material(&inst).unwrap();
+        assert_eq!(raw.overrides, ["shader_params.flake".to_string()].into());
+        assert!(raw.parameters == list || raw.parameters.is_empty() || raw.parameters == list);
+        core.write_material(&master, json!({"shader_params": {"gloss": [0.9, 0, 0, 0]}}))
+            .unwrap();
+        let m = core.load_material(&inst).unwrap().material;
+        assert_eq!(m.shader_params["flake"].y, 1.0, "own");
+        assert_eq!(m.shader_params["gloss"].x, 0.9, "inherited");
+        assert_eq!(m.parameters, list, "the parent's list");
+        let shown = core.material_parameters(&inst).unwrap();
+        assert_eq!(shown.len(), 2);
+        assert!(!shown[0].1 && shown[1].1);
+        // Resetting one entry of a whole-field override keeps the others overridden.
+        core.write_material(&inst, json!({"overrides": ["shader_params"]}))
+            .unwrap();
+        core.reset_material_override(&inst, "shader_params.flake")
+            .unwrap();
+        let raw = core.read_material(&inst).unwrap();
+        assert_eq!(raw.overrides, ["shader_params.gloss".to_string()].into());
+    }
+
+    #[test]
+    fn objects_get_their_own_material_instance() {
+        let (_d, mut core, model) = crate_project();
+        let root = core.import_model(&model, None, None).unwrap();
+        let mesh = mesh_entities(&core, root)[0];
+        core.rename_entity(mesh, "Red Crate (2)").unwrap();
+        // The model's own material is extracted first, then the instance is the slot's.
+        let path = core.make_material_instance_for(mesh, None).unwrap();
+        assert!(path.ends_with("_red_crate_2.material.ron"), "{path}");
+        let own = core.read_material(&path).unwrap();
+        assert!(own.parent.is_some());
+        let eff = core.effective_materials(mesh).unwrap();
+        assert_eq!(eff[0].label, path);
+        // One primitive: the instance becomes the whole mesh's material.
+        assert_eq!(eff[0].source, MaterialSource::Asset);
+        // Again: an instance of the instance, numbered.
+        let again = core.make_material_instance_for(mesh, Some(0)).unwrap();
+        assert_ne!(again, path);
+        assert!(core.make_material_instance_for(mesh, Some(5)).is_err());
+        // A plain mesh with a material asset gets it as its material asset.
+        let mat = core
+            .create_material("m/stone.material.ron", None, false)
+            .unwrap();
+        let cube = core.create_entity("Cube", None, None).unwrap();
+        core.edit("mesh", |w, _| {
+            w.insert(cube, MeshRenderer::default())
+                .map_err(|e| invalid(e.to_string()))
+        })
+        .unwrap();
+        assert!(
+            core.make_material_instance_for(cube, None).is_err(),
+            "inline values"
+        );
+        core.assign_material(cube, &mat).unwrap();
+        let p = core.make_material_instance_for(cube, None).unwrap();
+        assert_eq!(p, "m/stone_cube.material.ron");
+        assert_eq!(
+            core.active_world()
+                .get::<MeshRenderer>(cube)
+                .unwrap()
+                .material_asset
+                .as_deref(),
+            Some(p.as_str())
+        );
     }
 
     #[test]

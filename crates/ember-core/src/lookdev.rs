@@ -694,12 +694,27 @@ pub fn parse_material(text: &str) -> Result<Material, MaterialAssetError> {
         *parent =
             material_path(parent).map_err(|_| MaterialAssetError::BadParent(parent.clone()))?;
     }
-    // Override names are field names: short, and bounded in number.
-    material.overrides.retain(|f| {
-        !f.is_empty() && f.len() <= 64 && f.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-    });
+    // Override names are field (or field entry) names: short, and bounded in number.
+    material
+        .overrides
+        .retain(|f| crate::material_instance::valid_field_name(f));
     while material.overrides.len() > MAX_MATERIAL_OVERRIDES {
         material.overrides.pop_last();
+    }
+    // Exposed parameters: valid fields, each once, short names, bounded in number.
+    let mut seen = std::collections::BTreeSet::new();
+    material.parameters.retain(|p| {
+        crate::material_instance::valid_field_name(&p.field) && seen.insert(p.field.clone())
+    });
+    material
+        .parameters
+        .truncate(crate::material_instance::MAX_MATERIAL_PARAMETERS);
+    for p in &mut material.parameters {
+        for text in [&mut p.name, &mut p.group] {
+            if text.chars().count() > 64 {
+                *text = text.chars().take(64).collect();
+            }
+        }
     }
     Ok(material)
 }

@@ -1005,6 +1005,21 @@ pub fn run_material_request(
             }
         }
         MaterialRequest::EditAsset(path) => super::material_ui::open_asset(core, ui, &path),
+        MaterialRequest::MakeInstance { id, primitive } => {
+            let r = core.make_material_instance_for(id, Some(primitive));
+            if let Some(path) = ui.report(r, |p| format!("Created {p} for this object")) {
+                super::assets::refresh(core, ui, true);
+                ui.assets.selected = Some(path);
+            }
+        }
+        MaterialRequest::WriteAsset { path, patch } => {
+            let r = serde_json::from_str(&patch)
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+                .and_then(|v| core.write_material(&path, v));
+            if ui.report(r, |_| format!("Saved {path}")).is_some() {
+                ui.previews.invalidate(&path);
+            }
+        }
         MaterialRequest::CopyShader { id, preset } => {
             let result = super::shader_ui::apply_copy(core, &preset).and_then(|path| {
                 core.edit("Use shader copy", |w, _| {

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{RichText, Ui};
 
-use super::dialogs::{buttons, modal};
+use super::dialogs::{buttons, modal, modal_top};
 use super::field_hints::MATERIAL_EXT;
 use super::icons;
 use super::native_dialog::{NativeDialogs, PickKind};
@@ -540,8 +540,9 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     let dialogs = &mut ui.native_dialogs;
-    let body_height = super::dialogs::body_max_height(ctx, 150.0);
-    let ((ok, cancel), esc) = modal(
+    // Title, buttons, margins and the gap above and below the dialog.
+    let body_height = super::dialogs::body_max_height(ctx, 150.0 + 2.0 * super::dialogs::MODAL_TOP);
+    let ((ok, cancel), esc) = modal_top(
         ctx,
         "import",
         "Import Files",

@@ -1667,10 +1667,24 @@ of the lights uniform, so they cost nothing per draw.
   so tools that ignore `parent` read sensible values, but renderers resolve the chain (up to
   8 parents deep) when loading, so editing the parent updates every instance; the cache
   watches every file of the chain. A missing parent, a cycle or a chain that is too deep
-  is reported once and the instance falls back to its own values. The editor creates
-  instances from the Assets panel ("Create material instance") or `material.create_instance`;
-  a field edited on an instance becomes an override, and the inspector lists the
-  overridden fields with a reset arrow each (`material.reset_override`).
+  is reported once and the instance falls back to its own values. An override names a
+  field (`roughness`) or, for `shader_params`, `shader_textures`, `layers` and `stylized`,
+  one entry (`shader_params.tint`, `layers.clearcoat`), so an instance changing one custom
+  shader parameter keeps inheriting the others.
+  *Parameters* (Unreal's material parameters): a parent material may list the fields it
+  exposes to its instances (`parameters: [(field, name, group)]`), inherited by every
+  instance down the chain; without a list, instances show the standard PBR fields and the
+  custom shader's parameters. The editor creates instances from the Assets panel's context
+  menu, the material inspector's header ("Create material instance"), a material slot's
+  "⋯" menu or a primitive's "Make instance for this object" in the entity inspector
+  (`material.create_instance`, `material.instance_for`). An instance's inspector lists the
+  parameters by group, each with an override checkbox (ticking or editing a value
+  overrides it), its name highlighted while overridden and a reset arrow
+  (`material.reset_override`); "All fields" edits the rest. A parent material edits its
+  list under *Instance parameters* (`material.set_parameters`, `material.parameters`).
+  Shared material assets (a slot, the material asset, or the model's extracted
+  materials) are edited inline in the entity inspector, which says how many objects
+  share the asset; double-clicking the material's header opens it.
 - The color LUT asset is re-uploaded only when `environment.color_lut` or the file changes.
 - Particles: the runtime simulates every `particle_emitter` on the CPU
   (`ember_runtime::particles`: `ParticleSystem` in the game loop, a preview system in the
