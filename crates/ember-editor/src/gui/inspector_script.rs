@@ -87,7 +87,7 @@ pub(super) fn script_ui(
     }
     if n > 0 && !entries.first().is_some_and(|e| e.path.is_empty() && n == 1) {
         u.add_space(4.0);
-        if let Some(a) = add_script_button(u, ctx, &entries) {
+        if let Some(a) = add_script_button(u, core, ctx, &entries) {
             actions.push(a);
         }
     }
@@ -157,7 +157,9 @@ fn entry_ui(
     let mut c = false;
     let mut p = (!entry.path.is_empty()).then(|| entry.path.clone());
     if row(u, "Script", |u| {
-        reflect::asset_field(u, ("script", id.0, index), &mut p, &[".spk"], ctx)
+        reflect::asset_field_where(u, ("script", id.0, index), &mut p, &[".spk"], ctx, &|f| {
+            !core.is_module_script(f)
+        })
     }) {
         entry.path = p.unwrap_or_default();
         entry.fields.clear();
@@ -604,8 +606,12 @@ fn problem_note(u: &mut Ui, problem: &str) {
 }
 
 /// The "Add Script" button under the list: a project script, or a new one.
+/// Only scripts that can run on an entity are offered (modules, files of
+/// shared functions and types, are imported instead); a search field
+/// filters them, Up/Down and Enter pick one.
 fn add_script_button(
     u: &mut Ui,
+    core: &EditorCore,
     ctx: &FieldCtx<'_>,
     entries: &[ScriptEntry],
 ) -> Option<InspectorAction> {
@@ -620,6 +626,10 @@ fn add_script_button(
             )
             .on_hover_text("Run another script on this entity (after the ones above)");
         let popup_id = u.make_persistent_id("add_script_popup");
+        if resp.clicked() {
+            // Each opening starts with an empty search.
+            u.data_mut(|d| d.remove_temp::<String>(popup_id.with("search")));
+        }
         egui::Popup::from_toggle_button_response(&resp)
             .id(popup_id)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -631,28 +641,85 @@ fn add_script_button(
                     picked = Some(InspectorAction::NewScript);
                     egui::Popup::close_id(u.ctx(), popup_id);
                 }
+                let search_id = popup_id.with("search");
+                let mut q: String =
+                    u.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+                widgets::search_field(u, &mut q, "Search scripts").request_focus();
+                u.data_mut(|d| d.insert_temp(search_id, q.clone()));
                 u.separator();
+                let ql = q.to_lowercase();
+                let (scripts, modules): (Vec<&String>, Vec<&String>) = ctx
+                    .files
+                    .iter()
+                    .filter(|f| f.ends_with(".spk"))
+                    .partition(|f| !core.is_module_script(f));
+                // Scripts already on the entity stay listed (greyed out)
+                // but are skipped by the keyboard.
+                let shown: Vec<&String> = scripts
+                    .into_iter()
+                    .filter(|f| ql.is_empty() || f.to_lowercase().contains(&ql))
+                    .collect();
+                let choosable: Vec<&String> = shown
+                    .iter()
+                    .copied()
+                    .filter(|f| !entries.iter().any(|e| &e.path == *f))
+                    .collect();
+                let (highlight, enter) =
+                    widgets::picker_keys(u, popup_id, &q, choosable.len());
+                let lit = highlight.and_then(|i| choosable.get(i)).copied();
+                if enter && let Some(f) = lit {
+                    picked = Some(InspectorAction::AddScript(f.clone()));
+                    egui::Popup::close_id(u.ctx(), popup_id);
+                }
                 egui::ScrollArea::vertical().max_height(280.0).show(u, |u| {
-                    let mut any = false;
-                    for f in ctx.files.iter().filter(|f| f.ends_with(".spk")) {
-                        any = true;
-                        let present = entries.iter().any(|e| &e.path == f);
+                    for f in &shown {
+                        let present = entries.iter().any(|e| &e.path == *f);
                         let r = u
                             .add_enabled(
                                 !present,
-                                egui::Button::new(format!("{}  {f}", icons::FILE_CODE))
-                                    .frame(false),
+                                egui::Button::selectable(
+                                    lit == Some(*f),
+                                    format!("{}  {f}", icons::FILE_CODE),
+                                )
+                                .frame_when_inactive(false),
                             )
                             .on_disabled_hover_text("Already on this entity");
+                        if lit == Some(*f) {
+                            r.scroll_to_me(None);
+                        }
                         if r.clicked() {
-                            picked = Some(InspectorAction::AddScript(f.clone()));
+                            picked = Some(InspectorAction::AddScript((*f).clone()));
                             egui::Popup::close_id(u.ctx(), popup_id);
                         }
                     }
-                    if !any {
+                    if shown.is_empty() {
                         u.label(
-                            RichText::new("No scripts in the project yet")
-                                .color(PALETTE.text_faint),
+                            RichText::new(if q.is_empty() {
+                                "No scripts in the project yet"
+                            } else {
+                                "No matching scripts"
+                            })
+                            .color(PALETTE.text_faint),
+                        );
+                    }
+                    if !modules.is_empty() {
+                        u.label(
+                            RichText::new(format!(
+                                "{} module{} not listed: {} only shared functions and types (import {} instead)",
+                                modules.len(),
+                                if modules.len() == 1 { "" } else { "s" },
+                                if modules.len() == 1 { "it declares" } else { "they declare" },
+                                if modules.len() == 1 { "it" } else { "them" },
+                            ))
+                            .small()
+                            .color(PALETTE.text_faint),
+                        )
+                        .on_hover_text(
+                            modules
+                                .iter()
+                                .map(|m| m.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n"),
                         );
                     }
                 });

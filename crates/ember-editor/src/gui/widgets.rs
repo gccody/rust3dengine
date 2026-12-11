@@ -610,6 +610,49 @@ pub fn panel_header<R>(
     .inner
 }
 
+/// Keyboard choice in a filtered picker list of `len` entries: Up/Down
+/// move the highlight (kept in egui memory under `id`, reset to the first
+/// entry when the query changes), Enter picks it. Returns the highlighted
+/// index (`None` for an empty list) and whether Enter was pressed; the
+/// caller draws the highlight and picks the entry on Enter, so a single
+/// match is picked by typing its name and pressing Enter.
+pub fn picker_keys(ui: &Ui, id: egui::Id, query: &str, len: usize) -> (Option<usize>, bool) {
+    let key_id = id.with("picker_query");
+    let sel_id = id.with("picker_sel");
+    let (last_query, mut sel) = ui.data(|d| {
+        (
+            d.get_temp::<String>(key_id).unwrap_or_default(),
+            d.get_temp::<usize>(sel_id).unwrap_or(0),
+        )
+    });
+    if last_query != query {
+        sel = 0;
+    }
+    let (down, up, enter) = ui.input_mut(|i| {
+        (
+            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+            i.key_pressed(egui::Key::Enter),
+        )
+    });
+    if len == 0 {
+        sel = 0;
+    } else {
+        if down {
+            sel = (sel + 1).min(len - 1);
+        }
+        if up {
+            sel = sel.saturating_sub(1);
+        }
+        sel = sel.min(len - 1);
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(key_id, query.to_string());
+        d.insert_temp(sel_id, sel);
+    });
+    ((len > 0).then_some(sel), enter)
+}
+
 /// A search box with a magnifier icon and a clear button. Returns true when
 /// the text changed.
 pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str) -> Response {

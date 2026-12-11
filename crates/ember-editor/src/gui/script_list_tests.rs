@@ -140,6 +140,95 @@ fn add_script_picks_a_project_script_and_a_drop_adds_instead_of_replacing() {
 }
 
 #[test]
+fn add_script_lists_only_attachable_scripts_and_enter_picks_the_match() {
+    let mut h = Harness::new();
+    for (p, text) in [
+        ("scripts/a.spk", "fn on_start() {\n}\n"),
+        ("scripts/mover.spk", "var speed: float = 1.0\n"),
+        ("scripts/jumper.spk", "fn on_update(dt: float) {\n}\n"),
+        (
+            "scripts/mathx.spk",
+            "const TAU2: float = 12.56\nfn twice(x: float) -> float {\n    return x * 2.0\n}\n",
+        ),
+    ] {
+        h.core.write_script(p, text, false).unwrap();
+    }
+    assert!(h.core.is_module_script("scripts/mathx.spk"));
+    assert!(!h.core.is_module_script("scripts/jumper.spk"), "hooks run");
+    assert!(!h.core.is_module_script("scripts/mover.spk"), "state");
+    assert_eq!(
+        h.core.attachable_scripts(),
+        ["scripts/a.spk", "scripts/jumper.spk", "scripts/mover.spk"]
+    );
+    super::assets::refresh(&h.core, &mut h.ui, true);
+    let id = with_scripts(&mut h, "Thing", &["scripts/a.spk"]);
+    show(&mut h, id);
+    let add = h
+        .find_containing("Add Script")
+        .expect("the Add Script button");
+    h.click(add.center());
+    h.idle();
+    assert!(h.find_containing("  scripts/mover.spk").is_some());
+    assert!(
+        h.find_containing("  scripts/mathx.spk").is_none(),
+        "modules are not offered"
+    );
+    assert!(
+        h.find_containing("1 module not listed").is_some(),
+        "{:?}",
+        h.texts_containing("module")
+    );
+    // Typing narrows the list; Enter picks the only match.
+    h.type_text("jump");
+    h.idle();
+    assert!(h.find_containing("  scripts/mover.spk").is_none());
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    h.idle();
+    assert_eq!(paths(&h, id), ["scripts/a.spk", "scripts/jumper.spk"]);
+    // The search starts empty again; a.spk and jumper.spk are on the
+    // entity already, so the keyboard only moves among the others (Down
+    // stops at the last one).
+    let add = h
+        .find_containing("Add Script")
+        .expect("the Add Script button");
+    h.click(add.center());
+    h.idle();
+    h.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    h.idle();
+    assert_eq!(
+        paths(&h, id),
+        ["scripts/a.spk", "scripts/jumper.spk", "scripts/mover.spk"]
+    );
+}
+
+#[test]
+fn asset_pickers_pick_with_enter_and_show_missing_files() {
+    let mut h = Harness::new();
+    for p in ["scripts/a.spk", "scripts/bee.spk"] {
+        h.core
+            .write_script(p, "fn on_start() {\n}\n", false)
+            .unwrap();
+    }
+    super::assets::refresh(&h.core, &mut h.ui, true);
+    let id = with_scripts(&mut h, "Thing", &["scripts/gone.spk"]);
+    show(&mut h, id);
+    assert!(
+        h.find_containing("gone.spk (missing)").is_some(),
+        "{:?}",
+        h.texts_containing("gone")
+    );
+    let field = h.find_containing("gone.spk (missing)").unwrap();
+    h.click(field.center());
+    h.idle();
+    h.type_text("bee");
+    h.idle();
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    h.idle();
+    assert_eq!(paths(&h, id), ["scripts/bee.spk"]);
+}
+
+#[test]
 fn a_signal_is_wired_to_a_fitting_function_and_says_when_it_breaks() {
     let mut h = Harness::new();
     h.core

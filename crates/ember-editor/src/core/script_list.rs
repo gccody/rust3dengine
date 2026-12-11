@@ -83,6 +83,48 @@ fn check_index(script: &Script, index: usize) -> EditorResult<()> {
 }
 
 impl EditorCore {
+    /// Is the `.spk` file at `path` a module, a file of shared functions,
+    /// constants and types that is imported rather than run on an entity?
+    /// It is when it declares no state, signal or `pub fn` (spec §5.8) and
+    /// no hook or handler (`on_…`): such a file does nothing attached.
+    /// Files that do not parse or cannot be read count as scripts (the
+    /// user should see them). Cached by source hash.
+    pub fn is_module_script(&self, path: &str) -> bool {
+        let Ok(source) = self.assets.read_string(path) else {
+            return false;
+        };
+        let hash = spark::source_hash(&source);
+        if let Some(&(h, module)) = self.module_cache.borrow().get(path)
+            && h == hash
+        {
+            return module;
+        }
+        let (program, diags) = spark::parser::parse(&source);
+        let module = diags.iter().all(|d| d.severity != spark::Severity::Error)
+            && !program.is_script()
+            && !program
+                .items
+                .iter()
+                .any(|i| matches!(i, spark::ast::Item::Fn(f) if f.name.name.starts_with("on_")));
+        self.module_cache
+            .borrow_mut()
+            .insert(path.to_string(), (hash, module));
+        module
+    }
+
+    /// The project's scripts that can run on an entity (every `.spk` file
+    /// but modules, see [`EditorCore::is_module_script`]), sorted.
+    pub fn attachable_scripts(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .assets
+            .list()
+            .into_iter()
+            .filter(|p| p.ends_with(".spk") && !self.is_module_script(p))
+            .collect();
+        out.sort();
+        out
+    }
+
     /// The interface (public variables, `pub fn`s, signals) of a script,
     /// or `None` when it does not compile. Cached with
     /// [`EditorCore::script_exports`].

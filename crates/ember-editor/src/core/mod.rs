@@ -232,6 +232,8 @@ pub struct EditorCore {
     /// Exports per script path, keyed by a hash of the source text and the
     /// `(path, hash)` of every module it imports.
     export_cache: std::cell::RefCell<std::collections::HashMap<String, CachedExports>>,
+    /// Which scripts are modules, by path (source hash, module?).
+    module_cache: std::cell::RefCell<std::collections::HashMap<String, (u64, bool)>>,
     pending: Option<(String, Snapshot)>,
     play_log_seq: u64,
     audio_enabled: bool,
@@ -360,6 +362,7 @@ impl EditorCore {
             editor_camera: EditorCamera::default(),
             checker,
             export_cache: Default::default(),
+            module_cache: Default::default(),
             pending: None,
             play_log_seq: 0,
             audio_enabled: true,

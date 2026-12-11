@@ -103,6 +103,12 @@ fn asset_icon(path: &str) -> &'static str {
     }
 }
 
+/// Is `path` absent from the project's files? (Unknown while the file
+/// list is empty, before the first scan.)
+pub fn is_missing(path: &str, files: &[String]) -> bool {
+    !files.is_empty() && !files.iter().any(|f| f == path)
+}
+
 fn ext_ok(path: &str, exts: &[&str]) -> bool {
     let p = path.to_lowercase();
     exts.iter().any(|e| e.is_empty() || p.ends_with(e))
@@ -117,6 +123,20 @@ pub fn asset_field(
     value: &mut Option<String>,
     exts: &[&str],
     ctx: &mut FieldCtx<'_>,
+) -> bool {
+    asset_field_where(ui, id, value, exts, ctx, &|_| true)
+}
+
+/// [`asset_field`] offering only the files `keep` accepts (a Script field
+/// lists attachable scripts, not modules). A value outside the project
+/// shows as missing.
+pub fn asset_field_where(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut Option<String>,
+    exts: &[&str],
+    ctx: &mut FieldCtx<'_>,
+    keep: &dyn Fn(&str) -> bool,
 ) -> bool {
     let id = ui.make_persistent_id(id);
     let mut changed = false;
@@ -148,7 +168,15 @@ pub fn asset_field(
         stroke,
         egui::StrokeKind::Inside,
     );
+    let missing = value
+        .as_deref()
+        .is_some_and(|p| !p.is_empty() && is_missing(p, ctx.files));
     let (icon, text, color) = match value.as_deref() {
+        Some(p) if !p.is_empty() && missing => (
+            icons::WARNING,
+            format!("{} (missing)", p.rsplit('/').next().unwrap_or(p)),
+            PALETTE.warning,
+        ),
         Some(p) if !p.is_empty() => (
             asset_icon(p),
             p.rsplit('/').next().unwrap_or(p).to_string(),
@@ -176,6 +204,10 @@ pub fn asset_field(
         PALETTE.text_faint,
     );
     let resp = resp.on_hover_text(match value.as_deref() {
+        Some(p) if missing => format!(
+            "{p} does not exist in the project (moved, renamed or deleted).\n\n\
+             Click to choose another file, or drag one here from Assets."
+        ),
         Some(p) if !p.is_empty() => {
             format!("{p}\n\nClick to choose another file, or drag one here from Assets.")
         }
@@ -189,6 +221,10 @@ pub fn asset_field(
         changed = true;
     }
     let popup_id = id.with("popup");
+    if resp.clicked() {
+        // Each opening starts with an empty search.
+        ui.data_mut(|d| d.remove_temp::<String>(id.with("search")));
+    }
     egui::Popup::from_toggle_button_response(&resp)
         .id(popup_id)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -200,6 +236,22 @@ pub fn asset_field(
             r.request_focus();
             u.data_mut(|d| d.insert_temp(search_id, q.clone()));
             u.separator();
+            let ql = q.to_lowercase();
+            let matches: Vec<&String> = ctx
+                .files
+                .iter()
+                .filter(|f| ext_ok(f, exts) && keep(f))
+                .filter(|f| ql.is_empty() || f.to_lowercase().contains(&ql))
+                .take(400)
+                .collect();
+            // Up/Down move through the matches and Enter picks one: typing a
+            // name and pressing Enter picks its only match.
+            let (highlight, enter) = widgets::picker_keys(u, id, &q, matches.len());
+            if enter && let Some(f) = highlight.and_then(|i| matches.get(i)) {
+                *value = Some((*f).clone());
+                changed = true;
+                egui::Popup::close_id(u.ctx(), popup_id);
+            }
             egui::ScrollArea::vertical().max_height(260.0).show(u, |u| {
                 if u.selectable_label(
                     value.is_none(),
@@ -211,25 +263,28 @@ pub fn asset_field(
                     changed = true;
                     egui::Popup::close_id(u.ctx(), popup_id);
                 }
-                let ql = q.to_lowercase();
-                let mut n = 0;
-                for f in ctx.files.iter().filter(|f| ext_ok(f, exts)) {
-                    if !ql.is_empty() && !f.to_lowercase().contains(&ql) {
-                        continue;
+                let n = matches.len();
+                for (i, f) in matches.iter().enumerate() {
+                    let current = if value.as_deref() == Some(f.as_str()) {
+                        format!("  {}", icons::CHECK)
+                    } else {
+                        String::new()
+                    };
+                    let r = u.selectable_label(
+                        highlight == Some(i),
+                        format!("{}  {f}{current}", asset_icon(f)),
+                    );
+                    if highlight == Some(i) {
+                        r.scroll_to_me(None);
                     }
-                    n += 1;
-                    if n > 400 {
-                        u.label(RichText::new("…refine the search to see more").small());
-                        break;
-                    }
-                    let sel = value.as_deref() == Some(f.as_str());
-                    if u.selectable_label(sel, format!("{}  {f}", asset_icon(f)))
-                        .clicked()
-                    {
-                        *value = Some(f.clone());
+                    if r.clicked() {
+                        *value = Some((*f).clone());
                         changed = true;
                         egui::Popup::close_id(u.ctx(), popup_id);
                     }
+                }
+                if n == 400 {
+                    u.label(RichText::new("…refine the search to see more").small());
                 }
                 if n == 0 {
                     u.label(

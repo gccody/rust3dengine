@@ -172,7 +172,12 @@ first.
 
 An entity can run several scripts: **Add Script** under the Script section
 adds a project script (or a new one), and dropping a script from Assets on an
-entity that already runs others adds it too. Each script has its own file,
+entity that already runs others adds it too. The list offers only scripts
+that can run on an entity: modules (files of shared functions, constants
+and types, which other scripts `import`) are left out and counted below it.
+Type to filter, **Up**/**Down** to move, **Enter** to add the highlighted
+script; file pickers such as the Script field work the same way, and a file
+that no longer exists shows as *missing* in yellow. Each script has its own file,
 **Enabled** switch and fields; the arrows change the order (scripts run top
 to bottom) and **×** removes one. A script that declares signals
 (`signal opened()`) shows an **Events** block: **Connect** adds a
