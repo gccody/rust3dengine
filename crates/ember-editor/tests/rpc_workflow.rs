@@ -2011,6 +2011,13 @@ fn agent_exports_for_windows_and_macos() {
     std::fs::write(&linux, fake_player("elf")).unwrap();
     let mut core = EditorCore::open(dir.path(), true).unwrap();
     core.set_audio_enabled(false);
+    // A script with a loop worth compiling to native code.
+    std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    std::fs::write(
+        dir.path().join("scripts/busy.spk"),
+        "fn total(n: int) -> float {\n    var s = 0.0\n    for i in 0..n { s += float(i) * 0.5 }\n    return s\n}\n",
+    )
+    .unwrap();
     let out_dir = out.path().to_path_buf();
     serve(&mut core, move |info| {
         let mut c = RpcClient::connect(info.port).unwrap();
@@ -2063,7 +2070,7 @@ fn agent_exports_for_windows_and_macos() {
         let r = call(
             &mut c,
             "export.game",
-            json!({"out_dir": win_out, "target": "windows", "player": win, "zip": true}),
+            json!({"out_dir": win_out, "target": "windows", "player": win, "zip": true, "native_scripts": false}),
         );
         assert_eq!(r["target"], "windows");
         // Zipped for sharing next to the output folder.
@@ -2092,7 +2099,7 @@ fn agent_exports_for_windows_and_macos() {
         let r = call(
             &mut c,
             "export.game",
-            json!({"out_dir": win_out, "target": "windows", "player": win, "zip": true}),
+            json!({"out_dir": win_out, "target": "windows", "player": win, "zip": true, "native_scripts": false}),
         );
         assert_eq!(r["target"], "windows");
         assert!(r["executable"].is_string(), "{r}");
@@ -2108,7 +2115,7 @@ fn agent_exports_for_windows_and_macos() {
         let r = call(
             &mut c,
             "export.game",
-            json!({"out_dir": mac_out, "target": "mac", "player": mac}),
+            json!({"out_dir": mac_out, "target": "mac", "player": mac, "native_scripts": false}),
         );
         assert_eq!(r["target"], "macos");
         let app = std::path::PathBuf::from(r["package"].as_str().unwrap());
@@ -2118,6 +2125,27 @@ fn agent_exports_for_windows_and_macos() {
             std::path::Path::new(r["executable"].as_str().unwrap())
                 .starts_with(app.join("Contents/MacOS"))
         );
+
+        // Linux, with the scripts compiled to native code (the default):
+        // the library ships next to the executable, or a note says why it
+        // could not be built here.
+        let lin_out = out_dir.join("linux");
+        let r = call(
+            &mut c,
+            "export.game",
+            json!({"out_dir": lin_out, "target": "linux", "player": linux}),
+        );
+        assert_eq!(r["target"], "linux");
+        let notes = r["notes"].to_string();
+        match r["native_scripts"].as_object() {
+            Some(n) => {
+                let lib = std::path::PathBuf::from(n["library"].as_str().unwrap());
+                assert!(lib.is_file() && lib.starts_with(&lin_out), "{r}");
+                assert!(lib.to_string_lossy().ends_with("_scripts.so"), "{r}");
+                assert!(n["functions"].as_u64().unwrap() > 0, "{r}");
+            }
+            None => assert!(notes.contains("native code"), "{r}"),
+        }
 
         // Errors: unknown target, and a player for another system.
         let err = c

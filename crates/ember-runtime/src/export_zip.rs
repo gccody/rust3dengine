@@ -137,7 +137,12 @@ fn entries(report: &ExportReport) -> Result<Vec<Entry>, ExportError> {
         ExportTarget::Linux | ExportTarget::Windows => {
             let folder = stem(report);
             out.push(Entry::folder(format!("{folder}/")));
-            for (path, mode) in [(&report.executable, MODE_EXEC), (&report.bundle, MODE_FILE)] {
+            let library = report
+                .native_scripts
+                .as_ref()
+                .map(|n| (&n.library, MODE_FILE));
+            let files = [(&report.executable, MODE_EXEC), (&report.bundle, MODE_FILE)];
+            for (path, mode) in files.into_iter().chain(library) {
                 let file = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -641,6 +646,7 @@ mod tests {
             notes: Vec::new(),
             identifier_assigned: None,
             escape: String::new(),
+            native_scripts: None,
         }
     }
 

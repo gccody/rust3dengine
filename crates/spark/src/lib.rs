@@ -50,6 +50,7 @@
 //! assert_eq!(ctx.log, vec!["travelled 1.0".to_string()]);
 //! ```
 
+pub mod aot;
 pub mod array;
 pub mod ast;
 mod builtins;

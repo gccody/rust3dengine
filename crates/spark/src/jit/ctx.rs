@@ -41,6 +41,9 @@ pub(crate) struct JitCtx {
     pub(super) globals: *mut Value,
     /// The module's code table (internal entry address per function).
     pub(super) table: *const usize,
+    /// Helper table of ahead-of-time compiled code (`aot::H` order; null
+    /// for Cranelift code, which embeds helper addresses).
+    pub(super) aot_helpers: *const usize,
     /// `self` entity of the running instance.
     pub(super) self_entity: u64,
     /// Side exit: bytecode pc (see `exit_kind`).
@@ -145,6 +148,7 @@ const fn off(n: usize) -> i32 {
 
 pub(super) const OFF_GLOBALS: i32 = off(offset_of!(JitCtx, globals));
 pub(super) const OFF_TABLE: i32 = off(offset_of!(JitCtx, table));
+pub(super) const OFF_AOT_HELPERS: i32 = off(offset_of!(JitCtx, aot_helpers));
 pub(super) const OFF_SELF: i32 = off(offset_of!(JitCtx, self_entity));
 pub(super) const OFF_EXIT_PC: i32 = off(offset_of!(JitCtx, exit_pc));
 pub(super) const OFF_EXIT_KIND: i32 = off(offset_of!(JitCtx, exit_kind));
@@ -159,6 +163,10 @@ pub(super) const OFF_STACK_FLOOR: i32 = off(offset_of!(JitCtx, stack_floor));
 pub(super) const OFF_SCRATCH: i32 = off(offset_of!(JitCtx, scratch));
 pub(super) const OFF_LOOP_COUNTS: i32 = off(offset_of!(JitCtx, loop_counts));
 pub(super) const OFF_RET: i32 = off(offset_of!(JitCtx, ret));
+pub(super) const OFF_METER: i32 = off(offset_of!(JitCtx, meter));
+/// Offset of the remaining allocation budget in a [`Meter`] (checked at
+/// load time with the container layout, as `Meter` is not `repr(C)`).
+pub(super) const METER_HEAP: i32 = off(offset_of!(Meter, heap));
 
 // ---- `Value` layout (`repr(C, u8)`, see `value.rs`) ----
 

@@ -1764,14 +1764,17 @@ impl EditorCore {
     // ------------------------------------------------------------ export
 
     /// Exports the project as a standalone game for `target`, shipping the
-    /// `player` executable (which must be built for that target). The
-    /// report's shipping notes (signing, permissions) are logged as
+    /// `player` executable (which must be built for that target), with the
+    /// scripts compiled to native code when `native_scripts` (see
+    /// `ember_runtime::export_scripts`). The report's shipping notes
+    /// (signing, permissions, scripts left uncompiled) are logged as
     /// warnings so the console shows them.
     pub fn export(
         &mut self,
         out_dir: &Path,
         player: &Path,
         target: ExportTarget,
+        native_scripts: bool,
     ) -> EditorResult<ExportReport> {
         if let Some(path) = self.prefab_mode() {
             return Err(EditorError::State(format!(
@@ -1788,6 +1791,7 @@ impl EditorCore {
                 out_dir: out_dir.to_path_buf(),
                 player_binary: player.to_path_buf(),
                 target,
+                native_scripts,
             },
             |src| {
                 checker

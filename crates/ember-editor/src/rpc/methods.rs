@@ -699,8 +699,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "export.game",
-        params: "out_dir: string, target?: string, player?: string, zip?: bool",
-        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, baked_models, baked_textures, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
+        params: "out_dir: string, target?: string, player?: string, zip?: bool, native_scripts?: bool",
+        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). Unless `native_scripts` is false, the scripts are compiled to native code with the C compiler found for the target and the library ships with the game (`native_scripts: {library, modules, functions, bytes}` in the result, or a note saying why not). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, baked_models, baked_textures, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
     },
     MethodDoc {
         name: "export.targets",
@@ -2334,7 +2334,10 @@ pub fn dispatch(
                 })?,
             };
             let zip = opt_bool(p, "zip")?.unwrap_or(false);
-            let report = core.export(&out, &player, target).map_err(from_editor)?;
+            let native = opt_bool(p, "native_scripts")?.unwrap_or(true);
+            let report = core
+                .export(&out, &player, target, native)
+                .map_err(from_editor)?;
             let mut value =
                 serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))?;
             if zip {

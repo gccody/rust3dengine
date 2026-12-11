@@ -840,7 +840,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
         ui.prefs_dirty = true;
     }
     if let Some(player) = d.status.player.clone() {
-        match core.export(Path::new(d.out_dir.trim()), &player, d.target) {
+        match core.export(Path::new(d.out_dir.trim()), &player, d.target, true) {
             Ok(report) => {
                 ui.status(export_summary(&report));
                 d.finish(&report);
@@ -1123,6 +1123,7 @@ mod tests {
             notes: vec!["a note".into()],
             identifier_assigned: Some("space-game".into()),
             escape: "Escape opens the built-in pause menu.".into(),
+            native_scripts: None,
         }
     }
 

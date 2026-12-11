@@ -78,6 +78,7 @@ use ember_runtime::core::userdata;
 use ember_runtime::crash::{self, CrashInfo};
 use ember_runtime::display;
 use ember_runtime::export::bundle_for_executable;
+use ember_runtime::export_scripts;
 use ember_runtime::frame_pacing::{PresentTracker, WindowSituation};
 use ember_runtime::gamepad::GamepadBackend;
 use ember_runtime::hud::{UiCommand, scale_commands};
@@ -1121,6 +1122,28 @@ fn open_assets() -> Result<Arc<dyn AssetSource>> {
     )?))
 }
 
+/// Loads the scripts' native code an export shipped next to the
+/// executable (`ember_runtime::export_scripts`), before any script is
+/// compiled. Without it, or if it belongs to another engine build, the
+/// scripts run in the interpreter and the JIT.
+fn load_native_scripts() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(lib) = export_scripts::scripts_library_for_executable(&exe) else {
+        return;
+    };
+    match spark::aot::load(&lib) {
+        Ok(s) => log::info!(
+            "native script code: {} functions in {} modules ({})",
+            s.functions,
+            s.modules,
+            lib.display()
+        ),
+        Err(e) => log::warn!("not using the native script code in {}: {e}", lib.display()),
+    }
+}
+
 /// Fills in desktop-session variables missing from the environment (the
 /// display, `XDG_RUNTIME_DIR` for audio, the D-Bus address) when launched
 /// from e.g. an IDE terminal, so end users never configure anything.
@@ -1178,6 +1201,7 @@ fn main() -> Result<()> {
             Err(e) => bail!(e),
         }
     }
+    load_native_scripts();
     // From here on failures also reach the log file (release builds on
     // Windows have no console to print them to).
     let result = match MovieSettings::from_args(&args, &manifest) {

@@ -317,6 +317,8 @@ pub(super) fn inline1(b: Builtin) -> Option<(Class, Class)> {
         B::BoolToFloat => (K::Bool, K::Float),
         B::Vec2Length | B::Vec2LengthSq => (K::Vec2, K::Float),
         B::Vec3Length | B::Vec3LengthSq => (K::Vec3, K::Float),
+        B::Vec2Normalized => (K::Vec2, K::Vec2),
+        B::Vec3Normalized => (K::Vec3, K::Vec3),
         b if super::helpers::math1(b).is_some() => (K::Float, K::Float),
         _ => return None,
     })
@@ -331,6 +333,9 @@ pub(super) fn inline2(b: Builtin) -> Option<(Class, Class, Class)> {
         B::Vec2New => (K::Float, K::Float, K::Vec2),
         B::Vec2Dot => (K::Vec2, K::Vec2, K::Float),
         B::Vec3Dot => (K::Vec3, K::Vec3, K::Float),
+        B::Vec2Distance => (K::Vec2, K::Vec2, K::Float),
+        B::Vec3Distance => (K::Vec3, K::Vec3, K::Float),
+        B::Vec3Cross => (K::Vec3, K::Vec3, K::Vec3),
         b if super::helpers::math2(b).is_some() => (K::Float, K::Float, K::Float),
         _ => return None,
     })
@@ -344,6 +349,8 @@ pub(super) fn inline_window(b: Builtin) -> Option<(&'static [Class], Class)> {
         B::Vec3New => (&[K::Float, K::Float, K::Float], K::Vec3),
         B::ClampInt => (&[K::Int, K::Int, K::Int], K::Int),
         B::ClampFloat | B::Lerp => (&[K::Float, K::Float, K::Float], K::Float),
+        B::Vec2Lerp => (&[K::Vec2, K::Vec2, K::Float], K::Vec2),
+        B::Vec3Lerp => (&[K::Vec3, K::Vec3, K::Float], K::Vec3),
         _ => return None,
     })
 }
@@ -976,6 +983,179 @@ fn makes_no_heap<C>(module: &Module<C>, f: &Function) -> bool {
     })
 }
 
+/// What the analysis of a caller knows about every function it may
+/// call, computed once per module.
+#[derive(Debug)]
+pub(super) struct Callees {
+    /// Per function: [`heap_free_calls`].
+    pub heap_free: Box<[bool]>,
+    /// Per function: the fuel bound of [`straight_costs`] (0: unbounded).
+    pub cost: Box<[u32]>,
+    /// Per function: the flat size of [`straight_costs`] (0: unbounded).
+    pub flat: Box<[u32]>,
+    /// Per function: a call of it cannot change the heap
+    /// ([`straight_costs`]).
+    pub quiet: Box<[bool]>,
+}
+
+impl Callees {
+    /// The tables for `module`.
+    pub(super) fn of<C>(module: &Module<C>) -> Callees {
+        let heap_free = heap_free_calls(module);
+        let (cost, flat, quiet) = straight_costs(module, &heap_free);
+        Callees {
+            heap_free,
+            cost,
+            flat,
+            quiet,
+        }
+    }
+
+    /// The most fuel a call of `func` can spend, if it is bounded
+    /// ([`straight_costs`]).
+    fn cost_of(&self, instr: &Instr) -> Option<u32> {
+        match *instr {
+            Instr::Call { func, .. } => {
+                self.cost.get(usize::from(func)).copied().filter(|&c| c > 0)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Longest function [`straight_costs`] bounds.
+const MAX_STRAIGHT: usize = 64;
+
+/// Most fuel [`straight_costs`] lets one call spend, callees included.
+const MAX_STRAIGHT_COST: u32 = 256;
+
+/// Per function of `module`: the most fuel one call of it can spend, in
+/// any tier, or 0 if that is not bounded by a small constant; its
+/// instruction count with every call replaced by the callee's (the same
+/// recursively), 0 if unbounded; and whether a call of it is *quiet*:
+/// cannot change the heap.
+///
+/// Bounded are functions of at most [`MAX_STRAIGHT`] instructions whose
+/// branches all go forward and whose instructions never charge more than
+/// their own unit (no host call or helper that charges the meter:
+/// [`ends_segment`] is false), except calls of bounded functions. The
+/// bound is the longest path through the code, in instructions, where a
+/// call weighs one plus its callee's bound (at most
+/// [`MAX_STRAIGHT_COST`]). The interpreter charges exactly one unit per
+/// instruction there, and machine code charges the same. A caller's fuel
+/// check before such a call can cover the callee and what follows it
+/// (see [`fuel_checks`]). A bounded function never reaches itself
+/// through calls (each callee is bounded before its callers), so the C
+/// generator can inline it, and the flat size says how much code that
+/// makes.
+///
+/// Quiet is a bounded function that leaves no heap value behind
+/// (`heap_free`, [`heap_free_calls`]) and whose instructions, in a state
+/// where nothing is known about its registers, invalidate no guard fact
+/// ([`fact_kills`]: plain register work, inline reads) and calls only
+/// quiet functions. Its own drops of stale values in its frame are the
+/// only heap effects of such a call, and nothing in it reads a reference
+/// count, so a caller's early drops may span it ([`early_drops`]).
+///
+/// Computed in rounds: each round bounds the functions whose callees all
+/// have bounds; a round that bounds nothing new ends it.
+fn straight_costs<C>(
+    module: &Module<C>,
+    heap_free: &[bool],
+) -> (Box<[u32]>, Box<[u32]>, Box<[bool]>) {
+    let fs = &module.functions;
+    let mut cost = vec![0u32; fs.len()];
+    let mut flat = vec![0u32; fs.len()];
+    let mut quiet = vec![false; fs.len()];
+    let mut open: Vec<usize> = (0..fs.len())
+        .filter(|&i| (1..=MAX_STRAIGHT).contains(&fs[i].code.len()))
+        .collect();
+    loop {
+        let before = open.len();
+        open.retain(
+            |&i| match straight_cost(module, &fs[i], &cost, &flat, &quiet) {
+                Some((0, _, _)) => true,
+                Some((c, size, q)) => {
+                    cost[i] = c;
+                    flat[i] = size;
+                    quiet[i] = q && heap_free.get(i).copied().unwrap_or(false);
+                    false
+                }
+                None => false,
+            },
+        );
+        if open.len() == before {
+            return (cost.into(), flat.into(), quiet.into());
+        }
+    }
+}
+
+/// [`straight_costs`] for one function, given what is known so far:
+/// `Some((bound, flat size, quiet unless it makes heap values))`,
+/// `Some((0, ..))` if it calls a function without a bound yet, `None` if
+/// it can never be bounded.
+fn straight_cost<C>(
+    module: &Module<C>,
+    f: &Function,
+    cost: &[u32],
+    flat: &[u32],
+    quiet: &[bool],
+) -> Option<(u32, u32, bool)> {
+    let cx = Ctx {
+        module,
+        f,
+        inline: false,
+        spec: &[],
+    };
+    let n = f.code.len();
+    let mut longest = vec![0u32; n];
+    let mut size = 0u32;
+    let mut waits = false;
+    let mut calm = true;
+    for pc in (0..n).rev() {
+        let instr = &f.code[pc];
+        let weight = match *instr {
+            Instr::Call { func, .. } => match cost.get(usize::from(func)) {
+                Some(&0) => {
+                    waits = true;
+                    1
+                }
+                Some(&c) => {
+                    size = size.saturating_add(flat[usize::from(func)]);
+                    calm &= quiet[usize::from(func)];
+                    c.saturating_add(1)
+                }
+                None => return None,
+            },
+            Instr::CallHost { .. } => return None,
+            _ if ends_segment(instr, false) => return None,
+            _ => {
+                let e = effect(&cx, pc, instr, &AllMem);
+                calm &= e.clobber_from.is_none()
+                    && fact_kills(instr, e.plan, false) == Kills::default();
+                1
+            }
+        };
+        size = size.saturating_add(1);
+        let mut more = 0;
+        for s in successors(f, pc) {
+            if s <= pc || s >= n {
+                return None;
+            }
+            more = more.max(longest[s]);
+        }
+        longest[pc] = weight.saturating_add(more);
+    }
+    if waits {
+        return Some((0, 0, false));
+    }
+    let c = longest
+        .first()
+        .copied()
+        .filter(|&c| c <= MAX_STRAIGHT_COST)?;
+    Some((c, size, calm))
+}
+
 /// Per function of `module`: a call to it leaves no heap value in any
 /// register slot it or its callees use, other than those that held one
 /// before the call. True when no function reachable from it through calls
@@ -1212,6 +1392,11 @@ pub(super) struct Analysis {
     /// this function's own code may leave a heap value in, and that the
     /// edges in drop if they do (see [`early_drops`]); empty elsewhere.
     pub drop_ok: Vec<Bits>,
+    /// The registers dead at the function's native entry whose heap value
+    /// may be dropped there already, although the interpreter would drop
+    /// it later (see [`early_drops`]): ahead-of-time code drops them all after one
+    /// combined check and then defines them without drop checks.
+    pub entry_drops: Bits,
     /// The loops compiled in two copies (see [`LoopPlan`]), by header
     /// block, in block order.
     pub loops: Vec<LoopPlan>,
@@ -1466,6 +1651,7 @@ pub(super) fn analyze<C>(
     module: &Module<C>,
     fidx: usize,
     inline: bool,
+    callees: &Callees,
     work: &mut Work,
 ) -> Result<Analysis, String> {
     let f = module
@@ -1730,8 +1916,19 @@ pub(super) fn analyze<C>(
     }
     let mut prefer: Vec<Vec<bool>> = Vec::new();
     let mut picks: Vec<Option<(Vec<bool>, Vec<bool>)>> = vec![None; nb];
-    let may_drop = early_drops(&cx, &blocks, &entry, nregs, work)?;
+    let may_drop = early_drops(&cx, &blocks, &entry, nregs, callees, work)?;
     let mut drop_ok: Vec<Bits> = vec![Bits::new(0); nb];
+    // Only dead registers: a live one (a heap parameter read later) still
+    // holds the value the code uses; `early_drops` speaks of values
+    // nothing reads before their overwrite or release.
+    let mut entry_drops = Bits::new(nregs);
+    if let (Some(may), Some(live)) = (may_drop.first(), live_in.first()) {
+        for r in 0..nregs {
+            if may.get(r) && !live.get(r) {
+                entry_drops.set(r);
+            }
+        }
+    }
     // Where this function's own code may leave a heap value in a dead
     // register: the states if no entry stub entered and the caller left
     // no heap value in the frame (stale values of the caller still reach
@@ -1780,8 +1977,19 @@ pub(super) fn analyze<C>(
                     let e = effect(&cx, q, instr, &AbState(&mut state));
                     apply(&mut state, &e);
                     if let Some(from) = e.clobber_from {
+                        // A call that leaves no heap value behind
+                        // (`heap_free_calls`) writes plain values or
+                        // nothing (its receiver, kept, is a definition).
+                        let plain = match *instr {
+                            Instr::Call { func, .. } => callees
+                                .heap_free
+                                .get(usize::from(func))
+                                .copied()
+                                .unwrap_or(false),
+                            _ => false,
+                        };
                         for x in &mut how[usize::from(from)..] {
-                            *x = 2;
+                            *x = if plain { (*x).max(1) } else { 2 };
                         }
                     }
                     for &(r, d) in &e.defs {
@@ -1945,10 +2153,10 @@ pub(super) fn analyze<C>(
             run = 0;
         }
     }
-    // Inline stores: only their slow path (a helper that may charge
-    // allocation work) can spend more fuel than the segment charged, so
-    // that path checks the coverage of what follows (`fuel_after`) and the
-    // next segment need not be a check point.
+    // Inline stores and `push`: only their slow path (a helper that may
+    // charge allocation work) can spend more fuel than the segment
+    // charged, so that path checks the coverage of what follows
+    // (`fuel_after`) and the next segment need not be a check point.
     let mut quiet = vec![false; n];
     work.charge(nb * nregs + n * EFFECT)?;
     for (bi, block) in blocks.iter().enumerate() {
@@ -1962,18 +2170,28 @@ pub(super) fn analyze<C>(
             let instr = &f.code[pc];
             let e = effect(&cx, pc, instr, &AbState(&mut state));
             apply(&mut state, &e);
-            quiet[pc] = e.plan == Plan::Inline
+            quiet[pc] = (e.plan == Plan::Inline
                 && matches!(
                     instr,
                     Instr::SetIndex { .. }
                         | Instr::SetIndexField { .. }
                         | Instr::SetGlobalIndexField { .. }
                         | Instr::SetField { .. }
-                );
+                ))
+                // `push`: ahead-of-time code appends in place without
+                // spending fuel; only its helper may.
+                || matches!(instr, Instr::ArrayPush { .. });
         }
     }
-    let (fuel_check, fuel_after) =
-        fuel_checks(f, &seg_start, &charged_after, &entries, inline, &quiet);
+    let (fuel_check, fuel_after) = fuel_checks(
+        f,
+        &seg_start,
+        &charged_after,
+        &entries,
+        inline,
+        &quiet,
+        callees,
+    );
 
     // Profile: the instructions inside loops (the ranges spanned by
     // backward branches), with their plans in the final register states.
@@ -2045,6 +2263,7 @@ pub(super) fn analyze<C>(
         entry,
         entry_plain,
         drop_ok,
+        entry_drops,
         loops: loop_plans,
         entries,
         seg_start,
@@ -2170,7 +2389,11 @@ const MAX_COVER: u32 = 256;
 /// points (loop headers, entered with whatever fuel the interpreter has),
 /// the targets of backward branches, and the segment starts after an
 /// instruction that may change the fuel by more than its own charge
-/// (calls, helpers: [`ends_segment`]). A check point checks for the
+/// (calls, helpers: [`ends_segment`]). A call whose callee's spending is
+/// bounded ([`straight_costs`]) is not such an instruction: it counts as
+/// that many more charges in the run through it, so the check before it
+/// covers the callee and what follows, and the segment after it only
+/// subtracts. A check point checks for the
 /// longest run of charges from it to the next check point along any path
 /// (`fuel_check[pc]`, 0 elsewhere); the starts in between only subtract.
 /// Every cycle of the control-flow graph contains a backward branch, so
@@ -2187,6 +2410,7 @@ pub(super) fn fuel_checks(
     entries: &[usize],
     inline: bool,
     quiet: &[bool],
+    callees: &Callees,
 ) -> (Vec<u32>, Vec<u32>) {
     let n = f.code.len();
     let mut check = vec![false; n];
@@ -2203,7 +2427,10 @@ pub(super) fn fuel_checks(
             if s >= n {
                 continue;
             }
-            if s <= pc || (ends_segment(instr, inline) && !quiet.get(pc).copied().unwrap_or(false))
+            if s <= pc
+                || (ends_segment(instr, inline)
+                    && !quiet.get(pc).copied().unwrap_or(false)
+                    && callees.cost_of(instr).is_none())
             {
                 check[s] = true;
             }
@@ -2217,13 +2444,19 @@ pub(super) fn fuel_checks(
         }
         let len = charged_after[pc];
         let last = pc + len as usize - 1;
+        // A bounded callee at the segment's end spends at most this much.
+        let callee = f
+            .code
+            .get(last)
+            .and_then(|i| callees.cost_of(i))
+            .unwrap_or(0);
         let mut more = 0u32;
         for s in successors(f, last) {
             if s < n && s > pc && !check[s] {
                 more = more.max(need[s]);
             }
         }
-        need[pc] = len.saturating_add(more);
+        need[pc] = len.saturating_add(callee).saturating_add(more);
         if !check[pc] && need[pc] > MAX_COVER {
             check[pc] = true;
         }
@@ -2267,8 +2500,10 @@ impl Kills {
 }
 
 /// The one description of what each instruction may invalidate, for
-/// every plan (`covered`: a [`Plan::Inline`] whole-element store whose
-/// guards are all proven by loop facts, so it has no slow path). The
+/// every plan (`covered`: a [`Plan::Inline`] whole-element store of a
+/// plain value whose array guards, kind and borrow state, a fact proves,
+/// so it has no slow path: only its index can fail, which is a fault,
+/// raised by the interpreter after an exit). The
 /// translator applies it after every instruction on top of its own
 /// structural kills (`Tr::call_helper` ends every fact), and the loop
 /// planner ([`plan_loops`]) uses it to decide which facts a loop keeps.
@@ -2389,7 +2624,8 @@ const MAX_VERSIONED: usize = 1200;
 /// `docs/spark/jit.md`): those that every path from there overwrites, or
 /// releases by returning from a frame that clears its registers, through
 /// instructions that cannot change the heap (no store, copy, call or
-/// helper step: [`fact_kills`] says they kill no fact). Nothing on such a
+/// helper step: [`fact_kills`] says they kill no fact; calls only of
+/// quiet functions, [`Callees::quiet`]). Nothing on such a
 /// path can tell the two drops apart: only a copy on write reads a
 /// reference count, the allocation budget never gives bytes back, and a
 /// drop runs no user code. A path that faults (or ends otherwise) leaves
@@ -2400,6 +2636,7 @@ fn early_drops<C>(
     blocks: &[Block],
     entry: &[Vec<Ab>],
     nregs: usize,
+    callees: &Callees,
     work: &mut Work,
 ) -> Result<Vec<Bits>, String> {
     let f = cx.f;
@@ -2420,8 +2657,19 @@ fn early_drops<C>(
             let e = effect(cx, b.start + q, instr, &AbState(&mut state));
             apply(&mut state, &e);
             let k = fact_kills(instr, e.plan, false);
+            // A quiet call (`Callees::quiet`) changes the heap no more
+            // than plain code: the registers it clobbers keep what is
+            // known about them from later on.
+            let quiet = match *instr {
+                Instr::Call { func, .. } => callees
+                    .quiet
+                    .get(usize::from(func))
+                    .copied()
+                    .unwrap_or(false),
+                _ => false,
+            };
             v.push(
-                (!k.all && !k.elements && e.clobber_from.is_none())
+                (quiet || (!k.all && !k.elements && e.clobber_from.is_none()))
                     .then(|| e.defs.iter().map(|&(r, _)| usize::from(r)).collect()),
             );
         }
@@ -2486,13 +2734,18 @@ fn early_drops<C>(
 /// [`LoopPlan::entry`]): a loop of at most [`MAX_VERSIONED_LOOP`]
 /// instructions with no other loop header inside, entered from outside
 /// either only at its header, or only at one other block (its header then
-/// has no predecessor outside).
+/// has no predecessor outside) that leads only to the header or out of
+/// the loop. The edges from outside run an extra copy of that one block
+/// (the test of a `while` loop), whose edges into the loop go to the
+/// pre-header: a test of several blocks (`while a and b`) would leave
+/// its second block without a copy for them.
 fn versionable(blocks: &[Block], entries: &[usize], h: usize, lb: usize) -> Option<usize> {
     let (lo, hi) = (blocks[h].start, blocks[lb].end);
     if hi - lo > MAX_VERSIONED_LOOP || entries.iter().any(|&e| e > lo && e < hi) {
         return None;
     }
     loop_entry(blocks, h, lb)
+        .filter(|&e| e == h || blocks[e].succs.iter().all(|&s| s <= h || s > lb))
 }
 
 /// The block that the edges from outside enter the loop with header
@@ -2612,6 +2865,8 @@ fn plan_loops<C>(
         let mut arrays: Vec<HoistArr> = Vec::new();
         let mut conflict: Vec<HoistSrc> = Vec::new();
         let mut stores = false;
+        // Inline whole-element stores of a plain value, by pc and array.
+        let mut plain_stores: Vec<(usize, HoistSrc)> = Vec::new();
         for &(pc, ref e) in &effects {
             if e.plan != Plan::Inline {
                 continue;
@@ -2677,6 +2932,9 @@ fn plan_loops<C>(
             let Some((src, kind, write, idx)) = access else {
                 continue;
             };
+            if let I::SetIndex { .. } = f.code[pc] {
+                plain_stores.push((pc, src));
+            }
             if let HoistSrc::Reg(r) = src
                 && (r >= nregs || defined.get(r))
             {
@@ -2703,17 +2961,14 @@ fn plan_loops<C>(
             }
         }
         arrays.retain(|a| !conflict.contains(&a.src));
-        // What the body kills, with the stores the hoisted facts cover.
+        // What the body kills, with the stores the hoisted facts cover: a
+        // plain whole-element store into a hoisted array has no slow path
+        // (only its index can fail, and that is a fault: an exit).
         let mut kills = Kills::default();
         for &(pc, ref e) in &effects {
-            let covered = match f.code[pc] {
-                I::SetIndex { arr, idx, .. } => arrays.iter().any(|a| {
-                    a.src == HoistSrc::Reg(usize::from(arr))
-                        && a.ranged
-                        && counted.is_some_and(|c| c.counter == usize::from(idx))
-                }),
-                _ => false,
-            };
+            let covered = plain_stores
+                .iter()
+                .any(|&(p, src)| p == pc && arrays.iter().any(|a| a.src == src));
             kills = kills.union(fact_kills(&f.code[pc], e.plan, covered));
         }
         if kills.all {

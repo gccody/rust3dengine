@@ -48,6 +48,9 @@ impl<C> JitState<C> {
     }
 }
 
+/// No ahead-of-time code without the native-code tier.
+pub(crate) fn attach_aot<C>(_module: &Module<C>) {}
+
 /// Machine code never reads containers: there is none.
 pub(crate) fn inline_containers() -> bool {
     false

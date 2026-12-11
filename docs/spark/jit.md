@@ -12,6 +12,13 @@ speed differs.
 This document covers the design, the contracts that keep the tiers
 equivalent, and the safety argument for the `unsafe` code involved.
 
+Exported games add a third way to run the same machine-code contract:
+**ahead-of-time code**, C generated from the JIT's analysis
+(`src/jit/aot/`), built into a shared library at export time and loaded by
+the player. It is described in [aot.md](aot.md). Everything below about
+contexts, helpers, side exits, fuel and the native stack applies to it
+unchanged.
+
 ## Switching it on and off
 
 | Switch | Effect |
@@ -232,9 +239,18 @@ states. A register is droppable at a block's entry if every path from
 there either:
 
 - overwrites it before any instruction that may change the heap (one
-  that `fact_kills` says kills a fact, or a register clobber); or
+  that `fact_kills` says kills a fact, or a register clobber, except a
+  call of a *quiet* function: see below); or
 - reaches a `Return` of a frame that clears its registers on return
   (register 0 excluded when the receiver is kept).
+
+A call of a quiet function (`analysis::Callees::quiet`) does not stop a
+path. Quiet is a straight function (see "Instruction budget") that
+leaves no heap value behind (`heap_free_calls`) and whose instructions,
+analysed with nothing known about its registers, kill no fact and call
+only quiet functions. Its only heap effects are its own drops of stale
+values in its frame, and nothing in it reads a reference count. The
+registers it clobbers keep what is known about them from later on.
 
 A path that faults or ends otherwise allows nothing. Along such a path
 the earlier drop is invisible:
@@ -277,7 +293,11 @@ load by Rust code does not cause a store-forwarding stall.
     ints (not of floats: their NaN and signed-zero results would have to
     match Rust's `f64::min` bit for bit), `clamp`, `lerp`, int↔float
     conversions, `vec2`/`vec3` constructors, `length`,
-    `length_squared`, `dot`.
+    `length_squared`, `dot`, and for `vec2`/`vec3` `normalized`,
+    `distance` and `lerp` (and `vec3` `cross`), computed as glam does
+    (`normalized`: the reciprocal of the length, zero unless it is finite
+    and positive; `lerp`: `a * (1 - t) + b * t` in f32; `distance`: the
+    f32 length of the difference), so the results match bit for bit.
 * **Inline.** A container access done by machine code itself, behind
   guards (see Container access):
   - element reads and writes of plain kinds, on local and global arrays,
@@ -483,7 +503,7 @@ it to decide which facts a loop keeps:
 | Native | anything else (plain arithmetic, branches, `call_pure`) | nothing |
 | Inline | reads, `len()`, enum tags (a failed guard leaves machine code) | nothing |
 | Inline | field stores (`SetIndexField`, `SetGlobalIndexField`, `SetField`): the slow path writes one field, possibly copying the struct | element facts; array facts stay |
-| Inline | whole-element store `SetIndex` whose guards are all proven by a hoisted range fact (no slow path) | nothing |
+| Inline | whole-element store `SetIndex` of a plain value whose array a write fact proves (kind and borrow state): no slow path; an index out of bounds is a fault, so it leaves machine code and the interpreter raises it (no check at all under a range fact) | nothing |
 | Inline | any other `SetIndex` (the helper may re-kind the array) | everything |
 | Inline | `ForEach` (drops the loop variable through a helper) | everything |
 | Copy, Step, Call | everything else, including lean helpers for maps, allocation, `push`/`pop` and moves, and every Spark call | everything |
@@ -504,7 +524,9 @@ An innermost loop can be compiled twice behind a *pre-header*
 
 - its body is at most 400 bytecode instructions;
 - it contains no other loop header;
-- it is entered from outside at exactly one block;
+- it is entered from outside at exactly one block: its header, or a
+  test at the bottom that leads only to the header or out of the loop
+  (a test of several blocks, `while a and b`, is not copied);
 - its body keeps something worth hoisting.
 
 The pre-header checks, once per entry:
@@ -619,8 +641,9 @@ branch per field read, and a field fact skips the check while it holds.
 u8)`), and the single-allocation `StructValue`/`EnumValue` have defined
 layouts. The types they are built from do not: where `Vec` keeps its
 pointer and length, where `RefCell` keeps its flag and how it encodes
-borrows, where `Rc` keeps its counts, which word of a fat pointer is the
-length. These are probed instead of hard-coded (`jit/layout.rs`): at
+borrows, where `Rc` keeps its counts (for arrays and structs: the
+ahead-of-time code copies and releases shared ones inline), which word
+of a fat pointer is the length. These are probed instead of hard-coded (`jit/layout.rs`): at
 startup the probe builds known objects with documented APIs only
 (`Vec::as_ptr`/`len`, `RefCell::borrow`/`borrow_mut`, `Rc::clone`/
 `downgrade`/`get_mut`, ...), finds each field by looking at their memory,
@@ -1083,6 +1106,22 @@ at the check point with the fuel unchanged, as above. So a loop body
 without calls tests the fuel once per iteration, and the fuel never goes
 negative between check points.
 
+**Straight callees.** A call ends a segment, and normally the next one
+is a check point, because the callee spends an amount the caller cannot
+know. A *straight* function's spending is bounded
+(`analysis::Callees::cost`, computed once per module): at most 64
+instructions, every branch forward, no host call and no helper that
+charges the meter (`ends_segment` is false), and calls only of straight
+functions. Its bound is the longest path through it, a call weighing one
+plus its callee's bound (at most 256). The interpreter charges exactly
+one unit per instruction on that path, and machine code the same, in
+whatever tier the callee runs. So the run of charges through such a call
+counts the bound as well, the check before the call covers the callee
+and what follows, and the segment after the call only subtracts. Fuel
+left over (a shorter path through the callee) is simply carried on. A
+straight function never reaches itself through calls, since each callee
+is bounded before its callers.
+
 So `Vm::last_instruction_count`, and the point where
 `instruction budget exceeded` fires, are identical in every mode. This
 holds for every possible budget; `tests/jit.rs` sweeps the budgets.
@@ -1289,6 +1328,14 @@ groups:
   helper call.
 * **Freeing code memory** (`translate.rs`). This happens only in `Drop`
   of the owning state, when no activation can exist.
+* **Loading ahead-of-time libraries** (`aot/load.rs`). Opening a library
+  runs its initializers, so only the game's own library is opened (see
+  [aot.md](aot.md)). Its descriptor is read through the one exported
+  symbol, after the magic, format version, ABI fingerprint and layout
+  words have been checked and every count bounded. The descriptors are
+  static data of a library that is never unloaded. The entry points it
+  provides follow the same signatures and invariants as Cranelift's code,
+  because the generator emits them from the same analysis.
 
 Machine code itself is "unsafe" in the sense that Rust cannot check it.
 Invariants 1–5 and 9–13 are what make it sound. They are enforced

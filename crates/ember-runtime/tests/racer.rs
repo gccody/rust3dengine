@@ -643,6 +643,7 @@ fn exported_bundle_runs_the_race() {
             out_dir: tmp.path().join("out"),
             player_binary: player,
             target: ExportTarget::Linux,
+            native_scripts: false,
         },
         |source| {
             ScriptRuntime::new(1_000_000)

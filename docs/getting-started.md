@@ -606,6 +606,14 @@ page meanwhile, the status bar says when it is done, and exporting into
 the same folder waits until then. From the command line:
 `ember-editor export --project my_game --out dist/my_game --target windows --zip`.
 
+**Native scripts.** An export also compiles your scripts to native code
+with a C compiler (any `cc`, `clang` or `gcc` for your own system; MinGW-w64
+to export for Windows from Linux or macOS). The library ships next to the
+game and makes script-heavy games faster from the first frame. If no
+compiler is found, the export still works, the scripts run as they do in
+the editor, and the export notes say what to install. See
+[spark/aot.md](spark/aot.md).
+
 **Escape in your game.** Exported games pause on Escape with a small
 Resume / Quit menu, so players can always leave, unless your scripts use
 Escape themselves (for example `input.key_pressed("escape")` for your own

@@ -1,0 +1,27 @@
+fn clampf(x: float, lo: float, hi: float) -> float {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+fn lerp(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+fn dist2(ax: float, ay: float, bx: float, by: float) -> float {
+    let dx = ax - bx
+    let dy = ay - by
+    return dx * dx + dy * dy
+}
+fn seek(x: float, tx: float, speed: float) -> float {
+    return clampf(lerp(x, tx, 0.1), x - speed, x + speed)
+}
+fn main() -> int {
+    var x = 0.0
+    var y = 0.0
+    var hits = 0
+    for i in 0..5000000 {
+        let tx = float(i % 1000)
+        let ty = float((i * 7) % 1000)
+        x = seek(x, tx, 3.0)
+        y = seek(y, ty, 3.0)
+        if dist2(x, y, tx, ty) < 100.0 { hits += 1 }
+    }
+    return hits + int(x) + int(y)
+}

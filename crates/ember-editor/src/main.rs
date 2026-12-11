@@ -4,7 +4,7 @@
 //! ember-editor [--project <dir>] [--new] [--headless] [--port <n>] [--no-auth] [--no-gpu]
 //! ember-editor new <dir> [--name <name>] [--template empty|starter]
 //! ember-editor check [--project <dir>]
-//! ember-editor export [--project <dir>] --out <dir> [--target linux|windows|macos] [--player <path>] [--zip]
+//! ember-editor export [--project <dir>] --out <dir> [--target linux|windows|macos] [--player <path>] [--zip] [--no-native-scripts]
 //! ```
 //!
 //! The editor always runs a JSON-RPC server on 127.0.0.1 (see `docs/rpc.md`);
@@ -40,6 +40,7 @@ usage:
   ember-editor new <dir> [--name <name>] [--template empty|starter]
   ember-editor check [--project <dir>]
   ember-editor export [--project <dir>] --out <dir> [--target <os>] [--player <path>] [--zip]
+                      [--no-native-scripts]
 
 options:
   --project <dir>  project directory (default: current directory; without a
@@ -60,6 +61,10 @@ options:
                    (executable permission recorded): next to --out when it
                    is named after the system (my-game-build/linux), else
                    inside it
+  --no-native-scripts
+                   export: do not compile the scripts to native code (by
+                   default they are, with the C compiler found for the
+                   target, and the library ships with the game)
 ";
 
 #[derive(Debug, Default)]
@@ -79,6 +84,7 @@ struct Args {
     no_auth: bool,
     no_gpu: bool,
     zip: bool,
+    no_native_scripts: bool,
     /// Hidden: crash on purpose after crash reporting started (tests).
     crash_test: Option<String>,
 }
@@ -105,6 +111,7 @@ fn parse() -> Result<Args, String> {
             "--no-auth" => a.no_auth = true,
             "--no-gpu" => a.no_gpu = true,
             "--zip" => a.zip = true,
+            "--no-native-scripts" => a.no_native_scripts = true,
             crash::monitor::TEST_CRASH_FLAG => {
                 a.crash_test = Some(value(crash::monitor::TEST_CRASH_FLAG)?)
             }
@@ -179,7 +186,7 @@ fn run(a: Args) -> Result<(), String> {
             };
             let mut core = EditorCore::open(&project, false).map_err(|e| e.to_string())?;
             let report = core
-                .export(&out, &player, target)
+                .export(&out, &player, target, !a.no_native_scripts)
                 .map_err(|e| e.to_string())?;
             if let Some(id) = &report.identifier_assigned {
                 println!("{}", ember_editor::core::identifier_message(id));
@@ -187,6 +194,9 @@ fn run(a: Args) -> Result<(), String> {
             println!("{}", ember_editor::core::export_summary(&report));
             println!("  game:   {}", report.executable.display());
             println!("  assets: {}", report.bundle.display());
+            if let Some(n) = &report.native_scripts {
+                println!("  scripts: {} (native code)", n.library.display());
+            }
             println!("{}", report.escape);
             for note in &report.notes {
                 println!("note: {note}");

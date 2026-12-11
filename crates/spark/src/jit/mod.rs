@@ -48,6 +48,7 @@
 #![allow(unsafe_code)]
 
 mod analysis;
+pub(crate) mod aot;
 mod ctx;
 mod helpers;
 mod layout;
@@ -252,14 +253,18 @@ pub(crate) struct JitState<C> {
     /// The most registers any function of the module uses (bounds how far
     /// one native call can move the register window, see [`enter`]).
     max_frame_regs: std::cell::OnceCell<usize>,
-    /// Per function: calls to it leave no new heap value in the register
-    /// stack (`analysis::heap_free_calls`), computed when first needed.
-    heap_free: std::cell::OnceCell<Box<[bool]>>,
+    /// Per function: whether calls to it leave no new heap value in the
+    /// register stack and how much fuel they can spend
+    /// (`analysis::Callees`), computed when first needed.
+    callees: std::cell::OnceCell<analysis::Callees>,
     /// Some compiled function calls a function other than itself: machine
     /// code may then call a function without machine code through a
     /// nested interpreter run, which needs the register stack reserved
     /// (see [`enter`]). Until then no native run reserves it.
     calls_others: Cell<bool>,
+    /// Helper table of attached ahead-of-time code (`aot::helper_table`),
+    /// set when a library's code is attached ([`JitState::attach_aot`]).
+    aot: std::cell::OnceCell<Box<[usize]>>,
     _host: PhantomData<fn(&mut C)>,
 }
 
@@ -300,8 +305,9 @@ impl<C> JitState<C> {
             exit_sites: RefCell::new(std::collections::BTreeMap::new()),
             loop_counts: [Cell::new(0), Cell::new(0)],
             max_frame_regs: std::cell::OnceCell::new(),
-            heap_free: std::cell::OnceCell::new(),
+            callees: std::cell::OnceCell::new(),
             calls_others: Cell::new(false),
+            aot: std::cell::OnceCell::new(),
             _host: PhantomData,
         }
     }
@@ -326,6 +332,58 @@ impl<C> JitState<C> {
                 table: (0..n).map(|_| Cell::new(0)).collect(),
             }
         })
+    }
+
+    /// The helper table ahead-of-time code calls through (null without
+    /// attached code).
+    fn aot_helpers(&self) -> *const usize {
+        self.aot.get().map_or(std::ptr::null(), |t| t.as_ptr())
+    }
+
+    /// Whether the module runs ahead-of-time compiled code.
+    pub(crate) fn is_aot(&self) -> bool {
+        self.aot.get().is_some()
+    }
+
+    /// Attaches the ahead-of-time code `funcs` (from a loaded library,
+    /// checked against `module` by `aot::attach`): those functions are
+    /// compiled from the start, every other one stays interpreted (the
+    /// library's code calls them through the interpreter, and they were
+    /// left out because the JIT would refuse them or gain nothing).
+    pub(super) fn attach_aot(
+        &self,
+        module: &Module<C>,
+        funcs: &[aot::FnCode],
+        helpers: Box<[usize]>,
+    ) {
+        if self.aot.set(helpers).is_err() {
+            return;
+        }
+        for h in &self.hot {
+            h.status.set(Status::Failed);
+            h.heat.set(i32::MAX);
+        }
+        let lazy = self.lazy();
+        for fc in funcs {
+            let (Some(h), Some(fs)) = (self.hot.get(fc.func), lazy.funcs.get(fc.func)) else {
+                continue;
+            };
+            fs.host_entry.set(fc.host_entry);
+            *fs.entries.borrow_mut() = fc.entries.clone();
+            fs.frame.set(aot::FRAME);
+            fs.profit.set(Profit::Yes);
+            h.status.set(Status::Compiled);
+            h.heat.set(0);
+            if module.functions.get(fc.func).is_some_and(|f| {
+                f.code.iter().any(
+                    |i| matches!(i, crate::bytecode::Instr::Call { func: c, .. } if usize::from(*c) != fc.func),
+                )
+            }) {
+                self.calls_others.set(true);
+            }
+        }
+        // Nothing is compiled at run time for this module.
+        self.broken.set(true);
     }
 
     /// Function `func`'s state (both parts), if it exists.
@@ -402,8 +460,9 @@ impl<C> JitState<C> {
     /// Whether a call to `func` leaves no new heap value in the register
     /// stack (see `analysis::heap_free_calls`).
     pub(super) fn heap_free_call(&self, module: &Module<C>, func: usize) -> bool {
-        self.heap_free
-            .get_or_init(|| analysis::heap_free_calls(module))
+        self.callees
+            .get_or_init(|| analysis::Callees::of(module))
+            .heap_free
             .get(func)
             .copied()
             .unwrap_or(false)
@@ -417,7 +476,8 @@ impl<C> JitState<C> {
             return Err("module compile budget spent".to_string());
         }
         let mut work = analysis::Work::new(left.min(analysis::FN_WORK));
-        let r = analysis::analyze(module, func, layout::layout().is_some(), &mut work);
+        let callees = self.callees.get_or_init(|| analysis::Callees::of(module));
+        let r = analysis::analyze(module, func, layout::layout().is_some(), callees, &mut work);
         self.analysis_work
             .set(self.analysis_work.get().saturating_add(work.used()));
         r
@@ -888,6 +948,7 @@ pub(crate) fn enter<C>(
     let mut jctx = JitCtx {
         globals: e.globals.as_mut_ptr(),
         table: st.lazy().table.as_ptr().cast::<usize>(),
+        aot_helpers: st.aot_helpers(),
         self_entity: e.self_entity,
         exit_pc: 0,
         exit_kind: 0,
@@ -1044,6 +1105,12 @@ pub(crate) fn enter<C>(
     }
 }
 
+/// Attaches ahead-of-time code from a loaded library to a freshly
+/// compiled `module`, if a library has code for it (see [`aot`]).
+pub(crate) fn attach_aot<C>(module: &Module<C>) {
+    aot::attach(module);
+}
+
 /// Whether machine code reads containers itself ([`layout::layout`]).
 pub(crate) fn inline_containers() -> bool {
     layout::layout().is_some()
@@ -1060,6 +1127,7 @@ pub(crate) fn stats<C>(module: &Module<C>) -> crate::bytecode::JitStats {
     let (code_bytes, ir_instructions) = code_size(module);
     crate::bytecode::JitStats {
         compiled: st.compiled_count(),
+        ahead_of_time: st.is_aot(),
         refused: st.refused.get() as usize,
         deferred: st.deferred.get() as usize,
         translation_failures: st.failures.get() as usize,
