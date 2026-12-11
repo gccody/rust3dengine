@@ -67,6 +67,7 @@ mod save_values;
 pub mod scene_manager;
 pub mod scripts;
 pub mod settings;
+pub mod signals;
 pub mod simulation;
 pub mod state;
 pub mod submit;

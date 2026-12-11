@@ -11,6 +11,11 @@
 // like a hinged door. For a door made from a scaled cube; give it a
 // Kinematic rigid body and a collider (attaching the script makes the body
 // Kinematic).
+// Events: `opened` and `closed` fire when it starts opening or closing;
+// connect them in the inspector's Events section (a light, a sound, a
+// counter...).
+signal opened()
+signal closed()
 export var key: str = "Key"
 export var switch: entity
 export var target_tag: str = "player"
@@ -41,10 +46,11 @@ var open_for = 0.0
 // A short message on screen ("Locked: find the Key") and how long it stays.
 var note = ""
 var note_for = 0.0
-// See `switch_pressed`.
-var reading_switch = false
+// `switch` is not a Switch (said once, see `switch_pressed`).
 var bad_switch = false
 var hinted = false
+// `open` at the last update, to fire `opened` and `closed`.
+var was_open = false
 
 fn on_start() {
     closed_position = self.position
@@ -97,6 +103,14 @@ fn on_update(dt: float) {
             open = false
         }
     }
+    if open != was_open {
+        was_open = open
+        if open {
+            opened.emit()
+        } else {
+            closed.emit()
+        }
+    }
     if note_for > 0.0 {
         note_for -= dt
         let size = ui.screen_size()
@@ -134,24 +148,28 @@ fn on_fixed_update(dt: float) {
     }
 }
 
-// Whether the switch is pressed. Reading a field another script does not
-// have (`switch` is not a Switch) is an error that stops this hook; when that
-// happens `reading_switch` is still true on the next call, so we stop asking
-// (after one error and a hint) instead of failing every frame.
+// Whether the switch is pressed (false, with a hint once, when `switch`
+// has no `pressed` field: it is not a Switch).
 fn switch_pressed() -> bool {
-    if bad_switch or not switch.has_component("script") {
+    if not switch.has_field("pressed") {
+        if not bad_switch {
+            bad_switch = true
+            print(self.name + ": " + switch.name + " has no `pressed` field: put the Switch template on it.")
+        }
         return false
     }
-    if reading_switch {
-        reading_switch = false
-        bad_switch = true
-        print(self.name + ": " + switch.name + " has no `pressed` field: put the Switch template on it.")
-        return false
-    }
-    reading_switch = true
-    let pressed = switch.get_bool("pressed")
-    reading_switch = false
-    return pressed
+    return switch.get_bool("pressed")
+}
+
+// Opens the door (connect a signal to it, e.g. a Switch's `turned_on`).
+pub fn open_door() {
+    open = true
+    open_for = close_after
+}
+
+// Closes the door.
+pub fn close_door() {
+    open = false
 }
 
 // Says once why walking into the door does nothing when nothing in the game

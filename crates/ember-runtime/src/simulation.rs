@@ -146,7 +146,9 @@ impl Simulation {
                 );
             }
         }
-        let scripts = ScriptRuntime::new(settings.script_instruction_budget.max(1000))?;
+        let budget = settings.script_instruction_budget.max(1000);
+        let scripts = ScriptRuntime::new(budget)?;
+        crate::signals::set_budget(&mut state, budget);
         Ok(Self {
             state,
             scripts,
@@ -669,11 +671,7 @@ impl Simulation {
                 targets.push((ev.body_b, ev.body_a));
             }
             for (target, other) in targets {
-                calls.push(flow::Call {
-                    id: target,
-                    hook,
-                    args: vec![Value::Entity(other.0)],
-                });
+                calls.push(flow::Call::new(target, hook, vec![Value::Entity(other.0)]));
             }
         }
         for impact in impacts {
@@ -698,16 +696,12 @@ impl Simulation {
                     targets.push(body);
                 }
                 for target in targets {
-                    calls.push(flow::Call {
-                        id: target,
-                        hook: Hook::Contact,
-                        args: vec![
+                    calls.push(flow::Call::new(target, Hook::Contact, vec![
                             Value::Entity(other.0),
                             Value::Vec3(impact.point),
                             Value::Vec3(normal),
                             Value::Float(f64::from(impact.impulse)),
-                        ],
-                    });
+                        ]));
                 }
             }
         }
@@ -717,11 +711,7 @@ impl Simulation {
                 targets.push(b.body);
             }
             for target in targets {
-                calls.push(flow::Call {
-                    id: target,
-                    hook: Hook::JointBreak,
-                    args: vec![Value::Entity(b.other.0)],
-                });
+                calls.push(flow::Call::new(target, Hook::JointBreak, vec![Value::Entity(b.other.0)]));
             }
         }
         calls
@@ -894,6 +884,7 @@ impl Simulation {
         let doomed_set: std::collections::HashSet<EntityId> = doomed.iter().copied().collect();
         for id in doomed {
             self.state.instances.remove(&id);
+            crate::signals::forget_entity(&mut self.state, id);
             self.scripts.forget(id);
         }
         // What survives is decided now (on_destroy may have marked or
@@ -930,6 +921,7 @@ impl Simulation {
                     }
                     for id in kept {
                         self.state.instances.remove(&id);
+                        crate::signals::forget_entity(&mut self.state, id);
                         self.scripts.forget(id);
                     }
                     persistent.clear();
@@ -1035,6 +1027,29 @@ impl Simulation {
         self.process_lifecycle();
         self.state.world.update_global_transforms();
         removed
+    }
+
+    /// Calls a function of the first script of an entity that defines it
+    /// (tools, tests and editor actions; it cannot pause in the debugger).
+    /// Signals it emits are delivered before this returns.
+    ///
+    /// # Errors
+    /// No script of the entity defines the function, or the call fails
+    /// (the error is also logged like any script error).
+    pub fn call_script_function(
+        &mut self,
+        id: EntityId,
+        function: &str,
+        args: &[Value],
+    ) -> Result<Value, String> {
+        let result = self
+            .scripts
+            .call_function(&mut self.state, id, function, args);
+        if !self.state.signals.is_empty() {
+            let pump = crate::signals::SignalPump::take(&mut self.state);
+            self.run_nested(vec![Step::Signals(pump)]);
+        }
+        result
     }
 
     /// Recompiles a script from new source text and migrates its running

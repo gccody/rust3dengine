@@ -161,10 +161,13 @@ fn on_message(msg: Alarm, from: entity) {
 }
 ```
 
-* A script declares the type it receives with its `on_message` parameter
-  (one type per script; use an enum, shared through an imported module, for
-  several kinds of messages). A message is delivered only to handlers of
-  exactly its type; unicast messages that no handler accepts are dropped
+* A script declares the types it receives with its `on_message` handlers:
+  one handler per type (`fn on_message(h: combat.Hit)` and
+  `fn on_message(h: combat.Heal)` side by side), usually enums or structs
+  shared through an imported module. A message is delivered only to the
+  handler of exactly its type (an `int` reaches a `float` handler when there
+  is no `int` one), in **every** script of the receiving entity that has
+  one, in list order; unicast messages that no handler accepts are dropped
   with a warning in the log.
 * **When:** messages are delivered once per frame, after every `on_update`
   and the end-of-frame lifecycle pass (entities spawned this frame have run
@@ -183,6 +186,80 @@ fn on_message(msg: Alarm, from: entity) {
   processes at most 4096 messages and 16384 deliveries (the rest are dropped
   with a warning, so message loops cannot hang the game); at most 65536
   messages wait for delivery at a time.
+
+## Several scripts, handles and signals
+
+An entity runs a **list of scripts** (Add Script in the inspector, or
+`e.add_script(path)`), like a Unity GameObject's components or Godot's
+child nodes: a `health` script, a `loot` script and a `patrol` script can
+sit on the same enemy, each with its own exported fields. Every hook runs
+on each script that defines it, in list order (entities in ascending id
+order); messages reach every script with a handler for their type.
+
+**Handles.** Importing a script that declares variables, signals or
+`pub fn`s gives its name as a type; `e.script(name)` is a typed handle to
+the entity's instance of it:
+
+```text
+import "scripts/health.spk"
+
+fn on_collision(other: entity) {
+    let h = other.script(health)
+    if h.valid() and h.hp > 0.0 {
+        h.damage(5.0, self)      // a `pub fn` of health.spk
+    }
+}
+```
+
+| On a handle `h` | |
+|---|---|
+| `h.valid()` | `true` while `h.entity` exists and runs the script. |
+| `h.entity` | The entity. |
+| `h.x` / `h.x = v` | Read or assign a public variable (`export var`, `pub var`; `pub let` is read-only). |
+| `h.f(args)` | Call a `pub fn`; it runs at once in that instance (its `self`) and returns its result. |
+| `h.sig.connect(f)` / `h.sig.disconnect(f)` | Connect a function (yours, or `other_handle.g`) to a signal of that script. |
+
+The compiler checks every use against the other script (unknown members,
+wrong types, assigning a `pub let`, calling a function that is not `pub`
+are errors naming the member). At run time, using a handle whose entity does
+not run the script is an error naming the entity and the script (check
+`valid()`); calls nest at most 32 deep, and a call that would re-enter an
+instance that is running (a calls b which calls a) is an error: use a
+signal or a message for the way back. Breakpoints do not stop inside a
+function called through a handle. A handle can be an `export var` (the
+inspector offers a picker of entities running the script).
+
+**Signals.** A script declares the events it announces and emits them;
+others listen without the emitter knowing them:
+
+```text
+// door.spk
+signal opened(by: entity)
+fn on_collision(other: entity) { opened.emit(other) }
+
+// alarm.spk: connected in code
+import "scripts/door.spk"
+export var door: entity
+fn on_start() { door.script(door).opened.connect(on_open) }
+fn on_open(by: entity) { print(by.name + " opened the door") }
+```
+
+Most connections are made **in the inspector** instead: the Events section
+of a script lists its signals; each connection picks a target entity and
+one of the `pub fn`s of its scripts that fits the signal, plus optional
+constant arguments (a function may take the signal's values followed by the
+constants, or only the constants). They are saved in the scene, follow the
+entities into prefab instances and duplicates, and a connection that cannot
+work (unknown signal or function, wrong parameters, missing target) is a
+warning in the inspector and once in the console when the game starts.
+
+Connected functions run **right after the call that emitted** returns, in
+connection order (inspector connections first, then code connections in
+the order they were made), each as an ordinary call of its instance (the
+debugger stops in them; the debugger panel lists the recent signal calls).
+A frame makes at most 16384 signal calls (the rest are dropped with a
+warning, so a signal loop cannot hang the game); at most 4096 signals wait
+for delivery. Connections made in code end when either entity is destroyed.
 
 ## Entities
 
@@ -264,10 +341,12 @@ nothing matches; check with `e.valid()`.
 | `add_sphere_collider(radius: float)` | | |
 | `add_capsule_collider(half_height: float, radius: float)` | | |
 | `set_sensor(sensor: bool)` | | Sensors report collisions without blocking. |
-| `add_script(path: str)` | | Attach another script (starts at the end of the frame). |
+| `add_script(path: str)` | | Add a script to the end of the entity's script list (it starts at the end of the frame). |
 | `has_component(name: str)` | `bool` | Component names as in scene files (`rigid_body`, `mesh_renderer`, ...). |
 | `remove_component(name: str)` | | |
-| `get_float(field)` / `set_float(field, v)` | | Read/write another entity's script `export` field. Also `get_int`, `get_bool`, `get_str`, `get_vec2`, `get_vec3`, `get_quat`, `get_entity` and matching setters. |
+| `get_float(field)` / `set_float(field, v)` | | Read/write another entity's script `export` field (the first of its scripts that has it). Also `get_int`, `get_bool`, `get_str`, `get_vec2`, `get_vec3`, `get_quat`, `get_entity` and matching setters. Reading a field the entity does not have is an error: check with `has_field` first, or use a [script handle](#several-scripts-handles-and-signals). |
+| `has_field(field: str)` | `bool` | Does one of the entity's scripts export `field`? `false` for entities without scripts, destroyed or unset entities. |
+| `script(name)` | script handle | The entity's instance of the imported script `name` (see [Several scripts, handles and signals](#several-scripts-handles-and-signals)). |
 | `play_sound()` | `int` | Play the entity's `audio_source` and return its voice. Restarts the source's clip if the entity is already playing it (calling it every frame never stacks voices). |
 | `stop_sound()` / `is_playing_sound()` | / `bool` | Stop every sound the entity started, or check whether any still plays. |
 | `play_clip(path: str)` | `int` | Play another clip from the entity as a one-shot with its `audio_source` settings (bus, attenuation, priority; defaults without one); overlaps freely, follows the entity. |
@@ -1794,7 +1873,10 @@ move freely.
 
 **How they work together.** Templates find each other by tags and talk
 through exported fields, which you can watch in the inspector while the game
-runs and use from your own scripts:
+runs and use from your own scripts. The Door (`opened`, `closed`), Switch
+(`turned_on`, `turned_off`) and Health (`damaged`, `died`) templates also
+have signals for the inspector's Events section (a Switch's `turned_on` to
+a Door's `open_door`, say):
 
 * The player is whatever is tagged `player` (`target_tag`). Damage is a
   plain `float` message: hazards and enemies do `player.send(1.0)`, and the

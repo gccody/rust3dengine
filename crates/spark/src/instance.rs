@@ -523,6 +523,29 @@ impl<C> Instance<C> {
         }
     }
 
+    /// Like [`Instance::call`], but the function may pause in the debugger
+    /// (see [`Instance::call_hook_debuggable`]). Hosts use it for calls
+    /// they dispatch like hooks (a signal's connected functions).
+    ///
+    /// # Errors
+    /// Fails if there is no such function, the arguments do not match its
+    /// parameters, or the script faults (and does not pause on the fault).
+    pub fn call_debuggable(
+        &mut self,
+        vm: &mut Vm,
+        function: &str,
+        args: &[Value],
+        ctx: &mut C,
+    ) -> Result<CallOutcome<Value>, RuntimeError> {
+        match self.module.fn_map.get(function).copied() {
+            Some(func) => self.call_index_debuggable(vm, func, args, ctx),
+            None => Err(RuntimeError::new(
+                format!("no function named `{function}`"),
+                self.module.path(),
+            )),
+        }
+    }
+
     /// Like [`Instance::deliver_message`], but the handler may pause in the
     /// debugger (see [`Instance::call_hook_debuggable`]). `Delivery` tells
     /// whether the handler runs; a paused handler returns

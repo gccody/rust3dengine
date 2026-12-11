@@ -14,6 +14,12 @@
 // build and on a 240 Hz display. Physics-driven checks count fixed steps.
 
 import "scripts/lib/api_types.spk" as types
+// Scripts: importing one gives its handle type (`e.script(spinning)`).
+import "scripts/spinner.spk" as spinning
+
+// Signals: emitted in `on_start`, delivered right after it returns.
+signal pinged(n: int)
+var signal_hits = 0
 
 export var failures: int = 0
 export var checks: int = 0
@@ -304,6 +310,20 @@ fn on_start() {
     spinner.set_float("speed", 2.0)
     check(near(spinner.get_float("speed"), 2.0), "set_float field")
     check(spinner.get_vec3("glow").x > 0.0, "get_vec3 field")
+    check(spinner.has_field("speed") and not spinner.has_field("no_such_field"), "has_field")
+    check(not world.find("Ramp").has_field("speed"), "has_field without a script")
+
+    // ---- script handles and signals
+    let sh = spinner.script(spinning)
+    check(sh.valid() and sh.entity == spinner, "script handle valid")
+    check(near(sh.speed, 2.0), "handle reads an export")
+    sh.speed = 2.5
+    check(near(spinner.get_float("speed"), 2.5), "handle writes an export")
+    check(not world.find("Ramp").script(spinning).valid(), "handle of an entity without the script")
+    check(not self.script(spinning).valid(), "handle of another script of self")
+    pinged.connect(on_pinged)
+    pinged.emit(5)
+    check(signal_hits == 0, "signals are delivered after the emitting call")
 
     // ---- lights
     let lamp = world.find("Lamp A")
@@ -758,6 +778,7 @@ fn on_update(dt: float) {
         // Sent in `on_start`; the message to the destroyed entity was dropped.
         check(pings == 3 and ping_from == self, "messages: send and sender")
         check(pongs == 1, "messages: broadcast")
+        check(signal_hits == 5, "signal connected in code")
     }
     if not completed and lab_checked and tick >= 120 {
         check(spawned.position.y < 5.0, "spawned body falls")
@@ -2004,4 +2025,10 @@ fn gameplay_services_checks() {
     group.active = true
     check(member.active_in_hierarchy, "entity reactivated")
     world.destroy(group)
+}
+
+// Connected to `pinged` in `on_start`.
+fn on_pinged(n: int) {
+    signal_hits += n
+    pinged.disconnect(on_pinged)
 }

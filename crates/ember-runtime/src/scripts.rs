@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use ember_core::assets::{AssetSource, normalize_path};
 use ember_core::{EntityId, FieldValue, Script};
+use std::collections::BTreeMap as FieldMap;
 use serde::Serialize;
 use spark::{
     Delivery, HookId, HostRegistry, ImportResolver, Message, ResolvedImport, StandardHooks, Value,
@@ -664,7 +665,7 @@ impl ScriptRuntime {
 
     /// Returns the cached module for `path`, compiling it on first use.
     /// Compile errors are logged once and `None` is returned.
-    fn module(&mut self, state: &mut GameState, path: &str) -> Option<Rc<Module>> {
+    pub(crate) fn module(&mut self, state: &mut GameState, path: &str) -> Option<Rc<Module>> {
         if !self.modules.contains_key(path) {
             let source = match state.assets.read_string(path) {
                 Ok(s) => s,
@@ -741,24 +742,44 @@ impl ScriptRuntime {
         &mut self.vm
     }
 
-    /// Delivers one message to an entity's instance. `None` if the entity
-    /// runs no (working) script.
+    /// Delivers one message to every script of an entity that has a
+    /// handler for it, in list order. `Delivered` if any handler ran,
+    /// otherwise why none did; `None` if the entity runs no (working)
+    /// script.
     pub(crate) fn deliver_to(
         &mut self,
         state: &mut GameState,
         id: EntityId,
         msg: &Message,
     ) -> Option<Delivery> {
-        let slot = state.instances.get_mut(&id)?;
+        let mut outcome = None;
+        for serial in slot_serials(state, id) {
+            outcome = merge_delivery(outcome, self.deliver_slot(state, id, serial, msg));
+        }
+        outcome
+    }
+
+    /// Delivers one message to one script instance of an entity. `None` if
+    /// the slot has no (working) instance.
+    pub(crate) fn deliver_slot(
+        &mut self,
+        state: &mut GameState,
+        id: EntityId,
+        serial: u64,
+        msg: &Message,
+    ) -> Option<Delivery> {
+        let slot = state.slot_mut(id, serial)?;
         let mut instance = slot.instance.take()?;
         let path = slot.path.clone();
         let started = Instant::now();
+        let previous = state.current_entity.replace(id);
         let result = instance.deliver_message(&mut self.vm, msg, state);
+        state.current_entity = previous;
         if let Ok(Delivery::Delivered) | Err(_) = &result {
             self.record(&path, started.elapsed());
         }
         self.flush_prints(state, &path);
-        if let Some(slot) = state.instances.get_mut(&id) {
+        if let Some(slot) = state.slot_mut(id, serial) {
             slot.instance = Some(instance);
         }
         match result {
@@ -854,24 +875,45 @@ impl ScriptRuntime {
         state.log.error(path, format!("entity {id}: {msg}"));
     }
 
-    /// Creates the script instance of an entity (initializing globals and
-    /// applying the component's field overrides). `on_start` is not called.
+    /// Creates the script instances of an entity (initializing globals and
+    /// applying the component's field overrides), one per enabled script
+    /// of its list, replacing any it had. `on_start` is not called.
     pub fn instantiate(&mut self, state: &mut GameState, id: EntityId, script: &Script) {
-        let path = script.path.clone();
+        let mut slots = Vec::with_capacity(script.len());
+        for slot in script.slots() {
+            if slot.disabled || slot.path.is_empty() {
+                continue;
+            }
+            slots.push(self.create_slot(state, id, slot.index, slot.path, slot.fields));
+        }
+        state.instances.insert(id, slots);
+    }
+
+    /// Creates the instance of the script at position `source` of an
+    /// entity's list (see [`ScriptRuntime::instantiate`]).
+    pub(crate) fn create_slot(
+        &mut self,
+        state: &mut GameState,
+        id: EntityId,
+        source: usize,
+        path: &str,
+        fields: &FieldMap<String, FieldValue>,
+    ) -> InstanceSlot {
+        let serial = state.new_serial();
+        let path = path.to_string();
         let Some(module) = self.module(state, &path) else {
             // Remember the failure so we do not retry every frame.
-            state.instances.insert(
-                id,
-                InstanceSlot {
-                    path,
-                    instance: None,
-                    started: true,
-                },
-            );
-            return;
+            return InstanceSlot {
+                serial,
+                source,
+                path,
+                instance: None,
+                started: true,
+                failed: true,
+            };
         };
         // Prefabs the entity's fields name (a spawner's `export var prefab`).
-        state.preload_prefabs(script.fields.values().filter_map(|v| match v {
+        state.preload_prefabs(fields.values().filter_map(|v| match v {
             FieldValue::Str(s) => Some(s.as_str()),
             _ => None,
         }));
@@ -883,58 +925,121 @@ impl ScriptRuntime {
         if let Err(e) = init {
             self.report(state, id, &path, &e);
         }
-        for (name, value) in &script.fields {
+        for (name, value) in fields {
             if let Err(e) = instance.set_export(name, field_value(value)) {
                 state
                     .log
                     .warn(&path, format!("entity {id}: field `{name}` ignored: {e}"));
             }
         }
-        state.instances.insert(
-            id,
-            InstanceSlot {
-                path,
-                instance: Some(instance),
-                started: false,
-            },
-        );
+        InstanceSlot {
+            serial,
+            source,
+            path,
+            instance: Some(instance),
+            started: false,
+            failed: false,
+        }
     }
 
-    /// Invokes a hook on one entity's instance (no-op if it has none or the
-    /// script does not define the hook).
+    /// Invokes a hook on every script instance of an entity, in list order
+    /// (no-op for scripts that do not define it).
     pub fn call(&mut self, state: &mut GameState, id: EntityId, hook: Hook, args: &[Value]) {
         let hook_id = self.hook_id(hook);
-        let Some(slot) = state.instances.get_mut(&id) else {
+        for serial in slot_serials(state, id) {
+            self.call_slot(state, id, serial, hook_id, args);
+        }
+    }
+
+    /// Invokes a hook on one script instance of an entity.
+    pub(crate) fn call_slot(
+        &mut self,
+        state: &mut GameState,
+        id: EntityId,
+        serial: u64,
+        hook_id: HookId,
+        args: &[Value],
+    ) {
+        let Some(slot) = state.slot_mut(id, serial) else {
             return;
         };
+        if !slot
+            .instance
+            .as_ref()
+            .is_some_and(|i| i.has_hook_id(hook_id))
+        {
+            return;
+        }
         let Some(mut instance) = slot.instance.take() else {
             return;
         };
         let path = slot.path.clone();
-        if instance.has_hook_id(hook_id) {
-            let started = Instant::now();
-            let previous = state.current_entity.replace(id);
-            let result = instance.call_hook_id(&mut self.vm, hook_id, args, state);
-            state.current_entity = previous;
-            self.record(&path, started.elapsed());
-            self.flush_prints(state, &path);
-            if let Err(e) = result {
-                self.report(state, id, &path, &e);
-            }
+        let started = Instant::now();
+        let previous = state.current_entity.replace(id);
+        let result = instance.call_hook_id(&mut self.vm, hook_id, args, state);
+        state.current_entity = previous;
+        self.record(&path, started.elapsed());
+        self.flush_prints(state, &path);
+        if let Err(e) = result {
+            self.report(state, id, &path, &e);
         }
-        if let Some(slot) = state.instances.get_mut(&id) {
+        if let Some(slot) = state.slot_mut(id, serial) {
             slot.instance = Some(instance);
         }
     }
 
-    /// Does the script running on `id` define `hook`?
-    pub fn has_hook(&self, state: &GameState, id: EntityId, hook: Hook) -> bool {
-        let hook_id = self.hook_id(hook);
-        state
+    /// Calls `function` of the first script instance of `id` that defines
+    /// it (see [`crate::Simulation::call_script_function`]).
+    pub(crate) fn call_function(
+        &mut self,
+        state: &mut GameState,
+        id: EntityId,
+        function: &str,
+        args: &[Value],
+    ) -> Result<Value, String> {
+        let serial = state
             .instances
             .get(&id)
-            .and_then(|s| s.instance.as_ref())
-            .is_some_and(|i| i.has_hook_id(hook_id))
+            .and_then(|slots| {
+                slots.iter().find(|s| {
+                    s.instance
+                        .as_ref()
+                        .is_some_and(|i| i.module().has_function(function))
+                })
+            })
+            .map(|s| s.serial)
+            .ok_or_else(|| format!("no script of entity {id} defines `{function}`"))?;
+        let Some(slot) = state.slot_mut(id, serial) else {
+            return Err(format!("entity {id} has no running script"));
+        };
+        let Some(mut instance) = slot.instance.take() else {
+            return Err(format!("entity {id}'s script is executing"));
+        };
+        let path = slot.path.clone();
+        let started = Instant::now();
+        let previous = state.current_entity.replace(id);
+        let result = instance.call(&mut self.vm, function, args, state);
+        state.current_entity = previous;
+        self.record(&path, started.elapsed());
+        self.flush_prints(state, &path);
+        if let Some(slot) = state.slot_mut(id, serial) {
+            slot.instance = Some(instance);
+        }
+        result.map_err(|e| {
+            self.report(state, id, &path, &e);
+            e.to_string()
+        })
+    }
+
+    /// Does any script running on `id` define `hook`?
+    pub fn has_hook(&self, state: &GameState, id: EntityId, hook: Hook) -> bool {
+        let hook_id = self.hook_id(hook);
+        state.instances.get(&id).is_some_and(|slots| {
+            slots
+                .iter()
+                .filter_map(|s| s.instance.as_ref())
+                .any(|i| i.has_hook_id(hook_id))
+        })
     }
 
     /// Invokes a hook on every instance in ascending entity order, skipping
@@ -1049,25 +1154,43 @@ impl ScriptRuntime {
             path.to_string(),
             CompiledScript::new(Some(module.clone()), source.to_string(), warnings),
         );
-        let ids: Vec<EntityId> = state
+        let targets: Vec<(EntityId, u64)> = state
             .instances
             .iter()
-            .filter(|(_, s)| s.path == path)
-            .map(|(id, _)| *id)
+            .flat_map(|(id, slots)| {
+                slots
+                    .iter()
+                    .filter(|s| s.path == path)
+                    .map(move |s| (*id, s.serial))
+            })
             .collect();
         let mut migrated = 0;
-        for id in ids {
-            let old = state.instances.get_mut(&id).and_then(|s| s.instance.take());
+        for (id, serial) in targets {
+            let Some(slot) = state.slot_mut(id, serial) else {
+                continue;
+            };
+            let (failed, source) = (slot.failed, slot.source);
+            let old = slot.instance.take();
             let Some(old) = old else {
+                if !failed {
+                    // Paused in the debugger: it keeps its code until the
+                    // paused call ends.
+                    continue;
+                }
                 // The previous version never ran (load or compile error):
                 // start it fresh with the entity's field overrides; `on_start`
                 // runs in the next lifecycle pass.
-                state.instances.remove(&id);
                 self.last_errors.remove(&id);
-                if let Some(script) = state.world.get::<Script>(id).map(|s| (*s).clone()) {
-                    self.instantiate(state, id, &script);
-                    migrated += 1;
+                let fields = state
+                    .world
+                    .get::<Script>(id)
+                    .and_then(|s| s.slot(source).map(|x| x.fields.clone()))
+                    .unwrap_or_default();
+                let fresh = self.create_slot(state, id, source, path, &fields);
+                if let Some(slot) = state.slot_mut(id, serial) {
+                    *slot = fresh;
                 }
+                migrated += 1;
                 continue;
             };
             let new_instance = match old.migrate(module.clone(), &mut self.vm, state) {
@@ -1101,7 +1224,7 @@ impl ScriptRuntime {
                 }
             };
             self.flush_prints(state, path);
-            if let Some(slot) = state.instances.get_mut(&id) {
+            if let Some(slot) = state.slot_mut(id, serial) {
                 slot.instance = Some(new_instance);
             }
             self.last_errors.remove(&id);
@@ -1223,5 +1346,29 @@ impl ScriptRuntime {
             entry.notes.insert(key, Some(note.clone()));
         }
         Some(note)
+    }
+}
+
+/// Serials of an entity's script slots, in list order.
+pub(crate) fn slot_serials(state: &GameState, id: EntityId) -> Vec<u64> {
+    state
+        .instances
+        .get(&id)
+        .map(|slots| slots.iter().map(|s| s.serial).collect())
+        .unwrap_or_default()
+}
+
+/// Combines the delivery outcomes of an entity's scripts: delivered if
+/// any handler ran, otherwise a handler of another type over none.
+pub(crate) fn merge_delivery(a: Option<Delivery>, b: Option<Delivery>) -> Option<Delivery> {
+    match (a, b) {
+        (Some(Delivery::Delivered), _) | (_, Some(Delivery::Delivered)) => {
+            Some(Delivery::Delivered)
+        }
+        (Some(Delivery::TypeMismatch), _) | (_, Some(Delivery::TypeMismatch)) => {
+            Some(Delivery::TypeMismatch)
+        }
+        (Some(x), _) => Some(x),
+        (None, y) => y,
     }
 }

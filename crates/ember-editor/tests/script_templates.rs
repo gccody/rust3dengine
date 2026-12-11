@@ -127,7 +127,7 @@ fn script(path: &str, fields: &[(&str, FieldValue)]) -> Script {
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect::<BTreeMap<_, _>>(),
-        disabled: false,
+        ..Script::default()
     }
 }
 

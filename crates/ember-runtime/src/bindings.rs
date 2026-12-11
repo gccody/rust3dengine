@@ -255,25 +255,57 @@ pub fn field_value(f: &FieldValue) -> Value {
 
 fn get_field(state: &GameState, id: EntityId, name: &str, ty: &Type) -> R {
     alive(state, id)?;
-    let value = if let Some(slot) = state.instances.get(&id) {
-        match &slot.instance {
-            Some(inst) => inst.get_export(name).cloned(),
-            None => {
-                return Err(format!(
-                    "cannot read field `{name}` of the script that is currently running; use the variable directly"
-                ));
+    let value = if let Some(slots) = state.instances.get(&id) {
+        // The first of the entity's scripts that exports `name`.
+        let mut running = false;
+        let mut found = None;
+        for slot in slots {
+            match &slot.instance {
+                Some(inst) => {
+                    if let Some(v) = inst.get_export(name) {
+                        found = Some(v.clone());
+                        break;
+                    }
+                }
+                None => running |= !slot.failed,
             }
         }
+        if found.is_none() && running {
+            return Err(format!(
+                "cannot read field `{name}` of the script that is currently running; use the variable directly"
+            ));
+        }
+        found
     } else {
         state
             .world
             .get::<Script>(id)
-            .and_then(|s| s.fields.get(name).map(field_to_value))
+            .and_then(|s| s.slots().find_map(|x| x.fields.get(name).map(field_to_value)))
     };
     let value = value.ok_or_else(|| format!("entity {id} has no script field `{name}`"))?;
     value
         .coerce_to(ty)
         .ok_or_else(|| format!("script field `{name}` is not of type {ty}"))
+}
+
+/// Does one of the entity's scripts export a field `name`? (Its scripts'
+/// field overrides when they do not run yet.)
+fn has_field(state: &GameState, id: EntityId, name: &str) -> bool {
+    if !state.is_alive(id) {
+        return false;
+    }
+    let running = state.instances.get(&id).is_some_and(|slots| {
+        slots.iter().any(|slot| {
+            slot.instance
+                .as_ref()
+                .is_some_and(|inst| inst.module().exports().iter().any(|e| e.name == name))
+        })
+    });
+    running
+        || state
+            .world
+            .get::<Script>(id)
+            .is_some_and(|s| s.slots().any(|x| x.fields.contains_key(name)))
 }
 
 fn set_field(state: &mut GameState, id: EntityId, name: &str, value: Value) -> R {
@@ -288,7 +320,13 @@ fn set_field(state: &mut GameState, id: EntityId, name: &str, value: Value) -> R
             .get::<Script>(id)
             .map(|s| (*s).clone())
             .ok_or_else(|| format!("entity {id} has no script"))?;
-        script.fields.insert(name.to_string(), field);
+        let index = script
+            .slots()
+            .position(|x| x.fields.contains_key(name))
+            .unwrap_or(0);
+        if let Some(slot) = script.slot_mut(index) {
+            slot.fields.insert(name.to_string(), field);
+        }
         state.world.insert(id, script).map_err(|e| e.to_string())?;
     }
     unit()
@@ -372,6 +410,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::bindings_shaders::register(&mut r)?;
     crate::bindings_lighting::register(&mut r)?;
     crate::messages::register(&mut r)?;
+    crate::signals::register(&mut r);
     crate::bindings_ui::register(&mut r)?;
     crate::bindings_scene::register(&mut r)?;
     Ok((r, hooks))
@@ -1132,14 +1171,29 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             if !s.assets.exists(path) {
                 return Err(format!("script `{path}` does not exist"));
             }
-            s.world
-                .insert(id, Script::new(path))
-                .map_err(|e| e.to_string())?;
+            // Like Unity's AddComponent: the script joins the entity's list.
+            let script = match s.world.get::<Script>(id).map(|x| (*x).clone()) {
+                Some(mut list) => {
+                    list.push(ember_core::ScriptEntry::new(path));
+                    list
+                }
+                None => Script::new(path),
+            };
+            s.world.insert(id, script).map_err(|e| e.to_string())?;
             unit()
         }
     ));
 
     // Script fields of (other) entities
+    reg!(r.method(
+        e.clone(),
+        "has_field",
+        &[Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            Ok(Value::Bool(has_field(s, entity(a, 0)?, string(a, 1)?)))
+        }
+    ));
     let field_types = [
         ("float", Type::Float),
         ("int", Type::Int),

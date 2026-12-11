@@ -1375,6 +1375,15 @@ impl<C> Module<C> {
         self.fn_map.contains_key(name)
     }
 
+    /// The parameter types of the top-level function `name`.
+    #[must_use]
+    pub fn function_params(&self, name: &str) -> Option<&[Type]> {
+        let index = *self.fn_map.get(name)?;
+        self.functions
+            .get(index as usize)
+            .map(|f| f.params.as_slice())
+    }
+
     /// Returns `true` if the script implements the hook.
     #[must_use]
     pub fn has_hook_id(&self, hook: HookId) -> bool {

@@ -195,7 +195,21 @@ fn is_entity_position(kind: ComponentKind, segments: &[String]) -> bool {
     match kind {
         ComponentKind::Joint => segments.len() == 1 && segments[0] == "target",
         ComponentKind::Script => {
-            segments.len() == 3 && segments[0] == "fields" && segments[2] == "Entity"
+            // The scripts after the first sit under `more/<n>`.
+            let s = match segments {
+                [more, n, rest @ ..] if more == "more" && n.parse::<usize>().is_ok() => rest,
+                _ => segments,
+            };
+            match s {
+                [list, _, last] => {
+                    (list == "fields" && last == "Entity")
+                        || (list == "connections" && last == "target")
+                }
+                [conns, _, args, _, tag] => {
+                    conns == "connections" && args == "args" && tag == "Entity"
+                }
+                _ => false,
+            }
         }
         ComponentKind::Skin => segments.len() == 2 && segments[0] == "joints",
         ComponentKind::Animator => segments.len() == 2 && segments[0] == "nodes",
@@ -2511,15 +2525,36 @@ fn join_path(base: &str, key: &str) -> String {
 
 /// Is `path` of a `kind` component a map whose entries are overridden one
 /// by one, even when the instance added entries (script fields)?
+///
+/// A script component's own object and every script entry are keyed too,
+/// so an instance that adds scripts (`more`) or connections overrides just
+/// those instead of the whole component.
 fn is_keyed_map(kind: ComponentKind, path: &str) -> bool {
-    kind == ComponentKind::Script && path == "fields"
+    if kind != ComponentKind::Script {
+        return false;
+    }
+    let segments = split_path(path);
+    let s: &[String] = match segments.as_slice() {
+        [more, n, rest @ ..] if more == "more" && n.parse::<usize>().is_ok() => {
+            if rest.is_empty() {
+                return true;
+            }
+            rest
+        }
+        s => s,
+    };
+    s.is_empty() || (s.len() == 1 && s[0] == "fields")
 }
 
 /// Is `path` an entry of a keyed map (see [`is_keyed_map`]), which an
 /// override may add when the prefab lacks it?
 fn is_keyed_map_entry(kind: ComponentKind, path: &str) -> bool {
     let segments = split_path(path);
-    segments.len() == 2 && is_keyed_map(kind, &escape_segment(&segments[0]))
+    let Some((_, parent)) = segments.split_last() else {
+        return false;
+    };
+    let parent: Vec<String> = parent.iter().map(|s| escape_segment(s)).collect();
+    is_keyed_map(kind, &parent.join("/"))
 }
 
 /// Do two JSON values differ only by float rounding? Numbers within a
