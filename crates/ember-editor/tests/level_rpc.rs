@@ -1,6 +1,7 @@
 //! Level-design RPC methods as automation uses them: `level.arrange`,
 //! `level.place_prefab` with `yaw_degrees` and `beside`, the default door
-//! wall on the navmesh, and a damaged wall in a scene file.
+//! wall on the navmesh, a damaged wall in a scene file, the brush edits,
+//! the scatter brush and prefab variants.
 
 use ember_editor::core::EditorCore;
 use ember_editor::core::blockout::validate;
@@ -344,6 +345,48 @@ fn scatter_paints_and_erases_prefabs_one_stroke_per_step() {
             &mut core,
             "level.scatter",
             json!({"prefabs": [path], "points": [[0, 0, 0]], "radius": -1})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn prefab_variants_over_rpc() {
+    let (_d, mut core) = project();
+    let rock = ok(
+        &mut core,
+        "entity.create",
+        json!({"name": "Rock", "components": {"mesh_renderer": {"mesh": {"Primitive": "Cube"}}}}),
+    )["id"]
+        .as_u64()
+        .unwrap();
+    let base = ok(
+        &mut core,
+        "prefab.create",
+        json!({"id": rock, "path": "prefabs/rock.prefab.ron"}),
+    )["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = ok(
+        &mut core,
+        "prefab.create_variant",
+        json!({"base": base, "path": "prefabs/mossy_rock.prefab.ron"}),
+    );
+    assert_eq!(r["path"], "prefabs/mossy_rock.prefab.ron");
+    let r = ok(
+        &mut core,
+        "prefab.base",
+        json!({"path": "prefabs/mossy_rock.prefab.ron"}),
+    );
+    assert_eq!(r["base"], json!(base));
+    let r = ok(&mut core, "prefab.base", json!({"path": base}));
+    assert!(r["base"].is_null());
+    assert!(
+        call(
+            &mut core,
+            "prefab.create_variant",
+            json!({"base": "prefabs/none.prefab.ron", "path": "prefabs/y.prefab.ron"})
         )
         .is_err()
     );

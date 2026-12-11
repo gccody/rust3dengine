@@ -145,6 +145,8 @@ pub enum Command {
     ScatterTool,
     /// Duplicate the selection several times with an offset.
     DuplicateArray,
+    /// Save the selected prefab instance as a variant of its prefab.
+    CreatePrefabVariant,
     /// Open the command palette.
     Palette,
     /// Reset the dock layout.
@@ -313,6 +315,7 @@ impl Command {
         Command::ToggleSurfaceSnap,
         Command::ToggleObjectSnap,
         Command::ScatterTool,
+        Command::CreatePrefabVariant,
         Command::ToggleGrid,
         Command::View(ViewCmd::Axis(AxisView::Top)),
         Command::View(ViewCmd::Axis(AxisView::Front)),
@@ -450,6 +453,7 @@ impl Command {
             Command::ToggleSurfaceSnap => "Toggle Surface Snapping",
             Command::ToggleObjectSnap => "Toggle Snap to Objects",
             Command::ScatterTool => "Scatter Props",
+            Command::CreatePrefabVariant => "Create Prefab Variant…",
             Command::DuplicateArray => "Duplicate Array…",
             Command::Palette => "Command Palette…",
             Command::ResetLayout => "Default Layout",
@@ -520,6 +524,7 @@ impl Command {
             Command::Delete => &["remove", "destroy"],
             Command::Frame => &["focus", "zoom to selection", "look at"],
             Command::Group => &["parent", "empty", "folder"],
+            Command::CreatePrefabVariant => &["inherit", "derived prefab", "child prefab"],
             Command::PlayToggle => &["run", "start game", "test game"],
             Command::ToolMove => &["translate", "position"],
             Command::ModalMove => &["grab"],
@@ -625,6 +630,7 @@ impl Command {
             Command::ToggleSurfaceSnap => icons::STACK_SIMPLE,
             Command::ToggleObjectSnap => icons::BOUNDING_BOX,
             Command::ScatterTool => icons::PAINT_BRUSH,
+            Command::CreatePrefabVariant => icons::PACKAGE,
             Command::DuplicateArray => icons::DOTS_THREE,
             Command::Palette => icons::MAGNIFYING_GLASS,
             Command::ResetLayout => icons::SQUARES_FOUR,
@@ -943,6 +949,7 @@ impl Command {
             | Command::ModalMove
             | Command::ModalRotate
             | Command::ModalScale => has_sel && !playing,
+            Command::CreatePrefabVariant => !playing && variant_source(core).is_some(),
             Command::AlignX
             | Command::AlignY
             | Command::AlignZ
@@ -1007,6 +1014,42 @@ pub fn enabled_in(cmd: Command, ctx: &egui::Context, core: &EditorCore, ui: &UiS
         },
         _ => cmd.enabled(core),
     }
+}
+
+/// The prefab instance root a new variant would be made from: the
+/// selection's instance (any entity of it), when one instance is selected.
+pub fn variant_source(core: &EditorCore) -> Option<(EntityId, String)> {
+    let mut roots = core
+        .selection
+        .ids()
+        .iter()
+        .filter_map(|&id| core.prefab_info(id).map(|m| (m.root, m.path)));
+    let first = roots.next()?;
+    roots.all(|r| r.0 == first.0).then_some(first)
+}
+
+/// Asks where to save a variant of the selected instance's prefab (the
+/// Save as Prefab dialog, suggesting `<prefab>_variant.prefab.ron`). The
+/// saved prefab's root is a linked instance of the original, keeping the
+/// instance's overrides, and the instance becomes an instance of it.
+pub fn create_prefab_variant(core: &mut EditorCore, ui: &mut UiState) {
+    match variant_source(core) {
+        Some((root, path)) => open_variant_dialog(core, ui, root, &path),
+        None => ui.status("Select a prefab instance to make a variant of its prefab"),
+    }
+}
+
+/// Opens the Save as Prefab Variant dialog for the instance rooted at
+/// `root` (an instance of the prefab at `path`).
+pub fn open_variant_dialog(core: &EditorCore, ui: &mut UiState, root: EntityId, path: &str) {
+    let stem = path.strip_suffix(".prefab.ron").unwrap_or(path);
+    let mut suggested = format!("{stem}_variant.prefab.ron");
+    let mut n = 2;
+    while core.project_dir.join(&suggested).exists() && n < 1000 {
+        suggested = format!("{stem}_variant_{n}.prefab.ron");
+        n += 1;
+    }
+    ui.dialog = Some(Dialog::CreatePrefab(root, suggested));
 }
 
 /// Runs a command.
@@ -1170,6 +1213,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             ui.prefs_dirty = true;
         }
         Command::ScatterTool => super::scatter_tool::toggle(core, ui),
+        Command::CreatePrefabVariant => create_prefab_variant(core, ui),
         Command::ToggleObjectSnap => {
             ui.prefs.snap_to_objects = !ui.prefs.snap_to_objects;
             ui.prefs_dirty = true;

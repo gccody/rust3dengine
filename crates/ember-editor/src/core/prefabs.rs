@@ -378,6 +378,89 @@ impl EditorCore {
         self.create_prefab_with(id, path, false)
     }
 
+    /// Creates a *prefab variant* of the prefab at `base`, saved at `path`:
+    /// a prefab whose root is a linked instance of the base (Unity's Prefab
+    /// Variant, Godot's inherited scene). The variant starts identical;
+    /// what is changed in it is stored as overrides of the base, so later
+    /// edits of the base flow into the variant and every instance of it.
+    /// The variant's root is named `<base root> Variant`. Without a `path`
+    /// it is saved next to the base as `<base>_variant.prefab.ron` (with a
+    /// number when that is taken). One undo step (the file is removed again
+    /// on undo). Returns the variant's path.
+    ///
+    /// To make a variant from an instance in the scene (keeping its
+    /// overrides), use [`EditorCore::create_prefab`] on the instance root.
+    pub fn create_prefab_variant(
+        &mut self,
+        base: &str,
+        path: Option<&str>,
+    ) -> EditorResult<String> {
+        let base = normalize_path(base).map_err(|e| invalid(e.to_string()))?;
+        let path = match path {
+            Some(p) => normalize_path(p).map_err(|e| invalid(e.to_string()))?,
+            None => {
+                let (dir, file) = base.rsplit_once('/').unwrap_or(("", &base));
+                let stem = file.strip_suffix(".prefab.ron").unwrap_or(file);
+                super::import::free_path(
+                    self,
+                    dir,
+                    &format!("{stem}_variant.prefab.ron"),
+                    &BTreeSet::new(),
+                )?
+            }
+        };
+        if !base.ends_with(".prefab.ron") || !path.ends_with(".prefab.ron") {
+            return Err(invalid("prefab paths must end with .prefab.ron"));
+        }
+        if base == path {
+            return Err(invalid("a variant needs a path of its own"));
+        }
+        if !self.assets.exists(&base) {
+            return Err(EditorError::Io(format!("asset `{base}` not found")));
+        }
+        if self.assets.exists(&path) {
+            return Err(invalid(format!(
+                "`{path}` already exists; choose another path"
+            )));
+        }
+        self.prefabs.expand(&base).map_err(prefab_error)?;
+        let title = crate::gui::commands::file_title(&base);
+        self.edit_assets(
+            &format!("Create variant of {title}"),
+            |_, prefabs, files| {
+                // Built in a scratch world: the scene is untouched.
+                let mut scratch = World::new();
+                let root = prefabs
+                    .instantiate(&mut scratch, &base, None, None, true)
+                    .map_err(prefab_error)?;
+                let name = scratch.name(root);
+                let name = if name.is_empty() { title.clone() } else { name };
+                scratch
+                    .insert(root, ember_runtime::core::Name(format!("{name} Variant")))
+                    .map_err(|e| invalid(e.to_string()))?;
+                let created = prefabs
+                    .create_prefab(&mut scratch, root, &path)
+                    .map_err(prefab_error)?;
+                files.write(&path, created.text.as_bytes())?;
+                prefabs.store(&path, created.prefab.clone(), &created.text);
+                Ok(path.clone())
+            },
+        )
+    }
+
+    /// The prefab a variant derives from: the prefab its root is a linked
+    /// instance of, or `None` for a prefab that is not a variant.
+    pub fn prefab_base(&mut self, path: &str) -> EditorResult<Option<String>> {
+        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        let prefab = self.prefabs.load(&path).map_err(prefab_error)?;
+        Ok(prefab
+            .entities
+            .iter()
+            .find(|r| r.id == prefab.root)
+            .and_then(|r| r.prefab_instance.as_ref())
+            .map(|i| i.path.clone()))
+    }
+
     /// [`EditorCore::create_prefab`]; with `overwrite` an existing file at
     /// `path` is replaced (instances of the old prefab in this scene follow
     /// the new one; other scenes keep their stored keys and overrides,

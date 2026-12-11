@@ -78,6 +78,8 @@ pub enum PrefabAction {
     ApplyAll(EntityId),
     /// Revert every visible override.
     RevertAll(EntityId),
+    /// Save the instance (its root) as a variant of its prefab.
+    CreateVariant(EntityId),
     /// Break the link (`completely`: nested prefabs too).
     Unpack {
         /// The instance root.
@@ -326,6 +328,13 @@ pub fn inspector_bar(
                 {
                     actions.push(PrefabAction::RevertAll(id));
                 }
+                if u.add_enabled(usable, egui::Button::new(format!("{}  Variant…", icons::PACKAGE)))
+                    .on_hover_text("Save this instance as a prefab variant: a new prefab that inherits from this one. The instance's overrides become the variant's own, and later edits of this prefab still reach it")
+                    .on_disabled_hover_text("The prefab file cannot be loaded; relink or unpack the instance")
+                    .clicked()
+                {
+                    actions.push(PrefabAction::CreateVariant(m.root));
+                }
             });
         });
     actions
@@ -503,6 +512,11 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PrefabAction) {
         }
         PrefabAction::ApplyAll(id) => all_overrides(core, ui, id, true),
         PrefabAction::RevertAll(id) => all_overrides(core, ui, id, false),
+        PrefabAction::CreateVariant(root) => {
+            if let Some(m) = core.prefab_info(root) {
+                commands::open_variant_dialog(core, ui, m.root, &m.path);
+            }
+        }
         PrefabAction::Unpack { id, completely } => {
             let r = core.unpack_prefab(id, completely);
             ui.report(r, |_| "Unpacked the prefab instance".to_string());
@@ -668,6 +682,68 @@ mod tests {
         let id = core.create_entity("Crate", None, None).unwrap();
         core.create_prefab(id, "prefabs/crate.prefab.ron").unwrap();
         (dir, core, ui, id)
+    }
+
+    #[test]
+    fn create_variant_from_the_header_the_command_and_the_assets_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let id = core.create_entity("Crate", None, None).unwrap();
+        core.create_entity("Lid", Some(id), None).unwrap();
+        core.create_prefab(id, "prefabs/crate.prefab.ron").unwrap();
+        let child = core.world.children(id)[0];
+        // Nothing selected: the command is off.
+        core.selection.set(None);
+        assert!(!commands::Command::CreatePrefabVariant.enabled(&core));
+        // Any entity of one instance selects that instance.
+        core.selection.set(Some(child));
+        assert!(commands::Command::CreatePrefabVariant.enabled(&core));
+        commands::create_prefab_variant(&mut core, &mut ui);
+        match ui.dialog.take() {
+            Some(Dialog::CreatePrefab(root, path)) => {
+                assert_eq!(root, id);
+                assert_eq!(path, "prefabs/crate_variant.prefab.ron");
+            }
+            other => panic!("expected the save dialog, got {other:?}"),
+        }
+        // The header's menu action opens the same dialog.
+        perform(&mut core, &mut ui, PrefabAction::CreateVariant(id));
+        assert!(matches!(ui.dialog.take(), Some(Dialog::CreatePrefab(r, _)) if r == id));
+        // Saving it (what the dialog does) makes a variant the instance now
+        // follows.
+        core.create_prefab_with(id, "prefabs/crate_variant.prefab.ron", false)
+            .unwrap();
+        let m = membership(&core, id).unwrap();
+        assert_eq!(m.path, "prefabs/crate_variant.prefab.ron");
+        assert_eq!(
+            core.prefab_base("prefabs/crate_variant.prefab.ron")
+                .unwrap()
+                .as_deref(),
+            Some("prefabs/crate.prefab.ron")
+        );
+        // The next suggestion does not overwrite it.
+        commands::create_prefab_variant(&mut core, &mut ui);
+        assert!(matches!(ui.dialog.take(),
+            Some(Dialog::CreatePrefab(_, p)) if p == "prefabs/crate_variant_variant.prefab.ron"));
+        // From the Assets panel: a variant next to the base, selected.
+        super::super::assets::create_prefab_variant(&mut core, &mut ui, "prefabs/crate.prefab.ron");
+        assert_eq!(
+            ui.assets.selected.as_deref(),
+            Some("prefabs/crate_variant (2).prefab.ron")
+        );
+        assert_eq!(
+            core.prefab_base("prefabs/crate_variant (2).prefab.ron")
+                .unwrap()
+                .as_deref(),
+            Some("prefabs/crate.prefab.ron")
+        );
+        // Several instances selected: no single prefab to vary.
+        let other = core
+            .instantiate_prefab("prefabs/crate.prefab.ron", None, None)
+            .unwrap();
+        core.selection.set_many([id, other]);
+        assert!(!commands::Command::CreatePrefabVariant.enabled(&core));
     }
 
     #[test]

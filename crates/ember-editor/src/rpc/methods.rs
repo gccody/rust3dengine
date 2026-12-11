@@ -303,6 +303,16 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. An existing file is an error unless `overwrite: true`. Undoable (the file too). Returns {path}.",
     },
     MethodDoc {
+        name: "prefab.create_variant",
+        params: "base: string, path?: string",
+        doc: "Create a prefab variant of the prefab `base` at `path` (default: `<base>_variant.prefab.ron` next to it, numbered when taken): a prefab whose root is a linked instance of the base (its root named `<name> Variant`). Changes made in the variant are overrides, so later edits of the base flow into the variant and its instances. To make a variant from an instance (keeping its overrides) use prefab.create on the instance root. Undoable (the file too). Returns {path}.",
+    },
+    MethodDoc {
+        name: "prefab.base",
+        params: "path: string",
+        doc: "The prefab a variant derives from (its root is a linked instance of it). Returns {base: string | null}.",
+    },
+    MethodDoc {
         name: "prefab.relink",
         params: "id: int, path: string",
         doc: "Point the instance the entity belongs to at another prefab file (a prefab renamed or moved outside the editor) and rebuild it; overrides carry over by prefab entity key. Undoable. Returns {root, path}.",
@@ -1388,6 +1398,16 @@ pub fn dispatch(
                 .create_prefab_with(id, req_str(p, "path")?, overwrite)
                 .map_err(from_editor)?;
             Ok(json!({"path": path}))
+        }
+        "prefab.create_variant" => {
+            let path = core
+                .create_prefab_variant(req_str(p, "base")?, opt_str(p, "path")?)
+                .map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
+        "prefab.base" => {
+            let base = core.prefab_base(req_str(p, "path")?).map_err(from_editor)?;
+            Ok(json!({"base": base}))
         }
         "prefab.relink" => {
             let id = req_id(p, "id")?;

@@ -655,10 +655,16 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
         Dialog::CreatePrefab(id, mut path) => {
             let err = path_error(&path, ".prefab.ron");
             let exists = err.is_none() && core.project_dir.join(path.trim()).is_file();
+            // Saving an instance root makes a variant of its prefab.
+            let base = core.prefab_info(id).filter(|m| m.is_root).map(|m| m.path);
             let ((ok, cancel), esc) = modal(
                 ctx,
                 "prefab",
-                "Save as Prefab",
+                if base.is_some() {
+                    "Save as Prefab Variant"
+                } else {
+                    "Save as Prefab"
+                },
                 icons::PACKAGE,
                 420.0,
                 |u| {
@@ -676,10 +682,18 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                             .small(),
                         );
                     }
-                    widgets::hint(
-                        u,
-                        "Saves this entity and its children so you can place copies from the Assets panel.",
-                    );
+                    match &base {
+                        Some(base) => widgets::hint(
+                            u,
+                            &format!(
+                                "A variant of {base}: it keeps this instance's changes as its own, and later edits of {base} still reach it. This instance becomes an instance of the variant."
+                            ),
+                        ),
+                        None => widgets::hint(
+                            u,
+                            "Saves this entity and its children so you can place copies from the Assets panel.",
+                        ),
+                    }
                     buttons(u, if exists { "Replace" } else { "Save" }, err.is_none())
                 },
             );

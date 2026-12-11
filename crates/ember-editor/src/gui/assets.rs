@@ -715,6 +715,13 @@ fn asset_context_menu(
                 commands::drop_asset(core, ui, path, None, None);
                 m.close();
             }
+            if m.button(format!("{}  Create variant", icons::PACKAGE))
+                .on_hover_text("A new prefab that inherits everything from this one: change the variant freely, and later edits of this prefab still reach it and its instances")
+                .clicked()
+            {
+                create_prefab_variant(core, ui, path);
+                m.close();
+            }
             if m.button(format!(
                 "{}  Select instances in scene",
                 icons::SELECTION_ALL
@@ -853,6 +860,21 @@ pub fn create_material_instance(core: &mut EditorCore, ui: &mut UiState, parent:
             refresh(core, ui, true);
             open_material(core, ui, &path);
             ui.status(format!("Created {path}, an instance of {parent}"));
+        }
+        Err(e) => ui.error(e.to_string()),
+    }
+}
+
+/// Creates a variant of the prefab at `base` next to it and selects the new
+/// file (Assets context menu).
+pub fn create_prefab_variant(core: &mut EditorCore, ui: &mut UiState, base: &str) {
+    match core.create_prefab_variant(base, None) {
+        Ok(path) => {
+            refresh(core, ui, true);
+            reveal(ui, &path);
+            ui.status(format!(
+                "Created {path}, a variant of {base}: edit it freely; changes to {base} still reach it"
+            ));
         }
         Err(e) => ui.error(e.to_string()),
     }

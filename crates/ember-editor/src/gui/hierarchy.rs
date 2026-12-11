@@ -1261,6 +1261,16 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
                     });
                 }
                 pm.separator();
+                if problem.is_none()
+                    && pm
+                        .button(format!("{}  Create variant…", icons::PACKAGE))
+                        .on_hover_text(
+                            "Save this instance as a new prefab that inherits from this one",
+                        )
+                        .clicked()
+                {
+                    action = Some(PrefabAction::CreateVariant(info.root));
+                }
                 if pm
                     .button(format!("{}  Unpack", icons::LINK_BREAK))
                     .clicked()

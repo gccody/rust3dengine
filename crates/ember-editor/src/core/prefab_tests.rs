@@ -641,3 +641,170 @@ fn closing_a_prefab_returns_to_the_scene_camera() {
     core.open_scene("scenes/main.scene.ron").unwrap();
     assert_eq!(core.editor_camera, scene_view);
 }
+
+/// Opens `path` in prefab mode, recolours its root and saves it.
+fn recolor_prefab(core: &mut EditorCore, path: &str, c: Vec4) {
+    let root = core.open_prefab(path).unwrap();
+    core.edit("Recolor", |w, _| {
+        w.get_mut::<MeshRenderer>(root).unwrap().material.base_color = c;
+        Ok(())
+    })
+    .unwrap();
+    core.save_scene(None).unwrap();
+    core.close_prefab(false).unwrap();
+}
+
+/// The point light's range in the first child of `root` that has one.
+fn light_range(core: &EditorCore, root: EntityId) -> f32 {
+    core.world
+        .descendants(root)
+        .into_iter()
+        .find_map(|c| core.world.get::<PointLight>(c).map(|l| l.range))
+        .unwrap()
+}
+
+#[test]
+fn variants_follow_their_base_and_keep_their_own_changes() {
+    let (dir, mut core) = project();
+    let (_cube, base) = lamp(&mut core);
+    // From the Assets panel: a variant file whose root is an instance of
+    // the base, one undo step that removes the file again.
+    let undo = core.history.undo_len();
+    let variant = core
+        .create_prefab_variant(&base, Some("prefabs/lamp_red.prefab.ron"))
+        .unwrap();
+    assert_eq!(core.history.undo_len(), undo + 1);
+    assert_eq!(
+        core.prefab_base(&variant).unwrap().as_deref(),
+        Some(base.as_str())
+    );
+    assert_eq!(core.prefab_base(&base).unwrap(), None);
+    assert!(
+        core.create_prefab_variant(&base, Some(&variant)).is_err(),
+        "exists"
+    );
+    assert!(core.create_prefab_variant(&base, Some(&base)).is_err());
+    assert!(
+        core.create_prefab_variant("prefabs/none.prefab.ron", Some("prefabs/x.prefab.ron"))
+            .is_err()
+    );
+    // Without a path (the Assets context menu) it goes next to the base,
+    // numbered once the name is taken.
+    let stem = base.strip_suffix(".prefab.ron").unwrap();
+    let a = core.create_prefab_variant(&base, None).unwrap();
+    assert_eq!(a, format!("{stem}_variant.prefab.ron"));
+    let b = core.create_prefab_variant(&base, None).unwrap();
+    assert_ne!(a, b);
+    assert!(b.ends_with(".prefab.ron") && b.starts_with(stem), "{b}");
+    assert_eq!(
+        core.prefab_base(&b).unwrap().as_deref(),
+        Some(base.as_str())
+    );
+    // The variant's own change: red.
+    recolor_prefab(&mut core, &variant, Vec4::new(1.0, 0.0, 0.0, 1.0));
+    let v = core.instantiate_prefab(&variant, None, None).unwrap();
+    assert_eq!(core.world.name(v), "Cube Variant");
+    assert_eq!(color(&core, v), Vec4::new(1.0, 0.0, 0.0, 1.0));
+    // An edit of the base (the light's range) reaches the variant's
+    // instances; the variant's colour stays its own.
+    let root = core.open_prefab(&base).unwrap();
+    let light = core.world.children(root)[0];
+    core.edit("Range", |w, _| {
+        w.get_mut::<PointLight>(light).unwrap().range = 42.0;
+        Ok(())
+    })
+    .unwrap();
+    core.save_scene(None).unwrap();
+    core.close_prefab(false).unwrap();
+    assert_eq!(light_range(&core, v), 42.0);
+    assert_eq!(color(&core, v), Vec4::new(1.0, 0.0, 0.0, 1.0));
+    // So does a base colour change where the variant did not change it:
+    // a second variant without overrides follows it.
+    let plain = core
+        .create_prefab_variant(&base, Some("prefabs/lamp_plain.prefab.ron"))
+        .unwrap();
+    let p = core.instantiate_prefab(&plain, None, None).unwrap();
+    recolor_prefab(&mut core, &base, Vec4::new(0.0, 0.0, 1.0, 1.0));
+    assert_eq!(color(&core, p), Vec4::new(0.0, 0.0, 1.0, 1.0));
+    assert_eq!(color(&core, v), Vec4::new(1.0, 0.0, 0.0, 1.0));
+    // Reopening the project keeps it all (the files are the truth).
+    core.save_scene(None).unwrap();
+    let mut reopened = EditorCore::open(dir.path(), true).unwrap();
+    let v2 = reopened.instantiate_prefab(&variant, None, None).unwrap();
+    assert_eq!(color(&reopened, v2), Vec4::new(1.0, 0.0, 0.0, 1.0));
+    assert_eq!(light_range(&reopened, v2), 42.0);
+}
+
+#[test]
+fn a_variant_made_from_an_instance_keeps_its_overrides_and_links_it() {
+    let (_dir, mut core) = project();
+    let (_cube, base) = lamp(&mut core);
+    let inst = core.instantiate_prefab(&base, None, None).unwrap();
+    core.edit("Green", |w, _| {
+        w.get_mut::<MeshRenderer>(inst).unwrap().material.base_color =
+            Vec4::new(0.0, 1.0, 0.0, 1.0);
+        Ok(())
+    })
+    .unwrap();
+    // The prefab instance header's "Create Variant".
+    let variant = core
+        .create_prefab(inst, "prefabs/lamp_green.prefab.ron")
+        .unwrap();
+    assert_eq!(
+        core.prefab_base(&variant).unwrap().as_deref(),
+        Some(base.as_str())
+    );
+    assert_eq!(
+        instance(&core, inst).path,
+        variant,
+        "the instance now uses the variant"
+    );
+    assert_eq!(color(&core, inst), Vec4::new(0.0, 1.0, 0.0, 1.0));
+    let root = core.open_prefab(&base).unwrap();
+    let light = core.world.children(root)[0];
+    core.edit("Range", |w, _| {
+        w.get_mut::<PointLight>(light).unwrap().range = 7.5;
+        Ok(())
+    })
+    .unwrap();
+    core.save_scene(None).unwrap();
+    core.close_prefab(false).unwrap();
+    assert_eq!(light_range(&core, inst), 7.5);
+    assert_eq!(color(&core, inst), Vec4::new(0.0, 1.0, 0.0, 1.0));
+}
+
+#[test]
+fn variants_of_prefabs_with_nested_prefabs_follow_the_nested_prefab() {
+    let (_dir, mut core) = project();
+    let (cube, lamp_path) = lamp(&mut core);
+    let street = core.create_entity("Street", None, None).unwrap();
+    core.set_parent(cube, Some(street)).unwrap();
+    let street_path = core
+        .create_prefab(street, "prefabs/street.prefab.ron")
+        .unwrap();
+    let variant = core
+        .create_prefab_variant(&street_path, Some("prefabs/street_night.prefab.ron"))
+        .unwrap();
+    let v = core.instantiate_prefab(&variant, None, None).unwrap();
+    // An edit of the innermost prefab (the lamp) reaches the variant.
+    let root = core.open_prefab(&lamp_path).unwrap();
+    let light = core.world.children(root)[0];
+    core.edit("Range", |w, _| {
+        w.get_mut::<PointLight>(light).unwrap().range = 13.0;
+        Ok(())
+    })
+    .unwrap();
+    core.save_scene(None).unwrap();
+    core.close_prefab(false).unwrap();
+    assert_eq!(light_range(&core, v), 13.0);
+    // And a variant of the variant follows both.
+    let deeper = core
+        .create_prefab_variant(&variant, Some("prefabs/street_night_rain.prefab.ron"))
+        .unwrap();
+    let d = core.instantiate_prefab(&deeper, None, None).unwrap();
+    assert_eq!(light_range(&core, d), 13.0);
+    assert_eq!(
+        core.prefab_base(&deeper).unwrap().as_deref(),
+        Some(variant.as_str())
+    );
+}
