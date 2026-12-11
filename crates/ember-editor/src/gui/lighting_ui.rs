@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use egui::{RichText, Ui};
-use ember_runtime::core::glam::{Vec3, Vec4};
+use ember_runtime::core::glam::{Mat4, Vec3, Vec4};
 use ember_runtime::core::lighting::{
     AreaLight, AreaLightShape, BAKE_RESOLUTION_RANGE, GiUpdate, IrradianceVolume, MAX_BAKE_BOUNCES,
     MAX_PROBES_PER_AXIS,
@@ -185,8 +185,8 @@ pub const IRRADIANCE_HELPER_COLOR: Vec4 = Vec4::new(1.0, 0.85, 0.35, 0.9);
 pub const AREA_LIGHT_HELPER_COLOR: Vec4 = Vec4::new(1.0, 0.95, 0.6, 0.95);
 
 /// Wire boxes the scene view draws around a selected irradiance volume (its box, and
-/// dashed outside it the band over which its light fades out) or area light (its flat
-/// panel, with a short stub towards the side it lights), in the entity's local space.
+/// dashed outside it the band over which its light fades out), in the entity's local
+/// space. Area lights draw [`area_light_segments`].
 /// `scale` is the entity's world scale, which turns the world-unit blend distance into
 /// local units.
 pub fn helper_boxes(world: &World, id: EntityId, scale: Vec3) -> Vec<HelperBox> {
@@ -224,16 +224,67 @@ pub fn helper_boxes(world: &World, id: EntityId, scale: Vec3) -> Vec<HelperBox> 
             });
         }
     }
-    if let Some(l) = world.get::<AreaLight>(id).map(|l| l.sanitized()) {
-        let half = Vec3::new(l.width * 0.5, l.height * 0.5, 0.0);
-        out.push(solid(-half, half, AREA_LIGHT_HELPER_COLOR));
-        // A thin box in front of the panel shows which way it emits.
-        let depth = 0.1 * l.width.min(l.height).max(0.05);
-        out.push(solid(
-            Vec3::new(-0.02, -0.02, -depth),
-            Vec3::new(0.02, 0.02, 0.0),
-            AREA_LIGHT_HELPER_COLOR,
-        ));
+    out
+}
+
+/// The lines the scene view draws for a selected area light whose entity has the world
+/// matrix `m`: its outline (rectangle or ellipse) and arrows showing which way it
+/// shines (both ways when two-sided), from its centre and from the ends of the panel,
+/// so the direction reads from any angle. Arrows are at least half a metre long and
+/// grow with the panel, up to its range.
+pub fn area_light_segments(m: Mat4, light: &AreaLight) -> Vec<(Vec3, Vec3)> {
+    let l = light.sanitized();
+    let mut out = Vec::new();
+    let (hw, hh) = (l.width * 0.5, l.height * 0.5);
+    let outline: Vec<Vec3> = match l.shape {
+        AreaLightShape::Rectangle => vec![
+            Vec3::new(-hw, -hh, 0.0),
+            Vec3::new(hw, -hh, 0.0),
+            Vec3::new(hw, hh, 0.0),
+            Vec3::new(-hw, hh, 0.0),
+        ],
+        AreaLightShape::Disc => (0..32)
+            .map(|i| {
+                let a = i as f32 / 32.0 * std::f32::consts::TAU;
+                Vec3::new(a.cos() * hw, a.sin() * hh, 0.0)
+            })
+            .collect(),
+    };
+    for (i, p) in outline.iter().enumerate() {
+        let q = outline[(i + 1) % outline.len()];
+        out.push((m.transform_point3(*p), m.transform_point3(q)));
+    }
+    let Some(dir) = m.transform_vector3(Vec3::NEG_Z).try_normalize() else {
+        return out;
+    };
+    let size = m
+        .transform_vector3(Vec3::new(l.width, 0.0, 0.0))
+        .length()
+        .max(m.transform_vector3(Vec3::new(0.0, l.height, 0.0)).length());
+    let len = (size * 0.6).clamp(0.5, 3.0).min(l.range.max(0.1));
+    // Where the arrows start: the centre, and the ends of the panel's long side.
+    let along = if l.width >= l.height {
+        Vec3::new(hw * 0.8, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, hh * 0.8, 0.0)
+    };
+    let starts = [Vec3::ZERO, along, -along];
+    let sides: &[f32] = if l.two_sided { &[1.0, -1.0] } else { &[1.0] };
+    for &side in sides {
+        let d = dir * side;
+        for (k, s) in starts.iter().enumerate() {
+            let a = m.transform_point3(*s);
+            let tip = a + d * if k == 0 { len } else { len * 0.5 };
+            out.push((a, tip));
+            if k == 0 {
+                // An arrowhead on the centre arrow.
+                let (u, v) = d.any_orthonormal_pair();
+                let back = tip - d * (len * 0.2);
+                for w in [u, -u, v, -v] {
+                    out.push((back + w * (len * 0.08), tip));
+                }
+            }
+        }
     }
     out
 }
@@ -541,6 +592,7 @@ pub fn area_light_ui(u: &mut Ui, id: EntityId, json: &mut Json, ctx: &mut FieldC
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ember_runtime::core::glam::Quat;
 
     #[test]
     fn components_have_inspector_info() {
@@ -662,11 +714,57 @@ mod tests {
 
         let panel = world.spawn_named("Panel");
         world.insert(panel, AreaLight::default()).unwrap();
-        let boxes = helper_boxes(&world, panel, Vec3::ONE);
-        assert_eq!(boxes[0].max, Vec3::new(1.0, 0.5, 0.0));
-        assert!(boxes[1].min.z < 0.0, "the stub points to -Z");
+        assert!(helper_boxes(&world, panel, Vec3::ONE).is_empty());
         let plain = world.spawn_named("Plain");
         assert!(helper_boxes(&world, plain, Vec3::ONE).is_empty());
+    }
+
+    #[test]
+    fn area_lights_draw_their_shape_and_the_way_they_shine() {
+        // A 2 x 1 panel 3 m up, turned to shine straight down.
+        let m = Mat4::from_rotation_translation(
+            Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::NEG_Y),
+            Vec3::new(0.0, 3.0, 0.0),
+        );
+        let light = AreaLight::default();
+        let segs = area_light_segments(m, &light);
+        // Four outline edges, all at the light's height.
+        for (a, b) in &segs[..4] {
+            assert!((a.y - 3.0).abs() < 1e-4 && (b.y - 3.0).abs() < 1e-4);
+        }
+        // Every other line points down, away from the panel.
+        let arrows = &segs[4..];
+        assert!(!arrows.is_empty());
+        assert!(arrows.iter().all(|(a, b)| b.y < a.y), "{arrows:?}");
+        let lowest = arrows
+            .iter()
+            .map(|(_, b)| b.y)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            lowest < 2.5,
+            "the centre arrow is at least half a metre long"
+        );
+
+        // Two-sided lights point both ways; discs draw a round outline.
+        let both = area_light_segments(
+            m,
+            &AreaLight {
+                two_sided: true,
+                shape: AreaLightShape::Disc,
+                ..AreaLight::default()
+            },
+        );
+        assert!(both.iter().any(|(a, b)| b.y > a.y + 0.1));
+        assert!(both.iter().any(|(a, b)| b.y < a.y - 0.1));
+        let outline: Vec<_> = both
+            .iter()
+            .filter(|(a, b)| (a.y - 3.0).abs() < 1e-4 && (b.y - 3.0).abs() < 1e-4)
+            .collect();
+        assert!(outline.len() >= 32, "an ellipse, not a box");
+
+        // A degenerate matrix still draws an outline and nothing non-finite.
+        let flat = area_light_segments(Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)), &light);
+        assert!(flat.iter().all(|(a, b)| a.is_finite() && b.is_finite()));
     }
 
     #[test]

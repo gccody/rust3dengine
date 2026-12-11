@@ -17,6 +17,7 @@ use egui::{
 };
 use ember_runtime::core::glam::{Affine3A, Mat4, Quat, Vec2, Vec3, Vec4};
 use ember_runtime::core::input::{Key, MouseButton};
+use ember_runtime::core::lighting::AreaLight;
 use ember_runtime::core::{
     AudioSource, Camera, Collider, ColliderShape, DirectionalLight, EntityId, MeshCollider,
     PointLight, SpotLight, Transform, World,
@@ -228,6 +229,8 @@ fn icon_entities(world: &World) -> Vec<(EntityId, &'static str, Color32)> {
             (icons::LIGHTBULB, Color32::from_rgb(0xf0, 0xcf, 0x6a))
         } else if world.has::<SpotLight>(id) {
             (icons::FLASHLIGHT, Color32::from_rgb(0xf0, 0xcf, 0x6a))
+        } else if world.has::<AreaLight>(id) {
+            (icons::SQUARE, Color32::from_rgb(0xf0, 0xcf, 0x6a))
         } else if world.has::<AudioSource>(id) {
             (icons::SPEAKER_HIGH, Color32::from_rgb(0xc9, 0x9c, 0xe8))
         } else {
@@ -1856,6 +1859,12 @@ pub fn overlay_lines(
         if let Some(sl) = world.get::<SpotLight>(id).map(|s| *s) {
             spot_lines(&mut lines, pos, fwd, &sl);
         }
+        if let Some(al) = world.get::<AreaLight>(id).map(|a| *a) {
+            let c = super::lighting_ui::AREA_LIGHT_HELPER_COLOR;
+            for (a, b) in super::lighting_ui::area_light_segments(m, &al) {
+                lines.push(line(a, b, c));
+            }
+        }
         if let Some(cam) = world.get::<Camera>(id).map(|c| *c) {
             let rot = g.to_transform().rotation;
             frustum_lines(
@@ -2244,9 +2253,11 @@ mod tests {
         w.insert(c, Camera::default()).unwrap();
         let l = w.spawn_named("sun");
         w.insert(l, DirectionalLight::default()).unwrap();
+        let a = w.spawn_named("panel");
+        w.insert(a, AreaLight::default()).unwrap();
         let e = w.spawn_named("empty");
         let ids: Vec<EntityId> = icon_entities(&w).into_iter().map(|(i, _, _)| i).collect();
-        assert_eq!(ids, vec![c, l]);
+        assert_eq!(ids, vec![c, l, a]);
         assert!(!ids.contains(&e));
     }
 

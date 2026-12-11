@@ -104,10 +104,12 @@ pub fn effective_gizmo_space(
     }
 }
 
-/// Whether an entity is a light whose rotation aims it (directional or
-/// spot).
+/// Whether an entity is a light whose rotation aims it (directional, spot
+/// or area).
 pub fn is_aimed_light(world: &World, id: EntityId) -> bool {
-    world.has::<DirectionalLight>(id) || world.has::<SpotLight>(id)
+    world.has::<DirectionalLight>(id)
+        || world.has::<SpotLight>(id)
+        || world.has::<ember_runtime::core::lighting::AreaLight>(id)
 }
 
 /// The Elevation / Azimuth rows editing a light's transform. `local` is the
@@ -365,11 +367,15 @@ pub fn spot_ui(
 }
 
 /// The hierarchy icon of the light types without one of their own there
-/// (spot lights).
+/// (spot and area lights).
 pub fn entity_icon(world: &World, id: EntityId) -> Option<(&'static str, egui::Color32)> {
-    world
-        .has::<SpotLight>(id)
-        .then_some((icons::FLASHLIGHT, light_icon_color()))
+    if world.has::<SpotLight>(id) {
+        Some((icons::FLASHLIGHT, light_icon_color()))
+    } else if world.has::<ember_runtime::core::lighting::AreaLight>(id) {
+        Some((icons::SQUARE, light_icon_color()))
+    } else {
+        None
+    }
 }
 
 /// The hierarchy colour of light icons.
@@ -473,6 +479,11 @@ mod tests {
             );
         }
         assert!(entity_icon(&w, spot).is_some() && entity_icon(&w, sun).is_none());
+        let panel = w.spawn_named("panel");
+        w.insert(panel, ember_runtime::core::lighting::AreaLight::default())
+            .unwrap();
+        assert!(is_aimed_light(&w, panel));
+        assert_eq!(entity_icon(&w, panel).map(|(i, _)| i), Some(icons::SQUARE));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use ember_runtime::core::{
 };
 
 use ember_runtime::core::assets::AssetSource;
+use ember_runtime::core::lighting::{AreaLight, AreaLightShape};
 
 use super::icons;
 use super::modal_transform::{self, ModalKind};
@@ -1788,6 +1789,9 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
             ("Directional Light", icons::SUN),
             ("Point Light", icons::LIGHTBULB),
             ("Spot Light", icons::FLASHLIGHT),
+            ("Area Light", icons::SQUARE),
+            ("Disc Light", icons::CIRCLE),
+            ("Light Strip", icons::MINUS),
         ],
     ),
     (
@@ -1989,6 +1993,8 @@ pub fn create_preset_nested(
         ground + up * 2.0
     } else if matches!(preset, "Spot Light") {
         ground + up * 3.0
+    } else if area_light_preset(preset).is_some() {
+        ground + up * 2.5
     } else {
         ground + up * lift
     };
@@ -2017,9 +2023,9 @@ pub fn create_preset_nested(
             t = Transform::from_translation(pos)
                 .looking_at(ground + Vec3::new(-0.4, 0.0, -0.6), Vec3::Y);
         }
-        if preset == "Spot Light" || preset == "Decal" {
+        if preset == "Spot Light" || preset == "Decal" || area_light_preset(preset).is_some() {
             // Shining back onto the spot it was placed at (straight down on
-            // a floor); spot lights and decals project along their -Z.
+            // a floor); spot and area lights and decals project along their -Z.
             t.rotation = Quat::from_rotation_arc(Vec3::NEG_Z, -up);
         }
         w.insert(id, t)
@@ -2094,6 +2100,11 @@ pub fn create_preset_nested(
             "Directional Light" => {
                 let _ = w.insert(id, DirectionalLight::default());
             }
+            p if area_light_preset(p).is_some() => {
+                if let Some(light) = area_light_preset(p) {
+                    let _ = w.insert(id, light);
+                }
+            }
             "Camera" => {
                 let primary = !w.ecs().query::<&Camera>().iter().any(|c| c.primary);
                 let _ = w.insert(
@@ -2132,6 +2143,23 @@ pub fn create_preset_nested(
     core.selection.set(Some(id));
     super::hierarchy::reveal(core.active_world(), ui, id);
     Some(id)
+}
+
+/// The area light a Create-menu preset makes: a 2 × 1 m panel, a 1 m disc or a
+/// 2 m strip (a thin panel, like a fluorescent tube or an LED strip).
+pub fn area_light_preset(preset: &str) -> Option<AreaLight> {
+    let (shape, width, height) = match preset {
+        "Area Light" => (AreaLightShape::Rectangle, 2.0, 1.0),
+        "Disc Light" => (AreaLightShape::Disc, 1.0, 1.0),
+        "Light Strip" => (AreaLightShape::Rectangle, 2.0, 0.05),
+        _ => return None,
+    };
+    Some(AreaLight {
+        shape,
+        width,
+        height,
+        ..AreaLight::default()
+    })
 }
 
 /// Creates a ready-made particle effect at `at`: sparkles float at chest height, fire,
@@ -3322,6 +3350,25 @@ mod tests {
                 assert!(t.is_finite());
             }
         }
+        // Area lights hang above the spot and shine down onto it.
+        for (name, shape, width, height) in [
+            ("Area Light", AreaLightShape::Rectangle, 2.0, 1.0),
+            ("Disc Light", AreaLightShape::Disc, 1.0, 1.0),
+            ("Light Strip", AreaLightShape::Rectangle, 2.0, 0.05),
+        ] {
+            create_preset(&mut core, &mut ui, name, None);
+            let id = core.selection.primary().unwrap();
+            let l = *core.world.get::<AreaLight>(id).unwrap();
+            assert_eq!(
+                (l.shape, l.width, l.height),
+                (shape, width, height),
+                "{name}"
+            );
+            let t = *core.world.get::<Transform>(id).unwrap();
+            assert!((t.rotation * Vec3::NEG_Z).abs_diff_eq(Vec3::NEG_Y, 1e-5));
+            assert!(t.translation.y > 2.0, "{name} is above the ground");
+        }
+        assert!(area_light_preset("Spot Light").is_none());
         // A decal projects down onto the ground it was placed on.
         create_preset(&mut core, &mut ui, "Decal", None);
         let id = core.selection.primary().unwrap();

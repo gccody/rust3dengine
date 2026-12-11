@@ -1053,6 +1053,10 @@ The module docs of `lighting.rs` explain the choices; in short:
   light's; `range` is measured from the nearest point of the shape, so a long strip lights
   its whole length. At most 16 area lights shade a frame (`MAX_AREA_LIGHTS`, those whose
   reach, range plus half diagonal, comes closest to the camera).
+  In the editor, **Create → Light** makes a 2 × 1 m **Area Light**, a 1 m **Disc
+  Light** or a 2 m × 5 cm **Light Strip**, hanging 2.5 m above the spot and shining
+  down onto it; a selected area light shows its outline and arrows the way it shines
+  (both ways when two-sided).
 
   **Area light shadows.** A light with `cast_shadows` joins the local shadow budget (ranked
   like point and spot lights, by its colour × intensity and its reach) and takes one
