@@ -268,6 +268,17 @@ pub fn fit_decimals(ui: &Ui, v: f32, wanted: usize, width: f32) -> usize {
     d
 }
 
+/// `x` with `decimals` decimals, never "-0.00": a value that rounds to
+/// zero shows without a sign (a wall rotated back by float noise is at 0,
+/// not at minus 0; Unity and Godot show 0 too).
+pub fn fixed(x: f64, decimals: usize) -> String {
+    let text = format!("{x:.decimals$}");
+    match text.strip_prefix('-') {
+        Some(rest) if rest.chars().all(|c| c == '0' || c == '.') => rest.to_string(),
+        _ => text,
+    }
+}
+
 /// A float drag value with consistent formatting. The range limits what the user enters;
 /// a stored value outside it is shown as it is and never rewritten just by being displayed
 /// (egui would clamp it and report a change, saving an edit nobody made).
@@ -286,6 +297,7 @@ pub fn drag_f32(
             .range(range)
             .clamp_existing_to_range(false)
             .fixed_decimals(d)
+            .custom_formatter(move |x, _| fixed(x, d))
             .update_while_editing(false)
             .custom_parser(parse_finite),
         (mixed != 0).then_some(mixed),
@@ -512,14 +524,14 @@ fn narrow_drag_value(ui: &mut Ui, v: &mut f32, speed: f64, width: f32, mixed: Op
             DragValue::new(v)
                 .speed(speed)
                 .fixed_decimals(full)
-                .custom_formatter(move |x, _| format!("{x:.shown$}"))
+                .custom_formatter(move |x, _| fixed(x, shown))
                 .custom_parser(parse_finite)
                 .update_while_editing(false),
             mixed,
         );
         let text = match mixed {
             Some(_) => super::mixed::DASH.to_string(),
-            None => format!("{:.full$}", *v),
+            None => fixed(f64::from(*v), full),
         };
         select_all_after_click(u, id, focused, &r, text.chars().count());
         r
@@ -1212,6 +1224,17 @@ mod tests {
             (v - 98765.43).abs() < 1e-2,
             "the value kept its decimals: {v}"
         );
+    }
+
+    #[test]
+    fn numbers_that_round_to_zero_have_no_sign() {
+        assert_eq!(fixed(-0.0001, 2), "0.00");
+        assert_eq!(fixed(-0.0, 3), "0.000");
+        assert_eq!(fixed(-0.004, 2), "0.00");
+        assert_eq!(fixed(-0.005_1, 2), "-0.01");
+        assert_eq!(fixed(-3.0, 0), "-3");
+        assert_eq!(fixed(-0.4, 0), "0");
+        assert_eq!(fixed(1.25, 1), "1.2");
     }
 
     #[test]

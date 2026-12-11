@@ -66,6 +66,35 @@ fn a_click_selects_the_whole_number_so_typing_replaces_it() {
 }
 
 #[test]
+fn float_noise_below_zero_shows_as_zero() {
+    let mut h = Harness::with_screen(LAPTOP);
+    let id = h
+        .core
+        .create_entity(
+            "Wall",
+            None,
+            Some(Transform::from_translation(Vec3::new(1.0, -0.000_01, -0.0))),
+        )
+        .unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    let negative_zero: Vec<_> = h
+        .texts()
+        .iter()
+        .filter(|(t, r)| inspector.contains(r.center()) && t.starts_with("-0.0"))
+        .collect();
+    assert!(negative_zero.is_empty(), "{negative_zero:?}");
+    assert!(
+        h.texts()
+            .iter()
+            .any(|(t, r)| inspector.contains(r.center()) && t.starts_with("0.0")),
+        "the zero shows"
+    );
+}
+
+#[test]
 fn a_zero_scale_warns() {
     let mut h = Harness::new();
     let id = h.core.create_entity("Flat", None, None).unwrap();

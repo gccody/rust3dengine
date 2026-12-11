@@ -2711,7 +2711,11 @@ pub fn create_preset_nested(
     }
     if let Some(piece) = crate::core::GameplayPreset::from_name(preset) {
         let (_, script) = piece.template();
-        let r = core.create_gameplay(piece, at.ground, parent);
+        let nest = nest.unwrap_or(Nest {
+            parent,
+            index: None,
+        });
+        let r = core.create_gameplay_in(piece, at.ground, nest);
         let id = ui.report(r, |_| {
             format!(
                 "Created {} with {script} attached — tune it in the Inspector",
