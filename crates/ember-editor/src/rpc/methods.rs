@@ -624,8 +624,38 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "profiler.start",
-        params: "frames?: int (100000)",
-        doc: "Start a frame profile (CPU scopes of simulation, scripts, physics, scene extraction and renderer, GPU pass times, draw counts) of at most `frames` frames; replaces one already running. Frames end with each editor tick and each stepped frame.",
+        params: "frames?: int (100000), deep?: bool (false)",
+        doc: "Start a frame profile (CPU scopes of simulation, scripts per hook as `path::hook`, physics, scene extraction and renderer, GPU pass times, counters) of at most `frames` frames; replaces one already running. `deep` also times every Spark function call (scripts run slower meanwhile). Frames end with each editor tick and each stepped frame.",
+    },
+    MethodDoc {
+        name: "profiler.record",
+        params: "on?: bool (true), deep?: bool (false)",
+        doc: "Start (or with on=false stop) recording like the Profiler window's Record button: a capture that keeps the latest 600 frames until stopped, inspected with profiler.frames / profiler.frame / profiler.hotspots and saved with profiler.export. Returns profiler.status.",
+    },
+    MethodDoc {
+        name: "profiler.status",
+        params: "",
+        doc: "The profiler's state: {recording, deep, frames (kept for inspection), first, last (frame numbers, null when none)}.",
+    },
+    MethodDoc {
+        name: "profiler.frames",
+        params: "last?: int (120)",
+        doc: "The latest kept frames, oldest first: [{index, frame_ms, categories: {scripts, physics, animation, render, simulation} (ms, each scope's self time counted once), other_ms, gpu_ms, counters: {name: value}}].",
+    },
+    MethodDoc {
+        name: "profiler.frame",
+        params: "index?: int (the latest)",
+        doc: "One kept frame as a call tree: {index, frame_ms, gpu: [{name, ms}], counters, tree: [{name, calls, total_ms, self_ms, children}]} (same-named calls under one parent merged, costliest first; one root per thread when several recorded).",
+    },
+    MethodDoc {
+        name: "profiler.hotspots",
+        params: "frames?: int (all kept), limit?: int (30)",
+        doc: "Scopes ranked by self time over the latest `frames` kept frames: [{name, self_ms, total_ms, calls (per frame averages), frames}].",
+    },
+    MethodDoc {
+        name: "profiler.export",
+        params: "path?: string (.ember/profile.json)",
+        doc: "Write the kept frames as a Chrome trace (open in ui.perfetto.dev) and its summary table (.txt) without stopping. Returns {frames, trace, summary_path}. Relative paths stay inside the project.",
     },
     MethodDoc {
         name: "profiler.stop",
@@ -822,6 +852,31 @@ fn req_str<'a>(params: &'a Value, name: &str) -> Result<&'a str, RpcError> {
     param(params, name)
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::invalid_params(format!("missing string parameter `{name}`")))
+}
+
+/// `profiler.status`: what the Profiler window shows in its toolbar.
+fn profiler_status(core: &EditorCore) -> Value {
+    let frames = core.profiler.frames();
+    json!({
+        "recording": core.profiler.is_recording(),
+        "deep": core.profiler.is_deep(),
+        "frames": frames.len(),
+        "first": frames.front().map(|f| f.index),
+        "last": frames.back().map(|f| f.index),
+    })
+}
+
+/// The trace file of `profiler.stop` / `profiler.export`: `path` (inside
+/// the project unless absolute) or `.ember/profile.json`.
+fn profile_path(core: &EditorCore, p: &Value) -> Result<PathBuf, RpcError> {
+    Ok(match opt_str(p, "path")? {
+        Some(path) if std::path::Path::new(path).is_absolute() => PathBuf::from(path),
+        Some(path) => core
+            .assets
+            .full_path(path)
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?,
+        None => core.project_dir.join(".ember").join("profile.json"),
+    })
 }
 
 fn opt_str<'a>(params: &'a Value, name: &str) -> Result<Option<&'a str>, RpcError> {
@@ -2162,22 +2217,112 @@ pub fn dispatch(
             let frames = param(p, "frames")
                 .and_then(Value::as_u64)
                 .unwrap_or(ember_runtime::core::profiler::MAX_FRAMES as u64);
+            let deep = opt_bool(p, "deep")?.unwrap_or(false);
+            ember_runtime::core::profiler::set_deep(deep);
             ember_runtime::core::profiler::start(frames.min(usize::MAX as u64) as usize);
-            Ok(json!({"started": true}))
+            Ok(json!({"started": true, "deep": deep}))
+        }
+        "profiler.record" => {
+            let on = opt_bool(p, "on")?.unwrap_or(true);
+            let deep = opt_bool(p, "deep")?.unwrap_or(false);
+            if on {
+                core.profiler.start(deep);
+            } else {
+                core.profiler.stop();
+            }
+            Ok(profiler_status(core))
+        }
+        "profiler.status" => Ok(profiler_status(core)),
+        "profiler.frames" => {
+            let last = param(p, "last").and_then(Value::as_u64).unwrap_or(120);
+            let frames = core.profiler.frames();
+            let skip = frames
+                .len()
+                .saturating_sub(usize::try_from(last).unwrap_or(usize::MAX));
+            let rows: Vec<Value> = frames
+                .iter()
+                .skip(skip)
+                .map(|f| {
+                    let b = crate::core::profiling::breakdown(f);
+                    let categories: Map<String, Value> = b
+                        .categories
+                        .iter()
+                        .map(|(c, ms)| {
+                            (json!(c).as_str().unwrap_or_default().to_string(), json!(ms))
+                        })
+                        .collect();
+                    let counters: Map<String, Value> = f
+                        .counters
+                        .iter()
+                        .map(|(n, v)| ((*n).to_string(), json!(v)))
+                        .collect();
+                    json!({
+                        "index": b.index,
+                        "frame_ms": b.frame_ms,
+                        "categories": categories,
+                        "other_ms": b.other_ms,
+                        "gpu_ms": b.gpu_ms,
+                        "counters": counters,
+                    })
+                })
+                .collect();
+            Ok(json!(rows))
+        }
+        "profiler.frame" => {
+            let frames = core.profiler.frames();
+            let frame = match param(p, "index").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let index = v.as_u64().ok_or_else(|| {
+                        RpcError::invalid_params("`index` must be a frame number")
+                    })?;
+                    core.profiler.frame(index).ok_or_else(|| {
+                        RpcError::app(format!("frame {index} is not kept (see profiler.status)"))
+                    })?
+                }
+                None => frames
+                    .back()
+                    .ok_or_else(|| RpcError::app("no frames recorded (profiler.record)"))?,
+            };
+            Ok(json!({
+                "index": frame.index,
+                "frame_ms": frame.dur_us / 1000.0,
+                "gpu": frame.gpu.iter().map(|(n, ms)| json!({"name": n, "ms": ms})).collect::<Vec<_>>(),
+                "counters": frame.counters.iter().map(|(n, v)| ((*n).to_string(), json!(v))).collect::<Map<_, _>>(),
+                "tree": crate::core::profiling::frame_tree(frame),
+            }))
+        }
+        "profiler.hotspots" => {
+            let frames = core.profiler.frames();
+            let n = param(p, "frames")
+                .and_then(Value::as_u64)
+                .map_or(frames.len(), |n| usize::try_from(n).unwrap_or(usize::MAX));
+            let limit = param(p, "limit")
+                .and_then(Value::as_u64)
+                .map_or(30, |n| usize::try_from(n).unwrap_or(usize::MAX));
+            let skip = frames.len().saturating_sub(n);
+            Ok(json!(crate::core::profiling::hot_spots(
+                frames.iter().skip(skip),
+                limit
+            )))
+        }
+        "profiler.export" => {
+            core.profiler.update();
+            let path = profile_path(core, p)?;
+            let out = core.profiler.export(&path).map_err(RpcError::app)?;
+            Ok(json!({
+                "frames": core.profiler.frames().len(),
+                "trace": out.trace.display().to_string(),
+                "summary_path": out.summary.display().to_string(),
+            }))
         }
         "profiler.stop" => {
+            core.profiler.update();
+            ember_runtime::core::profiler::set_deep(false);
             let mut capture = ember_runtime::core::profiler::stop()
                 .ok_or_else(|| RpcError::app("no profile is running (profiler.start)"))?;
             let skip = param(p, "skip").and_then(Value::as_u64).unwrap_or(0);
             capture.skip_frames(skip.min(usize::MAX as u64) as usize);
-            let path = match opt_str(p, "path")? {
-                Some(path) if std::path::Path::new(path).is_absolute() => PathBuf::from(path),
-                Some(path) => core
-                    .assets
-                    .full_path(path)
-                    .map_err(|e| RpcError::invalid_params(e.to_string()))?,
-                None => core.project_dir.join(".ember").join("profile.json"),
-            };
+            let path = profile_path(core, p)?;
             let out = ember_runtime::profiling::write_capture(&capture, &path)
                 .map_err(|e| RpcError::app(e.to_string()))?;
             Ok(json!({

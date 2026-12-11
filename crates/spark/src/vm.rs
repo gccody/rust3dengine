@@ -8,6 +8,10 @@
 //! overflow.
 
 mod fast;
+mod profile;
+
+use profile::CallProfile;
+pub use profile::{CallRecord, MAX_RECORDS as MAX_CALL_RECORDS};
 
 use crate::builtins::{self, Builtin, MAX_STRING_LEN, TYPE_FAULT};
 use crate::bytecode::{Function, HostImport, Instr, Module, Reg};
@@ -450,6 +454,8 @@ pub struct Vm {
     /// `max_call_depth` (native and interpreter frames of a nested run's
     /// callers; 0 for top-level calls).
     depth_base: usize,
+    /// Per-function call timing, while on (see [`Vm::set_call_profiling`]).
+    profile: Option<Box<CallProfile>>,
 }
 
 impl fmt::Debug for Vm {
@@ -462,6 +468,7 @@ impl fmt::Debug for Vm {
             .field("pending_messages", &self.outbox.len())
             .field("debugger", &self.debugger)
             .field("paused", &self.suspended.is_some())
+            .field("call_profiling", &self.profile.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -496,7 +503,44 @@ impl Vm {
             suspended: None,
             nested: false,
             depth_base: 0,
+            profile: None,
         }
+    }
+
+    /// Switches per-function call timing on or off (see [`CallRecord`]).
+    /// While on, calls run in the interpreter copy that records every
+    /// function entry and exit, without the fast loop and the native-code
+    /// tier: profiled scripts run slower, and the times compare functions
+    /// with each other. Switching off drops records not yet taken.
+    pub fn set_call_profiling(&mut self, on: bool) {
+        match (on, self.profile.is_some()) {
+            (true, false) => self.profile = Some(Box::default()),
+            (false, true) => self.profile = None,
+            _ => {}
+        }
+    }
+
+    /// Is per-function call timing on?
+    #[must_use]
+    pub fn is_call_profiling(&self) -> bool {
+        self.profile.is_some()
+    }
+
+    /// The calls that finished since the last take, callees before their
+    /// callers (empty while call timing is off). Calls still running are
+    /// closed now; take after each top-level call.
+    pub fn take_call_records(&mut self) -> Vec<CallRecord> {
+        self.profile
+            .as_deref_mut()
+            .map(CallProfile::take_records)
+            .unwrap_or_default()
+    }
+
+    /// Calls not recorded because more than [`MAX_CALL_RECORDS`] finished
+    /// between two takes.
+    #[must_use]
+    pub fn dropped_call_records(&self) -> u64 {
+        self.profile.as_deref().map_or(0, CallProfile::dropped)
     }
 
     /// Attaches (or with `None` detaches) a [`Debugger`]. Only calls made
@@ -653,16 +697,33 @@ impl Vm {
         meter: &mut Meter,
     ) -> Result<Value, RuntimeError> {
         let pos = self.enter(module, func, args)?;
-        match self.interpret::<C, false>(
-            module,
-            globals,
-            self_entity,
-            ctx,
-            meter,
-            pos,
-            None,
-            false,
-        )? {
+        let exit = if self.profile.is_some() {
+            // The recording copy, watching no lines: this call never pauses.
+            self.interpret::<C, true>(
+                module,
+                globals,
+                self_entity,
+                ctx,
+                meter,
+                pos,
+                None,
+                false,
+                false,
+            )?
+        } else {
+            self.interpret::<C, false>(
+                module,
+                globals,
+                self_entity,
+                ctx,
+                meter,
+                pos,
+                None,
+                false,
+                false,
+            )?
+        };
+        match exit {
             Exit::Done(v) => Ok(v),
             Exit::Pause(_) | Exit::Fault(_) => Err(self.internal_pause_error(module)),
         }
@@ -804,7 +865,7 @@ impl Vm {
             .debugger
             .as_ref()
             .is_some_and(|d| d.arms(&module.source_paths));
-        let exit = if armed {
+        let exit = if armed || self.profile.is_some() {
             self.interpret::<C, true>(
                 module,
                 globals,
@@ -814,6 +875,7 @@ impl Vm {
                 pos,
                 deferred,
                 pause_on_error,
+                armed,
             )
         } else {
             self.interpret::<C, false>(
@@ -825,6 +887,7 @@ impl Vm {
                 pos,
                 deferred,
                 pause_on_error,
+                false,
             )
         };
         match exit {
@@ -896,6 +959,10 @@ impl Vm {
         }
         for (slot, a) in self.regs.iter_mut().zip(args) {
             slot.clone_from(a);
+        }
+        if let Some(p) = self.profile.as_deref_mut() {
+            p.begin();
+            p.enter(&f.name, &f.path);
         }
         Ok(Pos {
             cur: func,
@@ -981,7 +1048,8 @@ impl Vm {
     }
 
     /// The interpreter loop, starting at `pos`. `DEBUG` selects the copy
-    /// that watches source lines for breakpoints and steps.
+    /// that can watch source lines for breakpoints and steps (`watch`) and
+    /// records calls while call profiling is on.
     #[allow(
         clippy::too_many_lines,
         clippy::cast_possible_truncation,
@@ -997,6 +1065,7 @@ impl Vm {
         pos: Pos,
         deferred: Option<String>,
         pause_on_error: bool,
+        watch: bool,
     ) -> Result<Exit, RuntimeError> {
         let Vm {
             regs: regs_vec,
@@ -1012,6 +1081,7 @@ impl Vm {
             suspended: _,
             nested,
             depth_base,
+            profile,
         } = self;
         let nested = *nested;
         // The limit (for messages), and the frames this run may still push
@@ -1052,7 +1122,11 @@ impl Vm {
         // once the call is parked). The breakpoint lines of the current
         // function's file are looked up when the function changes, so a
         // new line costs an integer lookup.
-        let dbg: Option<&Debugger> = if DEBUG { debugger.as_deref() } else { None };
+        let dbg: Option<&Debugger> = if DEBUG && watch {
+            debugger.as_deref()
+        } else {
+            None
+        };
         let step = dbg.and_then(|d| d.step);
 
         let Some(mut f) = module.functions.get(pos.cur as usize) else {
@@ -1941,6 +2015,9 @@ impl Vm {
                     code = &callee.code;
                     base = new_base;
                     pc = 0;
+                    if DEBUG && let Some(p) = profile.as_deref_mut() {
+                        p.enter(&callee.name, &callee.path);
+                    }
                     if crate::jit::ENABLED
                         && jit_step != 0
                         && module.jit.call_heat(usize::from(callee_idx), jit_step)
@@ -2344,6 +2421,9 @@ impl Vm {
                 }
 
                 Instr::Return { src } => {
+                    if DEBUG && let Some(p) = profile.as_deref_mut() {
+                        p.exit();
+                    }
                     let v = std::mem::take(&mut reg!(src));
                     if let Some(caller) = finish_frame(regs, frames, f) {
                         let Some(cf) = module.functions.get(caller.func as usize) else {
@@ -2374,6 +2454,9 @@ impl Vm {
                     }
                 }
                 Instr::ReturnUnit => {
+                    if DEBUG && let Some(p) = profile.as_deref_mut() {
+                        p.exit();
+                    }
                     if let Some(caller) = finish_frame(regs, frames, f) {
                         let Some(cf) = module.functions.get(caller.func as usize) else {
                             fault!("internal error: invalid return frame");
@@ -2477,6 +2560,7 @@ pub(crate) fn call_nested<C>(
         suspended: None,
         nested: true,
         depth_base,
+        profile: None,
     };
     let pos = Pos {
         cur: func,
@@ -2488,7 +2572,17 @@ pub(crate) fn call_nested<C>(
     let (module, globals, ctx, meter, self_entity) =
         (n.module, n.globals, n.ctx, n.meter, n.self_entity);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        vm.interpret::<C, false>(module, globals, self_entity, ctx, meter, pos, None, false)
+        vm.interpret::<C, false>(
+            module,
+            globals,
+            self_entity,
+            ctx,
+            meter,
+            pos,
+            None,
+            false,
+            false,
+        )
     }));
     *n.regs = std::mem::take(&mut vm.regs);
     *n.rng = std::mem::replace(&mut vm.rng, Rng::new(0));

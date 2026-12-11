@@ -73,6 +73,7 @@ pub mod prefab_ui;
 pub mod prefs_file;
 pub mod previews;
 pub mod probe_view;
+pub mod profiler_panel;
 pub mod prop_rows;
 pub mod recent_projects;
 pub mod reflect;

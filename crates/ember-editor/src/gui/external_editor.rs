@@ -842,6 +842,12 @@ fn language_support(u: &mut Ui, ui: &mut UiState) {
             .clicked()
         {
             super::doc_viewer::open(ui, "editor-setup.md");
+            // The guide opens in its own window; the modal Preferences
+            // would cover it (closing saves like Done).
+            if ui.dialog == Some(super::state::Dialog::Preferences) {
+                ui.dialog = None;
+                ui.prefs_save_now |= ui.prefs_dirty;
+            }
         }
     });
     match &ui.extension_install.last {
@@ -1279,5 +1285,6 @@ mod tests {
         h.idle();
         let viewer = h.ui.doc_viewer.as_ref().expect("the setup guide opens");
         assert_eq!(viewer.page, "editor-setup.md");
+        assert_eq!(h.ui.dialog, None, "Preferences make way for the guide");
     }
 }

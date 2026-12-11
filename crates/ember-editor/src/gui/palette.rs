@@ -2,7 +2,7 @@
 //! the entities of the active world and "Add Component" for the selection.
 //!
 //! A query whose words start words of a command's label ("snap", "tog
-//! grid") or of one of its other names ([`Command::keywords`]: "profiler"
+//! grid") or of one of its other names ([`Command::keywords`]: "fps"
 //! finds the statistics overlay, "outliner" the hierarchy) is taken as
 //! asking for that command: such commands rank above assets and entities
 //! that only match letter by letter.
@@ -92,7 +92,7 @@ pub fn entries(
                 s
             }
         });
-        // Another name for it ("profiler" for the statistics overlay):
+        // Another name for it ("fps" for the statistics overlay):
         // ranked like a word match of the label, a little below one.
         let keyword = c
             .keywords()
@@ -305,7 +305,7 @@ mod tests {
             "prefabs/platedoor.prefab.ron".into(),
         ];
         let ctx = crate::gui::ran_context();
-        for q in ["perf", "profil", "profiler", "fps"] {
+        for q in ["perf", "fps"] {
             let e = entries(&ctx, &core, &ui, q);
             assert_eq!(
                 e.first().map(|e| &e.action),
@@ -320,6 +320,14 @@ mod tests {
         }
         let e = entries(&ctx, &core, &ui, "perf");
         assert!(e[0].hint.contains("perf"), "says why: {:?}", e[0].hint);
+        for q in ["profil", "profiler", "unity profiler", "godot profiler"] {
+            let e = entries(&ctx, &core, &ui, q);
+            assert_eq!(
+                e.first().map(|e| &e.action),
+                Some(&PaletteAction::Command(Command::ShowProfiler)),
+                "{q}: {e:?}"
+            );
+        }
         let first = |q: &str| {
             entries(&ctx, &core, &ui, q)
                 .first()

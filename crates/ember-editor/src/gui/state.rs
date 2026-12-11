@@ -39,6 +39,8 @@ pub enum Tab {
     Debug,
     /// The built-in Starter Content library (models, materials, sounds, music).
     Library,
+    /// The Profiler: frame timeline, call tree and hot spots.
+    Profiler,
 }
 
 impl Tab {
@@ -651,6 +653,8 @@ pub struct UiState {
     pub detected_editors: Option<Vec<super::external_editor::DetectedEditor>>,
     /// The Spark extension install started from Preferences.
     pub extension_install: super::external_editor::ExtensionInstall,
+    /// The Profiler window's selection and options.
+    pub profiler: super::profiler_panel::ProfilerUi,
     /// Pictures of the documentation window.
     pub doc_images: super::doc_images::DocImages,
     /// Who asked to read the system clipboard this frame (the app reads it
@@ -896,6 +900,7 @@ impl Default for UiState {
             external_watch: Default::default(),
             detected_editors: None,
             extension_install: Default::default(),
+            profiler: Default::default(),
             doc_images: Default::default(),
             clipboard_wanted: None,
             clipboard_text: None,
@@ -1087,7 +1092,9 @@ impl UiState {
         let near = match &tab {
             Tab::Script(_) | Tab::Scene => Some(Tab::Scene),
             Tab::Inspector | Tab::World | Tab::Debug => Some(Tab::Inspector),
-            Tab::Assets | Tab::Console | Tab::Search | Tab::Library => Some(Tab::Console),
+            Tab::Assets | Tab::Console | Tab::Search | Tab::Library | Tab::Profiler => {
+                Some(Tab::Console)
+            }
             Tab::Hierarchy => None,
         };
         let target = near.and_then(|n| {

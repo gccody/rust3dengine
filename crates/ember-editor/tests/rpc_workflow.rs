@@ -3621,7 +3621,7 @@ fn agent_profiles_play_mode_frames() {
     dispatch(
         &mut core,
         "script.write",
-        json!({"path": "scripts/spin.spk", "source": "fn on_update(dt: float) { self.position = self.position + vec3(dt, 0, 0) }"}),
+        json!({"path": "scripts/spin.spk", "source": "fn step(dt: float) -> vec3 {\n    return vec3(dt, 0, 0)\n}\nfn on_update(dt: float) {\n    self.position = self.position + step(dt)\n}\n"}),
     )
     .unwrap();
     dispatch(
@@ -3674,6 +3674,82 @@ fn agent_profiles_play_mode_frames() {
             json!({"path": "../escape.json"})
         )
         .is_err()
+    );
+
+    // Recording like the Profiler window: a rolling capture inspected
+    // while it runs, with every Spark function timed.
+    let status = dispatch(&mut core, "profiler.record", json!({"deep": true})).unwrap();
+    assert_eq!(status["recording"], true, "{status}");
+    assert_eq!(status["deep"], true);
+    assert!(dispatch(&mut core, "profiler.record", json!({"deep": "yes"})).is_err());
+    dispatch(&mut core, "play.step", json!({"frames": 6})).unwrap();
+    let status = dispatch(&mut core, "profiler.status", json!({})).unwrap();
+    assert!(status["frames"].as_u64().unwrap() >= 6, "{status}");
+    let frames = dispatch(&mut core, "profiler.frames", json!({"last": 4})).unwrap();
+    let frames = frames.as_array().unwrap();
+    assert_eq!(frames.len(), 4);
+    let last = &frames[3];
+    assert!(last["frame_ms"].as_f64().unwrap() >= 0.0);
+    assert!(
+        last["categories"]["scripts"].as_f64().unwrap() >= 0.0,
+        "{last}"
+    );
+    assert!(
+        last["counters"]["entities"].as_f64().unwrap() >= 1.0,
+        "{last}"
+    );
+    assert!(last["counters"]["physics bodies"].is_number(), "{last}");
+    // The call tree of the newest frame: the hook under `scripts`, the
+    // helper it called under the hook.
+    let frame = dispatch(&mut core, "profiler.frame", json!({})).unwrap();
+    assert_eq!(frame["index"], last["index"]);
+    fn find<'a>(nodes: &'a Value, name: &str) -> Option<&'a Value> {
+        nodes.as_array()?.iter().find_map(|n| {
+            if n["name"] == name {
+                Some(n)
+            } else {
+                find(&n["children"], name)
+            }
+        })
+    }
+    let hook = find(&frame["tree"], "scripts/spin.spk::on_update")
+        .unwrap_or_else(|| panic!("no hook in {frame}"));
+    let helper = find(&hook["children"], "scripts/spin.spk::step")
+        .unwrap_or_else(|| panic!("no helper under {hook}"));
+    assert!(helper["total_ms"].as_f64().unwrap() <= hook["total_ms"].as_f64().unwrap());
+    let index = frames[0]["index"].as_u64().unwrap();
+    let older = dispatch(&mut core, "profiler.frame", json!({"index": index})).unwrap();
+    assert_eq!(older["index"], index);
+    assert!(dispatch(&mut core, "profiler.frame", json!({"index": u64::MAX})).is_err());
+    let spots = dispatch(&mut core, "profiler.hotspots", json!({"limit": 50})).unwrap();
+    let spots = spots.as_array().unwrap();
+    assert!(spots.len() <= 50);
+    assert!(
+        spots.iter().any(|s| s["name"] == "scripts/spin.spk::step"),
+        "{spots:?}"
+    );
+    let out = dispatch(
+        &mut core,
+        "profiler.export",
+        json!({"path": "profiles/live.json"}),
+    )
+    .unwrap();
+    let trace: Value =
+        serde_json::from_slice(&std::fs::read(out["trace"].as_str().unwrap()).unwrap()).unwrap();
+    assert!(
+        trace["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "scripts/spin.spk::step")
+    );
+    assert!(dispatch(&mut core, "profiler.export", json!({"path": "../x.json"})).is_err());
+    let status = dispatch(&mut core, "profiler.record", json!({"on": false})).unwrap();
+    assert_eq!(status["recording"], false);
+    assert_eq!(status["deep"], false);
+    assert!(
+        status["frames"].as_u64().unwrap() >= 6,
+        "frames stay for inspection"
     );
 }
 

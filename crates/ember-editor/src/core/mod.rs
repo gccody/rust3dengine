@@ -49,6 +49,7 @@ mod log_groups;
 pub(crate) mod organize;
 pub mod placement;
 pub mod playtest;
+pub mod profiling;
 pub mod trigger_check;
 mod trigger_geometry;
 pub use character_model::{
@@ -281,6 +282,9 @@ pub struct EditorCore {
     /// `prefs.*` RPC methods. `None` (the default) until the editor binary
     /// sets it, so tests and embedders never touch the user's settings.
     pub prefs_path: Option<PathBuf>,
+    /// The latest profiler frames for the Profiler window and the
+    /// `profiler.*` methods (see [`profiling`]).
+    pub profiler: profiling::ProfilerSession,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -381,6 +385,7 @@ impl EditorCore {
             disk_watcher: None,
             sound_watch: sound_log::SoundWatch::default(),
             prefs_path: None,
+            profiler: Default::default(),
         };
         if !full {
             core.scene_name = "Main".into();
@@ -1918,7 +1923,23 @@ impl EditorCore {
         self.pump_play_log();
         self.update_sound_preview(real_dt);
         // One editor tick is one profiler frame (see `profiler.start`).
+        self.end_profiler_frame();
+    }
+
+    /// Ends the profiler frame (with this frame's counters) and lets the
+    /// Profiler window's session take it.
+    fn end_profiler_frame(&mut self) {
+        if ember_runtime::core::profiler::is_enabled() {
+            match &self.play {
+                Some(play) => profiling::record_counters(
+                    play.sim.state.world.len(),
+                    Some(play.sim.state.physics.body_count()),
+                ),
+                None => profiling::record_counters(self.world.len(), None),
+            }
+        }
         ember_runtime::core::profiler::end_frame();
+        self.profiler.update();
     }
 
     /// Steps play mode by `frames` frames of `dt` seconds, even if paused.
@@ -1936,8 +1957,10 @@ impl EditorCore {
             ));
         }
         for _ in 0..frames {
-            play.sim.step_frames(1, dt);
-            ember_runtime::core::profiler::end_frame();
+            if let Some(play) = &mut self.play {
+                play.sim.step_frames(1, dt);
+            }
+            self.end_profiler_frame();
         }
         self.note_debug_pause(false);
         self.pump_play_log();

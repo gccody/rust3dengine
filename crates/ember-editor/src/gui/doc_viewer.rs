@@ -61,6 +61,10 @@ const EMBEDDED: &[(&str, &str)] = &[
         "editor-setup.md",
         include_str!("../../../../docs/editor-setup.md"),
     ),
+    (
+        "profiling.md",
+        include_str!("../../../../docs/profiling.md"),
+    ),
     ("rpc.md", include_str!("../../../../docs/rpc.md")),
     ("ui.md", include_str!("../../../../docs/ui.md")),
     ("sound.md", include_str!("../../../../docs/sound.md")),

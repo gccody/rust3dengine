@@ -15,6 +15,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ember_core::assets::{AssetSource, normalize_path};
+use ember_core::profiler;
 use ember_core::{EntityId, FieldValue, Script};
 use serde::Serialize;
 use spark::{
@@ -184,6 +185,36 @@ pub enum Hook {
     UiSelectionChanged,
 }
 
+impl Hook {
+    /// The Spark function the hook calls (`on_update`).
+    pub fn function_name(self) -> &'static str {
+        match self {
+            Hook::Start => "on_start",
+            Hook::Update => "on_update",
+            Hook::FixedUpdate => "on_fixed_update",
+            Hook::Collision => "on_collision",
+            Hook::CollisionEnd => "on_collision_end",
+            Hook::Destroy => "on_destroy",
+            Hook::Contact => "on_contact",
+            Hook::JointBreak => "on_joint_break",
+            Hook::AnimationEvent => "on_animation_event",
+            Hook::LateUpdate => "on_late_update",
+            Hook::DestinationReached => "on_destination_reached",
+            Hook::UiClick => "on_ui_click",
+            Hook::UiHover => "on_ui_hover",
+            Hook::UiValueChanged => "on_ui_value_changed",
+            Hook::UiTextChanged => "on_ui_text_changed",
+            Hook::UiSubmit => "on_ui_submit",
+            Hook::UiFocus => "on_ui_focus",
+            Hook::UiCancel => "on_ui_cancel",
+            Hook::UiSelectionChanged => "on_ui_selection_changed",
+        }
+    }
+}
+
+/// The function a message handler call is profiled as.
+const MESSAGE_FUNCTION: &str = "on_message";
+
 /// Accumulated cost of one script's hooks, for profiling by measurement
 /// (see [`ScriptRuntime::stats`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -330,6 +361,9 @@ pub struct ScriptRuntime {
     allow_pause: bool,
     /// Conditions, hit counts and logpoints of breakpoints.
     rules: debug::Rules,
+    /// Profiler span names (`path::function`) by path and function, so a
+    /// profiled call formats and interns its name once.
+    span_names: HashMap<String, HashMap<String, &'static str>>,
 }
 
 impl std::fmt::Debug for ScriptRuntime {
@@ -525,6 +559,7 @@ impl ScriptRuntime {
             paused: None,
             allow_pause: true,
             rules: debug::Rules::default(),
+            span_names: HashMap::new(),
         })
     }
 
@@ -765,8 +800,10 @@ impl ScriptRuntime {
         let slot = state.instances.get_mut(&id)?;
         let mut instance = slot.instance.take()?;
         let path = slot.path.clone();
+        let scope = self.profile_scope(&path, MESSAGE_FUNCTION);
         let started = Instant::now();
         let result = instance.deliver_message(&mut self.vm, msg, state);
+        self.profile_end(scope);
         if let Ok(Delivery::Delivered) | Err(_) = &result {
             self.record(&path, started.elapsed());
         }
@@ -925,10 +962,12 @@ impl ScriptRuntime {
         };
         let path = slot.path.clone();
         if instance.has_hook_id(hook_id) {
+            let scope = self.profile_scope(&path, hook.function_name());
             let started = Instant::now();
             let previous = state.current_entity.replace(id);
             let result = instance.call_hook_id(&mut self.vm, hook_id, args, state);
             state.current_entity = previous;
+            self.profile_end(scope);
             self.record(&path, started.elapsed());
             self.flush_prints(state, &path);
             if let Err(e) = result {
@@ -1161,6 +1200,57 @@ impl ScriptRuntime {
         v
     }
 
+    /// The profiler span name of `function` in `path` (interned once).
+    fn span_name(&mut self, path: &str, function: &str) -> &'static str {
+        if let Some(name) = self.span_names.get(path).and_then(|m| m.get(function)) {
+            return name;
+        }
+        let name = profiler::intern(&format!("{path}::{function}"));
+        self.span_names
+            .entry(path.to_string())
+            .or_default()
+            .insert(function.to_string(), name);
+        name
+    }
+
+    /// Opens the profiler scope of a script call (`path::function`) while
+    /// a capture runs, switching the VM's per-function timing to match
+    /// [`profiler::is_deep`]. Free (one atomic load) otherwise.
+    pub(crate) fn profile_scope(&mut self, path: &str, function: &str) -> Option<profiler::Scope> {
+        if !profiler::is_enabled() {
+            if self.vm.is_call_profiling() {
+                self.vm.set_call_profiling(false);
+            }
+            return None;
+        }
+        let deep = profiler::is_deep();
+        if deep != self.vm.is_call_profiling() {
+            self.vm.set_call_profiling(deep);
+        }
+        if deep {
+            // Calls made outside hooks (global initializers) belong to
+            // no scope.
+            self.vm.take_call_records();
+        }
+        Some(profiler::scope(self.span_name(path, function)))
+    }
+
+    /// Closes a [`Self::profile_scope`], first recording the functions
+    /// the call ran (deep profiling) as spans nested under it.
+    pub(crate) fn profile_end(&mut self, scope: Option<profiler::Scope>) {
+        if scope.is_some() && self.vm.is_call_profiling() {
+            for r in self.vm.take_call_records() {
+                // Depth 0 is the hook itself: the scope.
+                if r.depth == 0 {
+                    continue;
+                }
+                let name = self.span_name(&r.path, &r.function);
+                profiler::record_nested_span(name, r.start, r.duration, r.depth - 1);
+            }
+        }
+        drop(scope);
+    }
+
     fn record(&mut self, path: &str, elapsed: Duration) {
         let instructions = self.vm.last_instruction_count();
         if !self.stats.contains_key(path) {
@@ -1171,6 +1261,12 @@ impl ScriptRuntime {
             entry.instructions += instructions;
             entry.time += elapsed;
         }
+    }
+
+    /// Is per-function call timing on in the VM (deep profiling during a
+    /// capture; see [`profiler::set_deep`])?
+    pub fn is_call_profiling(&self) -> bool {
+        self.vm.is_call_profiling()
     }
 
     /// Accumulated cost per script path since the runtime was created or

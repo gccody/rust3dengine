@@ -220,6 +220,12 @@ pub enum Command {
     DebugToggleBreakpoint,
     /// Show the Debug panel.
     ShowDebug,
+    /// Show the Profiler window (frame timeline, call tree, hot spots).
+    ShowProfiler,
+    /// Start or stop recording profiler frames.
+    ProfilerRecord,
+    /// Save the recorded profiler frames as a Chrome/Perfetto trace.
+    ProfilerExport,
     /// Close the active script tab (asking about unsaved edits).
     CloseTab,
     /// Open the Getting Started tutorial in the documentation viewer.
@@ -377,6 +383,9 @@ impl Command {
         Command::ShowStarterContent,
         Command::ShowConsole,
         Command::ShowDebug,
+        Command::ShowProfiler,
+        Command::ProfilerRecord,
+        Command::ProfilerExport,
         Command::Find,
         Command::Replace,
         Command::FindInFiles,
@@ -500,6 +509,9 @@ impl Command {
             Command::DebugPause => "Pause Scripts (Break)",
             Command::DebugToggleBreakpoint => "Toggle Breakpoint",
             Command::ShowDebug => "Show Debugger",
+            Command::ShowProfiler => "Profiler",
+            Command::ProfilerRecord => "Start/Stop Profiler Recording",
+            Command::ProfilerExport => "Export Profiler Trace",
             Command::Find => "Find in Script…",
             Command::Replace => "Replace in Script…",
             Command::FindInFiles => "Find in Files…",
@@ -551,7 +563,6 @@ impl Command {
                 &["game name", "version", "escape", "pause menu", "manifest"]
             }
             Command::ToggleStats => &[
-                "profiler",
                 "performance",
                 "perf",
                 "fps",
@@ -560,7 +571,7 @@ impl Command {
                 "stats",
                 "monitor",
             ],
-            Command::ToggleDrawTiming => &["profiler", "performance", "perf", "gpu", "draw calls"],
+            Command::ToggleDrawTiming => &["performance", "perf", "gpu", "draw calls"],
             Command::ToggleNavMesh => &["navmesh", "pathfinding"],
             Command::NavBake => &["navmesh", "pathfinding", "ai"],
             Command::NavClear => &["navmesh"],
@@ -588,6 +599,21 @@ impl Command {
             ],
             Command::ShowConsole => &["log", "output", "errors", "messages"],
             Command::ShowDebug => &["breakpoints", "watch", "call stack", "variables"],
+            Command::ShowProfiler => &[
+                "profiler",
+                "profiling",
+                "unity profiler",
+                "godot profiler",
+                "godot monitors",
+                "unreal insights",
+                "deep profile",
+                "hot spots",
+                "flame graph",
+                "frame timeline",
+                "cpu usage",
+            ],
+            Command::ProfilerRecord => &["profile", "record frames", "capture"],
+            Command::ProfilerExport => &["perfetto", "chrome tracing", "trace file"],
             Command::DebugToggleBreakpoint => &["break"],
             Command::DebugPause => &["break all"],
             Command::FindUsages => &["references", "used by", "dependencies"],
@@ -695,6 +721,9 @@ impl Command {
             Command::DebugPause => icons::PAUSE,
             Command::DebugToggleBreakpoint => icons::RECORD,
             Command::ShowDebug => icons::BUG,
+            Command::ShowProfiler => icons::CHART_BAR,
+            Command::ProfilerRecord => icons::RECORD,
+            Command::ProfilerExport => icons::EXPORT,
             Command::Find | Command::FindInFiles => icons::MAGNIFYING_GLASS,
             Command::Replace | Command::ReplaceInFiles => icons::ARROWS_LEFT_RIGHT,
             Command::FindUsages | Command::FindReferences => icons::LINK,
@@ -999,6 +1028,7 @@ impl Command {
             | Command::DebugStepInto
             | Command::DebugStepOut => core.is_debug_paused(),
             Command::DebugPause => playing && !core.is_debug_paused(),
+            Command::ProfilerExport => !core.profiler.frames().is_empty(),
             Command::NavBake | Command::NavClear => super::nav_tools::can_bake(core),
             Command::BakeReflectionProbes => crate::core::probe_count(core.active_world()) > 0,
             Command::BakeLighting => {
@@ -1328,6 +1358,9 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         | Command::DebugPause
         | Command::DebugToggleBreakpoint
         | Command::ShowDebug => super::debugger::run(cmd, ctx, core, ui),
+        Command::ShowProfiler | Command::ProfilerRecord | Command::ProfilerExport => {
+            super::profiler_panel::run(cmd, core, ui);
+        }
         Command::Find => super::search_panel::request_find(ui, super::find::FindRequest::Find),
         Command::Replace => {
             super::search_panel::request_find(ui, super::find::FindRequest::Replace)

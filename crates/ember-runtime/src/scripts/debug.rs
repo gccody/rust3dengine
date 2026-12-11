@@ -509,10 +509,12 @@ impl ScriptRuntime {
             return Flow::Done;
         };
         let path = slot.path.clone();
+        let scope = self.profile_scope(&path, hook.function_name());
         let started = Instant::now();
         let previous = state.current_entity.replace(id);
         let result = instance.call_hook_debuggable(&mut self.vm, hook_id, args, state);
         state.current_entity = previous;
+        self.profile_end(scope);
         let flow = self.settle(
             state,
             id,
@@ -546,10 +548,12 @@ impl ScriptRuntime {
             return (None, Flow::Done);
         };
         let path = slot.path.clone();
+        let scope = self.profile_scope(&path, super::MESSAGE_FUNCTION);
         let started = Instant::now();
         let previous = state.current_entity.replace(id);
         let result = instance.deliver_message_debuggable(&mut self.vm, msg, state);
         state.current_entity = previous;
+        self.profile_end(scope);
         let delivery = match &result {
             Ok(CallOutcome::Done(d)) => *d,
             Ok(CallOutcome::Paused) | Err(_) => Delivery::Delivered,

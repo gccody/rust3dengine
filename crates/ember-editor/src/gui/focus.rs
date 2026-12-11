@@ -272,6 +272,7 @@ pub fn scope_name(ui: &UiState) -> &'static str {
         Some(Tab::Debug) => "Debug panel",
         Some(Tab::Search) => "Search panel",
         Some(Tab::Library) => "Starter Content",
+        Some(Tab::Profiler) => "Profiler",
         Some(Tab::Script(_)) => "script editor",
         None => "window",
     }

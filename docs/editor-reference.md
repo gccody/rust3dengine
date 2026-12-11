@@ -164,12 +164,21 @@ link to their line. An entity field (`export var target: entity`) that the
 script uses but that has no entity assigned shows a yellow "not set" note in
 the inspector.
 
+**Where does the time go?** **View → Profiler** records frames (**Record**,
+then play): a timeline of frame times split into scripts, physics,
+animation and rendering; click a slow frame to read its call tree with total
+and self times (each script hook is a row, `scripts/player.spk::on_update`),
+or switch to **Hot spots** for the costliest scopes over all recorded frames.
+Tick **Time every function** to also time each Spark function a hook calls
+(scripts run slower meanwhile). **Export** saves a trace for
+<https://ui.perfetto.dev>. Details: [profiling.md](profiling.md).
+
 ## Commands and shortcuts
 
 Every command is in the menus and in the command palette (**Ctrl+K**), which
 also finds files, entities and components to add to the selection. It knows
-the names other engines use: "profiler" or "fps" finds the statistics
-overlay, "outliner" the hierarchy, "build" the export, "toolbox" the Starter
+the names other engines use: "profiler" finds the Profiler, "fps" the
+statistics overlay, "outliner" the hierarchy, "build" the export, "toolbox" the Starter
 Content.
 **Help → Keyboard Shortcuts** lists all shortcuts and lets you change them:
 click a key to record a new one, **+** adds a second key, and a key that

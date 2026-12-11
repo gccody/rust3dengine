@@ -47,6 +47,16 @@ impl TabViewer for Tabs<'_> {
             Tab::Assets => format!("{}  Assets", icons::FOLDER_OPEN).into(),
             Tab::Search => format!("{}  Search", icons::MAGNIFYING_GLASS).into(),
             Tab::Library => format!("{}  Starter Content", icons::PACKAGE).into(),
+            Tab::Profiler => {
+                let t = format!("{}  Profiler", icons::CHART_BAR);
+                if self.core.profiler.is_recording() {
+                    RichText::new(format!("{t}  {}", icons::RECORD))
+                        .color(PALETTE.error)
+                        .into()
+                } else {
+                    t.into()
+                }
+            }
             Tab::Console => {
                 let seen = self.ui.console.seen_seq;
                 let errors = self
@@ -100,6 +110,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Debug => debugger::show(u, self.core, self.ui),
             Tab::Search => search_panel::show(u, self.core, self.ui),
             Tab::Library => super::library::show(u, self.core, self.ui),
+            Tab::Profiler => super::profiler_panel::show(u, self.core, self.ui),
             Tab::Script(p) => {
                 let p = p.clone();
                 script_editor::show(u, self.core, self.ui, &p);
@@ -431,6 +442,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 Command::ShowStarterContent,
                 Command::ShowConsole,
                 Command::ShowDebug,
+                Command::ShowProfiler,
             ] {
                 commands::menu_item(m, c, core, ui);
             }
