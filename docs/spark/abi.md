@@ -904,6 +904,9 @@ impl<C> HostRegistry<C> {
   `math.random`, ...)
   are refused with a message saying what watches support. Host **properties** (`other.name`,
   `self.position`) are read by `eval_watch_with(vm, frame, expr, reader)`;
+  a handle is its entity at run time, so the reader also answers `h.health`
+  (Ember looks for a `pub`/`export` variable among the entity's scripts and
+  names them when several have one, and `h.entity` is the entity);
   `HostRegistry::read_property(ctx, receiver, name)` is the reader a host
   passes when its property getters only read (Ember's do). With
   `frame: None` only globals are visible.

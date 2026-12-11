@@ -151,7 +151,8 @@ stepping *out* of a hook simply continues. Right-click a line number for
 `hp <= 0` is true, or only on some hits) and **Add Logpoint…** (write a
 message such as `hit by {other.name}, hp {hp}` to the console instead of
 stopping); the Breakpoints list edits them too. Add expressions such as `score`,
-`items[i].hp`, `hp < MAX_HP` or `other.name` to the watch list (expressions
+`items[i].hp`, `hp < MAX_HP`, `other.name` or `h.health` (a public variable
+through a script handle) to the watch list (expressions
 as you write them in the script: variables, constants, enum variants,
 operators and builtins that only read; calls that could change the game and
 array or struct literals are not evaluated), click a frame of the call stack to look at

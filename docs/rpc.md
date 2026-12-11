@@ -281,7 +281,8 @@ abandons the paused call (the rest of it never runs; the console says so).
 Watch expressions are Spark expressions over the paused frame: variables,
 the script's constants and enum variants (`hp < MAX_HP`,
 `state == State.Idle`), fields, entity properties (`other.name`,
-`self.position.y`), indexing (`enemies[i].hp`), operators
+`self.position.y`), public script variables through handles
+(`h.health` for `h = other.script(health)`), indexing (`enemies[i].hp`), operators
 (`hp * 2 > max_hp`), `f"..."` strings and pure builtins (`dir.length()`,
 `math.sqrt(x)`, `items.len()`); array, map and struct literals are not
 supported. They never run code that

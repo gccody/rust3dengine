@@ -1184,6 +1184,7 @@ impl<'r, C> Checker<'r, C> {
                 name.span,
             ));
         }
+        self.warn_shadowed_global(name, kind);
         self.local_info.push((name.name.clone(), ty.clone()));
         self.local_decls.push((name.span, kind));
         self.local_used.push(false);
@@ -1200,6 +1201,48 @@ impl<'r, C> Checker<'r, C> {
             scope.push(name.name.clone());
         }
         id
+    }
+
+    /// Warns when a `var`/`let` (or loop variable) hides a script-level
+    /// variable of the same name: `var dead = true` in a function where
+    /// the script has `var dead` creates a second variable, and the
+    /// assignment never reaches the script's (Godot's
+    /// `SHADOWED_VARIABLE`). Parameters are exempt (`fn set_speed(speed)`
+    /// is the usual way to name a setter's argument), as are names
+    /// starting with `_` and names an outer local already hides.
+    fn warn_shadowed_global(&mut self, name: &Ident, kind: BindingKind) {
+        if kind == BindingKind::Param
+            || name.name.starts_with('_')
+            || self.lookup_local(&name.name).is_some()
+        {
+            return;
+        }
+        let Some((_, g)) = self.lookup_global(&name.name) else {
+            return;
+        };
+        let (line, mutable) = (g.span.line, g.mutable);
+        let n = &name.name;
+        let what = if mutable { "var" } else { "let" };
+        let help = if mutable {
+            format!(
+                "help: this declares a new local, so changes to it never reach the script's `{n}`; \
+                 to assign the script variable, drop `{}`; otherwise rename the local (or start it with `_`)",
+                if kind == BindingKind::LoopVar {
+                    "the loop"
+                } else {
+                    "var"
+                },
+            )
+        } else {
+            "help: rename the local (or start it with `_`) to keep the two apart".to_string()
+        };
+        self.push_diag(
+            Diagnostic::warning(
+                format!("local variable `{n}` shadows the script's `{what} {n}` (line {line})"),
+                name.span,
+            )
+            .with_note(help),
+        );
     }
 
     fn lookup_local(&self, name: &str) -> Option<&Binding> {

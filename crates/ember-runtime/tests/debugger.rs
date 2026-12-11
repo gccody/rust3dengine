@@ -12,7 +12,9 @@ use ember_runtime::core::input::Key;
 use ember_runtime::core::pak::{PakAssetSource, PakWriter};
 use ember_runtime::core::project::SimulationSettings;
 use ember_runtime::core::scene::{SceneFile, SceneSettings};
-use ember_runtime::core::{EntityId, FloatRange, ParticleEmitter, Script, Transform, World};
+use ember_runtime::core::{
+    EntityId, FloatRange, ParticleEmitter, Script, ScriptEntry, Transform, World,
+};
 use ember_runtime::spark::{Resume, Value};
 use ember_runtime::{LogLevel, Simulation, particles};
 
@@ -821,6 +823,58 @@ fn on_update(dt: float) {
     // The paused call is intact after the watches.
     assert!(s.is_debug_paused());
     assert!(s.debug_watch(0, "far").is_err(), "not yet assigned");
+    s.debug_resume(Resume::Continue);
+    s.set_breakpoints("w.spk", &[]).unwrap();
+    s.frame(DT);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn watches_read_public_variables_through_script_handles() {
+    let health = "pub var health: int = 7
+export var armor: float = 1.5
+var secret: int = 3
+pub fn hit() { health -= 1 }
+";
+    let shield = "pub var armor: float = 4.0\n";
+    let src = "import \"health.spk\"
+fn on_update(dt: float) {
+    let other = world.find(\"Target\")
+    let h = other.script(health)
+    let left = h.health - 1
+}
+";
+    let mut w = World::new();
+    let me = w.spawn_named("Me");
+    w.insert(me, Script::new("w.spk")).unwrap();
+    let target = w.spawn_named("Target");
+    let mut scripts = Script::new("health.spk");
+    scripts.push(ScriptEntry::new("shield.spk"));
+    w.insert(target, scripts).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(
+        &sc,
+        &[
+            ("w.spk", src),
+            ("health.spk", health),
+            ("shield.spk", shield),
+        ],
+    );
+    s.set_breakpoints("w.spk", &[5]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused(), "{:?}", errors(&s));
+    assert_eq!(s.debug_watch(0, "h.health").unwrap().value, "7");
+    assert_eq!(s.debug_watch(0, "h.health * 2").unwrap().value, "14");
+    assert_eq!(
+        s.debug_watch(0, "h.entity.name").unwrap().value,
+        "\"Target\""
+    );
+    // Private variables stay private, as in the compiler.
+    let err = s.debug_watch(0, "h.secret").unwrap_err();
+    assert!(err.contains("no property `secret`"), "{err}");
+    // Two scripts with the member: named, not guessed.
+    let err = s.debug_watch(0, "h.armor").unwrap_err();
+    assert!(err.contains("health.spk, shield.spk"), "{err}");
     s.debug_resume(Resume::Continue);
     s.set_breakpoints("w.spk", &[]).unwrap();
     s.frame(DT);

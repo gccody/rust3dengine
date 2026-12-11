@@ -887,8 +887,11 @@ impl ScriptRuntime {
             return Err("no script is paused".to_string());
         };
         let registry = &self.registry;
+        let parked = (id, serial, &instance);
         let result = instance.eval_watch_with(&self.vm, Some(frame), expr, &mut |v, name| {
-            registry.read_property(state, v, name)
+            registry
+                .read_property(state, v, name)
+                .or_else(|| handle_member(state, parked, v, name))
         });
         state.parked = Some((id, serial, instance));
         result
@@ -899,6 +902,54 @@ impl ScriptRuntime {
             (Some(_), Some((_, _, instance))) => Ok(instance),
             _ => Err("no script is paused".to_string()),
         }
+    }
+}
+
+/// Reads a public script variable through an entity value for a watch:
+/// `h.health` where `h = other.script(health)` (a handle is its entity at
+/// run time), as the compiler reads it through the handle. The entity's
+/// scripts are searched for a `pub`/`export` variable `name` (the paused
+/// instance included, which is out of its slot meanwhile); `h.entity` is
+/// the entity itself. `None` when no script of the entity has such a
+/// variable, an error when several have (the watch should name the
+/// script's variable through a narrower expression).
+fn handle_member(
+    state: &GameState,
+    parked: (EntityId, u64, &Instance<GameState>),
+    v: &Value,
+    name: &str,
+) -> Option<Result<Value, String>> {
+    let id = EntityId(v.as_entity()?);
+    let slots = state.instances.get(&id)?;
+    let instances: Vec<(&str, &Instance<GameState>)> = slots
+        .iter()
+        .filter_map(|s| {
+            let i = s
+                .instance
+                .as_ref()
+                .or_else(|| (parked.0 == id && parked.1 == s.serial).then_some(parked.2))?;
+            Some((s.path.as_str(), i))
+        })
+        .collect();
+    if name == "entity" {
+        return (!instances.is_empty()).then(|| Ok(v.clone()));
+    }
+    let found: Vec<(&str, &Value)> = instances
+        .iter()
+        .filter(|(_, i)| i.module().interface().variable(name).is_some())
+        .filter_map(|(p, i)| Some((*p, i.get_global(name)?)))
+        .collect();
+    match found.as_slice() {
+        [] => None,
+        [(_, value)] => Some(Ok((*value).clone())),
+        several => Some(Err(format!(
+            "several scripts of entity {id} have a public `{name}`: {}",
+            several
+                .iter()
+                .map(|(p, _)| *p)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
     }
 }
 
