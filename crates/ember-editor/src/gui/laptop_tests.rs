@@ -690,3 +690,41 @@ fn the_toolbar_shows_every_snap_increment_when_there_is_room() {
     );
     assert!(h.find("0.50").is_some());
 }
+
+#[test]
+fn the_orientation_widget_orbits_pans_and_zooms_with_the_left_button_alone() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    h.idle();
+    let rect = h.ui.viewport_rect;
+    let radius = super::viewport::orientation_radius(rect);
+    let center = egui::pos2(rect.max.x - radius - 22.0, rect.min.y + radius + 22.0);
+    let ids = h.core.world.len();
+    let selected = h.core.selection.ids().to_vec();
+
+    // A drag on the disc (between the axes) orbits.
+    let yaw = h.core.editor_camera.yaw;
+    let from = center + egui::vec2(radius * 0.5, radius * 0.5);
+    h.drag(from, from + egui::vec2(60.0, 0.0), 6);
+    h.idle();
+    assert!((h.core.editor_camera.yaw - yaw).abs() > 0.1, "orbited");
+
+    let [pan, zoom] = super::viewport::nav_handle_centers(center, radius);
+    let focus = h.core.editor_camera.focus;
+    h.drag(pan, pan + egui::vec2(-80.0, 0.0), 6);
+    h.idle();
+    assert!(
+        (h.core.editor_camera.focus - focus).length() > 0.1,
+        "panned"
+    );
+
+    let distance = h.core.editor_camera.distance;
+    h.drag(zoom, zoom + egui::vec2(0.0, -60.0), 6);
+    h.idle();
+    assert!(h.core.editor_camera.distance < distance, "zoomed in");
+
+    // None of it selected, moved or created anything.
+    assert_eq!(h.core.world.len(), ids);
+    assert_eq!(h.core.selection.ids(), &selected[..]);
+    assert!(h.ui.marquee.is_none());
+}

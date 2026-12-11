@@ -1597,7 +1597,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
     if ui.view.orientation {
         let radius = orientation_radius(rect);
         let center = egui::pos2(rect.max.x - radius - 22.0, rect.min.y + radius + 22.0);
-        orientation_widget(u, core, ui, center, radius);
+        orientation_widget(u, core, ui, center, radius, rect);
     }
     super::mini_inspector::show(&ctx, core, ui, rect);
     if let Some(band) = ui.view_tools.place_band {
@@ -1833,18 +1833,117 @@ pub fn orientation_radius(rect: Rect) -> f32 {
     }
 }
 
+/// Where the pan and zoom handles under the orientation widget centred at
+/// `center` sit.
+pub fn nav_handle_centers(center: Pos2, radius: f32) -> [Pos2; 2] {
+    let below = center.y + radius + 8.0 + NAV_HANDLE_RADIUS + 6.0;
+    [
+        egui::pos2(center.x - NAV_HANDLE_RADIUS - 3.0, below),
+        egui::pos2(center.x + NAV_HANDLE_RADIUS + 3.0, below),
+    ]
+}
+
+/// Radius of the pan and zoom handles under the orientation widget.
+const NAV_HANDLE_RADIUS: f32 = 11.0;
+
+/// The orientation widget: click an axis to look along it, the hub toggles
+/// orthographic. Dragging it orbits, and the hand and magnifier under it pan
+/// and zoom by dragging (Blender's navigation gizmo): the whole camera with
+/// the left button alone, for laptops without a middle button and desktops
+/// whose window manager takes Alt+drag.
 fn orientation_widget(
     u: &mut Ui,
     core: &mut EditorCore,
     ui: &mut UiState,
     center: Pos2,
     radius: f32,
+    view: Rect,
 ) {
     let rot = core.editor_camera.rotation().inverse();
     // Painted in the view's own layer (like its hit areas), so floating
     // windows such as the documentation viewer cover it.
     let painter = u.painter().clone();
-    painter.circle_filled(center, radius + 8.0, Color32::from_black_alpha(70));
+    // Registered before the axes, so a click on an axis still picks it and
+    // a drag anywhere on the disc orbits.
+    let disc = u
+        .interact(
+            Rect::from_center_size(center, EVec2::splat((radius + 8.0) * 2.0)),
+            u.scope_id().with("orient_disc"),
+            Sense::drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::Grab);
+    let disc_fill = if disc.dragged() {
+        Color32::from_white_alpha(40)
+    } else if disc.hovered() {
+        Color32::from_black_alpha(110)
+    } else {
+        Color32::from_black_alpha(70)
+    };
+    painter.circle_filled(center, radius + 8.0, disc_fill);
+    let size = Vec2::new(view.width(), view.height());
+    if disc.drag_started() {
+        ui.view_tools.widget_pivot = Some(view_tools::orbit_pivot(
+            &core.editor_camera,
+            ui.view_tools.selection_bounds,
+            ui.prefs.orbit_selection,
+            size,
+        ));
+    }
+    if disc.dragged()
+        && let Some(pivot) = ui.view_tools.widget_pivot
+    {
+        let d = disc.drag_delta();
+        core.editor_camera.orbit_around(pivot, Vec2::new(d.x, d.y));
+    }
+    if disc.drag_stopped() {
+        ui.view_tools.widget_pivot = None;
+    }
+    let [pan_at, zoom_at] = nav_handle_centers(center, radius);
+    for (at, icon, tip, pan) in [
+        (pan_at, icons::HAND_GRABBING, "Drag to pan the view", true),
+        (
+            zoom_at,
+            icons::MAGNIFYING_GLASS,
+            "Drag up or down to zoom",
+            false,
+        ),
+    ] {
+        let r = u
+            .interact(
+                Rect::from_center_size(at, EVec2::splat(NAV_HANDLE_RADIUS * 2.0)),
+                u.scope_id().with(("nav_handle", pan)),
+                Sense::drag(),
+            )
+            .on_hover_cursor(if pan {
+                egui::CursorIcon::Move
+            } else {
+                egui::CursorIcon::ResizeVertical
+            })
+            .on_hover_text(tip);
+        let fill = if r.dragged() {
+            Color32::from_white_alpha(60)
+        } else if r.hovered() {
+            Color32::from_black_alpha(130)
+        } else {
+            Color32::from_black_alpha(80)
+        };
+        painter.circle_filled(at, NAV_HANDLE_RADIUS, fill);
+        painter.text(
+            at,
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::proportional(13.0),
+            Color32::from_gray(225),
+        );
+        if r.dragged() {
+            let d = r.drag_delta();
+            if pan {
+                core.editor_camera.pan(Vec2::new(d.x, d.y), view.height());
+            } else {
+                core.editor_camera.zoom(-d.y / 40.0);
+            }
+        }
+    }
     let mut axes: Vec<(Vec3, &str, Color32)> = vec![
         (Vec3::X, "X", PALETTE.axis_x),
         (Vec3::Y, "Y", PALETTE.axis_y),

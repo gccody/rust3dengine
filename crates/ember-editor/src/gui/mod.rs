@@ -114,6 +114,7 @@ pub use crate::core::watcher;
 #[cfg(test)]
 mod script_list_tests;
 pub mod widgets;
+pub mod wm_drag;
 #[cfg(test)]
 mod workflow_tests;
 
@@ -1594,6 +1595,9 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let egui_ctx = egui::Context::default();
     theme::install(&egui_ctx);
+    // Which modifier the window manager drags windows with (the automatic
+    // orbit modifier avoids it).
+    wm_drag::start_detection();
     let project_dir = core.project_dir.clone();
     let (prefs, prefs_file) = prefs_file::PrefsFile::load(core.prefs_path.clone());
     let mut ui = UiState {

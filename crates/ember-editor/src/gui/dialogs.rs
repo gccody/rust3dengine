@@ -1294,15 +1294,35 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                         u,
                         "Orbit modifier",
                         Some(
-                            "Held with a left drag to orbit, with a right drag to zoom (Alt in Unity and Unreal). If your window manager moves the window on Alt+drag, choose Ctrl+Alt or Shift+Alt. Alt+middle drag orbits with any choice.",
+                            "Held with a left drag to orbit, with a right drag to zoom (Alt in Unity and Unreal). Automatic uses Alt, or Ctrl+Alt where the window manager moves windows on Alt+drag (Xfce, Cinnamon, MATE, KDE Plasma 5…). Alt+middle drag and dragging the orientation widget orbit with any choice.",
                         ),
                         |u| {
                             let mut changed = false;
-                            for o in super::view_tools::OrbitModifier::ALL {
-                                changed |= u
-                                    .radio_value(&mut ui.prefs.orbit_modifier, o, o.label())
-                                    .changed();
-                            }
+                            u.vertical(|u| {
+                                u.horizontal_wrapped(|u| {
+                                    for o in super::view_tools::OrbitModifier::ALL {
+                                        changed |= u
+                                            .radio_value(&mut ui.prefs.orbit_modifier, o, o.label())
+                                            .changed();
+                                    }
+                                });
+                                if ui.prefs.orbit_modifier == super::view_tools::OrbitModifier::Auto
+                                {
+                                    let here = super::view_tools::OrbitModifier::Auto.effective();
+                                    u.label(
+                                        RichText::new(if super::wm_drag::takes_alt() {
+                                            format!(
+                                                "Here: {} (the window manager moves windows on Alt+drag)",
+                                                here.label()
+                                            )
+                                        } else {
+                                            format!("Here: {}", here.label())
+                                        })
+                                        .small()
+                                        .color(PALETTE.text_dim),
+                                    );
+                                }
+                            });
                             changed
                         },
                     );

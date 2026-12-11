@@ -160,6 +160,61 @@ pub fn enforce(ui: &mut UiState) {
         keep.push(c);
     }
     ui.collapsed_panels = keep;
+    adopt_collapsed(ui);
+}
+
+/// The share a panel opened from a collapse that was not recorded (a
+/// layout saved collapsed, a panel dragged down to its tab bar) gets.
+const REOPEN_SHARE: f32 = 0.28;
+
+/// Panels at their tab bar's height that are not recorded as collapsed (a
+/// layout saved while collapsed and restored in a new session, or a panel
+/// dragged down to its tabs) count as collapsed, so a click on one of their
+/// tabs or the chevron opens them.
+fn adopt_collapsed(ui: &mut UiState) {
+    let mut found = Vec::new();
+    for (_, node) in ui.dock.iter_all_nodes() {
+        if let Node::Leaf(leaf) = node
+            && let Some(tab) = leaf.tabs.first()
+            && can_collapse(&ui.dock, tab)
+        {
+            found.push(tab.clone());
+        }
+    }
+    for tab in found {
+        if is_collapsed(ui, &tab) {
+            continue;
+        }
+        let Some((leaf, _)) = ui.dock.find_main_surface_tab(&tab) else {
+            continue;
+        };
+        let Some((parent, bottom)) = vertical_parent(&ui.dock, leaf) else {
+            continue;
+        };
+        let Node::Vertical(split) = &ui.dock.main_surface()[parent] else {
+            continue;
+        };
+        // From the split's fraction (the leaf's rect is last frame's, still
+        // small the frame after a panel was opened).
+        let share = if bottom {
+            1.0 - split.fraction
+        } else {
+            split.fraction
+        };
+        let h = split.rect().height() * share;
+        if !(h.is_finite() && h > 0.0 && h <= COLLAPSED_HEIGHT + 4.0) {
+            continue;
+        }
+        ui.collapsed_panels.push(Collapsed {
+            tab,
+            restore: if bottom {
+                1.0 - REOPEN_SHARE
+            } else {
+                REOPEN_SHARE
+            },
+            set: split.fraction,
+        });
+    }
 }
 
 /// The panel under the scene view (Assets, Console…) if the layout has one:
@@ -326,6 +381,27 @@ mod tests {
         }
         enforce(&mut ui);
         assert!(!is_collapsed(&ui, &Tab::Assets));
+    }
+
+    #[test]
+    fn a_panel_restored_at_its_tab_bar_height_counts_as_collapsed() {
+        let mut ui = ui_with_default(Vec2::new(1366.0, 768.0));
+        let (leaf, _) = ui.dock.find_main_surface_tab(&Tab::Assets).unwrap();
+        let (parent, _) = vertical_parent(&ui.dock, leaf).unwrap();
+        // Laid out from a saved fraction from a saved fraction: the split 600 tall,
+        // the panel 30 of it.
+        if let Node::Vertical(s) = &mut ui.dock.main_surface_mut()[parent] {
+            s.fraction = 0.95;
+            s.rect = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(800.0, 600.0));
+        }
+        enforce(&mut ui);
+        assert!(is_collapsed(&ui, &Tab::Console));
+        assert!(expand(&mut ui, &Tab::Console));
+        let f = match &ui.dock.main_surface()[parent] {
+            Node::Vertical(s) => s.fraction,
+            _ => unreachable!(),
+        };
+        assert!((f - (1.0 - REOPEN_SHARE)).abs() < 1e-6, "{f}");
     }
 
     #[test]

@@ -174,12 +174,13 @@ fn replace_dock(ui: &mut UiState, dock: DockState<Tab>) {
 }
 
 /// Switches to `preset`, keeping open script tabs and leaving a maximized
-/// view first. The compact preset also hides the orientation widget (the
-/// toolbar's view menu has the same views) so nothing covers the image.
+/// view first. Every preset shows the orientation widget: dragging it (and
+/// its pan and zoom handles) is the mouse-only way to move the camera. The
+/// compact preset collapses the bottom panel.
 pub fn apply(ui: &mut UiState, preset: LayoutPreset) {
     let dock = preset.dock(ui.screen);
     replace_dock(ui, dock);
-    ui.view.orientation = preset != LayoutPreset::Compact;
+    ui.view.orientation = true;
     if preset == LayoutPreset::Compact {
         super::dock_fit::collapse(ui, &Tab::Assets);
     }
@@ -421,7 +422,8 @@ mod tests {
         apply(&mut ui, LayoutPreset::Compact);
         assert!(ui.maximized.is_none());
         assert!(ui.has_tab(&Tab::Script("scripts/a.spk".into())));
-        assert!(!ui.view.orientation);
+        assert!(ui.view.orientation, "the mouse-only camera controls stay");
+        assert!(super::super::dock_fit::is_collapsed(&ui, &Tab::Assets));
         apply(&mut ui, LayoutPreset::Default);
         assert!(ui.view.orientation);
         assert!(ui.has_tab(&Tab::Script("scripts/a.spk".into())));

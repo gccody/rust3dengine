@@ -785,9 +785,10 @@ pub fn status_hint(ctx: &egui::Context, core: &EditorCore, ui: &UiState) -> Stri
             super::view_tools::MiddleDrag::Pan => "Middle-drag: pan (Shift: orbit)",
             super::view_tools::MiddleDrag::Orbit => "Middle-drag: orbit (Shift: pan)",
         };
+        let orbit = ui.prefs.orbit_modifier.effective().label();
         join(vec![
             Some(format!(
-                "Right-drag: look + WASD fly (wheel: fly speed) · {middle} · Wheel: zoom"
+                "Right-drag: look + WASD fly (wheel: fly speed) · {orbit}+drag: orbit · {middle} · Wheel: zoom"
             )),
             key(Command::Frame).map(|k| format!("{k}: frame")),
             (tools.len() == 3).then(|| format!("{}: move/rotate/scale", tools.join("/"))),
