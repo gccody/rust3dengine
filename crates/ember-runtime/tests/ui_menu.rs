@@ -731,7 +731,10 @@ fn ui_bindings_validate_arguments() {
             "ui.focus(world.find(\"Canvas\"))",
             "not an interactive UI element",
         ),
-        ("ui.set_on(world.find(\"nobody\"), true)", "invalid entity"),
+        (
+            "ui.set_on(world.find(\"nobody\"), true)",
+            "entity is not set",
+        ),
         (
             "ui.image(\"missing.png\", vec2(0, 0), vec2(1, 1), vec3(1, 1, 1), 1.0)",
             "cannot load image",

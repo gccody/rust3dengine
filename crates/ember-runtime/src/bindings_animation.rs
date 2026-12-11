@@ -93,7 +93,7 @@ fn alive(state: &GameState, id: EntityId) -> Result<(), String> {
     } else if id.is_valid() {
         Err(format!("entity {id} does not exist (it was destroyed)"))
     } else {
-        Err("invalid entity (did `world.find` fail?)".to_string())
+        Err(crate::bindings::UNSET_ENTITY_ERROR.to_string())
     }
 }
 

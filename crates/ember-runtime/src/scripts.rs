@@ -147,6 +147,28 @@ pub struct ScriptStats {
     pub time: Duration,
 }
 
+/// An `on_start` that stopped with a runtime error. Everything it would have
+/// set after that point keeps its initial value, so a later error of the
+/// same entity ("the entity is not set", in `on_update`) is usually a
+/// consequence: its report names this one, and the variables it never set,
+/// instead of leaving the user to guess.
+#[derive(Debug, Clone)]
+struct Aborted {
+    /// The hook (`on_start`).
+    hook: String,
+    /// Script it belongs to.
+    path: String,
+    /// Line of the hook where it stopped (the faulting line, or the call
+    /// into the function that faulted).
+    line: u32,
+    /// Notes already worked out, by the later error's `(path, line)`.
+    notes: HashMap<(String, u32), Option<String>>,
+}
+
+/// Hooks that run once: when one stops early, what it would have set stays
+/// unset for the rest of the game.
+const ONE_SHOT_HOOKS: &[&str] = &["on_start"];
+
 struct CompiledScript {
     module: Option<Rc<Module>>,
     source: String,
@@ -248,6 +270,9 @@ pub struct ScriptRuntime {
     /// Per entity, the kinds of runtime error it reported (at most
     /// [`MAX_ERROR_RUNS`]).
     last_errors: HashMap<EntityId, Vec<ErrorRun>>,
+    /// Per entity, its `on_start` that stopped with an error: later errors
+    /// of the entity name it as the likely cause (see [`Aborted`]).
+    aborted: HashMap<EntityId, Aborted>,
     stats: BTreeMap<String, ScriptStats>,
     /// The hook paused in the debugger, if any (see [`debug`]).
     paused: Option<debug::PausedCall>,
@@ -314,6 +339,76 @@ fn end_column(source: &str, span: spark::Span) -> u32 {
     span.col.saturating_add(width)
 }
 
+/// Script variables read on `line` that the aborted hook `a` assigns at or
+/// after the line where it stopped, with the line of that assignment.
+fn never_assigned(
+    index: &spark::SymbolIndex,
+    source: &str,
+    a: &Aborted,
+    line: u32,
+) -> Vec<(String, u32)> {
+    use spark::symbols::SymbolKind;
+    let declared_line = |kind: SymbolKind, name: &str| {
+        index
+            .symbols
+            .values()
+            .find(|s| s.key.kind == kind && s.key.file == a.path && s.key.name == name)
+            .and_then(|s| s.span)
+            .map(|s| s.line)
+    };
+    let Some(start) = declared_line(SymbolKind::Function, &a.hook) else {
+        return Vec::new();
+    };
+    // The hook's body ends where the next declaration starts.
+    let end = index
+        .symbols
+        .values()
+        .filter(|s| {
+            s.key.file == a.path
+                && matches!(
+                    s.key.kind,
+                    SymbolKind::Function
+                        | SymbolKind::Method
+                        | SymbolKind::Struct
+                        | SymbolKind::Enum
+                        | SymbolKind::Global
+                        | SymbolKind::Constant
+                )
+        })
+        .filter_map(|s| s.span.map(|sp| sp.line))
+        .filter(|&l| l > start)
+        .min()
+        .unwrap_or(u32::MAX);
+    let assigns = |o: &spark::symbols::Occurrence| {
+        let rest = source.get(o.span.end as usize..).unwrap_or("").trim_start();
+        let op = rest.split_whitespace().next().unwrap_or("");
+        matches!(op, "=" | "+=" | "-=" | "*=" | "/=")
+            || (rest.starts_with('=') && !rest.starts_with("=="))
+    };
+    let mut out: Vec<(String, u32)> = Vec::new();
+    for o in &index.occurrences {
+        if o.declaration
+            || o.span.line != line
+            || o.key.kind != SymbolKind::Global
+            || o.key.file != a.path
+            || out.iter().any(|(n, _)| *n == o.key.name)
+        {
+            continue;
+        }
+        let set_at = index
+            .references(&o.key)
+            .filter(|r| {
+                !r.declaration && r.span.line >= a.line && r.span.line > start && r.span.line < end
+            })
+            .find(|r| assigns(r))
+            .map(|r| r.span.line);
+        if let Some(l) = set_at {
+            out.push((o.key.name.clone(), l));
+        }
+    }
+    out
+}
+
 /// Writes compile diagnostics to the console: errors as errors, warnings
 /// as warnings, each with its source excerpt and "did you mean" help.
 fn log_diagnostics(log: &mut crate::EngineLog, path: &str, diags: &[ScriptDiagnostic]) {
@@ -372,6 +467,7 @@ impl ScriptRuntime {
             vm,
             modules: HashMap::new(),
             last_errors: HashMap::new(),
+            aborted: HashMap::new(),
             stats: BTreeMap::new(),
             paused: None,
             allow_pause: true,
@@ -625,7 +721,19 @@ impl ScriptRuntime {
         path: &str,
         err: &spark::RuntimeError,
     ) {
-        let msg = err.to_string();
+        let mut msg = err.to_string();
+        let outer = err.trace.last();
+        if let Some(hook) = outer.filter(|f| ONE_SHOT_HOOKS.contains(&f.function.as_str())) {
+            self.aborted.entry(id).or_insert_with(|| Aborted {
+                hook: hook.function.clone(),
+                path: hook.path.clone(),
+                line: hook.line,
+                notes: HashMap::new(),
+            });
+        } else if let Some(note) = self.root_cause_note(state, id, err) {
+            msg.push_str("\nnote: ");
+            msg.push_str(&note);
+        }
         let kind = format!(
             "{}:{}:{}",
             err.path,
@@ -1010,5 +1118,54 @@ impl ScriptRuntime {
     /// Forgets the error-suppression state of an entity.
     pub fn forget(&mut self, id: EntityId) {
         self.last_errors.remove(&id);
+        self.aborted.remove(&id);
+    }
+
+    /// The note naming an earlier failed `on_start` of entity `id` as the
+    /// cause of `err` (see [`Aborted`]): the script variables used on the
+    /// failing line that `on_start` would have assigned after the point
+    /// where it stopped, or, when none can be named, the failed hook itself.
+    fn root_cause_note(
+        &mut self,
+        state: &GameState,
+        id: EntityId,
+        err: &spark::RuntimeError,
+    ) -> Option<String> {
+        let line = err.span.map_or(0, |s| s.line);
+        let key = (err.path.clone(), line);
+        if let Some(note) = self.aborted.get(&id)?.notes.get(&key) {
+            return note.clone();
+        }
+        let a = self.aborted.get(&id)?.clone();
+        let names = match self.modules.get(&a.path) {
+            Some(c) if err.path == a.path && line > 0 => {
+                let index =
+                    self.symbols_with(state.assets.as_ref(), &HashMap::new(), &a.path, &c.source);
+                never_assigned(&index, &c.source, &a, line)
+            }
+            _ => Vec::new(),
+        };
+        let at = format!("{}:{}", a.path, a.line);
+        let note = if names.is_empty() {
+            format!(
+                "this entity's `{}` stopped at {at} with an error (reported earlier), so what it sets after that line was never set",
+                a.hook
+            )
+        } else {
+            let list = names
+                .iter()
+                .map(|(n, l)| format!("`{n}` (set on line {l})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let verb = if names.len() == 1 { "was" } else { "were" };
+            format!(
+                "{list} {verb} never set because `{}` stopped at {at} with an error (reported earlier) before reaching that line",
+                a.hook
+            )
+        };
+        if let Some(entry) = self.aborted.get_mut(&id) {
+            entry.notes.insert(key, Some(note.clone()));
+        }
+        Some(note)
     }
 }

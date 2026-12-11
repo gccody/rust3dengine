@@ -343,6 +343,46 @@ fn collision_hooks_fire() {
 }
 
 #[test]
+fn an_error_caused_by_a_failed_on_start_names_the_variable_it_never_set() {
+    // `on_start` fails on line 4, before it sets `player` on line 5; the
+    // error in `on_update` is the consequence and says so.
+    let src = r#"var player: entity
+var speed: float = 1.0
+fn on_start() {
+    let parts: [int] = []
+    speed = float(parts[2])
+    player = world.find("Good")
+}
+fn on_update(dt: float) {
+    player.position = vec3(1, 2, 3)
+}
+"#;
+    let scene = scene_with(|w| {
+        scripted(w, "Bad", "bad.spk");
+        scripted(w, "Good", "good.spk");
+    });
+    let mut s = sim(
+        &scene,
+        &[
+            ("bad.spk", src),
+            ("good.spk", "fn on_update(dt: float) { }"),
+        ],
+    );
+    s.step_frames(3, DT);
+    let errs = errors(&s);
+    assert_eq!(errs.len(), 2, "{errs:?}");
+    assert!(errs[0].contains("index"), "the cause first: {}", errs[0]);
+    let later = &errs[1];
+    assert!(later.contains("entity is not set"), "{later}");
+    assert!(
+        later.contains(
+            "`player` (set on line 6) was never set because `on_start` stopped at bad.spk:5"
+        ),
+        "names the root cause: {later}"
+    );
+}
+
+#[test]
 fn runtime_errors_are_logged_once_and_game_continues() {
     let bad = r#"
         fn on_update(dt: float) {
@@ -360,7 +400,7 @@ fn runtime_errors_are_logged_once_and_game_continues() {
     s.step_frames(10, DT);
     let errs = errors(&s);
     assert_eq!(errs.len(), 1, "identical errors are suppressed: {errs:?}");
-    assert!(errs[0].contains("invalid entity"), "{}", errs[0]);
+    assert!(errs[0].contains("entity is not set"), "{}", errs[0]);
     assert!(
         errs[0].contains(":4:"),
         "error has a line number: {}",

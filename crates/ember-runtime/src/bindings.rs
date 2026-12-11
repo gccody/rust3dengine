@@ -117,13 +117,18 @@ fn current_camera(state: &mut GameState) -> ember_renderer::CameraDesc {
     live_game_camera(&state.world)
 }
 
+/// The error of an engine call on the null entity: what usually left it
+/// unset (when an earlier `on_start` failed, the runtime adds which
+/// variable it never set).
+pub(crate) const UNSET_ENTITY_ERROR: &str = "the entity is not set (a variable that was never assigned, an `export var` with no entity assigned in the inspector, or a `world.find` that found nothing)";
+
 pub(crate) fn alive(state: &GameState, id: EntityId) -> Result<(), String> {
     if state.world.contains(id) {
         Ok(())
     } else if id.is_valid() {
         Err(format!("entity {id} does not exist (it was destroyed)"))
     } else {
-        Err("invalid entity (did `world.find` fail?)".to_string())
+        Err(UNSET_ENTITY_ERROR.to_string())
     }
 }
 
