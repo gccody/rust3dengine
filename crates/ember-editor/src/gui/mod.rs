@@ -819,41 +819,9 @@ impl App {
                 }
                 Action::DropToFloor => self.drop_to_floor(),
                 Action::FrameSelection => {
-                    let ids = self.core.selection.ids().to_vec();
-                    if ids.is_empty() {
-                        continue;
-                    }
-                    let mut min = Vec3::splat(f32::INFINITY);
-                    let mut max = Vec3::splat(f32::NEG_INFINITY);
-                    for id in ids {
-                        let world = self.core.active_world();
-                        if !world.contains(id) {
-                            continue;
-                        }
-                        let m = world.global_transform(id).matrix();
-                        let pos = m.transform_point3(Vec3::ZERO);
-                        let (lo, hi) = match self.selection_bounds(id) {
-                            Some((a, b)) => {
-                                let mut lo = Vec3::splat(f32::INFINITY);
-                                let mut hi = Vec3::splat(f32::NEG_INFINITY);
-                                for i in 0..8 {
-                                    let c = Vec3::new(
-                                        if i & 1 == 0 { a.x } else { b.x },
-                                        if i & 2 == 0 { a.y } else { b.y },
-                                        if i & 4 == 0 { a.z } else { b.z },
-                                    );
-                                    let w = m.transform_point3(c);
-                                    lo = lo.min(w);
-                                    hi = hi.max(w);
-                                }
-                                (lo, hi)
-                            }
-                            None => (pos - Vec3::splat(0.5), pos + Vec3::splat(0.5)),
-                        };
-                        min = min.min(lo);
-                        max = max.max(hi);
-                    }
-                    if min.is_finite() && max.is_finite() {
+                    // The whole of each selected subtree (a model instance's root has no
+                    // mesh of its own), the same bounds `camera.frame` uses over RPC.
+                    if let Some((min, max)) = self.selection_world_bounds() {
                         let center = (min + max) * 0.5;
                         let radius = ((max - min).length() * 0.5).max(0.25);
                         self.core.editor_camera.frame(center, radius);
