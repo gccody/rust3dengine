@@ -1,0 +1,24 @@
+fn main() -> int {
+    let n = 200
+    var a: [float] = []
+    var b: [float] = []
+    var c: [float] = []
+    for i in 0..n * n {
+        a.push(float(i % 17) * 0.5)
+        b.push(float(i % 13) - 6.0)
+        c.push(0.0)
+    }
+    for r in 0..3 {
+        for i in 0..n {
+            for k in 0..n {
+                let aik = a[i * n + k]
+                for j in 0..n {
+                    c[i * n + j] += aik * b[k * n + j]
+                }
+            }
+        }
+    }
+    var s = 0.0
+    for v in c { s += v }
+    return int(s)
+}

@@ -1085,6 +1085,9 @@ pub struct Module<C> {
 pub struct JitStats {
     /// Functions with machine code.
     pub compiled: usize,
+    /// The compiled functions came from an ahead-of-time compiled library
+    /// (`spark::aot`) rather than from the JIT.
+    pub ahead_of_time: bool,
     /// Functions refused: not worth compiling, too large, or past the
     /// module's compile budget.
     pub refused: usize,

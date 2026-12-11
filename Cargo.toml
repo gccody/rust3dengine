@@ -117,7 +117,7 @@ cranelift-native = "0.138.1"
 # tree through cranelift-jit; `Win32_System_Threading` adds
 # `GetCurrentThreadStackLimits`.
 libc = "0.2.180"
-windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_Foundation"] }
 
 # Fast non-cryptographic hashing for the import-time geometry processing
 # (`ember-renderer/src/mesh_process.rs`: millions of welding and edge lookups,

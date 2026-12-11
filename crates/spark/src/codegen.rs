@@ -170,7 +170,7 @@ pub(crate) fn generate<C>(
         }
     }
     let jit = crate::jit::JitState::new(functions.len());
-    Ok(Module {
+    let module = Module {
         jit,
         source_paths: source_paths.into_boxed_slice(),
         path: root_path,
@@ -195,7 +195,10 @@ pub(crate) fn generate<C>(
         hook_table,
         hook_names,
         warnings,
-    })
+    };
+    // Ahead-of-time code from a loaded library, if one has code for it.
+    crate::jit::attach_aot(&module);
+    Ok(module)
 }
 
 /// Lists the exported leaves of a global: the global itself, or for a

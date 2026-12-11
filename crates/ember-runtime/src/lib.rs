@@ -38,6 +38,7 @@ pub mod crash;
 pub mod decals;
 pub mod display;
 pub mod export;
+pub mod export_scripts;
 pub mod export_targets;
 pub mod export_zip;
 pub mod frame_pacing;

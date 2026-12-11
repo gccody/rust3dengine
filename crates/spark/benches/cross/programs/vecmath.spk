@@ -1,0 +1,39 @@
+fn hit_sphere(o: vec3, d: vec3, c: vec3, r: float) -> float {
+    let oc = o - c
+    let b = oc.dot(d)
+    let cc = oc.dot(oc) - r * r
+    let disc = b * b - cc
+    if disc < 0.0 { return -1.0 }
+    return -b - math.sqrt(disc)
+}
+fn main() -> int {
+    let o = vec3(0.0, 0.0, 0.0)
+    let spheres = [vec3(0.0, 0.0, -5.0), vec3(1.5, 0.5, -6.0), vec3(-1.5, -0.5, -4.0), vec3(0.0, -101.0, -5.0)]
+    let radii = [1.0, 1.0, 0.7, 100.0]
+    let light = vec3(0.577, 0.577, 0.577)
+    var hits = 0
+    var shade = 0.0
+    for frame in 0..10 {
+        for y in 0..300 {
+            for x in 0..400 {
+                let d = vec3((float(x) - 200.0) / 300.0, (150.0 - float(y)) / 300.0, -1.0).normalized()
+                var best = 1000000.0
+                var bi = -1
+                for s in 0..4 {
+                    let t = hit_sphere(o, d, spheres[s], radii[s])
+                    if t > 0.0 and t < best {
+                        best = t
+                        bi = s
+                    }
+                }
+                if bi >= 0 {
+                    hits += 1
+                    let p = o + d * best
+                    let l = (p - spheres[bi]).normalized().dot(light)
+                    if l > 0.0 { shade += l }
+                }
+            }
+        }
+    }
+    return hits + int(shade)
+}

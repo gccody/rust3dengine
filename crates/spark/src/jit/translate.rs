@@ -3237,7 +3237,11 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                     .ins()
                     .load(types::I8, flags(), self.ctxv, OFF_CRITICAL);
                 let (_, cont, _) = self.brif_cold(crit, &[], &[]);
+                // The fault is past `pc`: what the segment charged beyond
+                // it is not spent (as in `end_critical_check`).
+                let rest = i64::from(self.an.charged_after[pc]) - 1;
                 let f = self.fuel_val();
+                let f = self.b.ins().iadd_imm_s(f, rest);
                 let fi = self.i64c(self.fidx as i64);
                 let pcv = self.i64c(pc as i64);
                 let (ctxv, base) = (self.ctxv, self.basev);
@@ -4640,9 +4644,11 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             self.force_deopt(pc);
             return Ok(());
         }
-        if field.is_none() && self.in_range(asrc, idx) {
-            // Every guard of this store is proven by loop facts (the
-            // array's kind and borrow state, the index): no slow path.
+        if field.is_none() {
+            // The array's kind and borrow state are proven by a fact:
+            // only the index can fail, and an index out of bounds is a
+            // fault, which the interpreter raises after an exit. No slow
+            // path, so the store changes no fact (`fact_kills`, covered).
             let key = self.arr_key(asrc);
             let kind = raw_kind(k);
             if let Some(f) = self
@@ -4653,7 +4659,11 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 .copied()
             {
                 self.fact_hits += 1;
-                let a = self.elem_addr_proven(f.data, iv, raw_size(k));
+                let a = if self.in_range(asrc, idx) {
+                    self.elem_addr_proven(f.data, iv, raw_size(k))
+                } else {
+                    self.elem_addr(f.data, f.len, iv, raw_size(k), Fail::Exit(pc))
+                };
                 self.store_raw(a, k, &vals);
                 self.covered_store = true;
                 self.end_critical_check(pc);
@@ -5282,6 +5292,29 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
             return Ok(());
         };
         let v = match bi {
+            B::Vec2Normalized | B::Vec3Normalized => {
+                // `glam`'s `normalize_or_zero`: `x * (1 / length)` if that
+                // reciprocal is finite and positive, else zero.
+                let d = self.dot(&x, &x);
+                let s = self.b.ins().sqrt(d);
+                let one = self.b.ins().f32const(1.0);
+                let rcp = self.b.ins().fdiv(one, s);
+                let a = self.b.ins().fabs(rcp);
+                let inf = self.b.ins().f32const(f32::INFINITY);
+                let finite = self.b.ins().fcmp(FloatCC::LessThan, a, inf);
+                let zero = self.b.ins().f32const(0.0);
+                let pos = self.b.ins().fcmp(FloatCC::GreaterThan, rcp, zero);
+                let ok = self.b.ins().band(finite, pos);
+                let out: Vec<ir::Value> = x
+                    .iter()
+                    .map(|&c| {
+                        let m = self.b.ins().fmul(c, rcp);
+                        self.b.ins().select(ok, m, zero)
+                    })
+                    .collect();
+                self.def(usize::from(dst), kr, &out);
+                return Ok(());
+            }
             B::Sqrt => self.b.ins().sqrt(x[0]),
             B::AbsFloat => self.b.ins().fabs(x[0]),
             B::Floor => self.b.ins().floor(x[0]),
@@ -5333,6 +5366,28 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
                 let d = self.dot(&x, &y);
                 vec![self.b.ins().fpromote(types::F64, d)]
             }
+            B::Vec2Distance | B::Vec3Distance => {
+                // `(a - b).length()`.
+                let d: Vec<ir::Value> = x
+                    .iter()
+                    .zip(&y)
+                    .map(|(&a, &b)| self.b.ins().fsub(a, b))
+                    .collect();
+                let l = self.dot(&d, &d);
+                let s = self.b.ins().sqrt(l);
+                vec![self.b.ins().fpromote(types::F64, s)]
+            }
+            B::Vec3Cross => {
+                // As `glam`: `a.y b.z - b.y a.z`, `a.z b.x - b.z a.x`,
+                // `a.x b.y - b.x a.y`.
+                let mut out = Vec::with_capacity(3);
+                for (i, j) in [(1, 2), (2, 0), (0, 1)] {
+                    let p = self.b.ins().fmul(x[i], y[j]);
+                    let q = self.b.ins().fmul(y[i], x[j]);
+                    out.push(self.b.ins().fsub(p, q));
+                }
+                out
+            }
             b => {
                 let addr = super::helpers::math2(b).ok_or("builtin plan")?;
                 let sig = self.sig("math2", &[types::F64, types::F64], &[types::F64]);
@@ -5347,14 +5402,30 @@ impl<'a, 'b, 'c, C> Tr<'a, 'b, 'c, C> {
     fn builtin_window(&mut self, bi: Builtin, args: Reg, dst: Reg) -> R<()> {
         use Builtin as B;
         let (ks, kr) = analysis::inline_window(bi).ok_or("builtin plan")?;
-        let mut xs = Vec::new();
+        let mut vs = Vec::new();
         for (i, k) in ks.iter().enumerate() {
-            let Some(v) = self.op1(args + i as Reg, *k) else {
+            let Some(v) = self.op(args + i as Reg, *k) else {
                 return Ok(());
             };
-            xs.push(v);
+            vs.push(v);
         }
+        let xs: Vec<ir::Value> = vs.iter().map(|v| v[0]).collect();
         let out = match bi {
+            B::Vec2Lerp | B::Vec3Lerp => {
+                // As `glam`: `a * (1 - s) + b * s`, `s` the `f32` of `t`.
+                let s = self.b.ins().fdemote(types::F32, xs[2]);
+                let one = self.b.ins().f32const(1.0);
+                let r = self.b.ins().fsub(one, s);
+                vs[0]
+                    .iter()
+                    .zip(&vs[1])
+                    .map(|(&a, &b)| {
+                        let p = self.b.ins().fmul(a, r);
+                        let q = self.b.ins().fmul(b, s);
+                        self.b.ins().fadd(p, q)
+                    })
+                    .collect()
+            }
             B::Vec3New => xs
                 .iter()
                 .map(|x| self.b.ins().fdemote(types::F32, *x))

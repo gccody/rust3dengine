@@ -17,14 +17,23 @@ pub fn identifier_message(id: &str) -> String {
     )
 }
 
-/// One line about a finished export: what, where and how big.
+/// One line about a finished export: what, where and how big, and
+/// whether the scripts were compiled to native code.
 pub fn export_summary(report: &ExportReport) -> String {
+    let scripts = report.native_scripts.as_ref().map_or(0, |n| n.bytes);
+    let compiled = match &report.native_scripts {
+        Some(n) => format!(
+            " Scripts compiled to native code ({} functions).",
+            n.functions
+        ),
+        None => String::new(),
+    };
     format!(
-        "Exported for {} to {} ({} assets; game size {}).",
+        "Exported for {} to {} ({} assets; game size {}).{compiled}",
         report.target.label(),
         report.package.display(),
         report.asset_count,
-        format_size(report.executable_bytes + report.bundle_bytes)
+        format_size(report.executable_bytes + report.bundle_bytes + scripts)
     )
 }
 
@@ -56,9 +65,26 @@ mod tests {
             notes: Vec::new(),
             identifier_assigned: None,
             escape: String::new(),
+            native_scripts: None,
         };
         let s = export_summary(&report);
         assert!(s.starts_with("Exported for Windows to "), "{s}");
         assert!(s.contains("12 assets") && s.contains("33 MB"), "{s}");
+        assert!(!s.contains("native"), "{s}");
+        let native = ExportReport {
+            native_scripts: Some(ember_runtime::export::NativeScripts {
+                library: PathBuf::from("/out/game/space-game_scripts.dll"),
+                modules: 3,
+                functions: 41,
+                bytes: 1 << 20,
+            }),
+            ..report
+        };
+        let s = export_summary(&native);
+        assert!(s.contains("34 MB"), "{s}");
+        assert!(
+            s.ends_with("Scripts compiled to native code (41 functions)."),
+            "{s}"
+        );
     }
 }

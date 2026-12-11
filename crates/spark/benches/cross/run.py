@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Cross-language benchmark: the same programs in Spark, Lua, LuaJIT,
-Python, Node and C, timed as whole processes.
+Python, Node and C, timed as whole processes. `spark` is the interpreter
+with its JIT; `spark aot` runs the same program on ahead-of-time C
+(docs/spark/aot.md), built once per program before timing.
 
 Every program in programs/ prints one checksum line; all languages must
 agree on it. Each (program, language) pair runs 5 times, interleaved so
@@ -33,7 +35,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", "..", ".."))
 PROGRAMS = os.path.join(HERE, "programs")
 OUT = os.path.join(os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target")), "spark-cross")
-BENCHES = ["startup", "fib", "mandel", "nbody", "sieve", "particles", "alloc", "map", "strings", "hostcall"]
+BENCHES = ["startup", "fib", "mandel", "nbody", "sieve", "particles", "alloc", "map", "strings", "hostcall",
+           "calls", "sort", "matmul", "vecmath"]
 CPU = os.environ.get("BENCH_CPU", "3")
 RUNS = 5
 
@@ -75,6 +78,21 @@ def build():
             if name == "node":
                 langs["node --jitless"] = [exe, "--jitless"]
                 langs["_ext"]["node --jitless"] = ".js"
+    # Ahead-of-time libraries (skipped where the build cannot make them).
+    aot = {}
+    for b in BENCHES:
+        prog = os.path.join(PROGRAMS, b + ".spk")
+        if not os.path.exists(prog):
+            continue
+        lib = os.path.join(OUT, b + ".aot.so")
+        env = dict(os.environ, SPARK_AOT_BUILD=lib)
+        p = subprocess.run(langs["spark"] + [prog], env=env, capture_output=True, text=True)
+        if p.returncode == 0 and os.path.exists(lib):
+            aot[b] = lib
+        else:
+            print(f"{b}: no ahead-of-time library ({p.stderr.strip()[:200]})", flush=True)
+    if aot:
+        langs["spark aot"] = aot
     cbins = {}
     for b in BENCHES:
         src = os.path.join(PROGRAMS, b + ".c")
@@ -98,6 +116,10 @@ def build():
 def command(b, lang, langs, cbins, hosts):
     if lang == "C -O2":
         return [cbins[b]] if b in cbins else None
+    if lang == "spark aot":
+        lib = langs["spark aot"].get(b)
+        prog = os.path.join(PROGRAMS, b + ".spk")
+        return ["env", "SPARK_AOT_LIB=" + lib] + langs["spark"] + [prog] if lib else None
     prog = os.path.join(PROGRAMS, b + langs["_ext"][lang])
     if b == "hostcall":
         if lang == "spark":
@@ -121,7 +143,7 @@ def run_once(measure, argv):
 
 def main():
     measure, langs, cbins, hosts = build()
-    order = [l for l in ["spark", "lua5.4", "luajit -joff", "luajit", "python3", "node --jitless", "node"] if l in langs]
+    order = [l for l in ["spark", "spark aot", "lua5.4", "luajit -joff", "luajit", "python3", "node --jitless", "node"] if l in langs]
     order.append("C -O2")
     results = {}
     for b in sys.argv[1:] or BENCHES:

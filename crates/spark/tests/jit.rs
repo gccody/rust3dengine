@@ -445,7 +445,8 @@ fn unlimited(_: &mut VmConfig) {}
 
 #[test]
 fn the_jit_is_available_and_compiles() {
-    if !JitMode::available() {
+    // (Ahead-of-time code compiles everything up front, see `aot_mode`.)
+    if !JitMode::available() || aot_mode() {
         eprintln!("JIT not available in this build; skipping");
         return;
     }
@@ -463,7 +464,8 @@ fn the_jit_is_available_and_compiles() {
 
 #[test]
 fn auto_mode_compiles_only_where_machine_code_pays_off() {
-    if !JitMode::available() {
+    // (Ahead-of-time code compiles everything up front, see `aot_mode`.)
+    if !JitMode::available() || aot_mode() {
         return;
     }
     // Arithmetic loops and the functions calling them are compiled ...
@@ -556,6 +558,10 @@ fn f(n: int) -> int { var items: [Item] = []
 /// compiled by on-stack replacement within its single call.
 #[test]
 fn refused_functions_do_not_keep_other_loops_from_compiling() {
+    // (Ahead-of-time code compiles everything up front, see `aot_mode`.)
+    if aot_mode() {
+        return;
+    }
     let src = "fn grow(n: int) -> int { var s = \"\"
  for i in 0..n { s = s + str(i % 10) }
  return s.len() }
@@ -1245,7 +1251,7 @@ fn main(shared: bool) -> float {
             // store and of the reads after them; `r`: the struct guards
             // after the first store (a copy on write every call). Without
             // the element facts proven again after a slow path: 17.
-            assert!(st.fact_hits >= 20, "{st:?}");
+            assert!(st.fact_hits >= 20 || aot_mode(), "{st:?}");
             assert_eq!(st.side_exits, 0, "{st:?}");
         }
     }
@@ -1286,7 +1292,8 @@ fn guard_heavy(n: usize, m: usize, containers: bool) -> String {
 
 #[test]
 fn code_size_stays_linear_and_bounded() {
-    if !JitMode::available() {
+    // (Ahead-of-time code compiles everything up front, see `aot_mode`.)
+    if !JitMode::available() || aot_mode() {
         return;
     }
     let size = |src: &str| {
@@ -1544,7 +1551,8 @@ fn refusing_large_functions_costs_bounded_work() {
 
 #[test]
 fn many_hot_functions_are_analysed_once() {
-    if !JitMode::available() {
+    // (Ahead-of-time code compiles everything up front, see `aot_mode`.)
+    if !JitMode::available() || aot_mode() {
         return;
     }
     // 600 hot functions, half of them too wide to compile cheaply.
@@ -1632,7 +1640,9 @@ fn main() -> int {
     let module = compile_ok(src);
     let out = run(&module, "main", &[], JitMode::Auto, 1, &unlimited);
     assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
-    assert_eq!(module.jit_compiled_functions(), 2);
+    if !aot_mode() {
+        assert_eq!(module.jit_compiled_functions(), 2);
+    }
     same(src, "main", &[], 2, &unlimited);
 }
 
@@ -1669,7 +1679,9 @@ fn main() -> float {{
     let out = run(&module, "main", &[], JitMode::Auto, 1, &cfg);
     assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
     // `deep` (`main` runs once and its loop is short: not hot).
-    assert_eq!(module.jit_compiled_functions(), 1);
+    if !aot_mode() {
+        assert_eq!(module.jit_compiled_functions(), 1);
+    }
     same(&src, "main", &[], 1, &cfg);
     // A native function calling a function that cannot be compiled (too
     // large): the interpreter runs the callee nested, without leaving
@@ -1706,12 +1718,16 @@ fn run(n: int) -> int {{
         );
         assert!(out[0].result.starts_with("ok: "), "{}", out[0].result);
         // `run`, `f` and the globals' initializer.
-        assert_eq!(module.jit_compiled_functions(), 3, "every {every}");
+        if !aot_mode() {
+            assert_eq!(module.jit_compiled_functions(), 3, "every {every}");
+        }
         let st = module.jit_stats();
         assert_eq!(st.call_exits, 0, "every {every}: {st:?}");
         assert_eq!(st.abandoned, 0, "every {every}: {st:?}");
         assert!(st.side_exits <= 2, "every {every}: {st:?}");
-        assert_eq!(st.interpreted_calls, (20_000 / every) as u64, "{st:?}");
+        // (The JIT also counts the nested run that compiles `f`.)
+        let calls = (20_000 / every) as u64 - u64::from(aot_mode());
+        assert_eq!(st.interpreted_calls, calls, "{st:?}");
         same(&src, "run", &[Value::Int(20_000)], 1, &cfg);
     }
 }
@@ -1855,7 +1871,9 @@ fn map_instructions_agree_and_use_their_helpers() {
     .map(|i| listing.matches(i).count())
     .sum::<usize>();
     assert!(map_instrs >= 25, "{listing}");
-    assert_eq!(st.map_helpers, map_instrs, "{st:?}");
+    if !aot_mode() {
+        assert_eq!(st.map_helpers, map_instrs, "{st:?}");
+    }
     // Only the missing key leaves machine code (a fault).
     assert_eq!(st.side_exits, 1, "{st:?}");
     // Integer-keyed map loops pay off without forcing.
@@ -2070,7 +2088,9 @@ fn allocation_agrees_and_uses_its_helpers() {
     .sum::<usize>();
     // (The globals' initializer builds `gxs`: one more array.)
     assert!(allocs >= 15, "{listing}");
-    assert_eq!(st.alloc_helpers, allocs, "{st:?}");
+    if !aot_mode() {
+        assert_eq!(st.alloc_helpers, allocs, "{st:?}");
+    }
     // Only the empty pop leaves machine code (a fault).
     assert_eq!(st.side_exits, 1, "{st:?}");
 }
@@ -3790,10 +3810,20 @@ fn hoisted_loops_run_hoisted_and_fall_back_without_exits() {
     ] {
         let (r, st) = stats(func, &args, 2);
         assert!(r.starts_with("ok: "), "{func}: {r}");
-        assert!(st.hoisted_loops > 0, "{func}: {st:?}");
-        assert!(st.hoisted_entries > 0, "{func}: {st:?}");
+        if !aot_mode() {
+            assert!(st.hoisted_loops > 0, "{func}: {st:?}");
+            assert!(st.hoisted_entries > 0, "{func}: {st:?}");
+        }
         assert_eq!(st.loop_fallbacks, 0, "{func}: {st:?}");
         assert_eq!(st.side_exits, 0, "{func}: {st:?}");
+    }
+    if aot_mode() {
+        // (Loop versions and facts are the JIT's own: the rest checks
+        // them, but a stale temporary must not cost side exits here
+        // either.)
+        let (_, st) = stats("stale", &[40], 3);
+        assert_eq!(st.side_exits, 0, "{st:?}");
+        return;
     }
     // Facts flow across blocks (the reads of `xs` after the first, in a
     // loop that is not versioned).
@@ -3850,7 +3880,11 @@ fn hoisted_loops_over_arrays_borrowed_by_the_host_fail_the_same_way() {
             out.push(call(&mut inst, &mut vm, &mut world));
         }
         out.push(call(&mut inst, &mut vm, &mut world));
-        if mode == JitMode::Eager && JitMode::available() && JitMode::inline_containers() {
+        if mode == JitMode::Eager
+            && JitMode::available()
+            && JitMode::inline_containers()
+            && !aot_mode()
+        {
             let st = module.jit_stats();
             assert!(st.loop_fallbacks > 0 && st.hoisted_entries > 0, "{st:?}");
         }
@@ -3911,7 +3945,8 @@ fn many_loops(n: usize, body: usize) -> String {
 
 #[test]
 fn versioned_loops_cost_linear_code() {
-    if !JitMode::available() || !JitMode::inline_containers() {
+    // (Ahead-of-time code compiles everything up front, see `aot_mode`.)
+    if !JitMode::available() || !JitMode::inline_containers() || aot_mode() {
         return;
     }
     let size = |n: usize, body: usize| {
@@ -4727,7 +4762,7 @@ fn moves_of_heap_values_agree_and_use_their_helper() {
     );
     assert!(module.jit_is_compiled("moves"));
     let st = module.jit_stats();
-    assert!(st.move_helpers >= 4, "{st:?}");
+    assert!(st.move_helpers >= 4 || aot_mode(), "{st:?}");
 }
 
 /// Compiling costs a fixed ~250 µs: a small function or short loop body
@@ -4736,7 +4771,8 @@ fn moves_of_heap_values_agree_and_use_their_helper() {
 /// code calls it.
 #[test]
 fn small_functions_wait_until_compiling_pays_off() {
-    if !JitMode::available() {
+    // (Ahead-of-time code compiles everything up front, see `aot_mode`.)
+    if !JitMode::available() || aot_mode() {
         return;
     }
     let src = "fn leaf(x: int) -> int { return (x * 3 + 1) & 1023 }
@@ -4876,5 +4912,278 @@ fn sorting_agrees_with_the_interpreter() {
             &unlimited,
         );
         assert!(module.jit_is_compiled("sorts"), "{:?}", module.jit_stats());
+    }
+}
+
+/// Pushes of plain values (ahead-of-time code appends them in place when
+/// the array has room, see "Appending in place" in `docs/spark/aot.md`):
+/// every unboxed kind, an empty array adopting the first element's kind,
+/// an alias pushed through, growth past the capacity, and allocation and
+/// instruction budgets that run out between pushes all end as in the
+/// interpreter.
+#[test]
+fn plain_pushes_match_the_interpreter() {
+    let src = "fn pushes(n: int) -> float {
+    var bs: [bool] = []
+    var xs: [int] = []
+    var fs: [float] = []
+    var v2s: [vec2] = []
+    var v3s: [vec3] = []
+    var es: [int] = []
+    let alias = xs
+    for i in 0..n {
+        bs.push(i % 3 == 0)
+        xs.push(i * 7 - 3)
+        alias.push(i)
+        fs.push(float(i) * 0.5)
+        v2s.push(vec2(float(i), 1.0))
+        v3s.push(vec3(1.0, float(i), 2.0))
+        if i % 5 == 0 { es.push(i) }
+    }
+    var s = 0.0
+    for i in 0..n {
+        if bs[i] { s += 1.0 }
+        s += fs[i] + v2s[i].x + v3s[i].y
+    }
+    for x in xs { s += float(x) }
+    return s + float(bs.len() + xs.len() + es.len() + v2s.len() + v3s.len())
+}";
+    for n in [0, 1, 7, 100, 3000] {
+        same(src, "pushes", &[Value::Int(n)], 2, &unlimited);
+    }
+    for bytes in (0..20000).step_by(613) {
+        same(src, "pushes", &[Value::Int(400)], 1, &|c: &mut VmConfig| {
+            c.max_allocation_bytes = Some(bytes)
+        });
+    }
+    for fuel in (1..6000).step_by(397) {
+        same(src, "pushes", &[Value::Int(400)], 1, &|c: &mut VmConfig| {
+            c.instruction_budget = Some(fuel)
+        });
+    }
+}
+
+/// Calls of straight functions (no loop, calls only of straight
+/// functions): the caller's fuel check covers the callee and what follows
+/// it, and ahead-of-time code inlines them. Every budget, and a fault
+/// inside an inlined callee, ends as in the interpreter (see "Calls of
+/// straight functions" in `docs/spark/aot.md`).
+#[test]
+fn straight_calls_spend_fuel_like_the_interpreter() {
+    let src = "fn clampf(x: float, lo: float, hi: float) -> float {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+fn lerp(a: float, b: float, t: float) -> float { return a + (b - a) * t }
+fn seek(x: float, tx: float, speed: float) -> float {
+    return clampf(lerp(x, tx, 0.1), x - speed, x + speed)
+}
+fn pick(i: int, d: int) -> int { if i == 50 { return 10 / d } return i % 9 }
+fn run(n: int, d: int) -> float {
+    var x = 0.0
+    var k = 0
+    for i in 0..n {
+        x = seek(x, float(i % 50), 2.0)
+        k += pick(i, d)
+    }
+    return x + float(k)
+}";
+    for (n, d) in [(0, 1), (1, 1), (49, 0), (200, 1), (200, 0)] {
+        same(src, "run", &[Value::Int(n), Value::Int(d)], 2, &unlimited);
+    }
+    let total = same(src, "run", &[Value::Int(120), Value::Int(1)], 1, &unlimited)[0].instructions;
+    let mut fuel = 1;
+    while fuel <= total + 1 {
+        same(
+            src,
+            "run",
+            &[Value::Int(120), Value::Int(1)],
+            1,
+            &|c: &mut VmConfig| c.instruction_budget = Some(fuel),
+        );
+        fuel += if fuel < 200 { 1 } else { 97 };
+    }
+}
+
+/// A plain store into a hoisted array whose index is not the loop counter
+/// has no slow path in the loop's hoisted copy: out of bounds leaves
+/// machine code, and the interpreter raises the fault.
+#[test]
+fn stores_into_hoisted_arrays_fault_like_the_interpreter() {
+    let src = "fn grid(n: int, bad: int) -> float {
+    var c: [float] = []
+    var b: [float] = []
+    for i in 0..n * n {
+        c.push(0.0)
+        b.push(float(i % 5))
+    }
+    for i in 0..n {
+        for j in 0..n {
+            c[i * n + j + bad * (i / (n - 1))] += b[j * n + i] * 2.0
+        }
+    }
+    for j in 0..n { c[j - bad] = float(j) }
+    var s = 0.0
+    for v in c { s += v }
+    return s
+}";
+    for (n, bad) in [(2, 0), (2, 1), (9, 0), (9, 1), (40, 0), (40, 1)] {
+        same(
+            src,
+            "grid",
+            &[Value::Int(n), Value::Int(bad)],
+            2,
+            &unlimited,
+        );
+    }
+    for fuel in (1..4000).step_by(173) {
+        same(
+            src,
+            "grid",
+            &[Value::Int(12), Value::Int(0)],
+            1,
+            &|c: &mut VmConfig| c.instruction_budget = Some(fuel),
+        );
+    }
+}
+
+/// A `while` loop whose test has two blocks (`j >= gap and a[...] > v`)
+/// and whose plain stores no longer kill its facts: the edges from
+/// outside run a copy of the test's first block only, so such a loop is
+/// not versioned (it was, with a branch to a block never translated).
+#[test]
+fn while_loops_with_two_block_tests_compile() {
+    let src = "fn sorted(values: [float]) -> [float] {
+    var a = values.copy()
+    var gap = a.len() / 2
+    while gap > 0 {
+        for i in gap..a.len() {
+            let v = a[i]
+            var j = i
+            while j >= gap and a[j - gap] > v {
+                a[j] = a[j - gap]
+                j -= gap
+            }
+            a[j] = v
+        }
+        gap = gap / 2
+    }
+    return a
+}
+fn run(n: int) -> float {
+    var xs: [float] = []
+    for i in 0..n { xs.push(float((i * 37) % n)) }
+    let r = sorted(xs)
+    var s = 0.0
+    for i in 0..r.len() { s += r[i] * float(i + 1) }
+    return s
+}";
+    for n in [1, 2, 7, 50] {
+        same(src, "run", &[Value::Int(n)], 3, &unlimited);
+    }
+}
+
+/// Copies and releases of shared arrays and structs passed to functions
+/// (inline reference counting in ahead-of-time code): copy on write
+/// copies exactly when the interpreter does, which every allocation
+/// budget tells apart. `stale` leaves the struct `id` returns in a dead
+/// temporary (register 9) that `h0`'s second local overwrites: the
+/// interpreter drops it there, so the update of `p` after the call runs
+/// in place. A call that skipped that drop (a clean-entry variant on a
+/// window that is not clean) would make it copy.
+#[test]
+fn shared_values_across_calls_count_references_like_the_interpreter() {
+    let src = "struct V { a: float, b: float }
+fn bump(v: V) -> float {
+    var w = v
+    w.a += 1.0
+    return w.a + v.a
+}
+fn count(a: [int]) -> int { return a.len() }
+fn id(v: V) -> V { return v }
+fn h0() -> float {
+    let t = 2.0
+    let u = t + 1.0
+    let w = u * 2.0
+    let z = w - t
+    return z + u
+}
+fn pass(n: int) -> float {
+    var v = V { a: 1.0, b: 2.0 }
+    var xs: [int] = [1, 2, 3]
+    var s = 0.0
+    for i in 0..n {
+        s += bump(v)
+        s += float(count(xs))
+        v.a += 0.5
+        if i % 4 == 0 { xs.push(i) }
+    }
+    return s + v.a + float(xs.len())
+}
+fn stale(n: int) -> float {
+    var p = V { a: 1.0, b: 2.0 }
+    var s = 0.0
+    for i in 0..n {
+        let q = 1.0 + (2.0 + (3.0 + id(p).a))
+        s += q + h0()
+        p.a = p.a + 1.0
+    }
+    return s + p.a
+}";
+    for func in ["pass", "stale"] {
+        for n in [0, 1, 5, 300] {
+            same(src, func, &[Value::Int(n)], 2, &unlimited);
+        }
+        for bytes in (0..3000).step_by(40) {
+            same(src, func, &[Value::Int(60)], 1, &|c: &mut VmConfig| {
+                c.max_allocation_bytes = Some(bytes)
+            });
+        }
+    }
+}
+
+/// The vector builtins machine code computes inline (`normalized`,
+/// `distance`, `cross`, `lerp`) give glam's results bit for bit, also for
+/// zero, tiny, huge, infinite and NaN inputs.
+#[test]
+fn inline_vector_builtins_match_the_interpreter() {
+    let src = "fn vecs(x: float, t: float) -> str {
+    var out = \"\"
+    let a3 = [vec3(0.0, 0.0, 0.0), vec3(1e-30, 0.0, 0.0), vec3(1e30, 1e30, 0.0), vec3(x, 2.0, -3.0), vec3(3.0, 4.0, 12.0)]
+    let a2 = [vec2(0.0, 0.0), vec2(1e-30, 0.0), vec2(1e30, -1e30), vec2(x, -2.0), vec2(3.0, 4.0)]
+    for i in 0..5 {
+        let p = a3[i]
+        let q = a3[(i + 1) % 5]
+        let n3 = p.normalized()
+        let c3 = p.cross(q)
+        let l3 = p.lerp(q, t)
+        out = out + str(n3.x) + \",\" + str(n3.y) + \",\" + str(n3.z) + \";\" + str(p.distance(q)) + \";\"
+        out = out + str(c3.x) + \",\" + str(c3.y) + \",\" + str(c3.z) + \";\" + str(l3.x) + \",\" + str(l3.y) + \",\" + str(l3.z) + \"|\"
+        let u = a2[i]
+        let w = a2[(i + 2) % 5]
+        let n2 = u.normalized()
+        let l2 = u.lerp(w, t)
+        out = out + str(n2.x) + \",\" + str(n2.y) + \";\" + str(u.distance(w)) + \";\" + str(l2.x) + \",\" + str(l2.y) + \"|\"
+    }
+    return out
+}";
+    for (x, t) in [
+        (1.5, 0.25),
+        (0.0, 0.0),
+        (-7.25, 1.0),
+        (f64::INFINITY, 0.5),
+        (f64::NEG_INFINITY, -0.5),
+        (f64::NAN, 2.0),
+        (1e-320, 0.75),
+        (3.0e38, 0.5),
+    ] {
+        same(
+            src,
+            "vecs",
+            &[Value::Float(x), Value::Float(t)],
+            2,
+            &unlimited,
+        );
     }
 }

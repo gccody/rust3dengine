@@ -44,6 +44,7 @@ use ember_core::pak::PakWriter;
 use ember_core::project::{PROJECT_FILE, ProjectManifest};
 use ember_core::scene::SceneFile;
 
+pub use crate::export_scripts::NativeScripts;
 pub use crate::export_targets::ExportTarget;
 use crate::export_targets::{
     BinaryFormat, NOT_A_PLAYER, binary_format_of, info_plist, player_details,
@@ -112,6 +113,11 @@ pub struct ExportOptions {
     pub player_binary: PathBuf,
     /// The operating system the game is exported for.
     pub target: ExportTarget,
+    /// Compile the scripts to native code and ship the library with the
+    /// game (see [`crate::export_scripts`]). Without it, or without a C
+    /// compiler for the target, the game's scripts run in the interpreter
+    /// and the JIT.
+    pub native_scripts: bool,
 }
 
 /// Summary of a successful export.
@@ -151,6 +157,9 @@ pub struct ExportReport {
     /// menu, or left to the game because of a named script line; see
     /// [`crate::pause_menu::escape_choice`]).
     pub escape: String,
+    /// The library with the scripts' native code shipped with the game, if
+    /// any (see [`crate::export_scripts`]).
+    pub native_scripts: Option<NativeScripts>,
 }
 
 /// Advice for sharing an export, given what could not be done on the
@@ -369,6 +378,27 @@ pub fn export_game(
     if target != ExportTarget::Windows {
         make_executable(&executable)?;
     }
+    // Before signing: the library is part of the signed app.
+    let library = crate::export_scripts::library_path(&exe_dir, &stem, target);
+    let (native_scripts, script_note) = if options.native_scripts {
+        match crate::export_scripts::build(&source, &options.player_binary, &library) {
+            Ok(n) => (n, None),
+            Err(e) => (
+                None,
+                Some(format!(
+                    "scripts were not compiled to native code ({e}); they run in the interpreter \
+                     and JIT, which is slower. Install a C compiler for {} (see docs/spark/aot.md) \
+                     and export again",
+                    target.label()
+                )),
+            ),
+        }
+    } else {
+        if library.exists() {
+            std::fs::remove_file(&library).map_err(|e| io_err(&library, e))?;
+        }
+        (None, None)
+    };
     let mut signed = false;
     if target == ExportTarget::MacOs {
         let plist = package.join("Contents").join("Info.plist");
@@ -402,6 +432,7 @@ pub fn export_game(
     let mut notes = player_details(&options.player_binary).warnings;
     notes.extend(bake_notes);
     notes.extend(texture_notes);
+    notes.extend(script_note);
     notes.extend(shipping_notes(
         target,
         signed,
@@ -423,6 +454,7 @@ pub fn export_game(
         notes,
         identifier_assigned,
         escape,
+        native_scripts,
     })
 }
 
@@ -667,6 +699,7 @@ mod tests {
             out_dir,
             player_binary,
             target: ExportTarget::Linux,
+            native_scripts: false,
         }
     }
 
@@ -974,6 +1007,7 @@ mod tests {
                     out_dir: tmp.path().join(out),
                     player_binary: fake_player(tmp.path()),
                     target: ExportTarget::Linux,
+                    native_scripts: false,
                 },
                 |_| Vec::new(),
             )
@@ -1098,6 +1132,7 @@ mod tests {
         let report = export_game(
             &ExportOptions {
                 target: ExportTarget::Windows,
+                native_scripts: false,
                 ..options(
                     proj.clone(),
                     out.clone(),
@@ -1120,6 +1155,7 @@ mod tests {
         let report = export_game(
             &ExportOptions {
                 target: ExportTarget::MacOs,
+                native_scripts: false,
                 ..options(
                     proj.clone(),
                     out.clone(),
@@ -1208,6 +1244,7 @@ mod tests {
         let err = export_game(
             &ExportOptions {
                 target: ExportTarget::Windows,
+                native_scripts: false,
                 ..options(proj.clone(), out.clone(), linux_player.clone())
             },
             |_| Vec::new(),

@@ -12,6 +12,12 @@
 //! memory by kind at the end, `SPARK_RSS=2` also every mapping with at
 //! least 256 KiB resident; Linux only). The host registers one
 //! import, `host.noop(x: float) -> float`, for the host-call benchmark.
+//!
+//! Ahead-of-time code (`spark::aot`): `SPARK_AOT_BUILD=<lib>` translates
+//! the program to C, builds the shared library `<lib>` and exits;
+//! `SPARK_AOT_LIB=<lib>` loads such a library before compiling, so the
+//! program runs its code (`SPARK_AOT_ALL=1` translates every function the
+//! JIT would accept, not only those expected to pay off).
 
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
@@ -41,6 +47,12 @@ fn main() -> ExitCode {
         eprintln!("cannot register host.noop: {e}");
         return ExitCode::FAILURE;
     }
+    if let Some(lib) = std::env::var_os("SPARK_AOT_LIB") {
+        match spark::aot::load(std::path::Path::new(&lib)) {
+            Ok(l) => eprintln!("aot: loaded {} functions", l.functions),
+            Err(e) => eprintln!("aot: not loaded: {e}"),
+        }
+    }
     let t0 = Instant::now();
     let module = match compile(&src, &path, &reg) {
         Ok(m) => Rc::new(m),
@@ -50,6 +62,47 @@ fn main() -> ExitCode {
         }
     };
     let compile_time = t0.elapsed();
+    if let Some(lib) = std::env::var_os("SPARK_AOT_BUILD") {
+        let mut g = spark::aot::Generator::new();
+        if std::env::var_os("SPARK_AOT_ALL").is_some() {
+            g = g.all_functions();
+        }
+        let t = Instant::now();
+        let r = g.add(&*module).and_then(|s| {
+            eprintln!(
+                "aot: {} of {} functions translated",
+                s.compiled, s.functions
+            );
+            for (f, why) in &s.refused {
+                eprintln!("aot: `{f}` stays interpreted: {why}");
+            }
+            g.finish()
+        });
+        let r = r.and_then(|c| {
+            spark::aot::compile(
+                &c,
+                std::path::Path::new(&lib),
+                &spark::aot::CompileOptions {
+                    keep_source: std::env::var_os("SPARK_AOT_KEEP_C").is_some(),
+                    ..Default::default()
+                },
+            )
+        });
+        return match r {
+            Ok(cc) => {
+                eprintln!(
+                    "aot: built with {} in {:.0} ms",
+                    cc.program.display(),
+                    t.elapsed().as_secs_f64() * 1e3
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("aot: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if std::env::var_os("SPARK_DISASM").is_some() {
         eprintln!("{}", module.disassemble());
     }

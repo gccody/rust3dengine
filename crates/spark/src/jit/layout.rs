@@ -50,6 +50,13 @@ pub(super) struct Layout {
     pub arr_data: i32,
     /// Array: the `Vec` length word.
     pub arr_len: i32,
+    /// Array: the `Vec` capacity word (ahead-of-time code appends in place
+    /// below it).
+    pub arr_cap: i32,
+    /// Array: the `Rc` strong count word (ahead-of-time code copies and
+    /// releases shared arrays without a helper; its unique value is
+    /// `unique_strong`, as for structs).
+    pub arr_strong: i32,
     /// `Value::Struct` / `Value::Enum`: offset in the `Value` of the fat
     /// pointer's address word.
     pub fat_addr: i32,
@@ -156,6 +163,9 @@ struct ArrayLayout {
     tag: i32,
     data: i32,
     len: i32,
+    cap: i32,
+    strong: i32,
+    unique_strong: i64,
 }
 
 /// `(data pointer, capacity, length)` of the `Vec` behind `a`.
@@ -222,9 +232,16 @@ fn probe_array(kind: u8, cap: usize, len: usize) -> Option<ArrayLayout> {
     if vcap != cap || vlen != len || data < 4096 {
         return None;
     }
-    let v = Value::from_array(arr);
-    let Value::Array(rc) = &v else { return None };
+    let mut v = Value::from_array(arr);
     let inner = thin_word(&v)?;
+    let (strong, unique_strong) = {
+        let Value::Array(rc) = &mut v else {
+            return None;
+        };
+        let (strong, _, us, _) = probe_counts(rc, inner)?;
+        (strong, us)
+    };
+    let Value::Array(rc) = &v else { return None };
     let cell = Rc::as_ptr(rc);
     let cell_addr = cell as usize;
     let arr_ptr = rc.as_ptr();
@@ -298,6 +315,9 @@ fn probe_array(kind: u8, cap: usize, len: usize) -> Option<ArrayLayout> {
         tag: rel(arr_addr)?,
         data: rel(arr_addr + 8 + W * di)?,
         len: rel(arr_addr + 8 + W * li)?,
+        cap: rel(arr_addr + 8 + W * ci)?,
+        strong,
+        unique_strong,
     };
     // Elements where the layout says, for every kind.
     if !elements_match(kind, data, len) {
@@ -529,7 +549,7 @@ pub(super) fn probe() -> Option<Layout> {
     if probe_enum(3, 4)? != e {
         return None;
     }
-    if (s.addr, s.len) != (e.addr, e.len) {
+    if (s.addr, s.len) != (e.addr, e.len) || arr.unique_strong != s.unique_strong {
         return None;
     }
     Some(Layout {
@@ -537,6 +557,8 @@ pub(super) fn probe() -> Option<Layout> {
         arr_tag: arr.tag,
         arr_data: arr.data,
         arr_len: arr.len,
+        arr_cap: arr.cap,
+        arr_strong: arr.strong,
         fat_addr: s.addr,
         fat_len: s.len,
         st_strong: s.strong,
@@ -568,6 +590,8 @@ mod tests {
             l.arr_tag,
             l.arr_data,
             l.arr_len,
+            l.arr_cap,
+            l.arr_strong,
             l.st_strong,
             l.st_weak,
             l.st_fields,

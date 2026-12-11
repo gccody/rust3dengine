@@ -259,8 +259,65 @@ pub fn registry() -> (HostRegistry<World>, StandardHooks) {
     (r, hooks)
 }
 
+/// Whether this is the `aot_suite` test binary: the JIT suite
+/// (`tests/jit.rs`) run again with every module that [`compile_ok`]
+/// compiles running ahead-of-time compiled C instead of JIT code (when a C
+/// compiler is available). Tests about the JIT's own decisions (what it
+/// compiles, code sizes) check this and skip.
+pub fn aot_mode() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .is_some_and(|s| s.starts_with("aot_suite"))
+            && spark::aot::supported()
+            && spark::aot::find_compiler(None).is_ok()
+    })
+}
+
+/// In [`aot_mode`]: builds and loads a library with C for every function
+/// of `src` the JIT would accept, so that modules compiled from it later
+/// attach that code. Each source is built once per process.
+pub fn aot_prepare(src: &str) {
+    use std::sync::Mutex;
+    static DONE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if !aot_mode() {
+        return;
+    }
+    if DONE.lock().unwrap().iter().any(|s| s == src) {
+        return;
+    }
+    let (reg, _) = registry();
+    let Ok(module) = compile(src, "test.spark", &reg) else {
+        return;
+    };
+    if module.jit_stats().ahead_of_time {
+        return;
+    }
+    let mut g = spark::aot::Generator::new().all_functions();
+    g.add(&module).unwrap();
+    let c = g.finish().unwrap();
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("aot_suite_{}", std::process::id()));
+    let lib = dir.join(format!("lib{n}.{}", spark::aot::library_extension(None)));
+    if let Err(e) = spark::aot::compile(&c, &lib, &spark::aot::CompileOptions::default()) {
+        let keep = dir.join(format!("lib{n}.c"));
+        let _ = std::fs::write(&keep, &c);
+        panic!(
+            "the generated C failed to compile ({}): {e}",
+            keep.display()
+        );
+    }
+    spark::aot::load(&lib).unwrap();
+    DONE.lock().unwrap().push(src.to_string());
+}
+
 /// Compiles or panics with the rendered diagnostics.
 pub fn compile_ok(src: &str) -> Rc<Module<World>> {
+    aot_prepare(src);
     let (reg, _) = registry();
     match compile(src, "test.spark", &reg) {
         Ok(m) => Rc::new(m),

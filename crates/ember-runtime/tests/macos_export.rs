@@ -58,6 +58,7 @@ fn the_exported_app_is_signed_and_plays_from_its_bundle() {
             out_dir: out.clone(),
             player_binary: PathBuf::from(env!("CARGO_BIN_EXE_ember-player")),
             target: ExportTarget::MacOs,
+            native_scripts: false,
         },
         |_| Vec::new(),
     )
