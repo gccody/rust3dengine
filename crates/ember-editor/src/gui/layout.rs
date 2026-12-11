@@ -129,6 +129,7 @@ impl TabViewer for Tabs<'_> {
     }
 
     fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        self.ui.dock_tab_rects.push((tab.clone(), response.rect));
         if response.double_clicked() {
             self.ui.maximize_request = Some(tab.clone());
         }
@@ -422,6 +423,21 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.menu_button(format!("{}  Layout", icons::SQUARES_FOUR), |m| {
                 commands::menu_item(m, Command::ResetLayout, core, ui);
                 commands::menu_item(m, Command::CompactLayout, core, ui);
+                saved_layouts_menu(m, ui);
+                m.separator();
+                commands::menu_item(m, Command::SaveLayoutAs, core, ui);
+                let names: Vec<String> = ui.prefs.layouts.keys().cloned().collect();
+                m.add_enabled_ui(!names.is_empty(), |m| {
+                    m.menu_button(format!("{}  Delete Layout", icons::TRASH), |m| {
+                        for n in names {
+                            if m.button(&n).clicked() {
+                                super::layouts::delete_named(ui, &n);
+                                ui.status(format!("Deleted layout `{n}`"));
+                                m.close();
+                            }
+                        }
+                    });
+                });
             });
             commands::menu_item(m, Command::Palette, core, ui);
         });
@@ -523,6 +539,24 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
         });
     });
+}
+
+/// The user's saved layouts in View › Layout (a click switches to one).
+fn saved_layouts_menu(m: &mut Ui, ui: &mut UiState) {
+    if ui.prefs.layouts.is_empty() {
+        return;
+    }
+    m.separator();
+    let names: Vec<String> = ui.prefs.layouts.keys().cloned().collect();
+    for n in names {
+        if m.button(format!("{}  {n}", icons::SQUARES_FOUR)).clicked() {
+            match super::layouts::load_named(ui, &n) {
+                Ok(()) => ui.status(format!("Layout `{n}`")),
+                Err(e) => ui.error(e),
+            }
+            m.close();
+        }
+    }
 }
 
 fn play_controls(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
@@ -783,7 +817,8 @@ fn toasts(ctx: &egui::Context, ui: &mut UiState) {
 pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Thumbnails) {
     let ctx = root.ctx().clone();
     ui.screen = ctx.content_rect().size();
-    super::layouts::auto_choose(ui);
+    let touched = ctx.input(|i| i.pointer.any_pressed() || !i.keys_down.is_empty());
+    super::layouts::auto_choose(ui, touched);
     // Every menu, tooltip and shortcut reads the user's keymap.
     let keymap = ui.keymap.get(&ui.prefs.keymap);
     super::keymap::install(&ctx, keymap);
@@ -846,6 +881,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
         dialogs::rename_open_documents(ui, &from, &to);
     }
     let mut dock = std::mem::replace(&mut ui.dock, DockState::new(Vec::new()));
+    ui.dock_tab_rects.clear();
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(PALETTE.bg_deep))
         .show(root, |u| {
@@ -856,6 +892,8 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
                 .show_leaf_close_all_buttons(false)
                 .show_inside(u, &mut tabs);
         });
+    let rects = std::mem::take(&mut ui.dock_tab_rects);
+    ui.dock_active = super::layouts::reveal_active_tabs(&mut dock, &rects, &ui.dock_active);
     ui.dock = dock;
     super::focus::end_dock(ui);
     ui.apply_tab_requests();

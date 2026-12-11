@@ -134,8 +134,10 @@ pub enum Command {
     Palette,
     /// Reset the dock layout.
     ResetLayout,
-    /// Switch to the compact (laptop) layout.
+    /// Switch to the compact (big scene view) layout.
     CompactLayout,
+    /// Save the current dock layout under a name.
+    SaveLayoutAs,
     /// Preferences window.
     Preferences,
     /// Shortcut list.
@@ -335,6 +337,7 @@ impl Command {
         Command::CloseTab,
         Command::ResetLayout,
         Command::CompactLayout,
+        Command::SaveLayoutAs,
         Command::Preferences,
         Command::Shortcuts,
         Command::InputActions,
@@ -400,7 +403,8 @@ impl Command {
             Command::DuplicateArray => "Duplicate Array…",
             Command::Palette => "Command Palette…",
             Command::ResetLayout => "Default Layout",
-            Command::CompactLayout => "Compact Layout (Laptop)",
+            Command::CompactLayout => "Compact Layout (Big Scene View)",
+            Command::SaveLayoutAs => "Save Layout As…",
             Command::Preferences => "Preferences…",
             Command::Shortcuts => "Keyboard Shortcuts…",
             Command::InputActions => "Input Actions…",
@@ -490,6 +494,7 @@ impl Command {
             Command::Palette => icons::MAGNIFYING_GLASS,
             Command::ResetLayout => icons::SQUARES_FOUR,
             Command::CompactLayout => icons::FRAME_CORNERS,
+            Command::SaveLayoutAs => icons::FLOPPY_DISK,
             Command::Preferences => icons::GEAR,
             Command::Shortcuts => icons::KEYBOARD,
             Command::InputActions => icons::GAME_CONTROLLER,
@@ -931,6 +936,11 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             ui.view.orientation = true;
         }
         Command::CompactLayout => super::layouts::apply(ui, super::layouts::LayoutPreset::Compact),
+        Command::SaveLayoutAs => {
+            ui.dialog = Some(Dialog::SaveLayout {
+                name: String::new(),
+            })
+        }
         Command::Preferences => ui.dialog = Some(Dialog::Preferences),
         Command::Shortcuts => ui.dialog = Some(Dialog::Shortcuts),
         Command::InputActions => {

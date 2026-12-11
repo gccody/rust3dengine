@@ -747,6 +747,50 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 ui.dialog = Some(Dialog::NewFolder { parent, name });
             }
         }
+        Dialog::SaveLayout { mut name } => {
+            let check = super::layouts::layout_name(&name);
+            let exists = check
+                .as_ref()
+                .is_ok_and(|n| ui.prefs.layouts.contains_key(n));
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "savelayout",
+                "Save Layout",
+                icons::SQUARES_FOUR,
+                360.0,
+                |u| {
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
+                    if exists {
+                        u.label(
+                            RichText::new("A layout of this name is replaced")
+                                .small()
+                                .color(PALETTE.warning),
+                        );
+                    }
+                    u.label(
+                        RichText::new(
+                            "Saved layouts are kept in your editor preferences and \
+                             listed in View › Layout in every project.",
+                        )
+                        .small()
+                        .color(PALETTE.text_faint),
+                    );
+                    buttons(u, if exists { "Replace" } else { "Save" }, check.is_ok())
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if ok {
+                ui.dialog = None;
+                let r = super::layouts::save_named(ui, &name);
+                match r {
+                    Ok(n) => ui.status(format!("Saved layout `{n}`")),
+                    Err(e) => ui.error(e),
+                }
+            } else {
+                ui.dialog = Some(Dialog::SaveLayout { name });
+            }
+        }
         Dialog::DiskConflict(then) => super::data_safety::conflict_dialog(ctx, core, ui, then),
         Dialog::Recover(sessions) => super::data_safety::recovery_dialog(ctx, core, ui, sessions),
         Dialog::RelinkPrefab(state) => super::data_safety::relink_dialog(ctx, core, ui, *state),

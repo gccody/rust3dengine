@@ -41,10 +41,14 @@ game, as in the launcher.)
 | **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line and see the whole message in the details pane below the list (hovering shows it too; **Wrap** shows every line in full). **Collapse** shows an error reported by many entities, or the same error at one script line with other values (`index 178`, `index 179`), once with a count; expand it to see (and select) the entities. A script that keeps failing the same way reports it at most every two seconds. |
 | **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. **Ctrl+Shift+H** (or the ⇄ button) replaces: the results preview every change, untick a file to leave it out, and the whole replacement is one **Undo**. |
 
-On a small screen (a 1366×768 laptop) the editor opens in the **compact
-layout**: a big Scene view, with the Inspector and the other panels in a
-narrow column on the right (**View → Layout** switches between it and the
-default layout). Double-click any panel's tab, or press **Shift+Space** over
+The editor window opens maximized with the Hierarchy and the Inspector in
+full-height columns, sized for your screen (a 1366×768 laptop included).
+Drag any splitter or tab to rearrange the panels: the layout is kept per
+project. **View → Layout** switches to the **compact layout** (a bigger
+Scene view with every other panel in a column on the right) or back to the
+default, and **Save Layout As…** keeps your own arrangement under a name,
+listed in that menu in every project (**Delete Layout** removes one).
+Double-click any panel's tab, or press **Shift+Space** over
 the Scene view, to maximize it; a maximized Scene view floats a small
 inspector with the selection's position, rotation, scale and blockout
 parameters. While flying, the mouse wheel changes the fly speed, and flying

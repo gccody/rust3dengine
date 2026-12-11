@@ -46,17 +46,11 @@ impl Tab {
     }
 }
 
-/// The default dock layout: hierarchy left, scene centre, inspector and
-/// world settings right, assets and console at the bottom.
+/// The default dock layout (hierarchy column left, scene centre with the
+/// assets and console below, inspector column right) proportioned for a
+/// 1600×900 window; see `gui::layouts::default_layout_for`.
 pub fn default_layout() -> DockState<Tab> {
-    let mut dock = DockState::new(vec![Tab::Scene]);
-    let tree = dock.main_surface_mut();
-    let root = egui_dock::NodeIndex::root();
-    let [center, right] = tree.split_right(root, 0.76, vec![Tab::Inspector, Tab::World]);
-    let _ = right;
-    let [center, _left] = tree.split_left(center, 0.2, vec![Tab::Hierarchy]);
-    let [_scene, _bottom] = tree.split_below(center, 0.7, vec![Tab::Assets, Tab::Console]);
-    dock
+    super::layouts::default_layout_for(super::layouts::REFERENCE_SCREEN)
 }
 
 /// Modal dialogs.
@@ -108,6 +102,11 @@ pub enum Dialog {
         path: String,
         /// Where it is still referenced.
         usages: Vec<crate::core::AssetUsage>,
+    },
+    /// Save the dock layout under a name (View › Layout).
+    SaveLayout {
+        /// Layout name.
+        name: String,
     },
     /// Create a folder under a directory.
     NewFolder {
@@ -317,6 +316,9 @@ pub struct Prefs {
     /// Size of the gizmo and blockout handles on screen and of their hit
     /// areas (1 = default; bigger for touchpads and high-DPI laptops).
     pub handle_scale: f32,
+    /// Dock layouts the user saved by name (View › Layout › Save Layout
+    /// As…), as RON text (dock layouts hold infinite floats JSON cannot).
+    pub layouts: BTreeMap<String, String>,
 }
 
 impl Default for Prefs {
@@ -344,6 +346,7 @@ impl Default for Prefs {
             physical_light_units: false,
             place_facing_camera: false,
             handle_scale: 1.0,
+            layouts: BTreeMap::new(),
         }
     }
 }
@@ -370,6 +373,7 @@ impl Prefs {
             .retain(|name, path| known(name) && !path.as_os_str().is_empty());
         self.keymap.sanitize();
         self.external_editor.sanitize();
+        super::layouts::sanitize_saved(&mut self.layouts);
     }
 
     /// Records a project as most recently used.
@@ -611,6 +615,12 @@ pub struct UiState {
     /// No layout was saved for this project: the first frame chooses one
     /// for the screen size (see `gui::layouts::auto_choose`).
     pub layout_auto: bool,
+    /// Progress of the automatic layout (see `gui::layouts::auto_choose`).
+    pub layout_auto_state: super::layouts::AutoLayout,
+    /// This frame's dock tab buttons (see `gui::layouts::reveal_active_tabs`).
+    pub dock_tab_rects: Vec<(Tab, Rect)>,
+    /// The tabs that were active in their tab bars last frame.
+    pub dock_active: Vec<Tab>,
     /// Script debugger panel state.
     pub debug: super::debugger::DebugUi,
     /// Game UI handles in the scene view.
@@ -797,6 +807,9 @@ impl Default for UiState {
             tab_close_requests: Vec::new(),
             maximized: None,
             layout_auto: false,
+            layout_auto_state: Default::default(),
+            dock_tab_rects: Vec::new(),
+            dock_active: Vec::new(),
             maximize_request: None,
             debug: Default::default(),
             ui_tools: Default::default(),
@@ -1035,7 +1048,7 @@ impl UiState {
             .filter(|(_, t)| matches!(t, Tab::Script(_)))
             .map(|(_, t)| t.clone())
             .collect();
-        self.dock = default_layout();
+        self.dock = super::layouts::default_layout_for(self.screen);
         for s in scripts {
             self.open_tab_now(s);
         }

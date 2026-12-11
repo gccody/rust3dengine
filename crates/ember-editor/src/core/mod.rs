@@ -116,8 +116,48 @@ pub struct PlayState {
 #[derive(Debug)]
 struct CachedExports {
     hash: u64,
-    deps: Vec<(String, u64)>,
+    /// Every other file the compile read (its imports, transitively), with
+    /// the hash of what it held then, or `None` when it was missing or
+    /// unreadable: a failed compile records them too, so creating or
+    /// fixing an imported file recompiles the script.
+    deps: Vec<(String, Option<u64>)>,
     exports: Vec<spark::ExportInfo>,
+}
+
+/// An asset source that remembers every file read through it, so a
+/// compile's inputs are known even when it fails (a missing import ends
+/// the compile before the module lists its dependencies).
+#[derive(Debug)]
+struct RecordingSource<'a> {
+    inner: &'a dyn AssetSource,
+    reads: std::sync::Mutex<Vec<(String, Option<u64>)>>,
+}
+
+impl RecordingSource<'_> {
+    fn note(&self, path: &str, bytes: Option<&[u8]>) {
+        let hash = bytes.map(|b| spark::source_hash(&String::from_utf8_lossy(b)));
+        if let Ok(mut reads) = self.reads.lock()
+            && !reads.iter().any(|(p, _)| p == path)
+        {
+            reads.push((path.to_string(), hash));
+        }
+    }
+}
+
+impl AssetSource for RecordingSource<'_> {
+    fn read(&self, path: &str) -> Result<Vec<u8>, ember_runtime::core::assets::AssetError> {
+        let r = self.inner.read(path);
+        self.note(path, r.as_ref().ok().map(Vec::as_slice));
+        r
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.inner.exists(path)
+    }
+
+    fn list(&self) -> Vec<String> {
+        self.inner.list()
+    }
 }
 
 /// The editor model.
@@ -1449,11 +1489,14 @@ impl EditorCore {
             return Vec::new();
         };
         let hash = spark::source_hash(&source);
-        let dep_changed = |deps: &[(String, u64)]| {
+        let dep_changed = |deps: &[(String, Option<u64>)]| {
             deps.iter().any(|(p, h)| {
-                self.assets
-                    .read_string(p)
-                    .map_or(true, |text| spark::source_hash(&text) != *h)
+                let now = self
+                    .assets
+                    .read(p)
+                    .ok()
+                    .map(|b| spark::source_hash(&String::from_utf8_lossy(&b)));
+                now != *h
             })
         };
         if let Some(cached) = self.export_cache.borrow().get(path)
@@ -1462,16 +1505,21 @@ impl EditorCore {
         {
             return cached.exports.clone();
         }
-        let (exports, deps) = match self.checker.compile_in(self.assets.as_ref(), path, &source) {
-            Ok(m) => (
-                m.exports().to_vec(),
-                m.dependencies()
-                    .iter()
-                    .map(|d| (d.path.clone(), d.hash))
-                    .collect(),
-            ),
-            Err(_) => (Vec::new(), Vec::new()),
+        let recorder = RecordingSource {
+            inner: self.assets.as_ref(),
+            reads: Default::default(),
         };
+        let exports = match self.checker.compile_in(&recorder, path, &source) {
+            Ok(m) => m.exports().to_vec(),
+            Err(_) => Vec::new(),
+        };
+        let deps = recorder
+            .reads
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(p, _)| p != path)
+            .collect();
         self.export_cache.borrow_mut().insert(
             path.to_string(),
             CachedExports {

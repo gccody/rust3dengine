@@ -284,6 +284,36 @@ fn script_exports_are_listed_and_cached() {
     assert!(core.script_exports("scripts/missing.spk").is_empty());
 }
 
+/// A script saved while an import it names is missing fails to compile;
+/// creating the imported file afterwards must bring its exports into the
+/// inspector without touching the script (the failed compile used to be
+/// cached with no dependencies, so the fields stayed hidden until the
+/// editor restarted).
+#[test]
+fn script_exports_follow_imports_created_after_a_failed_compile() {
+    let (_dir, mut core) = project();
+    let plate = "import \"scripts/lib/sig.spk\"\nexport var target: entity\nexport var tag: str = \"player\"\nfn on_start() { let s = sig.ON }";
+    let _ = core.write_script("scripts/plate.spk", plate, true);
+    assert!(
+        core.script_exports("scripts/plate.spk").is_empty(),
+        "the import is missing"
+    );
+    core.write_script("scripts/lib/sig.spk", "const ON = 1", false)
+        .unwrap();
+    let names: Vec<_> = core
+        .script_exports("scripts/plate.spk")
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, vec!["target", "tag"]);
+    // Breaking the import again hides them, fixing it shows them again.
+    let _ = core.write_script("scripts/lib/sig.spk", "const OFF = 1", true);
+    assert!(core.script_exports("scripts/plate.spk").is_empty());
+    core.write_script("scripts/lib/sig.spk", "const ON = 2", false)
+        .unwrap();
+    assert_eq!(core.script_exports("scripts/plate.spk").len(), 2);
+}
+
 #[test]
 fn failed_edits_are_rolled_back_and_not_recorded() {
     let (_dir, mut core) = project();

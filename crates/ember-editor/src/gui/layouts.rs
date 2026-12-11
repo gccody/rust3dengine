@@ -1,28 +1,41 @@
-//! Dock layout presets: the default layout for a desktop monitor and a
-//! compact one for laptop screens.
+//! Dock layout presets and the user's own saved layouts.
 //!
-//! At 1366×768 the default layout left the scene view about 817×430
-//! points, under half of the screen, with the hierarchy, inspector and
-//! asset panels around it. The compact layout gives the scene view three
-//! quarters of the width and the full height, and stacks the other panels
-//! as tabs in one narrow column on the right: the hierarchy (with assets
-//! and console as neighbouring tabs) above the inspector. It is chosen
-//! automatically the first time a project opens on a small screen and is
-//! always available from View › Layout.
+//! The default layout is the one Unity, Godot and Unreal users expect:
+//! the hierarchy in a full-height column on the left, the inspector in a
+//! full-height column on the right, the scene view in the centre with the
+//! assets and console below it. Its column widths are chosen for the
+//! screen ([`default_layout_for`]): on a 1366×768 laptop the hierarchy and
+//! inspector keep usable pixel widths (a stacked hierarchy over the
+//! inspector showed only six to nine rows of a real scene), on a large
+//! monitor they grow with it. A compact preset (scene view on three
+//! quarters of the screen, every other panel stacked on the right) is
+//! still one click away in View › Layout.
+//!
+//! The window manager maximizes the editor window a few frames after it
+//! opens, so a layout chosen on the very first frame was sized for the
+//! wrong screen. [`auto_choose`] lays the default out again whenever the
+//! window size changes during the session's first moments, until the
+//! user touches anything.
+//!
+//! Layouts the user arranges can be saved under a name (View › Layout ›
+//! Save Layout As…) in the editor preferences, so they follow the user
+//! from project to project like Unity's layouts do.
+
+use std::collections::BTreeMap;
 
 use egui::Vec2;
 use egui_dock::{DockState, NodeIndex};
 
-use super::state::{Tab, UiState, default_layout};
+use super::state::{Tab, UiState};
 
 /// A dock layout preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutPreset {
-    /// Hierarchy left, scene centre, inspector right, assets and console
-    /// below.
+    /// Hierarchy column left, scene centre, inspector column right,
+    /// assets and console below the scene.
     Default,
     /// Scene view on three quarters of the screen, every other panel in a
-    /// narrow column on the right (laptops).
+    /// narrow column on the right.
     Compact,
 }
 
@@ -31,17 +44,81 @@ impl LayoutPreset {
     pub fn label(self) -> &'static str {
         match self {
             LayoutPreset::Default => "Default",
-            LayoutPreset::Compact => "Compact (laptop)",
+            LayoutPreset::Compact => "Compact (big scene view)",
         }
     }
 
-    /// The preset's dock layout.
-    pub fn dock(self) -> DockState<Tab> {
+    /// The preset's dock layout for a window of `screen` points.
+    pub fn dock(self, screen: Vec2) -> DockState<Tab> {
         match self {
-            LayoutPreset::Default => default_layout(),
+            LayoutPreset::Default => default_layout_for(screen),
             LayoutPreset::Compact => compact_layout(),
         }
     }
+}
+
+/// The screen the default layout is proportioned for when the window size
+/// is not known yet.
+pub const REFERENCE_SCREEN: Vec2 = Vec2::new(1600.0, 900.0);
+
+/// Height of the menu bar, status bar and the scene's tab bar together
+/// (what the dock's vertical split does not share out).
+const CHROME_HEIGHT: f32 = 90.0;
+
+/// Pixel widths of the default layout's columns and the height of its
+/// bottom panel for a window of `screen` points: `(hierarchy, inspector,
+/// bottom)`. The hierarchy keeps room for indented names, the inspector
+/// for a label and three number fields, and the scene view at least half
+/// of the width.
+pub fn default_sizes(screen: Vec2) -> (f32, f32, f32) {
+    let screen = sane_screen(screen);
+    let hierarchy = (screen.x * 0.16).clamp(210.0, 340.0);
+    let inspector = (screen.x * 0.23).clamp(320.0, 460.0);
+    let bottom = ((screen.y - CHROME_HEIGHT) * 0.27).clamp(170.0, 340.0);
+    // Never squeeze the scene view below half the window.
+    let side = hierarchy + inspector;
+    let scale = if side > screen.x * 0.5 {
+        screen.x * 0.5 / side
+    } else {
+        1.0
+    };
+    (hierarchy * scale, inspector * scale, bottom)
+}
+
+fn sane_screen(screen: Vec2) -> Vec2 {
+    if screen.x.is_finite() && screen.y.is_finite() && screen.x >= 400.0 && screen.y >= 300.0 {
+        screen
+    } else {
+        REFERENCE_SCREEN
+    }
+}
+
+/// The default layout for a window of `screen` points: hierarchy left and
+/// inspector (with scene settings) right, both full height; the scene
+/// view in the centre with the assets and console below it.
+pub fn default_layout_for(screen: Vec2) -> DockState<Tab> {
+    let screen = sane_screen(screen);
+    let (hierarchy, inspector, bottom) = default_sizes(screen);
+    let mut dock = DockState::new(vec![Tab::Scene]);
+    let tree = dock.main_surface_mut();
+    // Each split's fraction is the share of its left (or top) side.
+    let [centre, _right] = tree.split_right(
+        NodeIndex::root(),
+        1.0 - inspector / screen.x,
+        vec![Tab::Inspector, Tab::World],
+    );
+    let [centre, _left] = tree.split_left(
+        centre,
+        hierarchy / (screen.x - inspector),
+        vec![Tab::Hierarchy],
+    );
+    let dock_height = (screen.y - CHROME_HEIGHT).max(bottom * 2.0);
+    let _ = tree.split_below(
+        centre,
+        1.0 - bottom / dock_height,
+        vec![Tab::Assets, Tab::Console],
+    );
+    dock
 }
 
 /// Share of the window width the compact layout gives the scene view.
@@ -62,16 +139,15 @@ pub fn compact_layout() -> DockState<Tab> {
     dock
 }
 
-/// Is a window of `screen` points small enough for the compact layout (a
-/// 1366×768 or 1440×900 laptop, or a 1080p screen at 150 %)?
+/// Is a window of `screen` points a laptop-sized one (a 1366×768 or
+/// 1440×900 laptop, or a 1080p screen at 150 %)?
 pub fn is_small_screen(screen: Vec2) -> bool {
     screen.x.is_finite() && screen.y.is_finite() && (screen.x < 1500.0 || screen.y < 880.0)
 }
 
-/// Switches to `preset`, keeping open script tabs and leaving a maximized
-/// view first. The compact preset also hides the orientation widget (the
-/// toolbar's view menu has the same views) so nothing covers the image.
-pub fn apply(ui: &mut UiState, preset: LayoutPreset) {
+/// Replaces the layout with `dock`, keeping open script tabs and leaving
+/// a maximized view first.
+fn replace_dock(ui: &mut UiState, dock: DockState<Tab>) {
     if let Some(full) = ui.maximized.take() {
         ui.dock = full;
     }
@@ -81,24 +157,192 @@ pub fn apply(ui: &mut UiState, preset: LayoutPreset) {
         .filter(|(_, t)| matches!(t, Tab::Script(_)))
         .map(|(_, t)| t.clone())
         .collect();
-    ui.dock = preset.dock();
+    ui.dock = dock;
     for s in scripts {
-        ui.open_tab_now(s);
+        if !ui.has_tab(&s) {
+            ui.open_tab_now(s);
+        }
     }
-    ui.view.orientation = preset != LayoutPreset::Compact;
     super::focus::validate_scope(ui);
 }
 
-/// Once, on the first frame of a project without a saved layout
-/// (`UiState::layout_auto`): small screens get the compact layout.
-pub fn auto_choose(ui: &mut UiState) {
-    if !std::mem::take(&mut ui.layout_auto) {
+/// Switches to `preset`, keeping open script tabs and leaving a maximized
+/// view first. The compact preset also hides the orientation widget (the
+/// toolbar's view menu has the same views) so nothing covers the image.
+pub fn apply(ui: &mut UiState, preset: LayoutPreset) {
+    let dock = preset.dock(ui.screen);
+    replace_dock(ui, dock);
+    ui.view.orientation = preset != LayoutPreset::Compact;
+}
+
+/// How long (in frames) the automatic layout follows the window size.
+const AUTO_FRAMES: u32 = 180;
+
+/// The automatic first layout of a project without a saved one.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AutoLayout {
+    /// The window size the default layout was last laid out for.
+    applied_for: Option<Vec2>,
+    /// Frames since the automatic layout started.
+    frames: u32,
+}
+
+/// On a project without a saved layout (`UiState::layout_auto`): lays the
+/// default layout out for the window, and again whenever the window size
+/// changes (the window manager maximizes the window after it opens) until
+/// the user presses a mouse button or a few seconds pass. `touched` is
+/// "the user pressed something this frame".
+pub fn auto_choose(ui: &mut UiState, touched: bool) {
+    if !ui.layout_auto {
         return;
     }
-    if is_small_screen(ui.screen) {
-        apply(ui, LayoutPreset::Compact);
-        ui.status("Small screen: using the compact layout (View › Layout › Default to change)");
+    let screen = ui.screen;
+    let state = ui.layout_auto_state;
+    if state.applied_for != Some(screen) {
+        apply(ui, LayoutPreset::Default);
+        ui.layout_auto_state.applied_for = Some(screen);
     }
+    ui.layout_auto_state.frames += 1;
+    if touched || ui.layout_auto_state.frames >= AUTO_FRAMES {
+        ui.layout_auto = false;
+        ui.layout_auto_state = AutoLayout::default();
+    }
+}
+
+/// Most saved layouts kept.
+pub const MAX_SAVED_LAYOUTS: usize = 24;
+/// Longest layout name.
+pub const MAX_LAYOUT_NAME: usize = 48;
+/// Largest saved layout (RON text).
+const MAX_LAYOUT_BYTES: usize = 64 * 1024;
+
+/// Validates a layout name typed by the user: trimmed, not empty, not too
+/// long, no control characters.
+pub fn layout_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Type a name for the layout".into());
+    }
+    if name.chars().count() > MAX_LAYOUT_NAME {
+        return Err(format!("Use at most {MAX_LAYOUT_NAME} characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err("The name cannot contain control characters".into());
+    }
+    if LayoutPreset::Default.label().eq_ignore_ascii_case(name) {
+        return Err("`Default` is the built-in layout; choose another name".into());
+    }
+    Ok(name.to_string())
+}
+
+/// The current layout as saved text: script tabs (which belong to a
+/// project) are left out, a maximized view is saved restored.
+pub fn layout_text(ui: &UiState) -> Result<String, String> {
+    let mut dock = ui.maximized.clone().unwrap_or_else(|| ui.dock.clone());
+    dock.retain_tabs(|t| !matches!(t, Tab::Script(_)));
+    if !dock.iter_all_tabs().any(|(_, t)| *t == Tab::Scene) {
+        return Err("The layout has no scene view".into());
+    }
+    let text = ron::to_string(&dock).map_err(|e| e.to_string())?;
+    if text.len() > MAX_LAYOUT_BYTES {
+        return Err("The layout is too large to save".into());
+    }
+    Ok(text)
+}
+
+/// Reads a saved layout, refusing one without the scene view.
+pub fn parse_layout(text: &str) -> Option<DockState<Tab>> {
+    if text.len() > MAX_LAYOUT_BYTES {
+        return None;
+    }
+    let dock: DockState<Tab> = ron::from_str(text).ok()?;
+    let has_scene = dock.iter_all_tabs().any(|(_, t)| *t == Tab::Scene);
+    has_scene.then_some(dock)
+}
+
+/// Saves the current layout under `name` in the preferences (replacing a
+/// layout of the same name). Returns the name it was saved under.
+pub fn save_named(ui: &mut UiState, name: &str) -> Result<String, String> {
+    let name = layout_name(name)?;
+    let text = layout_text(ui)?;
+    let layouts = &mut ui.prefs.layouts;
+    if !layouts.contains_key(&name) && layouts.len() >= MAX_SAVED_LAYOUTS {
+        return Err(format!(
+            "At most {MAX_SAVED_LAYOUTS} layouts can be saved; delete one first"
+        ));
+    }
+    layouts.insert(name.clone(), text);
+    ui.prefs_save_now = true;
+    Ok(name)
+}
+
+/// Switches to the saved layout `name`.
+pub fn load_named(ui: &mut UiState, name: &str) -> Result<(), String> {
+    let dock = ui
+        .prefs
+        .layouts
+        .get(name)
+        .and_then(|t| parse_layout(t))
+        .ok_or_else(|| format!("The layout `{name}` cannot be read"))?;
+    replace_dock(ui, dock);
+    ui.view.orientation = true;
+    Ok(())
+}
+
+/// Deletes the saved layout `name`.
+pub fn delete_named(ui: &mut UiState, name: &str) -> bool {
+    let removed = ui.prefs.layouts.remove(name).is_some();
+    if removed {
+        ui.prefs_save_now = true;
+    }
+    removed
+}
+
+/// Drops saved layouts that cannot be read or are out of bounds (the
+/// preferences file is user-editable).
+pub fn sanitize_saved(layouts: &mut BTreeMap<String, String>) {
+    layouts.retain(|name, text| layout_name(name).is_ok() && parse_layout(text).is_some());
+    while layouts.len() > MAX_SAVED_LAYOUTS {
+        let Some(last) = layouts.keys().next_back().cloned() else {
+            break;
+        };
+        layouts.remove(&last);
+    }
+}
+
+/// Scrolls each tab bar so its active tab is visible when it just became
+/// active: a panel docked into a crowded tab bar (the Console dragged next
+/// to the Inspector, Scene Settings and Debug) opened with its own tab
+/// scrolled out of sight. `tab_rects` are this frame's tab button rects;
+/// `was_active` the tabs that were active last frame.
+pub fn reveal_active_tabs(
+    dock: &mut DockState<Tab>,
+    tab_rects: &[(Tab, egui::Rect)],
+    was_active: &[Tab],
+) -> Vec<Tab> {
+    let mut active = Vec::new();
+    for (_, node) in dock.iter_all_nodes_mut() {
+        let egui_dock::Node::Leaf(leaf) = node else {
+            continue;
+        };
+        let Some(tab) = leaf.tabs.get(leaf.active.0).cloned() else {
+            continue;
+        };
+        if !was_active.contains(&tab)
+            && let Some((_, r)) = tab_rects.iter().find(|(t, _)| *t == tab)
+            && leaf.rect.is_finite()
+        {
+            let bar = leaf.rect;
+            if r.right() > bar.right() - 4.0 {
+                leaf.scroll -= r.right() - (bar.right() - 4.0);
+            } else if r.left() < bar.left() {
+                leaf.scroll += bar.left() - r.left();
+            }
+            leaf.scroll = leaf.scroll.min(0.0);
+        }
+        active.push(tab);
+    }
+    active
 }
 
 #[cfg(test)]
@@ -112,6 +356,36 @@ mod tests {
         assert!(is_small_screen(Vec2::new(1440.0, 900.0)));
         assert!(!is_small_screen(Vec2::new(1920.0, 1080.0)));
         assert!(!is_small_screen(Vec2::new(f32::NAN, 500.0)));
+    }
+
+    #[test]
+    fn default_columns_keep_usable_widths_on_every_screen() {
+        for screen in [
+            Vec2::new(1280.0, 720.0),
+            Vec2::new(1366.0, 768.0),
+            Vec2::new(1600.0, 900.0),
+            Vec2::new(1920.0, 1080.0),
+            Vec2::new(2560.0, 1440.0),
+            Vec2::new(900.0, 600.0),
+        ] {
+            let (h, i, b) = default_sizes(screen);
+            assert!(
+                h + i <= screen.x * 0.5 + 0.5,
+                "{screen:?}: scene view keeps half"
+            );
+            if screen.x >= 1280.0 {
+                assert!(h >= 200.0 && i >= 300.0, "{screen:?}: {h} {i}");
+            }
+            assert!(
+                b >= 170.0 && b <= (screen.y - CHROME_HEIGHT) * 0.4,
+                "{screen:?}: {b}"
+            );
+        }
+        // Nonsense sizes fall back to the reference screen.
+        assert_eq!(
+            default_sizes(Vec2::new(f32::NAN, 1.0)),
+            default_sizes(REFERENCE_SCREEN)
+        );
     }
 
     #[test]
@@ -136,38 +410,127 @@ mod tests {
         assert!(!ui.view.orientation);
         apply(&mut ui, LayoutPreset::Default);
         assert!(ui.view.orientation);
+        assert!(ui.has_tab(&Tab::Script("scripts/a.spk".into())));
     }
 
-    /// The compact layout keeps the hierarchy and assets in one leaf.
-    fn is_compact(dock: &DockState<Tab>) -> bool {
+    /// The hierarchy and the inspector each have a leaf of their own.
+    fn columns(dock: &DockState<Tab>) -> bool {
         let leaf = |t: Tab| {
             dock.iter_all_tabs()
                 .find(|(_, x)| **x == t)
                 .map(|(p, _)| p.node_path())
         };
-        leaf(Tab::Hierarchy).is_some() && leaf(Tab::Hierarchy) == leaf(Tab::Assets)
+        leaf(Tab::Hierarchy).is_some()
+            && leaf(Tab::Hierarchy) != leaf(Tab::Inspector)
+            && leaf(Tab::Hierarchy) != leaf(Tab::Assets)
     }
 
     #[test]
-    fn only_the_first_frame_of_a_new_session_chooses() {
+    fn the_automatic_layout_follows_the_window_until_touched() {
         let mut ui = UiState {
-            screen: Vec2::new(1366.0, 768.0),
+            screen: Vec2::new(1229.0, 675.0),
             ..UiState::default()
         };
-        assert!(is_compact(&compact_layout()) && !is_compact(&default_layout()));
-        auto_choose(&mut ui);
-        assert!(!is_compact(&ui.dock), "not asked to");
+        assert!(columns(&default_layout_for(ui.screen)) && !columns(&compact_layout()));
+        // Not asked to: nothing changes.
+        apply(&mut ui, LayoutPreset::Compact);
+        auto_choose(&mut ui, false);
+        assert!(!columns(&ui.dock));
+        // A project without a saved layout: the default, even on a laptop.
         ui.layout_auto = true;
-        auto_choose(&mut ui);
-        assert!(is_compact(&ui.dock));
+        auto_choose(&mut ui, false);
+        assert!(columns(&ui.dock));
+        assert!(ui.layout_auto, "still following the window");
+        // The window manager maximizes the window: laid out again.
+        ui.screen = Vec2::new(1366.0, 744.0);
+        apply(&mut ui, LayoutPreset::Compact);
+        auto_choose(&mut ui, false);
+        assert!(columns(&ui.dock), "re-laid out for the new size");
+        // The user's first click ends it: their changes are never replaced.
+        auto_choose(&mut ui, true);
         assert!(!ui.layout_auto);
-        // A big screen keeps the default.
-        let mut big = UiState {
-            screen: Vec2::new(1920.0, 1080.0),
-            layout_auto: true,
-            ..UiState::default()
+        ui.screen = Vec2::new(1920.0, 1080.0);
+        apply(&mut ui, LayoutPreset::Compact);
+        auto_choose(&mut ui, false);
+        assert!(!columns(&ui.dock));
+    }
+
+    #[test]
+    fn named_layouts_save_load_and_delete() {
+        let mut ui = UiState::default();
+        ui.open_tab_now(Tab::Script("scripts/a.spk".into()));
+        apply(&mut ui, LayoutPreset::Compact);
+        assert_eq!(save_named(&mut ui, "  Wide  ").unwrap(), "Wide");
+        assert!(ui.prefs_save_now);
+        // Script tabs belong to a project: not saved with the layout.
+        assert!(!ui.prefs.layouts["Wide"].contains("a.spk"));
+        assert!(save_named(&mut ui, "").is_err());
+        assert!(save_named(&mut ui, "default").is_err());
+        assert!(save_named(&mut ui, &"x".repeat(MAX_LAYOUT_NAME + 1)).is_err());
+        apply(&mut ui, LayoutPreset::Default);
+        assert!(columns(&ui.dock));
+        load_named(&mut ui, "Wide").unwrap();
+        assert!(!columns(&ui.dock));
+        assert!(
+            ui.has_tab(&Tab::Script("scripts/a.spk".into())),
+            "open scripts stay open"
+        );
+        assert!(load_named(&mut ui, "Missing").is_err());
+        // Saved layouts survive the preferences round trip.
+        let text = serde_json::to_string(&ui.prefs).unwrap();
+        let (back, problems) = crate::gui::parse_prefs(&text);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(back.layouts.contains_key("Wide"));
+        // Broken entries in a hand-edited file are dropped.
+        let mut layouts = back.layouts.clone();
+        layouts.insert("Bad".into(), "not a layout".into());
+        layouts.insert("\u{7}".into(), ui.prefs.layouts["Wide"].clone());
+        sanitize_saved(&mut layouts);
+        assert_eq!(layouts.keys().collect::<Vec<_>>(), vec!["Wide"]);
+        assert!(delete_named(&mut ui, "Wide"));
+        assert!(!delete_named(&mut ui, "Wide"));
+        // There is a limit.
+        for i in 0..MAX_SAVED_LAYOUTS {
+            save_named(&mut ui, &format!("L{i}")).unwrap();
+        }
+        assert!(save_named(&mut ui, "One more").is_err());
+        assert!(save_named(&mut ui, "L3").is_ok(), "replacing is fine");
+    }
+
+    #[test]
+    fn a_newly_active_tab_is_scrolled_into_view() {
+        let mut dock = DockState::new(vec![Tab::Inspector, Tab::World, Tab::Debug, Tab::Console]);
+        let bar = egui::Rect::from_min_size(egui::pos2(1200.0, 60.0), egui::vec2(400.0, 800.0));
+        for (_, node) in dock.iter_all_nodes_mut() {
+            if let egui_dock::Node::Leaf(leaf) = node {
+                leaf.rect = bar;
+                leaf.active = egui_dock::TabIndex(3);
+            }
+        }
+        let rect = |x: f32| egui::Rect::from_min_size(egui::pos2(x, 60.0), egui::vec2(110.0, 30.0));
+        let rects = vec![
+            (Tab::Inspector, rect(1200.0)),
+            (Tab::World, rect(1310.0)),
+            (Tab::Debug, rect(1420.0)),
+            (Tab::Console, rect(1530.0)),
+        ];
+        let active = reveal_active_tabs(&mut dock, &rects, &[Tab::Inspector]);
+        assert_eq!(active, vec![Tab::Console]);
+        let scroll = |dock: &mut DockState<Tab>| {
+            dock.iter_all_nodes_mut()
+                .find_map(|(_, n)| match n {
+                    egui_dock::Node::Leaf(l) => Some(l.scroll),
+                    _ => None,
+                })
+                .unwrap()
         };
-        auto_choose(&mut big);
-        assert!(!is_compact(&big.dock));
+        assert!(
+            (scroll(&mut dock) + 44.0).abs() < 0.01,
+            "{}",
+            scroll(&mut dock)
+        );
+        // Once revealed, the user's own scrolling is left alone.
+        reveal_active_tabs(&mut dock, &rects, &active);
+        assert!((scroll(&mut dock) + 44.0).abs() < 0.01);
     }
 }
