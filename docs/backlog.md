@@ -21,33 +21,6 @@ viewport right-click on objects, snap step presets, Ctrl+C/Ctrl+X shortcuts,
 script tabs not following moved files, Save as Prefab silently replacing a
 file.
 
-## Windows (checked in a Windows 11 24H2 VM, 2026-12-10)
-
-Checked on real Windows in a KVM virtual machine without a GPU (WARP, the
-software rasterizer; setup and scripts in `/mnt/leonida/ember-winvm` on the
-development machine): the workspace's tests (MSVC), clippy, the player's
-`--version`/`--help` in `cmd.exe`, PowerShell, Windows Terminal, classic
-conhost and an SSH terminal, minidumps of native crashes (symbolicated with
-the PDB), and the cross-built editor package (`build_dist.py --os windows`:
-starts headless, exports the starter game, whose player prints its version
-and records `--write-movie` frames on WARP). What needs the real GPU:
-
-* Nothing has rendered on a Windows GPU driver yet: run the renderer and
-  runtime tests on DX12 and Vulkan on the RTX 3080 passed through to the
-  VM (`gpu_tests.sh` there, after the root-only `passthrough.sh`).
-* WARP crashes (access violation inside `d3d10warp.dll`'s worker threads)
-  when wgpu devices render from several threads of one process at once:
-  D3D12 gives every device on an adapter the same `ID3D12Device`. Every run
-  of `tests/device_lifecycle.rs` did, so it skips on WARP; other GPU test
-  binaries crashed now and then at `--test-threads=2` (3 of 139 in one run)
-  and never at `--test-threads=1`, which is how to run them on WARP. The
-  player and editor use one device. Check on the GPU whether DX12 drivers
-  handle the shared device (the passthrough run uses `--test-threads=2`).
-* WARP breaks more coplanar-face ties in irradiance surface captures the
-  other way than GPUs (0.28% of the texels against < 0.1%;
-  `tests/lighting.rs` allows 0.5% on software rasterizers): check the GPU
-  stays under 0.1% on DX12.
-
 ## Look-dev UI (r6)
 
 * GPU timings cover the pass groups, each shadow cascade, the local-light

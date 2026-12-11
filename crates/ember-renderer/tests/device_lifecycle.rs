@@ -13,6 +13,8 @@
 //! crashes in its own worker threads (an access violation inside `d3d10warp.dll`, on
 //! Windows 11 24H2) when wgpu devices render from several threads at once, every run of
 //! this binary. A single device, as the player and editor use, renders on WARP fine.
+//! Real D3D12 drivers handle the shared device: the binary passes on an RTX 3080 (driver
+//! 621.47, DX12 and Vulkan, `--test-threads=2`) passed through to that Windows VM.
 
 mod common;
 
