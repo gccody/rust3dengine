@@ -138,7 +138,21 @@ the interpreter after an exit.
 array is not borrowed, already stores that class unboxed, has spare
 capacity, stays below the length limit and the allocation budget covers
 the element: it writes the element, the length and the budget, as
-`builtins::array_push` does. Anything else calls the helper.
+`builtins::array_push` does. A `push` that moves a value from memory into
+an array of `Value`s (a new struct, say) moves its 24 bytes the same way,
+reference and all, and leaves the register `unit`. A moved plain value
+leaves its register without a heap value (`Def::Clean`), so the next
+write to it needs no drop check. When nothing reads the register again,
+its slot isn't even written. Anything else calls the helper.
+
+**Loops over boxed values.** `for x in items` over an array of `Value`s
+(structs, arrays, strings, enums) runs the step helper only when it
+must. Inline, an element that is plain, or an array or struct (its strong
+count raised), replaces a loop variable that is plain, or an array or
+struct someone else still references (its count lowered), as
+`vm::for_each` does. A loop variable holding the last reference to its
+value, a string or map element, or a borrowed array goes through the
+helper.
 
 **Clean slots.** The generator tracks, per register, whether its memory
 slot may hold a heap value (a stale value the interpreter would drop
@@ -187,9 +201,11 @@ does not stop early drops.
 **Shared values.** Copying an array or struct into a register (`Move`, as
 for arguments) clones its `Rc` inline: one more strong reference, when
 the destination holds no heap value and the count is far from overflow.
-A return releases its frame inline, slot by slot: an array or struct
-someone else still references loses one reference, and anything else is
-dropped through the helper. The strong count's place is probed like the
+Reading a global array or struct (`GetGlobal`) does the same. A return
+releases its frame inline, slot by slot, and so does every drop before
+a write (`drop_check`): an array or struct someone else still
+references loses one reference, and anything else is dropped through
+the helper. The strong count's place is probed like the
 other container fields (`jit/layout.rs`).
 
 **Inlining.** Functions of at most 64 instructions are declared `inline`
@@ -279,42 +295,53 @@ stack" in `jit.md`):
 
 ## Performance
 
-Measured with `crates/spark/benches/cross/programs` on 2026-12-10 (ms,
-one core, medians; Spark is `sparkrun`'s run time, C is the whole
-process of the `-O2` build, about 1 ms of it process start; lower is
-better):
+Measured with `crates/spark/benches/cross/programs` on 2026-12-11 (ms,
+one core, medians; Spark is `sparkrun`'s run time with the engine's
+allocator (mimalloc, see "Memory" in `docs/architecture.md`). C is the
+whole process of the `-O2` build, about 1 ms of it process start. Lower
+is better.)
 
 | Program | Interpreter | JIT | AOT (C) | C |
 |---------|------------:|----:|--------:|--:|
-| fib | 135 | 21.3 | 16.5 | 5.5 |
-| mandel | 456 | 61.5 | 60.1 | 62.2 |
-| nbody | 914 | 118.3 | 67.8 | 27.7 |
-| sieve | 190 | 78.7 | 23.0 | 11.7 |
-| particles | 222 | 26.8 | 18.8 | 10.0 |
-| calls | 963 | 138.3 | 19.8 | 21.7 |
-| sort | 464 | 171.5 | 94.0 | 66.1 |
-| matmul | 546 | 31.1 | 19.2 | 13.5 |
-| vecmath | 353 | 84.7 | 39.2 | 33.7 |
-| alloc | 484 | 423 | 425 | 91 |
-| map, strings | | equal | equal | |
+| fib | 137 | 21.5 | 15.6 | 5.5 |
+| mandel | 464 | 61.4 | 59.9 | 62.2 |
+| nbody | 910 | 117.3 | 60.6 | 27.7 |
+| sieve | 190 | 79.6 | 21.4 | 11.7 |
+| particles | 219 | 26.4 | 17.8 | 10.0 |
+| calls | 976 | 138.6 | 19.2 | 21.7 |
+| sort | 468 | 172.7 | 93.3 | 66.1 |
+| matmul | 537 | 29.8 | 18.9 | 13.5 |
+| vecmath | 358 | 84.6 | 39.3 | 33.7 |
+| alloc | 343 | 288 | 205 | 91 |
+| map | 90 | 91 | 91 | |
+| strings | 58 | 58 | 58 | |
 
-Before the optimizations in "What the C adds" (the generator mirroring
-the translator only), the C ran fib in 19.4, nbody 90.8, sieve 79.8,
-particles 23.9, calls 83, sort 108, matmul 44 and vecmath 100. The
-biggest steps: appending in place (sieve), plain stores into hoisted
-arrays (matmul, also 84 → 31 in the JIT), straight calls inlined with
-their fuel covered by the caller and clean-entry variants (calls,
-vecmath, fib), inline reference counting (sort), and the inline vector
-builtins (vecmath, also 136 → 85 in the JIT).
+Before the optimizations in "What the C adds", the C ran fib in 19.4,
+nbody 90.8, sieve 79.8, particles 23.9, calls 83, sort 108, matmul 44,
+vecmath 100 and alloc 425 (on glibc's allocator). The biggest steps:
+- appending in place (sieve);
+- plain stores into hoisted arrays (matmul, also 84 → 31 in the JIT);
+- straight calls inlined with their fuel covered by the caller, and
+  clean-entry variants (calls, vecmath, fib);
+- inline reference counting (sort, nbody);
+- the inline vector builtins (vecmath, also 136 → 85 in the JIT);
+- inline loops over and pushes of structs, plus mimalloc (alloc).
 
-`alloc`, `map` and `strings` spend their time in the runtime's
-allocation, map and string helpers, which both tiers share. What is left
-against C elsewhere is mostly the guards that depend on each element
-(`nbody`: every struct's tag, field count, uniqueness and field tags),
-fuel and stack checks per call (`fib`), and the drop-checked argument
-copies of recursive calls (`sort`). Ahead-of-time code also needs no
-warm-up: there is no compile on the first frames, and no JIT memory or
-compile time in the game.
+`map` and `strings` spend their time in the runtime's map and string
+helpers, which both tiers share (the analysis expects no gain from
+native code there). What is left against C elsewhere is mostly safety
+the native-code contract requires:
+- the tag of every struct field read and the uniqueness of every
+  struct written (nbody, particles: about a fifth of their time; see
+  "Struct shapes" in `jit.md` for why types do not replace the tags);
+- the stack, depth and fuel checks of every call (fib: without them
+  it would beat C);
+- bounds and fuel checks in tight loops (sort);
+- for alloc, building each struct through a helper (the field values
+  are copied into a fresh `Rc`).
+
+Ahead-of-time code also needs no warm-up: there is no compile on the
+first frames, and no JIT memory or compile time in the game.
 
 ## Tests
 

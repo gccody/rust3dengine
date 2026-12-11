@@ -106,6 +106,12 @@ use winit::keyboard::PhysicalKey;
 use winit::monitor::MonitorHandle;
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
+/// mimalloc: script structs, arrays and strings are many small,
+/// short-lived allocations, several times cheaper than in the system
+/// allocators (see "Memory" in `docs/architecture.md`).
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const LOG_FILTER: &str =
     "info,wgpu_core=warn,wgpu_hal=warn,naga=warn,sctk_adwaita=error,arboard=error,gilrs=warn";
 

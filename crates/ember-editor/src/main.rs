@@ -32,6 +32,12 @@ use ember_runtime::display;
 use ember_runtime::export::ExportTarget;
 use ember_runtime::export_targets::{find_player, missing_player_help};
 
+/// mimalloc: script structs, arrays and strings are many small,
+/// short-lived allocations, several times cheaper than in the system
+/// allocators (see "Memory" in `docs/architecture.md`).
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "\
 Ember Editor
 

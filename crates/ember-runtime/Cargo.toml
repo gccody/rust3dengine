@@ -12,6 +12,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+mimalloc.workspace = true
 ember-core.workspace = true
 hecs.workspace = true
 ember-renderer.workspace = true

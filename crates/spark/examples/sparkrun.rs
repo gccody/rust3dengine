@@ -26,6 +26,11 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Instant;
 
+/// The allocator of the engine's player and editor, so allocation-heavy
+/// programs measure what games get.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
     let Some(path) = std::env::args().nth(1) else {
         println!("usage: sparkrun <program.spk>");

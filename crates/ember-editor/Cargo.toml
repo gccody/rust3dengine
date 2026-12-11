@@ -13,6 +13,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+mimalloc.workspace = true
 ember-core.workspace = true
 ember-renderer.workspace = true
 ember-physics.workspace = true

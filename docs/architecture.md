@@ -1008,6 +1008,23 @@ editor see a file another program saved at their next check. Imports never repla
 file (`fsutil::atomic_create_with`), and refuse `.gltf` dependencies that
 are symbolic links or leave the model's folder.
 
+## Memory
+
+The engine's binaries (`ember-player`, `ember-editor`, and the `sparkrun`
+benchmark runner) use [mimalloc](https://github.com/microsoft/mimalloc) as
+the global allocator. Scripts make many small, short-lived allocations
+(a struct per `Item { ... }`, arrays, strings), and the system allocators
+handle them several times slower. glibc's, for example, grows and trims
+its heap with `brk` around every burst. Measured with
+`crates/spark/benches/cross` (`alloc`: 200,000 structs pushed and freed,
+20 rounds): 353 ms on glibc, 205 ms on mimalloc; `map` and `strings` gain
+about 10%.
+
+Only the binaries choose the allocator. The libraries stay
+allocator-agnostic, so the counting allocators of the allocation tests
+(`crates/ember-runtime/tests/animation_alloc.rs`, `particles_alloc.rs`)
+still see every allocation.
+
 ## Ownership & borrowing model
 
 `GameState` owns everything a running game needs (world, physics, audio,

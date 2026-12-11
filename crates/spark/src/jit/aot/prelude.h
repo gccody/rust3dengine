@@ -42,7 +42,16 @@ static __inline uint8_t spk_add_overflow(int64_t a, int64_t b, int64_t* s) {
 #else
 #define SPK_EXPORT __attribute__((visibility("default")))
 #endif
+/* The stack pointer itself where the compiler can read it (GCC 14+,
+ * Clang 20+): the frame address forces a frame pointer in every function. */
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_stack_address)
+#define SPK_SP() ((uintptr_t)__builtin_stack_address())
+#endif
+#endif
+#ifndef SPK_SP
 #define SPK_SP() ((uintptr_t)__builtin_frame_address(0))
+#endif
 #define spk_sqrt(x) __builtin_sqrt(x)
 #define spk_sqrtf(x) __builtin_sqrtf(x)
 #define spk_fabs(x) __builtin_fabs(x)

@@ -866,12 +866,22 @@ impl<'a, C> FnEmit<'a, C> {
         }
     }
 
-    /// Drops a heap value in slot expression `slot` if there is one.
+    /// Drops a heap value in slot expression `slot` if there is one: an
+    /// array or struct someone else still references only loses this
+    /// reference, inline (`Rc::drop` with a strong count above its unique
+    /// value frees nothing; the slot is left `unit`, as the helper leaves
+    /// it); anything else drops through the helper.
     fn drop_check(&mut self, slot: &str) {
         let f = self.fail_ret.clone();
+        let drop = H::DropSlot as usize;
+        if self.lay.is_some() {
+            self.emit(&format!(
+                "if (SPK_UNLIKELY(({slot})->tag >= {TAG_FIRST_HEAP})) {{ SV* d_ = {slot}; char* p_ = d_->tag == {TAG_ARRAY} ? (char*)d_->u.p : d_->tag == {TAG_STRUCT} ? SPK_LDP(d_, SPK_L_FAT_ADDR) : 0; int32_t c_off_ = d_->tag == {TAG_ARRAY} ? SPK_L_ARR_STRONG : SPK_L_ST_STRONG; uint64_t c_; if (SPK_LIKELY(p_ != 0) && (c_ = SPK_LDU64(p_, c_off_)) > (uint64_t)SPK_L_UNIQUE_STRONG) {{ SPK_STU64(p_, c_off_, c_ - 1); d_->tag = {TAG_UNIT}; }} else if (SPK_H(ctx, {drop}, spk_h_drop)(ctx, d_) < 0) return {f}; }}"
+            ));
+            return;
+        }
         self.emit(&format!(
-            "if (SPK_UNLIKELY(({slot})->tag >= {TAG_FIRST_HEAP})) {{ if (SPK_H(ctx, {}, spk_h_drop)(ctx, {slot}) < 0) return {f}; }}",
-            H::DropSlot as usize
+            "if (SPK_UNLIKELY(({slot})->tag >= {TAG_FIRST_HEAP})) {{ if (SPK_H(ctx, {drop}, spk_h_drop)(ctx, {slot}) < 0) return {f}; }}"
         ));
     }
 
@@ -1736,6 +1746,13 @@ impl<'a, C> FnEmit<'a, C> {
         let rest = i64::from(self.an.charged_after[pc]) - 1;
         let x = self.exit_code(pc, None);
         let fr = self.fail_ret.clone();
+        let fast = match self.f.code[pc] {
+            Instr::ForEach { base, .. } if self.lay.is_some() => {
+                self.for_each_values(base);
+                true
+            }
+            _ => false,
+        };
         self.emit(&format!(
             "{{ int64_t h_ = SPK_H(ctx, {}, spk_h_step)(ctx, base, {}, {pc}, fuel + {rest});",
             H::Step as usize,
@@ -1745,6 +1762,9 @@ impl<'a, C> FnEmit<'a, C> {
             "if (SPK_UNLIKELY(h_ < 0)) {{ if (h_ == -2) {x} return {fr}; }}"
         ));
         self.emit(&format!("fuel = h_ - {rest}; }}"));
+        if fast {
+            self.emit("} }");
+        }
         if let Some(from) = e.clobber_from {
             for r in usize::from(from)..self.an.nregs {
                 self.def_mem(r);
@@ -1804,6 +1824,11 @@ impl<'a, C> FnEmit<'a, C> {
             return self.inline(pc, &e);
         }
         if matches!(e.plan, Plan::Step | Plan::Copy) {
+            if let I::GetGlobal { dst, idx } = instr
+                && self.lay.is_some()
+            {
+                return self.get_global_fast(pc, &e, dst, idx);
+            }
             if self.lean(pc, &e)? {
                 return Ok(());
             }
@@ -2460,6 +2485,17 @@ impl<'a, C> FnEmit<'a, C> {
         {
             return self.push_fast(pc, e, arr, src, take, k);
         }
+        if let I::ArrayPush {
+            arr,
+            src,
+            take: true,
+        } = instr
+            && self.lay.is_some()
+            && self.st[usize::from(src)].k.is_none()
+            && arr != src
+        {
+            return self.push_move(pc, e, arr, src);
+        }
         if let I::Move { dst, src } = instr
             && self.lay.is_some()
             && dst != src
@@ -2468,6 +2504,35 @@ impl<'a, C> FnEmit<'a, C> {
             return self.move_fast(pc, e, dst, src);
         }
         self.lean_helper(pc, e)
+    }
+
+    /// `dst = G[idx]` of a global in memory: an array or struct copied
+    /// with one more strong reference when the destination holds no heap
+    /// value, as `Value::clone` does (what `move_fast` does for
+    /// registers); anything else (strings, maps, a count about to
+    /// overflow, a destination to drop) through the step helper.
+    fn get_global_fast(&mut self, pc: usize, e: &analysis::Effect, dst: Reg, idx: u16) -> R<()> {
+        let d = usize::from(dst);
+        // What the step helper's path would write back, written on both.
+        self.limit_dirty(pc);
+        let free = if self.st[d].heap {
+            format!("(base[{d}].tag < {TAG_FIRST_HEAP}) & ")
+        } else {
+            String::new()
+        };
+        self.emit(&format!(
+            "{{ uint8_t ok_ = 0; SV* s_ = (G + {idx}); char* p_ = 0; int32_t c_off_ = 0;"
+        ));
+        self.emit(&format!(
+            "if (s_->tag == {TAG_ARRAY}) {{ p_ = (char*)s_->u.p; c_off_ = SPK_L_ARR_STRONG; }} else if (s_->tag == {TAG_STRUCT}) {{ p_ = SPK_LDP(s_, SPK_L_FAT_ADDR); c_off_ = SPK_L_ST_STRONG; }}"
+        ));
+        self.emit(&format!(
+            "if (SPK_LIKELY({free}(p_ != 0))) {{ uint64_t c_ = SPK_LDU64(p_, c_off_); if (SPK_LIKELY(c_ < (UINT64_MAX >> 1))) {{ SPK_STU64(p_, c_off_, c_ + 1); base[{d}] = *s_; ok_ = 1; }} }}"
+        ));
+        self.emit("if (SPK_UNLIKELY(!ok_)) {");
+        self.step(pc, e)?;
+        self.emit("} }");
+        Ok(())
     }
 
     /// `dst = src` of a value in memory: an array or struct (an `Rc`
@@ -2734,8 +2799,11 @@ impl<'a, C> FnEmit<'a, C> {
             "*({}*)(SPK_LDP(in_, SPK_L_ARR_DATA) + n_ * {size}) = {v}; SPK_STU64(in_, SPK_L_ARR_LEN, n_ + 1); SPK_STU64(m_, SPK_M_HEAP, SPK_LDU64(m_, SPK_M_HEAP) - {size}u); ok_ = 1;",
             ctype(k)
         ));
-        if take {
-            // The element moved out: the register holds `unit`.
+        // The element moved out: the register holds `unit`. A register
+        // nothing reads again keeps its old plain bytes instead (no heap
+        // value either way, and no exit or drop can tell them apart).
+        let dead = !self.an.live(pc + 1, s);
+        if take && !dead {
             self.emit(&format!("base[{s}].tag = 0;"));
         }
         self.emit("} }");
@@ -2746,10 +2814,47 @@ impl<'a, C> FnEmit<'a, C> {
             return Err("no push helper".to_string());
         }
         self.emit("} }");
-        if !take {
+        if take {
+            // Both paths leave a plain value or `unit` in the slot: a
+            // later definition has nothing to drop.
+            self.st[s].heap = false;
+        } else {
             // The fast path left the slot as it was.
             self.st[s] = before;
         }
+        Ok(true)
+    }
+
+    /// `arr.push(src)` that moves a value from memory (a struct, an array,
+    /// any boxed value) into an array of `Value`s: in place when the array
+    /// is not borrowed, has room and keeps its storage kind (it has
+    /// elements, or the value is boxed: what `Array::push_fitting`
+    /// accepts), charging the slot to the allocation budget as
+    /// `builtins::array_push` does. The value's reference moves with it
+    /// (no count changes) and the register is left `unit`, as `take`
+    /// leaves it; anything else goes through the helper.
+    fn push_move(&mut self, pc: usize, e: &analysis::Effect, arr: Reg, src: Reg) -> R<bool> {
+        let s = usize::from(src);
+        self.flush(usize::from(arr));
+        self.emit(&format!(
+            "{{ uint8_t ok_ = 0; SV* ps_ = (base + {arr}); SV* pv_ = (base + {s}); if (SPK_LIKELY(ps_->tag == {TAG_ARRAY})) {{"
+        ));
+        self.emit(
+            "char* in_ = (char*)ps_->u.p; uint64_t n_ = SPK_LDU64(in_, SPK_L_ARR_LEN); char* m_ = SPK_CTXP(char*, ctx, SPK_OFF_METER);",
+        );
+        self.emit(&format!(
+            "if (SPK_LIKELY((SPK_LD64(in_, SPK_L_ARR_FLAG) == 0) & (SPK_LD8(in_, SPK_L_ARR_TAG) == {KIND_VALUES}) & ((n_ > 0) | (pv_->tag >= {TAG_FIRST_HEAP})) & (n_ < SPK_LDU64(in_, SPK_L_ARR_CAP)) & (n_ < SPK_MAX_ARRAY_LEN) & (SPK_LDU64(m_, SPK_M_HEAP) >= {SLOT}u))) {{"
+        ));
+        self.emit(&format!(
+            "*(SV*)(SPK_LDP(in_, SPK_L_ARR_DATA) + n_ * {SLOT}) = *pv_; pv_->tag = {TAG_UNIT}; SPK_STU64(in_, SPK_L_ARR_LEN, n_ + 1); SPK_STU64(m_, SPK_M_HEAP, SPK_LDU64(m_, SPK_M_HEAP) - {SLOT}u); ok_ = 1;"
+        ));
+        self.emit("} }");
+        self.emit("if (SPK_UNLIKELY(!ok_)) {");
+        let ok = self.lean_helper(pc, e)?;
+        if !ok {
+            return Err("no push helper".to_string());
+        }
+        self.emit("} }");
         Ok(true)
     }
 
@@ -3443,6 +3548,57 @@ impl<'a, C> FnEmit<'a, C> {
         self.emit("}");
         self.def_mem(var);
         self.branch(&taken, pc + 1, target)
+    }
+
+    /// The fast path of a `ForEach` the step helper runs (an array of
+    /// `Value`s: structs, arrays, strings, ...), opening a block whose
+    /// `else` the caller fills with the helper call. Inline when the array
+    /// is a `Value` array nobody borrows mutably and the element is plain
+    /// or an array or struct (its strong count raised), and the loop
+    /// variable's old value is plain or an array or struct someone else
+    /// still references (its count lowered): what `vm::for_each` does,
+    /// with the same reference counts after it. The step helper charges
+    /// no fuel for `ForEach`, so the fast path charges none either; it
+    /// sets the scratch word the branch after the helper reads.
+    fn for_each_values(&mut self, base: Reg) {
+        let b = usize::from(base);
+        let (a, i, v) = (b, b + 1, b + 2);
+        self.emit(&format!(
+            "{{ SV* a_ = (base + {a}); SV* x_ = (base + {i}); SV* v_ = (base + {v}); uint8_t fe_ = 0;"
+        ));
+        self.emit(&format!(
+            "if (SPK_LIKELY((a_->tag == {TAG_ARRAY}) & (x_->tag == {TAG_INT}))) {{ const char* in_ = (const char*)a_->u.p;"
+        ));
+        self.emit(&format!(
+            "if (SPK_LIKELY((SPK_LD64(in_, SPK_L_ARR_FLAG) >= 0) & (SPK_LD8(in_, SPK_L_ARR_TAG) == {KIND_VALUES}))) {{"
+        ));
+        self.emit("uint64_t len_ = SPK_LDU64(in_, SPK_L_ARR_LEN); int64_t i_ = x_->u.i;");
+        self.emit(
+            "if ((uint64_t)i_ >= len_) { SPK_CTXU(ctx, SPK_OFF_SCRATCH) = 1; fe_ = 1; } else {",
+        );
+        self.emit(&format!(
+            "const SV* el_ = (const SV*)(SPK_LDP(in_, SPK_L_ARR_DATA) + i_ * {SLOT});"
+        ));
+        // The new element: plain, or an array or struct to count.
+        self.emit(&format!(
+            "char* np_ = el_->tag == {TAG_ARRAY} ? (char*)el_->u.p : el_->tag == {TAG_STRUCT} ? SPK_LDP(el_, SPK_L_FAT_ADDR) : 0; int32_t no_ = el_->tag == {TAG_ARRAY} ? SPK_L_ARR_STRONG : SPK_L_ST_STRONG;"
+        ));
+        self.emit(&format!(
+            "uint8_t ok_ = np_ != 0 ? SPK_LDU64(np_, no_) < (UINT64_MAX >> 1) : el_->tag < {TAG_FIRST_HEAP};"
+        ));
+        // The old value: plain, or an array or struct still shared.
+        self.emit(&format!(
+            "char* op_ = v_->tag == {TAG_ARRAY} ? (char*)v_->u.p : v_->tag == {TAG_STRUCT} ? SPK_LDP(v_, SPK_L_FAT_ADDR) : 0; int32_t oo_ = v_->tag == {TAG_ARRAY} ? SPK_L_ARR_STRONG : SPK_L_ST_STRONG;"
+        ));
+        self.emit(&format!(
+            "ok_ &= op_ != 0 ? SPK_LDU64(op_, oo_) > (uint64_t)SPK_L_UNIQUE_STRONG : v_->tag < {TAG_FIRST_HEAP};"
+        ));
+        self.emit("if (SPK_LIKELY(ok_)) {");
+        self.emit("if (np_ != 0) SPK_STU64(np_, no_, SPK_LDU64(np_, no_) + 1);");
+        self.emit("if (op_ != 0) SPK_STU64(op_, oo_, SPK_LDU64(op_, oo_) - 1);");
+        self.emit("*v_ = *el_; x_->u.i = i_ + 1; SPK_CTXU(ctx, SPK_OFF_SCRATCH) = 0; fe_ = 1; }");
+        self.emit("} } }");
+        self.emit("if (SPK_UNLIKELY(!fe_)) {");
     }
 
     /// Declares a flag at the current point (function-scope C label
