@@ -652,7 +652,8 @@ fn bakes_save_surfaces_that_dynamic_volumes_relight_from_at_once() {
         .filter(|(a, b)| a != b)
         .count();
     // WARP (Windows' software rasterizer) breaks more of those ties the other way:
-    // 630 of 221184 in a Windows 11 VM, against under 0.1% on GPUs.
+    // 630 of 221184 in a Windows 11 VM, against under 0.1% on GPUs (Vulkan on Linux, Metal,
+    // and DX12 and Vulkan on Windows, the last two on an RTX 3080 passed through to that VM).
     let software = ctx.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
     let allowed_per_mille = if software { 5 } else { 1 };
     assert!(
