@@ -215,9 +215,9 @@ fn on_collision(other: entity) {
 |---|---|
 | `h.valid()` | `true` while `h.entity` exists and runs the script. |
 | `h.entity` | The entity. |
-| `h.x` / `h.x = v` | Read or assign a public variable (`export var`, `pub var`; `pub let` is read-only). |
-| `h.f(args)` | Call a `pub fn`; it runs at once in that instance (its `self`) and returns its result. |
-| `h.sig.connect(f)` / `h.sig.disconnect(f)` | Connect a function (yours, or `other_handle.g`) to a signal of that script. |
+| Public variable: `h.x` / `h.x = v` | Read or assign a public variable (`export var`, `pub var`; `pub let` is read-only). |
+| Public function: `h.f(args)` | Call a `pub fn`; it runs at once in that instance (its `self`) and returns its result. |
+| Signal: `h.sig.connect(f)` / `h.sig.disconnect(f)` | Connect a function (yours, or `other_handle.g`) to a signal of that script. |
 
 The compiler checks every use against the other script (unknown members,
 wrong types, assigning a `pub let`, calling a function that is not `pub`

@@ -19,7 +19,7 @@
 use std::sync::OnceLock;
 
 /// Placeholder receivers the API reference uses for builtin value methods.
-const VALUE_RECEIVERS: &[&str] = &["s", "a", "m", "parts", "target"];
+const VALUE_RECEIVERS: &[&str] = &["s", "a", "m", "parts", "target", "h"];
 
 use crate::rpc::methods::SCRIPT_API_DOC;
 
