@@ -173,6 +173,10 @@ pub(super) enum Def {
     Plain(Class),
     /// A value written to the register file by a helper.
     Mem,
+    /// A register the instruction leaves in the register file holding
+    /// no heap value (the `unit` an `ArrayPush` that moves a plain value
+    /// leaves behind): dead after it, nothing to drop.
+    Clean,
 }
 
 /// How an instruction is executed.
@@ -640,8 +644,13 @@ pub(super) fn effect<C>(cx: &Ctx<'_, C>, pc: usize, instr: &Instr, s: &dyn Locs)
             None => step().use_(a, U::Mem).use_(b, U::Mem).def(dst, D::Mem),
         },
         I::ArrayPush { arr, src, take } => {
+            let plain = s.reg_class(src).is_some();
             let e = step().use_(arr, U::Mem).use_(src, U::Mem);
-            if take { e.def(src, D::Mem) } else { e }
+            match (take, plain) {
+                (false, _) => e,
+                (true, true) => e.def(src, D::Clean),
+                (true, false) => e.def(src, D::Mem),
+            }
         }
         I::Print { args, count } => step().use_window(args, usize::from(count)),
         I::Return { src } => {
@@ -1609,6 +1618,7 @@ pub(super) fn apply(state: &mut [Ab], e: &Effect) {
             *slot = match d {
                 Def::Plain(k) => Ab::Reg(k),
                 Def::Mem => Ab::Mem,
+                Def::Clean => Ab::Plain,
             };
         }
     }
@@ -1995,7 +2005,7 @@ pub(super) fn analyze<C>(
                     for &(r, d) in &e.defs {
                         let x = &mut how[usize::from(r)];
                         *x = match (d, *x) {
-                            (Def::Plain(_), 0 | 1) => 1,
+                            (Def::Plain(_) | Def::Clean, 0 | 1) => 1,
                             _ => 2,
                         };
                     }

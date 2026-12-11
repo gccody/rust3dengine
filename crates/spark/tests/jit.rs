@@ -5084,6 +5084,73 @@ fn run(n: int) -> float {
     }
 }
 
+/// `for x in values` over arrays of structs, arrays, strings and enums,
+/// and `push` of boxed values (inline in ahead-of-time code: the element
+/// copied with its strong count raised, the loop variable's old value
+/// released when shared, a moved value pushed in place). Replacing the
+/// element the loop variable holds leaves it the last reference, which
+/// the next step must drop through the helper; replacing the next one
+/// changes what the loop loads. Every allocation budget ends the same.
+#[test]
+fn loops_over_boxed_values_and_pushes_match_the_interpreter() {
+    let src = "struct P {
+    a: int
+    b: float
+}
+enum E { One(int), Two }
+fn structs(n: int) -> float {
+    var items: [P] = []
+    for i in 0..n { items.push(P { a: i, b: float(i) * 0.5 }) }
+    var s = 0.0
+    var k = 0
+    for it in items {
+        s += it.b + float(it.a % 3)
+        if k + 1 < items.len() and k % 3 == 0 { items[k + 1] = P { a: -k, b: 1.0 } }
+        if k % 4 == 1 { items[k] = P { a: 7, b: 2.0 } }
+        let c = it
+        s += c.b
+        k += 1
+    }
+    for it in items { s += float(it.a) }
+    return s
+}
+fn boxed(n: int) -> int {
+    var rows: [[int]] = []
+    var names: [str] = []
+    var es: [E] = []
+    for i in 0..n {
+        rows.push([i, i + 1])
+        names.push(f\"n{i}\")
+        if i % 2 == 0 { es.push(E.One(i)) } else { es.push(E.Two) }
+    }
+    var t = 0
+    for r in rows { t += r[0] + r.len() }
+    for s in names { t += s.len() }
+    for e in es {
+        match e {
+            E.One(v) => { t += v }
+            E.Two => { t += 100 }
+        }
+    }
+    var mixed: [P] = []
+    let keep = P { a: 5, b: 0.0 }
+    for i in 0..n { mixed.push(keep) }
+    for m in mixed { t += m.a }
+    return t
+}";
+    for n in [0, 1, 2, 9, 40] {
+        same(src, "structs", &[Value::Int(n)], 2, &unlimited);
+        same(src, "boxed", &[Value::Int(n)], 2, &unlimited);
+    }
+    for bytes in (0..4000).step_by(56) {
+        for func in ["structs", "boxed"] {
+            same(src, func, &[Value::Int(30)], 1, &|c: &mut VmConfig| {
+                c.max_allocation_bytes = Some(bytes)
+            });
+        }
+    }
+}
+
 /// Copies and releases of shared arrays and structs passed to functions
 /// (inline reference counting in ahead-of-time code): copy on write
 /// copies exactly when the interpreter does, which every allocation

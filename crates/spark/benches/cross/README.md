@@ -274,18 +274,20 @@ afterwards cannot lower them.
 ### Ahead of time (C)
 
 Spark's ahead-of-time tier (`docs/spark/aot.md`, `run.py` column `spark
-aot`) on 2026-12-10, same machine: milliseconds of run time inside
-`sparkrun` (medians of 5, one core), next to the JIT and the C programs'
-whole process (`-O2`).
+aot`) on 2026-12-11, same machine: milliseconds of run time inside
+`sparkrun` (medians of 5, one core; `sparkrun` uses the engine's
+allocator, mimalloc), next to the JIT and the C programs' whole process
+(`-O2`).
 
 | Program | JIT | AOT | C -O2 |
 |---|---|---|---|
-| fib | 21.3 | 16.5 | 5.5 |
-| mandel | 61.5 | 60.1 | 62.2 |
-| nbody | 118.3 | 67.8 | 27.7 |
-| sieve | 78.7 | 23.0 | 11.7 |
-| particles | 26.8 | 18.8 | 10.0 |
-| calls | 138.3 | 19.8 | 21.7 |
-| sort | 171.5 | 94.0 | 66.1 |
-| matmul | 31.1 | 19.2 | 13.5 |
-| vecmath | 84.7 | 39.2 | 33.7 |
+| fib | 21.5 | 15.6 | 5.5 |
+| mandel | 61.4 | 59.9 | 62.2 |
+| nbody | 117.3 | 60.6 | 27.7 |
+| sieve | 79.6 | 21.4 | 11.7 |
+| particles | 26.4 | 17.8 | 10.0 |
+| calls | 138.6 | 19.2 | 21.7 |
+| sort | 172.7 | 93.3 | 66.1 |
+| matmul | 29.8 | 18.9 | 13.5 |
+| vecmath | 84.6 | 39.3 | 33.7 |
+| alloc | 288 | 205 | 91 |

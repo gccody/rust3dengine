@@ -93,6 +93,10 @@ symphonia = { version = "0.6", default-features = false }
 
 # Utilities
 log = "0.4"
+# The global allocator of the engine's binaries (player, editor): many small, short-lived
+# allocations (script structs, arrays, strings) are several times cheaper than in the system
+# allocators. Binaries only: libraries stay allocator-agnostic.
+mimalloc = { version = "0.1.52", default-features = false }
 env_logger = "0.11"
 anyhow = "1"
 thiserror = "2"
