@@ -507,6 +507,25 @@ impl History {
         self.redo.last().and_then(|c| c.moved(true))
     }
 
+    /// Did the next undo step (`redo`: redo step) write the file `path`
+    /// with exactly `content` (undo: as its result; redo: as what it
+    /// replaced)? Then that step, not the text editor's own undo, is what
+    /// Undo means in the file's editor (a rename or a replace across files
+    /// is undone everywhere at once).
+    pub fn next_step_wrote(&self, path: &str, content: &[u8], redo: bool) -> bool {
+        let step = if redo {
+            self.redo.last()
+        } else {
+            self.undo.last()
+        };
+        step.is_some_and(|c| {
+            c.files.iter().any(|f| {
+                let written = if redo { &f.before } else { &f.after };
+                f.path == path && written.as_deref() == Some(content)
+            })
+        })
+    }
+
     /// Label of the next undo step.
     pub fn undo_label(&self) -> Option<&str> {
         self.undo.last().map(|c| c.label.as_str())

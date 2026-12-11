@@ -129,7 +129,7 @@ fn on_start() {
     race = world.find("Race")
     mounts = [vec3(-0.8, -0.1, -1.2), vec3(0.8, -0.1, -1.2), vec3(-0.8, -0.1, 1.15), vec3(0.8, -0.1, 1.15)]
     wheels = [self, self, self, self]
-    for i in 0..4 {
+    for _i in 0..4 {
         mount_world.push(vec3.zero())
         comp.push(0.0)
         hit_len.push(rest_length)
@@ -229,7 +229,7 @@ fn on_fixed_update(dt: float) {
     let rot = self.rotation
     let pos = self.position
     let fwd = rot * vec3(0, 0, -1)
-    let right = rot * vec3(1, 0, 0)
+    let _right = rot * vec3(1, 0, 0)
     let up = rot * vec3(0, 1, 0)
     let vel = self.velocity
     let spd = vel.length()

@@ -37,7 +37,7 @@ fn on_start() {
     if disable_vsync {
         display.set_vsync(false)
     }
-    for i in 0..BUCKETS {
+    for _i in 0..BUCKETS {
         counts.push(0)
     }
 }

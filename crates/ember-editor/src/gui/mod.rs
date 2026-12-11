@@ -8,6 +8,9 @@ pub mod assets;
 pub mod blockout_handles;
 pub mod blockout_ui;
 pub mod code_input;
+pub mod code_nav;
+#[cfg(test)]
+mod code_nav_tests;
 pub mod color_field;
 pub mod color_wheels;
 pub mod commands;

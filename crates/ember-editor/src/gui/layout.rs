@@ -296,35 +296,26 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
         });
         m.menu_button("Edit", |m| {
-            let undo = core
-                .history
-                .undo_label()
-                .map(|l| format!("{}  Undo {l}", icons::ARROW_U_UP_LEFT))
-                .unwrap_or_else(|| format!("{}  Undo", icons::ARROW_U_UP_LEFT));
-            if m.add_enabled(
-                Command::Undo.enabled(core),
-                egui::Button::new(undo).shortcut_text(Command::Undo.shortcut_text(m.ctx())),
-            )
-            .clicked()
-            {
-                let ctx = m.ctx().clone();
-                commands::run(Command::Undo, &ctx, core, ui);
-                m.close();
-            }
-            let redo = core
-                .history
-                .redo_label()
-                .map(|l| format!("{}  Redo {l}", icons::ARROW_U_UP_RIGHT))
-                .unwrap_or_else(|| format!("{}  Redo", icons::ARROW_U_UP_RIGHT));
-            if m.add_enabled(
-                Command::Redo.enabled(core),
-                egui::Button::new(redo).shortcut_text(Command::Redo.shortcut_text(m.ctx())),
-            )
-            .clicked()
-            {
-                let ctx = m.ctx().clone();
-                commands::run(Command::Redo, &ctx, core, ui);
-                m.close();
+            // In a script tab Undo and Redo act on its text (or on a
+            // rename across files that wrote it); elsewhere on the scene.
+            let ctx = m.ctx().clone();
+            for (cmd, icon, redo) in [
+                (Command::Undo, icons::ARROW_U_UP_LEFT, false),
+                (Command::Redo, icons::ARROW_U_UP_RIGHT, true),
+            ] {
+                let label = format!(
+                    "{icon}  {}",
+                    script_editor::undo_menu_label(&ctx, core, ui, redo)
+                );
+                if m.add_enabled(
+                    commands::enabled_in(cmd, &ctx, core, ui),
+                    egui::Button::new(label).shortcut_text(cmd.shortcut_text(&ctx)),
+                )
+                .clicked()
+                {
+                    commands::run(cmd, &ctx, core, ui);
+                    m.close();
+                }
             }
             m.separator();
             for c in [
@@ -884,6 +875,10 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
         super::doc_viewer::new_script(core, ui, &code);
     }
     super::export_dialog::poll_zip(&ctx, core, ui);
+    super::code_nav::rename_window(&ctx, core, ui);
+    if let Some(path) = super::code_nav::take_pending_toggle_comment(&ctx) {
+        script_editor::toggle_comment_in(&ctx, ui, &path);
+    }
     dialogs::show(&ctx, core, ui);
     dialogs::palette(&ctx, core, ui);
     toasts(&ctx, ui);

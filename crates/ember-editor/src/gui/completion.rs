@@ -377,6 +377,28 @@ pub fn complete_typed(
     complete(text, cursor, forced)
 }
 
+/// The API reference entry of an engine or built-in name as the type
+/// checker spells it (`audio.play`, `entity.look_at`, `array.push`,
+/// `math.sqrt`, `print`): its signature with parameter names and its
+/// description. Module functions are looked up in their module; methods
+/// and properties of values by their name.
+pub fn api_entry(name: &str) -> Option<Item> {
+    let cat = catalog();
+    if let Some((module, member)) = name.rsplit_once('.') {
+        if let Some((_, fns)) = cat.modules.iter().find(|(m, _)| m == module)
+            && let Some(it) = fns.iter().find(|i| i.label == member)
+        {
+            return Some(it.clone());
+        }
+        return cat.members.iter().find(|i| i.label == member).cloned();
+    }
+    cat.members
+        .iter()
+        .chain(cat.modules.iter().flat_map(|(_, f)| f.iter()))
+        .find(|i| i.label == name)
+        .cloned()
+}
+
 /// Completion candidates for the word at `cursor` (byte offset).
 /// `forced` (Ctrl+Space) lists candidates even for an empty word.
 pub fn complete(text: &str, cursor: usize, forced: bool) -> Vec<Item> {

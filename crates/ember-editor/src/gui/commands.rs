@@ -209,6 +209,20 @@ pub enum Command {
     ReplaceInFiles,
     /// List where the selected asset is used.
     FindUsages,
+    /// Script editor: jump to a line (and column).
+    GoToLine,
+    /// Script editor: go to the definition of the name under the caret.
+    GoToDefinition,
+    /// Script editor: list every use of the name under the caret in the
+    /// project's scripts.
+    FindReferences,
+    /// Script editor: rename the symbol under the caret everywhere, with a
+    /// preview.
+    RenameSymbol,
+    /// Script editor: show the signature of the call around the caret.
+    SignatureHelp,
+    /// Script editor: comment or uncomment the selected lines.
+    ToggleComment,
     /// A scene-view command (axis views, saved views, ruler, placement
     /// palette, grid height): see [`super::view_tools::ViewCmd`].
     View(ViewCmd),
@@ -332,6 +346,12 @@ impl Command {
         Command::FindInFiles,
         Command::ReplaceInFiles,
         Command::FindUsages,
+        Command::GoToLine,
+        Command::GoToDefinition,
+        Command::FindReferences,
+        Command::RenameSymbol,
+        Command::SignatureHelp,
+        Command::ToggleComment,
         Command::CloseTab,
         Command::ResetLayout,
         Command::CompactLayout,
@@ -435,6 +455,12 @@ impl Command {
             Command::FindInFiles => "Find in Files…",
             Command::ReplaceInFiles => "Replace in Files…",
             Command::FindUsages => "Find Usages of Selected Asset",
+            Command::GoToLine => "Go to Line…",
+            Command::GoToDefinition => "Go to Definition",
+            Command::FindReferences => "Find All References",
+            Command::RenameSymbol => "Rename Symbol…",
+            Command::SignatureHelp => "Show Parameter Info",
+            Command::ToggleComment => "Toggle Line Comment",
             Command::View(v) => v.label(),
             Command::CloseTab => "Close Script Tab",
             Command::GettingStarted => "Getting Started Tutorial",
@@ -521,7 +547,12 @@ impl Command {
             Command::ShowDebug => icons::BUG,
             Command::Find | Command::FindInFiles => icons::MAGNIFYING_GLASS,
             Command::Replace | Command::ReplaceInFiles => icons::ARROWS_LEFT_RIGHT,
-            Command::FindUsages => icons::LINK,
+            Command::FindUsages | Command::FindReferences => icons::LINK,
+            Command::GoToLine => icons::ARROW_DOWN,
+            Command::GoToDefinition => icons::ARROW_SQUARE_IN,
+            Command::RenameSymbol => icons::PENCIL_SIMPLE,
+            Command::SignatureHelp => icons::INFO,
+            Command::ToggleComment => icons::CODE,
             Command::View(v) => v.icon(),
             Command::CloseTab => icons::X,
             Command::GettingStarted => icons::BOOK_OPEN,
@@ -586,6 +617,12 @@ impl Command {
             Command::ReplaceInFiles => k(cs, Key::H),
             Command::View(v) => v.shortcut(),
             Command::CloseTab => k(c, Key::W),
+            Command::GoToLine => k(c, Key::G),
+            Command::GoToDefinition => k(n, Key::F12),
+            Command::FindReferences => k(Modifiers::SHIFT, Key::F12),
+            Command::RenameSymbol => k(n, Key::F2),
+            Command::SignatureHelp => k(cs, Key::Space),
+            Command::ToggleComment => k(c, Key::Slash),
             _ => None,
         }
     }
@@ -682,6 +719,12 @@ impl Command {
             | Command::UiAnchorPreset(..)
             // Camera views, bookmarks, ruler, placement, grid height.
             | Command::View(_) => CommandScope::Scene,
+            Command::GoToLine
+            | Command::GoToDefinition
+            | Command::FindReferences
+            | Command::RenameSymbol
+            | Command::SignatureHelp
+            | Command::ToggleComment => CommandScope::Script,
             _ => CommandScope::Global,
         }
     }
@@ -787,8 +830,57 @@ impl Command {
     }
 }
 
+/// The script whose editor owns the keyboard (the last panel pressed in
+/// is its tab), if its document is loaded: script commands and Undo/Redo
+/// act on it.
+pub fn script_scope(ui: &UiState) -> Option<String> {
+    match &ui.focus.scope {
+        Some(Tab::Script(p)) if ui.scripts.contains_key(p) => Some(p.clone()),
+        _ => None,
+    }
+}
+
+/// The script a script-editor command acts on: the one owning the
+/// keyboard, else the active script tab (the palette, a menu).
+pub fn script_target(ui: &mut UiState) -> Option<String> {
+    script_scope(ui).or_else(|| active_script(ui))
+}
+
+/// Can the command run now, as the menus and the palette show it? Like
+/// [`Command::enabled`], but Undo and Redo follow the keyboard: in a
+/// script tab they act on its text.
+pub fn enabled_in(cmd: Command, ctx: &egui::Context, core: &EditorCore, ui: &UiState) -> bool {
+    match cmd {
+        Command::Undo | Command::Redo => match script_scope(ui) {
+            Some(p) => {
+                let redo = cmd == Command::Redo;
+                super::code_nav::history_owns_undo(core, ui, &p, redo)
+                    || super::script_editor::can_undo_text(ctx, ui, &p, redo)
+            }
+            None => cmd.enabled(core),
+        },
+        _ => cmd.enabled(core),
+    }
+}
+
 /// Runs a command.
 pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
+    // Undo and Redo in a script tab undo its text, never the scene, also
+    // while the editor's text field lost focus (Escape, a click on the tab).
+    if matches!(cmd, Command::Undo | Command::Redo)
+        && let Some(path) = script_scope(ui)
+    {
+        let redo = cmd == Command::Redo;
+        // A rename or replace across files that wrote this script (and
+        // nothing since) is undone everywhere at once.
+        if super::code_nav::history_owns_undo(core, ui, &path, redo) && !core.is_playing() {
+            super::code_nav::undo_project_step(core, ui, redo);
+            ctx.memory_mut(|m| m.request_focus(super::script_editor::editor_id(&path)));
+        } else {
+            super::script_editor::undo_text(ctx, ui, &path, redo);
+        }
+        return;
+    }
     if !cmd.enabled(core) {
         return;
     }
@@ -1002,6 +1094,15 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             None => ui.status("Select an asset in the Assets panel first"),
         },
         Command::View(v) => v.run(core, ui),
+        Command::GoToLine
+        | Command::GoToDefinition
+        | Command::FindReferences
+        | Command::RenameSymbol
+        | Command::SignatureHelp
+        | Command::ToggleComment => match script_target(ui) {
+            Some(path) => super::code_nav::run(cmd, ctx, core, ui, &path),
+            None => ui.status(format!("{} works in a script tab", cmd.label())),
+        },
         Command::CloseTab => match active_script(ui) {
             Some(path) => super::script_editor::request_close(ui, &path),
             None => ui.status("No script tab is active"),
@@ -1020,6 +1121,10 @@ pub enum CommandScope {
     /// (see [`super::focus`]), so a key pressed in the inspector never
     /// changes the scene.
     Scene,
+    /// Acts on the script editor: only while a script tab owns the keyboard
+    /// (keys shared with scene commands, such as Ctrl+G or F2, go to the
+    /// script there and to the scene elsewhere).
+    Script,
 }
 
 /// The script of the active tab in the focused dock leaf.
@@ -1034,7 +1139,9 @@ pub fn active_script(ui: &mut UiState) -> Option<String> {
 pub fn menu_item(m: &mut Ui, cmd: Command, core: &mut EditorCore, ui: &mut UiState) {
     let text = format!("{}  {}", cmd.icon(), cmd.label());
     let b = egui::Button::new(text).shortcut_text(cmd.shortcut_text(m.ctx()));
-    if m.add_enabled(cmd.enabled(core), b).clicked() {
+    if m.add_enabled(enabled_in(cmd, m.ctx(), core, ui), b)
+        .clicked()
+    {
         let ctx = m.ctx().clone();
         run(cmd, &ctx, core, ui);
         m.close();
@@ -1064,7 +1171,16 @@ pub fn handle_shortcuts(
     let game = ui.game_input;
     let text_focus = ctx.memory(|m| m.focused().is_some());
     let scene_ok = super::focus::scene_keys_active(ctx, ui);
+    let script_ok = script_scope(ui).is_some();
     let keymap = super::keymap::current(ctx);
+    // Keys of script commands, which scene commands leave alone while a
+    // script owns the keyboard.
+    let script_keys: Vec<KeyboardShortcut> = keymap
+        .match_order()
+        .into_iter()
+        .filter(|(c, _, _)| c.scope() == CommandScope::Script)
+        .map(|(_, s, _)| s)
+        .collect();
     let mut fire = Vec::new();
     let mut refused: Option<(Command, KeyboardShortcut)> = None;
     ctx.input_mut(|i| {
@@ -1080,6 +1196,16 @@ pub fn handle_shortcuts(
             // A gizmo, handle or field drag has its undo step open: a
             // second edit inside it would be recorded twice.
             if core.is_editing() && cmd.edits_scene() {
+                continue;
+            }
+            if cmd.scope() == CommandScope::Script && !script_ok {
+                continue;
+            }
+            if cmd.scope() == CommandScope::Scene
+                && !scene_ok
+                && script_ok
+                && script_keys.contains(&shortcut)
+            {
                 continue;
             }
             if cmd.scope() == CommandScope::Scene && !scene_ok {
@@ -1150,6 +1276,12 @@ pub fn handle_shortcuts(
 /// stay the editor's, and a chord bound to Close Script Tab (Ctrl+W)
 /// closes the tab from its code.
 pub fn blocked_by_text(cmd: Command, shortcut: &KeyboardShortcut) -> bool {
+    // Script commands work from the script editor's text: function keys
+    // and chords type nothing there.
+    if cmd.scope() == CommandScope::Script {
+        let plain = shortcut.modifiers.is_none() || shortcut.modifiers == Modifiers::SHIFT;
+        return plain && !super::keymap::is_function_key(shortcut.logical_key);
+    }
     if cmd.scope() == CommandScope::Global
         && super::keymap::is_function_key(shortcut.logical_key)
         && !shortcut.modifiers.command
@@ -1192,15 +1324,31 @@ pub fn intercept_text_shortcuts(ctx: &egui::Context, core: &mut EditorCore, ui: 
     // Only inside a script editor: elsewhere Ctrl+H stays the text field's
     // own (or, with nothing focused, the normal shortcut pass handles it).
     let focused = ctx.memory(|m| m.focused());
-    let in_script = focused.is_some_and(|f| {
+    let script = focused.and_then(|f| {
         ui.scripts
             .keys()
-            .any(|p| super::script_editor::owns_focus(p, f))
+            .find(|p| super::script_editor::owns_focus(p, f))
+            .cloned()
     });
-    if !in_script {
+    let Some(script) = script else {
         return;
-    }
+    };
     let keymap = super::keymap::current(ctx);
+    // Undo right after a rename or replace across files that wrote this
+    // script takes the whole step back, before the text field's own undo
+    // sees the key.
+    for (cmd, redo) in [(Command::Undo, false), (Command::Redo, true)] {
+        if core.is_playing() || !super::code_nav::history_owns_undo(core, ui, &script, redo) {
+            continue;
+        }
+        let hit = keymap
+            .bindings(cmd)
+            .iter()
+            .any(|s| ctx.input_mut(|i| super::keymap::consume_exact(i, s)));
+        if hit {
+            super::code_nav::undo_project_step(core, ui, redo);
+        }
+    }
     for cmd in [Command::Replace, Command::CloseTab] {
         // Exact modifiers (Ctrl+Shift+W is not Ctrl+W), and the text-field
         // rule: a plain key bound here types into the script instead.
@@ -3010,18 +3158,21 @@ mod tests {
 
     #[test]
     fn shortcuts_are_unique() {
-        let mut seen = std::collections::HashSet::new();
+        // Unique, except keys a script-editor command shares with a scene
+        // command (Ctrl+G, F2): the keyboard's owner decides.
+        let mut seen = std::collections::HashMap::new();
         for &c in Command::ALL {
             if let Some(s) = c.shortcut() {
-                assert!(
-                    seen.insert((
-                        s.modifiers.command,
-                        s.modifiers.shift,
-                        s.modifiers.alt,
-                        s.logical_key
-                    )),
-                    "{c:?}"
+                let key = (
+                    s.modifiers.command,
+                    s.modifiers.shift,
+                    s.modifiers.alt,
+                    s.logical_key,
                 );
+                if let Some(&prev) = seen.get(&key) {
+                    assert!(crate::gui::keymap::may_share(prev, c), "{c:?} and {prev:?}");
+                }
+                seen.insert(key, c);
             }
         }
     }

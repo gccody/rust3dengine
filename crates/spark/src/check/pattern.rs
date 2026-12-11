@@ -11,6 +11,7 @@ use super::{BindingKind, Checker, NamedType, did_you_mean, with_suggestion};
 use crate::ast::{Expr, Ident, MatchArm, PatternKind};
 use crate::diagnostic::Diagnostic;
 use crate::span::Span;
+use crate::symbols::SymbolKind;
 use crate::tir::{LocalId, TEnumArm, TExpr, TStmt};
 use crate::types::{EnumType, Type};
 use crate::value::Value;
@@ -58,13 +59,18 @@ impl<'r, C> Checker<'r, C> {
         if !type_path.is_empty() {
             let named = match type_path {
                 [t] => self.unit().types.get(&t.name).cloned(),
-                [m, t] => self
-                    .unit()
-                    .imports
-                    .get(&m.name)
-                    .and_then(|&u| self.units[u].types.get(&t.name).cloned()),
+                [m, t] => {
+                    let u = self.unit().imports.get(&m.name).copied();
+                    if let Some(u) = u {
+                        self.sym_module_use(u, m.span);
+                    }
+                    u.and_then(|u| self.units[u].types.get(&t.name).cloned())
+                }
                 _ => None,
             };
+            if let (Some(nt), Some(t)) = (&named, type_path.last()) {
+                self.sym_named_type(nt, t.span);
+            }
             let same = matches!(&named, Some(NamedType::Enum(n)) if **n == **e);
             if !same {
                 let written: Vec<&str> = type_path.iter().map(|i| i.name.as_str()).collect();
@@ -80,7 +86,13 @@ impl<'r, C> Checker<'r, C> {
             }
         }
         match e.variant_index(&variant.name) {
-            Some(i) => u32::try_from(i).ok(),
+            Some(i) => {
+                if self.symbols.is_some() {
+                    let ty = Type::Enum(Rc::clone(e));
+                    self.sym_member_use(SymbolKind::Variant, &ty, &variant.name, variant.span);
+                }
+                u32::try_from(i).ok()
+            }
             None => {
                 let suggestion = did_you_mean(&variant.name, e.variants.iter().map(|v| &*v.name));
                 self.push_diag(with_suggestion(

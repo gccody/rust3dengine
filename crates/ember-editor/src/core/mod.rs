@@ -24,6 +24,7 @@ pub mod arrange;
 pub mod blockout;
 mod character_model;
 mod clipboard;
+mod code_nav;
 pub mod debugger;
 mod disk_sync;
 mod effects;
@@ -60,6 +61,10 @@ pub use viewport::PreviewEnvironment;
 
 pub use debugger::{DebugAction, DebugSettings, DebugState, WatchResult, shift_breakpoints};
 
+pub use code_nav::{
+    MAX_RENAME_FILES, Reference, RenameFile, RenamePlan, SymbolHit, SymbolInfo, SymbolLocation,
+    doc_comment, valid_new_name,
+};
 pub use gameplay::{MAX_TYPED_TEXT, PlaySaveMode, PlaySaves};
 pub use level::{
     MAX_ARRAY_COPIES, MAX_ARRAY_ENTITIES, MAX_ARRAY_OFFSET, SurfaceHit, VertexSnap, orientation,

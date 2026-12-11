@@ -801,7 +801,13 @@ match key {
   match whose arms all return counts as returning (§5.3).
 * Enum matches compile to one jump-table dispatch on the variant's tag.
 * An expression statement that has no effect (not a call) produces an
-  "unused expression result" warning.
+  "unused expression result" warning; a call of a pure built-in whose
+  result is dropped (`v.normalized()`, `s.to_upper()`, `math.abs(x)`)
+  produces "unused result of `name()`".
+* A local variable (`let`, `var`, loop variable, pattern binding) that is
+  never used produces an "unused variable" warning whose fix renames it
+  `_name`. Names starting with `_` and parameters are exempt, and the
+  warning is held back while the file has errors.
 
 ---
 

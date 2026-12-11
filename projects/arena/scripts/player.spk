@@ -251,7 +251,7 @@ fn on_fixed_update(dt: float) {
 
 fn impact(p: vec3, n: vec3, enemy: bool) {
     let count = 5
-    for i in 0..count {
+    for _i in 0..count {
         var prefab = "prefabs/spark.prefab.ron"
         if enemy {
             prefab = "prefabs/ember.prefab.ron"
@@ -285,7 +285,7 @@ fn fire_hitscan(damage: float, pellets: int, spread: float, push: float) {
     let up = right.cross(fwd)
     let muzzle = muzzle_light.world_position
     var landed = false
-    for i in 0..pellets {
+    for _i in 0..pellets {
         var dir = fwd
         if spread > 0.0 {
             let a = math.random() * math.tau()

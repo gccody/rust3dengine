@@ -129,6 +129,7 @@ impl<'r, C> Checker<'r, C> {
             }
             let cur = self.cur;
             self.units[cur].imports.insert(name.to_string(), imp.target);
+            self.sym_module_use(imp.target, imp.alias.span);
         }
     }
 
@@ -235,6 +236,7 @@ impl<'r, C> Checker<'r, C> {
                 _ => {}
             }
         }
+        self.sym_type_decls(program);
         self.pending_types.clear();
     }
 
@@ -625,6 +627,7 @@ impl<'r, C> Checker<'r, C> {
             }
         };
         let ty = annotated.unwrap_or_else(|| value_type(&value));
+        self.sym_const_decl(g, &ty);
         if valid {
             let cur = self.cur;
             self.units[cur]
@@ -745,12 +748,15 @@ impl<'r, C> Checker<'r, C> {
                 if let Some(ty) = Type::from_name(name) {
                     return Some(ty);
                 }
-                if let Some(nt) = self.unit().types.get(name) {
+                if let Some(nt) = self.unit().types.get(name).cloned() {
+                    self.sym_named_type(&nt, t.span);
                     return Some(nt.ty());
                 }
                 if self.pending_types.contains_key(name) || self.building.iter().any(|b| b == name)
                 {
-                    return self.build_type(name, t.span).map(|nt| nt.ty());
+                    let nt = self.build_type(name, t.span)?;
+                    self.sym_named_type(&nt, t.span);
+                    return Some(nt.ty());
                 }
                 self.unknown_type(name, None, t.span);
                 None
@@ -766,8 +772,12 @@ impl<'r, C> Checker<'r, C> {
                     ));
                     return None;
                 };
-                match self.units[u].types.get(&name.name) {
-                    Some(nt) => Some(nt.ty()),
+                self.sym_module_use(u, module.span);
+                match self.units[u].types.get(&name.name).cloned() {
+                    Some(nt) => {
+                        self.sym_named_type(&nt, name.span);
+                        Some(nt.ty())
+                    }
                     None if self.failed_units[u] => None,
                     None => {
                         self.unknown_type(&name.name, Some((&module.name, u)), name.span);
@@ -875,16 +885,19 @@ impl<'r, C> Checker<'r, C> {
                     return None;
                 }
                 if let Some(&u) = self.unit().imports.get(name) {
+                    self.sym_module_use(u, e.span);
                     return Some(StaticPath::Module(u));
                 }
-                self.local_type(name, e.span).map(StaticPath::Type)
+                let nt = self.local_type(name, e.span)?;
+                self.sym_named_type(&nt, e.span);
+                Some(StaticPath::Type(nt))
             }
             ExprKind::Field { object, field } => match self.static_path(object)? {
-                StaticPath::Module(u) => self.units[u]
-                    .types
-                    .get(&field.name)
-                    .cloned()
-                    .map(StaticPath::Type),
+                StaticPath::Module(u) => {
+                    let nt = self.units[u].types.get(&field.name).cloned()?;
+                    self.sym_named_type(&nt, field.span);
+                    Some(StaticPath::Type(nt))
+                }
                 StaticPath::Type(_) => None,
             },
             _ => None,

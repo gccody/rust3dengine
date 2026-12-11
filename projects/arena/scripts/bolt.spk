@@ -8,7 +8,7 @@ var t = 0.0
 var done = false
 
 fn burst(p: vec3) {
-    for i in 0..6 {
+    for _i in 0..6 {
         let s = world.instantiate("prefabs/bluespark.prefab.ron", p)
         let r = vec3(math.random_range(-1.0, 1.0), math.random_range(-0.5, 1.0), math.random_range(-1.0, 1.0))
         s.set_vec3("velocity", r * math.random_range(2.0, 6.0))

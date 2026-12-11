@@ -21,8 +21,10 @@ mod data;
 mod decl;
 mod pattern;
 mod probe;
+mod symbols;
 
 pub(crate) use probe::probe_members;
+pub(crate) use symbols::index_symbols;
 
 use crate::ast::{
     AssignOp, BinaryOp, Block, Expr, ExprKind, FnDecl, ForIter, GlobalDecl, Ident, Item, Stmt,
@@ -34,6 +36,7 @@ use crate::host::{GenericEntry, HostEntry, HostRegistry};
 use crate::modules::Graph;
 use crate::span::Span;
 use crate::suggest::did_you_mean;
+use crate::symbols::SymbolKind;
 use crate::tir::{
     BinOp, LocalId, TExpr, TExprKind, TFunction, TGlobal, TGlobalInit, TMessageHandler, TPlace,
     TProgram, TStmt, UnOp,
@@ -230,6 +233,17 @@ struct Checker<'r, C> {
     in_method: Option<bool>,
     /// Member probe for tooling ([`crate::probe`]); `None` when compiling.
     probe: Option<probe::Probe>,
+    /// Symbol recorder for tooling ([`crate::symbols`]); `None` when
+    /// compiling.
+    symbols: Option<Box<symbols::Recorder>>,
+    /// Declaration span and kind of every local of the function being
+    /// checked, indexed by [`LocalId`].
+    local_decls: Vec<(Span, BindingKind)>,
+    /// Was the local read or written after its declaration?
+    local_used: Vec<bool>,
+    /// "unused variable" warnings of the function being checked, reported
+    /// when the file has no errors so far (an error can hide a use).
+    unused: Vec<Diagnostic>,
 }
 
 fn plural(n: usize, word: &str) -> String {
@@ -321,6 +335,10 @@ impl<'r, C> Checker<'r, C> {
             const_context: false,
             in_method: None,
             probe: None,
+            symbols: None,
+            local_decls: Vec::new(),
+            local_used: Vec::new(),
+            unused: Vec::new(),
         }
     }
 
@@ -544,6 +562,7 @@ impl<'r, C> Checker<'r, C> {
             let idx = u32::try_from(self.globals.len()).unwrap_or(u32::MAX);
             self.global_map.insert(g.name.name.clone(), idx);
         }
+        self.sym_global_decl(g, ty.as_ref());
         self.globals.push(GlobalSym {
             ty,
             mutable: g.mutable,
@@ -613,6 +632,9 @@ impl<'r, C> Checker<'r, C> {
             None => format!("{}{name}", self.unit().prefix),
         };
         let idx = u32::try_from(self.funcs.len()).unwrap_or(u32::MAX);
+        if self.symbols.is_some() {
+            self.sym_fn_decl(f, idx, method.map(|(t, _)| t), &params, &ret);
+        }
         self.funcs.push(FuncSig {
             params,
             ret,
@@ -772,6 +794,7 @@ impl<'r, C> Checker<'r, C> {
             }
         }
         self.globals[index].ty.clone_from(&ty);
+        self.sym_global_decl(g, ty.as_ref());
 
         let mut init = TGlobalInit::Default;
         if let Some(e) = init_expr {
@@ -849,6 +872,9 @@ impl<'r, C> Checker<'r, C> {
         self.scopes.push(Vec::new());
         self.next_local = 0;
         self.local_info.clear();
+        self.local_decls.clear();
+        self.local_used.clear();
+        self.unused.clear();
         self.loops.clear();
         self.ret = ret;
         self.fn_name = name.to_string();
@@ -893,6 +919,18 @@ impl<'r, C> Checker<'r, C> {
             self.declare(&prm.name, ty.clone(), BindingKind::Param);
         }
         let (body, diverges) = self.check_stmts(&f.body.stmts);
+        while !self.scopes.is_empty() {
+            self.pop_scope();
+        }
+        // While the file has errors, a use may be hidden by one (or the
+        // code is half-typed): unused variables are reported once it
+        // compiles.
+        let unused = std::mem::take(&mut self.unused);
+        if !self.diags.iter().any(Diagnostic::is_error) {
+            for d in unused {
+                self.push_diag(d);
+            }
+        }
         if p.idx.is_some() && ret != Type::Unit && !diverges && !self.fn_poisoned {
             self.error(
                 format!(
@@ -932,11 +970,44 @@ impl<'r, C> Checker<'r, C> {
     fn pop_scope(&mut self) {
         if let Some(names) = self.scopes.pop() {
             for name in names {
-                if let Some(stack) = self.bindings.get_mut(&name) {
-                    stack.pop();
+                let popped = self.bindings.get_mut(&name).and_then(Vec::pop);
+                if let Some(b) = popped {
+                    self.note_unused(&name, &b);
                 }
             }
         }
+    }
+
+    /// Queues an "unused variable" warning for a local that goes out of
+    /// scope without being used. Parameters (their names are part of the
+    /// signature), `this` and names starting with `_` are exempt.
+    fn note_unused(&mut self, name: &str, b: &Binding) {
+        let id = b.id as usize;
+        if b.kind == BindingKind::Param
+            || name == "this"
+            || name.starts_with('_')
+            || self.local_used.get(id).copied().unwrap_or(true)
+        {
+            return;
+        }
+        let Some(&(span, _)) = self.local_decls.get(id) else {
+            return;
+        };
+        self.unused.push(
+            Diagnostic::warning(format!("unused variable `{name}`"), span)
+                .with_note(format!(
+                    "help: if this is intentional, prefix it with an underscore: `_{name}`"
+                ))
+                .with_replacement(format!("_{name}")),
+        );
+    }
+
+    /// Marks a local as used.
+    fn use_local(&mut self, name: &str, id: LocalId, span: Span) {
+        if let Some(u) = self.local_used.get_mut(id as usize) {
+            *u = true;
+        }
+        self.sym_local_use(name, id, span);
     }
 
     fn declare(&mut self, name: &Ident, ty: Option<Type>, kind: BindingKind) -> LocalId {
@@ -953,6 +1024,9 @@ impl<'r, C> Checker<'r, C> {
             ));
         }
         self.local_info.push((name.name.clone(), ty.clone()));
+        self.local_decls.push((name.span, kind));
+        self.local_used.push(false);
+        self.sym_local_decl(name, ty.as_ref(), kind);
         let stack = self.bindings.entry(name.name.clone()).or_default();
         stack.push(Binding {
             id,
@@ -1122,18 +1196,37 @@ impl<'r, C> Checker<'r, C> {
             }
             StmtKind::Expr(e) => {
                 let t = self.check_expr(e, None);
-                let has_effect = matches!(
-                    t.kind,
-                    TExprKind::Call(..)
-                        | TExprKind::CallHost(..)
-                        | TExprKind::CallBuiltin(..)
-                        | TExprKind::CallMut { .. }
-                        | TExprKind::Send(..)
-                        | TExprKind::Broadcast(..)
-                        | TExprKind::Print(..)
-                        | TExprKind::Error
-                );
-                if !has_effect {
+                // A pure builtin (`v.normalized()`, `s.trim()`, `math.abs(x)`)
+                // only computes its result: dropping it is a mistake.
+                let pure_call = match &t.kind {
+                    TExprKind::CallBuiltin(b, _) if b.is_pure() && t.ty != Type::Unit => {
+                        Some(b.name())
+                    }
+                    _ => None,
+                };
+                let has_effect = pure_call.is_none()
+                    && matches!(
+                        t.kind,
+                        TExprKind::Call(..)
+                            | TExprKind::CallHost(..)
+                            | TExprKind::CallBuiltin(..)
+                            | TExprKind::CallMut { .. }
+                            | TExprKind::Send(..)
+                            | TExprKind::Broadcast(..)
+                            | TExprKind::Print(..)
+                            | TExprKind::Error
+                    );
+                if let Some(name) = pure_call {
+                    self.push_diag(
+                        Diagnostic::warning(
+                            format!("unused result of `{name}()`: the call changes nothing"),
+                            t.span,
+                        )
+                        .with_note(format!(
+                            "help: use the result, e.g. `x = x.{name}()` or `let y = ...`"
+                        )),
+                    );
+                } else if !has_effect {
                     let mut d = Diagnostic::warning("unused expression result", t.span);
                     if matches!(e.kind, ExprKind::Binary(BinaryOp::Eq, ..)) {
                         d = d.with_note("did you mean to assign with `=`?");
@@ -1484,6 +1577,7 @@ impl<'r, C> Checker<'r, C> {
         match &e.kind {
             ExprKind::Ident(name) => {
                 if let Some(b) = self.lookup_local(name).cloned() {
+                    self.use_local(name, b.id, e.span);
                     let ty = b.ty?;
                     let what = match b.kind {
                         BindingKind::Var => return Some((TPlace::Local(b.id), ty)),
@@ -1506,7 +1600,9 @@ impl<'r, C> Checker<'r, C> {
                 if let Some((idx, g)) = self.lookup_global(name)
                     && idx < self.visible_globals
                 {
-                    let (ty, mutable) = (g.ty.clone()?, g.mutable);
+                    let (ty, mutable) = (g.ty.clone(), g.mutable);
+                    self.sym_global_use(name, e.span);
+                    let ty = ty?;
                     if !mutable {
                         let d = deny(self, "immutable variable", name, e.span).with_note(format!(
                             "declare `{name}` with `var` instead of `let` to make it mutable"
@@ -1557,6 +1653,7 @@ impl<'r, C> Checker<'r, C> {
                         self.unknown_field(&obj.ty, field);
                         return None;
                     };
+                    self.sym_member_use(SymbolKind::Field, &obj.ty, &field.name, field.span);
                     let fty = st.fields[idx].ty.clone();
                     if fty == Type::Unit {
                         return None;
@@ -1571,6 +1668,7 @@ impl<'r, C> Checker<'r, C> {
                     ));
                 }
                 if let Some(prop) = self.reg.lookup_property(&obj.ty, &field.name).cloned() {
+                    self.sym_host(SymbolKind::HostProperty, prop.getter, field.span);
                     let Some(setter) = prop.setter else {
                         self.error(
                             format!("property `{}` of `{}` is read-only", field.name, obj.ty),
@@ -1867,6 +1965,7 @@ impl<'r, C> Checker<'r, C> {
         }
         if let Type::Struct(st) = &obj.ty {
             if let Some(idx) = st.field_index(&field.name) {
+                self.sym_member_use(SymbolKind::Field, &obj.ty, &field.name, field.span);
                 let fty = st.fields[idx].ty.clone();
                 if fty == Type::Unit {
                     // A field poisoned by an earlier error.
@@ -1895,6 +1994,7 @@ impl<'r, C> Checker<'r, C> {
             return TExpr::error(span);
         }
         if let Some(prop) = self.reg.lookup_property(&obj.ty, &field.name).cloned() {
+            self.sym_host(SymbolKind::HostProperty, prop.getter, field.span);
             let getter = self.import(prop.getter, None);
             return mk(TExprKind::CallHost(getter, vec![obj]), prop.ty);
         }
@@ -1922,7 +2022,8 @@ impl<'r, C> Checker<'r, C> {
     }
 
     fn check_ident(&mut self, name: &str, span: Span) -> TExpr {
-        if let Some(b) = self.lookup_local(name) {
+        if let Some(b) = self.lookup_local(name).cloned() {
+            self.use_local(name, b.id, span);
             return match &b.ty {
                 Some(ty) => TExpr {
                     kind: TExprKind::Local(b.id),
@@ -1931,6 +2032,9 @@ impl<'r, C> Checker<'r, C> {
                 },
                 None => TExpr::error(span),
             };
+        }
+        if self.symbols.is_some() && self.lookup_global(name).is_some() {
+            self.sym_global_use(name, span);
         }
         if let Some((idx, g)) = self.lookup_global(name) {
             if idx >= self.visible_globals {
@@ -1972,10 +2076,11 @@ impl<'r, C> Checker<'r, C> {
                 None => TExpr::error(span),
             };
         }
-        if let Some(c) = self.unit().consts.get(name) {
+        if let Some(c) = self.unit().consts.get(name).cloned() {
+            self.sym_const_use(self.cur, name, span);
             return TExpr {
-                kind: TExprKind::Const(c.value.clone()),
-                ty: c.ty.clone(),
+                kind: TExprKind::Const(c.value),
+                ty: c.ty,
                 span,
             };
         }
@@ -2173,6 +2278,7 @@ impl<'r, C> Checker<'r, C> {
     fn check_call(&mut self, callee: &Ident, args: &[Expr], span: Span) -> TExpr {
         let name = callee.name.as_str();
         if let Some(&idx) = self.unit().funcs.get(name) {
+            self.sym_fn_use(idx, callee.span);
             if self.const_context {
                 return self.const_call_error(name, span);
             }
@@ -2183,6 +2289,17 @@ impl<'r, C> Checker<'r, C> {
                 let _ = self.check_expr(a, None);
             }
             return self.const_call_error(name, span);
+        }
+        if self.symbols.is_some()
+            && (matches!(name, "print" | "int" | "float" | "str" | "broadcast")
+                || builtins::global_fn(name, args.len()).is_some())
+        {
+            self.sym_engine(
+                SymbolKind::Builtin,
+                name,
+                callee.span,
+                format!("{name}(...)"),
+            );
         }
         match name {
             "print" => {
@@ -2215,6 +2332,7 @@ impl<'r, C> Checker<'r, C> {
             return Self::finish_call(|a| TExprKind::CallBuiltin(builtin, a), targs, ret, span);
         }
         if let Some(id) = self.reg.lookup_global(name) {
+            self.sym_host(SymbolKind::HostFunction, id, callee.span);
             if self.const_context {
                 return self.const_call_error(name, span);
             }
@@ -2436,6 +2554,15 @@ impl<'r, C> Checker<'r, C> {
                 self.probe_module(module, method.span);
             }
             if builtins::BUILTIN_MODULES.contains(&module.as_str()) {
+                if self.symbols.is_some() {
+                    let full = format!("{module}.{}", method.name);
+                    self.sym_engine(
+                        SymbolKind::Builtin,
+                        &full,
+                        method.span,
+                        format!("{full}(...)"),
+                    );
+                }
                 return self.check_builtin_module_call(module, method, args, span);
             }
             if self.host_modules.contains(module.as_str()) {
@@ -2443,7 +2570,10 @@ impl<'r, C> Checker<'r, C> {
                     return self.const_call_error(&format!("{module}.{}", method.name), span);
                 }
                 return match self.reg.lookup_module_fn(module, &method.name) {
-                    Some(id) => self.check_host_call(id, None, args, span),
+                    Some(id) => {
+                        self.sym_host(SymbolKind::HostFunction, id, method.span);
+                        self.check_host_call(id, None, args, span)
+                    }
                     None => {
                         let suggestion =
                             did_you_mean(&method.name, self.reg.module_function_names(module));
@@ -2497,12 +2627,20 @@ impl<'r, C> Checker<'r, C> {
             self.probe_value(&recv.ty, method.span);
         }
         if let Some(m) = self.lookup_method(&recv.ty, &method.name) {
+            self.sym_member_use(SymbolKind::Method, &recv.ty, &method.name, method.span);
             return self.check_user_method_call(m, recv, receiver, method, args, span);
         }
         if recv.ty == Type::Entity && method.name == "send" {
+            self.sym_engine(
+                SymbolKind::HostMethod,
+                "entity.send",
+                method.span,
+                "entity.send(message)".into(),
+            );
             return self.check_send(recv, args, span);
         }
         if let Some(id) = self.reg.lookup_method(&recv.ty, &method.name) {
+            self.sym_host(SymbolKind::HostMethod, id, method.span);
             if self.const_context {
                 return self.const_call_error(&method.name, span);
             }
@@ -2514,6 +2652,11 @@ impl<'r, C> Checker<'r, C> {
             ret,
         }) = builtins::method(&recv.ty, &method.name)
         {
+            if self.symbols.is_some() {
+                let detail = format!("{}.{}(...)", recv.ty, method.name);
+                let full = format!("{}.{}", builtin_receiver(&recv.ty), method.name);
+                self.sym_engine(SymbolKind::Builtin, &full, method.span, detail);
+            }
             let mut targs = vec![recv];
             targs.extend(self.check_args(args, &params));
             if !self.arity_ok("method", &method.name, params.len(), args.len(), span) {
@@ -2711,6 +2854,16 @@ impl<'r, C> Checker<'r, C> {
         self.variant_ctors.push((Rc::clone(e), tag));
         self.ctor_index.insert(key, i);
         i
+    }
+}
+
+/// How the API reference names the receiver of a built-in method
+/// (`array.push`, `str.split`, `map.get`).
+fn builtin_receiver(ty: &Type) -> String {
+    match ty {
+        Type::Array(_) => "array".into(),
+        Type::Map(..) => "map".into(),
+        other => other.to_string(),
     }
 }
 

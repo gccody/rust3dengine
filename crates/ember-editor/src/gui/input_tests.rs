@@ -333,13 +333,30 @@ fn script_text(h: &Harness) -> String {
 }
 
 #[test]
-fn enter_completes_a_typed_prefix() {
+fn tab_completes_a_typed_prefix_and_enter_stays_a_newline() {
     let mut h = script_at_end("var n: int = 0\n");
     type_chars(&mut h, "ret");
     assert!(
         h.ui.scripts["scripts/e.spk"].completion.is_some(),
         "list shown"
     );
+    h.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(script_text(&h), "var n: int = 0\nreturn\n");
+    // Enter without picking an item in the list types a newline.
+    let mut h = script_at_end("var n: int = 0\n");
+    type_chars(&mut h, "ret");
+    assert!(h.ui.scripts["scripts/e.spk"].completion.is_some());
+    h.key(Key::Enter, Modifiers::NONE);
+    let t = script_text(&h);
+    assert!(
+        t.starts_with("var n: int = 0\nret\n") && !t.contains("return"),
+        "{t:?}"
+    );
+    // After choosing with the arrows, Enter takes the item.
+    let mut h = script_at_end("var n: int = 0\n");
+    type_chars(&mut h, "ret");
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    h.key(Key::ArrowUp, Modifiers::NONE);
     h.key(Key::Enter, Modifiers::NONE);
     assert_eq!(script_text(&h), "var n: int = 0\nreturn\n");
 }
@@ -470,12 +487,12 @@ fn enter_in_the_same_frame_as_the_last_letter() {
         Harness::key_event(Key::Enter, Modifiers::NONE),
     ]);
     assert_eq!(script_text(&h), "var n: int = 0\nreturn\n\n");
-    // `ret` + `u` and Enter: still a prefix, so Enter completes.
+    // `ret` + `u` and Tab in one frame: still a prefix, so Tab completes.
     let mut h = script_at_end("var n: int = 0\n");
     type_chars(&mut h, "ret");
     h.burst(vec![
         egui::Event::Text("u".into()),
-        Harness::key_event(Key::Enter, Modifiers::NONE),
+        Harness::key_event(Key::Tab, Modifiers::NONE),
     ]);
     assert_eq!(script_text(&h), "var n: int = 0\nreturn\n");
 }

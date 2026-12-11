@@ -25,6 +25,16 @@
 //! Pasted code keeps its own shape: the block's common indentation is
 //! re-based to where it lands and line breaks are normalised; tabs in the
 //! indentation become spaces, nothing else is touched or re-indented.
+//!
+//! Brackets and quotes close themselves the way VS Code and Rider do it:
+//! typing `(`, `[` or `"` in code (not in a comment or a string) before
+//! whitespace, the end of the line or a closing bracket inserts the pair
+//! with the caret between, and typing the closing character over one the
+//! editor inserted steps over it instead of doubling it (so typing a whole
+//! line from a tutorial, closers included, gives exactly that line).
+//! Backspace between an empty pair the editor inserted removes both. A
+//! completed call (`audio.play()`, see `script_editor`) leaves the caret
+//! between its parentheses and swallows a `(` typed right after it.
 
 use std::hash::{Hash, Hasher};
 
@@ -44,6 +54,114 @@ pub struct AutoIndent {
     /// Hash of the whole text when it was inserted: any other edit
     /// (through the text widget, undo, a reload) invalidates the mark.
     pub text_hash: u64,
+}
+
+/// Closing characters the editor inserted itself (auto-closed brackets
+/// and quotes, the parentheses of a completed call): typing the same
+/// character over one of them steps over it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AutoPairs {
+    /// Char positions of the inserted closers, ascending.
+    closers: Vec<usize>,
+    /// Typing this character with the caret at this position does nothing
+    /// (the `(` of a call the completion list just inserted).
+    swallow: Option<(usize, char)>,
+    /// Hash of the text the positions belong to: an edit the editor did not
+    /// make (the text widget, undo, a reload) forgets them.
+    text_hash: u64,
+}
+
+impl AutoPairs {
+    /// The marks after a completion inserted text ending at `caret` (chars)
+    /// of `text`: `closer` is the position of a `)` it inserted, `swallow`
+    /// a character typing which right there is ignored.
+    pub fn after_completion(
+        text: &str,
+        closer: Option<usize>,
+        swallow: Option<(usize, char)>,
+    ) -> Self {
+        Self {
+            closers: closer.into_iter().collect(),
+            swallow,
+            text_hash: hash_text(text),
+        }
+    }
+
+    /// Is a closer the editor inserted at char position `at`?
+    pub fn has_closer(&self, at: usize) -> bool {
+        self.closers.contains(&at)
+    }
+
+    /// Keeps the positions only while they still describe `text`.
+    fn validate(&mut self, text: &str) {
+        if (!self.closers.is_empty() || self.swallow.is_some()) && hash_text(text) != self.text_hash
+        {
+            *self = Self::default();
+        }
+    }
+
+    /// Moves the positions for chars `a..b` replaced by `n` chars.
+    fn shift(&mut self, a: usize, b: usize, n: usize) {
+        self.closers.retain(|&p| p < a || p >= b);
+        for p in &mut self.closers {
+            if *p >= b {
+                *p = *p - (b - a) + n;
+            }
+        }
+        self.swallow = None;
+    }
+}
+
+/// Everything the editor remembers between frames about its own edits.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EditState {
+    /// The soft indentation of a fresh line (see the module docs).
+    pub indent: Option<AutoIndent>,
+    /// Closers the editor inserted.
+    pub pairs: AutoPairs,
+}
+
+/// Where the caret is, lexically, judged from the text of its line before
+/// it (strings and `//` comments end with their line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineContext {
+    /// In code.
+    Code,
+    /// Inside a string literal.
+    Str,
+    /// In a `//` comment.
+    Comment,
+}
+
+/// The lexical context at the end of `prefix` (the line before the caret).
+pub fn line_context(prefix: &str) -> LineContext {
+    let mut in_str = false;
+    let mut chars = prefix.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if in_str => {
+                chars.next();
+            }
+            '"' => in_str = !in_str,
+            '/' if !in_str && chars.peek() == Some(&'/') => return LineContext::Comment,
+            _ => {}
+        }
+    }
+    if in_str {
+        LineContext::Str
+    } else {
+        LineContext::Code
+    }
+}
+
+/// The closer of an opener the editor closes itself.
+fn closer_of(c: char) -> Option<char> {
+    match c {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '"' => Some('"'),
+        _ => None,
+    }
 }
 
 /// What [`apply`] did.
@@ -227,6 +345,7 @@ struct Buf<'a> {
     /// (anchor, caret) in chars.
     sel: (usize, usize),
     auto: &'a mut Option<AutoIndent>,
+    pairs: &'a mut AutoPairs,
     changed: bool,
 }
 
@@ -239,9 +358,82 @@ impl Buf<'_> {
     fn replace(&mut self, a: usize, b: usize, s: &str) {
         let (ba, bb) = (byte_at(self.text, a), byte_at(self.text, b));
         self.text.replace_range(ba..bb, s);
-        let c = a + s.chars().count();
+        let n = s.chars().count();
+        self.pairs.shift(a, b, n);
+        let c = a + n;
         self.sel = (c, c);
         self.changed = true;
+    }
+
+    /// The char at char position `at`, if any.
+    fn char_at_pos(&self, at: usize) -> Option<char> {
+        self.text[byte_at(self.text, at)..].chars().next()
+    }
+
+    /// Typing one character with an empty selection: swallowed after a
+    /// completed call, stepping over a closer the editor inserted, or
+    /// opening an auto-closed pair. Returns `false` to type it normally.
+    fn typed_pair(&mut self, c: char) -> bool {
+        let (a, b) = self.range();
+        if a != b {
+            return false;
+        }
+        if self.pairs.swallow.take() == Some((a, c)) {
+            return true;
+        }
+        if matches!(c, ')' | ']' | '"')
+            && self.pairs.has_closer(a)
+            && self.char_at_pos(a) == Some(c)
+        {
+            self.pairs.closers.retain(|&p| p != a);
+            self.sel = (a + 1, a + 1);
+            return true;
+        }
+        let Some(close) = closer_of(c) else {
+            return false;
+        };
+        let ba = byte_at(self.text, a);
+        let prefix = &self.text[line_start(self.text, ba)..ba];
+        if line_context(prefix) != LineContext::Code {
+            return false;
+        }
+        // Only where a pair makes sense: before nothing, space or a closer.
+        let next_ok = self
+            .char_at_pos(a)
+            .is_none_or(|n| n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':'));
+        let prev = prefix.chars().last();
+        let prev_ok =
+            c != '"' || !prev.is_some_and(|p| p.is_alphanumeric() || p == '_' || p == '"');
+        if !next_ok || !prev_ok {
+            return false;
+        }
+        self.auto.take();
+        let mut pair = String::new();
+        pair.push(c);
+        pair.push(close);
+        self.replace(a, a, &pair);
+        self.sel = (a + 1, a + 1);
+        let at = a + 1;
+        let i = self.pairs.closers.partition_point(|&p| p < at);
+        self.pairs.closers.insert(i, at);
+        true
+    }
+
+    /// Backspace between an empty pair the editor inserted: removes both.
+    fn delete_pair(&mut self) -> bool {
+        let (a, b) = self.range();
+        if a != b || a == 0 || !self.pairs.has_closer(a) {
+            return false;
+        }
+        let (Some(open), Some(close)) = (self.char_at_pos(a - 1), self.char_at_pos(a)) else {
+            return false;
+        };
+        if closer_of(open) != Some(close) {
+            return false;
+        }
+        self.auto.take();
+        self.replace(a - 1, a + 1, "");
+        true
     }
 
     /// The valid soft-indentation mark, taken (any edit ends it).
@@ -251,6 +443,12 @@ impl Buf<'_> {
     }
 
     fn typed(&mut self, t: &str) {
+        let mut one = t.chars();
+        if let (Some(c), None) = (one.next(), one.next())
+            && self.typed_pair(c)
+        {
+            return;
+        }
         let auto = self.take_auto();
         let (mut a, b) = self.range();
         if let Some(auto) = auto {
@@ -415,6 +613,9 @@ enum Step<'e> {
         shift: bool,
     },
     Paste(&'e str),
+    /// Plain Backspace: the walk removes an empty auto-closed pair itself,
+    /// anything else is the text widget's.
+    Backspace,
     /// Changes nothing (letter key presses next to their text, releases,
     /// pointer movement): stays in the list for others.
     Skip,
@@ -439,9 +640,9 @@ fn step(e: &Event) -> Step<'_> {
                 Key::Tab if plain => Step::Tab {
                     shift: modifiers.shift,
                 },
-                // Escape leaves the editor: what follows it in the frame
-                // is not typed into the script (the text widget gives up
-                // focus there).
+                Key::Backspace if plain && !modifiers.shift => Step::Backspace,
+                // Escape closes the editor's popups (the editor keeps the
+                // keyboard): the walk leaves it to them.
                 Key::Escape
                 | Key::Enter
                 | Key::Tab
@@ -483,15 +684,17 @@ fn step(e: &Event) -> Step<'_> {
 pub fn apply(
     text: &mut String,
     sel: (usize, usize),
-    auto: &mut Option<AutoIndent>,
+    state: &mut EditState,
     events: &mut Vec<Event>,
     until: Until,
 ) -> Applied {
     let n = text.chars().count();
+    state.pairs.validate(text);
     let mut buf = Buf {
         text,
         sel: (sel.0.min(n), sel.1.min(n)),
-        auto,
+        auto: &mut state.indent,
+        pairs: &mut state.pairs,
         changed: false,
     };
     let mut applied = false;
@@ -506,6 +709,11 @@ pub fn apply(
             Step::Enter => buf.newline(),
             Step::Tab { shift } => buf.tab(shift),
             Step::Paste(t) => buf.paste(t),
+            Step::Backspace => {
+                if !buf.delete_pair() {
+                    break;
+                }
+            }
             Step::Skip => {
                 i += 1;
                 continue;
@@ -514,6 +722,9 @@ pub fn apply(
         }
         applied = true;
         events.remove(i);
+    }
+    if buf.changed {
+        buf.pairs.text_hash = hash_text(buf.text);
     }
     Applied {
         selection: applied.then_some(buf.sel),
@@ -595,7 +806,7 @@ mod tests {
     fn run(text: &str, events: Vec<Event>, per_frame: usize) -> String {
         let mut t = text.to_string();
         let mut caret = t.chars().count();
-        let mut auto = None;
+        let mut auto = EditState::default();
         for chunk in events.chunks(per_frame.max(1)) {
             let mut ev = chunk.to_vec();
             let r = apply(&mut t, (caret, caret), &mut auto, &mut ev, Until::End);
@@ -636,7 +847,7 @@ mod tests {
         // Inside a function and an `if`: the automatic 8, Tab makes 12
         // (it used to replace the 8 with 4 and leave the block).
         let mut t = "fn f() {\n    if a {".to_string();
-        let mut auto = None;
+        let mut auto = EditState::default();
         let n = t.chars().count();
         let mut ev = vec![key(Key::Enter), key(Key::Tab), text("x")];
         apply(&mut t, (n, n), &mut auto, &mut ev, Until::End);
@@ -660,11 +871,11 @@ mod tests {
         // Enter before `b` carries `b` along: a space typed there adds to
         // the indentation instead of replacing it.
         let mut t = "    total = a +b".to_string();
-        let mut auto = None;
+        let mut auto = EditState::default();
         let mut ev = vec![key(Key::Enter)];
         let r = apply(&mut t, (15, 15), &mut auto, &mut ev, Until::End);
         assert_eq!(t, "    total = a +\n    b");
-        assert!(auto.is_none(), "no soft mark on a line with text");
+        assert!(auto.indent.is_none(), "no soft mark on a line with text");
         let c = r.selection.unwrap().1;
         let mut ev = vec![text(" ")];
         apply(&mut t, (c, c), &mut auto, &mut ev, Until::End);
@@ -673,7 +884,7 @@ mod tests {
         let mut t = "fn f() {".to_string();
         let mut ev = vec![key(Key::Enter)];
         apply(&mut t, (8, 8), &mut auto, &mut ev, Until::End);
-        let mark = auto.unwrap();
+        let mark = auto.indent.unwrap();
         assert!(auto_valid(&mark, &t, (13, 13)));
         let mut moved = t.clone();
         moved.push('z');
@@ -707,7 +918,7 @@ mod tests {
         }
         // Alt+Enter and Ctrl/Command chords still stop it.
         let mut t = String::new();
-        let mut auto = None;
+        let mut auto = EditState::default();
         let mut ev = vec![alt(Key::Enter), text("x")];
         assert_eq!(
             apply(&mut t, (0, 0), &mut auto, &mut ev, Until::End),
@@ -716,13 +927,102 @@ mod tests {
     }
 
     #[test]
-    fn escape_ends_the_typing() {
+    fn escape_is_left_to_the_popups() {
         let mut t = String::new();
-        let mut auto = None;
+        let mut auto = EditState::default();
         let mut ev = vec![text("a"), key(Key::Escape), text("b")];
         apply(&mut t, (0, 0), &mut auto, &mut ev, Until::End);
         assert_eq!(t, "a");
-        assert_eq!(ev.len(), 2, "Escape and what follows are the widget's");
+        assert_eq!(ev.len(), 2, "Escape and what follows are handled after it");
+    }
+
+    #[test]
+    fn brackets_and_quotes_close_themselves_and_are_typed_over() {
+        // Typing a whole line, closers included, gives exactly that line,
+        // at any frame split.
+        for line in [
+            "print(\"hi\")",
+            "let a = f(g(x), [1, 2])",
+            "audio.play(\"assets/a.wav\")",
+            "let s = \"a(b\"",
+        ] {
+            for per_frame in [1, 3, 1000] {
+                assert_eq!(
+                    run("", keyboard(line), per_frame),
+                    line,
+                    "{line} {per_frame}"
+                );
+            }
+        }
+        // The pair is inserted with the caret between.
+        let mut t = String::new();
+        let mut st = EditState::default();
+        let mut ev = vec![text("f"), text("(")];
+        let r = apply(&mut t, (0, 0), &mut st, &mut ev, Until::End);
+        assert_eq!(t, "f()");
+        assert_eq!(r.selection, Some((2, 2)));
+        // Backspace between them removes both.
+        let mut ev = vec![key(Key::Backspace)];
+        let r = apply(&mut t, (2, 2), &mut st, &mut ev, Until::End);
+        assert_eq!(t, "f");
+        assert_eq!(r.selection, Some((1, 1)));
+        assert!(ev.is_empty());
+        // Not before a word, and not in comments or strings.
+        assert_eq!(run("", keyboard("(x"), 1), "(x)");
+        let mut t = "x".to_string();
+        let mut st = EditState::default();
+        let mut ev = vec![text("(")];
+        apply(&mut t, (0, 0), &mut st, &mut ev, Until::End);
+        assert_eq!(t, "(x", "before a word");
+        assert_eq!(run("// note ", keyboard("("), 1), "// note (");
+        assert_eq!(run("let s = \"a ", keyboard("("), 1), "let s = \"a (");
+        // A `)` the user typed earlier is not stepped over.
+        let mut t = "f()".to_string();
+        let mut st = EditState::default();
+        let mut ev = vec![text(")")];
+        apply(&mut t, (2, 2), &mut st, &mut ev, Until::End);
+        assert_eq!(t, "f())");
+        // An edit by someone else (the widget, undo) forgets the closers.
+        let mut t = String::new();
+        let mut st = EditState::default();
+        let mut ev = vec![text("(")];
+        apply(&mut t, (0, 0), &mut st, &mut ev, Until::End);
+        t.insert(0, 'z');
+        let mut ev = vec![text(")")];
+        apply(&mut t, (2, 2), &mut st, &mut ev, Until::End);
+        assert_eq!(t, "z())");
+    }
+
+    #[test]
+    fn a_completed_call_swallows_the_typed_parenthesis() {
+        // The completion inserted `play()` with the caret inside.
+        let mut t = "audio.play()".to_string();
+        let mut st = EditState {
+            indent: None,
+            pairs: AutoPairs::after_completion("audio.play()", Some(11), Some((11, '('))),
+        };
+        let mut ev = keyboard("(\"a\")");
+        apply(&mut t, (11, 11), &mut st, &mut ev, Until::End);
+        assert_eq!(t, "audio.play(\"a\")");
+        // Only right away: after other typing `(` is typed.
+        let mut t = "f()".to_string();
+        let mut st = EditState {
+            indent: None,
+            pairs: AutoPairs::after_completion("f()", Some(2), Some((2, '('))),
+        };
+        let mut ev = keyboard("x(");
+        apply(&mut t, (2, 2), &mut st, &mut ev, Until::End);
+        assert_eq!(t, "f(x())");
+    }
+
+    #[test]
+    fn line_context_sees_strings_and_comments() {
+        assert_eq!(line_context("let a = "), LineContext::Code);
+        assert_eq!(line_context("let a = \"x"), LineContext::Str);
+        assert_eq!(line_context("let a = \"x\\\"y"), LineContext::Str);
+        assert_eq!(line_context("let a = \"x\" "), LineContext::Code);
+        assert_eq!(line_context("x = 1 // an"), LineContext::Comment);
+        assert_eq!(line_context("x = \"//\" + "), LineContext::Code);
     }
 
     #[test]
@@ -770,7 +1070,7 @@ mod tests {
     #[test]
     fn enter_between_braces_opens_the_block() {
         let mut t = "fn f() {}".to_string();
-        let mut auto = None;
+        let mut auto = EditState::default();
         let mut ev = vec![key(Key::Enter)];
         let r = apply(&mut t, (8, 8), &mut auto, &mut ev, Until::End);
         assert_eq!(t, "fn f() {\n    \n}");
@@ -784,16 +1084,16 @@ mod tests {
     #[test]
     fn the_soft_indentation_ends_with_any_other_edit() {
         let mut t = "fn f() {".to_string();
-        let mut auto = None;
+        let mut auto = EditState::default();
         let mut ev = vec![key(Key::Enter)];
         apply(&mut t, (8, 8), &mut auto, &mut ev, Until::End);
-        assert!(auto.is_some());
+        assert!(auto.indent.is_some());
         // The text changed elsewhere (the widget, an undo): spaces add.
         t.insert(0, ' ');
         let mut ev = vec![text(" ")];
         apply(&mut t, (14, 14), &mut auto, &mut ev, Until::End);
         assert_eq!(t, " fn f() {\n     ");
-        assert!(auto.is_none());
+        assert!(auto.indent.is_none());
         // A caret moved away: spaces add.
         let mut t = "fn f() {".to_string();
         let mut ev = vec![key(Key::Enter)];
@@ -806,7 +1106,7 @@ mod tests {
     #[test]
     fn stops_at_what_the_text_widget_handles() {
         let mut t = String::new();
-        let mut auto = None;
+        let mut auto = EditState::default();
         let mut ev = vec![text("ab"), key(Key::Backspace), text("c"), key(Key::Enter)];
         let r = apply(&mut t, (0, 0), &mut auto, &mut ev, Until::End);
         assert_eq!(t, "ab");
@@ -843,7 +1143,7 @@ mod tests {
     #[test]
     fn typing_replaces_the_selection() {
         let mut t = "let a = 1".to_string();
-        let mut auto = None;
+        let mut auto = EditState::default();
         let mut ev = vec![text("b")];
         let r = apply(&mut t, (5, 4), &mut auto, &mut ev, Until::End);
         assert_eq!(t, "let b = 1");
@@ -936,7 +1236,7 @@ mod tests {
     #[test]
     fn paste_through_events() {
         let mut t = "fn f() {".to_string();
-        let mut auto = None;
+        let mut auto = EditState::default();
         // Enter (automatic indentation), then paste indented code.
         let mut ev = vec![
             key(Key::Enter),
@@ -949,13 +1249,13 @@ mod tests {
         );
         assert_eq!(r.selection.unwrap().1, t.chars().count());
         assert!(ev.is_empty());
-        assert!(auto.is_none());
+        assert!(auto.indent.is_none());
     }
 
     #[test]
     fn tab_and_shift_tab_shift_selected_lines() {
         let mut t = "a\nb\n\nc".to_string();
-        let mut auto = None;
+        let mut auto = EditState::default();
         let mut ev = vec![key(Key::Tab)];
         let r = apply(&mut t, (0, 6), &mut auto, &mut ev, Until::End);
         assert_eq!(t, "    a\n    b\n\n    c");
@@ -979,7 +1279,7 @@ mod tests {
     #[test]
     fn unicode_text_keeps_char_positions() {
         let mut t = "// héllo ✓".to_string();
-        let mut auto = None;
+        let mut auto = EditState::default();
         let n = t.chars().count();
         let mut ev = keyboard("\nvar é = 1");
         let r = apply(&mut t, (n, n), &mut auto, &mut ev, Until::End);

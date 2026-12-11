@@ -152,17 +152,20 @@ fn braces_typed_with_option_are_typing() {
 }
 
 #[test]
-fn text_after_escape_is_not_typed() {
-    // Escape leaves the editor; letters after it in the same frame are
-    // not typed into the script (as before the in-order typing).
+fn escape_keeps_the_keyboard_in_the_editor() {
+    // Escape closes popups but the editor keeps the keyboard: what is
+    // typed after it lands in the script, also within the same frame.
     let mut h = editor();
     type_keys(&mut h, "\nab", 40);
     let mut ev = vec![press(Key::Escape)];
     ev.extend(keyboard("cd"));
     h.burst(ev);
     h.idle();
-    assert_eq!(text(&h), format!("{FIRST}\nab"));
-    // The same with the completion list open (Escape closes it).
+    assert_eq!(text(&h), format!("{FIRST}\nabcd"));
+    h.key(Key::Escape, Modifiers::NONE);
+    type_keys(&mut h, "e", 1);
+    assert_eq!(text(&h), format!("{FIRST}\nabcde"));
+    // With the completion list open, Escape closes it and typing goes on.
     let mut h = editor();
     type_keys(&mut h, "\nvar done = fal", 1);
     assert!(h.ui.scripts[PATH].completion.is_some(), "list open");
@@ -170,7 +173,45 @@ fn text_after_escape_is_not_typed() {
     ev.extend(keyboard("x"));
     h.burst(ev);
     h.idle();
-    assert_eq!(text(&h), format!("{FIRST}\nvar done = fal"));
+    assert_eq!(text(&h), format!("{FIRST}\nvar done = falx"));
+}
+
+#[test]
+fn enter_in_a_comment_is_a_newline() {
+    // `an` in a comment: no list, Enter is a line break (it used to insert
+    // `and` and join the lines).
+    let mut h = editor();
+    type_keys(&mut h, " an", 1);
+    assert!(
+        h.ui.scripts[PATH].completion.is_none(),
+        "no list in comments"
+    );
+    type_keys(&mut h, "\nvar x = 1", 1);
+    assert_eq!(text(&h), format!("{FIRST} an\nvar x = 1"));
+    // In code a list pops up, but Enter is still a newline unless an item
+    // was picked with the arrows; Tab takes it.
+    let mut h = editor();
+    type_keys(&mut h, "\nvar ok = tr", 1);
+    assert!(h.ui.scripts[PATH].completion.is_some(), "list open");
+    type_keys(&mut h, "\n", 1);
+    assert_eq!(text(&h), format!("{FIRST}\nvar ok = tr\n"));
+    let mut h = editor();
+    type_keys(&mut h, "\nvar ok = tr", 1);
+    type_keys(&mut h, "\t", 1);
+    assert_eq!(text(&h), format!("{FIRST}\nvar ok = true"));
+}
+
+#[test]
+fn a_completed_call_and_a_typed_parenthesis_make_one_pair() {
+    let mut h = editor();
+    type_keys(&mut h, "\nfn on_start() {\naudio.pl", 1);
+    assert!(h.ui.scripts[PATH].completion.is_some(), "list open");
+    type_keys(&mut h, "\t", 1);
+    type_keys(&mut h, "(\"a.wav\")", 1);
+    assert_eq!(
+        text(&h),
+        format!("{FIRST}\nfn on_start() {{\n    audio.play(\"a.wav\")")
+    );
 }
 
 #[test]
@@ -259,15 +300,11 @@ fn a_blank_line_typed_while_the_completion_list_is_open() {
             "split {split}"
         );
     }
-    // Enter that takes a suggestion, then Enter, Enter: both newlines stay.
+    // Tab that takes a suggestion, then Enter, Enter: both newlines stay.
     let mut h = editor();
     type_keys(&mut h, "\nvar done = fal", 1);
     assert!(h.ui.scripts[PATH].completion.is_some(), "list open");
-    h.burst(vec![
-        press(Key::Enter),
-        press(Key::Enter),
-        press(Key::Enter),
-    ]);
+    h.burst(vec![press(Key::Tab), press(Key::Enter), press(Key::Enter)]);
     type_keys(&mut h, "fn on_start() {", 1);
     assert_eq!(
         text(&h),

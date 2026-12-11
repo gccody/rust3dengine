@@ -160,10 +160,10 @@ fn on_start() {
     math.seed(seed)
     sky = world.find("Sky Light")
     glow = world.find("Swarm Glow")
-    for c in 0..(BW * BW) {
+    for _c in 0..(BW * BW) {
         head.push(-1)
     }
-    for c in 0..(GW * GW) {
+    for _c in 0..(GW * GW) {
         blocked.push(false)
         fdist.push(INF)
         fdir.push(vec3(0, 0, 0))
@@ -174,7 +174,7 @@ fn on_start() {
     build_fog()
     build_pools()
     compute_flow()
-    for i in 0..start_boids {
+    for _i in 0..start_boids {
         let a = math.random() * math.tau()
         let r = math.sqrt(math.random()) * 4.0
         spawn_boid(vec3(math.cos(a) * r, 0, 3.0 + math.sin(a) * r))
@@ -329,7 +329,7 @@ fn scatter_props() {
         placed += 1
     }
     // Glowing mushroom clusters, some with a soft point light.
-    for k in 0..16 {
+    for _k in 0..16 {
         let c = rand_ring(4.0, 26.0)
         if near_tower(c, 2.5) {
             continue
@@ -342,7 +342,7 @@ fn scatter_props() {
             cap = vec3(0.9, 0.25, 0.8)
         }
         let n = 3 + math.random_range(0, 4)
-        for m in 0..n {
+        for _m in 0..n {
             let off = rand_ring(0.0, 0.9)
             let e = world.instantiate("prefabs/mushroom.prefab.ron", c + off)
             let s = 0.7 + math.random() * 1.3
@@ -385,7 +385,7 @@ fn build_fog() {
 }
 
 fn build_pools() {
-    for i in 0..max_boids {
+    for _i in 0..max_boids {
         let e = world.instantiate("prefabs/firefly.prefab.ron", vec3(0, -40, 0))
         e.visible = false
         bent.push(e)
@@ -397,7 +397,7 @@ fn build_pools() {
         nxt.push(-1)
         bused.push(0)
     }
-    for i in 0..36 {
+    for _i in 0..36 {
         let e = world.instantiate("prefabs/spark.prefab.ron", vec3(0, -50, 0))
         sent.push(e)
         spos.push(vec3(0, -50, 0))
@@ -1108,7 +1108,7 @@ fn update_towers(dt: float, t: float) {
                     tcharge[k] = 0.0
                     tlevel[k] = tlevel[k] + 1
                     let born = 8 + 2 * tlevel[k]
-                    for b in 0..born {
+                    for _b in 0..born {
                         spawn_boid(tpos[k] + rand_ring(0.5, 2.0))
                     }
                     show_banner("A LANTERN GROWS", "+" + str(born) + " fireflies", vec3(1.0, 0.85, 0.4))
@@ -1200,7 +1200,7 @@ fn dawn() {
     var born = 0
     for k in 0..tpos.len() {
         if not tlost[k] {
-            for b in 0..(3 * tlevel[k]) {
+            for _b in 0..(3 * tlevel[k]) {
                 spawn_boid(tpos[k] + rand_ring(0.5, 2.0))
                 born += 1
             }
@@ -1376,7 +1376,7 @@ fn handle_requests() {
     if spawn_request > 0 {
         let n = math.min(spawn_request, 60)
         spawn_request = 0
-        for i in 0..n {
+        for _i in 0..n {
             spawn_creature(spawn_at + rand_ring(0.0, 0.6), spawn_brute)
         }
     }

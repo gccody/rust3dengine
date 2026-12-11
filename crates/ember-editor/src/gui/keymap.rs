@@ -415,7 +415,10 @@ pub fn preset_bindings(preset: KeymapPreset, cmd: Command) -> Vec<KeyboardShortc
             Command::Pause => vec![k(none, Key::F7)],
             Command::Stop => vec![k(none, Key::F8)],
             Command::Step => vec![k(ctrl | Modifiers::ALT, Key::P)],
-            Command::DebugContinue => vec![k(none, Key::F12)],
+            // Godot continues with F12; F5 continues too while a script
+            // is paused (it plays otherwise), so "continue with F5" holds
+            // in every preset.
+            Command::DebugContinue => vec![k(none, Key::F12), k(none, Key::F5)],
             Command::DebugPause => Vec::new(),
             Command::Palette => vec![k(ctrl | Modifiers::SHIFT, Key::P), k(none, Key::F1)],
             Command::ToggleSpace => vec![k(none, Key::T)],
@@ -476,7 +479,13 @@ pub fn game_key_warning(cmd: Command, s: &KeyboardShortcut) -> Option<String> {
 /// F10 steps a line or a frame). Debug Pause (while the game runs) and
 /// Toggle Breakpoint (any time) compete with every other command.
 pub fn may_share(a: Command, b: Command) -> bool {
+    use super::commands::CommandScope;
+    let scopes = (a.scope(), b.scope());
     paused_only(a) != paused_only(b)
+        // Scene and script commands never compete: one works in the scene
+        // panels, the other in the script editor (Ctrl+G, F2).
+        || scopes == (CommandScope::Scene, CommandScope::Script)
+        || scopes == (CommandScope::Script, CommandScope::Scene)
 }
 
 /// The clipboard operation the windowing layer turns a chord into. egui's
@@ -572,11 +581,6 @@ pub const FIXED_KEYS: &[(Modifiers, Key, &str)] = &[
         Modifiers::COMMAND,
         Key::Space,
         "Script editor: show completions",
-    ),
-    (
-        Modifiers::COMMAND,
-        Key::Slash,
-        "Script editor: toggle comment",
     ),
     (Modifiers::NONE, Key::F3, "Script editor: find next"),
     (Modifiers::SHIFT, Key::F3, "Script editor: find previous"),
@@ -1191,7 +1195,9 @@ mod tests {
             Command::DebugToggleBreakpoint,
             &[KeyboardShortcut::new(Modifiers::COMMAND, Key::G)],
         );
-        assert_eq!(Keymap::new(&prefs).conflicts().len(), 1, "shadows Group");
+        // It shadows Group (Go to Line shares Ctrl+G with Group: one acts
+        // in scripts, the other in the scene).
+        assert_eq!(Keymap::new(&prefs).conflicts().len(), 2, "shadows Group");
         // Paused-only commands do not share among themselves.
         assert!(!may_share(Command::DebugContinue, Command::DebugStepOver));
         assert!(may_share(Command::DebugStepOver, Command::Step));

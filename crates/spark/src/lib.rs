@@ -75,6 +75,7 @@ pub mod probe;
 mod rng;
 pub mod span;
 mod suggest;
+pub mod symbols;
 mod tir;
 pub mod types;
 pub mod value;
@@ -101,6 +102,7 @@ pub use probe::{Member, MemberKind, MemberList, members_at};
 pub use rng::DEFAULT_SEED;
 pub use span::Span;
 pub use suggest::did_you_mean;
+pub use symbols::{Occurrence, Symbol, SymbolIndex, SymbolKey, SymbolKind, index_symbols};
 pub use types::{EnumType, FieldDef, StructType, Type, VariantDef};
 pub use value::{
     Array, ArrayKind, ArrayRef, EnumValue, INVALID_ENTITY, MapKey, MapRef, PackedQuat, StructValue,

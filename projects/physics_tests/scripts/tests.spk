@@ -69,7 +69,7 @@ fn clear_bodies() {
 fn spawn_piles(shape: str, spawns: [vec3], count: int) {
     let prefab = "prefabs/" + shape + ".prefab.ron"
     for s in spawns {
-        for i in 0..count {
+        for _i in 0..count {
             let offset = vec3(rand() * 0.2, rand() * 0.2, rand() * 0.2)
             bodies.push(world.instantiate(prefab, s + offset))
         }
@@ -99,7 +99,7 @@ fn spawn_tower(rows: int, widest: int) {
         }
         let y = 0.5 + float(level)
         var x = -0.5 * float(count - 1)
-        for i in 0..count {
+        for _i in 0..count {
             bodies.push(world.instantiate("prefabs/box.prefab.ron", vec3(x, y, 0.0)))
             x += 1.0
         }

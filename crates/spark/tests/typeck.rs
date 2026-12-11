@@ -679,7 +679,7 @@ fn errors_do_not_cascade_from_poisoned_values() {
 
 #[test]
 fn warnings_do_not_fail_compilation() {
-    let m = compile_ok("fn f() -> int {\n    return 1\n    let x = 2\n}\nfn g() {\n    1 + 2\n}");
+    let m = compile_ok("fn f() -> int {\n    return 1\n    let _x = 2\n}\nfn g() {\n    1 + 2\n}");
     let w = m.warnings();
     assert_eq!(w.len(), 2, "{w:#?}");
     assert!(w.iter().all(|d| d.severity == Severity::Warning));
@@ -688,6 +688,39 @@ fn warnings_do_not_fail_compilation() {
     assert_eq!(w[1].message, "unused expression result");
     let m = compile_ok("fn g(a: int) {\n    a == 1\n}");
     assert!(m.warnings()[0].notes[0].contains("did you mean"));
+}
+
+#[test]
+fn unused_variables_are_warned_with_a_quick_fix() {
+    let src = "fn f(unused_param: int) {\n    let a = 1\n    var b = 2\n    b += 1\n    let _c = 3\n    for i in 0..3 {\n        print(a)\n    }\n}";
+    let m = compile_ok(src);
+    let w = m.warnings();
+    let names: Vec<&str> = w.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(names, ["unused variable `i`"], "{w:#?}");
+    assert_eq!(w[0].suggestion.as_deref(), Some("_i"));
+    assert_eq!((w[0].span.line, w[0].span.col), (6, 9));
+    // Pattern bindings too; not while the file has errors.
+    let m = compile_ok(
+        "enum E { A(int) }\nfn f(e: E) {\n    match e {\n        A(n) => print(1),\n    }\n}",
+    );
+    assert_eq!(m.warnings()[0].message, "unused variable `n`");
+    let d = compile_errs("fn f() {\n    let a = 1\n    nope()\n}");
+    assert!(d.iter().all(|d| !d.message.starts_with("unused")), "{d:#?}");
+}
+
+#[test]
+fn dropped_results_of_pure_calls_are_warned() {
+    let m = compile_ok(
+        "fn f(v: vec3, s: str) {\n    v.normalized()\n    s.to_upper()\n    let a = [1]\n    a.push(2)\n}",
+    );
+    let w: Vec<&str> = m.warnings().iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        w,
+        [
+            "unused result of `normalized()`: the call changes nothing",
+            "unused result of `to_upper()`: the call changes nothing"
+        ]
+    );
 }
 
 #[test]

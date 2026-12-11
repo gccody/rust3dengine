@@ -122,7 +122,7 @@ fn language_features() {
     check(scores.len() == 2 and scores["a"] == 11 and scores.has("b") and not scores.has("c"), "map: index and has")
     check(scores.get("c", -1) == -1 and str(scores.keys()) == "[\"a\", \"b\"]", "map: get and ordered keys")
     var total = 0
-    for k, v in scores { total += v }
+    for _k, v in scores { total += v }
     check(total == 13 and scores.remove("b") and scores.len() == 1, "map: iteration and remove")
     // Format strings, `step` and constants.
     check(f"{stats.hp}/{types.MAX_HP} {1.0 / 3.0:.2}" == "70/100 0.33", "format string")

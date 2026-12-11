@@ -166,6 +166,9 @@ pub struct DocViewer {
     /// Spark code blocks (by text) and whether each compiles as a script
     /// by itself (only those offer "New script"); filled as pages show.
     pub runnable: HashMap<String, bool>,
+    /// A table row to mark (block index, row index): the API entry that
+    /// Go to Definition opened.
+    pub marked: Option<(usize, usize)>,
 }
 
 /// Files that mark a `docs/` folder as Ember's documentation. A `docs`
@@ -252,6 +255,7 @@ impl DocViewer {
             scroll_to: None,
             reset_scroll: true,
             runnable: HashMap::new(),
+            marked: None,
         })
     }
 
@@ -272,6 +276,42 @@ impl DocViewer {
         self.blocks
             .iter()
             .position(|b| matches!(b, Block::Heading(_, t) if slug(t) == want))
+    }
+
+    /// The table row documenting an API name as the type checker spells it
+    /// (`audio.play`, `entity.look_at`, `array.push`): block and row
+    /// index. The full name is preferred (`` `audio.play(`` ); methods and
+    /// properties are listed by their own name.
+    pub fn find_api(&self, name: &str) -> Option<(usize, usize)> {
+        let short = name.rsplit('.').next().unwrap_or(name);
+        let mut wanted = vec![format!("`{name}("), format!("`{name}`")];
+        if short != name {
+            wanted.extend([
+                format!("`{short}("),
+                format!("`{short}`"),
+                format!(".{short}("),
+            ]);
+        }
+        for want in &wanted {
+            for (b, block) in self.blocks.iter().enumerate() {
+                if let Block::Table(rows) = block
+                    && let Some(r) = rows
+                        .iter()
+                        .skip(1)
+                        .position(|row| row.first().is_some_and(|c| c.contains(want.as_str())))
+                {
+                    return Some((b, r + 1));
+                }
+            }
+        }
+        None
+    }
+
+    /// Scrolls to a table row and marks it.
+    pub fn highlight(&mut self, (block, row): (usize, usize)) {
+        self.marked = Some((block, row));
+        self.scroll_to = Some(block);
+        self.reset_scroll = false;
     }
 
     /// Follows a link; returns an error message for pages that cannot be
@@ -892,7 +932,15 @@ pub fn show(ctx: &egui::Context, core: &EditorCore, ui: &mut UiState) -> Option<
                     images: &mut ui.doc_images,
                 };
                 for (i, block) in viewer.blocks.iter().enumerate() {
-                    match block_ui(u, block, scroll_to == Some(i), &viewer.runnable, &mut pics) {
+                    let marked = viewer.marked.filter(|m| m.0 == i).map(|m| m.1);
+                    match block_ui(
+                        u,
+                        block,
+                        scroll_to == Some(i),
+                        marked,
+                        &viewer.runnable,
+                        &mut pics,
+                    ) {
                         Some(PageAction::Follow(t)) => follow = Some(t),
                         Some(PageAction::Copy(code)) => copied = Some(code),
                         Some(PageAction::NewScript(code)) => new_script = Some(code),
@@ -936,6 +984,7 @@ fn block_ui(
     u: &mut Ui,
     block: &Block,
     scroll_here: bool,
+    marked_row: Option<usize>,
     runnable: &HashMap<String, bool>,
     pics: &mut Pictures<'_>,
 ) -> Option<PageAction> {
@@ -1032,14 +1081,20 @@ fn block_ui(
                 .max_col_width((width / cols.max(1) as f32).max(80.0))
                 .show(u, |u| {
                     for (r, row) in rows.iter().enumerate() {
-                        for cell in row {
+                        let marked = marked_row == Some(r);
+                        for (c, cell) in row.iter().enumerate() {
                             let text = plain_text(&parse_inline(cell));
                             let t = if r == 0 {
                                 RichText::new(text).strong()
+                            } else if marked {
+                                RichText::new(text).strong().color(PALETTE.accent)
                             } else {
                                 RichText::new(text)
                             };
-                            u.add(egui::Label::new(t).wrap());
+                            let resp = u.add(egui::Label::new(t).wrap());
+                            if marked && c == 0 && scroll_here {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                            }
                         }
                         u.end_row();
                     }

@@ -421,7 +421,10 @@ impl ScriptRuntime {
         }
     }
 
-    fn compile_with(
+    /// [`ScriptRuntime::compile_in`] with `overrides` (script path → text)
+    /// replacing files on disk when imports are resolved (checking edits
+    /// to several files before they are saved).
+    pub fn compile_with(
         &self,
         assets: &dyn AssetSource,
         overrides: &HashMap<String, String>,
@@ -461,6 +464,20 @@ impl ScriptRuntime {
     ) -> Option<spark::MemberList> {
         let mut resolver = AssetResolver { assets, overrides };
         spark::members_at(source, path, &self.registry, &mut resolver, offset)
+    }
+
+    /// The symbol index of `source` (go to definition, references,
+    /// rename, hover; see [`spark::symbols`]), with `overrides` (script
+    /// path → text) replacing files on disk when imports are resolved.
+    pub fn symbols_with(
+        &self,
+        assets: &dyn AssetSource,
+        overrides: &HashMap<String, String>,
+        path: &str,
+        source: &str,
+    ) -> spark::SymbolIndex {
+        let mut resolver = AssetResolver { assets, overrides };
+        spark::index_symbols(source, path, &self.registry, &mut resolver)
     }
 
     /// Compiles every `.spk` file in `assets` and returns all diagnostics.

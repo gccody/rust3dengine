@@ -1844,6 +1844,55 @@ fn agent_searches_finds_usages_and_groups() {
                 .is_err()
         );
 
+        // Code navigation: what a name is, its references, renaming it.
+        let hp_at = src.find("hp.len").unwrap();
+        let sym = call(
+            &mut c,
+            "script.symbol",
+            json!({"path": "scripts/hero.spk", "line": 3, "col": 12}),
+        );
+        assert_eq!(sym["found"], json!(true));
+        assert_eq!(sym["symbol"]["kind"], json!("local variable"));
+        assert_eq!(sym["symbol"]["detail"], json!("let hp: [int]"));
+        assert_eq!(sym["symbol"]["definition"]["line"], json!(2));
+        let refs = call(
+            &mut c,
+            "script.references",
+            json!({"path": "scripts/hero.spk", "offset": hp_at}),
+        );
+        assert_eq!(refs["references"].as_array().unwrap().len(), 2);
+        let preview = call(
+            &mut c,
+            "script.rename",
+            json!({"path": "scripts/hero.spk", "offset": hp_at, "new_name": "health", "preview": true}),
+        );
+        assert_eq!(preview["count"], json!(2));
+        assert_eq!(preview["files"][0]["lines"], json!([2, 3]));
+        assert!(
+            c.call(
+                "script.rename",
+                json!({"path": "scripts/hero.spk", "offset": hp_at, "new_name": "fn"})
+            )
+            .unwrap()
+            .is_err()
+        );
+        let done = call(
+            &mut c,
+            "script.rename",
+            json!({"path": "scripts/hero.spk", "offset": hp_at, "new_name": "health"}),
+        );
+        assert_eq!(done["files"], json!(["scripts/hero.spk"]));
+        let renamed = call(&mut c, "script.read", json!({"path": "scripts/hero.spk"}));
+        assert!(
+            renamed["source"]
+                .as_str()
+                .unwrap()
+                .contains("print(health.len())")
+        );
+        call(&mut c, "history.undo", json!({}));
+        let back = call(&mut c, "script.read", json!({"path": "scripts/hero.spk"}));
+        assert_eq!(back["source"], json!(src));
+
         // Replace in files: only the kept files, one undo step.
         call(
             &mut c,

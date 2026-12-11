@@ -56,8 +56,26 @@ pub struct SearchPanelState {
     pub focus: bool,
     /// The asset whose usages are listed, and the usages.
     pub usages: Option<(String, Vec<AssetUsage>)>,
+    /// The script symbol whose references are listed (Find All
+    /// References); shown in the Usages tab instead of an asset's usages.
+    pub references: Option<SymbolRefs>,
     /// Replace in files.
     pub replace: ReplaceState,
+}
+
+/// The references of a script symbol, as the Usages tab lists them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolRefs {
+    /// The symbol's name.
+    pub name: String,
+    /// Its signature or type.
+    pub detail: String,
+    /// What it is (`function`, `field`).
+    pub kind: String,
+    /// Where the search started (script, byte offset), to search again.
+    pub origin: (String, usize),
+    /// The references, the declaration included.
+    pub refs: Vec<crate::core::Reference>,
 }
 
 /// Unsaved text of open script documents (searches see what users see).
@@ -125,6 +143,7 @@ pub fn show_usages(core: &mut EditorCore, ui: &mut UiState, path: &str) {
         Ok(list) => {
             let n = list.len();
             ui.search.usages = Some((path.to_string(), list));
+            ui.search.references = None;
             ui.search.mode = SearchMode::Usages;
             ui.focus_tab(Tab::Search);
             ui.status(match n {
@@ -203,16 +222,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         {
             ui.search.mode = SearchMode::Text;
         }
-        let label = match &ui.search.usages {
-            Some((p, _)) => format!("{}  Usages of {}", icons::LINK, file_name(p)),
-            None => format!("{}  Usages", icons::LINK),
+        let label = match (&ui.search.references, &ui.search.usages) {
+            (Some(r), _) => format!("{}  References to {}", icons::LINK, r.name),
+            (None, Some((p, _))) => format!("{}  Usages of {}", icons::LINK, file_name(p)),
+            (None, None) => format!("{}  Usages", icons::LINK),
         };
-        if u.add_enabled(
-            ui.search.usages.is_some(),
-            egui::Button::selectable(!text, label),
-        )
-        .on_hover_text("Right-click an asset → Find usages")
-        .clicked()
+        // Always clickable: without results it explains how to get some.
+        if u.add(egui::Button::selectable(!text, label))
+            .on_hover_text(
+                "Right-click an asset → Find usages, or a name in a script → Find All References (Shift+F12)",
+            )
+            .clicked()
         {
             ui.search.mode = SearchMode::Usages;
         }
@@ -406,12 +426,16 @@ fn result_row(
 }
 
 fn usages_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    if ui.search.references.is_some() {
+        references_view(u, core, ui);
+        return;
+    }
     let Some((path, usages)) = &ui.search.usages else {
         widgets::empty_state(
             u,
             icons::LINK,
             "Find usages",
-            "Right-click an asset and choose Find usages.",
+            "Right-click an asset and choose Find usages, or right-click a name in a script and choose Find All References (Shift+F12).",
         );
         return;
     };
@@ -477,6 +501,75 @@ fn usages_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     if let Some(x) = open {
         open_usage(core, ui, &x);
+    }
+}
+
+/// Lists the references of a script symbol, by file.
+fn references_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let Some(sr) = &ui.search.references else {
+        return;
+    };
+    let mut refresh = false;
+    u.horizontal(|u| {
+        u.label(RichText::new(&sr.detail).monospace().color(PALETTE.text));
+        u.label(
+            RichText::new(format!(
+                "{} · {}",
+                sr.kind,
+                match sr.refs.len() {
+                    1 => "1 reference".to_string(),
+                    n => format!("{n} references"),
+                }
+            ))
+            .color(PALETTE.text_faint),
+        );
+        if widgets::icon_button(u, icons::ARROW_CLOCKWISE, "Search again").clicked() {
+            refresh = true;
+        }
+    });
+    let mut open: Option<crate::core::Reference> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("reference_results")
+        .auto_shrink([false, false])
+        .show(u, |u| {
+            for (file, list) in by_file(&sr.refs, |x| x.location.path.as_str()) {
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("{file}  ({})", list.len())).color(PALETTE.text),
+                )
+                .id_salt(("ref_file", file))
+                .default_open(true)
+                .show(u, |u| {
+                    for r in list {
+                        let col = r
+                            .text
+                            .find(sr.name.as_str())
+                            .map_or(0, |b| r.text[..b].chars().count());
+                        let loc = format!(
+                            "{}{}",
+                            r.location.line,
+                            if r.declaration { " def" } else { "" }
+                        );
+                        if result_row(u, &loc, &r.text, col, sr.name.chars().count(), None)
+                            .clicked()
+                        {
+                            open = Some(r.clone());
+                        }
+                    }
+                });
+            }
+        });
+    if refresh {
+        let (path, at) = sr.origin.clone();
+        super::code_nav::find_references(core, ui, &path, at);
+    }
+    if let Some(r) = open {
+        let l = &r.location;
+        super::script_editor::open_at(core, ui, &l.path, Some((l.line, l.col)));
+        if let Some(doc) = ui.scripts.get_mut(&l.path)
+            && l.end <= doc.text.len()
+        {
+            doc.select = Some((l.start, l.end));
+        }
     }
 }
 

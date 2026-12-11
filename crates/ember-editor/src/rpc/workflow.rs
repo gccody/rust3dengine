@@ -54,6 +54,21 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Type-aware completion: the members available after the `.` that ends right before byte `offset` of the script (fields, properties, methods of the value's static type; functions of a module; variants of an enum). Returns {known, receiver, members: [{name, kind, detail}]} (known: false when the type cannot be determined).",
     },
     MethodDoc {
+        name: "script.symbol",
+        params: "path: string, offset?: int | line+col?: int (1-based), source?: string (the file on disk)",
+        doc: "What the name at a position is (hover / go to definition), resolved by the type checker. Returns {found, symbol: {kind, name, qualified, detail, doc, definition: {path, line, col, start, end} | null, engine, renamable}, at: {path, line, col, start, end}}; engine symbols have no definition (see `script.api`).",
+    },
+    MethodDoc {
+        name: "script.references",
+        params: "path: string, offset?: int | line+col?: int, source?: string",
+        doc: "Every reference to the symbol at a position in the project's scripts (a local's stay in its file), the declaration included. Returns {found, symbol, references: [{path, line, col, start, end, text, declaration}]}.",
+    },
+    MethodDoc {
+        name: "script.rename",
+        params: "path: string, offset?: int | line+col?: int, new_name: string, source?: string, preview?: bool (false)",
+        doc: "Rename the symbol at a position everywhere it is used (only the occurrences the checker resolves to it). Refuses engine symbols, modules, keywords and non-names. With `preview` nothing is written: returns {count, files: [{path, count, lines}], errors} (`errors`: what would no longer compile). Otherwise the files are saved like `script.write` with force, as one undo step; returns {count, files: [path], errors}.",
+    },
+    MethodDoc {
         name: "log.groups",
         params: "since?: int",
         doc: "The log as the console's collapse mode shows it: repeated messages (also from different entities; warnings/errors also with other numbers, `varies`) grouped. Returns {groups: [{level, source, message, varies, count, entities, first_seq, last_seq}]}.",
@@ -235,6 +250,63 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 None => json!({"known": false, "receiver": null, "members": []}),
             })
         })(),
+        "script.symbol" | "script.references" | "script.rename" => (|| {
+            let path = req_str(p, "path")?;
+            let source = match param(p, "source") {
+                Some(v) => v
+                    .as_str()
+                    .ok_or_else(|| RpcError::invalid_params("`source` must be a string"))?
+                    .to_string(),
+                None => core.read_script_bounded(path).map_err(from_editor)?,
+            };
+            let offset = source_offset(p, &source)?;
+            let none = HashMap::new();
+            match method {
+                "script.symbol" => {
+                    let hit = core
+                        .script_symbol_at(path, &source, offset, &none)
+                        .map_err(from_editor)?;
+                    Ok(match hit {
+                        Some(h) => json!({"found": true, "symbol": h.info.to_json(), "at": h.at}),
+                        None => json!({"found": false, "symbol": null, "at": null}),
+                    })
+                }
+                "script.references" => {
+                    let found = core
+                        .script_references(path, &source, offset, &none)
+                        .map_err(from_editor)?;
+                    Ok(match found {
+                        Some((h, refs)) => {
+                            json!({"found": true, "symbol": h.info.to_json(), "references": refs})
+                        }
+                        None => json!({"found": false, "symbol": null, "references": []}),
+                    })
+                }
+                _ => {
+                    let new_name = req_str(p, "new_name")?;
+                    let preview = param(p, "preview")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let plan = core
+                        .plan_rename(path, &source, offset, new_name, &none)
+                        .map_err(from_editor)?;
+                    if preview {
+                        return Ok(json!({
+                            "count": plan.count(),
+                            "files": plan.files.iter().map(|f| json!({
+                                "path": f.path,
+                                "count": f.references.len(),
+                                "lines": f.references.iter().map(|r| r.location.line).collect::<Vec<_>>(),
+                            })).collect::<Vec<_>>(),
+                            "errors": plan.errors,
+                        }));
+                    }
+                    let disk: Vec<String> = plan.files.iter().map(|f| f.path.clone()).collect();
+                    let written = core.apply_rename(&plan, &disk).map_err(from_editor)?;
+                    Ok(json!({"count": plan.count(), "files": written, "errors": plan.errors}))
+                }
+            }
+        })(),
         "log.groups" => {
             let since = param(p, "since").and_then(Value::as_u64).unwrap_or(0);
             Ok(json!({"groups": core.log_groups(since)}))
@@ -254,4 +326,42 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
         _ => return None,
     };
     Some(result)
+}
+
+/// The byte offset a request names: `offset`, or `line` and `col`
+/// (1-based, columns in characters).
+fn source_offset(p: &Value, source: &str) -> Result<usize, RpcError> {
+    if let Some(o) = param(p, "offset") {
+        let o = o
+            .as_u64()
+            .and_then(|o| usize::try_from(o).ok())
+            .ok_or_else(|| RpcError::invalid_params("`offset` must be a byte offset"))?;
+        return Ok(o);
+    }
+    let line = param(p, "line").and_then(Value::as_u64);
+    let col = param(p, "col").and_then(Value::as_u64);
+    match (line, col) {
+        (Some(l), Some(c)) if l >= 1 && c >= 1 => {
+            let (l, c) = (
+                usize::try_from(l).unwrap_or(usize::MAX),
+                usize::try_from(c).unwrap_or(usize::MAX),
+            );
+            if l > source.split('\n').count() {
+                return Err(RpcError::invalid_params(format!(
+                    "line {l} is past the end of the script"
+                )));
+            }
+            // Byte offset of the column (clamped to the line's end).
+            let start: usize = source.split('\n').take(l - 1).map(|x| x.len() + 1).sum();
+            let line_text = source[start..].split('\n').next().unwrap_or("");
+            let within = line_text
+                .char_indices()
+                .nth(c - 1)
+                .map_or(line_text.len(), |(i, _)| i);
+            Ok(start + within)
+        }
+        _ => Err(RpcError::invalid_params(
+            "give `offset`, or `line` and `col` (1-based)",
+        )),
+    }
 }

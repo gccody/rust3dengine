@@ -55,7 +55,7 @@ fn shape(k: int, r: int) -> [int] {
     if k == 0 {
         n = 4
     }
-    for step in 0..(r % 4) {
+    for _step in 0..(r % 4) {
         var next: [int] = []
         for i in 0..4 {
             let x = c[i * 2]

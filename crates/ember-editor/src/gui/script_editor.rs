@@ -222,6 +222,8 @@ pub fn open_at(core: &mut EditorCore, ui: &mut UiState, path: &str, goto: Option
         doc.goto = goto.or(doc.goto);
     }
     ui.open_tab(Tab::Script(path.to_string()));
+    // The opened script owns the keyboard: Undo, Ctrl+G and F12 act on it.
+    ui.focus.scope = Some(Tab::Script(path.to_string()));
 }
 
 /// Loads a script's document from disk unless it is loaded already,
@@ -567,34 +569,76 @@ pub fn post_edit(before: &str, text: &mut String, cursor: usize) -> usize {
     cursor
 }
 
-/// Does Enter accept the highlighted completion (`label`) rather than
-/// insert a newline? Two groups of users want opposite things: people from
-/// VS Code or Rider type a few letters and press Enter to take the
-/// suggestion, while others finish a word and press Enter for a new line.
-/// The rule serves both:
-///
-/// * after picking an item with the arrow keys, Enter accepts it;
-/// * Enter accepts when the typed `partial` is a strict prefix of the
-///   item's name (case-insensitive), so there is something left to
-///   complete;
-/// * Enter is a newline when the word is already complete (equal to the
-///   item), when nothing was typed (a list that popped up after `.` or
-///   Ctrl+Space), or when the item only matched loosely (not a prefix).
-///
-/// Tab always accepts. Neither key accepts when text was typed earlier in
-/// the same frame ([`text_before_key`]): the list then describes the word
-/// before those letters.
-pub fn enter_accepts(partial: &str, label: &str, navigated: bool) -> bool {
-    if navigated {
-        return true;
+/// Does Enter accept the highlighted completion rather than insert a
+/// newline? Only after the user picked an item with the arrow keys: Enter
+/// at the end of a word is a new line, always, so a list that popped up on
+/// its own (after a few letters, or a word inside a comment) never eats a
+/// line break or rewrites the word. Tab takes the highlighted item.
+pub fn enter_accepts(navigated: bool) -> bool {
+    navigated
+}
+
+/// Where completion may pop up on its own: in code, not in a comment or a
+/// string literal. `cursor` is a byte offset.
+pub fn completes_here(text: &str, cursor: usize) -> bool {
+    let cursor = cursor.min(text.len());
+    if !text.is_char_boundary(cursor) {
+        return false;
     }
-    let name: String = label
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_')
-        .collect();
-    !partial.is_empty()
-        && partial.chars().count() < name.chars().count()
-        && name.to_lowercase().starts_with(&partial.to_lowercase())
+    let start = text[..cursor].rfind('\n').map_or(0, |p| p + 1);
+    super::code_input::line_context(&text[start..cursor]) == super::code_input::LineContext::Code
+        && !in_block_comment(&text[..cursor])
+}
+
+/// Is the end of `prefix` inside an unterminated `/* */` comment?
+fn in_block_comment(prefix: &str) -> bool {
+    match prefix.rfind("/*") {
+        Some(open) => !prefix[open..].contains("*/"),
+        None => false,
+    }
+}
+
+/// Inserts completion `item` over the word that ends at the caret (`caret`,
+/// in chars) and returns the new caret. A call is inserted with both
+/// parentheses and the caret between them (a `(` typed right after it is
+/// swallowed, a `)` steps over the inserted one), unless the text already
+/// continues with `(`; a module name brings its dot, and a `.` typed right
+/// after it is swallowed.
+pub fn insert_completion(
+    doc: &mut ScriptDoc,
+    item: &super::completion::Item,
+    caret: usize,
+) -> usize {
+    use super::code_input::AutoPairs;
+    let cur = byte_index(&doc.text, caret);
+    let (start, _, _) = super::completion::word_at(&doc.text, cur);
+    let start_chars = char_index(&doc.text, start);
+    let followed_by_paren = doc.text[cur..].starts_with('(');
+    let (insert, caret_after, closer, swallow) = match item.insert.strip_suffix('(') {
+        Some(name) if followed_by_paren => {
+            let n = name.chars().count();
+            (name.to_string(), start_chars + n, None, None)
+        }
+        Some(name) => {
+            let inside = start_chars + name.chars().count() + 1;
+            (
+                format!("{name}()"),
+                inside,
+                Some(inside),
+                Some((inside, '(')),
+            )
+        }
+        None => {
+            let n = item.insert.chars().count();
+            let end = start_chars + n;
+            let swallow = item.insert.ends_with('.').then_some((end, '.'));
+            (item.insert.clone(), end, None, swallow)
+        }
+    };
+    doc.text.replace_range(start..cur, &insert);
+    doc.typing.indent = None;
+    doc.typing.pairs = AutoPairs::after_completion(&doc.text, closer, swallow);
+    caret_after
 }
 
 /// Did this frame's events type text before pressing `key`? egui hands a
@@ -633,13 +677,7 @@ fn apply_typing(
     };
     let sel = (r.secondary.index.0, r.primary.index.0);
     let applied = u.input_mut(|i| {
-        super::code_input::apply(
-            &mut doc.text,
-            sel,
-            &mut doc.auto_indent,
-            &mut i.events,
-            until,
-        )
+        super::code_input::apply(&mut doc.text, sel, &mut doc.typing, &mut i.events, until)
     });
     if let Some((anchor, caret)) = applied.selection {
         let range = if anchor == caret {
@@ -769,6 +807,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         ui.debug.last_script = Some(path.to_string());
     }
     let mut toggle_line: Option<usize> = None;
+    let mut nav: Option<super::code_nav::NavRequest> = None;
     // This document, and the others' text (unsaved buffers stand in for
     // their files when completion resolves an `import`).
     let mut this = None;
@@ -821,6 +860,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     }
     if has_focus
         && doc.completion.is_none()
+        && doc.nav.active_call.is_some()
+        && u.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        doc.nav.active_call = None;
+    }
+    if has_focus
+        && doc.completion.is_none()
         && doc.find.is_some()
         && u.input(|i| i.key_pressed(egui::Key::Escape))
     {
@@ -829,6 +875,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     let bar = find_bar(u, doc, editor_id, cursor_state.map_or(0, |c| c.2));
     if let Some(msg) = bar.message {
         status_after = Some(msg);
+    }
+    if let Some(target) = goto_line_bar(u, doc, editor_id) {
+        doc.goto = Some(target);
     }
     let (marks, current) = (bar.marks, bar.current);
 
@@ -878,10 +927,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                     text_before_key(&i.events, egui::Key::Tab),
                 )
             });
-            let enter_ok = !stale_enter
-                && items
-                    .get(*index)
-                    .is_some_and(|it| enter_accepts(&partial, &it.label, doc.completion_nav));
+            let enter_ok =
+                !stale_enter && items.get(*index).is_some() && enter_accepts(doc.completion_nav);
             // After letters typed in this frame the list was built for the
             // word before them: Tab takes the item only if it still fits.
             let tab_ok = !stale_tab
@@ -895,8 +942,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 (
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                    // Enter belongs to the list only when it completes
-                    // something (see `enter_accepts`); otherwise it stays a
+                    // Enter belongs to the list only after the user picked
+                    // an item (see `enter_accepts`); otherwise it stays a
                     // newline.
                     enter_ok
                         && super::code_input::consume_first_press(&mut i.events, egui::Key::Enter),
@@ -926,35 +973,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         && let Some(mut state) = egui::TextEdit::load_state(u.ctx(), editor_id)
         && let Some(r) = state.cursor.char_range()
     {
-        let cur = byte_index(&doc.text, r.primary.index.0);
-        let (start, _, _) = super::completion::word_at(&doc.text, cur);
-        doc.text.replace_range(start..cur, &item.insert);
-        let nc = char_index(&doc.text, start) + item.insert.chars().count();
+        let nc = insert_completion(doc, &item, r.primary.index.0);
         state
             .cursor
             .set_char_range(Some(CCursorRange::one(CCursor::new(nc))));
-        state.store(u.ctx(), editor_id);
-    }
-    // Ctrl+/ toggles `//` comments on the selected lines.
-    if has_focus
-        && u.input_mut(|i| {
-            i.consume_shortcut(&egui::KeyboardShortcut::new(
-                egui::Modifiers::COMMAND,
-                egui::Key::Slash,
-            ))
-        })
-        && let Some(mut state) = egui::TextEdit::load_state(u.ctx(), editor_id)
-        && let Some(r) = state.cursor.char_range()
-    {
-        let (a, b) = (
-            r.primary.index.0.min(r.secondary.index.0),
-            r.primary.index.0.max(r.secondary.index.0),
-        );
-        let (text, na, nb) = toggle_comment(&doc.text, a, b);
-        doc.text = text;
-        state
-            .cursor
-            .set_char_range(Some(CCursorRange::two(CCursor::new(na), CCursor::new(nb))));
         state.store(u.ctx(), editor_id);
     }
     // The rest of the frame's typing, in order: Enter indents (one level
@@ -990,7 +1012,14 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 let te = egui::TextEdit::multiline(&mut doc.text)
                     .id(editor_id)
                     .code_editor()
-                    .lock_focus(true)
+                    // Tab indents and Escape stays in the editor (it only
+                    // closes the editor's popups and find bar).
+                    .event_filter(egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    })
                     .desired_width(f32::INFINITY)
                     .desired_rows(((code_h / row_h) as usize).max(4))
                     .frame(egui::Frame::NONE)
@@ -1177,25 +1206,27 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         let last = doc.text[..cur].chars().last();
                         let word_char =
                             last.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
-                        let items = if word_char || force_complete {
-                            let text = &doc.text;
-                            let cache = &mut doc.member_probe;
-                            super::completion::complete_typed(text, cur, force_complete, |at| {
-                                // Parsing and checking runs once per dot,
-                                // not on every letter of the member name.
-                                cache.get(text, at, cur, || {
-                                    let overrides: HashMap<String, String> = others
-                                        .iter()
-                                        .map(|&(p, t)| (p.to_string(), t.to_string()))
-                                        .collect();
-                                    core.script_members_at(path, text, at, &overrides)
-                                        .ok()
-                                        .flatten()
+                        // Never in comments and strings, not even forced.
+                        let items =
+                            if (word_char || force_complete) && completes_here(&doc.text, cur) {
+                                let text = &doc.text;
+                                let cache = &mut doc.member_probe;
+                                super::completion::complete_typed(text, cur, force_complete, |at| {
+                                    // Parsing and checking runs once per dot,
+                                    // not on every letter of the member name.
+                                    cache.get(text, at, cur, || {
+                                        let overrides: HashMap<String, String> = others
+                                            .iter()
+                                            .map(|&(p, t)| (p.to_string(), t.to_string()))
+                                            .collect();
+                                        core.script_members_at(path, text, at, &overrides)
+                                            .ok()
+                                            .flatten()
+                                    })
                                 })
-                            })
-                        } else {
-                            Vec::new()
-                        };
+                            } else {
+                                Vec::new()
+                            };
                         doc.completion = (!items.is_empty()).then_some((items, 0));
                         doc.completion_nav = false;
                     }
@@ -1241,20 +1272,109 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                                             RichText::new(&it.doc).small().color(PALETTE.text_dim),
                                         );
                                     }
+                                    a.separator();
+                                    a.label(
+                                        RichText::new("Tab inserts · ↑↓ then Enter · Esc closes")
+                                            .small()
+                                            .color(PALETTE.text_faint),
+                                    );
                                 });
                             });
                         if let Some(i) = clicked {
                             let item = items[i].clone();
-                            let cur = byte_index(&doc.text, r.primary.index.0);
-                            let (start, _, _) = super::completion::word_at(&doc.text, cur);
-                            doc.text.replace_range(start..cur, &item.insert);
-                            new_cursor =
-                                Some(char_index(&doc.text, start) + item.insert.chars().count());
+                            new_cursor = Some(insert_completion(doc, &item, r.primary.index.0));
                             doc.completion = None;
                         }
                     }
                 } else if !out.response.has_focus() {
                     doc.completion = None;
+                }
+                // Signature help: open while typing a call's arguments (or
+                // on Ctrl+Shift+Space), above the cursor, until Escape or
+                // the cursor leaves the call.
+                if let Some(r) = out.cursor_range
+                    && out.response.has_focus()
+                {
+                    let cur = byte_index(&doc.text, r.primary.index.0);
+                    let call = super::code_nav::call_context(&doc.text, cur).map(|c| c.0);
+                    let typed = typed_now || doc.text != before;
+                    if call.is_none() {
+                        doc.nav.active_call = None;
+                    } else if (typed || doc.signature_forced) && completes_here(&doc.text, cur) {
+                        doc.nav.active_call = call;
+                    }
+                    if doc.nav.active_call != call {
+                        doc.nav.active_call = None;
+                    }
+                    let forced = std::mem::take(&mut doc.signature_forced);
+                    if doc.nav.active_call.is_some() {
+                        let overrides = overrides_of(&others);
+                        match super::code_nav::signature_help(core, doc, path, &overrides, cur) {
+                            Some(sig) => {
+                                let rect = out.galley.pos_from_cursor(r.primary);
+                                let pos = out.galley_pos + rect.left_top().to_vec2()
+                                    - egui::vec2(0.0, 2.0);
+                                super::code_nav::signature_popup(u.ctx(), path, pos, &sig);
+                            }
+                            None if forced => {
+                                status_after = Some("No call to show parameters for here".into());
+                            }
+                            None => {}
+                        }
+                    } else if forced {
+                        status_after = Some("Put the cursor inside a call's parentheses".into());
+                    }
+                } else {
+                    doc.nav.active_call = None;
+                }
+                // Hover a name for what it is (not over a squiggle or an
+                // open list), after the pointer rests a moment.
+                let resting = u.input(|i| i.pointer.time_since_last_movement() > 0.35);
+                if doc.completion.is_none()
+                    && let Some(p) = out.response.hover_pos()
+                    && diag::hovered(&marks, p).is_none()
+                {
+                    if resting {
+                        let c = out.galley.cursor_from_pos(p - out.galley_pos);
+                        let at = byte_index(&doc.text, c.index.0);
+                        let overrides = overrides_of(&others);
+                        if let Some(info) = super::code_nav::hover(core, doc, path, &overrides, at)
+                        {
+                            super::code_nav::hover_tooltip(u, &info);
+                        }
+                    } else {
+                        u.ctx().request_repaint_after(Duration::from_millis(400));
+                    }
+                }
+                // Ctrl+click goes to the definition.
+                if out.response.clicked()
+                    && u.input(|i| i.modifiers.command)
+                    && let Some(p) = out.response.interact_pointer_pos()
+                {
+                    let c = out.galley.cursor_from_pos(p - out.galley_pos);
+                    nav = Some(super::code_nav::NavRequest::Definition(byte_index(
+                        &doc.text, c.index.0,
+                    )));
+                }
+                // The right-click menu acts where it was opened.
+                if out.response.secondary_clicked()
+                    && let Some(p) = out.response.interact_pointer_pos()
+                {
+                    let c = out.galley.cursor_from_pos(p - out.galley_pos);
+                    let at = byte_index(&doc.text, c.index.0);
+                    doc.context_at = Some((at, line_of(&doc.text, at)));
+                }
+                if let Some((at, line)) = doc.context_at {
+                    out.response.context_menu(|m| {
+                        super::code_nav::context_menu(
+                            m,
+                            path,
+                            at,
+                            line,
+                            &mut nav,
+                            &mut toggle_line,
+                        );
+                    });
                 }
                 if let Some((line, col)) = goto {
                     let b = offset_of(&doc.text, line, col);
@@ -1371,6 +1491,18 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if do_save {
         save(core, ui, path);
     }
+    if let Some(req) = nav {
+        let ctx = u.ctx().clone();
+        super::code_nav::handle(req, &ctx, core, ui, path);
+    }
+}
+
+/// The other open scripts' text as import overrides.
+fn overrides_of(others: &[(&str, &str)]) -> HashMap<String, String> {
+    others
+        .iter()
+        .map(|&(p, t)| (p.to_string(), t.to_string()))
+        .collect()
 }
 
 /// Draws a wavy underline from `x0` to `x1` at baseline `y`.
@@ -1613,6 +1745,8 @@ fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, editor: egui::Id, cursor: usize) ->
         });
     if close {
         doc.find = None;
+        // Back to the code, like closing VS Code's find widget.
+        u.memory_mut(|m| m.request_focus(editor));
         return FindBarOutcome::default();
     }
     if f3 {
@@ -1672,6 +1806,71 @@ fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, editor: egui::Id, cursor: usize) ->
     }
 }
 
+/// Draws the Go to Line bar of `doc` (when open) and returns the (line,
+/// column) to jump to once the user pressed Enter. Escape or the close
+/// button hide it; either way the code editor gets the keyboard back.
+fn goto_line_bar(u: &mut Ui, doc: &mut ScriptDoc, editor: egui::Id) -> Option<(usize, usize)> {
+    let focus = std::mem::take(&mut doc.focus_goto_line);
+    let lines = doc.text.split('\n').count();
+    let input = doc.goto_line.as_mut()?;
+    let field = editor.with("goto_line_field");
+    let (enter, esc) = u.input(|i| {
+        (
+            i.key_pressed(egui::Key::Enter),
+            i.key_pressed(egui::Key::Escape),
+        )
+    });
+    let mut close = false;
+    let mut target = None;
+    egui::Frame::new()
+        .fill(PALETTE.bg_deep)
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(6, 3))
+        .show(u, |u| {
+            u.horizontal(|u| {
+                u.label(RichText::new("Go to line").color(PALETTE.text_dim));
+                let r = u.add(
+                    egui::TextEdit::singleline(input)
+                        .id(field)
+                        .hint_text(format!("1–{lines}, or line:column"))
+                        .desired_width(160.0),
+                );
+                if focus {
+                    r.request_focus();
+                }
+                let valid = parse_goto_line(input, lines);
+                if r.lost_focus() && enter {
+                    match valid {
+                        Some(t) => target = Some(t),
+                        None => {
+                            r.request_focus();
+                        }
+                    }
+                }
+                if (r.has_focus() || r.lost_focus()) && esc {
+                    close = true;
+                }
+                if !input.trim().is_empty() && valid.is_none() {
+                    u.label(
+                        RichText::new("type a line number")
+                            .small()
+                            .color(PALETTE.error),
+                    );
+                }
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    if widgets::icon_button(u, icons::X, "Close (Esc)").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+    if close || target.is_some() {
+        doc.goto_line = None;
+        u.memory_mut(|m| m.request_focus(editor));
+    }
+    target
+}
+
 /// Makes a programmatic edit (Replace / Replace All, made from the find
 /// bar while the code editor is not focused, so egui's undoer never sees
 /// it) one step of the editor's own Ctrl+Z history. Call it with the text
@@ -1680,7 +1879,7 @@ fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, editor: egui::Id, cursor: usize) ->
 /// egui adds it itself once the editor shows the new text, and a point
 /// pushed here would carry a cursor the user then moves, making the first
 /// Ctrl+Z restore only the cursor.
-fn record_undo_point(ctx: &egui::Context, editor: egui::Id, before: &str) {
+pub(crate) fn record_undo_point(ctx: &egui::Context, editor: egui::Id, before: &str) {
     let mut state = egui::TextEdit::load_state(ctx, editor).unwrap_or_default();
     let n = before.chars().count();
     let cursor = state.cursor.char_range().map_or_else(
@@ -1696,6 +1895,150 @@ fn record_undo_point(ctx: &egui::Context, editor: egui::Id, before: &str) {
     undoer.add_undo(&(cursor, before.to_owned()));
     state.set_undoer(undoer);
     state.store(ctx, editor);
+}
+
+/// The editor's undo state for `path`: its undoer and the current
+/// (selection, text) as the undoer sees it.
+fn text_undo_state(
+    ctx: &egui::Context,
+    ui: &UiState,
+    path: &str,
+) -> Option<(egui::text_edit::TextEditState, (CCursorRange, String))> {
+    let doc = ui.scripts.get(path)?;
+    let state = egui::TextEdit::load_state(ctx, editor_id(path)).unwrap_or_default();
+    let n = doc.text.chars().count();
+    let cursor = state
+        .cursor
+        .char_range()
+        .unwrap_or_else(|| CCursorRange::one(CCursor::new(n)));
+    Some((state, (cursor, doc.text.clone())))
+}
+
+/// Is there text to undo (`redo`: redo) in the script editor of `path`?
+pub fn can_undo_text(ctx: &egui::Context, ui: &UiState, path: &str, redo: bool) -> bool {
+    text_undo_state(ctx, ui, path).is_some_and(|(state, current)| {
+        let undoer = state.undoer();
+        if redo {
+            undoer.has_redo(&current)
+        } else {
+            undoer.has_undo(&current)
+        }
+    })
+}
+
+/// Undoes (`redo`: redoes) the last text edit of the script editor of
+/// `path`, as Ctrl+Z in its text does, and gives the editor the keyboard
+/// back. Used when the keyboard is on the script tab but not in its text
+/// (after a click on the tab, from the Edit menu): Undo in a script tab
+/// never reaches the scene's history.
+pub fn undo_text(ctx: &egui::Context, ui: &mut UiState, path: &str, redo: bool) {
+    let Some((mut state, current)) = text_undo_state(ctx, ui, path) else {
+        return;
+    };
+    let mut undoer = state.undoer();
+    let target = if redo {
+        undoer.redo(&current).cloned()
+    } else {
+        undoer.undo(&current).cloned()
+    };
+    state.set_undoer(undoer);
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match target {
+        Some((cursor, text)) => {
+            if let Some(doc) = ui.scripts.get_mut(path) {
+                doc.text = text;
+            }
+            state.cursor.set_char_range(Some(cursor));
+            ui.status(format!(
+                "{} in {name}",
+                if redo { "Redid typing" } else { "Undid typing" }
+            ));
+        }
+        None => ui.status(format!(
+            "Nothing to {} in {name} (scene changes are undone from the Scene view, Hierarchy or Inspector)",
+            if redo { "redo" } else { "undo" }
+        )),
+    }
+    state.store(ctx, editor_id(path));
+    ctx.memory_mut(|m| m.request_focus(editor_id(path)));
+}
+
+/// What Edit → Undo / Redo act on, for their labels: the text of the
+/// script owning the keyboard, or the scene's history.
+pub fn undo_menu_label(ctx: &egui::Context, core: &EditorCore, ui: &UiState, redo: bool) -> String {
+    let verb = if redo { "Redo" } else { "Undo" };
+    if let Some(path) = super::commands::script_scope(ui) {
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        if super::code_nav::history_owns_undo(core, ui, &path, redo) {
+            let label = if redo {
+                core.history.redo_label()
+            } else {
+                core.history.undo_label()
+            };
+            return format!("{verb} {}", label.unwrap_or_default());
+        }
+        return if can_undo_text(ctx, ui, &path, redo) {
+            format!("{verb} Typing in {name}")
+        } else {
+            format!("{verb} (nothing in {name})")
+        };
+    }
+    let label = if redo {
+        core.history.redo_label()
+    } else {
+        core.history.undo_label()
+    };
+    match label {
+        Some(l) => format!("{verb} {l}"),
+        None => verb.to_string(),
+    }
+}
+
+/// Opens the Go to Line bar of `path` (Ctrl+G in the script editor).
+pub fn open_goto_line(ui: &mut UiState, path: &str) {
+    if let Some(doc) = ui.scripts.get_mut(path) {
+        doc.goto_line = Some(String::new());
+        doc.focus_goto_line = true;
+    }
+}
+
+/// Parses the Go to Line field: `line` or `line:col` (1-based), clamped
+/// to the text's `lines`.
+pub fn parse_goto_line(input: &str, lines: usize) -> Option<(usize, usize)> {
+    let input = input.trim();
+    let (line, col) = match input.split_once([':', ',']) {
+        Some((l, c)) => (l.trim(), c.trim()),
+        None => (input, "1"),
+    };
+    let line: usize = line.parse().ok()?;
+    let col: usize = if col.is_empty() { 1 } else { col.parse().ok()? };
+    Some((line.clamp(1, lines.max(1)), col.max(1)))
+}
+
+/// Comments or uncomments the selected lines of `path` (Ctrl+/).
+pub fn toggle_comment_in(ctx: &egui::Context, ui: &mut UiState, path: &str) {
+    let Some(doc) = ui.scripts.get_mut(path) else {
+        return;
+    };
+    let id = editor_id(path);
+    let n = doc.text.chars().count();
+    let r = egui::TextEdit::load_state(ctx, id)
+        .and_then(|st| st.cursor.char_range())
+        .unwrap_or_else(|| CCursorRange::one(CCursor::new(n)));
+    let (a, b) = (
+        r.primary.index.0.min(r.secondary.index.0),
+        r.primary.index.0.max(r.secondary.index.0),
+    );
+    // One undo step, also when the text field is not focused.
+    record_undo_point(ctx, id, &doc.text);
+    let (text, na, nb) = toggle_comment(&doc.text, a, b);
+    doc.text = text;
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::two(CCursor::new(na), CCursor::new(nb))));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
 }
 
 /// Tab title for a script ("player.spk ●" when dirty).
@@ -1834,23 +2177,75 @@ mod tests {
     }
 
     #[test]
-    fn enter_accepts_only_when_it_completes_something() {
-        // A typed partial that is a strict prefix: accept (VS Code habit).
-        assert!(enter_accepts("pri", "print", false));
-        assert!(enter_accepts("Vec", "vec3", false), "case-insensitive");
-        assert!(enter_accepts("set_p", "set_position(x, y, z)", false));
-        // The word is complete: newline.
-        assert!(!enter_accepts("print", "print", false));
-        assert!(!enter_accepts("speed", "speed", false));
-        // The list appeared without typing (after `.` or Ctrl+Space).
-        assert!(!enter_accepts("", "position", false));
-        // A loose match is not completed by Enter.
-        assert!(!enter_accepts("pos", "set_position", false));
-        // Picking with the arrows always accepts.
-        assert!(enter_accepts("", "position", true));
-        assert!(enter_accepts("print", "print", true));
+    fn enter_accepts_only_a_picked_item() {
+        assert!(!enter_accepts(false), "Enter after typing is a newline");
+        assert!(enter_accepts(true), "picked with the arrows");
         // A fresh list starts un-navigated.
         assert!(!ScriptDoc::default().completion_nav);
+    }
+
+    #[test]
+    fn completion_stays_out_of_comments_and_strings() {
+        let t = "// an\nlet s = \"pri\"\nlet x = pri\n/* ab\nfn f() {}";
+        let at = |needle: &str| t.find(needle).unwrap() + needle.len();
+        assert!(!completes_here(t, at("// an")));
+        assert!(!completes_here(t, at("\"pri")));
+        assert!(completes_here(t, at("x = pri")));
+        assert!(!completes_here(t, at("/* ab")));
+        assert!(completes_here("a */ b", 6));
+    }
+
+    #[test]
+    fn completing_a_call_inserts_both_parentheses() {
+        use super::super::completion::Item;
+        let item = |insert: &str| Item {
+            label: insert.trim_end_matches(['(', '.']).into(),
+            insert: insert.into(),
+            detail: String::new(),
+            doc: String::new(),
+        };
+        let mut doc = ScriptDoc {
+            text: "audio.pl\n".into(),
+            ..Default::default()
+        };
+        let caret = insert_completion(&mut doc, &item("play("), 8);
+        assert_eq!(doc.text, "audio.play()\n");
+        assert_eq!(caret, 11, "between the parentheses");
+        // Typing `("a.wav")` there gives one pair of parentheses.
+        let mut ev: Vec<egui::Event> = "(\"a.wav\")"
+            .chars()
+            .map(|c| egui::Event::Text(c.to_string()))
+            .collect();
+        super::super::code_input::apply(
+            &mut doc.text,
+            (caret, caret),
+            &mut doc.typing,
+            &mut ev,
+            super::super::code_input::Until::End,
+        );
+        assert_eq!(doc.text, "audio.play(\"a.wav\")\n");
+        // Before an existing `(` only the name is inserted.
+        let mut doc = ScriptDoc {
+            text: "pl(x)".into(),
+            ..Default::default()
+        };
+        let caret = insert_completion(&mut doc, &item("play("), 2);
+        assert_eq!((doc.text.as_str(), caret), ("play(x)", 4));
+        // A module brings its dot; a typed dot is swallowed.
+        let mut doc = ScriptDoc {
+            text: "inp".into(),
+            ..Default::default()
+        };
+        let caret = insert_completion(&mut doc, &item("input."), 3);
+        let mut ev = vec![egui::Event::Text(".".into()), egui::Event::Text("k".into())];
+        super::super::code_input::apply(
+            &mut doc.text,
+            (caret, caret),
+            &mut doc.typing,
+            &mut ev,
+            super::super::code_input::Until::End,
+        );
+        assert_eq!(doc.text, "input.k");
     }
 
     #[test]

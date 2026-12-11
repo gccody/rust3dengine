@@ -227,6 +227,10 @@ pub struct ScriptDoc {
     pub find_request: Option<super::find::FindRequest>,
     /// Move keyboard focus to the find field on the next frame.
     pub focus_find: bool,
+    /// Go to Line bar (Ctrl+G): the typed line, `None` when hidden.
+    pub goto_line: Option<String>,
+    /// Move keyboard focus to the Go to Line field on the next frame.
+    pub focus_goto_line: bool,
     /// Byte range to select (and scroll to) on the next frame.
     pub select: Option<(usize, usize)>,
     /// Open completion list: candidates and the highlighted index.
@@ -237,10 +241,10 @@ pub struct ScriptDoc {
     /// The user moved through the completion list with the arrow keys, so
     /// Enter accepts the highlighted item (otherwise Enter is a newline).
     pub completion_nav: bool,
-    /// Indentation the editor inserted after Enter and the user has not
-    /// touched yet: indentation they type there replaces it (see
-    /// [`super::code_input`]).
-    pub auto_indent: Option<super::code_input::AutoIndent>,
+    /// The editor's own edits it still remembers: indentation inserted
+    /// after Enter that the user has not touched yet, and closers it
+    /// inserted (see [`super::code_input`]).
+    pub typing: super::code_input::EditState,
     /// Breakpoints as shown for `last_checked` (the buffer, unsaved edits
     /// included). The saved breakpoints stay relative to the file on disk;
     /// these follow the buffer's edits and become the saved ones on save.
@@ -251,6 +255,14 @@ pub struct ScriptDoc {
     /// Lines of `last_checked` a breakpoint can stop at (`None` while it
     /// does not compile); breakpoints elsewhere are drawn as unverified.
     pub code_lines: Option<std::collections::BTreeSet<u32>>,
+    /// Cached hover and signature-help answers (see [`super::code_nav`]).
+    pub nav: super::code_nav::NavCache,
+    /// Signature help was asked for (Ctrl+Shift+Space) and shows even
+    /// before anything is typed in the call.
+    pub signature_forced: bool,
+    /// Byte offset and line of the last right-click in the text (what the
+    /// context menu acts on).
+    pub context_at: Option<(usize, usize)>,
 }
 
 impl ScriptDoc {
@@ -636,6 +648,8 @@ pub struct UiState {
     pub input_actions: super::input_actions_ui::InputActionsEdit,
     /// The documentation viewer window, when open.
     pub doc_viewer: Option<super::doc_viewer::DocViewer>,
+    /// The Rename Symbol window, when open.
+    pub rename: Option<super::code_nav::RenameDialog>,
     /// The exported game being zipped (or the last zip made); outlives the
     /// Export dialog (see `export_dialog`).
     pub export_zip: Option<super::export_dialog::ZipJob>,
@@ -810,6 +824,7 @@ impl Default for UiState {
             keymap_edit: Default::default(),
             input_actions: Default::default(),
             doc_viewer: None,
+            rename: None,
             export_zip: None,
             previews: Default::default(),
             native_dialogs: Default::default(),

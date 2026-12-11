@@ -10,6 +10,7 @@ use crate::ast::{Expr, FormatPart, Ident};
 use crate::builtins::Builtin;
 use crate::diagnostic::Diagnostic;
 use crate::span::Span;
+use crate::symbols::SymbolKind;
 use crate::tir::{TExpr, TExprKind};
 use crate::types::{EnumType, StructType, Type};
 use crate::value::Value;
@@ -43,10 +44,11 @@ impl<'r, C> Checker<'r, C> {
         match res {
             StaticPath::Module(u) => {
                 let module = expr_name(object);
-                if let Some(c) = self.units[u].consts.get(&field.name) {
+                if let Some(c) = self.units[u].consts.get(&field.name).cloned() {
+                    self.sym_const_use(u, &field.name, field.span);
                     return TExpr {
-                        kind: TExprKind::Const(c.value.clone()),
-                        ty: c.ty.clone(),
+                        kind: TExprKind::Const(c.value),
+                        ty: c.ty,
                         span,
                     };
                 }
@@ -139,6 +141,7 @@ impl<'r, C> Checker<'r, C> {
                 let module = expr_name(receiver);
                 let qualified = format!("{module}.{}", method.name);
                 if let Some(&idx) = self.units[u].funcs.get(&method.name) {
+                    self.sym_fn_use(idx, method.span);
                     if self.const_context {
                         return self.const_call_error(&qualified, span);
                     }
@@ -244,6 +247,10 @@ impl<'r, C> Checker<'r, C> {
     /// The tag of variant `name` of `e`, or an error with a suggestion.
     fn variant_tag(&mut self, e: &Rc<EnumType>, name: &Ident) -> Option<u32> {
         if let Some(i) = e.variant_index(&name.name) {
+            if self.symbols.is_some() {
+                let ty = Type::Enum(Rc::clone(e));
+                self.sym_member_use(SymbolKind::Variant, &ty, &name.name, name.span);
+            }
             return u32::try_from(i).ok();
         }
         let suggestion = did_you_mean(&name.name, e.variants.iter().map(|v| &*v.name));
@@ -266,6 +273,9 @@ impl<'r, C> Checker<'r, C> {
         let (named, display) = match path {
             [name] => (self.local_type(&name.name, name.span), name.name.clone()),
             [module, name] => {
+                if let Some(&u) = self.unit().imports.get(&module.name) {
+                    self.sym_module_use(u, module.span);
+                }
                 let Some(&u) = self.unit().imports.get(&module.name) else {
                     let suggestion =
                         did_you_mean(&module.name, self.unit().imports.keys().map(String::as_str));
@@ -283,6 +293,9 @@ impl<'r, C> Checker<'r, C> {
             _ => return None,
         };
         let last = path.last()?;
+        if let Some(nt) = &named {
+            self.sym_named_type(nt, last.span);
+        }
         match named {
             Some(NamedType::Struct(s)) => Some(s),
             Some(NamedType::Enum(_)) => {
@@ -374,6 +387,10 @@ impl<'r, C> Checker<'r, C> {
                 );
                 failed = true;
                 continue;
+            }
+            if self.symbols.is_some() {
+                let ty = Type::Struct(Rc::clone(&st));
+                self.sym_member_use(SymbolKind::Field, &ty, &name.name, name.span);
             }
             let fty = st.fields[idx].ty.clone();
             let t = match value {
