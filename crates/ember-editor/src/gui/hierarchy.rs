@@ -563,8 +563,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
 
     // Arrow keys work while the hierarchy owns the keyboard (it was the
-    // last panel clicked; see `focus`).
-    if super::focus::has_keyboard(ui, &Tab::Hierarchy)
+    // last panel clicked, or it created the selection; see `focus`), and
+    // from the scene view, which has no use for them: after placing a piece
+    // or picking an object, Down selects the next one in the list.
+    // (Not while playing: the game's arrow keys stay the game's.)
+    if (super::focus::has_keyboard(ui, &Tab::Hierarchy)
+        || (super::focus::has_keyboard(ui, &Tab::Scene) && !core.is_playing()))
         && u.ctx().memory(|m| m.focused().is_none())
         && ui.renaming.is_none()
     {

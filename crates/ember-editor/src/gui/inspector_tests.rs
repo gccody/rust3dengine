@@ -357,3 +357,33 @@ fn an_override_appearing_does_not_move_the_fields_and_its_badge_is_whole() {
         assert!(tip.contains(name), "{tip}");
     }
 }
+
+#[test]
+fn tab_walks_the_transform_fields_in_reading_order() {
+    let mut h = Harness::with_screen(LAPTOP);
+    let id = h.core.create_entity("Crate", None, None).unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    h.click(axis_field(&h, "Position", "X"));
+    h.idle();
+    // Type 1..9 into the nine fields, Tab between them.
+    for n in 1..=9 {
+        h.type_text(&n.to_string());
+        h.key(Key::Tab, Modifiers::NONE);
+        h.idle();
+    }
+    h.idle();
+    let t = transform(&h, id);
+    assert_eq!(t.translation, Vec3::new(1.0, 2.0, 3.0), "position X, Y, Z");
+    let (x, y, z) = t
+        .rotation
+        .to_euler(ember_runtime::core::glam::EulerRot::YXZ);
+    let deg = |r: f32| (r.to_degrees() * 10.0).round() / 10.0;
+    assert_eq!(
+        (deg(y), deg(x), deg(z)),
+        (4.0, 5.0, 6.0),
+        "then rotation X, Y, Z"
+    );
+    assert_eq!(t.scale, Vec3::new(7.0, 8.0, 9.0), "then scale X, Y, Z");
+}

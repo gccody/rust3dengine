@@ -244,7 +244,12 @@ has it (or the mouse is over them), so a stray Ctrl+A after clicking next
 to an inspector field, or inside a window floating over the scene, cannot
 select the whole scene. When
 Select All did select everything, the inspector says so in a yellow banner,
-because an edit then changes every entity.
+because an edit then changes every entity. Creating something from another
+panel (a Create menu item, a prefab or model dropped from Assets) hands the
+keyboard to the Hierarchy, and the hierarchy's arrow keys also work from the
+Scene view, so after placing or creating an object **↑**/**↓** walk the list
+from it. In the inspector, **Tab** goes through the Transform's fields as
+they read: Position X, Y, Z, then Rotation, then Scale.
 
 While playing, click the Scene view to give the game the keyboard and mouse
 (that click only hands the input over: it does not reach the game or select

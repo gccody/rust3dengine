@@ -728,3 +728,38 @@ fn the_orientation_widget_orbits_pans_and_zooms_with_the_left_button_alone() {
     assert_eq!(h.core.selection.ids(), &selected[..]);
     assert!(h.ui.marquee.is_none());
 }
+
+#[test]
+fn after_creating_from_another_panel_the_arrow_keys_walk_the_hierarchy() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    // The Inspector owns the keyboard (the last panel clicked).
+    let inspector = h.panel(&Tab::Inspector);
+    h.click(inspector.center());
+    h.idle();
+    assert_eq!(h.ui.focus.scope, Some(Tab::Inspector));
+    let made = super::commands::create_preset_at(&mut h.core, &mut h.ui, "Cube", None, None)
+        .expect("created");
+    h.idle();
+    assert_eq!(
+        h.ui.focus.scope,
+        Some(Tab::Hierarchy),
+        "the keyboard follows"
+    );
+    // The new cube is the last root: Up selects the one above it.
+    h.key(egui::Key::ArrowUp, Modifiers::NONE);
+    h.idle();
+    let now = h.core.selection.primary().unwrap();
+    assert_ne!(now, made, "the arrow moved the selection");
+
+    // From the scene view (placing pieces) the arrows work too.
+    let view = h.ui.viewport_rect;
+    h.click(egui::pos2(view.min.x + 40.0, view.max.y - 40.0));
+    h.idle();
+    assert_eq!(h.ui.focus.scope, Some(Tab::Scene));
+    h.core.selection.set(Some(made));
+    h.idle();
+    h.key(egui::Key::ArrowUp, Modifiers::NONE);
+    h.idle();
+    assert_ne!(h.core.selection.primary(), Some(made));
+}

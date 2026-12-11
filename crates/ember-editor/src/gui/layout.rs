@@ -1043,6 +1043,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
         super::dock_fit::toggle(ui, &tab);
     }
     super::focus::end_dock(ui);
+    super::focus::follow_new_selection(core, ui);
     hierarchy::rename_frame(&ctx, core, ui);
     ui.apply_tab_requests();
     // A double-clicked tab title maximizes its panel (or restores).

@@ -599,16 +599,25 @@ pub fn scale_fields(ui: &mut Ui, s: &mut Vec3, linked: &mut bool) -> bool {
     } else {
         "Link the axes: changing one scales all three in proportion (or hold Ctrl while dragging or typing)."
     };
-    let r = ui
-        .add(
-            egui::Button::new(RichText::new(icon).size(13.0).color(if *linked {
-                PALETTE.accent
-            } else {
-                PALETTE.text_faint
-            }))
-            .frame(false)
-            .min_size(egui::vec2(16.0, 16.0)),
-        )
+    // Clickable but not focusable: Tab goes from Rotation Z straight to
+    // Scale X, as the fields read.
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::CLICK);
+    let color = if r.hovered() {
+        PALETTE.text
+    } else if *linked {
+        PALETTE.accent
+    } else {
+        PALETTE.text_faint
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(13.0),
+        color,
+    );
+    let r = r
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip);
     if r.clicked() {
         *linked = !*linked;
