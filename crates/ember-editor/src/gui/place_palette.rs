@@ -104,7 +104,7 @@ pub fn bottom_clearance(_palette_open: bool) -> f32 {
 /// camera-facing yaw when the "face the camera" preference is on (else
 /// world-aligned). Radians, canonical in (-π, π].
 pub fn placement_yaw(core: &EditorCore, ui: &UiState) -> f32 {
-    let base = if ui.prefs.place_facing_camera {
+    let base = if !ui.prefs.place_world_aligned {
         facing_yaw(&core.editor_camera)
     } else {
         0.0
@@ -566,7 +566,7 @@ pub fn strip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, band:
                         {
                             rotate_placement(ui);
                         }
-                        let mut facing = ui.prefs.place_facing_camera;
+                        let mut facing = !ui.prefs.place_world_aligned;
                         if a.checkbox(&mut facing, "Face camera")
                         .on_hover_text(
                             "Off: pieces arrive world-aligned (stairs and ramps rise along +Z). \
@@ -574,7 +574,7 @@ pub fn strip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, band:
                         )
                         .changed()
                     {
-                        ui.prefs.place_facing_camera = facing;
+                        ui.prefs.place_world_aligned = !facing;
                         ui.prefs_dirty = true;
                     }
                         if widgets::icon_toggle(a, false, icons::X, "Close the palette").clicked() {
@@ -653,8 +653,8 @@ mod tests {
         use std::f32::consts::{FRAC_PI_2, PI};
         let (_d, core) = project();
         let mut ui = UiState::default();
-        assert!(ui.prefs.place_facing_camera, "facing away by default");
-        ui.prefs.place_facing_camera = false;
+        assert!(!ui.prefs.place_world_aligned, "facing away by default");
+        ui.prefs.place_world_aligned = true;
         assert_eq!(placement_yaw(&core, &ui), 0.0, "world-aligned when off");
         rotate_placement(&mut ui);
         assert_eq!(placement_yaw(&core, &ui), FRAC_PI_2);
@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(placement_yaw(&core, &ui), -FRAC_PI_2);
         rotate_placement(&mut ui);
         assert_eq!(placement_yaw(&core, &ui), 0.0, "four turns come back");
-        ui.prefs.place_facing_camera = true;
+        ui.prefs.place_world_aligned = false;
         assert_eq!(
             placement_yaw(&core, &ui),
             facing_yaw(&core.editor_camera),
@@ -722,7 +722,7 @@ mod tests {
         assert_eq!(t.translation, Vec3::new(-5.0, 0.0, 5.0), "the low edge");
         let fwd = core.editor_camera.forward();
         assert!((t.rotation * Vec3::Z).dot(Vec3::new(fwd.x, 0.0, fwd.z)) > 0.0);
-        ui.prefs.place_facing_camera = false;
+        ui.prefs.place_world_aligned = true;
         let before = core.history.undo_len();
         let id = place(
             &mut core,
@@ -768,7 +768,7 @@ mod tests {
         let r = core.world.global_transform(turned).to_transform().rotation;
         assert!((r * Vec3::Z).abs_diff_eq(Vec3::X, 1e-4), "a quarter turn");
         ui.view_tools.place_yaw = 0.0;
-        ui.prefs.place_facing_camera = true;
+        ui.prefs.place_world_aligned = false;
         let facing = place(
             &mut core,
             &mut ui,

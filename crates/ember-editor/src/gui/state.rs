@@ -300,6 +300,11 @@ pub struct Prefs {
     /// Surface snapping also turns the selection's up axis to the surface
     /// normal.
     pub surface_align: bool,
+    /// Moved objects snap to their neighbours: faces meet, edges and
+    /// corners line up when they come within a few pixels (see
+    /// `level_tools::drag_override`). On by default, like the level-design
+    /// snapping of Unreal and Hammer.
+    pub snap_to_objects: bool,
     /// Clear the console when entering play mode.
     pub clear_console_on_play: bool,
     /// Orbiting turns around the selection (when it is in view) instead
@@ -328,11 +333,14 @@ pub struct Prefs {
     pub save_blocked: bool,
     /// Light intensities are typed in lux / candela instead of Ember units.
     pub physical_light_units: bool,
-    /// Placed pieces rise away from the camera (their low end towards the
-    /// viewer, turned in quarter turns) instead of arriving world-aligned
-    /// (see `place_palette::placement_yaw`). On by default: that is how
-    /// one walks up a ramp just placed in front of the camera.
-    pub place_facing_camera: bool,
+    /// Placed pieces arrive world-aligned (stairs and ramps rise along +Z)
+    /// instead of rising away from the camera (their low end towards the
+    /// viewer, turned in quarter turns; see `place_palette::placement_yaw`).
+    /// Off by default: facing away is how one walks up a ramp just placed
+    /// in front of the camera. (This replaces the older
+    /// `place_facing_camera`, whose saved `false` was the old default rather
+    /// than a choice, so it is deliberately not read back.)
+    pub place_world_aligned: bool,
     /// Size of the gizmo and blockout handles on screen and of their hit
     /// areas (1 = default; bigger for touchpads and high-DPI laptops).
     pub handle_scale: f32,
@@ -361,6 +369,7 @@ impl Default for Prefs {
             snap_rotate: 15.0,
             snap_scale: 0.1,
             surface_snap: false,
+            snap_to_objects: true,
             surface_align: false,
             clear_console_on_play: false,
             orbit_selection: true,
@@ -373,7 +382,7 @@ impl Default for Prefs {
             external_editor: Default::default(),
             save_blocked: false,
             physical_light_units: false,
-            place_facing_camera: true,
+            place_world_aligned: false,
             handle_scale: 1.0,
             layouts: BTreeMap::new(),
             collapsed_components: Default::default(),
@@ -1286,6 +1295,18 @@ mod tests {
         // Older prefs files without the fields still load.
         let old: Prefs = serde_json::from_value(serde_json::json!({"ui_scale": 1.2})).unwrap();
         assert!(old.export_players.is_empty());
+    }
+
+    #[test]
+    fn pieces_face_away_from_the_camera_even_with_an_old_saved_default() {
+        // Older prefs saved `place_facing_camera: false` because that was
+        // the default; it was never a choice, so it must not stick.
+        let old: Prefs =
+            serde_json::from_value(serde_json::json!({"place_facing_camera": false})).unwrap();
+        assert!(!old.place_world_aligned);
+        let chosen: Prefs =
+            serde_json::from_value(serde_json::json!({"place_world_aligned": true})).unwrap();
+        assert!(chosen.place_world_aligned);
     }
 
     #[test]

@@ -23,6 +23,7 @@ use crate::selection::Selection;
 
 pub mod arrange;
 pub mod blockout;
+pub mod brush;
 mod character_model;
 mod clipboard;
 mod code_nav;

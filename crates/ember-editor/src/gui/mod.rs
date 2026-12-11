@@ -7,6 +7,7 @@ pub mod asset_tools;
 pub mod assets;
 pub mod blockout_handles;
 pub mod blockout_ui;
+pub mod brush_tools;
 pub mod code_input;
 pub mod code_nav;
 #[cfg(test)]

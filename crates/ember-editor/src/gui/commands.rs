@@ -139,6 +139,8 @@ pub enum Command {
     SnapStepDouble,
     /// Toggle surface snapping of the move gizmo's centre handle.
     ToggleSurfaceSnap,
+    /// Toggle snapping moved objects to their neighbours' faces and edges.
+    ToggleObjectSnap,
     /// Duplicate the selection several times with an offset.
     DuplicateArray,
     /// Open the command palette.
@@ -307,6 +309,7 @@ impl Command {
         Command::SnapStepHalve,
         Command::SnapStepDouble,
         Command::ToggleSurfaceSnap,
+        Command::ToggleObjectSnap,
         Command::ToggleGrid,
         Command::View(ViewCmd::Axis(AxisView::Top)),
         Command::View(ViewCmd::Axis(AxisView::Front)),
@@ -442,6 +445,7 @@ impl Command {
             Command::SnapStepHalve => "Halve Snap Step",
             Command::SnapStepDouble => "Double Snap Step",
             Command::ToggleSurfaceSnap => "Toggle Surface Snapping",
+            Command::ToggleObjectSnap => "Toggle Snap to Objects",
             Command::DuplicateArray => "Duplicate Array…",
             Command::Palette => "Command Palette…",
             Command::ResetLayout => "Default Layout",
@@ -615,6 +619,7 @@ impl Command {
             Command::ToggleSpace => icons::GLOBE,
             Command::ToggleSnap | Command::SnapStepHalve | Command::SnapStepDouble => icons::MAGNET,
             Command::ToggleSurfaceSnap => icons::STACK_SIMPLE,
+            Command::ToggleObjectSnap => icons::BOUNDING_BOX,
             Command::DuplicateArray => icons::DOTS_THREE,
             Command::Palette => icons::MAGNIFYING_GLASS,
             Command::ResetLayout => icons::SQUARES_FOUR,
@@ -824,6 +829,7 @@ impl Command {
             | Command::SnapStepHalve
             | Command::SnapStepDouble
             | Command::ToggleSurfaceSnap
+            | Command::ToggleObjectSnap
             | Command::UiNativeSize
             | Command::UiAnchorPreset(..)
             // Camera views, bookmarks, ruler, placement, grid height.
@@ -1156,6 +1162,15 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::ToggleSurfaceSnap => {
             ui.prefs.surface_snap = !ui.prefs.surface_snap;
             ui.prefs_dirty = true;
+        }
+        Command::ToggleObjectSnap => {
+            ui.prefs.snap_to_objects = !ui.prefs.snap_to_objects;
+            ui.prefs_dirty = true;
+            ui.status(if ui.prefs.snap_to_objects {
+                "Snap to objects on: moved pieces meet their neighbours' faces and edges"
+            } else {
+                "Snap to objects off"
+            });
         }
         Command::DuplicateArray => super::level_tools::open_array_dialog(core, ui),
         Command::Palette => ui.palette = Some(Default::default()),
@@ -4119,7 +4134,7 @@ mod tests {
         let mut core = EditorCore::open(dir.path(), true).unwrap();
         core.new_scene("scenes/course.scene.ron", "Course").unwrap();
         let mut ui = UiState::default();
-        ui.prefs.place_facing_camera = false;
+        ui.prefs.place_world_aligned = true;
         let slab = |core: &mut EditorCore, name: &str, centre: Vec3, size: Vec3| {
             core.edit(name, |w, _| {
                 let id = w.spawn_named(name);

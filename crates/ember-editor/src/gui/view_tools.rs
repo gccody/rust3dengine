@@ -645,6 +645,10 @@ pub struct ViewToolsState {
     pub place_yaw: f32,
     /// The blockout handle being dragged.
     pub handle_drag: Option<super::blockout_handles::HandleDrag>,
+    /// The side resized last, whose exact size the view lets you type.
+    pub last_resize: Option<super::brush_tools::LastResize>,
+    /// The box a Shift+drag is extruding and the box it grows from.
+    pub extruding: Option<(EntityId, EntityId)>,
     /// Where the scene view's context menu creates objects (the surface
     /// point that was right-clicked).
     pub menu_point: Option<super::place_palette::Placement>,
@@ -988,6 +992,17 @@ pub fn draw_dimensions(
     rect: Rect,
 ) {
     if !ui.view.dimensions || core.is_playing() || core.selection.is_empty() {
+        return;
+    }
+    // While a move snaps to objects, its contact and gap readouts speak
+    // instead (the two sets of labels would cover each other).
+    if ui.drag.is_some()
+        && ui
+            .level
+            .object_snap
+            .as_ref()
+            .is_some_and(|v| !v.snaps.is_empty() || !v.gaps.is_empty())
+    {
         return;
     }
     let Some((lo, hi)) = ui.view_tools.selection_bounds else {

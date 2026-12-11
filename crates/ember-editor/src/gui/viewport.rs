@@ -550,6 +550,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         )
     } else if ui.view_tools.placing.is_some() {
         place_palette::input(core, ui, &response, &cam, size, to_local)
+    } else if level_tools::vertex_snap_owns_pointer(
+        scene_keys && !modifiers.command && ctx.input(|i| i.key_down(egui::Key::V)),
+        ui.gizmo_mode,
+    ) {
+        // Held V: a press anywhere on the selection (a blockout piece's
+        // handles included) grabs the vertex under the cursor instead.
+        false
     } else {
         blockout_handles::input(
             core, ui, &response, &cam, size, to_local, pointer, tool_snap,
@@ -639,6 +646,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         // The primary first: its drag drives everyone else.
         let mut ids = vec![pid];
         ids.extend(roots.iter().copied().filter(|&r| r != pid));
+        let mut g = g;
+        // Shift+drag a face with the resize tool extrudes a new box out of
+        // it (Hammer / ProBuilder style); the drag sizes the new box.
+        if modifiers.shift
+            && ui.gizmo_mode == GizmoMode::Resize
+            && let Axis::Face(f) = axis
+            && let Some((copy, bounds)) = super::brush_tools::begin_extrude(core, ui, pid, f)
+        {
+            ids = vec![copy];
+            g = g.with_bounds(Some(bounds));
+        }
         // Shift+drag duplicates the selection and drags the copies (like
         // Alt-drag in Unreal or Ctrl-drag in Blender).
         if modifiers.shift && ui.gizmo_mode == GizmoMode::Translate {
@@ -715,7 +733,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         {
             // Vertex and surface snapping override the gizmo's own motion.
             let new_primary =
-                level_tools::drag_override(core, ui, &drags, ray, lp, &cam, size, vertex_key)
+                level_tools::drag_override(core, ui, &drags, ray, lp, &cam, size, vertex_key, snap)
                     .unwrap_or_else(|| first.update(ray, lp, snap));
             let start_world = Transform::from_affine(&first.start_world);
             // World-space change of the primary, applied to the others.
@@ -795,9 +813,23 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     }
     if ui.drag.is_some() && !primary {
+        let resized = ui
+            .drag
+            .as_ref()
+            .and_then(|d| d.first())
+            .and_then(|(d, id)| match d.axis {
+                Axis::Face(f) if ui.gizmo_mode == GizmoMode::Resize => Some((*id, f)),
+                _ => None,
+            });
         ui.drag = None;
         level_tools::end_drag(ui);
+        super::brush_tools::finish_extrude(core, ui);
         core.end_edit();
+        if let Some((id, f)) = resized
+            && core.world.contains(id)
+        {
+            super::brush_tools::remember(core, ui, id, super::brush_tools::ResizeSide::Face(f));
+        }
     }
     if !primary && ui.drag.is_none() {
         ui.press_axis = None;
@@ -821,6 +853,22 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ui.view.stats,
             &format!(
                 "{}  Drag the centre · hold S to drop it onto the surface · hold V to snap vertex to vertex",
+                icons::LIGHTBULB
+            ),
+            PALETTE.accent,
+        );
+    }
+    if !flying
+        && ui.drag.is_none()
+        && matches!(ui.hovered_axis, Some(Axis::Face(_)))
+        && ui.gizmo_mode == GizmoMode::Resize
+    {
+        badge(
+            &painter,
+            rect,
+            ui.view.stats,
+            &format!(
+                "{}  Drag the face to resize (the other side stays) · Shift+drag extrudes a new box",
                 icons::LIGHTBULB
             ),
             PALETTE.accent,
@@ -926,6 +974,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         draw_gizmo(&painter, ui, g, &cam, size, rect);
     }
     level_tools::draw_marker(&painter, ui, &cam, size, rect);
+    level_tools::draw_object_snap(&painter, ui, &cam, size, rect);
+    super::brush_tools::show_panel(&ctx, core, ui, rect);
     if !playing {
         blockout_handles::draw(&painter, core, ui, &cam, rect, pointer);
         view_tools::draw_dimensions(&painter, core, ui, &cam, rect);
@@ -1422,6 +1472,18 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                                 .color(PALETTE.text_dim),
                         );
                     });
+                    let objects = widgets::icon_toggle(
+                        a,
+                        ui.prefs.snap_to_objects,
+                        icons::BOUNDING_BOX,
+                        &Command::ToggleObjectSnap.tip(
+                            &ctx,
+                            "Snap to objects: a moved piece's faces, edges and corners meet the pieces next to it (a ramp's top against a platform's edge). The contact is outlined, and the gap to the next piece shows while you drag.",
+                        ),
+                    );
+                    if objects.clicked() {
+                        commands::run(Command::ToggleObjectSnap, &ctx, core, ui);
+                    }
                     a.separator();
                     for (cmd, on, icon, tip) in [
                         (

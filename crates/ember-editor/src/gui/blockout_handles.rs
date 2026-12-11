@@ -1,7 +1,8 @@
 //! Scene-view handles and direction markers for parametric blockout
-//! pieces (ramps and stairs): drag the far end to change the length, the
-//! top to change the height and the side to change the width, brush
-//! style, and see at a glance which end is up.
+//! pieces (ramps, stairs and walls): drag either end to change the length,
+//! the top to change the height and either side to change the width,
+//! brush style, type an exact size afterwards ([`set_extent`]), and see at
+//! a glance which end is up.
 //!
 //! Testers could not tell a ramp's high end from its low end and had to
 //! type lengths into the inspector. The handles edit the piece's
@@ -26,7 +27,8 @@ use crate::core::blockout::{fit_opening, validate};
 /// `Prefs::handle_scale`).
 pub const HANDLE_PIXELS: f32 = 13.0;
 
-/// A resize handle of a piece.
+/// A resize handle of a piece. Width and length have one at each end, so
+/// a piece lengthens from either side (the other side stays put).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handle {
     /// The high (+Z) end: length.
@@ -35,27 +37,58 @@ pub enum Handle {
     Width,
     /// The top of the high end: height.
     Height,
+    /// The low (-Z) end: length, growing backwards.
+    LengthStart,
+    /// The -X side: width, growing to the other side.
+    WidthStart,
 }
 
 impl Handle {
     /// Every handle.
-    pub const ALL: [Handle; 3] = [Handle::Length, Handle::Width, Handle::Height];
+    pub const ALL: [Handle; 5] = [
+        Handle::Length,
+        Handle::Width,
+        Handle::Height,
+        Handle::LengthStart,
+        Handle::WidthStart,
+    ];
 
-    /// The local axis the handle moves along.
+    /// The local direction the handle moves outwards along.
     pub fn axis(self) -> Vec3 {
         match self {
             Handle::Length => Vec3::Z,
             Handle::Width => Vec3::X,
             Handle::Height => Vec3::Y,
+            Handle::LengthStart => Vec3::NEG_Z,
+            Handle::WidthStart => Vec3::NEG_X,
+        }
+    }
+
+    /// The extent the handle changes: [`Handle::Width`],
+    /// [`Handle::Height`] or [`Handle::Length`].
+    pub fn dimension(self) -> Handle {
+        match self {
+            Handle::LengthStart => Handle::Length,
+            Handle::WidthStart => Handle::Width,
+            h => h,
+        }
+    }
+
+    /// Index of its extent in [`extents`] (0 width, 1 height, 2 length).
+    pub fn index(self) -> usize {
+        match self.dimension() {
+            Handle::Width => 0,
+            Handle::Height => 1,
+            _ => 2,
         }
     }
 
     /// Display name.
     pub fn label(self) -> &'static str {
-        match self {
-            Handle::Length => "length",
+        match self.dimension() {
             Handle::Width => "width",
             Handle::Height => "height",
+            _ => "length",
         }
     }
 }
@@ -126,10 +159,18 @@ pub fn handle_local(piece: &Blockout, h: Handle) -> Vec3 {
     let (lo, hi) = local_box(piece);
     let e = hi - lo;
     let mid_z = (lo.z + hi.z) * 0.5;
+    // The low end of a ramp or stair flight is at floor level.
+    let low_end = if piece.shape.climbs() {
+        (e.y * 0.1).min(0.15)
+    } else {
+        e.y * 0.5
+    };
     match h {
         Handle::Length => Vec3::new(0.0, e.y * 0.5, hi.z),
         Handle::Width => Vec3::new(hi.x, e.y * 0.25, mid_z),
         Handle::Height => Vec3::new(0.0, e.y, hi.z),
+        Handle::LengthStart => Vec3::new(0.0, low_end, lo.z),
+        Handle::WidthStart => Vec3::new(lo.x, e.y * 0.25, mid_z),
     }
 }
 
@@ -142,6 +183,7 @@ pub fn resized(shape: &BlockoutShape, h: Handle, value: f32) -> Option<BlockoutS
     if !value.is_finite() {
         return None;
     }
+    let h = h.dimension();
     let out = match *shape {
         BlockoutShape::Stairs {
             height,
@@ -151,8 +193,8 @@ pub fn resized(shape: &BlockoutShape, h: Handle, value: f32) -> Option<BlockoutS
         } => {
             let (mut height, mut length, mut width) = (height, length, width);
             match h {
-                Handle::Width => width = value.clamp(0.05, 1000.0),
-                Handle::Length => length = value.clamp(0.05, 1000.0),
+                Handle::Width | Handle::WidthStart => width = value.clamp(0.05, 1000.0),
+                Handle::Length | Handle::LengthStart => length = value.clamp(0.05, 1000.0),
                 Handle::Height => height = value.clamp(0.01, 100.0),
             }
             // A fixed count never leaves steps without a tread.
@@ -171,8 +213,8 @@ pub fn resized(shape: &BlockoutShape, h: Handle, value: f32) -> Option<BlockoutS
         } => {
             let (mut height, mut length, mut width) = (height, length, width);
             match h {
-                Handle::Width => width = value.clamp(0.05, 1000.0),
-                Handle::Length => length = value.clamp(0.1, 1000.0),
+                Handle::Width | Handle::WidthStart => width = value.clamp(0.05, 1000.0),
+                Handle::Length | Handle::LengthStart => length = value.clamp(0.1, 1000.0),
                 Handle::Height => height = value.clamp(0.01, 100.0),
             }
             let steepest = length * crate::core::blockout::MAX_RAMP_DEGREES.to_radians().tan();
@@ -191,9 +233,9 @@ pub fn resized(shape: &BlockoutShape, h: Handle, value: f32) -> Option<BlockoutS
             } = &mut wall
             {
                 match h {
-                    Handle::Width => *length = value.clamp(0.1, 1000.0),
+                    Handle::Width | Handle::WidthStart => *length = value.clamp(0.1, 1000.0),
                     Handle::Height => *height = value.clamp(0.1, 100.0),
-                    Handle::Length => *thickness = value.clamp(0.01, 10.0),
+                    Handle::Length | Handle::LengthStart => *thickness = value.clamp(0.01, 10.0),
                 }
             }
             fit_opening(wall)
@@ -207,16 +249,17 @@ pub fn resized(shape: &BlockoutShape, h: Handle, value: f32) -> Option<BlockoutS
 /// on X (and walls on Z) and stand on `y = 0`: a width change moves the
 /// origin half of it, a height change not at all. A stair or ramp grows
 /// from its low edge, which stays put on its own with the low-edge pivot
-/// and needs half the change when centred.
+/// and needs half the change when centred; pulled from the low end, the
+/// low edge (and with it the origin) moves the whole change.
 pub fn keep_opposite(piece: &Blockout, h: Handle, delta: f32) -> Vec3 {
+    let low_edge_pivot =
+        piece.shape.climbs() && piece.pivot == ember_runtime::core::BlockoutPivot::LowEdge;
     match h {
         Handle::Height => Vec3::ZERO,
-        Handle::Length
-            if piece.shape.climbs()
-                && piece.pivot == ember_runtime::core::BlockoutPivot::LowEdge =>
-        {
-            Vec3::ZERO
-        }
+        // The low edge is the origin: pulling the high end leaves it, pulling
+        // the low end moves it all the way.
+        Handle::Length if low_edge_pivot => Vec3::ZERO,
+        Handle::LengthStart if low_edge_pivot => h.axis() * delta,
         _ => h.axis() * (delta * 0.5),
     }
 }
@@ -350,6 +393,14 @@ pub fn input(
             if core.is_editing() {
                 core.end_edit();
             }
+            if alive {
+                super::brush_tools::remember(
+                    core,
+                    ui,
+                    drag.id,
+                    super::brush_tools::ResizeSide::Blockout(drag.handle),
+                );
+            }
             return alive;
         }
         follow(core, ui, &drag);
@@ -399,14 +450,43 @@ pub fn input(
     hover.is_some()
 }
 
+/// Sets one extent of the piece `id` to exactly `value` metres (local
+/// units) from the side of `handle`, the opposite side staying where it
+/// is, as one undo step: the typed counterpart of a handle drag.
+pub fn set_extent(
+    core: &mut EditorCore,
+    id: EntityId,
+    handle: Handle,
+    value: f32,
+) -> crate::core::EditorResult<()> {
+    let world = core.active_world();
+    let (Some(piece), Some(local)) = (
+        world.get::<Blockout>(id).map(|b| *b),
+        world.get::<Transform>(id).map(|t| *t),
+    ) else {
+        return Err(crate::core::EditorError::Invalid(format!(
+            "entity {id} is not a blockout piece"
+        )));
+    };
+    let shape = resized(&piece.shape, handle, value).ok_or_else(|| {
+        crate::core::EditorError::Invalid(format!("{value} is not a valid {}", handle.label()))
+    })?;
+    let i = handle.index();
+    let delta = extents(&shape)[i] - extents(&piece.shape)[i];
+    let mut t = local;
+    t.translation += local.rotation * (local.scale * keep_opposite(&piece, handle, delta));
+    let name = core.active_world().name(id);
+    core.edit(&format!("Resize {name} ({})", handle.label()), |w, _| {
+        w.insert(id, Blockout { shape, ..piece })
+            .and_then(|_| w.insert(id, t))
+            .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+    })
+}
+
 /// Applies a drag to axis parameter `t`.
 fn apply(core: &mut EditorCore, ui: &mut UiState, drag: &HandleDrag, t: f32, snap: Option<f32>) {
     let start = extents(&drag.start_piece.shape);
-    let i = match drag.handle {
-        Handle::Width => 0,
-        Handle::Height => 1,
-        Handle::Length => 2,
-    };
+    let i = drag.handle.index();
     let mut value = start[i] + (t - drag.t0) / drag.axis_scale;
     if let Some(step) = snap.filter(|s| s.is_finite() && *s > 0.0) {
         value = ((value / step).round() * step).max(step);
@@ -501,11 +581,7 @@ pub fn draw(
         });
     let e = extents(&shape);
     for h in Handle::ALL {
-        let color = match h {
-            Handle::Width => PALETTE.axis_x,
-            Handle::Height => PALETTE.axis_y,
-            Handle::Length => PALETTE.axis_z,
-        };
+        let color = [PALETTE.axis_x, PALETTE.axis_y, PALETTE.axis_z][h.index()];
         let p = m.transform_point3(handle_local(&piece, h));
         let Some(s) = to_screen(p) else {
             continue;
@@ -524,12 +600,8 @@ pub fn draw(
             egui::StrokeKind::Middle,
         );
         if on {
-            let i = match h {
-                Handle::Width => 0,
-                Handle::Height => 1,
-                Handle::Length => 2,
-            };
-            let text = match (shape, h) {
+            let i = h.index();
+            let text = match (shape, h.dimension()) {
                 (BlockoutShape::Stairs { .. }, Handle::Length | Handle::Height) => format!(
                     "{} {:.2} m · {} steps of {:.3} m",
                     h.label(),
@@ -863,5 +935,46 @@ mod tests {
         );
         assert!(ui.view_tools.handle_drag.is_none());
         assert_eq!(core.history.undo_len(), before + 1);
+    }
+
+    #[test]
+    fn pieces_lengthen_from_either_end_and_take_exact_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let id = core
+            .create_blockout(RAMP, None, Transform::from_translation(Vec3::ZERO))
+            .unwrap();
+        let ends = |core: &EditorCore| {
+            let piece = *core.world.get::<Blockout>(id).unwrap();
+            let m = core.world.global_transform(id).0;
+            let (lo, hi) = local_box(&piece);
+            (m.transform_point3(lo), m.transform_point3(hi))
+        };
+        let (lo0, hi0) = ends(&core);
+        // From the low end: the high end stays, the low edge moves back.
+        let undo = core.history.undo_len();
+        set_extent(&mut core, id, Handle::LengthStart, 6.0).unwrap();
+        assert_eq!(core.history.undo_len(), undo + 1);
+        let (lo, hi) = ends(&core);
+        assert!((hi.z - hi0.z).abs() < 1e-4, "{hi} {hi0}");
+        assert!((lo.z - (hi0.z - 6.0)).abs() < 1e-4, "{lo}");
+        // From the -X side: the +X side stays.
+        set_extent(&mut core, id, Handle::WidthStart, 3.0).unwrap();
+        let (lo, hi) = ends(&core);
+        assert!((hi.x - hi0.x).abs() < 1e-4 && (hi.x - lo.x - 3.0).abs() < 1e-4);
+        // And from the high end the low edge stays.
+        set_extent(&mut core, id, Handle::Length, 5.0).unwrap();
+        let (lo2, hi2) = ends(&core);
+        assert!((lo2.z - lo.z).abs() < 1e-4 && (hi2.z - lo2.z - 5.0).abs() < 1e-4);
+        let _ = lo0;
+        assert!(set_extent(&mut core, id, Handle::Width, f32::NAN).is_err());
+        let empty = core.create_entity("E", None, None).unwrap();
+        assert!(set_extent(&mut core, empty, Handle::Width, 1.0).is_err());
+        // The new handles sit on the far sides.
+        let p = piece(STAIRS);
+        assert!(handle_local(&p, Handle::WidthStart).x < 0.0);
+        assert_eq!(handle_local(&p, Handle::LengthStart).z, 0.0);
+        assert_eq!(Handle::LengthStart.dimension(), Handle::Length);
+        assert_eq!(Handle::WidthStart.index(), 0);
     }
 }

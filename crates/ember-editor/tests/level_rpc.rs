@@ -256,3 +256,52 @@ fn a_damaged_wall_in_a_scene_file_is_repaired_on_load() {
     };
     core.set_blockout(id, wider).unwrap();
 }
+
+#[test]
+fn brush_edits_resize_a_face_and_extrude_a_new_box() {
+    let (_d, mut core) = project();
+    let id = ok(
+        &mut core,
+        "entity.create",
+        json!({"name": "Floor", "components": {"mesh_renderer": {"mesh": {"Primitive": "Cube"}}}}),
+    )["id"]
+        .as_u64()
+        .unwrap();
+    // Lengthen from -X to exactly 3 m: +X stays at 0.5.
+    let r = ok(
+        &mut core,
+        "level.resize_face",
+        json!({"id": id, "face": "-x", "size": 3.0}),
+    );
+    let t = &r["transform"];
+    assert!((t["scale"][0].as_f64().unwrap() - 3.0).abs() < 1e-5, "{r}");
+    assert!(
+        (t["translation"][0].as_f64().unwrap() - -1.0).abs() < 1e-5,
+        "{r}"
+    );
+    // A 2 m box out of the top.
+    let r = ok(
+        &mut core,
+        "level.extrude_face",
+        json!({"id": id, "face": "+y", "distance": 2.0}),
+    );
+    let block = EntityId(r["id"].as_u64().unwrap());
+    let p = pos(&core, block);
+    assert!(p.abs_diff_eq(Vec3::new(-1.0, 1.5, 0.0), 1e-4), "{p}");
+    assert!(
+        call(
+            &mut core,
+            "level.extrude_face",
+            json!({"id": id, "face": "up", "distance": 1})
+        )
+        .is_err()
+    );
+    assert!(
+        call(
+            &mut core,
+            "level.resize_face",
+            json!({"id": id, "face": "+x"})
+        )
+        .is_err()
+    );
+}

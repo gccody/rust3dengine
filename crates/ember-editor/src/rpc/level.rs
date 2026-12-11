@@ -49,6 +49,16 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Change a blockout piece's parameters and regenerate its parts (existing parts are reused; their material and collider settings carry over; untagged children are kept). A `pivot` given in `blockout` moves the piece's origin without moving its geometry. One undo step each. component.set/patch on `blockout` regenerate too. Returns {id, parts}.",
     },
     MethodDoc {
+        name: "level.resize_face",
+        params: "id: int, face: \"+x\"|\"-x\"|\"+y\"|\"-y\"|\"+z\"|\"-z\", size: float (0.01..=10000)",
+        doc: "Brush-style resize: make the object's mesh measure `size` metres (world) along the axis of `face` (in its local space) by moving that face; the opposite face stays where it is. One undo step. Returns {transform}.",
+    },
+    MethodDoc {
+        name: "level.extrude_face",
+        params: "id: int, face: \"+x\"|\"-x\"|\"+y\"|\"-y\"|\"+z\"|\"-z\", distance: float (0.01..=10000)",
+        doc: "Extrude a face of a box (a cube primitive without children) into a new box `distance` metres thick, attached flush to that face with the same section, orientation, material and physics. One undo step. Returns {id} of the new box.",
+    },
+    MethodDoc {
         name: "level.arrange",
         params: "ids: [int], op: \"align_x\"|\"align_y\"|\"align_z\"|\"distribute_x\"|\"distribute_y\"|\"distribute_z\"|\"snap_to_grid\"|\"align_to_surface\"|\"drop_to_floor\", step?: float (snap_to_grid; 1)",
         doc: "Edit › Arrange: align the objects' origins on an axis to the first object's, space them evenly along an axis between the outermost two (order kept), round each origin (pivot) to the grid of `step`, rest each object's lowest point on the surface under its pivot turned to its slope, or drop it straight down (keeping its rotation) onto the highest surface under its footprint. Surfaces count from the object's top down, so one it is sunk into is the one below; with no surface below it is an error. Align and distribute need two objects. Objects move rigidly with their children. One undo step. Returns {moved}.",
@@ -64,6 +74,18 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Duplicate the objects `count` times, each copy shifted by `offset` (world space) from the previous one: duplicate with offset (count 1) or an array. One undo step. Returns {ids} grouped by copy.",
     },
 ];
+
+/// The `face` parameter (`"+x"` ... `"-z"`) as a face index.
+fn face_param(p: &Value) -> Result<u8, RpcError> {
+    let name = param(p, "face")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params("missing string parameter `face`"))?;
+    crate::core::brush::face_index(name).ok_or_else(|| {
+        RpcError::invalid_params(format!(
+            "unknown face `{name}` (use +x, -x, +y, -y, +z or -z)"
+        ))
+    })
+}
 
 fn hit_json(hit: Option<SurfaceHit>) -> Value {
     match hit {
@@ -192,6 +214,22 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 core.set_blockout_pivot(id, b.pivot).map_err(from_editor)?;
             }
             Ok(piece_json(core, id))
+        })(),
+        "level.resize_face" => (|| {
+            let id = req_id(p, "id")?;
+            let face = face_param(p)?;
+            let size = finite_param(p, "size")?
+                .ok_or_else(|| RpcError::invalid_params("missing number `size`"))?;
+            let t = core.resize_face(id, face, size).map_err(from_editor)?;
+            Ok(json!({ "transform": serde_json::to_value(t).unwrap_or(Value::Null) }))
+        })(),
+        "level.extrude_face" => (|| {
+            let id = req_id(p, "id")?;
+            let face = face_param(p)?;
+            let distance = finite_param(p, "distance")?
+                .ok_or_else(|| RpcError::invalid_params("missing number `distance`"))?;
+            let block = core.extrude_face(id, face, distance).map_err(from_editor)?;
+            Ok(json!({ "id": block.0 }))
         })(),
         "level.arrange" => (|| {
             let ids = id_list(p, "ids")?;

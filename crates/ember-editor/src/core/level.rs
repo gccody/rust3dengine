@@ -28,7 +28,7 @@ use serde::Serialize;
 use super::{EditorCore, EditorResult, invalid, unique_copy_name};
 use crate::camera::{screen_ray, world_to_screen};
 use crate::snapping::{
-    array_offsets, nearest_on_screen, nearest_point, ray_triangle, surface_placement,
+    Aabb, array_offsets, nearest_on_screen, nearest_point, ray_triangle, surface_placement,
     turned_local_rotation,
 };
 
@@ -604,6 +604,61 @@ impl EditorCore {
             }
         }
         best.map(|(p, _)| p)
+    }
+
+    /// The local bounding box of `id`'s own mesh (its mesh space, before
+    /// the transform), or `None` without a mesh.
+    pub fn own_mesh_bounds(&mut self, id: EntityId) -> Option<(Vec3, Vec3)> {
+        let (world, geo) = self.world_and_geometry();
+        let source = world.get::<MeshRenderer>(id).map(|m| m.mesh.clone())?;
+        let mesh = geo.local_mesh(&source)?;
+        (mesh.min.is_finite() && mesh.max.is_finite()).then_some((mesh.min, mesh.max))
+    }
+
+    /// World bounds of the visible, active meshes in the subtrees of
+    /// `roots` (what a move drags), or `None` when they draw nothing.
+    pub fn subtree_bounds(&mut self, roots: &[EntityId]) -> Option<Aabb> {
+        Aabb::from_points(self.subtree_vertices(roots))
+    }
+
+    /// World bounds of every visible, active mesh except `exclude` (and
+    /// their descendants) whose bounds come within `reach` of `near`: the
+    /// neighbours a moved object snaps to ([`crate::snapping::snap_bounds`]).
+    /// One box per mesh, nearest first, at most `max` of them; each with
+    /// the object a click would select (for readouts).
+    pub fn neighbour_bounds(
+        &mut self,
+        exclude: &[EntityId],
+        near: Aabb,
+        reach: f32,
+        max: usize,
+    ) -> Vec<(EntityId, Aabb)> {
+        let (world, geo) = self.world_and_geometry();
+        let skip = with_descendants(world, exclude);
+        let mut out: Vec<(f32, EntityId, Aabb)> = Vec::new();
+        for (id, source) in mesh_entities(world, &skip) {
+            let Some(mesh) = geo.local_mesh(&source) else {
+                continue;
+            };
+            let m = world.compute_global_transform(id).matrix();
+            let corners = (0..8).map(|i| {
+                m.transform_point3(Vec3::new(
+                    if i & 1 == 0 { mesh.min.x } else { mesh.max.x },
+                    if i & 2 == 0 { mesh.min.y } else { mesh.max.y },
+                    if i & 4 == 0 { mesh.min.z } else { mesh.max.z },
+                ))
+            });
+            let Some(b) = Aabb::from_points(corners) else {
+                continue;
+            };
+            let d = b.distance(near);
+            if d <= reach {
+                out.push((d, super::viewport::pick_target(world, id, &[]), b));
+            }
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        out.truncate(max);
+        out.into_iter().map(|(_, id, b)| (id, b)).collect()
     }
 
     /// The scene vertex nearest to `point` within `max_distance`, ignoring
