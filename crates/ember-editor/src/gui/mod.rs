@@ -837,11 +837,13 @@ impl App {
                     };
                     let name = crate::core::unique_instance_name(
                         self.core.active_world(),
-                        &commands::file_title(&path),
+                        &commands::display_title(&path),
                     );
                     let pos = at.unwrap_or_else(|| {
                         commands::spawn_point_snapped(&self.core, self.ui.prefs.snap_translate)
                     });
+                    // Into the active (or selected) folder, like Create.
+                    let nest = self.core.placement_nest();
                     let r = self.core.edit(&format!("Import {name}"), |w, _| {
                         let (root, _) = plan.instantiate_nodes(
                             w,
@@ -850,6 +852,8 @@ impl App {
                         if let Some(mut n) = w.get_mut::<ember_runtime::core::Name>(root) {
                             n.0.clone_from(&name);
                         }
+                        crate::core::placement::apply_nest(w, root, nest)
+                            .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))?;
                         Ok(root)
                     });
                     if let Some(root) = self.ui.report(r, |_| format!("Placed {path}")) {

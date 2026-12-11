@@ -57,11 +57,12 @@ impl MiddleDrag {
 /// orientation widget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrbitModifier {
-    /// Alt, or Ctrl+Alt where the window manager takes Alt+drag. Preferences
-    /// saved before this choice existed said `Alt` (the old default) and
-    /// mean this.
+    /// Alt, or Ctrl+Alt where the window manager takes Alt+drag. Written
+    /// `Alt` in preference files, as the old default was: files saved
+    /// before this choice existed mean this, and keep reading back
+    /// unchanged (no "replaced value" warning, no backup copy).
     #[default]
-    #[serde(alias = "Alt")]
+    #[serde(rename = "Alt", alias = "Auto")]
     Auto,
     /// Alt (Unity, Unreal, Maya) even where the window manager takes it.
     #[serde(rename = "AltAlways")]
@@ -1529,6 +1530,15 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<OrbitModifier>(&alt).unwrap(),
             OrbitModifier::Alt
+        );
+        // An old preferences file reads back without a "replaced" warning.
+        let (prefs, problems) = crate::gui::parse_prefs(r#"{"orbit_modifier":"Alt"}"#);
+        assert_eq!(prefs.orbit_modifier, OrbitModifier::Auto);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            crate::gui::state::Prefs::default().orbit_modifier,
+            OrbitModifier::Auto,
+            "a fresh install avoids the window manager's Alt+drag"
         );
     }
 

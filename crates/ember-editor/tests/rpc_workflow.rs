@@ -2205,6 +2205,25 @@ fn agent_searches_finds_usages_and_groups() {
             call(&mut c, "entity.get", json!({"id": inner}))["name"],
             json!("Folder")
         );
+        // The active folder receives new objects whatever is selected.
+        assert_eq!(
+            call(&mut c, "entity.active_folder", json!({}))["id"],
+            Value::Null
+        );
+        assert_eq!(
+            call(&mut c, "entity.active_folder", json!({"id": folder}))["id"],
+            json!(folder)
+        );
+        assert!(
+            c.call("entity.active_folder", json!({"id": a}))
+                .unwrap()
+                .is_err(),
+            "only folders"
+        );
+        assert_eq!(
+            call(&mut c, "entity.active_folder", json!({"id": null}))["id"],
+            Value::Null
+        );
 
         // Sound preview.
         let started = call(

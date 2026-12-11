@@ -82,6 +82,10 @@ pub enum Command {
     NewFolder,
     /// Move the selection into a new hierarchy folder.
     MoveToNewFolder,
+    /// Make the selected folder the active folder new objects go into.
+    SetActiveFolder,
+    /// Clear the active folder: new objects go to the scene root again.
+    ClearActiveFolder,
     /// Lock the selection against viewport picking, or unlock it.
     ToggleLock,
     /// Mark the selection as selection roots (a click on a part selects
@@ -297,6 +301,8 @@ impl Command {
         Command::Group,
         Command::NewFolder,
         Command::MoveToNewFolder,
+        Command::SetActiveFolder,
+        Command::ClearActiveFolder,
         Command::ToggleLock,
         Command::ToggleSelectAsGroup,
         Command::AlignX,
@@ -450,6 +456,8 @@ impl Command {
             Command::Group => "Group Selection",
             Command::NewFolder => "New Folder",
             Command::MoveToNewFolder => "Move to New Folder",
+            Command::SetActiveFolder => "Set as Active Folder",
+            Command::ClearActiveFolder => "Clear Active Folder",
             Command::ToggleLock => "Lock / Unlock Picking",
             Command::ToggleSelectAsGroup => "Select as Group",
             Command::AlignX => "Align X to Active",
@@ -566,6 +574,12 @@ impl Command {
             Command::Delete => &["remove", "destroy"],
             Command::Frame => &["focus", "zoom to selection", "look at"],
             Command::Group => &["parent", "empty", "folder"],
+            Command::SetActiveFolder | Command::ClearActiveFolder => &[
+                "current folder",
+                "active collection",
+                "new objects go into",
+                "place into folder",
+            ],
             Command::CreatePrefabVariant => &["inherit", "derived prefab", "child prefab"],
             Command::PlayToggle => &["run", "start game", "test game"],
             Command::ToolMove => &["translate", "position"],
@@ -693,6 +707,8 @@ impl Command {
             Command::Group => icons::STACK,
             Command::NewFolder => icons::FOLDER_PLUS,
             Command::MoveToNewFolder => icons::FOLDER_SIMPLE,
+            Command::SetActiveFolder => icons::FOLDER_OPEN,
+            Command::ClearActiveFolder => icons::FOLDER_SIMPLE,
             Command::ToggleLock => icons::LOCK,
             Command::ToggleSelectAsGroup => icons::SELECTION_ALL,
             Command::AlignX | Command::AlignY | Command::AlignZ => icons::ARROWS_LEFT_RIGHT,
@@ -1058,6 +1074,14 @@ impl Command {
             Command::Pause | Command::Step => playing,
             Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
             Command::NewScene | Command::ReloadFromDisk | Command::NewFolder => !playing,
+            Command::SetActiveFolder => {
+                let world = core.active_world();
+                core.selection.len() == 1
+                    && core.selection.primary().is_some_and(|f| {
+                        world.is_folder(f) && world.is_active(f) && core.active_folder() != Some(f)
+                    })
+            }
+            Command::ClearActiveFolder => core.active_folder().is_some(),
             Command::Import | Command::NewMaterial | Command::NewAnimGraph => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
             Command::Stop => playing,
@@ -1282,6 +1306,12 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::Group => group_selection(core, ui),
         Command::NewFolder => new_folder(core, ui, false),
         Command::MoveToNewFolder => new_folder(core, ui, true),
+        Command::SetActiveFolder => {
+            if let Some(f) = core.selection.primary() {
+                set_active_folder(core, ui, Some(f));
+            }
+        }
+        Command::ClearActiveFolder => set_active_folder(core, ui, None),
         Command::ToggleLock => toggle_flag(core, ui, Flag::Locked),
         Command::ToggleSelectAsGroup => toggle_flag(core, ui, Flag::SelectAsGroup),
         Command::AlignX => align_selection(core, ui, Arrange::Align(0)),
@@ -2113,6 +2143,21 @@ pub fn group_selection(core: &mut EditorCore, ui: &mut UiState) {
     }
 }
 
+/// Makes `folder` the active folder new objects go into, or clears it
+/// (Set as Active Folder, a click on a folder row, the ✕ of the
+/// hierarchy's "Adding to" bar), saying so in the status bar.
+pub fn set_active_folder(core: &mut EditorCore, ui: &mut UiState, folder: Option<EntityId>) {
+    if core.active_folder() == folder {
+        return;
+    }
+    let r = core.set_active_folder(folder);
+    let name = folder.map(|f| core.active_world().name(f).to_string());
+    ui.report(r, |_| match name {
+        Some(n) => format!("New objects now go into the folder \"{n}\""),
+        None => "New objects now go to the scene root".into(),
+    });
+}
+
 /// Creates a hierarchy folder (New Folder) or moves the selection into a
 /// new one (Move to New Folder). The folder goes where the selection is
 /// when that is a folder or the scene root, else at the root; it is
@@ -2132,8 +2177,8 @@ pub fn new_folder(core: &mut EditorCore, ui: &mut UiState, with_selection: bool)
             _ => None,
         }
     } else {
-        // Inside the selected folder, else at the root.
-        core.selection.primary().filter(|&p| world.is_folder(p))
+        // Inside the active or selected folder, else at the root.
+        core.placement_nest().parent
     };
     let r = core.create_scene_folder("", parent, &roots);
     if let Some(f) = ui.report(r, |_| String::new()) {
@@ -2471,6 +2516,26 @@ pub fn create_menu_at(
     parent: Option<EntityId>,
     at: Option<Placement>,
 ) {
+    // Where the new object goes, when that is a folder.
+    if parent.is_none()
+        && let Some(f) = core.placement_nest().parent
+    {
+        m.label(
+            egui::RichText::new(format!(
+                "{}  Into {}",
+                icons::FOLDER_OPEN,
+                core.active_world().name(f)
+            ))
+            .color(super::theme::PALETTE.accent)
+            .size(12.0),
+        )
+        .on_hover_text(if core.active_folder() == Some(f) {
+            "The active folder receives new objects (right-click it in the Hierarchy to clear)"
+        } else {
+            "The selected folder receives new objects"
+        });
+        m.separator();
+    }
     for (group, icon, items) in PRESETS {
         if group.is_empty() {
             for (name, icon) in *items {
@@ -2526,7 +2591,7 @@ fn create_menu_organise(
         && m.button(format!("{}  Folder", icons::FOLDER_PLUS))
             .clicked()
     {
-        let parent = parent.or_else(|| core.selection.primary().filter(|&p| world.is_folder(p)));
+        let parent = parent.or_else(|| core.placement_nest().parent);
         let r = core.create_scene_folder("", parent, &[]);
         if let Some(f) = ui.report(r, |_| String::new()) {
             core.selection.set(Some(f));
@@ -3115,8 +3180,13 @@ pub fn drop_asset(
         } else {
             Some(at.unwrap_or_else(|| spawn_point_snapped(core, ui.prefs.snap_translate)))
         };
-        // Dropped instances get distinct names ("Crate", "Crate (2)", ...).
-        let r = core.instantiate_prefab_named(path, onto, pos, true);
+        // Dropped instances get distinct names ("Crate", "Crate (2)", ...);
+        // into the active (or selected) folder when dropped on no entity.
+        let nest = core.placement_nest();
+        let r = match pos {
+            Some(p) if nest != Nest::ROOT => core.drop_prefab_in(path, p, nest),
+            _ => core.instantiate_prefab_named(path, onto, pos, true),
+        };
         if let Some(id) = ui.report(r, |_| format!("Instantiated {path}")) {
             core.selection.set(Some(id));
         }
@@ -3183,13 +3253,15 @@ pub fn drop_asset(
         let target = onto;
         let pos =
             at.unwrap_or_else(|| spawn_point_snapped(core, ui.prefs.snap_translate)) + Vec3::Y;
-        let name = crate::core::unique_instance_name(core.active_world(), &file_title(path));
+        let name = crate::core::unique_instance_name(core.active_world(), &display_title(path));
+        let nest = core.placement_nest();
         let r = core.edit("Add sound", move |w, _| {
             let id = match target {
                 Some(t) => t,
                 None => {
                     let id = w.spawn_named(name);
                     let _ = w.insert(id, Transform::from_translation(pos));
+                    apply_nest(w, id, nest).map_err(|e| EditorError::Invalid(e.to_string()))?;
                     id
                 }
             };
@@ -3332,6 +3404,35 @@ pub fn file_title(path: &str) -> String {
         file.to_string()
     } else {
         stem.to_string()
+    }
+}
+
+/// A display name for an object made from the file at `path` (an
+/// imported model, a sound): the file title with underscores and dashes
+/// as spaces and all-lowercase words capitalised (`crate.glb` becomes
+/// "Crate", `wooden_crate.glb` "Wooden Crate"); names the artist cased
+/// (`SM_Barrel`, `GreenTree`) stay as they are, as Unity and Godot keep
+/// file names.
+pub fn display_title(path: &str) -> String {
+    let title = file_title(path);
+    let words: Vec<String> = title
+        .split(['_', '-', ' '])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            if w.chars().any(char::is_uppercase) {
+                return w.to_string();
+            }
+            let mut c = w.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().chain(c).collect(),
+                None => String::new(),
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        title
+    } else {
+        words.join(" ")
     }
 }
 
@@ -3948,6 +4049,12 @@ mod tests {
         assert_eq!(file_stem("Ünïcode!"), "n_code");
         assert_eq!(file_title("assets/audio/Hit Sound.wav"), "Hit Sound");
         assert_eq!(file_title("x"), "x");
+        assert_eq!(display_title("models/crate.glb"), "Crate");
+        assert_eq!(display_title("models/wooden_crate.glb"), "Wooden Crate");
+        assert_eq!(display_title("audio/coin-pickup.wav"), "Coin Pickup");
+        assert_eq!(display_title("models/SM_Barrel.glb"), "SM Barrel");
+        assert_eq!(display_title("models/GreenTree.glb"), "GreenTree");
+        assert_eq!(display_title("models/__.glb"), "__");
     }
 
     #[test]

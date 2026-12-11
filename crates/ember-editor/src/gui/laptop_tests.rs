@@ -810,3 +810,79 @@ fn hierarchy_tooltips_wait_sit_beside_the_row_and_go_on_a_move() {
         h.texts_containing("ock")
     );
 }
+
+#[test]
+fn a_clicked_folder_receives_new_objects_until_cleared() {
+    let mut h = Harness::with_screen(LAPTOP);
+    let folder = h.core.create_scene_folder("Area 1", None, &[]).unwrap();
+    // A prefab to drop, as Starter Content and Assets drops do.
+    let src = h.core.create_entity("Barrel", None, None).unwrap();
+    h.core
+        .create_prefab(src, "prefabs/barrel.prefab.ron")
+        .unwrap();
+    h.core.delete_entity(src).unwrap();
+    h.idle();
+    let panel = h.panel(&Tab::Hierarchy);
+    let row = h.find_in("Area 1", panel).expect("folder row");
+    h.click(row.center());
+    h.idle();
+    assert_eq!(h.core.active_folder(), Some(folder), "a click activates");
+    assert!(
+        h.find_containing(super::hierarchy::ACTIVE_FOLDER_TAG)
+            .is_some(),
+        "the row says so"
+    );
+    let bar = h.find_containing("Adding to").expect("the hierarchy bar");
+    // Selecting something else keeps it: Create and drops go in.
+    let cam = h.find_in("Main Camera", panel).expect("camera row");
+    h.click(cam.center());
+    h.idle();
+    assert_eq!(h.core.active_folder(), Some(folder));
+    let cube = super::commands::create_preset_at(&mut h.core, &mut h.ui, "Cube", None, None)
+        .expect("created");
+    assert_eq!(h.core.active_world().parent(cube), Some(folder));
+    super::commands::drop_asset(
+        &mut h.core,
+        &mut h.ui,
+        "prefabs/barrel.prefab.ron",
+        Some(Vec3::new(3.0, 0.0, 1.0)),
+        None,
+    );
+    let barrel = h.core.selection.primary().unwrap();
+    assert_eq!(h.core.active_world().parent(barrel), Some(folder));
+    let at = h
+        .core
+        .active_world()
+        .live_global_transform(barrel)
+        .translation();
+    assert!(at.abs_diff_eq(Vec3::new(3.0, 0.0, 1.0), 1e-4), "{at}");
+    // The Create menu says where things go.
+    h.idle();
+    let plus = h.find_in(super::icons::PLUS, panel).expect("the + button");
+    h.click(plus.center());
+    h.idle();
+    assert!(
+        h.find_containing("Into Area 1").is_some(),
+        "the Create menu says where"
+    );
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    h.idle();
+    // The bar's ✕ clears it.
+    h.click(egui::pos2(panel.max.x - 16.0, bar.center().y));
+    h.idle();
+    assert_eq!(h.core.active_folder(), None, "cleared");
+    assert!(h.find_containing("Adding to").is_none());
+    let cube2 = super::commands::create_preset_at(&mut h.core, &mut h.ui, "Cube", None, None)
+        .expect("created");
+    assert_eq!(h.core.active_world().parent(cube2), None, "the root again");
+    // Right-click › Set as Active Folder.
+    let row = h.find_in("Area 1", panel).expect("folder row");
+    h.click_with(row.center(), PointerButton::Secondary);
+    h.idle();
+    let item = h
+        .find_containing("Set as Active Folder")
+        .expect("menu item");
+    h.click(item.center());
+    h.idle();
+    assert_eq!(h.core.active_folder(), Some(folder));
+}

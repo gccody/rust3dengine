@@ -415,7 +415,7 @@ impl Default for Prefs {
             orbit_selection: true,
             direct_pick: false,
             middle_drag: super::view_tools::MiddleDrag::Pan,
-            orbit_modifier: super::view_tools::OrbitModifier::Alt,
+            orbit_modifier: super::view_tools::OrbitModifier::Auto,
             recent_projects: Vec::new(),
             export_target: None,
             export_players: BTreeMap::new(),

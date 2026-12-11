@@ -209,6 +209,10 @@ pub struct EditorCore {
     pub settings: SceneSettings,
     /// Selected entities (the last one is the primary/active entity).
     pub selection: Selection,
+    /// The hierarchy folder new objects go into (Blender's active
+    /// collection), with the document it belongs to (see
+    /// [`EditorCore::active_folder`]).
+    active_folder: Option<(String, EntityId)>,
     /// Undo/redo history.
     pub history: History,
     /// Unsaved changes?
@@ -358,6 +362,7 @@ impl EditorCore {
             world: World::new(),
             settings: SceneSettings::default(),
             selection: Selection::new(),
+            active_folder: None,
             history: History::new(256),
             dirty: false,
             play: None,
@@ -487,6 +492,7 @@ impl EditorCore {
         self.scene_header = scene.header.clone();
         self.scene_path = path.clone();
         self.selection.clear();
+        self.active_folder = None;
         self.history.clear();
         self.pending = None;
         self.dirty = false;
@@ -506,6 +512,7 @@ impl EditorCore {
         self.scene_header.clear();
         self.scene_path = path;
         self.selection.clear();
+        self.active_folder = None;
         self.history.clear();
         // Never saved: dirty until it is, whatever is undone.
         self.history.mark_unsaved();

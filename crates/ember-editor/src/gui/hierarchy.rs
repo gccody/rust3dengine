@@ -395,6 +395,63 @@ pub fn finish_rename(
 }
 
 /// Draws the hierarchy panel.
+/// The tag drawn after the active folder's name.
+pub const ACTIVE_FOLDER_TAG: &str = "adding here";
+
+/// The bar under the hierarchy's search line while a folder is active:
+/// where new objects go, the folder's name (a click selects and reveals
+/// it) and a ✕ that sends new objects back to the scene root.
+fn active_folder_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let Some(folder) = core.active_folder().filter(|_| !core.is_playing()) else {
+        return;
+    };
+    let name = core.active_world().name(folder).to_string();
+    egui::Frame::new()
+        .fill(PALETTE.accent_bg.gamma_multiply(0.5))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(u, |u| {
+            u.horizontal(|u| {
+                u.label(
+                    RichText::new(format!("{}  Adding to", icons::FOLDER_OPEN))
+                        .color(PALETTE.accent)
+                        .size(12.0),
+                );
+                let room = (u.available_width() - 26.0).max(20.0);
+                let picked = u
+                    .allocate_ui(egui::vec2(room, u.spacing().interact_size.y), |u| {
+                        u.add(
+                            egui::Label::new(RichText::new(&name).strong().size(12.0))
+                                .truncate()
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_text(
+                            "New objects go into this folder (click to select it). Click another folder to change it",
+                        )
+                        .clicked()
+                    })
+                    .inner;
+                if picked {
+                    core.selection.set(Some(folder));
+                    reveal(core.active_world(), ui, folder);
+                }
+                let clear = u
+                    .with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                        widgets::icon_button(
+                            u,
+                            icons::X,
+                            "Clear Active Folder: new objects go to the scene root",
+                        )
+                    })
+                    .inner
+                    .clicked();
+                if clear {
+                    commands::set_active_folder(core, ui, None);
+                }
+            });
+        });
+}
+
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // Header: search + create.
     u.horizontal(|u| {
@@ -421,6 +478,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 );
             });
     }
+    active_folder_bar(u, core, ui);
     u.add_space(2.0);
 
     let rows = flatten(core.active_world(), ui);
@@ -637,6 +695,14 @@ fn draw_row(
     } else if hovered && dragging.is_none() {
         painter.rect_filled(rect, CornerRadius::same(3), PALETTE.bg_hover);
     }
+    let active_folder = core.active_folder() == Some(id);
+    if active_folder && !selected {
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(3),
+            PALETTE.accent_bg.gamma_multiply(0.35),
+        );
+    }
 
     let x0 = rect.min.x + 4.0 + row.depth as f32 * INDENT;
     // Expand caret.
@@ -697,7 +763,11 @@ fn draw_row(
             } else {
                 icons::FOLDER
             },
-            FOLDER_COLOR,
+            if active_folder {
+                PALETTE.accent
+            } else {
+                FOLDER_COLOR
+            },
         ),
         None => (entity_icon(world, id), icon_color(world, id)),
     };
@@ -793,6 +863,15 @@ fn draw_row(
                 Pos2::new(extra_x, rect.center().y),
                 Align2::LEFT_CENTER,
                 "runtime",
+                FontId::proportional(10.5),
+                PALETTE.accent,
+            );
+        }
+        if active_folder {
+            painter.text(
+                Pos2::new(extra_x, rect.center().y),
+                Align2::LEFT_CENTER,
+                ACTIVE_FOLDER_TAG,
                 FontId::proportional(10.5),
                 PALETTE.accent,
             );
@@ -911,6 +990,12 @@ fn draw_row(
         } else {
             core.selection.set(Some(id));
             ui.hierarchy.anchor = Some(id);
+            // A click on a folder makes it the active folder (Blender's
+            // active collection): new objects go into it from now on.
+            let world = core.active_world();
+            if world.is_folder(id) && world.is_active(id) && !core.is_playing() {
+                commands::set_active_folder(core, ui, Some(id));
+            }
         }
     }
     if resp.double_clicked() && !caret_clicked && !eye_clicked {
@@ -1185,6 +1270,32 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
         let r = core.move_entities(&sel_roots, None, None);
         ui.report(r, |_| String::new());
         m.close();
+    }
+    // A folder: where new objects go (Blender's active collection).
+    if core.active_world().is_folder(id) && !many {
+        let (cmd, label, tip) = if core.active_folder() == Some(id) {
+            (
+                Command::ClearActiveFolder,
+                format!("{}  Clear Active Folder", icons::FOLDER_SIMPLE),
+                "New objects go to the scene root again",
+            )
+        } else {
+            (
+                Command::SetActiveFolder,
+                format!("{}  Set as Active Folder", icons::FOLDER_OPEN),
+                "New objects (Create, the Place bar, prefabs and models dropped into the scene) go into this folder until another is set",
+            )
+        };
+        let hidden = !core.active_world().is_active(id);
+        if m.add_enabled(!playing && !hidden, cmd.button(&ctx, label))
+            .on_hover_text(tip)
+            .on_disabled_hover_text("A hidden folder cannot receive new objects: show it first")
+            .clicked()
+        {
+            let target = (cmd == Command::SetActiveFolder).then_some(id);
+            commands::set_active_folder(core, ui, target);
+            m.close();
+        }
     }
     m.separator();
     {

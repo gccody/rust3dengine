@@ -10,7 +10,7 @@ Shortcuts** changes them.
 
 | Panel | What it is for |
 |-------|----------------|
-| **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another (hold the drag near the top or bottom edge to scroll). **Create → Folder** and **Entity → Move to New Folder** organise objects in folders that never move them; the lock icon on a row (shown on hover) stops the scene view picking that object and everything under it, handy for floors and walls you build around. Imported models and prefab instances start collapsed. |
+| **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another (hold the drag near the top or bottom edge to scroll). **Create → Folder** and **Entity → Move to New Folder** organise objects in folders that never move them, and a click on a folder makes it the active folder new objects go into (see *The active folder* below); the lock icon on a row (shown on hover) stops the scene view picking that object and everything under it, handy for floors and walls you build around. Imported models and prefab instances start collapsed. |
 | **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag or Alt+left-drag orbits, the wheel zooms, **F** frames the selection. Where the window manager moves windows on Alt+drag (Xfce, Cinnamon, MATE, KDE Plasma 5, Openbox…) the editor notices and orbits with **Ctrl+Alt**+left-drag instead (the status bar names the binding in use; **File → Preferences → Orbit modifier** picks one yourself, and Alt+middle-drag always orbits). Without a middle button, drag the orientation widget in the top-right corner to orbit, and the hand and magnifier under it to pan and zoom. A click on part of an imported model, a prefab instance, a blockout piece or a **Ctrl+G** group selects the whole first; click again to select the part (the status bar says so; **File → Preferences → Click selects: Object** selects the part at once, as in Godot). Parts of plain parents and of hierarchy folders are picked directly, and locked objects (the lock icon on a hierarchy row) are never picked. The hierarchy scrolls to what you pick. |
 | **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. Click a number to type a new value. The link icon in front of **Scale** keeps the proportions (changing one axis scales all three; holding **Ctrl** does the same once). A card you fold stays folded on every object of that kind; rarely used options sit under **Advanced**. |
 | **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. |
@@ -54,11 +54,22 @@ off. Pieces face away from
 you, so stairs and ramps climb away from the camera; **.** (period) turns the
 next ones a quarter turn, and turning off **Face camera** on the strip makes
 them arrive world-aligned. A new piece goes to the end of the scene (or into
-the selected hierarchy folder, where the next pieces you stamp follow it)
-with a numbered name (`Wall (2)`), selected, and the Hierarchy scrolls to it;
+the active folder, below) with a numbered name (`Wall (2)`), selected, and the Hierarchy scrolls to it;
 **F2** names it at once (in the maximized Scene view, right in the floating
 inspector). The Hierarchy's right-click **Create child** menu creates under
 an object.
+
+**The active folder.** Click a hierarchy folder and it becomes the *active
+folder* (Blender's active collection): everything new (the Create menus,
+the Place strip, prefabs, models, sounds and Starter Content dropped into
+the scene view, new folders) goes into it, whatever you select afterwards,
+until you click another folder. The folder's row is tinted and says *adding
+here*, a bar under the Hierarchy's search line says **Adding to
+…**, and the Create menu starts with **Into …**. The bar's ✕, or
+right-click → **Clear Active Folder**, sends new objects back to the scene
+root (**Set as Active Folder** is there too, and in the command palette).
+Build a level one area at a time: make an "Area 1" folder,
+click it, and fill it.
 
 Ramps and stairs are set by their **Height** (the rise) and **Length** (the
 run), with the pivot on the low edge, so a 1 m ramp placed on a 1 m platform's
