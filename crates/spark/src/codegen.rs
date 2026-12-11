@@ -101,6 +101,7 @@ pub(crate) fn generate<C>(
                 GlobalInit::Const(v) => v.clone(),
                 _ => g.ty.default_value(),
             };
+            let first = exports.len();
             flatten_export(
                 &g.name,
                 &g.ty,
@@ -110,6 +111,11 @@ pub(crate) fn generate<C>(
                 &mut exports,
                 &mut export_slots,
             );
+            // Only a direct `export var x: prefab` names an asset type
+            // (struct fields are resolved to plain `str`).
+            if let (Some(kind), [only]) = (&g.asset, &mut exports[first..]) {
+                only.asset = Some(kind.clone());
+            }
         }
         global_inits.push(init);
         globals.push(GlobalInfo {
@@ -292,6 +298,7 @@ fn flatten_export(
         name: name.to_string(),
         ty: ty.clone(),
         default: default.clone(),
+        asset: None,
     });
     slots.push(ExportSlot {
         global,

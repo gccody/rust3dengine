@@ -453,11 +453,31 @@ let GRAVITY = 9.81               // immutable
   by zero) are left to fail at run time.
 * `export var` declares an editor-visible variable. Exported variables must
   be `var` (not `let`), must have one of the types `bool`, `int`, `float`,
-  `str`, `vec2`, `vec3`, `quat`, `entity` — or be a struct whose fields
-  (recursively) have these types, which is exported field by field as
-  `name.field` (`stats.hp`, `stats.pos`) — and their initializer (if any)
-  must be a constant expression — the editor shows the default before the
-  script runs.
+  `str`, `vec2`, `vec3`, `quat`, `entity`, a script type, an enum whose
+  variants carry no values (`enum Mode { Idle, Patrol }`; editors offer the
+  variants as a choice and store the chosen variant by name) — or be a
+  struct whose fields (recursively) have these types, which is exported
+  field by field as `name.field` (`stats.hp`, `stats.pos`) — and their
+  initializer (if any) must be a constant expression — the editor shows the
+  default before the script runs. Without an initializer an enum export
+  starts at its first variant.
+* **Asset types.** A host may declare asset type names (Ember: `prefab`,
+  `scene`, `material`, `sound`, `texture`, `model`). They can be written
+  wherever a type goes and mean `str` — a project path — so their values
+  mix freely with strings (`world.instantiate(enemy, pos)`). Their purpose
+  is the export: `export var enemy: prefab = "prefabs/grunt.prefab.ron"`
+  tells the editor to offer a file picker of that kind instead of a text
+  box. A constant default naming a file of another kind is a warning. A
+  struct, enum or imported script of the same name takes precedence over
+  an asset type; inside an exported struct a field of an asset type is a
+  plain `str`.
+
+  ```spark
+  enum Mode { Idle, Patrol, Chase }
+  export var mode = Mode.Patrol                        // a dropdown
+  export var enemy: prefab = "prefabs/grunt.prefab.ron" // a prefab picker
+  export var hit: sound                                // "" until chosen
+  ```
 
 ### 5.1.1 Constants
 

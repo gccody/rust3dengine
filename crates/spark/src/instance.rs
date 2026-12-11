@@ -724,7 +724,9 @@ impl<C> Instance<C> {
     }
 
     /// Sets an exported variable (for fields of exported structs:
-    /// `"stats.hp"`). `int` values are accepted for `float` exports.
+    /// `"stats.hp"`). `int` values are accepted for `float` exports, and a
+    /// `str` naming a variant for enum exports (see
+    /// [`Value::coerce_export`]).
     ///
     /// # Errors
     /// Fails if there is no such export or the type does not match.
@@ -734,7 +736,7 @@ impl<C> Instance<C> {
         };
         let info = &self.module.exports[pos];
         let found = value.kind_name();
-        let Some(value) = value.coerce_to(&info.ty) else {
+        let Some(value) = value.coerce_export(&info.ty) else {
             return Err(ExportError::TypeMismatch {
                 name: info.name.clone(),
                 expected: info.ty.clone(),

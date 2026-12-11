@@ -921,6 +921,30 @@ impl Value {
         }
     }
 
+    /// [`Value::coerce_to`] for exported variables: also turns a `str`
+    /// naming a variant into that variant of a payload-free enum, the form
+    /// editors and scene files store enum exports in (names survive
+    /// reordering the declaration).
+    #[must_use]
+    pub fn coerce_export(self, ty: &Type) -> Option<Value> {
+        match (self, ty) {
+            (Value::Str(name), Type::Enum(e)) if e.is_fieldless() => {
+                Value::new_enum(e, e.variant_index(&name)?, &[])
+            }
+            (v, ty) => v.coerce_to(ty),
+        }
+    }
+
+    /// The name a payload-free enum value is stored under ([`Value::coerce_export`]
+    /// reads it back); `None` for other values.
+    #[must_use]
+    pub fn export_variant_name(&self) -> Option<&str> {
+        match self {
+            Value::Enum(e) if e.payload().is_empty() => Some(e.variant()),
+            _ => None,
+        }
+    }
+
     /// Appends the [`Display`](fmt::Display) form of the value to `out`,
     /// stopping as soon as `out` would exceed `limit` bytes. Returns `false`
     /// if the limit was hit (`out` then holds a truncated prefix). This

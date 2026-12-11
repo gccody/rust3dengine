@@ -272,6 +272,8 @@ pub fn registry() -> (HostRegistry<World>, StandardHooks) {
             _ => Value::Unit,
         })
     });
+    r.asset_type("prefab", &[".prefab.ron"]).unwrap();
+    r.asset_type("sound", &[".wav", ".ogg"]).unwrap();
     let hooks = r.register_standard_hooks().unwrap();
     (r, hooks)
 }

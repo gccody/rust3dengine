@@ -742,6 +742,20 @@ impl<'r, C> Checker<'r, C> {
     // Type resolution
     // ------------------------------------------------------------------
 
+    /// The host asset type `t` names (`prefab`), if it resolves to one
+    /// (a script type, struct or enum of the same name wins, as in
+    /// [`Self::resolve_type`]).
+    pub(super) fn asset_type_of(&self, t: &TypeExpr) -> Option<String> {
+        let TypeExprKind::Named(name) = &t.kind else {
+            return None;
+        };
+        let shadowed = Type::from_name(name).is_some()
+            || self.unit().types.contains_key(name)
+            || self.pending_types.contains_key(name)
+            || self.script_named(name).is_some();
+        (!shadowed && self.reg.asset_type_extensions(name).is_some()).then(|| name.clone())
+    }
+
     pub(super) fn resolve_type(&mut self, t: &TypeExpr) -> Option<Type> {
         match &t.kind {
             TypeExprKind::Named(name) => {
@@ -760,6 +774,10 @@ impl<'r, C> Checker<'r, C> {
                 }
                 if let Some(st) = self.script_named(name) {
                     return Some(Type::Script(st));
+                }
+                // Host asset types (`prefab`, `sound`) are paths: `str`.
+                if self.reg.asset_type_extensions(name).is_some() {
+                    return Some(Type::Str);
                 }
                 self.unknown_type(name, None, t.span);
                 None
@@ -840,6 +858,7 @@ impl<'r, C> Checker<'r, C> {
                     .collect();
                 c.extend(self.unit().types.keys().cloned());
                 c.extend(self.pending_types.keys().cloned());
+                c.extend(self.reg.asset_types().map(|(n, _)| n.to_string()));
                 (format!("unknown type `{name}`"), c)
             }
         };

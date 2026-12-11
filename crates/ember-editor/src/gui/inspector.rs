@@ -2459,16 +2459,43 @@ fn collider_ui(u: &mut Ui, id: EntityId, col: &mut Collider, layer_names: &[Stri
 }
 
 /// A script value's inspector row (an exported field or a connection
-/// argument). Returns whether it changed.
+/// argument). `asset` is the field's asset type (`export var enemy:
+/// prefab`): a file picker limited to that kind replaces the text box.
+/// Payload-free enums are a dropdown of their variants. Returns whether
+/// the value changed.
 pub(super) fn value_edit(
     u: &mut Ui,
     id: EntityId,
     name: &str,
     ty: &Type,
+    asset: Option<&str>,
     value: &mut Value,
     ctx: &mut FieldCtx<'_>,
 ) -> bool {
     let label = reflect::pretty(name);
+    if let (Some(kind), Type::Str, Value::Str(s)) = (asset, ty, &*value) {
+        let exts = ember_runtime::bindings::asset_type_extensions(kind).unwrap_or(&[""]);
+        let mut path = (!s.is_empty()).then(|| s.to_string());
+        let changed = row(u, &label, |u| {
+            reflect::asset_field(u, ("afield", id.0, name), &mut path, exts, ctx)
+        });
+        if changed {
+            *value = Value::str(&path.unwrap_or_default());
+        }
+        return changed;
+    }
+    if let (Type::Enum(en), Value::Enum(cur)) = (ty, &*value)
+        && en.is_fieldless()
+    {
+        let names: Vec<&str> = en.variants().iter().map(|v| v.name()).collect();
+        let mut idx = cur.tag() as usize;
+        let changed = widgets::combo_row(u, &label, ("enum", id.0, name), &mut idx, &names);
+        if changed && let Some(v) = Value::new_enum(en, idx, &[]) {
+            *value = v;
+            return true;
+        }
+        return false;
+    }
     match (ty, value) {
         (Type::Bool, Value::Bool(b)) => widgets::bool_row(u, &label, b),
         (Type::Int, Value::Int(i)) => row(u, &label, |u| u.add(egui::DragValue::new(i)).changed()),

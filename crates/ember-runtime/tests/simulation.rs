@@ -207,6 +207,60 @@ fn field_overrides_apply_before_start() {
 }
 
 #[test]
+fn enum_and_asset_fields_apply_from_the_scene() {
+    let src = "enum Mode { Idle, Patrol, Chase }\n\
+               export var mode = Mode.Idle\n\
+               export var stale = Mode.Patrol\n\
+               export var enemy: prefab = \"prefabs/a.prefab.ron\"\n\
+               export var chasing = false\n\
+               export var spawned = \"\"\n\
+               fn on_start() {\n\
+                   chasing = mode == Mode.Chase\n\
+                   spawned = enemy\n\
+               }";
+    let mut id = EntityId::INVALID;
+    let scene = scene_with(|w| {
+        id = w.spawn();
+        let mut s = Script::new("a.spk");
+        s.fields
+            .insert("mode".into(), FieldValue::Str("Chase".into()));
+        s.fields
+            .insert("stale".into(), FieldValue::Str("Sleep".into()));
+        s.fields.insert(
+            "enemy".into(),
+            FieldValue::Str("prefabs/b.prefab.ron".into()),
+        );
+        w.insert(id, s).unwrap();
+    });
+    let mut s = sim(&scene, &[("a.spk", src)]);
+    s.start();
+    assert_eq!(export(&s, id, "chasing"), Value::Bool(true));
+    assert_eq!(
+        export(&s, id, "spawned"),
+        Value::str("prefabs/b.prefab.ron")
+    );
+    // A variant the enum no longer has keeps the default and warns.
+    assert_eq!(
+        export(&s, id, "stale").export_variant_name(),
+        Some("Patrol")
+    );
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    assert!(
+        s.state
+            .log
+            .entries()
+            .any(|e| e.level == LogLevel::Warn && e.message.contains("stale")),
+        "{:?}",
+        messages(&s)
+    );
+    // Live values convert back to the stored form.
+    assert_eq!(
+        ember_runtime::bindings::value_to_field(&export(&s, id, "mode")),
+        Some(FieldValue::Str("Chase".into()))
+    );
+}
+
+#[test]
 fn destroy_runs_on_destroy_and_removes_children() {
     let src = r#"
         var t = 0

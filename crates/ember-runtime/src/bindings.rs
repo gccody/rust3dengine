@@ -231,7 +231,8 @@ fn field_to_value(f: &FieldValue) -> Value {
 }
 
 /// Converts a script value to a storable field value (arrays and unit are
-/// not storable).
+/// not storable; payload-free enum values are stored as their variant's
+/// name, which [`spark::Value::coerce_export`] reads back).
 pub fn value_to_field(v: &Value) -> Option<FieldValue> {
     Some(match v {
         Value::Bool(b) => FieldValue::Bool(*b),
@@ -242,7 +243,9 @@ pub fn value_to_field(v: &Value) -> Option<FieldValue> {
         Value::Vec3(v) => FieldValue::Vec3(*v),
         Value::Quat(q) => FieldValue::Quat(q.get()),
         Value::Entity(e) => FieldValue::Entity(EntityId(*e)),
-        Value::Unit | Value::Array(_) | Value::Map(_) | Value::Struct(_) | Value::Enum(_) => {
+        // Payload-free enum exports are stored by variant name.
+        Value::Enum(_) => FieldValue::Str(v.export_variant_name()?.to_string()),
+        Value::Unit | Value::Array(_) | Value::Map(_) | Value::Struct(_) => {
             return None;
         }
     })
@@ -372,6 +375,29 @@ macro_rules! reg {
     };
 }
 
+/// The asset types scripts can declare exported paths with
+/// (`export var enemy: prefab = "prefabs/grunt.prefab.ron"`) and the file
+/// extensions each accepts. In scripts they are `str`; the editor shows
+/// such a field as a file picker limited to these files, with drag and
+/// drop from Assets and a warning when the file is gone.
+pub const ASSET_TYPES: &[(&str, &[&str])] = &[
+    ("prefab", &[".prefab.ron"]),
+    ("scene", &[".scene.ron"]),
+    ("material", &[ember_core::lookdev::MATERIAL_EXTENSION]),
+    ("sound", &[".wav", ".ogg", ".mp3", ".flac"]),
+    ("texture", &[".png", ".jpg", ".jpeg"]),
+    ("model", &[".glb", ".gltf"]),
+];
+
+/// The file extensions of asset type `name` (see [`ASSET_TYPES`]).
+#[must_use]
+pub fn asset_type_extensions(name: &str) -> Option<&'static [&'static str]> {
+    ASSET_TYPES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, exts)| *exts)
+}
+
 /// Builds the registry with the full engine API and the standard hooks.
 ///
 /// # Errors
@@ -380,6 +406,9 @@ macro_rules! reg {
 pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), String> {
     let mut r: HostRegistry<GameState> = HostRegistry::new();
     let hooks = reg!(r.register_standard_hooks());
+    for (name, exts) in ASSET_TYPES {
+        reg!(r.asset_type(name, exts));
+    }
     register_entity(&mut r)?;
     register_world(&mut r)?;
     register_input(&mut r)?;

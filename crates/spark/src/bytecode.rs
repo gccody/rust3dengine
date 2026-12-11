@@ -1053,6 +1053,11 @@ pub struct ExportInfo {
     pub ty: Type,
     /// The value of the (constant) initializer, or the type default.
     pub default: Value,
+    /// The host asset type the variable was declared with
+    /// (`export var enemy: prefab` gives `Some("prefab")`; see
+    /// [`HostRegistry::asset_type`](crate::HostRegistry::asset_type)). The
+    /// value is a `str` path; editors offer files of that kind.
+    pub asset: Option<String>,
 }
 
 /// A compiled script, ready to be instantiated any number of times.

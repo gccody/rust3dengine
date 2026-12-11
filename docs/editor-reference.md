@@ -165,7 +165,13 @@ only logging it (it also stops right after a `target.send(...)` whose
 target is not set, which would otherwise only warn); errors in the console
 link to their line. An entity field (`export var target: entity`) that the
 script uses but that has no entity assigned shows a yellow "not set" note in
-the inspector. While the game runs, the inspector shows each script's
+the inspector. An enum field (`export var mode = Mode.Patrol`) is a dropdown
+of its variants, and an asset field (`export var enemy: prefab`, also
+`scene`, `material`, `sound`, `texture`, `model`) a file picker offering
+only that kind of file, which also takes files dragged from Assets; a saved
+choice that no longer exists (a deleted prefab, a renamed variant) is
+flagged in yellow (`script.exports` lists the fields with their choices
+over RPC). While the game runs, the inspector shows each script's
 fields live (editable) and, under **Variables**, every other variable of
 the script (`pub var`, private `var`s and `let`s) live and read-only, so
 watching `health` or `state` change needs no breakpoint (`script.variables`

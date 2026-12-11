@@ -57,6 +57,41 @@ fn on_update(dt: float) {
 }
 ```
 
+The inspector picks the right control from the type: a checkbox, number,
+vector or entity picker, and two kinds that need a declaration:
+
+* **Choices.** An enum whose variants carry no values is a dropdown of its
+  variants. The scene stores the variant's name, so reordering or adding
+  variants keeps every entity's choice; a variant renamed away is flagged
+  under the field (the default runs until you pick another).
+* **Asset references.** The asset types `prefab`, `scene`, `material`,
+  `sound`, `texture` and `model` are paths (`str`) in code, but an
+  exported one is a file picker offering only that kind of file, with
+  search, Enter to pick, drag and drop from **Assets**, and a warning when
+  the file has been moved or deleted. A default of the wrong kind
+  (`export var enemy: prefab = "art/grunt.png"`) is a compile warning.
+
+```spark
+enum Mode { Idle, Patrol, Chase }
+export var mode = Mode.Patrol                         // dropdown
+export var enemy: prefab = "prefabs/grunt.prefab.ron"  // prefab picker
+export var alarm: sound                               // "" until chosen
+
+fn on_start() {
+    if mode == Mode.Chase and alarm != "" { audio.play(alarm) }
+    world.instantiate(enemy, self.position)           // a prefab path is a str
+}
+```
+
+| Asset type | Files offered |
+|------------|---------------|
+| `prefab` | `.prefab.ron` |
+| `scene` | `.scene.ron` |
+| `material` | `.material.ron` |
+| `sound` | `.wav`, `.ogg`, `.mp3`, `.flac` |
+| `texture` | `.png`, `.jpg`, `.jpeg` |
+| `model` | `.glb`, `.gltf` |
+
 `self` is the entity the script runs on.
 
 Entities that are not active in the hierarchy (see `active` below) get no

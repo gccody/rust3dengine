@@ -139,7 +139,11 @@ pub fn highlight(
             TokenKind::SelfKw => syntax::SELF_KW,
             TokenKind::True | TokenKind::False => syntax::NUMBER,
             TokenKind::Ident(name) => {
-                if TYPE_NAMES.contains(&name.as_str()) {
+                // Asset types (`prefab`, `sound`) are ordinary words
+                // elsewhere: a type only after `:` or `->`.
+                let asset_type = matches!(prev_kind, Some(TokenKind::Colon | TokenKind::Arrow))
+                    && ember_runtime::bindings::asset_type_extensions(name).is_some();
+                if TYPE_NAMES.contains(&name.as_str()) || asset_type {
                     syntax::TYPE
                 } else if matches!(prev_kind, Some(TokenKind::Fn)) && is_hook(name) {
                     syntax::HOOK
@@ -2499,6 +2503,16 @@ mod tests {
         assert_eq!(colors(&job, src, "\"hi\""), syntax::STRING);
         assert_eq!(colors(&job, src, "2.0"), syntax::NUMBER);
         assert_eq!(colors(&job, src, "self"), syntax::SELF_KW);
+    }
+
+    #[test]
+    fn asset_types_are_types_only_in_type_position() {
+        let src =
+            "export var enemy: prefab = \"a\"\nvar scene = 1\nfn f() -> sound { return \"\" }\n";
+        let job = highlight(src, FontId::monospace(13.0), &[], None);
+        assert_eq!(colors(&job, src, "prefab"), syntax::TYPE);
+        assert_eq!(colors(&job, src, "sound"), syntax::TYPE);
+        assert_eq!(colors(&job, src, "scene"), syntax::TEXT, "a variable");
     }
 
     #[test]

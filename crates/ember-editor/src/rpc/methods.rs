@@ -403,6 +403,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Live exported field values of an entity's scripts (play mode) or their overrides; with `index`, of the script at that position of its list only (a name two scripts export is reported from the first otherwise).",
     },
     MethodDoc {
+        name: "script.exports",
+        params: "path: string",
+        doc: "The exported variables a script declares, compiled from disk: [{name, type, default, asset?, extensions?, variants?}] in declaration order. `asset` is the asset type of a path field (`export var enemy: prefab`) with the file `extensions` it accepts; `variants` lists an enum field's choices (set them by name).",
+    },
+    MethodDoc {
         name: "script.variables",
         params: "id: int, index?: int (0)",
         doc: "Every top-level variable of the running script at `index` of an entity's list (play mode): [{name, type, value, exported, public, mutable}] in declaration order, private `var`s and `let`s included (what the inspector shows live).",
@@ -1058,6 +1063,24 @@ pub(super) fn script_value_json(v: &spark::Value) -> Value {
     }
 }
 
+/// One `script.exports` entry: name, type and default, plus the asset type
+/// and its extensions for path fields and the variants of enum fields.
+fn export_json(e: &spark::ExportInfo) -> Value {
+    let mut v = json!({
+        "name": e.name,
+        "type": e.ty.to_string(),
+        "default": script_value_json(&e.default),
+    });
+    if let Some(kind) = &e.asset {
+        v["asset"] = json!(kind);
+        v["extensions"] = json!(ember_runtime::bindings::asset_type_extensions(kind));
+    }
+    if let spark::Type::Enum(en) = &e.ty {
+        v["variants"] = json!(en.variants().iter().map(|x| x.name()).collect::<Vec<_>>());
+    }
+    v
+}
+
 /// Converts JSON (in the shapes [`script_value_json`] produces) to a script
 /// value of the same type as `like`. `None` if the shapes do not match.
 pub(super) fn json_script_value(v: &Value, like: &spark::Value) -> Option<spark::Value> {
@@ -1089,6 +1112,12 @@ pub(super) fn json_script_value(v: &Value, like: &spark::Value) -> Option<spark:
             V::from(glam::Quat::from_xyzw(f[0], f[1], f[2], f[3]))
         }
         V::Entity(_) => V::Entity(v.get("entity").unwrap_or(v).as_u64()?),
+        // A payload-free enum takes its variant's name (`"Chase"` or
+        // `{"variant": "Chase"}`).
+        V::Enum(e) if e.payload().is_empty() => {
+            let name = v.get("variant").unwrap_or(v).as_str()?;
+            V::str(name).coerce_export(&spark::Type::Enum(e.ty().clone()))?
+        }
         V::Unit | V::Array(_) | V::Map(_) | V::Struct(_) | V::Enum(_) => return None,
     })
 }
@@ -1730,6 +1759,12 @@ pub fn dispatch(
                 }
             };
             Ok(Value::Object(fields))
+        }
+        "script.exports" => {
+            let path = ember_runtime::core::assets::normalize_path(req_str(p, "path")?)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            let list: Vec<Value> = core.script_exports(&path).iter().map(export_json).collect();
+            Ok(Value::Array(list))
         }
         "script.variables" => {
             let id = req_id(p, "id")?;
@@ -3917,6 +3952,69 @@ mod tests {
         assert!(stats["scripts/wheel.spk"]["instructions"].as_u64().unwrap() > 0);
         let stats = rpc(&mut core, "script.stats", json!({})).unwrap();
         assert_eq!(stats, json!({}), "reset");
+    }
+
+    #[test]
+    fn script_exports_describe_enum_and_asset_fields_and_set_them_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        rpc(
+            &mut core,
+            "script.write",
+            json!({"path": "scripts/guard.spk", "source": "enum Mode { Idle, Patrol, Chase }\nexport var mode = Mode.Patrol\nexport var hit: sound\nexport var speed = 2.0\nfn on_start() {\n}\n"}),
+        )
+        .unwrap();
+        let ex = rpc(
+            &mut core,
+            "script.exports",
+            json!({"path": "scripts/guard.spk"}),
+        )
+        .unwrap();
+        assert_eq!(ex[0]["name"], "mode");
+        assert_eq!(ex[0]["type"], "Mode");
+        assert_eq!(ex[0]["variants"], json!(["Idle", "Patrol", "Chase"]));
+        assert_eq!(ex[0]["default"]["variant"], "Patrol");
+        assert_eq!(ex[1]["asset"], "sound");
+        assert_eq!(ex[1]["type"], "str");
+        assert_eq!(
+            ex[1]["extensions"],
+            json!([".wav", ".ogg", ".mp3", ".flac"])
+        );
+        assert!(ex[2].get("asset").is_none() && ex[2].get("variants").is_none());
+        assert!(rpc(&mut core, "script.exports", json!({"path": "../x.spk"})).is_err());
+
+        let cube = core.world.find_by_name("Cube").unwrap();
+        rpc(
+            &mut core,
+            "component.set",
+            json!({"id": cube.0, "component": "script", "value": {"path": "scripts/guard.spk", "fields": {"mode": {"Str": "Chase"}}}}),
+        )
+        .unwrap();
+        rpc(&mut core, "play.start", json!({})).unwrap();
+        let fields = rpc(&mut core, "script.fields", json!({"id": cube.0})).unwrap();
+        assert_eq!(fields["mode"]["variant"], "Chase", "the scene's override");
+        rpc(
+            &mut core,
+            "script.set_field",
+            json!({"id": cube.0, "name": "mode", "value": "Idle"}),
+        )
+        .unwrap();
+        let fields = rpc(&mut core, "script.fields", json!({"id": cube.0})).unwrap();
+        assert_eq!(fields["mode"]["variant"], "Idle");
+        assert!(
+            rpc(
+                &mut core,
+                "script.set_field",
+                json!({"id": cube.0, "name": "mode", "value": "Sleep"}),
+            )
+            .is_err(),
+            "not a variant"
+        );
     }
 
     /// A capture host that renders a flat image and keeps the default (lit-only) debug view

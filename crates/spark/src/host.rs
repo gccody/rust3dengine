@@ -23,7 +23,7 @@ use crate::builtins;
 use crate::lexer::TokenKind;
 use crate::types::Type;
 use crate::value::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::rc::Rc;
 
@@ -277,6 +277,10 @@ pub struct HostRegistry<C> {
     hook_map: HashMap<String, u32>,
     message_hook: Option<String>,
     script_host: Option<ScriptHostFn<C>>,
+    /// Asset types (`prefab`, `sound`, ...): names that mean `str` in
+    /// scripts and tell editors which files an `export var` refers to,
+    /// with the file extensions they accept.
+    asset_types: BTreeMap<String, Vec<String>>,
 }
 
 impl<C> Default for HostRegistry<C> {
@@ -356,6 +360,7 @@ impl<C> HostRegistry<C> {
             hook_map: HashMap::new(),
             message_hook: None,
             script_host: None,
+            asset_types: BTreeMap::new(),
         }
     }
 
@@ -753,6 +758,49 @@ impl<C> HostRegistry<C> {
         self.script_host = Some(Rc::new(f));
     }
 
+    /// Declares an asset type: `name` becomes a type that scripts can write
+    /// wherever a type goes (`export var enemy: prefab = "prefabs/grunt.prefab.ron"`).
+    /// Its values are `str` (project-relative paths) and mix freely with
+    /// `str`; the difference is for tools: an exported variable of an
+    /// asset type reports the type in [`ExportInfo::asset`](crate::ExportInfo::asset),
+    /// so an editor offers a file picker limited to `extensions` instead of
+    /// a text box, and the checker warns when a constant default names a
+    /// file of another kind. Extensions are matched case-insensitively at
+    /// the end of the path (`".prefab.ron"`); an empty list accepts any
+    /// file. A script type, struct or enum of the same name wins over it.
+    ///
+    /// # Errors
+    /// Fails if the name is invalid, a built-in type name, or already an
+    /// asset type.
+    pub fn asset_type(&mut self, name: &str, extensions: &[&str]) -> Result<(), RegistryError> {
+        check_name(name)?;
+        if Type::from_name(name).is_some() {
+            return Err(RegistryError::Reserved(name.to_string()));
+        }
+        if self.asset_types.contains_key(name) {
+            return Err(RegistryError::Duplicate(name.to_string()));
+        }
+        self.asset_types.insert(
+            name.to_string(),
+            extensions.iter().map(|e| e.to_ascii_lowercase()).collect(),
+        );
+        Ok(())
+    }
+
+    /// The file extensions of asset type `name`, or `None` if it is not
+    /// one (see [`HostRegistry::asset_type`]).
+    #[must_use]
+    pub fn asset_type_extensions(&self, name: &str) -> Option<&[String]> {
+        self.asset_types.get(name).map(Vec::as_slice)
+    }
+
+    /// Every asset type and its extensions, sorted by name.
+    pub fn asset_types(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.asset_types
+            .iter()
+            .map(|(n, e)| (n.as_str(), e.as_slice()))
+    }
+
     /// The script-handle host, if script handles are enabled.
     #[must_use]
     pub(crate) fn script_host(&self) -> Option<&ScriptHostFn<C>> {
@@ -1049,5 +1097,31 @@ mod tests {
         ));
         assert!(r.global_names().any(|n| n == "counts"));
         assert!(r.hook_names().any(|n| n == "on_update"));
+    }
+
+    #[test]
+    fn asset_types_are_validated_and_listed() {
+        let mut r: HostRegistry<()> = HostRegistry::new();
+        r.asset_type("prefab", &[".Prefab.RON"]).unwrap();
+        r.asset_type("sound", &[".wav", ".ogg"]).unwrap();
+        assert_eq!(
+            r.asset_type_extensions("prefab"),
+            Some(&[".prefab.ron".to_string()][..])
+        );
+        assert_eq!(r.asset_type_extensions("str"), None);
+        let names: Vec<&str> = r.asset_types().map(|(n, _)| n).collect();
+        assert_eq!(names, ["prefab", "sound"]);
+        assert_eq!(
+            r.asset_type("prefab", &[]),
+            Err(RegistryError::Duplicate("prefab".into()))
+        );
+        assert_eq!(
+            r.asset_type("vec3", &[]),
+            Err(RegistryError::Reserved("vec3".into()))
+        );
+        assert_eq!(
+            r.asset_type("for", &[]),
+            Err(RegistryError::InvalidName("for".into()))
+        );
     }
 }

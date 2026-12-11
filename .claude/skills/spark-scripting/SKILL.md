@@ -106,6 +106,10 @@ fn on_update(dt: float) {
   entities are dropped.
 * Format strings: `f"hp {hp} speed {v:.1}"` (`{{`/`}}` for braces).
 * `export var s: Stats` is exported field by field (`s.hp`, `s.speed`).
+* `export var mode = Mode.Patrol` (an enum without payloads) is an inspector
+  dropdown, stored by variant name. `export var enemy: prefab = "..."`
+  (also `scene`, `material`, `sound`, `texture`, `model`) is a `str` path
+  that the inspector edits with a file picker of that kind.
 
 ## Engine API essentials
 

@@ -348,6 +348,13 @@ impl EnumType {
         &self.variants
     }
 
+    /// `true` when no variant carries values (`enum Mode { Idle, Patrol }`):
+    /// such an enum can be exported and stored by variant name.
+    #[must_use]
+    pub fn is_fieldless(&self) -> bool {
+        !self.variants.is_empty() && self.variants.iter().all(|v| v.fields.is_empty())
+    }
+
     /// Tag of the variant called `name`.
     #[must_use]
     pub fn variant_index(&self, name: &str) -> Option<usize> {
@@ -572,20 +579,23 @@ impl Type {
 
     /// Returns `true` if the type can be used for an `export var` directly
     /// (structs whose leaves are exportable are exported field by field).
+    /// Enums are exportable when no variant carries values: an editor
+    /// shows them as a choice of variant names.
     #[must_use]
     pub fn is_exportable(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Type::Bool
-                | Type::Int
-                | Type::Float
-                | Type::Str
-                | Type::Vec2
-                | Type::Vec3
-                | Type::Quat
-                | Type::Entity
-                | Type::Script(_)
-        )
+            | Type::Int
+            | Type::Float
+            | Type::Str
+            | Type::Vec2
+            | Type::Vec3
+            | Type::Quat
+            | Type::Entity
+            | Type::Script(_) => true,
+            Type::Enum(e) => e.is_fieldless(),
+            _ => false,
+        }
     }
 
     /// Returns `true` for types whose run-time values are entity handles

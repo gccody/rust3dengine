@@ -985,13 +985,45 @@ impl<'r, C> Checker<'r, C> {
         {
             self.check_exportable(t, g.name.span);
         }
+        let asset = if g.export {
+            g.ty.as_ref().and_then(|t| self.asset_type_of(t))
+        } else {
+            None
+        };
+        if let (Some(kind), TGlobalInit::Const(Value::Str(path)), Some(e)) =
+            (&asset, &init, &g.init)
+        {
+            self.check_asset_default(kind, path, e.span);
+        }
         TGlobal {
             name,
             ty: ty.unwrap_or(Type::Unit),
             mutable: g.mutable,
             exported: g.export,
+            asset,
             init,
         }
+    }
+
+    /// A constant default of an asset-typed export should name a file of
+    /// that kind (`export var enemy: prefab = "x.png"` is a slip).
+    fn check_asset_default(&mut self, kind: &str, path: &str, span: Span) {
+        let Some(exts) = self.reg.asset_type_extensions(kind) else {
+            return;
+        };
+        let lower = path.to_ascii_lowercase();
+        if path.is_empty() || exts.is_empty() || exts.iter().any(|e| lower.ends_with(e.as_str())) {
+            return;
+        }
+        self.push_diag(
+            Diagnostic::warning(format!("`{path}` is not a {kind} file"), span).with_note(format!(
+                "`{kind}` values name files ending in {}",
+                exts.iter()
+                    .map(|e| format!("`{e}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        );
     }
 
     /// Exported variables must be of an exportable type, or a struct whose
@@ -1017,9 +1049,12 @@ impl<'r, C> Checker<'r, C> {
                     path.trim_start_matches('.')
                 )
             };
-            self.push_diag(Diagnostic::error(msg, span).with_note(
-                "exported variables must be bool, int, float, str, vec2, vec3, quat, entity, or structs of these",
-            ));
+            let note = if matches!(bad, Type::Enum(_)) {
+                "an exported enum's variants must carry no values (`enum Mode { Idle, Patrol }`): the editor offers them in a dropdown"
+            } else {
+                "exported variables must be bool, int, float, str, vec2, vec3, quat, entity, a script type, an enum without payloads, or structs of these"
+            };
+            self.push_diag(Diagnostic::error(msg, span).with_note(note));
         }
     }
 

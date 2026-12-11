@@ -325,6 +325,9 @@ pub(crate) struct TGlobal {
     pub(crate) ty: Type,
     pub(crate) mutable: bool,
     pub(crate) exported: bool,
+    /// The host asset type an exported variable was declared with
+    /// (`export var enemy: prefab`).
+    pub(crate) asset: Option<String>,
     pub(crate) init: TGlobalInit,
 }
 

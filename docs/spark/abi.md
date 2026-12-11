@@ -412,6 +412,26 @@ compiled module reports its own through `Module::interface()` and
 params)` is the rule editors use to offer compatible functions for a
 signal.
 
+### 3.8 Asset types
+
+```rust
+fn asset_type(&mut self, name: &str, extensions: &[&str]) -> Result<(), RegistryError>
+fn asset_type_extensions(&self, name: &str) -> Option<&[String]>
+fn asset_types(&self) -> impl Iterator<Item = (&str, &[String])>
+```
+
+`asset_type("prefab", &[".prefab.ron"])` makes `prefab` a type name that
+means `str` (a project path) in scripts. Values cross the boundary as
+`Value::Str`, so host functions keep taking `Type::Str`. The name exists
+for tools: `export var enemy: prefab` reports `Some("prefab")` in
+`ExportInfo::asset`, which an editor turns into a file picker of that kind,
+and the checker warns when a constant default does not end in one of the
+`extensions` (matched case-insensitively; an empty list accepts any file).
+Errors: `InvalidName` (not an identifier), `Reserved` (a built-in type
+name), `Duplicate`. A script's own struct, enum or imported script of the
+same name takes precedence. Ember registers `prefab`, `scene`, `material`,
+`sound`, `texture` and `model` (`ember_runtime::bindings::ASSET_TYPES`).
+
 
 ---
 
@@ -504,7 +524,7 @@ pub struct ResolvedImport { pub path: String, pub source: String }
 | Method | Purpose |
 |---|---|
 | `path()` | the path given to `compile` |
-| `exports() -> &[ExportInfo]` | `ExportInfo { name: String, ty: Type, default: Value }` for every `export var`, in declaration order |
+| `exports() -> &[ExportInfo]` | `ExportInfo { name: String, ty: Type, default: Value, asset: Option<String> }` for every `export var`, in declaration order; `asset` is the asset type (§3.8) a path export was declared with |
 | `globals() -> &[GlobalInfo]` | `GlobalInfo { name, ty, mutable, exported }` for every global |
 | `warnings() -> &[Diagnostic]` | compile warnings |
 | `function_names()`, `has_function(name)` | the script's own top-level functions (not imported functions or methods) |
@@ -576,8 +596,10 @@ Recommended spawn sequence:
 2. `init_globals(&mut vm, &mut ctx)` — runs the remaining initializers in
    declaration order (they may call host functions and read `self`).
 3. `set_export(name, value)` for each saved/edited export value. `int` is
-   accepted for `float` exports. Errors: `ExportError::Unknown`,
-   `ExportError::TypeMismatch { name, expected, found }`.
+   accepted for `float` exports, and a `str` naming a variant for an enum
+   export. Errors: `ExportError::Unknown`,
+   `ExportError::TypeMismatch { name, expected, found }` (also for a
+   variant name the enum does not have).
 4. `call_hook_id(..., hooks.on_start, &[], ...)`.
 
 Calls:
@@ -597,6 +619,12 @@ Calls:
   `stats.hp`, `stats.pos`, ..., each with an exportable type, and
   `get_export`/`set_export`/`exports()` use those names, so editors and
   scene files only ever see the basic exportable types.
+* **Enum exports** (enums whose variants carry no values) are best stored
+  by variant name, which survives reordering the declaration:
+  `value.export_variant_name()` gives the name of such a value and
+  `Value::str(name).coerce_export(&ty)` the value back (`None` for a name
+  the enum no longer has); `set_export` applies the same conversion. The
+  variants are listed by `Type::Enum(e)` → `e.variants()`.
 * `deliver_message(&mut vm, &Message, &mut ctx) -> Result<Delivery, RuntimeError>`
   and `message_type()` — see §3.6.
 

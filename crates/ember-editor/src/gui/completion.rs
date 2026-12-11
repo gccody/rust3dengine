@@ -483,6 +483,17 @@ pub fn complete(text: &str, cursor: usize, forced: bool) -> Vec<Item> {
                     doc: String::new(),
                 });
             }
+            for (t, exts) in ember_runtime::bindings::ASSET_TYPES {
+                items.push(Item {
+                    label: t.to_string(),
+                    insert: t.to_string(),
+                    detail: "asset type (a str path)".into(),
+                    doc: format!(
+                        "A project path to a {t} file ({}). Declare `export var x: {t}` to get a file picker in the inspector.",
+                        exts.join(", ")
+                    ),
+                });
+            }
             for (m, _) in &cat.modules {
                 items.push(Item {
                     label: m.clone(),

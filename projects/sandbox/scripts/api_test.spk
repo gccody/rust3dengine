@@ -54,6 +54,13 @@ var pongs = 0
 var ping_from: entity
 var stats = types.Stats { }
 var scores: {str: int}
+// Inspector-typed exports: an enum is a dropdown of its variants, an
+// asset type (`prefab`, `sound`, ...) a file picker; both are plain values
+// in code (asset paths are `str`).
+enum Stance { Guard, Roam, Flee }
+export var stance = Stance.Roam
+export var crate_prefab: prefab = "prefabs/crate.prefab.ron"
+export var no_sound: sound
 
 fn on_message(msg: types.Probe, from: entity) {
     match msg {
@@ -65,7 +72,14 @@ fn on_message(msg: types.Probe, from: entity) {
     }
 }
 
+fn takes_path(p: str) -> int {
+    return p.len()
+}
+
 fn language_features() {
+    check(stance == Stance.Roam and stance != Stance.Flee, "export: enum default")
+    check(crate_prefab.ends_with(".prefab.ron") and takes_path(crate_prefab) > 0, "export: prefab-typed path is a str")
+    check(no_sound == "", "export: unset asset path is empty")
     // Imported constants, functions, structs and methods.
     check(types.MAX_HP == 100 and types.clamp_hp(250) == 100, "import: constants and functions")
     check(stats.hp == 100 and near(stats.speed, 2.5) and stats.alive(), "import: struct defaults and methods")

@@ -251,7 +251,7 @@ fn fields_ui(
             else {
                 continue;
             };
-            if value_edit(u, id, &e.name, &e.ty, &mut v, ctx) {
+            if value_edit(u, id, &e.name, &e.ty, e.asset.as_deref(), &mut v, ctx) {
                 live.push((index, e.name.clone(), v.clone()));
             }
             unset_note(u, &e.name, &v);
@@ -261,18 +261,20 @@ fn fields_ui(
         return false;
     }
     for e in &exports {
-        let mut v = entry
+        let stored = entry
             .fields
             .get(&e.name)
-            .map(field_value)
-            .and_then(|v| v.coerce_to(&e.ty))
+            .map(|f| (f.clone(), field_value(f).coerce_export(&e.ty)));
+        let mut v = stored
+            .as_ref()
+            .and_then(|(_, v)| v.clone())
             .unwrap_or_else(|| e.default.clone());
         let overridden = entry.fields.contains_key(&e.name);
         u.horizontal(|u| {
             let w = u.available_width();
             u.vertical(|u| {
                 u.set_width(w - if overridden { 26.0 } else { 0.0 });
-                if value_edit(u, id, &e.name, &e.ty, &mut v, ctx)
+                if value_edit(u, id, &e.name, &e.ty, e.asset.as_deref(), &mut v, ctx)
                     && let Some(f) = value_to_field(&v)
                 {
                     entry.fields.insert(e.name.clone(), f);
@@ -291,6 +293,9 @@ fn fields_ui(
                 c = true;
             }
         });
+        if let Some((f, None)) = &stored {
+            problem_note(u, &stale_field_note(f, &e.ty));
+        }
         unset_note(u, &e.name, &v);
         handle_note(u, core, &e.ty, &v);
     }
@@ -300,6 +305,22 @@ fn fields_ui(
         .retain(|k, _| exports.iter().any(|e| &e.name == k));
     c |= entry.fields.len() != before;
     c
+}
+
+/// Why a saved field value no longer fits its variable (the script's
+/// default shows and runs instead): an enum variant renamed or removed, a
+/// type changed in the script.
+pub fn stale_field_note(f: &FieldValue, ty: &Type) -> String {
+    match (f, ty) {
+        (FieldValue::Str(s), Type::Enum(e)) => format!(
+            "The scene stores `{s}`, which is no longer a variant of `{}`; the default is used until you pick one.",
+            e.name()
+        ),
+        _ => format!(
+            "The scene stores {}, which does not fit a `{ty}`; the default is used until you set the field.",
+            field_value(f)
+        ),
+    }
 }
 
 /// The script's other variables while the game runs (`pub var`, private
@@ -583,7 +604,7 @@ fn connection_ui(
             let mut v = field_value(arg);
             u.push_id(("arg", a), |u| {
                 u.indent(("arg_indent", a), |u| {
-                    if value_edit(u, id, &name, &ty, &mut v, ctx)
+                    if value_edit(u, id, &name, &ty, None, &mut v, ctx)
                         && let Some(f) = value_to_field(&v)
                     {
                         *arg = f;

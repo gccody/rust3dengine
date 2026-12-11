@@ -4,7 +4,7 @@
 //! another entity's `pub fn`.
 
 use egui::Rect;
-use ember_runtime::core::{EntityId, Script, ScriptEntry};
+use ember_runtime::core::{EntityId, FieldValue, Script, ScriptEntry};
 
 use super::harness::Harness;
 use super::icons;
@@ -323,10 +323,8 @@ fn a_handle_field_on_an_entity_without_the_script_warns() {
         h.core
             .edit("point", |w, _| {
                 let mut s = (*w.get::<Script>(alarm).unwrap()).clone();
-                s.fields.insert(
-                    "watched".into(),
-                    ember_runtime::core::FieldValue::Entity(target),
-                );
+                s.fields
+                    .insert("watched".into(), FieldValue::Entity(target));
                 w.insert(alarm, s)
                     .map_err(|e| EditorError::Invalid(e.to_string()))
             })
@@ -385,5 +383,105 @@ fn play_mode_shows_every_script_variable_live_and_read_only() {
     assert!(
         h.find_containing("read-only").is_none(),
         "edit mode shows exports only"
+    );
+}
+
+#[test]
+fn enum_fields_are_dropdowns_and_asset_fields_pick_their_kind_of_file() {
+    let mut h = Harness::new();
+    for (p, text) in [
+        ("prefabs/grunt.prefab.ron", "()"),
+        ("prefabs/brute.prefab.ron", "()"),
+        ("art/grunt.png", ""),
+    ] {
+        let path = h.core.project_dir.join(p);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    h.core
+        .write_script(
+            "scripts/guard.spk",
+            "enum Mode { Idle, Patrol, Chase }\n\
+             export var mode = Mode.Patrol\n\
+             export var spawn: prefab = \"prefabs/grunt.prefab.ron\"\n\
+             export var corpse: prefab = \"prefabs/gone.prefab.ron\"\n\
+             fn on_start() {\n}\n",
+            false,
+        )
+        .unwrap();
+    super::assets::refresh(&h.core, &mut h.ui, true);
+    let id = with_scripts(&mut h, "Guard", &["scripts/guard.spk"]);
+    let fields = |h: &Harness| h.core.world.get::<Script>(id).unwrap().fields.clone();
+    show(&mut h, id);
+    // The enum is a dropdown of its variants, showing the default.
+    let combo = h.find_containing("Patrol").expect("the Mode dropdown");
+    h.click(combo.center());
+    h.idle();
+    for v in ["Idle", "Chase"] {
+        assert!(h.find_containing(v).is_some(), "variant {v} offered");
+    }
+    let chase = h.find_containing("Chase").unwrap();
+    h.click(chase.center());
+    h.idle();
+    assert_eq!(
+        fields(&h).get("mode"),
+        Some(&FieldValue::Str("Chase".into())),
+        "stored by variant name"
+    );
+    // The prefab field is a file picker that offers prefabs only.
+    assert!(h.find_containing("gone.prefab.ron (missing)").is_some());
+    let spawn = h
+        .find_containing("grunt.prefab.ron")
+        .expect("the Spawn field");
+    h.click(spawn.center());
+    h.idle();
+    assert!(h.find_containing("  prefabs/brute.prefab.ron").is_some());
+    assert!(
+        h.find_containing("art/grunt.png").is_none(),
+        "only prefabs are offered"
+    );
+    h.type_text("brute");
+    h.idle();
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    h.idle();
+    assert_eq!(
+        fields(&h).get("spawn"),
+        Some(&FieldValue::Str("prefabs/brute.prefab.ron".into()))
+    );
+    // Drag and drop from Assets: an image is refused, a prefab accepted.
+    let corpse = h
+        .find_containing("gone.prefab.ron (missing)")
+        .unwrap()
+        .center();
+    h.ui.dragging_asset = Some("art/grunt.png".into());
+    h.hover(corpse);
+    h.release_at(corpse, egui::PointerButton::Primary);
+    h.idle();
+    assert_eq!(fields(&h).get("corpse"), None);
+    h.ui.dragging_asset = Some("prefabs/grunt.prefab.ron".into());
+    h.hover(corpse);
+    h.release_at(corpse, egui::PointerButton::Primary);
+    h.idle();
+    assert_eq!(
+        fields(&h).get("corpse"),
+        Some(&FieldValue::Str("prefabs/grunt.prefab.ron".into()))
+    );
+    // A stored variant the script no longer has says so.
+    h.core
+        .write_script(
+            "scripts/guard.spk",
+            "enum Mode { Idle, Patrol, Hunt }\n\
+             export var mode = Mode.Patrol\n\
+             fn on_start() {\n}\n",
+            false,
+        )
+        .unwrap();
+    h.idle();
+    h.idle();
+    assert!(
+        h.find_containing("`Chase`, which is no longer a variant of `Mode`")
+            .is_some(),
+        "{:?}",
+        h.texts_containing("Chase")
     );
 }
