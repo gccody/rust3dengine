@@ -75,6 +75,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Every Events connection of the active world that cannot work, in entity order: [{id, name, index, connection, signal, message}]. The running game warns about each once when its script starts.",
     },
     MethodDoc {
+        name: "signal.list",
+        params: "",
+        doc: "Every Events connection of the open document (scene, or the prefab being edited) and of every prefab file, as the Connections panel lists them: [{document, open, emitter, emitter_path, script_index, script, index, signal, target, target_path, target_script, function, args, problem}]. `target_script` is the target's script declaring the function (null when none does); `problem` says why a connection cannot work (null when it can).",
+    },
+    MethodDoc {
         name: "debug.signals",
         params: "",
         doc: "Play mode: the most recent signal deliveries (up to 64, oldest first) and the connections made in code: {recent: [{frame, source, script, signal, target, target_script, function, editor}], code_connections: [{source, signal, target, function}]}.",
@@ -341,6 +346,7 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 .map_err(from_editor)?;
             Ok(json!({"id": id.0}))
         })(),
+        "signal.list" => Ok(serde_json::to_value(core.all_connections()).unwrap_or(Value::Null)),
         "signal.problems" => {
             let world = core.active_world();
             let mut out = Vec::new();

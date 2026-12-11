@@ -62,12 +62,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "script.references",
         params: "path: string, offset?: int | line+col?: int, source?: string",
-        doc: "Every reference to the symbol at a position in the project's scripts (a local's stay in its file), the declaration included. Returns {found, symbol, references: [{path, line, col, start, end, text, declaration}]}.",
+        doc: "Every reference to the symbol at a position in the project's scripts (a local's stay in its file), the declaration included: calls through script handles (`h.take_hit()`) too, and, for a `pub fn`, signal or `export var`, the scene and prefab signal connections and field values naming it. Returns {found, symbol, references: [{path, line, col, start, end, text, declaration, site?: {document, open, entity, entity_path, what}}]} (`site` marks a reference in a scene or prefab; `open`: in the open document, from memory).",
     },
     MethodDoc {
         name: "script.rename",
         params: "path: string, offset?: int | line+col?: int, new_name: string, source?: string, preview?: bool (false)",
-        doc: "Rename the symbol at a position everywhere it is used (only the occurrences the checker resolves to it). Refuses engine symbols, modules, keywords and non-names. With `preview` nothing is written: returns {count, files: [{path, count, lines}], errors} (`errors`: what would no longer compile). Otherwise the files are saved like `script.write` with force, as one undo step; returns {count, files: [path], errors}.",
+        doc: "Rename the symbol at a position everywhere it is used (only the occurrences the checker resolves to it, including calls through script handles), and the signal connections and field values in scenes and prefabs that name it. Refuses engine symbols, modules, keywords and non-names. With `preview` nothing is written: returns {count, files: [{path, count, lines}], documents: [{path, sites: [what]}], open_sites: [what], skipped, errors} (`errors`: what the rename would break; errors the files already had are not listed). Otherwise the scripts and documents are saved, and the open document changed in memory, as one undo step; returns {count, files: [path], errors}.",
     },
     MethodDoc {
         name: "log.groups",
@@ -309,6 +309,12 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                                 "count": f.references.len(),
                                 "lines": f.references.iter().map(|r| r.location.line).collect::<Vec<_>>(),
                             })).collect::<Vec<_>>(),
+                            "documents": plan.documents.iter().map(|d| json!({
+                                "path": d.path,
+                                "sites": d.sites.iter().map(|s| format!("{} ({})", s.what, s.entity_path)).collect::<Vec<_>>(),
+                            })).collect::<Vec<_>>(),
+                            "open_sites": plan.open_sites.iter().map(|s| format!("{} ({})", s.what, s.entity_path)).collect::<Vec<_>>(),
+                            "skipped": plan.skipped,
                             "errors": plan.errors,
                         }));
                     }

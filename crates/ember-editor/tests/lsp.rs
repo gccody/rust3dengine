@@ -33,15 +33,20 @@ struct Client {
 
 impl Client {
     fn start() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        ember_runtime::core::project::create_project(dir.path(), "Lsp Test").unwrap();
-        for (p, t) in [
+        Self::start_with(&[
             ("scripts/util.spk", UTIL),
             ("scripts/main.spk", MAIN),
             ("scripts/other.spk", OTHER),
-        ] {
-            std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
-            std::fs::write(dir.path().join(p), t).unwrap();
+        ])
+    }
+
+    fn start_with(files: &[(&str, &str)]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        ember_runtime::core::project::create_project(dir.path(), "Lsp Test").unwrap();
+        for (p, t) in files {
+            let path = dir.path().join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, t).unwrap();
         }
         let mut child = Command::new(env!("CARGO_BIN_EXE_ember-editor"))
             .args(["lsp", "--stdio"])
@@ -462,6 +467,100 @@ fn navigation_and_rename_span_the_project() {
             .iter()
             .any(|s| s["name"] == "twice" && s["location"]["uri"] == c.uri("scripts/util.spk")),
         "{ws}"
+    );
+    c.finish();
+}
+
+const HEALTH: &str = "signal died(by: entity)\npub fn take_hit(by: entity) {\n    died.emit(by)\n}\nfn broken() {\n    let x: int = \"not an int\"\n}\n";
+const GRUNT: &str = "import \"scripts/health.spk\"\nfn on_start() {\n    let h = self.script(health)\n    h.take_hit(self)\n}\n";
+const PLATE: &str = "signal pressed(by: entity)\n";
+const GATE: &str = "#![enable(implicit_some)]\n(\n  version: 1,\n  root: 1,\n  entities: [\n    (id: 1, name: \"Gate\"),\n    (id: 2, name: \"Plate\", parent: 1, script: (path: \"scripts/plate.spk\", connections: [(signal: \"pressed\", target: 3, function: \"take_hit\")])),\n    (id: 3, name: \"Guard\", parent: 1, script: (path: \"scripts/health.spk\")),\n  ],\n)\n";
+
+#[test]
+fn references_and_rename_reach_script_handles_and_signal_connections() {
+    let mut c = Client::start_with(&[
+        ("scripts/health.spk", HEALTH),
+        ("scripts/grunt.spk", GRUNT),
+        ("scripts/plate.spk", PLATE),
+        ("prefabs/gate.prefab.ron", GATE),
+    ]);
+    c.open("scripts/health.spk", HEALTH);
+    let refs = c.request(
+        "textDocument/references",
+        json!({"textDocument": {"uri": c.uri("scripts/health.spk")},
+               "position": c.pos(HEALTH, "take_hit", 0, 1),
+               "context": {"includeDeclaration": false}}),
+    );
+    let mut files: Vec<String> = refs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            r["uri"]
+                .as_str()
+                .unwrap()
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    files.sort();
+    assert_eq!(files, ["gate.prefab.ron", "grunt.spk"], "{refs}");
+    let gate = refs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["uri"] == c.uri("prefabs/gate.prefab.ron"))
+        .unwrap();
+    assert_eq!(gate["range"]["start"]["line"], 6, "{gate}");
+
+    // Member completion on a handle lists its public members.
+    c.open("scripts/grunt.spk", GRUNT);
+    let items = c.request(
+        "textDocument/completion",
+        c.at("scripts/grunt.spk", GRUNT, "take_hit", 0, 0),
+    );
+    let labels: Vec<&str> = items["items"]
+        .as_array()
+        .or(items.as_array())
+        .unwrap()
+        .iter()
+        .map(|i| i["label"].as_str().unwrap())
+        .collect();
+    assert!(
+        labels.contains(&"take_hit") && labels.contains(&"died"),
+        "{labels:?}"
+    );
+
+    // The file has an unrelated error: the rename still goes ahead, and
+    // reaches the handle call and the prefab's connection.
+    let mut params = c.at("scripts/health.spk", HEALTH, "take_hit", 0, 1);
+    params["newName"] = json!("hurt");
+    let edit = c.request("textDocument/rename", params);
+    let changes = edit["changes"].as_object().unwrap();
+    let grunt = apply(
+        GRUNT,
+        changes[&c.uri("scripts/grunt.spk")].as_array().unwrap(),
+    );
+    assert!(grunt.contains("h.hurt(self)"), "{grunt}");
+    let gate = apply(
+        GATE,
+        changes[&c.uri("prefabs/gate.prefab.ron")]
+            .as_array()
+            .unwrap(),
+    );
+    assert!(gate.contains("function: \"hurt\""), "{gate}");
+    assert!(!gate.contains("take_hit"), "{gate}");
+
+    // A rename that introduces an error says why, first.
+    let mut clash = c.at("scripts/health.spk", HEALTH, "take_hit", 0, 1);
+    clash["newName"] = json!("broken");
+    let r = c.call("textDocument/rename", clash);
+    let msg = r["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.starts_with("Cannot rename `take_hit` to `broken`: scripts/health.spk:"),
+        "{msg}"
     );
     c.finish();
 }

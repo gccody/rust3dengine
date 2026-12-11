@@ -2819,6 +2819,7 @@ impl<'r, C> Checker<'r, C> {
         if let ExprKind::Ident(name) = &receiver.kind
             && let Some(sig) = self.own_signal(name)
         {
+            self.sym_signal_use(name, receiver.span);
             return self.check_signal_method(sig, method, args, span);
         }
         // `util.lerp(...)`, `State.Hit(...)`, `util.State.Hit(...)`.

@@ -369,13 +369,23 @@ impl EditorCore {
 
     /// Why a connection of a script at `path` cannot work, if it cannot.
     pub fn connection_problem(&self, path: &str, c: &SignalConnection) -> Option<String> {
+        self.connection_problem_in(self.active_world(), path, c)
+    }
+
+    /// [`EditorCore::connection_problem`] for a connection of a document
+    /// other than the active one (a prefab file, a scene on disk).
+    pub fn connection_problem_in(
+        &self,
+        world: &World,
+        path: &str,
+        c: &SignalConnection,
+    ) -> Option<String> {
         let Some(interface) = self.script_interface(path) else {
             return Some(format!("{path} does not compile"));
         };
         let Some(sig) = interface.signal(&c.signal) else {
             return Some(format!("the script has no signal `{}`", c.signal));
         };
-        let world = self.active_world();
         if !c.target.is_valid() || !world.contains(c.target) {
             return Some("pick a target entity".to_string());
         }

@@ -27,6 +27,7 @@ pub mod brush;
 mod character_model;
 mod clipboard;
 mod code_nav;
+pub mod connections;
 pub mod debugger;
 mod disk_sync;
 mod effects;
@@ -252,6 +253,9 @@ pub struct EditorCore {
     prefabs: PrefabCache,
     /// The prefab open for editing (the scene waits inside).
     prefab_mode: Option<prefabs::PrefabMode>,
+    /// Opened for tools ([`EditorCore::open_for_tools`], the language
+    /// server): no document is open, every scene is read from disk.
+    tools_only: bool,
     /// Where the viewport camera was when each prefab was last closed (this
     /// session), so reopening one shows it as it was left.
     prefab_views: BTreeMap<String, EditorCamera>,
@@ -375,6 +379,7 @@ impl EditorCore {
             level: level::LevelGeometry::new(shared.clone()),
             prefabs: PrefabCache::new(shared),
             prefab_mode: None,
+            tools_only: !full,
             prefab_views: Default::default(),
             scene_header: String::new(),
             debug: DebugSettings::default(),

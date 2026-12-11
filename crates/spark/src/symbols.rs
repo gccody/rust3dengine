@@ -37,6 +37,8 @@ pub enum SymbolKind {
     Global,
     /// A function of a script or module.
     Function,
+    /// A signal declared by a script (`signal died(by: entity)`).
+    Signal,
     /// A method of a struct or enum.
     Method,
     /// A `const` (or a `let` of an imported module).
@@ -71,6 +73,7 @@ impl SymbolKind {
             SymbolKind::Parameter => "parameter",
             SymbolKind::Global => "script variable",
             SymbolKind::Function => "function",
+            SymbolKind::Signal => "signal",
             SymbolKind::Method => "method",
             SymbolKind::Constant => "constant",
             SymbolKind::Struct => "struct",

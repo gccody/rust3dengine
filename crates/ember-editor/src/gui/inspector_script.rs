@@ -446,13 +446,25 @@ fn connection_ui(
         u.add_space(12.0);
         u.label(RichText::new(icons::ARROW_RIGHT).color(PALETTE.text_faint));
         let mut sel = conn.target.is_valid().then_some(conn.target);
-        let w = (u.available_width() - 26.0).max(60.0);
+        let w = (u.available_width() - 52.0).max(60.0);
         u.allocate_ui(egui::vec2(w, super::theme::ROW_HEIGHT), |u| {
             if reflect::entity_field(u, ("signal_target", id.0, index), &mut sel, ctx) {
                 conn.target = sel.unwrap_or(EntityId::INVALID);
                 c = true;
             }
         });
+        let world = core.active_world();
+        let exists = conn.target.is_valid() && world.contains(conn.target);
+        let path = crate::core::connections::entity_path(world, conn.target);
+        if u.add_enabled(
+            exists,
+            egui::Button::new(icons::ARROW_SQUARE_OUT).frame(false),
+        )
+        .on_hover_text(format!("Select the target: {path} (#{})", conn.target.0))
+        .clicked()
+        {
+            request_select(u.ctx(), conn.target);
+        }
         if widgets::icon_button(u, icons::X, "Remove this connection").clicked() {
             remove = true;
         }
@@ -561,6 +573,22 @@ fn pick_function(
     if !fits {
         conn.args = bound.iter().filter_map(default_arg).collect();
     }
+}
+
+/// Id of the "select this entity" request a connection row leaves for the
+/// inspector (which owns the selection) to act on after drawing.
+fn select_request_id() -> egui::Id {
+    egui::Id::unique("inspector_select_request")
+}
+
+/// Asks the inspector to select `id` once it has drawn this frame.
+fn request_select(ctx: &egui::Context, id: EntityId) {
+    ctx.data_mut(|d| d.insert_temp(select_request_id(), id));
+}
+
+/// The entity a connection row asked to select this frame, if any.
+pub fn take_select_request(ctx: &egui::Context) -> Option<EntityId> {
+    ctx.data_mut(|d| d.remove_temp::<EntityId>(select_request_id()))
 }
 
 /// The yellow line under a connection that cannot work.

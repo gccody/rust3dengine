@@ -61,6 +61,10 @@ pub struct SearchPanelState {
     pub references: Option<SymbolRefs>,
     /// Replace in files.
     pub replace: ReplaceState,
+    /// Signal connections of the open document and the prefabs whose
+    /// signal or function matches the query (scenes and prefabs name
+    /// script functions too).
+    pub connections: Vec<crate::core::connections::ConnectionRow>,
 }
 
 /// The references of a script symbol, as the Usages tab lists them.
@@ -92,6 +96,7 @@ pub fn run_search(core: &EditorCore, ui: &mut UiState) {
     let overrides = unsaved_scripts(ui);
     let st = &mut ui.search;
     st.mode = SearchMode::Text;
+    st.connections.clear();
     if st.query.is_empty() {
         st.results.clear();
         st.truncated = false;
@@ -110,6 +115,17 @@ pub fn run_search(core: &EditorCore, ui: &mut UiState) {
             st.truncated = false;
             st.error = Some(e.to_string());
         }
+    }
+    if st.error.is_none() {
+        let (q, o) = (st.query.clone(), st.options);
+        st.connections = core
+            .all_connections()
+            .into_iter()
+            .filter(|r| {
+                !crate::core::find_matches(&r.signal, &q, o).is_empty()
+                    || !crate::core::find_matches(&r.function, &q, o).is_empty()
+            })
+            .collect();
     }
     st.searched = Some((st.query.clone(), st.options));
 }
@@ -317,6 +333,11 @@ fn text_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     };
     let files = by_file(&st.results, |m| m.path.as_str());
     let summary = match st.results.len() {
+        0 if !st.connections.is_empty() => format!(
+            "No script matches; {} signal connection{}",
+            st.connections.len(),
+            if st.connections.len() == 1 { "" } else { "s" }
+        ),
         0 => format!("No results for \u{201C}{q}\u{201D}"),
         n => format!(
             "{n}{} match{} in {} file{}",
@@ -328,6 +349,7 @@ fn text_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     };
     u.label(RichText::new(summary).small().color(PALETTE.text_faint));
     let mut open: Option<ScriptMatch> = None;
+    let mut open_connection: Option<crate::core::connections::ConnectionRow> = None;
     let mut toggled: Option<String> = None;
     let replacement = replacing.then_some(st.replace.text.as_str());
     egui::ScrollArea::vertical()
@@ -372,7 +394,54 @@ fn text_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         }
                     });
             }
+            if !st.connections.is_empty() {
+                egui::CollapsingHeader::new(
+                    RichText::new(format!(
+                        "{}  Signal connections in scenes and prefabs  ({})",
+                        icons::LINK,
+                        st.connections.len()
+                    ))
+                    .color(PALETTE.text),
+                )
+                .id_salt("search_connections")
+                .default_open(true)
+                .show(u, |u| {
+                    if replacing {
+                        u.label(
+                            RichText::new(
+                                "Replace does not change connections: rename the function or signal (F2) to update them with the scripts.",
+                            )
+                            .small()
+                            .color(PALETTE.text_faint),
+                        );
+                    }
+                    for r in &st.connections {
+                        let text = format!(
+                            "{}.{} → {}.{}()",
+                            r.emitter_path, r.signal, r.target_path, r.function
+                        );
+                        let col = text.find(&q.to_string()).map_or(0, |b| text[..b].chars().count());
+                        let loc = r.document.rsplit('/').next().unwrap_or(&r.document).to_string();
+                        if result_row(u, &loc, &text, col, q.chars().count(), None).clicked() {
+                            open_connection = Some(r.clone());
+                        }
+                    }
+                });
+            }
         });
+    if let Some(r) = open_connection {
+        let site = crate::core::connections::DocumentSite {
+            document: r.document.clone(),
+            open: r.open,
+            entity: r.emitter,
+            entity_path: r.emitter_path.clone(),
+            what: format!(
+                "{}.{} → {}.{}()",
+                r.emitter_path, r.signal, r.target_path, r.function
+            ),
+        };
+        open_site(core, ui, &site);
+    }
     if let Some(f) = toggled {
         replace_files::toggle_file(ui, &f);
     }
@@ -504,6 +573,31 @@ fn usages_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
 }
 
+/// Shows a reference in a scene or prefab (a signal connection or field
+/// value): selects its entity in the open document, or opens the document
+/// (a prefab for editing; a scene after asking about unsaved changes) and
+/// selects it there.
+pub fn open_site(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    site: &crate::core::connections::DocumentSite,
+) {
+    if !site.open {
+        assets::open_asset(core, ui, &site.document);
+    }
+    let shown = core.prefab_mode().unwrap_or(&core.scene_path) == site.document;
+    if shown && core.world.contains(site.entity) {
+        core.selection.set(Some(site.entity));
+        ui.focus_tab(Tab::Inspector);
+        ui.status(format!("{}: {}", site.entity_path, site.what));
+    } else if !shown {
+        ui.status(format!(
+            "{} is in {} ({})",
+            site.what, site.document, site.entity_path
+        ));
+    }
+}
+
 /// Lists the references of a script symbol, by file.
 fn references_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let Some(sr) = &ui.search.references else {
@@ -563,6 +657,10 @@ fn references_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         super::code_nav::find_references(core, ui, &path, at);
     }
     if let Some(r) = open {
+        if let Some(site) = &r.site {
+            open_site(core, ui, site);
+            return;
+        }
         let l = &r.location;
         super::script_editor::open_at(core, ui, &l.path, Some((l.line, l.col)));
         if let Some(doc) = ui.scripts.get_mut(&l.path)
@@ -583,6 +681,40 @@ mod tests {
         let g = by_file(&items, |x| x.0);
         let shape: Vec<(&str, usize)> = g.iter().map(|(f, l)| (*f, l.len())).collect();
         assert_eq!(shape, vec![("a", 2), ("b", 1), ("a", 1)]);
+    }
+
+    #[test]
+    fn find_in_files_lists_signal_connections_naming_the_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.write_script("scripts/plate.spk", "signal pressed()\n", false)
+            .unwrap();
+        core.write_script("scripts/door.spk", "pub fn open_door() {\n}\n", false)
+            .unwrap();
+        let plate = core.create_entity("Plate", None, None).unwrap();
+        let door = core.create_entity("Door", None, None).unwrap();
+        core.attach_script(plate, "scripts/plate.spk").unwrap();
+        core.attach_script(door, "scripts/door.spk").unwrap();
+        core.connect_signal(
+            plate,
+            0,
+            ember_runtime::core::SignalConnection {
+                signal: "pressed".into(),
+                target: door,
+                function: "open_door".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut ui = UiState::default();
+        ui.search.query = "open_door".into();
+        run_search(&core, &mut ui);
+        assert_eq!(ui.search.results.len(), 1, "the declaration");
+        assert_eq!(ui.search.connections.len(), 1);
+        assert_eq!(ui.search.connections[0].target_path, "Door");
+        ui.search.query = "nothing_like_it".into();
+        run_search(&core, &mut ui);
+        assert!(ui.search.connections.is_empty());
     }
 
     #[test]

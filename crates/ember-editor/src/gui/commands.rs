@@ -224,6 +224,9 @@ pub enum Command {
     ShowDebug,
     /// Show the Profiler window (frame timeline, call tree, hot spots).
     ShowProfiler,
+    /// Show the Connections panel (every signal connection of the scene
+    /// and the prefabs).
+    ShowConnections,
     /// Start or stop recording profiler frames.
     ProfilerRecord,
     /// Save the recorded profiler frames as a Chrome/Perfetto trace.
@@ -387,6 +390,7 @@ impl Command {
         Command::ShowConsole,
         Command::ShowDebug,
         Command::ShowProfiler,
+        Command::ShowConnections,
         Command::ProfilerRecord,
         Command::ProfilerExport,
         Command::Find,
@@ -514,6 +518,7 @@ impl Command {
             Command::DebugToggleBreakpoint => "Toggle Breakpoint",
             Command::ShowDebug => "Show Debugger",
             Command::ShowProfiler => "Profiler",
+            Command::ShowConnections => "Connections",
             Command::ProfilerRecord => "Start/Stop Profiler Recording",
             Command::ProfilerExport => "Export Profiler Trace",
             Command::Find => "Find in Script…",
@@ -621,6 +626,17 @@ impl Command {
                 "flame graph",
                 "frame timeline",
                 "cpu usage",
+            ],
+            Command::ShowConnections => &[
+                "signals",
+                "signal connections",
+                "events",
+                "godot signals",
+                "node signals",
+                "unity events",
+                "unityevent",
+                "event dispatchers",
+                "broken connections",
             ],
             Command::ProfilerRecord => &["profile", "record frames", "capture"],
             Command::ProfilerExport => &["perfetto", "chrome tracing", "trace file"],
@@ -733,6 +749,7 @@ impl Command {
             Command::DebugToggleBreakpoint => icons::RECORD,
             Command::ShowDebug => icons::BUG,
             Command::ShowProfiler => icons::CHART_BAR,
+            Command::ShowConnections => icons::LINK,
             Command::ProfilerRecord => icons::RECORD,
             Command::ProfilerExport => icons::EXPORT,
             Command::Find | Command::FindInFiles => icons::MAGNIFYING_GLASS,
@@ -1387,6 +1404,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         | Command::DebugPause
         | Command::DebugToggleBreakpoint
         | Command::ShowDebug => super::debugger::run(cmd, ctx, core, ui),
+        Command::ShowConnections => super::connections_panel::run(cmd, ui),
         Command::ShowProfiler | Command::ProfilerRecord | Command::ProfilerExport => {
             super::profiler_panel::run(cmd, core, ui);
         }

@@ -180,7 +180,19 @@ connection, pick the entity that should react and one of its scripts'
 constant arguments if the function takes any. A connection that stops
 working (the function was renamed, the entity deleted) shows a yellow note
 saying why, and the game warns about it once when it starts. The selected
-entity draws purple arrows to the entities its signals reach.
+entity draws purple arrows to the entities its signals reach. A connection
+row names its target by hierarchy path and id (`PlateGate (2) / Door  #417`),
+so two entities of the same name are told apart; the arrow button next to it
+selects the target. **View → Connections** lists every connection of the open
+scene and of every prefab in one place (emitter, signal, target, function and
+whether it works), with a filter and **Problems only**; click an emitter or a
+target to select it. Connections name script functions, so they are code
+references too: **Find All References** (Shift+F12) lists the connections
+that call a `pub fn` or listen to a signal, **Find in Files** lists the
+connections whose signal or function matches, and **Rename** (F2) of a
+`pub fn`, a signal or an `export var` updates the connections and field
+values in every scene and prefab, as one undo step with the scripts (the
+preview lists them).
 
 **Where does the time go?** **View → Profiler** records frames (**Record**,
 then play): a timeline of frame times split into scripts, physics,

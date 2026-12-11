@@ -41,6 +41,8 @@ pub enum Tab {
     Library,
     /// The Profiler: frame timeline, call tree and hot spots.
     Profiler,
+    /// Every signal connection of the open document and the prefabs.
+    Connections,
     /// An animation graph (`.animgraph.ron`) open in the graph editor.
     AnimGraph(String),
 }
@@ -676,6 +678,8 @@ pub struct UiState {
     pub extension_install: super::external_editor::ExtensionInstall,
     /// The Profiler window's selection and options.
     pub profiler: super::profiler_panel::ProfilerUi,
+    /// The Connections panel's list and filter.
+    pub connections: super::connections_panel::ConnectionsUi,
     /// Pictures of the documentation window.
     pub doc_images: super::doc_images::DocImages,
     /// Who asked to read the system clipboard this frame (the app reads it
@@ -923,6 +927,7 @@ impl Default for UiState {
             detected_editors: None,
             extension_install: Default::default(),
             profiler: Default::default(),
+            connections: Default::default(),
             doc_images: Default::default(),
             clipboard_wanted: None,
             clipboard_text: None,
@@ -1117,9 +1122,12 @@ impl UiState {
         let near = match &tab {
             Tab::Script(_) | Tab::AnimGraph(_) | Tab::Scene => Some(Tab::Scene),
             Tab::Inspector | Tab::World | Tab::Debug => Some(Tab::Inspector),
-            Tab::Assets | Tab::Console | Tab::Search | Tab::Library | Tab::Profiler => {
-                Some(Tab::Console)
-            }
+            Tab::Assets
+            | Tab::Console
+            | Tab::Search
+            | Tab::Library
+            | Tab::Profiler
+            | Tab::Connections => Some(Tab::Console),
             Tab::Hierarchy => None,
         };
         let target = near.and_then(|n| {

@@ -152,6 +152,28 @@ impl<C> Checker<'_, C> {
         if *ty == Type::Entity {
             out.push(member("send", MemberKind::Method, "(message)".into()));
         }
+        if let Type::Script(st) = ty {
+            // A handle: its entity, `valid()` and the script's public
+            // variables, functions and signals.
+            out.push(member("entity", MemberKind::Field, ": entity".into()));
+            out.push(member("valid", MemberKind::Method, "() -> bool".into()));
+            if let Some(i) = self.interfaces.get(&st.path).cloned() {
+                for v in &i.variables {
+                    let ro = if v.writable { "" } else { " (read-only)" };
+                    out.push(member(
+                        &v.name,
+                        MemberKind::Field,
+                        format!(": {}{ro}", v.ty),
+                    ));
+                }
+                for f in &i.functions {
+                    out.push(member(&f.name, MemberKind::Method, f.signature()));
+                }
+                for s in &i.signals {
+                    out.push(member(&s.name, MemberKind::Signal, s.signature()));
+                }
+            }
+        }
         self.record(Some(ty.clone()), ty.to_string(), out);
     }
 

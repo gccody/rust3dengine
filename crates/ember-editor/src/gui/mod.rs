@@ -20,6 +20,7 @@ pub mod color_field;
 pub mod color_wheels;
 pub mod commands;
 pub mod completion;
+pub mod connections_panel;
 pub mod console;
 pub mod curve_graph;
 pub mod data_safety;

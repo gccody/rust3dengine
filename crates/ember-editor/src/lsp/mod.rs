@@ -361,6 +361,7 @@ mod item_kind {
     pub const ENUM_MEMBER: u32 = 20;
     pub const CONSTANT: u32 = 21;
     pub const STRUCT: u32 = 22;
+    pub const EVENT: u32 = 23;
 }
 
 impl<W: Write> Server<W> {
@@ -774,13 +775,22 @@ impl<W: Write> Server<W> {
             .ok_or_else(|| failed(why.unwrap_or_else(|| "the project could not be opened".into())))
     }
 
-    /// The text of a project script: its open document or its file.
+    /// The text of a project script (its open document or its file), or
+    /// of a scene or prefab file (references in signal connections).
     fn file_text(&self, root: &Path, rel: &str) -> Option<String> {
+        use ember_runtime::core::assets::AssetSource;
         self.docs
             .values()
             .find(|d| d.root == root && d.rel == rel)
             .map(|d| d.text.clone())
-            .or_else(|| self.projects.get(root)?.read_script_bounded(rel).ok())
+            .or_else(|| {
+                let core = self.projects.get(root)?;
+                if rel.ends_with(".spk") {
+                    core.read_script_bounded(rel).ok()
+                } else {
+                    core.assets.read_string(rel).ok()
+                }
+            })
     }
 
     fn location(
@@ -826,6 +836,7 @@ impl<W: Write> Server<W> {
                         K::Function => item_kind::FUNCTION,
                         K::Constant => item_kind::CONSTANT,
                         K::Type => item_kind::STRUCT,
+                        K::Signal => item_kind::EVENT,
                     };
                     let (insert, snippet) = call_insert(&m.name, &m.detail, m.kind.is_callable(), snippets);
                     let doc = completion::catalog_doc(&list.receiver_name, &m.name);
@@ -1035,10 +1046,16 @@ impl<W: Write> Server<W> {
             .plan_rename(&rel, &text, offset, &new_name, &overrides)
             .map_err(|e| failed(e.to_string()))?;
         if !plan.errors.is_empty() {
+            // Clients show the start of the message in a notification:
+            // the reason comes first.
+            let first = &plan.errors[0];
+            let more = match plan.errors.len() {
+                1 => String::new(),
+                n => format!(" (and {} more: {})", n - 1, plan.errors[1..].join("; ")),
+            };
             return Err(failed(format!(
-                "Renaming `{}` to `{new_name}` would break the scripts, so nothing was renamed: {}",
+                "Cannot rename `{}` to `{new_name}`: {first}{more}",
                 plan.symbol.name,
-                plan.errors.join("; ")
             )));
         }
         let mut changes = serde_json::Map::new();
@@ -1050,6 +1067,18 @@ impl<W: Write> Server<W> {
                 .map(|(a, b, t)| json!({"range": ix.range(*a, *b), "newText": t}))
                 .collect();
             changes.insert(path_to_uri(&root.join(&f.path)), Value::Array(edits));
+        }
+        // Scenes and prefabs whose signal connections or field values name
+        // the symbol: the whole file is replaced by its renamed version.
+        for d in &plan.documents {
+            let ix = LineIndex::new(&d.before, encoding);
+            changes.insert(
+                path_to_uri(&root.join(&d.path)),
+                json!([{"range": ix.range(0, d.before.len()), "newText": d.after}]),
+            );
+        }
+        for s in &plan.skipped {
+            log::warn!("rename: not updated: {s}");
         }
         Ok(json!({"changes": changes}))
     }

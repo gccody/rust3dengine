@@ -21,9 +21,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use ember_runtime::core::assets::normalize_path;
 use spark::{SymbolIndex, SymbolKey, SymbolKind};
 
+use super::connections::{DocSymbol, DocumentRename, DocumentSite};
 use super::search::{is_project_script, line_col};
 use super::{EditorCore, EditorError, EditorResult, invalid};
-use crate::history::{Change, FileChange};
+use crate::history::{Change, FileChange, Snapshot};
+use ember_runtime::core::assets::AssetSource;
 
 /// Most files a rename may change at once.
 pub const MAX_RENAME_FILES: usize = 500;
@@ -93,6 +95,10 @@ pub struct Reference {
     pub text: String,
     /// Is this the declaration?
     pub declaration: bool,
+    /// For a reference in a scene or prefab (a signal connection or a
+    /// field value naming the symbol) rather than a script: where it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<DocumentSite>,
 }
 
 /// One file of a planned rename.
@@ -121,15 +127,32 @@ pub struct RenamePlan {
     pub new_name: String,
     /// The files that change, by path.
     pub files: Vec<RenameFile>,
-    /// Errors the renamed files would have (a name clash), as
-    /// `path:line: message`. Empty when everything still compiles.
+    /// Errors the rename would introduce in the renamed files (a name
+    /// clash), as `path:line: message`. Errors the files already had are
+    /// not listed: a rename is not refused over a mistake elsewhere in
+    /// the file. Empty when the rename breaks nothing.
     pub errors: Vec<String>,
+    /// Scene and prefab files on disk whose signal connections or field
+    /// values name the symbol, renamed with it.
+    pub documents: Vec<DocumentRename>,
+    /// The places in the open document (scene or prefab being edited)
+    /// that are renamed in memory, as part of the same undo step.
+    pub open_sites: Vec<DocumentSite>,
+    /// Documents that name the symbol but cannot be updated, and why.
+    pub skipped: Vec<String>,
+    /// The symbol as documents name it (`None` when they cannot).
+    pub document_symbol: Option<DocSymbol>,
 }
 
 impl RenamePlan {
-    /// Number of renamed occurrences.
+    /// Number of renamed occurrences in scripts.
     pub fn count(&self) -> usize {
         self.files.iter().map(|f| f.references.len()).sum()
+    }
+
+    /// Number of renamed places in scenes and prefabs.
+    pub fn document_count(&self) -> usize {
+        self.open_sites.len() + self.documents.iter().map(|d| d.sites.len()).sum::<usize>()
     }
 }
 
@@ -191,6 +214,25 @@ fn line_text(text: &str, line: usize) -> String {
         .to_string()
 }
 
+/// `text` with every whole-word `old` replaced by `new` (a diagnostic
+/// message naming the renamed symbol, compared before and after).
+fn rename_word(text: &str, old: &str, new: &str) -> String {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (i, _) in text.match_indices(old) {
+        let before = text[..i].chars().next_back();
+        let after = text[i + old.len()..].chars().next();
+        if i >= last && !before.is_some_and(is_word) && !after.is_some_and(is_word) {
+            out.push_str(&text[last..i]);
+            out.push_str(new);
+            last = i + old.len();
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// Does `text` contain `word` as a whole word?
 fn mentions(text: &str, word: &str) -> bool {
     let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -244,7 +286,30 @@ impl EditorCore {
         source: &str,
         overrides: &HashMap<String, String>,
     ) -> SymbolInfo {
-        let sym = index.symbol(key);
+        let mut sym = index.symbol(key).cloned();
+        // A member used through a script handle is known by its interface
+        // only: its declaration is found by indexing the declaring script.
+        if sym.as_ref().is_some_and(|s| s.span.is_none())
+            && !key.file.is_empty()
+            && key.file != path
+            && matches!(
+                key.kind,
+                SymbolKind::Function | SymbolKind::Global | SymbolKind::Signal
+            )
+            && let Some(text) = self.script_text(&key.file, overrides)
+        {
+            let decl = self.script_symbols(&key.file, &text, overrides);
+            if let Some(found) = decl.symbol(key) {
+                let detail = sym.as_ref().map(|s| s.detail.clone()).unwrap_or_default();
+                sym = Some(found.clone());
+                if let Some(s) = sym.as_mut()
+                    && !detail.is_empty()
+                {
+                    s.detail = detail;
+                }
+            }
+        }
+        let sym = sym.as_ref();
         let name = sym.map_or_else(
             || key.name.rsplit('.').next().unwrap_or(&key.name).to_string(),
             |s| s.name.clone(),
@@ -368,8 +433,14 @@ impl EditorCore {
                     text: line_text(&text, loc.line),
                     location: loc,
                     declaration: occ.declaration,
+                    site: None,
                 });
             }
+        }
+        // Scenes and prefabs name `pub fn`s, signals and exported fields
+        // in signal connections and field values.
+        if let Some(symbol) = DocSymbol::of(self, &key) {
+            refs.extend(self.document_references(&symbol));
         }
         Ok(Some((hit, refs)))
     }
@@ -408,7 +479,7 @@ impl EditorCore {
         }
         let old = hit.info.name.clone();
         let mut by_file: BTreeMap<String, Vec<Reference>> = BTreeMap::new();
-        for r in refs {
+        for r in refs.into_iter().filter(|r| r.site.is_none()) {
             by_file.entry(r.location.path.clone()).or_default().push(r);
         }
         if by_file.len() > MAX_RENAME_FILES {
@@ -474,21 +545,80 @@ impl EditorCore {
         }
         let mut errors = Vec::new();
         for f in &files {
-            if let Err(diags) =
-                self.checker
-                    .compile_with(self.assets.as_ref(), &renamed, &f.path, &f.after)
-            {
-                for d in diags.iter().filter(|d| d.is_error()).take(3) {
-                    errors.push(format!("{}:{}: {}", f.path, d.line, d.message));
+            let after = self.rename_errors(&renamed, &f.path, &f.after);
+            if after.is_empty() {
+                continue;
+            }
+            // Errors the file already had stay (with the new name in their
+            // message): only errors the rename introduces refuse it.
+            // Renaming never changes line numbers.
+            let before: Vec<(usize, String)> = self
+                .rename_errors(overrides, &f.path, &f.before)
+                .into_iter()
+                .map(|(l, m)| (l, rename_word(&m, &old, new_name)))
+                .collect();
+            for (line, message) in after {
+                if !before.contains(&(line, message.clone())) && errors.len() < 20 {
+                    errors.push(format!("{}:{line}: {message}", f.path));
                 }
             }
+        }
+        // The file the rename started in first: its errors explain best.
+        let main_prefix = format!("{}:", hit.at.path);
+        errors.sort_by_key(|e| !e.starts_with(&main_prefix));
+        let document_symbol = DocSymbol::of(self, &hit.info.key);
+        let (documents, mut skipped, open_sites) = match &document_symbol {
+            Some(sym) => {
+                let (docs, skipped) = self.plan_document_rename(sym, new_name);
+                let open = self.open_document_sites(sym);
+                (docs, skipped, open)
+            }
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        if documents.len() > MAX_RENAME_FILES {
+            skipped.push(format!(
+                "{} scenes and prefabs name `{old}`; at most {MAX_RENAME_FILES} are updated",
+                documents.len()
+            ));
         }
         Ok(RenamePlan {
             symbol: hit.info,
             new_name: new_name.to_string(),
             files,
             errors,
+            documents: documents.into_iter().take(MAX_RENAME_FILES).collect(),
+            open_sites,
+            skipped,
+            document_symbol,
         })
+    }
+
+    /// The errors of `text` (the script at `path`) checked against
+    /// `overrides`, as `(line, message)`.
+    fn rename_errors(
+        &self,
+        overrides: &HashMap<String, String>,
+        path: &str,
+        text: &str,
+    ) -> Vec<(usize, String)> {
+        match self
+            .checker
+            .compile_with(self.assets.as_ref(), overrides, path, text)
+        {
+            Ok(_) => Vec::new(),
+            // "imported script has an error" repeats an error of another
+            // file, which is checked (and listed) itself when the rename
+            // changes it.
+            Err(diags) => diags
+                .iter()
+                .filter(|d| d.is_error())
+                .filter(|d| {
+                    !d.message.starts_with("imported script ")
+                        && !d.message.starts_with("imported module ")
+                })
+                .map(|d| (d.line as usize, d.message.clone()))
+                .collect(),
+        }
     }
 
     /// Writes a planned rename to disk as one undo step (also files that
@@ -510,12 +640,38 @@ impl EditorCore {
             .filter(|f| from_disk.contains(&f.path))
             .filter(|f| self.read_script_bounded(&f.path).ok().as_deref() != Some(&f.before))
             .map(|f| f.path.as_str())
+            .chain(
+                plan.documents
+                    .iter()
+                    .filter(|d| self.assets.read_string(&d.path).ok().as_deref() != Some(&d.before))
+                    .map(|d| d.path.as_str()),
+            )
             .collect();
         if !changed.is_empty() {
             return Err(EditorError::Conflict(format!(
                 "{} changed since the preview; nothing was renamed",
                 changed.join(", ")
             )));
+        }
+        let touches_documents = !plan.documents.is_empty() || !plan.open_sites.is_empty();
+        if touches_documents && self.play.is_some() {
+            return Err(EditorError::State(format!(
+                "stop play mode to rename `{}`: signal connections in scenes or prefabs name it",
+                plan.symbol.name
+            )));
+        }
+        let recording = self.play.is_none();
+        if recording {
+            self.end_edit();
+        }
+        let before = Snapshot::capture(&self.world, &self.settings);
+        // The open document first: its targets are resolved against the
+        // scripts as they are before the rename.
+        if let Some(symbol) = &plan.document_symbol
+            && !plan.open_sites.is_empty()
+        {
+            self.rename_in_open_document(symbol, &plan.new_name);
+            self.prefabs.sync_all(&mut self.world);
         }
         let mut changes = Vec::new();
         let mut written = Vec::new();
@@ -537,32 +693,58 @@ impl EditorCore {
                 }
             }
         }
-        let n = changes.len();
-        if let Some(change) = Change::files_only(
-            format!(
-                "Rename `{}` to `{}`{}",
-                plan.symbol.name,
-                plan.new_name,
-                if n > 1 {
-                    format!(" in {n} files")
-                } else {
-                    String::new()
+        if result.is_ok() && !plan.documents.is_empty() {
+            match self.write_document_renames(&plan.documents) {
+                Ok(docs) => {
+                    written.extend(docs.iter().map(|d| d.path.clone()));
+                    changes.extend(docs);
+                    self.prefabs.sync_all(&mut self.world);
                 }
-            ),
-            changes,
-        ) {
+                Err(e) => result = Err(e),
+            }
+        }
+        self.world.update_global_transforms();
+        let n = changes.len();
+        let label = format!(
+            "Rename `{}` to `{}`{}",
+            plan.symbol.name,
+            plan.new_name,
+            if n > 1 {
+                format!(" in {n} files")
+            } else {
+                String::new()
+            }
+        );
+        let after = Snapshot::capture(&self.world, &self.settings);
+        if recording {
+            if let Some(change) = Change::diff_with_files(label, &before, &after, changes) {
+                self.history.push(change);
+                self.sync_dirty();
+            }
+        } else if let Some(change) = Change::files_only(label, changes) {
             self.history.push(change);
         }
-        if n > 0 {
+        if n > 0 || !plan.open_sites.is_empty() {
+            let docs = plan.document_count();
             self.log.info(
                 "editor",
                 format!(
-                    "renamed `{}` to `{}` ({} occurrence(s) in {n} script(s))",
+                    "renamed `{}` to `{}` ({} occurrence(s) in {} script(s){})",
                     plan.symbol.name,
                     plan.new_name,
-                    plan.count()
+                    plan.count(),
+                    plan.files.len(),
+                    if docs > 0 {
+                        format!(", {docs} connection(s) or field value(s) in scenes and prefabs")
+                    } else {
+                        String::new()
+                    }
                 ),
             );
+        }
+        for s in &plan.skipped {
+            self.log
+                .warn("editor", format!("not updated by the rename: {s}"));
         }
         result.map(|()| written)
     }

@@ -423,10 +423,56 @@ fn rename_preview(w: &mut Ui, ui: &UiState, plan: &RenamePlan) {
                 }
             }
         });
+    let docs = plan.document_count();
+    if docs > 0 {
+        w.add_space(4.0);
+        w.label(format!(
+            "{docs} signal connection{} or field value{} in scenes and prefabs",
+            if docs == 1 { "" } else { "s" },
+            if docs == 1 { "" } else { "s" }
+        ));
+        egui::ScrollArea::vertical()
+            .id_salt("rename_documents")
+            .max_height(160.0)
+            .auto_shrink([false, true])
+            .show(w, |w| {
+                if !plan.open_sites.is_empty() {
+                    w.label(
+                        RichText::new(format!(
+                            "{} (open, unsaved until you save it)",
+                            plan.open_sites[0].document
+                        ))
+                        .strong(),
+                    );
+                    for s in &plan.open_sites {
+                        w.label(
+                            RichText::new(format!("  {}  ({})", s.what, s.entity_path))
+                                .monospace()
+                                .small()
+                                .color(PALETTE.text_dim),
+                        );
+                    }
+                }
+                for d in &plan.documents {
+                    w.label(RichText::new(&d.path).strong());
+                    for s in &d.sites {
+                        w.label(
+                            RichText::new(format!("  {}  ({})", s.what, s.entity_path))
+                                .monospace()
+                                .small()
+                                .color(PALETTE.text_dim),
+                        );
+                    }
+                }
+            });
+    }
+    for s in &plan.skipped {
+        w.label(RichText::new(format!("Not updated: {s}")).color(PALETTE.warning));
+    }
     for e in &plan.errors {
         w.label(RichText::new(format!("After the rename: {e}")).color(PALETTE.warning));
     }
-    if files > 1 {
+    if files > 1 || docs > 0 {
         w.label(
             RichText::new(
                 "Renaming saves these files as one step: Undo in any of them takes the whole rename back.",
@@ -448,7 +494,7 @@ pub fn apply_rename(
 ) {
     let n = plan.count();
     let label = format!("Renamed `{}` to `{}`", plan.symbol.name, plan.new_name);
-    if plan.files.len() == 1 && plan.files[0].path == origin {
+    if plan.files.len() == 1 && plan.files[0].path == origin && plan.document_count() == 0 {
         let f = &plan.files[0];
         let id = super::script_editor::editor_id(origin);
         if let Some(doc) = ui.scripts.get_mut(origin) {
@@ -488,9 +534,15 @@ pub fn apply_rename(
                 }
             }
             super::script_editor::sync_with_disk(core, ui);
+            let docs = plan.document_count();
             ui.status(format!(
-                "{label} in {} files ({n} occurrences). Undo takes it back everywhere.",
-                written.len()
+                "{label} in {} files ({n} occurrences{}). Undo takes it back everywhere.",
+                written.len(),
+                if docs > 0 {
+                    format!(", {docs} in scenes and prefabs")
+                } else {
+                    String::new()
+                }
             ));
         }
         Err(e) => ui.error(format!("Rename failed: {e}")),

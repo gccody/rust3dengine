@@ -14,7 +14,7 @@ use crate::host::HostRegistry;
 use crate::modules::Graph;
 use crate::span::Span;
 use crate::symbols::{Occurrence, Symbol, SymbolIndex, SymbolKey, SymbolKind};
-use crate::types::Type;
+use crate::types::{ScriptType, Type};
 use std::collections::HashMap;
 
 /// Index under construction, carried by the checker.
@@ -379,6 +379,86 @@ impl<C> Checker<'_, C> {
                 name: path.clone(),
                 span: None,
                 detail: format!("module \"{path}\""),
+            });
+        }
+        self.sym_use(key, span);
+    }
+
+    // ------------------------------------------------------------------
+    // Signals and script handles
+    // ------------------------------------------------------------------
+
+    /// Records the declaration of one of the root script's signals.
+    pub(super) fn sym_signal_decl(&mut self, name: &Ident, params: &[(String, Option<Type>)]) {
+        if !self.recording() {
+            return;
+        }
+        let list = params
+            .iter()
+            .map(|(n, t)| match t {
+                Some(t) => format!("{n}: {t}"),
+                None => n.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let key = self.key_in(SymbolKind::Signal, self.cur, name.name.clone());
+        let detail = format!("signal {}({list})", name.name);
+        self.put_symbol(key, &name.name, Some(name.span), detail);
+    }
+
+    /// Records a use of one of the root script's own signals
+    /// (`died.emit(...)`, `died.connect(f)`).
+    pub(super) fn sym_signal_use(&mut self, name: &str, span: Span) {
+        if self.recording() {
+            let key = self.key_in(SymbolKind::Signal, 0, name);
+            self.sym_use(key, span);
+        }
+    }
+
+    /// Records a use of a public member of another script through a
+    /// handle (`h.health`, `h.take_hit(..)`, `h.died.connect(..)`): the
+    /// key names the declaring script, so references and renames reach
+    /// the uses in every script that holds a handle. The declaration's
+    /// position is not known here (only the script's interface is), so
+    /// the symbol is recorded without a span; tools find it by indexing
+    /// the declaring file.
+    pub(super) fn sym_handle_member(
+        &mut self,
+        kind: SymbolKind,
+        st: &ScriptType,
+        member: &str,
+        span: Span,
+    ) {
+        if !self.recording() || self.cur != 0 {
+            return;
+        }
+        let key = SymbolKey {
+            kind,
+            file: st.path().to_string(),
+            name: member.to_string(),
+        };
+        let detail = self.interfaces.get(st.path()).and_then(|i| match kind {
+            SymbolKind::Function => i
+                .function(member)
+                .map(|f| format!("pub fn {}.{}{}", st.name(), f.name, f.signature())),
+            SymbolKind::Signal => i
+                .signal(member)
+                .map(|s| format!("signal {}.{}{}", st.name(), s.name, s.signature())),
+            _ => i.variable(member).map(|v| {
+                let word = match (v.exported, v.writable) {
+                    (true, _) => "export var",
+                    (false, true) => "pub var",
+                    (false, false) => "pub let",
+                };
+                format!("{word} {}.{}: {}", st.name(), v.name, v.ty)
+            }),
+        });
+        if let Some(r) = &mut self.symbols {
+            r.index.symbols.entry(key.clone()).or_insert(Symbol {
+                key: key.clone(),
+                name: member.to_string(),
+                span: None,
+                detail: detail.unwrap_or_default(),
             });
         }
         self.sym_use(key, span);

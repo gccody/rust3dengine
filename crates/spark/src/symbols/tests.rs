@@ -185,3 +185,47 @@ fn a_caret_after_the_name_finds_it() {
     let end = src.rfind("abc").unwrap() + 3;
     assert_eq!(ix.at(end).unwrap().key.kind, SymbolKind::Local);
 }
+
+const HEALTH: &str = "signal died(by: entity)\npub var health: float = 10.0\npub fn take_hit(n: float) {\n    health -= n\n    if health <= 0.0 {\n        died.emit(self)\n    }\n}\n";
+
+fn handle_index(src: &str, path: &str) -> SymbolIndex {
+    let mut reg = registry();
+    reg.enable_script_handles(|_: &mut (), _, _| Ok(Value::Unit));
+    let mut files = SourceMap::new().with("scripts/health.spk", HEALTH);
+    index_symbols(src, path, &reg, &mut files)
+}
+
+#[test]
+fn handle_members_and_signals_name_the_declaring_script() {
+    let own = handle_index(HEALTH, "scripts/health.spk");
+    let died = key_at(&own, HEALTH, "died", 0);
+    assert_eq!(died.kind, SymbolKind::Signal);
+    assert_eq!(died.file, "scripts/health.spk");
+    assert_eq!(starts(&own, &died).len(), 2, "declaration and emit");
+    assert_eq!(own.symbol(&died).unwrap().detail, "signal died(by: entity)");
+    let take = key_at(&own, HEALTH, "take_hit", 0);
+
+    let src = "import \"scripts/health.spk\"\nfn on_died(by: entity) {\n}\nfn on_start() {\n    let h = self.script(health)\n    h.take_hit(2.0)\n    h.health += 1.0\n    print(h.health)\n    h.died.connect(on_died)\n    self.script(health).died.connect(h.take_hit)\n}\n";
+    let ix = handle_index(src, "scripts/grunt.spk");
+    let call = key_at(&ix, src, "take_hit", 0);
+    assert_eq!(
+        call, take,
+        "a call through a handle is the declaring script's function"
+    );
+    assert_eq!(starts(&ix, &take).len(), 2, "call and connected function");
+    let hp = key_at(&ix, src, "health", 2);
+    assert_eq!(
+        (hp.kind, hp.file.as_str()),
+        (SymbolKind::Global, "scripts/health.spk")
+    );
+    assert_eq!(starts(&ix, &hp).len(), 2, "compound assignment and read");
+    assert_eq!(starts(&ix, &died).len(), 2, "both connects");
+    assert!(
+        ix.symbol(&take)
+            .unwrap()
+            .detail
+            .contains("take_hit(n: float)"),
+        "{:?}",
+        ix.symbol(&take)
+    );
+}

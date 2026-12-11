@@ -283,7 +283,7 @@ pub fn entity_field(
             .map(|(_, l)| l.clone())
     });
     let (text, color) = match (*value, label) {
-        (Some(_), Some(l)) => (format!("{}  {l}", icons::CROSSHAIR), PALETTE.text),
+        (Some(e), Some(l)) => (format!("{}  {l}  #{}", icons::CROSSHAIR, e.0), PALETTE.text),
         (Some(e), None) => (
             format!("{}  missing #{}", icons::WARNING, e.0),
             PALETTE.warning,

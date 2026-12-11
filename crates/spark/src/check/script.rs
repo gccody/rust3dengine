@@ -23,6 +23,7 @@ use crate::interface::{PublicFn, PublicVar, ScriptInterface, SignalInfo, connect
 use crate::modules::ScriptImport;
 use crate::span::Span;
 use crate::suggest::did_you_mean;
+use crate::symbols::SymbolKind;
 use crate::tir::{TExpr, TExprKind, TPlace};
 use crate::types::{ScriptType, Type};
 use std::rc::Rc;
@@ -146,6 +147,7 @@ impl<C> Checker<'_, C> {
                 let ty = self.resolve_value_type(&p.ty);
                 params.push((p.name.name.clone(), ty));
             }
+            self.sym_signal_decl(&decl.name, &params);
             let idx = u32::try_from(self.signals.len()).unwrap_or(u32::MAX);
             self.signal_map.insert(name.clone(), idx);
             self.signals.push(SignalSym {
@@ -282,6 +284,7 @@ impl<C> Checker<'_, C> {
             if let Some(iface) = self.interfaces.get(&st.path).cloned()
                 && let Some(sig) = iface.signal(&field.name)
             {
+                self.sym_handle_member(SymbolKind::Signal, st, &field.name, field.span);
                 return self.signal_expr(
                     SignalRef {
                         source: Some(obj),
@@ -298,6 +301,7 @@ impl<C> Checker<'_, C> {
             if let Some(iface) = self.interfaces.get(&st.path).cloned()
                 && let Some(f) = iface.function(&field.name)
             {
+                self.sym_handle_member(SymbolKind::Function, st, &field.name, field.span);
                 let r = FnRef {
                     target: Some(obj),
                     script: Rc::clone(&st.path),
@@ -311,6 +315,7 @@ impl<C> Checker<'_, C> {
             return TExpr::error(span);
         };
         if let Some(v) = iface.variable(&field.name) {
+            self.sym_handle_member(SymbolKind::Global, st, &field.name, field.span);
             let get = self.script_import(
                 &st.path,
                 ScriptOp::Get(Rc::from(v.name.as_str())),
@@ -392,6 +397,7 @@ impl<C> Checker<'_, C> {
             }
             return None;
         };
+        self.sym_handle_member(SymbolKind::Global, st, &field.name, field.span);
         if !v.writable {
             self.push_diag(
                 Diagnostic::error(
@@ -470,6 +476,7 @@ impl<C> Checker<'_, C> {
             }
             return TExpr::error(span);
         };
+        self.sym_handle_member(SymbolKind::Function, st, &method.name, method.span);
         if self.const_context {
             return self.const_call_error(&method.name, span);
         }
