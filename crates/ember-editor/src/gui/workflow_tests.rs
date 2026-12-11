@@ -501,7 +501,7 @@ fn an_overridden_inspector_row_applies_or_reverts_alone() {
     }
     let inspector = h.panel(&Tab::Inspector);
     let label = h.find_in("Scale", inspector).expect("scale row");
-    h.click_with(label.center(), egui::PointerButton::Secondary);
+    h.click_with(label.center(), PointerButton::Secondary);
     h.idle();
     let revert = h
         .find_containing("Revert to prefab")
