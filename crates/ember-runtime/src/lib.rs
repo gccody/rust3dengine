@@ -12,6 +12,7 @@
 //! devices), and the shipping helpers [`logfile`] (rotating log files) and
 //! [`crash`] (crash reports).
 
+pub mod anim_graph;
 pub mod animation;
 pub mod asset_import;
 pub mod bindings;

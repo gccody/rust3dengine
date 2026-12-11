@@ -1333,6 +1333,54 @@ fn on_update(dt: float) {
 }
 ```
 
+### Animation graphs (state machines)
+
+An animator whose `graph` field names an animation graph (`.animgraph.ron`,
+made in the editor's **Animation Graph** panel; see
+[animation.md](animation.md)) is driven by that graph: states play clips or
+blend spaces, transitions crossfade between them when their conditions on the
+graph's *parameters* hold. Scripts only set the parameters; the graph decides
+what plays. The animator's `autoplay` is ignored while a graph is set. Blend
+states are also registered as blend spaces named after their state, so the
+other methods above can address them.
+
+| Method / property | Returns | Description |
+|-------------------|---------|-------------|
+| `animation_graph` | `str` | The animator's graph path (`""`: none). Setting it starts the new graph from its entry states (`""` stops using one). Paths must end in `.animgraph.ron`. |
+| `set_anim_float(name: str, value: float)` | | Set a float parameter (ints accept it too, rounded). Call it every frame for continuous values such as speed. |
+| `set_anim_int(name: str, value: int)` | | Set an int parameter (clamped to ±16,777,216). |
+| `set_anim_bool(name: str, value: bool)` | | Set a bool parameter. |
+| `set_anim_trigger(name: str)` / `reset_anim_trigger(name: str)` | | Set a trigger: it stays set until a transition that tests it fires, which clears it (one jump per press). `reset_anim_trigger` clears it by hand. |
+| `anim_float(name: str)` / `anim_int(name: str)` / `anim_bool(name: str)` | `float` / `int` / `bool` | Read a parameter (bools and triggers read as `anim_bool`). |
+| `anim_state(layer: int)` | `str` | The current state of a graph layer (`""` when the layer has none). |
+| `anim_state_time(layer: int)` | `float` | Loops of the current state's motion played since it was entered (0.5: half way through a clip; 2.0: twice through a looping one). |
+| `anim_in_transition(layer: int)` | `bool` | The crossfade into the current state is still running. |
+| `play_anim_state(layer: int, state: str, fade: float)` | | Jump to a state now, ignoring the transitions (cut-scenes, respawns); `fade` seconds of crossfade (0 cuts). |
+
+Using a parameter of the wrong type (`set_anim_float` on a trigger), an
+unknown parameter or state, or a graph method on an animator without a graph
+is an error that names the parameters, states or problem.
+
+```spark
+fn on_update(dt: float) {
+    let v = self.character_velocity
+    self.set_anim_float("speed", vec2(v.x, v.z).length())
+    self.set_anim_bool("grounded", self.is_grounded)
+    if input.action_pressed("jump") {
+        self.set_anim_trigger("jump")
+    }
+}
+
+fn on_animation_event(name: str) {
+    if name == "footstep" {
+        audio.play("sounds/step.wav")
+    }
+}
+```
+
+The graph's event markers (*notifies*, edited on the clip timeline of the
+graph panel) call `on_animation_event` like the animator's own markers.
+
 The `animator` component also has `unscaled_time` (advance with real time, so
 pause-menu animations keep playing while `time.set_scale(0.0)` freezes the
 game). Its node bindings are glTF node indices: when a re-exported model's
