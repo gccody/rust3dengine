@@ -54,6 +54,7 @@ use ember_core::assets::AssetSource;
 use ember_core::glam::{Mat4, Vec2, Vec3, Vec4};
 use ember_core::import_settings::{TextureUse, settings_path};
 use ember_core::lookdev::{self, TextureFilter, TextureWrap};
+use ember_core::particles::BuiltinParticleTexture;
 use ember_core::physics::render_transform;
 use ember_core::scene::{
     ColorLutInput, EnvironmentSettings, FogMode, SceneSettings, SkyGradient, Tonemapping,
@@ -1268,6 +1269,9 @@ pub struct SceneRenderer {
     /// Particle texture handles by path, so a textured emitter costs no key allocation per
     /// frame; cleared whenever a cached texture is dropped.
     particle_textures: HashMap<String, Option<TextureHandle>>,
+    /// The generated built-in particle textures (`builtin:<id>`), made on first use and
+    /// kept for the renderer's life (indexed like [`BuiltinParticleTexture::ALL`]).
+    builtin_particle_textures: [Option<TextureHandle>; BuiltinParticleTexture::ALL.len()],
     hud: HudRenderer,
     /// Reflection probe captures (see [`crate::render_effects::ProbeCache`]).
     probes: crate::render_effects::ProbeCache,
@@ -1640,6 +1644,7 @@ impl SceneRenderer {
             lod_clock: None,
             lod_dt: 0.0,
             particle_textures: HashMap::new(),
+            builtin_particle_textures: [None; BuiltinParticleTexture::ALL.len()],
             hud: HudRenderer::new(),
             probes: crate::render_effects::ProbeCache::default(),
             shaders: crate::material_shaders::ShaderCache::default(),
@@ -1745,9 +1750,43 @@ impl SceneRenderer {
         if let Some(t) = self.particle_textures.get(path) {
             return *t;
         }
-        let t = self.texture(ctx, assets, path, TextureUse::Color);
+        let t = match BuiltinParticleTexture::from_path(path) {
+            Some(builtin) => self.builtin_particle_texture(ctx, builtin),
+            None => self.texture(ctx, assets, path, TextureUse::Color),
+        };
         self.particle_textures.insert(path.to_string(), t);
         t
+    }
+
+    /// A built-in particle texture, generated and uploaded on first use.
+    fn builtin_particle_texture(
+        &mut self,
+        ctx: &GpuContext,
+        builtin: BuiltinParticleTexture,
+    ) -> Option<TextureHandle> {
+        let slot = BuiltinParticleTexture::ALL
+            .iter()
+            .position(|b| *b == builtin)?;
+        if let Some(t) = self.builtin_particle_textures[slot] {
+            return Some(t);
+        }
+        let image = crate::particle_textures::generate(builtin);
+        match self.renderer.create_texture_rgba8(
+            ctx,
+            image.width,
+            image.height,
+            &image.pixels,
+            true,
+        ) {
+            Ok(t) => {
+                self.builtin_particle_textures[slot] = Some(t);
+                Some(t)
+            }
+            Err(e) => {
+                log::warn!("built-in particle texture {}: {e}", builtin.path());
+                None
+            }
+        }
     }
 
     /// Editor level-of-detail previews: each entity in `overrides` draws that level
@@ -5141,6 +5180,40 @@ mod tests {
         assert_ne!(after.joint_offset, lod0.joint_offset, "sharing ended");
         assert_eq!(frame.skin_jobs.len(), 4);
         assert_eq!(frame.joint_len, 12);
+    }
+
+    /// `builtin:` particle textures are generated without any file, uploaded once and
+    /// survive the path cache being cleared by a texture reload.
+    #[test]
+    fn builtin_particle_textures_need_no_files() {
+        use ember_core::pak::{PakAssetSource, PakWriter};
+        let Ok(ctx) = GpuContext::new_headless() else {
+            eprintln!("skipping GPU test: no adapter");
+            return;
+        };
+        let assets = PakAssetSource::from_bytes(PakWriter::new().to_bytes()).unwrap();
+        let mut renderer =
+            SceneRenderer::new(&ctx, ember_renderer::wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let flame = renderer
+            .particle_texture(&ctx, &assets, "builtin:flame")
+            .expect("generated");
+        renderer.particle_textures.clear();
+        assert_eq!(
+            renderer.particle_texture(&ctx, &assets, "builtin:flame"),
+            Some(flame),
+            "uploaded once"
+        );
+        for b in BuiltinParticleTexture::ALL {
+            assert!(
+                renderer
+                    .particle_texture(&ctx, &assets, &b.path())
+                    .is_some()
+            );
+        }
+        assert_eq!(
+            renderer.particle_texture(&ctx, &assets, "builtin:nope"),
+            None
+        );
     }
 
     /// A skinned entity with a level of detail sends every level, its capture ranges and

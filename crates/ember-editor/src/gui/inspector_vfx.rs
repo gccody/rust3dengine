@@ -14,8 +14,8 @@ use egui::{RichText, Ui};
 use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::lod::{MAX_LOD_FADE_TIME, MAX_LOD_LEVELS, default_screen_size};
 use ember_runtime::core::particles::{
-    CurveKey, GradientKey, MAX_BURST_COUNT, MAX_BURST_CYCLES, MAX_BURSTS, MAX_CURVE_KEYS,
-    MAX_FLIPBOOK_EDGE, MAX_LIFETIME, MAX_PARTICLES, MAX_RATE,
+    BuiltinParticleTexture, CurveKey, GradientKey, MAX_BURST_COUNT, MAX_BURST_CYCLES, MAX_BURSTS,
+    MAX_CURVE_KEYS, MAX_FLIPBOOK_EDGE, MAX_LIFETIME, MAX_NOISE_OCTAVES, MAX_PARTICLES, MAX_RATE,
 };
 use ember_runtime::core::{
     EmitterShape, EntityId, FloatRange, Lod, LodChoice, LodLevel, MeshRenderer, MeshSource,
@@ -25,6 +25,7 @@ use ember_runtime::core::{
 use ember_runtime::particles::ParticleState;
 use serde_json::Value as Json;
 
+use super::curve_graph::KeyAxis;
 use super::icons;
 use super::reflect::{self, FieldCtx};
 use super::theme::PALETTE;
@@ -324,6 +325,13 @@ pub(super) fn particle_emitter_ui(
     c |= row_with_tip(u, "Rate", Some("Particles emitted per second."), |u| {
         widgets::drag_f32(u, &mut e.rate, 0.5, 0.0..=MAX_RATE).changed()
     });
+    c |= curve_section(
+        u,
+        "Rate over time",
+        ("pe_rate_curve", id.0),
+        &mut e.rate_over_time,
+        KeyAxis::Cycle,
+    );
     c |= row_with_tip(
         u,
         "Max particles",
@@ -419,6 +427,20 @@ pub(super) fn particle_emitter_ui(
         .show(u, |u| {
             c |= super::curve_graph::curve_editor(u, ("size_key", id.0), &mut e.size_over_lifetime);
         });
+    c |= curve_section(
+        u,
+        "Speed over lifetime",
+        ("pe_speed_curve", id.0),
+        &mut e.speed_over_lifetime,
+        KeyAxis::Age,
+    );
+    c |= curve_section(
+        u,
+        "Spin over lifetime",
+        ("pe_spin_curve", id.0),
+        &mut e.spin_over_lifetime,
+        KeyAxis::Age,
+    );
 
     heading(u, icons::PALETTE, "Colour");
     c |= widgets::color4_row(u, "Color", &mut e.color);
@@ -450,6 +472,13 @@ pub(super) fn particle_emitter_ui(
                 &mut e.color_over_lifetime,
             );
         });
+    c |= curve_section(
+        u,
+        "Opacity over lifetime",
+        ("pe_alpha_curve", id.0),
+        &mut e.alpha_over_lifetime,
+        KeyAxis::Age,
+    );
 
     heading(u, icons::WIND, "Forces");
     c |= row_with_tip(
@@ -466,6 +495,40 @@ pub(super) fn particle_emitter_ui(
         Some("Velocity lost per second (air resistance)."),
         |u| widgets::drag_f32(u, &mut e.drag, 0.01, 0.0..=100.0).changed(),
     );
+    c |= row_with_tip(
+        u,
+        "Turbulence",
+        Some(
+            "Strength (m/s²) of a smooth random force field that makes smoke curl and dust swirl. 0 = off.",
+        ),
+        |u| widgets::drag_f32(u, &mut e.noise.strength, 0.05, 0.0..=1000.0).changed(),
+    );
+    if e.noise.active() {
+        c |= row_with_tip(
+            u,
+            "Frequency",
+            Some("Swirls per metre: low = broad, slow curls; high = fine jitter."),
+            |u| widgets::drag_f32(u, &mut e.noise.frequency, 0.02, 0.0..=100.0).changed(),
+        );
+        c |= row_with_tip(
+            u,
+            "Change speed",
+            Some("How fast the field itself changes over time."),
+            |u| widgets::drag_f32(u, &mut e.noise.scroll, 0.02, 0.0..=100.0).changed(),
+        );
+        c |= row_with_tip(
+            u,
+            "Detail",
+            Some("Layers of finer swirls on top of the broad ones."),
+            |u| {
+                u.add(egui::Slider::new(
+                    &mut e.noise.octaves,
+                    1..=MAX_NOISE_OCTAVES,
+                ))
+                .changed()
+            },
+        );
+    }
 
     heading(u, icons::IMAGE, "Rendering");
     c |= row_with_tip(
@@ -482,6 +545,17 @@ pub(super) fn particle_emitter_ui(
             )
         },
     );
+    let mut bi = builtin_index(e.texture.as_deref());
+    if row_with_tip(
+        u,
+        "Built-in",
+        Some(
+            "Textures the engine generates (no file needed): soft glow, smoke, an animated flame flipbook, spark, dust.",
+        ),
+        |u| widgets::combo(u, ("pe_builtin", id.0), &mut bi, &BUILTIN_CHOICES),
+    ) {
+        c |= apply_builtin(&mut e, bi);
+    }
     if e.texture.is_some() {
         c |= row_with_tip(
             u,
@@ -582,6 +656,90 @@ pub(super) fn particle_emitter_ui(
         *json = v;
     }
     (c, action)
+}
+
+/// A collapsible curve editor for a multiplier curve (no keys = 1), with a hint when the
+/// curve is unused.
+fn curve_section(
+    u: &mut Ui,
+    title: &str,
+    salt: (&str, u64),
+    curve: &mut ParticleCurve,
+    axis: KeyAxis,
+) -> bool {
+    let mut c = false;
+    let label = if curve.keys.is_empty() {
+        format!("{title}  (off)")
+    } else {
+        title.to_string()
+    };
+    egui::CollapsingHeader::new(RichText::new(label).color(PALETTE.text_dim))
+        .id_salt(salt)
+        .show(u, |u| {
+            c |= super::curve_graph::curve_editor_along(u, salt, curve, axis);
+            if !curve.keys.is_empty()
+                && u.small_button("Turn off")
+                    .on_hover_text("Remove every key (the multiplier is 1 again).")
+                    .clicked()
+            {
+                curve.keys.clear();
+                c = true;
+            }
+        });
+    c
+}
+
+/// Choices of the Built-in texture combo: "None", then every built-in texture.
+pub const BUILTIN_CHOICES: [&str; 1 + BuiltinParticleTexture::ALL.len()] = [
+    "None (a file or the soft dot)",
+    "Soft glow",
+    "Smoke puff",
+    "Flame (flipbook)",
+    "Spark",
+    "Dust speck",
+];
+
+/// The [`BUILTIN_CHOICES`] index of a texture reference (0: not a built-in texture).
+#[must_use]
+pub fn builtin_index(texture: Option<&str>) -> usize {
+    texture
+        .and_then(BuiltinParticleTexture::from_path)
+        .and_then(|b| BuiltinParticleTexture::ALL.iter().position(|x| *x == b))
+        .map_or(0, |i| i + 1)
+}
+
+/// Applies the Built-in combo's choice `index`: the texture reference and its flipbook
+/// layout (an animated flipbook gets a frame rate and random start frames when it had
+/// none). Choosing "None" clears a built-in texture and leaves a file alone. Returns
+/// whether anything changed.
+pub fn apply_builtin(e: &mut ParticleEmitter, index: usize) -> bool {
+    let before = e.clone();
+    let was_builtin = e
+        .texture
+        .as_deref()
+        .and_then(BuiltinParticleTexture::from_path);
+    match index
+        .checked_sub(1)
+        .and_then(|i| BuiltinParticleTexture::ALL.get(i))
+    {
+        Some(b) => {
+            e.texture = Some(b.path());
+            let (columns, rows) = b.grid();
+            e.flipbook.columns = columns;
+            e.flipbook.rows = rows;
+            if columns * rows > 1 && e.flipbook.fps == 0.0 {
+                e.flipbook.fps = 18.0;
+                e.flipbook.random_start = true;
+            }
+        }
+        None => {
+            if was_builtin.is_some() {
+                e.texture = None;
+                e.flipbook = ember_runtime::core::Flipbook::default();
+            }
+        }
+    }
+    *e != before
 }
 
 /// The burst list: time, count, cycles and interval per burst.
@@ -929,6 +1087,31 @@ mod tests {
             assert_eq!(shape_index(&s), i);
             assert!(s.name().eq_ignore_ascii_case(name));
         }
+    }
+
+    #[test]
+    fn builtin_texture_choices_set_the_flipbook() {
+        assert_eq!(BUILTIN_CHOICES.len(), BuiltinParticleTexture::ALL.len() + 1);
+        for (i, b) in BuiltinParticleTexture::ALL.iter().enumerate() {
+            assert_eq!(BUILTIN_CHOICES[i + 1], b.label());
+        }
+        let mut e = ParticleEmitter::default();
+        assert_eq!(builtin_index(e.texture.as_deref()), 0);
+        assert!(apply_builtin(&mut e, 3));
+        assert_eq!(e.texture.as_deref(), Some("builtin:flame"));
+        assert_eq!(e.flipbook.grid(), (4, 4));
+        assert!(e.flipbook.fps > 0.0 && e.flipbook.random_start);
+        assert_eq!(builtin_index(e.texture.as_deref()), 3);
+        assert!(!apply_builtin(&mut e, 3), "same choice: no change");
+        // Another built-in drops the flipbook grid but keeps a chosen frame rate.
+        assert!(apply_builtin(&mut e, 2));
+        assert_eq!(e.flipbook.grid(), (1, 1));
+        // None clears a built-in texture, but leaves a project file alone.
+        assert!(apply_builtin(&mut e, 0));
+        assert_eq!(e.texture, None);
+        e.texture = Some("textures/fx.png".into());
+        assert!(!apply_builtin(&mut e, 0));
+        assert_eq!(e.texture.as_deref(), Some("textures/fx.png"));
     }
 
     #[test]

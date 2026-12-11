@@ -412,3 +412,89 @@ fn one_drag_upwards_reaches_values_far_above_the_scale() {
     assert_eq!(keys.len(), 2);
     assert!(keys[1].y > header.bottom() + 8.0, "{keys:?}");
 }
+
+/// The lifetime curves added with the built-in textures (speed, spin, opacity, rate over
+/// the cycle) start off, get keys from the toolbar, and turn off again.
+#[test]
+fn new_lifetime_curves_start_off_and_take_presets() {
+    let (mut h, id) = emitter_harness_with(ParticleEmitter::default());
+    assert!(!h.texts_containing("Rate over time  (off)").is_empty());
+    // Sections further down are found by scrolling to them.
+    open_section(&mut h, "Opacity over lifetime  (off)");
+    let header = open_section(&mut h, "Speed over lifetime  (off)");
+    let presets = h
+        .find_in("Presets", under(&h, header, 160.0))
+        .or_else(|| h.find_containing("Presets"))
+        .expect("presets button");
+    h.click(presets.center());
+    settle(&mut h);
+    let shrink = h.find("Shrink").expect("preset listed");
+    h.click(shrink.center());
+    h.idle();
+    let e = emitter(&h, id);
+    assert_eq!(
+        e.speed_over_lifetime,
+        super::curve_graph::CurvePreset::Shrink.curve()
+    );
+    assert!(
+        e.alpha_over_lifetime.keys.is_empty(),
+        "only that curve changed"
+    );
+    settle(&mut h);
+    let off = h
+        .find("Turn off")
+        .expect("turn off shown once there are keys");
+    h.click(off.center());
+    h.idle();
+    assert!(emitter(&h, id).speed_over_lifetime.keys.is_empty());
+}
+
+/// Turbulence shows its settings once it has a strength, and the Built-in combo puts a
+/// generated texture (with its flipbook layout) on the emitter.
+#[test]
+fn turbulence_and_builtin_textures_are_edited_in_the_card() {
+    let (mut h, id) = emitter_harness_with(ParticleEmitter {
+        noise: ember_runtime::core::ParticleNoise {
+            strength: 1.0,
+            ..Default::default()
+        },
+        ..ParticleEmitter::default()
+    });
+    for label in ["Turbulence", "Frequency", "Change speed", "Detail"] {
+        assert!(h.find(label).is_some(), "{label} shown");
+    }
+    let (mut h2, _) = emitter_harness_with(ParticleEmitter::default());
+    assert!(h2.find("Turbulence").is_some());
+    assert!(h2.find("Frequency").is_none(), "hidden while off");
+    h2.idle();
+
+    let panel = h.panel(&Tab::Inspector);
+    for _ in 0..40 {
+        if h.find_in("Built-in", panel)
+            .is_some_and(|r| r.bottom() < panel.bottom() - 220.0)
+        {
+            break;
+        }
+        h.hover(panel.center());
+        h.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -120.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }]);
+        settle(&mut h);
+    }
+    let combo = h
+        .find_containing("None (a file")
+        .expect("built-in combo shows None");
+    h.click(combo.center());
+    settle(&mut h);
+    let flame = h.find("Flame (flipbook)").expect("flame listed");
+    h.click(flame.center());
+    h.idle();
+    let e = emitter(&h, id);
+    assert_eq!(e.texture.as_deref(), Some("builtin:flame"));
+    assert_eq!(e.flipbook.grid(), (4, 4));
+    assert!(e.flipbook.fps > 0.0);
+}

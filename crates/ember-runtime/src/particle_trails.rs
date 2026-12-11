@@ -238,7 +238,7 @@ fn particle_look(e: &ParticleEmitter, p: &Particle) -> (Vec4, f32) {
     let t = p.t();
     let i = e.intensity_clamped();
     (
-        p.color * e.color_over_lifetime.evaluate(t) * Vec4::new(i, i, i, 1.0),
+        p.color * e.lifetime_color(t) * Vec4::new(i, i, i, 1.0),
         p.size * e.size_over_lifetime.evaluate(t).max(0.0),
     )
 }

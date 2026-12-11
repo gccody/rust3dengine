@@ -28,6 +28,12 @@
 //! removed in place. Once warmed up, an update does not allocate
 //! (`tests/particles_alloc.rs` enforces it).
 //!
+//! **Curves and turbulence.** The speed, spin and opacity curves and the rate curve are
+//! multipliers that default to "no keys" (1); the update checks once per emitter whether
+//! they and the turbulence field are used, so effects without them pay nothing per
+//! particle. Turbulence is deterministic value noise (`ParticleNoise::acceleration`) on a
+//! per-emitter clock, so fixed steps replay the same swirl.
+//!
 //! **Trails and meshes.** Trail history is recorded here after particles move (see
 //! [`crate::particle_trails`]); emitters drawn as meshes or with hidden particles are
 //! skipped by the billboard extraction ([`extract`]) and drawn by
@@ -65,6 +71,9 @@ use crate::particle_trails::{self, NO_TRAIL, TrailPool};
 const MAX_CYCLES_PER_UPDATE: u64 = 64;
 /// Steps used to prewarm a looping emitter (over its longest particle lifetime).
 const PREWARM_STEPS: u32 = 120;
+/// The turbulence field's clock wraps after this many seconds (keeps its precision; the
+/// field jumps once an hour, which no one sees in a particle).
+const NOISE_TIME_WRAP: f32 = 3600.0;
 
 /// One live particle (positions and velocities in world space, or in the emitter's local
 /// space for [`SimulationSpace::Local`]).
@@ -260,6 +269,8 @@ pub struct ParticleState {
     /// Index of the particle the next step's collider queries start at (round robin when
     /// there are more particles than [`MAX_COLLISION_QUERIES`]).
     query_cursor: usize,
+    /// Time of the turbulence field (s; wraps every [`NOISE_TIME_WRAP`] seconds).
+    noise_time: f32,
 }
 
 impl ParticleState {
@@ -283,6 +294,7 @@ impl ParticleState {
             events: Vec::new(),
             triggers: 0,
             query_cursor: 0,
+            noise_time: 0.0,
         }
     }
 
@@ -465,6 +477,14 @@ impl ParticleState {
         let triggers = self.triggers;
         let trails = &mut self.trails;
         let events = &mut self.events;
+        // Lifetime curves and turbulence (skipped entirely when unused).
+        let speed_curve =
+            (!emitter.speed_over_lifetime.keys.is_empty()).then_some(&emitter.speed_over_lifetime);
+        let spin_curve =
+            (!emitter.spin_over_lifetime.keys.is_empty()).then_some(&emitter.spin_over_lifetime);
+        let noise = emitter.noise.active().then_some(&emitter.noise);
+        self.noise_time = (self.noise_time + dt) % NOISE_TIME_WRAP;
+        let noise_time = self.noise_time;
         let mut index = 0;
         self.particles.retain_mut(|p| {
             let queried = (index + count - cursor) % count.max(1) < budget;
@@ -472,9 +492,16 @@ impl ParticleState {
             let start = p.position;
             p.age += dt;
             let mut alive = p.age < p.lifetime && {
-                p.velocity = (p.velocity + gravity * dt) * damping;
-                p.position += p.velocity * dt;
-                p.rotation = (p.rotation + p.spin * dt) % std::f32::consts::TAU;
+                let t = p.t();
+                let mut accel = gravity;
+                if let Some(n) = noise {
+                    accel += n.acceleration(p.position, noise_time);
+                }
+                p.velocity = (p.velocity + accel * dt) * damping;
+                let speed = speed_curve.map_or(1.0, |c| c.evaluate(t));
+                p.position += p.velocity * (speed * dt);
+                let spin = spin_curve.map_or(1.0, |c| c.evaluate(t));
+                p.rotation = (p.rotation + p.spin * spin * dt) % std::f32::consts::TAU;
                 p.position.is_finite() && p.velocity.is_finite()
             };
             // Of age (not of non-finite motion), or by a hit below.
@@ -527,7 +554,10 @@ impl ParticleState {
         let horizon = b - f64::from(emitter.max_lifetime());
         let mut budget = emitter.max_particles_clamped();
         if end > a {
-            self.accumulator += f64::from(emitter.rate_clamped()) * (end - a);
+            // The rate curve is sampled at the middle of the window (in cycle time).
+            let mid = ((a + end) * 0.5) % duration;
+            let rate = emitter.rate_at((mid / duration) as f32);
+            self.accumulator += f64::from(rate) * (end - a);
         }
         // The epsilon absorbs float error in the accumulated time (30/s for 1 s is 30).
         let continuous = (self.accumulator + 1e-6).floor().max(0.0);
@@ -714,8 +744,10 @@ impl ParticleState {
             }
             p.age = pre_age;
             p.velocity = (p.velocity + gravity * pre_age) * (-e.drag_clamped() * pre_age).exp();
-            p.position += p.velocity * pre_age;
-            p.rotation += p.spin * pre_age;
+            // Lifetime curves at the particle's age now (good enough for a part of a step).
+            let t = p.t();
+            p.position += p.velocity * (pre_age * e.speed_over_lifetime.evaluate(t));
+            p.rotation += p.spin * pre_age * e.spin_over_lifetime.evaluate(t);
         }
         if p.position.is_finite() && p.velocity.is_finite() {
             let local = (e.space == SimulationSpace::Local).then_some(pose);
@@ -1189,7 +1221,7 @@ pub fn extract(
                 position,
                 size: p.size * e.size_over_lifetime.evaluate(t).max(0.0),
                 color: p.color
-                    * e.color_over_lifetime.evaluate(t)
+                    * e.lifetime_color(t)
                     * Vec4::new(intensity, intensity, intensity, 1.0),
                 rotation: p.rotation,
                 frame: e.flipbook.frame(t, p.age, p.start_frame),
@@ -1604,6 +1636,147 @@ mod tests {
             "{:?}",
             p.color
         );
+    }
+
+    fn positions(w: &World, id: EntityId) -> Vec<Vec3> {
+        let state = w.get::<ParticleState>(id).unwrap();
+        state.particles().iter().map(|p| p.position).collect()
+    }
+
+    #[test]
+    fn speed_over_lifetime_scales_motion() {
+        let still = ParticleEmitter {
+            rate: 0.0,
+            gravity: Vec3::ZERO,
+            drag: 0.0,
+            speed: FloatRange::constant(4.0),
+            shape: EmitterShape::Cone {
+                angle: 0.0,
+                radius: 0.0,
+            },
+            lifetime: FloatRange::constant(10.0),
+            speed_over_lifetime: ParticleCurve::from_keys(&[(0.0, 0.0)]),
+            ..ParticleEmitter::default()
+        };
+        let (mut w, id) = world_with(still.clone());
+        let mut sys = ParticleSystem::new();
+        sys.update(&mut w, 0.0, 0.0);
+        burst(&mut w, id, 4).unwrap();
+        run(&mut sys, &mut w, 10, 0.1);
+        let start = positions(&w, id);
+        run(&mut sys, &mut w, 10, 0.1);
+        assert_eq!(positions(&w, id), start, "speed × 0 holds them in place");
+        // Half speed travels half as far as no curve.
+        let (mut w1, a) = world_with(ParticleEmitter {
+            speed_over_lifetime: ParticleCurve::default(),
+            ..still.clone()
+        });
+        let (mut w2, b) = world_with(ParticleEmitter {
+            speed_over_lifetime: ParticleCurve::from_keys(&[(0.0, 0.5)]),
+            ..still
+        });
+        for (w, id) in [(&mut w1, a), (&mut w2, b)] {
+            let mut sys = ParticleSystem::new();
+            sys.update(w, 0.0, 0.0);
+            burst(w, id, 1).unwrap();
+            run(&mut sys, w, 10, 0.1);
+        }
+        let (full, half) = (positions(&w1, a)[0], positions(&w2, b)[0]);
+        assert!(
+            (half.length() * 2.0 - full.length()).abs() < 1e-3,
+            "{half} {full}"
+        );
+    }
+
+    #[test]
+    fn spin_over_lifetime_scales_rotation() {
+        let (mut w, id) = world_with(ParticleEmitter {
+            rate: 0.0,
+            lifetime: FloatRange::constant(10.0),
+            angular_velocity: FloatRange::constant(90.0),
+            rotation: FloatRange::constant(0.0),
+            spin_over_lifetime: ParticleCurve::from_keys(&[(0.0, 0.0)]),
+            ..ParticleEmitter::default()
+        });
+        let mut sys = ParticleSystem::new();
+        sys.update(&mut w, 0.0, 0.0);
+        burst(&mut w, id, 1).unwrap();
+        run(&mut sys, &mut w, 10, 0.1);
+        let state = w.get::<ParticleState>(id).unwrap();
+        assert_eq!(state.particles()[0].rotation, 0.0);
+    }
+
+    #[test]
+    fn rate_over_time_shapes_emission_over_the_cycle() {
+        // rate·2t over a 1 s cycle: a quarter of the cycle's 100 in the first half.
+        let (mut w, id) = world_with(ParticleEmitter {
+            rate: 100.0,
+            duration: 1.0,
+            lifetime: FloatRange::constant(100.0),
+            rate_over_time: ParticleCurve::from_keys(&[(0.0, 0.0), (1.0, 2.0)]),
+            ..ParticleEmitter::default()
+        });
+        let mut sys = ParticleSystem::new();
+        run(&mut sys, &mut w, 30, 1.0 / 60.0);
+        assert_eq!(count(&w, id), 25);
+        run(&mut sys, &mut w, 30, 1.0 / 60.0);
+        assert_eq!(count(&w, id), 100);
+        // The next cycle starts quiet again.
+        run(&mut sys, &mut w, 6, 1.0 / 60.0);
+        assert!(count(&w, id) <= 101, "{}", count(&w, id));
+    }
+
+    #[test]
+    fn noise_moves_particles_deterministically() {
+        let make = || {
+            world_with(ParticleEmitter {
+                rate: 0.0,
+                gravity: Vec3::ZERO,
+                speed: FloatRange::constant(0.0),
+                lifetime: FloatRange::constant(10.0),
+                noise: ember_core::ParticleNoise {
+                    strength: 3.0,
+                    ..ember_core::ParticleNoise::default()
+                },
+                ..ParticleEmitter::default()
+            })
+        };
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let (mut w, id) = make();
+            let mut sys = ParticleSystem::new();
+            sys.update(&mut w, 0.0, 0.0);
+            burst(&mut w, id, 8).unwrap();
+            let start = positions(&w, id);
+            run(&mut sys, &mut w, 30, 1.0 / 30.0);
+            let end = positions(&w, id);
+            let moved = start
+                .iter()
+                .zip(&end)
+                .filter(|(a, b)| a.distance(**b) > 0.05);
+            assert!(moved.count() >= 6, "turbulence pushes the particles");
+            runs.push(end);
+        }
+        assert_eq!(runs[0], runs[1], "same seed, same swirl");
+    }
+
+    #[test]
+    fn extraction_applies_the_alpha_curve() {
+        let (mut w, id) = world_with(ParticleEmitter {
+            rate: 0.0,
+            lifetime: FloatRange::constant(1.0),
+            color_over_lifetime: ember_core::ParticleGradient::from_keys(&[(0.0, Vec4::ONE)]),
+            alpha_over_lifetime: ParticleCurve::from_keys(&[(0.0, 1.0), (1.0, 0.0)]),
+            ..ParticleEmitter::default()
+        });
+        let mut sys = ParticleSystem::new();
+        sys.update(&mut w, 0.0, 0.0);
+        burst(&mut w, id, 1).unwrap();
+        run(&mut sys, &mut w, 5, 0.1);
+        let mut out = ParticleExtraction::default();
+        extract(&w, &mut out, &|_| Mat4::IDENTITY, &mut |_| None);
+        let a = out.instances[0].color.w;
+        assert!((a - 0.5).abs() < 1e-3, "half way through: alpha {a}");
     }
 
     #[test]

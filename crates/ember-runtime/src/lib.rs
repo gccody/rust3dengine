@@ -56,6 +56,7 @@ pub mod movie;
 pub mod navigation;
 pub mod particle_collisions;
 pub mod particle_meshes;
+pub mod particle_textures;
 pub mod particle_trails;
 pub mod particles;
 pub mod pause_menu;

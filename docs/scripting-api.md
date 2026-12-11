@@ -1516,11 +1516,12 @@ fn on_update(dt: float) {
 A `particle_emitter` component emits camera-facing particles (fire, smoke,
 sparks, dust, magic): a rate per second plus bursts per cycle, from a point,
 sphere, cone or box, with lifetime, speed, size, rotation and colour ranges,
-gravity and drag, size and colour curves over each particle's life, an
-optional texture or flipbook, additive or alpha blending and world or local
+gravity, drag and turbulence, size, speed, spin, colour and opacity curves
+over each particle's life, an emission-rate curve, an optional texture or
+flipbook (or one of the built-in generated textures), additive or alpha blending and world or local
 simulation space, collisions with planes and physics colliders, and
 sub-emitters fired by births, deaths and impacts. Author emitters in the editor (the inspector previews them
-live in edit mode) or with `set_component`; see [renderer.md](renderer.md#particles)
+live in edit mode; see [vfx.md](vfx.md)) or with `set_component`; see [renderer.md](renderer.md#particles)
 for every field. Emitters with `play_on_start` (the default) start with the
 game; the others wait for `play_particles()`. Particles simulate on game time
 (time scale 0 freezes them unless the emitter has `unscaled_time`), and
