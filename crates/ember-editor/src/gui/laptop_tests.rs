@@ -184,10 +184,10 @@ fn a_laptop_gets_full_height_hierarchy_and_inspector_columns() {
     for (name, r) in [("hierarchy", hierarchy), ("inspector", inspector)] {
         assert!(r.height() >= LAPTOP.y - 140.0, "{name} {r:?}");
     }
-    assert!(hierarchy.width() >= 200.0, "{hierarchy:?}");
-    assert!(inspector.width() >= 300.0, "{inspector:?}");
-    // The scene view keeps most of the centre.
-    assert!(view.width() >= LAPTOP.x * 0.55, "{view:?}");
+    assert!(hierarchy.width() >= 180.0, "{hierarchy:?}");
+    assert!(inspector.width() >= 295.0, "{inspector:?}");
+    // The scene view keeps most of the centre: about 870 points.
+    assert!(view.width() >= 850.0, "{view:?}");
     assert!(view.height() >= 360.0, "{view:?}");
     for t in [Tab::Console, Tab::World] {
         assert!(h.ui.has_tab(&t), "{t:?}");
@@ -447,13 +447,16 @@ fn place_wall(h: &mut Harness) -> ember_runtime::core::EntityId {
 fn f2_renames_a_piece_right_after_placing_it() {
     let mut h = laptop();
     let id = place_wall(&mut h);
-    assert!(h.ui.view_tools.placing.is_some(), "still placing walls");
+    // One click, one piece (Unreal): the new piece is selected and the
+    // palette disarmed, so the next click or key is about this piece.
+    assert!(h.ui.view_tools.placing.is_none(), "placement ends");
     let status =
         h.ui.status
             .as_ref()
             .map(|s| s.0.clone())
             .unwrap_or_default();
-    assert!(status.ends_with("· F2 renames"), "{status}");
+    assert!(status.contains("· F2 renames"), "{status}");
+    assert!(status.contains("Shift+click places several"), "{status}");
     h.key(egui::Key::F2, Modifiers::NONE);
     h.idle();
     assert_eq!(
@@ -494,4 +497,196 @@ fn in_the_maximized_view_f2_renames_in_the_mini_inspector() {
     h.idle();
     assert_eq!(h.core.world.name(id), "Gate");
     assert!(h.ui.renaming.is_none());
+}
+
+#[test]
+fn shift_click_keeps_placing_and_a_plain_click_places_the_last_one() {
+    let mut h = laptop();
+    super::place_palette::arm(
+        &mut h.ui,
+        Some(super::place_palette::PaletteItem::Preset("Wall")),
+    );
+    let roots = |h: &Harness| {
+        let w = &h.core.world;
+        w.entities()
+            .into_iter()
+            .filter(|e| w.parent(*e).is_none())
+            .count()
+    };
+    let count = roots(&h);
+    let rect = h.ui.viewport_rect;
+    let at = rect.center();
+    let shift_click = |h: &mut Harness, pos: Pos2| {
+        let ev = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::SHIFT,
+        };
+        h.frame(vec![
+            Event::ModifiersChanged(Modifiers::SHIFT),
+            Event::PointerMoved(pos),
+        ]);
+        h.frame(vec![ev(true)]);
+        h.frame(vec![ev(false)]);
+        h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    };
+    shift_click(&mut h, at);
+    assert_eq!(roots(&h), count + 1);
+    assert!(
+        h.ui.view_tools.placing.is_some(),
+        "Shift keeps the piece armed"
+    );
+    h.click(at + egui::vec2(120.0, 0.0));
+    h.idle();
+    assert_eq!(roots(&h), count + 2);
+    assert!(
+        h.ui.view_tools.placing.is_none(),
+        "a plain click places one"
+    );
+}
+
+#[test]
+fn the_chevron_collapses_the_bottom_panel_and_a_tab_opens_it() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    h.idle();
+    let tall = h.panel(&Tab::Assets).height();
+    assert!(tall > 100.0, "{tall}");
+    let bar = super::dock_fit::tab_bar_rect(&h.ui.dock, &Tab::Assets).unwrap();
+    let chevron = egui::pos2(bar.max.x - bar.height() / 2.0, bar.center().y);
+    h.click(chevron);
+    h.idle();
+    h.idle();
+    assert!(super::dock_fit::is_collapsed(&h.ui, &Tab::Assets));
+    let bar = super::dock_fit::tab_bar_rect(&h.ui.dock, &Tab::Assets).unwrap();
+    assert!(bar.max.y > 700.0, "the tab bar sits at the bottom: {bar:?}");
+    let console = h
+        .texts()
+        .iter()
+        .find(|(t, r)| t.contains("Console") && bar.intersects(*r))
+        .map(|(_, r)| *r)
+        .unwrap_or_else(|| {
+            panic!(
+                "the Console tab in {bar:?}: {:?}",
+                h.texts_containing("Console")
+            )
+        });
+    h.click(console.center());
+    h.idle();
+    h.idle();
+    assert!(!super::dock_fit::is_collapsed(&h.ui, &Tab::Assets));
+    assert!(h.panel(&Tab::Console).height() > 100.0);
+}
+
+#[test]
+fn every_bottom_panel_survives_being_dragged_very_short() {
+    for tab in [Tab::Assets, Tab::Library, Tab::Console] {
+        for height in [33.0, 45.0, 60.0, 80.0] {
+            let mut h = Harness::with_screen(LAPTOP);
+            h.ui.focus_tab(tab.clone());
+            h.idle();
+            let (leaf, _) = h.ui.dock.find_main_surface_tab(&tab).unwrap();
+            let parent = leaf.parent().unwrap();
+            if let egui_dock::Node::Vertical(s) = &mut h.ui.dock.main_surface_mut()[parent] {
+                let total = s.rect().height();
+                s.fraction = 1.0 - height / total;
+            }
+            h.idle();
+            h.idle();
+            assert!(h.panel(&tab).height() < height + 1.0, "{tab:?} at {height}");
+        }
+    }
+}
+
+/// Drags the X arrow of the move gizmo on the selection at the origin by
+/// `px` pixels with `modifiers` held.
+fn drag_x_arrow(h: &mut Harness, px: f32, modifiers: Modifiers) {
+    let (p, dir) = x_arrow(h, Vec3::ZERO, 70.0);
+    h.hover(p);
+    h.frame(vec![Event::PointerButton {
+        pos: p,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers,
+    }]);
+    let mut at = p;
+    for _ in 0..6 {
+        at += dir * (px / 6.0);
+        h.frame(vec![
+            Event::ModifiersChanged(modifiers),
+            Event::PointerMoved(at),
+        ]);
+    }
+    h.frame(vec![Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers,
+    }]);
+    h.idle();
+}
+
+#[test]
+fn moves_snap_by_default_ctrl_moves_freely_and_shift_copies_snap_too() {
+    let on_step = |x: f32| ((x / 0.5) - (x / 0.5).round()).abs() < 1e-3;
+    let wall = || {
+        let mut h = Harness::with_screen(LAPTOP);
+        let id = h.core.create_entity("Wall", None, None).unwrap();
+        h.core.selection.set(Some(id));
+        h.idle();
+        h.idle();
+        (h, id)
+    };
+    let (mut h, id) = wall();
+    assert!(h.ui.prefs.snap, "snapping is on by default");
+    drag_x_arrow(&mut h, 77.0, Modifiers::NONE);
+    let x = h.core.world.global_transform(id).translation().x;
+    assert!(x > 0.2 && on_step(x), "snapped to 0.5 m: {x}");
+
+    // Shift+drag duplicates; the copy snaps as well.
+    let (mut h, id) = wall();
+    drag_x_arrow(&mut h, 77.0, Modifiers::SHIFT);
+    let copy = h.core.selection.primary().unwrap();
+    assert_ne!(copy, id, "the copy is selected");
+    let cx = h.core.world.global_transform(copy).translation().x;
+    assert!(cx > 0.2 && on_step(cx), "the copy snapped: {cx}");
+    assert_eq!(h.core.world.global_transform(id).translation().x, 0.0);
+
+    // Ctrl inverts snapping for one drag.
+    let (mut h, id) = wall();
+    drag_x_arrow(&mut h, 77.0, Modifiers::COMMAND);
+    let free = h.core.world.global_transform(id).translation().x;
+    assert!(free > 0.2 && !on_step(free), "moved freely: {free}");
+}
+
+#[test]
+fn the_toolbar_shows_every_snap_increment_when_there_is_room() {
+    let mut h = Harness::with_screen(Vec2::new(1600.0, 900.0));
+    h.idle();
+    h.idle();
+    let bar = h.ui.viewport_rect;
+    let top = egui::Rect::from_min_max(
+        bar.min - egui::vec2(0.0, 40.0),
+        egui::pos2(bar.max.x, bar.min.y + 4.0),
+    );
+    for t in ["0.50", "15.0", "0.10"] {
+        assert!(
+            h.find_in(t, top).is_some(),
+            "{t} in {:?}",
+            h.texts()
+                .iter()
+                .filter(|(_, r)| top.intersects(*r))
+                .map(|(t, _)| t.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    h.idle();
+    assert!(
+        h.find("15.0").is_none(),
+        "the active tool's only on a laptop"
+    );
+    assert!(h.find("0.50").is_some());
 }

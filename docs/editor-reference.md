@@ -29,6 +29,11 @@ project. **View → Layout** switches to the **compact layout** (a bigger
 Scene view with every other panel in a column on the right) or back to the
 default, and **Save Layout As…** keeps your own arrangement under a name,
 listed in that menu in every project (**Delete Layout** removes one).
+The panel under the Scene view (Assets, Starter Content, Console) collapses
+to its tab bar with the chevron at the right end of its tabs or **Ctrl+J**
+(**View → Layout → Collapse / Open Bottom Panel**); click any of its tabs to
+open it again, or drag its splitter. A tab bar too narrow for its titles
+shows the inactive tabs as icons (hover one for its name).
 Double-click any panel's tab, or press **Shift+Space** over
 the Scene view, to maximize it; a maximized Scene view floats a small
 inspector with the selection's position, rotation, scale and blockout
@@ -38,8 +43,13 @@ slows down close to what you look at.
 ## Building a level
 
 The **Place** strip under the Scene view (toolbar
-button, **B** places again) puts walls, walls with a door or window,
-platforms, ramps, stairs and lights where you click. Pieces face away from
+button) puts walls, walls with a door or window,
+platforms, ramps, stairs and lights where you click: pick a piece, click once
+to place one (**Shift+click** keeps placing, **Esc** or a right-click stops),
+and **B** arms the last piece again. The strip shows each piece's name under
+its icon when the view is wide enough (right-click **Place** to turn the names
+off); on a narrow view it shows icons and wraps rather than cutting buttons
+off. Pieces face away from
 you, so stairs and ramps climb away from the camera; **.** (period) turns the
 next ones a quarter turn, and turning off **Face camera** on the strip makes
 them arrive world-aligned. A new piece goes to the end of the scene (or into
@@ -56,6 +66,13 @@ so it walks through them and up the default ramps and stairs. Blockout pieces
 and plain walls are parametric (sizes in the inspector, not scale) and use a
 world-space grid material whose 1 m squares stay square however a piece is
 stretched; drag a piece's arrow handles to lengthen it from either end.
+
+Moves, turns and scales **snap** by default (like Unreal): the magnet in the
+Scene view's toolbar turns it off (**Tools → Toggle Snapping**), and the
+fields next to it are the move, rotate and scale increments (on a narrow view
+only the active tool's; `[` and `]` halve and double it, right-click the
+magnet for presets). Hold **Ctrl** while dragging to do the opposite for that
+drag. Shift+drag and Alt+drag copies snap the same way.
 
 While you move pieces, **snap to objects** (the box toolbar button, **Tools →
 Toggle Snap to Objects**) pulls the moving piece's faces, edges and centre
@@ -81,7 +98,7 @@ and drag the copies (Shift+drag does the same with the move tool). For exact mov
 **G** (grab), **Shift+E** (rotate) or **Shift+R** (scale) over the Scene
 view, then **X**, **Y** or **Z** to lock an axis (twice for the object's own
 axis), type a number such as `2` or `-90`, and **Enter** (or a click) to
-confirm; **Escape** or a right-click cancels. Hold **Ctrl** to toggle
+confirm; **Escape** or a right-click cancels. Hold **Ctrl** to invert
 snapping. Scaling never goes below 0.01, and a world-axis lock scales the
 object along that world axis even when it is turned. In a text field these
 Shift keys just type capitals. These keys can be changed like every other. **Edit → Arrange**

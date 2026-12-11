@@ -313,6 +313,10 @@ pub struct Prefs {
     pub look_sensitivity: f32,
     /// Invert vertical mouse-look.
     pub invert_y: bool,
+    /// Gizmo and keyboard transforms snap to the increments below (on by
+    /// default, like Unreal's grid snapping, so blocked-out pieces line up;
+    /// holding Ctrl while dragging inverts it).
+    pub snap: bool,
     /// Translation snap increment (units).
     pub snap_translate: f32,
     /// Rotation snap increment (degrees).
@@ -369,6 +373,9 @@ pub struct Prefs {
     /// `place_facing_camera`, whose saved `false` was the old default rather
     /// than a choice, so it is deliberately not read back.)
     pub place_world_aligned: bool,
+    /// The placement strip names its pieces under their icons when the
+    /// scene view is wide enough (off: icons only).
+    pub place_labels: bool,
     /// Size of the gizmo and blockout handles on screen and of their hit
     /// areas (1 = default; bigger for touchpads and high-DPI laptops).
     pub handle_scale: f32,
@@ -395,6 +402,7 @@ impl Default for Prefs {
             camera_speed: 1.0,
             look_sensitivity: 1.0,
             invert_y: false,
+            snap: true,
             snap_translate: 0.5,
             snap_rotate: 15.0,
             snap_scale: 0.1,
@@ -414,6 +422,7 @@ impl Default for Prefs {
             save_blocked: false,
             physical_light_units: false,
             place_world_aligned: false,
+            place_labels: true,
             handle_scale: 1.0,
             layouts: BTreeMap::new(),
             collapsed_components: Default::default(),
@@ -602,8 +611,6 @@ pub struct UiState {
     pub gizmo_mode: GizmoMode,
     /// Gizmo orientation.
     pub gizmo_space: GizmoSpace,
-    /// Always snap gizmo edits.
-    pub snap: bool,
     /// Viewport overlays.
     pub view: ViewOptions,
     /// The light probe overlay's cached data and geometry.
@@ -737,6 +744,15 @@ pub struct UiState {
     pub dock_tab_rects: Vec<(Tab, Rect)>,
     /// The tabs that were active in their tab bars last frame.
     pub dock_active: Vec<Tab>,
+    /// The dock tab the user clicked this frame: its panel opens if it was
+    /// collapsed.
+    pub expand_request: Option<Tab>,
+    /// Panels collapsed to their tab bar (see [`super::dock_fit`]).
+    pub collapsed_panels: Vec<super::dock_fit::Collapsed>,
+    /// Tabs drawn as an icon only this frame (their tab bar is too narrow).
+    pub compact_tabs: Vec<Tab>,
+    /// Each tab's button width with its full title (measured when drawn so).
+    pub tab_full_widths: Vec<(Tab, f32)>,
     /// Script debugger panel state.
     pub debug: super::debugger::DebugUi,
     /// Game UI handles in the scene view.
@@ -886,7 +902,6 @@ impl Default for UiState {
             dock: default_layout(),
             gizmo_mode: GizmoMode::Translate,
             gizmo_space: GizmoSpace::World,
-            snap: false,
             view: ViewOptions::default(),
             probe_view: super::probe_view::ProbeView::default(),
             scripts: BTreeMap::new(),
@@ -948,6 +963,10 @@ impl Default for UiState {
             layout_auto_state: Default::default(),
             dock_tab_rects: Vec::new(),
             dock_active: Vec::new(),
+            expand_request: None,
+            collapsed_panels: Vec::new(),
+            compact_tabs: Vec::new(),
+            tab_full_widths: Vec::new(),
             maximize_request: None,
             debug: Default::default(),
             ui_tools: Default::default(),

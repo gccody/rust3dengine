@@ -705,7 +705,7 @@ fn on_update(dt: float) {
     fn recording_play_mode_shows_the_tree_hot_spots_and_exports() {
         use crate::gui::harness::Harness;
         // Tall enough for the whole call tree in the bottom panel.
-        let mut h = Harness::with_screen(egui::vec2(1600.0, 3000.0));
+        let mut h = Harness::with_screen(egui::vec2(1600.0, 4000.0));
         h.core.set_audio_enabled(false);
         h.core.write_script("scripts/p.spk", SCRIPT, false).unwrap();
         let id = h.core.create_entity("Profiled", None, None).unwrap();

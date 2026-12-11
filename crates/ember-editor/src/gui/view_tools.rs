@@ -719,6 +719,8 @@ pub struct ViewToolsState {
     /// The band below the scene image the placement strip is drawn in
     /// (`None` while the strip is hidden).
     pub place_band: Option<Rect>,
+    /// How the placement strip laid out last frame (labels or icons, rows).
+    pub strip_fit: super::place_palette::StripFit,
     /// Quarter turns about +Y of the pieces placed next, in radians (0:
     /// world-aligned; see [`super::place_palette::placement_yaw`]).
     pub place_yaw: f32,

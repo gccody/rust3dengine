@@ -155,6 +155,8 @@ pub enum Command {
     ResetLayout,
     /// Switch to the compact (big scene view) layout.
     CompactLayout,
+    /// Collapse the panel under the scene view to its tabs, or open it again.
+    ToggleBottomPanel,
     /// Save the current dock layout under a name.
     SaveLayoutAs,
     /// Preferences window.
@@ -403,6 +405,7 @@ impl Command {
         Command::CloseTab,
         Command::ResetLayout,
         Command::CompactLayout,
+        Command::ToggleBottomPanel,
         Command::SaveLayoutAs,
         Command::Preferences,
         Command::Shortcuts,
@@ -480,6 +483,7 @@ impl Command {
             Command::Palette => "Command Palette…",
             Command::ResetLayout => "Default Layout",
             Command::CompactLayout => "Compact Layout (Big Scene View)",
+            Command::ToggleBottomPanel => "Collapse / Open Bottom Panel",
             Command::SaveLayoutAs => "Save Layout As…",
             Command::Preferences => "Preferences…",
             Command::Shortcuts => "Keyboard Shortcuts…",
@@ -566,6 +570,14 @@ impl Command {
             Command::ToggleMaximize => &["fullscreen", "maximise"],
             Command::ResetLayout => &["reset layout", "windows", "panels"],
             Command::CompactLayout => &["small screen", "laptop"],
+            Command::ToggleBottomPanel => &[
+                "hide assets",
+                "hide console",
+                "drawer",
+                "more room",
+                "small screen",
+                "laptop",
+            ],
             Command::Preferences => &["settings", "options", "config", "editor settings"],
             Command::Shortcuts => &["keymap", "hotkeys", "keybindings", "key bindings"],
             Command::InputActions => &["input map", "controls", "bindings", "gamepad"],
@@ -699,6 +711,7 @@ impl Command {
             Command::Palette => icons::MAGNIFYING_GLASS,
             Command::ResetLayout => icons::SQUARES_FOUR,
             Command::CompactLayout => icons::FRAME_CORNERS,
+            Command::ToggleBottomPanel => icons::CARET_DOWN,
             Command::SaveLayoutAs => icons::FLOPPY_DISK,
             Command::Preferences => icons::GEAR,
             Command::Shortcuts => icons::KEYBOARD,
@@ -758,6 +771,7 @@ impl Command {
         let k = |m: Modifiers, key: Key| Some(KeyboardShortcut::new(m, key));
         match self {
             Command::Save => k(c, Key::S),
+            Command::ToggleBottomPanel => k(c, Key::J),
             Command::SaveAs => k(cs, Key::S),
             Command::NewScene => k(c, Key::N),
             Command::Export => k(cs, Key::B),
@@ -1294,7 +1308,15 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 GizmoSpace::Local => GizmoSpace::World,
             }
         }
-        Command::ToggleSnap => ui.snap = !ui.snap,
+        Command::ToggleSnap => {
+            ui.prefs.snap = !ui.prefs.snap;
+            ui.prefs_dirty = true;
+            ui.status(if ui.prefs.snap {
+                "Snapping on (hold Ctrl while dragging to move freely)"
+            } else {
+                "Snapping off (hold Ctrl while dragging to snap)"
+            });
+        }
         Command::SnapStepHalve => super::level_tools::step_snap(ui, false),
         Command::SnapStepDouble => super::level_tools::step_snap(ui, true),
         Command::ToggleSurfaceSnap => {
@@ -1319,6 +1341,12 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             ui.view.orientation = true;
         }
         Command::CompactLayout => super::layouts::apply(ui, super::layouts::LayoutPreset::Compact),
+        Command::ToggleBottomPanel => match super::dock_fit::bottom_panel_tab(&ui.dock) {
+            Some(tab) => {
+                super::dock_fit::toggle(ui, &tab);
+            }
+            None => ui.status("This layout has no panel under the scene view"),
+        },
         Command::SaveLayoutAs => {
             ui.dialog = Some(Dialog::SaveLayout {
                 name: String::new(),

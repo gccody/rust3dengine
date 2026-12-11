@@ -72,9 +72,12 @@ const CHROME_HEIGHT: f32 = 90.0;
 /// of the width.
 pub fn default_sizes(screen: Vec2) -> (f32, f32, f32) {
     let screen = sane_screen(screen);
-    let hierarchy = (screen.x * 0.16).clamp(210.0, 340.0);
-    let inspector = (screen.x * 0.23).clamp(320.0, 460.0);
-    let bottom = ((screen.y - CHROME_HEIGHT) * 0.27).clamp(170.0, 340.0);
+    // On a 1366×768 laptop: about 190 / 300 / 160 points, leaving the scene
+    // view about 875 points wide (the hierarchy still shows indented
+    // names, the inspector a label and three number fields).
+    let hierarchy = (screen.x * 0.14).clamp(180.0, 340.0);
+    let inspector = (screen.x * 0.22).clamp(300.0, 460.0);
+    let bottom = ((screen.y - CHROME_HEIGHT) * 0.24).clamp(140.0, 340.0);
     // Never squeeze the scene view below half the window.
     let side = hierarchy + inspector;
     let scale = if side > screen.x * 0.5 {
@@ -124,22 +127,21 @@ pub fn default_layout_for(screen: Vec2) -> DockState<Tab> {
 /// Share of the window width the compact layout gives the scene view.
 pub const COMPACT_SCENE_SHARE: f32 = 0.75;
 
-/// The compact layout: the scene view on the left three quarters; on the
-/// right, the hierarchy (with assets and console as tabs) above the
-/// inspector (with scene settings).
+/// The compact layout: the scene view on the left three quarters with the
+/// assets, starter content and console in a panel below it (collapsed to its
+/// tabs when the preset is applied, see [`apply`]); on the right, the
+/// hierarchy above the inspector (with scene settings), each with about half
+/// the height.
 pub fn compact_layout() -> DockState<Tab> {
     let mut dock = DockState::new(vec![Tab::Scene]);
     let tree = dock.main_surface_mut();
-    let [_scene, right] = tree.split_right(
+    let [scene, right] = tree.split_right(
         NodeIndex::root(),
         COMPACT_SCENE_SHARE,
         vec![Tab::Inspector, Tab::World],
     );
-    let _ = tree.split_above(
-        right,
-        0.38,
-        vec![Tab::Hierarchy, Tab::Assets, Tab::Library, Tab::Console],
-    );
+    let _ = tree.split_above(right, 0.45, vec![Tab::Hierarchy]);
+    let _ = tree.split_below(scene, 0.75, vec![Tab::Assets, Tab::Library, Tab::Console]);
     dock
 }
 
@@ -162,6 +164,7 @@ fn replace_dock(ui: &mut UiState, dock: DockState<Tab>) {
         .map(|(_, t)| t.clone())
         .collect();
     ui.dock = dock;
+    ui.collapsed_panels.clear();
     for s in scripts {
         if !ui.has_tab(&s) {
             ui.open_tab_now(s);
@@ -177,6 +180,9 @@ pub fn apply(ui: &mut UiState, preset: LayoutPreset) {
     let dock = preset.dock(ui.screen);
     replace_dock(ui, dock);
     ui.view.orientation = preset != LayoutPreset::Compact;
+    if preset == LayoutPreset::Compact {
+        super::dock_fit::collapse(ui, &Tab::Assets);
+    }
 }
 
 /// How long (in frames) the automatic layout follows the window size.
@@ -378,10 +384,13 @@ mod tests {
                 "{screen:?}: scene view keeps half"
             );
             if screen.x >= 1280.0 {
-                assert!(h >= 200.0 && i >= 300.0, "{screen:?}: {h} {i}");
+                assert!(h >= 180.0 && i >= 300.0, "{screen:?}: {h} {i}");
+            }
+            if screen.x == 1366.0 {
+                assert!(screen.x - h - i >= 870.0, "{screen:?}: a wide scene view");
             }
             assert!(
-                b >= 170.0 && b <= (screen.y - CHROME_HEIGHT) * 0.4,
+                b >= 140.0 && b <= (screen.y - CHROME_HEIGHT) * 0.4,
                 "{screen:?}: {b}"
             );
         }
@@ -418,16 +427,18 @@ mod tests {
         assert!(ui.has_tab(&Tab::Script("scripts/a.spk".into())));
     }
 
-    /// The hierarchy and the inspector each have a leaf of their own.
+    /// The default arrangement: the hierarchy in a column of its own beside
+    /// the scene view (not stacked above another panel).
     fn columns(dock: &DockState<Tab>) -> bool {
-        let leaf = |t: Tab| {
-            dock.iter_all_tabs()
-                .find(|(_, x)| **x == t)
-                .map(|(p, _)| p.node_path())
+        let Some((h, _)) = dock.find_main_surface_tab(&Tab::Hierarchy) else {
+            return false;
         };
-        leaf(Tab::Hierarchy).is_some()
-            && leaf(Tab::Hierarchy) != leaf(Tab::Inspector)
-            && leaf(Tab::Hierarchy) != leaf(Tab::Assets)
+        let Some((i, _)) = dock.find_main_surface_tab(&Tab::Inspector) else {
+            return false;
+        };
+        h != i
+            && h.parent()
+                .is_some_and(|p| dock.main_surface()[p].is_horizontal())
     }
 
     #[test]

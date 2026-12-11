@@ -460,7 +460,25 @@ fn turbulence_and_builtin_textures_are_edited_in_the_card() {
         },
         ..ParticleEmitter::default()
     });
+    let panel = h.panel(&Tab::Inspector);
     for label in ["Turbulence", "Frequency", "Change speed", "Detail"] {
+        // Scroll the narrow laptop inspector down to the row.
+        for _ in 0..20 {
+            if h.find_in(label, panel)
+                .is_some_and(|r| r.max.y < panel.max.y - 4.0)
+            {
+                break;
+            }
+            h.hover(panel.center());
+            h.frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -60.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            }]);
+            settle(&mut h);
+        }
         assert!(h.find(label).is_some(), "{label} shown");
     }
     let (mut h2, _) = emitter_harness_with(ParticleEmitter::default());

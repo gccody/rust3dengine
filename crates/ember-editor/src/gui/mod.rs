@@ -27,6 +27,7 @@ pub mod debugger;
 pub mod dialogs;
 pub mod doc_images;
 pub mod doc_viewer;
+pub mod dock_fit;
 pub mod export_dialog;
 pub mod external_editor;
 pub mod field_hints;

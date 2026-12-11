@@ -646,7 +646,7 @@ pub fn input(
     });
     let to_local = |p: Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
     let cursor = pointer.map(to_local).unwrap_or(m.start_cursor);
-    let snap = (ui.snap != ctrl).then_some(Snap {
+    let snap = (ui.prefs.snap != ctrl).then_some(Snap {
         translate: ui.prefs.snap_translate,
         rotate_degrees: ui.prefs.snap_rotate,
         scale: ui.prefs.snap_scale,
