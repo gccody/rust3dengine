@@ -35,8 +35,10 @@ pub enum UiPreset {
     WorldCanvas,
     /// A rounded, translucent background.
     Panel,
-    /// A text label.
+    /// A text label (outlined, so it reads over any background).
     Text,
+    /// A big outlined score / timer text anchored to the top-left corner of the screen.
+    HudText,
     /// An image.
     Image,
     /// A button with a label.
@@ -61,11 +63,12 @@ pub enum UiPreset {
 
 impl UiPreset {
     /// Every preset, in menu order.
-    pub const ALL: [UiPreset; 14] = [
+    pub const ALL: [UiPreset; 15] = [
         UiPreset::Canvas,
         UiPreset::WorldCanvas,
         UiPreset::Panel,
         UiPreset::Text,
+        UiPreset::HudText,
         UiPreset::Image,
         UiPreset::Button,
         UiPreset::Toggle,
@@ -85,6 +88,7 @@ impl UiPreset {
             UiPreset::WorldCanvas => "world_canvas",
             UiPreset::Panel => "panel",
             UiPreset::Text => "text",
+            UiPreset::HudText => "hud_text",
             UiPreset::Image => "image",
             UiPreset::Button => "button",
             UiPreset::Toggle => "toggle",
@@ -105,6 +109,7 @@ impl UiPreset {
             UiPreset::WorldCanvas => "World Space Canvas",
             UiPreset::Panel => "Panel",
             UiPreset::Text => "Text",
+            UiPreset::HudText => "HUD Text",
             UiPreset::Image => "Image",
             UiPreset::Button => "Button",
             UiPreset::Toggle => "Toggle",
@@ -148,6 +153,18 @@ fn solid(color: Vec4, radius: f32) -> UiImage {
         color,
         corner_radius: radius,
         ..UiImage::default()
+    }
+}
+
+/// `text` with a dark outline `width` units thick and a soft drop shadow: readable over
+/// any background (a white text over a bright sky disappears without them).
+fn readable(text: UiText, width: f32) -> UiText {
+    UiText {
+        outline_width: width,
+        outline_color: Vec4::new(0.0, 0.0, 0.0, 0.9),
+        shadow_offset: Vec2::new(width * 0.75, width * 0.75),
+        shadow_color: Vec4::new(0.0, 0.0, 0.0, 0.45),
+        ..text
     }
 }
 
@@ -209,9 +226,29 @@ fn build(w: &mut World, preset: UiPreset, parent: EntityId) -> EditorResult<Enti
         }
         UiPreset::Text => {
             // Empty: most texts are filled by the game (scores, messages); the editor
-            // previews an empty text as a faint `‹Text›` until one is typed.
+            // previews an empty text as a faint `‹Text›` until one is typed. Outlined, so
+            // white text stays readable over a bright sky or floor.
             let e = spawn(w, "Text", parent, fixed(Vec2::new(300.0, 60.0)))?;
-            put(w, e, label_text("", 32.0, UiHAlign::Center))?;
+            put(w, e, readable(label_text("", 36.0, UiHAlign::Center), 2.5))?;
+            e
+        }
+        UiPreset::HudText => {
+            // A score or timer: big, outlined, left-aligned in the top-left corner, with
+            // a margin, growing to the right as the number gets longer.
+            let rect = UiRect {
+                anchor_min: Vec2::ZERO,
+                anchor_max: Vec2::ZERO,
+                pivot: Vec2::ZERO,
+                position: Vec2::new(32.0, 24.0),
+                size: Vec2::new(560.0, 72.0),
+                ..UiRect::default()
+            };
+            let e = spawn(w, "HUD Text", parent, rect)?;
+            put(
+                w,
+                e,
+                readable(label_text("Score: 0", 56.0, UiHAlign::Left), 4.0),
+            )?;
             e
         }
         UiPreset::Image => {

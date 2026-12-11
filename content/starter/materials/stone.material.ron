@@ -1,0 +1,6 @@
+// Starter Content: grey stone. CC0.
+(
+  base_color: (0.42, 0.42, 0.44, 1.0),
+  metallic: 0.0,
+  roughness: 0.85,
+)

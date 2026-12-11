@@ -53,6 +53,7 @@ pub mod launcher;
 pub mod layout;
 pub mod layouts;
 pub mod level_tools;
+pub mod library;
 pub mod light_units;
 pub mod lighting_ui;
 #[cfg(test)]
@@ -88,6 +89,7 @@ pub mod stable_ids;
 pub mod state;
 pub mod texture_ui;
 pub mod theme;
+pub mod tour;
 pub mod trigger_note;
 #[cfg(test)]
 mod tutorial_tests;
@@ -1588,6 +1590,8 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     };
     ui.prefs.touch_recent(&project_dir);
     ui.prefs_dirty = true;
+    // A first start greets the user with the interactive tutorial.
+    tour::offer_on_start(&mut ui);
     let session = load_session(&project_dir);
     let mut core = core;
     if let Some(layout) = session.layout {

@@ -17,7 +17,7 @@ use ember_runtime::core::glam::{EulerRot, Quat, Vec3};
 use ember_runtime::core::scene::EntityRecord;
 use ember_runtime::core::{
     AlphaMode, BodyType, Camera, Collider, ColliderShape, CombineRule, ComponentKind, EntityId,
-    Joint, MeshSource, Name, Primitive, Tags, Transform, World,
+    Joint, MeshSource, Name, Primitive, RigidBody, Tags, Transform, World,
 };
 use serde_json::Value as Json;
 use spark::{Type, Value};
@@ -862,6 +862,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         let _ = world.insert(id, c);
                     }
                 }
+                InspectorAction::MakeKinematic => {
+                    let _ = world.insert(
+                        id,
+                        RigidBody {
+                            body_type: BodyType::KinematicPosition,
+                            ..RigidBody::default()
+                        },
+                    );
+                }
                 _ => {}
             }
         }
@@ -1086,6 +1095,8 @@ enum InspectorAction {
     AddFittedCollider,
     /// Stretch a flat trigger so things over it touch it.
     TriggerReachUp,
+    /// Give a body-less collider moved by its script a kinematic body.
+    MakeKinematic,
     OpenScript(String),
     NewScript,
     AlignWithView(Transform),
@@ -1327,6 +1338,13 @@ fn component_body(
                 if let Some((_, what)) = BODY_TYPE_NAMES.get(idx) {
                     widgets::hint(u, what);
                 }
+                // A script moves this Static object: say so, with the fix.
+                if rb.body_type == BodyType::Fixed
+                    && super::trigger_note::show_static_mover(u, core, id)
+                {
+                    rb.body_type = BodyType::KinematicPosition;
+                    c = true;
+                }
                 // Forces only move dynamic bodies: the rest is disabled, not hidden.
                 let dynamic = rb.body_type == BodyType::Dynamic;
                 u.add_enabled_ui(dynamic, |u| {
@@ -1465,6 +1483,12 @@ fn component_body(
                 }
                 if super::trigger_note::show(u, core, id) {
                     actions.push(InspectorAction::TriggerReachUp);
+                }
+                // A body-less collider is static scenery: moved by its script, it needs a
+                // kinematic body.
+                if rec.rigid_body.is_none() && super::trigger_note::show_static_mover(u, core, id) {
+                    actions.push(InspectorAction::MakeKinematic);
+                    c = true;
                 }
                 if rec
                     .mesh_renderer

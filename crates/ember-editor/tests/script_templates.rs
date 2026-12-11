@@ -5,6 +5,15 @@
 //! player by its tag and stays in front of walls; the timer counts down; a
 //! physics ball with the Rolling ball template rolls, brakes, jumps and is
 //! knocked back by a hazard.
+//!
+//! The gameplay templates play together: a spawn point places the player and
+//! respawns it when it falls, runs out of health or touches a kill zone (at
+//! the last checkpoint touched); a kill zone without a spawn point restarts
+//! the level; a goal waits for the coins and tells the game rules, which
+//! count the score, time out, count lives and restart on R; enemies chase
+//! (straight, or around a wall on a navmesh) and patrol a route, hurting
+//! with a cooldown; doors open with a key or a switch; switches toggle. And
+//! each template missing its partner says what to add instead of failing.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -35,7 +44,21 @@ const FILES: &[(&str, &str)] = &[
     ("scripts/health.spk", "Health"),
     ("scripts/timer.spk", "Timer"),
     ("scripts/ball.spk", "Rolling ball"),
+    ("scripts/coin.spk", "Collectible"),
+    ("scripts/spawn.spk", "Spawn point"),
+    ("scripts/checkpoint.spk", "Checkpoint"),
+    ("scripts/kill.spk", "Kill zone"),
+    ("scripts/goal.spk", "Goal"),
+    ("scripts/rules.spk", "Game rules"),
+    ("scripts/chaser.spk", "Enemy chaser"),
+    ("scripts/patrol.spk", "Enemy patrol"),
+    ("scripts/door.spk", "Door"),
+    ("scripts/switch.spk", "Switch"),
+    ("scripts/spinner.spk", "Rotator"),
 ];
+
+/// A player script of the user's own, without `health`.
+const PLAIN_PLAYER: &str = "export var speed: float = 6.0\nfn on_start() { self.add_character_controller() }\nfn on_fixed_update(dt: float) { self.walk(vec3(0, 0, 0), dt) }\n";
 
 fn assets() -> Arc<dyn AssetSource> {
     let mut w = PakWriter::new();
@@ -44,6 +67,8 @@ fn assets() -> Arc<dyn AssetSource> {
         assert!(!src.is_empty(), "{template}");
         w.add(path, src.as_bytes().to_vec()).unwrap();
     }
+    w.add("scripts/plain.spk", PLAIN_PLAYER.as_bytes().to_vec())
+        .unwrap();
     Arc::new(PakAssetSource::from_bytes(w.to_bytes()).unwrap())
 }
 
@@ -750,4 +775,1117 @@ fn follow_camera_finds_the_player_by_its_tag() {
         "follows the ball at the offset: {at}"
     );
     assert_no_errors(&sim);
+}
+
+// ---------------------------------------------------------------------------
+// Gameplay templates: spawn points, checkpoints, kill zones, goals, rules,
+// enemies, doors and switches.
+
+/// The path the levels below are "saved" at, so `scene.load(scene.current())`
+/// restarts them.
+const LEVEL: &str = "scenes/level.scene.ron";
+
+/// Like [`play`], as a saved level that can restart itself.
+fn play_level(build: impl FnOnce(&mut World)) -> Simulation {
+    let mut w = World::new();
+    build(&mut w);
+    let scene = SceneFile::from_world(&w, "Level", SceneSettings::default());
+    let mut sim = Simulation::new(
+        &scene,
+        assets(),
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap();
+    sim.set_scene_path(LEVEL);
+    sim.set_scene_override(LEVEL, scene).unwrap();
+    sim.start();
+    sim
+}
+
+/// An invisible trigger box with a script.
+fn trigger(
+    w: &mut World,
+    name: &str,
+    at: Vec3,
+    half: Vec3,
+    path: &str,
+    fields: &[(&str, FieldValue)],
+) -> EntityId {
+    let e = w.spawn_named(name);
+    w.insert(e, Transform::from_translation(at)).unwrap();
+    w.insert(
+        e,
+        Collider {
+            shape: ColliderShape::Box { half_extents: half },
+            is_sensor: true,
+            ..Collider::default()
+        },
+    )
+    .unwrap();
+    w.insert(e, script(path, fields)).unwrap();
+    e
+}
+
+/// A 1 m cube scaled to `scale` with a Kinematic body and a script (a door, a
+/// switch plate).
+fn kinematic_cube(
+    w: &mut World,
+    name: &str,
+    at: Vec3,
+    scale: Vec3,
+    sensor: bool,
+    path: &str,
+    fields: &[(&str, FieldValue)],
+) -> EntityId {
+    let e = w.spawn_named(name);
+    w.insert(
+        e,
+        Transform {
+            translation: at,
+            scale,
+            ..Transform::default()
+        },
+    )
+    .unwrap();
+    w.insert(
+        e,
+        RigidBody {
+            body_type: BodyType::KinematicPosition,
+            ..RigidBody::default()
+        },
+    )
+    .unwrap();
+    w.insert(
+        e,
+        Collider {
+            is_sensor: sensor,
+            ..Collider::default()
+        },
+    )
+    .unwrap();
+    w.insert(e, script(path, fields)).unwrap();
+    e
+}
+
+/// A coin: a trigger ball tagged `coin` with the Collectible template.
+fn coin(w: &mut World, name: &str, at: Vec3) -> EntityId {
+    let c = w.spawn_named(name);
+    w.insert(c, Transform::from_translation(at)).unwrap();
+    w.insert(
+        c,
+        Collider {
+            shape: ColliderShape::Sphere { radius: 0.5 },
+            is_sensor: true,
+            ..Collider::default()
+        },
+    )
+    .unwrap();
+    w.insert(c, Tags(vec!["coin".into()])).unwrap();
+    w.insert(c, script("scripts/coin.spk", &[])).unwrap();
+    c
+}
+
+/// What Create > Gameplay > Enemy makes, with `path`'s template (feet at `feet`).
+fn enemy(w: &mut World, feet: Vec3, path: &str, fields: &[(&str, FieldValue)]) -> EntityId {
+    let e = w.spawn_named("Enemy");
+    w.insert(e, Transform::from_translation(feet + Vec3::Y))
+        .unwrap();
+    w.insert(
+        e,
+        RigidBody {
+            body_type: BodyType::KinematicPosition,
+            ..RigidBody::default()
+        },
+    )
+    .unwrap();
+    w.insert(
+        e,
+        Collider {
+            shape: ColliderShape::Capsule {
+                half_height: 0.5,
+                radius: 0.5,
+            },
+            ..Collider::default()
+        },
+    )
+    .unwrap();
+    w.insert(e, CharacterController::default()).unwrap();
+    w.insert(e, Tags(vec!["enemy".into()])).unwrap();
+    w.insert(e, script(path, fields)).unwrap();
+    e
+}
+
+/// The spawn pad: a flat solid box at `at` (its top 5 cm above `at`), tagged
+/// `spawn_point`, with the Spawn point template.
+fn spawn_pad(w: &mut World, at: Vec3, fields: &[(&str, FieldValue)]) -> EntityId {
+    let s = solid(
+        w,
+        "Spawn Point",
+        at,
+        Quat::IDENTITY,
+        Vec3::new(1.0, 0.05, 1.0),
+    );
+    w.insert(s, Tags(vec!["spawn_point".into()])).unwrap();
+    w.insert(s, script("scripts/spawn.spk", fields)).unwrap();
+    s
+}
+
+fn int(sim: &Simulation, id: EntityId, name: &str) -> i64 {
+    match sim.state.script_export(id, name) {
+        Some(Value::Int(i)) => i,
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+fn flag(sim: &Simulation, id: EntityId, name: &str) -> bool {
+    match sim.state.script_export(id, name) {
+        Some(Value::Bool(b)) => b,
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+fn text(sim: &Simulation, id: EntityId, name: &str) -> String {
+    match sim.state.script_export(id, name) {
+        Some(Value::Str(s)) => s.to_string(),
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+fn logged(sim: &Simulation, needle: &str) -> bool {
+    sim.state.log.entries().any(|e| e.message.contains(needle))
+}
+
+fn teleport(sim: &mut Simulation, id: EntityId, to: Vec3) {
+    sim.state
+        .world
+        .get_mut::<Transform>(id)
+        .unwrap()
+        .translation = to;
+}
+
+/// Steps up to `frames` frames until `done`; whether it happened.
+fn step_until(
+    sim: &mut Simulation,
+    frames: u32,
+    mut done: impl FnMut(&Simulation) -> bool,
+) -> bool {
+    for _ in 0..frames {
+        if done(sim) {
+            return true;
+        }
+        sim.step_frames(1, DT);
+    }
+    done(sim)
+}
+
+#[test]
+fn spawn_point_places_the_player_and_respawns_it() {
+    let mut p = EntityId::INVALID;
+    let mut spawn = EntityId::INVALID;
+    let pad = Vec3::new(2.0, 0.05, 0.0);
+    let mut sim = play(|w| {
+        solid(
+            w,
+            "Floor",
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(5.0, 0.5, 5.0),
+        );
+        spawn = spawn_pad(w, pad, &[]);
+        p = player(w, Vec3::new(-3.0, 0.0, 0.0), &[]);
+    });
+    // At start the player is moved onto the pad and drops onto it.
+    sim.step_frames(40, DT);
+    let on_pad = |sim: &Simulation| {
+        let at = pos(sim, p);
+        (at - Vec3::new(2.0, 1.1, 0.0)).length() < 0.1
+    };
+    assert!(on_pad(&sim), "standing on the pad: {}", pos(&sim, p));
+    assert_eq!(int(&sim, spawn, "respawns"), 0, "placing is no respawn");
+
+    // Off the edge: it falls below fall_height and comes back.
+    teleport(&mut sim, p, Vec3::new(8.0, 1.0, 0.0));
+    assert!(
+        step_until(&mut sim, 400, |s| int(s, spawn, "respawns") == 1),
+        "respawned after falling: {}",
+        pos(&sim, p)
+    );
+    sim.step_frames(30, DT);
+    assert!(on_pad(&sim), "back on the pad: {}", pos(&sim, p));
+    assert!(logged(&sim, "fell off: back to the spawn point"));
+    // Past the protection after a respawn.
+    sim.step_frames(90, DT);
+
+    // At 0 health: respawned with its health back, and protected for a moment.
+    sim.state
+        .set_script_export(p, "health", Value::Float(0.0))
+        .unwrap();
+    sim.step_frames(2, DT);
+    assert_eq!(int(&sim, spawn, "respawns"), 2);
+    assert_eq!(float(&sim, p, "health"), 3.0, "health given back");
+    sim.state
+        .set_script_export(p, "health", Value::Float(1.0))
+        .unwrap();
+    sim.step_frames(2, DT);
+    assert_eq!(float(&sim, p, "health"), 3.0, "protected after a respawn");
+    sim.step_frames(120, DT);
+    sim.state
+        .set_script_export(p, "health", Value::Float(2.0))
+        .unwrap();
+    sim.step_frames(2, DT);
+    assert_eq!(float(&sim, p, "health"), 2.0, "not protected for ever");
+
+    // Asked by a script (a kill zone).
+    teleport(&mut sim, p, Vec3::new(-3.0, 1.0, 0.0));
+    sim.state
+        .set_script_export(spawn, "respawn_now", Value::Bool(true))
+        .unwrap();
+    sim.step_frames(30, DT);
+    assert_eq!(int(&sim, spawn, "respawns"), 3);
+    assert!(!flag(&sim, spawn, "respawn_now"));
+    assert!(on_pad(&sim), "{}", pos(&sim, p));
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn a_rolling_ball_respawns_standing_still() {
+    let mut b = EntityId::INVALID;
+    let mut spawn = EntityId::INVALID;
+    let mut sim = play(|w| {
+        solid(
+            w,
+            "Floor",
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(5.0, 0.5, 5.0),
+        );
+        spawn = spawn_pad(w, Vec3::new(0.0, 0.05, 0.0), &[]);
+        b = ball(w, Vec3::new(3.0, 0.0, 3.0));
+    });
+    sim.step_frames(30, DT);
+    assert!(pos(&sim, b).with_y(0.0).length() < 0.1, "{}", pos(&sim, b));
+    // Rolled off the edge.
+    sim.state.input.press_key(Key::Right);
+    let fell = step_until(&mut sim, 400, |s| int(s, spawn, "respawns") == 1);
+    sim.state.input.release_key(Key::Right);
+    assert!(fell, "never fell off: {}", pos(&sim, b));
+    sim.step_frames(1, DT);
+    let v = sim
+        .state
+        .world
+        .get::<ember_runtime::core::Velocity>(b)
+        .unwrap()
+        .linear;
+    assert!(v.with_y(0.0).length() < 0.5, "stopped: {v}");
+    sim.step_frames(60, DT);
+    assert!(pos(&sim, b).with_y(0.0).length() < 0.3, "{}", pos(&sim, b));
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn kill_zones_respawn_the_player_at_the_last_checkpoint() {
+    let mut p = EntityId::INVALID;
+    let mut spawn = EntityId::INVALID;
+    let mut first = EntityId::INVALID;
+    let mut second = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        spawn = spawn_pad(w, Vec3::new(0.0, 0.05, 0.0), &[]);
+        p = player(w, Vec3::new(0.0, 0.0, 2.0), &[]);
+        let half = Vec3::new(1.5, 1.0, 0.3);
+        first = trigger(
+            w,
+            "Checkpoint",
+            Vec3::new(0.0, 1.0, -3.0),
+            half,
+            "scripts/checkpoint.spk",
+            &[],
+        );
+        second = trigger(
+            w,
+            "Checkpoint 2",
+            Vec3::new(0.0, 1.0, -5.5),
+            half,
+            "scripts/checkpoint.spk",
+            &[],
+        );
+        trigger(
+            w,
+            "Kill Zone",
+            Vec3::new(0.0, 0.15, -8.0),
+            Vec3::new(3.0, 0.15, 1.0),
+            "scripts/kill.spk",
+            &[],
+        );
+    });
+    sim.step_frames(30, DT);
+    // Walk forward through both checkpoints into the kill zone.
+    sim.state.input.press_key(Key::W);
+    let respawned = step_until(&mut sim, 300, |s| int(s, spawn, "respawns") == 1);
+    sim.state.input.release_key(Key::W);
+    assert!(respawned, "never respawned: {}", pos(&sim, p));
+    assert!(flag(&sim, first, "reached") && flag(&sim, second, "reached"));
+    sim.step_frames(30, DT);
+    let at = pos(&sim, p);
+    assert!(
+        (at - Vec3::new(0.0, at.y, -5.5)).length() < 0.3 && at.y > 0.5,
+        "back at the last checkpoint, not the start: {at}"
+    );
+    assert!(logged(&sim, "Checkpoint!"));
+    assert!(logged(&sim, "hit a kill zone"));
+
+    // Touching the first checkpoint again makes it the respawn point again.
+    teleport(&mut sim, p, Vec3::new(0.0, 1.0, -3.0));
+    sim.step_frames(5, DT);
+    sim.state
+        .set_script_export(spawn, "respawn_now", Value::Bool(true))
+        .unwrap();
+    sim.step_frames(30, DT);
+    let at = pos(&sim, p);
+    assert!(
+        (at - Vec3::new(0.0, at.y, -3.0)).length() < 0.3,
+        "the last checkpoint touched wins: {at}"
+    );
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn a_kill_zone_without_a_spawn_point_restarts_the_level() {
+    let mut sim = play_level(|w| {
+        floor(w);
+        player(w, Vec3::ZERO, &[]);
+        trigger(
+            w,
+            "Kill Zone",
+            Vec3::new(0.0, 0.15, -3.0),
+            Vec3::new(3.0, 0.15, 1.0),
+            "scripts/kill.spk",
+            &[],
+        );
+    });
+    sim.step_frames(10, DT);
+    // Something the level file does not have: gone after a restart.
+    let marker = sim.state.world.spawn_named("Marker");
+    sim.state.input.press_key(Key::W);
+    let restarted = step_until(&mut sim, 200, |s| !s.state.world.contains(marker));
+    sim.state.input.release_key(Key::W);
+    assert!(restarted, "the level was not restarted");
+    assert!(logged(
+        &sim,
+        "there is no Spawn point, so the level restarts"
+    ));
+    sim.step_frames(10, DT);
+    let p = sim.state.world.find_by_name("Player").unwrap();
+    let at = pos(&sim, p);
+    assert!(at.z > -0.5, "the player starts over: {at}");
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn the_goal_waits_for_the_coins_and_tells_the_game_rules() {
+    let mut p = EntityId::INVALID;
+    let mut goal = EntityId::INVALID;
+    let mut rules = EntityId::INVALID;
+    let mut c = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        p = player(w, Vec3::ZERO, &[]);
+        goal = trigger(
+            w,
+            "Goal",
+            Vec3::new(0.0, 1.0, -3.0),
+            Vec3::new(1.5, 1.0, 0.3),
+            "scripts/goal.spk",
+            &[("need_all_coins", FieldValue::Bool(true))],
+        );
+        w.insert(goal, Tags(vec!["goal".into()])).unwrap();
+        c = coin(w, "Coin", Vec3::new(5.0, 0.5, 5.0));
+        rules = w.spawn_named("Game Rules");
+        w.insert(rules, Tags(vec!["game_rules".into()])).unwrap();
+        w.insert(rules, script("scripts/rules.spk", &[])).unwrap();
+    });
+    sim.step_frames(10, DT);
+    // Through the goal with a coin left: not yet.
+    hold(&mut sim, Key::W, 40);
+    assert!(logged(&sim, "Collect all the coins first (1 left)"));
+    assert!(!flag(&sim, goal, "reached"));
+    assert!(!flag(&sim, rules, "won"));
+
+    // Pick the coin up: a point, but the level is won at the goal, not by the
+    // last coin.
+    teleport(&mut sim, p, Vec3::new(5.0, 1.0, 5.0));
+    sim.step_frames(10, DT);
+    assert!(!sim.state.world.contains(c), "collected");
+    assert_eq!(int(&sim, rules, "score"), 1);
+    assert!(
+        !flag(&sim, rules, "won"),
+        "a level with a goal is won there"
+    );
+
+    // Now the goal counts.
+    teleport(&mut sim, p, Vec3::new(0.0, 1.0, 0.0));
+    sim.step_frames(5, DT);
+    hold(&mut sim, Key::W, 40);
+    assert!(flag(&sim, goal, "reached"));
+    assert!(flag(&sim, rules, "won") && !flag(&sim, rules, "lost"));
+    assert_eq!(sim.state.time.time_scale, 0.0, "the game stops");
+    assert!(logged(&sim, "You win!"));
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn a_goal_without_game_rules_shows_you_win_and_restarts() {
+    let mut sim = play_level(|w| {
+        floor(w);
+        player(w, Vec3::ZERO, &[]);
+        trigger(
+            w,
+            "Goal",
+            Vec3::new(0.0, 1.0, -3.0),
+            Vec3::new(1.5, 1.0, 0.3),
+            "scripts/goal.spk",
+            &[],
+        );
+    });
+    sim.step_frames(10, DT);
+    let goal = sim.state.world.find_by_name("Goal").unwrap();
+    hold(&mut sim, Key::W, 40);
+    assert!(flag(&sim, goal, "reached"));
+    assert!(!sim.state.ui.is_empty(), "draws \"You win!\"");
+    hold(&mut sim, Key::R, 1);
+    sim.step_frames(2, DT);
+    let goal = sim.state.world.find_by_name("Goal").unwrap();
+    assert!(!flag(&sim, goal, "reached"), "restarted");
+    assert_no_errors(&sim);
+}
+
+/// A HUD canvas with the texts Game rules fill.
+fn hud(w: &mut World) -> [EntityId; 3] {
+    use ember_runtime::core::{UiCanvas, UiRect, UiText};
+    let canvas = w.spawn_named("HUD");
+    w.insert(canvas, UiCanvas::default()).unwrap();
+    ["Score Text", "Timer Text", "Message Text"].map(|name| {
+        let t = w.spawn_named(name);
+        w.insert(t, UiRect::default()).unwrap();
+        w.insert(t, UiText::default()).unwrap();
+        w.set_parent(t, Some(canvas)).unwrap();
+        t
+    })
+}
+
+fn ui_text(sim: &Simulation, id: EntityId) -> (String, bool) {
+    let w = &sim.state.world;
+    (
+        w.get::<ember_runtime::core::UiText>(id)
+            .unwrap()
+            .text
+            .clone(),
+        w.get::<ember_runtime::core::UiRect>(id).unwrap().visible,
+    )
+}
+
+#[test]
+fn game_rules_count_the_score_time_out_and_restart() {
+    let mut sim = play_level(|w| {
+        floor(w);
+        player(w, Vec3::ZERO, &[]);
+        coin(w, "Coin", Vec3::new(3.0, 0.5, 0.0));
+        coin(w, "Coin 2", Vec3::new(-6.0, 0.5, -6.0));
+        let rules = w.spawn_named("Game Rules");
+        w.insert(rules, Tags(vec!["game_rules".into()])).unwrap();
+        w.insert(
+            rules,
+            script(
+                "scripts/rules.spk",
+                &[
+                    ("time_limit", FieldValue::Float(1.0)),
+                    ("points_per_coin", FieldValue::Int(5)),
+                ],
+            ),
+        )
+        .unwrap();
+        hud(w);
+    });
+    let find = |sim: &Simulation, name: &str| sim.state.world.find_by_name(name).unwrap();
+    sim.step_frames(5, DT);
+    let rules = find(&sim, "Game Rules");
+    let (score, timer, message) = (
+        find(&sim, "Score Text"),
+        find(&sim, "Timer Text"),
+        find(&sim, "Message Text"),
+    );
+    assert_eq!(ui_text(&sim, score).0, "Score 0   Coins 0 / 2");
+    assert_eq!(ui_text(&sim, timer).0, "0:01");
+    assert!(!ui_text(&sim, message).1, "no message yet");
+
+    // A coin is worth 5 points.
+    let p = find(&sim, "Player");
+    teleport(&mut sim, p, Vec3::new(3.0, 1.0, 0.0));
+    sim.step_frames(5, DT);
+    assert_eq!(int(&sim, rules, "score"), 5);
+    assert_eq!(ui_text(&sim, score).0, "Score 5   Coins 1 / 2");
+
+    // The time runs out: lost, and the game stops.
+    sim.step_frames(60, DT);
+    assert!(flag(&sim, rules, "lost") && !flag(&sim, rules, "won"));
+    assert_eq!(
+        ui_text(&sim, message),
+        ("Time's up!\nPress R to play again".to_string(), true)
+    );
+    assert_eq!(ui_text(&sim, timer).0, "0:00");
+    assert_eq!(sim.state.time.time_scale, 0.0);
+
+    // R plays again: everything back as it was, running.
+    hold(&mut sim, Key::R, 1);
+    sim.step_frames(3, DT);
+    let rules = find(&sim, "Game Rules");
+    assert!(!flag(&sim, rules, "lost"));
+    assert_eq!(int(&sim, rules, "score"), 0);
+    assert_eq!(
+        sim.state.world.find_by_tag("coin").len(),
+        2,
+        "the coins are back"
+    );
+    assert_eq!(sim.state.time.time_scale, 1.0);
+    assert!(!ui_text(&sim, find(&sim, "Message Text")).1);
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn game_rules_win_with_every_coin_and_lose_lives_or_falls() {
+    // Every coin collected (no goal): won, the message drawn without HUD texts.
+    let mut p = EntityId::INVALID;
+    let mut rules = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        p = player(w, Vec3::ZERO, &[]);
+        coin(w, "Coin", Vec3::new(3.0, 0.5, 0.0));
+        rules = w.spawn_named("Game Rules");
+        w.insert(rules, script("scripts/rules.spk", &[])).unwrap();
+    });
+    sim.step_frames(5, DT);
+    assert!(!sim.state.ui.is_empty(), "draws its own score");
+    assert!(!flag(&sim, rules, "won"));
+    teleport(&mut sim, p, Vec3::new(3.0, 1.0, 0.0));
+    sim.step_frames(5, DT);
+    assert!(flag(&sim, rules, "won"));
+    assert!(logged(&sim, "You win!"));
+    assert_no_errors(&sim);
+
+    // Two lives: the second fall is the end.
+    let mut spawn = EntityId::INVALID;
+    let mut sim = play(|w| {
+        solid(
+            w,
+            "Floor",
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(5.0, 0.5, 5.0),
+        );
+        spawn = spawn_pad(w, Vec3::new(0.0, 0.05, 0.0), &[]);
+        p = player(w, Vec3::ZERO, &[]);
+        rules = w.spawn_named("Game Rules");
+        w.insert(
+            rules,
+            script("scripts/rules.spk", &[("lives", FieldValue::Int(2))]),
+        )
+        .unwrap();
+    });
+    sim.step_frames(5, DT);
+    teleport(&mut sim, p, Vec3::new(8.0, 1.0, 0.0));
+    assert!(step_until(&mut sim, 400, |s| int(s, spawn, "respawns") == 1));
+    sim.step_frames(5, DT);
+    assert!(!flag(&sim, rules, "lost"), "one life left");
+    teleport(&mut sim, p, Vec3::new(8.0, 1.0, 0.0));
+    assert!(step_until(&mut sim, 400, |s| flag(s, rules, "lost")));
+    assert!(logged(&sim, "Out of lives!"));
+    assert_no_errors(&sim);
+
+    // Without a spawn point, falling off loses.
+    let mut sim = play(|w| {
+        solid(
+            w,
+            "Floor",
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(5.0, 0.5, 5.0),
+        );
+        p = player(w, Vec3::ZERO, &[]);
+        rules = w.spawn_named("Game Rules");
+        w.insert(rules, script("scripts/rules.spk", &[])).unwrap();
+    });
+    sim.step_frames(5, DT);
+    teleport(&mut sim, p, Vec3::new(8.0, 1.0, 0.0));
+    assert!(step_until(&mut sim, 400, |s| flag(s, rules, "lost")));
+    assert!(logged(&sim, "You fell off!"));
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn enemy_chaser_runs_at_the_player_and_hurts_with_a_cooldown() {
+    let mut p = EntityId::INVALID;
+    let mut e = EntityId::INVALID;
+    let mut far = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        p = player(
+            w,
+            Vec3::ZERO,
+            &[
+                ("health", FieldValue::Float(10.0)),
+                ("invulnerable_time", FieldValue::Float(0.0)),
+            ],
+        );
+        e = enemy(
+            w,
+            Vec3::new(6.0, 0.0, 0.0),
+            "scripts/chaser.spk",
+            &[("knockback", FieldValue::Float(0.0))],
+        );
+        far = enemy(w, Vec3::new(0.0, 0.0, -25.0), "scripts/chaser.spk", &[]);
+    });
+    assert!(
+        step_until(&mut sim, 300, |s| float(s, p, "health") < 10.0),
+        "never hit: enemy at {}",
+        pos(&sim, e)
+    );
+    assert_eq!(float(&sim, p, "health"), 9.0);
+    assert!(flag(&sim, e, "chasing"));
+    // Faces the player (-X).
+    let facing = sim.state.world.global_transform(e).to_transform().rotation * Vec3::NEG_Z;
+    assert!(facing.x < -0.9, "faces the player: {facing}");
+    // One hit per second.
+    sim.step_frames(50, DT);
+    assert_eq!(float(&sim, p, "health"), 9.0, "cooling down");
+    sim.step_frames(20, DT);
+    assert_eq!(float(&sim, p, "health"), 8.0, "hit again");
+    // The far one never saw the player.
+    assert!(!flag(&sim, far, "chasing"));
+    assert!(
+        (pos(&sim, far) - Vec3::new(0.0, 1.0, -25.0)).length() < 0.1,
+        "{}",
+        pos(&sim, far)
+    );
+    // With knockback the player is thrown away.
+    sim.state
+        .set_script_export(e, "knockback", Value::Float(6.0))
+        .unwrap();
+    let before = float(&sim, p, "health");
+    let standing = pos(&sim, p);
+    assert!(step_until(&mut sim, 90, |s| float(s, p, "health") < before));
+    sim.step_frames(15, DT);
+    assert!(
+        pos(&sim, p).with_y(0.0).distance(standing.with_y(0.0)) > 0.8,
+        "knocked back: from {standing} to {}",
+        pos(&sim, p)
+    );
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn enemy_chaser_finds_its_way_around_a_wall_on_a_navmesh() {
+    let mut p = EntityId::INVALID;
+    let mut e = EntityId::INVALID;
+    let mut sim = play(|w| {
+        solid(
+            w,
+            "Floor",
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(10.0, 0.5, 10.0),
+        );
+        // A wall between them, open at its +Z end.
+        solid(
+            w,
+            "Wall",
+            Vec3::new(0.0, 1.5, -3.0),
+            Quat::IDENTITY,
+            Vec3::new(0.25, 1.5, 7.0),
+        );
+        let nav = w.spawn_named("NavMesh");
+        w.insert(nav, Transform::default()).unwrap();
+        w.insert(nav, ember_runtime::core::NavMeshSurface::default())
+            .unwrap();
+        p = player(
+            w,
+            Vec3::new(-3.0, 0.0, 0.0),
+            &[
+                ("health", FieldValue::Float(10.0)),
+                ("invulnerable_time", FieldValue::Float(0.0)),
+            ],
+        );
+        e = enemy(
+            w,
+            Vec3::new(3.0, 0.0, 0.0),
+            "scripts/chaser.spk",
+            &[("knockback", FieldValue::Float(0.0))],
+        );
+    });
+    let mut widest = 0.0f32;
+    let hit = step_until(&mut sim, 600, |s| {
+        widest = widest.max(pos(s, e).z);
+        float(s, p, "health") < 10.0
+    });
+    assert!(hit, "never got around the wall: enemy at {}", pos(&sim, e));
+    assert!(widest > 3.5, "went around the end of the wall: {widest}");
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn enemy_patrol_walks_its_route_chases_and_returns() {
+    let mut p = EntityId::INVALID;
+    let mut e = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        p = player(w, Vec3::ZERO, &[("health", FieldValue::Float(100.0))]);
+        let route = w.spawn_named("Route");
+        w.insert(
+            route,
+            Transform::from_translation(Vec3::new(0.0, 0.0, -10.0)),
+        )
+        .unwrap();
+        for (name, x) in [("Stop 1", -3.0), ("Stop 2", 3.0)] {
+            let stop = w.spawn_named(name);
+            w.insert(stop, Transform::from_translation(Vec3::new(x, 0.0, 0.0)))
+                .unwrap();
+            w.set_parent(stop, Some(route)).unwrap();
+        }
+        e = enemy(
+            w,
+            Vec3::new(-3.0, 0.0, -10.0),
+            "scripts/patrol.spk",
+            &[
+                ("route", FieldValue::Entity(route)),
+                ("knockback", FieldValue::Float(0.0)),
+            ],
+        );
+    });
+    // There and back again.
+    assert!(
+        step_until(&mut sim, 400, |s| pos(s, e).x > 2.4),
+        "reached the second stop: {}",
+        pos(&sim, e)
+    );
+    assert!(
+        step_until(&mut sim, 400, |s| pos(s, e).x < -2.4),
+        "back at the first stop: {}",
+        pos(&sim, e)
+    );
+    assert_eq!(text(&sim, e, "state_name"), "Patrol");
+    assert!((pos(&sim, e).z + 10.0).abs() < 0.3, "on its route");
+
+    // The player comes near: chase.
+    let at = pos(&sim, e);
+    teleport(&mut sim, p, at + Vec3::new(0.0, 0.0, 4.0));
+    sim.step_frames(3, DT);
+    assert_eq!(text(&sim, e, "state_name"), "Chase");
+    sim.step_frames(30, DT);
+    assert!(
+        pos(&sim, e).z > at.z + 1.0,
+        "runs at the player: {}",
+        pos(&sim, e)
+    );
+    assert!(
+        step_until(&mut sim, 120, |s| float(s, p, "health") < 100.0),
+        "and hits"
+    );
+
+    // The player gets away: back to the route, then patrolling again.
+    teleport(&mut sim, p, Vec3::new(0.0, 1.0, 15.0));
+    sim.step_frames(3, DT);
+    assert_eq!(text(&sim, e, "state_name"), "Return");
+    assert!(
+        step_until(&mut sim, 400, |s| text(s, e, "state_name") == "Patrol"),
+        "returned: {}",
+        pos(&sim, e)
+    );
+    assert!(
+        (pos(&sim, e).z + 10.0).abs() < 0.6,
+        "on its route: {}",
+        pos(&sim, e)
+    );
+    assert_no_errors(&sim);
+
+    // Without a route: back and forth along its own X axis.
+    let mut sim = play(|w| {
+        floor(w);
+        player(w, Vec3::new(0.0, 0.0, 10.0), &[]);
+        e = enemy(
+            w,
+            Vec3::new(0.0, 0.0, -10.0),
+            "scripts/patrol.spk",
+            &[("patrol_distance", FieldValue::Float(4.0))],
+        );
+    });
+    assert!(step_until(&mut sim, 300, |s| pos(s, e).x > 3.4));
+    assert!(step_until(&mut sim, 400, |s| pos(s, e).x < 0.6));
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn doors_open_with_the_key_or_a_switch() {
+    let mut p = EntityId::INVALID;
+    let mut door = EntityId::INVALID;
+    let mut key = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        p = player(w, Vec3::ZERO, &[]);
+        door = kinematic_cube(
+            w,
+            "Door",
+            Vec3::new(0.0, 1.5, -3.0),
+            Vec3::new(3.0, 3.0, 0.5),
+            false,
+            "scripts/door.spk",
+            &[],
+        );
+        key = coin(w, "Key", Vec3::new(5.0, 0.5, 5.0));
+    });
+    sim.step_frames(10, DT);
+    // Locked.
+    hold(&mut sim, Key::W, 40);
+    assert!(logged(&sim, "Locked: find the Key"));
+    sim.step_frames(60, DT);
+    assert!((pos(&sim, door).y - 1.5).abs() < 0.01, "still shut");
+    // Pick up the key, walk into the door again: it slides up by its height.
+    teleport(&mut sim, p, Vec3::new(5.0, 1.0, 5.0));
+    sim.step_frames(10, DT);
+    assert!(!sim.state.world.contains(key));
+    teleport(&mut sim, p, Vec3::new(0.0, 1.0, 0.0));
+    sim.step_frames(5, DT);
+    hold(&mut sim, Key::W, 40);
+    assert!(flag(&sim, door, "open"));
+    sim.step_frames(70, DT);
+    assert!(
+        (pos(&sim, door).y - 4.5).abs() < 0.01,
+        "open: {}",
+        pos(&sim, door)
+    );
+    assert_no_errors(&sim);
+
+    // A swinging door opened by a pressure plate, closing when it is released.
+    let mut plate = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        p = player(w, Vec3::ZERO, &[]);
+        plate = kinematic_cube(
+            w,
+            "Plate",
+            Vec3::new(4.0, 0.05, 0.0),
+            Vec3::new(2.0, 0.1, 2.0),
+            true,
+            "scripts/switch.spk",
+            &[],
+        );
+        door = kinematic_cube(
+            w,
+            "Door",
+            Vec3::new(0.0, 1.5, -6.0),
+            Vec3::new(2.0, 3.0, 0.2),
+            false,
+            "scripts/door.spk",
+            &[
+                ("switch", FieldValue::Entity(plate)),
+                ("swing", FieldValue::Bool(true)),
+                ("stay_open", FieldValue::Bool(false)),
+                ("open_time", FieldValue::Float(0.5)),
+            ],
+        );
+    });
+    sim.step_frames(10, DT);
+    assert!(!flag(&sim, plate, "pressed"));
+    teleport(&mut sim, p, Vec3::new(4.0, 1.0, 0.0));
+    sim.step_frames(5, DT);
+    assert!(flag(&sim, plate, "pressed"), "standing on the plate");
+    sim.step_frames(40, DT);
+    assert!(
+        pos(&sim, plate).y < 0.01,
+        "the plate sank: {}",
+        pos(&sim, plate)
+    );
+    let swung = sim.state.world.global_transform(door).to_transform();
+    let facing = swung.rotation * Vec3::Z;
+    assert!(facing.x.abs() > 0.99, "swung 90°: {facing}");
+    // On its hinge (the left edge, x = -1): the centre moved to the hinge's side.
+    assert!(
+        (swung.translation - Vec3::new(-1.0, 1.5, -6.0 - 1.0)).length() < 0.05
+            || (swung.translation - Vec3::new(-1.0, 1.5, -6.0 + 1.0)).length() < 0.05,
+        "turned on its left edge: {}",
+        swung.translation
+    );
+    teleport(&mut sim, p, Vec3::new(-4.0, 1.0, 0.0));
+    sim.step_frames(5, DT);
+    assert!(!flag(&sim, plate, "pressed"), "released");
+    sim.step_frames(40, DT);
+    assert!(
+        (pos(&sim, door) - Vec3::new(0.0, 1.5, -6.0)).length() < 0.01,
+        "closed again: {}",
+        pos(&sim, door)
+    );
+    assert!(
+        (pos(&sim, plate).y - 0.05).abs() < 0.001,
+        "the plate came up"
+    );
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn toggle_switches_flip_on_every_step() {
+    let mut p = EntityId::INVALID;
+    let mut button = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        p = player(w, Vec3::ZERO, &[]);
+        button = kinematic_cube(
+            w,
+            "Button",
+            Vec3::new(4.0, 0.05, 0.0),
+            Vec3::new(2.0, 0.1, 2.0),
+            false,
+            "scripts/switch.spk",
+            &[("toggle", FieldValue::Bool(true))],
+        );
+    });
+    sim.step_frames(10, DT);
+    let mut expected = false;
+    for _ in 0..3 {
+        teleport(&mut sim, p, Vec3::new(4.0, 1.2, 0.0));
+        sim.step_frames(20, DT);
+        expected = !expected;
+        assert_eq!(flag(&sim, button, "pressed"), expected, "stepped on");
+        teleport(&mut sim, p, Vec3::new(-4.0, 1.0, 0.0));
+        sim.step_frames(20, DT);
+        assert_eq!(flag(&sim, button, "pressed"), expected, "stays");
+    }
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn spinners_turn_around_any_axis() {
+    let mut fan = EntityId::INVALID;
+    let mut sim = play(|w| {
+        fan = kinematic_cube(
+            w,
+            "Fan",
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(3.0, 0.2, 0.2),
+            false,
+            "scripts/spinner.spk",
+            &[(
+                "degrees_per_second",
+                FieldValue::Vec3(Vec3::new(0.0, 0.0, 90.0)),
+            )],
+        );
+    });
+    sim.step_frames(60, DT);
+    let r = sim
+        .state
+        .world
+        .global_transform(fan)
+        .to_transform()
+        .rotation;
+    let arm = r * Vec3::X;
+    assert!(
+        arm.y.abs() > 0.99,
+        "a quarter turn around Z in a second: {arm}"
+    );
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn templates_without_their_partners_say_what_to_add() {
+    // No player at all.
+    let mut sim = play(|w| {
+        floor(w);
+        spawn_pad(w, Vec3::new(0.0, 0.05, 0.0), &[]);
+        enemy(w, Vec3::new(3.0, 0.0, 0.0), "scripts/chaser.spk", &[]);
+        kinematic_cube(
+            w,
+            "Plate",
+            Vec3::new(-3.0, 0.05, 0.0),
+            Vec3::new(2.0, 0.1, 2.0),
+            true,
+            "scripts/switch.spk",
+            &[],
+        );
+        kinematic_cube(
+            w,
+            "Door",
+            Vec3::new(0.0, 1.5, -6.0),
+            Vec3::new(2.0, 3.0, 0.2),
+            false,
+            "scripts/door.spk",
+            &[],
+        );
+        let rules = w.spawn_named("Game Rules");
+        w.insert(rules, script("scripts/rules.spk", &[])).unwrap();
+    });
+    sim.step_frames(30, DT);
+    assert!(logged(&sim, "Spawn point: nothing is tagged \"player\""));
+    assert!(logged(&sim, "Enemy: nothing is tagged \"player\""));
+    assert!(logged(&sim, "Plate: nothing is tagged \"player\""));
+    assert!(logged(
+        &sim,
+        "there is no entity named \"Key\", so the door opens without a key"
+    ));
+    assert_no_errors(&sim);
+
+    // A checkpoint without a spawn point, a kill zone in a scene never saved.
+    let mut sim = play(|w| {
+        floor(w);
+        player(w, Vec3::ZERO, &[]);
+        trigger(
+            w,
+            "Checkpoint",
+            Vec3::new(0.0, 1.0, -2.0),
+            Vec3::new(1.5, 1.0, 0.3),
+            "scripts/checkpoint.spk",
+            &[],
+        );
+        trigger(
+            w,
+            "Kill Zone",
+            Vec3::new(0.0, 0.15, -4.0),
+            Vec3::new(3.0, 0.15, 1.0),
+            "scripts/kill.spk",
+            &[],
+        );
+    });
+    sim.step_frames(5, DT);
+    hold(&mut sim, Key::W, 60);
+    assert!(logged(&sim, "Checkpoint: there is no Spawn point"));
+    assert!(logged(&sim, "Kill zone: this scene was never saved"));
+    assert_no_errors(&sim);
+}
+
+/// A player script of the user's own without `health`: the spawn point says so once
+/// (after the one error reading it) and still respawns falls.
+#[test]
+fn a_player_without_health_still_respawns() {
+    let mut p = EntityId::INVALID;
+    let mut spawn = EntityId::INVALID;
+    let mut sim = play(|w| {
+        solid(
+            w,
+            "Floor",
+            Vec3::new(0.0, -0.5, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(5.0, 0.5, 5.0),
+        );
+        spawn = spawn_pad(w, Vec3::new(0.0, 0.05, 0.0), &[]);
+        p = player(w, Vec3::ZERO, &[]);
+        w.insert(p, script("scripts/plain.spk", &[])).unwrap();
+    });
+    sim.step_frames(30, DT);
+    teleport(&mut sim, p, Vec3::new(8.0, 1.0, 0.0));
+    assert!(step_until(&mut sim, 400, |s| int(s, spawn, "respawns") == 1));
+    let errors = sim
+        .state
+        .log
+        .entries()
+        .filter(|e| e.level == LogLevel::Error)
+        .count();
+    assert_eq!(errors, 1, "one error reading `health`, not one per frame");
+    assert!(logged(&sim, "has no `health` field"));
 }

@@ -1,0 +1,6 @@
+// Starter Content: grass green. CC0.
+(
+  base_color: (0.22, 0.52, 0.14, 1.0),
+  metallic: 0.0,
+  roughness: 0.9,
+)

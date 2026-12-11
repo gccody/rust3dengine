@@ -37,6 +37,8 @@ pub enum Tab {
     Script(String),
     /// The script debugger: call stack, variables, watches, breakpoints.
     Debug,
+    /// The built-in Starter Content library (models, materials, sounds, music).
+    Library,
 }
 
 impl Tab {
@@ -126,6 +128,8 @@ pub enum Dialog {
     Shortcuts,
     /// The project's input actions and bindings.
     InputActions,
+    /// The project's settings (name, version, Escape menu), being edited.
+    ProjectSettings(Box<crate::core::ProjectSettings>),
     /// About Ember.
     About,
     /// Starting play mode with script errors.
@@ -346,6 +350,8 @@ pub struct Prefs {
     /// The folder File › Import browsed last: the next import starts there
     /// (the project folder before the first one).
     pub last_import_dir: Option<PathBuf>,
+    /// The interactive tutorial: where it was left, or turned off for good.
+    pub tour: super::tour::TourPrefs,
 }
 
 impl Default for Prefs {
@@ -377,6 +383,7 @@ impl Default for Prefs {
             collapsed_components: Default::default(),
             scale_linked: false,
             last_import_dir: None,
+            tour: Default::default(),
         }
     }
 }
@@ -573,6 +580,9 @@ pub struct UiState {
     pub toasts: Vec<Toast>,
     /// Open dialog.
     pub dialog: Option<Dialog>,
+    /// A dialog that replaces the one closing this frame (the export result page
+    /// handing over to Project Settings).
+    pub pending_dialog: Option<Dialog>,
     /// Viewport rectangle in points.
     pub viewport_rect: Rect,
     /// Viewport size in physical pixels.
@@ -648,6 +658,10 @@ pub struct UiState {
     pub model_loads: Vec<ember_runtime::render::ModelLoad>,
     /// Asset path being dragged (from the asset browser).
     pub dragging_asset: Option<String>,
+    /// The Starter Content panel.
+    pub library: super::library::LibraryState,
+    /// The interactive tutorial (Help → Interactive Tutorial).
+    pub tour: super::tour::TourState,
     /// Last known pointer position over the viewport (drop target).
     pub viewport_hover: Option<Pos2>,
     /// Entity whose name is being edited inline in the hierarchy.
@@ -837,6 +851,7 @@ impl Default for UiState {
             status: None,
             toasts: Vec::new(),
             dialog: None,
+            pending_dialog: None,
             viewport_rect: Rect::from_min_size(Pos2::ZERO, EVec2::new(640.0, 480.0)),
             viewport_pixels: (640, 480),
             game_scale: 1.0,
@@ -872,6 +887,8 @@ impl Default for UiState {
             render_stats: None,
             model_loads: Vec::new(),
             dragging_asset: None,
+            library: Default::default(),
+            tour: Default::default(),
             viewport_hover: None,
             renaming: None,
             clipboard: None,
@@ -1052,7 +1069,7 @@ impl UiState {
         let near = match &tab {
             Tab::Script(_) | Tab::Scene => Some(Tab::Scene),
             Tab::Inspector | Tab::World | Tab::Debug => Some(Tab::Inspector),
-            Tab::Assets | Tab::Console | Tab::Search => Some(Tab::Console),
+            Tab::Assets | Tab::Console | Tab::Search | Tab::Library => Some(Tab::Console),
             Tab::Hierarchy => None,
         };
         let target = near.and_then(|n| {
@@ -1163,6 +1180,7 @@ mod tests {
             Tab::Inspector,
             Tab::World,
             Tab::Assets,
+            Tab::Library,
             Tab::Console,
         ] {
             assert!(ui.has_tab(&t), "{t:?} in the default layout");

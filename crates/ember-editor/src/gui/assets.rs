@@ -300,6 +300,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
                 commands::run(commands::Command::Import, &ctx, core, ui);
                 m.close();
             }
+            if m.button(format!("{}  From Starter Content…", icons::PACKAGE))
+                .on_hover_text("Free models, materials, sounds and music that come with Ember")
+                .clicked()
+            {
+                ui.focus_tab(super::state::Tab::Library);
+                m.close();
+            }
         });
         if widgets::icon_button(u, icons::ARROWS_CLOCKWISE, "Refresh").clicked() {
             refresh(core, ui, true);

@@ -1,7 +1,17 @@
-// Spins the entity around the Y axis.
-export var degrees_per_second: float = 90.0
+// Spinner / rotator: spins the entity forever, around any axis. For
+// spinning obstacles, fans, windmills, propellers, saw blades and coins.
+// `degrees_per_second` is the spin around each of the entity's own axes:
+// (0, 90, 0) turns a quarter turn per second around its up axis (Y), like a
+// merry-go-round; (0, 0, 180) spins like a wheel facing you (Z); negative
+// numbers spin the other way. Want it faster? Raise the numbers.
+// A spinning obstacle with a collider pushes the player away: it needs a
+// Kinematic rigid body (attaching the script makes the body Kinematic).
+export var degrees_per_second: vec3 = vec3(0, 90, 0)
 
-fn on_update(dt: float) {
-    // quat.from_euler takes radians.
-    self.rotate(quat.from_euler(0, math.radians(degrees_per_second) * dt, 0))
+// Turned in fixed steps, like the physics it pushes.
+fn on_fixed_update(dt: float) {
+    let turn = degrees_per_second * dt
+    // quat.from_euler takes radians; multiplying on the right turns the
+    // entity around its own axes, even when it is tilted.
+    self.rotation = self.rotation * quat.from_euler(math.radians(turn.x), math.radians(turn.y), math.radians(turn.z))
 }

@@ -1,0 +1,8 @@
+// Starter Content: glowing lava (emissive, pairs well with bloom). CC0.
+(
+  base_color: (0.3, 0.05, 0.02, 1.0),
+  metallic: 0.0,
+  roughness: 0.9,
+  emissive: (1.0, 0.22, 0.03),
+  emissive_strength: 0.6,
+)

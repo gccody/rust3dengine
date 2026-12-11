@@ -2,6 +2,9 @@
 // Make this entity's collider a trigger (Is trigger). It reacts to entities
 // tagged `target_tag` (the Player controller and Rolling ball templates tag
 // their entity "player").
+// Attaching it tags the pickup "coin": Game rules count the coins that are
+// gone for the score, and a Goal can wait until none is left. A pickup named
+// like a key ("Key") is not tagged; remove the tag from other non-coins.
 export var target_tag: str = "player"
 export var spin_degrees: float = 120.0
 

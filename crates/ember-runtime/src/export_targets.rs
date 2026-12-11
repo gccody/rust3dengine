@@ -597,6 +597,11 @@ impl PartialEq for ToolchainProbe {
 pub struct PlayerGuidance {
     /// One sentence saying what is missing.
     pub summary: String,
+    /// What it means and what to do, in words for someone who downloaded the editor
+    /// (no commands): the official download ships the players, so a missing one is
+    /// usually an incomplete download or an editor built from source. The editor shows
+    /// it above the steps, which are for developers.
+    pub advice: String,
     /// Steps, in order; commands are in backticks.
     pub steps: Vec<String>,
     /// The `cargo` command that builds the player, when this machine can
@@ -642,6 +647,9 @@ pub fn guidance(
         ));
         return PlayerGuidance {
             summary: format!("No {} player was found next to the editor.", target.label()),
+            advice: format!(
+                "Ember turns your project into a game with its player program ({file}). The official Ember download includes it in the `players` folder next to the editor: if you downloaded Ember, unpack the whole download again so that folder is there. If you built the editor from source code yourself, see the details."
+            ),
             steps,
             build_command: Some(
                 "cargo build --profile dist -p ember-runtime --bin ember-player".into(),
@@ -670,6 +678,7 @@ pub fn guidance(
             steps.push(prebuilt);
             let ready = toolchain.cargo && has_target && toolchain.mingw;
             PlayerGuidance {
+                advice: "To make a Windows version of your game, Ember needs its Windows player (ember-player.exe). The official Ember download includes it, so exporting for Windows works out of the box there. If you have that file (from an Ember download for Windows, for example), choose it as the Player above. If you built the editor from source code yourself, see the details.".into(),
                 summary: if ready {
                     "No Windows player yet; this computer has everything to build one.".into()
                 } else {
@@ -682,6 +691,7 @@ pub fn guidance(
         }
         ExportTarget::MacOs => PlayerGuidance {
             summary: "macOS players can only be built on a Mac (Apple's SDK is required).".into(),
+            advice: "To make a Mac version of your game, export it with Ember on a Mac (or ask someone with a Mac to). If you have a macOS ember-player, choose it as the Player above.".into(),
             steps: vec![
                 format!("On a Mac with Rust installed, in the Ember source folder: `cargo build --profile dist -p ember-runtime --bin ember-player`. It lands in `target/dist/{file}`."),
                 format!("For Intel Macs, add `--target x86_64-apple-darwin` on an Apple Silicon Mac and take `target/x86_64-apple-darwin/dist/{file}` instead."),
@@ -695,6 +705,10 @@ pub fn guidance(
             summary: format!(
                 "{} players are built on {}.",
                 target.label(),
+                target.label()
+            ),
+            advice: format!(
+                "To make a {0} version of your game, Ember needs its {0} player ({file}). The official Ember download for {0} includes it: choose that file as the Player above, or export from Ember on a {0} computer.",
                 target.label()
             ),
             steps: vec![
@@ -894,7 +908,7 @@ pub fn target_status(
 /// (probes the toolchain).
 pub fn missing_player_help(target: ExportTarget) -> String {
     let g = guidance_here(target, ExportTarget::host(), &Toolchain::cached());
-    let mut out = g.summary;
+    let mut out = format!("{} {}", g.summary, g.advice.replace('`', ""));
     for step in &g.steps {
         out.push_str("\n  - ");
         out.push_str(step);
@@ -1488,6 +1502,21 @@ pub(crate) mod tests {
         );
         let from_windows = guidance(ExportTarget::Linux, Some(ExportTarget::Windows), &ready);
         assert!(from_windows.steps[0].contains("WSL"));
+
+        // Every case explains itself in plain words first: no commands, and a missing
+        // Windows player is "included in the official download", not a cargo recipe.
+        for g in [&g, &mac_host, &mac, &native, &from_windows] {
+            assert!(
+                !g.advice.is_empty() && !g.advice.contains("cargo") && !g.advice.contains("rustup"),
+                "{}",
+                g.advice
+            );
+        }
+        assert!(
+            g.advice.contains("official Ember download includes it"),
+            "{}",
+            g.advice
+        );
     }
 
     #[test]

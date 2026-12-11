@@ -178,16 +178,16 @@ pub fn menu_enabled(setting: EscapeMenu, game_use: Option<&str>) -> bool {
 pub fn describe_choice(setting: EscapeMenu, game_use: Option<&str>) -> String {
     match (setting, game_use) {
         (EscapeMenu::Always, _) => {
-            "Escape opens the built-in pause menu (Resume / Quit), as the project asks (escape_menu: Always).".into()
+            "Escape opens the built-in pause menu (Resume / Quit), as the project asks (Project Settings: Always).".into()
         }
         (EscapeMenu::Off, _) => {
-            "Escape goes to the game; there is no built-in pause menu (escape_menu: Off).".into()
+            "Escape goes to the game; there is no built-in pause menu (Project Settings: Off).".into()
         }
         (EscapeMenu::Auto, Some(why)) => format!(
-            "Escape is left to the game because {why}. To use the built-in pause menu anyway, set `player: (escape_menu: Always)` in ember.project.ron."
+            "Escape is left to the game because {why}. To use the built-in pause menu anyway, choose \"Always\" for the Escape key in File → Project Settings."
         ),
         (EscapeMenu::Auto, None) => {
-            "Escape opens the built-in pause menu (Resume / Quit), since the game does not use Escape. To turn it off, set `player: (escape_menu: Off)` in ember.project.ron.".into()
+            "Escape opens the built-in pause menu (Resume / Quit), since the game does not use Escape. To turn it off, untick \"Escape opens the pause menu\" in File → Project Settings.".into()
         }
     }
 }
@@ -767,7 +767,7 @@ mod tests {
         let none = ActionMap::new();
         assert_eq!(escape_use(&assets, &none), None);
         assert!(menu_enabled(EscapeMenu::Auto, None));
-        assert!(describe_choice(EscapeMenu::Auto, None).contains("escape_menu: Off"));
+        assert!(describe_choice(EscapeMenu::Auto, None).contains("File → Project Settings"));
 
         std::fs::write(
             dir.path().join("scripts/pause.spk"),
@@ -786,7 +786,7 @@ mod tests {
         assert!(!menu_enabled(EscapeMenu::Auto, Some(&why)));
         assert!(menu_enabled(EscapeMenu::Always, Some(&why)));
         assert!(!menu_enabled(EscapeMenu::Off, None));
-        assert!(describe_choice(EscapeMenu::Auto, Some(&why)).contains("escape_menu: Always"));
+        assert!(describe_choice(EscapeMenu::Auto, Some(&why)).contains("Project Settings"));
         assert!(describe_choice(EscapeMenu::Off, None).contains("Off"));
         assert!(describe_choice(EscapeMenu::Always, Some(&why)).contains("Always"));
 

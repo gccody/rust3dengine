@@ -452,6 +452,23 @@ pub fn code_spans(text: &str) -> Vec<(bool, &str)> {
         .collect()
 }
 
+/// A warning whose technical part ([`ember_runtime::build_info::DEVELOPER_DETAILS`]) is
+/// folded away under "Details for developers".
+fn warning_with_details(u: &mut Ui, text: &str, salt: (&str, usize)) {
+    let (plain, details) = ember_runtime::build_info::split_details(text);
+    warning_line(u, plain);
+    if let Some(details) = details {
+        u.indent(salt, |u| {
+            egui::CollapsingHeader::new(
+                RichText::new("Details for developers").color(PALETTE.text_dim),
+            )
+            .id_salt(salt)
+            .default_open(false)
+            .show(u, |u| rich_line(u, details));
+        });
+    }
+}
+
 fn rich_line(u: &mut Ui, text: &str) {
     let mut job = egui::text::LayoutJob::default();
     let style = u.style().clone();
@@ -502,6 +519,8 @@ fn play_command(executable: &Path) -> std::io::Result<std::process::Command> {
 
 /// What the result page asked for.
 enum ResultAction {
+    /// Open File → Project Settings (the Escape menu choice).
+    ProjectSettings,
     OpenFolder,
     Play,
     Zip,
@@ -510,7 +529,12 @@ enum ResultAction {
 }
 
 /// Draws the result page; returns whether the dialog stays open.
-fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &mut ExportOutcome) -> bool {
+fn show_result(
+    ctx: &egui::Context,
+    core: &EditorCore,
+    ui: &mut UiState,
+    outcome: &mut ExportOutcome,
+) -> bool {
     let zip_state = ui
         .export_zip
         .as_ref()
@@ -533,8 +557,16 @@ fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &mut ExportOutcom
                     rich_line(u, line);
                 });
             }
-            for note in &outcome.notes {
-                warning_line(u, note);
+            let mut settings = false;
+            if !outcome.info.is_empty()
+                && u.small_button(format!("{}  Project Settings…", icons::GEAR))
+                    .on_hover_text("Choose what Escape does in the exported game")
+                    .clicked()
+            {
+                settings = true;
+            }
+            for (i, note) in outcome.notes.iter().enumerate() {
+                warning_with_details(u, note, ("export-note", i));
             }
             u.add_space(6.0);
             u.horizontal_top(|u| {
@@ -571,7 +603,7 @@ fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &mut ExportOutcom
                 None => {}
             }
             u.add_space(10.0);
-            let mut action = None;
+            let mut action = settings.then_some(ResultAction::ProjectSettings);
             u.horizontal_wrapped(|u| {
                 if widgets::icon_text_button(u, icons::FOLDER_OPEN, "Open Folder").clicked() {
                     action = Some(ResultAction::OpenFolder);
@@ -654,6 +686,10 @@ fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &mut ExportOutcom
             true
         }
         Some(ResultAction::Close) => false,
+        Some(ResultAction::ProjectSettings) => {
+            ui.pending_dialog = Some(Dialog::ProjectSettings(Box::new(core.project_settings())));
+            false
+        }
         None => !esc,
     }
 }
@@ -693,10 +729,11 @@ pub fn poll_zip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
 /// Draws the dialog and runs the export when confirmed.
 pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d: ExportDialog) {
     if let Some(outcome) = &mut d.result {
-        if show_result(ctx, ui, outcome) {
+        if show_result(ctx, core, ui, outcome) {
             ui.dialog = Some(Dialog::Export(Box::new(d)));
         } else {
-            ui.dialog = None;
+            // The result page can hand over to Project Settings.
+            ui.dialog = ui.pending_dialog.take();
         }
         return;
     }
@@ -763,8 +800,8 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
                 if let Some(summary) = d.player_summary() {
                     widgets::hint(u, &summary);
                 }
-                for warning in d.warnings() {
-                    warning_line(u, warning);
+                for (i, warning) in d.warnings().iter().enumerate() {
+                    warning_with_details(u, warning, ("export-warning", i));
                 }
             }
             (None, Some(_)) if d.checking_tools() && Toolchain::last_known().is_none() => {
@@ -780,17 +817,27 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
                 u.label(
                     RichText::new(format!("{}  {}", icons::INFO, g.summary)).color(PALETTE.warning),
                 );
-                for (i, step) in g.steps.iter().enumerate() {
-                    u.horizontal_top(|u| {
-                        u.label(RichText::new(format!("{}.", i + 1)).color(PALETTE.text_faint));
-                        rich_line(u, step);
-                    });
-                }
-                if let Some(cmd) = &g.build_command
-                    && widgets::icon_text_button(u, icons::COPY, "Copy build command").clicked()
-                {
-                    copy = Some(cmd.clone());
-                }
+                // What it means, for someone who downloaded the editor; the build steps
+                // are for people who build Ember themselves.
+                rich_line(u, &g.advice);
+                egui::CollapsingHeader::new(
+                    RichText::new("Details for developers").color(PALETTE.text_dim),
+                )
+                .id_salt(("export-guidance", d.target.name()))
+                .default_open(false)
+                .show(u, |u| {
+                    for (i, step) in g.steps.iter().enumerate() {
+                        u.horizontal_top(|u| {
+                            u.label(RichText::new(format!("{}.", i + 1)).color(PALETTE.text_faint));
+                            rich_line(u, step);
+                        });
+                    }
+                    if let Some(cmd) = &g.build_command
+                        && widgets::icon_text_button(u, icons::COPY, "Copy build command").clicked()
+                    {
+                        copy = Some(cmd.clone());
+                    }
+                });
                 if d.checking_tools() {
                     u.horizontal(|u| {
                         u.spinner();

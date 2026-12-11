@@ -1,0 +1,6 @@
+// Starter Content: polished gold. CC0.
+(
+  base_color: (1.0, 0.78, 0.25, 1.0),
+  metallic: 1.0,
+  roughness: 0.3,
+)

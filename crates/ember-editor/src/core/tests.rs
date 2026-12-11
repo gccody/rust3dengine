@@ -863,6 +863,13 @@ fn sandbox_navmesh_bakes_interactively_and_draws_debug_geometry() {
     }
 }
 
+fn layout_rect(
+    layout: &ember_runtime::ui::layout::ComputedLayout,
+    id: EntityId,
+) -> ember_runtime::ui::layout::Rect2 {
+    layout.node(id).unwrap().rect
+}
+
 #[test]
 fn every_ui_preset_builds_a_laid_out_element() {
     use ember_runtime::core::glam::Vec2;
@@ -919,6 +926,33 @@ fn every_ui_preset_builds_a_laid_out_element() {
     let field = core.create_ui(UiPreset::TextField, None).unwrap();
     let f = (*core.world.get::<UiTextField>(field).unwrap()).clone();
     assert_eq!(core.world.parent(f.text_entity), Some(field));
+    // Texts are outlined so they read over a bright sky; the HUD text is a big score
+    // in the top-left corner, left-aligned.
+    let text = core.create_ui(UiPreset::Text, None).unwrap();
+    let t = (*core
+        .world
+        .get::<ember_runtime::core::ui::UiText>(text)
+        .unwrap())
+    .clone();
+    assert!(t.outline_width > 0.0 && t.size >= 32.0);
+    let hud = core.create_ui(UiPreset::HudText, None).unwrap();
+    let h = (*core
+        .world
+        .get::<ember_runtime::core::ui::UiText>(hud)
+        .unwrap())
+    .clone();
+    assert_eq!(h.align, ember_runtime::core::ui::UiHAlign::Left);
+    assert!(h.outline_width > 0.0 && h.size >= 48.0);
+    let r = layout_rect(&core.ui_layout(screen, 1.0), hud);
+    assert!(
+        r.min.x > 0.0 && r.min.x < 64.0 && r.min.y > 0.0 && r.min.y < 64.0,
+        "top-left corner with a margin: {r:?}"
+    );
+    let r = layout_rect(&core.ui_layout(Vec2::new(1280.0, 720.0), 1.0), hud);
+    assert!(
+        r.min.x < 64.0 && r.min.y < 64.0,
+        "stays there on any screen: {r:?}"
+    );
     // Elements created into a layout are placed by it.
     let column = core.create_ui(UiPreset::VerticalLayout, None).unwrap();
     let b1 = core.create_ui(UiPreset::Button, Some(column)).unwrap();

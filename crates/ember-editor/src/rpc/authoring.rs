@@ -1,6 +1,7 @@
 //! JSON-RPC methods for the beginner authoring shortcuts: ready-made particle
-//! effects (**Create → Effects**), putting a model on a player character, and
-//! the trigger checks (triggers nothing can touch, flat pads made to reach up).
+//! effects (**Create → Effects**), ready-to-play gameplay pieces (**Create → Gameplay**), putting a model on a player character, and
+//! the trigger checks (triggers nothing can touch, flat pads made to reach up) and the
+//! static-mover check (a script moving a Static object).
 //! Kept separate from [`super::methods`] so each subsystem owns its table;
 //! `rpc.methods` and `docs/rpc.md` list both.
 
@@ -25,6 +26,31 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Create an entity named after a preset (Sparkles, Sparkle Burst, Fire, Smoke, Dust; case and spaces ignored) with its particle emitter at a world position, under `parent` if given. Undoable. Returns {id}.",
     },
     MethodDoc {
+        name: "gameplay.presets",
+        params: "",
+        doc: "The ready-to-play pieces of Create > Gameplay: [{name, label, description, template, script}] (template: the script template it carries; script: the file it is written to the first time).",
+    },
+    MethodDoc {
+        name: "gameplay.create",
+        params: "preset: string, position?: [x, y, z] ([0, 0, 0]), parent?: int",
+        doc: "Create a gameplay piece (spawn_point, checkpoint, kill_zone, goal, coin, moving_platform, enemy, game_rules; or its label) standing at a world position, with its physics and its script template attached (written to its script file when that file does not exist yet; game_rules also makes a HUD canvas with Score Text, Timer Text and Message Text). One undo step. Returns {id, script}.",
+    },
+    MethodDoc {
+        name: "starter.list",
+        params: "filter?: string, category?: string",
+        doc: "The built-in Starter Content library (CC0 models, materials, sounds and music that work offline): [{id, name, category (models, materials, sounds, music), description, path (where adding puts it in the project), added}]. `filter` matches names and descriptions.",
+    },
+    MethodDoc {
+        name: "starter.add",
+        params: "id: string",
+        doc: "Copy a Starter Content item (and the textures a material needs) into the project at assets/starter/<id>, keeping files that are already there. Returns {path, written: [paths]}.",
+    },
+    MethodDoc {
+        name: "starter.preview_sound",
+        params: "id: string",
+        doc: "Play a Starter Content sound or music loop in the editor without adding it (stop it with asset.stop_preview). Returns {duration} in seconds.",
+    },
+    MethodDoc {
         name: "character.set_model",
         params: "id: int, model: string",
         doc: "Put a glTF/GLB model on a character (an entity with a character controller, or a moving rigid body tagged `player`, like a rolling ball), in edit mode: the model becomes its visual child, standing on the collider's feet (or the entity's mesh's, without a collider), scaled to its height and keeping its proportions on a stretched character, the entity's own mesh is removed, a previous model is replaced, and an animated model gets the Character animation script with its idle/walk/run/jump/fall clips picked by name. One undo step. Returns {model, clips: {idle, walk, run, jump, fall}, scale (the model's uniform world scale), script}.",
@@ -32,7 +58,17 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "script.attach",
         params: "id: int, path: string",
-        doc: "Attach the script at `path` to an entity (replacing its script; field overrides are kept when it is the same script). A script made from the Player controller or Rolling ball template also tags the entity `player`, which hazards, pickups and the follow camera look for. One undo step. Returns {tags_added}.",
+        doc: "Attach the script at `path` to an entity (replacing its script; field overrides are kept when it is the same script). A script made from a template adds the tags the template needs (Player controller and Rolling ball: `player`, which hazards, pickups and the follow camera look for), and a template that moves its entity (Moving platform, Rotator, Door, enemies) gives a physical entity (one with a rigid body or a collider) the Kinematic body it needs. One undo step. Returns {tags_added, body_type} (body_type: the body type set, e.g. \"kinematic_position\", or null).",
+    },
+    MethodDoc {
+        name: "physics.static_movers",
+        params: "",
+        doc: "Entities of the active world whose script moves them (assigns self.position / self.rotation, calls self.translate / rotate / look_at) while their body is Static (a fixed rigid body, or a collider without one): such objects teleport instead of moving and carry nothing. In id order: [{id, name, script, body (\"fixed\" or \"none\"), message}]. The inspector shows the same note; the running game warns once per entity.",
+    },
+    MethodDoc {
+        name: "physics.make_kinematic",
+        params: "id: int",
+        doc: "Give an entity a Kinematic Position body (changing its body type, keeping the other settings, or adding a body to a bare collider): the fix for physics.static_movers. One undo step. Returns {changed} (false: it already was kinematic).",
     },
     MethodDoc {
         name: "triggers.check",
@@ -124,6 +160,82 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 .map_err(from_editor)?;
             Ok(json!({"id": id.0}))
         })(),
+        "gameplay.presets" => Ok(Value::Array(
+            crate::core::GameplayPreset::ALL
+                .iter()
+                .map(|g| {
+                    let (template, script) = g.template();
+                    json!({
+                        "name": g.name(),
+                        "label": g.label(),
+                        "description": g.description(),
+                        "template": template,
+                        "script": script,
+                    })
+                })
+                .collect(),
+        )),
+        "gameplay.create" => (|| {
+            let name = req_str(p, "preset")?;
+            let preset = crate::core::GameplayPreset::from_name(name).ok_or_else(|| {
+                RpcError::invalid_params(format!(
+                    "unknown gameplay preset `{name}`; expected one of {}",
+                    crate::core::GameplayPreset::ALL
+                        .iter()
+                        .map(|g| g.name())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            })?;
+            let position = vec3(p, "position")?.unwrap_or(Vec3::ZERO);
+            let parent = entity(p, "parent")?;
+            let id = core
+                .create_gameplay(preset, position, parent)
+                .map_err(from_editor)?;
+            Ok(json!({"id": id.0, "script": preset.template().1}))
+        })(),
+        "starter.list" => (|| {
+            use crate::starter_content::{self, Category};
+            let filter = param(p, "filter").and_then(Value::as_str).unwrap_or("");
+            let category = match param(p, "category").and_then(Value::as_str) {
+                None => None,
+                Some(c) => Some(
+                    Category::ALL
+                        .into_iter()
+                        .find(|k| k.label().eq_ignore_ascii_case(c))
+                        .ok_or_else(|| {
+                            RpcError::invalid_params(
+                                "`category` must be models, materials, sounds or music",
+                            )
+                        })?,
+                ),
+            };
+            Ok(Value::Array(
+                starter_content::search(filter, category)
+                    .into_iter()
+                    .map(|i| {
+                        json!({
+                            "id": i.id,
+                            "name": i.name,
+                            "category": i.category.label().to_lowercase(),
+                            "description": i.description,
+                            "path": i.project_path(),
+                            "added": core.project_dir.join(i.project_path()).is_file(),
+                        })
+                    })
+                    .collect(),
+            ))
+        })(),
+        "starter.add" => (|| {
+            let id = req_str(p, "id")?;
+            let added = core.add_starter_content(id).map_err(from_editor)?;
+            Ok(json!({"path": added.path, "written": added.written}))
+        })(),
+        "starter.preview_sound" => (|| {
+            let id = req_str(p, "id")?;
+            let duration = core.preview_starter_sound(id).map_err(from_editor)?;
+            Ok(json!({"duration": duration}))
+        })(),
         "character.set_model" => (|| {
             let id = entity(p, "id")?
                 .ok_or_else(|| RpcError::invalid_params("missing entity parameter `id`"))?;
@@ -135,8 +247,11 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             let id = entity(p, "id")?
                 .ok_or_else(|| RpcError::invalid_params("missing entity parameter `id`"))?;
             let path = req_str(p, "path")?;
-            let added = core.attach_script(id, path).map_err(from_editor)?;
-            Ok(json!({"tags_added": added}))
+            let out = core.attach_script(id, path).map_err(from_editor)?;
+            Ok(json!({
+                "tags_added": out.tags_added,
+                "body_type": out.body_changed.map(|(_, b)| crate::core::body_name(b)),
+            }))
         })(),
         "triggers.check" => {
             let world = core.active_world();
@@ -147,6 +262,21 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                     .collect(),
             ))
         }
+        "physics.static_movers" => {
+            let world = core.active_world();
+            Ok(Value::Array(
+                core.static_movers()
+                    .iter()
+                    .map(|m| m.to_json(world))
+                    .collect(),
+            ))
+        }
+        "physics.make_kinematic" => (|| {
+            let id = entity(p, "id")?
+                .ok_or_else(|| RpcError::invalid_params("missing entity parameter `id`"))?;
+            let changed = core.make_kinematic(id).map_err(from_editor)?;
+            Ok(json!({"changed": changed}))
+        })(),
         "triggers.reach_up" => (|| {
             let id = entity(p, "id")?
                 .ok_or_else(|| RpcError::invalid_params("missing entity parameter `id`"))?;

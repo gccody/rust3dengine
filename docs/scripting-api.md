@@ -339,7 +339,8 @@ with Escape (`"key:Escape"`, e.g. for `input.add_binding`) or defines
 `on_ui_cancel`, or an action in `input.ron` is bound to Escape. Then Escape
 reaches the game as usual. Only literal strings count: a key name kept in a
 variable or built at run time is not seen. The export report names the
-script line that decided it. Choose explicitly in `ember.project.ron` with
+script line that decided it. Choose explicitly in **File → Project
+Settings** (the **Escape opens the pause menu** checkboxes), which writes
 `player: (escape_menu: Off)` (never the built-in menu) or `Always` (always
 the built-in menu; scripts see Escape only while a UI text field is being
 edited, where it cancels the edit). `ember-player --project` re-checks
@@ -1744,6 +1745,77 @@ fn apply_settings(mode: str, fps: int, music: float) {
     if not prefs.save_settings() { debug.warn("could not save settings") }
 }
 ```
+
+## Script templates
+
+**New Script** and **Attach new script…** offer finished, commented scripts
+for the parts of a beginner game (the sources are in
+`crates/ember-editor/templates/scripts/`; the new script is your own copy,
+so read it and change it). **Attach new script…** suggests the template that
+fits the entity: its name and tags first ("Enemy", "Checkpoint", "Kill
+Zone", "Spike Trap", tagged `coin`…), then its components (a character
+controller is a player, a trigger a pickup, a camera follows, a kinematic
+body moves back and forth). Attaching a template adds the tags it needs and,
+on a physical entity, the body type it needs (a script that moves its entity
+makes the body Kinematic, in the same undo step, and the status bar says
+so). Create → Gameplay makes the common entities with their template already
+attached (`gameplay.create` over RPC).
+
+A script that moves its own entity (`self.position = …`, `self.translate`,
+`self.rotate`, …) needs a **Kinematic** body: a Static body is teleported
+from frame to frame, so it carries nothing standing on it and pushes nothing.
+When the body is Static (or the entity has a solid collider and no body at
+all) the inspector shows a warning on the Rigid Body with a **Make it
+Kinematic** button, and the console warns once in play mode when a Static
+body keeps moving (`physics.static_movers` lists them over RPC). Triggers may
+move freely.
+
+| Template | What it does | Put it on | Settings (exported) |
+|----------|--------------|-----------|---------------------|
+| **Player controller** | WASD / arrows walk, Space jumps; steps, slopes, moving platforms; takes damage (a `float` message), stops at 0 health. Tags its entity `player`. | A Player Character (capsule with a Character Controller). | `speed`, `health`, `invulnerable_time` |
+| **Rolling ball** | WASD / arrows roll a physics ball, Space jumps; takes damage. Tags its entity `player`. | A sphere with a Dynamic body. | `speed`, `acceleration`, `brake`, `air_control`, `jump_speed`, `health`, `invulnerable_time` |
+| **Follow camera** | Follows the player from behind and above, in front of walls. | The camera. | `target`, `target_tag`, `offset`, `smoothing`, `look_height`, `avoid_walls`, `wall_margin` |
+| **Collectible** | A coin or pickup: spins, disappears when the player touches it. Tags its entity `coin`. | A trigger. | `target_tag`, `spin_degrees` |
+| **Hazard** | Lava, spikes, lasers: hurts and knocks back the player, again every `repeat_every` seconds while touching. | A trigger or a solid. | `damage`, `target_tag`, `repeat_every`, `knockback` |
+| **Moving platform** | Moves back and forth, pausing at the ends; carries characters. | A Kinematic body with a collider. | `travel`, `speed`, `pause` |
+| **Health** | Takes damage messages, flashes, is destroyed at 0. | Enemies, crates, targets. | `health`, `max_health`, `destroy_at_zero` |
+| **Timer** | Counts down, shows m:ss, sets `time_up`. | Any entity. | `seconds`, `label`, `running`, `time_up` |
+| **Character animation** | Plays idle / walk / run / jump clips from how its parent moves. | The model under the player. | the clip names, `run_speed`, `blend`, `turn_speed` |
+| **Rotator** | Spinner: spins around any of its own axes (obstacles, fans, windmills, coins). | Anything; a Kinematic body to push the player. | `degrees_per_second` (a `vec3`: degrees around X, Y, Z) |
+| **Spawn point** | Moves the player onto it at start; respawns it there (without reloading) when it falls below `fall_height`, its `health` drops to 0, or a kill zone asks; gives the health back and keeps it full for `protect_time`. Tags its entity `spawn_point`. | A flat pad. | `target_tag`, `place_at_start`, `spawn_height`, `fall_height`, `respawn_at_zero_health`, `protect_time`, `respawn_position`, `respawn_now`, `respawns` |
+| **Checkpoint** | When the player touches it, the spawn point's `respawn_position` moves above it (the last one touched wins); lights up and says "Checkpoint!" the first time. | A trigger. | `target_tag`, `spawn_height`, `reached_color`, `reached` |
+| **Kill zone** | Sends the player back to the last checkpoint (sets the spawn point's `respawn_now`); without a spawn point, restarts the level. | A trigger (the void under a level) or a solid (a kill brick). | `target_tag` |
+| **Goal** | The finish line: touching it wins. With `need_all_coins`, only once no entity tagged `coin_tag` is left ("Collect all the coins first (3 left)"). Tells the Game rules (`won`), or shows "You win!" itself and `restart_key` restarts. Tags its entity `goal`. | A trigger. | `target_tag`, `need_all_coins`, `coin_tag`, `restart_key`, `reached` |
+| **Game rules** | Score (`points_per_coin` per collected coin, plus what scripts add), a timer counting up or a `time_limit` counting down, lives (spawn point respawns), win (all coins, unless the level has a Goal; or `won` set) and lose (time up, out of lives, player destroyed; without a spawn point also falling or 0 health); shows them in the UI texts named `score_text`, `timer_text`, `message_text` (or draws its own), stops the game at the end and restarts on `restart_key`. Tags its entity `game_rules`. | One empty entity (or the HUD canvas). | `target_tag`, `coin_tag`, `points_per_coin`, `score`, `win_with_all_coins`, `time_limit`, `show_timer`, `lives`, `fall_height`, `restart_key`, `freeze_on_end`, `score_text`, `timer_text`, `message_text`, `won`, `lost`, `clock` |
+| **Enemy chaser** | Chases the player within `sight_range` with the character motor (around walls along a navmesh path when the scene has one, straight otherwise), faces where it walks, hurts on touch every `hit_cooldown` seconds with a knockback. Tags its entity `enemy`. | A capsule; it adds a Character Controller. | `target_tag`, `speed`, `sight_range`, `damage`, `hit_range`, `hit_cooldown`, `knockback`, `turn_speed`, `chasing` |
+| **Enemy patrol** | A state machine (`enum State { Patrol, Chase, Return }` and `match`): walks the stops of its `route` (the route entity's children, in order; without one, back and forth along its X axis), chases a player within `sight_range`, gives up beyond `lose_range` and goes back. Hurts like the chaser. Tags its entity `enemy`. | A capsule. | `route`, `patrol_distance`, `walk_speed`, `chase_speed`, `wait_time`, `sight_range`, `lose_range`, `target_tag`, `damage`, `hit_range`, `hit_cooldown`, `knockback`, `turn_speed`, `state_name` |
+| **Door** | Opens smoothly (slides up by its height, or swings on its left edge) when the player walks into it once the entity named `key` is gone (picked up), saying "Locked: find the Key" before; or while its `switch` is pressed. Can close again. | A scaled cube with a Kinematic body. | `key`, `switch`, `target_tag`, `swing`, `swing_degrees`, `slide_height`, `open_time`, `stay_open`, `close_after`, `open` |
+| **Switch** | A button or pressure plate: `pressed` while the player stands on it, or flipped on every step with `toggle`; sinks and changes colour. | A flat cube (trigger or solid). | `target_tag`, `toggle`, `pressed`, `sink`, `pressed_color` |
+
+**How they work together.** Templates find each other by tags and talk
+through exported fields, which you can watch in the inspector while the game
+runs and use from your own scripts:
+
+* The player is whatever is tagged `player` (`target_tag`). Damage is a
+  plain `float` message: hazards and enemies do `player.send(1.0)`, and the
+  Player controller, Rolling ball and Health templates take it in
+  `fn on_message(damage: float)`.
+* A Checkpoint does `spawn.set_vec3("respawn_position", …)` on the entity
+  tagged `spawn_point`; a Kill zone does `spawn.set_bool("respawn_now",
+  true)`; Game rules read `spawn.get_int("respawns")` for lives.
+* A Goal does `rules.set_bool("won", true)` on the entity tagged
+  `game_rules`; scripts add points with `rules.set_int("score",
+  rules.get_int("score") + 10)`.
+* Coins are entities tagged `coin`; Game rules count the ones that are gone,
+  a Goal waits for none to be left. (Attaching the Collectible template to an
+  entity named like a key, such as "Key" or "Red Key", does not tag it `coin`;
+  remove the tag from any other pickup that should not count.)
+* A Door reads `switch.get_bool("pressed")`.
+
+When a partner is missing, a template does not fail: it falls back (a kill
+zone without a spawn point restarts the level, a goal without game rules
+shows "You win!" itself, a door whose key does not exist opens on touch) and
+says once in the console what to add.
 
 ## `scene`, `game`, `debug`
 

@@ -1,0 +1,159 @@
+// Enemy chaser: runs after the player when it comes within `sight_range`
+// and hurts it on touch, then waits `hit_cooldown` seconds before the next
+// hit. It walks with the character motor (like the player), so walls stop
+// it, it climbs steps and falls off edges. With a navmesh in the scene
+// (Create > Navigation > NavMesh Surface) it finds its way around walls;
+// without one it runs straight at the player.
+// Create > Gameplay > Enemy makes one: a capsule with this script. On
+// your own entity, give it a collider (a capsule works best); it gets a
+// Character Controller at start.
+// It turns its forward side (-Z) to where it walks: turn a model under it
+// around if it runs backwards.
+export var target_tag: str = "player"
+export var speed: float = 3.5
+// How close (m) the player must come before it gives chase.
+export var sight_range: float = 12.0
+// Damage per hit: sent as a number, like the Hazard template does (the
+// Player controller and Health templates take it in on_message).
+export var damage: float = 1.0
+// Distance (m, centre to centre) at which it hits.
+export var hit_range: float = 1.3
+// Seconds between hits.
+export var hit_cooldown: float = 1.0
+// Speed (m/s) the player is thrown away (and up) on a hit; 0: none.
+export var knockback: float = 6.0
+// How quickly it turns towards where it walks (0: never turns).
+export var turn_speed: float = 8.0
+// Whether it is chasing right now (other scripts can read it).
+export var chasing: bool = false
+
+var player: entity
+// Seconds until the next look for a player (when there is none yet).
+var search_in = 0.0
+// Seconds until it can hit again.
+var cooldown = 0.0
+// The navmesh path it follows, the next corner on it, and where it leads.
+var path: [vec3] = []
+var corner = 0
+var path_end = vec3(0, 0, 0)
+var replan_in = 0.0
+// Something is wrong with the setup: it stands still (see on_start).
+var broken = false
+// Set once the console was told about an untagged player.
+var hinted = false
+
+fn on_start() {
+    if self.has_component("mesh_collider") {
+        broken = true
+        print(self.name + ": an Enemy chaser needs a simple collider (a capsule, box or sphere), not a mesh collider, so it stands still.")
+        return
+    }
+    if not self.has_component("collider") {
+        self.add_capsule_collider(0.5, 0.5)
+    }
+    // Adds the controller (and a kinematic body) when they are missing.
+    self.add_character_controller()
+}
+
+// Moved in fixed steps, like the player.
+fn on_fixed_update(dt: float) {
+    if broken {
+        return
+    }
+    find_player(dt)
+    var wish = vec3(0, 0, 0)
+    chasing = player.valid() and self.world_position.distance(player.world_position) < sight_range
+    if chasing {
+        wish = direction_to(player.world_position, dt) * speed
+    }
+    self.walk(wish, dt)
+    face(wish, dt)
+    try_to_hit(dt)
+}
+
+// Looks for the player a few times a second while there is none.
+fn find_player(dt: float) {
+    if player.valid() {
+        return
+    }
+    search_in -= dt
+    if search_in > 0.0 {
+        return
+    }
+    search_in = 0.33
+    player = world.find_tagged(target_tag)
+    if not player.valid() and not hinted {
+        hinted = true
+        print(self.name + ": nothing is tagged \"" + target_tag + "\", so there is nobody to chase: select the player and add the tag (+ add tag in the inspector), or change Target Tag.")
+    }
+}
+
+// The way to walk (a flat unit vector) to reach `target`: along a path on
+// the navmesh when the scene has one, straight at it otherwise.
+fn direction_to(target: vec3, dt: float) -> vec3 {
+    let here = self.world_position
+    if nav.has_mesh() {
+        // Plan a new path twice a second, or at once when the target moved
+        // far from the end of the old one.
+        replan_in -= dt
+        if replan_in <= 0.0 or path_end.distance(target) > 2.0 {
+            replan_in = 0.5
+            path_end = target
+            path = nav.find_path(here, target)
+            // path[0] is where we stand: head for the next corner.
+            corner = 1
+        }
+        // Skip the corners already reached.
+        while corner < path.len() and flat(path[corner] - here).length() < 0.4 {
+            corner += 1
+        }
+        if corner < path.len() {
+            return flat(path[corner] - here).normalized()
+        }
+    }
+    return flat(target - here).normalized()
+}
+
+// `v` without its up-down part.
+fn flat(v: vec3) -> vec3 {
+    return vec3(v.x, 0, v.z)
+}
+
+// Turns smoothly towards `direction`.
+fn face(direction: vec3, dt: float) {
+    let along = flat(direction)
+    if turn_speed <= 0.0 or along.length() < 0.01 {
+        return
+    }
+    let want = quat.look_rotation(along, vec3(0, 1, 0))
+    self.rotation = self.rotation.slerp(want, math.min(1.0, turn_speed * dt))
+}
+
+// Hurts the player when it is close enough and the cooldown is over. A
+// distance check works for every kind of player, also two characters that
+// never quite touch (their controllers keep a small gap).
+fn try_to_hit(dt: float) {
+    cooldown = math.max(cooldown - dt, 0.0)
+    if cooldown > 0.0 or not player.valid() {
+        return
+    }
+    if self.world_position.distance(player.world_position) > hit_range {
+        return
+    }
+    cooldown = hit_cooldown
+    player.send(damage)
+    if knockback <= 0.0 {
+        return
+    }
+    var away = flat(player.world_position - self.world_position)
+    if away.length() < 0.01 {
+        away = self.forward * -1.0
+    }
+    let throw = away.normalized() * knockback + vec3(0, knockback * 0.5, 0)
+    if player.has_component("character_controller") {
+        player.character_velocity = throw
+    } else if player.has_component("rigid_body") {
+        // A physics body (a rolling ball) gets the same speed from a push.
+        player.apply_impulse((throw - player.velocity) * player.mass)
+    }
+}

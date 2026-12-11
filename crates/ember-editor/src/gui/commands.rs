@@ -155,6 +155,8 @@ pub enum Command {
     Shortcuts,
     /// The project's input actions.
     InputActions,
+    /// The project's settings (name, version, Escape menu).
+    ProjectSettings,
     /// Toggle grid.
     ToggleGrid,
     /// Toggle viewport statistics.
@@ -194,6 +196,8 @@ pub enum Command {
     ShowWorld,
     /// Show the asset browser.
     ShowAssets,
+    /// Focus the Starter Content panel (built-in models, materials, sounds, music).
+    ShowStarterContent,
     /// Show the console.
     ShowConsole,
     /// Debugger: continue the paused script.
@@ -214,6 +218,8 @@ pub enum Command {
     CloseTab,
     /// Open the Getting Started tutorial in the documentation viewer.
     GettingStarted,
+    /// Start (or resume) the guided tour of the editor.
+    InteractiveTutorial,
     /// Find in the active script.
     Find,
     /// Find and replace in the active script.
@@ -359,6 +365,7 @@ impl Command {
         Command::ShowInspector,
         Command::ShowWorld,
         Command::ShowAssets,
+        Command::ShowStarterContent,
         Command::ShowConsole,
         Command::ShowDebug,
         Command::Find,
@@ -379,7 +386,9 @@ impl Command {
         Command::Preferences,
         Command::Shortcuts,
         Command::InputActions,
+        Command::ProjectSettings,
         Command::GettingStarted,
+        Command::InteractiveTutorial,
         Command::Palette,
         Command::Quit,
     ];
@@ -450,6 +459,7 @@ impl Command {
             Command::Preferences => "Preferences…",
             Command::Shortcuts => "Keyboard Shortcuts…",
             Command::InputActions => "Input Actions…",
+            Command::ProjectSettings => "Project Settings…",
             Command::ToggleGrid => "Toggle Grid",
             Command::ToggleStats => "Toggle Statistics",
             Command::ToggleDrawTiming => "Toggle Per-Draw GPU Timings",
@@ -469,6 +479,7 @@ impl Command {
             Command::ShowInspector => "Show Inspector",
             Command::ShowWorld => "Show Scene Settings",
             Command::ShowAssets => "Show Assets",
+            Command::ShowStarterContent => "Show Starter Content",
             Command::ShowConsole => "Show Console",
             Command::DebugContinue => "Continue",
             Command::DebugStepOver => "Step Over",
@@ -491,6 +502,7 @@ impl Command {
             Command::View(v) => v.label(),
             Command::CloseTab => "Close Script Tab",
             Command::GettingStarted => "Getting Started Tutorial",
+            Command::InteractiveTutorial => "Interactive Tutorial",
         }
     }
 
@@ -522,6 +534,9 @@ impl Command {
             Command::Preferences => &["settings", "options", "config", "editor settings"],
             Command::Shortcuts => &["keymap", "hotkeys", "keybindings", "key bindings"],
             Command::InputActions => &["input map", "controls", "bindings", "gamepad"],
+            Command::ProjectSettings => {
+                &["game name", "version", "escape", "pause menu", "manifest"]
+            }
             Command::ToggleStats => &[
                 "profiler",
                 "performance",
@@ -549,6 +564,15 @@ impl Command {
                 "post processing",
             ],
             Command::ShowAssets => &["project", "content browser", "filesystem", "files"],
+            Command::ShowStarterContent => &[
+                "library",
+                "toolbox",
+                "free assets",
+                "sounds",
+                "music",
+                "models",
+                "materials",
+            ],
             Command::ShowConsole => &["log", "output", "errors", "messages"],
             Command::ShowDebug => &["breakpoints", "watch", "call stack", "variables"],
             Command::DebugToggleBreakpoint => &["break"],
@@ -561,6 +585,9 @@ impl Command {
             Command::SignatureHelp => &["parameter hints", "arguments"],
             Command::ToggleComment => &["comment out", "uncomment"],
             Command::GettingStarted => &["tutorial", "help", "learn", "docs"],
+            Command::InteractiveTutorial => {
+                &["tour", "walkthrough", "onboarding", "learn", "first game"]
+            }
             Command::Palette => &["search", "commands"],
             _ => &[],
         }
@@ -623,6 +650,7 @@ impl Command {
             Command::Preferences => icons::GEAR,
             Command::Shortcuts => icons::KEYBOARD,
             Command::InputActions => icons::GAME_CONTROLLER,
+            Command::ProjectSettings => icons::GEAR,
             Command::ToggleGrid => icons::GRID_FOUR,
             Command::ToggleStats => icons::GAUGE,
             Command::ToggleDrawTiming => icons::GAUGE,
@@ -642,6 +670,7 @@ impl Command {
             Command::ShowInspector => icons::SLIDERS_HORIZONTAL,
             Command::ShowWorld => icons::GLOBE_HEMISPHERE_WEST,
             Command::ShowAssets => icons::FOLDER_OPEN,
+            Command::ShowStarterContent => icons::PACKAGE,
             Command::ShowConsole => icons::TERMINAL_WINDOW,
             Command::DebugContinue => icons::PLAY,
             Command::DebugStepOver => icons::ARROW_CLOCKWISE,
@@ -661,6 +690,7 @@ impl Command {
             Command::View(v) => v.icon(),
             Command::CloseTab => icons::X,
             Command::GettingStarted => icons::BOOK_OPEN,
+            Command::InteractiveTutorial => icons::CURSOR_CLICK,
         }
     }
 
@@ -1175,6 +1205,9 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             ui.input_actions.reload();
             ui.dialog = Some(Dialog::InputActions);
         }
+        Command::ProjectSettings => {
+            ui.dialog = Some(Dialog::ProjectSettings(Box::new(core.project_settings())));
+        }
         Command::ToggleGrid => ui.view.grid = !ui.view.grid,
         Command::ToggleStats => ui.view.stats = !ui.view.stats,
         Command::ToggleDrawTiming => {
@@ -1220,6 +1253,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::ShowInspector => ui.focus_tab(Tab::Inspector),
         Command::ShowWorld => ui.focus_tab(Tab::World),
         Command::ShowAssets => ui.focus_tab(Tab::Assets),
+        Command::ShowStarterContent => ui.focus_tab(Tab::Library),
         Command::ShowConsole => ui.focus_tab(Tab::Console),
         Command::DebugContinue
         | Command::DebugStepOver
@@ -1255,6 +1289,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             None => ui.status("No script tab is active"),
         },
         Command::GettingStarted => super::doc_viewer::open(ui, "getting-started.md"),
+        Command::InteractiveTutorial => super::tour::start(core, ui),
     }
 }
 
@@ -2132,6 +2167,9 @@ pub fn free_spot(core: &EditorCore, p: Vec3) -> Vec3 {
     p
 }
 
+/// The group of [`PRESETS`] with the ready-to-play gameplay pieces.
+pub const GAMEPLAY_GROUP: &str = "Gameplay";
+
 /// The group of [`PRESETS`] with the ready-made particle effects.
 pub const EFFECTS_GROUP: &str = "Effects";
 
@@ -2174,6 +2212,21 @@ pub const PRESETS: &[(&str, &str, &[(&str, &str)])] = &[
             ("Physics Sphere", icons::SPHERE),
             ("Player Character", icons::PERSON_SIMPLE_RUN),
             ("Static Floor", icons::SQUARE),
+        ],
+    ),
+    (
+        // Ready-to-play pieces with their scripts (`crate::core::GameplayPreset` labels).
+        GAMEPLAY_GROUP,
+        icons::FLAG,
+        &[
+            ("Spawn Point", icons::MAP_PIN),
+            ("Checkpoint", icons::FLAG),
+            ("Kill Zone", icons::SKULL),
+            ("Goal", icons::FLAG_CHECKERED),
+            ("Coin", icons::COINS),
+            ("Moving Platform", icons::ARROWS_HORIZONTAL),
+            ("Enemy", icons::GHOST),
+            ("Game Rules + HUD", icons::TROPHY),
         ],
     ),
     (
@@ -2416,6 +2469,20 @@ pub fn create_preset_nested(
     }
     if let Some(effect) = ember_runtime::core::EffectPreset::from_label(preset) {
         return create_effect(core, ui, effect, parent, at);
+    }
+    if let Some(piece) = crate::core::GameplayPreset::from_name(preset) {
+        let (_, script) = piece.template();
+        let r = core.create_gameplay(piece, at.ground, parent);
+        let id = ui.report(r, |_| {
+            format!(
+                "Created {} with {script} attached — tune it in the Inspector",
+                piece.label()
+            )
+        })?;
+        core.selection.set(Some(id));
+        super::hierarchy::reveal(core.active_world(), ui, id);
+        super::assets::refresh(core, ui, true);
+        return Some(id);
     }
     let ground = at.ground;
     // Objects stand off the surface along its normal (on a wall, against
@@ -2994,20 +3061,7 @@ pub fn drop_applies_to_hit(path: &str) -> bool {
 pub fn attach_script(core: &mut EditorCore, ui: &mut UiState, id: EntityId, path: &str) {
     let r = core.attach_script(id, path);
     let name = core.active_world().name(id);
-    ui.report(r, |added| {
-        if added.is_empty() {
-            format!("Attached {path} to {name}")
-        } else {
-            format!(
-                "Attached {path} to {name} and tagged it {} (hazards, pickups and the follow camera find the player by its tag)",
-                added
-                    .iter()
-                    .map(|t| format!("\"{t}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        }
-    });
+    ui.report(r, |out| out.message(path, &name));
 }
 
 /// A file-name-safe stem for an entity or asset name ("Big Crate" → "big_crate").
@@ -3861,6 +3915,12 @@ mod tests {
                     // Root, wall either side, lintel (and a sill).
                     "Wall with Door" => 4,
                     "Wall with Window" => 5,
+                    // Trigger root with pad, pole and flag.
+                    "Checkpoint" | "Goal" => 4,
+                    // Trigger root with the coin's disc.
+                    "Coin" => 2,
+                    // Rules, canvas and its three texts.
+                    "Game Rules + HUD" => 5,
                     _ => 1,
                 };
                 assert_eq!(core.world.len(), before + expected, "{name}");

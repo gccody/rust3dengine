@@ -46,6 +46,7 @@ impl TabViewer for Tabs<'_> {
             Tab::World => format!("{}  Scene Settings", icons::GLOBE_HEMISPHERE_WEST).into(),
             Tab::Assets => format!("{}  Assets", icons::FOLDER_OPEN).into(),
             Tab::Search => format!("{}  Search", icons::MAGNIFYING_GLASS).into(),
+            Tab::Library => format!("{}  Starter Content", icons::PACKAGE).into(),
             Tab::Console => {
                 let seen = self.ui.console.seen_seq;
                 let errors = self
@@ -98,6 +99,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Console => console::show(u, self.core, self.ui),
             Tab::Debug => debugger::show(u, self.core, self.ui),
             Tab::Search => search_panel::show(u, self.core, self.ui),
+            Tab::Library => super::library::show(u, self.core, self.ui),
             Tab::Script(p) => {
                 let p = p.clone();
                 script_editor::show(u, self.core, self.ui, &p);
@@ -301,6 +303,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             commands::menu_item(m, Command::Import, core, ui);
             commands::menu_item(m, Command::Export, core, ui);
             m.separator();
+            commands::menu_item(m, Command::ProjectSettings, core, ui);
             commands::menu_item(m, Command::InputActions, core, ui);
             commands::menu_item(m, Command::Preferences, core, ui);
             m.separator();
@@ -394,10 +397,11 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 }
             });
         });
-        m.menu_button("Create", |m| {
+        let create = m.menu_button("Create", |m| {
             let parent = None;
             commands::create_menu(m, core, ui, parent);
         });
+        ui.tour.create_menu = Some(create.response.rect);
         m.menu_button("View", |m| {
             for c in [
                 Command::ShowScene,
@@ -405,6 +409,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 Command::ShowInspector,
                 Command::ShowWorld,
                 Command::ShowAssets,
+                Command::ShowStarterContent,
                 Command::ShowConsole,
                 Command::ShowDebug,
             ] {
@@ -509,6 +514,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         });
         m.menu_button("Help", |m| {
             commands::menu_item(m, Command::GettingStarted, core, ui);
+            commands::menu_item(m, Command::InteractiveTutorial, core, ui);
             for (label, page) in super::doc_viewer::HELP_PAGES.iter().skip(1) {
                 if m.button(format!("{}  {label}", icons::BOOK_OPEN)).clicked() {
                     super::doc_viewer::open(ui, page);
@@ -623,11 +629,12 @@ fn play_controls(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 } else {
                     "Return to the scene to play (you are editing a prefab)".to_string()
                 };
-                if m.add_enabled(can_play, b)
+                let play = m
+                    .add_enabled(can_play, b)
                     .on_hover_text(&tip)
-                    .on_disabled_hover_text(&tip)
-                    .clicked()
-                {
+                    .on_disabled_hover_text(&tip);
+                ui.tour.play_button = Some(play.rect);
+                if play.clicked() {
                     commands::run(Command::PlayToggle, &ctx, core, ui);
                 }
                 let b =
@@ -926,6 +933,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
         ui.toggle_maximize_tab(tab);
     }
 
+    super::tour::show(&ctx, core, ui);
     assets::drag_preview(&ctx, ui);
     // Releasing a dragged asset anywhere ends the drag.
     if ui.dragging_asset.is_some()
@@ -933,9 +941,12 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
         && !ctx.input(|i| i.pointer.any_down())
     {
         // Consumers (viewport, fields, hierarchy) take it on the same frame;
-        // whatever is left was dropped on nothing.
+        // whatever is left was dropped on nothing (a Starter Content item
+        // copied for the drag is taken back).
+        super::library::end_drag(core, ui, true);
         ui.dragging_asset = None;
     }
+    super::library::end_drag(core, ui, false);
     if ui.hierarchy.dragging.is_some()
         && !ctx.input(|i| i.pointer.any_down())
         && !ctx.input(|i| i.pointer.any_released())
@@ -958,6 +969,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     // Escape also cancels a box selection or drag.
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         ui.marquee = None;
+        super::library::end_drag(core, ui, true);
         ui.dragging_asset = None;
     }
     super::input_guard::end_frame(&mut ui.input_guard, ui.game_input);

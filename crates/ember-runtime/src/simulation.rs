@@ -646,6 +646,13 @@ impl Simulation {
         for message in state.physics.drain_diagnostics() {
             state.log.error("physics", message);
         }
+        let moved = state.physics.take_moved_fixed();
+        if !moved.is_empty() || !state.moved_statics.is_idle() {
+            for id in state.moved_statics.step(moved) {
+                let message = crate::state::moved_static_message(&state.world.name(id));
+                state.log.warn("physics", message);
+            }
+        }
         let mut calls = Vec::new();
         for ev in events {
             let hook = if ev.started {

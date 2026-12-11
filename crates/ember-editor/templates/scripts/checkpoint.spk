@@ -1,0 +1,74 @@
+// Checkpoint: once the player touches it, falling or touching a kill zone
+// brings the player back here instead of to the start. It lights up the
+// first time. With several checkpoints, the last one touched wins.
+// Make its collider a trigger (Is trigger) so the player walks through it.
+// It needs a Spawn point in the level (Create > Gameplay > Spawn Point):
+// that is what moves the player back; the checkpoint only tells it where.
+export var target_tag: str = "player"
+// How high above the checkpoint the player comes back.
+export var spawn_height: float = 1.2
+// Colour of the checkpoint (and the parts under it) once reached.
+export var reached_color: vec3 = vec3(0.3, 1.0, 0.4)
+// Set when the player first touched it (other scripts can read it).
+export var reached: bool = false
+
+// The tag of the Spawn point (the Spawn point template adds it).
+const SPAWN_TAG = "spawn_point"
+
+// Seconds the "Checkpoint!" message stays on screen.
+var message_for = 0.0
+// Set once the console was told about a missing player tag or spawn point.
+var hinted = false
+var told_no_spawn = false
+
+fn on_collision(other: entity) {
+    if not other.has_tag(target_tag) {
+        hint(other)
+        return
+    }
+    let spawn = world.find_tagged(SPAWN_TAG)
+    if not spawn.valid() {
+        if not told_no_spawn {
+            told_no_spawn = true
+            print("Checkpoint: there is no Spawn point in the level, so there is nothing to send the player back here. Add one: Create > Gameplay > Spawn Point.")
+        }
+        return
+    }
+    // From now on the player comes back here.
+    spawn.set_vec3("respawn_position", self.world_position + vec3(0, spawn_height, 0))
+    if not reached {
+        reached = true
+        light_up(self)
+        message_for = 1.5
+        print("Checkpoint!")
+    }
+}
+
+fn on_update(dt: float) {
+    if message_for > 0.0 {
+        message_for -= dt
+        let size = ui.screen_size()
+        ui.text_centered("Checkpoint!", vec2(size.x * 0.5, size.y * 0.2), 40.0, reached_color)
+    }
+}
+
+// Colours the entity and everything under it (a flag on a pole).
+fn light_up(e: entity) {
+    if e.has_component("mesh_renderer") {
+        e.color = reached_color
+        e.emissive = reached_color
+    }
+    for c in e.children() {
+        light_up(c)
+    }
+}
+
+// Says once why touching the checkpoint does nothing when nothing in the
+// game carries `target_tag` (an untagged player, or a typo in Target Tag).
+fn hint(other: entity) {
+    if hinted or world.find_tagged(target_tag).valid() {
+        return
+    }
+    hinted = true
+    print(other.name + " touched a checkpoint, but nothing is tagged \"" + target_tag + "\", so nothing happens: select the player and add the tag (+ add tag in the inspector), or change Target Tag.")
+}
