@@ -1911,6 +1911,15 @@ pub fn overlay_lines(
         if let Some((min, max)) = bounds(id) {
             box_lines(&mut lines, m, min, max, color);
         }
+        // Events: an arrow to every entity a signal of its scripts runs a
+        // function on.
+        let from = m.w_axis.truncate();
+        for (target, _, _) in core.connection_targets(id) {
+            if target != id {
+                let to = world.global_transform(target).translation();
+                connection_arrow(&mut lines, from, to, Vec4::new(0.75, 0.45, 1.0, 0.9));
+            }
+        }
         if ui.view.colliders {
             for c_id in std::iter::once(id).chain(world.descendants(id)) {
                 let mesh = world.get::<MeshCollider>(c_id).map(|m| m.shape.clone());
@@ -2027,6 +2036,23 @@ pub fn overlay_lines(
         }
     }
     lines
+}
+
+/// A line from `from` to `to` with an arrowhead at `to`: a signal
+/// connection of the selected entity.
+pub fn connection_arrow(out: &mut Vec<DebugLine>, from: Vec3, to: Vec3, color: Vec4) {
+    let d = to - from;
+    let len = d.length();
+    if !len.is_finite() || len < 1e-3 {
+        return;
+    }
+    let dir = d / len;
+    out.push(line(from, to, color));
+    let head = (len * 0.15).min(0.35);
+    let (u, v) = dir.any_orthonormal_pair();
+    for side in [u, -u, v, -v] {
+        out.push(line(to, to - dir * head + side * head * 0.5, color));
+    }
 }
 
 fn line(a: Vec3, b: Vec3, color: Vec4) -> DebugLine {

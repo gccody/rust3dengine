@@ -117,22 +117,22 @@ pub(crate) fn queue_messages(state: &mut GameState, msgs: Vec<Message>) {
         return;
     }
 
-        state.message_stats.sent += msgs.len() as u64;
-        let room = MAX_QUEUED_MESSAGES.saturating_sub(state.messages.len());
-        let dropped = msgs.len().saturating_sub(room);
-        state.messages.extend(msgs.into_iter().take(room));
-        if dropped > 0 {
-            state.message_stats.dropped_budget += dropped as u64;
-            // Warn once per delivery phase.
-            if !std::mem::replace(&mut state.message_queue_overflowed, true) {
-                state.log.warn(
+    state.message_stats.sent += msgs.len() as u64;
+    let room = MAX_QUEUED_MESSAGES.saturating_sub(state.messages.len());
+    let dropped = msgs.len().saturating_sub(room);
+    state.messages.extend(msgs.into_iter().take(room));
+    if dropped > 0 {
+        state.message_stats.dropped_budget += dropped as u64;
+        // Warn once per delivery phase.
+        if !std::mem::replace(&mut state.message_queue_overflowed, true) {
+            state.log.warn(
                     "engine",
                     format!(
                         "message queue full: messages beyond {MAX_QUEUED_MESSAGES} waiting for delivery are dropped"
                     ),
                 );
-            }
         }
+    }
 }
 
 impl ScriptRuntime {
@@ -260,7 +260,10 @@ impl ScriptRuntime {
                 if accepted.len() == 1 {
                     format!("its `{MESSAGE_HOOK}` accepts {}", accepted[0])
                 } else {
-                    format!("its `{MESSAGE_HOOK}` handlers accept {}", accepted.join(", "))
+                    format!(
+                        "its `{MESSAGE_HOOK}` handlers accept {}",
+                        accepted.join(", ")
+                    )
                 }
             }
             Some(Delivery::NoHandler) => format!("its script defines no `{MESSAGE_HOOK}`"),

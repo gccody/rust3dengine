@@ -35,6 +35,7 @@ mod gameplay;
 mod input_actions;
 pub mod scatter;
 mod script_attach;
+pub mod script_list;
 pub use script_attach::{AttachOutcome, body_label, body_name};
 pub mod gameplay_presets;
 pub mod project_settings;
@@ -137,6 +138,9 @@ struct CachedExports {
     /// fixing an imported file recompiles the script.
     deps: Vec<(String, Option<u64>)>,
     exports: Vec<spark::ExportInfo>,
+    /// Public variables, `pub fn`s and signals (`None` when it does not
+    /// compile).
+    interface: Option<spark::ScriptInterface>,
     /// Entity exports the script reads somewhere (computed on first ask).
     used_entities: Option<std::collections::BTreeSet<String>>,
 }
@@ -1576,9 +1580,9 @@ impl EditorCore {
             inner: self.assets.as_ref(),
             reads: Default::default(),
         };
-        let exports = match self.checker.compile_in(&recorder, path, &source) {
-            Ok(m) => m.exports().to_vec(),
-            Err(_) => Vec::new(),
+        let (exports, interface) = match self.checker.compile_in(&recorder, path, &source) {
+            Ok(m) => (m.exports().to_vec(), Some(m.interface().clone())),
+            Err(_) => (Vec::new(), None),
         };
         let deps = recorder
             .reads
@@ -1593,6 +1597,7 @@ impl EditorCore {
                 hash,
                 deps,
                 exports: exports.clone(),
+                interface,
                 used_entities: None,
             },
         );

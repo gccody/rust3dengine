@@ -45,6 +45,7 @@ pub mod inspector_lights;
 pub mod inspector_mesh_collider;
 pub mod inspector_particles;
 pub mod inspector_render;
+pub mod inspector_script;
 pub mod inspector_vfx;
 pub mod keymap;
 pub mod keymap_ui;
@@ -101,6 +102,8 @@ pub mod view_menu;
 pub mod view_tools;
 pub mod viewport;
 pub use crate::core::watcher;
+#[cfg(test)]
+mod script_list_tests;
 pub mod widgets;
 #[cfg(test)]
 mod workflow_tests;

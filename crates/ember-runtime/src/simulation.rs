@@ -696,12 +696,16 @@ impl Simulation {
                     targets.push(body);
                 }
                 for target in targets {
-                    calls.push(flow::Call::new(target, Hook::Contact, vec![
+                    calls.push(flow::Call::new(
+                        target,
+                        Hook::Contact,
+                        vec![
                             Value::Entity(other.0),
                             Value::Vec3(impact.point),
                             Value::Vec3(normal),
                             Value::Float(f64::from(impact.impulse)),
-                        ]));
+                        ],
+                    ));
                 }
             }
         }
@@ -711,7 +715,11 @@ impl Simulation {
                 targets.push(b.body);
             }
             for target in targets {
-                calls.push(flow::Call::new(target, Hook::JointBreak, vec![Value::Entity(b.other.0)]));
+                calls.push(flow::Call::new(
+                    target,
+                    Hook::JointBreak,
+                    vec![Value::Entity(b.other.0)],
+                ));
             }
         }
         calls

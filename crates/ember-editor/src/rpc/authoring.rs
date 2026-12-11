@@ -58,7 +58,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "script.attach",
         params: "id: int, path: string",
-        doc: "Attach the script at `path` to an entity (replacing its script; field overrides are kept when it is the same script). A script made from a template adds the tags the template needs (Player controller and Rolling ball: `player`, which hazards, pickups and the follow camera look for), and a template that moves its entity (Moving platform, Rotator, Door, enemies) gives a physical entity (one with a rigid body or a collider) the Kinematic body it needs. One undo step. Returns {tags_added, body_type} (body_type: the body type set, e.g. \"kinematic_position\", or null).",
+        doc: "Attach the script at `path` to an entity (replacing its first script, see script.add for more than one; field overrides are kept when it is the same script). A script made from a template adds the tags the template needs (Player controller and Rolling ball: `player`, which hazards, pickups and the follow camera look for), and a template that moves its entity (Moving platform, Rotator, Door, enemies) gives a physical entity (one with a rigid body or a collider) the Kinematic body it needs. One undo step. Returns {tags_added, body_type} (body_type: the body type set, e.g. \"kinematic_position\", or null).",
     },
     MethodDoc {
         name: "physics.static_movers",

@@ -3157,11 +3157,37 @@ pub fn drop_applies_to_hit(path: &str) -> bool {
             .any(|e| lower.ends_with(e))
 }
 
-/// Attaches (or replaces) the script of an entity.
+/// Attaches a script to an entity, reporting what changed in the status bar.
+///
+/// An entity that already runs other scripts gets this one added to the
+/// end of its list (scripts combine, like components); one that already
+/// runs it is left alone.
 pub fn attach_script(core: &mut EditorCore, ui: &mut UiState, id: EntityId, path: &str) {
-    let r = core.attach_script(id, path);
     let name = core.active_world().name(id);
-    ui.report(r, |out| out.message(path, &name));
+    let current = core
+        .active_world()
+        .get::<Script>(id)
+        .map(|s| (*s).clone())
+        .filter(|s| !(s.path.is_empty() && s.more.is_empty()));
+    match current {
+        Some(s) if s.index_of(path).is_some() => {
+            ui.status(format!("{name} already runs {path}"));
+        }
+        Some(_) => {
+            let r = core.add_script(id, path);
+            ui.report(r, |(index, out)| {
+                out.message(path, &name).replacen("Attached", "Added", 1)
+                    + &format!(
+                        " (script {} of its list; scripts run in list order)",
+                        index + 1
+                    )
+            });
+        }
+        None => {
+            let r = core.attach_script(id, path);
+            ui.report(r, |out| out.message(path, &name));
+        }
+    }
 }
 
 /// A file-name-safe stem for an entity or asset name ("Big Crate" → "big_crate").

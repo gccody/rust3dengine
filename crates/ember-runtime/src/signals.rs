@@ -136,16 +136,19 @@ fn busy(state: &GameState, id: EntityId, path: &str, what: &str) -> String {
 }
 
 /// The host side of every script-handle operation (see [`spark::ScriptOp`]).
-fn handle_op(state: &mut GameState, call: &ScriptCall<'_>, args: &[Value]) -> Result<Value, String> {
+fn handle_op(
+    state: &mut GameState,
+    call: &ScriptCall<'_>,
+    args: &[Value],
+) -> Result<Value, String> {
     match call.op {
         ScriptOp::Valid => {
             let id = entity_arg(args, 0)?;
             Ok(Value::Bool(
                 state.is_alive(id)
-                    && state
-                        .instances
-                        .get(&id)
-                        .is_some_and(|slots| slots.iter().any(|s| s.path == call.script && !s.failed)),
+                    && state.instances.get(&id).is_some_and(|slots| {
+                        slots.iter().any(|s| s.path == call.script && !s.failed)
+                    }),
             ))
         }
         ScriptOp::Get(name) => {
@@ -502,7 +505,12 @@ fn receivers(state: &mut GameState, signal: &PendingSignal) -> Vec<SignalCall> {
             continue;
         };
         let bound: Vec<Value> = c.args.iter().map(field_value).collect();
-        let full: Vec<Value> = signal.args.iter().cloned().chain(bound.iter().cloned()).collect();
+        let full: Vec<Value> = signal
+            .args
+            .iter()
+            .cloned()
+            .chain(bound.iter().cloned())
+            .collect();
         let args = fit(full, &params).or_else(|| fit(bound, &params));
         match args {
             Some(args) => {
@@ -559,7 +567,12 @@ impl ScriptRuntime {
     /// cannot work: an unknown signal, a missing target, no such `pub fn`
     /// on the target, or parameters that fit neither the signal's values
     /// plus the bound arguments nor the bound arguments alone.
-    pub(crate) fn check_connections(&mut self, state: &mut GameState, id: EntityId, script: &Script) {
+    pub(crate) fn check_connections(
+        &mut self,
+        state: &mut GameState,
+        id: EntityId,
+        script: &Script,
+    ) {
         for slot in script.slots() {
             if slot.connections.is_empty() || slot.disabled {
                 continue;
@@ -592,17 +605,18 @@ impl ScriptRuntime {
         c: &SignalConnection,
     ) -> Option<String> {
         let Some(sig) = module.interface().signal(&c.signal) else {
-            return Some(format!("`{}` declares no signal `{}`", script_name(module.path()), c.signal));
+            return Some(format!(
+                "`{}` declares no signal `{}`",
+                script_name(module.path()),
+                c.signal
+            ));
         };
         let signal_types = sig.param_types();
         if !c.target.is_valid() || !state.world.contains(c.target) {
             return Some("the target entity is not set or does not exist".to_string());
         }
         let Some(target) = state.world.get::<Script>(c.target).map(|s| (*s).clone()) else {
-            return Some(format!(
-                "\"{}\" has no script",
-                state.world.name(c.target)
-            ));
+            return Some(format!("\"{}\" has no script", state.world.name(c.target)));
         };
         let bound: Vec<Type> = c.args.iter().map(field_type).collect();
         let mut found = false;

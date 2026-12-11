@@ -706,7 +706,9 @@ impl Simulation {
                     let reorder = kept
                         .iter()
                         .zip(self.state.instances.get(&id).into_iter().flatten())
-                        .any(|((serial, index), slot)| slot.serial != *serial || slot.source != *index);
+                        .any(|((serial, index), slot)| {
+                            slot.serial != *serial || slot.source != *index
+                        });
                     if !fresh.is_empty() || reorder {
                         let mut old = self.state.instances.remove(&id).unwrap_or_default();
                         let mut all: Vec<crate::state::InstanceSlot> = Vec::new();
@@ -986,20 +988,14 @@ impl Simulation {
     /// Delivers the signals of `pump` (see [`crate::signals`]): each
     /// connected function is its own debuggable call.
     fn signals(&mut self, mut pump: Box<crate::signals::SignalPump>) -> Flow {
-        let Some((id, serial, function, args)) = pump.next(&mut self.state)
-        else {
+        let Some((id, serial, function, args)) = pump.next(&mut self.state) else {
             return Flow::Done;
         };
         self.steps.push_front(Step::Signals(pump));
         if !self.state.is_alive(id) || !self.state.world.is_active(id) {
             return Flow::Done;
         }
-        self.scripts.call_function_debuggable(
-            &mut self.state,
-            id,
-            serial,
-            &function,
-            &args,
-        )
+        self.scripts
+            .call_function_debuggable(&mut self.state, id, serial, &function, &args)
     }
 }

@@ -12,9 +12,7 @@ use ember_runtime::core::pak::{PakAssetSource, PakWriter};
 use ember_runtime::core::prefab::PrefabCache;
 use ember_runtime::core::project::SimulationSettings;
 use ember_runtime::core::scene::{SceneFile, SceneSettings};
-use ember_runtime::core::{
-    EntityId, FieldValue, Script, ScriptEntry, SignalConnection, World,
-};
+use ember_runtime::core::{EntityId, FieldValue, Script, ScriptEntry, SignalConnection, World};
 use ember_runtime::spark::{Resume, Value};
 use ember_runtime::{LogLevel, Simulation};
 
@@ -106,7 +104,10 @@ fn every_script_of_an_entity_runs_in_list_order() {
         sim.state.script_export(first, "speed"),
         Some(Value::Float(1.0))
     );
-    assert_eq!(sim.state.script_export(first, "only_b"), Some(Value::Int(7)));
+    assert_eq!(
+        sim.state.script_export(first, "only_b"),
+        Some(Value::Int(7))
+    );
     sim.state
         .set_script_export_at(first, 1, "speed", Value::Float(9.0))
         .unwrap();
@@ -140,7 +141,8 @@ fn every_script_of_an_entity_runs_in_list_order() {
 #[test]
 fn messages_reach_every_script_with_a_handler_for_their_type() {
     let types = "enum Hit { Small, Big(int) }\nstruct Heal { amount: int }";
-    let armor = "import \"types.spk\"\nexport var hits = 0\nfn on_message(h: types.Hit) { hits += 1 }";
+    let armor =
+        "import \"types.spk\"\nexport var hits = 0\nfn on_message(h: types.Hit) { hits += 1 }";
     let health = "import \"types.spk\"\nexport var hp = 10\n\
         fn on_message(h: types.Hit) { match h {\n Small => hp -= 1\n Big(n) => hp -= n\n} }\n\
         fn on_message(h: types.Heal, from: entity) { hp += h.amount }";
@@ -165,15 +167,12 @@ fn messages_reach_every_script_with_a_handler_for_their_type() {
     );
     sim.start();
     sim.frame(DT);
-    assert_eq!(
-        sim.state.script_export(knight, "hits"),
-        Some(Value::Int(1))
-    );
+    assert_eq!(sim.state.script_export(knight, "hits"), Some(Value::Int(1)));
     assert_eq!(sim.state.script_export(knight, "hp"), Some(Value::Int(8)));
     let w = warnings(&sim);
     assert!(
-        w.iter().any(|m| m.contains("`str` was dropped")
-            && m.contains("accept `Hit`, `Heal`")),
+        w.iter()
+            .any(|m| m.contains("`str` was dropped") && m.contains("accept `Hit`, `Heal`")),
         "{w:?}"
     );
 }

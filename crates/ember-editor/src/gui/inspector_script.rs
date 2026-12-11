@@ -1,0 +1,603 @@
+//! The Script section of the inspector: an entity's ordered script list,
+//! each script's exported fields, and its Events (signal connections).
+//!
+//! An entity runs several scripts the way a Unity object carries several
+//! behaviours: each one is its own card-like block with its file, an
+//! Enabled switch, move up/down and remove buttons and its own fields
+//! (two scripts may both export `speed` without clashing). Scripts run in
+//! list order, so the order is shown and editable.
+//!
+//! The Events block is the inspector half of Godot's signal wiring: for
+//! each `signal` the script declares it lists the connections (target
+//! entity, one of the target's `pub fn`s that fits the signal, constant
+//! arguments) and offers only functions that fit, so a connection made
+//! here cannot be ill-typed when it is made. Scripts change afterwards, so
+//! every connection is checked again each time it is shown, and one that
+//! no longer works says why (the running game warns about it once, too).
+//!
+//! The section edits the inspector's copy of the component, so every
+//! change is part of the inspector's undo step; adding a script goes
+//! through [`super::commands::attach_script`] (its own undo step, with the
+//! tags and body a template needs).
+
+use egui::{RichText, Ui};
+use ember_runtime::bindings::{field_value, value_to_field};
+use ember_runtime::core::{EntityId, FieldValue, Script, ScriptEntry, SignalConnection};
+use spark::{Type, Value};
+
+use super::icons;
+use super::inspector::{InspectorAction, unset_entity_note, value_edit};
+use super::reflect::{self, FieldCtx};
+use super::theme::PALETTE;
+use super::widgets::{self, row, row_with_tip};
+use crate::core::EditorCore;
+use crate::core::script_list::{
+    ConnectableFn, MAX_CONNECTIONS_PER_SCRIPT, MAX_SCRIPTS_PER_ENTITY, default_arg, field_type,
+};
+
+/// A script field edited while the game runs: `(script position, field,
+/// value)`, written to the running instance after the inspector is drawn.
+pub type LiveField = (usize, String, Value);
+
+/// A change to the order of the list, applied after it is drawn.
+enum ListOp {
+    Remove(usize),
+    Move(usize, usize),
+}
+
+/// Draws the Script component. Returns whether it changed.
+pub(super) fn script_ui(
+    u: &mut Ui,
+    core: &EditorCore,
+    id: EntityId,
+    script: &mut Script,
+    ctx: &mut FieldCtx<'_>,
+    live: &mut Vec<LiveField>,
+    actions: &mut Vec<InspectorAction>,
+) -> bool {
+    let mut entries = script.entries();
+    let n = entries.len();
+    let mut changed = false;
+    let mut op = None;
+    for (i, entry) in entries.iter_mut().enumerate() {
+        u.push_id(("script_entry", i), |u| {
+            if n > 1 {
+                if i > 0 {
+                    u.add_space(4.0);
+                    u.separator();
+                }
+                if let Some(o) = entry_header(u, entry, i, n) {
+                    op = Some(o);
+                }
+            }
+            changed |= entry_ui(u, core, id, i, n, entry, ctx, live, actions);
+        });
+    }
+    if let Some(o) = op {
+        match o {
+            ListOp::Remove(i) => {
+                entries.remove(i);
+            }
+            ListOp::Move(from, to) => {
+                let e = entries.remove(from);
+                entries.insert(to, e);
+            }
+        }
+        changed = true;
+    }
+    if n > 0 && !entries.first().is_some_and(|e| e.path.is_empty() && n == 1) {
+        u.add_space(4.0);
+        if let Some(a) = add_script_button(u, ctx, &entries) {
+            actions.push(a);
+        }
+    }
+    if changed {
+        script.set_entries(entries);
+    }
+    changed
+}
+
+/// The title line of one script of a list: its position and file name,
+/// and the move and remove buttons.
+fn entry_header(u: &mut Ui, entry: &ScriptEntry, i: usize, n: usize) -> Option<ListOp> {
+    let mut op = None;
+    u.horizontal(|u| {
+        let name = if entry.path.is_empty() {
+            "(no file)".to_string()
+        } else {
+            entry
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&entry.path)
+                .to_string()
+        };
+        u.label(
+            RichText::new(format!("{}  {}. {name}", icons::FILE_CODE, i + 1))
+                .strong()
+                .color(if entry.disabled {
+                    PALETTE.text_faint
+                } else {
+                    PALETTE.text
+                }),
+        )
+        .on_hover_text("Scripts run in list order: this one's hooks run after the ones above.");
+        u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+            if widgets::icon_button(u, icons::X, "Remove this script").clicked() {
+                op = Some(ListOp::Remove(i));
+            }
+            u.add_enabled_ui(i + 1 < n, |u| {
+                if widgets::icon_button(u, icons::ARROW_DOWN, "Move down (runs later)").clicked() {
+                    op = Some(ListOp::Move(i, i + 1));
+                }
+            });
+            u.add_enabled_ui(i > 0, |u| {
+                if widgets::icon_button(u, icons::ARROW_UP, "Move up (runs earlier)").clicked() {
+                    op = Some(ListOp::Move(i, i - 1));
+                }
+            });
+        });
+    });
+    op
+}
+
+/// One script of the list: file, Enabled, fields and Events.
+#[allow(clippy::too_many_arguments)]
+fn entry_ui(
+    u: &mut Ui,
+    core: &EditorCore,
+    id: EntityId,
+    index: usize,
+    count: usize,
+    entry: &mut ScriptEntry,
+    ctx: &mut FieldCtx<'_>,
+    live: &mut Vec<LiveField>,
+    actions: &mut Vec<InspectorAction>,
+) -> bool {
+    let mut c = false;
+    let mut p = (!entry.path.is_empty()).then(|| entry.path.clone());
+    if row(u, "Script", |u| {
+        reflect::asset_field(u, ("script", id.0, index), &mut p, &[".spk"], ctx)
+    }) {
+        entry.path = p.unwrap_or_default();
+        entry.fields.clear();
+        c = true;
+    }
+    u.horizontal(|u| {
+        u.add_space(widgets::label_width(u.available_width()) + 6.0);
+        if !entry.path.is_empty() {
+            if u.small_button(format!("{}  Edit", icons::PENCIL_SIMPLE))
+                .clicked()
+            {
+                actions.push(InspectorAction::OpenScript(entry.path.clone()));
+            }
+        } else if count == 1
+            && u.small_button(format!("{}  New script…", icons::FILE_PLUS))
+                .clicked()
+        {
+            actions.push(InspectorAction::NewScript);
+        }
+    });
+    c |= row_with_tip(u, "Enabled", Some("Disabled scripts don't run."), |u| {
+        let mut en = !entry.disabled;
+        let ch = u.checkbox(&mut en, "").changed();
+        entry.disabled = !en;
+        ch
+    });
+    if entry.path.is_empty() {
+        return c;
+    }
+    c |= fields_ui(u, core, id, index, entry, ctx, live);
+    c |= events_ui(u, core, id, index, entry, ctx);
+    c
+}
+
+/// A script's exported fields (the running values in play mode).
+fn fields_ui(
+    u: &mut Ui,
+    core: &EditorCore,
+    id: EntityId,
+    index: usize,
+    entry: &mut ScriptEntry,
+    ctx: &mut FieldCtx<'_>,
+    live: &mut Vec<LiveField>,
+) -> bool {
+    let mut c = false;
+    let exports = core.script_exports(&entry.path);
+    if exports.is_empty() {
+        if core
+            .script_interface(&entry.path)
+            .is_none_or(|i| i.signals.is_empty())
+        {
+            widgets::hint(
+                u,
+                "Declare `export var name: type = value` in the script to edit values here.",
+            );
+        }
+        return false;
+    }
+    u.add_space(2.0);
+    u.label(
+        RichText::new(if core.is_playing() {
+            format!("{}  Fields (live)", icons::PLAY)
+        } else {
+            format!("{}  Fields", icons::SLIDERS_HORIZONTAL)
+        })
+        .color(PALETTE.text_dim),
+    );
+    // Entity fields the code uses: unset, they are a bug waiting to
+    // happen (`target.send(...)` reaches no one), so they say so.
+    let used_entities = core.script_used_entity_exports(&entry.path);
+    let unset_note = |u: &mut Ui, name: &str, v: &Value| {
+        if matches!(v, Value::Entity(e) if *e == spark::INVALID_ENTITY)
+            && used_entities.contains(name)
+        {
+            unset_entity_note(u, name);
+        }
+    };
+    if let Some(play) = &core.play {
+        let running = play.sim.state.script_exports_at(id, index);
+        for e in &exports {
+            let Some(mut v) = running
+                .iter()
+                .find(|(n, _)| *n == e.name)
+                .map(|(_, v)| v.clone())
+            else {
+                continue;
+            };
+            if value_edit(u, id, &e.name, &e.ty, &mut v, ctx) {
+                live.push((index, e.name.clone(), v.clone()));
+            }
+            unset_note(u, &e.name, &v);
+        }
+        return false;
+    }
+    for e in &exports {
+        let mut v = entry
+            .fields
+            .get(&e.name)
+            .map(field_value)
+            .and_then(|v| v.coerce_to(&e.ty))
+            .unwrap_or_else(|| e.default.clone());
+        let overridden = entry.fields.contains_key(&e.name);
+        u.horizontal(|u| {
+            let w = u.available_width();
+            u.vertical(|u| {
+                u.set_width(w - if overridden { 26.0 } else { 0.0 });
+                if value_edit(u, id, &e.name, &e.ty, &mut v, ctx)
+                    && let Some(f) = value_to_field(&v)
+                {
+                    entry.fields.insert(e.name.clone(), f);
+                    c = true;
+                }
+            });
+            if overridden
+                && widgets::icon_button(
+                    u,
+                    icons::ARROW_COUNTER_CLOCKWISE,
+                    "Reset to the script's default",
+                )
+                .clicked()
+            {
+                entry.fields.remove(&e.name);
+                c = true;
+            }
+        });
+        unset_note(u, &e.name, &v);
+    }
+    let before = entry.fields.len();
+    entry
+        .fields
+        .retain(|k, _| exports.iter().any(|e| &e.name == k));
+    c |= entry.fields.len() != before;
+    c
+}
+
+/// The Events block: the script's signals and their connections.
+fn events_ui(
+    u: &mut Ui,
+    core: &EditorCore,
+    id: EntityId,
+    index: usize,
+    entry: &mut ScriptEntry,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
+    let interface = core.script_interface(&entry.path);
+    let signals = interface
+        .as_ref()
+        .map(|i| i.signals.clone())
+        .unwrap_or_default();
+    if signals.is_empty() && entry.connections.is_empty() {
+        return false;
+    }
+    let mut c = false;
+    u.add_space(4.0);
+    u.label(RichText::new(format!("{}  Events", icons::LINK)).color(PALETTE.text_dim))
+        .on_hover_text(
+            "When the script emits a signal, the connected functions run (in this order), \
+             after the code that emitted it finishes.",
+        );
+    let mut remove: Option<usize> = None;
+    for sig in &signals {
+        u.push_id(("signal", &sig.name), |u| {
+            u.horizontal(|u| {
+                u.label(RichText::new(format!("{}{}", sig.name, sig.signature())).monospace());
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    let full = entry.connections.len() >= MAX_CONNECTIONS_PER_SCRIPT;
+                    if u.add_enabled(
+                        !full,
+                        egui::Button::new(format!("{}  Connect", icons::PLUS)).small(),
+                    )
+                    .on_hover_text(
+                        "Run a function of another entity's script when this signal is emitted",
+                    )
+                    .clicked()
+                    {
+                        entry.connections.push(SignalConnection {
+                            signal: sig.name.clone(),
+                            target: EntityId::INVALID,
+                            script: String::new(),
+                            function: String::new(),
+                            args: Vec::new(),
+                        });
+                        c = true;
+                    }
+                });
+            });
+            let signal_types = sig.param_types();
+            for (k, conn) in entry.connections.iter_mut().enumerate() {
+                if conn.signal != sig.name {
+                    continue;
+                }
+                u.push_id(("connection", k), |u| {
+                    let (ch, rm) = connection_ui(u, core, id, index, &signal_types, conn, ctx);
+                    c |= ch;
+                    if rm {
+                        remove = Some(k);
+                    }
+                    if let Some(problem) = core.connection_problem(&entry.path, conn) {
+                        problem_note(u, &problem);
+                    }
+                });
+            }
+        });
+    }
+    // Connections of signals the script no longer declares.
+    for (k, conn) in entry.connections.iter().enumerate() {
+        if signals.iter().any(|s| s.name == conn.signal) {
+            continue;
+        }
+        u.horizontal(|u| {
+            u.label(
+                RichText::new(format!(
+                    "{}  {} → {}",
+                    icons::WARNING,
+                    conn.signal,
+                    if conn.function.is_empty() {
+                        "?"
+                    } else {
+                        &conn.function
+                    }
+                ))
+                .color(PALETTE.warning),
+            )
+            .on_hover_text(if interface.is_some() {
+                format!("The script no longer declares `signal {}`.", conn.signal)
+            } else {
+                "The script does not compile; fix it to check this connection.".to_string()
+            });
+            if widgets::icon_button(u, icons::X, "Remove this connection").clicked() {
+                remove = Some(k);
+            }
+        });
+    }
+    if let Some(k) = remove {
+        entry.connections.remove(k);
+        c = true;
+    }
+    c
+}
+
+/// One connection: target entity, function, constant arguments. Returns
+/// `(changed, remove)`.
+fn connection_ui(
+    u: &mut Ui,
+    core: &EditorCore,
+    id: EntityId,
+    index: usize,
+    signal: &[Type],
+    conn: &mut SignalConnection,
+    ctx: &mut FieldCtx<'_>,
+) -> (bool, bool) {
+    let mut c = false;
+    let mut remove = false;
+    u.horizontal(|u| {
+        u.add_space(12.0);
+        u.label(RichText::new(icons::ARROW_RIGHT).color(PALETTE.text_faint));
+        let mut sel = conn.target.is_valid().then_some(conn.target);
+        let w = (u.available_width() - 26.0).max(60.0);
+        u.allocate_ui(egui::vec2(w, super::theme::ROW_HEIGHT), |u| {
+            if reflect::entity_field(u, ("signal_target", id.0, index), &mut sel, ctx) {
+                conn.target = sel.unwrap_or(EntityId::INVALID);
+                c = true;
+            }
+        });
+        if widgets::icon_button(u, icons::X, "Remove this connection").clicked() {
+            remove = true;
+        }
+    });
+    if !conn.target.is_valid() {
+        return (c, remove);
+    }
+    let choices = core.signal_function_choices(conn.target, signal);
+    u.horizontal(|u| {
+        u.add_space(30.0);
+        let shown = if conn.function.is_empty() {
+            "Pick a function…".to_string()
+        } else {
+            format!("{}()", conn.function)
+        };
+        egui::ComboBox::from_id_salt(("signal_fn", id.0, index))
+            .selected_text(shown)
+            .width(u.available_width())
+            .show_ui(u, |u| {
+                if choices.is_empty() {
+                    u.label(
+                        RichText::new(
+                            "No `pub fn` of this entity's scripts fits: declare one that takes the \
+                             signal's values (or nothing).",
+                        )
+                        .color(PALETTE.text_faint),
+                    );
+                }
+                for choice in &choices {
+                    let file = choice.script.rsplit('/').next().unwrap_or(&choice.script);
+                    let label = format!(
+                        "{}{}   ({file})",
+                        choice.function.name,
+                        choice.function.signature()
+                    );
+                    let picked = conn.function == choice.function.name
+                        && (conn.script.is_empty() || conn.script == choice.script);
+                    if u.selectable_label(picked, label).clicked() {
+                        pick_function(conn, choice, signal, &choices);
+                        c = true;
+                    }
+                }
+            });
+    });
+    // Constant arguments, named after the function's parameters.
+    if !conn.args.is_empty() {
+        let params = choices
+            .iter()
+            .find(|f| {
+                f.function.name == conn.function
+                    && (conn.script.is_empty() || f.script == conn.script)
+            })
+            .map(|f| f.function.params.clone())
+            .unwrap_or_default();
+        let first_bound = params.len().saturating_sub(conn.args.len());
+        for (a, arg) in conn.args.iter_mut().enumerate() {
+            let name = params
+                .get(first_bound + a)
+                .map_or_else(|| format!("arg_{}", a + 1), |(n, _)| n.clone());
+            let ty = field_type(arg);
+            let mut v = field_value(arg);
+            u.push_id(("arg", a), |u| {
+                u.indent(("arg_indent", a), |u| {
+                    if value_edit(u, id, &name, &ty, &mut v, ctx)
+                        && let Some(f) = value_to_field(&v)
+                    {
+                        *arg = f;
+                        c = true;
+                    }
+                });
+            });
+        }
+    }
+    (c, remove)
+}
+
+/// Points a connection at a function from the picker: the function's
+/// script is named only when another script of the target has a function
+/// of the same name, and constant arguments are made for the parameters
+/// the signal does not fill (kept when they already fit).
+fn pick_function(
+    conn: &mut SignalConnection,
+    choice: &ConnectableFn,
+    signal: &[Type],
+    choices: &[ConnectableFn],
+) {
+    conn.function = choice.function.name.clone();
+    let ambiguous = choices
+        .iter()
+        .any(|f| f.function.name == choice.function.name && f.script != choice.script);
+    conn.script = if ambiguous {
+        choice.script.clone()
+    } else {
+        String::new()
+    };
+    let params = choice.function.param_types();
+    let bound: &[Type] = if choice.takes_signal_values {
+        &params[signal.len().min(params.len())..]
+    } else {
+        &params
+    };
+    let fits = conn.args.len() == bound.len()
+        && conn.args.iter().zip(bound).all(|(a, t)| {
+            field_type(a) == *t || matches!((a, t), (FieldValue::Entity(_), Type::Script(_)))
+        });
+    if !fits {
+        conn.args = bound.iter().filter_map(default_arg).collect();
+    }
+}
+
+/// The yellow line under a connection that cannot work.
+fn problem_note(u: &mut Ui, problem: &str) {
+    u.horizontal_wrapped(|u| {
+        u.add_space(30.0);
+        u.label(
+            RichText::new(format!("{}  {problem}", icons::WARNING))
+                .small()
+                .color(PALETTE.warning),
+        );
+    });
+}
+
+/// The "Add Script" button under the list: a project script, or a new one.
+fn add_script_button(
+    u: &mut Ui,
+    ctx: &FieldCtx<'_>,
+    entries: &[ScriptEntry],
+) -> Option<InspectorAction> {
+    let mut picked = None;
+    let full = entries.len() >= MAX_SCRIPTS_PER_ENTITY;
+    u.vertical_centered(|u| {
+        let resp = u
+            .add_enabled(
+                !full,
+                egui::Button::new(format!("{}  Add Script", icons::PLUS))
+                    .min_size(egui::vec2(u.available_width().min(220.0), 22.0)),
+            )
+            .on_hover_text("Run another script on this entity (after the ones above)");
+        let popup_id = u.make_persistent_id("add_script_popup");
+        egui::Popup::from_toggle_button_response(&resp)
+            .id(popup_id)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(260.0)
+            .show(|u| {
+                if u.button(format!("{}  New script…", icons::FILE_PLUS))
+                    .clicked()
+                {
+                    picked = Some(InspectorAction::NewScript);
+                    egui::Popup::close_id(u.ctx(), popup_id);
+                }
+                u.separator();
+                egui::ScrollArea::vertical().max_height(280.0).show(u, |u| {
+                    let mut any = false;
+                    for f in ctx.files.iter().filter(|f| f.ends_with(".spk")) {
+                        any = true;
+                        let present = entries.iter().any(|e| &e.path == f);
+                        let r = u
+                            .add_enabled(
+                                !present,
+                                egui::Button::new(format!("{}  {f}", icons::FILE_CODE))
+                                    .frame(false),
+                            )
+                            .on_disabled_hover_text("Already on this entity");
+                        if r.clicked() {
+                            picked = Some(InspectorAction::AddScript(f.clone()));
+                            egui::Popup::close_id(u.ctx(), popup_id);
+                        }
+                    }
+                    if !any {
+                        u.label(
+                            RichText::new("No scripts in the project yet")
+                                .color(PALETTE.text_faint),
+                        );
+                    }
+                });
+            });
+    });
+    picked
+}

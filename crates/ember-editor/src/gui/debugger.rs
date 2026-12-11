@@ -18,6 +18,7 @@
 //! so a jump from `player.spk` into `camera.spk` is never a surprise.
 
 use egui::{Color32, RichText, Ui};
+use ember_runtime::core::EntityId;
 use ember_runtime::scripts::{BreakpointRule, DebugPause, DebugVar, HitCount};
 
 use super::commands::{self, Command};
@@ -386,7 +387,75 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
             watches(u, core, ui);
             breakpoints(u, core, ui);
+            signals(u, core);
         });
+}
+
+/// One delivered signal as the Signals list shows it:
+/// `Door.opened → Lamp.turn_on()`.
+pub fn signal_line(
+    r: &ember_runtime::signals::SignalRecord,
+    name: impl Fn(EntityId) -> String,
+) -> String {
+    format!(
+        "{}.{} {} {}.{}()",
+        name(r.source),
+        r.signal,
+        icons::ARROW_RIGHT,
+        name(r.target),
+        r.function
+    )
+}
+
+/// The latest signal deliveries of the running game (newest first) and
+/// the number of connections made in code.
+fn signals(u: &mut Ui, core: &EditorCore) {
+    let Some(play) = &core.play else {
+        return;
+    };
+    let state = &play.sim.state;
+    let recent = state.recent_signals();
+    let in_code = state.code_connections().len();
+    section(u, "debug_signals", "Signals", Some(recent.len()), |u| {
+        if recent.is_empty() {
+            widgets::hint(
+                u,
+                "No signal delivered yet. Connected signals (`emit opened()` with a connection in the inspector's Events or `connect` in code) show here as they run.",
+            );
+        }
+        let name = |id: EntityId| state.world.name(id);
+        for r in recent.iter().rev() {
+            let file = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+            u.horizontal(|u| {
+                u.label(
+                    RichText::new(format!("#{}", r.frame))
+                        .small()
+                        .color(PALETTE.text_faint),
+                );
+                u.label(RichText::new(signal_line(r, name)).monospace())
+                    .on_hover_text(format!(
+                        "{} emitted `{}`; {} ran `{}` ({}). Connected {}.",
+                        file(&r.script),
+                        r.signal,
+                        name(r.target),
+                        r.function,
+                        file(&r.target_script),
+                        if r.editor {
+                            "in the inspector's Events"
+                        } else {
+                            "in code"
+                        }
+                    ));
+            });
+        }
+        if in_code > 0 {
+            u.label(
+                RichText::new(format!("{in_code} connection(s) made in code are alive"))
+                    .small()
+                    .color(PALETTE.text_dim),
+            );
+        }
+    });
 }
 
 fn toolbar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, ctx: &egui::Context) {

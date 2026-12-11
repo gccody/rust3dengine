@@ -277,10 +277,10 @@ fn get_field(state: &GameState, id: EntityId, name: &str, ty: &Type) -> R {
         }
         found
     } else {
-        state
-            .world
-            .get::<Script>(id)
-            .and_then(|s| s.slots().find_map(|x| x.fields.get(name).map(field_to_value)))
+        state.world.get::<Script>(id).and_then(|s| {
+            s.slots()
+                .find_map(|x| x.fields.get(name).map(field_to_value))
+        })
     };
     let value = value.ok_or_else(|| format!("entity {id} has no script field `{name}`"))?;
     value

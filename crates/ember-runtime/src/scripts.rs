@@ -16,12 +16,12 @@ use std::time::{Duration, Instant};
 
 use ember_core::assets::{AssetSource, normalize_path};
 use ember_core::{EntityId, FieldValue, Script};
-use std::collections::BTreeMap as FieldMap;
 use serde::Serialize;
 use spark::{
     Delivery, HookId, HostRegistry, ImportResolver, Message, ResolvedImport, StandardHooks, Value,
     Vm, VmConfig,
 };
+use std::collections::BTreeMap as FieldMap;
 
 type Module = spark::Module<GameState>;
 

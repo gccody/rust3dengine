@@ -1029,9 +1029,7 @@ fn script_lists_and_connections_survive_instancing_and_overrides() {
         ..SignalConnection::default()
     });
     let mut second = ScriptEntry::new("sound.spk");
-    second
-        .fields
-        .insert("me".into(), FieldValue::Entity(lamp));
+    second.fields.insert("me".into(), FieldValue::Entity(lamp));
     s.push(second);
     w.insert(door, s).unwrap();
     let created = cache
@@ -1041,7 +1039,9 @@ fn script_lists_and_connections_survive_instancing_and_overrides() {
     let path = created.path.clone();
 
     let mut world = World::new();
-    let a = cache.instantiate(&mut world, &path, None, None, true).unwrap();
+    let a = cache
+        .instantiate(&mut world, &path, None, None, true)
+        .unwrap();
     let lamp_a = member(&world, a, "2");
     let sa = (*world.get::<Script>(a).unwrap()).clone();
     // Connection targets and entity fields of every script point into the
