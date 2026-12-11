@@ -352,7 +352,9 @@ fn new_script_from_a_folders_context_menu_lands_in_that_folder() {
     h.click_with(lib.center(), PointerButton::Secondary);
     h.idle();
     let below_toolbar = egui::Rect::everything_below(toolbar_new.max.y + 1.0);
-    let new = h.find_in(&label, below_toolbar).expect("the folder's New submenu");
+    let new = h
+        .find_in(&label, below_toolbar)
+        .expect("the folder's New submenu");
     h.hover(new.center());
     h.idle();
     h.idle();

@@ -216,6 +216,18 @@ impl Simulation {
         }
     }
 
+    /// Moves the running game to another save-game backend without
+    /// restarting it: the working save document and the preferences stay
+    /// as the game has them, slots are read from and written to `backend`
+    /// from now on (see [`ember_core::save::SaveSystem::set_backend`]).
+    pub fn switch_save_backend(&mut self, backend: Arc<dyn SaveBackend>) {
+        let location = backend.location();
+        self.state.saves.set_backend(backend);
+        self.state
+            .log
+            .info("engine", format!("save games now go to {location}"));
+    }
+
     /// Applies the project's audio configuration (voice limit, streaming
     /// threshold, mixer buses). Call before [`Simulation::start`]; problems
     /// in the configuration are reported in the engine log.

@@ -84,7 +84,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "save.mode",
         params: "mode?: \"memory\"|\"project\"|\"user\"",
-        doc: "Where play mode keeps saves and prefs (default memory: never touches real saves; project: <project>/.ember/saves; user: the shipped game's per-user directory). Sets it when given; applies from the next play.start. Returns {mode}.",
+        doc: "Where play mode keeps saves and prefs (default memory: never touches real saves; project: <project>/.ember/saves and .ember/prefs; user: the shipped game's per-user directory). Sets it when given; a running game switches at once, keeping its working save and preferences. Returns {mode}.",
     },
     MethodDoc {
         name: "save.list",
@@ -385,7 +385,7 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                             "`mode` must be \"memory\", \"project\" or \"user\"",
                         )
                     })?;
-                core.set_play_save_mode(mode);
+                core.set_play_save_mode(mode).map_err(from_editor)?;
             }
             Ok(json!({"mode": core.play_save_mode().name()}))
         })(),

@@ -446,8 +446,8 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.menu_button(format!("{}  Save games while playing", icons::FLOPPY_DISK), |m| {
                 use crate::core::PlaySaveMode;
                 for (mode, label, tip) in [
-                    (PlaySaveMode::Memory, "Keep in memory", "Saves made while playing in the editor are thrown away when play stops (default)."),
-                    (PlaySaveMode::Project, "Project folder (.ember/saves)", "Saves persist between play sessions, inside the project."),
+                    (PlaySaveMode::Memory, "Keep in memory", "Saves made while playing in the editor are kept until the editor closes, never written to disk (default)."),
+                    (PlaySaveMode::Project, "Project folder (.ember/saves)", "Saves persist between play sessions, inside the project (.ember/saves, preferences in .ember/prefs)."),
                     (PlaySaveMode::User, "Real player data folder", "Use the same save files as the exported game on this computer."),
                 ] {
                     let on = core.play_save_mode() == mode;
@@ -455,8 +455,15 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         .on_hover_text(tip)
                         .clicked()
                     {
-                        core.set_play_save_mode(mode);
-                        ui.status(format!("Save games while playing: {label}"));
+                        let playing = core.is_playing();
+                        let r = core.set_play_save_mode(mode);
+                        ui.report(r, |_| {
+                            if playing {
+                                format!("Save games while playing: {label} (the running game uses it now)")
+                            } else {
+                                format!("Save games while playing: {label}")
+                            }
+                        });
                         m.close();
                     }
                 }

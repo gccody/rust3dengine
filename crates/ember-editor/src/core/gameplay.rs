@@ -7,7 +7,8 @@
 //! real progress (and real progress would leak into tests). Play mode
 //! therefore uses an in-memory store by default, kept for the whole editor
 //! session so "save, stop, play again, continue" works. Developers can opt
-//! into a project-local store (`<project>/.ember/saves`, persistent but
+//! into a project-local store (`<project>/.ember/saves` and `.ember/prefs`,
+//! persistent but
 //! still separate) or the real per-user store.
 
 use std::sync::Arc;
@@ -30,7 +31,7 @@ pub enum PlaySaveMode {
     /// In memory for the editor session (the default).
     #[default]
     Memory,
-    /// Files under `<project>/.ember/saves`.
+    /// Files in `<project>/.ember/saves` (slots) and `.ember/prefs`.
     Project,
     /// The shipped game's real per-user data directory.
     User,
@@ -64,6 +65,36 @@ pub struct PlaySaves {
     memory: MemorySaveBackend,
 }
 
+/// Moves saves written by older editors into the right folders: they
+/// rooted the project store at `.ember/saves`, so slots landed in
+/// `.ember/saves/saves/` and preferences in `.ember/saves/prefs/`. A file
+/// already present at the new place is kept (and the old one left alone).
+fn migrate_doubled_saves(root: &std::path::Path) {
+    for store in ["saves", "prefs"] {
+        let old = root.join("saves").join(store);
+        let Ok(entries) = std::fs::read_dir(&old) else {
+            continue;
+        };
+        let new = root.join(store);
+        for e in entries.flatten() {
+            let to = new.join(e.file_name());
+            if !e.path().is_file() || to.exists() {
+                continue;
+            }
+            let moved = std::fs::create_dir_all(&new).and_then(|()| std::fs::rename(e.path(), &to));
+            if let Err(err) = moved {
+                log::warn!(
+                    "could not move {} to {}: {err}",
+                    e.path().display(),
+                    to.display()
+                );
+            }
+        }
+        // Only removed once empty.
+        let _ = std::fs::remove_dir(&old);
+    }
+}
+
 /// Invalid slot names are the caller's mistake; everything else is I/O.
 fn save_error(e: SaveError) -> EditorError {
     match e {
@@ -78,19 +109,42 @@ impl EditorCore {
         self.play_saves.mode
     }
 
-    /// Chooses where play mode stores saves; takes effect at the next
-    /// `play.start`.
-    pub fn set_play_save_mode(&mut self, mode: PlaySaveMode) {
-        self.play_saves.mode = mode;
+    /// Chooses where play mode stores saves. A running game switches at
+    /// once, keeping its current save document and preferences (see
+    /// [`ember_runtime::Simulation::switch_save_backend`]); when the new
+    /// store is not available (no per-user data folder) nothing changes.
+    pub fn set_play_save_mode(&mut self, mode: PlaySaveMode) -> EditorResult<()> {
+        let old = std::mem::replace(&mut self.play_saves.mode, mode);
+        if old == mode || self.play.is_none() {
+            return Ok(());
+        }
+        let backend = match self.play_save_backend() {
+            Ok(b) => b,
+            Err(e) => {
+                self.play_saves.mode = old;
+                return Err(e);
+            }
+        };
+        if let Some(play) = &mut self.play {
+            play.sim.switch_save_backend(backend);
+        }
+        Ok(())
+    }
+
+    /// Folder of the project's play-mode store ([`PlaySaveMode::Project`]):
+    /// `.ember`, which holds its `saves/` and `prefs/` folders (the backend
+    /// adds the store's folder, so `.ember/saves/slot1.sav`).
+    fn project_saves_root(&self) -> std::path::PathBuf {
+        let root = self.project_dir.join(".ember");
+        migrate_doubled_saves(&root);
+        root
     }
 
     /// The backend play mode uses (see [`PlaySaveMode`]).
     pub fn play_save_backend(&self) -> EditorResult<Arc<dyn SaveBackend>> {
         Ok(match self.play_saves.mode {
             PlaySaveMode::Memory => Arc::new(self.play_saves.memory.clone()),
-            PlaySaveMode::Project => Arc::new(FsSaveBackend::new(
-                self.project_dir.join(".ember").join("saves"),
-            )),
+            PlaySaveMode::Project => Arc::new(FsSaveBackend::new(self.project_saves_root())),
             PlaySaveMode::User => {
                 let dir =
                     userdata::game_data_dir(&self.manifest.data_identity()).ok_or_else(|| {
@@ -279,7 +333,7 @@ mod tests {
     #[test]
     fn project_mode_persists_in_the_project() {
         let (dir, mut core) = project();
-        core.set_play_save_mode(PlaySaveMode::Project);
+        core.set_play_save_mode(PlaySaveMode::Project).unwrap();
         core.start_play().unwrap();
         let play = core.play.as_mut().unwrap();
         play.sim
@@ -289,10 +343,69 @@ mod tests {
             .unwrap();
         play.sim.state.saves.save_prefs().unwrap();
         core.stop_play();
-        assert!(dir.path().join(".ember/saves/prefs/prefs.sav").is_file());
+        assert!(dir.path().join(".ember/prefs/prefs.sav").is_file());
         assert_eq!(core.save_slots(StoreKind::Prefs).unwrap(), vec!["prefs"]);
+        // Slots are not nested in a second `saves` folder.
+        core.start_play().unwrap();
+        core.play
+            .as_mut()
+            .unwrap()
+            .sim
+            .state
+            .saves
+            .commit("slot1")
+            .unwrap();
+        core.stop_play();
+        assert!(dir.path().join(".ember/saves/slot1.sav").is_file());
+        assert!(!dir.path().join(".ember/saves/saves").exists());
         assert_eq!(PlaySaveMode::from_name("user"), Some(PlaySaveMode::User));
         assert_eq!(PlaySaveMode::from_name("disk"), None);
+    }
+
+    fn saves(core: &mut EditorCore) -> &mut ember_runtime::core::save::SaveSystem {
+        &mut core.play.as_mut().unwrap().sim.state.saves
+    }
+
+    #[test]
+    fn changing_the_store_mid_play_applies_to_the_running_game() {
+        let (dir, mut core) = project();
+        core.start_play().unwrap();
+        saves(&mut core)
+            .data
+            .set("coins", SaveValue::Int(3))
+            .unwrap();
+        saves(&mut core).commit("memory_slot").unwrap();
+        core.set_play_save_mode(PlaySaveMode::Project).unwrap();
+        // The game kept its working save and now writes to the project.
+        assert_eq!(saves(&mut core).data.get("coins"), Some(&SaveValue::Int(3)));
+        saves(&mut core).commit("slot1").unwrap();
+        assert!(dir.path().join(".ember/saves/slot1.sav").is_file());
+        assert!(
+            !saves(&mut core).exists("memory_slot").unwrap(),
+            "slots come from the new store"
+        );
+        core.stop_play();
+        // Back to memory: the session's memory slot is there again.
+        core.set_play_save_mode(PlaySaveMode::Memory).unwrap();
+        assert_eq!(
+            core.save_slots(StoreKind::Saves).unwrap(),
+            vec!["memory_slot"]
+        );
+    }
+
+    #[test]
+    fn saves_of_older_editors_move_out_of_the_doubled_folder() {
+        let (dir, mut core) = project();
+        let old = dir.path().join(".ember/saves/saves");
+        std::fs::create_dir_all(&old).unwrap();
+        let mut data = SaveData::new();
+        data.set("coins", SaveValue::Int(9)).unwrap();
+        std::fs::write(old.join("slot1.sav"), data.encode().unwrap()).unwrap();
+        core.set_play_save_mode(PlaySaveMode::Project).unwrap();
+        let read = core.read_save(StoreKind::Saves, "slot1").unwrap().unwrap();
+        assert_eq!(read.get("coins"), Some(&SaveValue::Int(9)));
+        assert!(dir.path().join(".ember/saves/slot1.sav").is_file());
+        assert!(!old.exists(), "the emptied old folder is gone");
     }
 
     #[test]

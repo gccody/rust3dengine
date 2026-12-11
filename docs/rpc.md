@@ -107,8 +107,11 @@ The editor's **File > Input Actions…** dialog makes the same edits.
 Play mode never touches the shipped game's save files by default: saves and
 preferences go to an in-memory store that lives as long as the editor (so
 "save, stop, play again, load" works). `save.mode` switches to
-`"project"` (`<project>/.ember/saves`, persistent) or `"user"` (the real
-per-user directory of the exported game) from the next `play.start`.
+`"project"` (slots in `<project>/.ember/saves`, preferences in
+`<project>/.ember/prefs`, persistent) or `"user"` (the real per-user
+directory of the exported game). A running game switches at once and keeps
+its current save document and preferences; slots are then read from and
+written to the new store.
 `save.list`, `save.read` and `save.clear` inspect and reset whichever store
 is selected, with or without a running game; `save.write` seeds a slot (or
 the preferences) in the form `save.read` returns, so a test can start from a
@@ -500,7 +503,7 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `input.remove_context` | `name: string` | Remove a context that no action belongs to from the project's `input.ron`. Returns {removed}. |
 | `input.rebind` | `name: string, bindings: [string]` | Replace an action's bindings in the running game, as its controls menu would (`input.ron` is unchanged; the game's `input.export_bindings` sees the change). All bindings are validated first. |
 | `input.reset_bindings` | — | Restore every action of the running game to `input.ron`. |
-| `save.mode` | `mode?: "memory"\|"project"\|"user"` | Where play mode keeps saves and prefs (see above). Sets it when given; applies from the next `play.start`. Returns {mode}. |
+| `save.mode` | `mode?: "memory"\|"project"\|"user"` | Where play mode keeps saves and prefs (see above). Sets it when given; a running game switches at once (keeping its working save and preferences); fails, changing nothing, when the store is unavailable. Returns {mode}. |
 | `save.list` | `store?: "saves"\|"prefs" (saves)` | Slot names in the play-mode store. Returns {slots}. |
 | `save.read` | `slot: string, store?: "saves"\|"prefs" (saves)` | Decoded contents of a slot: {exists, values: {key: {type, value}}}. Corrupt slots are an error. |
 | `save.write` | `slot: string, values: {key: {type, value}}, store?: "saves"\|"prefs" (saves), meta?: {string: string}, schema?: int, merge?: bool (false)` | Write a slot of the play-mode store, e.g. to seed a save before `play.start`. Values use the `save.read` form: types `int`, `float`, `bool`, `str`, `vec2`, `vec3`, `list` (value: `[{type, value}]`) and `map` (value: `{key: {type, value}}`). With `merge`, the values and metadata are added to the existing slot. The prefs store has the one slot `"prefs"` (the default there). Returns {slot, keys}. |

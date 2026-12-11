@@ -139,7 +139,7 @@ fn rename_across_files_is_one_undo_step() {
         core.history.undo_label().as_deref(),
         Some("Rename `twice` to `double` in 3 files")
     );
-    core.undo();
+    core.undo().unwrap();
     assert_eq!(read("scripts/util.spk"), UTIL);
     assert_eq!(read("scripts/main.spk"), MAIN);
 }
