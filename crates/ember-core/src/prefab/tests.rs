@@ -11,7 +11,7 @@ use crate::assets::AssetError;
 use crate::scene::SceneFile;
 use crate::{
     Camera, FieldValue, GlobalTransform, Material, MeshRenderer, Name, PointLight, Primitive,
-    Script, Tags,
+    Script, ScriptEntry, SignalConnection, Tags,
 };
 
 /// An in-memory asset source whose modification time is a write counter.
@@ -1011,3 +1011,72 @@ fn rounding_noise_is_not_an_override() {
 }
 
 mod regressions;
+
+#[test]
+fn script_lists_and_connections_survive_instancing_and_overrides() {
+    let (assets, mut cache) = setup();
+    let mut w = World::new();
+    let door = w.spawn_named("Door");
+    let lamp = w.spawn_named("Lamp");
+    w.set_parent(lamp, Some(door)).unwrap();
+    let mut s = Script::new("door.spk");
+    s.fields.insert("speed".into(), FieldValue::Float(1.0));
+    s.connections.push(SignalConnection {
+        signal: "opened".into(),
+        target: lamp,
+        function: "turn_on".into(),
+        args: vec![FieldValue::Entity(lamp)],
+        ..SignalConnection::default()
+    });
+    let mut second = ScriptEntry::new("sound.spk");
+    second.fields.insert("me".into(), FieldValue::Entity(lamp));
+    s.push(second);
+    w.insert(door, s).unwrap();
+    let created = cache
+        .create_prefab(&mut w, door, "prefabs/door.prefab.ron")
+        .unwrap();
+    assets.write(&created.path, &created.text);
+    let path = created.path.clone();
+
+    let mut world = World::new();
+    let a = cache
+        .instantiate(&mut world, &path, None, None, true)
+        .unwrap();
+    let lamp_a = member(&world, a, "2");
+    let sa = (*world.get::<Script>(a).unwrap()).clone();
+    // Connection targets and entity fields of every script point into the
+    // instance.
+    assert_eq!(sa.connections[0].target, lamp_a);
+    assert_eq!(sa.connections[0].args[0], FieldValue::Entity(lamp_a));
+    assert_eq!(sa.more[0].fields["me"], FieldValue::Entity(lamp_a));
+
+    // The instance adds a third script and changes the second's field.
+    {
+        let mut s = world.get_mut::<Script>(a).unwrap();
+        s.push(ScriptEntry::new("extra.spk"));
+        s.more[0]
+            .fields
+            .insert("volume".into(), FieldValue::Float(0.5));
+    }
+    cache.sync_instance(&mut world, a).unwrap();
+    let ov = &inst_of(&world, a).overrides["1"].set["script"];
+    let keys: Vec<&str> = ov.keys().map(String::as_str).collect();
+    // The list grew, so `more` is one value; the first script is untouched.
+    assert_eq!(keys, ["more"]);
+
+    // A later prefab change to the first script still reaches the instance.
+    edit_prefab(&assets, &mut cache, &path, |pw, root| {
+        pw.get_mut::<Script>(root)
+            .unwrap()
+            .fields
+            .insert("speed".into(), FieldValue::Float(4.0));
+    });
+    cache.invalidate(&path);
+    cache.rebuild_dependents(&mut world, &path).unwrap();
+    let s = (*world.get::<Script>(a).unwrap()).clone();
+    assert_eq!(s.fields["speed"], FieldValue::Float(4.0));
+    let paths: Vec<&str> = s.slots().map(|x| x.path).collect();
+    assert_eq!(paths, ["door.spk", "sound.spk", "extra.spk"]);
+    assert_eq!(s.more[0].fields["volume"], FieldValue::Float(0.5));
+    assert_eq!(s.connections[0].target, member(&world, a, "2"));
+}

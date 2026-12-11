@@ -4,8 +4,12 @@
 // Other scripts read `pressed`; the Door template opens with it (drag this
 // entity onto the door's Switch field):
 //     if world.find("Switch").get_bool("pressed") { ... }
+// Events: `turned_on` and `turned_off` fire when `pressed` changes; connect
+// them in the inspector's Events section (e.g. to a Door's `open_door`).
 // Made for a flat cube (a plate on the floor): it watches the space just
 // above it, so it works as a solid plate or a trigger.
+signal turned_on()
+signal turned_off()
 export var target_tag: str = "player"
 export var toggle: bool = false
 export var pressed: bool = false
@@ -36,6 +40,7 @@ fn on_fixed_update(dt: float) {
         hint()
     }
     let on = player_on_top()
+    let before = pressed
     if toggle {
         // Flip when the player steps on (not while it stays there).
         if on and not was_on {
@@ -46,6 +51,13 @@ fn on_fixed_update(dt: float) {
     }
     if on != was_on and on {
         print(self.name + " pressed: " + str(pressed))
+    }
+    if pressed != before {
+        if pressed {
+            turned_on.emit()
+        } else {
+            turned_off.emit()
+        }
     }
     was_on = on
     // Sink smoothly (in a tenth of a second) and change colour.

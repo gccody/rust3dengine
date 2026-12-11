@@ -127,7 +127,7 @@ fn script(path: &str, fields: &[(&str, FieldValue)]) -> Script {
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect::<BTreeMap<_, _>>(),
-        disabled: false,
+        ..Script::default()
     }
 }
 
@@ -1860,7 +1860,7 @@ fn templates_without_their_partners_say_what_to_add() {
 }
 
 /// A player script of the user's own without `health`: the spawn point says so once
-/// (after the one error reading it) and still respawns falls.
+/// (checking with `has_field`, no error) and still respawns falls.
 #[test]
 fn a_player_without_health_still_respawns() {
     let mut p = EntityId::INVALID;
@@ -1886,6 +1886,16 @@ fn a_player_without_health_still_respawns() {
         .entries()
         .filter(|e| e.level == LogLevel::Error)
         .count();
-    assert_eq!(errors, 1, "one error reading `health`, not one per frame");
+    assert_eq!(
+        errors, 0,
+        "the spawn point asks with `has_field` instead of failing"
+    );
     assert!(logged(&sim, "has no `health` field"));
+    let said = sim
+        .state
+        .log
+        .entries()
+        .filter(|e| e.message.contains("has no `health` field"))
+        .count();
+    assert_eq!(said, 1, "said once, not every frame");
 }

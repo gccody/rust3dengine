@@ -62,8 +62,7 @@ var played = 0.0
 var over = false
 var message = ""
 var message_color = vec3(1, 1, 1)
-// See `player_health`.
-var reading_health = false
+// The player has no `health` field (said once, see `player_health`).
 var no_health = false
 // An entity variable that is never set: the "no entity" value.
 var nobody: entity
@@ -245,22 +244,14 @@ fn text_named(name: str) -> entity {
     return nobody
 }
 
-// The player's `health`, or -1 when its script has none. Reading a field
-// another script does not have is an error that stops this hook; when that
-// happens `reading_health` is still true on the next call, so we stop asking
-// (after one error and a hint) instead of failing every frame.
+// The player's `health`, or -1 when none of its scripts has one.
 fn player_health() -> float {
-    if no_health or not player.has_component("script") {
+    if not player.has_field("health") {
+        if not no_health {
+            no_health = true
+            print("Game rules: " + player.name + " has no `health` field, so losing all health cannot end the game.")
+        }
         return -1.0
     }
-    if reading_health {
-        reading_health = false
-        no_health = true
-        print("Game rules: " + player.name + "'s script has no `health` field, so losing all health cannot end the game.")
-        return -1.0
-    }
-    reading_health = true
-    let health = player.get_float("health")
-    reading_health = false
-    return health
+    return player.get_float("health")
 }

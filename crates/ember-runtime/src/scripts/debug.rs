@@ -48,6 +48,8 @@ use crate::state::GameState;
 pub(crate) struct PausedCall {
     /// Entity whose script paused.
     id: EntityId,
+    /// The script's slot ([`crate::state::InstanceSlot::serial`]).
+    serial: u64,
     /// Script path.
     path: String,
     /// Time spent running the call so far (pauses excluded).
@@ -453,7 +455,13 @@ impl ScriptRuntime {
     /// The instance returns to its slot only if the slot still waits for
     /// it; what the call already did stays done. Logs why.
     pub(crate) fn abandon_pause(&mut self, state: &mut GameState, why: &str) {
-        let Some(PausedCall { id, path, elapsed }) = self.paused.take() else {
+        let Some(PausedCall {
+            id,
+            serial,
+            path,
+            elapsed,
+        }) = self.paused.take()
+        else {
             return;
         };
         self.vm.abandon_paused();
@@ -461,8 +469,8 @@ impl ScriptRuntime {
             d.cancel_step();
         }
         self.record(&path, elapsed);
-        if let Some((_, instance)) = state.parked.take() {
-            restore(state, id, &path, instance);
+        if let Some((_, _, instance)) = state.parked.take() {
+            restore(state, id, serial, &path, instance);
         }
         state.log.info(
             "debugger",
@@ -481,21 +489,22 @@ impl ScriptRuntime {
         self.allow_pause && self.paused.is_none() && self.vm.debugger().is_some()
     }
 
-    /// Invokes a hook like [`ScriptRuntime::call`], but the call may pause
-    /// in the debugger.
+    /// Invokes a hook on one script instance of an entity like
+    /// [`ScriptRuntime::call`], but the call may pause in the debugger.
     pub(crate) fn call_debuggable(
         &mut self,
         state: &mut GameState,
         id: EntityId,
+        serial: u64,
         hook: Hook,
         args: &[Value],
     ) -> Flow {
+        let hook_id = self.hook_id(hook);
         if !self.can_pause() {
-            self.call(state, id, hook, args);
+            self.call_slot(state, id, serial, hook_id, args);
             return Flow::Done;
         }
-        let hook_id = self.hook_id(hook);
-        let Some(slot) = state.instances.get_mut(&id) else {
+        let Some(slot) = state.slot_mut(id, serial) else {
             return Flow::Done;
         };
         if !slot
@@ -515,7 +524,7 @@ impl ScriptRuntime {
         state.current_entity = previous;
         let flow = self.settle(
             state,
-            id,
+            (id, serial),
             path,
             instance,
             started.elapsed(),
@@ -527,19 +536,62 @@ impl ScriptRuntime {
         self.apply_rules(state, flow)
     }
 
-    /// Delivers a message like [`ScriptRuntime::deliver_to`], but the
-    /// handler may pause. The delivery outcome is known even when it
-    /// pauses.
+    /// Calls a function of one script instance of an entity (a signal's
+    /// connected function); the call may pause in the debugger. Without a
+    /// working instance nothing runs.
+    pub(crate) fn call_function_debuggable(
+        &mut self,
+        state: &mut GameState,
+        id: EntityId,
+        serial: u64,
+        function: &str,
+        args: &[Value],
+    ) -> Flow {
+        let Some(slot) = state.slot_mut(id, serial) else {
+            return Flow::Done;
+        };
+        let Some(mut instance) = slot.instance.take() else {
+            return Flow::Done;
+        };
+        let path = slot.path.clone();
+        let started = Instant::now();
+        let previous = state.current_entity.replace(id);
+        let result = if self.can_pause() {
+            instance.call_debuggable(&mut self.vm, function, args, state)
+        } else {
+            instance
+                .call(&mut self.vm, function, args, state)
+                .map(CallOutcome::Done)
+        };
+        state.current_entity = previous;
+        let flow = self.settle(
+            state,
+            (id, serial),
+            path,
+            instance,
+            started.elapsed(),
+            result.map(|o| match o {
+                CallOutcome::Done(_) => CallOutcome::Done(()),
+                CallOutcome::Paused => CallOutcome::Paused,
+            }),
+        );
+        self.apply_rules(state, flow)
+    }
+
+    /// Delivers a message to one script instance like
+    /// [`ScriptRuntime::deliver_slot`], but the handler may pause. The
+    /// delivery outcome is known even when it pauses.
     pub(crate) fn deliver_debuggable(
         &mut self,
         state: &mut GameState,
         id: EntityId,
+        serial: u64,
         msg: &Message,
     ) -> (Option<Delivery>, Flow) {
         if !self.can_pause() {
-            return (self.deliver_to(state, id, msg), Flow::Done);
+            return (self.deliver_slot(state, id, serial, msg), Flow::Done);
         }
-        let Some(slot) = state.instances.get_mut(&id) else {
+        let Some(slot) = state.slot_mut(id, serial) else {
             return (None, Flow::Done);
         };
         let Some(mut instance) = slot.instance.take() else {
@@ -556,14 +608,14 @@ impl ScriptRuntime {
         };
         if delivery != Delivery::Delivered {
             // Nothing ran.
-            if let Some(slot) = state.instances.get_mut(&id) {
+            if let Some(slot) = state.slot_mut(id, serial) {
                 slot.instance = Some(instance);
             }
             return (Some(delivery), Flow::Done);
         }
         let flow = self.settle(
             state,
-            id,
+            (id, serial),
             path,
             instance,
             started.elapsed(),
@@ -601,7 +653,7 @@ impl ScriptRuntime {
         {
             return false;
         }
-        let Some((_, instance)) = state.parked.as_ref() else {
+        let Some((_, _, instance)) = state.parked.as_ref() else {
             return false;
         };
         let Some(top) = instance.paused_stack(&self.vm).into_iter().next() else {
@@ -673,15 +725,22 @@ impl ScriptRuntime {
         let waiting = state
             .instances
             .get(&p.id)
+            .and_then(|slots| slots.iter().find(|s| s.serial == p.serial))
             .is_some_and(|s| s.path == p.path && s.instance.is_none());
         if !waiting {
             self.abandon_pause(state, "its entity's script went away");
             return Flow::Done;
         }
-        let Some(PausedCall { id, path, elapsed }) = self.paused.take() else {
+        let Some(PausedCall {
+            id,
+            serial,
+            path,
+            elapsed,
+        }) = self.paused.take()
+        else {
             return Flow::Done;
         };
-        let Some((_, mut instance)) = state.parked.take() else {
+        let Some((_, _, mut instance)) = state.parked.take() else {
             // Unreachable by construction (both are set together); never
             // leave the VM suspended without its instance.
             self.vm.abandon_paused();
@@ -693,7 +752,7 @@ impl ScriptRuntime {
         state.current_entity = previous;
         self.settle(
             state,
-            id,
+            (id, serial),
             path,
             instance,
             elapsed + started.elapsed(),
@@ -709,7 +768,7 @@ impl ScriptRuntime {
     fn settle(
         &mut self,
         state: &mut GameState,
-        id: EntityId,
+        (id, serial): (EntityId, u64),
         path: String,
         instance: Instance<GameState>,
         elapsed: Duration,
@@ -719,8 +778,13 @@ impl ScriptRuntime {
         self.flush_prints(state, &path);
         match result {
             Ok(CallOutcome::Paused) => {
-                state.parked = Some((id, instance));
-                self.paused = Some(PausedCall { id, path, elapsed });
+                state.parked = Some((id, serial, instance));
+                self.paused = Some(PausedCall {
+                    id,
+                    serial,
+                    path,
+                    elapsed,
+                });
                 Flow::Paused
             }
             other => {
@@ -728,7 +792,7 @@ impl ScriptRuntime {
                 if let Err(e) = other {
                     self.report(state, id, &path, &e);
                 }
-                restore(state, id, &path, instance);
+                restore(state, id, serial, &path, instance);
                 Flow::Done
             }
         }
@@ -737,7 +801,7 @@ impl ScriptRuntime {
     /// The paused call: entity, script, reason and stack.
     pub fn pause_info(&self, state: &GameState) -> Option<DebugPause> {
         let p = self.paused.as_ref()?;
-        let (_, instance) = state.parked.as_ref()?;
+        let (_, _, instance) = state.parked.as_ref()?;
         let (reason, error) = match self.vm.pause_reason() {
             Some(PauseReason::Breakpoint) => ("breakpoint", None),
             Some(PauseReason::Step) => ("step", None),
@@ -815,20 +879,20 @@ impl ScriptRuntime {
         self.paused_instance(state)?;
         // The getters take the whole state; the paused instance is set
         // aside meanwhile and always put back.
-        let Some((id, instance)) = state.parked.take() else {
+        let Some((id, serial, instance)) = state.parked.take() else {
             return Err("no script is paused".to_string());
         };
         let registry = &self.registry;
         let result = instance.eval_watch_with(&self.vm, Some(frame), expr, &mut |v, name| {
             registry.read_property(state, v, name)
         });
-        state.parked = Some((id, instance));
+        state.parked = Some((id, serial, instance));
         result
     }
 
     fn paused_instance<'a>(&self, state: &'a GameState) -> Result<&'a Instance<GameState>, String> {
         match (&self.paused, &state.parked) {
-            (Some(_), Some((_, instance))) => Ok(instance),
+            (Some(_), Some((_, _, instance))) => Ok(instance),
             _ => Err("no script is paused".to_string()),
         }
     }
@@ -837,8 +901,14 @@ impl ScriptRuntime {
 /// Puts a finished or abandoned call's instance back into its entity's slot
 /// if the slot still waits for it (same script, no instance). Otherwise the
 /// instance is dropped: its entity went away or runs something else now.
-fn restore(state: &mut GameState, id: EntityId, path: &str, instance: Instance<GameState>) {
-    match state.instances.get_mut(&id) {
+fn restore(
+    state: &mut GameState,
+    id: EntityId,
+    serial: u64,
+    path: &str,
+    instance: Instance<GameState>,
+) {
+    match state.slot_mut(id, serial) {
         Some(slot) if slot.path == path && slot.instance.is_none() => {
             slot.instance = Some(instance);
         }

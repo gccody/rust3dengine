@@ -433,7 +433,8 @@ pub enum OutsideRefs {
 
 impl EntityRecord {
     /// Rewrites every entity reference the record holds: the parent link,
-    /// a joint target, entity-typed script fields, skin joints, animator
+    /// a joint target, entity-typed script fields and signal connection
+    /// targets (of every script), skin joints, animator
     /// nodes, UI widget references (slider fill/handle, toggle graphic,
     /// text-field text, scroll-view content, navigation targets), particle
     /// sub-emitter targets, the entity
@@ -456,13 +457,7 @@ impl EntityRecord {
             joint.target = f(joint.target).unwrap_or(EntityId::INVALID);
         }
         if let Some(script) = &mut self.script {
-            for v in script.fields.values_mut() {
-                if let FieldValue::Entity(e) = v
-                    && e.is_valid()
-                {
-                    *e = f(*e).unwrap_or(EntityId::INVALID);
-                }
-            }
+            script.remap_entities(f);
         }
         // Joint and node lists are positional (index = glTF joint/node), so
         // a dropped reference becomes invalid instead of being removed.

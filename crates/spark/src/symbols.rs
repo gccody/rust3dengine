@@ -197,8 +197,9 @@ pub fn index_symbols<C>(
         return SymbolIndex::default();
     }
     let (program, diags) = parser::parse(source);
-    let graph = modules::load(path, source, program, diags, resolver);
-    let mut index = check::index_symbols(&graph, registry);
+    let mut graph = modules::load(path, source, program, diags, resolver);
+    let interfaces = crate::interface::extract_all(&mut graph, registry, resolver);
+    let mut index = check::index_symbols(&graph, registry, interfaces);
     index
         .occurrences
         .sort_by_key(|o| (o.span.start, o.span.end));

@@ -2,7 +2,12 @@
 // (and your own scripts: target.send(2.0)) send damage as a number; a
 // negative number heals. At 0 health the entity is destroyed (or only
 // reported, when `destroy_at_zero` is off). Others can read the health:
-// e.get_float("health").
+// e.get_float("health"), or with `import "scripts/health.spk"` call it
+// directly: e.script(health).hurt(2.0).
+// Events: `damaged` (with the amount) and `died` fire for the inspector's
+// Events section (a score, a sound, a door opening when a boss dies...).
+signal damaged(amount: float)
+signal died()
 export var health: float = 3.0
 export var max_health: float = 3.0
 export var destroy_at_zero: bool = true
@@ -19,16 +24,25 @@ fn on_start() {
 }
 
 fn on_message(damage: float) {
+    hurt(damage)
+}
+
+// Takes `damage` (a negative number heals).
+pub fn hurt(damage: float) {
     if health <= 0.0 {
         return
     }
     health = math.clamp(health - damage, 0.0, max_health)
+    if damage > 0.0 {
+        damaged.emit(damage)
+    }
     if damage > 0.0 and has_mesh {
         // Glow red for a moment.
         flash = 0.15
         self.emissive = vec3(2.0, 0.2, 0.1)
     }
     if health <= 0.0 {
+        died.emit()
         print(self.name + " was destroyed")
         if destroy_at_zero {
             world.destroy(self)

@@ -2,11 +2,12 @@
 //!
 //! Scripts send values with `target.send(value)` and `broadcast(value)`;
 //! a script receives them by defining `fn on_message(msg: T)` (optionally
-//! `fn on_message(msg: T, from: entity)`) for one message type `T`, usually
-//! an enum declared in a module that sender and receiver both import. The
-//! compiler checks both ends against `T`; the engine checks the value's type
-//! once more at delivery, so a message only ever reaches a handler that
-//! accepts exactly its type.
+//! `fn on_message(msg: T, from: entity)`), one handler per message type
+//! `T`, usually enums declared in a module that sender and receiver both
+//! import. The compiler checks both ends against `T`; the engine checks the
+//! value's type once more at delivery, so a message only ever reaches a
+//! handler that accepts exactly its type. Every script of the receiving
+//! entity with such a handler gets it, in list order.
 //!
 //! Why a queue instead of direct calls: a script cannot re-enter the VM
 //! while it is running, and delivering at one well-defined point keeps the
@@ -109,30 +110,37 @@ pub(crate) fn warn_unset_target(state: &mut GameState, msg: &Message) {
     );
 }
 
-impl ScriptRuntime {
-    /// Moves the messages queued on the VM by the last script call into the
-    /// game's message queue.
-    pub(crate) fn collect_messages(&mut self, state: &mut GameState) {
-        let msgs = self.vm_mut().take_messages();
-        if msgs.is_empty() {
-            return;
-        }
-        state.message_stats.sent += msgs.len() as u64;
-        let room = MAX_QUEUED_MESSAGES.saturating_sub(state.messages.len());
-        let dropped = msgs.len().saturating_sub(room);
-        state.messages.extend(msgs.into_iter().take(room));
-        if dropped > 0 {
-            state.message_stats.dropped_budget += dropped as u64;
-            // Warn once per delivery phase.
-            if !std::mem::replace(&mut state.message_queue_overflowed, true) {
-                state.log.warn(
+/// Moves messages a script call queued on a VM into the game's message
+/// queue (bounded by [`MAX_QUEUED_MESSAGES`]).
+pub(crate) fn queue_messages(state: &mut GameState, msgs: Vec<Message>) {
+    if msgs.is_empty() {
+        return;
+    }
+
+    state.message_stats.sent += msgs.len() as u64;
+    let room = MAX_QUEUED_MESSAGES.saturating_sub(state.messages.len());
+    let dropped = msgs.len().saturating_sub(room);
+    state.messages.extend(msgs.into_iter().take(room));
+    if dropped > 0 {
+        state.message_stats.dropped_budget += dropped as u64;
+        // Warn once per delivery phase.
+        if !std::mem::replace(&mut state.message_queue_overflowed, true) {
+            state.log.warn(
                     "engine",
                     format!(
                         "message queue full: messages beyond {MAX_QUEUED_MESSAGES} waiting for delivery are dropped"
                     ),
                 );
-            }
         }
+    }
+}
+
+impl ScriptRuntime {
+    /// Moves the messages queued on the VM by the last script call into the
+    /// game's message queue.
+    pub(crate) fn collect_messages(&mut self, state: &mut GameState) {
+        let msgs = self.vm_mut().take_messages();
+        queue_messages(state, msgs);
     }
 
     /// Delivers the queued messages (see the module docs). Returns the
@@ -236,13 +244,27 @@ impl ScriptRuntime {
         }
         let reason = match outcome {
             Some(Delivery::TypeMismatch) => {
-                let accepted = state
+                let accepted: Vec<String> = state
                     .instances
                     .get(&id)
-                    .and_then(|s| s.instance.as_ref())
-                    .and_then(|i| i.message_type().map(ToString::to_string))
-                    .unwrap_or_default();
-                format!("its `{MESSAGE_HOOK}` accepts `{accepted}`")
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.instance.as_ref())
+                    .flat_map(|i| i.module().message_types().map(|t| format!("`{t}`")))
+                    .fold(Vec::new(), |mut v, t| {
+                        if !v.contains(&t) {
+                            v.push(t);
+                        }
+                        v
+                    });
+                if accepted.len() == 1 {
+                    format!("its `{MESSAGE_HOOK}` accepts {}", accepted[0])
+                } else {
+                    format!(
+                        "its `{MESSAGE_HOOK}` handlers accept {}",
+                        accepted.join(", ")
+                    )
+                }
             }
             Some(Delivery::NoHandler) => format!("its script defines no `{MESSAGE_HOOK}`"),
             _ => "it runs no script".to_string(),

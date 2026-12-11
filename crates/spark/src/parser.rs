@@ -9,7 +9,8 @@
 use crate::ast::{
     AssignOp, BinaryOp, Block, EnumDecl, Expr, ExprKind, FieldDecl, FnDecl, ForIter, FormatPart,
     GlobalDecl, Ident, ImportDecl, Item, MatchArm, MethodDecl, Param, Pattern, PatternKind,
-    Program, Stmt, StmtKind, StructDecl, TypeDecl, TypeExpr, TypeExprKind, UnaryOp, VariantDecl,
+    Program, SignalDecl, Stmt, StmtKind, StructDecl, TypeDecl, TypeExpr, TypeExprKind, UnaryOp,
+    VariantDecl,
 };
 use crate::diagnostic::Diagnostic;
 use crate::lexer::{Token, TokenKind, tokenize};
@@ -336,7 +337,7 @@ impl Parser<'_> {
                     | TokenKind::Struct
                     | TokenKind::Enum
                     | TokenKind::Import
-            );
+            ) || matches!(kind, TokenKind::Ident(w) if w == "pub" || w == "signal");
             if depth == 0 && self.pos > start && item_start {
                 let prev = self.toks.get(self.pos - 1).map(|t| &t.kind);
                 if matches!(
@@ -382,6 +383,7 @@ impl Parser<'_> {
         let mut items = Vec::new();
         let mut imports = Vec::new();
         let mut types = Vec::new();
+        let mut signals = Vec::new();
         loop {
             self.skip_terminators();
             match self.peek() {
@@ -390,6 +392,18 @@ impl Parser<'_> {
                     Ok(f) => items.push(Item::Fn(f)),
                     Err(Abort) => self.sync_item(),
                 },
+                TokenKind::Ident(w) if w == "pub" => match self.pub_item() {
+                    Ok(item) => items.push(item),
+                    Err(Abort) => self.sync_item(),
+                },
+                TokenKind::Ident(w)
+                    if w == "signal" && matches!(self.peek_nth(1), TokenKind::Ident(_)) =>
+                {
+                    match self.signal_decl() {
+                        Ok(sig) => signals.push(sig),
+                        Err(Abort) => self.sync_item(),
+                    }
+                }
                 TokenKind::Export | TokenKind::Var | TokenKind::Let | TokenKind::Const => {
                     match self.global_decl() {
                         Ok(g) => items.push(Item::Global(g)),
@@ -415,7 +429,7 @@ impl Parser<'_> {
                     );
                     let span = self.span();
                     self.push_diag(Diagnostic::error(msg, span).with_note(
-                        "other top-level items are `const`, `struct`, `enum` and `import`",
+                        "other top-level items are `const`, `struct`, `enum`, `import`, `signal` and `pub fn`",
                     ));
                     self.sync_item();
                 }
@@ -425,7 +439,64 @@ impl Parser<'_> {
             items,
             imports,
             types,
+            signals,
         }
+    }
+
+    /// `pub fn ...`, `pub var ...` or `pub let ...` (`pub` is contextual).
+    fn pub_item(&mut self) -> PResult<Item> {
+        let start = self.bump();
+        match self.peek() {
+            TokenKind::Fn => {
+                let mut f = self.fn_decl()?;
+                f.public = true;
+                f.span = start.to(f.span);
+                Ok(Item::Fn(f))
+            }
+            TokenKind::Var | TokenKind::Let => {
+                let mut g = self.global_decl()?;
+                g.public = true;
+                g.span = start.to(g.span);
+                Ok(Item::Global(g))
+            }
+            TokenKind::Export => {
+                let span = self.span();
+                self.push_diag(
+                    Diagnostic::error(
+                        "`pub export` is redundant: exported variables are public",
+                        span,
+                    )
+                    .with_note("help: write `export var`"),
+                );
+                Err(Abort)
+            }
+            other => {
+                let msg = format!(
+                    "expected `fn`, `var` or `let` after `pub`, found {}",
+                    other.describe()
+                );
+                let span = self.span();
+                self.push_diag(Diagnostic::error(msg, span).with_note(
+                    "`pub` makes a function or variable reachable through the script's handle (`e.script(name).member`)",
+                ));
+                Err(Abort)
+            }
+        }
+    }
+
+    /// `signal name(param: type, ...)` (`signal` is contextual).
+    fn signal_decl(&mut self) -> PResult<SignalDecl> {
+        let start = self.bump();
+        let name = self.expect_ident("signal name")?;
+        let params = if self.at(&TokenKind::LParen) {
+            self.bump();
+            self.param_list()?
+        } else {
+            Vec::new()
+        };
+        let span = start.to(self.prev_span());
+        self.expect_terminator()?;
+        Ok(SignalDecl { name, params, span })
     }
 
     fn import_decl(&mut self) -> PResult<ImportDecl> {
@@ -676,6 +747,27 @@ impl Parser<'_> {
         let start = self.expect(&TokenKind::Fn)?;
         let name = self.expect_ident("function name")?;
         self.expect(&TokenKind::LParen)?;
+        let params = self.param_list()?;
+        let ret = if self.eat(&TokenKind::Arrow) {
+            Some(self.type_expr()?)
+        } else {
+            None
+        };
+        self.skip_newlines();
+        let body = self.block()?;
+        let span = start.to(body.span);
+        Ok(FnDecl {
+            public: false,
+            name,
+            params,
+            ret,
+            body,
+            span,
+        })
+    }
+
+    /// Parameters after `(` up to and including `)`.
+    fn param_list(&mut self) -> PResult<Vec<Param>> {
         let mut params = Vec::new();
         loop {
             if self.eat(&TokenKind::RParen) {
@@ -698,21 +790,7 @@ impl Parser<'_> {
                 break;
             }
         }
-        let ret = if self.eat(&TokenKind::Arrow) {
-            Some(self.type_expr()?)
-        } else {
-            None
-        };
-        self.skip_newlines();
-        let body = self.block()?;
-        let span = start.to(body.span);
-        Ok(FnDecl {
-            name,
-            params,
-            ret,
-            body,
-            span,
-        })
+        Ok(params)
     }
 
     fn type_expr(&mut self) -> PResult<TypeExpr> {
@@ -786,6 +864,7 @@ impl Parser<'_> {
             self.expect_terminator()?;
             return Ok(GlobalDecl {
                 export: false,
+                public: false,
                 mutable: false,
                 constant: true,
                 name,
@@ -822,6 +901,7 @@ impl Parser<'_> {
         self.expect_terminator()?;
         Ok(GlobalDecl {
             export,
+            public: false,
             mutable,
             constant: false,
             name,

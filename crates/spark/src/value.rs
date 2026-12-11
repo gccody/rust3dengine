@@ -664,7 +664,7 @@ impl Value {
                     | (Value::Vec2(_), Type::Vec2)
                     | (Value::Vec3(_), Type::Vec3)
                     | (Value::Quat(_), Type::Quat)
-                    | (Value::Entity(_), Type::Entity)
+                    | (Value::Entity(_), Type::Entity | Type::Script(_))
                     | (Value::Str(_), Type::Str)
                     | (Value::Array(_), Type::Array(_))
                     | (Value::Map(_), Type::Map(..))
@@ -691,7 +691,7 @@ impl Value {
                                     | (ArrayKind::Vec2, Type::Vec2)
                                     | (ArrayKind::Vec3, Type::Vec3)
                                     | (ArrayKind::Quat, Type::Quat)
-                                    | (ArrayKind::Entity, Type::Entity)
+                                    | (ArrayKind::Entity, Type::Entity | Type::Script(_))
                             )
                     }
                 },

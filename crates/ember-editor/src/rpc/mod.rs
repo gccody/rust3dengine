@@ -2,6 +2,7 @@
 
 pub mod anim_graph;
 pub mod authoring;
+pub mod behaviours;
 pub mod data_safety;
 pub mod debug;
 pub mod gameplay;

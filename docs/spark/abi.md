@@ -321,10 +321,11 @@ fn message_hook(&self) -> Option<&str>;
   `MessageTarget::Entity(id)` or `MessageTarget::Broadcast`; `site` is the
   `send` call's `SendSite { path, line, col }`, `None` for broadcasts, so
   the host can report a message that reaches no one where it was sent).
-* A script may define the handler `fn on_message(msg: T)` or
-  `fn on_message(msg: T, from: entity)` for **one** type `T` (checked at
-  compile time; `Module::message_type()` reports it). Scripts share message
-  types by importing the module that declares them (usually an enum).
+* A script may define handlers `fn on_message(msg: T)` or
+  `fn on_message(msg: T, from: entity)`, one per message type `T`
+  (duplicates are compile errors). `Module::message_types()` lists them in
+  declaration order, `Module::message_type()` gives the first. Scripts
+  share message types by importing the module that declares them.
 * Without `enable_messages`, `send` and `broadcast` are compile errors and a
   function named `on_message` is an ordinary function. `send` on `entity`
   and the function name `broadcast` are reserved either way.
@@ -342,18 +343,75 @@ for msg in vm.take_messages() {           // in send order
 }
 ```
 
-`Instance::deliver_message` runs the handler only if the value has exactly
-the handler's type (`Int` is widened for a `float` handler) and hands the
+`Instance::deliver_message` runs the handler whose type is exactly the
+value's (else, for an `Int`, a `float` handler, which gets it widened) and hands the
 handler its own deep copy of the value, so the receivers of one broadcast
 never share arrays or maps with each other or with the queued message. It
 returns
-`Delivery::Delivered`, `Delivery::NoHandler` or `Delivery::TypeMismatch`.
+`Delivery::Delivered`, `Delivery::NoHandler` or `Delivery::TypeMismatch`
+(no handler takes the value). A host with several scripts per entity
+delivers to each of them and treats the message as delivered if any
+handler ran.
 The handler call is an ordinary top-level call with the usual budgets.
 `Vm::set_message_limit(n)` bounds the messages one top-level call may send
 (default `DEFAULT_MESSAGE_LIMIT` = 1024; exceeding it is a runtime error),
 and a VM holds at most `MAX_PENDING_MESSAGES` (65 536) undelivered messages,
 so a host that never drains them gets errors instead of unbounded memory
 use.
+
+### 3.7 Script handles and signals
+
+```rust
+fn enable_script_handles<F>(&mut self, f: F)
+where F: Fn(&mut C, &ScriptCall<'_>, &[Value]) -> Result<Value, String> + 'static;
+```
+
+A file that declares variables, signals or `pub fn`s is a *script*
+(language reference §5.9). Importing one gives the importer a script type
+(`Type::Script(ScriptType)`, nominal by the script's path) whose handles
+are, at run time, `Value::Entity` values. Every operation on a handle
+compiles to a host import that calls the function given to
+`enable_script_handles` with a [`ScriptCall`] and the arguments:
+
+| `call.op` | Source | `args` | Result |
+|---|---|---|---|
+| `ScriptOp::Valid` | `h.valid()` | `[entity]` | `Bool` |
+| `ScriptOp::Get(name)` | `h.name` | `[entity]` | the variable's value |
+| `ScriptOp::Set(name)` | `h.name = v` | `[entity, v]` | `Unit` |
+| `ScriptOp::Call(name)` | `h.name(args)` | `[entity, args...]` | the function's result |
+| `ScriptOp::Emit(signal)` | `signal.emit(args)` | `[self, args...]` | `Unit` |
+| `ScriptOp::Connect { signal, target, function }` | `h.signal.connect(f)` | `[source entity, target entity]` | `Unit` |
+| `ScriptOp::Disconnect { .. }` | `h.signal.disconnect(f)` | as `Connect` | `Unit` |
+
+`call.script` is the handle's script path (for `Emit`, `Connect` and
+`Disconnect` the path of the script declaring the signal; `Connect::target`
+is the path of the connected function's script), `call.params` the
+parameter types of the variable, function or signal and `call.ret` the
+result type. The result must have that type, as for any host function;
+an `Err(message)` becomes a runtime error with exactly that message.
+
+The host function must not re-enter the calling VM (it is borrowed for the
+call). A host implements `Get`/`Set`/`Call` by running the target instance
+on a *different* `Vm` (the Ember runtime keeps a small pool of them, one
+per nesting level) with `Instance::get_global`/`set_global`/`call`, and
+refuses calls into an instance that is already running. `Emit` should only
+queue: the host runs connected functions after the emitting top-level call
+returns.
+
+Without `enable_script_handles`, importing a script is a compile error
+("this host does not support script handles"). The JIT and ahead-of-time
+tiers need nothing extra: script imports are ordinary host imports, and a
+handle is an `entity` in registers.
+
+What a script exposes is available without compiling it fully:
+`spark::script_interface(source, path, &registry, &mut resolver)` returns a
+`ScriptInterface` (public variables with `writable`/`exported`, `pub fn`s
+with parameter names and types, signals) from its declarations alone, and a
+compiled module reports its own through `Module::interface()` and
+`Module::is_public_function(name)`. `spark::connectable(signal, bound,
+params)` is the rule editors use to offer compatible functions for a
+signal.
+
 
 ---
 

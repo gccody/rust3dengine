@@ -1035,16 +1035,112 @@ pub enum FieldValue {
     Entity(EntityId),
 }
 
-/// Attaches a Spark script (`.spk`) to an entity.
+/// Attaches Spark scripts (`.spk`) to an entity.
+///
+/// An entity runs an ordered list of scripts, like a Unity GameObject's
+/// MonoBehaviours or Godot's node scripts: each has its own exported
+/// fields, its own instance and its own signal connections, and every
+/// hook runs the scripts in list order. The first script lives in the
+/// top-level fields (`path`, `fields`, ...), further ones in [`Script::more`]:
+/// scenes written before an entity could run several scripts are this
+/// shape with an empty `more`, and save the same bytes as before (`more`
+/// and `connections` are left out when empty).
+///
+/// Code that works on every script goes through [`Script::slots`] /
+/// [`Script::slot_mut`]; [`Script::entries`] and [`Script::set_entries`]
+/// restructure the list (add, remove, reorder).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Script {
+    /// Project-relative path of the first script.
+    pub path: String,
+    /// Overrides for the first script's `export` fields.
+    pub fields: BTreeMap<String, FieldValue>,
+    /// The first script is disabled (not run).
+    pub disabled: bool,
+    /// The first script's signal connections, in call order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<SignalConnection>,
+    /// The scripts after the first, in run order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<ScriptEntry>,
+}
+
+/// One script of an entity's list (see [`Script`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScriptEntry {
     /// Project-relative script path.
     pub path: String,
     /// Overrides for the script's `export` fields.
     pub fields: BTreeMap<String, FieldValue>,
     /// Disabled scripts are not run.
     pub disabled: bool,
+    /// Signal connections made in the editor, in call order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<SignalConnection>,
+}
+
+impl ScriptEntry {
+    /// A script with no field overrides or connections.
+    pub fn new(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// A signal of a script connected to a function of a script on another
+/// (or the same) entity, made in the editor's Events section: when the
+/// script emits `signal`, `function` runs on `target` with the signal's
+/// values followed by `args` (or only `args`, if that is all the function
+/// takes). Like UnityEvents or Godot's saved connections.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SignalConnection {
+    /// The emitting script's signal.
+    pub signal: String,
+    /// The entity whose script function is called (remapped like every
+    /// entity reference when instancing prefabs or duplicating).
+    pub target: EntityId,
+    /// Path of the target's script that declares `function`; empty means
+    /// the first script of `target` that has a `pub fn` of that name.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub script: String,
+    /// The `pub fn` to call.
+    pub function: String,
+    /// Constant arguments passed after the signal's values.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<FieldValue>,
+}
+
+/// A borrowed view of one script of a [`Script`] list.
+#[derive(Clone, Copy, Debug)]
+pub struct ScriptSlot<'a> {
+    /// Position in the list (0 is the first script).
+    pub index: usize,
+    /// Project-relative script path.
+    pub path: &'a str,
+    /// Overrides for the script's `export` fields.
+    pub fields: &'a BTreeMap<String, FieldValue>,
+    /// The script is disabled.
+    pub disabled: bool,
+    /// Its signal connections.
+    pub connections: &'a [SignalConnection],
+}
+
+/// A mutable view of one script of a [`Script`] list.
+#[derive(Debug)]
+pub struct ScriptSlotMut<'a> {
+    /// Project-relative script path.
+    pub path: &'a mut String,
+    /// Overrides for the script's `export` fields.
+    pub fields: &'a mut BTreeMap<String, FieldValue>,
+    /// The script is disabled.
+    pub disabled: &'a mut bool,
+    /// Its signal connections.
+    pub connections: &'a mut Vec<SignalConnection>,
 }
 
 impl Script {
@@ -1053,6 +1149,130 @@ impl Script {
         Self {
             path: path.into(),
             ..Self::default()
+        }
+    }
+
+    /// An entity's script list from its entries (`None` when empty).
+    pub fn from_entries(entries: Vec<ScriptEntry>) -> Option<Self> {
+        let mut it = entries.into_iter();
+        let first = it.next()?;
+        Some(Self {
+            path: first.path,
+            fields: first.fields,
+            disabled: first.disabled,
+            connections: first.connections,
+            more: it.collect(),
+        })
+    }
+
+    /// The scripts as owned entries, in run order.
+    pub fn entries(&self) -> Vec<ScriptEntry> {
+        let mut out = Vec::with_capacity(1 + self.more.len());
+        out.push(ScriptEntry {
+            path: self.path.clone(),
+            fields: self.fields.clone(),
+            disabled: self.disabled,
+            connections: self.connections.clone(),
+        });
+        out.extend(self.more.iter().cloned());
+        out
+    }
+
+    /// Replaces the list (an empty list leaves one empty script, since a
+    /// `Script` component always has a first script; remove the component
+    /// instead).
+    pub fn set_entries(&mut self, entries: Vec<ScriptEntry>) {
+        *self = Self::from_entries(entries).unwrap_or_default();
+    }
+
+    /// Number of scripts in the list.
+    pub fn len(&self) -> usize {
+        1 + self.more.len()
+    }
+
+    /// Always `false`: a `Script` component has at least its first
+    /// script (whose path may still be empty).
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Every script in run order.
+    pub fn slots(&self) -> impl Iterator<Item = ScriptSlot<'_>> {
+        std::iter::once(ScriptSlot {
+            index: 0,
+            path: &self.path,
+            fields: &self.fields,
+            disabled: self.disabled,
+            connections: &self.connections,
+        })
+        .chain(self.more.iter().enumerate().map(|(i, e)| ScriptSlot {
+            index: i + 1,
+            path: &e.path,
+            fields: &e.fields,
+            disabled: e.disabled,
+            connections: &e.connections,
+        }))
+    }
+
+    /// The script at `index`.
+    pub fn slot(&self, index: usize) -> Option<ScriptSlot<'_>> {
+        self.slots().nth(index)
+    }
+
+    /// The script at `index`, mutably.
+    pub fn slot_mut(&mut self, index: usize) -> Option<ScriptSlotMut<'_>> {
+        if index == 0 {
+            return Some(ScriptSlotMut {
+                path: &mut self.path,
+                fields: &mut self.fields,
+                disabled: &mut self.disabled,
+                connections: &mut self.connections,
+            });
+        }
+        self.more.get_mut(index - 1).map(|e| ScriptSlotMut {
+            path: &mut e.path,
+            fields: &mut e.fields,
+            disabled: &mut e.disabled,
+            connections: &mut e.connections,
+        })
+    }
+
+    /// Index of the first script with this path.
+    pub fn index_of(&self, path: &str) -> Option<usize> {
+        self.slots().position(|s| s.path == path)
+    }
+
+    /// Appends a script to the list.
+    pub fn push(&mut self, entry: ScriptEntry) {
+        self.more.push(entry);
+    }
+
+    /// Rewrites every entity reference (entity-typed fields, connection
+    /// targets and entity arguments) of every script; `None` turns the
+    /// reference into [`EntityId::INVALID`]. Invalid ids are left alone.
+    pub fn remap_entities(&mut self, f: &mut dyn FnMut(EntityId) -> Option<EntityId>) {
+        let mut remap = |e: &mut EntityId| {
+            if e.is_valid() {
+                *e = f(*e).unwrap_or(EntityId::INVALID);
+            }
+        };
+        for i in 0..self.len() {
+            let Some(slot) = self.slot_mut(i) else {
+                continue;
+            };
+            for v in slot.fields.values_mut() {
+                if let FieldValue::Entity(e) = v {
+                    remap(e);
+                }
+            }
+            for c in slot.connections.iter_mut() {
+                remap(&mut c.target);
+                for a in &mut c.args {
+                    if let FieldValue::Entity(e) = a {
+                        remap(e);
+                    }
+                }
+            }
         }
     }
 }
@@ -1160,6 +1380,75 @@ impl Default for AudioListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_scripts_keep_their_old_format() {
+        let mut s = Script::new("scripts/a.spk");
+        s.fields.insert("speed".into(), FieldValue::Float(2.0));
+        let text = ron::to_string(&s).unwrap();
+        assert_eq!(
+            text,
+            r#"(path:"scripts/a.spk",fields:{"speed":Float(2.0)},disabled:false)"#
+        );
+        let old: Script = ron::from_str(r#"(path: "x.spk", fields: {})"#).unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old.path, "x.spk");
+    }
+
+    #[test]
+    fn script_lists_round_trip_and_restructure() {
+        let mut s = Script::new("a.spk");
+        s.connections.push(SignalConnection {
+            signal: "opened".into(),
+            target: EntityId(7),
+            script: "b.spk".into(),
+            function: "on_open".into(),
+            args: vec![FieldValue::Int(3), FieldValue::Entity(EntityId(9))],
+        });
+        s.push(ScriptEntry::new("b.spk"));
+        s.push(ScriptEntry::new("c.spk"));
+        let text = ron::to_string(&s).unwrap();
+        let back: Script = ron::from_str(&text).unwrap();
+        assert_eq!(back, s);
+        let paths: Vec<&str> = s.slots().map(|x| x.path).collect();
+        assert_eq!(paths, ["a.spk", "b.spk", "c.spk"]);
+        assert_eq!(s.index_of("c.spk"), Some(2));
+        *s.slot_mut(2).unwrap().disabled = true;
+        assert!(s.slot(2).unwrap().disabled);
+        // Reorder: c first; the first script's data moves with it.
+        let mut entries = s.entries();
+        entries.rotate_right(1);
+        s.set_entries(entries);
+        let paths: Vec<&str> = s.slots().map(|x| x.path).collect();
+        assert_eq!(paths, ["c.spk", "a.spk", "b.spk"]);
+        assert!(s.disabled);
+        assert_eq!(s.more[0].connections.len(), 1);
+        assert!(Script::from_entries(Vec::new()).is_none());
+    }
+
+    #[test]
+    fn script_entity_references_are_remapped_everywhere() {
+        let mut s = Script::new("a.spk");
+        s.fields.insert("t".into(), FieldValue::Entity(EntityId(1)));
+        let mut b = ScriptEntry::new("b.spk");
+        b.fields.insert("u".into(), FieldValue::Entity(EntityId(2)));
+        b.connections.push(SignalConnection {
+            signal: "s".into(),
+            target: EntityId(1),
+            function: "f".into(),
+            args: vec![FieldValue::Entity(EntityId(3))],
+            ..SignalConnection::default()
+        });
+        s.push(b);
+        s.remap_entities(&mut |e| (e != EntityId(3)).then_some(EntityId(e.0 + 10)));
+        assert_eq!(s.fields["t"], FieldValue::Entity(EntityId(11)));
+        assert_eq!(s.more[0].fields["u"], FieldValue::Entity(EntityId(12)));
+        assert_eq!(s.more[0].connections[0].target, EntityId(11));
+        assert_eq!(
+            s.more[0].connections[0].args[0],
+            FieldValue::Entity(EntityId::INVALID)
+        );
+    }
 
     fn slots(mr: &MeshRenderer) -> Vec<(Option<&str>, &str)> {
         mr.material_slots
