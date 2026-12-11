@@ -321,7 +321,9 @@ fn capital_letters_in_a_name_field_start_no_modal_transform() {
         );
     }
     let typed = h.ui.renaming.as_ref().map(|(_, t)| t.clone());
-    assert_eq!(typed.as_deref(), Some("FloorEWR"), "the letters were typed");
+    // The old name starts selected (typing replaces it, as in every
+    // editor's rename).
+    assert_eq!(typed.as_deref(), Some("EWR"), "the letters were typed");
     assert!(!h.core.is_editing());
     // Outside the field the same chord still rotates.
     h.key(egui::Key::Escape, Modifiers::NONE);

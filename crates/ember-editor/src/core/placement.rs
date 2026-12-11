@@ -47,6 +47,7 @@ const GROUP_KINDS: &[&str] = &[
     "inactive",
     "sibling_order",
     "persistent",
+    "editor_flags",
 ];
 
 /// Is `id` a plain group new pieces may go into: active (a piece put into

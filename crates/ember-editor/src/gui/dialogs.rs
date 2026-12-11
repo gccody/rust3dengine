@@ -936,7 +936,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                         u,
                         "Click selects",
                         Some(
-                            "Group first: a click on a part of a model, blockout or level folder selects the whole group; click again to drill down (Unity). Object: a click selects exactly the object under the cursor (Godot). Box selection selects whole groups in both.",
+                            "Group first: a click on a part of an imported model, prefab instance, blockout piece or Ctrl+G group selects the whole; click again for the part (Unity). Parts of plain parents and folders are picked directly. Object: a click selects exactly the object under the cursor (Godot). Locked objects (hierarchy lock icon) are never picked.",
                         ),
                         |u| {
                             let mut changed = false;

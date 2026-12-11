@@ -289,8 +289,9 @@ pub struct Prefs {
     /// of the point the camera looks at.
     pub orbit_selection: bool,
     /// A click in the scene view selects the object under the cursor
-    /// itself (Godot) instead of its group first (Unity; click again to
-    /// drill down).
+    /// itself (Godot) instead of the model, prefab instance or group it is
+    /// part of first (Unity; click again to drill down: see
+    /// `crate::core::viewport::pick_target`).
     pub direct_pick: bool,
     /// What a middle-button drag does in the scene view.
     pub middle_drag: super::view_tools::MiddleDrag,
@@ -319,6 +320,12 @@ pub struct Prefs {
     /// Dock layouts the user saved by name (View › Layout › Save Layout
     /// As…), as RON text (dock layouts hold infinite floats JSON cannot).
     pub layouts: BTreeMap<String, String>,
+    /// Inspector cards the user collapsed, by component kind (`rigid_body`):
+    /// a kind folded once stays folded on every object.
+    pub collapsed_components: std::collections::BTreeSet<String>,
+    /// The transform inspector's scale link: typing or dragging one scale
+    /// axis scales all three in proportion.
+    pub scale_linked: bool,
 }
 
 impl Default for Prefs {
@@ -347,6 +354,8 @@ impl Default for Prefs {
             place_facing_camera: false,
             handle_scale: 1.0,
             layouts: BTreeMap::new(),
+            collapsed_components: Default::default(),
+            scale_linked: false,
         }
     }
 }
@@ -374,6 +383,15 @@ impl Prefs {
         self.keymap.sanitize();
         self.external_editor.sanitize();
         super::layouts::sanitize_saved(&mut self.layouts);
+        // Component kind names: short identifiers, a bounded set.
+        self.collapsed_components.retain(|k| {
+            !k.is_empty()
+                && k.len() <= 64
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        while self.collapsed_components.len() > 256 {
+            self.collapsed_components.pop_last();
+        }
     }
 
     /// Records a project as most recently used.
@@ -735,8 +753,12 @@ pub struct HierarchyState {
     pub anchor: Option<EntityId>,
     /// Scroll the primary selection into view on the next frame.
     pub reveal: bool,
-    /// Collapsed entities (everything else is expanded).
+    /// Entities the user collapsed.
     pub collapsed: std::collections::HashSet<EntityId>,
+    /// Entities the user expanded that start collapsed (imported models,
+    /// prefab instances: see `hierarchy::starts_collapsed`); everything
+    /// else not in `collapsed` is expanded.
+    pub expanded: std::collections::HashSet<EntityId>,
     /// Entities being dragged.
     pub dragging: Option<Vec<EntityId>>,
     /// The rename (`UiState::renaming`) is typed in a small window over

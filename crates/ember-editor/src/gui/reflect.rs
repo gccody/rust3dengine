@@ -688,9 +688,38 @@ pub fn edit_object(ui: &mut Ui, path: &str, v: &mut Value, ctx: &mut FieldCtx<'_
     let Value::Object(map) = v else {
         return edit_value(ui, path, "value", v, ctx);
     };
+    let primary = field_hints::primary_fields(path);
+    let advanced = field_hints::advanced_fields(path);
     let mut changed = false;
+    if primary.is_empty() && advanced.is_empty() {
+        for (k, val) in map.iter_mut() {
+            changed |= edit_value(ui, path, k, val, ctx);
+        }
+        return changed;
+    }
+    // The common fields first, the rest alphabetically, the fine-tuning
+    // under a collapsed heading.
+    for k in primary {
+        if let Some(val) = map.get_mut(*k) {
+            changed |= edit_value(ui, path, k, val, ctx);
+        }
+    }
     for (k, val) in map.iter_mut() {
-        changed |= edit_value(ui, path, k, val, ctx);
+        if !primary.contains(&k.as_str()) && !advanced.contains(&k.as_str()) {
+            changed |= edit_value(ui, path, k, val, ctx);
+        }
+    }
+    if advanced.iter().any(|k| map.contains_key(*k)) {
+        egui::CollapsingHeader::new(RichText::new("Advanced").color(PALETTE.text_dim))
+            .id_salt((path, "advanced"))
+            .default_open(false)
+            .show(ui, |ui| {
+                for k in advanced {
+                    if let Some(val) = map.get_mut(*k) {
+                        changed |= edit_value(ui, path, k, val, ctx);
+                    }
+                }
+            });
     }
     changed
 }

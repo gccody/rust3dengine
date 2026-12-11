@@ -23,6 +23,21 @@ pub fn unique_instance_name(world: &World, base: &str) -> String {
     }
 }
 
+/// Position of every entity in the fully expanded hierarchy (depth first,
+/// in sibling order).
+pub fn display_order(world: &World) -> std::collections::HashMap<EntityId, usize> {
+    let mut out = std::collections::HashMap::new();
+    let mut stack: Vec<EntityId> = world.roots_ordered();
+    stack.reverse();
+    while let Some(e) = stack.pop() {
+        out.insert(e, out.len());
+        let mut kids = world.children_ordered(e);
+        kids.reverse();
+        stack.extend(kids);
+    }
+    out
+}
+
 /// The centre of the entities' current world positions.
 pub fn selection_center(world: &World, ids: &[EntityId]) -> Option<Vec3> {
     if ids.is_empty() {
@@ -38,8 +53,9 @@ pub fn selection_center(world: &World, ids: &[EntityId]) -> Option<Vec3> {
 impl EditorCore {
     /// Groups the subtrees rooted at `ids` under a new entity called `name`,
     /// placed at the centre of their current world positions and under the
-    /// first entity's parent. Entities keep their world transforms. Returns
-    /// the group (one undo step).
+    /// first entity's parent, picked as one object in the scene view
+    /// ([`ember_runtime::core::EditorFlags::select_as_group`]). Entities
+    /// keep their world transforms. Returns the group (one undo step).
     pub fn group_entities(&mut self, ids: &[EntityId], name: &str) -> EditorResult<EntityId> {
         let world = self.active_world();
         let mut all = std::collections::BTreeSet::new();
@@ -96,6 +112,16 @@ impl EditorCore {
             let g = w.spawn_named(name);
             w.insert(g, Transform::from_translation(offset))
                 .map_err(|e| invalid(e.to_string()))?;
+            // A group is picked as one object in the scene view (click
+            // again for a part), like a group in a 3D package.
+            w.insert(
+                g,
+                ember_runtime::core::EditorFlags {
+                    select_as_group: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| invalid(e.to_string()))?;
             if let Some(p) = parent {
                 w.set_parent(g, Some(p))
                     .map_err(|e| invalid(e.to_string()))?;

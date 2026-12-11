@@ -254,13 +254,24 @@ pub(crate) struct ModelImportPlan {
 impl ModelImportPlan {
     /// Instantiates the model into `w` with its import settings: the root at `transform`
     /// (its own placement when `None`) turned and scaled by the settings, extracted
-    /// materials on its primitives and the generated colliders. Returns the root.
+    /// materials on its primitives and the generated colliders, the root marked
+    /// as a selection root (see `crate::core::viewport::is_selection_root`). Returns
+    /// the root.
     pub(crate) fn instantiate(
         &self,
         w: &mut ember_runtime::core::World,
         transform: Option<Transform>,
     ) -> EntityId {
         let root = instantiate_model(w, &self.layout, &self.path, &self.name);
+        // A click on a part in the scene view selects the whole model first
+        // (and its insides start collapsed in the hierarchy).
+        let _ = w.insert(
+            root,
+            ember_runtime::core::EditorFlags {
+                select_as_group: true,
+                ..Default::default()
+            },
+        );
         if self.settings.changes_transform() || transform.is_some() {
             let base = transform
                 .or_else(|| w.get::<Transform>(root).map(|t| *t))

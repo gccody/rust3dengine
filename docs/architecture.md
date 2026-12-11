@@ -922,8 +922,12 @@ focus is cut off; the orbit distance sizes the view. What the
 scene view and automation share lives in `ember_editor::core::viewport`:
 axis views, saved views and the grid height (per project in
 `.ember/viewport.ron`, written atomically), what a click or a box selects
-(`pick_target`: the top group first, then one level down per click; a box
-takes a group only when all its parts are inside), grid-snapped
+(`pick_target`: the outermost *selection root* first (prefab instance,
+imported model, animated character, blockout piece or a group marked
+"select as group", see `is_selection_root`), then the next one down per
+click; plain parents and hierarchy folders are never picked for their
+parts, and pick-locked entities not at all; a box takes a group only when
+all its parts are inside), grid-snapped
 placement points and prefab placement resting on a surface, selection
 bounds and measurements; the `camera.*`, `viewport.grid`, `selection.box`
 and `level.place*`/`bounds`/`measure` RPC methods call these functions.

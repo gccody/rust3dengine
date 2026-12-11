@@ -663,7 +663,7 @@ mod tests {
     fn presets_are_known_create_presets() {
         let all: Vec<&str> = commands::PRESETS
             .iter()
-            .flat_map(|(_, items)| items.iter().map(|(n, _)| *n))
+            .flat_map(|(_, _, items)| items.iter().map(|(n, _)| *n))
             .collect();
         for (name, _, size) in PIECES {
             assert!(all.contains(name), "{name} is not a Create preset");

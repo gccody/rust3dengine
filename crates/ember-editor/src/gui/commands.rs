@@ -74,6 +74,15 @@ pub enum Command {
     Frame,
     /// Group the selection under a new empty entity.
     Group,
+    /// Create an empty hierarchy folder.
+    NewFolder,
+    /// Move the selection into a new hierarchy folder.
+    MoveToNewFolder,
+    /// Lock the selection against viewport picking, or unlock it.
+    ToggleLock,
+    /// Mark the selection as selection roots (a click on a part selects
+    /// the whole), or clear the mark.
+    ToggleSelectAsGroup,
     /// Align selection X to the primary.
     AlignX,
     /// Align selection Y to the primary.
@@ -243,6 +252,10 @@ impl Command {
         Command::ToggleVisibility,
         Command::Frame,
         Command::Group,
+        Command::NewFolder,
+        Command::MoveToNewFolder,
+        Command::ToggleLock,
+        Command::ToggleSelectAsGroup,
         Command::AlignX,
         Command::AlignY,
         Command::AlignZ,
@@ -373,6 +386,10 @@ impl Command {
             Command::ToggleVisibility => "Hide / Show Selection",
             Command::Frame => "Frame Selection",
             Command::Group => "Group Selection",
+            Command::NewFolder => "New Folder",
+            Command::MoveToNewFolder => "Move to New Folder",
+            Command::ToggleLock => "Lock / Unlock Picking",
+            Command::ToggleSelectAsGroup => "Select as Group",
             Command::AlignX => "Align X to Active",
             Command::AlignY => "Align Y to Active",
             Command::AlignZ => "Align Z to Active",
@@ -468,7 +485,11 @@ impl Command {
             Command::Rename => icons::PENCIL_SIMPLE,
             Command::ToggleVisibility => icons::EYE_SLASH,
             Command::Frame => icons::FRAME_CORNERS,
-            Command::Group => icons::FOLDER_SIMPLE,
+            Command::Group => icons::STACK,
+            Command::NewFolder => icons::FOLDER_PLUS,
+            Command::MoveToNewFolder => icons::FOLDER_SIMPLE,
+            Command::ToggleLock => icons::LOCK,
+            Command::ToggleSelectAsGroup => icons::SELECTION_ALL,
             Command::AlignX | Command::AlignY | Command::AlignZ => icons::ARROWS_LEFT_RIGHT,
             Command::DistributeX | Command::DistributeY | Command::DistributeZ => icons::DOTS_THREE,
             Command::DropToFloor => icons::DOWNLOAD_SIMPLE,
@@ -662,6 +683,10 @@ impl Command {
             | Command::ToggleVisibility
             | Command::Frame
             | Command::Group
+            | Command::NewFolder
+            | Command::MoveToNewFolder
+            | Command::ToggleLock
+            | Command::ToggleSelectAsGroup
             | Command::AlignX
             | Command::AlignY
             | Command::AlignZ
@@ -723,6 +748,10 @@ impl Command {
                 | Command::DuplicateArray
                 | Command::Delete
                 | Command::Group
+                | Command::NewFolder
+                | Command::MoveToNewFolder
+                | Command::ToggleLock
+                | Command::ToggleSelectAsGroup
                 | Command::AlignX
                 | Command::AlignY
                 | Command::AlignZ
@@ -770,6 +799,9 @@ impl Command {
             | Command::Delete
             | Command::Frame => has_sel,
             Command::Group
+            | Command::MoveToNewFolder
+            | Command::ToggleLock
+            | Command::ToggleSelectAsGroup
             | Command::DropToFloor
             | Command::DuplicateArray
             | Command::SnapToGrid
@@ -787,7 +819,7 @@ impl Command {
             Command::ToggleVisibility => !playing && has_sel,
             Command::Pause | Command::Step => playing,
             Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
-            Command::NewScene | Command::ReloadFromDisk => !playing,
+            Command::NewScene | Command::ReloadFromDisk | Command::NewFolder => !playing,
             Command::Import | Command::NewMaterial => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
             Command::Stop => playing,
@@ -900,6 +932,10 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::ToggleVisibility => toggle_visibility(core, ui),
         Command::Frame => ui.actions.push(Action::FrameSelection),
         Command::Group => group_selection(core, ui),
+        Command::NewFolder => new_folder(core, ui, false),
+        Command::MoveToNewFolder => new_folder(core, ui, true),
+        Command::ToggleLock => toggle_flag(core, ui, Flag::Locked),
+        Command::ToggleSelectAsGroup => toggle_flag(core, ui, Flag::SelectAsGroup),
         Command::AlignX => align_selection(core, ui, Arrange::Align(0)),
         Command::AlignY => align_selection(core, ui, Arrange::Align(1)),
         Command::AlignZ => align_selection(core, ui, Arrange::Align(2)),
@@ -1637,6 +1673,92 @@ pub fn group_selection(core: &mut EditorCore, ui: &mut UiState) {
     }
 }
 
+/// Creates a hierarchy folder (New Folder) or moves the selection into a
+/// new one (Move to New Folder). The folder goes where the selection is
+/// when that is a folder or the scene root, else at the root; it is
+/// selected and renamed at once.
+pub fn new_folder(core: &mut EditorCore, ui: &mut UiState, with_selection: bool) {
+    let world = core.active_world();
+    let roots = if with_selection {
+        core.selection.roots(world)
+    } else {
+        Vec::new()
+    };
+    let parent = if with_selection {
+        let mut parents: Vec<Option<EntityId>> = roots.iter().map(|&r| world.parent(r)).collect();
+        parents.dedup();
+        match parents.as_slice() {
+            [p] if world.may_hold_folder(*p) => *p,
+            _ => None,
+        }
+    } else {
+        // Inside the selected folder, else at the root.
+        core.selection.primary().filter(|&p| world.is_folder(p))
+    };
+    let r = core.create_scene_folder("", parent, &roots);
+    if let Some(f) = ui.report(r, |_| String::new()) {
+        core.selection.set(Some(f));
+        super::hierarchy::reveal(core.active_world(), ui, f);
+        super::hierarchy::start_rename(core, ui, f);
+    }
+}
+
+/// An editor flag the hierarchy toggles per object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flag {
+    /// Not pickable in the scene view (see [`ember_runtime::core::EditorFlags::locked`]).
+    Locked,
+    /// Picked as a whole (see [`ember_runtime::core::EditorFlags::select_as_group`]).
+    SelectAsGroup,
+}
+
+impl Flag {
+    /// Is the flag set on `id`?
+    pub fn get(self, world: &ember_runtime::core::World, id: EntityId) -> bool {
+        let f = world.editor_flags(id);
+        match self {
+            Flag::Locked => f.locked,
+            Flag::SelectAsGroup => f.select_as_group,
+        }
+    }
+}
+
+/// Sets `flag` on `ids` (`on`), as one undo step named after the change.
+pub fn set_flag(core: &mut EditorCore, ui: &mut UiState, ids: &[EntityId], flag: Flag, on: bool) {
+    let label = match (flag, on) {
+        (Flag::Locked, true) => "Lock Picking",
+        (Flag::Locked, false) => "Unlock Picking",
+        (Flag::SelectAsGroup, true) => "Select as Group",
+        (Flag::SelectAsGroup, false) => "Select Parts Directly",
+    };
+    let r = core.set_editor_flags(ids, label, |f| match flag {
+        Flag::Locked => f.locked = on,
+        Flag::SelectAsGroup => f.select_as_group = on,
+    });
+    let n = ids.len();
+    ui.report(r, |_| match (flag, on) {
+        (Flag::Locked, true) => format!(
+            "Locked {n} object(s): the scene view no longer picks them (unlock with the lock icon in the Hierarchy)"
+        ),
+        (Flag::Locked, false) => format!("Unlocked {n} object(s)"),
+        (Flag::SelectAsGroup, true) => {
+            "A click in the scene view now selects the whole group; click again for a part".into()
+        }
+        (Flag::SelectAsGroup, false) => "A click in the scene view now selects the parts".into(),
+    });
+}
+
+/// Toggles `flag` on the selection: set on all when the primary entity
+/// has it off, cleared otherwise.
+pub fn toggle_flag(core: &mut EditorCore, ui: &mut UiState, flag: Flag) {
+    let Some(primary) = core.selection.primary() else {
+        return;
+    };
+    let on = !flag.get(core.active_world(), primary);
+    let ids = core.selection.ids().to_vec();
+    set_flag(core, ui, &ids, flag, on);
+}
+
 /// Hides the selection's meshes when the primary entity's mesh is shown,
 /// shows them otherwise (the Hide / Show Selection command, H).
 pub fn toggle_visibility(core: &mut EditorCore, ui: &mut UiState) {
@@ -1777,15 +1899,18 @@ pub fn free_spot(core: &EditorCore, p: Vec3) -> Vec3 {
     p
 }
 
-/// The group of [`PRESETS`] shown as a submenu of the create menus (ready-made particle
-/// effects).
+/// The group of [`PRESETS`] with the ready-made particle effects.
 pub const EFFECTS_GROUP: &str = "Effects";
 
-/// Preset entities offered by the create menus: (label, icon).
-pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
-    ("", &[("Empty", icons::CROSSHAIR)]),
+/// Preset entities offered by the create menus: (group, icon of the
+/// group's submenu, [(label, icon)]). The unnamed first group is shown
+/// flat at the top; the others are submenus, so the menu fits a
+/// 768-pixel-high screen however many presets there are.
+pub const PRESETS: &[(&str, &str, &[(&str, &str)])] = &[
+    ("", "", &[("Empty", icons::CROSSHAIR)]),
     (
-        "3D Object",
+        "3D Objects",
+        icons::CUBE,
         &[
             ("Cube", icons::CUBE),
             ("Sphere", icons::SPHERE),
@@ -1796,17 +1921,8 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
-        "Physics",
-        &[
-            ("Physics Cube", icons::CUBE),
-            ("Physics Sphere", icons::SPHERE),
-            ("Player Character", icons::PERSON_SIMPLE_RUN),
-            ("Static Floor", icons::SQUARE),
-            ("Trigger Zone", icons::SELECTION),
-        ],
-    ),
-    (
-        "Level blockout",
+        "Blockout",
+        icons::HOUSE,
         &[
             ("Wall", icons::SQUARE),
             ("Wall with Door", icons::HOUSE),
@@ -1818,31 +1934,62 @@ pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
-        "Light",
+        "Physics",
+        icons::ATOM,
+        &[
+            ("Physics Cube", icons::CUBE),
+            ("Physics Sphere", icons::SPHERE),
+            ("Player Character", icons::PERSON_SIMPLE_RUN),
+            ("Static Floor", icons::SQUARE),
+        ],
+    ),
+    (
+        "Lights",
+        icons::LIGHTBULB,
         &[
             ("Directional Light", icons::SUN),
             ("Point Light", icons::LIGHTBULB),
             ("Spot Light", icons::FLASHLIGHT),
+            ("Area Light", icons::SQUARE),
         ],
     ),
     (
         // Ready-made particle effects; the labels are `EffectPreset::label`s.
         EFFECTS_GROUP,
+        icons::FIRE,
         &[
             ("Sparkles", icons::SPARKLE),
             ("Sparkle Burst", icons::SNOWFLAKE),
             ("Fire", icons::FIRE),
             ("Smoke", icons::CLOUD),
             ("Dust", icons::WIND),
+            ("Decal", icons::PAINT_BRUSH),
         ],
     ),
     (
-        "Other",
+        "Volumes",
+        icons::BOUNDING_BOX,
         &[
-            ("Camera", icons::VIDEO_CAMERA),
-            ("Audio Source", icons::SPEAKER_HIGH),
-            ("Decal", icons::PAINT_BRUSH),
+            ("Trigger Zone", icons::SELECTION),
+            ("Post-process Volume", icons::FILM_STRIP),
+            ("Reflection Probe", icons::PLANET),
+            ("Irradiance Volume", icons::CUBE_TRANSPARENT),
         ],
+    ),
+    (
+        "Navigation",
+        icons::MOUNTAINS,
+        &[("NavMesh Surface", icons::MOUNTAINS)],
+    ),
+    (
+        "Audio",
+        icons::SPEAKER_HIGH,
+        &[("Audio Source", icons::SPEAKER_HIGH)],
+    ),
+    (
+        "Camera",
+        icons::VIDEO_CAMERA,
+        &[("Camera", icons::VIDEO_CAMERA)],
     ),
 ];
 
@@ -1852,7 +1999,11 @@ pub fn create_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, parent: 
 }
 
 /// The "create entity" menu body creating at `at` (the scene view's
-/// right-clicked spot) instead of the spawn point.
+/// right-clicked spot) instead of the spawn point: Empty and Folder, then
+/// one submenu per kind of object (the Game UI submenu after Effects).
+/// Without a `parent` and with one object selected, "Empty Child" adds an
+/// empty under it (the hierarchy's "Create child" menu offers every
+/// preset as a child).
 pub fn create_menu_at(
     m: &mut Ui,
     core: &mut EditorCore,
@@ -1860,7 +2011,7 @@ pub fn create_menu_at(
     parent: Option<EntityId>,
     at: Option<Placement>,
 ) {
-    for (group, items) in PRESETS {
+    for (group, icon, items) in PRESETS {
         if group.is_empty() {
             for (name, icon) in *items {
                 if m.button(format!("{icon}  {name}")).clicked() {
@@ -1868,49 +2019,75 @@ pub fn create_menu_at(
                     m.close();
                 }
             }
+            // Folders and child empties right after Empty, before the kinds.
+            create_menu_organise(m, core, ui, parent, at);
             m.separator();
             continue;
         }
-        if *group == EFFECTS_GROUP {
-            // A submenu, like Game UI: the flat menu must fit a 768-pixel-high screen.
-            continue;
-        }
-        m.label(
-            egui::RichText::new(*group)
-                .small()
-                .color(super::theme::PALETTE.text_faint),
-        );
-        for (name, icon) in *items {
-            if m.button(format!("{icon}  {name}")).clicked() {
-                create_preset_at(core, ui, name, parent, at);
-                m.close();
-            }
-        }
-    }
-    m.separator();
-    if let Some((_, effects)) = PRESETS.iter().find(|(g, _)| *g == EFFECTS_GROUP) {
-        m.menu_button(format!("{}  {EFFECTS_GROUP}", icons::FIRE), |m| {
-            for (name, icon) in *effects {
+        m.menu_button(format!("{icon}  {group}"), |m| {
+            for (name, icon) in *items {
                 if m.button(format!("{icon}  {name}")).clicked() {
                     create_preset_at(core, ui, name, parent, at);
                     m.close();
                 }
             }
         });
-    }
-    m.menu_button(format!("{}  Game UI", icons::SQUARES_FOUR), |m| {
-        for preset in crate::core::UiPreset::ALL {
-            if m.button(preset.label()).clicked() {
-                let parent = parent.or_else(|| core.selection.primary());
-                let r = core.create_ui(preset, parent);
-                if let Some(id) = ui.report(r, |_| format!("Created {}", preset.label())) {
-                    core.selection.set(Some(id));
-                    super::hierarchy::reveal(core.active_world(), ui, id);
+        if *group == EFFECTS_GROUP {
+            m.menu_button(format!("{}  Game UI", icons::SQUARES_FOUR), |m| {
+                for preset in crate::core::UiPreset::ALL {
+                    if m.button(preset.label()).clicked() {
+                        let parent = parent.or_else(|| core.selection.primary());
+                        let r = core.create_ui(preset, parent);
+                        if let Some(id) = ui.report(r, |_| format!("Created {}", preset.label())) {
+                            core.selection.set(Some(id));
+                            super::hierarchy::reveal(core.active_world(), ui, id);
+                        }
+                        m.close();
+                    }
                 }
-                m.close();
-            }
+            });
         }
-    });
+    }
+}
+
+/// The Folder and Empty Child entries of the create menus.
+fn create_menu_organise(
+    m: &mut Ui,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    parent: Option<EntityId>,
+    at: Option<Placement>,
+) {
+    let world = core.active_world();
+    // Folders hold placed objects without moving them, so they go at the
+    // root or in other folders only.
+    if world.may_hold_folder(parent)
+        && !core.is_playing()
+        && m.button(format!("{}  Folder", icons::FOLDER_PLUS))
+            .clicked()
+    {
+        let parent = parent.or_else(|| core.selection.primary().filter(|&p| world.is_folder(p)));
+        let r = core.create_scene_folder("", parent, &[]);
+        if let Some(f) = ui.report(r, |_| String::new()) {
+            core.selection.set(Some(f));
+            super::hierarchy::reveal(core.active_world(), ui, f);
+            super::hierarchy::start_rename(core, ui, f);
+        }
+        m.close();
+    }
+    if parent.is_none()
+        && core.selection.len() == 1
+        && let Some(sel) = core.selection.primary()
+        && m.button(format!("{}  Empty Child", icons::CROSSHAIR))
+            .on_hover_text(format!(
+                "An empty object under {}",
+                super::inspector::entity_label(core.active_world(), sel)
+            ))
+            .clicked()
+    {
+        create_preset_at(core, ui, "Empty", Some(sel), at);
+        m.close();
+    }
 }
 
 fn primitive_of(preset: &str) -> Option<Primitive> {
@@ -2022,8 +2199,13 @@ pub fn create_preset_nested(
         ground + Vec3::new(0.0, 6.0, 0.0)
     } else if matches!(preset, "Point Light") {
         ground + up * 2.0
-    } else if matches!(preset, "Spot Light") {
+    } else if matches!(preset, "Spot Light" | "Area Light") {
         ground + up * 3.0
+    } else if matches!(preset, "Post-process Volume" | "Reflection Probe") {
+        // The 10 m box stands on the surface.
+        ground + up * 5.0
+    } else if preset == "Irradiance Volume" {
+        ground + up * 2.0
     } else {
         ground + up * lift
     };
@@ -2052,7 +2234,7 @@ pub fn create_preset_nested(
             t = Transform::from_translation(pos)
                 .looking_at(ground + Vec3::new(-0.4, 0.0, -0.6), Vec3::Y);
         }
-        if preset == "Spot Light" || preset == "Decal" {
+        if matches!(preset, "Spot Light" | "Decal" | "Area Light") {
             // Shining back onto the spot it was placed at (straight down on
             // a floor); spot lights and decals project along their -Z.
             t.rotation = Quat::from_rotation_arc(Vec3::NEG_Z, -up);
@@ -2146,6 +2328,30 @@ pub fn create_preset_nested(
                 // Centred on the surface it was placed on, so the box reaches both
                 // sides of it.
                 let _ = w.insert(id, ember_runtime::core::Decal::default());
+            }
+            "Area Light" => {
+                let _ = w.insert(id, ember_runtime::core::lighting::AreaLight::default());
+            }
+            "Post-process Volume" => {
+                let _ = w.insert(
+                    id,
+                    ember_runtime::core::render_features::PostProcessVolume::default(),
+                );
+            }
+            "Reflection Probe" => {
+                let _ = w.insert(
+                    id,
+                    ember_runtime::core::render_features::ReflectionProbe::default(),
+                );
+            }
+            "Irradiance Volume" => {
+                let _ = w.insert(
+                    id,
+                    ember_runtime::core::lighting::IrradianceVolume::default(),
+                );
+            }
+            "NavMesh Surface" => {
+                let _ = w.insert(id, ember_runtime::core::NavMeshSurface::default());
             }
             _ => {}
         }
@@ -3308,8 +3514,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut core = EditorCore::open(dir.path(), true).unwrap();
         let mut ui = UiState::default();
-        let (_, effects) = PRESETS.iter().find(|(g, _)| *g == EFFECTS_GROUP).unwrap();
-        let labels: Vec<&str> = effects.iter().map(|(n, _)| *n).collect();
+        let (_, _, effects) = PRESETS
+            .iter()
+            .find(|(g, _, _)| *g == EFFECTS_GROUP)
+            .unwrap();
+        // The particle effects, then the decal.
+        let labels: Vec<&str> = effects
+            .iter()
+            .map(|(n, _)| *n)
+            .filter(|n| *n != "Decal")
+            .collect();
         let expected: Vec<&str> = ember_runtime::core::EffectPreset::ALL
             .iter()
             .map(|e| e.label())
@@ -3339,7 +3553,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut core = EditorCore::open(dir.path(), true).unwrap();
         let mut ui = UiState::default();
-        for (_, items) in PRESETS {
+        for (_, _, items) in PRESETS {
             for (name, _) in *items {
                 let before = core.world.len();
                 create_preset(&mut core, &mut ui, name, None);
@@ -3357,6 +3571,25 @@ mod tests {
                 assert!(t.is_finite());
             }
         }
+        // The lighting, volume and navigation entries make their component.
+        for (name, kind) in [
+            ("Area Light", "area_light"),
+            ("Post-process Volume", "post_process_volume"),
+            ("Reflection Probe", "reflection_probe"),
+            ("Irradiance Volume", "irradiance_volume"),
+            ("NavMesh Surface", "nav_mesh_surface"),
+        ] {
+            let id = create_preset_at(&mut core, &mut ui, name, None, None).unwrap();
+            let kinds = core.world.component_kinds(id).unwrap();
+            assert!(kinds.iter().any(|k| k.name() == kind), "{name}");
+        }
+        // Every group but Empty is a submenu, each short.
+        assert!(
+            PRESETS
+                .iter()
+                .skip(1)
+                .all(|(g, icon, items)| { !g.is_empty() && !icon.is_empty() && items.len() <= 8 })
+        );
         // A decal projects down onto the ground it was placed on.
         create_preset(&mut core, &mut ui, "Decal", None);
         let id = core.selection.primary().unwrap();

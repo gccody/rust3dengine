@@ -502,7 +502,9 @@ pub struct CardResponse {
     pub changed: bool,
 }
 
-/// Draws a component card. `body` returns whether it changed anything.
+/// Draws a component card, open while `open` (a click on the title
+/// toggles it). `body` returns whether it changed anything.
+#[allow(clippy::too_many_arguments)]
 pub fn component_card(
     ui: &mut Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
@@ -510,6 +512,7 @@ pub fn component_card(
     title: &str,
     removable: bool,
     can_paste: bool,
+    open: &mut bool,
     body: impl FnOnce(&mut Ui) -> bool,
 ) -> CardResponse {
     let mut out = CardResponse {
@@ -521,7 +524,10 @@ pub fn component_card(
     };
     let id = ui.make_persistent_id(id);
     let mut state =
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, *open);
+    if state.is_open() != *open {
+        state.set_open(*open);
+    }
     let header_frame = egui::Frame::new()
         .fill(PALETTE.bg_raised)
         .corner_radius(CornerRadius::same(4))
@@ -529,8 +535,7 @@ pub fn component_card(
     header_frame.show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.set_min_height(24.0);
-            let open = state.is_open();
-            let caret = if open {
+            let caret = if state.is_open() {
                 super::icons::CARET_DOWN
             } else {
                 super::icons::CARET_RIGHT
@@ -544,6 +549,7 @@ pub fn component_card(
             );
             if title_resp.clicked() {
                 state.toggle(ui);
+                *open = state.is_open();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button(

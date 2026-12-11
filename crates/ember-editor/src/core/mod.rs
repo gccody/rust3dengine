@@ -33,9 +33,10 @@ mod input_actions;
 mod script_attach;
 mod sound_log;
 pub use sound_log::{PlayingSound, SOUND_LOG_SOURCE};
+pub mod folders;
 mod level;
 mod log_groups;
-mod organize;
+pub(crate) mod organize;
 pub mod placement;
 pub mod playtest;
 pub mod trigger_check;
@@ -600,6 +601,12 @@ impl EditorCore {
             if let Some((_, e)) = failed.into_iter().next() {
                 result = Err(invalid(e));
             }
+            // Hierarchy folders never move what they hold.
+            match folders::settle(world) {
+                Ok(true) => after = Snapshot::capture(world, settings),
+                Ok(false) => {}
+                Err(e) => result = Err(invalid(e)),
+            }
         }
         if recording && result.is_ok() {
             // Linked prefab instances the edit touched record their new
@@ -643,6 +650,13 @@ impl EditorCore {
             for (id, e) in &failed {
                 blockout::restore_piece(&mut self.world, *id, &before);
                 self.log.warn("editor", e.clone());
+            }
+            match folders::settle(&mut self.world) {
+                Ok(true) => after = Snapshot::capture(&self.world, &self.settings),
+                Ok(false) => {}
+                Err(e) => {
+                    self.log.warn("editor", e);
+                }
             }
             if rebuilt > 0 || !failed.is_empty() {
                 after = Snapshot::capture(&self.world, &self.settings);

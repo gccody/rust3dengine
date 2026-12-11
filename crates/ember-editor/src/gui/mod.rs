@@ -224,7 +224,8 @@ struct App {
 }
 
 /// What a click in the scene view on the object `id` selects. By default
-/// the group root first, then the part (the rule box selection uses too,
+/// the model, prefab instance or group it is part of first, then the part
+/// (the rule box selection uses too,
 /// see [`crate::core::viewport::pick_target`]); with the "click selects
 /// objects directly" preference (`direct`, as in Godot) the object itself.
 pub fn click_target(
@@ -242,9 +243,10 @@ pub fn click_target(
 
 /// Selects what a viewport click hit and reveals it in the hierarchy: the
 /// part of [`Action::Pick`] after the GPU ray test (`hit`, the nearest
-/// object under the cursor). The group root is preferred over one of its
-/// parts unless the root is already selected ([`click_target`]); with no
-/// object hit, `fallback` (a game-UI element) is selected; `add` toggles.
+/// object under the cursor). The model or group root is preferred over one
+/// of its parts unless the root is already selected ([`click_target`]),
+/// and the status bar says how to reach the part; with no object hit,
+/// `fallback` (a game-UI element) is selected; `add` toggles.
 pub(crate) fn apply_pick(
     core: &mut EditorCore,
     ui: &mut UiState,
@@ -252,6 +254,7 @@ pub(crate) fn apply_pick(
     add: bool,
     fallback: Option<EntityId>,
 ) {
+    let part = hit;
     let hit = hit
         .map(|id| {
             click_target(
@@ -262,6 +265,17 @@ pub(crate) fn apply_pick(
             )
         })
         .or(fallback);
+    if let (Some(part), Some(picked)) = (part, hit)
+        && part != picked
+        && !add
+    {
+        let world = core.active_world();
+        ui.status(format!(
+            "Selected {} — click again to select {}",
+            inspector::entity_label(world, picked),
+            inspector::entity_label(world, part)
+        ));
+    }
     if hit.is_some() {
         ui.entity_clicked();
     }
@@ -563,6 +577,7 @@ fn pick_hit(gpu: &mut Gpu, core: &EditorCore, origin: Vec3, dir: Vec3) -> Option
             world
                 .get::<ember_runtime::core::MeshRenderer>(id)
                 .is_some_and(|m| m.visible)
+                && !world.is_pick_locked(id)
         })
         .collect();
     ids.sort_unstable();

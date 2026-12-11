@@ -357,8 +357,17 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 Command::SelectAll,
                 Command::Deselect,
                 Command::Rename,
-                Command::Group,
                 Command::Frame,
+            ] {
+                commands::menu_item(m, c, core, ui);
+            }
+            m.separator();
+            for c in [
+                Command::Group,
+                Command::NewFolder,
+                Command::MoveToNewFolder,
+                Command::ToggleLock,
+                Command::ToggleSelectAsGroup,
             ] {
                 commands::menu_item(m, c, core, ui);
             }

@@ -6,7 +6,14 @@
 //! conventions of mainstream editors: click / Ctrl-click / Shift-click
 //! selection, F2 to rename, arrow keys to navigate, drag to reparent or
 //! reorder (the top and bottom quarter of a row insert before / after it,
-//! the middle drops inside it), and a context menu with every operation.
+//! the middle drops inside it; near the top or bottom edge the list
+//! scrolls), and a context menu with every operation.
+//!
+//! Large scenes stay readable: hierarchy folders (editor-only organisation,
+//! see `crate::core::folders`) group objects without moving them, the
+//! insides of imported models and prefab instances start collapsed (they
+//! are picked as one object too, see `crate::core::viewport::pick_target`),
+//! and a lock per row keeps scenery from being picked in the scene view.
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui};
 use ember_runtime::core::{
@@ -24,6 +31,12 @@ use crate::core::EditorCore;
 
 const ROW_H: f32 = 22.0;
 const INDENT: f32 = 14.0;
+/// Hierarchy folders' icon colour.
+const FOLDER_COLOR: Color32 = Color32::from_rgb(0xd9, 0xb8, 0x6c);
+/// Within this distance of the list's top or bottom edge a drag scrolls.
+const AUTOSCROLL_ZONE: f32 = 28.0;
+/// Fastest drag scrolling, in points per frame.
+const AUTOSCROLL_SPEED: f32 = 14.0;
 
 /// One visible row.
 #[derive(Clone, Debug)]
@@ -135,6 +148,46 @@ fn matches(world: &World, id: EntityId, filter: &str) -> bool {
     false
 }
 
+/// Does `id` start collapsed? Selection roots (imported models, prefab
+/// instances, animated characters, groups picked as one object): their
+/// parts are details until the user opens them.
+pub fn starts_collapsed(world: &World, id: EntityId) -> bool {
+    crate::core::viewport::is_selection_root(world, id)
+}
+
+/// Is `id`'s row open (its children shown)?
+pub fn is_open(world: &World, ui: &UiState, id: EntityId) -> bool {
+    if ui.hierarchy.collapsed.contains(&id) {
+        false
+    } else if ui.hierarchy.expanded.contains(&id) {
+        true
+    } else {
+        !starts_collapsed(world, id)
+    }
+}
+
+/// Selects all of `text` in the text field `id`.
+fn select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
+    use egui::text::{CCursor, CCursorRange};
+    let mut st = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    st.cursor.set_char_range(Some(CCursorRange::two(
+        CCursor::new(0),
+        CCursor::new(text.chars().count()),
+    )));
+    egui::TextEdit::store_state(ctx, id, st);
+}
+
+/// Opens or closes `id`'s row.
+pub fn set_open(ui: &mut UiState, id: EntityId, open: bool) {
+    if open {
+        ui.hierarchy.collapsed.remove(&id);
+        ui.hierarchy.expanded.insert(id);
+    } else {
+        ui.hierarchy.collapsed.insert(id);
+        ui.hierarchy.expanded.remove(&id);
+    }
+}
+
 fn flatten(world: &World, ui: &UiState) -> Vec<Row> {
     let filter = ui.hierarchy.filter.trim();
     let mut rows = Vec::new();
@@ -166,7 +219,7 @@ fn flatten(world: &World, ui: &UiState) -> Vec<Row> {
     }
     fn walk(world: &World, ui: &UiState, id: EntityId, depth: usize, out: &mut Vec<Row>) {
         let kids = world.children_ordered(id);
-        let expanded = !ui.hierarchy.collapsed.contains(&id);
+        let expanded = !kids.is_empty() && is_open(world, ui, id);
         out.push(Row {
             id,
             depth,
@@ -190,7 +243,9 @@ fn flatten(world: &World, ui: &UiState) -> Vec<Row> {
 pub fn reveal(world: &World, ui: &mut UiState, id: EntityId) {
     let mut p = world.parent(id);
     while let Some(pid) = p {
-        ui.hierarchy.collapsed.remove(&pid);
+        if !is_open(world, ui, pid) {
+            set_open(ui, pid, true);
+        }
         p = world.parent(pid);
     }
     ui.hierarchy.reveal = true;
@@ -379,7 +434,21 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .auto_shrink([false, false])
         .id_salt("hierarchy_scroll");
     let total = rows.len();
+    let drag_active = dragging.is_some() || ui.dragging_asset.is_some();
     scroll.show_rows(u, ROW_H, total.max(1), |u, range| {
+        // A drag near the top or bottom edge scrolls the list, so far
+        // rows can be reached without dropping first.
+        if drag_active && let Some(p) = u.ctx().pointer_latest_pos() {
+            let view = u.clip_rect();
+            let speed = autoscroll_speed(p.y, view.top(), view.bottom());
+            if speed != 0.0 && (view.left()..=view.right()).contains(&p.x) {
+                u.scroll_with_delta_animation(
+                    egui::vec2(0.0, speed),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
+            u.ctx().request_repaint();
+        }
         if let Some(rid) = reveal_id
             && let Some(i) = rows.iter().position(|r| r.id == rid)
             && !range.contains(&i)
@@ -478,6 +547,24 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
 }
 
+/// How far a drag at height `y` scrolls a list showing `top..bottom` this
+/// frame: towards the start (positive) within [`AUTOSCROLL_ZONE`] of the
+/// top edge or just above it, towards the end (negative) near the bottom,
+/// faster the closer to (or past) the edge; else 0.
+pub fn autoscroll_speed(y: f32, top: f32, bottom: f32) -> f32 {
+    if bottom - top < AUTOSCROLL_ZONE * 3.0 {
+        return 0.0;
+    }
+    let reach = AUTOSCROLL_ZONE * 2.0;
+    if y < top + AUTOSCROLL_ZONE && y > top - reach {
+        AUTOSCROLL_SPEED * ((top + AUTOSCROLL_ZONE - y) / AUTOSCROLL_ZONE).clamp(0.2, 1.0)
+    } else if y > bottom - AUTOSCROLL_ZONE && y < bottom + reach {
+        -AUTOSCROLL_SPEED * ((y - (bottom - AUTOSCROLL_ZONE)) / AUTOSCROLL_ZONE).clamp(0.2, 1.0)
+    } else {
+        0.0
+    }
+}
+
 struct RowResult {
     drop: Option<Drop>,
 }
@@ -560,11 +647,7 @@ fn draw_row(
                 targets.extend(world.descendants(id));
             }
             for t in targets {
-                if collapse {
-                    ui.hierarchy.collapsed.insert(t);
-                } else {
-                    ui.hierarchy.collapsed.remove(&t);
-                }
+                set_open(ui, t, !collapse);
             }
         }
     }
@@ -579,6 +662,14 @@ fn draw_row(
         }
         Some(m) if m.is_root => (icons::PACKAGE, PALETTE.prefab),
         Some(_) => (entity_icon(world, id), PALETTE.prefab),
+        None if world.is_folder(id) => (
+            if row.expanded && row.has_children {
+                icons::FOLDER_OPEN
+            } else {
+                icons::FOLDER
+            },
+            FOLDER_COLOR,
+        ),
         None => (entity_icon(world, id), icon_color(world, id)),
     };
     if !world.is_active(id) {
@@ -626,7 +717,9 @@ fn draw_row(
                     .desired_width(edit_rect.width()),
             );
             if !te.has_focus() && !te.lost_focus() {
+                // The whole old name is selected: typing replaces it.
                 te.request_focus();
+                select_all(u.ctx(), te.id, text);
             }
             if te.lost_focus() {
                 if u.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -707,6 +800,53 @@ fn draw_row(
                 vec![id]
             };
             commands::set_visible(core, ui, &targets, !vis);
+        }
+    }
+
+    // Pick lock: shown on hover, when locked, or dimmed when an ancestor
+    // is locked (the row cannot be picked either).
+    let own_lock = core.active_world().editor_flags(id).locked;
+    let inherited_lock = !own_lock && core.active_world().is_pick_locked(id);
+    if !core.is_playing() && (hovered || selected || own_lock || inherited_lock) {
+        let lock_rect = Rect::from_center_size(
+            Pos2::new(rect.max.x - 34.0, rect.center().y),
+            egui::vec2(20.0, ROW_H),
+        );
+        let tip = if own_lock {
+            "Locked: the scene view does not pick it. Click to unlock"
+        } else if inherited_lock {
+            "A parent is locked: the scene view does not pick it"
+        } else {
+            "Lock: the scene view stops picking it (scenery you build around)"
+        };
+        let l_resp = u
+            .interact(lock_rect, u.scope_id().with(("lock", id.0)), Sense::click())
+            .on_hover_text(tip);
+        painter.text(
+            lock_rect.center(),
+            Align2::CENTER_CENTER,
+            if own_lock || inherited_lock {
+                icons::LOCK
+            } else {
+                icons::LOCK_OPEN
+            },
+            FontId::proportional(13.0),
+            if l_resp.hovered() {
+                PALETTE.text
+            } else if own_lock {
+                PALETTE.text_dim
+            } else {
+                PALETTE.text_faint.gamma_multiply(0.7)
+            },
+        );
+        if l_resp.clicked() {
+            eye_clicked = true;
+            let targets = if selected {
+                core.selection.ids().to_vec()
+            } else {
+                vec![id]
+            };
+            commands::set_flag(core, ui, &targets, commands::Flag::Locked, !own_lock);
         }
     }
 
@@ -847,23 +987,9 @@ pub fn drag_payload(core: &EditorCore, id: EntityId) -> Vec<EntityId> {
     }
     let world = core.active_world();
     let mut ids = core.selection.roots(world);
-    let order = display_order(world);
+    let order = crate::core::organize::display_order(world);
     ids.sort_by_key(|e| order.get(e).copied().unwrap_or(usize::MAX));
     ids
-}
-
-/// Position of every entity in the (fully expanded) hierarchy.
-fn display_order(world: &World) -> std::collections::HashMap<EntityId, usize> {
-    let mut out = std::collections::HashMap::new();
-    let mut stack: Vec<EntityId> = world.roots_ordered();
-    stack.reverse();
-    while let Some(e) = stack.pop() {
-        out.insert(e, out.len());
-        let mut kids = world.children_ordered(e);
-        kids.reverse();
-        stack.extend(kids);
-    }
-    out
 }
 
 /// Can `dragged` be dropped onto (next to or into) `target`? Not onto one
@@ -915,7 +1041,7 @@ pub fn apply_drop(core: &mut EditorCore, ui: &mut UiState, ids: &[EntityId], tar
     }
     let (parent, index) = drop_plan(core.active_world(), ids, target);
     if let Some(p) = parent {
-        ui.hierarchy.collapsed.remove(&p);
+        set_open(ui, p, true);
     }
     let r = core.move_entities(ids, parent, index);
     ui.report(r, |_| match ids.len() {
@@ -924,14 +1050,21 @@ pub fn apply_drop(core: &mut EditorCore, ui: &mut UiState, ids: &[EntityId], tar
     });
 }
 
-/// The entity context menu (also used by the viewport).
+/// The entity context menu (also used by the viewport). Its entries keep
+/// one order for every object, disabled rather than hidden when they do
+/// not apply, so they stay where the hand expects them: rename and frame;
+/// clipboard and delete; hierarchy; picking; scripts and prefabs; then the
+/// entries for this kind of object (a prefab instance's Prefab menu).
 pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: EntityId) {
     let many = core.selection.len() > 1;
     let sel_roots = core.selection.roots(core.active_world());
     let ctx = m.ctx().clone();
-    if !many
-        && m.add(Command::Rename.button(&ctx, format!("{}  Rename", icons::PENCIL_SIMPLE)))
-            .clicked()
+    let playing = core.is_playing();
+    if m.add_enabled(
+        !many,
+        Command::Rename.button(&ctx, format!("{}  Rename", icons::PENCIL_SIMPLE)),
+    )
+    .clicked()
     {
         start_rename(core, ui, id);
         m.close();
@@ -961,13 +1094,100 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
         commands::duplicate_selection(core, ui);
         m.close();
     }
+    let label = if many {
+        format!("{}  Delete {} entities", icons::TRASH, sel_roots.len())
+    } else {
+        format!("{}  Delete", icons::TRASH)
+    };
+    if m.add(Command::Delete.button(&ctx, RichText::new(label).color(PALETTE.error)))
+        .clicked()
+    {
+        commands::delete_selection(core, ui);
+        m.close();
+    }
     m.separator();
     m.menu_button(format!("{}  Create child", icons::PLUS), |m| {
         create_menu(m, core, ui, Some(id));
     });
-    if !many
-        && m.button(format!("{}  Attach new script…", icons::FILE_CODE))
-            .clicked()
+    if m.add_enabled(
+        !playing,
+        Command::Group.button(&ctx, format!("{}  Group", icons::STACK)),
+    )
+    .on_hover_text("Put the selection under a new object, picked as one in the scene view")
+    .clicked()
+    {
+        commands::group_selection(core, ui);
+        m.close();
+    }
+    if m.add_enabled(
+        !playing,
+        Command::MoveToNewFolder.button(
+            &ctx,
+            format!("{}  Move to new folder", icons::FOLDER_SIMPLE),
+        ),
+    )
+    .on_hover_text("Organise the selection in a hierarchy folder; nothing moves in the scene")
+    .clicked()
+    {
+        commands::new_folder(core, ui, true);
+        m.close();
+    }
+    let has_parent = sel_roots
+        .iter()
+        .any(|&r| core.active_world().parent(r).is_some());
+    if m.add_enabled(
+        has_parent && !playing,
+        egui::Button::new(format!("{}  Unparent", icons::ARROW_SQUARE_OUT)),
+    )
+    .clicked()
+    {
+        let r = core.move_entities(&sel_roots, None, None);
+        ui.report(r, |_| String::new());
+        m.close();
+    }
+    m.separator();
+    {
+        let world = core.active_world();
+        let mut locked = world.editor_flags(id).locked;
+        let flagged = world.editor_flags(id).select_as_group;
+        let mut group = crate::core::viewport::is_selection_root(world, id);
+        // Models, prefab instances, characters and blockout pieces are
+        // picked whole by their kind, not by the flag.
+        let by_kind = group && !flagged;
+        let folder = world.is_folder(id);
+        if m.add_enabled(!playing, egui::Checkbox::new(&mut locked, "Lock picking"))
+            .on_hover_text("The scene view does not pick it (or anything inside it)")
+            .changed()
+        {
+            let ids = core.selection.ids().to_vec();
+            commands::set_flag(core, ui, &ids, commands::Flag::Locked, locked);
+            m.close();
+        }
+        if m.add_enabled(
+            !playing && !folder && !by_kind,
+            egui::Checkbox::new(&mut group, "Select as group"),
+        )
+        .on_hover_text(
+            "A click on a part in the scene view selects this object first; click again for the part",
+        )
+        .on_disabled_hover_text(if folder {
+            "Folders are never picked: their contents are"
+        } else {
+            "Models, prefab instances, characters and blockout pieces are always picked whole first (File › Preferences › Click selects: Object picks parts at once)"
+        })
+        .changed()
+        {
+            let ids = core.selection.ids().to_vec();
+            commands::set_flag(core, ui, &ids, commands::Flag::SelectAsGroup, group);
+            m.close();
+        }
+    }
+    m.separator();
+    if m.add_enabled(
+        !many,
+        egui::Button::new(format!("{}  Attach new script…", icons::FILE_CODE)),
+    )
+    .clicked()
     {
         ui.dialog = Some(Dialog::NewScript {
             name: commands::script_name_for(&core.active_world().name(id)),
@@ -976,12 +1196,17 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
         });
         m.close();
     }
-    if core.active_world().parent(id).is_some()
-        && m.button(format!("{}  Unparent", icons::ARROW_SQUARE_OUT))
-            .clicked()
+    if m.add_enabled(
+        !many,
+        egui::Button::new(format!("{}  Save as prefab…", icons::PACKAGE)),
+    )
+    .clicked()
     {
-        let r = core.move_entities(&sel_roots, None, None);
-        ui.report(r, |_| String::new());
+        let name = core.active_world().name(id);
+        ui.dialog = Some(Dialog::CreatePrefab(
+            id,
+            format!("prefabs/{}.prefab.ron", commands::file_stem(&name)),
+        ));
         m.close();
     }
     if let Some(info) = core.prefab_info(id).filter(|_| !many && !core.is_playing()) {
@@ -1058,33 +1283,6 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
             },
         );
     }
-    if !many
-        && m.button(format!("{}  Save as prefab…", icons::PACKAGE))
-            .clicked()
-    {
-        let name = core.active_world().name(id);
-        ui.dialog = Some(Dialog::CreatePrefab(
-            id,
-            format!("prefabs/{}.prefab.ron", commands::file_stem(&name)),
-        ));
-        m.close();
-    }
-    m.separator();
-    let label = if many {
-        format!(
-            "{}  Delete {} entities        Del",
-            icons::TRASH,
-            sel_roots.len()
-        )
-    } else {
-        format!("{}  Delete        Del", icons::TRASH)
-    };
-    if m.button(RichText::new(label).color(PALETTE.error))
-        .clicked()
-    {
-        commands::delete_selection(core, ui);
-        m.close();
-    }
 }
 
 fn keyboard(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rows: &[Row]) {
@@ -1132,14 +1330,14 @@ fn keyboard(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rows: &[Row]) {
         let row = &rows[i];
         if left {
             if row.has_children && row.expanded {
-                ui.hierarchy.collapsed.insert(row.id);
+                set_open(ui, row.id, false);
             } else if let Some(p) = core.active_world().parent(row.id) {
                 core.selection.set(Some(p));
                 ui.hierarchy.reveal = true;
             }
         }
         if right && row.has_children && !row.expanded {
-            ui.hierarchy.collapsed.remove(&row.id);
+            set_open(ui, row.id, true);
         }
     }
 }

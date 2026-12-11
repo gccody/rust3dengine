@@ -346,9 +346,10 @@ Alt+Shift+J/H/K; Alt+G back to perspective),
 views are saved per project in `.ember/viewport.ron`), `camera.frame` is F.
 `viewport.grid` sets the grid height, which is also where new objects land
 when nothing is under the cursor. `selection.box` selects through the editor
-camera exactly like dragging a box (groups are selected whole only when all
-of their parts are inside; a selected group drills one level down, like
-clicking does). `level.placement_point` and `level.place_prefab` are
+camera exactly like dragging a box (models, prefab instances and other
+selection roots are selected whole only when all of their parts are inside;
+a selected one drills down to the next, like clicking does; locked entities
+are skipped). `level.placement_point` and `level.place_prefab` are
 the placement palette: the surface under a ray, rounded to the grid within
 the surface. `level.bounds` and `level.measure` answer what the dimension
 labels and the ruler (M) show.
@@ -427,6 +428,8 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `entity.cut` | `ids: [int]` | Cut entity subtrees: like entity.copy followed by deleting them (one undo step), but the text also remembers the entities' ids, so the first entity.paste of it into the same scene moves them back with their ids and every reference to them stays valid. Returns {text}. |
 | `entity.find` | `name?: string, tag?: string` | Ids of entities by exact name or tag. |
 | `entity.group` | `ids: [int], name?: string ("Group")` | Group entities (descendants of other listed entities stay with their parent) under a new entity placed at the centre of their current world positions, under the first entity's parent; world transforms are kept; one undo step; selects the group. Returns {id}. |
+| `entity.create_folder` | `name?: string ("Folder", numbered), parent?: int (a folder; scene root when omitted), ids?: [int]` | Create a hierarchy folder: an organisational entity with no position or components (it always stays at the origin) that groups objects in the Hierarchy without moving them. `ids` are moved in keeping their world placement. Folders go at the scene root or in other folders. One undo step; selects the folder. Returns {id}. |
+| `entity.set_flags` | `ids: [int], locked?: bool, select_as_group?: bool` | Set editor flags as one undo step: `locked` keeps the scene view from picking the entities and everything under them (hierarchy lock icon); `select_as_group` makes a click on a part in the scene view select the entity first (imported models and Ctrl+G groups have it). Omitted flags are unchanged. Returns {flags: [{id, folder, locked, select_as_group}]}. |
 | `component.list` | — | All component kinds with their default values. |
 | `component.get` | `id: int, component: string` | Read one component. |
 | `component.set` | `id: int, component: string, value: object` | Replace a component (missing fields use defaults). |

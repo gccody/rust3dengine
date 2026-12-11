@@ -4,7 +4,8 @@
 //! which used to hide the inspector: every exact position or stair count
 //! meant restoring the layout and maximizing again. While the view is
 //! maximized this small panel floats in its top-left corner with the
-//! selection's transform and, for a blockout piece, its parameters. Edits
+//! selection's transform and, for a blockout piece or one of its generated
+//! parts, the piece's parameters (first: they are what a piece is). Edits
 //! are one undo step per gesture, like in the inspector.
 
 use egui::{Rect, RichText};
@@ -23,8 +24,20 @@ pub const WIDTH: f32 = 260.0;
 pub struct MiniFields {
     /// Local transform.
     pub transform: Transform,
-    /// Blockout parameters, when it is a piece.
-    pub blockout: Option<Blockout>,
+    /// Blockout parameters of the piece it is or is a part of, with the
+    /// piece.
+    pub blockout: Option<(EntityId, Blockout)>,
+}
+
+/// The blockout piece `id` is, or whose generated part it is.
+pub fn piece_of(core: &EditorCore, id: EntityId) -> Option<(EntityId, Blockout)> {
+    let world = &core.world;
+    let piece = if world.has::<Blockout>(id) {
+        id
+    } else {
+        super::inspector::blockout_owner(world, id)?
+    };
+    world.get::<Blockout>(piece).map(|b| (piece, *b))
 }
 
 /// Is the panel shown (maximized view, editing, something selected)?
@@ -60,11 +73,11 @@ pub fn write(
     if t.translation.is_finite() && t.rotation.is_finite() && t.scale.is_finite() {
         let _ = core.world.insert(id, t);
     }
-    if let Some(b) = after.blockout
+    if let Some((piece, b)) = after.blockout
         && after.blockout != before.blockout
-        && core.world.insert(id, b).is_ok()
+        && core.world.insert(piece, b).is_ok()
     {
-        for e in core.regenerate_blockouts(&[id]) {
+        for e in core.regenerate_blockouts(&[piece]) {
             ui.error(e);
         }
     }
@@ -95,10 +108,14 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: 
             .get::<Transform>(id)
             .map(|t| *t)
             .unwrap_or_default(),
-        blockout: core.world.get::<Blockout>(id).map(|b| *b),
+        blockout: piece_of(core, id),
     };
     let mut after = before;
     let name = core.world.name(id);
+    let piece_name = before
+        .blockout
+        .filter(|(p, _)| *p != id)
+        .map(|(p, _)| core.world.name(p));
     let max_h = (rect.height() - 16.0).max(80.0);
     let area_id = egui::Id::unique("mini_inspector");
     // The first frame only measures the panel (drawn invisibly): draw
@@ -122,6 +139,16 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: 
                     egui::ScrollArea::vertical()
                         .max_height(max_h - 40.0)
                         .show(a, |a| {
+                            if let Some((_, b)) = &mut after.blockout {
+                                let what = blockout_ui::summary(&b.shape);
+                                let line = match &piece_name {
+                                    Some(p) => format!("{what} · part of {p}"),
+                                    None => what,
+                                };
+                                a.label(RichText::new(line).small().color(PALETTE.text_dim));
+                                blockout_ui::edit(a, id, b);
+                                a.separator();
+                            }
                             let t = &mut after.transform;
                             widgets::vec3_row(a, "Position", &mut t.translation, 0.02);
                             let mut euler = t.euler_degrees();
@@ -130,15 +157,6 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: 
                                 t.set_euler_degrees(euler);
                             }
                             widgets::vec3_row(a, "Scale", &mut t.scale, 0.01);
-                            if let Some(b) = &mut after.blockout {
-                                a.separator();
-                                a.label(
-                                    RichText::new(blockout_ui::summary(&b.shape))
-                                        .small()
-                                        .color(PALETTE.text_dim),
-                                );
-                                blockout_ui::edit(a, id, b);
-                            }
                         });
                 });
                 a.label(
@@ -173,16 +191,19 @@ mod tests {
         let undo = core.history.undo_len();
         let before = MiniFields {
             transform: *core.world.get::<Transform>(id).unwrap(),
-            blockout: core.world.get::<Blockout>(id).map(|b| *b),
+            blockout: piece_of(&core, id),
         };
         let mut after = before;
         after.transform.translation = Vec3::new(1.0, 0.0, 0.0);
         write(&mut core, &mut ui, id, before, after);
         let mut later = after;
         later.transform.translation.x = 2.0;
-        if let Some(Blockout {
-            shape: BlockoutShape::Stairs { steps, .. },
-        }) = &mut later.blockout
+        if let Some((
+            _,
+            Blockout {
+                shape: BlockoutShape::Stairs { steps, .. },
+            },
+        )) = &mut later.blockout
         {
             *steps = 3;
         }
@@ -194,5 +215,11 @@ mod tests {
         assert_eq!(core.world.global_transform(id).translation().x, 2.0);
         core.undo().unwrap();
         assert_eq!(core.world.global_transform(id).translation().x, 0.0);
+        // A generated part shows (and edits) its piece's parameters.
+        let part = crate::core::blockout::parts(&core.world, id)[0];
+        let (piece, _) = piece_of(&core, part).expect("the piece's parameters");
+        assert_eq!(piece, id);
+        let plain = core.create_entity("Plain", None, None).unwrap();
+        assert!(piece_of(&core, plain).is_none());
     }
 }

@@ -193,35 +193,81 @@ fn ancestry(world: &World, id: EntityId) -> Vec<EntityId> {
     chain
 }
 
-/// What a click on `id` selects. With nothing on its ancestry selected:
-/// the top-level group the object belongs to (an empty root such as an
-/// imported model, a blockout piece or a level folder). Once a group on
-/// the ancestry is selected, the next level down towards the object
-/// (click again to drill down one level at a time, like Unity); once the
-/// object itself is selected, the object. Roots that own a mesh or have
-/// scripts below them are not groups: their parts stay individually
-/// selectable.
+/// Is `id` the root of an imported model placed before models were marked
+/// as selection roots: an object with no mesh and no script of its own
+/// whose direct children draw meshes of one glTF file and have no scripts
+/// (a gameplay object built from a model's parts is picked part by part).
+/// Looks at the direct children only: the hierarchy asks for every row.
+fn is_legacy_model_root(world: &World, id: EntityId) -> bool {
+    use ember_runtime::core::MeshSource;
+    if world.has::<MeshRenderer>(id) || world.has::<Script>(id) {
+        return false;
+    }
+    let mut path: Option<String> = None;
+    let mut any = false;
+    for c in world.children(id) {
+        if world.has::<Script>(c) {
+            return false;
+        }
+        if let Some(m) = world.get::<MeshRenderer>(c) {
+            match &m.mesh {
+                MeshSource::Gltf { path: p, .. } => {
+                    if path.as_ref().is_some_and(|q| q != p) {
+                        return false;
+                    }
+                    path = Some(p.clone());
+                    any = true;
+                }
+                _ => return false,
+            }
+        }
+    }
+    any
+}
+
+/// Is `id` a *selection root*: an object a click on one of its parts
+/// selects first (click again for the part, like a prefab in Unity)? Prefab
+/// instance roots, imported models, animated characters, blockout pieces
+/// and objects marked "Select as Group" (groups made with Ctrl+G are) are;
+/// plain parents and hierarchy folders are not, so their parts are picked
+/// directly.
+pub fn is_selection_root(world: &World, id: EntityId) -> bool {
+    use ember_runtime::core::{Animator, Blockout, prefab::membership_of};
+    let flags = world.editor_flags(id);
+    if flags.folder {
+        return false;
+    }
+    flags.select_as_group
+        || membership_of(world, id).is_some_and(|m| m.is_root)
+        || world.has::<Blockout>(id)
+        || world.has::<Animator>(id)
+        || is_legacy_model_root(world, id)
+}
+
+/// What a click on `id` selects (Unity's rule). With nothing on its
+/// ancestry selected: the outermost selection root above the object (see
+/// [`is_selection_root`]), or the object itself when there is none. Once
+/// an entity on the ancestry is selected, the next selection root below it
+/// towards the object, else the object (click again to drill down); once
+/// the object itself is selected, the object.
 pub fn pick_target(world: &World, id: EntityId, selected: &[EntityId]) -> EntityId {
-    let chain = ancestry(world, id);
     if selected.contains(&id) {
         return id;
     }
-    // The selected ancestor closest to the object: drill one level below it.
-    if let Some(k) = chain.iter().position(|a| selected.contains(a)) {
-        return chain[k.saturating_sub(1)];
-    }
-    let top = chain[chain.len() - 1];
-    if top != id
-        && world.get::<MeshRenderer>(top).is_none()
-        && world
-            .descendants(top)
-            .iter()
-            .all(|d| world.get::<Script>(*d).is_none())
-    {
-        top
-    } else {
-        id
-    }
+    let chain = ancestry(world, id);
+    // Indices on the chain (object = 0, root last) of selection roots.
+    let roots: Vec<usize> = (1..chain.len())
+        .filter(|&i| is_selection_root(world, chain[i]))
+        .collect();
+    let below = match chain.iter().position(|a| selected.contains(a)) {
+        Some(k) => k,
+        None => chain.len(),
+    };
+    roots
+        .iter()
+        .rev()
+        .find(|&&i| i < below)
+        .map_or(id, |&i| chain[i])
 }
 
 /// Entities a box selection between the viewport pixels `a` and `b`
@@ -231,9 +277,9 @@ pub fn pick_target(world: &World, id: EntityId, selected: &[EntityId]) -> Entity
 /// `selected` (see [`pick_target`]), but a group only when all of its
 /// visible parts are inside the box: a box around a whole imported model
 /// selects the model, a box around three crates of a level folder selects
-/// the three crates (or the smallest groups wholly inside). In ascending id
-/// order, without duplicates. Boxes smaller than 4 pixels select nothing
-/// (they are clicks).
+/// the three crates (or the smallest groups wholly inside). Pick-locked
+/// entities are skipped. In ascending id order, without duplicates. Boxes
+/// smaller than 4 pixels select nothing (they are clicks).
 pub fn box_select_targets(
     world: &World,
     cam: &CameraDesc,
@@ -248,7 +294,9 @@ pub fn box_select_targets(
         return Vec::new();
     }
     let inactive = world.inactive_entities();
-    let shown = |id: EntityId| !inactive.contains(&id) && selectable_in_view(world, id);
+    let shown = |id: EntityId| {
+        !inactive.contains(&id) && selectable_in_view(world, id) && !world.is_pick_locked(id)
+    };
     let inside: BTreeSet<EntityId> = world
         .entities()
         .into_iter()
@@ -863,6 +911,8 @@ mod tests {
     fn click_and_box_select_the_same_group() {
         let (_d, mut core) = project();
         let group = core.create_entity("Model", None, None).unwrap();
+        core.set_editor_flags(&[group], "Select as group", |f| f.select_as_group = true)
+            .unwrap();
         let part = mesh(&mut core, "Part", Vec3::new(0.0, 0.5, 0.0), Some(group));
         let lone = mesh(&mut core, "Lone", Vec3::new(3.0, 0.5, 0.0), None);
         let world = &core.world;
@@ -880,23 +930,24 @@ mod tests {
         let s = world_to_screen(&cam, Vec3::new(3.0, 0.5, 0.0), size).unwrap();
         let only = box_select_targets(world, &cam, size, s - 10.0, s + 10.0, &[]);
         assert_eq!(only, vec![lone]);
-        // A root with a script below it keeps its parts selectable.
-        let scripted = core.create_entity("Player", None, None).unwrap();
-        let body = mesh(&mut core, "Body", Vec3::new(-3.0, 0.5, 0.0), Some(scripted));
-        core.edit("script", |w, _| {
-            w.insert(body, Script::default())
-                .map_err(|e| invalid(e.to_string()))
-        })
-        .unwrap();
+        // A plain parent is no selection root: its parts are picked.
+        let plain = core.create_entity("Player", None, None).unwrap();
+        let body = mesh(&mut core, "Body", Vec3::new(-3.0, 0.5, 0.0), Some(plain));
         assert_eq!(pick_target(&core.world, body, &[]), body);
+        // Locked objects are never box-selected.
+        core.set_editor_flags(&[lone], "Lock", |f| f.locked = true)
+            .unwrap();
+        let only = box_select_targets(&core.world, &cam, size, s - 10.0, s + 10.0, &[]);
+        assert!(only.is_empty(), "{only:?}");
     }
 
     #[test]
-    fn clicks_drill_one_level_and_boxes_pick_parts_of_a_level_folder() {
+    fn plain_groups_and_folders_pick_parts_selection_roots_pick_whole() {
         let (_d, mut core) = project();
         core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
-        // Environment / Crates / Crate 0..3 and Environment / Wall.
-        let env = core.create_entity("Environment", None, None).unwrap();
+        // Environment (folder) / Crates (plain group) / Crate 0..3, and a
+        // model (selection root) inside the plain group.
+        let env = core.create_scene_folder("Environment", None, &[]).unwrap();
         let crates = core.create_entity("Crates", Some(env), None).unwrap();
         let c: Vec<EntityId> = (0..4)
             .map(|i| {
@@ -908,50 +959,67 @@ mod tests {
                 )
             })
             .collect();
-        let wall = mesh(&mut core, "Wall", Vec3::new(0.0, 0.5, -6.0), Some(env));
+        let model = core.create_entity("Model", Some(crates), None).unwrap();
+        core.set_editor_flags(&[model], "Select as group", |f| f.select_as_group = true)
+            .unwrap();
+        let inner = core.create_entity("Inner", Some(model), None).unwrap();
+        core.set_editor_flags(&[inner], "Select as group", |f| f.select_as_group = true)
+            .unwrap();
+        let wheel = mesh(&mut core, "Wheel", Vec3::new(0.0, 0.5, 4.0), Some(inner));
         let world = &core.world;
-        // Clicks: top group, then one level at a time.
-        assert_eq!(pick_target(world, c[0], &[]), env);
-        assert_eq!(pick_target(world, c[0], &[env]), crates);
-        assert_eq!(pick_target(world, c[0], &[crates]), c[0]);
-        assert_eq!(pick_target(world, c[0], &[c[0]]), c[0]);
+        // A part of a plain group or folder is picked directly.
+        assert_eq!(pick_target(world, c[0], &[]), c[0]);
+        assert_eq!(pick_target(world, c[0], &[env]), c[0]);
+        // A model part: the outermost selection root, then the next one
+        // down, then the part.
+        assert_eq!(pick_target(world, wheel, &[]), model);
+        assert_eq!(pick_target(world, wheel, &[model]), inner);
+        assert_eq!(pick_target(world, wheel, &[inner]), wheel);
+        assert_eq!(pick_target(world, wheel, &[wheel]), wheel);
         assert_eq!(
-            pick_target(world, wall, &[crates]),
-            env,
-            "other branch: top"
+            pick_target(world, wheel, &[c[1]]),
+            model,
+            "another branch selected"
         );
+        assert!(!is_selection_root(world, env) && !is_selection_root(world, crates));
+        // Boxes pick the crates themselves, never the plain group.
         let cam = EditorCamera::default().desc();
         let size = Vec2::new(800.0, 600.0);
-        let px = |p: Vec3| world_to_screen(&cam, p, size).unwrap();
-        let around = |ids: &[EntityId]| {
-            let pts: Vec<Vec2> = ids
-                .iter()
-                .map(|i| px(world.global_transform(*i).translation()))
-                .collect();
-            let lo = pts.iter().fold(Vec2::splat(f32::MAX), |a, p| a.min(*p)) - 6.0;
-            let hi = pts.iter().fold(Vec2::splat(f32::MIN), |a, p| a.max(*p)) + 6.0;
-            (lo, hi)
-        };
-        // Three crates in the box: the crates, not the whole level.
-        let (lo, hi) = around(&c[..3]);
-        assert_eq!(
-            box_select_targets(world, &cam, size, lo, hi, &[]),
-            c[..3].to_vec()
-        );
-        // All four crates: their folder.
-        let (lo, hi) = around(&c);
-        assert_eq!(
-            box_select_targets(world, &cam, size, lo, hi, &[]),
-            vec![crates]
-        );
-        // Everything: the level.
-        assert_eq!(
-            box_select_targets(world, &cam, size, Vec2::ZERO, size, &[]),
-            vec![env]
-        );
-        // With the level selected, a box around everything drills a level.
-        let drilled = box_select_targets(world, &cam, size, Vec2::ZERO, size, &[env]);
-        assert_eq!(drilled, vec![crates, wall]);
+        let all = box_select_targets(world, &cam, size, Vec2::ZERO, size, &[]);
+        for crate_ in &c {
+            assert!(all.contains(crate_), "{all:?}");
+        }
+        assert!(all.contains(&model) && !all.contains(&crates) && !all.contains(&env));
+    }
+
+    #[test]
+    fn older_model_roots_and_blockouts_are_selection_roots() {
+        let (_d, mut core) = project();
+        let root = core.create_entity("Crate Stack", None, None).unwrap();
+        let part = core.create_entity("CrateLarge", Some(root), None).unwrap();
+        core.edit("mesh", |w, _| {
+            w.insert(
+                part,
+                MeshRenderer {
+                    mesh: ember_runtime::core::MeshSource::Gltf {
+                        path: "models/crates.glb".into(),
+                        node: 0,
+                    },
+                    ..MeshRenderer::default()
+                },
+            )
+            .map_err(|e| invalid(e.to_string()))
+        })
+        .unwrap();
+        assert!(is_selection_root(&core.world, root));
+        assert_eq!(pick_target(&core.world, part, &[]), root);
+        // A script below makes it a gameplay object whose parts are picked.
+        core.edit("script", |w, _| {
+            w.insert(part, Script::default())
+                .map_err(|e| invalid(e.to_string()))
+        })
+        .unwrap();
+        assert!(!is_selection_root(&core.world, root));
     }
 
     #[test]
