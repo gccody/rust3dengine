@@ -376,9 +376,7 @@ fn tab_walks_the_transform_fields_in_reading_order() {
     h.idle();
     let t = transform(&h, id);
     assert_eq!(t.translation, Vec3::new(1.0, 2.0, 3.0), "position X, Y, Z");
-    let (x, y, z) = t
-        .rotation
-        .to_euler(ember_runtime::core::glam::EulerRot::YXZ);
+    let (x, y, z) = t.rotation.to_euler(glam::EulerRot::YXZ);
     let deg = |r: f32| (r.to_degrees() * 10.0).round() / 10.0;
     assert_eq!(
         (deg(y), deg(x), deg(z)),

@@ -1043,7 +1043,6 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
         super::dock_fit::toggle(ui, &tab);
     }
     super::focus::end_dock(ui);
-    super::focus::follow_new_selection(core, ui);
     hierarchy::rename_frame(&ctx, core, ui);
     ui.apply_tab_requests();
     // A double-clicked tab title maximizes its panel (or restores).
@@ -1084,6 +1083,8 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     toasts(&ctx, ui);
     let flying = ctx.input(|i| i.pointer.secondary_down()) && ui.viewport_hover.is_some();
     commands::handle_shortcuts(&ctx, core, ui, flying);
+    // After every way of creating (menus, drops, palette, shortcuts).
+    super::focus::follow_new_selection(&ctx, core, ui);
     // Escape also cancels a box selection or drag.
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         ui.marquee = None;

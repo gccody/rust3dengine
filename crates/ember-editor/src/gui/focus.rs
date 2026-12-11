@@ -103,12 +103,13 @@ pub fn end_dock(ui: &mut UiState) {
 
 /// Hands the keyboard to the Hierarchy when this frame selected an entity
 /// it created (a Create menu item, a prefab or model dropped from Assets or
-/// the Starter Content, a paste) while another panel owned the keyboard, so
-/// the arrow keys walk the hierarchy from the new object at once (Unity
-/// and Godot focus their hierarchy after creating). A creation in the scene
+/// the Starter Content) while another panel owned the keyboard, so the
+/// arrow keys walk the hierarchy from the new object at once (Unity and
+/// Godot focus their hierarchy after creating). A creation in the scene
 /// view keeps the keyboard there; the hierarchy's arrows work from it too.
-/// Call once per frame, after the panels.
-pub fn follow_new_selection(core: &EditorCore, ui: &mut UiState) {
+/// A copy made with a shortcut (Ctrl+D, Ctrl+V) leaves the keyboard where
+/// the user is typing. Call once per frame, after the panels.
+pub fn follow_new_selection(ctx: &egui::Context, core: &EditorCore, ui: &mut UiState) {
     let world = core.active_world();
     let next = world.next_id().0;
     let seen = ui.focus.seen_next_id.replace(next);
@@ -120,7 +121,14 @@ pub fn follow_new_selection(core: &EditorCore, ui: &mut UiState) {
         .primary()
         .is_some_and(|p| p.0 >= seen && world.contains(p));
     let elsewhere = !matches!(ui.focus.scope, Some(Tab::Scene | Tab::Hierarchy));
-    if created && elsewhere && ui.dock.find_tab(&Tab::Hierarchy).is_some() && !core.is_playing() {
+    // Shortcut events are consumed by now; the held modifier remains.
+    let shortcut = ctx.input(|i| i.modifiers.command);
+    if created
+        && elsewhere
+        && !shortcut
+        && ui.dock.find_tab(&Tab::Hierarchy).is_some()
+        && !core.is_playing()
+    {
         ui.focus.scope = Some(Tab::Hierarchy);
     }
 }

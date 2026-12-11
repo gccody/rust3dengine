@@ -601,7 +601,7 @@ pub fn scale_fields(ui: &mut Ui, s: &mut Vec3, linked: &mut bool) -> bool {
     };
     // Clickable but not focusable: Tab goes from Rotation Z straight to
     // Scale X, as the fields read.
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::CLICK);
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::CLICK);
     let color = if r.hovered() {
         PALETTE.text
     } else if *linked {
@@ -748,6 +748,37 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> Response {
             .min_size(egui::vec2(24.0, 24.0)),
     )
     .on_hover_text(tip)
+}
+
+/// How long the pointer rests on a list row before its tooltip shows
+/// (longer than a button's: a row's tooltip is extra information, and a
+/// list is crossed on the way to something else).
+pub const ROW_TOOLTIP_DELAY: f32 = 0.7;
+
+/// A list row's tooltip, the way desktop lists show them: beside the row
+/// (right of it, top-aligned, so it never covers the rows above or below)
+/// after the pointer has rested for [`ROW_TOOLTIP_DELAY`], and gone as soon
+/// as the pointer moves. `inside` is the part of the row the pointer must
+/// be on: icon buttons on the row show their own tooltips instead.
+pub fn row_tooltip(resp: &Response, inside: egui::Rect, text: &str) {
+    let ctx = &resp.ctx;
+    let (pos, still_for) =
+        ctx.input(|i| (i.pointer.hover_pos(), i.pointer.time_since_last_movement()));
+    let on_row = pos.is_some_and(|p| inside.contains(p));
+    let resting = still_for >= ROW_TOOLTIP_DELAY;
+    if on_row && !resting && resp.hovered() {
+        ctx.request_repaint_after_secs(ROW_TOOLTIP_DELAY - still_for);
+    }
+    let open = on_row && resting && egui::Tooltip::should_show_tooltip(resp, false);
+    let mut tip = egui::Tooltip::for_widget(resp);
+    tip.popup = tip
+        .popup
+        .open(open)
+        .align(egui::RectAlign::RIGHT_START)
+        .align_alternatives(&[egui::RectAlign::BOTTOM_START, egui::RectAlign::TOP_START]);
+    tip.show(|u| {
+        u.label(text);
+    });
 }
 
 /// A toggle button showing an icon, highlighted when on.

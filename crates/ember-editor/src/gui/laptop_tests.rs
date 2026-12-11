@@ -763,3 +763,50 @@ fn after_creating_from_another_panel_the_arrow_keys_walk_the_hierarchy() {
     h.idle();
     assert_ne!(h.core.selection.primary(), Some(made));
 }
+
+#[test]
+fn hierarchy_tooltips_wait_sit_beside_the_row_and_go_on_a_move() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    let panel = h.panel(&Tab::Hierarchy);
+    let row = h.find_in("Main Camera", panel).expect("a row");
+    let tip = |h: &Harness| h.find_containing("double-click to frame");
+    h.hover(row.center());
+    for _ in 0..10 {
+        h.idle();
+    }
+    assert!(tip(&h).is_none(), "not at once");
+    for _ in 0..40 {
+        h.idle();
+    }
+    let at = tip(&h).expect("after a rest");
+    assert!(
+        at.min.x >= panel.max.x - 8.0,
+        "beside the row: {at:?} vs {panel:?}"
+    );
+    assert!(
+        (at.min.y - row.min.y).abs() < 24.0,
+        "level with it: {at:?} vs {row:?}"
+    );
+    // A move hides it.
+    h.hover(row.center() + egui::vec2(6.0, 0.0));
+    assert!(tip(&h).is_none(), "gone on a move");
+    // The lock button's own tooltip shows on the first hover, the row's
+    // stays away from its buttons.
+    let lock = egui::pos2(panel.max.x - 40.0, row.center().y);
+    for _ in 0..3 {
+        h.hover(lock);
+    }
+    for _ in 0..30 {
+        h.idle();
+    }
+    assert!(
+        tip(&h).is_none(),
+        "the row's tooltip stays away from its buttons"
+    );
+    assert!(
+        h.find_containing("stops picking it").is_some(),
+        "the lock's tooltip: {:?}",
+        h.texts_containing("ock")
+    );
+}

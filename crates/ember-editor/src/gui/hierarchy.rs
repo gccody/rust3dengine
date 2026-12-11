@@ -921,10 +921,22 @@ fn draw_row(
         .prefab_problem(id)
         .map(|p| format!("\n{}: select it to relink or unpack", p.message))
         .unwrap_or_default();
-    let resp = resp.on_hover_text_at_pointer(format!(
-        "#{}  ·  double-click to frame, F2 to rename, drag to move{problem}",
-        id.0
-    ));
+    // Beside the row, after a rest, gone on a move; not over the eye and
+    // lock buttons, whose own tooltips then show at once.
+    let icons_left = if hovered || selected || hidden || own_lock || inherited_lock {
+        rect.max.x - 46.0
+    } else {
+        rect.max.x
+    };
+    let text_area = Rect::from_min_max(rect.min, Pos2::new(icons_left, rect.max.y));
+    widgets::row_tooltip(
+        &resp,
+        text_area,
+        &format!(
+            "#{}  ·  double-click to frame, F2 to rename, drag to move{problem}",
+            id.0
+        ),
+    );
 
     // Drag start.
     if resp.drag_started() && !renaming_this {
