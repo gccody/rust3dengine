@@ -226,8 +226,9 @@ not run the script is an error naming the entity and the script (check
 `valid()`); calls nest at most 32 deep, and a call that would re-enter an
 instance that is running (a calls b which calls a) is an error: use a
 signal or a message for the way back. Breakpoints do not stop inside a
-function called through a handle. A handle can be an `export var` (the
-inspector offers a picker of entities running the script).
+function called through a handle. A handle can be an `export var`: the
+inspector shows an entity picker and warns when the picked entity does not
+run the script.
 
 **Signals.** A script declares the events it announces and emits them;
 others listen without the emitter knowing them:

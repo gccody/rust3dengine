@@ -87,11 +87,21 @@ fn on_update(dt: float) {
 
 * Imports: `import "scripts/lib/combat.spk"` (project asset path) gives
   `combat.fn(...)`, `combat.CONST`, `combat.Type { }`, `combat.Enum.Variant`;
-  `import "..." as c` renames. Imported modules may only contain functions,
-  constants and types (no `var`). Cycles are errors.
+  `import "..." as c` renames. Modules contain only functions, constants
+  and types; a file with variables, signals or `pub fn`s is a *script*.
+* Several scripts per entity (inspector Add Script, `e.add_script(path)`,
+  RPC `script.add`), run in list order. Importing a script names its type:
+  `e.script(health)` is a typed handle (`h.valid()`, `h.hp`, `h.hurt(5.0)`
+  for `pub var`/`pub fn` members, checked at compile time). A script names
+  its own type by importing itself.
+* Signals: `signal opened(by: entity)`, `opened.emit(self)`;
+  `h.opened.connect(fn_name)` in code, or wire them in the inspector's
+  Events (RPC `signal.connect`) to another entity's `pub fn`. Delivered
+  after the emitting call returns. `e.has_field("hp")` checks for a field.
 * Messages: `target.send(value)` / `broadcast(value)`; receive with
-  `fn on_message(msg: T[, from: entity])` for one type `T` — put a shared
-  `enum` in an imported module and `match` on it. Delivered after this
+  `fn on_message(msg: T[, from: entity])`, one handler per type `T` (a script
+  may have several) — put a shared `enum` in an imported module and `match`
+  on it. Delivered after this
   frame's `on_update` + lifecycle, in send order; messages to destroyed
   entities are dropped.
 * Format strings: `f"hp {hp} speed {v:.1}"` (`{{`/`}}` for braces).

@@ -144,10 +144,19 @@ impl EditorCore {
     /// docs). Disabled scripts and inactive entities are not reported.
     pub fn static_mover(&self, id: EntityId) -> Option<StaticMover> {
         let world = self.active_world();
-        let script = world
+        // Every enabled script of the entity's list may move it.
+        let scripts: Vec<String> = world
             .get::<Script>(id)
-            .filter(|s| !s.disabled && !s.path.is_empty())
-            .map(|s| s.path.clone())?;
+            .map(|s| {
+                s.slots()
+                    .filter(|s| !s.disabled && !s.path.is_empty())
+                    .map(|s| s.path.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if scripts.is_empty() {
+            return None;
+        }
         let body = match world.get::<RigidBody>(id).map(|b| b.body_type) {
             Some(BodyType::Fixed) => StaticBody::Fixed,
             None if world.has::<Collider>(id) && !body_above(world, id) => StaticBody::ColliderOnly,
@@ -158,8 +167,12 @@ impl EditorCore {
         if !world.is_active(id) || world.get::<Collider>(id).is_some_and(|c| c.is_sensor) {
             return None;
         }
-        let source = self.assets.read_string(&script).ok()?;
-        moves_self(&source).then_some(StaticMover {
+        let script = scripts.into_iter().find(|p| {
+            self.assets
+                .read_string(p)
+                .is_ok_and(|source| moves_self(&source))
+        })?;
+        Some(StaticMover {
             entity: id,
             script,
             body,
@@ -315,6 +328,13 @@ mod tests {
             [(fixed, StaticBody::Fixed), (bare, StaticBody::ColliderOnly)]
         );
         assert!(core.static_mover(still).is_none());
+        // The script that moves it may be any of its list.
+        core.add_script(still, "scripts/mover.spk").unwrap();
+        assert_eq!(
+            core.static_mover(still).map(|m| m.script),
+            Some("scripts/mover.spk".to_string())
+        );
+        core.undo().unwrap();
         assert!(core.static_mover(kinematic).is_none());
         assert!(core.static_mover(child).is_none());
         let m = core.static_mover(fixed).unwrap();

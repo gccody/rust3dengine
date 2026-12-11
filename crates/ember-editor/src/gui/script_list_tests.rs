@@ -213,3 +213,46 @@ fn a_signal_is_wired_to_a_fitting_function_and_says_when_it_breaks() {
         h.texts_containing("turn_on")
     );
 }
+
+#[test]
+fn a_handle_field_on_an_entity_without_the_script_warns() {
+    let mut h = Harness::new();
+    h.core
+        .write_script("scripts/door.spk", "signal opened()\n", false)
+        .unwrap();
+    h.core
+        .write_script(
+            "scripts/alarm.spk",
+            "import \"scripts/door.spk\"\nexport var watched: door\n",
+            false,
+        )
+        .unwrap();
+    let door = with_scripts(&mut h, "Door", &["scripts/door.spk"]);
+    let rock = h.core.create_entity("Rock", None, None).unwrap();
+    let alarm = with_scripts(&mut h, "Alarm", &["scripts/alarm.spk"]);
+    let point_at = |h: &mut Harness, target: EntityId| {
+        h.core
+            .edit("point", |w, _| {
+                let mut s = (*w.get::<Script>(alarm).unwrap()).clone();
+                s.fields.insert(
+                    "watched".into(),
+                    ember_runtime::core::FieldValue::Entity(target),
+                );
+                w.insert(alarm, s)
+                    .map_err(|e| EditorError::Invalid(e.to_string()))
+            })
+            .unwrap();
+        h.idle();
+        h.idle();
+    };
+    show(&mut h, alarm);
+    point_at(&mut h, rock);
+    assert!(
+        h.find_containing("\"Rock\" does not run door.spk")
+            .is_some(),
+        "{:?}",
+        h.texts_containing("door")
+    );
+    point_at(&mut h, door);
+    assert!(h.find_containing("does not run").is_none());
+}

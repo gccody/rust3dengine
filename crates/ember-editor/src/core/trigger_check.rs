@@ -1108,39 +1108,39 @@ pub fn fitted_keeping_reach(old: &Collider, fitted: ColliderShape, up: Vec3) -> 
 }
 
 impl EditorCore {
-    /// The tags the script on `id` reacts to: its `target_tag` field (the Hazard and
+    /// The tags the scripts on `id` react to (each enabled script's): its `target_tag` field (the Hazard and
     /// Collectible templates) and, on a trigger, the literal tags of its `has_tag("…")`
     /// calls (a solid body's script often asks other things about what it hits: the
     /// ground under a car).
     fn touch_targets(&self, world: &World, id: EntityId) -> Vec<String> {
-        let Some(script) = world
-            .get::<Script>(id)
-            .filter(|s| !s.disabled && !s.path.is_empty())
-            .map(|s| (*s).clone())
-        else {
+        let Some(script) = world.get::<Script>(id).map(|s| (*s).clone()) else {
             return Vec::new();
         };
+        let trigger = world.get::<Collider>(id).is_some_and(|c| c.is_sensor);
         let mut tags = Vec::new();
-        match script.fields.get("target_tag") {
-            Some(FieldValue::Str(t)) => tags.push(t.clone()),
-            Some(_) => {}
-            None => {
-                if let Some(t) = self
-                    .script_exports(&script.path)
-                    .iter()
-                    .find(|e| e.name == "target_tag")
-                    .and_then(|e| e.default.as_str().map(str::to_string))
-                {
-                    tags.push(t);
+        // Every enabled script of the entity's list.
+        for slot in script.slots().filter(|s| !s.disabled && !s.path.is_empty()) {
+            match slot.fields.get("target_tag") {
+                Some(FieldValue::Str(t)) => tags.push(t.clone()),
+                Some(_) => {}
+                None => {
+                    if let Some(t) = self
+                        .script_exports(slot.path)
+                        .iter()
+                        .find(|e| e.name == "target_tag")
+                        .and_then(|e| e.default.as_str().map(str::to_string))
+                    {
+                        tags.push(t);
+                    }
                 }
             }
-        }
-        let trigger = world.get::<Collider>(id).is_some_and(|c| c.is_sensor);
-        if trigger && let Ok(source) = self.assets.read_string(&script.path) {
-            tags.extend(find_lint::checked_tags(&source));
+            if trigger && let Ok(source) = self.assets.read_string(slot.path) {
+                tags.extend(find_lint::checked_tags(&source));
+            }
         }
         tags.retain(|t| !t.is_empty());
-        tags.dedup();
+        let mut seen = BTreeSet::new();
+        tags.retain(|t| seen.insert(t.clone()));
         tags
     }
 

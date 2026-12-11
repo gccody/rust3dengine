@@ -156,7 +156,24 @@ only logging it (it also stops right after a `target.send(...)` whose
 target is not set, which would otherwise only warn); errors in the console
 link to their line. An entity field (`export var target: entity`) that the
 script uses but that has no entity assigned shows a yellow "not set" note in
-the inspector.
+the inspector. While the game runs, the Debug panel's **Signals** list shows
+the latest signals delivered (`Switch.turned_on → Door.open_door()`), newest
+first.
+
+## Several scripts and Events
+
+An entity can run several scripts: **Add Script** under the Script section
+adds a project script (or a new one), and dropping a script from Assets on an
+entity that already runs others adds it too. Each script has its own file,
+**Enabled** switch and fields; the arrows change the order (scripts run top
+to bottom) and **×** removes one. A script that declares signals
+(`signal opened()`) shows an **Events** block: **Connect** adds a
+connection, pick the entity that should react and one of its scripts'
+`pub fn`s (the list only offers functions that fit the signal), and fill in
+constant arguments if the function takes any. A connection that stops
+working (the function was renamed, the entity deleted) shows a yellow note
+saying why, and the game warns about it once when it starts. The selected
+entity draws purple arrows to the entities its signals reach.
 
 ## Commands and shortcuts
 

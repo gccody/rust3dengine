@@ -249,6 +249,7 @@ fn fields_ui(
                 live.push((index, e.name.clone(), v.clone()));
             }
             unset_note(u, &e.name, &v);
+            handle_note(u, core, &e.ty, &v);
         }
         return false;
     }
@@ -284,6 +285,7 @@ fn fields_ui(
             }
         });
         unset_note(u, &e.name, &v);
+        handle_note(u, core, &e.ty, &v);
     }
     let before = entry.fields.len();
     entry
@@ -291,6 +293,35 @@ fn fields_ui(
         .retain(|k, _| exports.iter().any(|e| &e.name == k));
     c |= entry.fields.len() != before;
     c
+}
+
+/// The warning under a script-handle field (`export var door: door`)
+/// whose entity does not run that script: `door.open()` would fail.
+fn handle_note(u: &mut Ui, core: &EditorCore, ty: &Type, v: &Value) {
+    let (Type::Script(st), Value::Entity(e)) = (ty, v) else {
+        return;
+    };
+    if *e == spark::INVALID_ENTITY {
+        return;
+    }
+    let world = core.active_world();
+    let target = EntityId(*e);
+    if !world.contains(target) {
+        return;
+    }
+    let runs = world
+        .get::<Script>(target)
+        .is_some_and(|s| s.index_of(st.path()).is_some());
+    if !runs {
+        let file = st.path().rsplit('/').next().unwrap_or(st.path());
+        problem_note(
+            u,
+            &format!(
+                "\"{}\" does not run {file}: pick an entity that does",
+                world.name(target)
+            ),
+        );
+    }
 }
 
 /// The Events block: the script's signals and their connections.
