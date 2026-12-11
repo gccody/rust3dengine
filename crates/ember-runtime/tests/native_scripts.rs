@@ -113,8 +113,15 @@ fn exported_scripts_run_as_native_code_and_play_the_same() {
     );
 
     // The player: load the library, then compile the scripts from the
-    // bundle. Every module the library has code for attaches.
-    let loaded = spark_aot_load(&native.library);
+    // bundle. Every module the library has code for attaches. A copy is
+    // loaded: Windows locks a loaded library, and the export below must
+    // be able to remove the original (a library stays loaded for the
+    // process's life).
+    let loaded_dir = work.path().join("loaded");
+    std::fs::create_dir_all(&loaded_dir).unwrap();
+    let copy = loaded_dir.join(native.library.file_name().unwrap());
+    std::fs::copy(&native.library, &copy).unwrap();
+    let loaded = spark_aot_load(&copy);
     assert_eq!(loaded, native.modules);
     let pak: Arc<dyn AssetSource> = Arc::new(PakAssetSource::open(&report.bundle).unwrap());
     let runtime = ScriptRuntime::new(1_000_000).unwrap();
