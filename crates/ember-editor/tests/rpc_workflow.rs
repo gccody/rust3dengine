@@ -160,6 +160,127 @@ fn agent_imports_and_animates_a_rigged_model() {
 }
 
 #[test]
+fn agent_builds_an_animation_graph_and_drives_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+    let b64 = ember_runtime::renderer::glb::encode_base64(&glb);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        call(
+            &mut c,
+            "asset.write",
+            json!({"path": "models/arm.glb", "base64": b64}),
+        );
+        let root = call(&mut c, "model.import", json!({"path": "models/arm.glb"}))["id"]
+            .as_u64()
+            .unwrap();
+        let clips = call(
+            &mut c,
+            "animgraph.clips",
+            json!({"model": "models/arm.glb"}),
+        );
+        assert_eq!(clips["clips"][1]["name"], "bend");
+        // The arm has a walk but no run: one state per clip, the first is the entry.
+        let created = call(
+            &mut c,
+            "animgraph.create",
+            json!({"path": "anim/arm.animgraph.ron", "model": "models/arm.glb"}),
+        );
+        let mut graph = created["graph"].clone();
+        assert_eq!(graph["layers"][0]["states"].as_array().unwrap().len(), 3);
+        // Add a trigger and an any-state transition into "bend", written whole.
+        graph["parameters"] = json!([{"name": "bow", "kind": "Trigger", "default": 0.0}]);
+        graph["layers"][0]["entry"] = json!("wave");
+        graph["layers"][0]["transitions"] = json!([
+            {"from": "Any State", "to": "bend", "duration": 0.1,
+             "conditions": [{"parameter": "bow", "op": "IsTrue", "value": 0.0}]}
+        ]);
+        let w = call(
+            &mut c,
+            "animgraph.set",
+            json!({"path": "anim/arm.animgraph.ron", "graph": graph, "label": "Add bow"}),
+        );
+        assert_eq!(w["changed"], true);
+        assert_eq!(w["issues"].as_array().unwrap().len(), 0, "{w}");
+        // Problems come back; typos in field names are refused.
+        let mut broken = graph.clone();
+        broken["layers"][0]["transitions"][0]["to"] = json!("fly");
+        let w = call(
+            &mut c,
+            "animgraph.set",
+            json!({"path": "anim/broken.animgraph.ron", "graph": broken}),
+        );
+        assert!(
+            w["issues"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("\"fly\"")
+        );
+        let mut typo = graph.clone();
+        typo["layers"][0]["statez"] = json!([]);
+        let err = c
+            .call(
+                "animgraph.set",
+                json!({"path": "anim/t.animgraph.ron", "graph": typo}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        let checked = call(
+            &mut c,
+            "animgraph.check",
+            json!({"path": "anim/arm.animgraph.ron"}),
+        );
+        assert_eq!(checked["issues"], json!([]));
+
+        call(
+            &mut c,
+            "animgraph.assign",
+            json!({"id": root, "path": "anim/arm.animgraph.ron"}),
+        );
+        let users = call(
+            &mut c,
+            "animgraph.users",
+            json!({"path": "anim/arm.animgraph.ron"}),
+        );
+        assert_eq!(users["ids"], json!([root]));
+        let err = c
+            .call("animgraph.state", json!({"id": root}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::APP_ERROR, "not playing yet");
+
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "play.step", json!({"frames": 5}));
+        let s = call(&mut c, "animgraph.state", json!({"id": root}));
+        assert_eq!(s["layers"][0]["state"], "wave");
+        let s = call(
+            &mut c,
+            "animgraph.set_parameter",
+            json!({"id": root, "name": "bow", "value": true}),
+        );
+        assert_eq!(s["parameters"][0]["value"], 1.0);
+        call(&mut c, "play.step", json!({"frames": 2}));
+        let s = call(&mut c, "animgraph.state", json!({"id": root}));
+        assert_eq!(s["layers"][0]["state"], "bend");
+        assert_eq!(s["layers"][0]["transition"]["to"], "bend");
+        assert_eq!(s["parameters"][0]["value"], 0.0, "the trigger was consumed");
+        let err = c
+            .call(
+                "animgraph.set_parameter",
+                json!({"id": root, "name": "nope", "value": 1}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.contains("bow"), "{err:?}");
+        call(&mut c, "play.stop", json!({}));
+    });
+}
+
+#[test]
 fn agent_builds_and_plays_a_game() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = EditorCore::open(dir.path(), true).unwrap();

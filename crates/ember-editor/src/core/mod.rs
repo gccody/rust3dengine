@@ -2045,6 +2045,8 @@ impl EditorCore {
     }
 }
 
+mod anim_graph;
+pub use anim_graph::GraphWrite;
 mod animation;
 mod export_text;
 pub use export_text::{export_summary, identifier_message};

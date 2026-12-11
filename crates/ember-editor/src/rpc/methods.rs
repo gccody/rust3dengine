@@ -2577,6 +2577,7 @@ pub fn dispatch(
             .or_else(|| super::rendering::dispatch(core, method, p))
             .or_else(|| super::lighting::dispatch(core, method, p))
             .or_else(|| super::authoring::dispatch(core, method, p))
+            .or_else(|| super::anim_graph::dispatch(core, method, p))
             .unwrap_or_else(|| {
                 Err(RpcError::new(
                     codes::METHOD_NOT_FOUND,
@@ -2631,6 +2632,7 @@ pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
         .chain(super::rendering::METHODS)
         .chain(super::lighting::METHODS)
         .chain(super::authoring::METHODS)
+        .chain(super::anim_graph::METHODS)
         .chain(super::prefs::METHODS)
 }
 

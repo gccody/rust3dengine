@@ -127,6 +127,15 @@ other component (e.g. `{"autoplay": "walk"}` or an event marker
 clip time (undoable in edit mode, a seek in play mode) and `animation.state`
 reports layers, times and crossfade weights while playing.
 
+Animation graphs (`.animgraph.ron` state machines, see `docs/animation.md`)
+are created with `animgraph.create` (from a model's clips), read and written
+whole with `animgraph.get` / `animgraph.set` (one undo step per write; while
+playing the running animators reload it) and attached with
+`animgraph.assign` (the animator's `graph` field). In play mode
+`animgraph.state` shows each layer's current state, transition progress and
+blend weights, and `animgraph.set_parameter` drives the parameters like a
+script would.
+
 `play.pause` also pauses game audio (sounds on unpausable buses such as `ui`
 keep playing) and `play.stop` silences everything. `audio.state` shows every
 voice, bus and cached clip of the running game, so tests can check what is
@@ -496,6 +505,16 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `animation.clips` | `id: int` | Clips of an entity's animator: `{source, clips: [{name, duration, channels, events}], warnings}` (works in edit and play mode). |
 | `animation.preview` | `id: int, clip?: string, time?: float (0)` | Show a clip at a time (clamped to the clip). Edit mode: applies the pose to the edited scene as an undoable change (no `clip`: the model's rest pose); consecutive previews of the same animator replace each other in the history, so scrubbing leaves one undo step that restores the pose from before the first preview, and the clip library is cached until the asset file changes. Play mode: the running animator plays `clip` from `time` (no events fire for the skipped time). |
 | `animation.state` | `id: int` | Play mode: the animator's `{source, speed, playing, layers: [{index, weight, mode, fading, clips: [{clip, time, duration, speed, looping, weight, finished}]}]}`. |
+| `animgraph.create` | `path: string (ends in .animgraph.ron), model?: string` | Create an animation graph asset (fails if it exists). With a model: a state per clip, and when the model has walk and run clips a `speed` parameter and a "Locomotion" 1D blend space (idle, walk, run) as the entry state. Undoable. Returns `{path, graph, issues}`. |
+| `animgraph.get` | `path: string` | Read a graph: `{path, graph, issues: [{at, message}]}`; `graph` is the RON as JSON (`model`, `parameters: [{name, kind: "Float"\|"Int"\|"Bool"\|"Trigger", default}]`, `layers: [{name, weight, additive, mask, entry, states: [{name, motion: {"Clip": {clip}}\|{"Blend1D": {parameter, points: [{clip, value}]}}\|{"Blend2D": {x, y, points: [{clip, position}]}}, speed, speed_parameter, looping, position}], transitions: [{from ("Any State" or "": any), to, duration, exit_time, conditions: [{parameter, op: "Greater"\|"Less"\|"Equal"\|"NotEqual"\|"IsTrue"\|"IsFalse", value}], can_restart}], any_state_position, entry_position}]`, `events: [{clip, name, time}]`). |
+| `animgraph.set` | `path: string, graph: object, label?: string` | Write a whole graph (same JSON as `animgraph.get`; unknown fields are errors). One undo step; while playing it is reloaded into the running animators, which keep their parameters and states. Half-finished graphs save and come back with their `issues`; only graphs beyond the limits (8 layers, 128 states and 512 transitions per layer, 64 parameters, 32 clips per blend space) are refused. Returns `{path, changed, issues}`. |
+| `animgraph.check` | `path: string` | Problems of a graph: structural issues plus the clips and mask bones its model lacks: `{issues: [{at, message}]}`. |
+| `animgraph.clips` | `model: string` | Clips of a glTF/GLB model: `{clips: [{name, duration}]}`. |
+| `animgraph.assign` | `id: int, path: string` | Set the animation graph of an entity's animator (`""` removes it). Undoable. |
+| `animgraph.users` | `path: string` | Entities of the active world whose animator plays the graph: `{ids}`. |
+| `animgraph.preview_blend` | `id: int, path: string, state: string, layer?: int (0), x: float, y?: float (0), phase?: float (0)` | Edit mode: pose the entity's model as a blend state at a parameter position and cycle phase (0–1). Undoable; consecutive previews share one undo step. Returns `{weights: [{clip, weight}]}`. |
+| `animgraph.state` | `id: int` | Play mode: the animator's running graph: `{path, parameters: [{name, kind, value}], layers: [{index, name, state, normalized_time, transition: {index, from, to, progress}\|null, blend: {position, weights: [[clip, weight]]}\|null, weight}], warnings}`. |
+| `animgraph.set_parameter` | `id: int, name: string, value: number\|bool` | Play mode: set a parameter of the running graph (converted to its type; `true` sets a trigger). Returns `animgraph.state`. |
 | `audio.state` | — | Play mode audio snapshot: device, `game_paused`, voice limit, music voice, listener, `stats` (stolen/dropped/recycled/virtualized/promoted/refused voices, streams, clip cache and resident bytes), `buses` (volume, dB, mute, pausable, paused, output gain, enabled and running effects), `voices` (clip, bus, state `playing`/`paused`/`bus_paused`/`stopping`, virtual, priority, volume, output gain, pitch, rate, position, owner entity, spatial gain, doppler ratio, attenuation) and `clips` (streamed, format, duration, bytes, voices, pinned). |
 | `audio.set_bus` | `bus: string, volume?: float (linear), volume_db?: float, muted?: bool, fade?: float (s, 0)` | Change a mixer bus of the running game; returns its `audio.state` entry. |
 | `input.key` | `key: string, down: bool` | Press/release a key in the running game (e.g. "W", "Space"). |
