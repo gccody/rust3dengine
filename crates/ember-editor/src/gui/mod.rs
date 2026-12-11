@@ -67,6 +67,7 @@ pub mod play_follow;
 pub mod prefab_ui;
 pub mod prefs_file;
 pub mod previews;
+pub mod probe_view;
 pub mod prop_rows;
 pub mod recent_projects;
 pub mod reflect;
@@ -1129,10 +1130,29 @@ impl App {
             viewport::overlay_lines(core, &self.ui, &bounds)
         };
         overlay.extend_from_slice(nav_tools::overlay_lines(&self.core, &self.ui));
+        let probes_shown =
+            self.ui.view.probes && !play_follow::through_game_camera(&self.core, &self.ui);
+        if probes_shown {
+            self.ui.probe_view.update(
+                self.core.active_world(),
+                self.core.assets.as_ref(),
+                &self.core.editor_camera.desc(),
+            );
+            overlay.extend_from_slice(self.ui.probe_view.lines());
+        } else {
+            self.ui.probe_view.clear();
+        }
         let gpu = self.gpu.as_mut().expect("gpu initialized");
-        // The navmesh fill is depth-tested by the renderer like its outline.
-        gpu.scene
-            .set_overlay_triangles(nav_tools::overlay_triangles(&self.core, &self.ui));
+        // The navmesh fill and the probe diamonds are depth-tested by the renderer like
+        // the lines.
+        let nav_fill = nav_tools::overlay_triangles(&self.core, &self.ui);
+        if probes_shown && !self.ui.probe_view.triangles().is_empty() {
+            let mut fill = nav_fill.to_vec();
+            fill.extend_from_slice(self.ui.probe_view.triangles());
+            gpu.scene.set_overlay_triangles(&fill);
+        } else {
+            gpu.scene.set_overlay_triangles(nav_fill);
+        }
 
         // Scene into the viewport texture (only when the Scene tab is visible).
         let wanted = self.ui.viewport_pixels;

@@ -388,13 +388,27 @@ anti-alias shading or alpha-tested edges (alpha-to-coverage is not used).
 ### Debug views
 
 `FrameDesc::debug_view` selects, per render call: `Lit`, `Unlit` (albedo), `LightingOnly`
-(neutral 0.6 grey material, all lights), `Normals` (world normal × 0.5 + 0.5), `Roughness`,
-`Metallic`, `AmbientOcclusion` (SSAO combined with occlusion textures), `Wireframe` (lit image
-plus edges; edge lists are built from the index buffer the first time a mesh is shown, read back
-once), `Overdraw` (every opaque and transparent surface adds one, no depth test; heat map blue 1
-→ green 4 → red 8+) and `LightComplexity` (point/spot lights reaching each pixel, same heat map).
-Data views write display values directly and skip fog, bloom, eye adaptation, grading and
-FXAA; the sky is black in them.
+(neutral 0.6 grey material, all lights), `IndirectLighting` (only the indirect diffuse light,
+baked irradiance volumes or the sky's irradiance, on the same grey material: where global
+illumination lands), `Reflections` (only the reflected surroundings, reflection probes,
+screen-space reflections and the sky, as each material picks them up, clear coat included),
+`Normals` (world normal × 0.5 + 0.5), `Roughness`, `Metallic`, `AmbientOcclusion` (SSAO combined
+with occlusion textures), `Wireframe` (lit image plus edges; edge lists are built from the index
+buffer the first time a mesh is shown, read back once), `Overdraw` (every opaque and transparent
+surface adds one, no depth test; heat map blue 1 → green 4 → red 8+) and `LightComplexity`
+(point/spot lights reaching each pixel, same heat map). Data views write display values directly
+and skip fog, bloom, eye adaptation, grading and FXAA; the sky is black in them.
+
+`Lit`, `LightingOnly`, `Wireframe`, `IndirectLighting` and `Reflections` are radiance and go
+through exposure and tonemapping like the final image (the last two skip fog). `DebugView::ALL`
+only ever grows at the end, because the editor stores an index into it; each view's shader id is
+fixed (`shader_id`), so the menu order is free (the editor's View › Render mode groups the
+lighting views first). The editor's View › *Light probes* overlay (`gui/probe_view.rs`) draws
+every active irradiance volume's probes as small diamonds whose faces show the light baked from
+that direction (red crosses: probes the bake found inside geometry, grey crosses: a volume not
+baked yet) and every reflection probe's capture point and box. The bake's scale is checked
+against an analytic reference (`tests/lighting.rs`, a probe in a room of glowing walls stores
+their radiance).
 
 ### Cameras
 

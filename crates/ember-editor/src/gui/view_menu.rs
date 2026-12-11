@@ -14,6 +14,27 @@ use super::theme::PALETTE;
 use super::{icons, view_tools, widgets};
 use crate::core::EditorCore;
 
+/// Render modes in menu order: the lighting views together, then the material data, then
+/// the geometry and cost views. (`DebugView::ALL` is in the order the views were added,
+/// because the session stores an index into it.)
+const RENDER_MODES: [ember_runtime::renderer::DebugView; 12] = {
+    use ember_runtime::renderer::DebugView as D;
+    [
+        D::Lit,
+        D::Unlit,
+        D::LightingOnly,
+        D::IndirectLighting,
+        D::Reflections,
+        D::Normals,
+        D::Roughness,
+        D::Metallic,
+        D::AmbientOcclusion,
+        D::Wireframe,
+        D::Overdraw,
+        D::LightComplexity,
+    ]
+};
+
 /// The menu's contents.
 pub fn contents(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let max_h = (m.ctx().content_rect().height() - 120.0).max(160.0);
@@ -22,6 +43,8 @@ pub fn contents(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         m.checkbox(&mut ui.view.icons, "Light, camera and sound icons");
         m.checkbox(&mut ui.view.colliders, "Colliders of the selection");
         m.checkbox(&mut ui.view.navmesh, "Navigation mesh (always)");
+        m.checkbox(&mut ui.view.probes, "Light probes")
+            .on_hover_text("Every irradiance volume's probes, coloured by the light they baked (red crosses: probes inside geometry, grey: not baked yet), and every reflection probe's capture point and box");
         m.checkbox(&mut ui.view.stats, "Statistics");
         m.add_enabled(
             ui.view.stats,
@@ -42,9 +65,16 @@ pub fn contents(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.checkbox(&mut ui.view.follow_player, "Editor camera follows the player");
         });
         m.menu_button(format!("{}  Render mode", icons::EYE), |m| {
-            for (i, v) in ember_runtime::renderer::DebugView::ALL.iter().enumerate() {
+            use ember_runtime::renderer::DebugView;
+            for v in RENDER_MODES {
+                let Some(i) = DebugView::ALL.iter().position(|a| *a == v) else {
+                    continue;
+                };
+                if v == DebugView::Normals || v == DebugView::Wireframe {
+                    m.separator();
+                }
                 let selected = usize::from(ui.view.debug_view) == i;
-                if m.add(egui::Button::new(super::viewport::debug_view_label(*v)).selected(selected))
+                if m.add(egui::Button::new(super::viewport::debug_view_label(v)).selected(selected))
                     .clicked()
                 {
                     ui.view.debug_view = i as u8;
@@ -93,4 +123,22 @@ fn camera_rows(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     m.separator();
     view_tools::mouse_rows(m, ui);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RENDER_MODES;
+    use ember_runtime::renderer::DebugView;
+
+    #[test]
+    fn the_render_mode_menu_lists_every_view_once() {
+        for v in DebugView::ALL {
+            assert_eq!(
+                RENDER_MODES.iter().filter(|m| **m == v).count(),
+                1,
+                "{v:?} in the menu"
+            );
+        }
+        assert_eq!(RENDER_MODES[0], DebugView::Lit);
+    }
 }

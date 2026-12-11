@@ -154,6 +154,8 @@ pub enum Command {
     ToggleGameUi,
     /// Toggle the navmesh overlay.
     ToggleNavMesh,
+    /// Toggle the light probe overlay (irradiance volume probes and reflection probes).
+    ToggleLightProbes,
     /// Bake the scene's navmesh.
     NavBake,
     /// Delete the scene's baked navmesh.
@@ -315,6 +317,7 @@ impl Command {
         Command::ToggleDrawTiming,
         Command::ToggleGameUi,
         Command::ToggleNavMesh,
+        Command::ToggleLightProbes,
         Command::NavBake,
         Command::NavClear,
         Command::UiNativeSize,
@@ -411,6 +414,7 @@ impl Command {
             Command::ToggleDrawTiming => "Toggle Per-Draw GPU Timings",
             Command::ToggleGameUi => "Toggle Game UI in Scene View",
             Command::ToggleNavMesh => "Toggle Navigation Mesh",
+            Command::ToggleLightProbes => "Toggle Light Probes in Scene View",
             Command::NavBake => "Bake Navigation Mesh",
             Command::NavClear => "Clear Baked Navigation Mesh",
             Command::UiNativeSize => "Set UI Image to Native Size",
@@ -500,6 +504,7 @@ impl Command {
             Command::ToggleDrawTiming => icons::GAUGE,
             Command::ToggleGameUi => icons::SQUARES_FOUR,
             Command::ToggleNavMesh => icons::MOUNTAINS,
+            Command::ToggleLightProbes => icons::LIGHTBULB,
             Command::NavBake => icons::FIRE,
             Command::NavClear => icons::TRASH,
             Command::UiNativeSize => icons::FRAME_CORNERS,
@@ -948,6 +953,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::ToggleGameUi => ui.view.game_ui = !ui.view.game_ui,
         Command::ToggleNavMesh => ui.view.navmesh = !ui.view.navmesh,
+        Command::ToggleLightProbes => ui.view.probes = !ui.view.probes,
         Command::NavBake => super::nav_tools::bake(core, ui),
         Command::NavClear => super::nav_tools::clear(core, ui),
         Command::UiNativeSize => super::ui_tools::set_native_size(core, ui),

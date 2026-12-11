@@ -207,6 +207,8 @@ pub fn debug_view_label(v: ember_runtime::renderer::DebugView) -> &'static str {
         D::Lit => "Lit",
         D::Unlit => "Unlit (base color)",
         D::LightingOnly => "Lighting only",
+        D::IndirectLighting => "Indirect lighting (GI)",
+        D::Reflections => "Reflections",
         D::Normals => "Normals",
         D::Roughness => "Roughness",
         D::Metallic => "Metallic",

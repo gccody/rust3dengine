@@ -176,7 +176,9 @@ fn fs_tonemap(in: FullscreenOut) -> @location(0) vec4<f32> {
     if debug_view == VIEW_OVERDRAW {
         return output(tm_srgb_decode(heat_map(textureLoad(t_hdr, px, 0).r)));
     }
-    if debug_view != 0u && debug_view != 2u && debug_view != 7u {
+    // Lit (0), lighting only (2), wireframe (7), indirect lighting (10) and reflections (11)
+    // are HDR radiance and tonemapped; every other view is data.
+    if debug_view != 0u && debug_view != 2u && debug_view != 7u && debug_view != 10u && debug_view != 11u {
         // Data views wrote display values already.
         return output(clamp(textureLoad(t_hdr, px, 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
     }

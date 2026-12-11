@@ -1058,6 +1058,24 @@ fn debug_views_produce_expected_channels() {
     );
     let lit = debug_view_pixel(DebugView::Lit).expect("gpu");
     assert!(lit[0] > lit[2], "lit keeps the albedo {lit:?}");
+    // Indirect lighting: the sky's light alone on the grey material, so darker than all
+    // the lights together and not tinted by the red albedo.
+    let luma = |p: [u8; 4]| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]);
+    let indirect = debug_view_pixel(DebugView::IndirectLighting).expect("gpu");
+    assert!(
+        luma(indirect) > 0 && luma(indirect) < luma(lighting),
+        "indirect {indirect:?} vs all lighting {lighting:?}"
+    );
+    assert!(
+        indirect[0] <= indirect[2] + 3,
+        "indirect ignores the red albedo: {indirect:?}"
+    );
+    // Reflections: only the reflected sky, dimmer than the lit image.
+    let reflections = debug_view_pixel(DebugView::Reflections).expect("gpu");
+    assert!(
+        luma(reflections) > 0 && luma(reflections) < luma(lit),
+        "reflections {reflections:?} vs lit {lit:?}"
+    );
 }
 
 #[test]

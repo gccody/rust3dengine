@@ -278,6 +278,8 @@ const VIEW_ROUGHNESS: u32 = 4u;
 const VIEW_METALLIC: u32 = 5u;
 const VIEW_AO: u32 = 6u;
 const VIEW_LIGHT_COMPLEXITY: u32 = 9u;
+const VIEW_INDIRECT: u32 = 10u;
+const VIEW_REFLECTIONS: u32 = 11u;
 
 struct LocalLight {
     // xyz: position, w: range.
@@ -1245,7 +1247,7 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     if debug_view == VIEW_METALLIC {
         return vec4<f32>(srgb_decode(vec3<f32>(metallic)), alpha);
     }
-    if debug_view == VIEW_LIGHTING_ONLY {
+    if debug_view == VIEW_LIGHTING_ONLY || debug_view == VIEW_INDIRECT {
         base_color = vec3<f32>(0.6);
         metallic = 0.0;
     }
@@ -1381,11 +1383,18 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let k_d = diffuse_color * (vec3<f32>(1.0) - fss_ess - fms_ems);
 
     let specular_ao = clamp(pow(n_dot_v + ao, exp2(-16.0 * a - 1.0)) - 1.0 + ao, 0.0, 1.0);
-    var indirect = (fss_ess * radiance) * specular_ao + (fms_ems + k_d) * irradiance * ao;
+    let indirect_diffuse = (fms_ems + k_d) * irradiance * ao;
+    if debug_view == VIEW_INDIRECT {
+        return vec4<f32>(clamp(indirect_diffuse, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), alpha);
+    }
+    var reflected = (fss_ess * radiance) * specular_ao;
+    var indirect = reflected + indirect_diffuse;
     if !is_toon {
         if any(ly.sheen > vec3<f32>(0.0)) {
             // The sheen reflects the surroundings softly, like a rough lobe.
-            indirect = indirect * sheen_scaling(ly.sheen) + ly.sheen * (SHEEN_ALBEDO * ao) * irradiance;
+            let scaling = sheen_scaling(ly.sheen);
+            indirect = indirect * scaling + ly.sheen * (SHEEN_ALBEDO * ao) * irradiance;
+            reflected *= scaling;
         }
         if ly.clearcoat > 0.0 {
             // The coat reflects the surroundings at its own (usually low) roughness, with
@@ -1399,7 +1408,11 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
             let fc = f_coat(n_dot_v, ly.clearcoat);
             let coat_ao = clamp(pow(n_dot_v + ao, exp2(-16.0 * ly.coat_a - 1.0)) - 1.0 + ao, 0.0, 1.0);
             indirect = indirect * (1.0 - fc) + coat_radiance * (fc * coat_ao);
+            reflected = reflected * (1.0 - fc) + coat_radiance * (fc * coat_ao);
         }
+    }
+    if debug_view == VIEW_REFLECTIONS {
+        return vec4<f32>(clamp(reflected, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), alpha);
     }
     var color = direct + indirect;
 
