@@ -1150,3 +1150,23 @@ inspection and editing, script authoring/compilation, play mode with
 deterministic stepping, simulated input, screenshots, export, the script
 debugger — is an RPC method. `ember-editor --headless` runs the same core
 without a window. See [rpc.md](rpc.md).
+
+## Spark language server
+
+`ember-editor lsp` (module `ember_editor::lsp`) serves the Language
+Server Protocol on stdio, so any code editor gets the built-in script
+editor's help. It reuses the editor's analysis rather than duplicating
+it: diagnostics and quick fixes come from `EditorCore::lint_script_with`
+(the runtime's checker plus project lints), completion, hover, signature
+help, references and rename from `gui::completion`, `gui::code_nav` and
+`core::code_nav`, the outline from the Spark parser and formatting from
+`spark::format`. Each project (found by `ember.project.ron` upward from a
+script) is opened once with `EditorCore::open_for_tools`, which loads the
+manifest and nothing that writes; open documents override the files on
+disk, so unsaved imports are seen. Messages are handled in batches: a
+`$/cancelRequest` in the same batch cancels its request before it runs,
+and diagnostics are published once per batch, which debounces typing.
+The VS Code extension in `editors/vscode/` is a dependency-free client;
+the editor embeds its files and writes the `.vsix` itself
+(`lsp/vsix.rs`). Setup for other editors: [editor-setup.md](editor-setup.md).
+

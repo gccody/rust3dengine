@@ -57,6 +57,10 @@ const EMBEDDED: &[(&str, &str)] = &[
         "spark/aot.md",
         include_str!("../../../../docs/spark/aot.md"),
     ),
+    (
+        "editor-setup.md",
+        include_str!("../../../../docs/editor-setup.md"),
+    ),
     ("rpc.md", include_str!("../../../../docs/rpc.md")),
     ("ui.md", include_str!("../../../../docs/ui.md")),
     ("sound.md", include_str!("../../../../docs/sound.md")),

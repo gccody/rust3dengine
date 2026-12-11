@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ember_runtime::audio::Audio;
 use ember_runtime::core::assets::{AssetSource, FsAssetSource, normalize_path};
 use ember_runtime::core::prefab::PrefabCache;
-use ember_runtime::core::project::{ProjectManifest, create_project};
+use ember_runtime::core::project::{PROJECT_FILE, ProjectManifest, create_project};
 use ember_runtime::core::scene::{Prefab, SceneFile, SceneSettings};
 use ember_runtime::core::{EntityId, Name, OutsideRefs, Transform, World};
 use ember_runtime::export::{ExportOptions, ExportReport, ExportTarget, export_game};
@@ -298,6 +298,21 @@ impl EditorCore {
     /// Opens a project directory (creating a new project there if
     /// `create_if_missing` and it has no manifest).
     pub fn open(project_dir: &Path, create_if_missing: bool) -> EditorResult<Self> {
+        Self::open_with(project_dir, create_if_missing, true)
+    }
+
+    /// Opens a project for tools that only read its scripts (the language
+    /// server): nothing in the project is changed (no trash purge, no
+    /// per-project editor state read) and no scene is loaded, so opening a
+    /// script in another code editor is quick and has no side effects. A
+    /// folder without a manifest opens with the default settings (loose
+    /// scripts are still checked); a manifest that does not load is an
+    /// error.
+    pub fn open_for_tools(project_dir: &Path) -> EditorResult<Self> {
+        Self::open_with(project_dir, false, false)
+    }
+
+    fn open_with(project_dir: &Path, create_if_missing: bool, full: bool) -> EditorResult<Self> {
         let manifest = match ProjectManifest::load(project_dir) {
             Ok(m) => m,
             Err(_) if create_if_missing => {
@@ -307,6 +322,10 @@ impl EditorCore {
                     .unwrap_or("New Game")
                     .to_string();
                 create_project(project_dir, &name).map_err(|e| EditorError::Io(e.to_string()))?
+            }
+            // A loose folder of scripts: checked with the default settings.
+            Err(_) if !full && !project_dir.join(PROJECT_FILE).exists() => {
+                ProjectManifest::default()
             }
             Err(e) => return Err(EditorError::Io(e.to_string())),
         };
@@ -363,6 +382,10 @@ impl EditorCore {
             sound_watch: sound_log::SoundWatch::default(),
             prefs_path: None,
         };
+        if !full {
+            core.scene_name = "Main".into();
+            return Ok(core);
+        }
         core.load_debug_settings();
         core.load_viewport_state();
         core.purge_trash();
@@ -1407,6 +1430,25 @@ impl EditorCore {
     /// `script.check` show these.
     pub fn lint_script_source(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
         let (module, mut diags) = self.checker.lint_in(self.assets.as_ref(), path, source);
+        if module.is_some() {
+            diags.extend(self.project_lints(path, source));
+        }
+        diags
+    }
+
+    /// [`EditorCore::lint_script_source`] with `overrides` (script path →
+    /// unsaved text) standing in for the files `import`s read, so a script
+    /// is checked against the edited, unsaved modules it imports (the
+    /// language server's open documents).
+    pub fn lint_script_with(
+        &self,
+        path: &str,
+        source: &str,
+        overrides: &std::collections::HashMap<String, String>,
+    ) -> Vec<ScriptDiagnostic> {
+        let (module, mut diags) =
+            self.checker
+                .lint_with(self.assets.as_ref(), overrides, path, source);
         if module.is_some() {
             diags.extend(self.project_lints(path, source));
         }

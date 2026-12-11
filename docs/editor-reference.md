@@ -117,6 +117,12 @@ When that editor saves a script, Ember checks it and reports the result in
 the console; a tab of the same script with unsaved edits here asks which
 version to keep.
 
+Your editor can show the same errors, quick fixes, completion, go to
+definition, rename and formatting as the built-in one: for VS Code, VSCodium
+and Cursor, **Install the Spark extension** in the same Preferences section
+does it in one click; for Neovim, Helix, JetBrains IDEs, Sublime Text and
+Emacs, **Setup guide** opens [editor-setup.md](editor-setup.md).
+
 **Problems in a script.** If you make a mistake, the code is underlined with
 a red wavy line and the problem is listed below the code; click it to jump
 there. Hover the underlined code to read the message. Misspell a name — say

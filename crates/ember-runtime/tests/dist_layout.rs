@@ -142,6 +142,13 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as tmp:
     info = bd.assemble(ws, td, out, "linux", ["linux"], {}, "0.1.0")
     assert (out / "dist-info.json").is_file()
     assert info["players"]["linux"]["build"]["source"] == "ab"
+    # The VS Code extension ships next to the docs.
+    vsix = [p.name for p in (out / "editors").iterdir()]
+    assert len(vsix) == 1 and vsix[0].startswith("ember-spark-") and vsix[0].endswith(".vsix"), vsix
+    assert info["editors"] == ["editors/" + vsix[0]], info["editors"]
+    import zipfile
+    with zipfile.ZipFile(out / "editors" / vsix[0]) as z:
+        assert "extension/package.json" in z.namelist()
     # A debug player now: the check fails, the previous folder survives.
     (td / "dist" / "ember-player").write_bytes(good.replace(b"assertions=false", b"assertions=true"))
     try:

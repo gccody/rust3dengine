@@ -12,6 +12,7 @@ pub mod gui;
 pub mod history;
 pub mod host;
 pub mod lighting_bake;
+pub mod lsp;
 pub mod rpc;
 pub mod script_templates;
 pub mod selection;

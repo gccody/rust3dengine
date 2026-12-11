@@ -562,7 +562,20 @@ impl ScriptRuntime {
         path: &str,
         source: &str,
     ) -> (Option<Rc<Module>>, Vec<ScriptDiagnostic>) {
-        match self.compile_in(assets, path, source) {
+        self.lint_with(assets, &HashMap::new(), path, source)
+    }
+
+    /// [`ScriptRuntime::lint_in`] with `overrides` (script path → text)
+    /// replacing files on disk when imports are resolved, so an editor
+    /// checks a script against the unsaved text of the modules it imports.
+    pub fn lint_with(
+        &self,
+        assets: &dyn AssetSource,
+        overrides: &HashMap<String, String>,
+        path: &str,
+        source: &str,
+    ) -> (Option<Rc<Module>>, Vec<ScriptDiagnostic>) {
+        match self.compile_with(assets, overrides, path, source) {
             Ok(m) => {
                 let warnings = script_diagnostics(path, source, m.warnings());
                 (Some(m), warnings)

@@ -5,7 +5,12 @@
 //! ember-editor new <dir> [--name <name>] [--template empty|starter]
 //! ember-editor check [--project <dir>]
 //! ember-editor export [--project <dir>] --out <dir> [--target linux|windows|macos] [--player <path>] [--zip] [--no-native-scripts]
+//! ember-editor lsp [--stdio]
+//! ember-editor vscode-extension [--out <dir>]
 //! ```
+//!
+//! `lsp` runs the Spark language server on stdin/stdout for other code
+//! editors (`docs/editor-setup.md`).
 //!
 //! The editor always runs a JSON-RPC server on 127.0.0.1 (see `docs/rpc.md`);
 //! `--headless` runs it without a window for automation.
@@ -47,6 +52,13 @@ usage:
   ember-editor check [--project <dir>]
   ember-editor export [--project <dir>] --out <dir> [--target <os>] [--player <path>] [--zip]
                       [--no-native-scripts]
+  ember-editor lsp [--stdio]
+                      run the Spark language server on stdin/stdout, for
+                      VS Code, Neovim, Helix, Zed, JetBrains, Sublime Text...
+                      (see docs/editor-setup.md)
+  ember-editor vscode-extension [--out <dir>]
+                      write the VS Code extension (.vsix) into <dir>
+                      (default: the current directory)
 
 options:
   --project <dir>  project directory (default: current directory; without a
@@ -118,12 +130,16 @@ fn parse() -> Result<Args, String> {
             "--no-gpu" => a.no_gpu = true,
             "--zip" => a.zip = true,
             "--no-native-scripts" => a.no_native_scripts = true,
+            // Language clients pass it; stdio is the only transport.
+            "--stdio" => {}
             crash::monitor::TEST_CRASH_FLAG => {
                 a.crash_test = Some(value(crash::monitor::TEST_CRASH_FLAG)?)
             }
             "--help" | "-h" => a.command = Some("help".into()),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
-            s if a.command.is_none() && ["new", "check", "export", "help"].contains(&s) => {
+            s if a.command.is_none()
+                && ["new", "check", "export", "lsp", "vscode-extension", "help"].contains(&s) =>
+            {
                 a.command = Some(s.into())
             }
             s => a.positional.push(s.into()),
@@ -154,6 +170,18 @@ fn run(a: Args) -> Result<(), String> {
                 template.label(),
                 dir.display()
             );
+            Ok(())
+        }
+        Some("lsp") => match ember_editor::lsp::run_stdio() {
+            Ok(0) => Ok(()),
+            Ok(_) => Err("the language client exited without shutting the server down".into()),
+            Err(e) => Err(e.to_string()),
+        },
+        Some("vscode-extension") => {
+            let out = a.out.clone().unwrap_or_else(|| PathBuf::from("."));
+            let path = ember_editor::lsp::vsix::write_vsix(&out)
+                .map_err(|e| format!("cannot write the extension into {}: {e}", out.display()))?;
+            println!("{}", path.display());
             Ok(())
         }
         Some("check") => {
@@ -271,9 +299,21 @@ fn run(a: Args) -> Result<(), String> {
                 core.set_audio_enabled(false);
                 run_headless(core, a.port, !a.no_auth, !a.no_gpu).map_err(|e| e.to_string())
             } else {
+                register_language_server();
                 run_gui(core, a.port, !a.no_auth)
             }
         }
+    }
+}
+
+/// Records this editor as the Spark language server for code editors (the
+/// VS Code extension reads it; see `lsp::register_server`).
+fn register_language_server() {
+    let (Some(dir), Ok(exe)) = (ember_editor::gui::config_dir(), std::env::current_exe()) else {
+        return;
+    };
+    if let Err(e) = ember_editor::lsp::register_server(&dir, &exe) {
+        log::debug!("could not register the language server: {e}");
     }
 }
 

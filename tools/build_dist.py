@@ -14,6 +14,7 @@ looks for them (`ember_runtime::export_targets::player_candidates`):
         players/linux/ember-player
         players/windows/ember-player.exe
         docs/                       Help menu pages (getting started, API)
+        editors/ember-spark-<v>.vsix  VS Code extension for Spark (docs/editor-setup.md)
         README.txt
         dist-info.json              what was built, sizes, build markers
 
@@ -58,6 +59,7 @@ Extra arguments after `--` go to every cargo invocation. Needs Python 3.7+.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import platform
@@ -168,6 +170,7 @@ def layout(out: Path, host: str, targets: list[str]) -> dict:
         "ctl": str(out / f"ember-ctl{sfx}"),
         "players": {t: str(player_path(out, t)) for t in targets},
         "docs": str(out / "docs"),
+        "editors": str(out / "editors"),
     }
 
 
@@ -284,6 +287,10 @@ def readme(version: str, host: str, targets: list[str], skipped: dict[str, str])
         f"Start the editor: ./ember-editor{sfx}" if host != "windows" else "Start the editor: ember-editor.exe",
         "Help > Getting Started opens docs/getting-started.md.",
         "",
+        "Writing scripts in VS Code: install editors/ember-spark-*.vsix (or use",
+        "Preferences > External script editor > Install the Spark extension). Other",
+        "code editors: docs/editor-setup.md.",
+        "",
         "File > Export Game makes a standalone game. Players for these systems come with",
         "this editor (in players/) and are found automatically:",
     ]
@@ -301,6 +308,20 @@ def readme(version: str, host: str, targets: list[str], skipped: dict[str, str])
         "",
     ]
     return "\n".join(lines)
+
+
+def package_vscode_extension(workspace: Path, out: Path) -> str:
+    """Writes the Spark VS Code extension (`editors/vscode`, packaged by its
+    own `package.py`, no network) into `out`; returns the .vsix path. Done
+    in Python rather than by the built editor, which may be a Windows
+    program on a Linux build machine."""
+    script = workspace / "editors" / "vscode" / "package.py"
+    spec = importlib.util.spec_from_file_location("ember_vscode_package", script)
+    if spec is None or spec.loader is None:
+        raise DistError(f"cannot load {script}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.build(str(out))
 
 
 def is_dist_folder(path: Path) -> bool:
@@ -351,6 +372,7 @@ def fill(stage: Path, workspace: Path, target_dir: Path, host: str, targets: lis
                               "build": marker}
     shutil.copytree(workspace / "docs", stage / "docs",
                     ignore=lambda d, names: [n for n in names if n in INTERNAL_DOCS])
+    info["editors"] = [Path(package_vscode_extension(workspace, stage / "editors")).relative_to(stage).as_posix()]
     (stage / "README.txt").write_text(readme(version, host, targets, skipped), encoding="utf-8")
     info["editor_bytes"] = (stage / f"ember-editor{sfx}").stat().st_size
     # Last: a folder with dist-info.json is complete.

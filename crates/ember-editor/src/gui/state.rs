@@ -649,6 +649,8 @@ pub struct UiState {
     pub external_watch: super::external_editor::ExternalWatch,
     /// Code editors found installed (`None` until Preferences looks).
     pub detected_editors: Option<Vec<super::external_editor::DetectedEditor>>,
+    /// The Spark extension install started from Preferences.
+    pub extension_install: super::external_editor::ExtensionInstall,
     /// Pictures of the documentation window.
     pub doc_images: super::doc_images::DocImages,
     /// Who asked to read the system clipboard this frame (the app reads it
@@ -893,6 +895,7 @@ impl Default for UiState {
             prefs_file: Default::default(),
             external_watch: Default::default(),
             detected_editors: None,
+            extension_install: Default::default(),
             doc_images: Default::default(),
             clipboard_wanted: None,
             clipboard_text: None,

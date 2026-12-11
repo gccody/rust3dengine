@@ -555,7 +555,9 @@ pub fn hover(
     info
 }
 
-fn hover_of(info: &SymbolInfo, path: &str) -> HoverInfo {
+/// Hover information of a symbol seen from the script at `path` (engine
+/// symbols take their signature and description from the API reference).
+pub fn hover_of(info: &SymbolInfo, path: &str) -> HoverInfo {
     let kind = info.key.kind;
     let mut detail = info.detail.clone();
     let mut doc = info.doc.clone();
@@ -762,26 +764,38 @@ pub fn signature_help(
     {
         return sig.clone();
     }
-    let sig = compute_signature(core, doc, path, overrides, cursor);
+    let sig = signature_at(
+        core,
+        &doc.text,
+        path,
+        overrides,
+        cursor,
+        &mut doc.nav.last_index,
+    );
     doc.nav.signature = Some((h, cursor, sig.clone()));
     sig
 }
 
-fn compute_signature(
+/// Signature help for the call around byte `cursor` of `text` (the script
+/// at `path`), uncached. `last_index` keeps the last symbol index that
+/// indexed anything: while a call is half typed the checker may index
+/// nothing, and the previous index still knows the callee.
+pub fn signature_at(
     core: &EditorCore,
-    doc: &mut ScriptDoc,
+    text: &str,
     path: &str,
     overrides: &HashMap<String, String>,
     cursor: usize,
+    last_index: &mut Option<std::rc::Rc<spark::SymbolIndex>>,
 ) -> Option<SignatureHelp> {
-    let (paren, active) = call_context(&doc.text, cursor)?;
-    let (start, _, qualified) = callee(&doc.text, paren)?;
-    let index = core.script_symbols(path, &doc.text, overrides);
+    let (paren, active) = call_context(text, cursor)?;
+    let (start, _, qualified) = callee(text, paren)?;
+    let index = core.script_symbols(path, text, overrides);
     let index = if index.occurrences.is_empty() {
-        doc.nav.last_index.clone()?
+        last_index.clone()?
     } else {
         let rc = std::rc::Rc::new(index);
-        doc.nav.last_index = Some(rc.clone());
+        *last_index = Some(rc.clone());
         rc
     };
     let short = qualified

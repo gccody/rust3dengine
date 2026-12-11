@@ -106,6 +106,10 @@ pub struct RenameFile {
     pub after: String,
     /// The renamed occurrences.
     pub references: Vec<Reference>,
+    /// The replacements turning `before` into `after`: byte ranges of
+    /// `before` (sorted, disjoint) and their new text, for clients that
+    /// apply edits rather than whole files (the language server).
+    pub edits: Vec<(usize, usize, String)>,
 }
 
 /// A rename computed but not applied yet (the preview).
@@ -430,6 +434,7 @@ impl EditorCore {
             // local at once: renaming one keeps the other spelled out.
             let shorthand = shorthand_spans(&self.script_symbols(&file, &before, overrides));
             let mut after = String::with_capacity(before.len());
+            let mut edits = Vec::new();
             let mut last = 0;
             for r in &refs {
                 let (s, e) = (r.location.start, r.location.end);
@@ -445,6 +450,7 @@ impl EditorCore {
                     format!("{old}: {new_name}")
                 };
                 after.push_str(&replacement);
+                edits.push((s, e, replacement));
                 last = e;
             }
             after.push_str(&before[last..]);
@@ -457,6 +463,7 @@ impl EditorCore {
                     before,
                     after,
                     references: refs,
+                    edits,
                 });
             }
         }

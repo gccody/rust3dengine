@@ -59,6 +59,7 @@ mod check;
 mod codegen;
 pub mod debug;
 pub mod diagnostic;
+pub mod format;
 mod host;
 mod instance;
 #[cfg(spark_jit)]
