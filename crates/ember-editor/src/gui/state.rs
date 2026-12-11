@@ -71,8 +71,11 @@ pub enum Dialog {
     SaveAs(String),
     /// Create a script (optionally attaching it to an entity).
     NewScript {
-        /// Script name (file name derived from it).
+        /// Script name (file name derived from it), possibly with
+        /// sub-folders (`lib/combat`).
         name: String,
+        /// Project folder it is created in (`scripts`, the browser's).
+        dir: String,
         /// Template index.
         template: usize,
         /// Attach to this entity after creating.

@@ -232,7 +232,8 @@ pub fn open_material(core: &mut EditorCore, ui: &mut UiState, path: &str) {
     ui.open_tab(super::state::Tab::Inspector);
 }
 
-fn parent_dir(path: &str) -> &str {
+/// The folder part of a project path ("" for the root).
+pub fn parent_dir(path: &str) -> &str {
     path.rfind('/').map_or("", |i| &path[..i])
 }
 
@@ -272,6 +273,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
             if m.button(format!("{}  Script…", icons::FILE_CODE)).clicked() {
                 ui.dialog = Some(Dialog::NewScript {
                     name: "new_script".into(),
+                    dir: super::dialogs::default_script_dir(&base, true),
                     template: 0,
                     attach_to: None,
                 });
@@ -446,6 +448,7 @@ fn folder_row(
         ui.assets.dir = dir.to_string();
         ui.assets.filter.clear();
     }
+    resp.context_menu(|m| new_in_folder_menu(m, ui, dir));
     // Drop a file onto a folder to move it there.
     if dropping
         && u.input(|i| i.pointer.any_released())
@@ -630,6 +633,38 @@ fn begin_drag(resp: &egui::Response, ui: &mut UiState, path: &str, is_dir: bool)
     }
 }
 
+/// "New" items of a folder's context menu: what is created goes into that
+/// folder (right-click `scripts/lib` → Script… lands in `scripts/lib`).
+fn new_in_folder_menu(m: &mut Ui, ui: &mut UiState, dir: &str) {
+    m.menu_button(format!("{}  New", icons::PLUS), |m| {
+        if m.button(format!("{}  Folder…", icons::FOLDER_PLUS))
+            .clicked()
+        {
+            ui.dialog = Some(Dialog::NewFolder {
+                parent: dir.to_string(),
+                name: "New Folder".into(),
+            });
+            m.close();
+        }
+        if m.button(format!("{}  Script…", icons::FILE_CODE)).clicked() {
+            ui.dialog = Some(Dialog::NewScript {
+                name: "new_script".into(),
+                dir: super::dialogs::default_script_dir(dir, true),
+                template: 0,
+                attach_to: None,
+            });
+            m.close();
+        }
+        if m.button(format!("{}  Material…", icons::PALETTE)).clicked() {
+            ui.dialog = Some(Dialog::NewMaterial {
+                dir: dir.to_string(),
+                name: "New Material".into(),
+            });
+            m.close();
+        }
+    });
+}
+
 fn asset_context_menu(
     m: &mut Ui,
     core: &mut EditorCore,
@@ -637,6 +672,10 @@ fn asset_context_menu(
     path: &str,
     is_dir: bool,
 ) {
+    if is_dir {
+        new_in_folder_menu(m, ui, path);
+        m.separator();
+    }
     if !is_dir {
         let k = kind_of(path);
         let open_label = match k {

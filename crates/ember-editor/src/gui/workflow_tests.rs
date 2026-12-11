@@ -3,7 +3,7 @@
 //! taking the keyboard, the hierarchy following viewport picks, replace in
 //! files.
 
-use egui::{Key, Modifiers};
+use egui::{Key, Modifiers, PointerButton};
 
 use super::harness::Harness;
 use super::state::{Dialog, Tab};
@@ -47,6 +47,7 @@ fn every_name_dialog_types_into_its_field_at_once() {
         },
         Dialog::NewScript {
             name: "player".into(),
+            dir: "scripts".into(),
             template: 0,
             attach_to: None,
         },
@@ -322,4 +323,67 @@ fn the_direct_pick_preference_selects_the_part_itself() {
     assert!(!super::state::Prefs::default().direct_pick);
     let (prefs, _) = super::parse_prefs("{\"direct_pick\": true}");
     assert!(prefs.direct_pick);
+}
+
+#[test]
+fn new_script_from_a_folders_context_menu_lands_in_that_folder() {
+    let mut h = Harness::new();
+    h.core
+        .write_script(
+            "scripts/lib/util.spk",
+            "fn helper() -> int {\n    return 1\n}\n",
+            false,
+        )
+        .unwrap();
+    super::assets::refresh(&mut h.core, &mut h.ui, true);
+    h.ui.focus_tab(Tab::Assets);
+    h.idle();
+    h.idle();
+    // Expand the tree down to `lib` by browsing into scripts.
+    h.ui.assets.dir = "scripts".into();
+    h.idle();
+    h.idle();
+    let assets = h.panel(&Tab::Assets);
+    let lib = h
+        .find_in(&format!("{}  lib", super::icons::FOLDER), assets)
+        .expect("the lib folder in the tree");
+    let label = format!("{}  New", super::icons::PLUS);
+    let toolbar_new = h.find(&label).expect("the toolbar's New");
+    h.click_with(lib.center(), PointerButton::Secondary);
+    h.idle();
+    let below_toolbar = egui::Rect::everything_below(toolbar_new.max.y + 1.0);
+    let new = h.find_in(&label, below_toolbar).expect("the folder's New submenu");
+    h.hover(new.center());
+    h.idle();
+    h.idle();
+    let script = h
+        .find(&format!("{}  Script…", super::icons::FILE_CODE))
+        .expect("Script… item");
+    h.click(script.center());
+    h.idle();
+    match h.ui.dialog.as_ref() {
+        Some(Dialog::NewScript { dir, .. }) => assert_eq!(dir, "scripts/lib"),
+        other => panic!("New Script dialog expected: {other:?}"),
+    }
+    // A sub-path in the name creates the folder too.
+    h.key(Key::A, Modifiers::COMMAND);
+    h.type_text("combat/melee");
+    h.idle();
+    assert!(
+        h.find("scripts/lib/combat/melee.spk").is_some(),
+        "the dialog shows the file it creates"
+    );
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert!(h.ui.dialog.is_none());
+    assert!(
+        h.core
+            .project_dir
+            .join("scripts/lib/combat/melee.spk")
+            .is_file()
+    );
+    assert_eq!(
+        h.ui.assets.dir, "scripts/lib/combat",
+        "the browser shows it"
+    );
 }

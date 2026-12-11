@@ -983,6 +983,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 .unwrap_or_else(|| "new_script".into());
             ui.dialog = Some(Dialog::NewScript {
                 name,
+                dir: super::dialogs::default_script_dir(&ui.assets.dir, false),
                 template: 0,
                 attach_to,
             })

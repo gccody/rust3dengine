@@ -159,7 +159,10 @@ jump clips from the controller's speed. See
 1. Right-click `Player` in the hierarchy → **Attach new script…**
 2. The name is already `player` and the editor suggests the **Player
    controller** template for a character; keep it and click **Create**. The
-   script opens in its own tab and is attached to the capsule.
+   script opens in its own tab and is attached to the capsule. (New scripts
+   go into `scripts/`; the dialog's **Folder** changes that, a name like
+   `lib/combat` creates `scripts/lib/combat.spk`, and **New → Script…** in a
+   folder's right-click menu in the Assets panel creates it in that folder.)
 3. Read the script: `export var speed` and `export var health` show up in
    the inspector, so you can tune them without editing code.
    `on_fixed_update` runs every physics step: it turns the keys into a

@@ -148,6 +148,60 @@ pub(super) fn save_as_replaces(core: &EditorCore, path: &str) -> bool {
         .is_ok_and(|p| p != core.scene_path && core.assets.exists(&p))
 }
 
+/// The folder a new script goes into by default: the folder the asset
+/// browser shows when the script is created from there (`from_browser`,
+/// its New menu or a folder's context menu), or when it is a scripts folder
+/// (`scripts/lib`); else the project's `scripts` folder, where the
+/// templates and the docs put scripts.
+pub fn default_script_dir(browser_dir: &str, from_browser: bool) -> String {
+    let d = browser_dir.trim_matches('/');
+    let in_scripts = d == "scripts" || d.starts_with("scripts/");
+    if (from_browser && !d.is_empty()) || in_scripts {
+        d.to_string()
+    } else {
+        "scripts".to_string()
+    }
+}
+
+/// The file of a new script named `name` in `dir`. The name may carry
+/// sub-folders (`lib/combat` → `<dir>/lib/combat.spk`, the folders are
+/// created); its last part becomes a file name the way entity names do
+/// ("Enemy AI" → `enemy_ai`). Paths leaving the project are refused.
+pub fn new_script_path(dir: &str, name: &str) -> Result<String, String> {
+    let name = name.trim().replace('\\', "/");
+    let name = name.strip_suffix(".spk").unwrap_or(&name);
+    if name.starts_with('/') {
+        return Err("Use a path inside the folder, not an absolute one".into());
+    }
+    let mut parts: Vec<&str> = name.split('/').map(str::trim).collect();
+    let file = parts.pop().unwrap_or_default();
+    if file.is_empty() {
+        return Err("Enter a name".into());
+    }
+    let mut segments: Vec<String> = Vec::new();
+    for d in dir
+        .trim()
+        .split('/')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        segments.push(d.to_string());
+    }
+    for d in parts {
+        if d.is_empty() {
+            return Err("Folder names cannot be empty".into());
+        }
+        if d == "." || d == ".." || d.starts_with('.') {
+            return Err("Folder names cannot be `..` or start with a dot".into());
+        }
+        segments.push(d.to_string());
+    }
+    segments.push(format!("{}.spk", commands::file_stem(file)));
+    let path = segments.join("/");
+    ember_runtime::core::assets::normalize_path(&path)
+        .map_err(|_| "Use a project-relative path without `..`".to_string())
+}
+
 /// The folder a new material goes into by default: the folder the asset
 /// browser shows when it is a materials folder, else the project's
 /// materials folder (`assets/materials`), so materials do not end up among
@@ -421,12 +475,14 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
         }
         Dialog::NewScript {
             mut name,
+            mut dir,
             mut template,
             attach_to,
         } => {
-            let stem = commands::file_stem(&name);
-            let path = format!("scripts/{stem}.spk");
-            let exists = core.project_dir.join(&path).exists();
+            let path = new_script_path(&dir, &name);
+            let exists = path
+                .as_ref()
+                .is_ok_and(|p| core.project_dir.join(p).exists());
             let ((ok, cancel), esc) = modal(
                 ctx,
                 "newscript",
@@ -434,10 +490,32 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 icons::FILE_CODE,
                 460.0,
                 |u| {
-                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
-                    widgets::row(u, "File", |u| {
-                        u.label(RichText::new(&path).monospace().color(PALETTE.text_dim))
-                    });
+                    widgets::row_with_tip(
+                        u,
+                        "Name",
+                        Some(
+                            "A name, or a path inside the folder: lib/combat creates lib/combat.spk (folders are created)",
+                        ),
+                        |u| name_field(u, &mut name, false),
+                    );
+                    folder_row(
+                        u,
+                        "Folder",
+                        "Project folder for the new script (created if missing).",
+                        &mut dir,
+                        "project root",
+                        || core.asset_dirs(),
+                    );
+                    match &path {
+                        Ok(p) => {
+                            widgets::row(u, "File", |u| {
+                                u.label(RichText::new(p).monospace().color(PALETTE.text_dim))
+                            });
+                        }
+                        Err(e) => {
+                            u.label(RichText::new(e).color(PALETTE.error).small());
+                        }
+                    }
                     u.add_space(4.0);
                     u.label(RichText::new("Template").color(PALETTE.text_dim));
                     // A compact grid (fits small screens); the chosen
@@ -473,25 +551,21 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                             .color(PALETTE.accent),
                         );
                     }
-                    if exists {
+                    if let (true, Ok(p)) = (exists, &path) {
                         u.label(
                             RichText::new(format!(
-                                "{}  {path} already exists — it will be attached, not overwritten.",
+                                "{}  {p} already exists — it will be attached, not overwritten.",
                                 icons::INFO
                             ))
                             .color(PALETTE.warning),
                         );
                     }
-                    buttons(
-                        u,
-                        if exists { "Attach" } else { "Create" },
-                        !stem.is_empty(),
-                    )
+                    buttons(u, if exists { "Attach" } else { "Create" }, path.is_ok())
                 },
             );
             if cancel || esc {
                 ui.dialog = None;
-            } else if ok {
+            } else if let (true, Ok(path)) = (ok, &path) {
                 ui.dialog = None;
                 let created = if exists {
                     true
@@ -499,19 +573,24 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     let src = SCRIPT_TEMPLATES
                         .get(template)
                         .map_or(SCRIPT_TEMPLATES[0].source, |t| t.source);
-                    let r = core.write_script(&path, src, true);
+                    let r = core.write_script(path, src, true);
                     ui.report(r, |_| format!("Created {path}")).is_some()
                 };
                 if created {
                     super::assets::refresh(core, ui, true);
+                    // The browser shows the new file where it was made.
+                    ui.assets.filter.clear();
+                    ui.assets.dir = super::assets::parent_dir(path).to_string();
+                    ui.assets.selected = Some(path.clone());
                     if let Some(id) = attach_to {
-                        commands::attach_script(core, ui, id, &path);
+                        commands::attach_script(core, ui, id, path);
                     }
-                    super::external_editor::open_script(core, ui, &path, None);
+                    super::external_editor::open_script(core, ui, path, None);
                 }
             } else {
                 ui.dialog = Some(Dialog::NewScript {
                     name,
+                    dir,
                     template,
                     attach_to,
                 });
@@ -1240,6 +1319,40 @@ mod tests {
             "assets/materials/Moss.material.ron"
         );
         assert!(new_material_path("../outside", "Moss").is_err());
+    }
+
+    #[test]
+    fn new_script_paths_accept_sub_folders_and_stay_in_the_project() {
+        assert_eq!(
+            new_script_path("scripts", "Player").unwrap(),
+            "scripts/player.spk"
+        );
+        assert_eq!(
+            new_script_path("scripts", "lib/combat").unwrap(),
+            "scripts/lib/combat.spk"
+        );
+        assert_eq!(
+            new_script_path("scripts/lib", " Enemy AI.spk ").unwrap(),
+            "scripts/lib/enemy_ai.spk"
+        );
+        assert_eq!(
+            new_script_path("", "lib\\util").unwrap(),
+            "lib/util.spk",
+            "backslashes are folders too"
+        );
+        assert!(new_script_path("scripts", "  ").is_err());
+        assert!(new_script_path("scripts", "lib/").is_err());
+        assert!(new_script_path("scripts", "../x").is_err());
+        assert!(new_script_path("scripts", "a//b").is_err());
+        assert!(new_script_path("scripts", "/etc/x").is_err());
+        assert!(new_script_path("..", "x").is_err());
+        assert!(new_script_path("scripts", ".hidden/x").is_err());
+        // Where a script goes by default.
+        assert_eq!(default_script_dir("", false), "scripts");
+        assert_eq!(default_script_dir("textures", false), "scripts");
+        assert_eq!(default_script_dir("scripts/lib", false), "scripts/lib");
+        assert_eq!(default_script_dir("textures", true), "textures");
+        assert_eq!(default_script_dir("", true), "scripts");
     }
 
     #[test]

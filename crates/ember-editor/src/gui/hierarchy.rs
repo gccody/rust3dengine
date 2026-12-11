@@ -851,6 +851,7 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
     {
         ui.dialog = Some(Dialog::NewScript {
             name: commands::script_name_for(&core.active_world().name(id)),
+            dir: super::dialogs::default_script_dir(&ui.assets.dir, false),
             template: super::dialogs::suggested_template(core.active_world(), id),
             attach_to: Some(id),
         });
