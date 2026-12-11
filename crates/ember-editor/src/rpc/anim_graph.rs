@@ -38,7 +38,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "animgraph.clips",
         params: "model: string",
-        doc: "Clips of a glTF/GLB model, for building graphs: {clips: [{name, duration}]}.",
+        doc: "Clips and node names of a glTF/GLB model, for building graphs (layer masks name nodes): {clips: [{name, duration}], nodes: [string]}.",
     },
     MethodDoc {
         name: "animgraph.assign",
@@ -146,10 +146,11 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             Ok(json!({"issues": issues_json(&issues)}))
         })(),
         "animgraph.clips" => (|| {
-            let clips = core
-                .model_clips(req_str(p, "model")?)
-                .map_err(from_editor)?;
+            let model = req_str(p, "model")?;
+            let clips = core.model_clips(model).map_err(from_editor)?;
+            let nodes = core.model_nodes(model).map_err(from_editor)?;
             Ok(json!({
+                "nodes": nodes,
                 "clips": clips
                     .iter()
                     .map(|(name, duration)| json!({"name": name, "duration": duration}))

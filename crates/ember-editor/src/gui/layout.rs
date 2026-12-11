@@ -64,6 +64,7 @@ impl TabViewer for Tabs<'_> {
                 }
             }
             Tab::Script(p) => script_editor::title(self.ui, p).into(),
+            Tab::AnimGraph(p) => super::anim_graph_ui::title(self.ui, p).into(),
             Tab::Debug => {
                 let t = format!("{}  Debug", icons::BUG);
                 if self.core.is_debug_paused() {
@@ -104,6 +105,10 @@ impl TabViewer for Tabs<'_> {
                 let p = p.clone();
                 script_editor::show(u, self.core, self.ui, &p);
             }
+            Tab::AnimGraph(p) => {
+                let p = p.clone();
+                super::anim_graph_ui::show(u, self.core, self.ui, &p);
+            }
         }
         // A subtle outline marks the panel that owns the keyboard (the
         // last one clicked): its keys go there.
@@ -132,6 +137,13 @@ impl TabViewer for Tabs<'_> {
         if let Tab::Script(p) = tab {
             self.ui.scripts.remove(p.as_str());
         }
+        // A graph's last edit is written before its panel closes.
+        if let Tab::AnimGraph(p) = tab
+            && let Some(mut doc) = self.ui.anim_graphs.remove(p.as_str())
+            && let Err(e) = doc.commit(self.core)
+        {
+            self.ui.error(format!("{p}: {e}"));
+        }
         OnCloseResponse::Close
     }
 
@@ -151,6 +163,18 @@ impl TabViewer for Tabs<'_> {
     }
 
     fn context_menu(&mut self, u: &mut Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
+        if let Tab::AnimGraph(p) = tab {
+            if u.button(format!("{}  Show in Assets", icons::FOLDER_OPEN))
+                .clicked()
+            {
+                assets::reveal(self.ui, p);
+                u.close();
+            }
+            if u.button(format!("{}  Copy path", icons::COPY)).clicked() {
+                u.ctx().copy_text(p.clone());
+                u.close();
+            }
+        }
         if let Tab::Script(p) = tab {
             if u.button(format!("{}  Save", icons::FLOPPY_DISK)).clicked() {
                 let p = p.clone();
@@ -299,6 +323,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.separator();
             commands::menu_item(m, Command::NewScript, core, ui);
             commands::menu_item(m, Command::NewMaterial, core, ui);
+            commands::menu_item(m, Command::NewAnimGraph, core, ui);
             m.separator();
             commands::menu_item(m, Command::Import, core, ui);
             commands::menu_item(m, Command::Export, core, ui);

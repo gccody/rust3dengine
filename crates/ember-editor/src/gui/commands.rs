@@ -46,6 +46,8 @@ pub enum Command {
     Import,
     /// New material asset.
     NewMaterial,
+    /// New animation graph asset.
+    NewAnimGraph,
     /// Quit.
     Quit,
     /// Undo.
@@ -265,6 +267,7 @@ impl Command {
         Command::NewScene,
         Command::NewScript,
         Command::NewMaterial,
+        Command::NewAnimGraph,
         Command::Import,
         Command::Export,
         Command::Undo,
@@ -414,6 +417,7 @@ impl Command {
             Command::Export => "Export Game…",
             Command::Import => "Import…",
             Command::NewMaterial => "New Material…",
+            Command::NewAnimGraph => "New Animation Graph…",
             Command::Quit => "Quit",
             Command::Undo => "Undo",
             Command::Redo => "Redo",
@@ -531,6 +535,12 @@ impl Command {
             Command::Export => &["build", "package", "publish", "ship", "release"],
             Command::Import => &["add asset", "model", "gltf", "glb", "fbx", "obj"],
             Command::NewMaterial => &["create material", "shader"],
+            Command::NewAnimGraph => &[
+                "state machine",
+                "animator",
+                "blend space",
+                "animation blueprint",
+            ],
             Command::Quit => &["exit", "close editor"],
             Command::Duplicate => &["clone", "instance"],
             Command::Delete => &["remove", "destroy"],
@@ -617,6 +627,7 @@ impl Command {
             Command::Export => icons::EXPORT,
             Command::Import => icons::DOWNLOAD_SIMPLE,
             Command::NewMaterial => icons::PALETTE,
+            Command::NewAnimGraph => icons::GRAPH,
             Command::Quit => icons::X,
             Command::Undo => icons::ARROW_U_UP_LEFT,
             Command::Redo => icons::ARROW_U_UP_RIGHT,
@@ -991,7 +1002,7 @@ impl Command {
             Command::Pause | Command::Step => playing,
             Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
             Command::NewScene | Command::ReloadFromDisk | Command::NewFolder => !playing,
-            Command::Import | Command::NewMaterial => !playing,
+            Command::Import | Command::NewMaterial | Command::NewAnimGraph => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
             Command::Stop => playing,
             Command::DebugContinue
@@ -1154,6 +1165,24 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 dir: super::dialogs::default_material_dir(&ui.assets.dir),
                 name: "New Material".into(),
             })
+        }
+        Command::NewAnimGraph => {
+            // From a selected animated model: a graph for its clips, assigned to it.
+            let animated = core.selection.primary().and_then(|id| {
+                let a = core
+                    .active_world()
+                    .get::<ember_runtime::core::Animator>(id)?;
+                Some((id, a.source.clone()))
+            });
+            let (model, attach) = match &animated {
+                Some((id, src)) => (src.as_str(), Some(*id)),
+                None => ("", None),
+            };
+            ui.dialog = Some(super::dialogs::new_anim_graph(
+                &super::dialogs::default_anim_graph_dir(&ui.assets.dir),
+                model,
+                attach,
+            ));
         }
         Command::Export => {
             ui.dialog = Some(Dialog::Export(Box::new(
@@ -1887,6 +1916,8 @@ pub fn stop_play(core: &mut EditorCore, ui: &mut UiState) {
 
 /// Enters play mode unconditionally.
 pub fn start_play(core: &mut EditorCore, ui: &mut UiState) {
+    // The game reads graphs from disk: an edit still being made is written first.
+    super::anim_graph_ui::commit_all(core, ui);
     if ui.prefs.clear_console_on_play {
         core.log.clear();
     }

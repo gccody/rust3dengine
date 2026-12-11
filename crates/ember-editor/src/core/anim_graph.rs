@@ -118,6 +118,11 @@ impl EditorCore {
             .collect())
     }
 
+    /// Node (bone) names of a glTF/GLB model, in glTF node order: what layer masks name.
+    pub fn model_nodes(&self, model: &str) -> EditorResult<Vec<String>> {
+        Ok(self.preview_library(model)?.node_names().to_vec())
+    }
+
     /// Every problem of the graph `graph`: its structural issues and, when its model loads,
     /// the clips and layer-mask bones the model does not have.
     pub fn graph_issues(&self, graph: &AnimGraph) -> Vec<GraphIssue> {

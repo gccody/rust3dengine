@@ -158,7 +158,7 @@ fn replace_dock(ui: &mut UiState, dock: DockState<Tab>) {
     let scripts: Vec<Tab> = ui
         .dock
         .iter_all_tabs()
-        .filter(|(_, t)| matches!(t, Tab::Script(_)))
+        .filter(|(_, t)| t.is_document())
         .map(|(_, t)| t.clone())
         .collect();
     ui.dock = dock;
@@ -243,7 +243,7 @@ pub fn layout_name(name: &str) -> Result<String, String> {
 /// project) are left out, a maximized view is saved restored.
 pub fn layout_text(ui: &UiState) -> Result<String, String> {
     let mut dock = ui.maximized.clone().unwrap_or_else(|| ui.dock.clone());
-    dock.retain_tabs(|t| !matches!(t, Tab::Script(_)));
+    dock.retain_tabs(|t| !t.is_document());
     if !dock.iter_all_tabs().any(|(_, t)| *t == Tab::Scene) {
         return Err("The layout has no scene view".into());
     }

@@ -232,7 +232,11 @@ fn graph_allocations_per_update(n: usize) -> usize {
     sim.start();
     let flip = |sim: &mut Simulation, frame: usize| {
         if frame.is_multiple_of(6) {
-            let speed = if (frame / 6).is_multiple_of(2) { 1.5 } else { 0.0 };
+            let speed = if (frame / 6).is_multiple_of(2) {
+                1.5
+            } else {
+                0.0
+            };
             for &root in &roots {
                 ember_runtime::animation::set_graph_parameter(&mut sim.state, root, "speed", speed)
                     .unwrap();

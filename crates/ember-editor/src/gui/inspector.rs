@@ -723,6 +723,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 | InspectorAction::LodPreview(_)
                 | InspectorAction::Material(_)
                 | InspectorAction::Grading(_)
+                | InspectorAction::OpenAnimGraph(_)
+                | InspectorAction::NewAnimGraph(_)
                 // Previews manage their own (replacing) undo step; wrapping
                 // them in an inspector edit stacked "Inspector edit" steps.
                 | InspectorAction::PreviewAnimation(..)
@@ -914,6 +916,14 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             InspectorAction::PreviewAnimation(clip, t) => {
                 let r = core.preview_animation(id, clip.as_deref(), t);
                 ui.report(r.map(|_| ()), |_| String::new());
+            }
+            InspectorAction::OpenAnimGraph(path) => super::anim_graph_ui::open(ui, &path),
+            InspectorAction::NewAnimGraph(model) => {
+                ui.dialog = Some(super::dialogs::new_anim_graph(
+                    &super::dialogs::default_anim_graph_dir(&ui.assets.dir),
+                    &model,
+                    Some(id),
+                ));
             }
             InspectorAction::LookThrough => {
                 let g = core.active_world().global_transform(id).to_transform();
@@ -1115,6 +1125,10 @@ enum InspectorAction {
     Material(super::material_ui::MaterialRequest),
     /// Load or save a post-process volume's grading profile (its own undo step).
     Grading(super::inspector_render::GradingAction),
+    /// Open an animation graph in its editor.
+    OpenAnimGraph(String),
+    /// Create an animation graph for the entity's model and assign it.
+    NewAnimGraph(String),
 }
 
 /// The collider shape that matches an entity's primitive mesh.
@@ -1744,6 +1758,42 @@ fn animator_ui(
         a.source = src.unwrap_or_default();
         c = true;
     }
+    let mut graph = (!a.graph.is_empty()).then(|| a.graph.clone());
+    if row_with_tip(
+        u,
+        "Graph",
+        Some(
+            "An animation graph (state machine) that picks and blends the clips from parameters scripts set. Without one, scripts play clips directly.",
+        ),
+        |u| {
+            reflect::asset_field(
+                u,
+                ("anim_graph", id.0),
+                &mut graph,
+                &[ember_runtime::core::anim_graph::ANIM_GRAPH_EXTENSION],
+                ctx,
+            )
+        },
+    ) {
+        a.graph = graph.unwrap_or_default();
+        c = true;
+    }
+    if !a.graph.is_empty() {
+        row(u, "", |u| {
+            if widgets::icon_text_button(u, icons::GRAPH, "Open graph editor").clicked() {
+                actions.push(InspectorAction::OpenAnimGraph(a.graph.clone()));
+            }
+        });
+    } else if !a.source.is_empty() {
+        row(u, "", |u| {
+            if widgets::icon_text_button(u, icons::PLUS, "New graph…")
+                .on_hover_text("Create a state machine with a state per clip (and a locomotion blend space when the model walks and runs) and use it here")
+                .clicked()
+            {
+                actions.push(InspectorAction::NewAnimGraph(a.source.clone()));
+            }
+        });
+    }
     // Clip list from the model.
     let clips: Vec<(String, f64)> = core
         .animation_clips(id)
@@ -1765,20 +1815,27 @@ fn animator_ui(
         .position(|(n, _)| *n == a.autoplay)
         .map_or(0, |i| i + 1);
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    if row_with_tip(
-        u,
-        "Autoplay",
-        Some("Clip that starts when the game starts."),
-        |u| widgets::combo(u, ("autoplay", id.0), &mut idx, &refs),
-    ) {
-        a.autoplay = if idx == 0 {
-            String::new()
-        } else {
-            clips[idx - 1].0.clone()
-        };
-        c = true;
+    if a.graph.is_empty() {
+        if row_with_tip(
+            u,
+            "Autoplay",
+            Some("Clip that starts when the game starts."),
+            |u| widgets::combo(u, ("autoplay", id.0), &mut idx, &refs),
+        ) {
+            a.autoplay = if idx == 0 {
+                String::new()
+            } else {
+                clips[idx - 1].0.clone()
+            };
+            c = true;
+        }
+        c |= widgets::bool_row(u, "Loop", &mut a.looping);
+    } else {
+        widgets::hint(
+            u,
+            "The graph picks and loops the clips (Autoplay and Loop are not used).",
+        );
     }
-    c |= widgets::bool_row(u, "Loop", &mut a.looping);
     c |= row_with_tip(
         u,
         "Speed",
@@ -1817,11 +1874,11 @@ fn animator_ui(
         ),
         |u| u.checkbox(&mut a.unscaled_time, "").changed(),
     );
-    if !a.events.is_empty() {
+    if !a.events.is_empty() && core.is_playing() {
         widgets::hint(
             u,
             &format!(
-                "{} animation event marker(s) — edit them in the scene file or via scripts.",
+                "{} animation event marker(s): stop the game to edit them on the clip's timeline.",
                 a.events.len()
             ),
         );
@@ -1906,6 +1963,37 @@ fn animator_ui(
                 p.playing = false;
                 actions.push(InspectorAction::PreviewAnimation(None, 0.0));
             }
+            // Event markers (notifies) of the previewed clip on its timeline; the
+            // playhead is the preview time.
+            u.add_space(6.0);
+            u.label(
+                RichText::new(format!("{}  Events on {}", icons::FLAG, clips[p.clip].0))
+                    .color(PALETTE.text_dim),
+            )
+            .on_hover_text("Crossing a marker calls the script hook on_animation_event(name) on this entity: footsteps, sounds, hit frames");
+            let tkey = u.make_persistent_id(("anim_events_timeline", id.0));
+            let mut t: super::anim_graph_ui::TimelineState =
+                u.data_mut(|d| d.get_temp(tkey)).unwrap_or_default();
+            t.playhead = p.time;
+            if super::anim_graph_ui::notify_timeline(
+                u,
+                ("anim_events", id.0),
+                &mut a.events,
+                &clips[p.clip].0,
+                dur,
+                &mut t,
+            ) {
+                c = true;
+            }
+            if (t.playhead - p.time).abs() > 1e-6 {
+                p.time = t.playhead;
+                p.playing = false;
+                actions.push(InspectorAction::PreviewAnimation(
+                    Some(clips[p.clip].0.clone()),
+                    p.time,
+                ));
+            }
+            u.data_mut(|d| d.insert_temp(tkey, t));
             u.data_mut(|d| d.insert_temp(key, p));
         });
     }

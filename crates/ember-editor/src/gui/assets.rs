@@ -60,6 +60,8 @@ pub enum AssetKind {
     Model,
     /// Material asset (`.material.ron`).
     Material,
+    /// Animation graph (`.animgraph.ron`).
+    AnimGraph,
     /// PNG/JPEG image.
     Image,
     /// HDR environment.
@@ -83,6 +85,8 @@ pub fn kind_of(path: &str) -> AssetKind {
         AssetKind::Prefab
     } else if p.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION) {
         AssetKind::Material
+    } else if p.ends_with(ember_runtime::core::anim_graph::ANIM_GRAPH_EXTENSION) {
+        AssetKind::AnimGraph
     } else if p.ends_with(".glb") || p.ends_with(".gltf") {
         AssetKind::Model
     } else if p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") {
@@ -129,6 +133,11 @@ pub fn kind_style(k: AssetKind) -> (&'static str, Color32, &'static str) {
             Color32::from_rgb(0xe0, 0x8a, 0xa8),
             "Material",
         ),
+        AssetKind::AnimGraph => (
+            icons::GRAPH,
+            Color32::from_rgb(0x8c, 0xd2, 0xe8),
+            "Animation graph",
+        ),
         AssetKind::Image => (icons::IMAGE, Color32::from_rgb(0xe8, 0xb4, 0x6a), "Texture"),
         AssetKind::Hdri => (
             icons::SUN_HORIZON,
@@ -163,6 +172,7 @@ fn open_hint(k: AssetKind) -> &'static str {
         }
         AssetKind::Lut => "Click to preview · drag onto Color LUT in Scene Settings",
         AssetKind::Material => "Click to edit · drag onto a mesh or a material slot",
+        AssetKind::AnimGraph => "Double-click to edit · drag onto an Animator's Graph field",
         AssetKind::Other => "",
     }
 }
@@ -212,6 +222,7 @@ pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
             commands::drop_asset(core, ui, path, None, None)
         }
         AssetKind::Material => open_material(core, ui, path),
+        AssetKind::AnimGraph => super::anim_graph_ui::open(ui, path),
         AssetKind::Image | AssetKind::Lut => open_image(core, ui, path),
         AssetKind::Other => ui.status(format!("{path}: drag it onto a field that uses it")),
     }
@@ -290,6 +301,16 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
                     dir: super::dialogs::default_material_dir(&base),
                     name: "New Material".into(),
                 });
+                m.close();
+            }
+            if m.button(format!("{}  Animation Graph…", icons::GRAPH))
+                .clicked()
+            {
+                ui.dialog = Some(super::dialogs::new_anim_graph(
+                    &super::dialogs::default_anim_graph_dir(&base),
+                    "",
+                    None,
+                ));
                 m.close();
             }
             m.separator();
@@ -669,6 +690,12 @@ fn new_in_folder_menu(m: &mut Ui, ui: &mut UiState, dir: &str) {
             });
             m.close();
         }
+        if m.button(format!("{}  Animation Graph…", icons::GRAPH))
+            .clicked()
+        {
+            ui.dialog = Some(super::dialogs::new_anim_graph(dir, "", None));
+            m.close();
+        }
     });
 }
 
@@ -689,6 +716,7 @@ fn asset_context_menu(
             AssetKind::Script => Some("Edit"),
             AssetKind::Scene => Some("Open scene"),
             AssetKind::Prefab => Some("Edit prefab"),
+            AssetKind::AnimGraph => Some("Edit graph"),
             AssetKind::Model => Some("Place in scene"),
             AssetKind::Hdri => Some("Use as sky"),
             AssetKind::Image | AssetKind::Lut => Some("Show in inspector"),
@@ -889,6 +917,17 @@ pub fn create_prefab_variant(core: &mut EditorCore, ui: &mut UiState, base: &str
 
 /// Material and import entries of a model's context menu.
 fn model_context_items(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    if m.button(format!("{}  Create animation graph…", icons::GRAPH))
+        .on_hover_text("A state machine for this model's clips, with a locomotion blend space when it has walk and run clips")
+        .clicked()
+    {
+        ui.dialog = Some(super::dialogs::new_anim_graph(
+            &super::dialogs::default_anim_graph_dir(parent_dir(path)),
+            path,
+            None,
+        ));
+        m.close();
+    }
     if m.button(format!("{}  Extract materials", icons::PALETTE))
         .on_hover_text(
             "Write the model's materials as .material.ron assets (textures as PNG files next to the model) and make them the model's materials: every instance, in every scene, uses them",

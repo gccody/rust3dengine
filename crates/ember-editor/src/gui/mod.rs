@@ -3,6 +3,10 @@
 //! turns input into core operations and persists the user's layout and
 //! preferences.
 
+#[cfg(test)]
+mod anim_graph_tests;
+pub mod anim_graph_ui;
+pub mod anim_graph_view;
 pub mod asset_tools;
 pub mod assets;
 pub mod blockout_handles;

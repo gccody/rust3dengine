@@ -255,6 +255,55 @@ pub fn folder_row(
     changed
 }
 
+/// The New Animation Graph dialog for `model` (`""` for an empty graph) in `dir`, named
+/// after the model; `attach_to` gets the graph in its animator once created.
+pub fn new_anim_graph(dir: &str, model: &str, attach_to: Option<EntityId>) -> Dialog {
+    let stem = model
+        .rsplit('/')
+        .next()
+        .and_then(|f| f.split('.').next())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("New Graph");
+    Dialog::NewAnimGraph {
+        dir: dir.to_string(),
+        name: stem.to_string(),
+        model: model.to_string(),
+        attach_to,
+    }
+}
+
+/// Where new animation graphs go: the browsed folder when it is an animation folder,
+/// else `assets/animation`.
+pub fn default_anim_graph_dir(browser_dir: &str) -> String {
+    let last = browser_dir.rsplit('/').next().unwrap_or("").to_lowercase();
+    if last.contains("anim") {
+        browser_dir.to_string()
+    } else {
+        "assets/animation".to_string()
+    }
+}
+
+/// The file of a new animation graph named `name` in `dir` (spaces become underscores).
+pub fn new_anim_graph_path(dir: &str, name: &str) -> Result<String, String> {
+    use ember_runtime::core::anim_graph::{ANIM_GRAPH_EXTENSION, graph_path};
+    let stem = name.trim().replace(' ', "_");
+    if stem.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if stem.contains('/') || stem.contains('\\') || stem.starts_with('.') {
+        return Err("The name cannot contain slashes or start with a dot".into());
+    }
+    let stem = stem.strip_suffix(ANIM_GRAPH_EXTENSION).unwrap_or(&stem);
+    let file = format!("{stem}{ANIM_GRAPH_EXTENSION}");
+    let dir = dir.trim().trim_end_matches('/');
+    let path = if dir.is_empty() {
+        file
+    } else {
+        format!("{dir}/{file}")
+    };
+    graph_path(&path).map_err(|e| e.to_string())
+}
+
 /// The file of a new material named `name` in `dir` (spaces become underscores).
 pub fn new_material_path(dir: &str, name: &str) -> Result<String, String> {
     let stem = name.trim().replace(' ', "_");
@@ -650,6 +699,120 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 }
             } else {
                 ui.dialog = Some(Dialog::NewMaterial { dir, name });
+            }
+        }
+        Dialog::NewAnimGraph {
+            mut dir,
+            mut name,
+            mut model,
+            attach_to,
+        } => {
+            let path = new_anim_graph_path(&dir, &name);
+            let err = path.as_ref().err().cloned();
+            let exists = path
+                .as_ref()
+                .is_ok_and(|p| core.project_dir.join(p).is_file());
+            let models: Vec<String> = ui
+                .assets
+                .files
+                .iter()
+                .filter(|f| {
+                    let l = f.to_lowercase();
+                    l.ends_with(".glb") || l.ends_with(".gltf")
+                })
+                .cloned()
+                .collect();
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "newanimgraph",
+                "New Animation Graph",
+                icons::GRAPH,
+                420.0,
+                |u| {
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
+                    folder_row(
+                        u,
+                        "Folder",
+                        "Project folder for the new graph (created if missing).",
+                        &mut dir,
+                        "project root",
+                        || core.asset_dirs(),
+                    );
+                    widgets::row_with_tip(
+                        u,
+                        "Model",
+                        Some(
+                            "The animated model the graph is for: it starts with one state per clip and, when the model has walk and run clips, a Locomotion blend space driven by a `speed` parameter.",
+                        ),
+                        |u| {
+                            egui::ComboBox::from_id_salt("new_graph_model")
+                                .selected_text(if model.is_empty() {
+                                    "(none: empty graph)"
+                                } else {
+                                    model.as_str()
+                                })
+                                .width((u.available_width() - 8.0).max(80.0))
+                                .height(300.0)
+                                .show_ui(u, |u| {
+                                    if u.selectable_label(model.is_empty(), "(none: empty graph)")
+                                        .clicked()
+                                    {
+                                        model.clear();
+                                    }
+                                    for m in &models {
+                                        if u.selectable_label(model == *m, m).clicked() {
+                                            model = m.clone();
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    match (&err, &path) {
+                        (Some(e), _) => {
+                            u.label(RichText::new(e).color(PALETTE.error).small());
+                        }
+                        (None, Ok(p)) if exists => {
+                            u.label(
+                                RichText::new(format!("{p} already exists"))
+                                    .color(PALETTE.error)
+                                    .small(),
+                            );
+                        }
+                        (None, Ok(p)) => widgets::hint(
+                            u,
+                            &match attach_to {
+                                Some(id) => format!(
+                                    "Creates {p} and makes {}'s animator use it",
+                                    core.active_world().name(id)
+                                ),
+                                None => format!("Creates {p}"),
+                            },
+                        ),
+                        _ => {}
+                    }
+                    buttons(u, "Create", err.is_none() && !exists)
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if let (true, Ok(p)) = (ok, &path) {
+                ui.dialog = None;
+                let r = core.create_anim_graph(p, Some(model.as_str()));
+                if let Some(p) = ui.report(r, |p| format!("Created {p}")) {
+                    if let Some(id) = attach_to {
+                        let r = core.assign_anim_graph(id, &p);
+                        ui.report(r, |_| format!("Created {p} and assigned it"));
+                    }
+                    super::assets::refresh(core, ui, true);
+                    super::anim_graph_ui::open(ui, &p);
+                }
+            } else {
+                ui.dialog = Some(Dialog::NewAnimGraph {
+                    dir,
+                    name,
+                    model,
+                    attach_to,
+                });
             }
         }
         Dialog::CreatePrefab(id, mut path) => {
