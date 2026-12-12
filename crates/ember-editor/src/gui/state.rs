@@ -384,6 +384,10 @@ pub struct Prefs {
     /// Unity's Clear on Play). The older `clear_console_on_play` key held
     /// the old default (off) for everyone, so it is deliberately not read.
     pub console_clear_on_play: bool,
+    /// Pause the game while the editor window is in the background and
+    /// resume it on return. Off by default, like Unity: a game keeps
+    /// running while you read docs or a chat next to it.
+    pub pause_on_focus_loss: bool,
     /// Orbiting turns around the selection (when it is in view) instead
     /// of the point the camera looks at.
     pub orbit_selection: bool,
@@ -472,6 +476,7 @@ impl Default for Prefs {
             snap_to_objects: true,
             surface_align: false,
             console_clear_on_play: true,
+            pause_on_focus_loss: false,
             orbit_selection: true,
             direct_pick: false,
             hierarchy_compact: false,
@@ -742,6 +747,10 @@ pub struct UiState {
     pub game_scale: f32,
     /// Keyboard/mouse go to the running game.
     pub game_input: bool,
+    /// The game is paused because the editor window went to the
+    /// background (see [`super::commands::window_focus_changed`]); it
+    /// resumes when the window comes back.
+    pub focus_paused: bool,
     /// When (egui seconds) the "Click to control the game" hint last appeared: it shows
     /// for [`super::viewport::CONTROL_HINT_SECONDS`] after play starts or the game lets go
     /// of the input, then fades, so it is not baked into every capture of the game (the
@@ -1062,6 +1071,7 @@ impl Default for UiState {
             viewport_pixels: (640, 480),
             game_scale: 1.0,
             game_input: false,
+            focus_paused: false,
             control_hint_since: None,
             capture_click: false,
             input_guard: Default::default(),

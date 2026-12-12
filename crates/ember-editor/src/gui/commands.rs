@@ -132,6 +132,9 @@ pub enum Command {
     Pause,
     /// Advance one frame.
     Step,
+    /// Toggle pausing the game while the editor window is in the
+    /// background (off by default, like Unity).
+    TogglePauseOnFocusLoss,
     /// Move gizmo.
     ToolMove,
     /// Rotate gizmo.
@@ -376,6 +379,7 @@ impl Command {
         Command::ToggleMaximize,
         Command::Pause,
         Command::Step,
+        Command::TogglePauseOnFocusLoss,
         Command::ToolMove,
         Command::ToolRotate,
         Command::ToolScale,
@@ -570,6 +574,7 @@ impl Command {
             Command::Stop => "Stop Playing",
             Command::Pause => "Pause / Resume",
             Command::Step => "Step One Frame",
+            Command::TogglePauseOnFocusLoss => "Pause When the Editor Loses Focus",
             Command::ToolMove => "Move Tool",
             Command::ToolRotate => "Rotate Tool",
             Command::ToolScale => "Scale Tool",
@@ -934,6 +939,7 @@ impl Command {
             Command::Stop => icons::STOP,
             Command::Pause => icons::PAUSE,
             Command::Step => icons::SKIP_FORWARD,
+            Command::TogglePauseOnFocusLoss => icons::PAUSE,
             Command::ToolMove => icons::ARROWS_OUT_CARDINAL,
             Command::ToolRotate => icons::ARROWS_CLOCKWISE,
             Command::ToolScale => icons::CORNERS_OUT,
@@ -1615,6 +1621,16 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::Pause => {
             let paused = core.play.as_ref().is_some_and(|p| p.paused);
             let _ = core.set_paused(!paused);
+            ui.focus_paused = false;
+        }
+        Command::TogglePauseOnFocusLoss => {
+            ui.prefs.pause_on_focus_loss = !ui.prefs.pause_on_focus_loss;
+            ui.prefs_save_now = true;
+            ui.status(if ui.prefs.pause_on_focus_loss {
+                "The game pauses while the editor is in the background"
+            } else {
+                "The game keeps running while the editor is in the background"
+            });
         }
         Command::Step => {
             let _ = core.set_paused(true);
@@ -2409,7 +2425,36 @@ pub fn stop_play(core: &mut EditorCore, ui: &mut UiState) {
     }
     core.stop_play();
     ui.game_input = false;
+    ui.focus_paused = false;
     ui.status("Stopped");
+}
+
+/// Follows the editor window's focus: with **Pause When the Editor Loses
+/// Focus** on, a running game pauses when the window goes to the
+/// background and resumes when it comes back, unless the user paused or
+/// resumed it in between (then their choice stands). The status bar says
+/// why the game stopped ([`focus_pause_note`]).
+pub fn window_focus_changed(core: &mut EditorCore, ui: &mut UiState, focused: bool) {
+    let running = core
+        .play
+        .as_ref()
+        .is_some_and(|p| !p.paused && !p.sim.is_debug_paused());
+    if !focused {
+        if ui.prefs.pause_on_focus_loss && running && core.set_paused(true).is_ok() {
+            ui.focus_paused = true;
+        }
+        return;
+    }
+    if std::mem::take(&mut ui.focus_paused) && core.play.as_ref().is_some_and(|p| p.paused) {
+        let _ = core.set_paused(false);
+    }
+}
+
+/// The status bar's note while the game is paused because the editor is
+/// in the background, `None` otherwise.
+pub fn focus_pause_note(core: &EditorCore, ui: &UiState) -> Option<&'static str> {
+    (ui.focus_paused && core.play.as_ref().is_some_and(|p| p.paused))
+        .then_some("paused while the editor is in the background")
 }
 
 /// Enters play mode unconditionally.

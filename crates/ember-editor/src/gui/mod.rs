@@ -1924,13 +1924,17 @@ impl ApplicationHandler for App {
                 }
                 gpu.window.request_redraw();
             }
-            WindowEvent::Focused(true) => self.focused = true,
+            WindowEvent::Focused(true) => {
+                self.focused = true;
+                commands::window_focus_changed(&mut self.core, &mut self.ui, true);
+            }
             WindowEvent::Focused(false) => {
                 self.focused = false;
                 // Never leave game keys stuck when the window loses focus.
                 if let Some(p) = &mut self.core.play {
                     p.sim.state.input.reset();
                 }
+                commands::window_focus_changed(&mut self.core, &mut self.ui, false);
             }
             _ => {}
         }

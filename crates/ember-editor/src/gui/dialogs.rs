@@ -1401,6 +1401,12 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     );
                     c |= widgets::row_with_tip(
                         u,
+                        "Pause when the editor loses focus",
+                        Some("Pause the game while the editor window is in the background and resume it when you come back. Off by default (like Unity): the game keeps running. Also in the Play menu."),
+                        |u| widgets::checkbox(u, &mut ui.prefs.pause_on_focus_loss).changed(),
+                    );
+                    c |= widgets::row_with_tip(
+                        u,
                         "Simple inspector",
                         Some("The beginner's view of the Inspector and Scene Settings: advanced settings left at their defaults are hidden and some rows have plainer names. Also in the Inspector's header and View ▸ Simple inspector."),
                         |u| widgets::checkbox(u, &mut ui.prefs.inspector_simple).changed(),

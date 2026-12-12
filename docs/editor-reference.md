@@ -173,7 +173,7 @@ size** makes the gizmo and the blockout handles bigger. To try a jump you
 just built, right-click the spot in the Scene view and choose **Play from
 here** (or press **Ctrl+Shift+F5** with the mouse over it): the player
 starts there. **Play → Editor camera follows the player** keeps the Scene
-view on the player while you play. A right-click in the Scene view never
+view on the player while you play. The game keeps running while the editor window is in the background (like Unity); switch on **Play → Pause When the Editor Loses Focus** (also in Preferences) to pause it while you are in another window and resume it when you come back; the status bar then reads *paused while the editor is in the background*. A right-click in the Scene view never
 changes the selection: its menu always lists **Create here ▸**, **Play from
 here** and **Select** *the object under the cursor* in that order, then the
 selection's own entries (Cut, Copy, Duplicate, …); **Esc** closes it.

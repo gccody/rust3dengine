@@ -696,6 +696,18 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ] {
                 commands::menu_item(m, c, core, ui);
             }
+            let mut pause_bg = ui.prefs.pause_on_focus_loss;
+            if m
+                .checkbox(&mut pause_bg, Command::TogglePauseOnFocusLoss.label())
+                .on_hover_text(
+                    "Pause the game while the editor window is in the background and resume \
+                     it when you come back (off by default: the game keeps running)",
+                )
+                .clicked()
+            {
+                let ctx = m.ctx().clone();
+                commands::run(Command::TogglePauseOnFocusLoss, &ctx, core, ui);
+            }
             m.checkbox(&mut ui.view.follow_player, "Editor camera follows the player")
                 .on_hover_text(
                     "While playing, show the editor's camera riding along with the player \
@@ -979,6 +991,8 @@ fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState, unsaved_note: Option<
                         p.sim.state.time.elapsed,
                         if p.sim.is_debug_paused() {
                             "  ·  stopped in the debugger"
+                        } else if commands::focus_pause_note(core, ui).is_some() {
+                            "  ·  paused while the editor is in the background"
                         } else if p.paused {
                             "  ·  paused"
                         } else {

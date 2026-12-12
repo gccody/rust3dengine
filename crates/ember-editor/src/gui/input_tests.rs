@@ -1632,3 +1632,48 @@ fn a_hierarchy_click_never_lands_on_a_row_that_moved_under_the_pointer() {
     assert_ne!(dup, ids[5]);
     assert!(h.core.active_world().name(dup).starts_with("Row 05"));
 }
+
+#[test]
+fn the_game_pauses_in_the_background_only_when_asked() {
+    use super::commands::window_focus_changed;
+    let mut h = Harness::new();
+    h.core.create_entity("Thing", None, None).unwrap();
+    h.core.start_play().unwrap();
+    h.idle();
+    // Off by default, like Unity: the game keeps running.
+    assert!(!h.ui.prefs.pause_on_focus_loss);
+    window_focus_changed(&mut h.core, &mut h.ui, false);
+    assert!(!play_paused(&h));
+    window_focus_changed(&mut h.core, &mut h.ui, true);
+
+    // Switched on from the Play menu's command: pauses, says why, resumes.
+    let ctx = h.ctx.clone();
+    super::commands::run(Command::TogglePauseOnFocusLoss, &ctx, &mut h.core, &mut h.ui);
+    assert!(h.ui.prefs.pause_on_focus_loss);
+    window_focus_changed(&mut h.core, &mut h.ui, false);
+    assert!(play_paused(&h));
+    h.idle();
+    assert!(
+        h.find_containing("paused while the editor is in the background")
+            .is_some(),
+        "the status bar says why: {:?}",
+        h.texts_containing("paused")
+    );
+    window_focus_changed(&mut h.core, &mut h.ui, true);
+    assert!(!play_paused(&h), "back in front: the game runs again");
+
+    // A game the user paused stays paused when the window returns.
+    h.core.set_paused(true).unwrap();
+    window_focus_changed(&mut h.core, &mut h.ui, false);
+    window_focus_changed(&mut h.core, &mut h.ui, true);
+    assert!(play_paused(&h));
+    // Pausing again by hand in the background is the user's choice too:
+    // coming back does not resume it.
+    h.core.set_paused(false).unwrap();
+    window_focus_changed(&mut h.core, &mut h.ui, false);
+    super::commands::run(Command::Pause, &ctx, &mut h.core, &mut h.ui);
+    assert!(!play_paused(&h));
+    super::commands::run(Command::Pause, &ctx, &mut h.core, &mut h.ui);
+    window_focus_changed(&mut h.core, &mut h.ui, true);
+    assert!(play_paused(&h));
+}
