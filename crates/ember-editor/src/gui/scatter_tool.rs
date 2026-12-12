@@ -287,80 +287,94 @@ pub fn panel(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect:
                         }
                     });
                 });
-                // Unchecked boxes must show against the scene behind the
-                // panel.
-                a.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, PALETTE.text_dim);
-                let s = &mut ui.view_tools.scatter.settings;
-                prefab_list(a, s, &prefabs);
-                egui::Grid::new("scatter_settings")
-                    .num_columns(2)
-                    .spacing([8.0, 3.0])
+                // Short views scroll the settings instead of running them
+                // under the Place strip.
+                let body_max = (rect.height() - 120.0).max(120.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("scatter_body")
+                    .max_height(body_max)
                     .show(a, |a| {
-                        a.label("Radius");
-                        a.add(
-                            egui::Slider::new(&mut s.radius, 0.25..=30.0)
-                                .suffix(" m")
-                                .logarithmic(true),
-                        );
-                        a.end_row();
-                        a.label("Density");
-                        a.add(
-                            egui::Slider::new(&mut s.density, 0.02..=5.0)
-                                .suffix(" /m²")
-                                .logarithmic(true),
-                        )
-                        .on_hover_text("Props per square metre (they also keep this far apart)");
-                        a.end_row();
-                        a.label("Size");
-                        a.horizontal(|a| {
-                            a.add(
-                                egui::DragValue::new(&mut s.scale_min)
-                                    .speed(0.01)
-                                    .range(0.01..=100.0),
-                            );
-                            a.label("to");
-                            a.add(
-                                egui::DragValue::new(&mut s.scale_max)
-                                    .speed(0.01)
-                                    .range(0.01..=100.0),
-                            );
-                        });
-                        if s.scale_max < s.scale_min {
-                            s.scale_max = s.scale_min;
-                        }
-                        a.end_row();
-                    });
-                egui::Grid::new("scatter_filters")
-                    .num_columns(2)
-                    .spacing([8.0, 3.0])
-                    .show(a, |a| {
-                        a.label("Paint on")
-                            .on_hover_text("Which surfaces get props");
-                        egui::ComboBox::from_id_salt("scatter_surfaces")
-                            .selected_text(s.surfaces.label())
-                            .width(150.0)
-                            .show_ui(a, |m| {
-                                for c in ScatterSurfaces::ALL {
-                                    m.selectable_value(&mut s.surfaces, c, c.label());
+                        // Unchecked boxes must show against the scene behind the
+                        // panel.
+                        a.visuals_mut().widgets.inactive.bg_stroke =
+                            Stroke::new(1.0, PALETTE.text_dim);
+                        let s = &mut ui.view_tools.scatter.settings;
+                        prefab_list(a, s, &prefabs);
+                        egui::Grid::new("scatter_settings")
+                            .num_columns(2)
+                            .spacing([8.0, 3.0])
+                            .show(a, |a| {
+                                a.label("Radius");
+                                a.add(
+                                    egui::Slider::new(&mut s.radius, 0.25..=30.0)
+                                        .suffix(" m")
+                                        .logarithmic(true),
+                                );
+                                a.end_row();
+                                a.label("Density");
+                                a.add(
+                                    egui::Slider::new(&mut s.density, 0.02..=5.0)
+                                        .suffix(" /m²")
+                                        .logarithmic(true),
+                                )
+                                .on_hover_text(
+                                    "Props per square metre (they also keep this far apart)",
+                                );
+                                a.end_row();
+                                a.label("Size");
+                                a.horizontal(|a| {
+                                    a.add(
+                                        egui::DragValue::new(&mut s.scale_min)
+                                            .speed(0.01)
+                                            .range(0.01..=100.0),
+                                    );
+                                    a.label("to");
+                                    a.add(
+                                        egui::DragValue::new(&mut s.scale_max)
+                                            .speed(0.01)
+                                            .range(0.01..=100.0),
+                                    );
+                                });
+                                if s.scale_max < s.scale_min {
+                                    s.scale_max = s.scale_min;
                                 }
+                                a.end_row();
                             });
-                        a.end_row();
-                        a.label("Max slope");
-                        a.add(egui::Slider::new(&mut s.max_slope, 0.0..=90.0).suffix("°"))
-                            .on_hover_text("Steeper surfaces get no props (90°: any)");
-                        a.end_row();
+                        egui::Grid::new("scatter_filters")
+                            .num_columns(2)
+                            .spacing([8.0, 3.0])
+                            .show(a, |a| {
+                                a.label("Paint on")
+                                    .on_hover_text("Which surfaces get props");
+                                egui::ComboBox::from_id_salt("scatter_surfaces")
+                                    .selected_text(s.surfaces.label())
+                                    .width(150.0)
+                                    .show_ui(a, |m| {
+                                        for c in ScatterSurfaces::ALL {
+                                            m.selectable_value(&mut s.surfaces, c, c.label());
+                                        }
+                                    });
+                                a.end_row();
+                                a.label("Max slope");
+                                a.add(egui::Slider::new(&mut s.max_slope, 0.0..=90.0).suffix("°"))
+                                    .on_hover_text("Steeper surfaces get no props (90°: any)");
+                                a.end_row();
+                            });
+                        a.checkbox(&mut s.avoid_overlaps, "Avoid overlapping objects")
+                            .on_hover_text(
+                                "Skip spots where a prop would poke into a wall or another prop",
+                            );
+                        a.horizontal(|a| {
+                            a.checkbox(&mut s.random_rotation, "Random turn")
+                                .on_hover_text("Turn each prop a random amount about its up axis");
+                            a.checkbox(&mut s.align_to_normal, "Align to surface");
+                        });
+                        a.label(
+                            RichText::new("Drag to paint · Shift+drag to erase · Esc to stop")
+                                .small()
+                                .color(PALETTE.text_dim),
+                        );
                     });
-                a.checkbox(&mut s.avoid_overlaps, "Avoid overlapping objects")
-                    .on_hover_text(
-                        "Skip spots where a prop would poke into a wall or another prop",
-                    );
-                a.checkbox(&mut s.random_rotation, "Random rotation");
-                a.checkbox(&mut s.align_to_normal, "Align to surface");
-                a.label(
-                    RichText::new("Drag to paint · Shift+drag to erase · Esc to stop")
-                        .small()
-                        .color(PALETTE.text_dim),
-                );
             });
         });
     super::focus::record_scene_overlay(ui, area.response.layer_id);
@@ -392,27 +406,47 @@ fn prefab_list(a: &mut egui::Ui, s: &mut ScatterSettings, prefabs: &[String]) {
     }
     egui::ScrollArea::vertical()
         .id_salt("scatter_prefabs")
-        .max_height(4.5 * 22.0)
+        .max_height(3.5 * 20.0)
         .show(a, |a| {
             for path in prefabs {
                 let on = s.prefabs.contains(path);
-                let (icon, color) = if on {
+                let (rect, r) = a.allocate_exact_size(
+                    egui::vec2(a.available_width(), 20.0),
+                    egui::Sense::click(),
+                );
+                let fill = if on {
+                    PALETTE.accent_bg
+                } else if r.hovered() {
+                    PALETTE.bg_hover
+                } else {
+                    Color32::TRANSPARENT
+                };
+                a.painter().rect_filled(rect, 3.0, fill);
+                let (icon, icon_color) = if on {
                     (icons::CHECK, PALETTE.accent)
                 } else {
                     (icons::SQUARE, PALETTE.text_dim)
                 };
-                let text = RichText::new(format!("{icon}  {}", super::commands::file_title(path)))
-                    .color(if on { PALETTE.text } else { color });
-                let r = a
-                    .add_sized(
-                        [a.available_width(), 20.0],
-                        egui::Button::selectable(on, text).frame_when_inactive(false),
-                    )
-                    .on_hover_text(if on {
-                        format!("{path}\nPainted — click to leave it out")
-                    } else {
-                        format!("{path}\nClick to paint it too")
-                    });
+                let font = egui::TextStyle::Body.resolve(a.style());
+                a.painter().text(
+                    rect.left_center() + egui::vec2(6.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    icon,
+                    font.clone(),
+                    icon_color,
+                );
+                a.painter().text(
+                    rect.left_center() + egui::vec2(26.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    super::commands::file_title(path),
+                    font,
+                    if on { PALETTE.text } else { PALETTE.text_dim },
+                );
+                let r = r.on_hover_text(if on {
+                    format!("{path}\nPainted — click to leave it out")
+                } else {
+                    format!("{path}\nClick to paint it too")
+                });
                 if r.clicked() {
                     if on {
                         s.prefabs.retain(|p| p != path);

@@ -1415,8 +1415,16 @@ fn the_scatter_brush_shows_what_it_paints_and_where() {
     h.idle();
     assert_eq!(h.ui.view_tools.scatter.settings.prefabs.len(), 2);
     assert!(h.find_containing("2 of 2 painted").is_some());
-    // The panel fits in the view.
+    // The panel fits in the view, above the Place strip (a short view
+    // scrolls the settings).
     let view = h.ui.viewport_rect;
     let filters = h.find("Avoid overlapping objects").unwrap();
     assert!(view.contains(filters.center()), "{filters:?} {view:?}");
+    let floor = h.ui.view_tools.place_band.map_or(view.max.y, |b| b.min.y);
+    for (text, r, clip) in h.texts_with_clip() {
+        let shown = r.intersect(clip);
+        if text.starts_with("Drag to paint") && shown.height() > 0.0 {
+            assert!(shown.max.y <= floor + 1.0, "{text:?} {shown:?} runs under {floor}");
+        }
+    }
 }
