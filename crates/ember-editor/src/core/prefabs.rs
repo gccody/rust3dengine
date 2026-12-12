@@ -136,6 +136,21 @@ pub(crate) fn sync_touched(
     before: &Snapshot,
     after: &mut Snapshot,
 ) {
+    let changed = changed_entities(before, after);
+    if changed.is_empty() {
+        return;
+    }
+    let roots = instances_touching(world, &changed);
+    for r in prefabs.sync_roots(world, &roots) {
+        if let Ok(rec) = world.record(r) {
+            after.records.insert(r, rec);
+        }
+    }
+}
+
+/// The entities whose records differ between two snapshots (added ones
+/// included).
+pub(crate) fn changed_entities(before: &Snapshot, after: &Snapshot) -> BTreeSet<EntityId> {
     let mut changed: BTreeSet<EntityId> = before
         .records
         .iter()
@@ -148,15 +163,69 @@ pub(crate) fn sync_touched(
             .keys()
             .filter(|id| !before.records.contains_key(id)),
     );
-    if changed.is_empty() {
-        return;
+    changed
+}
+
+/// Script fields of one script entry (`{ path, fields }`): the export
+/// defaults of `path` filled in where the entry has no value.
+fn effective_script_fields(
+    entry: &serde_json::Value,
+    defaults: &[(String, serde_json::Value)],
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut out = entry
+        .get("fields")
+        .and_then(|f| f.as_object())
+        .cloned()
+        .unwrap_or_default();
+    for (name, v) in defaults {
+        out.entry(name.clone()).or_insert_with(|| v.clone());
     }
-    let roots = instances_touching(world, &changed);
-    for r in prefabs.sync_roots(world, &roots) {
-        if let Ok(rec) = world.record(r) {
-            after.records.insert(r, rec);
+    out
+}
+
+/// Makes the script fields of `inst` (an instance's script entry) that
+/// have the same value as in `base` (the prefab's entry for the same
+/// script) also have the same representation: a value the prefab leaves
+/// to the script's default is removed, a default the prefab spells out is
+/// spelled out. Diffing then reports no override for a field the user set
+/// back to the prefab's value. Returns whether `inst` changed.
+pub(crate) fn align_script_entry(
+    inst: &mut serde_json::Value,
+    base: &serde_json::Value,
+    defaults: &[(String, serde_json::Value)],
+) -> bool {
+    let same_script = inst.get("path").is_some() && inst.get("path") == base.get("path");
+    if !same_script {
+        return false;
+    }
+    let inst_eff = effective_script_fields(inst, defaults);
+    let base_eff = effective_script_fields(base, defaults);
+    let base_fields = base.get("fields").and_then(|f| f.as_object()).cloned();
+    let Some(obj) = inst.as_object_mut() else {
+        return false;
+    };
+    let fields = obj
+        .entry("fields")
+        .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    let Some(fields) = fields.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for (name, v) in &base_eff {
+        if inst_eff.get(name) != Some(v) {
+            continue;
+        }
+        match base_fields.as_ref().and_then(|b| b.get(name)) {
+            Some(bv) => {
+                if fields.get(name) != Some(bv) {
+                    fields.insert(name.clone(), bv.clone());
+                    changed = true;
+                }
+            }
+            None => changed |= fields.remove(name).is_some(),
         }
     }
+    changed
 }
 
 /// Renames `root` to `Name (2)`, `Name (3)`, ... if an entity outside the
@@ -196,15 +265,13 @@ pub fn is_numbered_copy(name: &str, base: &str) -> bool {
 /// Filters out what every placed instance differs in, so a freshly placed
 /// instance shows no overrides: where it stands (its root's position and
 /// rotation; a root transform the prefab does not have is only a change
-/// when it scales) and the numbered name placement gives it when the
-/// prefab's root name is taken (`Crate (2)` for prefab root `Crate`, see
-/// [`is_numbered_copy`]). A name the user typed stays an override. As in
-/// other engines, "apply/revert all" leave these alone.
+/// when it scales) and its root's name (the numbered `Crate (2)` placement
+/// gives it, or one the user typed: each instance names itself, as in
+/// Unity). As in other engines, "apply/revert all" leave these alone.
 pub fn visible_overrides(
     list: Vec<OverrideInfo>,
     root: EntityId,
     world: &World,
-    base_name: &str,
 ) -> Vec<OverrideInfo> {
     use ember_runtime::core::prefab::OverrideKind;
     list.into_iter()
@@ -213,7 +280,9 @@ pub fn visible_overrides(
                 return Some(o);
             }
             match o.component.as_deref() {
-                Some("name") if is_numbered_copy(&world.name(root), base_name) => return None,
+                // The root's name is the instance's own, like its placement
+                // (Unity's default overrides): never listed, never reverted.
+                Some("name") => return None,
                 Some("transform") => {}
                 _ => return Some(o),
             }
@@ -376,6 +445,89 @@ impl EditorCore {
     /// [`EditorCore::create_prefab_with`]).
     pub fn create_prefab(&mut self, id: EntityId, path: &str) -> EditorResult<String> {
         self.create_prefab_with(id, path, false)
+    }
+
+    /// Creates a *prefab variant* of the prefab at `base`, saved at `path`:
+    /// a prefab whose root is a linked instance of the base (Unity's Prefab
+    /// Variant, Godot's inherited scene). The variant starts identical;
+    /// what is changed in it is stored as overrides of the base, so later
+    /// edits of the base flow into the variant and every instance of it.
+    /// The variant's root is named `<base root> Variant`. Without a `path`
+    /// it is saved next to the base as `<base>_variant.prefab.ron` (with a
+    /// number when that is taken). One undo step (the file is removed again
+    /// on undo). Returns the variant's path.
+    ///
+    /// To make a variant from an instance in the scene (keeping its
+    /// overrides), use [`EditorCore::create_prefab`] on the instance root.
+    pub fn create_prefab_variant(
+        &mut self,
+        base: &str,
+        path: Option<&str>,
+    ) -> EditorResult<String> {
+        let base = normalize_path(base).map_err(|e| invalid(e.to_string()))?;
+        let path = match path {
+            Some(p) => normalize_path(p).map_err(|e| invalid(e.to_string()))?,
+            None => {
+                let (dir, file) = base.rsplit_once('/').unwrap_or(("", &base));
+                let stem = file.strip_suffix(".prefab.ron").unwrap_or(file);
+                super::import::free_path(
+                    self,
+                    dir,
+                    &format!("{stem}_variant.prefab.ron"),
+                    &BTreeSet::new(),
+                )?
+            }
+        };
+        if !base.ends_with(".prefab.ron") || !path.ends_with(".prefab.ron") {
+            return Err(invalid("prefab paths must end with .prefab.ron"));
+        }
+        if base == path {
+            return Err(invalid("a variant needs a path of its own"));
+        }
+        if !self.assets.exists(&base) {
+            return Err(EditorError::Io(format!("asset `{base}` not found")));
+        }
+        if self.assets.exists(&path) {
+            return Err(invalid(format!(
+                "`{path}` already exists; choose another path"
+            )));
+        }
+        self.prefabs.expand(&base).map_err(prefab_error)?;
+        let title = crate::gui::commands::file_title(&base);
+        self.edit_assets(
+            &format!("Create variant of {title}"),
+            |_, prefabs, files| {
+                // Built in a scratch world: the scene is untouched.
+                let mut scratch = World::new();
+                let root = prefabs
+                    .instantiate(&mut scratch, &base, None, None, true)
+                    .map_err(prefab_error)?;
+                let name = scratch.name(root);
+                let name = if name.is_empty() { title.clone() } else { name };
+                scratch
+                    .insert(root, ember_runtime::core::Name(format!("{name} Variant")))
+                    .map_err(|e| invalid(e.to_string()))?;
+                let created = prefabs
+                    .create_prefab(&mut scratch, root, &path)
+                    .map_err(prefab_error)?;
+                files.write(&path, created.text.as_bytes())?;
+                prefabs.store(&path, created.prefab.clone(), &created.text);
+                Ok(path.clone())
+            },
+        )
+    }
+
+    /// The prefab a variant derives from: the prefab its root is a linked
+    /// instance of, or `None` for a prefab that is not a variant.
+    pub fn prefab_base(&mut self, path: &str) -> EditorResult<Option<String>> {
+        let path = normalize_path(path).map_err(|e| invalid(e.to_string()))?;
+        let prefab = self.prefabs.load(&path).map_err(prefab_error)?;
+        Ok(prefab
+            .entities
+            .iter()
+            .find(|r| r.id == prefab.root)
+            .and_then(|r| r.prefab_instance.as_ref())
+            .map(|i| i.path.clone()))
     }
 
     /// [`EditorCore::create_prefab`]; with `overwrite` an existing file at
@@ -552,6 +704,64 @@ impl EditorCore {
         })
     }
 
+    /// After an edit (`before` → `after`): script fields of prefab-instance
+    /// members set back to the prefab's value take the prefab's form (see
+    /// [`align_script_entry`]), so they stop counting as overrides. Records
+    /// of `after` are updated.
+    pub(crate) fn align_instance_scripts(&mut self, before: &Snapshot, after: &mut Snapshot) {
+        let kind = ComponentKind::Script;
+        for id in changed_entities(before, after) {
+            if !self.world.contains(id) || !self.world.has_component(id, kind) {
+                continue;
+            }
+            let Some(m) = membership_of(&self.world, id) else {
+                continue;
+            };
+            let Some(base) = self
+                .prefabs
+                .expand(&m.path)
+                .ok()
+                .and_then(|exp| exp.get(&m.key).and_then(|e| e.record.get_json(kind)))
+                .and_then(Result::ok)
+            else {
+                continue;
+            };
+            let Ok(mut inst) = self.world.get_component_json(id, kind) else {
+                continue;
+            };
+            let defaults = |entry: &serde_json::Value| -> Vec<(String, serde_json::Value)> {
+                let Some(path) = entry.get("path").and_then(|p| p.as_str()) else {
+                    return Vec::new();
+                };
+                self.script_exports(path)
+                    .into_iter()
+                    .filter_map(|e| {
+                        let f = ember_runtime::bindings::value_to_field(&e.default)?;
+                        Some((e.name, serde_json::to_value(f).ok()?))
+                    })
+                    .collect()
+            };
+            let main_defaults = defaults(&inst);
+            let mut changed = align_script_entry(&mut inst, &base, &main_defaults);
+            let more_base = base.get("more").and_then(|m| m.as_array()).cloned();
+            if let (Some(more), Some(more_base)) = (
+                inst.get_mut("more").and_then(|m| m.as_array_mut()),
+                more_base,
+            ) {
+                for (e, b) in more.iter_mut().zip(&more_base) {
+                    let d = defaults(e);
+                    changed |= align_script_entry(e, b, &d);
+                }
+            }
+            if changed
+                && self.world.set_component_json(id, kind, inst).is_ok()
+                && let Ok(rec) = self.world.record(id)
+            {
+                after.records.insert(id, rec);
+            }
+        }
+    }
+
     /// The overrides of the instance `id` belongs to.
     pub fn prefab_overrides(&mut self, id: EntityId) -> EditorResult<Vec<OverrideInfo>> {
         let root = self.instance_root(id)?;
@@ -570,12 +780,7 @@ impl EditorCore {
             .prefabs
             .list_overrides(&mut self.world, root)
             .map_err(prefab_error)?;
-        let base_name = membership_of(&self.world, root)
-            .and_then(|m| self.prefabs.expand(&m.path).ok())
-            .and_then(|exp| exp.root().and_then(|r| r.record.name.clone()))
-            .map(|n| n.0)
-            .unwrap_or_default();
-        Ok(visible_overrides(list, root, &self.world, &base_name))
+        Ok(visible_overrides(list, root, &self.world))
     }
 
     /// Writes overrides of the instance `id` belongs to into its prefab (all
@@ -588,10 +793,24 @@ impl EditorCore {
         key: Option<&str>,
         component: Option<ComponentKind>,
     ) -> EditorResult<usize> {
+        self.apply_prefab_field(id, key, component, None)
+    }
+
+    /// [`EditorCore::apply_prefab_overrides`] narrowed to one overridden
+    /// `field` of the component (an override path such as `range` or
+    /// `fields/speed`, see [`OverrideFilter::field`]) when given.
+    pub fn apply_prefab_field(
+        &mut self,
+        id: EntityId,
+        key: Option<&str>,
+        component: Option<ComponentKind>,
+        field: Option<&str>,
+    ) -> EditorResult<usize> {
         let root = self.instance_root(id)?;
         let filter = OverrideFilter {
             key: key.map(str::to_string),
             component,
+            field: field.map(str::to_string),
         };
         if self
             .prefab_mode
@@ -631,13 +850,37 @@ impl EditorCore {
         key: Option<&str>,
         component: Option<ComponentKind>,
     ) -> EditorResult<usize> {
+        self.revert_prefab_field(id, key, component, None)
+    }
+
+    /// [`EditorCore::revert_prefab_overrides`] narrowed to one overridden
+    /// `field` when given (see [`EditorCore::apply_prefab_field`]).
+    pub fn revert_prefab_field(
+        &mut self,
+        id: EntityId,
+        key: Option<&str>,
+        component: Option<ComponentKind>,
+        field: Option<&str>,
+    ) -> EditorResult<usize> {
         let root = self.instance_root(id)?;
         let filter = OverrideFilter {
             key: key.map(str::to_string),
             component,
+            field: field.map(str::to_string),
         };
+        // The root's name belongs to the instance, like its placement (as
+        // in Unity): reverting keeps it unless the name itself is reverted.
+        let keep_name = component != Some(ComponentKind::Name);
         self.edit_assets("Revert prefab overrides", |w, prefabs, _| {
-            prefabs.revert(w, root, &filter).map_err(prefab_error)
+            let name = w
+                .get::<ember_runtime::core::Name>(root)
+                .map(|n| ember_runtime::core::Name(n.0.clone()));
+            let n = prefabs.revert(w, root, &filter).map_err(prefab_error)?;
+            if keep_name && let Some(name) = name {
+                w.insert(root, name).map_err(|e| invalid(e.to_string()))?;
+                prefabs.sync_instance(w, root).map_err(prefab_error)?;
+            }
+            Ok(n)
         })
     }
 
@@ -675,6 +918,49 @@ impl EditorCore {
         self.edit_assets("Unpack prefab", |w, prefabs, _| {
             prefabs.unpack(w, root, completely).map_err(prefab_error)
         })
+    }
+
+    /// Locks (`true`) or unlocks the children of the instance `id` belongs
+    /// to: Godot's Editable Children turned off or on (see
+    /// [`ember_runtime::core::PrefabInstance::children_locked`]). A locked
+    /// instance is picked and listed as one piece; selected parts of it
+    /// give way to its root. Undoable; never an override.
+    pub fn set_prefab_children_locked(&mut self, id: EntityId, locked: bool) -> EditorResult<()> {
+        let root = self.instance_root(id)?;
+        let Some(mut inst) = self
+            .world
+            .get::<ember_runtime::core::PrefabInstance>(root)
+            .map(|i| (*i).clone())
+        else {
+            return Err(invalid(format!("entity {root} is not an instance root")));
+        };
+        if inst.children_locked == locked {
+            return Ok(());
+        }
+        inst.children_locked = locked;
+        let label = if locked {
+            "Lock Prefab Children"
+        } else {
+            "Editable Children"
+        };
+        self.edit(label, |w, _| {
+            w.insert(root, inst).map_err(|e| invalid(e.to_string()))
+        })?;
+        if locked {
+            let world = &self.world;
+            let ids: Vec<EntityId> = self
+                .selection
+                .ids()
+                .iter()
+                .map(|&e| ember_runtime::core::prefab::locked_owner(world, e).unwrap_or(e))
+                .collect();
+            if ids.as_slice() != self.selection.ids() {
+                let mut seen = BTreeSet::new();
+                let ids: Vec<EntityId> = ids.into_iter().filter(|e| seen.insert(*e)).collect();
+                self.selection.set_many(ids);
+            }
+        }
+        Ok(())
     }
 
     /// Instance roots in the edited world that use the prefab at `path`,
@@ -1049,7 +1335,8 @@ impl EditorCore {
 
     /// Hot reload: notices changed asset files and reloads them. Prefabs
     /// that changed on disk update their instances in the edited world as
-    /// one undo step (see [`EditorCore::push_prefab_reload`]); in play mode
+    /// one undo step (see [`EditorCore::push_prefab_reload`]), and so do
+    /// particle emitters following a changed effect asset; in play mode
     /// the running game reloads its scripts, sounds, models and prefabs.
     /// Textures and models shown in the viewport reload in the renderer by
     /// themselves, and the snapping geometry forgets changed models.
@@ -1061,9 +1348,10 @@ impl EditorCore {
             self.pump_play_log();
             return changed;
         }
+        let effects = self.poll_effect_changes();
         let changed = self.prefabs.changed_paths();
         if changed.is_empty() {
-            return changed;
+            return effects;
         }
         // Overrides are recorded against the old versions first.
         self.prefabs.sync_all(&mut self.world);
@@ -1092,6 +1380,8 @@ impl EditorCore {
         self.log_prefab_warnings();
         self.prune_selection();
         self.refresh_prefab_problems();
+        let mut changed = changed;
+        changed.extend(effects);
         changed
     }
 

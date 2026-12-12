@@ -94,6 +94,7 @@ impl Renderer {
                 deform: None,
                 fade: 0.0,
                 lod: crate::frame::DrawLod::ALL,
+                lightmap: None,
             });
             let base = Vec4::from_array(template.base_color);
             let draw = scratch.draws.len() as u32;

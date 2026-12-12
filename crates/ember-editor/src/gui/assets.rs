@@ -60,6 +60,16 @@ pub enum AssetKind {
     Model,
     /// Material asset (`.material.ron`).
     Material,
+    /// Animation graph (`.animgraph.ron`).
+    AnimGraph,
+    /// Material graph (`.matgraph`).
+    MaterialGraph,
+    /// Sequence (`.sequence` cinematic).
+    Sequence,
+    /// Data asset (`.data.ron`: values of a script struct).
+    Data,
+    /// Shared particle effect (`.vfx.ron`).
+    Effect,
     /// PNG/JPEG image.
     Image,
     /// HDR environment.
@@ -81,8 +91,20 @@ pub fn kind_of(path: &str) -> AssetKind {
         AssetKind::Scene
     } else if p.ends_with(".prefab.ron") {
         AssetKind::Prefab
+    } else if ember_runtime::core::data_asset::is_data_path(&p) {
+        AssetKind::Data
     } else if p.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION) {
         AssetKind::Material
+    } else if p.ends_with(ember_runtime::core::anim_graph::ANIM_GRAPH_EXTENSION) {
+        AssetKind::AnimGraph
+    } else if ember_runtime::core::material_graph::is_graph_path(&p)
+        || ember_runtime::core::material_graph::is_function_path(&p)
+    {
+        AssetKind::MaterialGraph
+    } else if ember_runtime::core::sequence::is_sequence_path(&p) {
+        AssetKind::Sequence
+    } else if ember_runtime::core::effect_asset::is_effect_path(&p) {
+        AssetKind::Effect
     } else if p.ends_with(".glb") || p.ends_with(".gltf") {
         AssetKind::Model
     } else if p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") {
@@ -129,6 +151,26 @@ pub fn kind_style(k: AssetKind) -> (&'static str, Color32, &'static str) {
             Color32::from_rgb(0xe0, 0x8a, 0xa8),
             "Material",
         ),
+        AssetKind::AnimGraph => (
+            icons::GRAPH,
+            Color32::from_rgb(0x8c, 0xd2, 0xe8),
+            "Animation graph",
+        ),
+        AssetKind::MaterialGraph => (
+            icons::CIRCLE_HALF,
+            Color32::from_rgb(0xf0, 0x9a, 0x6e),
+            "Material graph",
+        ),
+        AssetKind::Sequence => (
+            icons::FILM_STRIP,
+            Color32::from_rgb(0xe8, 0xba, 0x52),
+            "Sequence",
+        ),
+        AssetKind::Effect => (
+            icons::FIRE,
+            Color32::from_rgb(0xf0, 0x7a, 0x4a),
+            "Particle effect",
+        ),
         AssetKind::Image => (icons::IMAGE, Color32::from_rgb(0xe8, 0xb4, 0x6a), "Texture"),
         AssetKind::Hdri => (
             icons::SUN_HORIZON,
@@ -144,6 +186,11 @@ pub fn kind_style(k: AssetKind) -> (&'static str, Color32, &'static str) {
             icons::MUSIC_NOTES,
             Color32::from_rgb(0xc9, 0x9c, 0xe8),
             "Audio",
+        ),
+        AssetKind::Data => (
+            icons::LIST_BULLETS,
+            Color32::from_rgb(0xb4, 0xd2, 0x78),
+            "Data asset",
         ),
         AssetKind::Other => (icons::FILE, PALETTE.text_dim, "File"),
     }
@@ -163,6 +210,19 @@ fn open_hint(k: AssetKind) -> &'static str {
         }
         AssetKind::Lut => "Click to preview · drag onto Color LUT in Scene Settings",
         AssetKind::Material => "Click to edit · drag onto a mesh or a material slot",
+        AssetKind::AnimGraph => "Double-click to edit · drag onto an Animator's Graph field",
+        AssetKind::MaterialGraph => {
+            "Double-click to edit the nodes · right-click → Create Material to use it"
+        }
+        AssetKind::Sequence => {
+            "Double-click to open in the timeline · drag onto a Sequence Player's Sequence field"
+        }
+        AssetKind::Data => {
+            "Click to edit its values · scripts load it with data.load<Struct>(path)"
+        }
+        AssetKind::Effect => {
+            "Double-click or drag into the scene to place it · drag onto an entity to give it this effect"
+        }
         AssetKind::Other => "",
     }
 }
@@ -208,11 +268,15 @@ pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
         AssetKind::Script => super::external_editor::open_script(core, ui, path, None),
         AssetKind::Scene => commands::request(core, ui, PendingAction::OpenScene(path.to_string())),
         AssetKind::Prefab => super::prefab_ui::open(core, ui, path),
-        AssetKind::Model | AssetKind::Hdri | AssetKind::Audio => {
+        AssetKind::Model | AssetKind::Hdri | AssetKind::Audio | AssetKind::Effect => {
             commands::drop_asset(core, ui, path, None, None)
         }
         AssetKind::Material => open_material(core, ui, path),
+        AssetKind::AnimGraph => super::anim_graph_ui::open(ui, path),
+        AssetKind::MaterialGraph => super::material_graph_ui::open(ui, path),
+        AssetKind::Sequence => super::sequence_ui::open(ui, path),
         AssetKind::Image | AssetKind::Lut => open_image(core, ui, path),
+        AssetKind::Data => open_data(core, ui, path),
         AssetKind::Other => ui.status(format!("{path}: drag it onto a field that uses it")),
     }
 }
@@ -220,7 +284,15 @@ pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
 /// Shows an image, HDRI or LUT in the inspector (until the entity selection changes):
 /// import settings, previews and sizes.
 pub fn open_image(core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    ui.data_asset = None;
     super::texture_ui::open(core, ui, path);
+    ui.open_tab(super::state::Tab::Inspector);
+}
+
+/// Shows a data asset in the inspector (until the entity selection changes).
+pub fn open_data(core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    super::material_ui::close_asset(core, ui);
+    super::data_asset_ui::open(core, ui, path);
     ui.open_tab(super::state::Tab::Inspector);
 }
 
@@ -228,11 +300,13 @@ pub fn open_image(core: &mut EditorCore, ui: &mut UiState, path: &str) {
 /// pending edits of the material shown before.
 pub fn open_material(core: &mut EditorCore, ui: &mut UiState, path: &str) {
     ui.texture_asset = None;
+    ui.data_asset = None;
     super::material_ui::open_asset(core, ui, path);
     ui.open_tab(super::state::Tab::Inspector);
 }
 
-fn parent_dir(path: &str) -> &str {
+/// The folder part of a project path ("" for the root).
+pub fn parent_dir(path: &str) -> &str {
     path.rfind('/').map_or("", |i| &path[..i])
 }
 
@@ -272,6 +346,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
             if m.button(format!("{}  Script…", icons::FILE_CODE)).clicked() {
                 ui.dialog = Some(Dialog::NewScript {
                     name: "new_script".into(),
+                    dir: super::dialogs::default_script_dir(&base, true),
                     template: 0,
                     attach_to: None,
                 });
@@ -290,12 +365,65 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
                 });
                 m.close();
             }
+            if m.button(format!("{}  Material Graph…", icons::CIRCLE_HALF))
+                .clicked()
+            {
+                ui.dialog = Some(Dialog::NewMaterialGraph {
+                    dir: super::dialogs::default_material_dir(&base),
+                    name: "New Material Graph".into(),
+                });
+                m.close();
+            }
+            if m.button(format!("{}  Material Function…", icons::CIRCLE_HALF))
+                .on_hover_text("A reusable piece of material graphs, or a material layer")
+                .clicked()
+            {
+                ui.dialog = Some(Dialog::NewMaterialFunction {
+                    dir: super::dialogs::default_material_dir(&base),
+                    name: "New Material Function".into(),
+                    layer: false,
+                });
+                m.close();
+            }
+            if m.button(format!("{}  Sequence…", icons::FILM_STRIP))
+                .clicked()
+            {
+                ui.dialog = Some(Dialog::NewSequence {
+                    dir: super::dialogs::default_sequence_dir(&base),
+                    name: "New Sequence".into(),
+                });
+                m.close();
+            }
+            if m.button(format!("{}  Data Asset…", icons::LIST_BULLETS))
+                .on_hover_text("A file of values for a struct of your scripts (item definitions, enemy stats), edited in the inspector and loaded with data.load<Struct>(path)")
+                .clicked()
+            {
+                ui.dialog = Some(super::dialogs::new_data_asset(&base));
+                m.close();
+            }
+            if m.button(format!("{}  Animation Graph…", icons::GRAPH))
+                .clicked()
+            {
+                ui.dialog = Some(super::dialogs::new_anim_graph(
+                    &super::dialogs::default_anim_graph_dir(&base, &ui.assets.dirs),
+                    "",
+                    None,
+                ));
+                m.close();
+            }
             m.separator();
             if m.button(format!("{}  Import files…", icons::DOWNLOAD_SIMPLE))
                 .clicked()
             {
                 let ctx = m.ctx().clone();
                 commands::run(commands::Command::Import, &ctx, core, ui);
+                m.close();
+            }
+            if m.button(format!("{}  From Starter Content…", icons::PACKAGE))
+                .on_hover_text("Free models, materials, sounds and music that come with Ember")
+                .clicked()
+            {
+                ui.focus_tab(super::state::Tab::Library);
                 m.close();
             }
         });
@@ -361,7 +489,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
     u.horizontal_top(|u| {
         // Folder tree.
         u.allocate_ui_with_layout(
-            egui::vec2(tree_w, avail.y - 4.0),
+            egui::vec2(tree_w, (avail.y - 4.0).max(0.0)),
             egui::Layout::top_down(egui::Align::Min),
             |u| {
                 egui::ScrollArea::vertical()
@@ -446,6 +574,7 @@ fn folder_row(
         ui.assets.dir = dir.to_string();
         ui.assets.filter.clear();
     }
+    resp.context_menu(|m| new_in_folder_menu(m, ui, dir));
     // Drop a file onto a folder to move it there.
     if dropping
         && u.input(|i| i.pointer.any_released())
@@ -571,7 +700,7 @@ fn thumbnail(
 ) -> Option<egui::TextureId> {
     use ember_runtime::core::assets::AssetSource;
     if super::previews::PreviewKind::of(path).is_some() {
-        // Materials, models and skies are rendered (see `previews`).
+        // Materials, models, prefabs and skies are rendered (see `previews`).
         return previews.request(core, path, super::previews::THUMBNAIL_SIZE);
     }
     let kind = kind_of(path);
@@ -630,6 +759,79 @@ fn begin_drag(resp: &egui::Response, ui: &mut UiState, path: &str, is_dir: bool)
     }
 }
 
+/// "New" items of a folder's context menu: what is created goes into that
+/// folder (right-click `scripts/lib` → Script… lands in `scripts/lib`).
+fn new_in_folder_menu(m: &mut Ui, ui: &mut UiState, dir: &str) {
+    m.menu_button(format!("{}  New", icons::PLUS), |m| {
+        if m.button(format!("{}  Folder…", icons::FOLDER_PLUS))
+            .clicked()
+        {
+            ui.dialog = Some(Dialog::NewFolder {
+                parent: dir.to_string(),
+                name: "New Folder".into(),
+            });
+            m.close();
+        }
+        if m.button(format!("{}  Script…", icons::FILE_CODE)).clicked() {
+            ui.dialog = Some(Dialog::NewScript {
+                name: "new_script".into(),
+                dir: super::dialogs::default_script_dir(dir, true),
+                template: 0,
+                attach_to: None,
+            });
+            m.close();
+        }
+        if m.button(format!("{}  Material…", icons::PALETTE)).clicked() {
+            ui.dialog = Some(Dialog::NewMaterial {
+                dir: dir.to_string(),
+                name: "New Material".into(),
+            });
+            m.close();
+        }
+        if m.button(format!("{}  Material Graph…", icons::CIRCLE_HALF))
+            .clicked()
+        {
+            ui.dialog = Some(Dialog::NewMaterialGraph {
+                dir: dir.to_string(),
+                name: "New Material Graph".into(),
+            });
+            m.close();
+        }
+        if m.button(format!("{}  Material Function…", icons::CIRCLE_HALF))
+            .on_hover_text("A reusable piece of material graphs, or a material layer")
+            .clicked()
+        {
+            ui.dialog = Some(Dialog::NewMaterialFunction {
+                dir: dir.to_string(),
+                name: "New Material Function".into(),
+                layer: false,
+            });
+            m.close();
+        }
+        if m.button(format!("{}  Sequence…", icons::FILM_STRIP))
+            .clicked()
+        {
+            ui.dialog = Some(Dialog::NewSequence {
+                dir: dir.to_string(),
+                name: "New Sequence".into(),
+            });
+            m.close();
+        }
+        if m.button(format!("{}  Data Asset…", icons::LIST_BULLETS))
+            .clicked()
+        {
+            ui.dialog = Some(super::dialogs::new_data_asset_in(dir));
+            m.close();
+        }
+        if m.button(format!("{}  Animation Graph…", icons::GRAPH))
+            .clicked()
+        {
+            ui.dialog = Some(super::dialogs::new_anim_graph(dir, "", None));
+            m.close();
+        }
+    });
+}
+
 fn asset_context_menu(
     m: &mut Ui,
     core: &mut EditorCore,
@@ -637,12 +839,17 @@ fn asset_context_menu(
     path: &str,
     is_dir: bool,
 ) {
+    if is_dir {
+        new_in_folder_menu(m, ui, path);
+        m.separator();
+    }
     if !is_dir {
         let k = kind_of(path);
         let open_label = match k {
             AssetKind::Script => Some("Edit"),
             AssetKind::Scene => Some("Open scene"),
             AssetKind::Prefab => Some("Edit prefab"),
+            AssetKind::AnimGraph | AssetKind::MaterialGraph => Some("Edit graph"),
             AssetKind::Model => Some("Place in scene"),
             AssetKind::Hdri => Some("Use as sky"),
             AssetKind::Image | AssetKind::Lut => Some("Show in inspector"),
@@ -676,6 +883,13 @@ fn asset_context_menu(
                 commands::drop_asset(core, ui, path, None, None);
                 m.close();
             }
+            if m.button(format!("{}  Create variant", icons::PACKAGE))
+                .on_hover_text("A new prefab that inherits everything from this one: change the variant freely, and later edits of this prefab still reach it and its instances")
+                .clicked()
+            {
+                create_prefab_variant(core, ui, path);
+                m.close();
+            }
             if m.button(format!(
                 "{}  Select instances in scene",
                 icons::SELECTION_ALL
@@ -696,6 +910,29 @@ fn asset_context_menu(
         }
         if k == AssetKind::Model {
             model_context_items(m, core, ui, path);
+        }
+        if k == AssetKind::MaterialGraph
+            && m.button(format!("{}  Create Material", icons::PALETTE))
+                .on_hover_text("A material asset using this graph, with the graph's parameters exposed to material instances")
+                .clicked()
+        {
+            match core.create_material_from_graph(path, None) {
+                Ok(p) => {
+                    ui.status(format!("Created {p}"));
+                    refresh(core, ui, true);
+                    open_material(core, ui, &p);
+                }
+                Err(e) => ui.error(e.to_string()),
+            }
+            m.close();
+        }
+        if k == AssetKind::Material
+            && m.button(format!("{}  Create material instance", icons::LINK))
+                .on_hover_text("A new material that inherits every value from this one until you change it on the instance: retune this material and every instance follows")
+                .clicked()
+        {
+            create_material_instance(core, ui, path);
+            m.close();
         }
         if k == AssetKind::Hdri
             && m.button(format!("{}  Light previews with this sky", icons::SUN))
@@ -746,13 +983,20 @@ pub fn preview_environment_label(env: &PreviewEnvironment) -> String {
     match env {
         PreviewEnvironment::Scene => "Scene lighting".into(),
         PreviewEnvironment::Studio => "Studio".into(),
+        PreviewEnvironment::Sky(p) => format!("{} sky", p.label()),
         PreviewEnvironment::Hdri(path) => file_name(path).to_string(),
     }
 }
 
-/// The lightings previews can use: the scene, the studio, then every sky in `files`.
+/// The lightings previews can use: the studio, the scene, the built-in skies, then every
+/// `.hdr` sky in `files`.
 pub fn preview_environment_choices(files: &[String]) -> Vec<PreviewEnvironment> {
-    let mut out = vec![PreviewEnvironment::Scene, PreviewEnvironment::Studio];
+    let mut out = vec![PreviewEnvironment::Studio, PreviewEnvironment::Scene];
+    out.extend(
+        crate::core::viewport::PREVIEW_SKIES
+            .into_iter()
+            .map(PreviewEnvironment::Sky),
+    );
     out.extend(
         files
             .iter()
@@ -771,22 +1015,30 @@ pub fn set_preview_environment(core: &mut EditorCore, ui: &mut UiState, env: Pre
     }
 }
 
-/// The toolbar's preview lighting menu.
-fn preview_lighting_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+/// The preview lighting menu (asset browser toolbar, material inspector and material
+/// graph previews): one choice for every preview.
+pub fn preview_lighting_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     m.label(RichText::new("Light material and model previews with").color(PALETTE.text_dim));
     let current = core.preview_environment().clone();
-    for (i, env) in preview_environment_choices(&ui.assets.files)
-        .into_iter()
-        .enumerate()
-    {
-        if i == 2 {
+    let mut last_group = 0;
+    for env in preview_environment_choices(&ui.assets.files) {
+        let group = match &env {
+            PreviewEnvironment::Studio | PreviewEnvironment::Scene => 0,
+            PreviewEnvironment::Sky(_) => 1,
+            PreviewEnvironment::Hdri(_) => 2,
+        };
+        if group != last_group {
             m.separator();
+            last_group = group;
         }
         let hint = match &env {
             PreviewEnvironment::Scene => {
                 "The open scene's sky, ambient light, exposure and sun: what placing the asset shows"
             }
-            PreviewEnvironment::Studio => "A neutral sky and a fixed key light",
+            PreviewEnvironment::Studio => {
+                "A neutral grey sky and a white key light (the default): materials look the same whatever the scene's mood"
+            }
+            PreviewEnvironment::Sky(_) => "A built-in outdoor sky with its sun and exposure",
             PreviewEnvironment::Hdri(_) => "This sky with the studio key light",
         };
         if m.selectable_label(current == env, preview_environment_label(&env))
@@ -799,11 +1051,63 @@ fn preview_lighting_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
 }
 
+/// A compact "lit by" button under a material preview that opens [`preview_lighting_menu`]
+/// (Unreal's material editor and Blender's material preview have the same switch).
+pub fn preview_lighting_button(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let label = preview_environment_label(core.preview_environment());
+    u.menu_button(
+        RichText::new(format!("{}  {label}", icons::SUN)).small(),
+        |m| preview_lighting_menu(m, core, ui),
+    )
+    .response
+    .on_hover_text(
+        "How previews are lit: a neutral studio by default, or the open scene, a built-in sky or one of the project's HDRIs",
+    );
+}
+
+/// Creates a material instance of `parent` next to it and opens it in the inspector.
+pub fn create_material_instance(core: &mut EditorCore, ui: &mut UiState, parent: &str) {
+    match core.create_material_instance(parent, None) {
+        Ok(path) => {
+            refresh(core, ui, true);
+            open_material(core, ui, &path);
+            ui.status(format!("Created {path}, an instance of {parent}"));
+        }
+        Err(e) => ui.error(e.to_string()),
+    }
+}
+
+/// Creates a variant of the prefab at `base` next to it and selects the new
+/// file (Assets context menu).
+pub fn create_prefab_variant(core: &mut EditorCore, ui: &mut UiState, base: &str) {
+    match core.create_prefab_variant(base, None) {
+        Ok(path) => {
+            refresh(core, ui, true);
+            reveal(ui, &path);
+            ui.status(format!(
+                "Created {path}, a variant of {base}: edit it freely; changes to {base} still reach it"
+            ));
+        }
+        Err(e) => ui.error(e.to_string()),
+    }
+}
+
 /// Material and import entries of a model's context menu.
 fn model_context_items(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    if m.button(format!("{}  Create animation graph…", icons::GRAPH))
+        .on_hover_text("A state machine for this model's clips, with a locomotion blend space when it has walk and run clips")
+        .clicked()
+    {
+        ui.dialog = Some(super::dialogs::new_anim_graph(
+            &super::dialogs::default_anim_graph_dir(parent_dir(path), &ui.assets.dirs),
+            path,
+            None,
+        ));
+        m.close();
+    }
     if m.button(format!("{}  Extract materials", icons::PALETTE))
         .on_hover_text(
-            "Write the model's materials as .material.ron assets (textures as PNG files next to the model) and use them on every instance in this scene and on later placements",
+            "Write the model's materials as .material.ron assets (textures as PNG files next to the model) and make them the model's materials: every instance, in every scene, uses them",
         )
         .clicked()
     {
@@ -811,10 +1115,17 @@ fn model_context_items(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path
         m.close();
     }
     if m.button(format!("{}  Import settings…", icons::SLIDERS_HORIZONTAL))
-        .on_hover_text("Placement (scale, up axis, colliders) and geometry (normals, tangents, optimisation, levels of detail)")
+        .on_hover_text("Scale, up axis and size check, the materials every instance uses, colliders, and geometry (normals, tangents, optimisation, levels of detail)")
         .clicked()
     {
         super::import_dialog::open_settings(core, ui, path);
+        m.close();
+    }
+    if m.button(format!("{}  Split into separate models", icons::STACK))
+        .on_hover_text("One prefab per top-level object of the file (a kit of vehicles or props authored at the origin), in a <model>_parts folder")
+        .clicked()
+    {
+        super::import_dialog::split_model(core, ui, path);
         m.close();
     }
 }
@@ -918,6 +1229,7 @@ fn tile_widget(
             match kind {
                 AssetKind::Material => open_material(core, ui, path),
                 AssetKind::Image | AssetKind::Hdri | AssetKind::Lut => open_image(core, ui, path),
+                AssetKind::Data => open_data(core, ui, path),
                 _ => {}
             }
         }
@@ -1000,6 +1312,7 @@ fn list_row(
             match kind {
                 AssetKind::Material => open_material(core, ui, path),
                 AssetKind::Image | AssetKind::Hdri | AssetKind::Lut => open_image(core, ui, path),
+                AssetKind::Data => open_data(core, ui, path),
                 _ => {}
             }
         }
@@ -1047,6 +1360,7 @@ mod tests {
         assert_eq!(kind_of("scripts/a.spk"), AssetKind::Script);
         assert_eq!(kind_of("s/m.scene.ron"), AssetKind::Scene);
         assert_eq!(kind_of("p/c.prefab.ron"), AssetKind::Prefab);
+        assert_eq!(kind_of("effects/fire.vfx.ron"), AssetKind::Effect);
         assert_eq!(kind_of("m/x.GLB"), AssetKind::Model);
         assert_eq!(kind_of("t/a.jpeg"), AssetKind::Image);
         assert_eq!(kind_of("sky.hdr"), AssetKind::Hdri);
@@ -1084,15 +1398,18 @@ mod tests {
     fn preview_lighting_choices_and_thumbnail_invalidation() {
         let files = ["a.png", "skies/noon.hdr", "m.material.ron"].map(String::from);
         let choices = preview_environment_choices(&files);
+        assert_eq!(choices[0], PreviewEnvironment::Studio, "the default first");
+        assert_eq!(choices[1], PreviewEnvironment::Scene);
         assert_eq!(
-            choices,
-            [
-                PreviewEnvironment::Scene,
-                PreviewEnvironment::Studio,
-                PreviewEnvironment::Hdri("skies/noon.hdr".into())
-            ]
+            choices[2..6],
+            crate::core::viewport::PREVIEW_SKIES.map(PreviewEnvironment::Sky)
         );
-        assert_eq!(preview_environment_label(&choices[2]), "noon.hdr");
+        assert_eq!(
+            choices[6..],
+            [PreviewEnvironment::Hdri("skies/noon.hdr".into())]
+        );
+        assert_eq!(preview_environment_label(&choices[6]), "noon.hdr");
+        assert_eq!(preview_environment_label(&choices[4]), "Sunset sky");
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("sky.hdr"), b"#?RADIANCE").unwrap();

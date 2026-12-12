@@ -34,7 +34,11 @@ unchanged.
 
 Even in `Auto` and `Eager`, the interpreter runs alone in these cases:
 
-- Debug interpretation: breakpoints, stepping, or `pause_on_error`.
+- Debug interpretation: breakpoints, stepping, or `pause_on_error`. While
+  the VM's debugger is armed (any breakpoint set, or a step pending) every
+  call of that VM stays in the interpreter, also calls of files without
+  breakpoints, so emitted signals and sent messages carry the sender's
+  stack for the debugger.
 - Critical write-back sequences in progress: the interpreter polls only
   outside them.
 - Functions the JIT declines to compile: over a compile budget (see
@@ -165,6 +169,22 @@ The interpreter enters machine code in two places:
 
 Each such pc is an *entry*. Compilation is lazy and happens once per
 function and module. Every entry of one function shares one body of code.
+
+### Coroutines
+
+A function that *suspends* (it waits, or calls a function that does; see
+`spec.md` §8.1) is refused with the reason `waits (a coroutine body)`.
+Suspending means leaving the function with its frames intact and
+re-entering it frames later; the interpreter's frames are plain data that
+the VM moves into the coroutine and back, while native frames live on the
+machine stack and cannot be parked. Nothing a native function calls can
+wait (a callee that waits would make its caller suspending too), so no
+native frame is ever on the stack when a coroutine suspends. Everything a
+coroutine calls that does not wait is compiled as usual, and native code
+can start, stop and query coroutines (`StartCo` and `CoOp` run through the
+generic step helper with the instance's coroutine table in the context).
+The `Wait` instruction only occurs in suspending functions, so it never
+reaches the translator.
 
 ### Value classes and register state
 

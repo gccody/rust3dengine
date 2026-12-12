@@ -33,6 +33,9 @@ pub const CHARACTER_MODEL_TAG: &str = "character_model";
 /// Where the Character animation script is written (once; an edited copy is kept).
 pub const ANIMATION_SCRIPT: &str = "scripts/character_animation.spk";
 
+/// The Starter Content model a new player character wears.
+pub const DEFAULT_CHARACTER: &str = "models/character.glb";
+
 /// Height a character is given when its collider says nothing about it (m).
 const DEFAULT_HEIGHT: f32 = 2.0;
 
@@ -198,6 +201,21 @@ fn collider_extent(c: &Collider) -> Option<(f32, f32)> {
     Some((c.offset.y - half, 2.0 * half))
 }
 
+/// Is `id` a placeholder look: a childless capsule mesh with nothing else
+/// on it (what Create › Physics › Player Character puts under the body)?
+fn is_placeholder_look(world: &World, id: EntityId) -> bool {
+    use ember_runtime::core::{MeshSource, Primitive};
+    world
+        .get::<MeshRenderer>(id)
+        .is_some_and(|m| m.mesh == MeshSource::Primitive(Primitive::Capsule))
+        && world.children(id).is_empty()
+        && world.component_kinds(id).is_ok_and(|kinds| {
+            kinds
+                .iter()
+                .all(|k| matches!(k.name(), "name" | "transform" | "parent" | "mesh_renderer"))
+        })
+}
+
 impl EditorCore {
     /// The bottom and height of character `id` in its own units: from its collider, else
     /// from its own mesh, else from the model it wears (`None` when nothing tells).
@@ -225,6 +243,19 @@ impl EditorCore {
                 (lo.min(p.y), hi.max(p.y))
             });
         (lo.is_finite() && hi.is_finite() && hi - lo > 1e-4).then_some((lo, hi - lo))
+    }
+
+    /// Dresses a new player character in the Starter Content humanoid
+    /// ([`DEFAULT_CHARACTER`]: idle, walk, run, jump and fall clips, played
+    /// from how it moves), copying the model into the project first. What
+    /// Create › Physics › Player Character does, so a first game's hero is a
+    /// person rather than a capsule.
+    ///
+    /// # Errors
+    /// Those of [`EditorCore::set_character_model`].
+    pub fn dress_default_character(&mut self, id: EntityId) -> EditorResult<CharacterModel> {
+        let added = self.add_starter_content(DEFAULT_CHARACTER)?;
+        self.set_character_model(id, &added.path)
     }
 
     /// Puts the glTF/GLB `model` on the character `id` (see the module docs). One undo
@@ -339,8 +370,14 @@ impl EditorCore {
                 }
                 w.insert(root, s).map_err(|e| invalid(e.to_string()))?;
             }
-            // The placeholder look goes; the collider (the body) stays.
+            // The placeholder look goes (on the body itself, or the capsule
+            // child the Player Character preset makes); the collider stays.
             let _ = w.remove::<MeshRenderer>(id);
+            for child in w.children(id) {
+                if is_placeholder_look(w, child) {
+                    w.despawn(child).map_err(|e| invalid(e.to_string()))?;
+                }
+            }
             Ok(root)
         })?;
         self.log.info(
@@ -531,6 +568,44 @@ mod tests {
             Ok(p)
         })
         .unwrap()
+    }
+
+    /// New player characters wear the Starter Content humanoid, with every
+    /// clip the animation script needs, and it walks when the player does.
+    #[test]
+    fn the_default_character_is_a_walking_humanoid() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let p = player(&mut core);
+        let dressed = core.dress_default_character(p).unwrap();
+        assert!(core.assets.exists("assets/starter/models/character.glb"));
+        let c = &dressed.clips;
+        assert_eq!(
+            (c.idle.as_deref(), c.walk.as_deref(), c.run.as_deref()),
+            (Some("Idle"), Some("Walk"), Some("Run"))
+        );
+        assert_eq!(
+            (c.jump.as_deref(), c.fall.as_deref()),
+            (Some("Jump"), Some("Fall"))
+        );
+        assert_eq!(dressed.script.as_deref(), Some(ANIMATION_SCRIPT));
+        // It walks when the player walks.
+        core.start_play().unwrap();
+        core.step(30, 1.0 / 60.0).unwrap();
+        core.play
+            .as_mut()
+            .unwrap()
+            .sim
+            .state
+            .input
+            .press_key(ember_runtime::core::input::Key::W);
+        core.step(40, 1.0 / 60.0).unwrap();
+        let playing = playing(&core, dressed.model);
+        assert!(
+            matches!(playing.as_deref(), Some("Walk" | "Run")),
+            "{playing:?}"
+        );
     }
 
     #[test]

@@ -62,6 +62,7 @@ the thread that created them (one `Vm` per scripting thread).
 | `{K: V}` | `Type::Map(K, V)` / `Type::map(K, V)` | `Value::Map` | `Rc<RefCell<SparkMap>>` (`MapRef`; `get`/`insert`/`remove`/`len`, `iter()` in ascending key order) |
 | struct | `Type::Struct(Rc<StructType>)` | `Value::Struct` | `Rc<StructValue>` (one allocation: type + fields inline) |
 | enum | `Type::Enum(Rc<EnumType>)` | `Value::Enum` | `Rc<EnumValue>` (one allocation: type, tag + payload inline) |
+| `fn(A) -> R` | `Type::Func(Rc<FuncType>)` | `Value::Struct` | a function value (see **Function values** below); never passed to hosts |
 
 * `Value` implements `Debug`, `Clone`, `PartialEq`, `Display` and `Default`
   (`Unit`). Accessors return `Option`: `as_bool`, `as_int`, `as_float`
@@ -124,6 +125,33 @@ the thread that created them (one `Vm` per scripting thread).
   variant_index, &payload)`; both return `None` unless every value
   `matches_type` its field. The descriptors come from the `Type` a generic
   function is instantiated at (§3.1.1) or from values the script passed.
+* **Function values** (lambdas and named functions used as values,
+  `docs/spark/spec.md` §5.10) need no support from hosts or execution
+  tiers: the compiler *defunctionalizes* them. A value is a struct whose
+  field 0 (`fn`) is a tag naming the function among those of its function
+  type, field 1 (`nesting`) counts how many function values it holds inside
+  itself (bounded at 32 when a lambda is created), and the other fields are
+  the captured variables; the default value has tag -1. Each function type
+  used in a program gets a synthesized dispatcher function
+  (`fn(f, args...)`, named like the type, e.g. `fn(int) -> int`) that
+  matches on the tag and calls the target, passing a lambda its own value
+  as an extra last argument; calling a value is an ordinary call of the
+  dispatcher. The interpreter, the JIT and ahead-of-time C therefore run
+  function values with no new instructions. Lambdas appear in traces and
+  the debugger as `outer.lambda` with their captured variables as locals.
+  The checker keeps function values away from every boundary (generic host
+  functions reject `FuncType`-containing types at compile time; `pub`,
+  `export`, signals and messages too), and [`Instance::migrate`] resets
+  globals that hold them, since tags belong to one compilation.
+* **Generic script code** (`fn max_of<T>`, `struct Stack<T>`,
+  `docs/spark/spec.md` §5.13) is likewise invisible to hosts and tiers: the
+  checker monomorphises it, so the module contains one ordinary function
+  per instantiation (named `max_of<int>`, `Stack<str>.push`; that name
+  appears in `TraceFrame::function`, profiles and the debugger) and one
+  ordinary `StructType` per generic struct instantiation, whose `name()`
+  includes its arguments (`Stack<int>`) and whose `module()` is the file
+  declaring the generic. Hosts receive and build such values like any
+  struct. (Generic *host* functions, §3.1.1, are a different mechanism.)
 * `Value::shallow_matches(&Type)` checks the variant (O(1); for structs and
   enums it compares the type descriptor); `Value::matches_type(&Type)` also
   checks array and map elements recursively; `Value::coerce_to(&Type)`
@@ -184,12 +212,19 @@ where F: Fn(&mut C, &[Value], &Type) -> Result<Value, String> + 'static;
 ```
 
 For functions that take values of any type, including script structs and
-enums (a save game, a serializer). Exactly one entry of `params` is
-`None`: that parameter has the type variable `T`; `ret: None` returns `T`
-(otherwise `InvalidType`). At each call the compiler:
+enums (a save game, a serializer, a data file loader). At most one entry
+of `params` is `None`: that parameter has the type variable `T`; `ret:
+None` returns `T`. A function with no `T` parameter must return `T`
+(otherwise `InvalidType`), and every call names it: `data.load<Item>(path)`.
+At each call the compiler:
 
-1. checks the argument in the `T` position without an expected type, so
-   `T` is its static type (`[]`/`{}` literals need a typed variable);
+1. takes `T` from the call's one type argument when it has one
+   (`save.get_value<Stats>("k", Stats {})`, the argument in the `T`
+   position is then checked against it), else checks the argument in the
+   `T` position without an expected type, so `T` is its static type
+   (`[]`/`{}` literals need a typed variable). A call of a function
+   without a `T` parameter that names no type, or names more than one, is
+   an error;
 2. rejects `unit` and asks `accepts(&T)`: an `Err(reason)` is a compile
    error at the argument (``store.put` cannot take a value of type
    `entity`: <reason>``);
@@ -200,8 +235,11 @@ enums (a save game, a serializer). Exactly one entry of `params` is
 
 `f` receives the arguments and the instantiated `T`, e.g. to walk struct
 fields (`StructType::fields()`) or build the return value
-(`Value::new_struct`). Completion and signature help show `T`:
-`(str, T) -> T`.
+(`Value::new_struct`, with `FieldDef::default()` for fields a source
+lacks). Completion and signature help show `T`: `(str, T) -> T`, `(str) ->
+T`. `Module::structs()` lists the struct types a script declares (sorted by
+name, not imported or generic ones), so a host can find the type a data
+file names.
 
 ```rust
 registry.generic_function(
@@ -210,6 +248,31 @@ registry.generic_function(
     |ctx: &mut Ctx, args: &[Value], ty: &Type| ctx.read(args[0].as_str().unwrap_or(""), ty, &args[1]),
 )?;
 ```
+
+#### 3.1.2 Module functions written in Spark
+
+```rust
+fn script_functions(&mut self, module: &str, source: &str) -> Result<(), RegistryError>;
+```
+
+Adds the functions declared in `source` (Spark code: only `fn`
+declarations, which may be generic and may share a name when their
+parameter counts differ) to `module`, next to its host functions. Scripts
+call them as `module.name(args)`; each script that does compiles its own
+copy (instantiated like a generic function, `docs/spark/spec.md` §5.13),
+so they run in every tier, may take function values and lambdas, and may
+start coroutines. Their code can use the module's host functions and the
+host's other bindings. They are checked when first used, never in
+scripts that do not call them; their traces show the path `<builtin>`,
+and the debugger does not stop inside them (it stops in the lambdas they
+call). An error in their code is reported at the script's call, as an
+internal error naming the function. Fails with
+`RegistryError::InvalidSource` when `source` does not parse or declares
+anything but non-`pub` functions, and with `Duplicate` when a name is a
+host function of the module (in either order of registration) or repeats
+a script function with the same parameter count. Ember uses it for `time.after`/`every` and
+`tween.run`; Spark itself implements the array methods taking functions
+(`sort_by`, `map`, `filter`, ...) this way.
 
 ### 3.2 Global functions
 
@@ -305,6 +368,19 @@ hook names once and calls hooks by id every frame.
 A function whose name is a near miss of a declared hook (`on_udpate`)
 produces a compile warning.
 
+```rust
+fn forbid_waiting(&mut self, hook: HookId);
+fn hook_may_wait(&self, name: &str) -> bool;
+```
+
+A hook may *wait* (contain a `wait*` or call a function that does, see
+§6.1) unless the host forbids it with `forbid_waiting`: then a script whose
+hook waits does not compile, and the error names the wait. Forbid it for
+hooks called every frame or step, where each call would otherwise start a
+new coroutine. `register_standard_hooks` forbids it for `on_update`,
+`on_fixed_update` and `on_destroy`; the Ember engine adds
+`on_late_update`.
+
 ### 3.6 Messages
 
 ```rust
@@ -316,16 +392,36 @@ fn message_hook(&self) -> Option<&str>;
 
 * Scripts get `target.send(value)` (a builtin method of `entity`) and
   `broadcast(value)` for any non-`unit` value. Each call deep-copies the
-  value and queues a `Message { sender, target, value }` on the `Vm`
-  (`sender` is the calling instance's `self`; `target` is
-  `MessageTarget::Entity(id)` or `MessageTarget::Broadcast`).
-* A script may define the handler `fn on_message(msg: T)` or
-  `fn on_message(msg: T, from: entity)` for **one** type `T` (checked at
-  compile time; `Module::message_type()` reports it). Scripts share message
-  types by importing the module that declares them (usually an enum).
+  value and queues a `Message { sender, target, value, site, trace }` on
+  the `Vm` (`sender` is the calling instance's `self`; `target` is
+  `MessageTarget::Entity(id)` or `MessageTarget::Broadcast`; `site` is the
+  `send` call's `SendSite { path, line, col }`, `None` for broadcasts, so
+  the host can report a message that reaches no one where it was sent;
+  `trace` is the sending code's call stack, innermost first, recorded only
+  while the `Vm`'s debugger is armed, so a debugger stopped in the handler
+  can show where the message came from).
+* A script may define handlers `fn on_message(msg: T)` or
+  `fn on_message(msg: T, from: entity)`, one per message type `T`
+  (duplicates are compile errors). `Module::message_types()` lists them in
+  declaration order, `Module::message_type()` gives the first. Scripts
+  share message types by importing the module that declares them.
 * Without `enable_messages`, `send` and `broadcast` are compile errors and a
   function named `on_message` is an ordinary function. `send` on `entity`
   and the function name `broadcast` are reserved either way.
+
+```rust
+fn callback_function(&mut self, name: &str) -> Result<(), RegistryError>;
+fn callback_functions(&self) -> impl Iterator<Item = &str>;
+```
+
+`callback_function(name)` declares a function the host looks up by name and
+calls itself, checking its parameters when it does (Ember's
+`on_net_message(from: int, msg: T)`, whose message type is each script's
+own). It is not a hook: nothing is checked at compile time, but the checker
+knows the name, so it never reports the function as a misspelt hook and
+suggests it for near misses (`on_net_mesage`). Declaring a name twice, or
+the name of a hook or of the message handler, fails with
+`RegistryError::Duplicate`.
 
 Delivery is the host's job, so it can pick a deterministic point in its
 frame:
@@ -340,18 +436,159 @@ for msg in vm.take_messages() {           // in send order
 }
 ```
 
-`Instance::deliver_message` runs the handler only if the value has exactly
-the handler's type (`Int` is widened for a `float` handler) and hands the
+`Instance::deliver_message` runs the handler whose type is exactly the
+value's (else, for an `Int`, a `float` handler, which gets it widened) and hands the
 handler its own deep copy of the value, so the receivers of one broadcast
 never share arrays or maps with each other or with the queued message. It
 returns
-`Delivery::Delivered`, `Delivery::NoHandler` or `Delivery::TypeMismatch`.
+`Delivery::Delivered`, `Delivery::NoHandler` or `Delivery::TypeMismatch`
+(no handler takes the value). A host with several scripts per entity
+delivers to each of them and treats the message as delivered if any
+handler ran.
 The handler call is an ordinary top-level call with the usual budgets.
 `Vm::set_message_limit(n)` bounds the messages one top-level call may send
 (default `DEFAULT_MESSAGE_LIMIT` = 1024; exceeding it is a runtime error),
 and a VM holds at most `MAX_PENDING_MESSAGES` (65 536) undelivered messages,
 so a host that never drains them gets errors instead of unbounded memory
 use.
+
+### 3.7 Script handles and signals
+
+```rust
+fn enable_script_handles<F>(&mut self, f: F)
+where F: Fn(&mut C, &ScriptCall<'_>, &[Value]) -> Result<Value, String> + 'static;
+```
+
+A file that declares variables, signals or `pub fn`s is a *script*
+(language reference §5.9). Importing one gives the importer a script type
+(`Type::Script(ScriptType)`, nominal by the script's path) whose handles
+are, at run time, `Value::Entity` values. Every operation on a handle
+compiles to a host import that calls the function given to
+`enable_script_handles` with a [`ScriptCall`] and the arguments:
+
+| `call.op` | Source | `args` | Result |
+|---|---|---|---|
+| `ScriptOp::Valid` | `h.valid()` | `[entity]` | `Bool` |
+| `ScriptOp::Get(name)` | `h.name` | `[entity]` | the variable's value |
+| `ScriptOp::Set(name)` | `h.name = v` | `[entity, v]` | `Unit` |
+| `ScriptOp::Call(name)` | `h.name(args)` | `[entity, args...]` | the function's result |
+| `ScriptOp::Emit(signal)` | `signal.emit(args)` | `[self, args...]` | `Unit` |
+| `ScriptOp::Connect { signal, target, function }` | `h.signal.connect(f)` | `[source entity, target entity]` | `Unit` |
+| `ScriptOp::Disconnect { .. }` | `h.signal.disconnect(f)` | as `Connect` | `Unit` |
+
+`call.script` is the handle's script path (for `Emit`, `Connect` and
+`Disconnect` the path of the script declaring the signal; `Connect::target`
+is the path of the connected function's script), `call.params` the
+parameter types of the variable, function or signal and `call.ret` the
+result type. For `Emit`, `call.site` is the emitting code's call stack
+(innermost first) while the `Vm`'s debugger is armed (breakpoints set or a
+step pending: every call then runs in the interpreter), empty otherwise;
+a host keeps it with the queued signal to show where a connected function
+was called from. For `Call`, `call.debugger` is the calling `Vm`'s
+debugger when the call can wait at this operation (a `*_debuggable` call
+in the interpreter while the debugger is armed), `None` otherwise (native
+code, plain calls); see §10, "Handle calls". The result must have that type, as for any host function;
+an `Err(message)` becomes a runtime error with exactly that message.
+
+The host function must not re-enter the calling VM (it is borrowed for the
+call). A host implements `Get`/`Set`/`Call` by running the target instance
+on a *different* `Vm` (the Ember runtime keeps a small pool of them, one
+per nesting level) with `Instance::get_global`/`set_global`/`call`, and
+refuses calls into an instance that is already running. `Emit` should only
+queue: the host runs connected functions after the emitting top-level call
+returns.
+
+Without `enable_script_handles`, importing a script is a compile error
+("this host does not support script handles"). The JIT and ahead-of-time
+tiers need nothing extra: script imports are ordinary host imports, and a
+handle is an `entity` in registers.
+
+What a script exposes is available without compiling it fully:
+`spark::script_interface(source, path, &registry, &mut resolver)` returns a
+`ScriptInterface` (public variables with `writable`/`exported`, `pub fn`s
+with parameter names and types, signals) from its declarations alone, and a
+compiled module reports its own through `Module::interface()` and
+`Module::is_public_function(name)`. `spark::connectable(signal, bound,
+params)` is the rule editors use to offer compatible functions for a
+signal.
+
+**Interfaces.** An interface handle (`interface Damageable` in
+`shared.spk`, language reference §5.11) is a `ScriptType` whose path is
+`"<module path>#<Name>"` (`"scripts/shared.spk#Damageable"`;
+`ScriptType::is_interface()` tells them apart). Operations through it
+arrive with that path as `call.script`; only `Valid` and `Call` occur.
+A script that says `implements shared.Damageable` lists the interface path
+in `ScriptInterface::implements` (its compiled `Module::interface()` too),
+so a host resolves an interface handle to the first instance on the
+entity whose script's `implements` contains `call.script`.
+
+`ScriptOp::ConnectValue { signal, target, function }` connects a
+function value (`args = [source, connecting entity, value]`): when the
+signal is emitted, call the connecting script's `function` (callable by
+name) with the value followed by the signal's values. Drop these
+connections when the connecting script is reloaded or its entity goes
+away; there is no matching disconnect.
+
+### 3.8 Asset types
+
+```rust
+fn asset_type(&mut self, name: &str, extensions: &[&str]) -> Result<(), RegistryError>
+fn asset_type_extensions(&self, name: &str) -> Option<&[String]>
+fn asset_types(&self) -> impl Iterator<Item = (&str, &[String])>
+```
+
+`asset_type("prefab", &[".prefab.ron"])` makes `prefab` a type name that
+means `str` (a project path) in scripts. Values cross the boundary as
+`Value::Str`, so host functions keep taking `Type::Str`. The name exists
+for tools: `export var enemy: prefab` reports `Some("prefab")` in
+`ExportInfo::asset`, which an editor turns into a file picker of that kind,
+and the checker warns when a constant default does not end in one of the
+`extensions` (matched case-insensitively; an empty list accepts any file).
+Errors: `InvalidName` (not an identifier), `Reserved` (a built-in type
+name), `Duplicate`. A script's own struct, enum or imported script of the
+same name takes precedence. Ember registers `prefab`, `scene`, `material`,
+`sound`, `texture`, `model` and `data` (`ember_runtime::bindings::ASSET_TYPES`).
+
+**Value types.**
+
+```rust
+fn value_type(&mut self, name: &str, base: Type) -> Result<(), RegistryError>
+fn value_type_base(&self, name: &str) -> Option<&Type>
+fn value_types(&self) -> impl Iterator<Item = (&str, &Type)>
+```
+
+`value_type("color", Type::Vec3)` makes `color` a type name that means
+`vec3` in scripts (values cross as `Value::Vec3`). Like an asset type it is
+for tools: `export var tint: color` reports `Some("color")` in
+`ExportInfo::asset` (with `ty` `Vec3`), which an editor turns into a colour
+picker. `base` must be one of `bool`, `int`, `float`, `str`, `vec2`, `vec3`,
+`quat` (`Unknown` otherwise); errors are as for asset types, and a name
+cannot be both. Ember registers `color` (`ember_runtime::bindings::VALUE_TYPES`).
+
+### 3.9 Named arguments
+
+```rust
+fn name_arg(&mut self, qualified: &str, arg: usize, kind: &str) -> Result<(), RegistryError>
+// on the compiled module:
+fn named_literals(&self) -> &[NamedLiteral]   // { kind, text, span, function }
+```
+
+Some `str` arguments name something only the host knows: an input
+action, an audio bus, a file. `name_arg("input.action_pressed", 0,
+"input_action")` declares argument 0 (as scripts write the call; a
+method's receiver is not counted, so methods are named `entity.play_clip`)
+of a registered function to be such a name of `kind` (any identifier the
+host chooses). The checker then lists every string constant the root
+script's functions pass there — a literal, or a `const` holding one, with
+the span of what was written — in `Module::named_literals`, in source
+order. Nothing changes at run time; tools compare the names with what the
+project defines before the game runs (Ember's editor, language server and
+`ember-editor check` warn about `input.action_pressed("quiksave")` with the
+closest action as a quick fix; the table is
+`ember_runtime::bindings_names::NAMED_ARGS`). Errors: `Unknown` when no
+such function is registered or the argument is not a `str`,
+`InvalidName` for a `kind` that is not an identifier.
+
 
 ---
 
@@ -390,6 +627,10 @@ pub fn compile<C>(source: &str, path: &str, registry: &HostRegistry<C>)
     -> Result<Module<C>, Vec<Diagnostic>>;
 pub fn compile_with_imports<C>(source: &str, path: &str, registry: &HostRegistry<C>,
     resolver: &mut dyn ImportResolver) -> Result<Module<C>, Vec<Diagnostic>>;
+pub fn compile_with_options<C>(source: &str, path: &str, registry: &HostRegistry<C>,
+    resolver: &mut dyn ImportResolver, options: &CompileOptions)
+    -> Result<Module<C>, Vec<Diagnostic>>;
+pub struct CompileOptions { pub tests: bool }
 
 pub trait ImportResolver {
     fn resolve(&mut self, from: &str, path: &str) -> Result<ResolvedImport, String>;
@@ -423,13 +664,27 @@ pub struct ResolvedImport { pub path: String, pub source: String }
   sorted by position and capped at `MAX_DIAGNOSTICS` (200). Syntax errors are
   all reported; if the file has none, all type errors are reported.
 * On success, warnings are available from `Module::warnings()`.
-* `Diagnostic { severity: Severity, message: String, span: Span { start, end, line, col }, notes: Vec<String>, suggestion: Option<String> }`
+* **Tests.** `compile_with_imports` leaves a file's `test "name" { ... }`
+  blocks out entirely (they are neither checked nor compiled; language
+  reference §5.12). With `CompileOptions { tests: true }` they are checked
+  and compiled, and `Module::tests()` lists them as `TestInfo { name,
+  function, line, col }` in source order; a host runs one with
+  `Instance::call(vm, &info.function, &[], ctx)` (the function is named
+  `test "name"`, which no script can call) and reports its result: `Ok`
+  passes, an `Err(RuntimeError)` fails with its message and trace. Tests
+  of imported modules are always left out.
+* `Diagnostic { severity: Severity, message: String, span: Span { start, end, line, col }, notes: Vec<String>, suggestion: Option<String>, unnecessary: bool, removal: Option<Span> }`
   — `start`/`end` are byte offsets, `line`/`col` are 1-based (columns count
   Unicode scalar values). `suggestion` is a quick fix: text that replaces the
   source under `span` (the misspelt name of an unknown type, function,
   variable, module, member, field, variant or hook, chosen by edit distance;
   or the module-qualified form of an imported name). The same advice is
-  among the `notes` as `help: did you mean `x`?`. `Diagnostic::render(&self, source, path) -> String`
+  among the `notes` as `help: did you mean `x`?`. `unnecessary` marks code
+  that does nothing (an unused variable; editors fade it), and `removal` is a
+  second quick fix: the region (a whole `let`/`var` statement whose variable
+  is never used and whose initializer only computes a value, without calls
+  of script or host functions) whose deletion changes nothing else.
+  `Diagnostic::render(&self, source, path) -> String`
   produces rustc-style output with the source line and a `^^^` underline;
   `render_all(&[Diagnostic], source, path)` renders a list. Very long source
   lines are shown as a window of about 200 characters around the span.
@@ -439,7 +694,7 @@ pub struct ResolvedImport { pub path: String, pub source: String }
 | Method | Purpose |
 |---|---|
 | `path()` | the path given to `compile` |
-| `exports() -> &[ExportInfo]` | `ExportInfo { name: String, ty: Type, default: Value }` for every `export var`, in declaration order |
+| `exports() -> &[ExportInfo]` | `ExportInfo { name: String, ty: Type, default: Value, asset: Option<String> }` for every `export var`, in declaration order; `asset` is the asset type (§3.8) a path export was declared with, or the value type (`color`) |
 | `globals() -> &[GlobalInfo]` | `GlobalInfo { name, ty, mutable, exported }` for every global |
 | `warnings() -> &[Diagnostic]` | compile warnings |
 | `function_names()`, `has_function(name)` | the script's own top-level functions (not imported functions or methods) |
@@ -511,8 +766,10 @@ Recommended spawn sequence:
 2. `init_globals(&mut vm, &mut ctx)` — runs the remaining initializers in
    declaration order (they may call host functions and read `self`).
 3. `set_export(name, value)` for each saved/edited export value. `int` is
-   accepted for `float` exports. Errors: `ExportError::Unknown`,
-   `ExportError::TypeMismatch { name, expected, found }`.
+   accepted for `float` exports, and a `str` naming a variant for an enum
+   export. Errors: `ExportError::Unknown`,
+   `ExportError::TypeMismatch { name, expected, found }` (also for a
+   variant name the enum does not have).
 4. `call_hook_id(..., hooks.on_start, &[], ...)`.
 
 Calls:
@@ -532,8 +789,70 @@ Calls:
   `stats.hp`, `stats.pos`, ..., each with an exportable type, and
   `get_export`/`set_export`/`exports()` use those names, so editors and
   scene files only ever see the basic exportable types.
+* **Enum exports** (enums whose variants carry no values) are best stored
+  by variant name, which survives reordering the declaration:
+  `value.export_variant_name()` gives the name of such a value and
+  `Value::str(name).coerce_export(&ty)` the value back (`None` for a name
+  the enum no longer has); `set_export` applies the same conversion. The
+  variants are listed by `Type::Enum(e)` → `e.variants()`.
 * `deliver_message(&mut vm, &Message, &mut ctx) -> Result<Delivery, RuntimeError>`
   and `message_type()` — see §3.6.
+
+### 6.1 Coroutines
+
+```rust
+impl<C> Instance<C> {
+    pub fn has_coroutines(&self) -> bool;
+    pub fn advance_coroutines(&mut self, vm: &Vm, dt: f64, unscaled: f64);
+    pub fn resume_next_coroutine(&mut self, vm: &mut Vm, ctx: &mut C)
+        -> Option<Result<CoOutcome, RuntimeError>>;
+    pub fn resume_next_coroutine_debuggable(&mut self, vm: &mut Vm, ctx: &mut C)
+        -> Option<Result<CallOutcome<CoOutcome>, RuntimeError>>;
+    pub fn signal_emitted(&mut self, entity: u64, script: &str, signal: &str) -> usize;
+    pub fn waits_for_signals(&self) -> bool;
+    pub fn stop_coroutines(&mut self) -> usize;
+    pub fn coroutines(&self) -> Vec<CoroutineInfo>;
+}
+impl<C> Module<C> {
+    pub fn uses_coroutines(&self) -> bool;
+    pub fn waits_for_signals(&self) -> bool;
+}
+impl Vm {
+    pub fn begin_frame(&mut self);
+    pub fn frame(&self) -> u64;
+}
+pub enum CoOutcome { Waiting(Wait), Finished }
+pub enum Wait { Start, Seconds(f64), Realtime(f64), Frames(u64),
+                Signal { entity: u64, script: Rc<str>, signal: Rc<str> } }
+```
+
+Coroutines (language rules in `spec.md` §8.1) live in their instance:
+dropping the instance drops them. Calling a function that suspends
+(`call`, `call_hook_id`, a message handler, a handle call or a signal's
+connected function) starts it as a coroutine and runs it at once to its
+first wait; the call returns `Unit`. `start(f)` in a script queues one.
+
+The host schedules them with a **coroutine pass** once a frame:
+
+1. `vm.begin_frame()` at the start of every frame, before any hook. A wait
+   that begins in a hook before the frame's pass is not counted down in
+   that pass (its frame's time had already passed).
+2. For each instance with `has_coroutines()`, in a fixed order (Ember:
+   ascending entity id, then script list order):
+   `advance_coroutines(&vm, dt, unscaled)` counts game time, real time and
+   one frame down, then call `resume_next_coroutine` until it returns
+   `None`. Each resumption is its own top-level call with the usual
+   budgets; an `Err` ends that coroutine only.
+3. When a script emits a signal, call `signal_emitted(source, script_path,
+   signal)` on instances with `waits_for_signals()`; the woken coroutines
+   run in the next pass (or later in the current one).
+
+An instance the host skips (Ember: its entity is inactive) keeps its
+coroutines frozen. Instances of modules where `uses_coroutines()` is
+false never have any, so hosts may skip them. `coroutines()` describes
+each one (function, innermost function and line it waits at, what it
+waits for) for debuggers. Suspending functions are never compiled by the
+JIT or the ahead-of-time generator; their callees are.
 
 ---
 
@@ -557,6 +876,8 @@ impl Vm {
     pub fn clear_print_handler(&mut self);
     pub fn take_output(&mut self) -> Vec<String>;                   // buffered print lines
     pub fn last_instruction_count(&self) -> u64;
+    pub fn begin_frame(&mut self);                                  // coroutine passes, §6.1
+    pub fn frame(&self) -> u64;
 }
 ```
 
@@ -684,6 +1005,9 @@ new module for the same `self` entity and carries state over:
      version (constants always take their new value).
 3. Old globals that no longer exist are dropped (`removed`).
 4. No hooks are called; the engine decides whether to call `on_start` again.
+5. The old instance's coroutines are **not** carried over: their saved
+   frames point into the old code. `stopped_coroutines` counts them (and a
+   note says so); the Ember runtime logs a warning.
 
 ```rust
 pub struct MigrationReport {
@@ -693,6 +1017,7 @@ pub struct MigrationReport {
     pub removed: Vec<String>,
     pub migrated: Vec<String>,
     pub notes: Vec<String>,
+    pub stopped_coroutines: usize,
 }
 ```
 
@@ -725,6 +1050,7 @@ impl Vm {
     pub fn is_paused(&self) -> bool;
     pub fn pause_reason(&self) -> Option<&PauseReason>; // Breakpoint | Step | Requested | Error(RuntimeError)
     pub fn abandon_paused(&mut self) -> bool;           // drop the parked call (e.g. play mode stopped)
+    pub fn is_awaiting_call(&self) -> bool;             // paused at a handle call, waiting for its result
 }
 
 impl Debugger {
@@ -737,14 +1063,17 @@ impl Debugger {
     pub fn request_pause(&mut self);                    // stop at the next line any call executes
     pub fn cancel_step(&mut self);
     pub fn is_stepping(&self) -> bool;
+    pub fn for_nested_call(&self) -> Debugger;          // for a handle call's own VM
 }
+
+pub const PAUSED_IN_CALL: &str;                         // host error: the handle call paused
 
 impl<C> Module<C> {
     pub fn breakable_lines(&self, path: &str) -> BTreeSet<u32>; // lines of `path` a breakpoint can stop at
 }
 
 pub enum CallOutcome<T> { Done(T), Paused }
-pub enum Resume { Continue, StepInto, StepOver, StepOut }
+pub enum Resume { Continue, StepInto, StepOver, StepOut, Skip }
 
 impl<C> Instance<C> {
     pub fn call_hook_debuggable(&mut self, vm: &mut Vm, hook: HookId, args: &[Value], ctx: &mut C)
@@ -753,6 +1082,8 @@ impl<C> Instance<C> {
         -> Result<CallOutcome<Delivery>, RuntimeError>;
     pub fn resume(&mut self, vm: &mut Vm, ctx: &mut C, how: Resume)
         -> Result<CallOutcome<Value>, RuntimeError>;
+    pub fn resume_with_result(&mut self, vm: &mut Vm, ctx: &mut C, how: Resume,
+        result: Result<Value, String>) -> Result<CallOutcome<Value>, RuntimeError>;
     pub fn is_paused(&self, vm: &Vm) -> bool;
     pub fn paused_stack(&self, vm: &Vm) -> Vec<StackFrame>;      // innermost first: {function, path, line, col}
     pub fn paused_locals(&self, vm: &Vm, frame: usize) -> Option<Vec<Variable>>; // {name, ty, value}
@@ -787,16 +1118,51 @@ impl<C> HostRegistry<C> {
 * **Stepping** (`Resume`) is relative to the paused frame: `StepOver` stops
   at the next line of this function or a caller (calls run through),
   `StepInto` at the next line executed anywhere, `StepOut` at the next line
-  of a caller. A step that runs past the end of the top-level call stays
-  pending and stops at the first line of the next debuggable call on the
-  VM. A breakpoint hit while stepping reports `PauseReason::Breakpoint`.
+  of a caller. A `StepOver` or `StepInto` that runs past the end of the
+  top-level call stays pending and stops at the first line of the next
+  debuggable call on the VM (the next script line executed); a `StepOut`
+  past the end of the top-level call has no script caller and ends like
+  `Continue`. A breakpoint hit while stepping reports `PauseReason::Breakpoint`.
   Any pause ends the pending step, and stepping from an error pause (which
   fails the call) leaves no step behind.
+* **Skipping a breakpoint.** `Resume::Skip` goes on as if the breakpoint
+  had not been there: the step (or pause request) pending when it hit stays
+  pending, and when that step would have stopped on the same line the call
+  stays paused, now with `PauseReason::Step`. Hosts implement conditional
+  breakpoints, hit counts and logpoints with it (evaluate on
+  `PauseReason::Breakpoint`, then `Skip`). For any other pause it is
+  `Continue`.
 * **Pause on error.** With `set_pause_on_error(true)` a runtime fault
   (including budget and memory faults) pauses *before* the frames are
   unwound, with `PauseReason::Error(err)`, so the faulting frame's locals
   can be inspected. Resuming such a call (any `Resume`) returns the
-  `RuntimeError` exactly as an undebugged call would have.
+  `RuntimeError` exactly as an undebugged call would have. It also pauses
+  right *after* a `send` whose target is the null entity
+  (`INVALID_ENTITY`: an unset `entity` variable), with
+  `PauseReason::Warning(err)` (`err.message` is `UNSET_TARGET_WARNING`);
+  resuming such a pause continues the call normally.
+* **Handle calls.** A function called through a script handle runs on
+  the host's other `Vm` (§3.7), and the debugger follows it there. In a
+  debuggable call with an armed debugger the host gets `call.debugger`
+  for `ScriptOp::Call`; it runs the target with `call_debuggable` on its
+  own VM, whose debugger is `debugger.for_nested_call()` (the
+  breakpoints, pause-on-error, and a pending Step Into or pause request;
+  Step Over and Out stay with the caller). When that call pauses, the
+  host keeps it (instance, VM and all) and returns
+  `Err(PAUSED_IN_CALL.to_string())`: the calling call then pauses at the
+  handle call (`PauseReason::Step`, `Vm::is_awaiting_call()`) and its
+  stack shows the calling line. The host resumes the innermost call
+  first; once it finishes it continues the caller with
+  `resume_with_result(how, result)`: `Ok(value)` is the handle call's
+  result, `Err(message)` fails the call at the handle call (as a plain
+  call's error would). `how` is how the inner call was resumed: a step
+  (Into, Over or Out) that ran past its end stops at the caller's next
+  line, so Step Out returns to the calling line; `Continue` runs on;
+  `Skip` keeps the caller's own pending step. `resume` refuses a call that
+  waits for a result, and `resume_with_result` one that does not. A host
+  shows the two stacks as one (the inner frames first). Native code and
+  plain calls never get a debugger, so they are unchanged. The Ember
+  runtime nests this for handle calls inside handle calls.
 * **Budgets.** The instruction budget of a top-level call is kept across a
   pause: time spent paused is not charged, and a resumed call continues
   with what it had left.
@@ -826,6 +1192,9 @@ impl<C> HostRegistry<C> {
   `math.random`, ...)
   are refused with a message saying what watches support. Host **properties** (`other.name`,
   `self.position`) are read by `eval_watch_with(vm, frame, expr, reader)`;
+  a handle is its entity at run time, so the reader also answers `h.health`
+  (Ember looks for a `pub`/`export` variable among the entity's scripts and
+  names them when several have one, and `h.entity` is the entity);
   `HostRegistry::read_property(ctx, receiver, name)` is the reader a host
   passes when its property getters only read (Ember's do). With
   `frame: None` only globals are visible.

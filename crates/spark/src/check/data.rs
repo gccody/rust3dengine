@@ -6,10 +6,11 @@ use super::{
     Checker, MethodSym, NamedType, PlaceUse, const_eval, did_you_mean, int_to_float, unify_numeric,
     with_suggestion,
 };
-use crate::ast::{Expr, FormatPart, Ident};
+use crate::ast::{Expr, FormatPart, Ident, TypeExpr};
 use crate::builtins::Builtin;
 use crate::diagnostic::Diagnostic;
 use crate::span::Span;
+use crate::symbols::SymbolKind;
 use crate::tir::{TExpr, TExprKind};
 use crate::types::{EnumType, StructType, Type};
 use crate::value::Value;
@@ -43,10 +44,11 @@ impl<'r, C> Checker<'r, C> {
         match res {
             StaticPath::Module(u) => {
                 let module = expr_name(object);
-                if let Some(c) = self.units[u].consts.get(&field.name) {
+                if let Some(c) = self.units[u].consts.get(&field.name).cloned() {
+                    self.sym_const_use(u, &field.name, field.span);
                     return TExpr {
-                        kind: TExprKind::Const(c.value.clone()),
-                        ty: c.ty.clone(),
+                        kind: TExprKind::Const(c.value),
+                        ty: c.ty,
                         span,
                     };
                 }
@@ -131,14 +133,31 @@ impl<'r, C> Checker<'r, C> {
         res: StaticPath,
         receiver: &Expr,
         method: &Ident,
+        type_args: &[TypeExpr],
         args: &[Expr],
         span: Span,
     ) -> TExpr {
+        if !matches!(res, StaticPath::Module(_)) {
+            self.deny_type_args(&method.name, type_args);
+        }
         match res {
             StaticPath::Module(u) => {
                 let module = expr_name(receiver);
                 let qualified = format!("{module}.{}", method.name);
+                if let Some(id) = self.generic_fn_in(u, &method.name, args.len()) {
+                    return self.call_generic_fn(
+                        id,
+                        &qualified,
+                        type_args,
+                        None,
+                        args,
+                        method.span,
+                        span,
+                    );
+                }
+                self.deny_type_args(&qualified, type_args);
                 if let Some(&idx) = self.units[u].funcs.get(&method.name) {
+                    self.sym_fn_use(idx, method.span);
                     if self.const_context {
                         return self.const_call_error(&qualified, span);
                     }
@@ -244,6 +263,10 @@ impl<'r, C> Checker<'r, C> {
     /// The tag of variant `name` of `e`, or an error with a suggestion.
     fn variant_tag(&mut self, e: &Rc<EnumType>, name: &Ident) -> Option<u32> {
         if let Some(i) = e.variant_index(&name.name) {
+            if self.symbols.is_some() {
+                let ty = Type::Enum(Rc::clone(e));
+                self.sym_member_use(SymbolKind::Variant, &ty, &name.name, name.span);
+            }
             return u32::try_from(i).ok();
         }
         let suggestion = did_you_mean(&name.name, e.variants.iter().map(|v| &*v.name));
@@ -266,13 +289,11 @@ impl<'r, C> Checker<'r, C> {
         let (named, display) = match path {
             [name] => (self.local_type(&name.name, name.span), name.name.clone()),
             [module, name] => {
+                if let Some(&u) = self.unit().imports.get(&module.name) {
+                    self.sym_module_use(u, module.span);
+                }
                 let Some(&u) = self.unit().imports.get(&module.name) else {
-                    let suggestion =
-                        did_you_mean(&module.name, self.unit().imports.keys().map(String::as_str));
-                    self.push_diag(with_suggestion(
-                        Diagnostic::error(format!("unknown module `{}`", module.name), module.span),
-                        suggestion,
-                    ));
+                    self.unknown_module(module);
                     return None;
                 };
                 (
@@ -283,6 +304,9 @@ impl<'r, C> Checker<'r, C> {
             _ => return None,
         };
         let last = path.last()?;
+        if let Some(nt) = &named {
+            self.sym_named_type(nt, last.span);
+        }
         match named {
             Some(NamedType::Struct(s)) => Some(s),
             Some(NamedType::Enum(_)) => {
@@ -337,10 +361,31 @@ impl<'r, C> Checker<'r, C> {
     pub(super) fn check_struct_lit(
         &mut self,
         path: &[Ident],
+        type_args: &[TypeExpr],
         fields: &[(Ident, Option<Expr>)],
+        expected: Option<&Type>,
         span: Span,
     ) -> TExpr {
-        let Some(st) = self.resolve_struct_path(path) else {
+        let st = match self.generic_struct_named(path) {
+            Some(id) => {
+                if let [module, _] = path
+                    && let Some(&u) = self.unit().imports.get(&module.name)
+                {
+                    self.sym_module_use(u, module.span);
+                }
+                self.generic_struct_lit_type(id, path, type_args, expected)
+            }
+            None => {
+                if let Some(first) = type_args.first() {
+                    self.error(
+                        "type arguments are only for generic structs (`struct Stack<T>`)",
+                        first.span,
+                    );
+                }
+                self.resolve_struct_path(path)
+            }
+        };
+        let Some(st) = st else {
             for (_, e) in fields {
                 if let Some(e) = e {
                     let _ = self.check_expr(e, None);
@@ -374,6 +419,10 @@ impl<'r, C> Checker<'r, C> {
                 );
                 failed = true;
                 continue;
+            }
+            if self.symbols.is_some() {
+                let ty = Type::Struct(Rc::clone(&st));
+                self.sym_member_use(SymbolKind::Field, &ty, &name.name, name.span);
             }
             let fty = st.fields[idx].ty.clone();
             let t = match value {
@@ -512,6 +561,17 @@ impl<'r, C> Checker<'r, C> {
                         continue;
                     }
                     let espan = t.span;
+                    if t.ty.contains_func() {
+                        self.error(
+                            format!(
+                                "cannot format a value of type `{}` (it holds a function)",
+                                t.ty
+                            ),
+                            espan,
+                        );
+                        failed = true;
+                        continue;
+                    }
                     let part = match (precision, &t.ty) {
                         (_, Type::Unit) => {
                             self.error("cannot format a value of type `unit`", espan);
@@ -622,6 +682,9 @@ impl<'r, C> Checker<'r, C> {
         let Some(msg) = self.message_value(args, "send", span) else {
             return TExpr::error(span);
         };
+        if !self.deny_fn_type(&msg.ty, "messages", msg.span) {
+            return TExpr::error(span);
+        }
         TExpr {
             kind: TExprKind::Send(Box::new(target), Box::new(msg)),
             ty: Type::Unit,
@@ -639,6 +702,9 @@ impl<'r, C> Checker<'r, C> {
         let Some(msg) = self.message_value(args, "broadcast", span) else {
             return TExpr::error(span);
         };
+        if !self.deny_fn_type(&msg.ty, "messages", msg.span) {
+            return TExpr::error(span);
+        }
         TExpr {
             kind: TExprKind::Broadcast(Box::new(msg)),
             ty: Type::Unit,

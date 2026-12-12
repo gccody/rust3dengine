@@ -1,0 +1,49 @@
+// Example editor plugin (an addon): a custom inspector section for doors
+// (entities running scripts/door.spk) with an Open/Close button and the
+// opening angle, plus a gizmo that shows the swing in the viewport.
+// See docs/editor-plugins.md.
+
+let DOOR = "scripts/door.spk"
+
+fn on_inspector(e: entity) {
+    if not e.has_script(DOOR) {
+        return
+    }
+    gui.section("Door")
+    let open = e.get_bool("open")
+    var state = "closed"
+    var action = "Open door"
+    if open {
+        state = "open"
+        action = "Close door"
+    }
+    gui.label("The door starts " + state + " when the game runs.")
+    if gui.button(action) {
+        e.set_bool("open", not open)
+    }
+    let angle = e.get_float("open_angle")
+    let edited = gui.float_field("Open angle", angle)
+    if edited != angle {
+        e.set_float("open_angle", math.clamp(edited, -180.0, 180.0))
+    }
+}
+
+// The arc the selected doors swing through.
+fn on_draw_gizmos() {
+    for e in editor.selection() {
+        if not e.has_script(DOOR) {
+            continue
+        }
+        let hinge = e.world_position
+        let angle = e.get_float("open_angle") * math.pi() / 180.0
+        let steps = 16
+        var last = hinge + vec3(1.2, 0, 0)
+        for i in 1..steps + 1 {
+            let a = angle * float(i) / float(steps)
+            let p = hinge + vec3(math.cos(a) * 1.2, 0, -math.sin(a) * 1.2)
+            gizmo.line(last, p, vec3(1.0, 0.75, 0.2))
+            last = p
+        }
+        gizmo.line(hinge, last, vec3(1.0, 0.75, 0.2))
+    }
+}

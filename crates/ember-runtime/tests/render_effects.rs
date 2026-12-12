@@ -1,6 +1,7 @@
 //! GPU tests of the stylised and lens features from scene data to pixels through the
 //! `SceneRenderer`: stylised materials, camera depth of field, reflection probe entities
-//! (captured at load, recaptured on move and on bake, dropped with their entity, one
+//! (captured at load, recaptured on move, on bake and when another lighting scenario
+//! takes over, dropped with their entity, one
 //! capture per live frame, everything due in screenshots, time-sliced refreshes of
 //! on-change and realtime probes within the face budget) and
 //! post-process volumes. Skips without a GPU adapter.
@@ -153,6 +154,35 @@ fn probe_entities_capture_at_load_and_follow_their_entity() {
     renderer.bake_reflection_probes();
     shoot(&mut renderer, &ctx, &world, &settings, camera());
     assert_eq!(renderer.reflection_probe_count(), 1);
+
+    // A static probe keeps its capture when the room changes, until another lighting
+    // scenario takes over.
+    paint_walls(&world, Vec3::new(0.0, 0.0, 0.8));
+    let kept = pixel(
+        &shoot(&mut renderer, &ctx, &world, &settings, camera()),
+        centre,
+        centre,
+    );
+    assert!(
+        kept[0] > kept[2] * 3,
+        "static: still the red capture {kept:?}"
+    );
+    let mut night = settings.clone();
+    night
+        .lighting_scenarios
+        .add("Night", &world, &settings.environment)
+        .unwrap();
+    let blue = pixel(
+        &shoot(&mut renderer, &ctx, &world, &night, camera()),
+        centre,
+        centre,
+    );
+    assert!(
+        blue[2] > blue[0] * 3,
+        "recaptured for the scenario {blue:?}"
+    );
+    paint_walls(&world, Vec3::new(0.8, 0.0, 0.0));
+    shoot(&mut renderer, &ctx, &world, &settings, camera());
     world.set_active(probe, false).unwrap();
     let back = pixel(
         &shoot(&mut renderer, &ctx, &world, &settings, camera()),

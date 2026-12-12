@@ -219,6 +219,67 @@ fn hook_typos_are_warned() {
 }
 
 #[test]
+fn callback_functions_are_not_hook_typos() {
+    let (mut reg, _) = registry();
+    reg.callback_function("on_net_message").unwrap();
+    assert!(
+        reg.callback_function("on_net_message").is_err(),
+        "declared twice"
+    );
+    assert!(
+        reg.callback_function("on_update").is_err(),
+        "a hook already"
+    );
+    let warnings = |src: &str| -> Vec<String> {
+        let m = spark::compile(src, "test.spark", &reg).unwrap();
+        m.warnings()
+            .iter()
+            .filter(|w| w.severity == Severity::Warning)
+            .map(|w| w.message.clone())
+            .collect()
+    };
+    assert!(warnings("fn on_net_message(from: int, msg: str) { }").is_empty());
+    let typo = warnings("fn on_net_mesage(from: int, msg: str) { }");
+    assert_eq!(typo.len(), 1, "{typo:?}");
+    assert!(
+        typo[0].contains("did you mean `on_net_message`?"),
+        "{typo:?}"
+    );
+}
+
+#[test]
+fn locals_shadowing_script_variables_are_warned() {
+    let src = "var dead: bool = false\nlet LIMIT: int = 3\n\
+               fn on_hit() {\n    var dead = true\n    print(dead)\n}\n\
+               fn on_update(dt: float) {\n    let LIMIT = 4\n    print(LIMIT)\n    dead = true\n}\n\
+               fn set_dead(dead: bool) { print(dead) }\n\
+               fn quiet() {\n    let _dead = 1\n    print(_dead)\n}\n";
+    let m = compile_ok(src);
+    let warnings: Vec<_> = m
+        .warnings()
+        .iter()
+        .filter(|w| w.severity == Severity::Warning)
+        .collect();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(
+        warnings[0].message,
+        "local variable `dead` shadows the script's `var dead` (line 1)"
+    );
+    assert_eq!((warnings[0].span.line, warnings[0].span.col), (4, 9));
+    assert!(
+        warnings[0].notes.iter().any(|n| n.contains("drop `var`")),
+        "{:?}",
+        warnings[0].notes
+    );
+    assert_eq!(
+        warnings[1].message,
+        "local variable `LIMIT` shadows the script's `let LIMIT` (line 2)"
+    );
+    // Parameters and `_` names are not warned; the plain assignment in
+    // `on_update` changes the script variable and is fine.
+}
+
+#[test]
 fn help_notes_render_as_help() {
     let src = "fn f() {\n    let speed = 1.0\n    let x = sped\n}";
     let d = compile_errs(src);
@@ -598,4 +659,24 @@ fn imported_names_get_their_prefix_as_quick_fix() {
     let fixed = apply_fix(src, &errs[0]);
     let mut files = spark::SourceMap::new().with("scripts/util.spk", UTIL);
     assert!(spark::compile_with_imports(&fixed, "scripts/main.spk", &reg, &mut files).is_ok());
+}
+
+#[test]
+fn format_strings_take_plain_quotes_inside_interpolations() {
+    // Python 3.12 style: the quotes inside `{}` are the expression's own.
+    assert_eq!(
+        eval_str(r#"f"Sword: { {"sword": 3}["sword"] } / {"a" + "b"}""#),
+        "Sword: 3 / ab"
+    );
+    // Escaped quotes there (a C#/JSON habit) are exactly one error that
+    // says how to write it, at the backslash, with nothing cascading.
+    let src = "var items: {str: int} = {}\nfn f() -> str {\n    return f\"Sword: {items[\\\"sword\\\"]}\"\n}\nfn g() -> int {\n    return 1\n}";
+    let d = compile_errs(src);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(
+        d[0].message.contains("need no backslash"),
+        "{}",
+        d[0].message
+    );
+    assert_eq!((d[0].span.line, d[0].span.col), (3, 28));
 }

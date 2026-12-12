@@ -17,6 +17,11 @@
 //! Rows that do not apply (fog distance in linear mode, everything in a
 //! disabled section) are disabled, never hidden, so no row moves between
 //! the press and the release of a click.
+//!
+//! The Quick setup card on top ([`quick`]) has the beginner's four
+//! settings. In the Simple view ([`super::simple_mode`]) the everyday
+//! sections ([`SIMPLE_SECTIONS`]) follow it and the rest are folded under
+//! "Advanced" (a search still finds them all).
 
 pub mod ambient_occlusion;
 pub mod anti_aliasing;
@@ -25,9 +30,14 @@ pub mod bloom;
 pub mod exposure;
 pub mod fog;
 pub mod grading;
+pub mod lightmaps;
 pub mod physics;
+pub mod post_volumes;
+pub mod quick;
 pub mod reflection_probes;
 pub mod reflections;
+pub mod scenarios;
+pub mod screen_space_gi;
 pub mod section;
 pub mod sections;
 pub mod shadows;
@@ -56,6 +66,24 @@ struct CardMenu {
     paste: bool,
 }
 
+/// The sections the Simple view shows above its "Advanced" fold.
+pub const SIMPLE_SECTIONS: &[&str] = &["quick", "sky", "sun", "fog", "exposure", "physics"];
+
+/// Splits the sections matching `query` into those drawn first and those
+/// folded under "Advanced" (only in the Simple view, and never while
+/// searching, so a search finds every setting).
+pub fn simple_split<'s>(
+    sections: &'s [Section],
+    query: &str,
+    simple: bool,
+) -> (Vec<&'s Section>, Vec<&'s Section>) {
+    let searching = !query.trim().is_empty();
+    sections
+        .iter()
+        .filter(|s| section::matches(s, query))
+        .partition(|s| !simple || searching || SIMPLE_SECTIONS.contains(&s.id))
+}
+
 fn search_id() -> Id {
     Id::unique("scene_settings_search")
 }
@@ -76,6 +104,53 @@ pub fn is_open(ctx: &egui::Context, section: &Section) -> bool {
 /// Opens or closes the card of `section`.
 pub fn set_open(ctx: &egui::Context, section: &Section, open: bool) {
     ctx.data_mut(|d| d.insert_persisted(open_id(section.id), open));
+}
+
+fn search_folded_id() -> Id {
+    Id::unique("scene_settings_search_folded")
+}
+
+/// Whether the card of `section` was folded by hand during the current
+/// search. A search opens every matching card, but its caret still folds
+/// one (until the search text changes), as in Unreal's Details panel.
+pub fn is_search_folded(ctx: &egui::Context, section: &str) -> bool {
+    let query = search_text(ctx);
+    ctx.data(|d| d.get_temp::<(String, Vec<String>)>(search_folded_id()))
+        .is_some_and(|(q, folded)| q == query && folded.iter().any(|f| f == section))
+}
+
+/// Folds or unfolds the card of `section` for the current search.
+pub fn set_search_folded(ctx: &egui::Context, section: &str, folded: bool) {
+    let query = search_text(ctx);
+    ctx.data_mut(|d| {
+        let entry = d.get_temp_mut_or_default::<(String, Vec<String>)>(search_folded_id());
+        if entry.0 != query {
+            *entry = (query, Vec::new());
+        }
+        entry.1.retain(|f| f != section);
+        if folded {
+            entry.1.push(section.to_string());
+        }
+    });
+}
+
+/// The open state of a card: remembered across sessions, or while
+/// searching open unless folded during this search.
+fn card_open(ctx: &egui::Context, section: &Section, searching: bool) -> bool {
+    if searching {
+        !is_search_folded(ctx, section.id)
+    } else {
+        is_open(ctx, section)
+    }
+}
+
+/// Stores a card's open state chosen with its caret (see [`card_open`]).
+fn set_card_open(ctx: &egui::Context, section: &Section, searching: bool, open: bool) {
+    if searching {
+        set_search_folded(ctx, section.id, !open);
+    } else {
+        set_open(ctx, section, open);
+    }
 }
 
 /// The current search text of the panel.
@@ -208,6 +283,31 @@ fn paste_requester(s: &Section) -> String {
 }
 
 /// Draws the card of one section; returns whether a setting changed.
+/// What an edit of the card `title` is called in the undo history, like
+/// the inspector's "Set Floor › Transform › Position": its enable switch
+/// (`toggled`, the new state), its menu's Reset or Paste, or the row whose
+/// label is `row` ("Set Fog › Density"); "Set Fog" when no row says.
+pub fn edit_name(
+    title: &str,
+    toggled: Option<bool>,
+    reset: bool,
+    pasted: bool,
+    row: Option<&str>,
+) -> String {
+    match toggled {
+        Some(true) => format!("Turn on {title}"),
+        Some(false) => format!("Turn off {title}"),
+        None if reset => format!("Reset {title}"),
+        None if pasted => format!("Paste {title}"),
+        None => match row {
+            Some(r) => format!("Set {title} \u{203a} {r}"),
+            None => format!("Set {title}"),
+        },
+    }
+}
+
+/// Draws one card. Returns the undo name of what changed in it (see
+/// [`edit_name`]), `None` when nothing did.
 fn section_card(
     u: &mut Ui,
     s: &Section,
@@ -215,25 +315,26 @@ fn section_card(
     force_open: bool,
     clipboard: &mut Clipboard<'_>,
     errors: &mut Vec<String>,
-) -> bool {
+) -> Option<String> {
     let egui_ctx = u.ctx().clone();
-    let was_open = is_open(&egui_ctx, s);
+    let was_open = card_open(&egui_ctx, s, force_open);
     let modified = section::is_modified(s, ctx.settings, ctx.defaults);
     let enabled = s.enabled.map(|f| f(ctx.settings));
     let (open, toggled, menu) = card_header(
         u,
         s.icon,
         s.title,
-        was_open || force_open,
+        was_open,
         modified,
         enabled,
         !s.owns.is_empty(),
         true,
     );
-    if !force_open && open != was_open {
-        set_open(&egui_ctx, s, open);
+    if open != was_open {
+        set_card_open(&egui_ctx, s, force_open, open);
     }
     let mut changed = toggled;
+    let mut pasted = false;
     if menu.reset {
         section::reset(s, ctx.settings, ctx.defaults);
         changed = true;
@@ -261,11 +362,16 @@ fn section_card(
         match section::parse_clipboard(text)
             .and_then(|v| section::apply_values(s, ctx.settings, &v))
         {
-            Ok(()) => changed = true,
+            Ok(()) => {
+                changed = true;
+                pasted = true;
+            }
             Err(e) => errors.push(e),
         }
     }
-    if open || force_open {
+    // Only this card's rows name its edit.
+    let _ = super::prop_rows::take_changed_row(&egui_ctx);
+    if open {
         let on = s.enabled.is_none_or(|f| *f(ctx.settings));
         ctx.section_enabled = on;
         let width = u.available_width();
@@ -282,14 +388,30 @@ fn section_card(
                     })
                     .show(u, |u| {
                         u.add_enabled_ui(on, |u| {
+                            let ectx = u.ctx().clone();
+                            super::settings_search::set_scope(
+                                &ectx,
+                                Some(super::settings_search::SettingsPlace::Scene(s.id).scope()),
+                            );
                             changed |= (s.body)(u, ctx);
+                            super::settings_search::set_scope(&ectx, None);
                         });
                     });
             },
         );
     }
     u.add_space(4.0);
-    changed
+    let row = super::prop_rows::take_changed_row(&egui_ctx);
+    let now_on = s.enabled.map(|f| *f(ctx.settings));
+    changed.then(|| {
+        edit_name(
+            s.title,
+            now_on.filter(|_| toggled),
+            menu.reset,
+            pasted,
+            row.as_deref(),
+        )
+    })
 }
 
 /// The "Other settings" card: environment settings no section owns,
@@ -314,21 +436,21 @@ fn other_settings(
         body: |_, _| false,
     };
     let egui_ctx = u.ctx().clone();
-    let was_open = is_open(&egui_ctx, &other);
+    let was_open = card_open(&egui_ctx, &other, force_open);
     let (open, _, _) = card_header(
         u,
         other.icon,
         other.title,
-        was_open || force_open,
+        was_open,
         false,
         None,
         false,
         false,
     );
-    if !force_open && open != was_open {
-        set_open(&egui_ctx, &other, open);
+    if open != was_open {
+        set_card_open(&egui_ctx, &other, force_open, open);
     }
-    if !(open || force_open) {
+    if !open {
         return None;
     }
     let mut env = serde_json::to_value(&settings.environment).unwrap_or(Json::Null);
@@ -363,6 +485,7 @@ fn other_settings(
 
 /// Draws the scene settings panel.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    super::simple_mode::sync(u.ctx(), ui.prefs.inspector_simple);
     let playing = core.is_playing();
     let current = match &core.play {
         Some(p) => p.sim.state.settings.clone(),
@@ -389,7 +512,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 .clicked()
             {
                 for s in sections::SECTIONS {
-                    set_open(&egui_ctx, s, false);
+                    set_card_open(&egui_ctx, s, !query.trim().is_empty(), false);
                 }
             }
             if u.small_button(icons::CARET_DOWN)
@@ -397,7 +520,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 .clicked()
             {
                 for s in sections::SECTIONS {
-                    set_open(&egui_ctx, s, true);
+                    set_card_open(&egui_ctx, s, !query.trim().is_empty(), true);
                 }
             }
             u.with_layout(Layout::left_to_right(Align::Center), |u| {
@@ -419,6 +542,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let mut sun = sun_before.clone();
     let mut actions: Vec<PanelAction> = Vec::new();
     let bake = super::lighting_ui::bake_view(core);
+    let lightmap_view = super::lightmap_ui::lightmap_view(core);
     let mut errors: Vec<String> = Vec::new();
     let own: Option<String> = egui_ctx.data(|d| d.get_temp(clipboard_id()));
     // The system clipboard's text, when it was read for one of the cards.
@@ -427,6 +551,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .take_if(|(who, _)| who.starts_with("scene_settings:"));
     let mut wanted = None;
     let entities: Vec<(ember_runtime::core::EntityId, String)> = Vec::new();
+    let lut_files = ui
+        .lut_files
+        .candidates(&core.project_dir, &ui.assets.files)
+        .to_vec();
     let mut fields = FieldCtx {
         files: &ui.assets.files,
         dragging_asset: &mut ui.dragging_asset,
@@ -436,25 +564,26 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let searching = !query.trim().is_empty();
     let unowned = section::unowned_environment_keys(sections::SECTIONS, &current);
     let mut other_edit = None;
+    let mut edit_label: Option<String> = None;
     egui::ScrollArea::vertical()
         .id_salt("scene_settings_scroll")
         .auto_shrink([false, false])
         .show(u, |u| {
-            let mut shown = 0;
-            for s in sections::SECTIONS {
-                if !section::matches(s, &query) {
-                    continue;
-                }
-                shown += 1;
+            let simple = super::simple_mode::is_simple(u.ctx());
+            let (first, folded) = simple_split(sections::SECTIONS, &query, simple);
+            let mut shown = first.len() + folded.len();
+            let mut draw = |u: &mut Ui, s: &Section| {
                 let mut ctx = SectionCtx {
                     settings: &mut next,
                     defaults: &defaults,
                     fields: &mut fields,
+                    lut_files: &lut_files,
                     world: core.active_world(),
                     sun: sun.as_mut(),
                     actions: &mut actions,
                     playing,
                     bake: &bake,
+                    lightmaps: &lightmap_view,
                     section_enabled: true,
                 };
                 let mut clipboard = Clipboard {
@@ -465,7 +594,39 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         .and_then(|(who, _)| who.strip_prefix("scene_settings:")),
                     wanted: &mut wanted,
                 };
-                section_card(u, s, &mut ctx, searching, &mut clipboard, &mut errors);
+                if let Some(name) =
+                    section_card(u, s, &mut ctx, searching, &mut clipboard, &mut errors)
+                {
+                    edit_label.get_or_insert(name);
+                }
+            };
+            for s in first {
+                draw(u, s);
+            }
+            let pending = super::settings_search::take_pending_section(&egui_ctx);
+            if !folded.is_empty() {
+                u.add_space(4.0);
+                egui::CollapsingHeader::new(
+                    RichText::new(format!(
+                        "{}  Advanced ({} sections)",
+                        icons::SLIDERS_HORIZONTAL,
+                        folded.len()
+                    ))
+                    .color(PALETTE.text_dim),
+                )
+                .id_salt("scene_settings_advanced")
+                // The palette jumped to a row in a folded section: unfold
+                // once (the user can fold it again).
+                .open(
+                    pending
+                        .filter(|id| folded.iter().any(|s| s.id == *id))
+                        .map(|_| true),
+                )
+                .show(u, |u| {
+                    for s in folded {
+                        draw(u, s);
+                    }
+                });
             }
             let other_matches = unowned.iter().any(|k| {
                 query
@@ -478,14 +639,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     other_settings(u, &next, &unowned, &mut fields, searching, &mut errors);
             }
             if shown == 0 {
-                widgets::hint(
-                    u,
-                    &format!("No scene setting matches \u{201c}{query}\u{201d}."),
-                );
+                widgets::hint(u, &no_match_hint(&query));
             }
         });
     if let Some(edited) = other_edit {
         next.environment = edited.environment;
+        edit_label.get_or_insert_with(|| "Set Other settings".to_string());
     }
     if wanted.is_some() {
         ui.clipboard_wanted = wanted;
@@ -505,7 +664,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     let sun_changed = sun != sun_before;
     if next != current || sun_changed {
-        apply(core, ui, next, sun.filter(|_| sun_changed));
+        let label = edit_label.unwrap_or_else(|| "Scene settings".to_string());
+        apply(core, ui, next, sun.filter(|_| sun_changed), &label);
+        // A moved sun (the time of day, Elevation) leaves baked bounce
+        // light lit by the old one: say so, as a sky preset does.
+        if sun_changed && let Some(note) = core.bake_lighting_note() {
+            ui.status(format!("{label}. {note}"));
+        }
     }
     for a in actions {
         run_action(&egui_ctx, core, ui, a);
@@ -518,9 +683,28 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
 }
 
+/// What the panel says when no section matches `query`: where settings
+/// that are not scene settings live (depth of field and motion blur are
+/// per camera), else that nothing matched.
+pub fn no_match_hint(query: &str) -> String {
+    let q = query.trim().to_lowercase();
+    let camera = ["dof", "depth", "field", "bokeh", "focus", "aperture", "fov"];
+    if q.split_whitespace().any(|w| camera.contains(&w)) {
+        return "Depth of field, field of view and the exposure compensation of a shot are camera settings: select the camera and open its Camera component.".to_string();
+    }
+    format!("No scene setting matches \u{201c}{query}\u{201d}.")
+}
+
 /// Writes edited settings (and an edited sun) into the scene, as one undo
-/// step per gesture; while playing, into the running game only.
-fn apply(core: &mut EditorCore, ui: &mut UiState, next: SceneSettings, sun: Option<sun::SunEdit>) {
+/// step per gesture named `label`; while playing, into the running game
+/// only.
+fn apply(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    next: SceneSettings,
+    sun: Option<sun::SunEdit>,
+    label: &str,
+) {
     let result = match &mut core.play {
         Some(p) => {
             if next.gravity != p.sim.state.settings.gravity {
@@ -531,7 +715,7 @@ fn apply(core: &mut EditorCore, ui: &mut UiState, next: SceneSettings, sun: Opti
         }
         None => {
             if !ui.inspector_world_editing {
-                core.begin_edit("Scene settings");
+                core.begin_edit(label);
                 ui.inspector_world_editing = true;
             }
             core.settings = next;
@@ -554,10 +738,125 @@ fn run_action(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, a: P
                 super::commands::create_preset(core, ui, "Directional Light", None);
             }
         }
+        PanelAction::SkyPreset(preset) => {
+            let r = core.apply_sky_preset(preset);
+            if ui
+                .report(r, |_| format!("Sky preset: {}", preset.label()))
+                .is_some()
+                && let Some(note) = core.bake_lighting_note()
+            {
+                ui.status(format!("Sky preset: {}. {note}", preset.label()));
+            }
+        }
+        PanelAction::SetVolumeUpdate(id, update) => {
+            let r = core.set_volume_update(id, update);
+            ui.report(r, |_| {
+                format!("Irradiance volume update: {}", update.label())
+            });
+        }
+        PanelAction::CreatePostVolume { global } => {
+            if core.is_playing() {
+                ui.error("Stop the game to add a post-process volume to the scene.");
+                return;
+            }
+            use ember_runtime::core::render_features::PostProcessVolume;
+            // One undo step: the volume, global if asked.
+            let r = core.as_one_step(|core| {
+                let id =
+                    super::commands::create_preset_at(core, ui, "Post-process Volume", None, None)?;
+                if global {
+                    let _ = core.edit("Global post-process volume", |w, _| {
+                        if let Some(mut v) = w.get_mut::<PostProcessVolume>(id) {
+                            v.global = true;
+                        }
+                        Ok(())
+                    });
+                }
+                Some(id)
+            });
+            if r.is_some() {
+                ui.status(if global {
+                    "Added a global post-process volume: edit its grade in the inspector"
+                } else {
+                    "Added a post-process volume: size its box and edit its grade in the inspector"
+                });
+            }
+        }
+        PanelAction::ToggleDebugView(view) => {
+            use ember_runtime::renderer::DebugView;
+            let index = DebugView::ALL.iter().position(|v| *v == view).unwrap_or(0);
+            ui.view.debug_view = if usize::from(ui.view.debug_view) == index {
+                0
+            } else {
+                u8::try_from(index).unwrap_or(0)
+            };
+        }
         PanelAction::Select(id) => {
             if core.active_world().contains(id) {
                 core.selection.set(Some(id));
             }
+        }
+        PanelAction::Scenario(a) => run_scenario_action(core, ui, a),
+        PanelAction::DynamicGiQuality(q) => {
+            let r = core.set_dynamic_gi_quality(q);
+            ui.report(r, |&n| match n {
+                0 => format!("Dynamic GI quality: {}", q.label()),
+                n => format!(
+                    "Dynamic GI quality: {} ({n} dynamic volume{} retuned)",
+                    q.label(),
+                    if n == 1 { "" } else { "s" }
+                ),
+            });
+        }
+        PanelAction::AddDynamicGi(q) => {
+            let r = core.add_dynamic_gi(q);
+            if let Some(id) = ui.report(r, |_| {
+                format!(
+                    "Added dynamic GI ({}): bounce light from the whole level that follows moving lights while the game runs",
+                    q.label()
+                )
+            }) {
+                core.selection.set(Some(id));
+            }
+        }
+    }
+}
+
+/// Runs a Lighting Scenarios card operation (one undo step each).
+fn run_scenario_action(core: &mut EditorCore, ui: &mut UiState, a: scenarios::ScenarioAction) {
+    use scenarios::ScenarioAction;
+    match a {
+        ScenarioAction::Add(name) => {
+            let first = core.lighting_scenarios().list.is_empty();
+            let r = core.add_lighting_scenario(&name);
+            ui.report(r, |_| {
+                let name = name.trim();
+                if first {
+                    format!("Lighting scenario {name}: add another to light the scene differently")
+                } else {
+                    format!("Lighting scenario {name} (a copy of the lighting so far): its changes stay in it")
+                }
+            });
+        }
+        ScenarioAction::Switch(name) => {
+            let r = core.switch_lighting_scenario(&name);
+            if ui
+                .report(r, |_| format!("Lighting scenario: {name}"))
+                .is_some()
+                && let Some(note) = core.scenario_bake_note()
+            {
+                ui.status(format!("Lighting scenario: {name}. {note}"));
+            }
+        }
+        ScenarioAction::Rename(from, to) => {
+            let r = core.rename_lighting_scenario(&from, &to);
+            ui.report(r, |_| {
+                format!("Renamed lighting scenario {from} to {}", to.trim())
+            });
+        }
+        ScenarioAction::Remove(name) => {
+            let r = core.remove_lighting_scenario(&name);
+            ui.report(r, |_| format!("Removed lighting scenario {name}"));
         }
     }
 }

@@ -1,6 +1,10 @@
 //! Playback state: layers of clips with speed, looping and crossfades.
 //!
-//! An [`AnimationPlayer`] owns up to [`MAX_LAYERS`] [`Layer`]s. Each layer plays one current
+//! An [`AnimationPlayer`] owns up to [`MAX_LAYERS`] [`Layer`]s, plus [`MAX_SLOT_LAYERS`]
+//! *slot* layers above them (from [`SLOT_LAYER_BASE`]): hosts play one-shot clips there over
+//! whatever the regular layers do (Unreal's montage slots), and unlike regular upper layers,
+//! slot layers take part in root motion (see [`crate::pose::root_motion_delta`]), so an
+//! attack lunge played on a full-body slot moves the character. Each layer plays one current
 //! clip and, while a crossfade is running, the clips it fades out of. Crossfade weights always
 //! sum to the weight the layer had before the fade started (1 for a layer that was playing),
 //! even when a new crossfade interrupts a running one: the interrupted blend is frozen with its
@@ -23,8 +27,18 @@ use glam::Vec2;
 use crate::blend::BlendSpace;
 use crate::clip::{Clip, wrap_time};
 
-/// Maximum number of layers per player.
+/// Maximum number of regular layers per player (`0..MAX_LAYERS`).
 pub const MAX_LAYERS: usize = 8;
+/// Index of the first slot layer (see the module documentation).
+pub const SLOT_LAYER_BASE: usize = MAX_LAYERS;
+/// Maximum number of slot layers per player (`SLOT_LAYER_BASE..SLOT_LAYER_BASE + MAX_SLOT_LAYERS`).
+pub const MAX_SLOT_LAYERS: usize = 8;
+
+/// Whether layer `index` is a slot layer.
+#[must_use]
+pub fn is_slot_layer(index: usize) -> bool {
+    (SLOT_LAYER_BASE..SLOT_LAYER_BASE + MAX_SLOT_LAYERS).contains(&index)
+}
 /// Maximum number of clips fading out on one layer; the faintest are dropped beyond it.
 pub const MAX_FADING: usize = 8;
 /// Motion index of the player's first blend space (see the module documentation): blend space
@@ -317,11 +331,34 @@ impl Layer {
     /// is resumed from its current time and weight. A finished non-looping clip is faded in
     /// again from its start.
     pub fn crossfade(&mut self, clip: usize, duration: f32, looping: bool, speed: f32) {
+        self.crossfade_with(clip, duration, looping, speed, false);
+    }
+
+    /// Fades from whatever the layer plays into `clip` started from its beginning, over
+    /// `duration` seconds (zero or less cuts): unlike [`Self::crossfade`], a `clip` that is
+    /// already playing or fading out is not resumed but faded out while a fresh playback of
+    /// it fades in. State machines enter states this way, so a state always starts at its
+    /// first frame.
+    pub fn crossfade_restart(&mut self, clip: usize, duration: f32, looping: bool, speed: f32) {
+        self.crossfade_with(clip, duration, looping, speed, true);
+    }
+
+    /// [`Self::crossfade`] and [`Self::crossfade_restart`]. Works in place on the layer's
+    /// lists, so once they have grown it does not allocate.
+    fn crossfade_with(
+        &mut self,
+        clip: usize,
+        duration: f32,
+        looping: bool,
+        speed: f32,
+        restart: bool,
+    ) {
         if !(duration.is_finite() && duration > 0.0) {
             self.play(clip, looping, speed);
             return;
         }
-        if let Some(current) = &mut self.current
+        if !restart
+            && let Some(current) = &mut self.current
             && current.clip == clip
             && !current.ended
         {
@@ -329,39 +366,35 @@ impl Layer {
             current.speed = sanitize_speed(speed);
             return;
         }
-        let resumed = self
-            .fading
-            .iter()
-            .position(|f| f.playback.clip == clip && !f.playback.ended);
+        let resumed = if restart {
+            None
+        } else {
+            self.fading
+                .iter()
+                .position(|f| f.playback.clip == clip && !f.playback.ended)
+        };
         // Freeze the present blend: its weights become the fade-out start weights.
-        let mut incoming = None;
-        let mut fading: Vec<Fading> = Vec::with_capacity(self.fading.len() + 1);
-        for (i, f) in std::mem::take(&mut self.fading).into_iter().enumerate() {
-            if Some(i) == resumed {
-                incoming = Some(f.playback);
-            } else {
-                fading.push(Fading {
-                    start_weight: f.playback.weight,
-                    playback: f.playback,
-                });
-            }
+        let incoming = resumed.map(|i| self.fading.remove(i).playback);
+        for f in &mut self.fading {
+            f.start_weight = f.playback.weight;
         }
         if let Some(current) = self.current.take() {
-            fading.push(Fading {
+            self.fading.push(Fading {
                 start_weight: current.weight,
                 playback: current,
             });
         }
-        fading.retain(|f| f.start_weight > 0.0);
-        if fading.len() > MAX_FADING {
+        self.fading.retain(|f| f.start_weight > 0.0);
+        if self.fading.len() > MAX_FADING {
             // Drop the faintest clips and give their weight to the strongest one, so the
-            // total stays unchanged.
-            let total: f32 = fading.iter().map(|f| f.start_weight).sum();
-            fading.sort_by(|a, b| b.start_weight.total_cmp(&a.start_weight));
-            fading.truncate(MAX_FADING);
-            let kept: f32 = fading.iter().map(|f| f.start_weight).sum();
-            fading[0].start_weight += total - kept;
-            fading[0].playback.weight = fading[0].start_weight;
+            // total stays unchanged (a stable sort of a few entries does not allocate).
+            let total: f32 = self.fading.iter().map(|f| f.start_weight).sum();
+            self.fading
+                .sort_by(|a, b| b.start_weight.total_cmp(&a.start_weight));
+            self.fading.truncate(MAX_FADING);
+            let kept: f32 = self.fading.iter().map(|f| f.start_weight).sum();
+            self.fading[0].start_weight += total - kept;
+            self.fading[0].playback.weight = self.fading[0].start_weight;
         }
         let current = match incoming {
             Some(mut p) => {
@@ -376,7 +409,6 @@ impl Layer {
             duration,
             current_start: current.weight,
         });
-        self.fading = fading;
         self.current = Some(current);
     }
 
@@ -394,21 +426,17 @@ impl Layer {
             self.stop();
             return;
         }
-        let mut fading: Vec<Fading> = std::mem::take(&mut self.fading)
-            .into_iter()
-            .map(|f| Fading {
-                start_weight: f.playback.weight,
-                playback: f.playback,
-            })
-            .collect();
+        // In place: no allocation once the list has grown.
+        for f in &mut self.fading {
+            f.start_weight = f.playback.weight;
+        }
         if let Some(current) = self.current.take() {
-            fading.push(Fading {
+            self.fading.push(Fading {
                 start_weight: current.weight,
                 playback: current,
             });
         }
-        fading.retain(|f| f.start_weight > 0.0);
-        self.fading = fading;
+        self.fading.retain(|f| f.start_weight > 0.0);
         self.fade = Some(Fade {
             elapsed: 0.0,
             duration,
@@ -518,10 +546,10 @@ impl AnimationPlayer {
         self.layers.get(index)
     }
 
-    /// Layer `index`, created (with all layers below it) when missing. `None` when
-    /// `index >= MAX_LAYERS`.
+    /// Layer `index`, created (with all layers below it) when missing: a regular layer
+    /// (`0..MAX_LAYERS`) or a slot layer ([`is_slot_layer`]). `None` beyond them.
     pub fn layer_mut(&mut self, index: usize) -> Option<&mut Layer> {
-        if index >= MAX_LAYERS {
+        if index >= SLOT_LAYER_BASE + MAX_SLOT_LAYERS {
             return None;
         }
         while self.layers.len() <= index {
@@ -863,6 +891,37 @@ mod tests {
     }
 
     #[test]
+    fn restarting_crossfades_start_fresh_and_keep_the_total_weight() {
+        let clips = lib();
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, true, 1.0);
+        p.advance(0.4, &clips);
+        // Re-entering the playing clip fades a fresh copy in over the old one.
+        p.layer_mut(0).unwrap().crossfade_restart(0, 0.5, true, 1.0);
+        let layer = p.layer(0).unwrap();
+        assert_eq!(layer.playbacks().count(), 2);
+        assert_eq!(layer.current().unwrap().time, 0.0);
+        p.advance(0.25, &clips);
+        let layer = p.layer(0).unwrap();
+        assert!((layer.total_weight() - 1.0).abs() < 1e-5);
+        assert_eq!(layer.current().unwrap().time, 0.25);
+        // A clip fading out is not resumed either.
+        p.layer_mut(0).unwrap().crossfade(1, 0.5, true, 1.0);
+        p.advance(0.1, &clips);
+        p.layer_mut(0).unwrap().crossfade_restart(0, 0.5, true, 1.0);
+        let layer = p.layer(0).unwrap();
+        assert_eq!(layer.current().unwrap().time, 0.0);
+        assert!((layer.total_weight() - 1.0).abs() < 1e-5);
+        p.advance(1.0, &clips);
+        assert_eq!(p.layer(0).unwrap().playbacks().count(), 1);
+        // Zero duration cuts.
+        p.layer_mut(0)
+            .unwrap()
+            .crossfade_restart(2, 0.0, false, 1.0);
+        assert_eq!(p.layer(0).unwrap().playbacks().count(), 1);
+    }
+
+    #[test]
     fn fade_out_masks_and_event_playbacks() {
         let clips = lib();
         let mut p = AnimationPlayer::new();
@@ -965,7 +1024,11 @@ mod tests {
     fn layers_are_bounded_and_sanitized() {
         let clips = lib();
         let mut p = AnimationPlayer::new();
-        assert!(p.layer_mut(MAX_LAYERS).is_none());
+        assert!(p.layer_mut(SLOT_LAYER_BASE + MAX_SLOT_LAYERS).is_none());
+        assert!(is_slot_layer(SLOT_LAYER_BASE) && !is_slot_layer(MAX_LAYERS - 1));
+        assert!(p.layer_mut(SLOT_LAYER_BASE + MAX_SLOT_LAYERS - 1).is_some());
+        p.stop_all();
+        let mut p = AnimationPlayer::new();
         let top = p.layer_mut(MAX_LAYERS - 1).unwrap();
         top.set_weight(f32::NAN);
         assert_eq!(top.weight(), 1.0);

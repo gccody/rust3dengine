@@ -489,8 +489,9 @@ fn file_mtime(core: &EditorCore, path: &str) -> Option<SystemTime> {
 }
 
 /// Reports scripts the external editor saved: one console line each with
-/// the check's result (errors and warnings follow as clickable lines), and
-/// the status bar. Built-in tabs of those scripts are handled by the
+/// the check's result (errors and warnings follow as clickable lines, see
+/// [`EditorCore::report_script_problems`]: listed once, gone once fixed),
+/// and the status bar. Built-in tabs of those scripts are handled by the
 /// script editor's disk check (a clean tab reloads, an edited one shows
 /// its conflict banner); the status says so for an edited one.
 pub fn report_external_saves(core: &mut EditorCore, ui: &mut UiState) {
@@ -500,18 +501,10 @@ pub fn report_external_saves(core: &mut EditorCore, ui: &mut UiState) {
         let summary = super::script_diagnostics::summary(&save.diagnostics);
         let errors = save.diagnostics.iter().any(|d| d.is_error());
         let msg = format!("{path} saved in the external editor: {summary}");
-        if errors {
-            core.log.warn("editor", msg.clone());
-        } else {
-            core.log.info("editor", msg.clone());
-        }
-        for d in &save.diagnostics {
-            if d.is_error() {
-                core.log.error("script", d.to_string());
-            } else {
-                core.log.warn("script", d.to_string());
-            }
-        }
+        // The event itself is news, not a problem: the problems follow as
+        // their own lines and leave the console once fixed.
+        core.log.info("editor", msg.clone());
+        core.report_script_problems(path, &save.diagnostics);
         let edited = ui.scripts.get(path).is_some_and(|d| d.dirty());
         if edited {
             ui.toast(
@@ -601,6 +594,7 @@ pub fn prefs_section(u: &mut Ui, ui: &mut UiState) -> bool {
             let current = choice_name(&p.command, &detected);
             egui::ComboBox::from_id_salt("external_editor_preset")
                 .selected_text(current)
+                .truncate()
                 .show_ui(u, |u| {
                     if !detected.is_empty() {
                         u.label(RichText::new("Installed").small().color(PALETTE.text_dim));
@@ -658,10 +652,229 @@ pub fn prefs_section(u: &mut Ui, ui: &mut UiState) -> bool {
             ),
         }
     });
+    language_support(u, ui);
     if rescan {
         ui.detected_editors = None;
     }
     changed
+}
+
+/// Programs of the editors the Ember Spark VS Code extension installs into
+/// (compared with the command's program file name, lowercase, without
+/// `.exe`/`.cmd`).
+pub const VSCODE_FAMILY: &[&str] = &["code", "code-insiders", "codium", "cursor", "windsurf"];
+
+/// The program of `command` when it is an editor of [`VSCODE_FAMILY`]
+/// (the extension can be installed into it), as written in the command.
+pub fn vscode_program(command: &str) -> Option<String> {
+    let words = split_command(command).ok()?;
+    let program = words.first()?;
+    let stem = Path::new(program)
+        .file_stem()?
+        .to_str()?
+        .to_ascii_lowercase();
+    VSCODE_FAMILY
+        .contains(&stem.as_str())
+        .then(|| program.clone())
+}
+
+/// Writes the Ember Spark extension into `dir` and installs it into the
+/// VS Code-family editor `program` (`<program> --install-extension <vsix>
+/// --force`). Blocks until the editor's command line finishes; returns
+/// the message to show.
+///
+/// # Errors
+/// The extension could not be written, the program could not be started,
+/// or it reported a failure (its last error line is included).
+pub fn install_extension(program: &str, dir: &Path) -> Result<String, String> {
+    let vsix = crate::lsp::vsix::write_vsix(dir)
+        .map_err(|e| format!("could not write the extension into {}: {e}", dir.display()))?;
+    let run = |prog: &str| {
+        std::process::Command::new(prog)
+            .arg("--install-extension")
+            .arg(&vsix)
+            .arg("--force")
+            .stdin(std::process::Stdio::null())
+            .output()
+    };
+    let output = match run(program) {
+        // `code.cmd`-style launchers on Windows (see `spawn`).
+        Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound => {
+            run(&format!("{program}.cmd"))
+        }
+        r => r,
+    }
+    .map_err(|e| format!("could not run {program}: {e}"))?;
+    if output.status.success() {
+        Ok(format!(
+            "Installed the Ember Spark extension ({}) in {program}. Reload its window if it is open.",
+            crate::lsp::vsix::version()
+        ))
+    } else {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let out = String::from_utf8_lossy(&output.stdout);
+        let line = err
+            .lines()
+            .chain(out.lines())
+            .map(str::trim)
+            .rfind(|l| !l.is_empty())
+            .unwrap_or("no message")
+            .chars()
+            .take(300)
+            .collect::<String>();
+        Err(format!(
+            "{program} could not install the extension ({}): {line}. Install {} by hand with Extensions → Install from VSIX…",
+            output.status,
+            vsix.display()
+        ))
+    }
+}
+
+/// An extension install running in the background (started from
+/// Preferences), and the result of the last one.
+#[derive(Debug, Default)]
+pub struct ExtensionInstall {
+    running: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// The last result (`Ok` message or error), shown under the button.
+    pub last: Option<Result<String, String>>,
+}
+
+impl ExtensionInstall {
+    /// Whether an install is running.
+    pub fn running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Starts installing the extension into `program` on a background
+    /// thread (the editor's command line takes seconds); the extension
+    /// file is written into `dir`. Does nothing while one is running.
+    pub fn start(&mut self, program: String, dir: PathBuf) {
+        if self.running.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("install-extension".into())
+            .spawn(move || {
+                let _ = tx.send(install_extension(&program, &dir));
+            });
+        match spawned {
+            Ok(_) => {
+                self.running = Some(rx);
+                self.last = None;
+            }
+            Err(e) => self.last = Some(Err(format!("could not start the install: {e}"))),
+        }
+    }
+
+    /// Collects a finished install; returns its result once.
+    pub fn poll(&mut self) -> Option<Result<String, String>> {
+        let rx = self.running.as_ref()?;
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the install stopped unexpectedly".to_string())
+            }
+        };
+        self.running = None;
+        self.last = Some(result.clone());
+        Some(result)
+    }
+}
+
+/// Where Preferences writes the extension before installing it: the
+/// editor's settings folder, or the temporary folder without one.
+fn extension_dir() -> PathBuf {
+    super::config_dir()
+        .map(|d| d.join("editors"))
+        .unwrap_or_else(|| std::env::temp_dir().join("ember-editors"))
+}
+
+/// The command line of the Spark language server of this editor program
+/// (shown in Preferences for editors set up by hand).
+pub fn server_command_line() -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "ember-editor".into());
+    if exe.contains(' ') {
+        format!("\"{exe}\" lsp")
+    } else {
+        format!("{exe} lsp")
+    }
+}
+
+/// The "Language support" rows of the external editor preferences: an
+/// install button for VS Code-family editors, the setup guide and the
+/// server command for the others.
+fn language_support(u: &mut Ui, ui: &mut UiState) {
+    if let Some(result) = ui.extension_install.poll() {
+        match result {
+            Ok(m) => ui.status(m),
+            Err(e) => ui.error(e),
+        }
+    }
+    let command = ui.prefs.external_editor.command.clone();
+    let program = vscode_program(&command);
+    widgets::row(u, "Language support", |u| {
+        if let Some(program) = &program {
+            let running = ui.extension_install.running();
+            let label = if running {
+                "Installing…"
+            } else {
+                "Install the Spark extension"
+            };
+            if u.add_enabled(!running, egui::Button::new(label))
+                .on_hover_text(format!(
+                    "Installs Ember Spark (errors as you type, completion, go to definition, rename, formatting) into {program}"
+                ))
+                .clicked()
+            {
+                ui.extension_install.start(program.clone(), extension_dir());
+            }
+            if running {
+                u.spinner();
+                u.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+        if u.button("Setup guide")
+            .on_hover_text("How to get Spark errors, completion and navigation in VS Code, Neovim, Helix, JetBrains IDEs, Sublime Text and Emacs")
+            .clicked()
+        {
+            super::doc_viewer::open(ui, "editor-setup.md");
+            // The guide opens in its own window; the modal Preferences
+            // would cover it (closing saves like Done).
+            if ui.dialog == Some(super::state::Dialog::Preferences) {
+                ui.dialog = None;
+                ui.prefs_save_now |= ui.prefs_dirty;
+            }
+        }
+    });
+    match &ui.extension_install.last {
+        Some(Ok(m)) => {
+            u.label(RichText::new(m).small().color(PALETTE.text_dim));
+        }
+        Some(Err(e)) => {
+            u.label(RichText::new(e).small().color(PALETTE.error));
+        }
+        None if program.is_some() => widgets::hint(
+            u,
+            "The extension gives this editor the built-in editor's errors, completion and navigation for Spark.",
+        ),
+        None => {
+            widgets::hint(
+                u,
+                "Editors that speak the Language Server Protocol get Spark errors, completion and navigation from this server:",
+            );
+            let line = server_command_line();
+            u.add(
+                egui::TextEdit::singleline(&mut line.as_str())
+                    .font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY),
+            );
+        }
+    }
 }
 
 /// The name shown for a command: an installed editor's, a preset's, or
@@ -933,5 +1146,146 @@ mod tests {
             !is_err && msg.contains("Opened scripts/a.spk in true"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn the_extension_is_offered_for_vs_code_family_editors_only() {
+        for (command, program) in [
+            ("code --goto {file}:{line}:{col}", Some("code")),
+            ("codium --goto {file}", Some("codium")),
+            (
+                "\"/opt/My Apps/Cursor.exe\" {file}",
+                Some("/opt/My Apps/Cursor.exe"),
+            ),
+            ("code-insiders {file}", Some("code-insiders")),
+            ("C:/VS/Code.cmd --goto {file}", Some("C:/VS/Code.cmd")),
+            ("zed {file}:{line}", None),
+            ("kitty nvim +{line} {file}", None),
+            ("\"unterminated", None),
+            ("", None),
+        ] {
+            assert_eq!(vscode_program(command).as_deref(), program, "{command}");
+        }
+    }
+
+    /// A fake editor command line that logs its arguments into `log` and
+    /// exits with `status` (printing `message` to stderr).
+    #[cfg(unix)]
+    fn fake_code(dir: &Path, log: &Path, status: i32, message: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let file = dir.join("code");
+        std::fs::write(
+            &file,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\necho '{message}' >&2\nexit {status}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        file
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installing_the_extension_writes_the_vsix_and_runs_the_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.txt");
+        let code = fake_code(dir.path(), &log, 0, "");
+        let out = dir.path().join("out");
+        let msg = install_extension(code.to_str().unwrap(), &out).unwrap();
+        assert!(msg.contains("Installed the Ember Spark extension"), "{msg}");
+        let vsix = out.join(crate::lsp::vsix::file_name());
+        assert!(vsix.is_file());
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            ["--install-extension", vsix.to_str().unwrap(), "--force"]
+        );
+
+        // The editor's own error is passed on, with the file to install by hand.
+        let bad = fake_code(dir.path(), &log, 3, "Extension is not compatible");
+        let err = install_extension(bad.to_str().unwrap(), &out).unwrap_err();
+        assert!(err.contains("Extension is not compatible"), "{err}");
+        assert!(err.contains("Install from VSIX"), "{err}");
+        // A missing program is an error, not a panic.
+        let err = install_extension(dir.path().join("nope").to_str().unwrap(), &out).unwrap_err();
+        assert!(err.contains("could not run"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installs_run_in_the_background_and_report_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.txt");
+        let code = fake_code(dir.path(), &log, 0, "");
+        let mut install = ExtensionInstall::default();
+        install.start(code.display().to_string(), dir.path().join("out"));
+        assert!(install.running());
+        // A second start while running is ignored.
+        install.start("not-a-program".into(), dir.path().join("out"));
+        let result = loop {
+            if let Some(r) = install.poll() {
+                break r;
+            }
+            std::thread::yield_now();
+        };
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!install.running());
+        assert_eq!(install.last, Some(result));
+        assert_eq!(install.poll(), None, "reported once");
+    }
+
+    /// Scrolls the Preferences window to its end (the external editor
+    /// section is last).
+    fn scroll_preferences_down(h: &mut crate::gui::harness::Harness) {
+        let over = h
+            .find("Interface")
+            .or_else(|| h.find("Command"))
+            .unwrap()
+            .center();
+        for _ in 0..10 {
+            h.frame(vec![
+                egui::Event::PointerMoved(over),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -400.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        for _ in 0..30 {
+            h.idle();
+        }
+    }
+
+    #[test]
+    fn preferences_point_to_the_extension_or_the_setup_guide() {
+        let mut h = crate::gui::harness::Harness::new();
+        h.ui.prefs.external_editor.command = "code --goto {file}:{line}:{col}".into();
+        h.ui.dialog = Some(crate::gui::state::Dialog::Preferences);
+        h.idle();
+        h.idle();
+        scroll_preferences_down(&mut h);
+        assert!(h.find("Install the Spark extension").is_some());
+        assert!(h.find("Setup guide").is_some());
+
+        // Another editor: the guide and the server's command line.
+        h.ui.prefs.external_editor.command = "kitty nvim +{line} {file}".into();
+        h.idle();
+        scroll_preferences_down(&mut h);
+        assert!(h.find("Install the Spark extension").is_none());
+        assert!(
+            !h.texts_containing(" lsp").is_empty(),
+            "server command shown"
+        );
+        let guide = h.find("Setup guide").unwrap();
+        h.click(guide.center());
+        h.idle();
+        let viewer = h.ui.doc_viewer.as_ref().expect("the setup guide opens");
+        assert_eq!(viewer.page, "editor-setup.md");
+        assert_eq!(h.ui.dialog, None, "Preferences make way for the guide");
     }
 }

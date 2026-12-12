@@ -150,6 +150,7 @@ fn shadow_under(alpha: f32, mode: AlphaMode) -> Option<(f32, f32, f32)> {
             color: Vec3::ONE,
             intensity: 4.0,
             cast_shadows: true,
+            ..Default::default()
         }),
         draws: &draws,
         ..FrameDesc::new(camera, &settings)

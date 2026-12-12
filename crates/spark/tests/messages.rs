@@ -139,6 +139,8 @@ fn int_messages_widen_for_float_handlers() {
         sender: 2,
         target: MessageTarget::Entity(1),
         value: Value::Int(3),
+        site: None,
+        trace: Vec::new(),
     };
     assert_eq!(
         a.deliver_message(&mut vm, &msg, &mut ()).unwrap(),
@@ -192,6 +194,8 @@ fn budgets_apply_inside_handlers() {
         sender: 2,
         target: MessageTarget::Entity(1),
         value: Value::Int(1),
+        site: None,
+        trace: Vec::new(),
     };
     let e = a.deliver_message(&mut vm, &msg, &mut ()).unwrap_err();
     assert!(e.message.contains("instruction budget exceeded"), "{e}");

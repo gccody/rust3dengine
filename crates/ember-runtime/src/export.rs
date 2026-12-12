@@ -5,6 +5,8 @@
 //! ```text
 //! <out>/<game-name>[.exe]   copy of the `ember-player` binary
 //! <out>/<game-name>.pak     every project asset (see `ember_core::pak`)
+//! <out>/<game-name>.png      Linux only: the game's icon (256 px)
+//! <out>/<game-name>.desktop  Linux only: a menu entry starting the game
 //! ```
 //!
 //! and for macOS an application bundle (the layout Finder, Gatekeeper and
@@ -14,7 +16,18 @@
 //! <out>/<game-name>.app/Contents/Info.plist
 //! <out>/<game-name>.app/Contents/MacOS/<game-name>
 //! <out>/<game-name>.app/Contents/Resources/<game-name>.pak
+//! <out>/<game-name>.app/Contents/Resources/<game-name>.icns
 //! ```
+//!
+//! A game is recognised by its icon and publisher before anyone plays it,
+//! so the export carries them the way each system looks for them: the
+//! Windows copy of the player gets the icon and version details (company,
+//! copyright, version) written into its resources
+//! ([`crate::pe_resources`], pure Rust, so a Linux or macOS machine can
+//! brand a Windows game), the macOS app an `.icns` named by its
+//! `Info.plist`, and a Linux game a PNG and `.desktop` entry. The image
+//! comes from `player.icon` in the manifest ([`crate::game_icon`]; Ember's
+//! flame without one); the running game also sets it as its window icon.
 //!
 //! The player looks for `<its own file stem>.pak` next to itself (or in the
 //! app bundle's `Resources/`), so the executable and bundle can be renamed
@@ -47,8 +60,9 @@ use ember_core::scene::SceneFile;
 pub use crate::export_scripts::NativeScripts;
 pub use crate::export_targets::ExportTarget;
 use crate::export_targets::{
-    BinaryFormat, NOT_A_PLAYER, binary_format_of, info_plist, player_details,
+    BinaryFormat, NOT_A_PLAYER, binary_format_of, branded_info_plist, player_details,
 };
+use crate::game_icon::{GameIcon, LINUX_ICON_SIZE, RECOMMENDED_ICON_SIZE};
 
 /// Errors produced while exporting.
 #[derive(Debug, thiserror::Error)]
@@ -160,6 +174,11 @@ pub struct ExportReport {
     /// The library with the scripts' native code shipped with the game, if
     /// any (see [`crate::export_scripts`]).
     pub native_scripts: Option<NativeScripts>,
+    /// The project image the game's icon was made from (`""`: Ember's
+    /// icon). Windows executables carry it with the version details, macOS
+    /// apps as `<name>.icns`, Linux games as `<name>.png` with a
+    /// `<name>.desktop` entry.
+    pub icon: String,
 }
 
 /// Advice for sharing an export, given what could not be done on the
@@ -199,6 +218,29 @@ pub fn shipping_notes(
         ));
     }
     notes
+}
+
+/// What the report says when scripts could not be compiled to native code:
+/// the game still works (interpreter and JIT), and how to get native
+/// scripts next time. macOS games exported from another system say that a
+/// Mac (or osxcross) compiles them, rather than asking for a compiler that
+/// does not exist for Linux or Windows.
+pub fn native_scripts_note(target: ExportTarget, error: &str) -> String {
+    let fix = if target == ExportTarget::MacOs && ExportTarget::host() != Some(ExportTarget::MacOs)
+    {
+        "Native macOS scripts are compiled on a Mac: export there, or install osxcross \
+         (see docs/spark/aot.md)"
+            .to_string()
+    } else {
+        format!(
+            "Install a C compiler for {} (see docs/spark/aot.md) and export again",
+            target.label()
+        )
+    };
+    format!(
+        "scripts were not compiled to native code ({error}); the game works, with its scripts \
+         in the interpreter and JIT, which is slower. {fix}"
+    )
 }
 
 /// Signs a macOS app ad hoc with `codesign` (only on a Mac, where the tool
@@ -256,16 +298,49 @@ pub fn sanitize_file_stem(name: &str) -> String {
     }
 }
 
+/// The shipped data assets (`.data.ron`) that cannot be read, one line each.
+fn data_asset_problems(source: &FsAssetSource) -> Vec<String> {
+    source
+        .list()
+        .into_iter()
+        .filter(|p| ember_core::data_asset::is_data_path(p) && is_packable(p))
+        .filter_map(|p| {
+            let text = match source.read_string(&p) {
+                Ok(t) => t,
+                Err(e) => return Some(format!("{p}: {e}")),
+            };
+            ember_core::data_asset::parse_data_asset(&text)
+                .err()
+                .map(|e| format!("{p}: {e}"))
+        })
+        .collect()
+}
+
 /// Returns `true` for project files that belong in the bundle.
 pub fn is_packable(path: &str) -> bool {
     let first = path.split('/').next().unwrap_or("");
     // Build output and authoring tools never ship with the game.
     let excluded_dirs = ["target", "dist", "export", "build", "tools"];
-    if excluded_dirs.contains(&first) || path.split('/').any(|seg| seg.starts_with('.')) {
+    if excluded_dirs.contains(&first)
+        || is_editor_only(path)
+        || path.split('/').any(|seg| seg.starts_with('.'))
+    {
         return false;
     }
     let excluded_ext = [".pak", ".tmp", ".py", ".sh", ".ps1", ".bat"];
     !(excluded_ext.iter().any(|e| path.ends_with(e)) || path.ends_with('~'))
+}
+
+/// Folders of editor extensions (`editor/` and `addons/`): plugins and tool
+/// scripts that run in the editor against its own API. They are never
+/// packed into exported games, and the game's script checks skip them.
+pub const EDITOR_ONLY_DIRS: [&str; 2] = ["editor", "addons"];
+
+/// Is `path` (a normalized project path) inside an editor-only folder
+/// ([`EDITOR_ONLY_DIRS`])?
+pub fn is_editor_only(path: &str) -> bool {
+    path.split_once('/')
+        .is_some_and(|(first, _)| EDITOR_ONLY_DIRS.contains(&first))
 }
 
 /// Validates the project, packs its assets and copies the player.
@@ -291,12 +366,28 @@ pub fn export_game(
         message: e.to_string(),
     })?;
     let mut problems = validate(&source);
+    // A missing or broken icon or splash image would only show on the players'
+    // machines (a generic icon, no splash).
+    let icon = match GameIcon::load(&source, &manifest.player.icon) {
+        Ok(icon) => Some(icon),
+        Err(e) => {
+            problems.push(format!("{e} (File → Project Settings → Icon)"));
+            None
+        }
+    };
+    if let Err(e) = crate::splash::Splash::load(&source, &manifest.player.splash) {
+        problems.push(format!(
+            "the splash image cannot be shown: {e} (File → Project Settings → Splash)"
+        ));
+    }
     // A malformed action map would stop the shipped game at startup.
     if let Err(e) =
         crate::simulation::load_input_actions(&source, &manifest.simulation.input_actions)
     {
         problems.push(e);
     }
+    // A broken data asset would stop the script that loads it.
+    problems.extend(data_asset_problems(&source));
     if !problems.is_empty() {
         return Err(ExportError::Validation(problems));
     }
@@ -318,6 +409,11 @@ pub fn export_game(
             found,
         });
     }
+    // A Steam game ships the Steam variant of the player and Valve's
+    // library (see `crate::export_steam`).
+    let steam = crate::export_steam::plan(&manifest.steam, &options.player_binary, target)
+        .map_err(|e| io_err(&options.player_binary, e))?;
+    let player_binary = steam.player.clone();
     // Freeze the save identifier before packing, so the bundle carries it.
     let identifier_assigned = if manifest.identifier.trim().is_empty() {
         let identity = manifest.data_identity();
@@ -359,10 +455,7 @@ pub fn export_game(
     let bundle = data_dir.join(format!("{stem}.pak"));
     let executable = exe_dir.join(format!("{stem}{}", target.exe_suffix()));
     // Copying a file onto itself would truncate it.
-    let same_file = match (
-        options.player_binary.canonicalize(),
-        executable.canonicalize(),
-    ) {
+    let same_file = match (player_binary.canonicalize(), executable.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     };
@@ -374,24 +467,44 @@ pub fn export_game(
         });
     }
     pak.write_to_file(&bundle).map_err(|e| io_err(&bundle, e))?;
-    std::fs::copy(&options.player_binary, &executable).map_err(|e| io_err(&executable, e))?;
-    if target != ExportTarget::Windows {
+    let icon = icon.unwrap_or(GameIcon::Ember);
+    if target == ExportTarget::Windows {
+        // The copy carries the game's icon and version details.
+        let player = std::fs::read(&player_binary).map_err(|e| io_err(&player_binary, e))?;
+        let info = crate::pe_resources::VersionInfo {
+            product_name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            company: manifest.player.company.clone(),
+            copyright: manifest.player.copyright.clone(),
+            file_name: format!("{stem}.exe"),
+        };
+        let branded = crate::pe_resources::brand_executable(&player, &icon.windows_images(), &info)
+            .map_err(|e| io_err(&player_binary, e))?;
+        ember_core::fsutil::atomic_write(&executable, &branded)
+            .map_err(|e| io_err(&executable, e))?;
+    } else {
+        std::fs::copy(&player_binary, &executable).map_err(|e| io_err(&executable, e))?;
         make_executable(&executable)?;
     }
+    if target == ExportTarget::Linux {
+        // The icon and a menu entry that starts the game next to it.
+        let png = exe_dir.join(format!("{stem}.png"));
+        ember_core::fsutil::atomic_write(&png, &icon.png(LINUX_ICON_SIZE))
+            .map_err(|e| io_err(&png, e))?;
+        let desktop = exe_dir.join(format!("{stem}.desktop"));
+        let entry = crate::game_icon::desktop_entry(&manifest.name, &stem, "");
+        ember_core::fsutil::atomic_write(&desktop, entry.as_bytes())
+            .map_err(|e| io_err(&desktop, e))?;
+        make_executable(&desktop)?;
+    }
+    // Before signing: Valve's library is part of the signed app.
+    crate::export_steam::install(&steam, &exe_dir, target).map_err(|e| io_err(&exe_dir, e))?;
     // Before signing: the library is part of the signed app.
     let library = crate::export_scripts::library_path(&exe_dir, &stem, target);
     let (native_scripts, script_note) = if options.native_scripts {
-        match crate::export_scripts::build(&source, &options.player_binary, &library) {
+        match crate::export_scripts::build(&source, &player_binary, &library) {
             Ok(n) => (n, None),
-            Err(e) => (
-                None,
-                Some(format!(
-                    "scripts were not compiled to native code ({e}); they run in the interpreter \
-                     and JIT, which is slower. Install a C compiler for {} (see docs/spark/aot.md) \
-                     and export again",
-                    target.label()
-                )),
-            ),
+            Err(e) => (None, Some(native_scripts_note(target, &e.to_string()))),
         }
     } else {
         if library.exists() {
@@ -401,12 +514,18 @@ pub fn export_game(
     };
     let mut signed = false;
     if target == ExportTarget::MacOs {
+        let icns_name = format!("{stem}.icns");
+        let icns = data_dir.join(&icns_name);
+        ember_core::fsutil::atomic_write(&icns, &crate::game_icon::icns_bytes(&icon))
+            .map_err(|e| io_err(&icns, e))?;
         let plist = package.join("Contents").join("Info.plist");
-        let text = info_plist(
+        let text = branded_info_plist(
             &manifest.name,
             &stem,
             &manifest.version,
             &manifest.identifier,
+            &manifest.player.copyright,
+            Some(&icns_name),
         );
         ember_core::fsutil::atomic_write(&plist, text.as_bytes()).map_err(|e| io_err(&plist, e))?;
         signed = sign_app(&package);
@@ -429,7 +548,16 @@ pub fn export_game(
         manifest.player.escape_menu,
     )
     .note;
-    let mut notes = player_details(&options.player_binary).warnings;
+    let mut notes = player_details(&player_binary).warnings;
+    if let Some(size) = icon.source_size()
+        && size < RECOMMENDED_ICON_SIZE
+    {
+        notes.push(format!(
+            "The icon {} is only {size}×{size} pixels, so it looks blurry in large views (Explorer, the Dock, store pages). Use a square PNG of {RECOMMENDED_ICON_SIZE}×{RECOMMENDED_ICON_SIZE} or larger.",
+            manifest.player.icon
+        ));
+    }
+    notes.extend(steam.notes);
     notes.extend(bake_notes);
     notes.extend(texture_notes);
     notes.extend(script_note);
@@ -455,6 +583,7 @@ pub fn export_game(
         identifier_assigned,
         escape,
         native_scripts,
+        icon: manifest.player.icon.trim().to_string(),
     })
 }
 
@@ -668,10 +797,15 @@ mod tests {
     #[test]
     fn packable_filter() {
         assert!(is_packable("scripts/a.spk"));
+        assert!(!is_packable("editor/ring_tool.spk"));
+        assert!(!is_packable("addons/door_tools/door_tools.spk"));
+        assert!(is_packable("scripts/editor/x.spk"));
+        assert!(is_editor_only("addons/a/b.spk") && !is_editor_only("editor.spk"));
         assert!(is_packable("ember.project.ron"));
-        // Baked lighting ships with the game: probes and their surface captures.
+        // Baked lighting ships with the game: probes, their surface captures, lightmaps.
         assert!(is_packable("scenes/level.7.irradiance"));
         assert!(is_packable("scenes/level.7.surfaces"));
+        assert!(is_packable("scenes/level.lightmap"));
         assert!(!is_packable("target/debug/x"));
         assert!(!is_packable(".git/HEAD"));
         assert!(!is_packable("assets/.cache/x"));
@@ -730,6 +864,47 @@ mod tests {
         assert_eq!(
             bundle_for_executable(&report.executable),
             Some(report.bundle.clone())
+        );
+    }
+
+    /// A game with a Steam App ID ships the Steam player next to the plain
+    /// one and Valve's library inside the app (macOS: `Contents/MacOS`).
+    #[test]
+    fn steam_games_ship_the_steam_player_and_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        create_project(&proj, "Steam Game").unwrap();
+        let mut m = ProjectManifest::load(&proj).unwrap();
+        m.steam.app_id = 480;
+        m.save(&proj).unwrap();
+        let players = tmp.path().join("players/macos");
+        let plain = players.join("ember-player");
+        std::fs::create_dir_all(players.join("steam")).unwrap();
+        let mut steam = fake_binary(BinaryFormat::MachO);
+        steam.extend_from_slice(
+            format!(
+                "{}version=1;profile=dist;target=aarch64-apple-darwin;opt=3;debuginfo=false;assertions=false;source=0011223344556677;steam=true}}",
+                crate::build_info::MARKER_PREFIX
+            )
+            .as_bytes(),
+        );
+        std::fs::write(&plain, fake_binary(BinaryFormat::MachO)).unwrap();
+        std::fs::write(players.join("steam/ember-player"), &steam).unwrap();
+        std::fs::write(players.join("steam/libsteam_api.dylib"), b"dylib").unwrap();
+        let out = tmp.path().join("out");
+        let mut opts = options(proj, out.clone(), plain);
+        opts.target = ExportTarget::MacOs;
+        let report = export_game(&opts, |_| Vec::new()).unwrap();
+        let macos = out.join("steam-game.app/Contents/MacOS");
+        assert_eq!(std::fs::read(macos.join("steam-game")).unwrap(), steam);
+        assert_eq!(
+            std::fs::read(macos.join("libsteam_api.dylib")).unwrap(),
+            b"dylib"
+        );
+        assert!(
+            report.notes.iter().any(|n| n.contains("App ID 480")),
+            "{:?}",
+            report.notes
         );
     }
 
@@ -1075,6 +1250,52 @@ mod tests {
     }
 
     #[test]
+    fn export_fails_on_broken_data_assets_and_ships_good_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        create_project(&proj, "G").unwrap();
+        std::fs::create_dir_all(proj.join("items")).unwrap();
+        std::fs::write(
+            proj.join("items/sword.data.ron"),
+            "(script: \"scripts/items.spk\", schema: \"Item\", values: {\"damage\": 3})",
+        )
+        .unwrap();
+        assert!(is_packable("items/sword.data.ron"));
+        std::fs::write(proj.join("items/bad.data.ron"), "(script: ").unwrap();
+        let err = export_game(
+            &options(
+                proj.clone(),
+                tmp.path().join("out"),
+                fake_player(tmp.path()),
+            ),
+            |_| Vec::new(),
+        )
+        .unwrap_err();
+        match err {
+            ExportError::Validation(v) => {
+                assert_eq!(v.len(), 1, "{v:?}");
+                assert!(
+                    v[0].starts_with("items/bad.data.ron: not a data asset"),
+                    "{v:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        std::fs::remove_file(proj.join("items/bad.data.ron")).unwrap();
+        let report = export_game(
+            &options(proj, tmp.path().join("out"), fake_player(tmp.path())),
+            |_| Vec::new(),
+        )
+        .unwrap();
+        let pak = PakAssetSource::open(&report.bundle).unwrap();
+        assert!(
+            pak.read_string("items/sword.data.ron")
+                .unwrap()
+                .contains("damage")
+        );
+    }
+
+    #[test]
     fn export_fails_without_player_or_project() {
         let tmp = tempfile::tempdir().unwrap();
         let err = export_game(
@@ -1117,6 +1338,125 @@ mod tests {
         let err = export_game(&options(proj, out, player.clone()), |_| Vec::new()).unwrap_err();
         assert!(matches!(err, ExportError::Io { .. }));
         assert_eq!(std::fs::read(&player).unwrap(), elf, "player untouched");
+    }
+
+    #[test]
+    fn exports_carry_the_games_icon_and_publisher() {
+        use crate::pe_resources::{
+            RT_GROUP_ICON, RT_ICON, RT_VERSION, ResName, read_resources, read_version_strings,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let mut m = create_project(&proj, "Slime Quest").unwrap();
+        m.version = "1.4.2".into();
+        // A small red icon: exported, with a note that it is small.
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([200, 30, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(proj.join("assets/icon.png"), &png).unwrap();
+        m.player.icon = "assets/icon.png".into();
+        m.player.company = "Slime Studio".into();
+        m.player.copyright = "© 2026 Slime Studio".into();
+        m.save(&proj).unwrap();
+
+        // Windows: the executable's resources hold every icon size and the
+        // version details Explorer shows.
+        let out = tmp.path().join("win");
+        let report = export_game(
+            &ExportOptions {
+                target: ExportTarget::Windows,
+                ..options(
+                    proj.clone(),
+                    out.clone(),
+                    fake_player_for(tmp.path(), ExportTarget::Windows),
+                )
+            },
+            |_| Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(report.icon, "assets/icon.png");
+        assert!(
+            report.notes.iter().any(|n| n.contains("64×64")),
+            "{:?}",
+            report.notes
+        );
+        let exe = std::fs::read(&report.executable).unwrap();
+        assert_eq!(
+            binary_format_of(&report.executable).unwrap(),
+            Some(BinaryFormat::Pe)
+        );
+        let res = read_resources(&exe).unwrap();
+        let icons = res
+            .iter()
+            .filter(|r| r.kind == ResName::Id(RT_ICON))
+            .count();
+        assert_eq!(icons, crate::game_icon::WINDOWS_ICON_SIZES.len());
+        assert!(res.iter().any(|r| r.kind == ResName::Id(RT_GROUP_ICON)));
+        let version = res
+            .iter()
+            .find(|r| r.kind == ResName::Id(RT_VERSION))
+            .unwrap();
+        let (strings, numbers) = read_version_strings(&version.data).unwrap();
+        assert_eq!(numbers, [1, 4, 2, 0]);
+        assert_eq!(strings["ProductName"], "Slime Quest");
+        assert_eq!(strings["CompanyName"], "Slime Studio");
+        assert_eq!(strings["LegalCopyright"], "© 2026 Slime Studio");
+        assert_eq!(strings["OriginalFilename"], "slime-quest.exe");
+        assert_eq!(strings["ProductVersion"], "1.4.2");
+
+        // Linux: a PNG and a menu entry beside the game.
+        let out = tmp.path().join("linux");
+        let report = export_game(
+            &options(proj.clone(), out.clone(), fake_player(tmp.path())),
+            |_| Vec::new(),
+        )
+        .unwrap();
+        let dir = report.executable.parent().unwrap();
+        let icon = image::load_from_memory(&std::fs::read(dir.join("slime-quest.png")).unwrap())
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(icon.dimensions(), (256, 256));
+        assert_eq!(icon.get_pixel(128, 128).0, [200, 30, 30, 255]);
+        let entry = std::fs::read_to_string(dir.join("slime-quest.desktop")).unwrap();
+        assert!(entry.contains("Name=Slime Quest"), "{entry}");
+        assert!(entry.contains("slime-quest"), "{entry}");
+
+        // macOS: an .icns in Resources, named by the Info.plist with the
+        // copyright.
+        let out = tmp.path().join("mac");
+        let report = export_game(
+            &ExportOptions {
+                target: ExportTarget::MacOs,
+                ..options(
+                    proj.clone(),
+                    out.clone(),
+                    fake_player_for(tmp.path(), ExportTarget::MacOs),
+                )
+            },
+            |_| Vec::new(),
+        )
+        .unwrap();
+        let app = &report.package;
+        let icns = std::fs::read(app.join("Contents/Resources/slime-quest.icns")).unwrap();
+        assert_eq!(&icns[..4], b"icns");
+        let plist = std::fs::read_to_string(app.join("Contents/Info.plist")).unwrap();
+        assert!(
+            plist.contains("<string>slime-quest.icns</string>"),
+            "{plist}"
+        );
+        assert!(plist.contains("© 2026 Slime Studio"), "{plist}");
+
+        // A missing icon stops the export with directions.
+        m.player.icon = "assets/nope.png".into();
+        m.save(&proj).unwrap();
+        let err = export_game(
+            &options(proj, tmp.path().join("bad"), fake_player(tmp.path())),
+            |_| Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Project Settings"), "{err}");
     }
 
     #[test]
@@ -1199,6 +1539,20 @@ mod tests {
             assert_eq!(mode & 0o111, 0o111, "the macOS player is executable");
         }
         assert!(PakAssetSource::open(&report.bundle).is_ok());
+    }
+
+    #[test]
+    fn native_script_notes_say_the_game_still_works_and_what_to_do() {
+        let mac = native_scripts_note(ExportTarget::MacOs, "no C compiler");
+        assert!(
+            mac.contains("the game works") && mac.contains("no C compiler"),
+            "{mac}"
+        );
+        if ExportTarget::host() != Some(ExportTarget::MacOs) {
+            assert!(mac.contains("compiled on a Mac"), "{mac}");
+        }
+        let win = native_scripts_note(ExportTarget::Windows, "x");
+        assert!(win.contains("Install a C compiler for Windows"), "{win}");
     }
 
     #[test]

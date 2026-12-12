@@ -12,9 +12,9 @@ use ember_core::glam::{Quat, Vec2, Vec3, Vec4};
 use ember_core::input::{Key, MouseButton};
 use ember_core::lighting::AreaLight;
 use ember_core::{
-    AlphaMode, BodyType, Collider, ColliderShape, ComponentKind, DirectionalLight, EntityId,
-    FieldValue, MeshRenderer, MeshSource, Name, PointLight, Primitive, RigidBody, Script,
-    SpotLight, Tags, Transform, Velocity,
+    AlphaMode, BodyType, CharacterController, Collider, ColliderShape, ComponentKind,
+    DirectionalLight, EntityId, FieldValue, MeshRenderer, MeshSource, Name, PointLight, Primitive,
+    RigidBody, Script, SpotLight, Tags, Transform, Velocity,
 };
 use spark::{HostRegistry, StandardHooks, Type, Value};
 
@@ -117,13 +117,18 @@ fn current_camera(state: &mut GameState) -> ember_renderer::CameraDesc {
     live_game_camera(&state.world)
 }
 
+/// The error of an engine call on the null entity: what usually left it
+/// unset (when an earlier `on_start` failed, the runtime adds which
+/// variable it never set).
+pub(crate) const UNSET_ENTITY_ERROR: &str = "the entity is not set (a variable that was never assigned, an `export var` with no entity assigned in the inspector, or a `world.find` that found nothing)";
+
 pub(crate) fn alive(state: &GameState, id: EntityId) -> Result<(), String> {
     if state.world.contains(id) {
         Ok(())
     } else if id.is_valid() {
         Err(format!("entity {id} does not exist (it was destroyed)"))
     } else {
-        Err("invalid entity (did `world.find` fail?)".to_string())
+        Err(UNSET_ENTITY_ERROR.to_string())
     }
 }
 
@@ -150,27 +155,45 @@ fn edit_transform(state: &mut GameState, id: EntityId, f: impl FnOnce(&mut Trans
     unit()
 }
 
+/// The renderer a look property reads: the entity's own, or the first of its
+/// parts' (a blockout piece's "Deck", a coin's "Disc"; see
+/// [`ember_core::parts`]).
 fn mesh_renderer(state: &GameState, id: EntityId) -> Result<MeshRenderer, String> {
     alive(state, id)?;
-    state
-        .world
-        .get::<MeshRenderer>(id)
-        .map(|m| (*m).clone())
-        .ok_or_else(|| format!("entity {id} has no mesh_renderer"))
+    let parts = ember_core::parts::mesh_parts(&state.world, id);
+    parts
+        .first()
+        .and_then(|&p| state.world.get::<MeshRenderer>(p).map(|m| (*m).clone()))
+        .ok_or_else(|| no_mesh_renderer(state, id))
 }
 
-fn edit_mesh(state: &mut GameState, id: EntityId, f: impl FnOnce(&mut MeshRenderer)) -> R {
+/// The error of a look property on an entity that draws nothing, naming it.
+pub(crate) fn no_mesh_renderer(state: &GameState, id: EntityId) -> String {
+    format!(
+        "entity {id} (\"{}\") has no mesh_renderer, and none of its parts draws a mesh",
+        state.world.name(id)
+    )
+}
+
+/// Applies `f` to the renderer of the entity, or of every one of its parts
+/// when it is built of parts (see [`mesh_renderer`]).
+fn edit_mesh(state: &mut GameState, id: EntityId, f: impl Fn(&mut MeshRenderer)) -> R {
     alive(state, id)?;
-    // In place, without cloning the material (which owns texture paths).
-    let mut m = state
-        .world
-        .get_mut::<MeshRenderer>(id)
-        .ok_or_else(|| format!("entity {id} has no mesh_renderer"))?;
-    f(&mut m);
+    let parts = ember_core::parts::mesh_parts(&state.world, id);
+    if parts.is_empty() {
+        return Err(no_mesh_renderer(state, id));
+    }
+    for p in parts {
+        // In place, without cloning the material (which owns texture paths).
+        if let Some(mut m) = state.world.get_mut::<MeshRenderer>(p) {
+            f(&mut m);
+        }
+    }
     unit()
 }
 
-/// Parses a primitive name (`cube`, `sphere`, `plane`, `cylinder`, `capsule`, `cone`).
+/// Parses a primitive name (`cube`, `sphere`, `plane`, `cylinder`, `capsule`, `cone`,
+/// `wedge`).
 pub fn parse_primitive(name: &str) -> Result<Primitive, String> {
     Ok(match name.to_ascii_lowercase().as_str() {
         "cube" | "box" => Primitive::Cube,
@@ -179,9 +202,10 @@ pub fn parse_primitive(name: &str) -> Result<Primitive, String> {
         "cylinder" => Primitive::Cylinder,
         "capsule" => Primitive::Capsule,
         "cone" => Primitive::Cone,
+        "wedge" | "ramp" => Primitive::Wedge,
         other => {
             return Err(format!(
-                "unknown primitive `{other}` (expected cube, sphere, plane, cylinder, capsule or cone)"
+                "unknown primitive `{other}` (expected cube, sphere, plane, cylinder, capsule, cone or wedge)"
             ));
         }
     })
@@ -224,7 +248,8 @@ fn field_to_value(f: &FieldValue) -> Value {
 }
 
 /// Converts a script value to a storable field value (arrays and unit are
-/// not storable).
+/// not storable; payload-free enum values are stored as their variant's
+/// name, which [`spark::Value::coerce_export`] reads back).
 pub fn value_to_field(v: &Value) -> Option<FieldValue> {
     Some(match v {
         Value::Bool(b) => FieldValue::Bool(*b),
@@ -235,7 +260,9 @@ pub fn value_to_field(v: &Value) -> Option<FieldValue> {
         Value::Vec3(v) => FieldValue::Vec3(*v),
         Value::Quat(q) => FieldValue::Quat(q.get()),
         Value::Entity(e) => FieldValue::Entity(EntityId(*e)),
-        Value::Unit | Value::Array(_) | Value::Map(_) | Value::Struct(_) | Value::Enum(_) => {
+        // Payload-free enum exports are stored by variant name.
+        Value::Enum(_) => FieldValue::Str(v.export_variant_name()?.to_string()),
+        Value::Unit | Value::Array(_) | Value::Map(_) | Value::Struct(_) => {
             return None;
         }
     })
@@ -248,25 +275,57 @@ pub fn field_value(f: &FieldValue) -> Value {
 
 fn get_field(state: &GameState, id: EntityId, name: &str, ty: &Type) -> R {
     alive(state, id)?;
-    let value = if let Some(slot) = state.instances.get(&id) {
-        match &slot.instance {
-            Some(inst) => inst.get_export(name).cloned(),
-            None => {
-                return Err(format!(
-                    "cannot read field `{name}` of the script that is currently running; use the variable directly"
-                ));
+    let value = if let Some(slots) = state.instances.get(&id) {
+        // The first of the entity's scripts that exports `name`.
+        let mut running = false;
+        let mut found = None;
+        for slot in slots {
+            match &slot.instance {
+                Some(inst) => {
+                    if let Some(v) = inst.get_export(name) {
+                        found = Some(v.clone());
+                        break;
+                    }
+                }
+                None => running |= !slot.failed,
             }
         }
+        if found.is_none() && running {
+            return Err(format!(
+                "cannot read field `{name}` of the script that is currently running; use the variable directly"
+            ));
+        }
+        found
     } else {
-        state
-            .world
-            .get::<Script>(id)
-            .and_then(|s| s.fields.get(name).map(field_to_value))
+        state.world.get::<Script>(id).and_then(|s| {
+            s.slots()
+                .find_map(|x| x.fields.get(name).map(field_to_value))
+        })
     };
     let value = value.ok_or_else(|| format!("entity {id} has no script field `{name}`"))?;
     value
         .coerce_to(ty)
         .ok_or_else(|| format!("script field `{name}` is not of type {ty}"))
+}
+
+/// Does one of the entity's scripts export a field `name`? (Its scripts'
+/// field overrides when they do not run yet.)
+fn has_field(state: &GameState, id: EntityId, name: &str) -> bool {
+    if !state.is_alive(id) {
+        return false;
+    }
+    let running = state.instances.get(&id).is_some_and(|slots| {
+        slots.iter().any(|slot| {
+            slot.instance
+                .as_ref()
+                .is_some_and(|inst| inst.module().exports().iter().any(|e| e.name == name))
+        })
+    });
+    running
+        || state
+            .world
+            .get::<Script>(id)
+            .is_some_and(|s| s.slots().any(|x| x.fields.contains_key(name)))
 }
 
 fn set_field(state: &mut GameState, id: EntityId, name: &str, value: Value) -> R {
@@ -281,7 +340,13 @@ fn set_field(state: &mut GameState, id: EntityId, name: &str, value: Value) -> R
             .get::<Script>(id)
             .map(|s| (*s).clone())
             .ok_or_else(|| format!("entity {id} has no script"))?;
-        script.fields.insert(name.to_string(), field);
+        let index = script
+            .slots()
+            .position(|x| x.fields.contains_key(name))
+            .unwrap_or(0);
+        if let Some(slot) = script.slot_mut(index) {
+            slot.fields.insert(name.to_string(), field);
+        }
         state.world.insert(id, script).map_err(|e| e.to_string())?;
     }
     unit()
@@ -327,6 +392,41 @@ macro_rules! reg {
     };
 }
 
+/// The asset types scripts can declare exported paths with
+/// (`export var enemy: prefab = "prefabs/grunt.prefab.ron"`) and the file
+/// extensions each accepts. In scripts they are `str`; the editor shows
+/// such a field as a file picker limited to these files, with drag and
+/// drop from Assets and a warning when the file is gone.
+pub const ASSET_TYPES: &[(&str, &[&str])] = &[
+    ("prefab", &[".prefab.ron"]),
+    ("scene", &[".scene.ron"]),
+    ("material", &[ember_core::lookdev::MATERIAL_EXTENSION]),
+    ("sound", &[".wav", ".ogg", ".mp3", ".flac"]),
+    ("texture", &[".png", ".jpg", ".jpeg"]),
+    ("model", &[".glb", ".gltf"]),
+    ("data", &[ember_core::data_asset::DATA_EXTENSION]),
+];
+
+/// The file extensions of asset type `name` (see [`ASSET_TYPES`]).
+#[must_use]
+pub fn asset_type_extensions(name: &str) -> Option<&'static [&'static str]> {
+    ASSET_TYPES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, exts)| *exts)
+}
+
+/// The value types scripts can declare exports with (see
+/// [`spark::HostRegistry::value_type`]): `color` is a `vec3` of red, green
+/// and blue (0 to 1) that the editor edits with a colour picker.
+pub const VALUE_TYPES: &[(&str, Type)] = &[("color", Type::Vec3)];
+
+/// Is `name` one of the [`VALUE_TYPES`]?
+#[must_use]
+pub fn is_value_type(name: &str) -> bool {
+    VALUE_TYPES.iter().any(|(n, _)| *n == name)
+}
+
 /// Builds the registry with the full engine API and the standard hooks.
 ///
 /// # Errors
@@ -335,6 +435,12 @@ macro_rules! reg {
 pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), String> {
     let mut r: HostRegistry<GameState> = HostRegistry::new();
     let hooks = reg!(r.register_standard_hooks());
+    for (name, exts) in ASSET_TYPES {
+        reg!(r.asset_type(name, exts));
+    }
+    for (name, base) in VALUE_TYPES {
+        reg!(r.value_type(name, base.clone()));
+    }
     register_entity(&mut r)?;
     register_world(&mut r)?;
     register_input(&mut r)?;
@@ -353,6 +459,9 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::bindings_rebind::register(&mut r)?;
     crate::bindings_players::register(&mut r)?;
     crate::bindings_save::register(&mut r)?;
+    crate::bindings_data::register(&mut r)?;
+    crate::bindings_steam::register(&mut r)?;
+    crate::bindings_net::register(&mut r)?;
     crate::bindings_platform::register(&mut r)?;
     crate::bindings_physics::register(&mut r)?;
     crate::bindings_character::register(&mut r)?;
@@ -361,12 +470,16 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::bindings_lookdev::register(&mut r)?;
     crate::bindings_audio::register(&mut r)?;
     crate::bindings_nav::register(&mut r)?;
+    crate::bindings_paths::register(&mut r)?;
+    crate::bindings_sequence::register(&mut r)?;
     crate::bindings_particles::register(&mut r)?;
     crate::bindings_shaders::register(&mut r)?;
     crate::bindings_lighting::register(&mut r)?;
     crate::messages::register(&mut r)?;
+    crate::signals::register(&mut r);
     crate::bindings_ui::register(&mut r)?;
     crate::bindings_scene::register(&mut r)?;
+    crate::bindings_names::register(&mut r)?;
     Ok((r, hooks))
 }
 
@@ -596,6 +709,11 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
             alive(s, id)?;
+            // A walking character's velocity is its motor's (`character_velocity`):
+            // its kinematic body reports none.
+            if let Some(up) = s.world.get::<CharacterController>(id).map(|c| c.up) {
+                return Ok(Value::Vec3(s.physics.character_velocity(id, up)));
+            }
             let v = s
                 .physics
                 .linear_velocity(id)
@@ -607,6 +725,14 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let id = entity(a, 0)?;
             alive(s, id)?;
             let v = finite3(vec3(a, 1)?, "velocity")?;
+            // On a character controller, setting the body's velocity would do nothing
+            // (the motor moves it): `velocity` means the character's velocity, so a jump
+            // pad written `other.velocity = vec3(0, 14, 0)` launches it, as in Roblox
+            // and Unity.
+            if let Some(up) = s.world.get::<CharacterController>(id).map(|c| c.up) {
+                crate::bindings_character::set_character_velocity(s, id, up, v)?;
+                return unit();
+            }
             s.physics.set_velocity(&mut s.world, id, Some(v), None);
             unit()
         }
@@ -1103,14 +1229,7 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let id = entity(a, 0)?;
             alive(s, id)?;
             let flag = boolean(a, 1)?;
-            let mut c = s
-                .world
-                .get::<Collider>(id)
-                .map(|c| *c)
-                .ok_or_else(|| format!("entity {id} has no collider"))?;
-            c.is_sensor = flag;
-            s.world.insert(id, c).map_err(|e| e.to_string())?;
-            unit()
+            crate::bindings_physics::edit_collider(s, id, |c| c.is_sensor = flag)
         }
     ));
     reg!(r.method(
@@ -1125,14 +1244,29 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             if !s.assets.exists(path) {
                 return Err(format!("script `{path}` does not exist"));
             }
-            s.world
-                .insert(id, Script::new(path))
-                .map_err(|e| e.to_string())?;
+            // Like Unity's AddComponent: the script joins the entity's list.
+            let script = match s.world.get::<Script>(id).map(|x| (*x).clone()) {
+                Some(mut list) => {
+                    list.push(ember_core::ScriptEntry::new(path));
+                    list
+                }
+                None => Script::new(path),
+            };
+            s.world.insert(id, script).map_err(|e| e.to_string())?;
             unit()
         }
     ));
 
     // Script fields of (other) entities
+    reg!(r.method(
+        e.clone(),
+        "has_field",
+        &[Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            Ok(Value::Bool(has_field(s, entity(a, 0)?, string(a, 1)?)))
+        }
+    ));
     let field_types = [
         ("float", Type::Float),
         ("int", Type::Int),
@@ -1826,6 +1960,13 @@ fn register_misc(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         }
     ));
     reg!(r.function(
+        "game",
+        "play_from_here",
+        &[],
+        Type::Bool,
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Bool(s.play_from.is_some())) }
+    ));
+    reg!(r.function(
         "debug",
         "line",
         &[Type::Vec3, Type::Vec3, Type::Vec3],
@@ -1927,6 +2068,16 @@ fn register_ui(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let alpha = finite_f32(float(a, 4)?, "alpha")?.clamp(0.0, 1.0);
             ui_text_with_alpha(s, a, TextAlign::Left, alpha)
+        }
+    ));
+    reg!(r.function(
+        "ui",
+        "text_centered_alpha",
+        &[Type::Str, Type::Vec2, Type::Float, Type::Vec3, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let alpha = finite_f32(float(a, 4)?, "alpha")?.clamp(0.0, 1.0);
+            ui_text_with_alpha(s, a, TextAlign::Center, alpha)
         }
     ));
     reg!(r.function(

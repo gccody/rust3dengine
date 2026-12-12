@@ -90,7 +90,7 @@ fn on_fixed_update(dt: float) {
                 e.velocity = vec3(v.x, 3.0, v.z)
             }
         }
-        for k in 0..3 {
+        for _k in 0..3 {
             let s = world.instantiate("prefabs/ember.prefab.ron", vec3(p.x, -0.8, p.z))
             s.set_vec3("velocity", vec3(math.random_range(-1.5, 1.5), math.random_range(3.0, 6.0), math.random_range(-1.5, 1.5)))
             s.set_float("gravity", 9.0)

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use ember_runtime::audio::Audio;
 use ember_runtime::core::assets::{AssetSource, FsAssetSource};
 use ember_runtime::core::project::ProjectManifest;
-use ember_runtime::spark::Value;
+use ember_runtime::spark::{Value, render_all};
 use ember_runtime::{LogLevel, ScriptRuntime, Simulation};
 
 fn sandbox_dir() -> PathBuf {
@@ -159,9 +159,47 @@ fn sandbox_plays_without_test_output() {
     );
 }
 
+/// The mixer demo's readout is a debug overlay: hidden while playing until
+/// H shows it, and H hides it again.
+#[test]
+fn the_mixer_readout_starts_hidden_and_h_toggles_it() {
+    use ember_runtime::core::input::Key;
+    use ember_runtime::hud::UiCommand;
+    let dir = sandbox_dir();
+    let manifest = ProjectManifest::load(&dir).unwrap();
+    let assets: Arc<dyn AssetSource> = Arc::new(FsAssetSource::new(&dir));
+    let mut sim = Simulation::from_scene_path(
+        &manifest.startup_scene,
+        assets,
+        Audio::silent(),
+        &manifest.simulation,
+    )
+    .unwrap();
+    sim.configure_audio(&manifest.audio);
+    sim.start();
+    let readout = |sim: &Simulation| {
+        sim.hud_commands()
+            .iter()
+            .any(|c| matches!(c, UiCommand::Text { text, .. } if text.starts_with("Mixer")))
+    };
+    sim.step_frames(20, 1.0 / 60.0);
+    assert!(!readout(&sim), "the readout is off by default");
+    let press = |sim: &mut Simulation| {
+        sim.state.input.press_key(Key::H);
+        sim.step_frames(1, 1.0 / 60.0);
+        sim.state.input.release_key(Key::H);
+        sim.step_frames(1, 1.0 / 60.0);
+    };
+    press(&mut sim);
+    assert!(readout(&sim), "H shows the readout");
+    press(&mut sim);
+    assert!(!readout(&sim), "H hides it again");
+}
+
 /// Type-checks every ```spark block of a Markdown file against the engine's
-/// API and returns how many there were. Blocks without a function are API
-/// listings and are wrapped in an `on_update` hook.
+/// API and returns how many there were; panics listing every example that
+/// fails to compile or compiles with warnings. Blocks without a function
+/// are API listings and are wrapped in an `on_update` hook.
 fn compile_doc_snippets(runtime: &ScriptRuntime, doc: &str) -> usize {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     // Normalize line endings (Windows checkouts may use CRLF).
@@ -170,17 +208,19 @@ fn compile_doc_snippets(runtime: &ScriptRuntime, doc: &str) -> usize {
         .replace("\r\n", "\n");
     let mut rest = text.as_str();
     let mut checked = 0;
+    let mut problems = Vec::new();
     while let Some(start) = rest.find("```spark\n") {
         let body = &rest[start + 9..];
         let end = body.find("```").expect("unterminated code block");
         let code = &body[..end];
-        let source = if code.contains("fn ") {
-            code.to_string()
-        } else {
+        let listing = !code.contains("fn ");
+        let source = if listing {
             format!("fn on_update(dt: float) {{\n{code}\n}}")
+        } else {
+            code.to_string()
         };
-        if let Err(diags) = runtime.compile(&format!("{doc}#{checked}"), &source) {
-            panic!(
+        match runtime.compile(&format!("{doc}#{checked}"), &source) {
+            Err(diags) => problems.push(format!(
                 "example in {doc} does not compile:\n{}\n{}",
                 source,
                 diags
@@ -188,11 +228,29 @@ fn compile_doc_snippets(runtime: &ScriptRuntime, doc: &str) -> usize {
                     .map(|d| d.rendered.clone())
                     .collect::<Vec<_>>()
                     .join("\n")
-            );
+            )),
+            // Readers copy examples verbatim: they must not show warnings
+            // either. An API listing (wrapped above) introduces variables
+            // for the reader's own code, so only those may go unused.
+            Ok(module) => {
+                let warnings: Vec<_> = module
+                    .warnings()
+                    .iter()
+                    .filter(|w| !(listing && w.message.starts_with("unused variable")))
+                    .cloned()
+                    .collect();
+                if !warnings.is_empty() {
+                    problems.push(format!(
+                        "example in {doc} compiles with warnings:\n{source}\n{}",
+                        render_all(&warnings, &source, doc)
+                    ));
+                }
+            }
         }
         checked += 1;
         rest = &body[end + 3..];
     }
+    assert!(problems.is_empty(), "{}", problems.join("\n\n"));
     checked
 }
 
@@ -206,6 +264,8 @@ fn documentation_examples_compile() {
         "README.md",
         "docs/scripting-api.md",
         "docs/sound.md",
+        "docs/animation.md",
+        "docs/multiplayer.md",
         ".claude/skills/spark-scripting/SKILL.md",
     ] {
         checked += compile_doc_snippets(&runtime, doc);

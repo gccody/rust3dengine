@@ -29,9 +29,10 @@ pub(super) struct Probe {
 pub(crate) fn probe_members<C>(
     graph: &Graph,
     registry: &HostRegistry<C>,
+    interfaces: crate::interface::Interfaces,
     offset: u32,
 ) -> Option<MemberList> {
-    let mut checker = Checker::new(registry, graph);
+    let mut checker = Checker::new(registry, graph, interfaces);
     checker.probe = Some(Probe {
         offset,
         result: None,
@@ -148,8 +149,40 @@ impl<C> Checker<'_, C> {
                 out.push(member(name, MemberKind::Method, signature(&params, &ret)));
             }
         }
+        if matches!(ty, Type::Array(_)) {
+            for d in super::prelude::array_functions() {
+                let detail = super::prelude::signature_text(&d, 1);
+                out.push(member(&d.name.name, MemberKind::Method, detail));
+            }
+        }
         if *ty == Type::Entity {
             out.push(member("send", MemberKind::Method, "(message)".into()));
+        }
+        if *ty == Type::Coroutine {
+            out.push(member("running", MemberKind::Method, "() -> bool".into()));
+            out.push(member("stop", MemberKind::Method, "()".into()));
+        }
+        if let Type::Script(st) = ty {
+            // A handle: its entity, `valid()` and the script's public
+            // variables, functions and signals.
+            out.push(member("entity", MemberKind::Field, ": entity".into()));
+            out.push(member("valid", MemberKind::Method, "() -> bool".into()));
+            if let Some(i) = self.interfaces.get(&st.path).cloned() {
+                for v in &i.variables {
+                    let ro = if v.writable { "" } else { " (read-only)" };
+                    out.push(member(
+                        &v.name,
+                        MemberKind::Field,
+                        format!(": {}{ro}", v.ty),
+                    ));
+                }
+                for f in &i.functions {
+                    out.push(member(&f.name, MemberKind::Method, f.signature()));
+                }
+                for s in &i.signals {
+                    out.push(member(&s.name, MemberKind::Signal, s.signature()));
+                }
+            }
         }
         self.record(Some(ty.clone()), ty.to_string(), out);
     }
@@ -171,6 +204,9 @@ impl<C> Checker<'_, C> {
             {
                 out.push(member(name, MemberKind::Function, entry.signature_text()));
             }
+        }
+        for (name, detail) in self.prelude_fn_names(module) {
+            out.push(member(&name, MemberKind::Function, detail));
         }
         self.record(None, format!("module {module}"), out);
     }
@@ -194,6 +230,16 @@ impl<C> Checker<'_, C> {
                         signature(&params, &s.ret)
                     });
                     out.push(member(name, MemberKind::Function, detail));
+                }
+                for (name, &id) in &unit.generic_fns {
+                    out.push(member(
+                        name,
+                        MemberKind::Function,
+                        self.generic_fn_detail(id),
+                    ));
+                }
+                for name in unit.generic_types.keys() {
+                    out.push(member(name, MemberKind::Type, "generic struct".into()));
                 }
                 for (name, c) in &unit.consts {
                     out.push(member(name, MemberKind::Constant, format!(": {}", c.ty)));

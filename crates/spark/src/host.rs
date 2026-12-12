@@ -19,11 +19,13 @@
 //! with a concrete signature (the VM and JIT never see `T`); the host
 //! function receives the instantiated type so it can build values of it.
 
+use crate::ast::{FnDecl, Item};
 use crate::builtins;
 use crate::lexer::TokenKind;
+use crate::span::Span;
 use crate::types::Type;
 use crate::value::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -42,6 +44,98 @@ pub type GenericHostFn<C> = Rc<dyn Fn(&mut C, &[Value], &Type) -> Result<Value, 
 /// Decides at compile time whether a generic host function accepts a type
 /// for `T`; `Err` holds the reason, reported at the call.
 pub type GenericFilter = fn(&Type) -> Result<(), String>;
+
+/// What a script-handle operation does (see
+/// [`HostRegistry::enable_script_handles`]). The compiler creates one
+/// import per distinct operation a module uses, so at run time a handle
+/// access is an ordinary indexed host call.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ScriptOp {
+    /// `h.valid()`: does entity `args[0]` run the script? Returns `bool`.
+    Valid,
+    /// Reads the public variable: `args = [entity]`, returns its value.
+    Get(Rc<str>),
+    /// Assigns the public variable: `args = [entity, value]`.
+    Set(Rc<str>),
+    /// Calls the `pub fn`: `args = [entity, arguments...]`, returns its
+    /// result.
+    Call(Rc<str>),
+    /// `signal.emit(...)` in the script itself: `args = [the emitting
+    /// entity, values...]`.
+    Emit(Rc<str>),
+    /// `source.signal.connect(target.function)`: `args = [source entity,
+    /// target entity]`. `target` is the target function's script.
+    Connect {
+        /// The signal.
+        signal: Rc<str>,
+        /// Path of the script declaring `function`.
+        target: Rc<str>,
+        /// The connected function.
+        function: Rc<str>,
+    },
+    /// `source.signal.connect(f)` where `f` is a function value (a lambda
+    /// or a function used as a value): `args = [source entity, the
+    /// connecting entity, f]`. `target` is the connecting script; calling
+    /// its function `function` with `f` followed by the signal's values
+    /// calls `f`. Function values belong to the code that made them, so a
+    /// host drops these connections when that script is reloaded.
+    ConnectValue {
+        /// The signal.
+        signal: Rc<str>,
+        /// Path of the connecting script.
+        target: Rc<str>,
+        /// The function that calls the value (its function type's
+        /// dispatcher).
+        function: Rc<str>,
+    },
+    /// `source.signal.disconnect(target.function)` (as for `Connect`).
+    Disconnect {
+        /// The signal.
+        signal: Rc<str>,
+        /// Path of the script declaring `function`.
+        target: Rc<str>,
+        /// The disconnected function.
+        function: Rc<str>,
+    },
+}
+
+/// One script-handle operation as the host receives it.
+#[derive(Clone, Copy, Debug)]
+pub struct ScriptCall<'a> {
+    /// Path of the script the operation is about: the handle's script, or
+    /// for `Emit` the emitting script and for `Connect`/`Disconnect` the
+    /// script declaring the signal.
+    pub script: &'a str,
+    /// The operation.
+    pub op: &'a ScriptOp,
+    /// For `Call` the function's parameter types, for `Emit`, `Connect`
+    /// and `Disconnect` the signal's, for `Set` the variable's type.
+    pub params: &'a [Type],
+    /// The result type (`unit` except for `Valid`, `Get` and `Call`).
+    pub ret: &'a Type,
+    /// For `Emit`: the call stack of the emitting code, innermost frame
+    /// first, so a host can show where a signal came from (a debugger
+    /// stopped in a connected function). Recorded while the VM's debugger
+    /// is armed (breakpoints set or a step pending); empty otherwise and
+    /// for other operations.
+    pub site: &'a [crate::vm::TraceFrame],
+    /// For `Call`: set when the calling code runs in a debuggable call of
+    /// the interpreter that can wait at this operation (a debugger is
+    /// attached and armed, see [`Vm::set_debugger`](crate::Vm::set_debugger)). The
+    /// host may then run the function as a debuggable call on its own VM
+    /// with [`Debugger::for_nested_call`](crate::Debugger::for_nested_call)
+    /// of this debugger, so breakpoints inside it stop and Step Into
+    /// enters it. If that call pauses, the host keeps it and returns
+    /// `Err(`[`PAUSED_IN_CALL`](crate::PAUSED_IN_CALL)`)`: the calling call
+    /// pauses at the operation and is continued with the function's result
+    /// by [`Instance::resume_with_result`](crate::Instance::resume_with_result).
+    /// `None` everywhere else (native code, calls that cannot pause).
+    pub debugger: Option<&'a crate::Debugger>,
+}
+
+/// The host side of script handles: receives the host context, the
+/// operation and its arguments.
+pub type ScriptHostFn<C> = Rc<dyn Fn(&mut C, &ScriptCall<'_>, &[Value]) -> Result<Value, String>>;
 
 /// Identifies a registered host function (or property accessor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -81,6 +175,12 @@ pub enum RegistryError {
     Duplicate(String),
     /// A parameter or property type is not allowed (e.g. `unit` parameter).
     InvalidType(String),
+    /// No function or method of this name is registered, or it has no such
+    /// `str` argument (see [`HostRegistry::name_arg`]).
+    Unknown(String),
+    /// Source given to [`HostRegistry::script_functions`] does not parse,
+    /// or declares something other than plain functions.
+    InvalidSource(String),
 }
 
 impl fmt::Display for RegistryError {
@@ -90,11 +190,28 @@ impl fmt::Display for RegistryError {
             RegistryError::Reserved(n) => write!(f, "`{n}` is reserved by a Spark builtin"),
             RegistryError::Duplicate(n) => write!(f, "`{n}` is already registered"),
             RegistryError::InvalidType(m) => write!(f, "invalid type: {m}"),
+            RegistryError::Unknown(m) => write!(f, "{m}"),
+            RegistryError::InvalidSource(m) => write!(f, "invalid script functions: {m}"),
         }
     }
 }
 
 impl std::error::Error for RegistryError {}
+
+/// A string literal a script passes where a host function expects a name
+/// (see [`HostRegistry::name_arg`]): `input.action_pressed("jump")`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedLiteral {
+    /// The kind of name the host declared for the argument.
+    pub kind: Rc<str>,
+    /// The string's value.
+    pub text: String,
+    /// Where the argument is (the string literal, or the name of a
+    /// constant holding it).
+    pub span: Span,
+    /// The function called (`input.action_pressed`, `entity.play_anim_state`).
+    pub function: String,
+}
 
 /// A registered host callable.
 pub(crate) struct HostEntry<C> {
@@ -114,8 +231,10 @@ pub(crate) struct HostEntry<C> {
 /// The generic part of a [`HostEntry`]: `params[param]` is `T` (stored as
 /// `unit`, which no other parameter can have).
 pub(crate) struct GenericEntry<C> {
-    /// Index of the `T` parameter (receiver included).
-    pub(crate) param: usize,
+    /// Index of the `T` parameter (receiver included); `None` when only
+    /// the result has type `T`, which the call then names
+    /// (`data.load<Item>(path)`).
+    pub(crate) param: Option<usize>,
     /// The function returns `T` (`ret` is then `unit`).
     pub(crate) returns_param: bool,
     /// The types `T` may be.
@@ -131,7 +250,7 @@ impl<C> HostEntry<C> {
         match (&self.generic, ty) {
             (Some(g), Some(ty)) => {
                 let mut params = self.params.clone();
-                if let Some(p) = params.get_mut(g.param) {
+                if let Some(p) = g.param.and_then(|i| params.get_mut(i)) {
                     *p = ty.clone();
                 }
                 let ret = if g.returns_param {
@@ -154,7 +273,7 @@ impl<C> HostEntry<C> {
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                if generic.is_some_and(|g| g.param == i) {
+                if generic.is_some_and(|g| g.param == Some(i)) {
                     "T".to_string()
                 } else {
                     p.to_string()
@@ -217,6 +336,26 @@ pub struct HostRegistry<C> {
     hooks: Vec<HookDecl>,
     hook_map: HashMap<String, u32>,
     message_hook: Option<String>,
+    script_host: Option<ScriptHostFn<C>>,
+    /// Asset types (`prefab`, `sound`, ...): names that mean `str` in
+    /// scripts and tell editors which files an `export var` refers to,
+    /// with the file extensions they accept.
+    asset_types: BTreeMap<String, Vec<String>>,
+    /// Value types (`color`): names that mean a built-in type in scripts
+    /// and tell editors how to edit an `export var` of it.
+    value_types: BTreeMap<String, Type>,
+    /// Hooks that must not wait (see [`HostRegistry::forbid_waiting`]).
+    no_wait_hooks: HashSet<u32>,
+    /// `str` arguments that name something the host knows (an input
+    /// action, an asset path), by entry: `(parameter index, kind)` (see
+    /// [`HostRegistry::name_arg`]).
+    name_args: HashMap<u32, Vec<(usize, Rc<str>)>>,
+    /// Functions the host calls by name and checks itself (see
+    /// [`HostRegistry::callback_function`]).
+    callbacks: BTreeSet<String>,
+    /// Module functions written in Spark (see
+    /// [`HostRegistry::script_functions`]), by module and name.
+    script_fns: HashMap<String, Vec<Rc<FnDecl>>>,
 }
 
 impl<C> Default for HostRegistry<C> {
@@ -268,9 +407,9 @@ fn check_value_type(ty: &Type, what: &str) -> Result<(), RegistryError> {
             }
             check_value_type(v, what)
         }
-        Type::Struct(_) | Type::Enum(_) => Err(RegistryError::InvalidType(format!(
-            "{what} cannot have the script-declared type `{ty}`"
-        ))),
+        Type::Struct(_) | Type::Enum(_) | Type::Script(_) => Err(RegistryError::InvalidType(
+            format!("{what} cannot have the script-declared type `{ty}`"),
+        )),
         _ => Ok(()),
     }
 }
@@ -295,6 +434,13 @@ impl<C> HostRegistry<C> {
             hooks: Vec::new(),
             hook_map: HashMap::new(),
             message_hook: None,
+            script_host: None,
+            asset_types: BTreeMap::new(),
+            value_types: BTreeMap::new(),
+            no_wait_hooks: HashSet::new(),
+            name_args: HashMap::new(),
+            callbacks: BTreeSet::new(),
+            script_fns: HashMap::new(),
         }
     }
 
@@ -351,6 +497,7 @@ impl<C> HostRegistry<C> {
             .modules
             .get(module)
             .is_some_and(|m| m.contains_key(name))
+            || self.script_fns(module).iter().any(|d| d.name.name == name)
         {
             return Err(RegistryError::Duplicate(qualified));
         }
@@ -362,14 +509,114 @@ impl<C> HostRegistry<C> {
         Ok(id)
     }
 
+    /// Registers module functions written in Spark: every `fn` of `source`
+    /// becomes callable as `module.name(args)`, next to the module's host
+    /// functions.
+    ///
+    /// This is how a binding takes a callback: a host function cannot call
+    /// back into the script that called it, but a Spark function can take
+    /// a function value (or a lambda) and call it, and can use the
+    /// module's host functions and the coroutine builtins (`start`,
+    /// `wait`). The functions are compiled into each script that calls
+    /// them (so they run identically in the interpreter, the JIT and
+    /// ahead-of-time C, in the calling script's instance and its
+    /// coroutines), may be generic (`fn first<T>(items: [T]) -> T`) and may
+    /// share a name if their parameter counts differ (`run(a, b)` and
+    /// `run(a, b, c)`). The debugger never stops inside them; it steps
+    /// through to the callbacks they call.
+    ///
+    /// ```
+    /// use spark::HostRegistry;
+    /// let mut r: HostRegistry<()> = HostRegistry::new();
+    /// r.script_functions(
+    ///     "timer",
+    ///     "fn after(seconds: float, f: fn()) { start(fn() { wait(seconds); f() }) }",
+    /// )
+    /// .unwrap();
+    /// ```
+    ///
+    /// # Errors
+    /// Fails if `module` is not a valid identifier or is a builtin module,
+    /// if `source` does not parse or declares anything but non-`pub`
+    /// functions (no types, variables, imports, tests), or if a function
+    /// has the name of a host function of the module or the same name and
+    /// parameter count as another script function of it.
+    pub fn script_functions(&mut self, module: &str, source: &str) -> Result<(), RegistryError> {
+        check_name(module)?;
+        if builtins::BUILTIN_MODULES.contains(&module) {
+            return Err(RegistryError::Reserved(module.to_string()));
+        }
+        let (program, diags) = crate::parser::parse(source);
+        if let Some(e) = diags.iter().find(|d| d.is_error()) {
+            return Err(RegistryError::InvalidSource(format!(
+                "{}:{}: {}",
+                e.span.line, e.span.col, e.message
+            )));
+        }
+        if !program.imports.is_empty()
+            || !program.types.is_empty()
+            || !program.signals.is_empty()
+            || !program.interfaces.is_empty()
+            || !program.implements.is_empty()
+        {
+            return Err(RegistryError::InvalidSource(format!(
+                "module `{module}`: only functions may be declared"
+            )));
+        }
+        let mut decls = Vec::new();
+        for item in program.items {
+            let f = match item {
+                Item::Fn(f) if !f.public && !f.test => f,
+                Item::Fn(f) => {
+                    return Err(RegistryError::InvalidSource(format!(
+                        "`{module}.{}`: script functions cannot be `pub fn`s or tests",
+                        f.name.name
+                    )));
+                }
+                Item::Global(g) => {
+                    return Err(RegistryError::InvalidSource(format!(
+                        "module `{module}`: only functions may be declared, found variable `{}`",
+                        g.name.name
+                    )));
+                }
+            };
+            let qualified = format!("{module}.{}", f.name.name);
+            if self.lookup_module_fn(module, &f.name.name).is_some() {
+                return Err(RegistryError::Duplicate(qualified));
+            }
+            let existing = self.script_fns.get(module).into_iter().flatten();
+            if existing.chain(&decls).any(|d: &Rc<FnDecl>| {
+                d.name.name == f.name.name && d.params.len() == f.params.len()
+            }) {
+                return Err(RegistryError::Duplicate(qualified));
+            }
+            decls.push(Rc::new(f));
+        }
+        self.modules.entry(module.to_string()).or_default();
+        self.script_fns
+            .entry(module.to_string())
+            .or_default()
+            .extend(decls);
+        Ok(())
+    }
+
+    /// The Spark functions of `module` (see
+    /// [`script_functions`](Self::script_functions)).
+    pub(crate) fn script_fns(&self, module: &str) -> &[Rc<FnDecl>] {
+        self.script_fns.get(module).map_or(&[], Vec::as_slice)
+    }
+
     /// Registers a generic module function callable as `module.name(args)`
     /// with an argument of any script type for its type variable `T`.
     ///
-    /// Exactly one entry of `params` is `None`: that parameter has type `T`.
+    /// At most one entry of `params` is `None`: that parameter has type `T`.
     /// `ret` is the return type, or `None` for `T`. At each call the
-    /// compiler sets `T` to the static type of that argument (the argument
-    /// is checked without an expected type, so an empty `[]` or `{}` needs a
-    /// typed variable), asks `accepts` whether the function takes it (its
+    /// compiler sets `T` to the type the call names (`save.get_value<Stats>(
+    /// ...)`) or else to the static type of that argument (the argument is
+    /// checked without an expected type, so an empty `[]` or `{}` needs a
+    /// typed variable). A function whose parameters do not mention `T`
+    /// must return it, and every call names it (`data.load<Item>(path)`).
+    /// The compiler asks `accepts` whether the function takes `T` (its
     /// `Err` is reported at the call), and compiles the call as an import
     /// with the concrete signature, so `f` receives arguments and must
     /// return a value of exactly the instantiated types. `f` gets `T` as its
@@ -392,8 +639,9 @@ impl<C> HostRegistry<C> {
     /// ```
     ///
     /// # Errors
-    /// Fails like [`function`](Self::function), and if `params` does not
-    /// have exactly one `None`.
+    /// Fails like [`function`](Self::function), and if `params` has more
+    /// than one `None`, or none while `ret` is not `None` (nothing would
+    /// have type `T`).
     pub fn generic_function<F>(
         &mut self,
         module: &str,
@@ -411,11 +659,15 @@ impl<C> HostRegistry<C> {
             .enumerate()
             .filter_map(|(i, p)| p.is_none().then_some(i))
             .collect();
-        let [param] = generic[..] else {
-            return Err(RegistryError::InvalidType(format!(
-                "a generic function has exactly one parameter of type `T`, `{module}.{name}` has {}",
-                generic.len()
-            )));
+        let param = match generic[..] {
+            [] if ret.is_none() => None,
+            [param] => Some(param),
+            _ => {
+                return Err(RegistryError::InvalidType(format!(
+                    "a generic function has one parameter of type `T` (or none and returns `T`), `{module}.{name}` has {}",
+                    generic.len()
+                )));
+            }
         };
         let concrete: Vec<Type> = params.iter().flatten().cloned().collect();
         let returns_param = ret.is_none();
@@ -644,14 +896,38 @@ impl<C> HostRegistry<C> {
     /// # Errors
     /// Fails if any of them was already declared.
     pub fn register_standard_hooks(&mut self) -> Result<StandardHooks, RegistryError> {
-        Ok(StandardHooks {
+        let hooks = StandardHooks {
             on_start: self.hook("on_start", &[])?,
             on_update: self.hook("on_update", &[Type::Float])?,
             on_fixed_update: self.hook("on_fixed_update", &[Type::Float])?,
             on_collision: self.hook("on_collision", &[Type::Entity])?,
             on_collision_end: self.hook("on_collision_end", &[Type::Entity])?,
             on_destroy: self.hook("on_destroy", &[])?,
-        })
+        };
+        // Per-frame hooks, and the last call an instance gets.
+        self.forbid_waiting(hooks.on_update);
+        self.forbid_waiting(hooks.on_fixed_update);
+        self.forbid_waiting(hooks.on_destroy);
+        Ok(hooks)
+    }
+
+    /// Declares that `hook` must not wait: a script whose implementation
+    /// of it waits (`wait(...)`, or calls a function that does) does not
+    /// compile. Use it for hooks called every frame (a wait there would
+    /// start a new coroutine each frame) and for hooks after which the
+    /// instance is gone. Other hooks that wait run as coroutines (see
+    /// [`Instance`](crate::Instance)).
+    pub fn forbid_waiting(&mut self, hook: HookId) {
+        self.no_wait_hooks.insert(hook.0);
+    }
+
+    /// May the hook named `name` wait (see [`HostRegistry::forbid_waiting`])?
+    /// `true` for names that are not hooks.
+    #[must_use]
+    pub fn hook_may_wait(&self, name: &str) -> bool {
+        self.hook_map
+            .get(name)
+            .is_none_or(|id| !self.no_wait_hooks.contains(id))
     }
 
     /// Enables typed messages between script instances.
@@ -675,6 +951,195 @@ impl<C> HostRegistry<C> {
         }
         self.message_hook = Some(hook.to_string());
         Ok(())
+    }
+
+    /// Turns on script handles: scripts may then `import` other scripts
+    /// (files with variables, signals or `pub fn`s) to get their handle
+    /// type, reach the instance attached to an entity with
+    /// `e.script(name)`, read and write its public variables, call its
+    /// `pub fn`s, and declare, emit and connect signals. Every such
+    /// operation is a host call to `f` with a [`ScriptCall`] describing it;
+    /// the host finds the instance and runs it (see `abi.md` §3.7).
+    /// Without it these are compile errors.
+    pub fn enable_script_handles<F>(&mut self, f: F)
+    where
+        F: Fn(&mut C, &ScriptCall<'_>, &[Value]) -> Result<Value, String> + 'static,
+    {
+        self.script_host = Some(Rc::new(f));
+    }
+
+    /// Declares an asset type: `name` becomes a type that scripts can write
+    /// wherever a type goes (`export var enemy: prefab = "prefabs/grunt.prefab.ron"`).
+    /// Its values are `str` (project-relative paths) and mix freely with
+    /// `str`; the difference is for tools: an exported variable of an
+    /// asset type reports the type in [`ExportInfo::asset`](crate::ExportInfo::asset),
+    /// so an editor offers a file picker limited to `extensions` instead of
+    /// a text box, and the checker warns when a constant default names a
+    /// file of another kind. Extensions are matched case-insensitively at
+    /// the end of the path (`".prefab.ron"`); an empty list accepts any
+    /// file. A script type, struct or enum of the same name wins over it.
+    ///
+    /// # Errors
+    /// Fails if the name is invalid, a built-in type name, or already an
+    /// asset type.
+    pub fn asset_type(&mut self, name: &str, extensions: &[&str]) -> Result<(), RegistryError> {
+        check_name(name)?;
+        if Type::from_name(name).is_some() {
+            return Err(RegistryError::Reserved(name.to_string()));
+        }
+        if self.asset_types.contains_key(name) {
+            return Err(RegistryError::Duplicate(name.to_string()));
+        }
+        self.asset_types.insert(
+            name.to_string(),
+            extensions.iter().map(|e| e.to_ascii_lowercase()).collect(),
+        );
+        Ok(())
+    }
+
+    /// Declares a value type: a name scripts write wherever a type goes that
+    /// means the built-in type `base` (Ember: `color`, a `vec3` of red,
+    /// green and blue). Like an asset type it changes nothing for the
+    /// program; an exported variable declared with it reports the name in
+    /// [`ExportInfo::asset`](crate::ExportInfo::asset), so an editor offers
+    /// the right widget (a colour picker instead of three numbers). A
+    /// script type, struct or enum of the same name wins over it.
+    ///
+    /// # Errors
+    /// Fails if the name is invalid, a built-in type name, already an asset
+    /// or value type, or `base` is not an exportable built-in value type
+    /// (`bool`, `int`, `float`, `str`, `vec2`, `vec3`, `quat`).
+    pub fn value_type(&mut self, name: &str, base: Type) -> Result<(), RegistryError> {
+        check_name(name)?;
+        if Type::from_name(name).is_some() {
+            return Err(RegistryError::Reserved(name.to_string()));
+        }
+        if self.asset_types.contains_key(name) || self.value_types.contains_key(name) {
+            return Err(RegistryError::Duplicate(name.to_string()));
+        }
+        if !matches!(
+            base,
+            Type::Bool | Type::Int | Type::Float | Type::Str | Type::Vec2 | Type::Vec3 | Type::Quat
+        ) {
+            return Err(RegistryError::Unknown(format!(
+                "value type `{name}` must stand for a built-in value type, not `{base}`"
+            )));
+        }
+        self.value_types.insert(name.to_string(), base);
+        Ok(())
+    }
+
+    /// The built-in type value type `name` stands for, or `None` if it is
+    /// not one (see [`HostRegistry::value_type`]).
+    #[must_use]
+    pub fn value_type_base(&self, name: &str) -> Option<&Type> {
+        self.value_types.get(name)
+    }
+
+    /// Every value type and the type it stands for, sorted by name.
+    pub fn value_types(&self) -> impl Iterator<Item = (&str, &Type)> {
+        self.value_types.iter().map(|(n, t)| (n.as_str(), t))
+    }
+
+    /// Declares that argument `arg` (0-based, as scripts write the call;
+    /// a method's receiver is not counted) of the registered function or
+    /// method `qualified` (`input.action_pressed`, `entity.play_anim_state`)
+    /// names something of `kind`, a host-defined category such as an input
+    /// action or an asset type. A call passing a string literal there is
+    /// listed by [`Module::named_literals`](crate::Module::named_literals),
+    /// so a host that knows the project can check the name before the game
+    /// runs (an editor warning "no input action `quiksave`").
+    ///
+    /// # Errors
+    /// [`RegistryError::Unknown`] if nothing of that name is registered or
+    /// the argument is not a `str`; [`RegistryError::InvalidName`] for an
+    /// invalid `kind`.
+    pub fn name_arg(
+        &mut self,
+        qualified: &str,
+        arg: usize,
+        kind: &str,
+    ) -> Result<(), RegistryError> {
+        check_name(kind)?;
+        let (owner, name) = qualified
+            .rsplit_once('.')
+            .ok_or_else(|| RegistryError::Unknown(format!("`{qualified}` is not `module.name`")))?;
+        let module = self.modules.get(owner).and_then(|m| m.get(name)).copied();
+        let method = || {
+            self.methods
+                .iter()
+                .find(|(t, _)| t.to_string() == owner)
+                .and_then(|(_, m)| m.get(name))
+                .copied()
+        };
+        let (id, param) = match (module, method()) {
+            (Some(id), _) => (id, arg),
+            (None, Some(id)) => (id, arg + 1),
+            (None, None) => {
+                return Err(RegistryError::Unknown(format!(
+                    "no host function `{qualified}` is registered"
+                )));
+            }
+        };
+        if self.entries[id as usize].params.get(param) != Some(&Type::Str) {
+            return Err(RegistryError::Unknown(format!(
+                "argument {arg} of `{qualified}` is not a `str`"
+            )));
+        }
+        let list = self.name_args.entry(id).or_default();
+        list.retain(|(p, _)| *p != param);
+        list.push((param, Rc::from(kind)));
+        Ok(())
+    }
+
+    /// The named arguments of entry `id`: `(parameter index, kind)`.
+    pub(crate) fn name_args(&self, id: u32) -> &[(usize, Rc<str>)] {
+        self.name_args.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// The file extensions of asset type `name`, or `None` if it is not
+    /// one (see [`HostRegistry::asset_type`]).
+    #[must_use]
+    pub fn asset_type_extensions(&self, name: &str) -> Option<&[String]> {
+        self.asset_types.get(name).map(Vec::as_slice)
+    }
+
+    /// Every asset type and its extensions, sorted by name.
+    pub fn asset_types(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.asset_types
+            .iter()
+            .map(|(n, e)| (n.as_str(), e.as_slice()))
+    }
+
+    /// The script-handle host, if script handles are enabled.
+    #[must_use]
+    pub(crate) fn script_host(&self) -> Option<&ScriptHostFn<C>> {
+        self.script_host.as_ref()
+    }
+
+    /// Declares a script function the host looks up by name and calls
+    /// itself, checking its parameters when it does (a network message
+    /// handler such as `on_net_message(from: int, msg: T)`, whose message
+    /// type varies by script). It is not a hook: nothing is type-checked
+    /// up front, but the checker knows the name, so it never warns that
+    /// the function is a misspelt hook and suggests it for near misses.
+    ///
+    /// # Errors
+    /// Fails if the name is invalid or already a hook or callback.
+    pub fn callback_function(&mut self, name: &str) -> Result<(), RegistryError> {
+        check_name(name)?;
+        if self.hook_map.contains_key(name)
+            || self.message_hook.as_deref() == Some(name)
+            || !self.callbacks.insert(name.to_string())
+        {
+            return Err(RegistryError::Duplicate(name.to_string()));
+        }
+        Ok(())
+    }
+
+    /// The names declared with [`HostRegistry::callback_function`], sorted.
+    pub fn callback_functions(&self) -> impl Iterator<Item = &str> {
+        self.callbacks.iter().map(String::as_str)
     }
 
     /// The message handler name, if messages are enabled.
@@ -931,6 +1396,26 @@ mod tests {
         assert_eq!(entry(plain).instantiate(Some(&at)), (vec![], Type::Int));
         // The stub never runs for a compiled call; calling it directly fails.
         assert!((entry(get).func)(&mut (), &[]).is_err());
+        // `T` only in the result: calls name it (`data.load<Item>(path)`).
+        let load = r
+            .generic_function("data", "load", &[Some(Type::Str)], None, |_| Ok(()), f)
+            .unwrap();
+        let entry = |id: HostFnId| r.entry(id.0).unwrap();
+        assert_eq!(entry(load).signature_text(), "(str) -> T");
+        assert_eq!(
+            entry(load).instantiate(Some(&at)),
+            (vec![Type::Str], at.clone())
+        );
+        // Nothing of type `T`, or two parameters of it, is refused.
+        for (params, ret) in [
+            (vec![Some(Type::Str)], Some(Type::Int)),
+            (vec![None, None], None),
+        ] {
+            assert!(matches!(
+                r.generic_function("data", "bad", &params, ret, |_| Ok(()), f),
+                Err(RegistryError::InvalidType(_))
+            ));
+        }
     }
 
     #[test]
@@ -967,5 +1452,52 @@ mod tests {
         ));
         assert!(r.global_names().any(|n| n == "counts"));
         assert!(r.hook_names().any(|n| n == "on_update"));
+    }
+
+    #[test]
+    fn value_types_are_validated_and_listed() {
+        let mut r: HostRegistry<()> = HostRegistry::new();
+        r.value_type("color", Type::Vec3).unwrap();
+        assert_eq!(r.value_type_base("color"), Some(&Type::Vec3));
+        assert_eq!(r.value_type_base("vec3"), None);
+        assert_eq!(
+            r.value_type("color", Type::Vec3),
+            Err(RegistryError::Duplicate("color".into()))
+        );
+        assert_eq!(
+            r.value_type("vec3", Type::Vec3),
+            Err(RegistryError::Reserved("vec3".into()))
+        );
+        assert!(r.value_type("list", Type::Unit).is_err());
+        r.asset_type("prefab", &[]).unwrap();
+        assert!(r.value_type("prefab", Type::Str).is_err());
+        let names: Vec<&str> = r.value_types().map(|(n, _)| n).collect();
+        assert_eq!(names, ["color"]);
+    }
+
+    #[test]
+    fn asset_types_are_validated_and_listed() {
+        let mut r: HostRegistry<()> = HostRegistry::new();
+        r.asset_type("prefab", &[".Prefab.RON"]).unwrap();
+        r.asset_type("sound", &[".wav", ".ogg"]).unwrap();
+        assert_eq!(
+            r.asset_type_extensions("prefab"),
+            Some(&[".prefab.ron".to_string()][..])
+        );
+        assert_eq!(r.asset_type_extensions("str"), None);
+        let names: Vec<&str> = r.asset_types().map(|(n, _)| n).collect();
+        assert_eq!(names, ["prefab", "sound"]);
+        assert_eq!(
+            r.asset_type("prefab", &[]),
+            Err(RegistryError::Duplicate("prefab".into()))
+        );
+        assert_eq!(
+            r.asset_type("vec3", &[]),
+            Err(RegistryError::Reserved("vec3".into()))
+        );
+        assert_eq!(
+            r.asset_type("for", &[]),
+            Err(RegistryError::InvalidName("for".into()))
+        );
     }
 }

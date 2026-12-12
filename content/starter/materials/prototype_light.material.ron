@@ -1,0 +1,10 @@
+// Starter Content: light prototype grid (1 m squares, projected in world space
+// by the triplanar shader, so scaled boxes keep 1 m squares). CC0.
+(
+  base_color: (1.0, 1.0, 1.0, 1.0),
+  metallic: 0.0,
+  roughness: 0.8,
+  base_color_texture: "assets/starter/textures/grid_light.png",
+  shader: "builtin:triplanar",
+  shader_params: { "scale": (1.0, 1.0, 1.0, 1.0), "sharpness": (8.0, 8.0, 8.0, 8.0) },
+)

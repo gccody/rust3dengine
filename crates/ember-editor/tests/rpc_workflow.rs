@@ -160,6 +160,155 @@ fn agent_imports_and_animates_a_rigged_model() {
 }
 
 #[test]
+fn agent_builds_an_animation_graph_and_drives_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    let glb = ember_runtime::renderer::samples::rigged_arm_glb().unwrap();
+    let b64 = ember_runtime::renderer::glb::encode_base64(&glb);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        call(
+            &mut c,
+            "asset.write",
+            json!({"path": "models/arm.glb", "base64": b64}),
+        );
+        let root = call(&mut c, "model.import", json!({"path": "models/arm.glb"}))["id"]
+            .as_u64()
+            .unwrap();
+        let clips = call(
+            &mut c,
+            "animgraph.clips",
+            json!({"model": "models/arm.glb"}),
+        );
+        assert_eq!(clips["clips"][1]["name"], "bend");
+        // The arm has a walk but no run: one state per clip, the first is the entry.
+        let created = call(
+            &mut c,
+            "animgraph.create",
+            json!({"path": "anim/arm.animgraph.ron", "model": "models/arm.glb"}),
+        );
+        let mut graph = created["graph"].clone();
+        assert_eq!(graph["layers"][0]["states"].as_array().unwrap().len(), 3);
+        // Add a trigger and an any-state transition into "bend", written whole.
+        graph["parameters"] = json!([{"name": "bow", "kind": "Trigger", "default": 0.0}]);
+        graph["layers"][0]["entry"] = json!("wave");
+        graph["layers"][0]["transitions"] = json!([
+            {"from": "Any State", "to": "bend", "duration": 0.1,
+             "conditions": [{"parameter": "bow", "op": "IsTrue", "value": 0.0}]}
+        ]);
+        let w = call(
+            &mut c,
+            "animgraph.set",
+            json!({"path": "anim/arm.animgraph.ron", "graph": graph, "label": "Add bow"}),
+        );
+        assert_eq!(w["changed"], true);
+        assert_eq!(w["issues"].as_array().unwrap().len(), 0, "{w}");
+        // Problems come back; typos in field names are refused.
+        let mut broken = graph.clone();
+        broken["layers"][0]["transitions"][0]["to"] = json!("fly");
+        let w = call(
+            &mut c,
+            "animgraph.set",
+            json!({"path": "anim/broken.animgraph.ron", "graph": broken}),
+        );
+        assert!(
+            w["issues"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("\"fly\"")
+        );
+        let mut typo = graph.clone();
+        typo["layers"][0]["statez"] = json!([]);
+        let err = c
+            .call(
+                "animgraph.set",
+                json!({"path": "anim/t.animgraph.ron", "graph": typo}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        let checked = call(
+            &mut c,
+            "animgraph.check",
+            json!({"path": "anim/arm.animgraph.ron"}),
+        );
+        assert_eq!(checked["issues"], json!([]));
+
+        call(
+            &mut c,
+            "animgraph.assign",
+            json!({"id": root, "path": "anim/arm.animgraph.ron"}),
+        );
+        let users = call(
+            &mut c,
+            "animgraph.users",
+            json!({"path": "anim/arm.animgraph.ron"}),
+        );
+        assert_eq!(users["ids"], json!([root]));
+        let err = c
+            .call("animgraph.state", json!({"id": root}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::APP_ERROR, "not playing yet");
+
+        // The preview runs the graph without play mode: fire the trigger and the arm bows.
+        let pv = call(
+            &mut c,
+            "animgraph.preview",
+            json!({"path": "anim/arm.animgraph.ron", "step": 0.1}),
+        );
+        assert_eq!(pv["model"], "models/arm.glb");
+        assert_eq!(pv["state"]["layers"][0]["state"], "wave");
+        let pv = call(
+            &mut c,
+            "animgraph.preview",
+            json!({"path": "anim/arm.animgraph.ron", "parameters": {"bow": true}, "step": 0.5}),
+        );
+        assert_eq!(pv["state"]["layers"][0]["state"], "bend", "{pv}");
+        let pv = call(
+            &mut c,
+            "animgraph.preview",
+            json!({"path": "anim/arm.animgraph.ron", "motion": "bend", "seek": 0.25}),
+        );
+        assert_eq!(pv["playing"], false);
+        assert_eq!(pv["motion"], json!({"kind": "clip", "clip": "bend"}));
+        let closed = call(
+            &mut c,
+            "animgraph.preview",
+            json!({"path": "anim/arm.animgraph.ron", "close": true}),
+        );
+        assert_eq!(closed["closed"], true);
+
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "play.step", json!({"frames": 5}));
+        let s = call(&mut c, "animgraph.state", json!({"id": root}));
+        assert_eq!(s["layers"][0]["state"], "wave");
+        let s = call(
+            &mut c,
+            "animgraph.set_parameter",
+            json!({"id": root, "name": "bow", "value": true}),
+        );
+        assert_eq!(s["parameters"][0]["value"], 1.0);
+        call(&mut c, "play.step", json!({"frames": 2}));
+        let s = call(&mut c, "animgraph.state", json!({"id": root}));
+        assert_eq!(s["layers"][0]["state"], "bend");
+        assert_eq!(s["layers"][0]["transition"]["to"], "bend");
+        assert_eq!(s["parameters"][0]["value"], 0.0, "the trigger was consumed");
+        let err = c
+            .call(
+                "animgraph.set_parameter",
+                json!({"id": root, "name": "nope", "value": 1}),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert!(err.message.contains("bow"), "{err:?}");
+        call(&mut c, "play.stop", json!({}));
+    });
+}
+
+#[test]
 fn agent_builds_and_plays_a_game() {
     let dir = tempfile::tempdir().unwrap();
     let mut core = EditorCore::open(dir.path(), true).unwrap();
@@ -239,6 +388,18 @@ fn agent_builds_and_plays_a_game() {
         assert_eq!(hook["ok"], true);
         assert_eq!(hook["diagnostics"][0]["severity"], "warning");
         assert_eq!(hook["diagnostics"][0]["suggestion"], "on_update");
+        // A misspelt field of another script, read by name: a warning with
+        // the field the project's scripts do export.
+        let field = call(
+            &mut c,
+            "script.check",
+            json!({"source": "fn speed_of(other: entity) -> float {\n    return other.get_float(\"sped\")\n}\n"}),
+        );
+        assert_eq!(field["ok"], true);
+        let d = &field["diagnostics"][0];
+        assert_eq!(d["severity"], "warning", "{field}");
+        assert_eq!(d["line"], 2);
+        assert_eq!(d["suggestion"], "\"speed\"");
         let listed = call(&mut c, "entity.list", json!({"tag": "paddle"}));
         assert_eq!(listed.as_array().unwrap().len(), 1);
         assert_eq!(
@@ -259,6 +420,19 @@ fn agent_builds_and_plays_a_game() {
         assert!((x - 3.0).abs() < 0.05, "moved 6 m/s for 0.5 s: x = {x}");
         let fields = call(&mut c, "script.fields", json!({"id": paddle}));
         assert!((fields["moved"].as_f64().unwrap() - 3.0).abs() < 0.05);
+        // Every variable of the running script, with what it is.
+        let vars = call(&mut c, "script.variables", json!({"id": paddle}));
+        let names: Vec<&str> = vars
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["speed", "moved"]);
+        assert_eq!(vars[0]["type"], "float");
+        assert_eq!(vars[0]["exported"], true);
+        assert_eq!(vars[1]["mutable"], true);
+        assert!((vars[1]["value"].as_f64().unwrap() - 3.0).abs() < 0.05);
 
         // Live fields can be set to stage a situation (typed by the field).
         call(
@@ -367,6 +541,27 @@ fn agent_builds_and_plays_a_game() {
                     && d["instances"].as_u64().unwrap() >= 1
                     && d["transparent"].is_boolean()));
             }
+            // The exposure meter reads the view like a light meter.
+            let meter = call(&mut c, "render.exposure_meter", json!({"camera": "editor"}));
+            let scene = meter["scene_ev100"].as_f64().unwrap();
+            let camera = meter["camera_ev100"].as_f64().unwrap();
+            assert!(scene.is_finite() && (camera - 15.0).abs() < 1e-3, "{meter}");
+            assert!((meter["stops_over"].as_f64().unwrap() - (scene - camera)).abs() < 1e-3);
+            assert!(
+                meter["target_ev100"].is_null(),
+                "auto exposure is off: {meter}"
+            );
+            let shares: f64 = meter["histogram"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b["share"].as_f64().unwrap())
+                .sum();
+            assert!((shares - 1.0).abs() < 0.02, "{shares}");
+            let bad = c
+                .call("render.exposure_meter", json!({"camera": "drone"}))
+                .unwrap();
+            assert!(bad.is_err());
             // Every debug view renders through the headless host.
             let views = call(&mut c, "render.debug_views", json!({}));
             for view in views["views"].as_array().unwrap() {
@@ -517,6 +712,48 @@ fn agent_builds_and_plays_a_game() {
                 json!({"id": volume, "component": "irradiance_volume"}),
             );
             assert_eq!(component["data"], path.as_str());
+
+            // Lightmaps bake on worker threads the host's renderer starts.
+            let floor = call(
+                &mut c,
+                "entity.create",
+                json!({"name": "Lit floor", "components": {
+                    "transform": {"scale": [4.0, 1.0, 4.0]},
+                    "mesh_renderer": {"mesh": {"Primitive": "Plane"}, "lightmap": {"enabled": true}},
+                }}),
+            )["id"]
+                .as_u64()
+                .unwrap();
+            call(
+                &mut c,
+                "lighting.set_lightmap_settings",
+                json!({"texels_per_meter": 2.0, "page_size": 64, "samples": 16, "bounces": 1}),
+            );
+            let queued = call(&mut c, "lighting.bake_lightmaps", json!({}));
+            assert_eq!(queued["objects"], 1);
+            let mut status = queued;
+            for _ in 0..10_000 {
+                if !matches!(status["state"].as_str(), Some("queued" | "running")) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+                status = call(&mut c, "lighting.lightmap_status", json!({}));
+            }
+            assert_eq!(status["state"], "finished", "{status}");
+            assert_eq!(status["path"], "scenes/main.lightmap");
+            assert!(project.join("scenes/main.lightmap").is_file());
+            let report = call(&mut c, "lighting.lightmaps", json!({}));
+            assert_eq!(report["path"], "scenes/main.lightmap");
+            assert_eq!(report["meshes"], 1);
+            assert_eq!(report["lightmapped"], json!([floor]));
+            assert_eq!(report["stale"], json!([]));
+            call(
+                &mut c,
+                "component.set",
+                json!({"id": floor, "component": "transform", "value": {"translation": [0.0, 1.0, 0.0], "scale": [4.0, 1.0, 4.0]}}),
+            );
+            let report = call(&mut c, "lighting.lightmaps", json!({}));
+            assert_eq!(report["stale"], json!([floor]), "moved since the bake");
         }
         screenshot_ok
     });
@@ -904,6 +1141,31 @@ fn agent_works_with_linked_prefabs() {
         let info_flag = call(&mut c, "prefab.info", json!({"id": flag}));
         assert_eq!(info_flag["root"], json!(tower));
         assert_eq!(info_flag["key"], "2");
+        assert_eq!(info_flag["children_locked"], false);
+        // Editable Children off and on again (through a part), undoable.
+        call(
+            &mut c,
+            "prefab.lock_children",
+            json!({"id": flag, "locked": true}),
+        );
+        assert_eq!(
+            call(&mut c, "prefab.info", json!({"id": tower}))["children_locked"],
+            true
+        );
+        assert_eq!(
+            call(&mut c, "prefab.info", json!({"id": tower}))["overrides"],
+            0,
+            "not an override"
+        );
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "prefab.info", json!({"id": tower}))["children_locked"],
+            false
+        );
+        assert_eq!(
+            err(&mut c, "prefab.lock_children", json!({"id": flag})),
+            codes::INVALID_PARAMS
+        );
         assert_eq!(
             err(
                 &mut c,
@@ -931,17 +1193,33 @@ fn agent_works_with_linked_prefabs() {
             "component.patch",
             json!({"id": flag, "component": "point_light", "value": {"range": 9.0}}),
         );
+        // The root's name is the instance's own (not an override); a
+        // part's name is one.
         call(
             &mut c,
             "component.patch",
             json!({"id": tower, "component": "name", "value": "Tall Tower"}),
+        );
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": flag, "component": "name", "value": "Banner"}),
         );
         let overrides = call(&mut c, "prefab.overrides", json!({"id": flag}));
         let list = overrides.as_array().unwrap();
         assert!(list.iter().any(|o| o["component"] == "point_light"
             && o["kind"] == "modified"
             && o["fields"] == json!(["range"])));
-        assert!(list.iter().any(|o| o["component"] == "name"));
+        assert!(
+            list.iter()
+                .any(|o| o["component"] == "name" && o["key"] == "2")
+        );
+        assert!(
+            !list
+                .iter()
+                .any(|o| o["component"] == "name" && o["key"] != "2"),
+            "{list:?}"
+        );
 
         // Apply only the point light: the copy follows, the name does not.
         let applied = call(
@@ -980,12 +1258,17 @@ fn agent_works_with_linked_prefabs() {
         let reverted = call(
             &mut c,
             "prefab.revert",
-            json!({"id": tower, "component": "name"}),
+            json!({"id": tower, "key": "2", "component": "name"}),
         );
         assert_eq!(reverted["reverted"], 1);
         assert_eq!(
+            call(&mut c, "entity.get", json!({"id": flag}))["name"],
+            "Flag"
+        );
+        assert_eq!(
             call(&mut c, "entity.get", json!({"id": tower}))["name"],
-            "Tower"
+            "Tall Tower",
+            "the instance's own name stays"
         );
         assert_eq!(
             err(
@@ -994,6 +1277,39 @@ fn agent_works_with_linked_prefabs() {
                 json!({"id": tower, "component": "warp_drive"})
             ),
             codes::INVALID_PARAMS
+        );
+        // One field alone: the range goes back, the intensity stays.
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": flag, "component": "point_light", "value": {"range": 5.0, "intensity": 3.0}}),
+        );
+        let reverted = call(
+            &mut c,
+            "prefab.revert",
+            json!({"id": flag, "component": "point_light", "field": "range"}),
+        );
+        assert_eq!(reverted["reverted"], 1);
+        let light = call(
+            &mut c,
+            "component.get",
+            json!({"id": flag, "component": "point_light"}),
+        );
+        assert_eq!(light["range"], json!(9.0));
+        assert_eq!(light["intensity"], json!(3.0));
+        assert_eq!(
+            err(
+                &mut c,
+                "prefab.revert",
+                json!({"id": flag, "field": "range"})
+            ),
+            codes::INVALID_PARAMS,
+            "a field needs its component"
+        );
+        call(
+            &mut c,
+            "prefab.revert",
+            json!({"id": flag, "component": "point_light"}),
         );
 
         // Edit the prefab itself; saving updates both instances.
@@ -1697,7 +2013,7 @@ fn agent_blocks_out_a_level_with_snapping_and_arrays() {
         let invalid = c
             .call(
                 "level.blockout_set",
-                json!({"id": id, "blockout": {"shape": {"Stairs": {"steps": 0, "rise": 0.2, "run": 0.3, "width": 1.0}}}}),
+                json!({"id": id, "blockout": {"shape": {"Stairs": {"height": 1.0, "length": 2.0, "width": 1.0, "steps": 999}}}}),
             )
             .unwrap()
             .unwrap_err();
@@ -1844,6 +2160,55 @@ fn agent_searches_finds_usages_and_groups() {
                 .is_err()
         );
 
+        // Code navigation: what a name is, its references, renaming it.
+        let hp_at = src.find("hp.len").unwrap();
+        let sym = call(
+            &mut c,
+            "script.symbol",
+            json!({"path": "scripts/hero.spk", "line": 3, "col": 12}),
+        );
+        assert_eq!(sym["found"], json!(true));
+        assert_eq!(sym["symbol"]["kind"], json!("local variable"));
+        assert_eq!(sym["symbol"]["detail"], json!("let hp: [int]"));
+        assert_eq!(sym["symbol"]["definition"]["line"], json!(2));
+        let refs = call(
+            &mut c,
+            "script.references",
+            json!({"path": "scripts/hero.spk", "offset": hp_at}),
+        );
+        assert_eq!(refs["references"].as_array().unwrap().len(), 2);
+        let preview = call(
+            &mut c,
+            "script.rename",
+            json!({"path": "scripts/hero.spk", "offset": hp_at, "new_name": "health", "preview": true}),
+        );
+        assert_eq!(preview["count"], json!(2));
+        assert_eq!(preview["files"][0]["lines"], json!([2, 3]));
+        assert!(
+            c.call(
+                "script.rename",
+                json!({"path": "scripts/hero.spk", "offset": hp_at, "new_name": "fn"})
+            )
+            .unwrap()
+            .is_err()
+        );
+        let done = call(
+            &mut c,
+            "script.rename",
+            json!({"path": "scripts/hero.spk", "offset": hp_at, "new_name": "health"}),
+        );
+        assert_eq!(done["files"], json!(["scripts/hero.spk"]));
+        let renamed = call(&mut c, "script.read", json!({"path": "scripts/hero.spk"}));
+        assert!(
+            renamed["source"]
+                .as_str()
+                .unwrap()
+                .contains("print(health.len())")
+        );
+        call(&mut c, "history.undo", json!({}));
+        let back = call(&mut c, "script.read", json!({"path": "scripts/hero.spk"}));
+        assert_eq!(back["source"], json!(src));
+
         // Replace in files: only the kept files, one undo step.
         call(
             &mut c,
@@ -1961,6 +2326,90 @@ fn agent_searches_finds_usages_and_groups() {
                 .unwrap()
                 .is_err()
         );
+        // With a snap step the pivot lands on the grid (3, 0, 1 → 3, 0, 2
+        // with 2 m steps) and the world placement stays.
+        let a2 = id(&call(
+            &mut c,
+            "entity.create",
+            json!({"name": "A2", "components": {"transform": {"translation": [2.0, 0.0, 0.0]}}}),
+        ));
+        let b2 = id(&call(
+            &mut c,
+            "entity.create",
+            json!({"name": "B2", "components": {"transform": {"translation": [4.0, 0.0, 2.0]}}}),
+        ));
+        let g2 = id(&call(
+            &mut c,
+            "entity.group",
+            json!({"ids": [a2, b2], "snap": 2.0}),
+        ));
+        let gv = call(&mut c, "entity.get", json!({"id": g2}));
+        assert_eq!(gv["transform"]["translation"], json!([4.0, 0.0, 2.0]));
+        assert!(
+            c.call("entity.group", json!({"ids": [a2], "snap": -1.0}))
+                .unwrap()
+                .is_err()
+        );
+        // A group is picked as one object; flags change in one call.
+        let flags = call(
+            &mut c,
+            "entity.set_flags",
+            json!({"ids": [g], "locked": true}),
+        );
+        assert_eq!(flags["flags"][0]["select_as_group"], json!(true));
+        assert_eq!(flags["flags"][0]["locked"], json!(true));
+        assert!(
+            c.call("entity.set_flags", json!({"ids": [g], "locked": "yes"}))
+                .unwrap()
+                .is_err()
+        );
+
+        // Folders organise without moving anything.
+        let folder = id(&call(
+            &mut c,
+            "entity.create_folder",
+            json!({"name": "Props", "ids": [g]}),
+        ));
+        assert_eq!(
+            call(&mut c, "entity.children", json!({"id": folder}))["ids"],
+            json!([g])
+        );
+        let gv = call(&mut c, "entity.get", json!({"id": g}));
+        assert_eq!(gv["transform"]["translation"], json!([3.0, 0.0, 1.0]));
+        // Only folders (or the root) hold folders.
+        assert!(
+            c.call("entity.create_folder", json!({"parent": a}))
+                .unwrap()
+                .is_err()
+        );
+        let inner = id(&call(
+            &mut c,
+            "entity.create_folder",
+            json!({"parent": folder}),
+        ));
+        assert_eq!(
+            call(&mut c, "entity.get", json!({"id": inner}))["name"],
+            json!("Folder")
+        );
+        // The active folder receives new objects whatever is selected.
+        assert_eq!(
+            call(&mut c, "entity.active_folder", json!({}))["id"],
+            Value::Null
+        );
+        assert_eq!(
+            call(&mut c, "entity.active_folder", json!({"id": folder}))["id"],
+            json!(folder)
+        );
+        assert!(
+            c.call("entity.active_folder", json!({"id": a}))
+                .unwrap()
+                .is_err(),
+            "only folders"
+        );
+        assert_eq!(
+            call(&mut c, "entity.active_folder", json!({"id": null}))["id"],
+            Value::Null
+        );
 
         // Sound preview.
         let started = call(
@@ -2046,7 +2495,11 @@ fn agent_exports_for_windows_and_macos() {
         // What ships: no build marker in a fake player, its size, and no
         // warning for a small player outside cargo's debug folder.
         assert!(w["details"]["build"].is_null(), "{w}");
-        assert_eq!(w["details"]["size_bytes"], 128);
+        assert_eq!(
+            w["details"]["size_bytes"],
+            fake_player("pe").len(),
+            "the player's size"
+        );
         assert_eq!(w["details"]["warnings"], json!([]));
         let m = by("macos");
         assert!(m["player"].is_null());
@@ -2082,7 +2535,6 @@ fn agent_exports_for_windows_and_macos() {
             r["zip"]["bytes"].as_u64(),
             Some(std::fs::metadata(&zip).unwrap().len())
         );
-        assert_eq!(r["executable_bytes"], 128);
         assert!(r["identifier_assigned"].is_string(), "first export: {r}");
         assert!(
             r["escape"].as_str().unwrap().starts_with("Escape "),
@@ -2090,8 +2542,24 @@ fn agent_exports_for_windows_and_macos() {
         );
         let exe = std::path::PathBuf::from(r["executable"].as_str().unwrap());
         assert!(exe.is_file());
+        // The player branded with the game's icon and version: bigger than
+        // the player it came from, and reported as it is on disk.
+        let exe_bytes = std::fs::metadata(&exe).unwrap().len();
+        assert_eq!(r["executable_bytes"].as_u64(), Some(exe_bytes));
+        assert!(exe_bytes > fake_player("pe").len() as u64, "{r}");
         assert!(exe.to_string_lossy().ends_with(".exe"), "{}", exe.display());
         assert!(std::path::Path::new(r["bundle"].as_str().unwrap()).is_file());
+        // Exporting again without `zip` still re-zips the zip the first
+        // export made: it never keeps the previous build.
+        std::fs::write(&zip, b"stale").unwrap();
+        let r = call(
+            &mut c,
+            "export.game",
+            json!({"out_dir": win_out, "target": "windows", "player": win, "native_scripts": false}),
+        );
+        assert_eq!(r["zip"]["path"].as_str(), zip.to_str(), "{r}");
+        assert_eq!(r["zip"]["files"], 2, "{r}");
+        assert_ne!(std::fs::read(&zip).unwrap(), b"stale");
         // A zip that cannot be written (a folder is in its place) does not
         // lose the export: the report comes back with `zip_error`.
         std::fs::remove_file(&zip).unwrap();
@@ -2286,6 +2754,148 @@ fn agent_previews_particles_and_levels_of_detail() {
         let info = call(&mut c, "particles.preview", json!({"step": 0.5}));
         assert!(info["total_particles"].as_u64().unwrap() > 0);
         call(&mut c, "entity.delete", json!({"id": sparks}));
+
+        // The module stack: an old-style emitter has the canonical stack; modules are
+        // added by search, reordered, switched off and tuned, each one undo step.
+        let swirl = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Swirl", "components": {
+                "transform": {},
+                "particle_emitter": {"rate": 30.0, "seed": 2, "gravity": [0.0, -2.0, 0.0]},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let stack = call(&mut c, "particles.modules", json!({"id": swirl}));
+        assert_eq!(stack["plain"], true);
+        assert!(stack["gpu_unsupported"].is_null());
+        let ids = |v: &Value| -> Vec<String> {
+            v["modules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(ids(&stack)[0], "spawn_rate");
+        assert!(ids(&stack).contains(&"gravity".to_string()));
+        let found = call(
+            &mut c,
+            "particles.module_catalog",
+            json!({"query": "tornado", "id": swirl}),
+        );
+        assert_eq!(found["modules"][0]["id"], "vortex");
+        assert_eq!(found["modules"][0]["stage"], "update");
+        assert_eq!(found["modules"][0]["settings"]["strength"], 3.0);
+        let update = call(
+            &mut c,
+            "particles.module_catalog",
+            json!({"stage": "update", "id": swirl}),
+        );
+        assert!(
+            !ids(&update).contains(&"gravity".to_string()),
+            "built-ins it has are not offered again"
+        );
+        call(
+            &mut c,
+            "particles.add_module",
+            json!({"id": swirl, "module": "vortex", "settings": {"strength": 6.0}}),
+        );
+        let stack = call(
+            &mut c,
+            "particles.add_module",
+            json!({"id": swirl, "module": "speed_limit"}),
+        );
+        assert_eq!(stack["plain"], false);
+        assert!(
+            stack["gpu_unsupported"]
+                .as_str()
+                .unwrap()
+                .contains("module stack")
+        );
+        let names = ids(&stack);
+        let gravity = names.iter().position(|m| m == "gravity").unwrap();
+        let limit = names.iter().position(|m| m == "speed_limit").unwrap();
+        assert_eq!(names[gravity + 1], "vortex");
+        let stack = call(
+            &mut c,
+            "particles.move_module",
+            json!({"id": swirl, "from": limit, "to": gravity}),
+        );
+        assert_eq!(ids(&stack)[gravity], "speed_limit");
+        let stack = call(
+            &mut c,
+            "particles.set_module",
+            json!({"id": swirl, "index": gravity, "settings": {"max_speed": 1.5}}),
+        );
+        assert_eq!(stack["modules"][gravity]["settings"]["max_speed"], 1.5);
+        let stack = call(
+            &mut c,
+            "particles.enable_module",
+            json!({"id": swirl, "index": gravity + 1, "enabled": false}),
+        );
+        assert_eq!(stack["modules"][gravity + 1]["id"], "gravity");
+        assert_eq!(stack["modules"][gravity + 1]["enabled"], false);
+        let saved = call(
+            &mut c,
+            "component.get",
+            json!({"id": swirl, "component": "particle_emitter"}),
+        );
+        assert_eq!(
+            saved["modules"].as_array().unwrap().len(),
+            ids(&stack).len()
+        );
+        let info = call(&mut c, "particles.preview", json!({"step": 0.5}));
+        assert!(info["total_particles"].as_u64().unwrap() > 0);
+        for (method, params) in [
+            ("particles.remove_module", json!({"id": swirl, "index": 2})),
+            (
+                "particles.enable_module",
+                json!({"id": swirl, "index": 2, "enabled": false}),
+            ),
+            (
+                "particles.add_module",
+                json!({"id": swirl, "module": "gravity"}),
+            ),
+            (
+                "particles.add_module",
+                json!({"id": swirl, "module": "warp_drive"}),
+            ),
+            (
+                "particles.move_module",
+                json!({"id": swirl, "from": 0, "to": gravity}),
+            ),
+            (
+                "particles.set_module",
+                json!({"id": swirl, "index": gravity, "settings": {"speed": 1}}),
+            ),
+            (
+                "particles.set_module",
+                json!({"id": swirl, "index": 0, "settings": {}}),
+            ),
+            ("particles.module_catalog", json!({"stage": "afterwards"})),
+            ("particles.modules", json!({"id": fire + 1000})),
+        ] {
+            let err = c.call(method, params.clone()).unwrap().unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{method} {params}");
+        }
+        for _ in 0..5 {
+            call(&mut c, "history.undo", json!({}));
+        }
+        let back = call(&mut c, "particles.modules", json!({"id": swirl}));
+        assert_eq!(back["plain"], true);
+        let saved = call(
+            &mut c,
+            "component.get",
+            json!({"id": swirl, "component": "particle_emitter"}),
+        );
+        assert_eq!(
+            saved["modules"],
+            json!([]),
+            "undo restores the old file form"
+        );
+        call(&mut c, "entity.delete", json!({"id": swirl}));
 
         // Level of detail: a sphere that turns into a cube when small, culled far away.
         let rock = call(
@@ -2534,6 +3144,42 @@ fn agent_lays_out_a_level_from_orthographic_views() {
             .unwrap()
             .unwrap_err();
         assert_eq!(err.code, codes::INVALID_PARAMS);
+
+        // The quad layout: four panes, each with its own camera; camera.*
+        // acts on the active one.
+        let l = call(&mut c, "camera.layout", json!({}));
+        assert_eq!(l["layout"], "single");
+        assert_eq!(l["panes"], json!([]));
+        let l = call(&mut c, "camera.layout", json!({"layout": "quad"}));
+        assert_eq!(l["layout"], "quad");
+        let views: Vec<&str> = l["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["view"].as_str().unwrap())
+            .collect();
+        assert_eq!(views, ["Perspective", "Top", "Front", "Right"]);
+        assert_eq!(l["active"], 1, "the Top view opened in the Top pane");
+        let l = call(&mut c, "camera.layout", json!({"pane": 0}));
+        assert_eq!(l["active"], 0);
+        call(&mut c, "camera.view", json!({"view": "perspective"}));
+        let l = call(&mut c, "camera.layout", json!({"pane": 2}));
+        assert_eq!(l["panes"][0]["view"], "Perspective");
+        assert_eq!(call(&mut c, "camera.get", json!({}))["view"], "Front");
+        for bad in [
+            json!({"pane": 4}),
+            json!({"layout": "triple"}),
+            json!({"pane": -1}),
+        ] {
+            let err = c.call("camera.layout", bad).unwrap().unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS);
+        }
+        let l = call(&mut c, "camera.layout", json!({"layout": "single"}));
+        assert_eq!(
+            (l["layout"].as_str(), l["active"].as_u64()),
+            (Some("single"), Some(2))
+        );
+        call(&mut c, "camera.layout", json!({"pane": 1}));
 
         // Placement points land on the floor, rounded to the grid.
         let p = call(
@@ -2833,6 +3479,17 @@ fn agent_sets_up_lighting_features() {
         assert_eq!(env["volumetric_fog"]["density"], 10.0, "clamped");
         assert_eq!(env["volumetric_fog"]["distance"], 64.0, "kept");
         assert_eq!(env["ssr"]["quality"], "High");
+        assert_eq!(env["ssgi"]["enabled"], false);
+        let env = call(
+            &mut c,
+            "lighting.set_environment",
+            json!({"ssgi": {"enabled": true, "quality": "Low", "intensity": 4.0}}),
+        );
+        assert_eq!(env["ssgi"]["enabled"], true);
+        assert_eq!(env["ssgi"]["quality"], "Low");
+        assert_eq!(env["ssgi"]["intensity"], 1.0, "clamped");
+        assert_eq!(env["ssr"]["quality"], "High", "kept");
+        call(&mut c, "history.undo", json!({}));
         let scene = call(&mut c, "scene.get", json!({}));
         assert_eq!(
             scene["settings"]["environment"]["volumetric_fog"]["enabled"],
@@ -2843,6 +3500,7 @@ fn agent_sets_up_lighting_features() {
             json!({"ssr": {"sharpness": 1.0}}),
             json!({"ssr": {"quality": "Ultra"}}),
             json!({"volumetric_fog": 3}),
+            json!({"ssgi": {"bounces": 2}}),
         ] {
             let e = c
                 .call("lighting.set_environment", bad.clone())
@@ -2856,6 +3514,43 @@ fn agent_sets_up_lighting_features() {
             false,
             "one undo step"
         );
+
+        // New lights are sized for the scene's exposure: four stops brighter,
+        // a lamp sixteen times dimmer (give or take the rounding).
+        let day = call(&mut c, "lighting.new_light_intensity", json!({}));
+        assert_eq!(day["lights"].as_array().unwrap().len(), 4);
+        assert_eq!(day["lights"][0]["kind"], "directional");
+        assert_eq!(day["lights"][0]["intensity"], 3.0);
+        assert_eq!(day["lights"][0]["unit"], "lux");
+        let lamp = |v: &Value| v["lights"][0]["intensity"].as_f64().unwrap();
+        let point_day = call(
+            &mut c,
+            "lighting.new_light_intensity",
+            json!({"kind": "point", "distance": 2.0}),
+        );
+        assert_eq!(point_day["lights"][0]["unit"], "lm");
+        assert!((point_day["lights"][0]["value"].as_f64().unwrap() - 1.0e6).abs() < 10.0);
+        call(
+            &mut c,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"exposure_ev": 4.0}}}),
+        );
+        let point_night = call(
+            &mut c,
+            "lighting.new_light_intensity",
+            json!({"kind": "point_light"}),
+        );
+        assert_eq!(point_night["exposure_ev"], 4.0);
+        let ratio = lamp(&point_day) / lamp(&point_night);
+        assert!((10.0..=24.0).contains(&ratio), "{ratio}");
+        for bad in [json!({"kind": "lamp"}), json!({"distance": -1.0})] {
+            let e = c
+                .call("lighting.new_light_intensity", bad.clone())
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(e.code, codes::INVALID_PARAMS, "{bad}");
+        }
+        call(&mut c, "history.undo", json!({}));
 
         // Area lights and volumes are components.
         let panel = call(
@@ -2905,6 +3600,67 @@ fn agent_sets_up_lighting_features() {
         let playing = c.call("lighting.bake", json!({})).unwrap().unwrap_err();
         assert_eq!(playing.code, codes::INVALID_PARAMS);
         call(&mut c, "play.stop", json!({}));
+
+        // Lightmaps need lightmapped meshes.
+        let none = c
+            .call("lighting.bake_lightmaps", json!({}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(none.code, codes::INVALID_PARAMS);
+        assert!(none.message.contains("Lightmapped"), "{}", none.message);
+        let report = call(&mut c, "lighting.lightmaps", json!({}));
+        assert_eq!(report["path"], Value::Null);
+        assert_eq!(report["lightmapped"], json!([]));
+        let floor = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Floor", "components": {"transform": {}, "mesh_renderer": {"lightmap": {"enabled": true}}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let report = call(
+            &mut c,
+            "lighting.set_lightmap_settings",
+            json!({"texels_per_meter": 16.0, "page_size": 500, "data": "scenes/old.lightmap"}),
+        );
+        assert_eq!(report["settings"]["texels_per_meter"], 16.0);
+        assert_eq!(report["settings"]["page_size"], 512, "a power of two");
+        assert_eq!(report["lightmapped"], json!([floor]));
+        assert_eq!(report["stale"], json!([floor]));
+        assert!(report["error"].is_string(), "the file does not exist");
+        for bad in [
+            json!({}),
+            json!({"page": 64}),
+            json!({"samples": -1}),
+            json!({"data": "../x.lightmap"}),
+            json!({"data": "scenes/x.png"}),
+        ] {
+            let e = c
+                .call("lighting.set_lightmap_settings", bad.clone())
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(e.code, codes::INVALID_PARAMS, "{bad}");
+        }
+        // Without a renderer in this host the bake stays queued until cancelled.
+        let queued = call(&mut c, "lighting.bake_lightmaps", json!({}));
+        assert_eq!(
+            (queued["state"].as_str(), queued["objects"].as_u64()),
+            (Some("queued"), Some(1))
+        );
+        let cancelled = call(&mut c, "lighting.cancel_lightmap_bake", json!({}));
+        assert_eq!(cancelled["cancelled"], true);
+        assert_eq!(
+            call(&mut c, "lighting.lightmap_status", json!({}))["state"],
+            "cancelled"
+        );
+        let cleared = call(&mut c, "lighting.clear_lightmaps", json!({}));
+        assert_eq!(cleared["cleared"], true);
+        assert_eq!(cleared["path"], Value::Null);
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "lighting.lightmaps", json!({}))["path"],
+            "scenes/old.lightmap"
+        );
     });
 }
 
@@ -3012,7 +3768,7 @@ fn scene_settings_refuse_every_non_finite_number_and_only_check_what_a_patch_cha
         json!({"environment": {"fog": {"height_density": -1e300}}}),
         json!({"environment": {"grading": {"contrast": 1e300}}}),
         json!({"environment": {"grading": {"lift": [0.0, 1e300, 0.0]}}}),
-        json!({"environment": {"auto_exposure": {"min_ev": 1e300}}}),
+        json!({"environment": {"auto_exposure": {"min_ev100": 1e300}}}),
         json!({"environment": {"ssao": {"direct_lighting": 1e300}}}),
         json!({"environment": {"sky_tint": [1e300, 1.0, 1.0]}}),
     ] {
@@ -3177,7 +3933,14 @@ fn agent_adds_effects_dresses_the_player_and_fixes_a_trigger_nobody_touches() {
             .collect();
         assert_eq!(
             names,
-            ["Sparkles", "Sparkle Burst", "Fire", "Smoke", "Dust"]
+            [
+                "Sparkles",
+                "Sparkle Burst",
+                "Fire",
+                "Smoke",
+                "Dust",
+                "Magic Swirl"
+            ]
         );
         assert!(presets[2]["emitter"]["rate"].as_f64().unwrap() > 0.0);
         let fire = call(
@@ -3414,6 +4177,63 @@ fn agent_adds_effects_dresses_the_player_and_fixes_a_trigger_nobody_touches() {
             let err = c.call("script.attach", bad).unwrap().unwrap_err();
             assert_eq!(err.code, codes::INVALID_PARAMS);
         }
+        // A platform on a Static body with a script that moves it: reported, then fixed.
+        let slab = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Slab", "components": {
+                "rigid_body": {"body_type": "Fixed"}, "collider": {}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/slide.spk",
+                   "source": "fn on_update(dt: float) { self.position.x += dt }\n"}),
+        );
+        let r = call(
+            &mut c,
+            "script.attach",
+            json!({"id": slab, "path": "scripts/slide.spk"}),
+        );
+        assert_eq!(r["body_type"], Value::Null, "not a template: left alone");
+        let movers = call(&mut c, "physics.static_movers", json!({}));
+        assert_eq!(movers.as_array().unwrap().len(), 1, "{movers}");
+        assert_eq!(movers[0]["id"], json!(slab));
+        assert_eq!(movers[0]["body"], "fixed");
+        let r = call(&mut c, "physics.make_kinematic", json!({"id": slab}));
+        assert_eq!(r["changed"], true);
+        assert_eq!(call(&mut c, "physics.static_movers", json!({})), json!([]));
+        assert_eq!(
+            call(&mut c, "physics.make_kinematic", json!({"id": slab}))["changed"],
+            false
+        );
+        // The Moving platform template sets the body itself.
+        let lift = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Lift", "components": {
+                "rigid_body": {"body_type": "Fixed"}, "collider": {}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/lift.spk",
+                   "source": include_str!("../templates/scripts/moving_platform.spk")}),
+        );
+        let r = call(
+            &mut c,
+            "script.attach",
+            json!({"id": lift, "path": "scripts/lift.spk"}),
+        );
+        assert_eq!(r["body_type"], "kinematic_position");
+        // Leave the scene as it was for the rest of the scenario.
+        for _ in 0..5 {
+            call(&mut c, "history.undo", json!({}));
+        }
         // Now a tagged moving body could wear a model too; an untagged one cannot.
         let crate_ = call(
             &mut c,
@@ -3441,7 +4261,7 @@ fn agent_profiles_play_mode_frames() {
     dispatch(
         &mut core,
         "script.write",
-        json!({"path": "scripts/spin.spk", "source": "fn on_update(dt: float) { self.position = self.position + vec3(dt, 0, 0) }"}),
+        json!({"path": "scripts/spin.spk", "source": "fn step(dt: float) -> vec3 {\n    return vec3(dt, 0, 0)\n}\nfn on_update(dt: float) {\n    self.position = self.position + step(dt)\n}\n"}),
     )
     .unwrap();
     dispatch(
@@ -3495,6 +4315,104 @@ fn agent_profiles_play_mode_frames() {
         )
         .is_err()
     );
+
+    // Recording like the Profiler window: a rolling capture inspected
+    // while it runs, with every Spark function timed.
+    let status = dispatch(&mut core, "profiler.record", json!({"deep": true})).unwrap();
+    assert_eq!(status["recording"], true, "{status}");
+    assert_eq!(status["deep"], true);
+    assert!(dispatch(&mut core, "profiler.record", json!({"deep": "yes"})).is_err());
+    assert_eq!(status["target"], "play_mode", "{status}");
+    assert!(dispatch(&mut core, "profiler.record", json!({"target": "gpu"})).is_err());
+    assert!(status["skipped"].is_u64(), "{status}");
+    dispatch(&mut core, "play.step", json!({"frames": 6})).unwrap();
+    let status = dispatch(&mut core, "profiler.status", json!({})).unwrap();
+    assert!(status["frames"].as_u64().unwrap() >= 6, "{status}");
+    let frames = dispatch(&mut core, "profiler.frames", json!({"last": 4})).unwrap();
+    let frames = frames.as_array().unwrap();
+    assert_eq!(frames.len(), 4);
+    let last = &frames[3];
+    assert!(last["frame_ms"].as_f64().unwrap() >= 0.0);
+    assert!(
+        last["categories"]["scripts"].as_f64().unwrap() >= 0.0,
+        "{last}"
+    );
+    assert!(
+        last["counters"]["entities"].as_f64().unwrap() >= 1.0,
+        "{last}"
+    );
+    assert!(last["counters"]["physics bodies"].is_number(), "{last}");
+    // The call tree of the newest frame: the hook under `scripts`, the
+    // helper it called under the hook.
+    let frame = dispatch(&mut core, "profiler.frame", json!({})).unwrap();
+    assert_eq!(frame["index"], last["index"]);
+    fn find<'a>(nodes: &'a Value, name: &str) -> Option<&'a Value> {
+        nodes.as_array()?.iter().find_map(|n| {
+            if n["name"] == name {
+                Some(n)
+            } else {
+                find(&n["children"], name)
+            }
+        })
+    }
+    let hook = find(&frame["tree"], "scripts/spin.spk::on_update")
+        .unwrap_or_else(|| panic!("no hook in {frame}"));
+    let helper = find(&hook["children"], "scripts/spin.spk::step")
+        .unwrap_or_else(|| panic!("no helper under {hook}"));
+    assert!(helper["total_ms"].as_f64().unwrap() <= hook["total_ms"].as_f64().unwrap());
+    let index = frames[0]["index"].as_u64().unwrap();
+    let older = dispatch(&mut core, "profiler.frame", json!({"index": index})).unwrap();
+    assert_eq!(older["index"], index);
+    assert!(dispatch(&mut core, "profiler.frame", json!({"index": u64::MAX})).is_err());
+    let spots = dispatch(&mut core, "profiler.hotspots", json!({"limit": 50})).unwrap();
+    let spots = spots.as_array().unwrap();
+    assert!(spots.len() <= 50);
+    assert!(
+        spots.iter().any(|s| s["name"] == "scripts/spin.spk::step"),
+        "{spots:?}"
+    );
+    // Broken down by entity, the hook rows name the entity that ran them.
+    let per = dispatch(&mut core, "profiler.frame", json!({"by_entity": true})).unwrap();
+    let hook = find(&per["tree"], "scripts/spin.spk::on_update")
+        .unwrap_or_else(|| panic!("no hook in {per}"));
+    assert!(hook["entity"].as_u64().is_some_and(|e| e > 0), "{hook}");
+    let spots = dispatch(
+        &mut core,
+        "profiler.hotspots",
+        json!({"by_entity": true, "limit": 50}),
+    )
+    .unwrap();
+    assert!(
+        spots
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "scripts/spin.spk::on_update" && s["entity"].is_u64()),
+        "{spots}"
+    );
+    let out = dispatch(
+        &mut core,
+        "profiler.export",
+        json!({"path": "profiles/live.json"}),
+    )
+    .unwrap();
+    let trace: Value =
+        serde_json::from_slice(&std::fs::read(out["trace"].as_str().unwrap()).unwrap()).unwrap();
+    assert!(
+        trace["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "scripts/spin.spk::step")
+    );
+    assert!(dispatch(&mut core, "profiler.export", json!({"path": "../x.json"})).is_err());
+    let status = dispatch(&mut core, "profiler.record", json!({"on": false})).unwrap();
+    assert_eq!(status["recording"], false);
+    assert_eq!(status["deep"], false);
+    assert!(
+        status["frames"].as_u64().unwrap() >= 6,
+        "frames stay for inspection"
+    );
 }
 
 #[test]
@@ -3541,5 +4459,465 @@ fn agent_changes_editor_preferences() {
         assert_eq!(e.code, codes::INVALID_PARAMS);
         let r = call(&mut c, "prefs.external_editors", json!({}));
         assert!(r["presets"].as_array().unwrap().len() >= 5);
+    });
+}
+
+#[test]
+fn agent_runs_several_scripts_and_wires_signals() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        for (path, source) in [
+            (
+                "scripts/switch.spk",
+                "signal pressed(by: entity)\nvar done = false\nfn on_update(dt: float) {\n    if not done {\n        done = true\n        pressed.emit(self)\n    }\n}\n",
+            ),
+            (
+                "scripts/lamp.spk",
+                "export var level: int = 0\nexport var presser: entity\npub fn power(by: entity, amount: int) {\n    level += amount\n    presser = by\n}\n",
+            ),
+            ("scripts/glow.spk", "export var glow: float = 0.5\n"),
+        ] {
+            call(
+                &mut c,
+                "script.write",
+                json!({"path": path, "source": source}),
+            );
+        }
+        let make = |c: &mut RpcClient, name: &str| {
+            call(c, "entity.create", json!({"name": name}))["id"]
+                .as_u64()
+                .unwrap()
+        };
+        let switch = make(&mut c, "Switch");
+        let lamp = make(&mut c, "Lamp");
+        assert_eq!(
+            call(
+                &mut c,
+                "script.add",
+                json!({"id": switch, "path": "scripts/switch.spk"})
+            )["index"],
+            0
+        );
+        call(
+            &mut c,
+            "script.add",
+            json!({"id": lamp, "path": "scripts/lamp.spk"}),
+        );
+        let r = call(
+            &mut c,
+            "script.add",
+            json!({"id": lamp, "path": "scripts/glow.spk"}),
+        );
+        assert_eq!(r["index"], 1);
+        let list = call(&mut c, "script.list", json!({"id": lamp}));
+        assert_eq!(list[0]["path"], "scripts/lamp.spk");
+        assert_eq!(list[1]["path"], "scripts/glow.spk");
+        assert_eq!(list[1]["enabled"], true);
+        // Glow runs first from now on.
+        call(
+            &mut c,
+            "script.move",
+            json!({"id": lamp, "from": 1, "to": 0}),
+        );
+        assert_eq!(
+            call(&mut c, "script.list", json!({"id": lamp}))[0]["path"],
+            "scripts/glow.spk"
+        );
+
+        let i = call(
+            &mut c,
+            "script.interface",
+            json!({"path": "scripts/lamp.spk"}),
+        );
+        assert_eq!(i["functions"][0]["name"], "power");
+        assert_eq!(
+            i["functions"][0]["params"][1],
+            json!({"name": "amount", "type": "int"})
+        );
+        assert_eq!(i["variables"][0]["exported"], true);
+        let i = call(
+            &mut c,
+            "script.interface",
+            json!({"path": "scripts/switch.spk"}),
+        );
+        assert_eq!(i["signals"][0]["name"], "pressed");
+
+        let fns = call(
+            &mut c,
+            "signal.functions",
+            json!({"id": switch, "signal": "pressed", "target": lamp}),
+        );
+        assert_eq!(fns[0]["function"], "power");
+        assert_eq!(fns[0]["takes_signal_values"], true);
+        assert_eq!(fns[0]["signature"], "(by: entity, amount: int)");
+
+        for bad in [
+            json!({"id": switch, "signal": "pressed", "target": lamp, "function": "nope"}),
+            json!({"id": switch, "signal": "pressed", "target": lamp, "function": "power", "args": ["x"]}),
+            json!({"id": switch, "signal": "pressed", "target": lamp, "function": "power", "args": [1, 2, 3]}),
+            json!({"id": switch, "signal": "nah", "target": lamp, "function": "power", "args": [1]}),
+            json!({"id": switch, "index": 4, "signal": "pressed", "target": lamp, "function": "power", "args": [1]}),
+            json!({"id": switch, "signal": "pressed", "target": 99999, "function": "power", "args": [1]}),
+        ] {
+            let err = c.call("signal.connect", bad.clone()).unwrap().unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{bad}: {err:?}");
+        }
+        let r = call(
+            &mut c,
+            "signal.connect",
+            json!({"id": switch, "signal": "pressed", "target": lamp, "function": "power", "args": [3]}),
+        );
+        assert_eq!(r["connection"], 0);
+        let list = call(&mut c, "script.list", json!({"id": switch}));
+        assert_eq!(list[0]["connections"][0]["args"], json!([3]));
+        assert_eq!(list[0]["problems"], json!([]));
+        assert_eq!(call(&mut c, "signal.problems", json!({})), json!([]));
+
+        // Played: the switch's signal runs the lamp's function.
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "play.step", json!({"frames": 3}));
+        let fields = call(&mut c, "script.fields", json!({"id": lamp, "index": 1}));
+        assert_eq!(fields["level"], 3);
+        assert_eq!(fields["presser"], json!({"entity": switch}));
+        let glow = call(&mut c, "script.fields", json!({"id": lamp, "index": 0}));
+        assert_eq!(glow.get("level"), None, "each script has its own fields");
+        call(
+            &mut c,
+            "script.set_field",
+            json!({"id": lamp, "index": 0, "name": "glow", "value": 2.0}),
+        );
+        assert_eq!(
+            call(&mut c, "script.fields", json!({"id": lamp, "index": 0}))["glow"],
+            2.0
+        );
+        let s = call(&mut c, "debug.signals", json!({}));
+        assert_eq!(s["recent"][0]["signal"], "pressed");
+        assert_eq!(s["recent"][0]["function"], "power");
+        assert_eq!(s["recent"][0]["editor"], true);
+        assert_eq!(s["recent"][0]["target"], json!(lamp));
+        call(&mut c, "play.stop", json!({}));
+        assert!(c.call("debug.signals", json!({})).unwrap().is_err());
+
+        // The lamp loses its function: the connection is reported.
+        call(
+            &mut c,
+            "script.write",
+            json!({"path": "scripts/lamp.spk", "source": "export var level: int = 0\n"}),
+        );
+        let problems = call(&mut c, "signal.problems", json!({}));
+        assert_eq!(problems.as_array().unwrap().len(), 1, "{problems}");
+        assert_eq!(problems[0]["id"], json!(switch));
+        assert_eq!(problems[0]["signal"], "pressed");
+        assert!(problems[0]["message"].as_str().unwrap().contains("power"));
+        call(
+            &mut c,
+            "signal.disconnect",
+            json!({"id": switch, "connection": 0}),
+        );
+        assert_eq!(call(&mut c, "signal.problems", json!({})), json!([]));
+
+        call(
+            &mut c,
+            "script.set_enabled",
+            json!({"id": lamp, "index": 0, "enabled": false}),
+        );
+        assert_eq!(
+            call(&mut c, "script.list", json!({"id": lamp}))[0]["enabled"],
+            false
+        );
+        call(&mut c, "script.remove", json!({"id": lamp, "index": 0}));
+        let list = call(&mut c, "script.list", json!({"id": lamp}));
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["path"], "scripts/lamp.spk");
+        let err = c
+            .call("script.remove", json!({"id": lamp, "index": 3}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "script.list", json!({"id": lamp}))
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    });
+}
+
+#[test]
+fn project_settings_cover_icon_publisher_window_and_splash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(256, 256, image::Rgba([250, 120, 20, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+    std::fs::write(dir.path().join("assets/icon.png"), &png).unwrap();
+    let before = dispatch(&mut core, "project.settings", json!({})).unwrap();
+    assert_eq!(before["window"]["mode"], "Windowed");
+    assert_eq!(before["splash"]["made_with_ember"], false);
+    let r = dispatch(
+        &mut core,
+        "project.set_settings",
+        json!({
+            "name": "Slime Quest",
+            "icon": "assets/icon.png",
+            "company": "Slime Studio",
+            "copyright": "© 2026 Slime Studio",
+            "window": {"mode": "Borderless", "width": 1920, "height": 1080, "run_in_background": false},
+            "splash": {"made_with_ember": true, "seconds": 2.5},
+        }),
+    )
+    .unwrap();
+    assert_eq!(r["changed"], true);
+    assert_eq!(r["icon"], "assets/icon.png");
+    assert_eq!(r["window"]["mode"], "Borderless");
+    assert_eq!(r["window"]["run_in_background"], false);
+    assert_eq!(r["splash"]["seconds"], 2.5);
+    let m = ember_runtime::core::project::ProjectManifest::load(dir.path()).unwrap();
+    assert_eq!(m.player.company, "Slime Studio");
+    assert_eq!(m.window.title, "Slime Quest");
+    // Bad values are refused with the reason, and nothing changes.
+    for (params, want) in [
+        (json!({"icon": "assets/none.png"}), "icon"),
+        (json!({"window": {"width": 10}}), "width"),
+        (json!({"window": {"mode": "huge"}}), "window.mode"),
+        (json!({"splash": {"seconds": 99}}), "seconds"),
+    ] {
+        let e = dispatch(&mut core, "project.set_settings", params.clone()).unwrap_err();
+        assert!(e.contains(want), "{params}: {e}");
+    }
+    let again = dispatch(&mut core, "project.settings", json!({})).unwrap();
+    r.as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| *k != "changed")
+        .for_each(|(k, v)| assert_eq!(&again[k], v, "{k}"));
+}
+
+#[test]
+fn itch_status_reports_butler_and_the_upload_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    let s = dispatch(&mut core, "export.itch_status", json!({})).unwrap();
+    // Whether butler is installed depends on the machine; the shape does not.
+    assert!(s["installed"].is_boolean() && s["logged_in"].is_boolean());
+    assert_eq!(
+        s["ready"],
+        s["installed"].as_bool().unwrap() && s["logged_in"].as_bool().unwrap()
+    );
+    let s = dispatch(
+        &mut core,
+        "export.itch_status",
+        json!({"target": "linux", "project": "Me/My-Game", "folder": "/out/linux"}),
+    )
+    .unwrap();
+    assert_eq!(s["channel"], "linux");
+    let cmd: Vec<&str> = s["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(&cmd[..3], ["push", "/out/linux", "me/my-game:linux"]);
+    assert_eq!(cmd[3], "--userversion");
+    for bad in [
+        json!({"target": "amiga"}),
+        json!({"target": "linux", "project": "nope", "folder": "/x"}),
+    ] {
+        assert!(dispatch(&mut core, "export.itch_status", bad).is_err());
+    }
+}
+
+/// An agent lights one level for day and night with lighting scenarios: the scenarios
+/// keep their own sun and exposure, switching is one undo step, bad names are refused
+/// and switching while playing changes only the game.
+#[test]
+fn agent_lights_a_scene_for_day_and_night() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let none = call(&mut c, "lighting.scenarios", json!({}));
+        assert_eq!(none["active"], Value::Null);
+        assert_eq!(none["scenarios"], json!([]));
+        let sun = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Sun", "components": {"transform": {}, "directional_light": {}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let intensity = |c: &mut RpcClient| {
+            call(
+                c,
+                "component.get",
+                json!({"id": sun, "component": "directional_light"}),
+            )["intensity"]
+                .as_f64()
+                .unwrap()
+        };
+        let exposure = |c: &mut RpcClient| {
+            call(c, "scene.get", json!({}))["settings"]["environment"]["exposure_ev"]
+                .as_f64()
+                .unwrap()
+        };
+        call(&mut c, "lighting.scenario_add", json!({"name": "Day"}));
+        let s = call(&mut c, "lighting.scenario_add", json!({"name": "Night"}));
+        assert_eq!(s["active"], "Night");
+        assert_eq!(s["scenarios"][0]["name"], "Day");
+        assert!(s["scenarios"][0]["lights"].as_u64().unwrap() >= 1, "{s}");
+        // Make the night.
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": sun, "component": "directional_light", "value": {"intensity": 0.05}}),
+        );
+        call(
+            &mut c,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"exposure_ev": 3.0}}}),
+        );
+        let day = call(&mut c, "lighting.scenario_switch", json!({"name": "Day"}));
+        assert_eq!(day["active"], "Day");
+        assert_eq!(intensity(&mut c), 3.0);
+        assert_ne!(exposure(&mut c), 3.0);
+        call(&mut c, "lighting.scenario_switch", json!({"name": "Night"}));
+        assert!((intensity(&mut c) - 0.05).abs() < 1e-6);
+        assert_eq!(exposure(&mut c), 3.0);
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "lighting.scenarios", json!({}))["active"],
+            "Day",
+            "a switch is one undo step"
+        );
+        assert_eq!(intensity(&mut c), 3.0);
+        for (method, bad) in [
+            ("lighting.scenario_switch", json!({"name": "Noon"})),
+            ("lighting.scenario_switch", json!({})),
+            ("lighting.scenario_add", json!({"name": ""})),
+            ("lighting.scenario_add", json!({"name": "night"})),
+            ("lighting.scenario_add", json!({"name": "a/b"})),
+            ("lighting.scenario_remove", json!({"name": "Day"})),
+            (
+                "lighting.scenario_rename",
+                json!({"name": "Day", "new_name": "Night"}),
+            ),
+        ] {
+            let e = c.call(method, bad.clone()).unwrap().unwrap_err();
+            assert_eq!(e.code, codes::INVALID_PARAMS, "{method} {bad}");
+        }
+        let renamed = call(
+            &mut c,
+            "lighting.scenario_rename",
+            json!({"name": "Day", "new_name": "Noon"}),
+        );
+        assert_eq!(renamed["active"], "Noon");
+
+        // While playing, switching lights the game only.
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "lighting.scenario_switch", json!({"name": "Night"}));
+        assert_eq!(
+            call(&mut c, "lighting.scenarios", json!({}))["active"],
+            "Night"
+        );
+        call(&mut c, "play.stop", json!({}));
+        assert_eq!(
+            call(&mut c, "lighting.scenarios", json!({}))["active"],
+            "Noon"
+        );
+        assert_eq!(intensity(&mut c), 3.0);
+        call(&mut c, "lighting.scenario_remove", json!({"name": "Night"}));
+        let last = call(&mut c, "lighting.scenario_remove", json!({"name": "Noon"}));
+        assert_eq!(last["scenarios"], json!([]));
+        assert_eq!(intensity(&mut c), 3.0, "the scene keeps its lighting");
+
+        // Dynamic GI for the whole level in one call, then a quality preset.
+        let gi = call(&mut c, "lighting.dynamic_gi", json!({}));
+        assert_eq!(gi["quality"], "medium");
+        assert_eq!(gi["volumes"], json!([]));
+        call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Floor", "components": {"transform": {"scale": [20.0, 1.0, 20.0]}, "mesh_renderer": {}}}),
+        );
+        let gi = call(
+            &mut c,
+            "lighting.dynamic_gi",
+            json!({"add_volume": true, "quality": "low"}),
+        );
+        let volume = gi["added"].as_u64().expect("a volume was added");
+        assert_eq!(gi["quality"], "low");
+        assert_eq!(gi["settings"]["probes_per_frame"], 256);
+        assert_eq!(gi["volumes"][0]["id"], volume);
+        let v = call(
+            &mut c,
+            "component.get",
+            json!({"id": volume, "component": "irradiance_volume"}),
+        );
+        assert_eq!(
+            v["update"], "OnLightChange",
+            "Low relights after light changes only"
+        );
+        let gi = call(&mut c, "lighting.dynamic_gi", json!({"quality": "high"}));
+        assert_eq!(gi["quality"], "high");
+        assert_eq!(gi["added"], Value::Null);
+        let v = call(
+            &mut c,
+            "component.get",
+            json!({"id": volume, "component": "irradiance_volume"}),
+        );
+        assert_eq!(v["bounces"], 3);
+        assert_eq!(v["update"], "Realtime");
+        for bad in [json!({"quality": "ultra"}), json!({"add_volume": "yes"})] {
+            let e = c
+                .call("lighting.dynamic_gi", bad.clone())
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(e.code, codes::INVALID_PARAMS, "{bad}");
+        }
+    });
+}
+
+#[test]
+fn the_game_view_size_reaches_the_game_over_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let r = call(&mut c, "play.resolution", json!({}));
+        assert_eq!(r["resolution"], "free");
+        assert!(r["presets"].as_array().unwrap().len() >= 6);
+        assert_eq!(r["screen"], Value::Null, "not playing");
+        let r = call(&mut c, "play.resolution", json!({"resolution": "4:3"}));
+        assert_eq!(r["label"], "4:3");
+        // The game sees it from its first frame.
+        call(&mut c, "play.start", json!({}));
+        let r = call(&mut c, "play.resolution", json!({}));
+        assert_eq!(r["screen"], json!([960.0, 720.0]));
+        // Changed while playing.
+        let r = call(
+            &mut c,
+            "play.resolution",
+            json!({"resolution": "1920x1080"}),
+        );
+        assert_eq!(r["screen"], json!([1920.0, 1080.0]));
+        assert_eq!(r["label"], "1920×1080 (Full HD)");
+        let err = c
+            .call("play.resolution", json!({"resolution": "0:3"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        call(&mut c, "play.stop", json!({}));
     });
 }

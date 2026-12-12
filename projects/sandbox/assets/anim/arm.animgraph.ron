@@ -1,0 +1,36 @@
+// Animation graph of the rigged arm (checked by scripts/api_test.spk): idle, a 1D blend
+// space by speed, a one-shot wave entered by a trigger from any state, and an "Arm" montage
+// slot.
+(
+  model: "assets/models/rigged_arm.glb",
+  parameters: [
+    (name: "speed", kind: Float, default: 0.0),
+    (name: "wave", kind: Trigger, default: 0.0),
+    (name: "armed", kind: Bool, default: 0.0),
+    (name: "combo", kind: Int, default: 0.0),
+  ],
+  layers: [
+    (
+      name: "Base",
+      entry: "Idle",
+      states: [
+        (name: "Idle", motion: Clip(clip: "bend"), position: (0.0, 0.0)),
+        (
+          name: "Move",
+          motion: Blend1D(parameter: "speed", points: [(clip: "bend", value: 0.0), (clip: "walk", value: 2.0)]),
+          position: (240.0, 0.0),
+        ),
+        (name: "Wave", motion: Clip(clip: "wave"), looping: false, position: (120.0, 140.0)),
+      ],
+      transitions: [
+        (from: "Idle", to: "Move", duration: 0.2, conditions: [(parameter: "speed", op: Greater, value: 0.5)]),
+        (from: "Move", to: "Idle", duration: 0.2, conditions: [(parameter: "speed", op: Less, value: 0.5)]),
+        (from: "Any State", to: "Wave", duration: 0.1, conditions: [(parameter: "wave", op: IsTrue)]),
+        (from: "Wave", to: "Idle", duration: 0.2, exit_time: Some(1.0)),
+      ],
+    ),
+  ],
+  events: [(clip: "wave", name: "graph_wave", time: 1.0)],
+  // Montage slot: one-shot clips over the state machine, below Bone1 only.
+  slots: [(name: "Arm", mask: ["Bone1"])],
+)

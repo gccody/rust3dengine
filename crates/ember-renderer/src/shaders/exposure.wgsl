@@ -1,7 +1,9 @@
-// Eye adaptation: one 16x16 workgroup meters the HDR image (a 64x64 grid of samples,
-// center weighted) into a 64-bin histogram of log2(luminance / 0.18), averages the bins
-// between the low and high percentiles, and moves the stored EV towards the clamped result
-// with an exponential approach. The EV persists in a storage buffer across frames.
+// Eye adaptation and the exposure meter: one 16x16 workgroup meters the HDR image (a 64x64
+// grid of samples, center weighted) into a 64-bin histogram of log2(luminance / 0.18),
+// averages the bins between the low and high percentiles, and moves the stored EV towards
+// the clamped result with an exponential approach. The EV persists in a storage buffer
+// across frames; the unclamped average and the histogram (each bin's share of the samples)
+// follow it there for the editor's exposure readout.
 
 struct ExposureParams {
     // x: min EV, y: max EV, z: low percent, w: high percent.
@@ -12,8 +14,9 @@ struct ExposureParams {
 
 @group(0) @binding(0) var t_scene: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> exposure_params: ExposureParams;
-// x: adapted EV, y: target EV.
-@group(0) @binding(2) var<storage, read_write> state: array<f32, 4>;
+// 0: adapted EV, 1: target EV (clamped), 2: 1 once adapted, 3: metered average EV
+// (unclamped), 4..68: the histogram (share of the weighted samples per bin).
+@group(0) @binding(2) var<storage, read_write> state: array<f32, 68>;
 
 const BINS: u32 = 64u;
 const HIST_MIN_EV: f32 = -16.0;
@@ -84,6 +87,10 @@ fn cs_meter(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocat
         var target_ev = 0.0;
         if weight > 0.0 {
             target_ev = sum / weight;
+        }
+        state[3] = target_ev;
+        for (var b = 0u; b < BINS; b++) {
+            state[4u + b] = f32(atomicLoad(&histogram[b])) / max(total, 1.0);
         }
         target_ev = clamp(target_ev, exposure_params.range.x, exposure_params.range.y);
         var ev = state[0];

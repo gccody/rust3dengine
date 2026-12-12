@@ -103,6 +103,12 @@ fn asset_icon(path: &str) -> &'static str {
     }
 }
 
+/// Is `path` absent from the project's files? (Unknown while the file
+/// list is empty, before the first scan.)
+pub fn is_missing(path: &str, files: &[String]) -> bool {
+    !files.is_empty() && !files.iter().any(|f| f == path)
+}
+
 fn ext_ok(path: &str, exts: &[&str]) -> bool {
     let p = path.to_lowercase();
     exts.iter().any(|e| e.is_empty() || p.ends_with(e))
@@ -118,6 +124,20 @@ pub fn asset_field(
     exts: &[&str],
     ctx: &mut FieldCtx<'_>,
 ) -> bool {
+    asset_field_where(ui, id, value, exts, ctx, &|_| true)
+}
+
+/// [`asset_field`] offering only the files `keep` accepts (a Script field
+/// lists attachable scripts, not modules). A value outside the project
+/// shows as missing.
+pub fn asset_field_where(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut Option<String>,
+    exts: &[&str],
+    ctx: &mut FieldCtx<'_>,
+    keep: &dyn Fn(&str) -> bool,
+) -> bool {
     let id = ui.make_persistent_id(id);
     let mut changed = false;
     let width = ui.available_width().max(80.0);
@@ -127,6 +147,9 @@ pub fn asset_field(
         .as_deref()
         .is_some_and(|p| ext_ok(p, exts));
     let hovering_drop = drop_ok && ui.rect_contains_pointer(rect);
+    if hovering_drop {
+        super::inspector_drop::field_takes_drop(ui.ctx());
+    }
     let fill = if hovering_drop {
         PALETTE.accent_bg
     } else if resp.hovered() {
@@ -148,7 +171,21 @@ pub fn asset_field(
         stroke,
         egui::StrokeKind::Inside,
     );
+    let missing = value
+        .as_deref()
+        .is_some_and(|p| !p.is_empty() && is_missing(p, ctx.files));
+    let mixed = super::mixed::current(ui) != 0;
     let (icon, text, color) = match value.as_deref() {
+        _ if mixed => (
+            icons::CIRCLE,
+            super::mixed::DASH.to_string(),
+            PALETTE.text_dim,
+        ),
+        Some(p) if !p.is_empty() && missing => (
+            icons::WARNING,
+            format!("{} (missing)", p.rsplit('/').next().unwrap_or(p)),
+            PALETTE.warning,
+        ),
         Some(p) if !p.is_empty() => (
             asset_icon(p),
             p.rsplit('/').next().unwrap_or(p).to_string(),
@@ -176,6 +213,10 @@ pub fn asset_field(
         PALETTE.text_faint,
     );
     let resp = resp.on_hover_text(match value.as_deref() {
+        Some(p) if missing => format!(
+            "{p} does not exist in the project (moved, renamed or deleted).\n\n\
+             Click to choose another file, or drag one here from Assets."
+        ),
         Some(p) if !p.is_empty() => {
             format!("{p}\n\nClick to choose another file, or drag one here from Assets.")
         }
@@ -189,6 +230,10 @@ pub fn asset_field(
         changed = true;
     }
     let popup_id = id.with("popup");
+    if resp.clicked() {
+        // Each opening starts with an empty search.
+        ui.data_mut(|d| d.remove_temp::<String>(id.with("search")));
+    }
     egui::Popup::from_toggle_button_response(&resp)
         .id(popup_id)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -200,6 +245,22 @@ pub fn asset_field(
             r.request_focus();
             u.data_mut(|d| d.insert_temp(search_id, q.clone()));
             u.separator();
+            let ql = q.to_lowercase();
+            let matches: Vec<&String> = ctx
+                .files
+                .iter()
+                .filter(|f| ext_ok(f, exts) && keep(f))
+                .filter(|f| ql.is_empty() || f.to_lowercase().contains(&ql))
+                .take(400)
+                .collect();
+            // Up/Down move through the matches and Enter picks one: typing a
+            // name and pressing Enter picks its only match.
+            let (highlight, enter) = widgets::picker_keys(u, id, &q, matches.len());
+            if enter && let Some(f) = highlight.and_then(|i| matches.get(i)) {
+                *value = Some((*f).clone());
+                changed = true;
+                egui::Popup::close_id(u.ctx(), popup_id);
+            }
             egui::ScrollArea::vertical().max_height(260.0).show(u, |u| {
                 if u.selectable_label(
                     value.is_none(),
@@ -211,25 +272,28 @@ pub fn asset_field(
                     changed = true;
                     egui::Popup::close_id(u.ctx(), popup_id);
                 }
-                let ql = q.to_lowercase();
-                let mut n = 0;
-                for f in ctx.files.iter().filter(|f| ext_ok(f, exts)) {
-                    if !ql.is_empty() && !f.to_lowercase().contains(&ql) {
-                        continue;
+                let n = matches.len();
+                for (i, f) in matches.iter().enumerate() {
+                    let current = if value.as_deref() == Some(f.as_str()) {
+                        format!("  {}", icons::CHECK)
+                    } else {
+                        String::new()
+                    };
+                    let r = u.selectable_label(
+                        highlight == Some(i),
+                        format!("{}  {f}{current}", asset_icon(f)),
+                    );
+                    if highlight == Some(i) {
+                        r.scroll_to_me(None);
                     }
-                    n += 1;
-                    if n > 400 {
-                        u.label(RichText::new("…refine the search to see more").small());
-                        break;
-                    }
-                    let sel = value.as_deref() == Some(f.as_str());
-                    if u.selectable_label(sel, format!("{}  {f}", asset_icon(f)))
-                        .clicked()
-                    {
-                        *value = Some(f.clone());
+                    if r.clicked() {
+                        *value = Some((*f).clone());
                         changed = true;
                         egui::Popup::close_id(u.ctx(), popup_id);
                     }
+                }
+                if n == 400 {
+                    u.label(RichText::new("…refine the search to see more").small());
                 }
                 if n == 0 {
                     u.label(
@@ -238,6 +302,9 @@ pub fn asset_field(
                 }
             });
         });
+    if mixed && changed {
+        super::mixed::touch(ui, super::mixed::ALL, false);
+    }
     changed
 }
 
@@ -282,8 +349,10 @@ pub fn entity_field(
             .find(|(x, _)| *x == e)
             .map(|(_, l)| l.clone())
     });
+    let mixed = super::mixed::current(ui) != 0;
     let (text, color) = match (*value, label) {
-        (Some(_), Some(l)) => (format!("{}  {l}", icons::CROSSHAIR), PALETTE.text),
+        _ if mixed => (super::mixed::DASH.to_string(), PALETTE.text_dim),
+        (Some(e), Some(l)) => (format!("{}  {l}  #{}", icons::CROSSHAIR, e.0), PALETTE.text),
         (Some(e), None) => (
             format!("{}  missing #{}", icons::WARNING, e.0),
             PALETTE.warning,
@@ -341,6 +410,9 @@ pub fn entity_field(
                 }
             });
         });
+    if mixed && changed {
+        super::mixed::touch(ui, super::mixed::ALL, false);
+    }
     changed
 }
 
@@ -368,6 +440,21 @@ pub fn edit_value(
     v: &mut Value,
     ctx: &mut FieldCtx<'_>,
 ) -> bool {
+    // The field's meaning and unit on its label (taken by the row drawn
+    // next; cleared after, so it never lands on another row).
+    widgets::set_next_row_tip(ui.ctx(), super::field_docs::field_doc(path, key));
+    let changed = edit_value_inner(ui, path, key, v, ctx);
+    widgets::set_next_row_tip(ui.ctx(), None);
+    changed
+}
+
+fn edit_value_inner(
+    ui: &mut Ui,
+    path: &str,
+    key: &str,
+    v: &mut Value,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
     let label = pretty(key);
     let id = format!("{path}.{key}");
     if let Some(h) = field_hints::hint(path, key)
@@ -381,7 +468,9 @@ pub fn edit_value(
             if n.is_i64() || n.is_u64() {
                 let mut i = n.as_i64().unwrap_or(0);
                 let changed = widgets::row(ui, &label, |ui| {
-                    ui.add(egui::DragValue::new(&mut i)).changed()
+                    let m = super::mixed::current(ui);
+                    widgets::add_number(ui, egui::DragValue::new(&mut i), (m != 0).then_some(m))
+                        .changed()
                 });
                 if changed {
                     *v = Value::from(i);
@@ -466,10 +555,7 @@ pub fn edit_value(
                 } else {
                     widgets::row(ui, &label, |ui| {
                         let mut arr = c.to_array();
-                        let mut ch = false;
-                        for x in arr.iter_mut() {
-                            ch |= widgets::drag_f32(ui, x, 0.01, f32::MIN..=f32::MAX).changed();
-                        }
+                        let ch = widgets::floats_fields(ui, &mut arr, 0.01);
                         c = Vec4::from_array(arr);
                         ch
                     })
@@ -480,10 +566,8 @@ pub fn edit_value(
                 changed
             } else if let Some(xs) = as_f32s::<2>(v) {
                 let mut a = xs;
-                let changed = widgets::row(ui, &label, |ui| {
-                    widgets::drag_f32(ui, &mut a[0], 0.01, f32::MIN..=f32::MAX).changed()
-                        | widgets::drag_f32(ui, &mut a[1], 0.01, f32::MIN..=f32::MAX).changed()
-                });
+                let changed =
+                    widgets::row(ui, &label, |ui| widgets::floats_fields(ui, &mut a, 0.01));
                 if changed {
                     set_f32s(v, &a);
                 }
@@ -661,22 +745,45 @@ pub fn commit_multiline(ui: &mut Ui, id: &str, value: &mut String) -> bool {
 /// [`commit_multiline`] showing `hint` while empty.
 pub fn commit_multiline_with(ui: &mut Ui, id: &str, value: &mut String, hint: &str) -> bool {
     let buf_id = ui.make_persistent_id(("commit_ml", id));
+    let mixed = super::mixed::current(ui) != 0;
     let mut buf: String = ui
         .data_mut(|d| d.get_temp::<String>(buf_id))
-        .unwrap_or_else(|| value.clone());
+        .unwrap_or_else(|| if mixed { String::new() } else { value.clone() });
     let r = ui.add(
         egui::TextEdit::multiline(&mut buf)
             .desired_rows(2)
             .desired_width(f32::INFINITY)
-            .hint_text(hint),
+            .hint_text(if mixed { super::mixed::DASH } else { hint }),
     );
+    commit_buffer(ui, &r, buf_id, buf, value, mixed)
+}
+
+/// Keeps the text being typed in `buf_id` while `r` has the focus and applies it
+/// when the focus leaves (not on Escape). A mixed field (shown empty) applies
+/// whatever was typed, even the primary's own text, and nothing when left empty.
+fn commit_buffer(
+    ui: &Ui,
+    r: &egui::Response,
+    buf_id: egui::Id,
+    buf: String,
+    value: &mut String,
+    mixed: bool,
+) -> bool {
     let mut changed = false;
     if r.has_focus() {
-        ui.data_mut(|d| d.insert_temp(buf_id, buf.clone()));
+        ui.data_mut(|d| d.insert_temp(buf_id, buf));
     } else {
-        if r.lost_focus() && buf != *value && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let typed = if mixed {
+            !buf.is_empty()
+        } else {
+            buf != *value
+        };
+        if r.lost_focus() && typed && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             *value = buf;
             changed = true;
+            if mixed {
+                super::mixed::touch(ui, super::mixed::ALL, true);
+            }
         }
         ui.data_mut(|d| d.remove::<String>(buf_id));
     }
@@ -688,9 +795,38 @@ pub fn edit_object(ui: &mut Ui, path: &str, v: &mut Value, ctx: &mut FieldCtx<'_
     let Value::Object(map) = v else {
         return edit_value(ui, path, "value", v, ctx);
     };
+    let primary = field_hints::primary_fields(path);
+    let advanced = field_hints::advanced_fields(path);
     let mut changed = false;
+    if primary.is_empty() && advanced.is_empty() {
+        for (k, val) in map.iter_mut() {
+            changed |= edit_value(ui, path, k, val, ctx);
+        }
+        return changed;
+    }
+    // The common fields first, the rest alphabetically, the fine-tuning
+    // under a collapsed heading.
+    for k in primary {
+        if let Some(val) = map.get_mut(*k) {
+            changed |= edit_value(ui, path, k, val, ctx);
+        }
+    }
     for (k, val) in map.iter_mut() {
-        changed |= edit_value(ui, path, k, val, ctx);
+        if !primary.contains(&k.as_str()) && !advanced.contains(&k.as_str()) {
+            changed |= edit_value(ui, path, k, val, ctx);
+        }
+    }
+    if advanced.iter().any(|k| map.contains_key(*k)) {
+        egui::CollapsingHeader::new(RichText::new("Advanced").color(PALETTE.text_dim))
+            .id_salt((path, "advanced"))
+            .default_open(false)
+            .show(ui, |ui| {
+                for k in advanced {
+                    if let Some(val) = map.get_mut(*k) {
+                        changed |= edit_value(ui, path, k, val, ctx);
+                    }
+                }
+            });
     }
     changed
 }
@@ -698,21 +834,16 @@ pub fn edit_object(ui: &mut Ui, path: &str, v: &mut Value, ctx: &mut FieldCtx<'_
 /// A single-line text edit that applies on Enter or when it loses focus.
 pub fn commit_text(ui: &mut Ui, id: &str, value: &mut String) -> bool {
     let buf_id = ui.make_persistent_id(("commit", id));
+    let mixed = super::mixed::current(ui) != 0;
     let mut buf: String = ui
         .data_mut(|d| d.get_temp::<String>(buf_id))
-        .unwrap_or_else(|| value.clone());
-    let r = ui.add(egui::TextEdit::singleline(&mut buf).desired_width(f32::INFINITY));
-    let mut changed = false;
-    if r.has_focus() {
-        ui.data_mut(|d| d.insert_temp(buf_id, buf.clone()));
-    } else {
-        if r.lost_focus() && buf != *value && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            *value = buf;
-            changed = true;
-        }
-        ui.data_mut(|d| d.remove::<String>(buf_id));
+        .unwrap_or_else(|| if mixed { String::new() } else { value.clone() });
+    let mut edit = egui::TextEdit::singleline(&mut buf).desired_width(f32::INFINITY);
+    if mixed {
+        edit = edit.hint_text(super::mixed::DASH);
     }
-    changed
+    let r = ui.add(edit);
+    commit_buffer(ui, &r, buf_id, buf, value, mixed)
 }
 
 /// Minimal JSON patch from `before` to `after`: only changed object keys

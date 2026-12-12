@@ -30,7 +30,7 @@
 //! other scene and prefab files on disk (instances there would otherwise keep levels that no
 //! longer exist until placed again).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -70,9 +70,17 @@ pub struct ImportOptions {
     pub up_axis: UpAxis,
     /// Extract imported models' materials (and textures) into material assets.
     pub extract_materials: bool,
+    /// Extracted materials use the project's material of the same name (or an
+    /// identical one, for exporter default names) instead of new copies; see
+    /// [`EditorCore::extract_gltf_materials_with`]. On by default.
+    pub reuse_materials: bool,
     /// Folders whose layout is kept: files below one of them import into a new folder of
     /// its name with their sub-folders (folders given as sources are added on their own).
     pub folders: Vec<PathBuf>,
+    /// Per-file exceptions to `scale`, `up_axis` and `extract_materials`, by source path:
+    /// a batch of models from different tools (one in centimetres, one Z-up) imports in
+    /// one go with the right settings for each.
+    pub per_file: BTreeMap<PathBuf, ImportFileOverride>,
 }
 
 impl Default for ImportOptions {
@@ -82,7 +90,60 @@ impl Default for ImportOptions {
             scale: 1.0,
             up_axis: UpAxis::Y,
             extract_materials: false,
+            reuse_materials: true,
             folders: Vec::new(),
+            per_file: BTreeMap::new(),
+        }
+    }
+}
+
+/// One file's exceptions to the import's model options (`None`: the import's value).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ImportFileOverride {
+    /// Scale of this model.
+    pub scale: Option<f32>,
+    /// Up axis of this model.
+    pub up_axis: Option<UpAxis>,
+    /// Whether this model's materials are extracted.
+    pub extract_materials: Option<bool>,
+}
+
+impl ImportFileOverride {
+    /// Whether it changes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.scale.is_none() && self.up_axis.is_none() && self.extract_materials.is_none()
+    }
+}
+
+/// The model options one file imports with (the import's, with the file's exceptions).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelImportOptions {
+    /// Import scale (clamped to [`ModelImportSettings::SCALE_RANGE`]).
+    pub scale: f32,
+    /// Up axis.
+    pub up_axis: UpAxis,
+    /// Extract the materials into material assets.
+    pub extract_materials: bool,
+    /// Use the project's existing materials (see [`ImportOptions::reuse_materials`]).
+    pub reuse_materials: bool,
+}
+
+impl ImportOptions {
+    /// The model options `src` imports with: its exceptions over the import's values. A
+    /// scale that is not finite or not positive falls back to 1; others are clamped.
+    pub fn for_file(&self, src: &Path) -> ModelImportOptions {
+        let o = self.per_file.get(src).copied().unwrap_or_default();
+        let (lo, hi) = ModelImportSettings::SCALE_RANGE;
+        let scale = o.scale.unwrap_or(self.scale);
+        ModelImportOptions {
+            scale: if scale.is_finite() && scale > 0.0 {
+                scale.clamp(lo, hi)
+            } else {
+                1.0
+            },
+            up_axis: o.up_axis.unwrap_or(self.up_axis),
+            extract_materials: o.extract_materials.unwrap_or(self.extract_materials),
+            reuse_materials: self.reuse_materials,
         }
     }
 }
@@ -128,8 +189,11 @@ pub struct ImportReport {
     pub imported: Vec<String>,
     /// Buffers and images copied along with `.gltf` files.
     pub dependencies: Vec<String>,
-    /// Material assets extracted from imported models.
+    /// Material assets extracted from imported models (new files).
     pub materials: Vec<String>,
+    /// Material assets the project already had that imported models use
+    /// instead of new copies ([`ImportOptions::reuse_materials`]).
+    pub reused_materials: Vec<String>,
     /// Textures extracted from imported models.
     pub textures: Vec<String>,
     /// Problems that did not stop the import (skipped URIs, failed extraction).
@@ -207,7 +271,7 @@ pub fn file_stem(name: &str) -> &str {
 
 /// A free project path `dir/name`, numbering the name on collision (`taken` also counts as
 /// occupied). Collisions are checked on the normalized path, the one that is written.
-fn free_path(
+pub(crate) fn free_path(
     core: &EditorCore,
     dir: &str,
     name: &str,
@@ -422,7 +486,7 @@ pub fn collect_folder(root: &Path, limit: usize) -> (Vec<PathBuf>, bool) {
 /// Reads a file an `.obj` or `.mtl` names, relative to the model's folder: a path that is
 /// absolute or leaves the folder (exporters write full paths of the machine they ran on)
 /// is looked up by its file name in the folder instead.
-fn read_beside(src_dir: &Path, rel: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn read_beside(src_dir: &Path, rel: &str) -> Result<Vec<u8>, String> {
     let rel = rel.replace('\\', "/");
     let safe = normalize_path(&rel).ok().filter(|_| !rel.starts_with('/'));
     let mut candidates: Vec<String> = safe.into_iter().collect();
@@ -473,12 +537,17 @@ impl EditorCore {
     }
 
     /// Stores a model's import settings (deleting the file when they are the defaults).
-    /// Placement settings (scale, up axis, materials, colliders) apply to placements made
-    /// afterwards; geometry settings (normals, tangents, optimisation, levels of detail)
-    /// apply to every load, so instances already in scenes reload with them. The [`Lod`]
-    /// components of the model's instances in the open scene (and in closed scenes and
-    /// prefabs, [`EditorCore::sync_model_lods_in_files`]) are rewritten to the new
-    /// levels of detail ([`EditorCore::sync_model_lods`]).
+    ///
+    /// The scale and up axis are part of the asset ([`ModelImportSettings::baked`], always
+    /// on in what this writes): every instance loads at the new size, and the root-node
+    /// entities of the instances in the open scene (one undo step) and in the project's other
+    /// scenes and prefabs are re-based to it ([`EditorCore::rebase_model_instances`]).
+    /// Geometry settings (normals, tangents, optimisation, levels of detail) apply to every
+    /// load too; the [`Lod`] components of the model's instances are rewritten to the new
+    /// levels of detail ([`EditorCore::sync_model_lods`],
+    /// [`EditorCore::sync_model_lods_in_files`]). Material and collider settings apply when
+    /// the model is placed; extracted materials also reach existing instances through the
+    /// model's material remap (see `MeshRenderer::material_slots`).
     pub fn set_model_import_settings(
         &mut self,
         model: &str,
@@ -491,9 +560,17 @@ impl EditorCore {
         if !self.assets.exists(&model) {
             return Err(invalid(format!("`{model}` does not exist")));
         }
-        let settings = settings.sanitized();
+        let old =
+            ember_runtime::core::import_settings::model_settings(self.assets.as_ref(), &model)
+                .unwrap_or_default();
+        let settings = ModelImportSettings {
+            baked: true,
+            ..settings
+        }
+        .sanitized();
         let header = format!("Import settings of {model}, applied when it is loaded or placed.");
         self.write_import_settings(&model, settings.is_default(), &header, &settings)?;
+        self.rebase_model_instances(&model, &old, &settings);
         match self.sync_model_lods(&model) {
             Ok(0) => {}
             Ok(n) => {
@@ -520,6 +597,57 @@ impl EditorCore {
             );
         }
         Ok(settings)
+    }
+
+    /// Re-bases the instances of `model` from the import transform of `old` to that of
+    /// `new` (see [`super::model_transform`]): in the open scene as one undo step, and in the
+    /// project's other scenes and prefabs on disk. Problems are reported to the console.
+    fn rebase_model_instances(
+        &mut self,
+        model: &str,
+        old: &ModelImportSettings,
+        new: &ModelImportSettings,
+    ) {
+        let Some(change) = super::model_transform::rebase(old, new) else {
+            return;
+        };
+        let layout = match ember_runtime::render::load_model_nodes(self.assets.as_ref(), model) {
+            Ok(layout) => layout,
+            Err(e) => {
+                self.log.warn(
+                    "editor",
+                    format!("could not update the placed instances of {model}: {e}"),
+                );
+                return;
+            }
+        };
+        let parents: Vec<Option<usize>> = layout.nodes.iter().map(|n| n.parent).collect();
+        let plan =
+            super::model_transform::rebase_world(self.active_world(), model, &parents, change);
+        if !plan.is_empty() {
+            let r = self.edit(&format!("Rescale instances of {model}"), |w, _| {
+                for (id, t) in &plan {
+                    w.insert(*id, *t).map_err(|e| invalid(e.to_string()))?;
+                }
+                w.update_global_transforms();
+                Ok(())
+            });
+            if let Err(e) = r {
+                self.log.warn(
+                    "editor",
+                    format!("could not update the placed instances of {model}: {e}"),
+                );
+            }
+        }
+        let files = self.rewrite_model_files(model, |doc| {
+            super::model_transform::rebase_records(doc, model, &parents, change)
+        });
+        if !files.is_empty() {
+            self.log.info(
+                "editor",
+                format!("updated the instances of {model} in {}", files.join(", ")),
+            );
+        }
     }
 
     /// Rewrites the [`Lod`] components of `model`'s instances in the open scene to the
@@ -581,6 +709,19 @@ impl EditorCore {
             }
         };
         let groups = ember_runtime::lod::lod_groups(&layout.nodes);
+        self.rewrite_model_files(model, |records| sync_records(model, &groups, records))
+    }
+
+    /// Rewrites the scenes and prefabs that mention `model` and are not open: `f` changes
+    /// their entity records and returns how many changed; changed files are written
+    /// (atomically, not undoable; the files the editor has open are left to it). A file
+    /// that cannot be read or parsed is skipped with a console warning. Returns the
+    /// rewritten paths, sorted.
+    pub(crate) fn rewrite_model_files(
+        &mut self,
+        model: &str,
+        mut f: impl FnMut(&mut [ember_runtime::core::world::EntityRecord]) -> usize,
+    ) -> Vec<String> {
         let mut open = vec![self.scene_path.clone()];
         open.extend(self.waiting_scene_path());
         open.extend(self.prefab_mode.as_ref().map(|m| m.path.clone()));
@@ -607,8 +748,7 @@ impl EditorCore {
             }
             let rewritten = if scene {
                 SceneFile::from_ron(&text).and_then(|mut doc| {
-                    let n = sync_records(model, &groups, &mut doc.entities);
-                    if n == 0 {
+                    if f(&mut doc.entities) == 0 {
                         Ok(None)
                     } else {
                         doc.to_ron().map(Some)
@@ -616,8 +756,7 @@ impl EditorCore {
                 })
             } else {
                 Prefab::from_ron(&text).and_then(|mut doc| {
-                    let n = sync_records(model, &groups, &mut doc.entities);
-                    if n == 0 {
+                    if f(&mut doc.entities) == 0 {
                         Ok(None)
                     } else {
                         doc.to_ron().map(Some)
@@ -634,15 +773,13 @@ impl EditorCore {
                     Err(e) => {
                         self.log.warn(
                             "editor",
-                            format!("could not update the levels of detail in {file}: {e}"),
+                            format!("could not update {file} for {model}: {e}"),
                         );
                     }
                 },
                 Err(e) => {
-                    self.log.warn(
-                        "editor",
-                        format!("levels of detail of {model} not updated in {file}: {e}"),
-                    );
+                    self.log
+                        .warn("editor", format!("{file} not updated for {model}: {e}"));
                 }
             }
         }
@@ -956,7 +1093,7 @@ impl EditorCore {
         let lower = name.to_ascii_lowercase();
         if ember_runtime::renderer::obj_import::is_obj_path(&lower) {
             let model_path = self.import_obj(src, &name, &dir, report, taken)?;
-            return self.store_model_settings(&model_path, options, report);
+            return self.store_model_settings(&model_path, &options.for_file(src), report);
         }
         // A .gltf with external files goes into a folder of its own with them.
         let deps = if lower.ends_with(".gltf") {
@@ -1025,7 +1162,7 @@ impl EditorCore {
         taken.insert(model_path.clone());
         report.dependencies.extend(copied_deps);
         report.imported.push(model_path.clone());
-        self.store_model_settings(&model_path, options, report)
+        self.store_model_settings(&model_path, &options.for_file(src), report)
     }
 
     /// Converts an `.obj` (with its materials and textures) to a `.glb` in `dir`; returns
@@ -1075,7 +1212,7 @@ impl EditorCore {
     fn store_model_settings(
         &mut self,
         model_path: &str,
-        options: &ImportOptions,
+        options: &ModelImportOptions,
         report: &mut ImportReport,
     ) -> EditorResult<()> {
         if is_model_path(model_path) {
@@ -1086,7 +1223,12 @@ impl EditorCore {
                 ..ModelImportSettings::default()
             };
             if options.extract_materials {
-                match self.extract_gltf_materials(&model_path, None, false) {
+                match self.extract_gltf_materials_with(
+                    &model_path,
+                    None,
+                    false,
+                    options.reuse_materials,
+                ) {
                     Ok(extracted) => {
                         settings.materials =
                             extracted.materials.iter().cloned().map(Some).collect();
@@ -1094,7 +1236,18 @@ impl EditorCore {
                             .model_materials(&model_path)
                             .map(|m| m.keys.clone())
                             .unwrap_or_default();
-                        report.materials.extend(extracted.materials);
+                        for m in &extracted.reused {
+                            // Reused from a model earlier in this import: counted once, as new.
+                            if !report.materials.contains(m) && !report.reused_materials.contains(m)
+                            {
+                                report.reused_materials.push(m.clone());
+                            }
+                        }
+                        for m in extracted.materials {
+                            if !extracted.reused.contains(&m) && !report.materials.contains(&m) {
+                                report.materials.push(m);
+                            }
+                        }
                         report.textures.extend(extracted.textures);
                     }
                     Err(e) => report
@@ -1107,16 +1260,20 @@ impl EditorCore {
         Ok(())
     }
 
-    /// The root transform a placed instance of `model` gets from its import settings:
-    /// `base` (where it is placed) turned and scaled by the settings.
+    /// The root transform a placed instance of `model` gets from its import settings: `base`
+    /// (where it is placed), turned and scaled only for older settings whose import
+    /// transform is not baked into the model ([`ModelImportSettings::placement_transform`]).
     pub(crate) fn imported_root_transform(
         settings: &ModelImportSettings,
         base: ember_runtime::core::Transform,
     ) -> ember_runtime::core::Transform {
-        ember_runtime::core::Transform {
-            translation: base.translation,
-            rotation: base.rotation * settings.rotation(),
-            scale: base.scale * Vec3::splat(settings.scale),
+        match settings.placement_transform() {
+            Some((rotation, scale)) => ember_runtime::core::Transform {
+                translation: base.translation,
+                rotation: base.rotation * rotation,
+                scale: base.scale * Vec3::splat(scale),
+            },
+            None => base,
         }
     }
 
@@ -1521,6 +1678,42 @@ mod tests {
     }
 
     #[test]
+    fn per_file_overrides_change_only_their_model() {
+        let (d, mut core) = core();
+        // Two copies of the model, the second "in centimetres and Z-up".
+        let src = crate_glb();
+        let other = d.path().join("outside_cm.glb");
+        std::fs::copy(&src, &other).unwrap();
+        let mut options = ImportOptions {
+            scale: 2.0,
+            ..ImportOptions::default()
+        };
+        options.per_file.insert(
+            other.clone(),
+            ImportFileOverride {
+                scale: Some(0.01),
+                up_axis: Some(UpAxis::Z),
+                extract_materials: None,
+            },
+        );
+        // Not finite: the file falls back to 1 instead of a broken model.
+        options.per_file.insert(
+            PathBuf::from("/nowhere.glb"),
+            ImportFileOverride {
+                scale: Some(f32::NAN),
+                ..ImportFileOverride::default()
+            },
+        );
+        assert_eq!(options.for_file(Path::new("/nowhere.glb")).scale, 1.0);
+        let r = core.import_files(&[src, other], &options).unwrap();
+        assert_eq!(r.imported.len(), 2);
+        let a = core.model_import_settings(&r.imported[0]).unwrap();
+        let b = core.model_import_settings(&r.imported[1]).unwrap();
+        assert_eq!((a.scale, a.up_axis), (2.0, UpAxis::Y), "the batch's values");
+        assert_eq!((b.scale, b.up_axis), (0.01, UpAxis::Z), "its own values");
+    }
+
+    #[test]
     fn settings_are_validated_and_defaults_remove_the_file() {
         let (_d, mut core) = core();
         let r = core
@@ -1647,7 +1840,7 @@ mod tests {
     }
 
     #[test]
-    fn up_axis_and_scale_transform_the_root() {
+    fn up_axis_and_scale_transform_the_root_only_in_older_settings() {
         let s = ModelImportSettings {
             scale: 0.5,
             up_axis: UpAxis::Z,
@@ -1655,6 +1848,9 @@ mod tests {
         };
         assert!(s.changes_transform());
         let base = ember_runtime::core::Transform::from_translation(Vec3::new(1.0, 2.0, 3.0));
+        // Baked into the model: the instance's root is left alone.
+        assert_eq!(EditorCore::imported_root_transform(&s, base), base);
+        let s = ModelImportSettings { baked: false, ..s };
         let t = EditorCore::imported_root_transform(&s, base);
         assert_eq!(t.translation, base.translation);
         assert_eq!(t.scale, Vec3::splat(0.5));
@@ -1744,6 +1940,124 @@ mod tests {
         assert!(
             core.import_files(&[empty], &ImportOptions::default())
                 .is_err()
+        );
+    }
+
+    /// Writes `<name>.obj` (one quad per material) and its `.mtl` into `dir`:
+    /// `mats` lists (material name, diffuse grey, diffuse texture file).
+    fn kit_piece(dir: &Path, name: &str, mats: &[(&str, f32, Option<&str>)]) -> PathBuf {
+        let mut obj = format!("mtllib {name}.mtl\no {name}\nvt 0 0\nvt 1 0\nvt 1 1\n");
+        let mut mtl = String::new();
+        for (i, (m, grey, tex)) in mats.iter().enumerate() {
+            let x = i as f32 * 2.0;
+            obj.push_str(&format!(
+                "v {x} 0 0\nv {} 0 0\nv {} 1 0\nusemtl {m}\nf {}/1 {}/2 {}/3\n",
+                x + 1.0,
+                x + 1.0,
+                i * 3 + 1,
+                i * 3 + 2,
+                i * 3 + 3
+            ));
+            mtl.push_str(&format!("newmtl {m}\nKd {grey} {grey} {grey}\n"));
+            if let Some(t) = tex {
+                mtl.push_str(&format!("map_Kd {t}\n"));
+            }
+        }
+        std::fs::write(dir.join(format!("{name}.mtl")), mtl).unwrap();
+        let path = dir.join(format!("{name}.obj"));
+        std::fs::write(&path, obj).unwrap();
+        path
+    }
+
+    /// A kit of models sharing materials imports each material once (Unreal's
+    /// "use existing"): a named material uses the project's material of that
+    /// name, an exporter default name only an identical one.
+    #[test]
+    fn imported_kits_reuse_existing_materials() {
+        let (d, mut core) = core();
+        // The artist already made (and tuned) a Brick material.
+        core.create_material(
+            "assets/materials/Brick.material.ron",
+            Some(serde_json::json!({"roughness": 0.95})),
+            false,
+        )
+        .unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let png = ember_runtime::renderer::glb::encode_png(2, 2, &[90; 16]).unwrap();
+        std::fs::write(src.path().join("stone.png"), &png).unwrap();
+        let wall = kit_piece(
+            src.path(),
+            "wall",
+            &[
+                ("Stone", 0.5, Some("stone.png")),
+                ("Material.001", 0.8, None),
+            ],
+        );
+        let floor = kit_piece(
+            src.path(),
+            "floor",
+            &[
+                ("stone", 0.3, Some("stone.png")),
+                ("Material.001", 0.8, None),
+                ("Brick", 0.7, None),
+            ],
+        );
+        let door = kit_piece(src.path(), "door", &[("Material.001", 0.2, None)]);
+        let options = ImportOptions {
+            extract_materials: true,
+            ..ImportOptions::default()
+        };
+        assert!(options.reuse_materials, "on by default");
+        let r = core
+            .import_files(&[wall.clone(), floor.clone(), door.clone()], &options)
+            .unwrap();
+        let wall_mats = "assets/models/wall_materials";
+        assert_eq!(
+            r.materials,
+            [
+                format!("{wall_mats}/Stone.material.ron"),
+                format!("{wall_mats}/Material_001.material.ron"),
+                "assets/models/door_materials/Material_001.material.ron".to_string(),
+            ],
+            "the floor made no copies; the door's Material.001 differs"
+        );
+        assert_eq!(r.reused_materials, ["assets/materials/Brick.material.ron"]);
+        assert_eq!(r.textures.len(), 1, "the stone texture once");
+        let floor_uses = core
+            .model_import_settings("assets/models/floor.glb")
+            .unwrap()
+            .materials;
+        assert_eq!(
+            floor_uses,
+            [
+                Some(format!("{wall_mats}/Stone.material.ron")),
+                Some(format!("{wall_mats}/Material_001.material.ron")),
+                Some("assets/materials/Brick.material.ron".to_string()),
+            ]
+        );
+        assert!(!d.path().join("assets/models/floor_materials").exists());
+        assert_eq!(
+            core.read_material("assets/materials/Brick.material.ron")
+                .unwrap()
+                .roughness,
+            0.95,
+            "the artist's material is used as it is"
+        );
+
+        // Unticked: every model gets copies of its own, as before.
+        let (_d2, mut core2) = self::core();
+        let options = ImportOptions {
+            extract_materials: true,
+            reuse_materials: false,
+            ..ImportOptions::default()
+        };
+        let r = core2.import_files(&[wall, floor], &options).unwrap();
+        assert_eq!(r.materials.len(), 5);
+        assert!(r.reused_materials.is_empty());
+        assert!(
+            r.materials
+                .iter()
+                .any(|m| m.starts_with("assets/models/floor_materials/"))
         );
     }
 

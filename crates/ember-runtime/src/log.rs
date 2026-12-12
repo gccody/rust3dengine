@@ -229,11 +229,49 @@ impl EngineLog {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+
+    /// Removes the entries `keep` rejects and returns how many went: the
+    /// editor drops a script's compile errors once it compiles again, so
+    /// the console's counts are the problems the project has now.
+    /// Sequence numbers are not reused.
+    pub fn retain(&mut self, mut keep: impl FnMut(&LogEntry) -> bool) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|e| keep(e));
+        before - self.entries.len()
+    }
+}
+
+/// Is `entry` a compile diagnostic of the script `path` (an error or
+/// warning logged with the script as its source and the checker's rendered
+/// text, `error: …` / `warning: …`)?
+pub fn is_compile_problem(entry: &LogEntry, path: &str) -> bool {
+    entry.source == path
+        && entry.level != LogLevel::Info
+        && (entry.message.starts_with("error") || entry.message.starts_with("warning"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_entries_leave_the_counts() {
+        let mut log = EngineLog::default();
+        log.error("scripts/a.spk", "error: unknown variable `x`");
+        log.warn("scripts/a.spk", "warning: unused variable `y`");
+        log.error("scripts/a.spk", "entity 3: division by zero");
+        log.error("scripts/b.spk", "error: unknown variable `z`");
+        let last = log.last_seq();
+        let gone = log.retain(|e| !is_compile_problem(e, "scripts/a.spk"));
+        assert_eq!(gone, 2);
+        assert_eq!(
+            log.error_count(),
+            2,
+            "runtime errors and other scripts stay"
+        );
+        assert_eq!(log.last_seq(), last);
+        assert!(log.info("x", "y") > last, "sequence numbers are not reused");
+    }
 
     #[test]
     fn push_and_since() {

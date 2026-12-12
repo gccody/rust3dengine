@@ -154,7 +154,7 @@ fn add_body(e: entity, parent: int) {
 fn collect_bodies() {
     let all = world.find_all("body")
     var placed: [bool] = []
-    for e in all {
+    for _e in all {
         placed.push(false)
     }
     // Parents first: repeatedly add bodies whose parent is already in.
@@ -326,7 +326,7 @@ fn spawn_debris() {
     for i in massive {
         mu_total += b_mu[i]
     }
-    for k in 0..debris_count {
+    for _k in 0..debris_count {
         let r = math.random_range(debris_inner, debris_outer + 0.001)
         let a = math.random() * math.tau()
         let p = vec3(math.cos(a) * r, 0.0, -math.sin(a) * r)

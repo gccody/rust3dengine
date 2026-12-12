@@ -45,9 +45,10 @@ use std::sync::Arc;
 use ember_animation::{
     AnimationPlayer, BLEND_SPACE_BASE, BlendMode, Channel, Clip, ClipError, EvalOptions,
     EventMarker, Interpolation, NodeSlot, Pose, PoseBuffer, PoseScratch, Property, RestPose,
-    crossed_ordered, evaluate, evaluate_with, marker_order, root_motion_delta,
+    crossed_ordered, evaluate, evaluate_with, marker_order, root_motion_delta_up,
     root_motion_yaw_delta, wrap_time,
 };
+use ember_core::anim_graph::{AnimGraph, parse_graph};
 use ember_core::assets::AssetSource;
 use ember_core::glam::{Affine3A, Quat, Vec3};
 use ember_core::{
@@ -57,6 +58,7 @@ use ember_core::{
 use ember_renderer::gltf_import::{GltfAnimation, GltfAnimationPath, GltfInterpolation, GltfScene};
 use serde::Serialize;
 
+use crate::anim_graph::{CompiledGraph, GraphRuntime, GraphSnapshot};
 use crate::log::EngineLog;
 use crate::state::GameState;
 
@@ -78,6 +80,37 @@ pub struct ClipLibrary {
     node_skins: Vec<Option<usize>>,
     root_motion_node: Option<usize>,
     warnings: Vec<String>,
+    /// Per node, the world's up direction in its parent's rest space (+Y unless a node
+    /// above it is turned, as in Z-up exports): the vertical of its root motion.
+    up: Vec<Vec3>,
+    /// Per clip, the model it was retargeted from (`None`: the model's own clip).
+    clip_origins: Vec<Option<String>>,
+    /// The models whose clips were retargeted into the library (see
+    /// [`ember_core::import_settings::AnimationSource`]), for cache invalidation.
+    source_models: Vec<String>,
+}
+
+/// The shallowest node a translation channel of `clips` animates: the default root-motion
+/// node.
+fn default_root_node(clips: &[Clip], parents: &[Option<usize>]) -> Option<usize> {
+    let depth = |mut n: usize| {
+        let mut d = 0usize;
+        while let Some(p) = parents.get(n).copied().flatten() {
+            d += 1;
+            n = p;
+            if d > parents.len() {
+                break;
+            }
+        }
+        d
+    };
+    clips
+        .iter()
+        .flat_map(|c| c.channels())
+        .filter(|c| c.property() == Property::Translation)
+        .map(|c| (depth(c.target()), c.target()))
+        .min()
+        .map(|(_, node)| node)
 }
 
 impl ClipLibrary {
@@ -110,25 +143,34 @@ impl ClipLibrary {
         }
         let node_parents: Vec<Option<usize>> = scene.nodes.iter().map(|n| n.parent).collect();
         // Default root-motion node: the shallowest node with a translation channel.
-        let depth = |mut n: usize| {
-            let mut d = 0usize;
-            while let Some(p) = node_parents.get(n).copied().flatten() {
-                d += 1;
-                n = p;
-                if d > node_parents.len() {
-                    break;
+        let root_motion_node = default_root_node(&clips, &node_parents);
+        let up = (0..rest.len())
+            .map(|n| {
+                // The parent's world rest rotation, from the root down.
+                let mut rotation = Quat::IDENTITY;
+                let mut cursor = node_parents[n];
+                let mut guard = 0usize;
+                while let Some(p) = cursor.filter(|p| *p < rest.len()) {
+                    rotation = rest[p].rotation * rotation;
+                    cursor = node_parents[p];
+                    guard += 1;
+                    if guard > rest.len() {
+                        break;
+                    }
                 }
-            }
-            d
-        };
-        let root_motion_node = clips
-            .iter()
-            .flat_map(|c| c.channels())
-            .filter(|c| c.property() == Property::Translation)
-            .map(|c| (depth(c.target()), c.target()))
-            .min()
-            .map(|(_, node)| node);
+                let up = rotation.inverse() * Vec3::Y;
+                // Snapped to +Y when it is (nearly) +Y, so ordinary rigs keep the exact path.
+                if up.is_finite() && up.y < 1.0 - 1e-6 {
+                    up.normalize()
+                } else {
+                    Vec3::Y
+                }
+            })
+            .collect();
         Self {
+            up,
+            clip_origins: vec![None; clips.len()],
+            source_models: Vec::new(),
             clips,
             rest,
             node_names: scene.nodes.iter().map(|n| n.name.clone()).collect(),
@@ -176,6 +218,12 @@ impl ClipLibrary {
         &self.node_names
     }
 
+    /// Each node's parent in asset order (`None` for scene roots).
+    #[must_use]
+    pub fn node_parents(&self) -> &[Option<usize>] {
+        &self.node_parents
+    }
+
     /// The node root motion is taken from when the animator does not choose one.
     #[must_use]
     pub fn default_root_motion_node(&self) -> Option<usize> {
@@ -186,6 +234,114 @@ impl ClipLibrary {
     #[must_use]
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    /// The model clip `clip` was retargeted from (`None` for the model's own clips).
+    #[must_use]
+    pub fn clip_origin(&self, clip: usize) -> Option<&str> {
+        self.clip_origins.get(clip)?.as_deref()
+    }
+
+    /// The models whose clips were retargeted into this library.
+    #[must_use]
+    pub fn source_models(&self) -> &[String] {
+        &self.source_models
+    }
+
+    /// Which nodes are skin joints (all `false` without skins).
+    fn bone_flags(&self) -> Vec<bool> {
+        let mut bones = vec![false; self.node_count()];
+        for &j in self.skins.iter().flatten() {
+            if let Some(b) = bones.get_mut(j) {
+                *b = true;
+            }
+        }
+        bones
+    }
+
+    /// Adds the clips of `source` (another model's library, `model` its path) retargeted
+    /// onto this library's skeleton (see [`ember_animation::retarget`]). Problems (no
+    /// matching bones, a clip name this library has, a clip `source` lacks) are recorded in
+    /// [`Self::warnings`].
+    pub fn add_retargeted(
+        &mut self,
+        source: &ClipLibrary,
+        model: &str,
+        settings: &ember_core::import_settings::AnimationSource,
+    ) {
+        let s_bones = source.bone_flags();
+        let t_bones = self.bone_flags();
+        let src = ember_animation::Skeleton {
+            names: &source.node_names,
+            parents: &source.node_parents,
+            rest: &source.rest,
+            bones: &s_bones,
+        };
+        let tgt = ember_animation::Skeleton {
+            names: &self.node_names,
+            parents: &self.node_parents,
+            rest: &self.rest,
+            bones: &t_bones,
+        };
+        let map = ember_animation::match_bones(&src, &tgt, &settings.bone_map);
+        let mut warnings: Vec<String> = map
+            .warnings
+            .iter()
+            .map(|w| format!("animations from {model}: {w}"))
+            .collect();
+        let mut added = Vec::new();
+        if map.matched() == 0 {
+            warnings.push(format!(
+                "animations from {model}: no bone matches this model's (map them in the import settings)"
+            ));
+        } else {
+            for name in &settings.clips {
+                if source.clip_index(name).is_none() {
+                    warnings.push(format!("animations from {model}: it has no clip `{name}`"));
+                }
+            }
+            for clip in &source.clips {
+                if !settings.clips.is_empty() && !settings.clips.iter().any(|c| c == clip.name()) {
+                    continue;
+                }
+                if self.clip_index(clip.name()).is_some()
+                    || added.iter().any(|c: &Clip| c.name() == clip.name())
+                {
+                    warnings.push(format!(
+                        "animations from {model}: clip `{}` skipped (the model has one of that name)",
+                        clip.name()
+                    ));
+                    continue;
+                }
+                match ember_animation::retarget_clip(
+                    clip,
+                    &src,
+                    &tgt,
+                    &map,
+                    source.root_motion_node,
+                ) {
+                    Ok(Some(c)) => added.push(c),
+                    Ok(None) => warnings.push(format!(
+                        "animations from {model}: clip `{}` moves no matched bone",
+                        clip.name()
+                    )),
+                    Err(e) => warnings.push(format!(
+                        "animations from {model}: clip `{}` skipped: {e}",
+                        clip.name()
+                    )),
+                }
+            }
+        }
+        self.clip_origins
+            .extend(std::iter::repeat_n(Some(model.to_string()), added.len()));
+        self.clips.extend(added);
+        if self.root_motion_node.is_none() {
+            self.root_motion_node = default_root_node(&self.clips, &self.node_parents);
+        }
+        if !self.source_models.iter().any(|m| m == model) {
+            self.source_models.push(model.to_string());
+        }
+        self.warnings.extend(warnings);
     }
 
     /// A bone mask covering the subtrees of the nodes named in `roots` (comma separated;
@@ -280,7 +436,120 @@ pub fn load_library(assets: &dyn AssetSource, path: &str) -> Result<ClipLibrary,
     // the node list, so clip node indices match the instantiated model's.
     let parsed =
         crate::asset_import::parse_model(assets, path, crate::asset_import::ModelDetail::Layout)?;
+    let mut library = ClipLibrary::from_scene(&parsed.scene);
+    let (settings, _) = crate::asset_import::model_settings(assets, path);
+    for source in &settings.animation_sources {
+        match load_animation_source(assets, path, &source.model) {
+            Ok(from) => library.add_retargeted(&from, &source.model, source),
+            Err(e) => library.warnings.push(e),
+        }
+    }
+    Ok(library)
+}
+
+/// The clips of `source.model` retargeted onto the model `path` with `source`'s bone map and
+/// clip choice, and nothing else: the model's own clips and the animation sources in its
+/// saved import settings are left out, so a retarget being set up can be previewed and
+/// baked before it is saved. The library has the model's nodes (names, parents, rest pose);
+/// problems are in [`ClipLibrary::warnings`].
+///
+/// # Errors
+/// Either model cannot be loaded, or `source` is `path` itself.
+pub fn retargeted_library(
+    assets: &dyn AssetSource,
+    path: &str,
+    source: &ember_core::import_settings::AnimationSource,
+) -> Result<ClipLibrary, String> {
+    let parsed =
+        crate::asset_import::parse_model(assets, path, crate::asset_import::ModelDetail::Layout)?;
+    let mut library = ClipLibrary::from_scene(&parsed.scene);
+    library.clips.clear();
+    library.clip_origins.clear();
+    library.root_motion_node = None;
+    let from = load_animation_source(assets, path, &source.model)?;
+    library.add_retargeted(&from, &source.model, source);
+    Ok(library)
+}
+
+/// The library of the model `model` that `path` borrows animations from: only its own
+/// clips (the sources of a source are not followed, so borrowing can never loop).
+fn load_animation_source(
+    assets: &dyn AssetSource,
+    path: &str,
+    model: &str,
+) -> Result<ClipLibrary, String> {
+    if model == path {
+        return Err(format!(
+            "animations from {model}: a model cannot borrow its own"
+        ));
+    }
+    let parsed =
+        crate::asset_import::parse_model(assets, model, crate::asset_import::ModelDetail::Layout)
+            .map_err(|e| format!("animations from {model}: {e}"))?;
     Ok(ClipLibrary::from_scene(&parsed.scene))
+}
+
+/// How the bones of a model match those of a model it borrows animations from (for the
+/// editor's bone map): per bone of the model, the source bone driving it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct RetargetReport {
+    /// The model's bones (skin joints; every node without skins) with their source bone.
+    pub bones: Vec<(String, Option<String>)>,
+    /// The source model's bones, for picking a match.
+    pub source_bones: Vec<String>,
+    /// The source model's clips.
+    pub clips: Vec<String>,
+    /// Problems with the map.
+    pub warnings: Vec<String>,
+}
+
+/// The bone matching of `source` onto the model `path` (see [`RetargetReport`]).
+///
+/// # Errors
+/// Either model cannot be loaded, or `source` is `path` itself.
+pub fn retarget_report(
+    assets: &dyn AssetSource,
+    path: &str,
+    source: &ember_core::import_settings::AnimationSource,
+) -> Result<RetargetReport, String> {
+    let parsed =
+        crate::asset_import::parse_model(assets, path, crate::asset_import::ModelDetail::Layout)?;
+    let target = ClipLibrary::from_scene(&parsed.scene);
+    let from = load_animation_source(assets, path, &source.model)?;
+    let (s_bones, t_bones) = (from.bone_flags(), target.bone_flags());
+    let map = ember_animation::match_bones(
+        &ember_animation::Skeleton {
+            names: &from.node_names,
+            parents: &from.node_parents,
+            rest: &from.rest,
+            bones: &s_bones,
+        },
+        &ember_animation::Skeleton {
+            names: &target.node_names,
+            parents: &target.node_parents,
+            rest: &target.rest,
+            bones: &t_bones,
+        },
+        &source.bone_map,
+    );
+    let listed = |bones: &[bool], n: usize| bones.iter().all(|b| !b) || bones[n];
+    Ok(RetargetReport {
+        bones: (0..target.node_count())
+            .filter(|&n| listed(&t_bones, n))
+            .map(|n| {
+                (
+                    target.node_names[n].clone(),
+                    map.targets[n].map(|s| from.node_names[s].clone()),
+                )
+            })
+            .collect(),
+        source_bones: (0..from.node_count())
+            .filter(|&n| listed(&s_bones, n))
+            .map(|n| from.node_names[n].clone())
+            .collect(),
+        clips: from.clip_names(),
+        warnings: map.warnings,
+    })
 }
 
 /// The pose of one clip at `time` (clamped to the clip), for previews. Only animated
@@ -454,6 +723,10 @@ struct ClipMarkers {
 #[derive(Debug)]
 pub(crate) struct AnimatorRuntime {
     source: String,
+    /// The animator's `graph` this runtime was made for (empty: none).
+    graph_path: String,
+    /// The running animation graph, when the animator has one that loaded.
+    pub(crate) graph: Option<GraphRuntime>,
     pub(crate) library: Arc<ClipLibrary>,
     pub(crate) player: AnimationPlayer,
     /// The entity animated by each node of the library (validated, rebound by name).
@@ -501,6 +774,11 @@ pub(crate) struct AnimatorRuntime {
     /// Names of the player's blend spaces: entry `k` is motion `BLEND_SPACE_BASE + k`
     /// (defined by scripts; dropped with the player when the source model changes).
     pub(crate) blend_names: Vec<String>,
+    /// Montage slots: slot `k` plays on player layer `SLOT_LAYER_BASE + k` (see
+    /// [`crate::montage`]).
+    pub(crate) slots: Vec<crate::montage::MontageSlot>,
+    /// Montages that ended and are not reported yet.
+    pub(crate) montage_ends: Vec<crate::montage::Ended>,
 }
 
 impl AnimatorRuntime {
@@ -541,16 +819,19 @@ impl AnimatorRuntime {
         self.player.motion_duration(motion, self.library.clips())
     }
 
+    /// Rebuilds the prepared markers from the animator's `events` and the graph's.
     fn rebuild_markers(&mut self, events: &[AnimationEvent]) {
         self.events.clear();
         self.events.extend_from_slice(events);
         self.markers.clear();
-        if events.is_empty() {
+        let graph_events = self.graph.as_ref().map_or(&[][..], |g| &g.graph.events[..]);
+        if events.is_empty() && graph_events.is_empty() {
             return;
         }
         for clip in self.library.clips() {
             let markers: Vec<EventMarker> = events
                 .iter()
+                .chain(graph_events)
                 .filter(|e| e.clip == clip.name())
                 .map(|e| EventMarker {
                     time: e.time,
@@ -574,7 +855,11 @@ impl AnimatorRuntime {
 pub struct Animations {
     /// Loaded libraries by asset path (`None` after a load error, reported once).
     libraries: HashMap<String, Option<Arc<ClipLibrary>>>,
-    players: BTreeMap<EntityId, AnimatorRuntime>,
+    /// Loaded animation graphs by asset path (`None` after a load error, reported once).
+    graphs: HashMap<String, Option<Arc<AnimGraph>>>,
+    /// Graphs compiled for a model, by (graph path, model path).
+    compiled: HashMap<(String, String), Arc<CompiledGraph>>,
+    pub(crate) players: BTreeMap<EntityId, AnimatorRuntime>,
     /// Scratch list of the animators and their ECS handles, reused every frame.
     animators: Vec<(EntityId, hecs::Entity)>,
     /// Scratch list of the animators [`update`] schedules the slow way.
@@ -587,6 +872,10 @@ pub struct Animations {
     /// Working storage of the pose evaluations, one per sampling chunk (see [`update`]):
     /// shared by the animators of a chunk instead of kept by each.
     scratch: Vec<PoseScratch>,
+    /// Montages that ended in the updates since [`crate::montage::take_ended`] last ran.
+    pub(crate) montage_ended: Vec<crate::montage::MontageEnded>,
+    /// The parameter drivers' measurements (see [`crate::anim_drivers`]).
+    pub(crate) drivers: crate::anim_drivers::Drivers,
 }
 
 impl Animations {
@@ -616,6 +905,51 @@ impl Animations {
         entry
     }
 
+    /// Uses `library` as the library of `path` instead of loading it from the file (tools
+    /// previewing clips that are not saved yet, such as the editor's retarget preview).
+    /// Animators that already play `path` keep the library they started with.
+    pub fn provide_library(&mut self, path: &str, library: Arc<ClipLibrary>) {
+        self.compiled.retain(|(_, source), _| source != path);
+        self.libraries.insert(path.to_owned(), Some(library));
+    }
+
+    /// The animation graph `path` compiled for the clips of `library` (`source`), loaded
+    /// on first use; its problems are logged once.
+    pub fn compiled_graph(
+        &mut self,
+        assets: &dyn AssetSource,
+        path: &str,
+        source: &str,
+        library: &ClipLibrary,
+        log: &mut EngineLog,
+    ) -> Option<Arc<CompiledGraph>> {
+        let key = (path.to_owned(), source.to_owned());
+        if let Some(c) = self.compiled.get(&key) {
+            return Some(c.clone());
+        }
+        let graph = match self.graphs.get(path) {
+            Some(entry) => entry.clone()?,
+            None => {
+                let loaded = load_graph(assets, path);
+                let entry = match loaded {
+                    Ok(g) => Some(Arc::new(g)),
+                    Err(e) => {
+                        log.error(LOG_SOURCE, e);
+                        None
+                    }
+                };
+                self.graphs.insert(path.to_owned(), entry.clone());
+                entry?
+            }
+        };
+        let compiled = Arc::new(CompiledGraph::compile(&graph, library));
+        for w in &compiled.warnings {
+            log.warn(LOG_SOURCE, format!("{path}: {w}"));
+        }
+        self.compiled.insert(key, compiled.clone());
+        Some(compiled)
+    }
+
     /// The player of an animator, if it has started.
     #[must_use]
     pub fn player(&self, id: EntityId) -> Option<&AnimationPlayer> {
@@ -637,6 +971,8 @@ impl Animations {
     /// their clip indices refer to the old libraries).
     pub fn reload_assets(&mut self) {
         self.libraries.clear();
+        self.graphs.clear();
+        self.compiled.clear();
         self.players.clear();
     }
 
@@ -764,7 +1100,7 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
     if !state.world.contains(id) {
         return Err(format!("entity {id} does not exist"));
     }
-    let (source, autoplay, looping, nodes, events) = {
+    let (source, graph_path, autoplay, looping, nodes, events) = {
         let animator = state
             .world
             .get::<Animator>(id)
@@ -778,12 +1114,13 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
             .animation
             .players
             .get(&id)
-            .is_some_and(|r| r.source == animator.source)
+            .is_some_and(|r| r.source == animator.source && r.graph_path == animator.graph)
         {
             return Ok(());
         }
         (
             animator.source.clone(),
+            animator.graph.clone(),
             animator.autoplay.clone(),
             animator.looping,
             animator.nodes.clone(),
@@ -797,7 +1134,22 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
     let bindings = bind_nodes(&state.world, id, &nodes, &library, &source, &mut state.log);
     rebind_skins(&mut state.world, id, &bindings, &library, &mut state.log);
     let mut player = AnimationPlayer::new();
-    if !autoplay.is_empty() {
+    let compiled = if graph_path.is_empty() {
+        None
+    } else {
+        state.animation.compiled_graph(
+            state.assets.as_ref(),
+            &graph_path,
+            &source,
+            &library,
+            &mut state.log,
+        )
+    };
+    let mut blend_names = Vec::new();
+    let slots = crate::montage::initial_slots(compiled.as_ref().map_or(&[][..], |c| &c.slots));
+    let graph = compiled
+        .map(|c| GraphRuntime::new(&graph_path, c, &mut player, &mut blend_names, &library));
+    if graph.is_none() && !autoplay.is_empty() {
         match library.clip_index(&autoplay) {
             Some(clip) => {
                 if let Some(layer) = player.layer_mut(0) {
@@ -814,6 +1166,8 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
     }
     let mut runtime = AnimatorRuntime {
         source,
+        graph_path,
+        graph,
         library,
         player,
         bindings,
@@ -835,7 +1189,9 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
         root_local: None,
         root_delta: Vec3::ZERO,
         root_yaw: 0.0,
-        blend_names: Vec::new(),
+        blend_names,
+        slots,
+        montage_ends: Vec::new(),
     };
     runtime.rebuild_markers(&events);
     state.animation.players.insert(id, runtime);
@@ -892,12 +1248,16 @@ impl Default for Animations {
     fn default() -> Self {
         Self {
             libraries: HashMap::new(),
+            graphs: HashMap::new(),
+            compiled: HashMap::new(),
             players: BTreeMap::new(),
             animators: Vec::new(),
             unscheduled: Vec::new(),
             parallel_min: PARALLEL_MIN,
             pose_targets: PoseTargets::default(),
             scratch: Vec::new(),
+            montage_ended: Vec::new(),
+            drivers: Default::default(),
         }
     }
 }
@@ -992,6 +1352,8 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
     }
     state.animation.animators = animators;
     state.animation.unscheduled = unscheduled;
+    // Driven parameters before the graphs step.
+    crate::anim_drivers::drive(state, scaled, unscaled);
     drop(setup_scope);
 
     let GameState {
@@ -1005,6 +1367,7 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
         pose_targets,
         parallel_min,
         scratch,
+        montage_ended,
         ..
     } = animation;
     let mut fired = Vec::new();
@@ -1054,8 +1417,14 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
             let _scope = profiler::scope("animation: events & root motion");
             for s in &mut stepping {
                 if let (true, Some(job)) = (s.motion, s.job) {
-                    s.runtime
-                        .apply_motion(world, log, s.id, job.settings, &mut fired);
+                    s.runtime.apply_motion(
+                        world,
+                        log,
+                        s.id,
+                        job.settings,
+                        &mut fired,
+                        montage_ended,
+                    );
                 }
             }
         }
@@ -1091,7 +1460,7 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
         let _scope = profiler::scope("animation: events & root motion");
         for (&id, runtime) in &mut *players {
             if let Some(job) = runtime.job {
-                runtime.apply_motion(world, log, id, job.settings, &mut fired);
+                runtime.apply_motion(world, log, id, job.settings, &mut fired, montage_ended);
             }
         }
     }
@@ -1210,7 +1579,7 @@ fn schedule_runtime(
     epoch: Option<u64>,
 ) -> bool {
     if epoch.is_none() || runtime.checked != epoch {
-        if a.source.is_empty() || runtime.source != a.source {
+        if a.source.is_empty() || runtime.source != a.source || runtime.graph_path != a.graph {
             return false;
         }
         if runtime.events != a.events {
@@ -1243,7 +1612,20 @@ impl AnimatorRuntime {
         // reference count would be a cache line all of the pool's threads write to.
         let library = &*self.library;
         let clips = library.clips();
+        if let Some(graph) = &mut self.graph {
+            graph.step(&mut self.player);
+        }
         self.player.advance(dt * settings.speed, clips);
+        crate::montage::update(
+            &mut self.slots,
+            &mut self.player,
+            &mut self.montage_ends,
+            dt * settings.speed,
+            clips,
+        );
+        if let Some(graph) = &mut self.graph {
+            graph.after_advance(&self.player, dt * settings.speed, clips);
+        }
 
         // Events: the dominant playback of every audible layer (see `Layer::event_playback`).
         self.fired.clear();
@@ -1286,8 +1668,9 @@ impl AnimatorRuntime {
             .then(|| settings.root_node.or(library.default_root_motion_node()))
             .flatten()
             .filter(|&n| n < library.node_count());
+        let up = root.and_then(|n| library.up.get(n).copied());
         self.root_local = root.map(|node| {
-            let local = root_motion_delta(&self.player, clips, node);
+            let local = root_motion_delta_up(&self.player, clips, node, up.unwrap_or(Vec3::Y));
             let yaw = if settings.root_yaw {
                 root_motion_yaw_delta(&self.player, clips, node)
             } else {
@@ -1302,6 +1685,7 @@ impl AnimatorRuntime {
             EvalOptions {
                 root_motion_node: root,
                 root_motion_yaw: settings.root_yaw,
+                root_motion_up: up,
             },
             &mut self.pose,
             scratch,
@@ -1357,6 +1741,7 @@ impl AnimatorRuntime {
     /// frame's root motion to reset.
     fn has_motion(&self) -> bool {
         !self.fired.is_empty()
+            || !self.montage_ends.is_empty()
             || self.events_dropped
             || self.root_local.is_some()
             || self.root_delta != Vec3::ZERO
@@ -1372,7 +1757,11 @@ impl AnimatorRuntime {
         id: EntityId,
         settings: StepSettings,
         fired: &mut Vec<(EntityId, String)>,
+        ended: &mut Vec<crate::montage::MontageEnded>,
     ) {
+        if !self.montage_ends.is_empty() {
+            crate::montage::name_ended(self, id, ended);
+        }
         if self.events_dropped {
             log.warn(
                 LOG_SOURCE,
@@ -1643,6 +2032,105 @@ pub fn root_motion(state: &GameState, id: EntityId) -> (Vec3, f32) {
         .players
         .get(&id)
         .map_or((Vec3::ZERO, 0.0), |r| (r.root_delta, r.root_yaw))
+}
+
+/// Loads and parses the animation graph `path` (normalized, size-checked).
+///
+/// # Errors
+/// The path is not a graph path, the file cannot be read or is not a valid graph.
+pub fn load_graph(assets: &dyn AssetSource, path: &str) -> Result<AnimGraph, String> {
+    let path = ember_core::anim_graph::graph_path(path).map_err(|e| e.to_string())?;
+    let bytes = assets
+        .read_prefix(&path, ember_core::anim_graph::MAX_GRAPH_BYTES + 1)
+        .map_err(|e| format!("animation graph `{path}`: {e}"))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("animation graph `{path}` is not UTF-8 text"))?;
+    parse_graph(&text).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Re-reads the animation graph `path` (after the editor saved it) and restarts it on the
+/// running animators that use it, keeping their parameter values and current states by name.
+pub fn reload_graph(state: &mut GameState, path: &str) {
+    state.animation.graphs.remove(path);
+    state.animation.compiled.retain(|(g, _), _| g != path);
+    let ids: Vec<EntityId> = state
+        .animation
+        .players
+        .iter()
+        .filter(|(_, r)| r.graph_path == path)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        let Some(old) = state.animation.players.remove(&id) else {
+            continue;
+        };
+        if ensure_runtime(state, id).is_err() {
+            continue;
+        }
+        if let (Some(runtime), Some(old_graph)) =
+            (state.animation.players.get_mut(&id), old.graph.as_ref())
+            && let Some(graph) = &mut runtime.graph
+        {
+            graph.restore_from(old_graph, &mut runtime.player);
+        }
+    }
+}
+
+/// The state of `id`'s animation graph in the running game (`None`: the animator has no
+/// running graph).
+#[must_use]
+pub fn graph_snapshot(state: &GameState, id: EntityId) -> Option<GraphSnapshot> {
+    let runtime = state.animation.players.get(&id)?;
+    let graph = runtime.graph.as_ref()?;
+    Some(graph.snapshot(&runtime.player, runtime.library.clips()))
+}
+
+/// Sets parameter `name` of `id`'s animation graph to `value`, converted to the
+/// parameter's type (bools and triggers: non-zero is on), for tools, RPC and tests
+/// (scripts use the typed `set_anim_*` bindings).
+///
+/// # Errors
+/// No animator, no graph, or an unknown parameter.
+pub fn set_graph_parameter(
+    state: &mut GameState,
+    id: EntityId,
+    name: &str,
+    value: f32,
+) -> Result<(), String> {
+    with_graph(state, id, |g, _| {
+        let i = g.param(name)?;
+        let kind = g.graph.params[i].kind;
+        g.set(name, kind, value)
+    })
+}
+
+/// Runs `f` on the animation graph of `id`'s animator (started on demand) and its player.
+///
+/// # Errors
+/// The entity has no animator, the animator no graph, or the graph could not be loaded;
+/// or `f` fails.
+pub(crate) fn with_graph<T>(
+    state: &mut GameState,
+    id: EntityId,
+    f: impl FnOnce(&mut GraphRuntime, &mut AnimationPlayer) -> Result<T, String>,
+) -> Result<T, String> {
+    with_runtime(state, id, |runtime, _| {
+        let AnimatorRuntime {
+            graph,
+            player,
+            graph_path,
+            ..
+        } = runtime;
+        match graph {
+            Some(g) => f(g, player),
+            None if graph_path.is_empty() => Err(format!(
+                "entity {id}'s animator has no animation graph (set its Graph field to an .animgraph.ron)"
+            )),
+            None => Err(format!(
+                "the animation graph `{graph_path}` of entity {id} could not be loaded (see the log)"
+            )),
+        }
+    })
 }
 
 /// Parses a layer blend mode name for scripts and RPC.

@@ -6,8 +6,14 @@
 //! with a character controller. It is moved *before* the scripts'
 //! `on_start` runs, so a game that remembers where the player started
 //! (respawning, checkpoints) treats the chosen spot as the start; the
-//! physics world sees the move as a teleport. The edited scene is never
-//! touched.
+//! physics world sees the move as a teleport. Scripts can tell such a run
+//! from a normal one (`game.play_from_here()`): the Spawn point template
+//! then keeps the player where it stands (and respawns it there), the
+//! Title screen template starts the game at once. A script written before
+//! that (an older Spawn point placing the player on its pad) cannot undo
+//! the placement either: the engine puts the player back on the spot after
+//! the first `on_start` pass ([`ember_runtime::state::PlayFrom`]). The
+//! edited scene is never touched.
 
 use ember_runtime::core::glam::{Affine3A, Quat, Vec3};
 use ember_runtime::core::{
@@ -148,9 +154,15 @@ impl EditorCore {
     }
 
     /// Starts play mode (restarting it when it runs) with the player
-    /// ([`find_player`]) standing on the ground point `spot`. Returns the
-    /// player, or `None` when the scene has none (the game still starts).
-    pub fn start_play_from(&mut self, spot: Vec3) -> EditorResult<Option<EntityId>> {
+    /// ([`find_player`]) standing on the ground point `spot`; with
+    /// `keep_on_restart`, the game's restarts of the scene start there too
+    /// (see `ember_runtime::state::PlayFrom`). Returns the player, or
+    /// `None` when the scene has none (the game still starts).
+    pub fn start_play_from(
+        &mut self,
+        spot: Vec3,
+        keep_on_restart: bool,
+    ) -> EditorResult<Option<EntityId>> {
         if !spot.is_finite() {
             return Err(invalid("the start point must be finite"));
         }
@@ -159,11 +171,20 @@ impl EditorCore {
         }
         let player = find_player(&self.world);
         let pivot = player.map(|p| spot + Vec3::Y * (self.feet_below_origin(p) + CLEARANCE));
-        self.start_play_with(|world| {
+        self.start_play_with(|state| {
             if let (Some(p), Some(pivot)) = (player, pivot)
-                && world.contains(p)
+                && state.world.contains(p)
             {
-                set_world_position(world, p, pivot);
+                set_world_position(&mut state.world, p, pivot);
+                // Scripts see `game.play_from_here()`; the engine keeps the
+                // player on the spot if an `on_start` moves it anyway.
+                state.play_from = Some(ember_runtime::state::PlayFrom {
+                    entity: p,
+                    scene_entity: p,
+                    position: state.world.compute_global_transform(p).translation(),
+                    placed: false,
+                    keep_on_restart,
+                });
             }
         })?;
         Ok(player)
@@ -298,7 +319,7 @@ mod tests {
         })
         .unwrap();
         let spot = Vec3::new(2.0, 3.0, -4.0);
-        assert_eq!(core.start_play_from(spot).unwrap(), Some(p));
+        assert_eq!(core.start_play_from(spot, true).unwrap(), Some(p));
         let pos = core.active_world().global_transform(p).translation();
         // The capsule's feet (1 m below its origin) rest on the spot.
         assert!(
@@ -311,8 +332,63 @@ mod tests {
             "the scene itself is untouched"
         );
         // Again while playing: restarts there.
-        assert!(core.start_play_from(Vec3::ZERO).unwrap().is_some());
+        assert!(core.start_play_from(Vec3::ZERO, true).unwrap().is_some());
         assert!(core.is_playing());
-        assert!(core.start_play_from(Vec3::NAN).is_err());
+        assert!(core.start_play_from(Vec3::NAN, true).is_err());
+    }
+
+    fn hero(core: &mut EditorCore) -> EntityId {
+        let p = core
+            .create_entity(
+                "Hero",
+                None,
+                Some(Transform::from_translation(Vec3::new(50.0, 1.0, 50.0))),
+            )
+            .unwrap();
+        core.edit("tag", |w, _| {
+            w.insert(p, Tags(vec!["player".into()]))
+                .map_err(|e| invalid(e.to_string()))
+        })
+        .unwrap();
+        p
+    }
+
+    /// The game restarting its scene (R in the templates) starts the
+    /// player on the Play From Here spot again, scripts still see
+    /// `game.play_from_here()`; with the preference off it starts where
+    /// the scene puts it.
+    #[test]
+    fn a_restart_starts_on_the_play_from_here_spot_again() {
+        for keep in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut core = EditorCore::open(dir.path(), true).unwrap();
+            core.set_audio_enabled(false);
+            let p = hero(&mut core);
+            let spot = Vec3::new(2.0, 3.0, -4.0);
+            assert_eq!(core.start_play_from(spot, keep).unwrap(), Some(p));
+            let start = core.active_world().global_transform(p).translation();
+            core.step(3, 1.0 / 60.0).unwrap();
+            // The game restarts: it loads the scene it runs.
+            {
+                let play = core.play.as_mut().unwrap();
+                let current = play.sim.state.scenes().current().to_string();
+                play.sim.state.requested_scene = Some(current);
+            }
+            core.step(2, 1.0 / 60.0).unwrap();
+            let state = &core.play.as_ref().unwrap().sim.state;
+            assert_eq!(state.play_from.is_some(), keep);
+            let found = state
+                .world
+                .entities()
+                .into_iter()
+                .find(|&e| state.world.name(e) == "Hero")
+                .unwrap();
+            let pos = state.world.global_transform(found).translation();
+            if keep {
+                assert!(pos.abs_diff_eq(start, 1e-3), "{pos} vs {start}");
+            } else {
+                assert!(pos.abs_diff_eq(Vec3::new(50.0, 1.0, 50.0), 1e-3), "{pos}");
+            }
+        }
     }
 }

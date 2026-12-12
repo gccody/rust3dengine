@@ -19,6 +19,7 @@
 //! position and rotation (not its scale, like billboards).
 
 use ember_core::glam::{Mat4, Quat, Vec3};
+use ember_core::particle_modules::LifeView;
 use ember_core::particles::{
     MAX_MESH_PARTICLES, MeshParticleAlign, ParticleEmitter, SimulationSpace,
 };
@@ -75,18 +76,19 @@ fn orientation(align: MeshParticleAlign, p: &Particle) -> Quat {
     }
 }
 
-/// The world matrix and tint of particle `p` of emitter `e`; `local` is the emitter's
-/// drawn matrix for local-space emitters.
+/// The world matrix and tint of particle `p` of an emitter whose running over-life curves
+/// are `life` ([`ParticleEmitter::life_view`]); `local` is the emitter's drawn matrix for
+/// local-space emitters.
 #[must_use]
 pub fn instance(
-    e: &ParticleEmitter,
+    life: &LifeView<'_>,
     p: &Particle,
     align: MeshParticleAlign,
     local: Option<Mat4>,
 ) -> MeshInstance {
     let t = p.t();
-    let size = (p.size * e.size_over_lifetime.evaluate(t)).max(0.0);
-    let color = p.color * e.color_over_lifetime.evaluate(t);
+    let size = (p.size * life.size(t)).max(0.0);
+    let color = p.color * life.color(t);
     let mut rotation = orientation(align, p);
     let mut position = p.position;
     if let Some(m) = local {
@@ -116,7 +118,7 @@ pub fn extract(world: &World, out: &mut MeshExtraction, transform_of: &dyn Fn(En
             .ecs()
             .query::<(&Uid, &ParticleEmitter, &ParticleState)>()
             .iter()
-            .filter(|(_, e, s)| e.mesh.is_some() && !s.particles().is_empty())
+            .filter(|(_, e, s)| e.active_mesh().is_some() && !s.particles().is_empty())
             .map(|(u, _, _)| u.0),
     );
     out.ids.sort_unstable();
@@ -130,18 +132,21 @@ pub fn extract(world: &World, out: &mut MeshExtraction, transform_of: &dyn Fn(En
         ) else {
             continue;
         };
-        let Some(mesh) = &e.mesh else { continue };
-        if !e.trails.draws_particles() {
+        let Some(mesh) = e.active_mesh() else {
+            continue;
+        };
+        if e.trails_active() && !e.trails.draws_particles() {
             continue;
         }
         let local = (e.space == SimulationSpace::Local).then(|| transform_of(id));
+        let life = e.life_view();
         let first = out.instances.len();
         let particles = state.particles();
         let skip = particles.len().saturating_sub(MAX_MESH_PARTICLES as usize);
         out.instances.extend(
             particles[skip..]
                 .iter()
-                .map(|p| instance(&e, p, mesh.align, local))
+                .map(|p| instance(&life, p, mesh.align, local))
                 .filter(|i| i.transform.is_finite() && i.color.is_finite()),
         );
         let count = out.instances.len() - first;
@@ -172,6 +177,8 @@ mod tests {
             start_frame: 0,
             axis: Vec3::Y,
             trail: NO_TRAIL,
+            serial: 0,
+            gpu_slot: crate::particles::NO_GPU_SLOT,
         }
     }
 
@@ -228,7 +235,12 @@ mod tests {
 
     #[test]
     fn meshes_take_size_colour_and_rotation() {
-        let i = instance(&emitter(), &particle(), MeshParticleAlign::Random, None);
+        let i = instance(
+            &emitter().life_view(),
+            &particle(),
+            MeshParticleAlign::Random,
+            None,
+        );
         let (scale, rotation, translation) = i.transform.to_scale_rotation_translation();
         assert!(
             scale.abs_diff_eq(Vec3::splat(1.0), 1e-5),
@@ -249,7 +261,12 @@ mod tests {
         let mut p = particle();
         p.rotation = 0.0;
         p.velocity = Vec3::new(0.0, 5.0, 0.0);
-        let i = instance(&emitter(), &p, MeshParticleAlign::Velocity, None);
+        let i = instance(
+            &emitter().life_view(),
+            &p,
+            MeshParticleAlign::Velocity,
+            None,
+        );
         let (_, rotation, _) = i.transform.to_scale_rotation_translation();
         assert!((rotation * Vec3::NEG_Z).abs_diff_eq(Vec3::Y, 1e-5));
         // A resting particle keeps the mesh's own orientation; garbage stays finite.
@@ -257,7 +274,11 @@ mod tests {
         p.rotation = f32::NAN;
         p.axis = Vec3::ZERO;
         for align in MeshParticleAlign::ALL {
-            assert!(instance(&emitter(), &p, align, None).transform.is_finite());
+            assert!(
+                instance(&emitter().life_view(), &p, align, None)
+                    .transform
+                    .is_finite()
+            );
         }
     }
 
@@ -271,7 +292,12 @@ mod tests {
         let mut p = particle();
         p.position = Vec3::X;
         p.rotation = 0.0;
-        let i = instance(&emitter(), &p, MeshParticleAlign::Random, Some(m));
+        let i = instance(
+            &emitter().life_view(),
+            &p,
+            MeshParticleAlign::Random,
+            Some(m),
+        );
         let (scale, rotation, translation) = i.transform.to_scale_rotation_translation();
         assert!(
             scale.abs_diff_eq(Vec3::ONE, 1e-4),

@@ -134,7 +134,19 @@ fn lighting_feature_costs() {
         s.environment.ssr.enabled = true;
         s.environment.ssr.quality = q;
         configs.push((format!("screen-space reflections {}", q.label()), s));
+        // Screen-space GI replaces the sandbox's SSAO.
+        let mut s = base.clone();
+        s.environment.ssgi.enabled = true;
+        s.environment.ssgi.quality = q;
+        configs.push((format!("screen-space GI {}", q.label()), s));
     }
+    let mut s = base.clone();
+    s.environment.ssao.enabled = false;
+    configs.push(("SSAO off".to_string(), s));
+    let mut s = base.clone();
+    s.environment.ssgi.enabled = true;
+    s.environment.ssgi.denoise = false;
+    configs.push(("screen-space GI Medium, no denoiser".to_string(), s));
     // Reflections and fog together split the forward pass (the reflection history is
     // taken before the fog); with MSAA that adds a resolve.
     for msaa in [1, 4] {
@@ -180,8 +192,15 @@ fn lighting_feature_costs() {
     println!("(differences from all features off; the shadows' from the Light Lab's)");
     for (i, (name, _)) in configs.iter().enumerate() {
         let b = baseline(i);
+        // The ambient occlusion and GI group of the last frame (SSAO or SSGI alone).
+        let ao_gi = renderers[i]
+            .frame_stats()
+            .gpu_passes
+            .as_ref()
+            .and_then(|p| p.get(2).map(|t| t.ms))
+            .unwrap_or(f32::NAN);
         println!(
-            "{name}: {:.2} ms ({:+.2} ms), GPU {:.2} ms ({:+.2} ms)",
+            "{name}: {:.2} ms ({:+.2} ms), GPU {:.2} ms ({:+.2} ms), AO & GI group {ao_gi:.3} ms",
             best[i].as_secs_f64() * 1e3,
             (best[i].as_secs_f64() - best[b].as_secs_f64()) * 1e3,
             best_gpu[i],
@@ -517,6 +536,140 @@ fn tps_demo_dynamic_gi_cost() {
         surfaces.size,
         started.elapsed().as_secs_f64() * 1e3
     );
+}
+
+/// The dynamic GI quality presets (`LightingQuality::dynamic_gi` and `dynamic_volume`) on
+/// the TPS demo's level: its volume with each preset's bounces, capture size and update
+/// mode and the scene at each preset's budget; median frame times at 1280 x 720 (Medium
+/// and High relighting and refreshing surfaces all the time, Low idle until a light
+/// changes), each interleaved with a frame without relights, and the frames and time a
+/// whole relight takes after a lamp changed (`OnLightChange`). The table in `docs/renderer.md` ("Dynamic GI
+/// quality") comes from here.
+#[test]
+#[ignore = "performance measurement"]
+fn tps_demo_dynamic_gi_presets() {
+    use ember_runtime::core::PointLight;
+    use ember_runtime::core::lighting::{
+        GiUpdate, IrradianceVolume, MAX_SURFACE_CAPTURES_PER_FRAME,
+    };
+    let Ok(ctx) = GpuContext::new_headless() else {
+        println!("no GPU adapter");
+        return;
+    };
+    let (w, h) = (1280, 720);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects/tps_demo");
+    let text = std::fs::read_to_string(dir.join("scenes/level.scene.ron")).unwrap();
+    let scene = SceneFile::from_ron(&text).unwrap();
+    let assets = FsAssetSource::new(&dir);
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("perf target"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    println!("tps_demo at {w}x{h}, dynamic GI presets (median of 60 frames, waited for):");
+    for q in LightingQuality::ALL {
+        let mut world = scene.to_world().unwrap();
+        world.update_global_transforms();
+        let volume = world
+            .entities()
+            .into_iter()
+            .find(|&e| world.get::<IrradianceVolume>(e).is_some())
+            .expect("the level has an irradiance volume");
+        {
+            let preset = q.dynamic_volume();
+            let mut v = world.get_mut::<IrradianceVolume>(volume).unwrap();
+            v.update = GiUpdate::Realtime;
+            v.bounces = preset.bounces;
+            v.resolution = preset.resolution;
+        }
+        let camera = game_camera(&world);
+        let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let frame = |renderer: &mut SceneRenderer,
+                     world: &ember_runtime::core::World,
+                     s: &SceneSettings| {
+            let t = Instant::now();
+            renderer.render(&ctx, world, s, &assets, camera, &[], &[], &[], &view, w, h);
+            let cpu = t.elapsed();
+            ctx.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            (cpu, t.elapsed())
+        };
+        let median = |mut v: Vec<Duration>| {
+            v.sort();
+            v[v.len() / 2].as_secs_f64() * 1e3
+        };
+        // Every probe captures first (at the largest budget, not timed here).
+        let mut warm = scene.settings.clone();
+        warm.environment.dynamic_gi.probes_per_frame = 0;
+        warm.environment.dynamic_gi.captures_per_frame = MAX_SURFACE_CAPTURES_PER_FRAME;
+        let mut frames = 0;
+        while !renderer.irradiance_relight_warm(volume) && frames < 100_000 {
+            frame(&mut renderer, &world, &warm);
+            frames += 1;
+        }
+        world.get_mut::<IrradianceVolume>(volume).unwrap().update = q.dynamic_volume().update;
+        let mut s = scene.settings.clone();
+        s.environment.dynamic_gi = q.dynamic_gi();
+        // Interleaved with the same frames without relights or refreshes (the machine's
+        // load drifts; the difference is the preset's cost).
+        let mut still = s.clone();
+        still.environment.dynamic_gi.probes_per_frame = 0;
+        still.environment.dynamic_gi.captures_per_frame = 0;
+        for _ in 0..20 {
+            frame(&mut renderer, &world, &s);
+        }
+        let (mut cpu, mut wall, mut base) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..60 {
+            base.push(frame(&mut renderer, &world, &still).1);
+            let (c, t) = frame(&mut renderer, &world, &s);
+            cpu.push(c);
+            wall.push(t);
+        }
+        // A whole relight after a lamp changed.
+        world.get_mut::<IrradianceVolume>(volume).unwrap().update = GiUpdate::OnLightChange;
+        for _ in 0..3 {
+            frame(&mut renderer, &world, &s);
+        }
+        let lamp = world
+            .entities()
+            .into_iter()
+            .find(|&e| world.get::<PointLight>(e).is_some())
+            .expect("the level has point lights");
+        world.get_mut::<PointLight>(lamp).unwrap().intensity *= 0.5;
+        let started = Instant::now();
+        let mut relight_frames = 0;
+        loop {
+            frame(&mut renderer, &world, &s);
+            relight_frames += 1;
+            if !renderer.irradiance_relight_due(volume) || relight_frames > 100_000 {
+                break;
+            }
+        }
+        println!(
+            "  {:<6} ({} bounces, {}², {} probes / {} captures per frame): CPU {:.2} ms, frame {:.2} ms (without relights {:.2} ms); whole relight {} frames, {:.0} ms; capture warm-up {frames} frames",
+            q.label(),
+            q.dynamic_volume().bounces,
+            q.dynamic_volume().resolution.min(16),
+            q.dynamic_gi().probes_per_frame,
+            q.dynamic_gi().captures_per_frame,
+            median(cpu),
+            median(wall),
+            median(base),
+            relight_frames,
+            started.elapsed().as_secs_f64() * 1e3,
+        );
+    }
 }
 
 /// Realtime reflection probes on the TPS demo's level (`projects/tps_demo`): its three

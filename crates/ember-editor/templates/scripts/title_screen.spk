@@ -1,0 +1,131 @@
+// Title screen: the menu the game opens on, with Play, Options (a volume
+// slider) and Quit. Put it on a screen canvas; Create > Gameplay > Title
+// Screen builds the whole menu with this script on its canvas and every
+// button connected. Change the texts and colours in the inspector.
+//
+// * While the menu is open the game waits (`pause_game`): time is stopped
+//   with time.set_scale(0), so nothing moves and the Game Rules clock does
+//   not run. The `hud` canvas (the Game Rules' score and timer) is hidden
+//   until the game starts.
+// * Play hides the menu and starts the game.
+// * Options opens a panel with a Volume slider (the master volume, kept in
+//   the player's preferences for the next time the game runs) and Back.
+// * Quit closes the game (in the editor it stops Play mode).
+// * Keyboard and gamepad work too: the arrow keys or the stick move between
+//   the buttons, Enter or A presses one. Escape is left alone, so the
+//   exported game's built-in pause menu (Resume / Quit) keeps working; a
+//   script that handles Escape (or `on_ui_cancel`) turns that menu off.
+// * Restarting the level (R with Game Rules) goes straight back into the
+//   game; tick `show_on_restart` to show the menu every time.
+// * The editor's Play From Here skips the menu (game.play_from_here()).
+export var pause_game: bool = true
+export var show_on_restart: bool = false
+// A canvas hidden while the menu is open (empty: the one named "HUD").
+export var hud: entity
+// The parts of the menu: the full-screen background, the column of buttons
+// and the Options panel with its slider.
+export var menu: entity
+export var buttons: entity
+export var play_button: entity
+export var options_button: entity
+export var quit_button: entity
+export var options_panel: entity
+export var volume_slider: entity
+export var back_button: entity
+// True while the menu is open: other scripts can wait for the game to start.
+export var open: bool = false
+
+// The working save lasts the whole session (a restart keeps it), so the
+// menu knows the game was already started once.
+const STARTED_KEY = "title_screen.started"
+// The canvas Create > Gameplay > Game Rules + HUD makes.
+const HUD_NAME = "HUD"
+
+fn on_start() {
+    if not hud.valid() {
+        hud = world.find(HUD_NAME)
+    }
+    // The editor's Play From Here goes straight into the game, at the spot
+    // you chose.
+    if game.play_from_here() {
+        show_menu(false)
+        return
+    }
+    if save.get_bool(STARTED_KEY, false) and not show_on_restart {
+        show_menu(false)
+        return
+    }
+    // The volume (and window settings) the player chose last time.
+    prefs.apply_settings()
+    if volume_slider.valid() {
+        ui.set_value(volume_slider, audio.master_volume())
+    }
+    show_menu(true)
+}
+
+// Opens or closes the whole menu, pausing the game behind it.
+fn show_menu(on: bool) {
+    open = on
+    if menu.valid() {
+        ui.set_visible(menu, on)
+    }
+    if hud.valid() {
+        hud.active = not on
+    }
+    show_options(false)
+    if on {
+        if pause_game {
+            time.set_scale(0.0)
+        }
+        // Keyboard and gamepad players start on Play.
+        focus(play_button)
+    } else {
+        time.set_scale(1.0)
+        ui.clear_focus()
+    }
+}
+
+// Swaps the column of buttons for the Options panel, or back.
+fn show_options(on: bool) {
+    if options_panel.valid() {
+        ui.set_visible(options_panel, on)
+    }
+    if buttons.valid() {
+        ui.set_visible(buttons, not on)
+    }
+    if on {
+        focus(volume_slider)
+    }
+}
+
+fn focus(e: entity) {
+    if e.valid() {
+        ui.focus(e)
+    }
+}
+
+fn on_ui_click(e: entity) {
+    if e == play_button {
+        save.set_bool(STARTED_KEY, true)
+        show_menu(false)
+    } else if e == options_button {
+        show_options(true)
+    } else if e == back_button {
+        close_options()
+    } else if e == quit_button {
+        game.quit()
+    }
+}
+
+fn on_ui_value_changed(e: entity, value: float) {
+    if e == volume_slider {
+        audio.set_master_volume(value)
+    }
+}
+
+fn close_options() {
+    // Keep the volume for the next time the game runs.
+    prefs.save_settings()
+    show_options(false)
+    focus(options_button)
+}

@@ -129,6 +129,7 @@ impl<'r, C> Checker<'r, C> {
             }
             let cur = self.cur;
             self.units[cur].imports.insert(name.to_string(), imp.target);
+            self.sym_module_use(imp.target, imp.alias.span);
         }
     }
 
@@ -186,7 +187,19 @@ impl<'r, C> Checker<'r, C> {
             if !self.check_type_name(name) {
                 continue;
             }
-            if self.pending_types.contains_key(&name.name) {
+            if let TypeDecl::Struct(d) = decl
+                && !d.type_params.is_empty()
+            {
+                if self.pending_types.contains_key(&name.name) {
+                    self.error(format!("duplicate type `{}`", name.name), name.span);
+                } else {
+                    self.declare_generic_struct(d);
+                }
+                continue;
+            }
+            if self.pending_types.contains_key(&name.name)
+                || self.unit().generic_types.contains_key(&name.name)
+            {
                 self.error(format!("duplicate type `{}`", name.name), name.span);
                 continue;
             }
@@ -235,6 +248,7 @@ impl<'r, C> Checker<'r, C> {
                 _ => {}
             }
         }
+        self.sym_type_decls(program);
         self.pending_types.clear();
     }
 
@@ -339,6 +353,12 @@ impl<'r, C> Checker<'r, C> {
     }
 
     fn build_struct(&mut self, d: &StructDecl) -> Rc<StructType> {
+        self.build_struct_named(d, d.name.name.clone())
+    }
+
+    /// Builds struct `d` under the type name `name` (`Stack<int>` for an
+    /// instantiation of a generic struct).
+    pub(super) fn build_struct_named(&mut self, d: &StructDecl, name: String) -> Rc<StructType> {
         let mut fields = Vec::with_capacity(d.fields.len());
         let mut seen = HashSet::new();
         if d.fields.len() > MAX_FIELDS {
@@ -362,17 +382,15 @@ impl<'r, C> Checker<'r, C> {
                 Some(e) if ty != Type::Unit => self.field_default(&f.name, &ty, e),
                 _ => ty.default_value(),
             };
+            let asset = self.asset_type_of(&f.ty).map(|a| Rc::from(a.as_str()));
             fields.push(FieldDef {
                 name: Rc::from(f.name.name.as_str()),
                 ty,
                 default,
+                asset,
             });
         }
-        Rc::new(StructType::new(
-            d.name.name.clone(),
-            self.unit().path.to_string(),
-            fields,
-        ))
+        Rc::new(StructType::new(name, self.unit().path.to_string(), fields))
     }
 
     /// Checks a field default: a constant of the field's type. Arrays and
@@ -625,6 +643,7 @@ impl<'r, C> Checker<'r, C> {
             }
         };
         let ty = annotated.unwrap_or_else(|| value_type(&value));
+        self.sym_const_decl(g, &ty);
         if valid {
             let cur = self.cur;
             self.units[cur]
@@ -641,7 +660,16 @@ impl<'r, C> Checker<'r, C> {
     pub(super) fn declare_functions<'a>(&mut self, program: &'a Program) -> Vec<PendingFn<'a>> {
         let mut pending = Vec::new();
         for item in &program.items {
-            if let Item::Fn(f) = item {
+            if let Item::Fn(f) = item
+                && !f.type_params.is_empty()
+            {
+                self.declare_generic_fn(f);
+            }
+        }
+        for item in &program.items {
+            if let Item::Fn(f) = item
+                && f.type_params.is_empty()
+            {
                 let (sig, ok) = self.declare_fn(f, None);
                 pending.push(PendingFn {
                     unit: self.cur,
@@ -666,6 +694,10 @@ impl<'r, C> Checker<'r, C> {
             };
             let mut seen = HashSet::new();
             for m in methods {
+                if !m.func.type_params.is_empty() {
+                    self.deny_method_type_params(&m.func);
+                    continue;
+                }
                 let mname = &m.func.name;
                 let mut ok = true;
                 if !seen.insert(mname.name.as_str()) {
@@ -739,18 +771,60 @@ impl<'r, C> Checker<'r, C> {
     // Type resolution
     // ------------------------------------------------------------------
 
+    /// The host asset or value type `t` names (`prefab`, `color`), if it
+    /// resolves to one (a script type, struct or enum of the same name
+    /// wins, as in [`Self::resolve_type`]).
+    pub(super) fn asset_type_of(&self, t: &TypeExpr) -> Option<String> {
+        let TypeExprKind::Named(name) = &t.kind else {
+            return None;
+        };
+        let shadowed = Type::from_name(name).is_some()
+            || self.unit().types.contains_key(name)
+            || self.pending_types.contains_key(name)
+            || self.script_named(name).is_some();
+        (!shadowed
+            && (self.reg.asset_type_extensions(name).is_some()
+                || self.reg.value_type_base(name).is_some()))
+        .then(|| name.clone())
+    }
+
     pub(super) fn resolve_type(&mut self, t: &TypeExpr) -> Option<Type> {
         match &t.kind {
             TypeExprKind::Named(name) => {
+                // Type parameters of the generic being instantiated.
+                if let Some(ty) = self.subst.get(name) {
+                    return Some(ty.clone());
+                }
                 if let Some(ty) = Type::from_name(name) {
                     return Some(ty);
                 }
-                if let Some(nt) = self.unit().types.get(name) {
+                if self.unit().generic_types.contains_key(name) {
+                    self.missing_type_args(name, t.span);
+                    return None;
+                }
+                if let Some(nt) = self.unit().types.get(name).cloned() {
+                    self.sym_named_type(&nt, t.span);
                     return Some(nt.ty());
                 }
                 if self.pending_types.contains_key(name) || self.building.iter().any(|b| b == name)
                 {
-                    return self.build_type(name, t.span).map(|nt| nt.ty());
+                    let nt = self.build_type(name, t.span)?;
+                    self.sym_named_type(&nt, t.span);
+                    return Some(nt.ty());
+                }
+                if let Some(st) = self.script_named(name) {
+                    if st.is_interface() {
+                        self.sym_interface_use(&st, t.span);
+                    }
+                    return Some(Type::Script(st));
+                }
+                // Host asset types (`prefab`, `sound`) are paths: `str`.
+                if self.reg.asset_type_extensions(name).is_some() {
+                    return Some(Type::Str);
+                }
+                // Host value types (`color`) are the type they stand for.
+                if let Some(base) = self.reg.value_type_base(name) {
+                    return Some(base.clone());
                 }
                 self.unknown_type(name, None, t.span);
                 None
@@ -758,23 +832,49 @@ impl<'r, C> Checker<'r, C> {
             TypeExprKind::Qualified(path) => {
                 let (module, name) = &**path;
                 let Some(&u) = self.unit().imports.get(&module.name) else {
-                    let suggestion =
-                        did_you_mean(&module.name, self.unit().imports.keys().map(String::as_str));
-                    self.push_diag(with_suggestion(
-                        Diagnostic::error(format!("unknown module `{}`", module.name), module.span),
-                        suggestion,
-                    ));
+                    self.unknown_module(module);
                     return None;
                 };
-                match self.units[u].types.get(&name.name) {
-                    Some(nt) => Some(nt.ty()),
+                self.sym_module_use(u, module.span);
+                if let Some(st) = self.units[u]
+                    .scripts
+                    .get(&name.name)
+                    .filter(|st| st.is_interface())
+                    .cloned()
+                {
+                    self.sym_interface_use(&st, name.span);
+                    return Some(Type::Script(st));
+                }
+                match self.units[u].types.get(&name.name).cloned() {
+                    Some(nt) => {
+                        self.sym_named_type(&nt, name.span);
+                        Some(nt.ty())
+                    }
                     None if self.failed_units[u] => None,
+                    None if self.units[u].generic_types.contains_key(&name.name) => {
+                        self.push_diag(
+                            Diagnostic::error(
+                                format!(
+                                    "`{}.{}` is generic: write its type arguments",
+                                    module.name, name.name
+                                ),
+                                name.span,
+                            )
+                            .with_note(format!(
+                                "help: for example `{}.{}<int>`",
+                                module.name, name.name
+                            )),
+                        );
+                        None
+                    }
                     None => {
                         self.unknown_type(&name.name, Some((&module.name, u)), name.span);
                         None
                     }
                 }
             }
+            TypeExprKind::Func { params, ret } => self.resolve_fn_type(params, ret.as_deref()),
+            TypeExprKind::Applied { base, args } => self.resolve_applied(base, args),
             TypeExprKind::Array(inner) => {
                 let elem = self.resolve_type(inner)?;
                 if elem == Type::Unit {
@@ -827,6 +927,8 @@ impl<'r, C> Checker<'r, C> {
                     .collect();
                 c.extend(self.unit().types.keys().cloned());
                 c.extend(self.pending_types.keys().cloned());
+                c.extend(self.reg.asset_types().map(|(n, _)| n.to_string()));
+                c.extend(self.reg.value_types().map(|(n, _)| n.to_string()));
                 (format!("unknown type `{name}`"), c)
             }
         };
@@ -875,16 +977,19 @@ impl<'r, C> Checker<'r, C> {
                     return None;
                 }
                 if let Some(&u) = self.unit().imports.get(name) {
+                    self.sym_module_use(u, e.span);
                     return Some(StaticPath::Module(u));
                 }
-                self.local_type(name, e.span).map(StaticPath::Type)
+                let nt = self.local_type(name, e.span)?;
+                self.sym_named_type(&nt, e.span);
+                Some(StaticPath::Type(nt))
             }
             ExprKind::Field { object, field } => match self.static_path(object)? {
-                StaticPath::Module(u) => self.units[u]
-                    .types
-                    .get(&field.name)
-                    .cloned()
-                    .map(StaticPath::Type),
+                StaticPath::Module(u) => {
+                    let nt = self.units[u].types.get(&field.name).cloned()?;
+                    self.sym_named_type(&nt, field.span);
+                    Some(StaticPath::Type(nt))
+                }
                 StaticPath::Type(_) => None,
             },
             _ => None,

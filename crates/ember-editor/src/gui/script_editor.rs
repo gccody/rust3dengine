@@ -18,7 +18,7 @@
 //! disk (the code the game runs) and take the buffer's positions on save,
 //! so discarding edits never leaves them moved.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -29,11 +29,12 @@ use spark::lexer::{TokenKind, tokenize};
 
 use super::find::{self, FindRequest, FindState};
 use super::icons;
+use super::line_edits::LineEdit;
 use super::script_diagnostics as diag;
 use super::state::{ScriptDoc, Tab, UiState};
 use super::theme::PALETTE;
 use super::widgets;
-use crate::core::debugger::shift_breakpoints;
+use crate::core::debugger::{LineShift, shift_breakpoints};
 use crate::core::{EditorCore, EditorError};
 
 /// Code colours.
@@ -52,11 +53,71 @@ mod syntax {
 }
 
 const TYPE_NAMES: &[&str] = &[
-    "unit", "bool", "int", "float", "str", "vec2", "vec3", "quat", "entity",
+    "unit",
+    "bool",
+    "int",
+    "float",
+    "str",
+    "vec2",
+    "vec3",
+    "quat",
+    "entity",
+    "coroutine",
 ];
 
 fn is_hook(name: &str) -> bool {
     name.starts_with("on_")
+}
+
+/// Type argument and parameter lists (`Stack<int>`, `fn max_of<T>`): a
+/// `<` written right after a name, closed by a matching `>` with only
+/// type syntax in between. Returns, per token, whether it is inside such
+/// a list, and per name before one, whether the list is followed by `(`
+/// (a generic call).
+fn type_arg_lists(tokens: &[spark::lexer::Token]) -> (Vec<bool>, Vec<bool>) {
+    use TokenKind as K;
+    let mut inside = vec![false; tokens.len()];
+    let mut calls = vec![false; tokens.len()];
+    for i in 0..tokens.len() {
+        let (K::Ident(_), Some(lt)) = (&tokens[i].kind, tokens.get(i + 1)) else {
+            continue;
+        };
+        if lt.kind != K::Lt || tokens[i].span.end != lt.span.start {
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut close = None;
+        for (j, t) in tokens.iter().enumerate().skip(i + 1).take(48) {
+            match t.kind {
+                K::Lt => depth += 1,
+                K::Gt => depth -= 1,
+                K::Shr => depth -= 2,
+                K::Ident(_)
+                | K::Comma
+                | K::Dot
+                | K::Colon
+                | K::Arrow
+                | K::Fn
+                | K::LParen
+                | K::RParen
+                | K::LBracket
+                | K::RBracket
+                | K::LBrace
+                | K::RBrace => {}
+                _ => break,
+            }
+            if depth <= 0 {
+                close = (depth == 0 || t.kind == K::Shr).then_some(j);
+                break;
+            }
+        }
+        let Some(close) = close else { continue };
+        for flag in &mut inside[i + 2..close] {
+            *flag = true;
+        }
+        calls[i] = tokens.get(close + 1).is_some_and(|t| t.kind == K::LParen);
+    }
+    (inside, calls)
 }
 
 /// Background of find matches.
@@ -64,8 +125,14 @@ const MATCH_BG: Color32 = Color32::from_rgba_premultiplied(0x55, 0x31, 0x0e, 90)
 /// Background of the current find match.
 const CURRENT_MATCH_BG: Color32 = Color32::from_rgba_premultiplied(0xc2, 0x6e, 0x1f, 200);
 
+/// Words that are keywords only at the start of a top-level item.
+const CONTEXTUAL_KEYWORDS: [&str; 5] = ["pub", "signal", "interface", "implements", "test"];
+
 /// Builds a syntax-highlighted layout job for Spark source. `marks` are byte
 /// ranges to highlight (find matches); `current` is drawn more strongly.
+/// `font` draws the code; strings and comments always use the plain
+/// monospace font of its size, so ligatures (see
+/// [`super::theme::code_ligatures_family`]) never change text.
 pub fn highlight(
     source: &str,
     font: FontId,
@@ -73,8 +140,19 @@ pub fn highlight(
     current: Option<(usize, usize)>,
 ) -> LayoutJob {
     let (tokens, _) = tokenize(source);
+    let (in_type_args, generic_call) = type_arg_lists(&tokens);
     let mut job = LayoutJob::default();
-    let fmt = |color: Color32| TextFormat::simple(font.clone(), color);
+    // Strings and comments are text, not code: drawn without ligatures
+    // even when `font` has them (`"a -> b"` shows the `->` typed).
+    let plain = FontId::new(font.size, egui::FontFamily::Monospace);
+    let fmt = |color: Color32| {
+        let f = if color == syntax::STRING || color == syntax::COMMENT {
+            plain.clone()
+        } else {
+            font.clone()
+        };
+        TextFormat::simple(f, color)
+    };
     let mut pos = 0usize;
     let mut prev_kind: Option<&TokenKind> = None;
     let len = source.len();
@@ -132,15 +210,45 @@ pub fn highlight(
         }
         let next_is_call = tokens
             .get(i + 1)
-            .is_some_and(|n| matches!(n.kind, TokenKind::LParen));
+            .is_some_and(|n| matches!(n.kind, TokenKind::LParen))
+            || generic_call[i];
         let color = match &t.kind {
             TokenKind::Int(_) | TokenKind::Float(_) => syntax::NUMBER,
             TokenKind::Str(_) => syntax::STRING,
             TokenKind::SelfKw => syntax::SELF_KW,
             TokenKind::True | TokenKind::False => syntax::NUMBER,
             TokenKind::Ident(name) => {
-                if TYPE_NAMES.contains(&name.as_str()) {
+                // Asset and value types (`prefab`, `sound`, `color`) are
+                // ordinary words elsewhere: a type only after `:` or `->`.
+                let asset_type = matches!(prev_kind, Some(TokenKind::Colon | TokenKind::Arrow))
+                    && (ember_runtime::bindings::asset_type_extensions(name).is_some()
+                        || ember_runtime::bindings::is_value_type(name));
+                // Contextual keywords (`pub`, `signal`, `interface`,
+                // `implements`) start a top-level item and are followed
+                // by a name or a declaration keyword; anywhere else they
+                // are ordinary names.
+                let at_item_start = matches!(
+                    prev_kind,
+                    None | Some(TokenKind::Newline | TokenKind::Semi | TokenKind::RBrace)
+                ) || (name != "pub"
+                    && matches!(prev_kind, Some(TokenKind::Ident(p)) if p == "pub"));
+                let next_starts_item = tokens.get(i + 1).is_some_and(|n| {
+                    if name == "test" {
+                        // `test "name" { ... }`
+                        return matches!(n.kind, TokenKind::Str(_));
+                    }
+                    matches!(
+                        n.kind,
+                        TokenKind::Ident(_) | TokenKind::Fn | TokenKind::Var | TokenKind::Let
+                    )
+                });
+                if TYPE_NAMES.contains(&name.as_str()) || asset_type || in_type_args[i] {
                     syntax::TYPE
+                } else if at_item_start
+                    && next_starts_item
+                    && CONTEXTUAL_KEYWORDS.contains(&name.as_str())
+                {
+                    syntax::KEYWORD
                 } else if matches!(prev_kind, Some(TokenKind::Fn)) && is_hook(name) {
                     syntax::HOOK
                 } else if matches!(prev_kind, Some(TokenKind::Fn)) || next_is_call {
@@ -220,6 +328,26 @@ pub fn open_at(core: &mut EditorCore, ui: &mut UiState, path: &str, goto: Option
     }
     if let Some(doc) = ui.scripts.get_mut(path) {
         doc.goto = goto.or(doc.goto);
+        doc.goto_reveal_only = false;
+    }
+    ui.open_tab(Tab::Script(path.to_string()));
+    // The opened script owns the keyboard: Undo, Ctrl+G and F12 act on it.
+    ui.focus.scope = Some(Tab::Script(path.to_string()));
+}
+
+/// Shows a script at a line without giving it the keyboard: the tab comes
+/// to the front, scrolled to the line with the caret on it, but keyboard
+/// focus (and the panel that owns the keyboard) stays where it was. Used
+/// when something other than the user opens a script (the debugger
+/// stopping at a breakpoint): keys meant for the game must never type into
+/// the code, and the code takes the keyboard only when the user clicks it.
+pub fn reveal_at(core: &mut EditorCore, ui: &mut UiState, path: &str, line: usize, col: usize) {
+    if !load(core, ui, path) {
+        return;
+    }
+    if let Some(doc) = ui.scripts.get_mut(path) {
+        doc.goto = Some((line, col));
+        doc.goto_reveal_only = true;
     }
     ui.open_tab(Tab::Script(path.to_string()));
 }
@@ -274,8 +402,12 @@ pub fn open(core: &mut EditorCore, ui: &mut UiState, path: &str) {
 /// panel, RPC). Cheap when nothing changed: no copies, one comparison.
 pub fn refresh_doc(core: &EditorCore, path: &str, doc: &mut ScriptDoc) {
     let edited = doc.text != doc.last_checked;
-    // Another script, scene or prefab changed the names and tags there are.
-    if edited || doc.names_version != core.project_names_version() {
+    // Another script, scene or prefab changed the names and tags there are,
+    // or a script changed (an imported module's exports may have).
+    let scripts = core.scripts_version();
+    if edited || doc.names_version != core.project_names_version() || doc.scripts_version != scripts
+    {
+        doc.scripts_version = scripts;
         if edited {
             doc.breakpoints = shift_breakpoints(&doc.last_checked, &doc.text, &doc.breakpoints);
         }
@@ -567,34 +699,76 @@ pub fn post_edit(before: &str, text: &mut String, cursor: usize) -> usize {
     cursor
 }
 
-/// Does Enter accept the highlighted completion (`label`) rather than
-/// insert a newline? Two groups of users want opposite things: people from
-/// VS Code or Rider type a few letters and press Enter to take the
-/// suggestion, while others finish a word and press Enter for a new line.
-/// The rule serves both:
-///
-/// * after picking an item with the arrow keys, Enter accepts it;
-/// * Enter accepts when the typed `partial` is a strict prefix of the
-///   item's name (case-insensitive), so there is something left to
-///   complete;
-/// * Enter is a newline when the word is already complete (equal to the
-///   item), when nothing was typed (a list that popped up after `.` or
-///   Ctrl+Space), or when the item only matched loosely (not a prefix).
-///
-/// Tab always accepts. Neither key accepts when text was typed earlier in
-/// the same frame ([`text_before_key`]): the list then describes the word
-/// before those letters.
-pub fn enter_accepts(partial: &str, label: &str, navigated: bool) -> bool {
-    if navigated {
-        return true;
+/// Does Enter accept the highlighted completion rather than insert a
+/// newline? Only after the user picked an item with the arrow keys: Enter
+/// at the end of a word is a new line, always, so a list that popped up on
+/// its own (after a few letters, or a word inside a comment) never eats a
+/// line break or rewrites the word. Tab takes the highlighted item.
+pub fn enter_accepts(navigated: bool) -> bool {
+    navigated
+}
+
+/// Where completion may pop up on its own: in code, not in a comment or a
+/// string literal. `cursor` is a byte offset.
+pub fn completes_here(text: &str, cursor: usize) -> bool {
+    let cursor = cursor.min(text.len());
+    if !text.is_char_boundary(cursor) {
+        return false;
     }
-    let name: String = label
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_')
-        .collect();
-    !partial.is_empty()
-        && partial.chars().count() < name.chars().count()
-        && name.to_lowercase().starts_with(&partial.to_lowercase())
+    let start = text[..cursor].rfind('\n').map_or(0, |p| p + 1);
+    super::code_input::line_context(&text[start..cursor]) == super::code_input::LineContext::Code
+        && !in_block_comment(&text[..cursor])
+}
+
+/// Is the end of `prefix` inside an unterminated `/* */` comment?
+fn in_block_comment(prefix: &str) -> bool {
+    match prefix.rfind("/*") {
+        Some(open) => !prefix[open..].contains("*/"),
+        None => false,
+    }
+}
+
+/// Inserts completion `item` over the word that ends at the caret (`caret`,
+/// in chars) and returns the new caret. A call is inserted with both
+/// parentheses and the caret between them (a `(` typed right after it is
+/// swallowed, a `)` steps over the inserted one), unless the text already
+/// continues with `(`; a module name brings its dot, and a `.` typed right
+/// after it is swallowed.
+pub fn insert_completion(
+    doc: &mut ScriptDoc,
+    item: &super::completion::Item,
+    caret: usize,
+) -> usize {
+    use super::code_input::AutoPairs;
+    let cur = byte_index(&doc.text, caret);
+    let (start, _, _) = super::completion::word_at(&doc.text, cur);
+    let start_chars = char_index(&doc.text, start);
+    let followed_by_paren = doc.text[cur..].starts_with('(');
+    let (insert, caret_after, closer, swallow) = match item.insert.strip_suffix('(') {
+        Some(name) if followed_by_paren => {
+            let n = name.chars().count();
+            (name.to_string(), start_chars + n, None, None)
+        }
+        Some(name) => {
+            let inside = start_chars + name.chars().count() + 1;
+            (
+                format!("{name}()"),
+                inside,
+                Some(inside),
+                Some((inside, '(')),
+            )
+        }
+        None => {
+            let n = item.insert.chars().count();
+            let end = start_chars + n;
+            let swallow = item.insert.ends_with('.').then_some((end, '.'));
+            (item.insert.clone(), end, None, swallow)
+        }
+    };
+    doc.text.replace_range(start..cur, &insert);
+    doc.typing.indent = None;
+    doc.typing.pairs = AutoPairs::after_completion(&doc.text, closer, swallow);
+    caret_after
 }
 
 /// Did this frame's events type text before pressing `key`? egui hands a
@@ -632,15 +806,23 @@ fn apply_typing(
         return false;
     };
     let sel = (r.secondary.index.0, r.primary.index.0);
+    let before = doc.text.clone();
     let applied = u.input_mut(|i| {
-        super::code_input::apply(
-            &mut doc.text,
-            sel,
-            &mut doc.auto_indent,
-            &mut i.events,
-            until,
-        )
+        super::code_input::apply(&mut doc.text, sel, &mut doc.typing, &mut i.events, until)
     });
+    if applied.changed {
+        // This edit happens before the text widget feeds its undoer this
+        // frame. With no history yet (the first keystroke after the editor
+        // got focus), the widget's first undo point would be the text
+        // *after* the edit and Ctrl+Z could never remove it: record the
+        // text before it.
+        let current = (r, doc.text.clone());
+        if !state.undoer().has_undo(&current) {
+            let mut undoer = state.undoer();
+            undoer.add_undo(&(r, before));
+            state.set_undoer(undoer);
+        }
+    }
     if let Some((anchor, caret)) = applied.selection {
         let range = if anchor == caret {
             CCursorRange::one(CCursor::new(caret))
@@ -648,6 +830,8 @@ fn apply_typing(
             CCursorRange::two(CCursor::new(anchor), CCursor::new(caret))
         };
         state.cursor.set_char_range(Some(range));
+    }
+    if applied.changed || applied.selection.is_some() {
         state.store(u.ctx(), editor);
     }
     applied.changed
@@ -680,6 +864,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 u.label(RichText::new("● unsaved").color(PALETTE.accent).small());
             }
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                u.menu_button(RichText::new(icons::DOTS_THREE_VERTICAL).size(14.0), |m| {
+                    view_options_menu(m, &mut ui.prefs, &mut ui.prefs_save_now);
+                })
+                .response
+                .on_hover_text("Script editor options: soft wrap, font ligatures");
                 if widgets::icon_text_button(u, icons::FLOPPY_DISK, "Save")
                     .on_hover_text(super::commands::Command::Save.tip(u.ctx(), "Save and compile"))
                     .clicked()
@@ -768,7 +957,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if has_focus {
         ui.debug.last_script = Some(path.to_string());
     }
+    let soft_wrap = ui.prefs.code_soft_wrap;
+    let font = code_font(ui.prefs.code_ligatures);
     let mut toggle_line: Option<usize> = None;
+    let mut add_watch: Option<String> = None;
+    // Gutter menu: edit the breakpoint at a line (`true`: as a logpoint).
+    let mut edit_line: Option<(usize, bool)> = None;
+    let mut nav: Option<super::code_nav::NavRequest> = None;
     // This document, and the others' text (unsaved buffers stand in for
     // their files when completion resolves an `import`).
     let mut this = None;
@@ -784,6 +979,26 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     // Debugger marks: breakpoints and, while paused, the execution line
     // (the running code is the saved text; unsaved edits move it).
     let breakpoints = doc.breakpoints.clone();
+    // Breakpoints with a rule, by shown line (`true`: a logpoint).
+    let rule_marks: BTreeMap<u32, bool> = {
+        let shift = doc.dirty().then(|| LineShift::new(&doc.saved, &doc.text));
+        core.breakpoint_rules_in(path)
+            .into_iter()
+            .filter_map(|(l, r)| {
+                let l = match &shift {
+                    Some(s) => s.map(l)?,
+                    None => l,
+                };
+                Some((l, r.log.is_some()))
+            })
+            .collect()
+    };
+    // While paused in this script, hovering a name shows its value.
+    let paused_here = core
+        .debug_pause()
+        .and_then(|p| p.frames.get(ui.debug.frame).map(|f| f.path == path))
+        .unwrap_or(false);
+    let debug_frame = ui.debug.frame;
     let code_lines = doc.code_lines.clone();
     let mut exec = super::debugger::exec_marks(core.debug_pause().as_ref(), ui.debug.frame, path);
     if doc.dirty() && (exec.current.is_some() || exec.selected.is_some()) {
@@ -801,6 +1016,57 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     // first, in order, so the completion rule below sees the finished word
     // (and letters land before the newline, not after); the rest is applied
     // after the completion list had its say about that key.
+    // Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y are the editor's own (one step per
+    // edit group, never a step that only moves the caret), and an edit
+    // that starts a new group marks an undo point first.
+    let mut edit_kind = None;
+    if !has_focus && u.input(|i| i.pointer.any_pressed()) {
+        // A click elsewhere ends the extra cursors, as in VS Code.
+        doc.extra_cursors.clear();
+    }
+    if has_focus {
+        if let Some(redo) = u.input_mut(|i| take_undo_key(&mut i.events)) {
+            doc.extra_cursors.clear();
+            status_after = Some(undo_doc(u.ctx(), editor_id, doc, path, redo));
+        }
+        // Line commands (Alt+Up, Ctrl+Shift+K, Ctrl+D…) before the text
+        // widget, which would take Alt+Up as a caret move.
+        let keymap = super::keymap::current(u.ctx());
+        let ops: Vec<LineEdit> = u.input_mut(|i| {
+            let mut ops = Vec::new();
+            for &cmd in super::commands::Command::ALL {
+                let Some(op) = cmd.line_edit() else {
+                    continue;
+                };
+                for s in keymap.bindings(cmd) {
+                    if super::keymap::consume_exact(i, s) {
+                        ops.push(op);
+                    }
+                }
+            }
+            ops
+        });
+        for op in ops {
+            line_edit_doc(u.ctx(), editor_id, doc, op);
+        }
+        if !doc.extra_cursors.is_empty() {
+            // The events leave the input first: the cursor state lives in
+            // the context, which `input_mut` keeps locked.
+            let mut events = u.input_mut(|i| std::mem::take(&mut i.events));
+            multi_cursor_typing(u.ctx(), editor_id, doc, &mut events);
+            u.input_mut(|i| i.events = events);
+        }
+        edit_kind = u.input(|i| first_edit_kind(&i.events));
+        if let Some(kind) = edit_kind {
+            let sel = egui::TextEdit::load_state(u.ctx(), editor_id)
+                .and_then(|s| s.cursor.char_range())
+                .map(|r| (r.secondary.index.0, r.primary.index.0));
+            if undo_boundary(doc.undo_group.as_ref(), kind, sel) {
+                record_undo_point(u.ctx(), editor_id, &doc.text);
+            }
+        }
+    }
+    let text_at_start = (doc.text.len(), edit_kind.is_some());
     let flushed = has_focus && apply_typing(u, editor_id, doc, super::code_input::Until::Confirm);
     let mut typed_now = flushed;
     let cursor_state = egui::TextEdit::load_state(u.ctx(), editor_id)
@@ -821,6 +1087,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     }
     if has_focus
         && doc.completion.is_none()
+        && doc.nav.active_call.is_some()
+        && u.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        doc.nav.active_call = None;
+    }
+    if has_focus
+        && doc.completion.is_none()
         && doc.find.is_some()
         && u.input(|i| i.key_pressed(egui::Key::Escape))
     {
@@ -830,20 +1103,25 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if let Some(msg) = bar.message {
         status_after = Some(msg);
     }
+    if let Some(target) = goto_line_bar(u, doc, editor_id) {
+        doc.goto = Some(target);
+    }
     let (marks, current) = (bar.marks, bar.current);
 
-    // Diagnostics strip (fixed height so the code never jumps).
-    let strip_h = 64.0;
+    // Diagnostics strip: a fixed height so the code never jumps while
+    // typing, which the user sets by dragging the handle above it (kept
+    // with the editor's memory for every script).
     let avail = u.available_height();
-    let code_h = (avail - strip_h - 8.0).max(80.0);
+    let strip_h = strip_height(u.ctx(), avail, doc.diagnostics.len());
+    let code_h = (avail - strip_h - 8.0 - SPLIT_H).max(80.0);
 
-    let font = FontId::monospace(13.0);
     let row_h = u.fonts_mut(|f| f.row_height(&font));
     // The diagnostics belong to the text last checked; the buffer is edited
     // below, so keep a copy (ranges that no longer fit are skipped).
     let diagnostics = doc.diagnostics.clone();
     let error_lines = diag::by_line(&diagnostics);
     let goto = doc.goto.take();
+    let goto_focus = goto.is_some() && !std::mem::take(&mut doc.goto_reveal_only);
     let select = doc
         .select
         .take()
@@ -878,10 +1156,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                     text_before_key(&i.events, egui::Key::Tab),
                 )
             });
-            let enter_ok = !stale_enter
-                && items
-                    .get(*index)
-                    .is_some_and(|it| enter_accepts(&partial, &it.label, doc.completion_nav));
+            let enter_ok =
+                !stale_enter && items.get(*index).is_some() && enter_accepts(doc.completion_nav);
             // After letters typed in this frame the list was built for the
             // word before them: Tab takes the item only if it still fits.
             let tab_ok = !stale_tab
@@ -895,8 +1171,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 (
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
                     i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                    // Enter belongs to the list only when it completes
-                    // something (see `enter_accepts`); otherwise it stays a
+                    // Enter belongs to the list only after the user picked
+                    // an item (see `enter_accepts`); otherwise it stays a
                     // newline.
                     enter_ok
                         && super::code_input::consume_first_press(&mut i.events, egui::Key::Enter),
@@ -926,35 +1202,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         && let Some(mut state) = egui::TextEdit::load_state(u.ctx(), editor_id)
         && let Some(r) = state.cursor.char_range()
     {
-        let cur = byte_index(&doc.text, r.primary.index.0);
-        let (start, _, _) = super::completion::word_at(&doc.text, cur);
-        doc.text.replace_range(start..cur, &item.insert);
-        let nc = char_index(&doc.text, start) + item.insert.chars().count();
+        let nc = insert_completion(doc, &item, r.primary.index.0);
         state
             .cursor
             .set_char_range(Some(CCursorRange::one(CCursor::new(nc))));
-        state.store(u.ctx(), editor_id);
-    }
-    // Ctrl+/ toggles `//` comments on the selected lines.
-    if has_focus
-        && u.input_mut(|i| {
-            i.consume_shortcut(&egui::KeyboardShortcut::new(
-                egui::Modifiers::COMMAND,
-                egui::Key::Slash,
-            ))
-        })
-        && let Some(mut state) = egui::TextEdit::load_state(u.ctx(), editor_id)
-        && let Some(r) = state.cursor.char_range()
-    {
-        let (a, b) = (
-            r.primary.index.0.min(r.secondary.index.0),
-            r.primary.index.0.max(r.secondary.index.0),
-        );
-        let (text, na, nb) = toggle_comment(&doc.text, a, b);
-        doc.text = text;
-        state
-            .cursor
-            .set_char_range(Some(CCursorRange::two(CCursor::new(na), CCursor::new(nb))));
         state.store(u.ctx(), editor_id);
     }
     // The rest of the frame's typing, in order: Enter indents (one level
@@ -964,13 +1215,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         typed_now = true;
     }
     let before = doc.text.clone();
-    let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, _wrap: f32| -> Arc<egui::Galley> {
-        let job = highlight(buf.as_str(), font.clone(), &marks, current);
+    let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, wrap: f32| -> Arc<egui::Galley> {
+        let mut job = highlight(buf.as_str(), font.clone(), &marks, current);
+        if soft_wrap {
+            // Long lines continue on the next row, under the code (the
+            // gutter numbers only the first row of each line).
+            job.wrap.max_width = wrap;
+        }
+        // Code that does nothing (an unused variable) is faded.
+        diag::fade(&mut job, &diag::faded_ranges(buf.as_str(), &diagnostics));
         ui.fonts_mut(|f| f.layout_job(job))
     };
     let mut new_cursor: Option<usize> = None;
     let mut scroll_to: Option<egui::Rect> = None;
-    egui::ScrollArea::both()
+    egui::ScrollArea::new([!soft_wrap, true])
         .id_salt(("script_scroll", path))
         .max_height(code_h)
         .auto_shrink([false, false])
@@ -990,12 +1248,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 let te = egui::TextEdit::multiline(&mut doc.text)
                     .id(editor_id)
                     .code_editor()
-                    .lock_focus(true)
+                    // Tab indents and Escape stays in the editor (it only
+                    // closes the editor's popups and find bar).
+                    .event_filter(egui::EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    })
                     .desired_width(f32::INFINITY)
                     .desired_rows(((code_h / row_h) as usize).max(4))
                     .frame(egui::Frame::NONE)
                     .layouter(&mut layouter);
                 let out = te.show(u);
+                paint_extra_cursors(u, &out, &doc.extra_cursors);
                 let cursor_line = out.cursor_range.map(|r| {
                     let b = byte_index(&doc.text, r.primary.index.0);
                     doc.text[..b].matches('\n').count() + 1
@@ -1026,6 +1292,54 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 {
                     toggle_line = line_at(p.y);
                 }
+                // Right-click: the line is remembered while its menu is open.
+                let menu_id = editor_id.with("gutter_menu_line");
+                if gutter_resp.secondary_clicked()
+                    && let Some(p) = gutter_resp.interact_pointer_pos()
+                {
+                    let line = line_at(p.y);
+                    u.ctx().data_mut(|d| d.insert_temp(menu_id, line));
+                }
+                let menu_line: Option<usize> = u.ctx().data(|d| d.get_temp(menu_id)).flatten();
+                gutter_resp.context_menu(|m| {
+                    let Some(line) = menu_line else {
+                        m.close();
+                        return;
+                    };
+                    let line_no = u32::try_from(line).unwrap_or(u32::MAX);
+                    let has_bp = breakpoints.contains(&line_no);
+                    let label = if has_bp {
+                        "Remove Breakpoint"
+                    } else {
+                        "Add Breakpoint"
+                    };
+                    if m.button(format!("{}  {label}", icons::RECORD)).clicked() {
+                        toggle_line = Some(line);
+                        m.close();
+                    }
+                    let edit = if has_bp {
+                        "Edit Breakpoint…"
+                    } else {
+                        "Add Conditional Breakpoint…"
+                    };
+                    if m.button(format!("{}  {edit}", icons::PENCIL_SIMPLE))
+                        .on_hover_text("Stop only when a condition holds, or only on some hits")
+                        .clicked()
+                    {
+                        edit_line = Some((line, false));
+                        m.close();
+                    }
+                    if !rule_marks.get(&line_no).copied().unwrap_or(false)
+                        && m.button(format!("{}  Add Logpoint…", icons::DIAMOND))
+                            .on_hover_text(
+                                "Log a message with values from this line instead of stopping",
+                            )
+                            .clicked()
+                    {
+                        edit_line = Some((line, true));
+                        m.close();
+                    }
+                });
                 let mut bgs = Vec::new();
                 for (line, color) in [
                     (exec.selected, super::debugger::FRAME_LINE),
@@ -1075,8 +1389,33 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                             4.5,
                             egui::Stroke::new(1.5, super::debugger::BREAKPOINT),
                         );
+                    } else if has_bp && rule_marks.get(&line_no) == Some(&true) {
+                        // A logpoint: a diamond.
+                        let r = 5.5;
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                egui::pos2(mid.x, mid.y - r),
+                                egui::pos2(mid.x + r, mid.y),
+                                egui::pos2(mid.x, mid.y + r),
+                                egui::pos2(mid.x - r, mid.y),
+                            ],
+                            super::debugger::BREAKPOINT,
+                            egui::Stroke::NONE,
+                        ));
                     } else if has_bp {
                         painter.circle_filled(mid, 5.0, super::debugger::BREAKPOINT);
+                        if rule_marks.contains_key(&line_no) {
+                            // Conditional or counted: an "=" in the dot.
+                            for dy in [-1.5, 1.5] {
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(mid.x - 2.5, mid.y + dy),
+                                        egui::pos2(mid.x + 2.5, mid.y + dy),
+                                    ],
+                                    egui::Stroke::new(1.2, PALETTE.bg_deep),
+                                );
+                            }
+                        }
                     } else if hovered_line == Some(line) {
                         painter.circle_filled(
                             mid,
@@ -1130,13 +1469,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                             ra.max.y + origin.y,
                         ),
                     );
-                    squiggle(
-                        u.painter(),
-                        mark.min.x,
-                        mark.max.x,
-                        mark.max.y - 1.0,
-                        diag::color(d),
-                    );
+                    // Faded code needs no underline (hovering it still
+                    // tells why).
+                    if !d.unnecessary {
+                        squiggle(
+                            u.painter(),
+                            mark.min.x,
+                            mark.max.x,
+                            mark.max.y - 1.0,
+                            diag::color(d),
+                        );
+                    }
                     marks.push((mark, d));
                 }
                 // (Not over an open completion list.)
@@ -1166,6 +1509,18 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         new_cursor = Some(c);
                     }
                 }
+                // The edit group continues from where this edit left the
+                // caret.
+                if let Some(kind) = edit_kind
+                    && text_at_start.1
+                    && (typed_now || doc.text != before)
+                    && let Some(r) = out.cursor_range
+                {
+                    doc.undo_group = Some(UndoGroup {
+                        kind,
+                        caret: new_cursor.unwrap_or(r.primary.index.0),
+                    });
+                }
                 // Completion: refresh the list after typing (or Ctrl+Space)
                 // and show it under the cursor.
                 if let Some(r) = out.cursor_range
@@ -1177,25 +1532,27 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         let last = doc.text[..cur].chars().last();
                         let word_char =
                             last.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
-                        let items = if word_char || force_complete {
-                            let text = &doc.text;
-                            let cache = &mut doc.member_probe;
-                            super::completion::complete_typed(text, cur, force_complete, |at| {
-                                // Parsing and checking runs once per dot,
-                                // not on every letter of the member name.
-                                cache.get(text, at, cur, || {
-                                    let overrides: HashMap<String, String> = others
-                                        .iter()
-                                        .map(|&(p, t)| (p.to_string(), t.to_string()))
-                                        .collect();
-                                    core.script_members_at(path, text, at, &overrides)
-                                        .ok()
-                                        .flatten()
+                        // Never in comments and strings, not even forced.
+                        let items =
+                            if (word_char || force_complete) && completes_here(&doc.text, cur) {
+                                let text = &doc.text;
+                                let cache = &mut doc.member_probe;
+                                super::completion::complete_typed(text, cur, force_complete, |at| {
+                                    // Parsing and checking runs once per dot,
+                                    // not on every letter of the member name.
+                                    cache.get(text, at, cur, || {
+                                        let overrides: HashMap<String, String> = others
+                                            .iter()
+                                            .map(|&(p, t)| (p.to_string(), t.to_string()))
+                                            .collect();
+                                        core.script_members_at(path, text, at, &overrides)
+                                            .ok()
+                                            .flatten()
+                                    })
                                 })
-                            })
-                        } else {
-                            Vec::new()
-                        };
+                            } else {
+                                Vec::new()
+                            };
                         doc.completion = (!items.is_empty()).then_some((items, 0));
                         doc.completion_nav = false;
                     }
@@ -1241,21 +1598,131 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                                             RichText::new(&it.doc).small().color(PALETTE.text_dim),
                                         );
                                     }
+                                    a.separator();
+                                    a.label(
+                                        RichText::new("Tab inserts · ↑↓ then Enter · Esc closes")
+                                            .small()
+                                            .color(PALETTE.text_faint),
+                                    );
                                 });
                             });
                         if let Some(i) = clicked {
                             let item = items[i].clone();
-                            let cur = byte_index(&doc.text, r.primary.index.0);
-                            let (start, _, _) = super::completion::word_at(&doc.text, cur);
-                            doc.text.replace_range(start..cur, &item.insert);
-                            new_cursor =
-                                Some(char_index(&doc.text, start) + item.insert.chars().count());
+                            new_cursor = Some(insert_completion(doc, &item, r.primary.index.0));
                             doc.completion = None;
                         }
                     }
                 } else if !out.response.has_focus() {
                     doc.completion = None;
                 }
+                // Signature help: open while typing a call's arguments (or
+                // on Ctrl+Shift+Space), above the cursor, until Escape or
+                // the cursor leaves the call.
+                if let Some(r) = out.cursor_range
+                    && out.response.has_focus()
+                {
+                    let cur = byte_index(&doc.text, r.primary.index.0);
+                    let call = super::code_nav::call_context(&doc.text, cur).map(|c| c.0);
+                    let typed = typed_now || doc.text != before;
+                    if call.is_none() {
+                        doc.nav.active_call = None;
+                    } else if (typed || doc.signature_forced) && completes_here(&doc.text, cur) {
+                        doc.nav.active_call = call;
+                    }
+                    if doc.nav.active_call != call {
+                        doc.nav.active_call = None;
+                    }
+                    let forced = std::mem::take(&mut doc.signature_forced);
+                    if doc.nav.active_call.is_some() {
+                        let overrides = overrides_of(&others);
+                        match super::code_nav::signature_help(core, doc, path, &overrides, cur) {
+                            Some(sig) => {
+                                let rect = out.galley.pos_from_cursor(r.primary);
+                                let pos = out.galley_pos + rect.left_top().to_vec2()
+                                    - egui::vec2(0.0, 2.0);
+                                super::code_nav::signature_popup(u.ctx(), path, pos, &sig);
+                            }
+                            None if forced => {
+                                status_after = Some("No call to show parameters for here".into());
+                            }
+                            None => {}
+                        }
+                    } else if forced {
+                        status_after = Some("Put the cursor inside a call's parentheses".into());
+                    }
+                } else {
+                    doc.nav.active_call = None;
+                }
+                // Hover a name for what it is (not over a squiggle or an
+                // open list), after the pointer rests a moment.
+                let resting = u.input(|i| i.pointer.time_since_last_movement() > 0.35);
+                if doc.completion.is_none()
+                    && let Some(p) = out.response.hover_pos()
+                    && diag::hovered(&marks, p).is_none()
+                {
+                    if resting {
+                        let c = out.galley.cursor_from_pos(p - out.galley_pos);
+                        let at = byte_index(&doc.text, c.index.0);
+                        // While paused here: the value, as debuggers show
+                        // it (the saved text is what runs; unsaved edits
+                        // may name things the game does not have yet).
+                        let value = paused_here
+                            .then(|| super::debugger::hover_expression(&doc.text, at))
+                            .flatten()
+                            .and_then(|e| core.debug_evaluate(debug_frame, e).ok());
+                        let overrides = overrides_of(&others);
+                        if let Some(v) = &value {
+                            super::debugger::value_tooltip(u, v);
+                        } else if let Some(info) =
+                            super::code_nav::hover(core, doc, path, &overrides, at)
+                        {
+                            super::code_nav::hover_tooltip(u, &info);
+                        }
+                    } else {
+                        u.ctx().request_repaint_after(Duration::from_millis(400));
+                    }
+                }
+                // Ctrl+click goes to the definition.
+                if out.response.clicked()
+                    && u.input(|i| i.modifiers.command)
+                    && let Some(p) = out.response.interact_pointer_pos()
+                {
+                    let c = out.galley.cursor_from_pos(p - out.galley_pos);
+                    nav = Some(super::code_nav::NavRequest::Definition(byte_index(
+                        &doc.text, c.index.0,
+                    )));
+                }
+                // The right-click menu acts where it was opened.
+                if out.response.secondary_clicked()
+                    && let Some(p) = out.response.interact_pointer_pos()
+                {
+                    let c = out.galley.cursor_from_pos(p - out.galley_pos);
+                    let at = byte_index(&doc.text, c.index.0);
+                    doc.context_at = Some((at, line_of(&doc.text, at)));
+                    let selected = out.cursor_range.map(|r| {
+                        let (a, b) = (r.primary.index.0, r.secondary.index.0);
+                        (
+                            byte_index(&doc.text, a.min(b)),
+                            byte_index(&doc.text, a.max(b)),
+                        )
+                    });
+                    doc.context_watch = watch_expression(&doc.text, selected, at);
+                }
+                if let Some((at, line)) = doc.context_at {
+                    let expr = doc.context_watch.clone();
+                    out.response.context_menu(|m| {
+                        super::code_nav::context_menu(
+                            m,
+                            path,
+                            at,
+                            line,
+                            &mut nav,
+                            &mut toggle_line,
+                            (expr.as_deref(), &mut add_watch),
+                        );
+                    });
+                }
+
                 if let Some((line, col)) = goto {
                     let b = offset_of(&doc.text, line, col);
                     let ci = char_index(&doc.text, b);
@@ -1272,7 +1739,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         .cursor
                         .set_char_range(Some(CCursorRange::one(CCursor::new(c))));
                     state.store(u.ctx(), editor_id);
-                    if goto.is_some() {
+                    if goto_focus {
                         u.memory_mut(|m| m.request_focus(editor_id));
                     }
                 }
@@ -1297,9 +1764,16 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
             }
         });
 
+    if doc.diagnostics.is_empty() {
+        // One quiet line: nothing to resize.
+        u.add_space(SPLIT_H);
+    } else {
+        problems_splitter(u, avail, strip_h);
+    }
     // Diagnostics strip.
     let mut jump = None;
     let mut fix = None;
+    let mut remove = None;
     egui::Frame::new()
         .fill(PALETTE.bg_deep)
         .corner_radius(4)
@@ -1326,7 +1800,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         let text = RichText::new(format!("{icon}  {}", diag::strip_line(d)))
                             .color(diag::color(d))
                             .monospace();
-                        u.horizontal(|u| {
+                        // Long messages wrap to the strip's width
+                        // instead of running off its edge.
+                        u.horizontal_top(|u| {
                             if let Some(s) = &d.suggestion
                                 && diag::apply_fix(&doc.text, d).is_some()
                                 && u.small_button(format!("Change to {s}"))
@@ -1337,7 +1813,16 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                             {
                                 fix = Some(d.clone());
                             }
-                            if u.add(egui::Label::new(text).sense(egui::Sense::click()))
+                            if diag::apply_removal(&doc.text, d).is_some()
+                                && u.small_button("Remove")
+                                    .on_hover_text(
+                                        "Delete the statement: the variable is never used and its value only computes something",
+                                    )
+                                    .clicked()
+                            {
+                                remove = Some(d.clone());
+                            }
+                            if u.add(egui::Label::new(text).wrap().sense(egui::Sense::click()))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text("Go to this line")
                                 .clicked()
@@ -1350,6 +1835,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         });
     if let Some(j) = jump {
         doc.goto = Some(j);
+    }
+    if let Some(d) = remove
+        && let Some((text, cursor)) = diag::apply_removal(&doc.text, &d)
+    {
+        doc.text = text;
+        doc.goto = Some(cursor);
+        status_after = Some("Removed the unused statement".to_string());
     }
     if let Some(d) = fix
         && let Some((text, cursor)) = diag::apply_fix(&doc.text, &d)
@@ -1368,9 +1860,54 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if let Some(line) = toggle_line {
         super::debugger::toggle(core, ui, path, line);
     }
+    if let Some(expr) = add_watch {
+        super::debugger::add_watch(core, ui, &expr);
+    }
+    if let Some((line, logpoint)) = edit_line {
+        let line = u32::try_from(line).unwrap_or(u32::MAX);
+        let edit = super::debugger::BreakpointEdit::for_shown_line(core, ui, path, line, logpoint);
+        ui.dialog = Some(super::state::Dialog::Breakpoint(Box::new(edit)));
+    }
     if do_save {
         save(core, ui, path);
     }
+    if let Some(req) = nav {
+        let ctx = u.ctx().clone();
+        super::code_nav::handle(req, &ctx, core, ui, path);
+    }
+}
+
+/// What "Add to Watch" in the right-click menu watches: the selected
+/// text (`selected`: byte range) when it is one line of a sensible
+/// length, otherwise the expression under the pointer (`at`).
+pub fn watch_expression(text: &str, selected: Option<(usize, usize)>, at: usize) -> Option<String> {
+    if let Some((a, b)) = selected
+        && a < b
+        && let Some(sel) = text.get(a..b)
+    {
+        let sel = sel.trim();
+        if !sel.is_empty() && !sel.contains('\n') && !spark::debug::watch_too_long(sel) {
+            return Some(sel.to_string());
+        }
+    }
+    super::debugger::hover_expression(text, at).map(str::to_string)
+}
+
+/// `text` cut to `max` characters with an ellipsis (menu labels).
+pub fn short_label(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+/// The other open scripts' text as import overrides.
+fn overrides_of(others: &[(&str, &str)]) -> HashMap<String, String> {
+    others
+        .iter()
+        .map(|&(p, t)| (p.to_string(), t.to_string()))
+        .collect()
 }
 
 /// Draws a wavy underline from `x0` to `x1` at baseline `y`.
@@ -1613,6 +2150,8 @@ fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, editor: egui::Id, cursor: usize) ->
         });
     if close {
         doc.find = None;
+        // Back to the code, like closing VS Code's find widget.
+        u.memory_mut(|m| m.request_focus(editor));
         return FindBarOutcome::default();
     }
     if f3 {
@@ -1672,6 +2211,177 @@ fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, editor: egui::Id, cursor: usize) ->
     }
 }
 
+/// Height of the handle between the code and the problems strip.
+const SPLIT_H: f32 = 6.0;
+/// Problems strip height when the user never set one (about four lines).
+const DEFAULT_PROBLEMS_H: f32 = 84.0;
+/// Smallest problems strip (one line and its margins).
+const MIN_PROBLEMS_H: f32 = 32.0;
+/// Height of one problem line in the strip.
+const PROBLEM_ROW_H: f32 = 22.0;
+/// Size of the script editor's code font.
+pub const CODE_FONT_SIZE: f32 = 13.0;
+
+/// The script editor's code font: JetBrains Mono, with ligatures when
+/// Preferences → Font ligatures is on.
+pub fn code_font(ligatures: bool) -> FontId {
+    if ligatures {
+        FontId::new(CODE_FONT_SIZE, super::theme::code_ligatures_family())
+    } else {
+        FontId::monospace(CODE_FONT_SIZE)
+    }
+}
+
+/// The script editor's ⋮ menu: soft wrap and font ligatures (also in
+/// Preferences and the command palette).
+fn view_options_menu(m: &mut Ui, prefs: &mut super::state::Prefs, save: &mut bool) {
+    let wrap = super::commands::Command::ToggleSoftWrap.shortcut_text(m.ctx());
+    if m.checkbox(&mut prefs.code_soft_wrap, format!("Soft wrap  {wrap}"))
+        .on_hover_text("Wrap long lines at the editor's edge instead of scrolling sideways")
+        .changed()
+    {
+        *save = true;
+    }
+    if m.checkbox(&mut prefs.code_ligatures, "Font ligatures")
+        .on_hover_text(
+            "Draw -> != >= … as joined symbols in code (never inside strings or comments)",
+        )
+        .changed()
+    {
+        *save = true;
+    }
+}
+
+/// The problems strip's height for `count` problems: one line when there
+/// are none (the code gets the room), otherwise the user's height
+/// ([`problems_height`]) but no taller than the problems need.
+pub fn strip_height(ctx: &egui::Context, avail: f32, count: usize) -> f32 {
+    if count == 0 {
+        return MIN_PROBLEMS_H;
+    }
+    let need = 8.0 + (count as f32 + 1.0) * PROBLEM_ROW_H;
+    problems_height(ctx, avail).min(need.max(MIN_PROBLEMS_H))
+}
+
+fn problems_height_id() -> egui::Id {
+    egui::Id::unique("script_problems_height")
+}
+
+/// The problems strip's height: the user's (dragged) height, kept within
+/// the editor's `avail`able height so the code keeps at least 120 points.
+pub fn problems_height(ctx: &egui::Context, avail: f32) -> f32 {
+    let h = ctx
+        .data_mut(|d| d.get_persisted::<f32>(problems_height_id()))
+        .unwrap_or(DEFAULT_PROBLEMS_H);
+    let max = (avail - 120.0 - SPLIT_H).max(MIN_PROBLEMS_H);
+    h.clamp(MIN_PROBLEMS_H, max)
+}
+
+/// The drag handle above the problems strip (`shown` high now): drag up
+/// for more problem lines, down for more code; a double click goes back
+/// to the default.
+fn problems_splitter(u: &mut Ui, avail: f32, shown: f32) {
+    let (rect, resp) = u.allocate_exact_size(
+        egui::vec2(u.available_width(), SPLIT_H),
+        egui::Sense::click_and_drag(),
+    );
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .on_hover_text("Drag to resize the problems list (double-click: default size)");
+    let color = if resp.hovered() || resp.dragged() {
+        PALETTE.accent
+    } else {
+        PALETTE.border
+    };
+    u.painter().line_segment(
+        [
+            egui::pos2(rect.center().x - 16.0, rect.center().y),
+            egui::pos2(rect.center().x + 16.0, rect.center().y),
+        ],
+        egui::Stroke::new(2.0, color),
+    );
+    let ctx = u.ctx().clone();
+    if resp.double_clicked() {
+        ctx.data_mut(|d| d.insert_persisted(problems_height_id(), DEFAULT_PROBLEMS_H));
+    } else if resp.dragged() {
+        let h = shown - resp.drag_delta().y;
+        let max = (avail - 120.0 - SPLIT_H).max(MIN_PROBLEMS_H);
+        ctx.data_mut(|d| d.insert_persisted(problems_height_id(), h.clamp(MIN_PROBLEMS_H, max)));
+    }
+}
+
+/// Draws the Go to Line bar of `doc` (when open) and returns the (line,
+/// column) to jump to once the user pressed Enter. Escape or the close
+/// button hide it; either way the code editor gets the keyboard back.
+fn goto_line_bar(u: &mut Ui, doc: &mut ScriptDoc, editor: egui::Id) -> Option<(usize, usize)> {
+    let focus = std::mem::take(&mut doc.focus_goto_line);
+    let lines = doc.text.split('\n').count();
+    let input = doc.goto_line.as_mut()?;
+    let field = editor.with("goto_line_field");
+    let (enter, esc) = u.input(|i| {
+        (
+            i.key_pressed(egui::Key::Enter),
+            i.key_pressed(egui::Key::Escape),
+        )
+    });
+    let mut close = false;
+    let mut target = None;
+    egui::Frame::new()
+        .fill(PALETTE.bg_deep)
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(6, 3))
+        .show(u, |u| {
+            u.horizontal(|u| {
+                u.label(RichText::new("Go to line").color(PALETTE.text_dim));
+                let r = u.add(
+                    egui::TextEdit::singleline(input)
+                        .id(field)
+                        .hint_text(format!("1–{lines}, or line:column"))
+                        .desired_width(160.0),
+                );
+                if focus {
+                    r.request_focus();
+                }
+                let valid = parse_goto_line(input, lines);
+                if r.lost_focus() && enter {
+                    match valid {
+                        Some(t) => target = Some(t),
+                        None => {
+                            r.request_focus();
+                        }
+                    }
+                }
+                if (r.has_focus() || r.lost_focus()) && esc {
+                    close = true;
+                }
+                if !input.trim().is_empty() && valid.is_none() {
+                    u.label(
+                        RichText::new("type a line number")
+                            .small()
+                            .color(PALETTE.error),
+                    );
+                }
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    if widgets::icon_button(u, icons::X, "Close (Esc)").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+    if close || target.is_some() {
+        doc.goto_line = None;
+        // The code editor takes the keyboard back in this frame and is
+        // drawn after the bar: it must not see the Enter (a new line at
+        // the caret) or the Escape that closed the bar.
+        u.input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        });
+        u.memory_mut(|m| m.request_focus(editor));
+    }
+    target
+}
+
 /// Makes a programmatic edit (Replace / Replace All, made from the find
 /// bar while the code editor is not focused, so egui's undoer never sees
 /// it) one step of the editor's own Ctrl+Z history. Call it with the text
@@ -1680,7 +2390,7 @@ fn find_bar(u: &mut Ui, doc: &mut ScriptDoc, editor: egui::Id, cursor: usize) ->
 /// egui adds it itself once the editor shows the new text, and a point
 /// pushed here would carry a cursor the user then moves, making the first
 /// Ctrl+Z restore only the cursor.
-fn record_undo_point(ctx: &egui::Context, editor: egui::Id, before: &str) {
+pub(crate) fn record_undo_point(ctx: &egui::Context, editor: egui::Id, before: &str) {
     let mut state = egui::TextEdit::load_state(ctx, editor).unwrap_or_default();
     let n = before.chars().count();
     let cursor = state.cursor.char_range().map_or_else(
@@ -1696,6 +2406,458 @@ fn record_undo_point(ctx: &egui::Context, editor: egui::Id, before: &str) {
     undoer.add_undo(&(cursor, before.to_owned()));
     state.set_undoer(undoer);
     state.store(ctx, editor);
+}
+
+/// What an edit does, for grouping edits into undo steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditKind {
+    /// Typing characters.
+    Insert,
+    /// Backspace or Delete.
+    Delete,
+    /// A new line.
+    Newline,
+    /// Paste, Cut or an indentation change: always a step of its own.
+    Block,
+}
+
+/// The run of edits one Ctrl+Z undoes: same kind, each continuing at the
+/// caret where the previous one left it (VS Code's grouping). Moving the
+/// caret, selecting, switching between typing and deleting, a new line or
+/// a paste starts a new group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UndoGroup {
+    /// What the group's edits do.
+    pub kind: EditKind,
+    /// Caret (char index) after the group's last edit.
+    pub caret: usize,
+}
+
+/// The kind of the first edit among a frame's events, if any.
+pub fn first_edit_kind(events: &[egui::Event]) -> Option<EditKind> {
+    events.iter().find_map(|e| match e {
+        egui::Event::Text(t) if t == "\n" || t == "\r\n" => Some(EditKind::Newline),
+        egui::Event::Text(t) if t.contains('\n') => Some(EditKind::Block),
+        egui::Event::Text(t) if !t.is_empty() => Some(EditKind::Insert),
+        egui::Event::Paste(_) | egui::Event::Cut => Some(EditKind::Block),
+        egui::Event::Key {
+            key, pressed: true, ..
+        } => match key {
+            egui::Key::Backspace | egui::Key::Delete => Some(EditKind::Delete),
+            egui::Key::Enter => Some(EditKind::Newline),
+            egui::Key::Tab => Some(EditKind::Block),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Does an edit of `kind` at selection `sel` (anchor, caret) start a new
+/// undo step after `group`?
+pub fn undo_boundary(
+    group: Option<&UndoGroup>,
+    kind: EditKind,
+    sel: Option<(usize, usize)>,
+) -> bool {
+    let Some(g) = group else {
+        return true;
+    };
+    match sel {
+        Some((anchor, caret)) => {
+            matches!(kind, EditKind::Newline | EditKind::Block)
+                || g.kind != kind
+                || anchor != caret
+                || caret != g.caret
+        }
+        None => true,
+    }
+}
+
+/// Takes the frame's first Undo (`Some(false)`) or Redo (`Some(true)`)
+/// key press out of `events` (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, Ctrl/Cmd+Y),
+/// so the text widget's own undo never runs.
+pub fn take_undo_key(events: &mut Vec<egui::Event>) -> Option<bool> {
+    let at = events.iter().position(|e| {
+        matches!(e, egui::Event::Key { key: egui::Key::Z | egui::Key::Y, pressed: true, modifiers, .. } if modifiers.command)
+    })?;
+    let egui::Event::Key { key, modifiers, .. } = events.remove(at) else {
+        return None;
+    };
+    // Later presses of the same keys this frame are dropped too: one
+    // step per frame, like the text widget.
+    events.retain(|e| {
+        !matches!(e, egui::Event::Key { key: egui::Key::Z | egui::Key::Y, modifiers, .. } if modifiers.command)
+    });
+    Some(key == egui::Key::Y || modifiers.shift)
+}
+
+/// Undoes (`redo`: redoes) one step of `doc`'s text in the editor `editor`.
+/// Points that differ from the current text only by the caret (egui
+/// records the caret with the text) are passed over, so every Undo changes
+/// the text. Returns the status line to show.
+fn undo_doc(
+    ctx: &egui::Context,
+    editor: egui::Id,
+    doc: &mut ScriptDoc,
+    path: &str,
+    redo: bool,
+) -> String {
+    let mut state = egui::TextEdit::load_state(ctx, editor).unwrap_or_default();
+    let n = doc.text.chars().count();
+    let mut current = (
+        state
+            .cursor
+            .char_range()
+            .unwrap_or_else(|| CCursorRange::one(CCursor::new(n))),
+        doc.text.clone(),
+    );
+    let mut undoer = state.undoer();
+    let mut target = None;
+    // Bounded by the undoer's size (it keeps at most 100 points).
+    for _ in 0..256 {
+        let next = if redo {
+            undoer.redo(&current).cloned()
+        } else {
+            undoer.undo(&current).cloned()
+        };
+        let Some(next) = next else { break };
+        let changed = next.1 != doc.text;
+        current = next.clone();
+        target = Some(next);
+        if changed {
+            break;
+        }
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    doc.undo_group = None;
+    let message = match target.filter(|t| t.1 != doc.text) {
+        Some((cursor, text)) => {
+            // Only a step that changes the text is kept: passing over
+            // caret-only points without finding one leaves the history as
+            // it was (Redo still works after a Ctrl+Z with nothing left).
+            state.set_undoer(undoer);
+            doc.text = text;
+            state.cursor.set_char_range(Some(cursor));
+            format!(
+                "{} in {name}",
+                if redo { "Redid typing" } else { "Undid typing" }
+            )
+        }
+        None => format!(
+            "Nothing to {} in {name} (scene changes are undone from the Scene view, Hierarchy or Inspector)",
+            if redo { "redo" } else { "undo" }
+        ),
+    };
+    state.store(ctx, editor);
+    message
+}
+
+/// The editor's undo state for `path`: its undoer and the current
+/// (selection, text) as the undoer sees it.
+fn text_undo_state(
+    ctx: &egui::Context,
+    ui: &UiState,
+    path: &str,
+) -> Option<(egui::text_edit::TextEditState, (CCursorRange, String))> {
+    let doc = ui.scripts.get(path)?;
+    let state = egui::TextEdit::load_state(ctx, editor_id(path)).unwrap_or_default();
+    let n = doc.text.chars().count();
+    let cursor = state
+        .cursor
+        .char_range()
+        .unwrap_or_else(|| CCursorRange::one(CCursor::new(n)));
+    Some((state, (cursor, doc.text.clone())))
+}
+
+/// Is there text to undo (`redo`: redo) in the script editor of `path`?
+pub fn can_undo_text(ctx: &egui::Context, ui: &UiState, path: &str, redo: bool) -> bool {
+    text_undo_state(ctx, ui, path).is_some_and(|(state, current)| {
+        let undoer = state.undoer();
+        if redo {
+            undoer.has_redo(&current)
+        } else {
+            undoer.has_undo(&current)
+        }
+    })
+}
+
+/// Undoes (`redo`: redoes) the last text edit of the script editor of
+/// `path`, as Ctrl+Z in its text does, and gives the editor the keyboard
+/// back. Used when the keyboard is on the script tab but not in its text
+/// (after a click on the tab, from the Edit menu): Undo in a script tab
+/// never reaches the scene's history.
+pub fn undo_text(ctx: &egui::Context, ui: &mut UiState, path: &str, redo: bool) {
+    let Some(doc) = ui.scripts.get_mut(path) else {
+        return;
+    };
+    let message = undo_doc(ctx, editor_id(path), doc, path, redo);
+    ui.status(message);
+    ctx.memory_mut(|m| m.request_focus(editor_id(path)));
+}
+
+/// What Edit → Undo / Redo act on, for their labels: the text of the
+/// script owning the keyboard, or the scene's history.
+pub fn undo_menu_label(ctx: &egui::Context, core: &EditorCore, ui: &UiState, redo: bool) -> String {
+    let verb = if redo { "Redo" } else { "Undo" };
+    if let Some(path) = super::commands::script_scope(ui) {
+        let name = path.rsplit('/').next().unwrap_or(&path);
+        if super::code_nav::history_owns_undo(core, ui, &path, redo) {
+            let label = if redo {
+                core.history.redo_label()
+            } else {
+                core.history.undo_label()
+            };
+            return format!("{verb} {}", label.unwrap_or_default());
+        }
+        return if can_undo_text(ctx, ui, &path, redo) {
+            format!("{verb} Typing in {name}")
+        } else {
+            format!("{verb} (nothing in {name})")
+        };
+    }
+    let label = if redo {
+        core.history.redo_label()
+    } else {
+        core.history.undo_label()
+    };
+    match label {
+        Some(l) => format!("{verb} {l}"),
+        None => verb.to_string(),
+    }
+}
+
+/// Opens the Go to Line bar of `path` (Ctrl+G in the script editor).
+pub fn open_goto_line(ui: &mut UiState, path: &str) {
+    if let Some(doc) = ui.scripts.get_mut(path) {
+        doc.goto_line = Some(String::new());
+        doc.focus_goto_line = true;
+    }
+}
+
+/// Parses the Go to Line field: `line` or `line:col` (1-based), clamped
+/// to the text's `lines`.
+pub fn parse_goto_line(input: &str, lines: usize) -> Option<(usize, usize)> {
+    let input = input.trim();
+    let (line, col) = match input.split_once([':', ',']) {
+        Some((l, c)) => (l.trim(), c.trim()),
+        None => (input, "1"),
+    };
+    let line: usize = line.parse().ok()?;
+    let col: usize = if col.is_empty() { 1 } else { col.parse().ok()? };
+    Some((line.clamp(1, lines.max(1)), col.max(1)))
+}
+
+/// Runs a line command (see [`super::line_edits`]) on `doc`, the text of
+/// the editor `editor`: one undo step when it changes the text. Returns
+/// whether it did anything.
+fn line_edit_doc(ctx: &egui::Context, editor: egui::Id, doc: &mut ScriptDoc, op: LineEdit) -> bool {
+    let n = doc.text.chars().count();
+    let r = egui::TextEdit::load_state(ctx, editor)
+        .and_then(|st| st.cursor.char_range())
+        .unwrap_or_else(|| CCursorRange::one(CCursor::new(n)));
+    let sel = (r.secondary.index.0.min(n), r.primary.index.0.min(n));
+    let Some(o) = super::line_edits::apply(&doc.text, sel, &doc.extra_cursors, op) else {
+        return false;
+    };
+    if let Some(text) = o.text {
+        record_undo_point(ctx, editor, &doc.text);
+        doc.text = text;
+        doc.undo_group = None;
+        // Positions the typing rules remembered belong to the old text.
+        doc.typing = Default::default();
+    }
+    let mut state = egui::TextEdit::load_state(ctx, editor).unwrap_or_default();
+    state.cursor.set_char_range(Some(CCursorRange::two(
+        CCursor::new(o.sel.0),
+        CCursor::new(o.sel.1),
+    )));
+    state.store(ctx, editor);
+    doc.extra_cursors = o.extra;
+    doc.multi_edit_started = false;
+    true
+}
+
+/// Runs a line command on the script `path` (from the menu, the palette
+/// or a key pressed while its editor is not focused) and gives the editor
+/// the keyboard.
+pub fn line_edit_in(ctx: &egui::Context, ui: &mut UiState, path: &str, op: LineEdit) {
+    let Some(doc) = ui.scripts.get_mut(path) else {
+        return;
+    };
+    let id = editor_id(path);
+    let did = line_edit_doc(ctx, id, doc, op);
+    if !did && op == LineEdit::SelectNextOccurrence {
+        ui.status("No more occurrences of the selection");
+    }
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// Typing with extra cursors: text, pastes, Enter, Backspace and Delete go
+/// to every cursor; Esc, a caret move, a shortcut or a click ends them
+/// (that event then does its usual work at the main cursor).
+fn multi_cursor_typing(
+    ctx: &egui::Context,
+    editor: egui::Id,
+    doc: &mut ScriptDoc,
+    events: &mut Vec<egui::Event>,
+) {
+    use super::line_edits::{MultiOp, apply_multi};
+    use egui::{Event, Key};
+    let Some(r) = egui::TextEdit::load_state(ctx, editor).and_then(|s| s.cursor.char_range())
+    else {
+        doc.extra_cursors.clear();
+        return;
+    };
+    let mut sels = vec![(r.secondary.index.0, r.primary.index.0)];
+    sels.extend(doc.extra_cursors.iter().copied());
+    let before = doc.text.clone();
+    let mut ended = false;
+    let mut changed = false;
+    let mut keep = Vec::with_capacity(events.len());
+    for e in events.drain(..) {
+        if ended {
+            keep.push(e);
+            continue;
+        }
+        let op = match &e {
+            Event::Text(t) => Some(MultiOp::Insert(t.clone())),
+            Event::Paste(t) => Some(MultiOp::Insert(t.replace("\r\n", "\n"))),
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => match key {
+                Key::Backspace => Some(MultiOp::Backspace),
+                Key::Delete => Some(MultiOp::Delete),
+                Key::Enter if modifiers.is_none() => Some(MultiOp::Insert("\n".into())),
+                Key::Escape => {
+                    ended = true;
+                    continue;
+                }
+                _ if modifiers.command
+                    || modifiers.alt
+                    || matches!(
+                        key,
+                        Key::ArrowLeft
+                            | Key::ArrowRight
+                            | Key::ArrowUp
+                            | Key::ArrowDown
+                            | Key::Home
+                            | Key::End
+                            | Key::PageUp
+                            | Key::PageDown
+                            | Key::Enter
+                            | Key::Tab
+                    ) =>
+                {
+                    ended = true;
+                    keep.push(e);
+                    continue;
+                }
+                _ => None,
+            },
+            Event::Cut | Event::PointerButton { pressed: true, .. } => {
+                ended = true;
+                keep.push(e);
+                continue;
+            }
+            _ => None,
+        };
+        match op {
+            Some(op) => {
+                let (text, next) = apply_multi(&doc.text, &sels, &op);
+                doc.text = text;
+                sels = next;
+                changed = true;
+            }
+            None => keep.push(e),
+        }
+    }
+    *events = keep;
+    if changed {
+        // One undo step for everything typed with these cursors.
+        if !doc.multi_edit_started {
+            record_undo_point(ctx, editor, &before);
+            doc.multi_edit_started = true;
+        }
+        doc.undo_group = None;
+        doc.typing = Default::default();
+    }
+    let mut state = egui::TextEdit::load_state(ctx, editor).unwrap_or_default();
+    let main = sels[0];
+    state.cursor.set_char_range(Some(CCursorRange::two(
+        CCursor::new(main.0),
+        CCursor::new(main.1),
+    )));
+    state.store(ctx, editor);
+    doc.extra_cursors = if ended || sels.len() < 2 {
+        Vec::new()
+    } else {
+        sels[1..].to_vec()
+    };
+}
+
+/// Draws the extra cursors over the code: their selections and carets.
+fn paint_extra_cursors(u: &Ui, out: &egui::text_edit::TextEditOutput, extra: &[(usize, usize)]) {
+    if extra.is_empty() {
+        return;
+    }
+    let painter = u.painter_at(out.response.rect);
+    let visuals = u.visuals();
+    let origin = out.galley_pos.to_vec2();
+    for &(a, c) in extra {
+        let (lo, hi) = (a.min(c), a.max(c));
+        let start = out
+            .galley
+            .pos_from_cursor(CCursor::new(lo))
+            .translate(origin);
+        let end = out
+            .galley
+            .pos_from_cursor(CCursor::new(hi))
+            .translate(origin);
+        if hi > lo && (start.min.y - end.min.y).abs() < 1.0 {
+            painter.rect_filled(
+                egui::Rect::from_min_max(start.min, egui::pos2(end.min.x, end.max.y)),
+                1.0,
+                visuals.selection.bg_fill,
+            );
+        }
+        let caret = out
+            .galley
+            .pos_from_cursor(CCursor::new(c))
+            .translate(origin);
+        painter.line_segment(
+            [caret.center_top(), caret.center_bottom()],
+            egui::Stroke::new(2.0, visuals.text_cursor.stroke.color),
+        );
+    }
+}
+
+/// Comments or uncomments the selected lines of `path` (Ctrl+/).
+pub fn toggle_comment_in(ctx: &egui::Context, ui: &mut UiState, path: &str) {
+    let Some(doc) = ui.scripts.get_mut(path) else {
+        return;
+    };
+    let id = editor_id(path);
+    let n = doc.text.chars().count();
+    let r = egui::TextEdit::load_state(ctx, id)
+        .and_then(|st| st.cursor.char_range())
+        .unwrap_or_else(|| CCursorRange::one(CCursor::new(n)));
+    let (a, b) = (
+        r.primary.index.0.min(r.secondary.index.0),
+        r.primary.index.0.max(r.secondary.index.0),
+    );
+    // One undo step, also when the text field is not focused.
+    record_undo_point(ctx, id, &doc.text);
+    let (text, na, nb) = toggle_comment(&doc.text, a, b);
+    doc.text = text;
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::two(CCursor::new(na), CCursor::new(nb))));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
 }
 
 /// Tab title for a script ("player.spk ●" when dirty).
@@ -1715,6 +2877,31 @@ pub const DISK_POLL: Duration = Duration::from_millis(800);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_to_watch_takes_the_selection_or_the_name_under_the_pointer() {
+        let text = "let d = other.pos.x + hp * 2\nlet e = 1";
+        let at = text.find("pos").unwrap() + 1;
+        // No selection: the expression up to the hovered name.
+        assert_eq!(
+            watch_expression(text, None, at).as_deref(),
+            Some("other.pos")
+        );
+        // A selection wins (trimmed).
+        let a = text.find("hp").unwrap();
+        assert_eq!(
+            watch_expression(text, Some((a - 1, a + 6)), at).as_deref(),
+            Some("hp * 2")
+        );
+        // A selection over several lines is not an expression.
+        assert_eq!(
+            watch_expression(text, Some((0, text.len())), at).as_deref(),
+            Some("other.pos")
+        );
+        assert_eq!(watch_expression(text, None, text.find('=').unwrap()), None);
+        assert_eq!(short_label("short", 32), "short");
+        assert_eq!(short_label("abcdefghij", 5), "abcd…");
+    }
 
     #[test]
     fn line_tops_follow_the_galley_rows() {
@@ -1834,23 +3021,75 @@ mod tests {
     }
 
     #[test]
-    fn enter_accepts_only_when_it_completes_something() {
-        // A typed partial that is a strict prefix: accept (VS Code habit).
-        assert!(enter_accepts("pri", "print", false));
-        assert!(enter_accepts("Vec", "vec3", false), "case-insensitive");
-        assert!(enter_accepts("set_p", "set_position(x, y, z)", false));
-        // The word is complete: newline.
-        assert!(!enter_accepts("print", "print", false));
-        assert!(!enter_accepts("speed", "speed", false));
-        // The list appeared without typing (after `.` or Ctrl+Space).
-        assert!(!enter_accepts("", "position", false));
-        // A loose match is not completed by Enter.
-        assert!(!enter_accepts("pos", "set_position", false));
-        // Picking with the arrows always accepts.
-        assert!(enter_accepts("", "position", true));
-        assert!(enter_accepts("print", "print", true));
+    fn enter_accepts_only_a_picked_item() {
+        assert!(!enter_accepts(false), "Enter after typing is a newline");
+        assert!(enter_accepts(true), "picked with the arrows");
         // A fresh list starts un-navigated.
         assert!(!ScriptDoc::default().completion_nav);
+    }
+
+    #[test]
+    fn completion_stays_out_of_comments_and_strings() {
+        let t = "// an\nlet s = \"pri\"\nlet x = pri\n/* ab\nfn f() {}";
+        let at = |needle: &str| t.find(needle).unwrap() + needle.len();
+        assert!(!completes_here(t, at("// an")));
+        assert!(!completes_here(t, at("\"pri")));
+        assert!(completes_here(t, at("x = pri")));
+        assert!(!completes_here(t, at("/* ab")));
+        assert!(completes_here("a */ b", 6));
+    }
+
+    #[test]
+    fn completing_a_call_inserts_both_parentheses() {
+        use super::super::completion::Item;
+        let item = |insert: &str| Item {
+            label: insert.trim_end_matches(['(', '.']).into(),
+            insert: insert.into(),
+            detail: String::new(),
+            doc: String::new(),
+        };
+        let mut doc = ScriptDoc {
+            text: "audio.pl\n".into(),
+            ..Default::default()
+        };
+        let caret = insert_completion(&mut doc, &item("play("), 8);
+        assert_eq!(doc.text, "audio.play()\n");
+        assert_eq!(caret, 11, "between the parentheses");
+        // Typing `("a.wav")` there gives one pair of parentheses.
+        let mut ev: Vec<egui::Event> = "(\"a.wav\")"
+            .chars()
+            .map(|c| egui::Event::Text(c.to_string()))
+            .collect();
+        super::super::code_input::apply(
+            &mut doc.text,
+            (caret, caret),
+            &mut doc.typing,
+            &mut ev,
+            super::super::code_input::Until::End,
+        );
+        assert_eq!(doc.text, "audio.play(\"a.wav\")\n");
+        // Before an existing `(` only the name is inserted.
+        let mut doc = ScriptDoc {
+            text: "pl(x)".into(),
+            ..Default::default()
+        };
+        let caret = insert_completion(&mut doc, &item("play("), 2);
+        assert_eq!((doc.text.as_str(), caret), ("play(x)", 4));
+        // A module brings its dot; a typed dot is swallowed.
+        let mut doc = ScriptDoc {
+            text: "inp".into(),
+            ..Default::default()
+        };
+        let caret = insert_completion(&mut doc, &item("input."), 3);
+        let mut ev = vec![egui::Event::Text(".".into()), egui::Event::Text("k".into())];
+        super::super::code_input::apply(
+            &mut doc.text,
+            (caret, caret),
+            &mut doc.typing,
+            &mut ev,
+            super::super::code_input::Until::End,
+        );
+        assert_eq!(doc.text, "input.k");
     }
 
     #[test]
@@ -1885,6 +3124,51 @@ mod tests {
     }
 
     #[test]
+    fn ligatures_never_reach_strings_or_comments() {
+        let src = "let s = \"a -> b\" // x -> y\nif a != b { }";
+        let job = highlight(src, code_font(true), &[], None);
+        let family_of = |needle: &str| {
+            let at = src.find(needle).unwrap();
+            let section = job
+                .sections
+                .iter()
+                .find(|s| s.byte_range.start.0 <= at && at < s.byte_range.end.0)
+                .unwrap();
+            section.format.font_id.family.clone()
+        };
+        let ligatures = crate::gui::theme::code_ligatures_family();
+        assert_eq!(family_of("!="), ligatures, "code may join");
+        assert_eq!(
+            family_of("a -> b"),
+            egui::FontFamily::Monospace,
+            "strings never"
+        );
+        assert_eq!(
+            family_of("x -> y"),
+            egui::FontFamily::Monospace,
+            "comments never"
+        );
+        // Off (the default): plain everywhere.
+        let job = highlight(src, code_font(false), &[], None);
+        assert!(
+            job.sections
+                .iter()
+                .all(|s| s.format.font_id.family == egui::FontFamily::Monospace)
+        );
+    }
+
+    #[test]
+    fn the_problems_strip_is_one_line_without_problems() {
+        let ctx = egui::Context::default();
+        assert_eq!(strip_height(&ctx, 600.0, 0), MIN_PROBLEMS_H);
+        let one = strip_height(&ctx, 600.0, 1);
+        assert!(one > MIN_PROBLEMS_H && one <= DEFAULT_PROBLEMS_H, "{one}");
+        // Many problems get the user's height, never squeezing the code.
+        assert_eq!(strip_height(&ctx, 600.0, 40), DEFAULT_PROBLEMS_H);
+        assert!(strip_height(&ctx, 200.0, 40) <= 200.0 - 120.0);
+    }
+
+    #[test]
     fn highlights_keywords_types_hooks_strings_and_comments() {
         let src = "// hello\nexport var speed: float = 2.0\nfn on_update(dt: float) {\n    print(\"hi\")\n    self.x = 1\n}\n";
         let job = highlight(src, FontId::monospace(13.0), &[], None);
@@ -1905,12 +3189,61 @@ mod tests {
     }
 
     #[test]
+    fn type_arguments_are_types_and_generic_calls_are_calls() {
+        let src = "struct Stack<Item> { items: [Item] }\nfn pick<T>(a: T) -> T { return a }\nfn f(n: int) {\n    let s = Stack<Score> { items: [] }\n    let x = pick<Hit>(h)\n    let less = n < limit\n}\n";
+        let job = highlight(src, FontId::monospace(13.0), &[], None);
+        for ty in ["Item", "Score", "Hit"] {
+            assert_eq!(colors(&job, src, ty), syntax::TYPE, "{ty}");
+        }
+        assert_eq!(colors(&job, src, "pick<Hit>"), syntax::FUNCTION);
+        assert_eq!(colors(&job, src, "limit"), syntax::TEXT, "a comparison");
+    }
+
+    #[test]
+    fn asset_types_are_types_only_in_type_position() {
+        let src =
+            "export var enemy: prefab = \"a\"\nvar scene = 1\nfn f() -> sound { return \"\" }\n";
+        let job = highlight(src, FontId::monospace(13.0), &[], None);
+        assert_eq!(colors(&job, src, "prefab"), syntax::TYPE);
+        assert_eq!(colors(&job, src, "sound"), syntax::TYPE);
+        assert_eq!(colors(&job, src, "scene"), syntax::TEXT, "a variable");
+    }
+
+    #[test]
     fn highlights_new_language_keywords() {
         let src = "import \"scripts/lib/u.spk\"\nstruct P { x: int }\nenum S { A, B }\nconst N = 1\nfn f(s: S) {\n    match s {\n        S.A => {}\n        S.B => {}\n    }\n}\n";
         let job = highlight(src, FontId::monospace(13.0), &[], None);
         for kw in ["import", "struct", "enum", "const", "match"] {
             assert_eq!(colors(&job, src, kw), syntax::KEYWORD, "{kw}");
         }
+    }
+
+    #[test]
+    fn highlights_contextual_keywords_only_where_they_start_items() {
+        let src = "import \"shared.spk\"\nimplements shared.Damageable\ninterface Usable {\n    fn use(by: entity)\n}\nsignal died()\npub fn hurt(amount: float) {\n    let signal = 1\n    let f = fn(x: int) => x\n}\ntest \"hurts\" {\n    let test = 2\n}\n";
+        let job = highlight(src, FontId::monospace(13.0), &[], None);
+        // The first occurrence of each word is the item keyword.
+        for kw in ["implements", "interface", "signal", "pub", "test"] {
+            assert_eq!(colors(&job, src, kw), syntax::KEYWORD, "{kw}");
+        }
+        let local = src.find("let signal").unwrap() + 4;
+        let color = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= local && local < s.byte_range.end.0)
+            .map(|s| s.format.color);
+        assert_eq!(
+            color,
+            Some(syntax::TEXT),
+            "a local named `signal` is a name"
+        );
+        let local = src.find("let test").unwrap() + 4;
+        let color = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= local && local < s.byte_range.end.0)
+            .map(|s| s.format.color);
+        assert_eq!(color, Some(syntax::TEXT), "a local named `test` is a name");
     }
 
     #[test]
@@ -2195,6 +3528,121 @@ mod tests {
         assert!(ui.scripts["scripts/b.spk"].conflict);
         assert!(ui.scripts["scripts/b.spk"].text.contains("// mine"));
         assert_eq!(dirty_scripts(&ui), vec!["scripts/b.spk".to_string()]);
+    }
+
+    /// Lena's report: after deleting a `match` arm and clicking elsewhere,
+    /// the first Ctrl+Z only moved the caret back (egui records the caret
+    /// with the text); and quick typing was one step with everything
+    /// before it.
+    #[test]
+    fn every_ctrl_z_undoes_one_edit_group_and_changes_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/a.spk";
+        let original = "fn f() {\n}\n";
+        core.write_script(path, original, false).unwrap();
+        let mut ui = UiState::default();
+        open(&mut core, &mut ui, path);
+        let ctx = egui::Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut t = 0.0;
+        let mut frame = |events: Vec<egui::Event>, dt: f64, ui: &mut UiState| {
+            t += dt;
+            ctx.memory_mut(|m| m.request_focus(editor_id(path)));
+            let input = egui::RawInput {
+                events,
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |root| show(root, &mut core, ui, path));
+            out.textures_delta.clear();
+        };
+        let place = |ctx: &egui::Context, a: usize, b: usize| {
+            let mut st = egui::TextEdit::load_state(ctx, editor_id(path)).unwrap();
+            st.cursor
+                .set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+            st.store(ctx, editor_id(path));
+        };
+        let text = |ui: &UiState| ui.scripts[path].text.clone();
+        frame(vec![], 0.1, &mut ui);
+        place(&ctx, 8, 8);
+        // Type two arms quickly (no pause between the edits).
+        frame(vec![egui::Event::Text("\n".into())], 0.1, &mut ui);
+        for c in ["A", " ", "=", ">", " ", "a"] {
+            frame(vec![egui::Event::Text(c.into())], 0.1, &mut ui);
+        }
+        frame(vec![egui::Event::Text("\n".into())], 0.1, &mut ui);
+        for c in ["B", " ", "=", ">", " ", "b"] {
+            frame(vec![egui::Event::Text(c.into())], 0.1, &mut ui);
+        }
+        let typed = text(&ui);
+        assert!(
+            typed.contains("A => a") && typed.contains("B => b"),
+            "{typed}"
+        );
+        // Pause, select the second arm and delete it, then click away and
+        // pause again (egui records the clicked caret with the text).
+        frame(vec![], 2.0, &mut ui);
+        frame(vec![], 0.1, &mut ui);
+        let b_at = typed.chars().collect::<String>().find("B => b").unwrap();
+        place(&ctx, b_at, b_at + 6);
+        frame(vec![], 0.1, &mut ui);
+        frame(
+            vec![key(egui::Key::Backspace, egui::Modifiers::NONE)],
+            0.1,
+            &mut ui,
+        );
+        let deleted = text(&ui);
+        assert!(!deleted.contains("B => b"), "{deleted}");
+        place(&ctx, 0, 0);
+        frame(vec![], 0.1, &mut ui);
+        frame(vec![], 2.0, &mut ui);
+        frame(vec![], 0.1, &mut ui);
+        // The first Ctrl+Z brings the arm back.
+        frame(
+            vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+            0.1,
+            &mut ui,
+        );
+        assert_eq!(text(&ui), typed, "the deleted arm is back");
+        // The next one undoes the second arm's typing only.
+        frame(
+            vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+            0.1,
+            &mut ui,
+        );
+        let step = text(&ui);
+        assert!(
+            step.contains("A => a") && !step.contains("B => b"),
+            "{step}"
+        );
+        // Undo all the way, then redo once: every step changes the text.
+        let mut seen = vec![step.clone()];
+        for _ in 0..10 {
+            frame(
+                vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+                0.1,
+                &mut ui,
+            );
+            if text(&ui) == *seen.last().unwrap() {
+                break;
+            }
+            seen.push(text(&ui));
+        }
+        assert_eq!(seen.last().unwrap(), original, "{seen:#?}");
+        frame(
+            vec![key(egui::Key::Y, egui::Modifiers::COMMAND)],
+            0.1,
+            &mut ui,
+        );
+        assert_ne!(text(&ui), original, "redo changes the text");
+        assert_eq!(text(&ui), seen[seen.len() - 2]);
     }
 
     #[test]

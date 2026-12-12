@@ -1,0 +1,13 @@
+// Added to the API test's "Graph Arm": counts the montages that ended (scripts/api_test.spk).
+
+export var ended: int = 0
+export var interrupted: int = 0
+export var last: str = ""
+
+fn on_montage_ended(clip: str, slot: str, was_interrupted: bool) {
+    ended += 1
+    last = slot + ":" + clip
+    if was_interrupted {
+        interrupted += 1
+    }
+}

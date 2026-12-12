@@ -16,6 +16,7 @@ use egui::{RichText, Ui};
 use ember_runtime::core::Material;
 use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::Vec4;
+use ember_runtime::core::material_graph::is_graph_path;
 use ember_runtime::core::material_shader::{
     self, BUILTIN_PREFIX, SHADER_EXTENSION, ShaderRef, parse_shader_ref,
 };
@@ -71,16 +72,39 @@ pub fn shader_status(u: &Ui, assets: &dyn AssetSource, reference: &str) -> Statu
 }
 
 /// What the shader picker offers: `(reference, label)`, presets first, then the project's
-/// `.wgsl` files.
+/// material graphs (node materials), then its `.wgsl` files.
 pub fn shader_choices(files: &[String]) -> Vec<(String, String)> {
     let presets = PRESETS
         .iter()
         .map(|p| (format!("{BUILTIN_PREFIX}{}", p.id), p.name.to_string()));
+    let graphs = files
+        .iter()
+        .filter(|f| is_graph_path(f))
+        .map(|f| (f.clone(), format!("{f}  (graph)")));
     let project = files
         .iter()
         .filter(|f| f.to_ascii_lowercase().ends_with(SHADER_EXTENSION))
         .map(|f| (f.clone(), f.clone()));
-    presets.chain(project).collect()
+    presets.chain(graphs).chain(project).collect()
+}
+
+/// The default textures of material graph `path` (what a material picking it gets for its
+/// texture parameters it has not assigned).
+fn graph_default_textures(assets: &dyn AssetSource, path: &str) -> BTreeMap<String, String> {
+    use ember_runtime::core::material_graph::{MAX_GRAPH_BYTES, parse_graph};
+    if assets
+        .size(path)
+        .is_some_and(|n| n > MAX_GRAPH_BYTES as u64)
+    {
+        return BTreeMap::new();
+    }
+    assets
+        .read(path)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| parse_graph(&t).ok())
+        .map(|g| g.default_textures())
+        .unwrap_or_default()
 }
 
 /// The display label of a reference.
@@ -171,10 +195,11 @@ pub fn shader_section(
         row_with_tip(
             u,
             "Shader",
-            Some("Code that changes how the surface looks: a built-in look or a .wgsl file of the project (docs/custom-shaders.md)."),
+            Some("Code that changes how the surface looks: a built-in look, a material graph (node material, docs/materials.md) or a .wgsl file of the project (docs/custom-shaders.md)."),
             |u| {
                 egui::ComboBox::from_id_salt(("shader_pick", salt))
                     .selected_text(shader_label(current.as_deref()))
+                    .truncate()
                     .width(u.available_width())
                     .show_ui(u, |u| {
                         if u.selectable_label(current.is_none(), NONE_LABEL).clicked() {
@@ -184,6 +209,11 @@ pub fn shader_section(
                         for (reference, label) in shader_choices(files) {
                             let on = current.as_deref() == Some(reference.as_str());
                             if u.selectable_label(on, label).clicked() && !on {
+                                if is_graph_path(&reference) {
+                                    for (k, v) in graph_default_textures(assets, &reference) {
+                                        m.shader_textures.entry(k).or_insert(v);
+                                    }
+                                }
                                 m.shader = Some(reference);
                                 changed = true;
                             }
@@ -194,7 +224,7 @@ pub fn shader_section(
         let Some(reference) = m.shader.clone().filter(|s| !s.is_empty()) else {
             widgets::hint(
                 u,
-                "Pick a look such as Toon ramp, Wind sway or Dissolve, or a .wgsl file of your own.",
+                "Pick a look such as Toon ramp, Wind sway or Dissolve, a material graph, or a .wgsl file of your own.",
             );
             return;
         };
@@ -293,6 +323,14 @@ pub fn shader_section(
                 .clicked()
             {
                 *copy = Some(id);
+            }
+        } else if is_graph_path(&reference) {
+            if u
+                .button(format!("{}  Edit graph", icons::CIRCLE_HALF))
+                .on_hover_text("Open the node editor; every change shows here and in the scene")
+                .clicked()
+            {
+                super::material_graph_ui::request_open(u.ctx(), &reference);
             }
         } else {
             widgets::hint(

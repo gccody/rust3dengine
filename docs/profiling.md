@@ -35,7 +35,74 @@ The GPU pass times are switched on for the duration of the capture. They are mea
 timestamp queries and arrive a frame or two late, so the GPU row of a frame belongs to a frame
 shortly before it.
 
-## Profiling in the editor
+## The Profiler window
+
+**View → Profiler** (or "profiler" in the command palette: Ctrl+K, or the palette key of your
+keymap preset) opens the editor's
+Profiler, docked below the scene view. It works like Unity's Profiler or Godot's Debugger →
+Profiler:
+
+1. Press **Record**, then **Play** (or play first). The editor ends one profiler frame per
+   tick and keeps the latest 600. The **Target** chooses which: **Play mode** (the default, like
+   Unity's) keeps only the frames in which the game ran, so a recording you stop after the game
+   keeps the game's frames instead of losing them to editor frames (while the game is stopped
+   or paused the toolbar says "waiting for the game to run"); **Editor** keeps every tick, to
+   profile the editor itself.
+2. The **timeline** stacks each frame's time by category: Scripts, Physics, Animation,
+   Rendering, the rest of the Simulation, Editor UI (the editor's panels and their painting),
+   Waiting (vsync: acquiring and presenting the window's image) and Other (between frames and
+   anything not instrumented). The legend gives the inspected frame's milliseconds per
+   category at a glance. The guides mark 16.7 ms (60 fps) and 33.3 ms (30 fps). Hover a
+   bar for its numbers; click it to inspect that frame (untick **Follow** to stay on it; ticked,
+   the newest frame is shown).
+3. Under the timeline: the frame's time, GPU time and counters (draw calls, triangles,
+   entities, physics bodies in play mode, the editor's memory on Linux), and a **flame strip** of
+   its scopes by time and nesting (hover one for its name and time).
+4. **Call tree**: the frame's scopes nested as they ran, with total time (and share of the
+   frame), self time (not spent in a child scope; 1 ms or more is highlighted) and calls.
+   Calls of the same scope under the same parent are merged. Script hooks appear under
+   `scripts` as `scripts/player.spk::on_update`, one row per script and hook. Tick **Per
+   entity** to split each hook into one row per entity that ran it
+   (`scripts/enemy.spk::on_update · Grunt #12`): the one slow enemy stands out.
+5. **Hot spots**: every scope of all kept frames ranked by self time per frame: where the
+   time goes when no single frame stands out. The filter box keeps the rows whose scope or
+   entity contains the text; **Per entity** works here too.
+6. Double-click a script row (a hook or, with deep profiling, a function) in either list to
+   open the function in the script editor.
+7. **GPU**: the inspected frame's GPU time per render pass group (shadows, opaque,
+   transparent, post...) with a bar, and each group's average and worst over the kept frames.
+   GPU timing switches on while recording; it needs timestamp queries and the Scene view on
+   screen.
+8. **Export** saves the kept frames as a Chrome trace (`.ember/profiles/profile-<time>.json`,
+   with the summary table next to it) for <https://ui.perfetto.dev>. **Stop** ends recording
+   and keeps the frames for inspection; **Clear** forgets them.
+
+The category of a scope comes from its name (`editor: wait for display` → Waiting, other
+`editor: …` → Editor UI, `scripts`, `*.spk::*` → Scripts, `physics…` →
+Physics, `animation…`/`transforms…` → Animation, `render…`/`extract…`/`hud`/`present`… →
+Rendering, `simulation`/`sim: …` → Simulation); each scope's self time is counted once, for
+the nearest categorised scope around it, so the stack adds up to at most the frame.
+
+### Time every function (deep profiling)
+
+Per hook timing says *which script* is slow. Tick **Time every function** to see *which
+function*: every Spark function a hook calls is recorded as a scope nested under the hook,
+in the call tree, the flame strip, the hot spots and the exported trace
+(`scripts/enemy.spk::find_target`, imported functions under their own file). A hot reload
+is picked up on the next frame under the new code's names.
+
+Deep profiling runs scripts in the interpreter copy that also serves the debugger, without
+the fast loop and without native code, so profiled scripts run slower: compare functions
+with each other, not with the frame time of an unprofiled run. Measured on a hook that
+calls a small function 200 times (`cargo test --release -p spark-lang --test call_profile
+-- --ignored --nocapture`): 0.66 µs normally (native code), 5.2 µs in the interpreter, 16 µs
+with every call timed, so about 55 ns per timed call on top of the interpreter. With deep
+profiling off nothing changes for scripts: the recording exists only in the debugger's
+interpreter copy (the same hook takes 0.66 µs with and without this feature compiled in), and
+the per-hook scopes cost one atomic load per hook call while no capture runs. Exported games
+running native (ahead-of-time) scripts get per-hook times only.
+
+## Profiling over RPC
 
 Over RPC (`docs/rpc.md`), start a capture, play, then stop it:
 
@@ -48,7 +115,14 @@ ember-ctl -p my_game profiler.stop '{"path": "profiles/run.json", "skip": 30}'
 
 `profiler.stop` writes the trace and summary and returns the summary rows as JSON. Each editor
 tick and each stepped frame ends one profiler frame. Editor frames include the editor's own work,
-so judge a game's frame time with the player.
+so judge a game's frame time with the player. `profiler.start {"deep": true}` also times every
+Spark function.
+
+The Profiler window's data is reachable too: `profiler.record` starts and stops recording like
+its Record button, `profiler.status` tells whether it records, `profiler.frames` returns the
+per-category timeline, `profiler.frame` one frame's call tree, `profiler.hotspots` the ranked
+scopes and `profiler.export` writes the kept frames without stopping. They show the frames of
+whatever capture runs, including one started with `profiler.start`.
 
 ## Reading the summary
 
@@ -93,6 +167,9 @@ count: draw calls                  238.903    248.000    290.000    298.000
 | `animation: setup`, `animation: sample`, `animation: events & root motion`, `animation: pose writes` | Inside `sim: animation`: scheduling the animators, advancing and sampling their players (on the thread pool for crowds), events and root motion, writing the poses into the bones (`animation.rs`) |
 | `transforms: compute`, `transforms: lay out`, `transforms: write` | The full world-transform pass (`ember-core`'s `global_pass.rs`), run when much of the world moved: reading the local transforms while multiplying down the hierarchy, rebuilding the hierarchy layout (only after spawns, despawns or re-parenting), storing the results |
 | `scripts` | Every script hook call (`on_update`, `on_fixed_update`, collision callbacks...) |
+| `<script path>::<hook>` (`scripts/player.spk::on_update`, `::on_message` for message handlers) | Each hook call of each script, under `scripts` (or under the step that called it) |
+| `<script path>::<function>` | With deep profiling: each Spark function a hook called, nested by call depth |
+| `count: entities`, `count: physics bodies`, `count: memory (MB)` | The editor, once per tick while recording (bodies in play mode, memory on Linux) |
 | `render: extract` (`extract: gather`, `extract: meshes`, `extract: lights & effects`), `render: probes`, `hud` | The runtime's scene renderer (`render.rs`); inside `extract: meshes`, a full extraction shows `extract: renderables` (finding the drawn entities and checking the draw cache), `extract: draws` (writing the draw list) and `extract: skin palettes` |
 | `renderer: prepare` (`prepare: collect draws`, `prepare: shadow batches`, `prepare: uploads & effects`), `renderer: encode` | The renderer's CPU phases, measured by `ember-renderer` (`FrameStats::cpu`) and forwarded by the runtime (its `renderer: submit` is timed by the runtime's own scope instead) |
 | `gpu: …` | `GPU_PASS_GROUPS`, measured with timestamp queries |
@@ -104,7 +181,8 @@ To time more code, open a scope; it ends when the guard is dropped:
 let _scope = ember_core::profiler::scope("navmesh: carve");
 ```
 
-Names are `&'static str`. Group them with a prefix (`sim: `, `render: `). Code that does
+Names are `&'static str`; names made at run time go through `profiler::intern` (bounded, kept
+for the process). Group them with a prefix (`sim: `, `render: `). Code that does
 more than open a scope for the profiler (formats a name, gathers a counter) should check
 `profiler::is_enabled()` first. Crates that must not depend on `ember-core` (the renderer)
 measure with `Instant` and let the runtime pass the spans on (`profiler::record_span`).

@@ -86,7 +86,7 @@ fn on_start() {
         }
     }
     // Debris, a white-hot core flash and a shock ring.
-    for i in 0..14 {
+    for _i in 0..14 {
         let s = world.instantiate("prefabs/ember.prefab.ron", c)
         let r = vec3(math.random_range(-1.0, 1.0), math.random_range(0.2, 1.4), math.random_range(-1.0, 1.0))
         s.set_vec3("velocity", r.normalized() * math.random_range(5.0, 13.0))
@@ -94,7 +94,7 @@ fn on_start() {
         s.set_float("life", math.random_range(0.4, 0.9))
     }
     // Lingering smoke (alpha-blended), slower and larger than the fireball.
-    for i in 0..6 {
+    for _i in 0..6 {
         let off = vec3(math.random_range(-0.8, 0.8), math.random_range(0.0, 0.6), math.random_range(-0.8, 0.8))
         let puff = world.instantiate("prefabs/smoke.prefab.ron", c + off)
         puff.set_vec3("velocity", off * 2.5 + vec3(0, math.random_range(1.0, 2.2), 0))

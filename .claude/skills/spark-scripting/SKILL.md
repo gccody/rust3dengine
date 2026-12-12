@@ -22,10 +22,10 @@ let MAX = 10                         // immutable
 fn on_update(dt: float) {            // hooks: on_start, on_update(dt), on_fixed_update(dt),
     var dir = vec3(0, 0, 0)          //        on_collision(other), on_collision_end(other), on_destroy,
                                      //        on_contact(other, point, normal, impulse), on_joint_break(other)
-                                     //        on_animation_event(name)
+                                     //        on_animation_event(name), on_montage_ended(clip, slot, interrupted)
     if input.key_down("W") { dir.z -= 1.0 } else if input.key_down("S") { dir.z += 1.0 }
     if dir.length() > 0.0 { self.position += dir.normalized() * speed * dt }
-    for i in 0..MAX { }              // int range, end exclusive; also `for x in array`
+    for _i in 0..MAX { }             // int range, end exclusive; also `for x in array`
     while hits > 100 { break }
     let q = quat.from_euler(0.0, dt, 0.0)   // radians, YXZ
     self.rotation = self.rotation * q
@@ -81,21 +81,35 @@ fn on_update(dt: float) {
     }
     loot["gold"] = loot.get("gold", 0) + 1
     for k, v in loot { ui.text(f"{k}: {v}", vec2(10, 10), 18.0, vec3(1, 1, 1)) }
-    for i in 0..10 step 2 { }
+    for _i in 0..10 step 2 { }           // `_` prefix: deliberately unused
 }
 ```
 
 * Imports: `import "scripts/lib/combat.spk"` (project asset path) gives
   `combat.fn(...)`, `combat.CONST`, `combat.Type { }`, `combat.Enum.Variant`;
-  `import "..." as c` renames. Imported modules may only contain functions,
-  constants and types (no `var`). Cycles are errors.
+  `import "..." as c` renames. Modules contain only functions, constants
+  and types; a file with variables, signals or `pub fn`s is a *script*.
+* Several scripts per entity (inspector Add Script, `e.add_script(path)`,
+  RPC `script.add`), run in list order. Importing a script names its type:
+  `e.script(health)` is a typed handle (`h.valid()`, `h.hp`, `h.hurt(5.0)`
+  for `pub var`/`pub fn` members, checked at compile time). A script names
+  its own type by importing itself.
+* Signals: `signal opened(by: entity)`, `opened.emit(self)`;
+  `h.opened.connect(fn_name)` in code, or wire them in the inspector's
+  Events (RPC `signal.connect`) to another entity's `pub fn`. Delivered
+  after the emitting call returns. `e.has_field("hp")` checks for a field.
 * Messages: `target.send(value)` / `broadcast(value)`; receive with
-  `fn on_message(msg: T[, from: entity])` for one type `T` — put a shared
-  `enum` in an imported module and `match` on it. Delivered after this
+  `fn on_message(msg: T[, from: entity])`, one handler per type `T` (a script
+  may have several) — put a shared `enum` in an imported module and `match`
+  on it. Delivered after this
   frame's `on_update` + lifecycle, in send order; messages to destroyed
   entities are dropped.
 * Format strings: `f"hp {hp} speed {v:.1}"` (`{{`/`}}` for braces).
 * `export var s: Stats` is exported field by field (`s.hp`, `s.speed`).
+* `export var mode = Mode.Patrol` (an enum without payloads) is an inspector
+  dropdown, stored by variant name. `export var enemy: prefab = "..."`
+  (also `scene`, `material`, `sound`, `texture`, `model`) is a `str` path
+  that the inspector edits with a file picker of that kind.
 
 ## Engine API essentials
 
@@ -131,6 +145,7 @@ scene.load("scenes/level2.scene.ron")  game.quit()  debug.line(a, b, color)  pri
 model.play_animation("walk")  crossfade_animation("run", 0.25)  play_animation_layer(1, "wave", false, 0.2)
 animation_time / animation_speed (properties)  animation_clip()  animation_playing()  animation_clips()
 add_animation_event("walk", "step", 0.4) -> fn on_animation_event(name: str)  set_morph_weight(i, w)
+self.play_montage("Slash", "UpperBody") (one-shot over the graph, slots in the .animgraph.ron)  stop_montage(slot, 0.2)
 tween.ease("quad_out", t)  tween.vec3(a, b, t, "back_out")  tween.quat(a, b, t, "sine_in_out")
 ui.text/rect/image/button(...) (immediate HUD)   retained UI entities (docs/ui.md):
 fn on_ui_click(e: entity)  on_ui_value_changed(e, v: float)  on_ui_text_changed(e, t: str)  on_ui_submit(e, t: str)
@@ -139,7 +154,46 @@ on_ui_selection_changed(e, index: int, text: str)   ui.get_selected(e) set_selec
 ui.set_text(e, s) set_value(e, v) set_on(e, b) set_fill(e, f) set_visible(e, b) focus(e) pointer_over_ui()
 scene.load_async(path)  scene.progress()  scene.is_loading()  self.persistent = true
 scene.load_additive(path) -> int  scene.unload(handle)  scene.is_loaded(handle)
+net.host(7777) / net.join("ip:7777") / net.leave()  net.is_server() is_online() status() id() peers()  (docs/multiplayer.md)
+net.spawn(prefab, pos, owner_id) (host only)  self.is_network_owner  e.network_owner = id  (NetworkSync component)
+net.send(id, v) broadcast(v) (+_unreliable) -> fn on_net_message(from: int, msg: T)  net.rpc(e, "pub_fn", v)
+fn on_peer_joined(id: int)  on_peer_left(id: int)  on_connected()  on_disconnected(reason: str)
 ```
+
+## Coroutines (waiting)
+
+```spark
+var blink: coroutine
+
+fn on_start() {
+    blink = start(flash, 3)              // runs in this frame's pass, after on_update
+}
+
+fn flash(times: int) {
+    for _i in 0..times {
+        self.visible = false
+        wait(0.2)                        // game time; wait_realtime ignores time scale
+        self.visible = true
+        wait_frames(10)
+    }
+}
+
+fn on_collision(other: entity) {         // event hooks and on_start may wait
+    wait_until(not other.valid())
+    blink.stop()                         // h.running(), stop_coroutines()
+}
+```
+
+* `wait`, `wait_realtime`, `wait_frames`, `wait_until(cond)`,
+  `wait_signal(sig)` / `wait_signal(h.opened)`; `start(f, args...)`
+  returns a `coroutine`.
+* Compile error when `on_update`, `on_fixed_update`, `on_late_update`,
+  `on_destroy`, a method or a value-returning `pub fn` waits: `start` a
+  coroutine instead. Calling a waiting function from a coroutine waits.
+* Coroutines end with their entity or script; frozen while inactive;
+  stopped by hot reload; never saved. Debug panel lists them
+  (`debug.coroutines`).
+* No lambdas: pass arguments to `start(f, a, b)`.
 
 ## Patterns
 

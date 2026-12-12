@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use egui::{RichText, Ui};
-use ember_runtime::core::glam::{Vec3, Vec4};
+use ember_runtime::core::glam::{Mat4, Vec3, Vec4};
 use ember_runtime::core::lighting::{
     AreaLight, AreaLightShape, BAKE_RESOLUTION_RANGE, GiUpdate, IrradianceVolume, MAX_BAKE_BOUNCES,
     MAX_PROBES_PER_AXIS,
@@ -23,7 +23,7 @@ use serde_json::Value as Json;
 
 use super::commands::Command;
 use super::icons;
-use super::light_units::{self, LightQuantity};
+use super::light_units;
 use super::reflect::{self, FieldCtx};
 use super::render_tools::HelperBox;
 use super::theme::PALETTE;
@@ -47,6 +47,18 @@ pub fn component_info(
             icons::SQUARE,
             "Rendering",
             "Soft light from a rectangle or disc (windows, light panels, screens). Faces the entity's -Z.",
+        )),
+        "light_profile" => Some((
+            "IES Light Profile",
+            icons::LIGHTBULB,
+            "Rendering",
+            "Shapes the point or spot light on this object like a real lamp, from a manufacturer's .ies file (downlights, wall washers, sconces).",
+        )),
+        "light_cookie" => Some((
+            "Light Cookie",
+            icons::FLASHLIGHT,
+            "Rendering",
+            "An image the spot light on this object projects (window frames, leaves, a logo), or that the sun tiles over the world (cloud shadows).",
         )),
         _ => None,
     }
@@ -102,6 +114,10 @@ pub struct BakeView {
     pub queued: Vec<EntityId>,
     /// Estimated time left of the current volume.
     pub eta: Option<Duration>,
+    /// The scene view's show flags (the comparison buttons under the bake button).
+    pub show: crate::core::show_flags::ShowFlags,
+    /// Screen-space GI is on in the scene.
+    pub ssgi: bool,
 }
 
 impl BakeView {
@@ -134,8 +150,33 @@ pub fn bake_view(core: &EditorCore) -> BakeView {
         state: core.irradiance_bake_state().clone(),
         queued: core.queued_irradiance_bakes(),
         eta: core.irradiance_bake_eta(),
+        show: core.show_flags(),
+        ssgi: core.lighting_environment().ssgi.enabled,
     }
 }
+
+/// The status-bar text when the bake queue has ended, and whether it is an error: the
+/// last volume's outcome replaces "Baking N irradiance volume(s)".
+pub fn bake_outcome_status(state: &BakeState) -> (String, bool) {
+    match state {
+        BakeState::Finished { path, .. } => (format!("Lighting baked ({path})"), false),
+        BakeState::Failed { message, .. } => (format!("Lighting bake failed: {message}"), true),
+        BakeState::Cancelled { .. } => ("Lighting bake cancelled".into(), false),
+        BakeState::Idle | BakeState::Queued { .. } | BakeState::Running { .. } => {
+            ("Lighting bake ended".into(), false)
+        }
+    }
+}
+
+/// The note under the bake controls while screen-space GI is on and shown with the baked
+/// GI: its bounce light adds to the bake's, and near the camera it can drown it out, so a
+/// bake that seems to change nothing may just be hidden.
+pub fn ssgi_note(view: &BakeView) -> Option<&'static str> {
+    (view.ssgi && view.show.screen_space_gi && view.show.baked_gi).then_some(SSGI_NOTE)
+}
+
+/// What [`ssgi_note`] says.
+pub const SSGI_NOTE: &str = "Screen-space GI is on: its bounce light adds to the baked light and near the camera can drown it out. Hide it to judge the bake on its own.";
 
 /// Why "Bake lighting" cannot run now (`None`: it can). Shared by the command, the
 /// inspector and the Scene Settings section, so they agree.
@@ -185,8 +226,8 @@ pub const IRRADIANCE_HELPER_COLOR: Vec4 = Vec4::new(1.0, 0.85, 0.35, 0.9);
 pub const AREA_LIGHT_HELPER_COLOR: Vec4 = Vec4::new(1.0, 0.95, 0.6, 0.95);
 
 /// Wire boxes the scene view draws around a selected irradiance volume (its box, and
-/// dashed outside it the band over which its light fades out) or area light (its flat
-/// panel, with a short stub towards the side it lights), in the entity's local space.
+/// dashed outside it the band over which its light fades out), in the entity's local
+/// space. Area lights draw [`area_light_segments`].
 /// `scale` is the entity's world scale, which turns the world-unit blend distance into
 /// local units.
 pub fn helper_boxes(world: &World, id: EntityId, scale: Vec3) -> Vec<HelperBox> {
@@ -224,16 +265,67 @@ pub fn helper_boxes(world: &World, id: EntityId, scale: Vec3) -> Vec<HelperBox> 
             });
         }
     }
-    if let Some(l) = world.get::<AreaLight>(id).map(|l| l.sanitized()) {
-        let half = Vec3::new(l.width * 0.5, l.height * 0.5, 0.0);
-        out.push(solid(-half, half, AREA_LIGHT_HELPER_COLOR));
-        // A thin box in front of the panel shows which way it emits.
-        let depth = 0.1 * l.width.min(l.height).max(0.05);
-        out.push(solid(
-            Vec3::new(-0.02, -0.02, -depth),
-            Vec3::new(0.02, 0.02, 0.0),
-            AREA_LIGHT_HELPER_COLOR,
-        ));
+    out
+}
+
+/// The lines the scene view draws for a selected area light whose entity has the world
+/// matrix `m`: its outline (rectangle or ellipse) and arrows showing which way it
+/// shines (both ways when two-sided), from its centre and from the ends of the panel,
+/// so the direction reads from any angle. Arrows are at least half a metre long and
+/// grow with the panel, up to its range.
+pub fn area_light_segments(m: Mat4, light: &AreaLight) -> Vec<(Vec3, Vec3)> {
+    let l = light.sanitized();
+    let mut out = Vec::new();
+    let (hw, hh) = (l.width * 0.5, l.height * 0.5);
+    let outline: Vec<Vec3> = match l.shape {
+        AreaLightShape::Rectangle => vec![
+            Vec3::new(-hw, -hh, 0.0),
+            Vec3::new(hw, -hh, 0.0),
+            Vec3::new(hw, hh, 0.0),
+            Vec3::new(-hw, hh, 0.0),
+        ],
+        AreaLightShape::Disc => (0..32)
+            .map(|i| {
+                let a = i as f32 / 32.0 * std::f32::consts::TAU;
+                Vec3::new(a.cos() * hw, a.sin() * hh, 0.0)
+            })
+            .collect(),
+    };
+    for (i, p) in outline.iter().enumerate() {
+        let q = outline[(i + 1) % outline.len()];
+        out.push((m.transform_point3(*p), m.transform_point3(q)));
+    }
+    let Some(dir) = m.transform_vector3(Vec3::NEG_Z).try_normalize() else {
+        return out;
+    };
+    let size = m
+        .transform_vector3(Vec3::new(l.width, 0.0, 0.0))
+        .length()
+        .max(m.transform_vector3(Vec3::new(0.0, l.height, 0.0)).length());
+    let len = (size * 0.6).clamp(0.5, 3.0).min(l.range.max(0.1));
+    // Where the arrows start: the centre, and the ends of the panel's long side.
+    let along = if l.width >= l.height {
+        Vec3::new(hw * 0.8, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, hh * 0.8, 0.0)
+    };
+    let starts = [Vec3::ZERO, along, -along];
+    let sides: &[f32] = if l.two_sided { &[1.0, -1.0] } else { &[1.0] };
+    for &side in sides {
+        let d = dir * side;
+        for (k, s) in starts.iter().enumerate() {
+            let a = m.transform_point3(*s);
+            let tip = a + d * if k == 0 { len } else { len * 0.5 };
+            out.push((a, tip));
+            if k == 0 {
+                // An arrowhead on the centre arrow.
+                let (u, v) = d.any_orthonormal_pair();
+                let back = tip - d * (len * 0.2);
+                for w in [u, -u, v, -v] {
+                    out.push((back + w * (len * 0.08), tip));
+                }
+            }
+        }
     }
     out
 }
@@ -293,7 +385,43 @@ pub fn bake_controls(
             }
         }
     });
+    // Before and after: the scene view with and without the baked GI, and the bake on its
+    // own without screen-space GI (View › Show has the same switches).
+    u.horizontal_wrapped(|u| {
+        u.label(RichText::new("Compare in the view").small().color(PALETTE.text_dim));
+        let baked = Command::View(super::view_tools::ViewCmd::ShowBakedGi);
+        if u.selectable_label(view.show.baked_gi, "Baked GI")
+            .on_hover_text("Show the scene view with or without the light of irradiance volumes (before and after the bake). Edit view only.")
+            .clicked()
+        {
+            cmd = Some(baked);
+        }
+        if view.ssgi {
+            let ssgi = Command::View(super::view_tools::ViewCmd::ShowScreenSpaceGi);
+            if u.selectable_label(view.show.screen_space_gi, "Screen-space GI")
+                .on_hover_text("Show the scene view with or without screen-space GI: without it the baked GI shows on its own. Edit view only.")
+                .clicked()
+            {
+                cmd = Some(ssgi);
+            }
+        }
+    });
+    // The note comes and goes with the toggles right above it: its space
+    // stays while the scene has screen-space GI, so nothing below moves.
+    if view.ssgi {
+        prop_rows_note(u, ssgi_note(view));
+    }
     cmd
+}
+
+/// [`ssgi_note`] in its reserved space (see [`super::prop_rows::reserved_note`]).
+fn prop_rows_note(u: &mut Ui, note: Option<&'static str>) {
+    super::prop_rows::reserved_note(
+        u,
+        note.map(|n| (n, PALETTE.warning)),
+        &[SSGI_NOTE],
+        egui::TextStyle::Small,
+    );
 }
 
 /// Picks one of `options` in a combo row; returns true when the value changed.
@@ -464,7 +592,143 @@ pub fn irradiance_volume_ui(
 }
 
 /// The area light section. Returns whether it changed.
-pub fn area_light_ui(u: &mut Ui, id: EntityId, json: &mut Json, ctx: &mut FieldCtx<'_>) -> bool {
+/// Which light on the entity a profile or cookie applies to, or why none does:
+/// `(applies, note)`.
+pub fn light_texture_target(world: &World, id: EntityId, cookie: bool) -> (bool, &'static str) {
+    let point = world.get::<ember_runtime::core::PointLight>(id).is_some();
+    let spot = world.get::<ember_runtime::core::SpotLight>(id).is_some();
+    let sun = world
+        .get::<ember_runtime::core::DirectionalLight>(id)
+        .is_some();
+    match (cookie, point, spot, sun) {
+        (false, _, true, _) => (
+            true,
+            "Shapes the spot light inside its cone; the light's intensity is the profile's peak.",
+        ),
+        (false, true, _, _) => (
+            true,
+            "Shapes the point light: the profile's 0° (nadir) points along the object's -Y (down at no rotation); rotate the object to aim it.",
+        ),
+        (false, ..) => (false, "Needs a Point Light or Spot Light on this object."),
+        (true, _, true, _) => (
+            true,
+            "Projected through the spot light's cone: the image fills the square around the outer angle; turn the object around its axis to turn the image.",
+        ),
+        (true, _, _, true) => (
+            true,
+            "Tiled over the world along the sun's direction, one image per Size; move the object to slide it (animate the position for drifting clouds).",
+        ),
+        (true, true, ..) => (
+            false,
+            "Point lights take no cookie: use a Spot Light (or an IES profile to shape the point light).",
+        ),
+        (true, ..) => (
+            false,
+            "Needs a Spot Light or Directional Light on this object.",
+        ),
+    }
+}
+
+/// The IES profile section. Returns whether the component changed.
+pub fn light_profile_ui(
+    u: &mut Ui,
+    world: &World,
+    id: EntityId,
+    json: &mut Json,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
+    let Ok(mut p) = serde_json::from_value::<ember_runtime::core::LightProfile>(json.clone())
+    else {
+        return reflect::edit_object(u, "light_profile", json, ctx);
+    };
+    let mut file = p.file();
+    let c = row_with_tip(
+        u,
+        "Profile",
+        Some(
+            "An IES LM-63 photometric file (.ies), as lighting manufacturers publish them. Drop one here from the Assets panel.",
+        ),
+        |u| reflect::asset_field(u, ("light_profile", id.0), &mut file, &[".ies"], ctx),
+    );
+    let (applies, note) = light_texture_target(world, id, false);
+    if applies {
+        widgets::hint(u, note);
+    } else {
+        u.label(RichText::new(format!("{}  {note}", icons::WARNING)).color(PALETTE.warning));
+    }
+    if c {
+        p.ies = file.unwrap_or_default();
+        if let Ok(v) = serde_json::to_value(&p) {
+            *json = v;
+        }
+    }
+    c
+}
+
+/// The light cookie section. Returns whether the component changed.
+pub fn light_cookie_ui(
+    u: &mut Ui,
+    world: &World,
+    id: EntityId,
+    json: &mut Json,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
+    let Ok(mut cookie) = serde_json::from_value::<ember_runtime::core::LightCookie>(json.clone())
+    else {
+        return reflect::edit_object(u, "light_cookie", json, ctx);
+    };
+    let mut file = cookie.file();
+    let mut c = row_with_tip(
+        u,
+        "Image",
+        Some(
+            "A PNG or JPEG: white lets the light through, black blocks it, colours tint it (stained glass) and transparent pixels block it.",
+        ),
+        |u| {
+            reflect::asset_field(
+                u,
+                ("light_cookie", id.0),
+                &mut file,
+                &[".png", ".jpg", ".jpeg"],
+                ctx,
+            )
+        },
+    );
+    let sun = world
+        .get::<ember_runtime::core::DirectionalLight>(id)
+        .is_some();
+    if sun {
+        c |= row_with_tip(
+            u,
+            "Size",
+            Some("World size of one repeat of the image, in metres."),
+            |u| widgets::drag_f32(u, &mut cookie.size, 0.1, 0.01..=100_000.0).changed(),
+        );
+    }
+    let (applies, note) = light_texture_target(world, id, true);
+    if applies {
+        widgets::hint(u, note);
+    } else {
+        u.label(RichText::new(format!("{}  {note}", icons::WARNING)).color(PALETTE.warning));
+    }
+    if c {
+        cookie.texture = file.unwrap_or_default();
+        if let Ok(v) = serde_json::to_value(&cookie) {
+            *json = v;
+        }
+    }
+    c
+}
+
+/// The area light section. `scale` is the entity's world x/y scale (the panel's size in
+/// the scene, for its luminance).
+pub fn area_light_ui(
+    u: &mut Ui,
+    id: EntityId,
+    json: &mut Json,
+    scale: (f32, f32),
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
     let Ok(mut l) = serde_json::from_value::<AreaLight>(json.clone()) else {
         return reflect::edit_object(u, "area_light", json, ctx);
     };
@@ -493,7 +757,9 @@ pub fn area_light_ui(u: &mut Ui, id: EntityId, json: &mut Json, ctx: &mut FieldC
         |u| widgets::drag_f32(u, &mut l.height, 0.02, 0.001..=10_000.0).changed(),
     );
     c |= widgets::color3_row(u, "Color", &mut l.color);
-    c |= light_units::intensity_row(u, LightQuantity::LuminousIntensity, &mut l.intensity);
+    let area =
+        light_units::emitting_area(l.width, l.height, l.shape == AreaLightShape::Disc, scale);
+    c |= light_units::luminance_row(u, &mut l.intensity, area, l.two_sided);
     c |= row_with_tip(
         u,
         "Range",
@@ -541,15 +807,45 @@ pub fn area_light_ui(u: &mut Ui, id: EntityId, json: &mut Json, ctx: &mut FieldC
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ember_runtime::core::glam::Quat;
 
     #[test]
     fn components_have_inspector_info() {
-        for kind in ["irradiance_volume", "area_light"] {
+        for kind in [
+            "irradiance_volume",
+            "area_light",
+            "light_profile",
+            "light_cookie",
+        ] {
             let (title, _, category, description) = component_info(kind).unwrap();
             assert!(!title.is_empty() && !description.is_empty());
             assert_eq!(category, "Rendering");
         }
         assert!(component_info("point_light").is_none());
+    }
+
+    #[test]
+    fn profiles_and_cookies_say_which_light_they_shape() {
+        use ember_runtime::core::lookdev::SpotLight;
+        use ember_runtime::core::{DirectionalLight, PointLight};
+        let mut w = World::new();
+        let bare = w.spawn_named("Bare");
+        let point = w.spawn_named("Point");
+        w.insert(point, PointLight::default()).unwrap();
+        let spot = w.spawn_named("Spot");
+        w.insert(spot, SpotLight::default()).unwrap();
+        let sun = w.spawn_named("Sun");
+        w.insert(sun, DirectionalLight::default()).unwrap();
+        // Profiles: point and spot lights.
+        assert!(light_texture_target(&w, point, false).0);
+        assert!(light_texture_target(&w, spot, false).0);
+        assert!(!light_texture_target(&w, sun, false).0);
+        assert!(!light_texture_target(&w, bare, false).0);
+        // Cookies: spot and directional lights; a point light is told to use a spot.
+        assert!(light_texture_target(&w, spot, true).0);
+        assert!(light_texture_target(&w, sun, true).0);
+        let (ok, note) = light_texture_target(&w, point, true);
+        assert!(!ok && note.contains("Spot Light"));
     }
 
     #[test]
@@ -578,6 +874,7 @@ mod tests {
             },
             queued: vec![b],
             eta: None,
+            ..BakeView::default()
         };
         assert_eq!(
             bake_status_text(&running, a).as_deref(),
@@ -662,11 +959,57 @@ mod tests {
 
         let panel = world.spawn_named("Panel");
         world.insert(panel, AreaLight::default()).unwrap();
-        let boxes = helper_boxes(&world, panel, Vec3::ONE);
-        assert_eq!(boxes[0].max, Vec3::new(1.0, 0.5, 0.0));
-        assert!(boxes[1].min.z < 0.0, "the stub points to -Z");
+        assert!(helper_boxes(&world, panel, Vec3::ONE).is_empty());
         let plain = world.spawn_named("Plain");
         assert!(helper_boxes(&world, plain, Vec3::ONE).is_empty());
+    }
+
+    #[test]
+    fn area_lights_draw_their_shape_and_the_way_they_shine() {
+        // A 2 x 1 panel 3 m up, turned to shine straight down.
+        let m = Mat4::from_rotation_translation(
+            Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::NEG_Y),
+            Vec3::new(0.0, 3.0, 0.0),
+        );
+        let light = AreaLight::default();
+        let segs = area_light_segments(m, &light);
+        // Four outline edges, all at the light's height.
+        for (a, b) in &segs[..4] {
+            assert!((a.y - 3.0).abs() < 1e-4 && (b.y - 3.0).abs() < 1e-4);
+        }
+        // Every other line points down, away from the panel.
+        let arrows = &segs[4..];
+        assert!(!arrows.is_empty());
+        assert!(arrows.iter().all(|(a, b)| b.y < a.y), "{arrows:?}");
+        let lowest = arrows
+            .iter()
+            .map(|(_, b)| b.y)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            lowest < 2.5,
+            "the centre arrow is at least half a metre long"
+        );
+
+        // Two-sided lights point both ways; discs draw a round outline.
+        let both = area_light_segments(
+            m,
+            &AreaLight {
+                two_sided: true,
+                shape: AreaLightShape::Disc,
+                ..AreaLight::default()
+            },
+        );
+        assert!(both.iter().any(|(a, b)| b.y > a.y + 0.1));
+        assert!(both.iter().any(|(a, b)| b.y < a.y - 0.1));
+        let outline: Vec<_> = both
+            .iter()
+            .filter(|(a, b)| (a.y - 3.0).abs() < 1e-4 && (b.y - 3.0).abs() < 1e-4)
+            .collect();
+        assert!(outline.len() >= 32, "an ellipse, not a box");
+
+        // A degenerate matrix still draws an outline and nothing non-finite.
+        let flat = area_light_segments(Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0)), &light);
+        assert!(flat.iter().all(|(a, b)| a.is_finite() && b.is_finite()));
     }
 
     #[test]
@@ -701,6 +1044,8 @@ mod tests {
                 },
                 queued: vec![EntityId(2)],
                 eta: Some(Duration::from_secs(3)),
+                ssgi: true,
+                ..BakeView::default()
             },
         ];
         for view in views {
@@ -712,5 +1057,55 @@ mod tests {
             out.textures_delta.clear();
             assert_eq!(cmds, vec![None, None]);
         }
+    }
+
+    #[test]
+    fn the_end_of_a_bake_replaces_the_baking_status() {
+        let a = EntityId(4);
+        let (t, err) = bake_outcome_status(&BakeState::Finished {
+            entity: a,
+            path: "scenes/a.4.irradiance".into(),
+        });
+        assert_eq!(t, "Lighting baked (scenes/a.4.irradiance)");
+        assert!(!err);
+        let (t, err) = bake_outcome_status(&BakeState::Failed {
+            entity: a,
+            message: "no GPU".into(),
+        });
+        assert!(t.contains("no GPU") && err);
+        assert!(!bake_outcome_status(&BakeState::Cancelled { entity: a }).1);
+        // Every outcome reads differently from the "Baking…" status it replaces.
+        for s in [BakeState::Idle, BakeState::Cancelled { entity: a }] {
+            assert!(!bake_outcome_status(&s).0.starts_with("Baking"));
+        }
+    }
+
+    #[test]
+    fn screen_space_gi_is_pointed_out_while_it_hides_the_bake() {
+        let mut view = BakeView::default();
+        assert_eq!(ssgi_note(&view), None, "no SSGI");
+        view.ssgi = true;
+        assert!(ssgi_note(&view).is_some());
+        // Hiding either one in the view answers the question.
+        view.show.screen_space_gi = false;
+        assert_eq!(ssgi_note(&view), None);
+        view.show.screen_space_gi = true;
+        view.show.baked_gi = false;
+        assert_eq!(ssgi_note(&view), None);
+    }
+
+    #[test]
+    fn the_comparison_buttons_switch_the_views_show_flags() {
+        use super::super::view_tools::ViewCmd;
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = crate::gui::state::UiState::default();
+        ViewCmd::ShowBakedGi.run(&mut core, &mut ui);
+        assert!(!core.show_flags().baked_gi);
+        assert!(!bake_view(&core).show.baked_gi);
+        ViewCmd::ShowScreenSpaceGi.run(&mut core, &mut ui);
+        assert!(!core.show_flags().screen_space_gi);
+        ViewCmd::ShowBakedGi.run(&mut core, &mut ui);
+        assert!(core.show_flags().baked_gi);
     }
 }

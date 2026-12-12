@@ -47,6 +47,7 @@ fn frame<'a>(
             color: Vec3::ONE,
             intensity: 3.0,
             cast_shadows: true,
+            ..Default::default()
         }),
         draws,
         draw_changes,
@@ -462,6 +463,7 @@ fn moving_views_patch_their_shadow_casters() {
         intensity: 40.0,
         range: 12.0,
         cast_shadows: true,
+        ..Default::default()
     }];
     let spot = [SpotLightDesc {
         position: Vec3::new(2.0, 4.0, 2.0),
@@ -472,6 +474,7 @@ fn moving_views_patch_their_shadow_casters() {
         inner_angle: 0.4,
         outer_angle: 0.7,
         cast_shadows: true,
+        ..Default::default()
     }];
     fn lit<'a>(
         camera: CameraDesc,
@@ -488,6 +491,7 @@ fn moving_views_patch_their_shadow_casters() {
                 color: Vec3::ONE,
                 intensity: 1.0,
                 cast_shadows: true,
+                ..Default::default()
             }),
             draws,
             draw_changes,

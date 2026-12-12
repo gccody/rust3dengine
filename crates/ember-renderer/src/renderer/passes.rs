@@ -203,6 +203,19 @@ impl Renderer {
         let scratch = std::mem::take(&mut self.scratch);
         self.encode_passes(encoder, plan, &scratch, target);
         self.scratch = scratch;
+        if !self.capturing {
+            self.meter.collect(ctx, false);
+            // With auto exposure the adapted exposure is read back too (272 bytes a frame):
+            // particles' exposure weight and the settling check follow it.
+            if plan.meter && (self.exposure_metering || plan.auto_exposure) {
+                self.meter.encode(
+                    encoder,
+                    &self.exposure_state_buffer,
+                    plan.auto_exposure,
+                    plan.exposure_stops,
+                );
+            }
+        }
         if timed && let Some(t) = &mut self.gpu_timer {
             t.end(encoder);
         }
@@ -582,9 +595,12 @@ impl Renderer {
                 .iter()
                 .map(|v| (v.rect.x, v.rect.y, v.rect.size))
                 .collect(),
-            ssao_enabled: settings.ssao.enabled,
+            // Screen-space GI's misses are the occlusion: it replaces SSAO.
+            ssao_enabled: settings.ssao.enabled && fx.ssgi.is_none(),
             bloom_active: post.bloom_active,
             auto_exposure: post.auto_exposure,
+            meter: post.meter,
+            exposure_stops: post.exposure_stops,
             show_skybox: settings.show_skybox,
             clear_color: if debug.is_data_view() {
                 Vec3::ZERO
@@ -1145,6 +1161,17 @@ impl Renderer {
             return None;
         };
         let mut gpu_draw = GpuDraw::new(item);
+        // Lightmap UVs are indexed by the vertex index, which counts from the pool page.
+        if gpu_draw.lightmap[0] != crate::uniforms::NO_LIGHTMAP {
+            match &mesh.geometry {
+                Some(Geometry::Pooled(slot)) => gpu_draw.lightmap[1] = slot.base_vertex,
+                Some(Geometry::Own { .. }) => gpu_draw.lightmap[1] = 0,
+                None => gpu_draw.lightmap[0] = crate::uniforms::NO_LIGHTMAP,
+            }
+            if item.deform.is_some() {
+                gpu_draw.lightmap[0] = crate::uniforms::NO_LIGHTMAP;
+            }
+        }
         if self.capturing {
             // Captures draw the level of their own choice whole.
             gpu_draw.toon[3] = 0.0;
@@ -1438,7 +1465,8 @@ impl Renderer {
         let grew_weights = self
             .morph_weight_buffer
             .ensure(device, weight_bytes.len() as u64);
-        if grew_draws || grew_instances || grew_joints || grew_weights {
+        let lightmaps_changed = self.view_lightmaps != self.lightmaps.generation;
+        if grew_draws || grew_instances || grew_joints || grew_weights || lightmaps_changed {
             self.view_group = Self::create_view_group(
                 device,
                 &self.pipelines,
@@ -1448,8 +1476,10 @@ impl Renderer {
                     instances: &self.instance_buffer.buffer,
                     joints: &self.joint_buffer.buffer,
                     morph_weights: &self.morph_weight_buffer.buffer,
+                    lightmap_uvs: &self.lightmaps.uvs,
                 },
             );
+            self.view_lightmaps = self.lightmaps.generation;
         }
         // Reused draws are in the buffer already (the frame prepared last uploaded them,
         // see `plan_draw_preparation`): only the prepared ones are written.
@@ -1596,6 +1626,15 @@ impl Renderer {
             fog.sun_direction = (-dir).extend(1.0).to_array();
             fog.sun_color = color.extend(0.0).to_array();
         }
+        lights.sun_cookie = [-1.0, 0.0, 0.0, 0.0];
+        if let Some((cookie, dir)) = input.sun.and_then(|(s, dir)| Some((s.cookie?, dir)))
+            && let Some((u, v)) =
+                crate::lights::sun_cookie_rows(&cookie, dir, self.light_textures.count)
+        {
+            lights.sun_cookie_u = u;
+            lights.sun_cookie_v = v;
+            lights.sun_cookie = [cookie.texture.0 as f32, 0.0, 0.0, 0.0];
+        }
         let mut splits = [f32::MAX; 4];
         let mut texels = [0.0; 4];
         let mut biases = [0.0; 4];
@@ -1655,6 +1694,10 @@ impl Renderer {
         ];
         lights.dir_lights[..dirs.len()].copy_from_slice(&dirs);
         lights.local_lights[..input.local.lights.len()].copy_from_slice(&input.local.lights);
+        crate::lights::drop_missing_textures(
+            &mut lights.local_lights[..input.local.lights.len()],
+            self.light_textures.count,
+        );
         lights.shadow_tiles[..input.local.tiles.len()].copy_from_slice(&input.local.tiles);
         ctx.queue
             .write_buffer(&self.lights_buffer, 0, bytemuck::bytes_of(&lights));
@@ -1745,6 +1788,8 @@ impl Renderer {
         .min(MAX_HALF);
         let auto = &settings.auto_exposure;
         let auto_exposure = auto.enabled && !data_view;
+        // The meter also runs for tools (a readout, a histogram) with a fixed exposure.
+        let meter = (auto_exposure || self.exposure_metering) && !data_view && !self.capturing;
         let bloom = &settings.bloom;
         let bloom_levels = self
             .targets
@@ -1752,6 +1797,12 @@ impl Renderer {
             .and_then(|t| t.bloom.as_ref())
             .map_or(0, |b| b.mip_views.len());
         let bloom_active = bloom.enabled && bloom_levels > 0 && !data_view;
+        let spread = finite_or(bloom.spread, 1.0).clamp(0.25, 2.0);
+        let dirt = if self.lens_dirt.is_some() {
+            finite_or(bloom.dirt_intensity, 0.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
         queue.write_buffer(
             &self.bloom_buffer,
             0,
@@ -1762,12 +1813,16 @@ impl Renderer {
                     finite_or(bloom.radius, 1.0).clamp(0.0, 8.0),
                     exposure,
                 ],
-                auto: [if auto_exposure { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                auto: [if auto_exposure { 1.0 } else { 0.0 }, spread, 0.0, 0.0],
             }),
         );
-        if auto_exposure {
+        // Fixed exposure in stops (manual × compensation): the range bounds the exposure
+        // the camera ends up with, so it moves with it.
+        let exposure_stops = exposure.max(1e-12).log2();
+        if auto_exposure || meter {
             let min_ev = finite_or(auto.min_ev, -5.0).clamp(-20.0, 20.0);
             let max_ev = finite_or(auto.max_ev, 5.0).clamp(min_ev, 20.0);
+            let (min_ev, max_ev) = (min_ev + exposure_stops, max_ev + exposure_stops);
             let low = finite_or(auto.low_percent, 0.1).clamp(0.0, 0.99);
             let high = finite_or(auto.high_percent, 0.9).clamp(low + 0.01, 1.0);
             let dt = frame.delta_time;
@@ -1813,7 +1868,8 @@ impl Renderer {
                 } else {
                     settings.tonemapper.shader_id() as f32
                 },
-                finite_or(bloom.intensity, 0.0).max(0.0) / bloom_levels.max(1) as f32,
+                finite_or(bloom.intensity, 0.0).max(0.0)
+                    / crate::uniforms::bloom_chain_weight(bloom_levels, spread),
                 if bloom_active { 1.0 } else { 0.0 },
             ],
             white_balance: [col(0), col(1), col(2)],
@@ -1839,12 +1895,14 @@ impl Renderer {
                 debug.shader_id() as f32,
             ],
             lut_min: lut_min.extend(lut_input).to_array(),
-            lut_scale: lut_scale.extend(0.0).to_array(),
+            lut_scale: lut_scale.extend(dirt).to_array(),
         };
         queue.write_buffer(&self.tonemap_buffer, 0, bytemuck::bytes_of(&tonemap));
         PostState {
             bloom_active,
             auto_exposure,
+            meter: meter || (auto_exposure && !self.capturing),
+            exposure_stops,
         }
     }
 
@@ -1912,11 +1970,14 @@ impl Renderer {
         self.encode_decals(encoder);
         mark(encoder, 1);
         self.encode_ssao(encoder, plan, targets);
+        self.encode_linear_depth(encoder, &plan.fx, targets);
+        self.encode_ssgi(encoder, plan.fx.ssgi, targets);
         mark(encoder, 2);
         // The fog's compute passes count towards the forward group's GPU time.
         if let Some(lighting_group) = &self.lighting_group {
-            self.encode_fx_pre(encoder, &plan.fx, targets, lighting_group);
+            self.encode_fx_pre(encoder, &plan.fx, lighting_group);
         }
+        self.encode_gpu_particles(encoder);
         let particles = plan.debug != DebugView::Overdraw && self.has_particle_draws();
         let flood = self.encode_flood_outlines(encoder, plan, scratch);
         let history_kept = self.encode_forward(encoder, plan, scratch, targets, particles, flood);
@@ -1936,7 +1997,7 @@ impl Renderer {
             self.encode_ssr_history(encoder, &plan.fx, targets);
         }
         mark(encoder, 4);
-        if plan.auto_exposure {
+        if plan.auto_exposure || plan.meter {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("eye adaptation"),
                 timestamp_writes: self.compute_timestamps(),
@@ -2304,7 +2365,8 @@ impl Renderer {
                 clear_white,
                 self.pass_timestamps(),
             );
-        } else {
+        } else if plan.fx.ssgi.is_none() {
+            // (With screen-space GI the target is not bound.)
             fullscreen_pass(
                 encoder,
                 "ssao clear",
@@ -2419,7 +2481,7 @@ impl Renderer {
             plan.clear_color
         };
         let composite = self.fog_composite(&plan.fx, targets, plan.samples);
-        let split = !overdraw && plan.fx.ssr && composite.is_some();
+        let split = !overdraw && plan.fx.history && composite.is_some();
         let keep = |b: bool| {
             if b {
                 wgpu::StoreOp::Store
@@ -2972,6 +3034,10 @@ struct LightInputs<'a> {
 struct PostState {
     bloom_active: bool,
     auto_exposure: bool,
+    /// The exposure meter runs (eye adaptation or metering for tools).
+    meter: bool,
+    /// The fixed exposure in stops.
+    exposure_stops: f32,
 }
 
 /// Everything the pass encoders need, produced by [`Renderer::prepare_frame`].
@@ -3004,6 +3070,10 @@ pub(super) struct FramePlan {
     fx: FxPlan,
     bloom_active: bool,
     auto_exposure: bool,
+    /// The exposure meter runs this frame (see `PostState::meter`).
+    meter: bool,
+    /// The frame's fixed exposure in stops.
+    exposure_stops: f32,
     show_skybox: bool,
     clear_color: Vec3,
     depth_line_vertices: u32,

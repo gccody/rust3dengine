@@ -84,7 +84,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "save.mode",
         params: "mode?: \"memory\"|\"project\"|\"user\"",
-        doc: "Where play mode keeps saves and prefs (default memory: never touches real saves; project: <project>/.ember/saves; user: the shipped game's per-user directory). Sets it when given; applies from the next play.start. Returns {mode}.",
+        doc: "Where play mode keeps saves and prefs (default memory: never touches real saves; project: <project>/.ember/saves and .ember/prefs; user: the shipped game's per-user directory). Sets it when given; a running game switches at once, keeping its working save and preferences. Returns {mode}.",
     },
     MethodDoc {
         name: "save.list",
@@ -95,6 +95,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "save.read",
         params: "slot: string, store?: \"saves\"|\"prefs\" (saves)",
         doc: "Decoded contents of a slot: {exists, values: {key: {type, value}}}. Corrupt slots are an error.",
+    },
+    MethodDoc {
+        name: "save.working",
+        params: "store?: \"saves\"|\"prefs\" (saves)",
+        doc: "The running game's working save (what scripts set with save.*, before save.commit) or its preferences, in the save.read form: {playing, values}; values is empty when not playing.",
     },
     MethodDoc {
         name: "save.write",
@@ -385,7 +390,7 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                             "`mode` must be \"memory\", \"project\" or \"user\"",
                         )
                     })?;
-                core.set_play_save_mode(mode);
+                core.set_play_save_mode(mode).map_err(from_editor)?;
             }
             Ok(json!({"mode": core.play_save_mode().name()}))
         })(),
@@ -407,6 +412,16 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                     Ok(json!({"slot": slot, "exists": true, "values": values}))
                 }
             }
+        })(),
+        "save.working" => (|| {
+            let store = store(p)?.unwrap_or(StoreKind::Saves);
+            let data = core.running_save(store);
+            let values: Map<String, Value> = data
+                .into_iter()
+                .flat_map(SaveData::iter)
+                .map(|(k, v)| (k.clone(), save_value_json(v)))
+                .collect();
+            Ok(json!({"store": store.name(), "playing": data.is_some(), "values": values}))
         })(),
         "input.actions" => (|| {
             let map = core.input_action_map().map_err(from_editor)?;
@@ -678,6 +693,13 @@ mod tests {
         saves.commit("a").unwrap();
         saves.set_pref("vol", SaveValue::Float(0.5)).unwrap();
         saves.save_prefs().unwrap();
+        saves.data.set("unsaved", SaveValue::Bool(true)).unwrap();
+        // The working save holds what is not committed yet.
+        let working = rpc(&mut core, "save.working", json!({})).unwrap();
+        assert_eq!(working["playing"], true);
+        assert_eq!(working["values"]["unsaved"]["value"], true);
+        let prefs = rpc(&mut core, "save.working", json!({"store": "prefs"})).unwrap();
+        assert_eq!(prefs["values"]["vol"]["value"], 0.5);
         assert_eq!(
             rpc(&mut core, "save.list", json!({})).unwrap()["slots"],
             json!(["a"])
@@ -707,6 +729,10 @@ mod tests {
             rpc(&mut core, "save.mode", json!({"mode": "project"})).unwrap()["mode"],
             "project"
         );
+        core.stop_play();
+        let working = rpc(&mut core, "save.working", json!({})).unwrap();
+        assert_eq!(working["playing"], false);
+        assert_eq!(working["values"], json!({}));
     }
 
     #[test]

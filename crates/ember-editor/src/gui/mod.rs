@@ -3,33 +3,53 @@
 //! turns input into core operations and persists the user's layout and
 //! preferences.
 
+#[cfg(test)]
+mod anim_graph_tests;
+pub mod anim_graph_ui;
+pub mod anim_graph_view;
+pub mod anim_preview_ui;
 pub mod asset_tools;
 pub mod assets;
 pub mod blockout_handles;
 pub mod blockout_ui;
+pub mod brush_tools;
 pub mod code_input;
+pub mod code_nav;
+#[cfg(test)]
+mod code_nav_tests;
 pub mod color_field;
 pub mod color_wheels;
 pub mod commands;
 pub mod completion;
+pub mod connections_panel;
 pub mod console;
 pub mod curve_graph;
+pub mod data_asset_ui;
 pub mod data_safety;
 pub mod debugger;
 pub mod dialogs;
 pub mod doc_images;
 pub mod doc_viewer;
+pub mod dock_fit;
+pub mod draw_tool;
+pub mod error_banner;
 pub mod export_dialog;
 pub mod external_editor;
+pub mod field_docs;
 pub mod field_hints;
 pub mod find;
+pub mod float_windows;
 pub mod focus;
 pub mod gradient_editor;
 pub mod grading_ui;
+pub mod graph_place;
+pub mod handover_click;
 #[cfg(test)]
 mod harness;
 pub mod hierarchy;
+pub mod history_panel;
 pub mod icons;
+pub mod import_animations;
 pub mod import_dialog;
 pub mod input_actions_ui;
 pub mod input_guard;
@@ -37,11 +57,21 @@ pub mod input_guard;
 mod input_tests;
 pub mod inspector;
 pub mod inspector_decal;
+pub mod inspector_drivers;
+pub mod inspector_drop;
+pub mod inspector_effect;
+pub mod inspector_ik;
 pub mod inspector_lights;
 pub mod inspector_mesh_collider;
 pub mod inspector_particles;
+pub mod inspector_parts;
+pub mod inspector_paths;
 pub mod inspector_render;
+pub mod inspector_script;
+#[cfg(test)]
+mod inspector_tests;
 pub mod inspector_vfx;
+pub mod jump_gizmos;
 pub mod keymap;
 pub mod keymap_ui;
 #[cfg(test)]
@@ -50,40 +80,80 @@ pub mod launcher;
 pub mod layout;
 pub mod layouts;
 pub mod level_tools;
+pub mod library;
 pub mod light_units;
 pub mod lighting_ui;
+pub mod lightmap_ui;
+pub mod line_edits;
 #[cfg(test)]
 mod lookdev_tests;
+pub mod lut_files;
+#[cfg(test)]
+mod material_graph_tests;
+pub mod material_graph_ui;
+pub mod material_graph_view;
+pub mod material_params;
 pub mod material_ui;
+#[cfg(test)]
+mod mesh_edit_tests;
+pub mod mesh_edit_ui;
 pub mod mini_inspector;
+pub mod mixed;
 pub mod modal_transform;
 pub mod native_dialog;
 pub mod nav_tools;
+pub mod net_play_ui;
+pub mod number_edit;
+pub mod paint_tool;
 pub mod palette;
 #[cfg(test)]
 mod particle_input_tests;
+pub mod particle_stack_ui;
 pub mod place_palette;
 pub mod play_follow;
+pub mod plugins_ui;
 pub mod prefab_ui;
 pub mod prefs_file;
 pub mod previews;
+pub mod probe_view;
+pub mod profiler_panel;
+pub mod project_settings_ui;
 pub mod prop_rows;
+pub mod quad_view;
+#[cfg(test)]
+mod quad_view_tests;
 pub mod recent_projects;
 pub mod reflect;
 pub mod render_tools;
 pub mod replace_files;
+pub mod retarget_ui;
+pub mod saves_panel;
+pub mod scatter_tool;
 pub mod scene_settings;
 pub mod script_diagnostics;
 pub mod script_editor;
 #[cfg(test)]
 mod script_typing_tests;
 pub mod search_panel;
+pub mod sequence_render;
+#[cfg(test)]
+mod sequence_tests;
+pub mod sequence_ui;
+pub mod sequence_view;
+pub mod settings_search;
 pub mod shader_ui;
+pub mod simple_mode;
 pub mod sound_status;
+pub mod spline_edit;
+#[cfg(test)]
+mod spline_tests;
 pub mod stable_ids;
 pub mod state;
+pub mod steam_settings_ui;
+pub mod test_panel;
 pub mod texture_ui;
 pub mod theme;
+pub mod tour;
 pub mod trigger_note;
 #[cfg(test)]
 mod tutorial_tests;
@@ -93,7 +163,10 @@ pub mod view_menu;
 pub mod view_tools;
 pub mod viewport;
 pub use crate::core::watcher;
+#[cfg(test)]
+mod script_list_tests;
 pub mod widgets;
+pub mod wm_drag;
 #[cfg(test)]
 mod workflow_tests;
 
@@ -104,7 +177,7 @@ use std::time::{Duration, Instant};
 use ember_runtime::core::EntityId;
 use ember_runtime::core::glam::{Vec2, Vec3};
 use ember_runtime::display::{display_configured, no_display_message};
-use ember_runtime::render::{SceneRenderer, game_camera, instantiate_model, ray_obb};
+use ember_runtime::render::{SceneRenderer, game_camera, ray_obb};
 use ember_runtime::renderer::{GpuContext, WindowSurface, wgpu};
 use ember_runtime::window::create_window_gpu;
 use winit::application::ApplicationHandler;
@@ -128,13 +201,81 @@ struct ViewportTarget {
     size: (u32, u32),
 }
 
+/// Takes the scene renderer once its worker finished (see [`start_scene_renderer`]); a
+/// worker that failed is reported and the renderer is built in place instead.
+fn poll_scene_start(gpu: &mut Gpu, core: &mut EditorCore) {
+    if !gpu
+        .scene_start
+        .as_ref()
+        .is_some_and(|s| s.thread.is_finished())
+    {
+        return;
+    }
+    let Some(start) = gpu.scene_start.take() else {
+        return;
+    };
+    let built = match start.thread.join() {
+        Ok(r) => r,
+        Err(_) => Err("the renderer's start-up thread stopped".into()),
+    };
+    gpu.scene = match built {
+        Ok(scene) => Some(scene),
+        Err(e) => {
+            core.log
+                .warn("viewport", format!("{e}; starting the renderer again"));
+            match SceneRenderer::new(&gpu.ctx, VIEWPORT_FORMAT) {
+                Ok(scene) => Some(scene),
+                Err(e) => {
+                    core.log
+                        .error("viewport", format!("the scene renderer cannot start: {e}"));
+                    None
+                }
+            }
+        }
+    };
+}
+
+/// A scene renderer starting on a worker thread (see [`Gpu::scene_start`]).
+struct SceneStart {
+    thread: std::thread::JoinHandle<Result<SceneRenderer, String>>,
+}
+
+/// Starts building the scene renderer on a worker thread: created, its common pipelines
+/// compiled and one frame drawn offscreen ([`SceneRenderer::warm_up`]) for `settings`,
+/// then `wake` repaints the window to pick it up. `None` when the thread cannot start
+/// (the caller builds it in place).
+fn start_scene_renderer(
+    ctx: &GpuContext,
+    settings: &ember_runtime::core::scene::SceneSettings,
+    wake: egui::Context,
+) -> Option<SceneStart> {
+    let ctx = ctx.clone();
+    let settings = settings.clone();
+    std::thread::Builder::new()
+        .name("renderer-start".into())
+        .spawn(move || {
+            let mut scene = SceneRenderer::new(&ctx, VIEWPORT_FORMAT).map_err(|e| e.to_string())?;
+            scene.warm_up(&ctx, &settings);
+            wake.request_repaint();
+            Ok(scene)
+        })
+        .map_err(|e| log::warn!("the scene renderer starts on the UI thread: {e}"))
+        .ok()
+        .map(|thread| SceneStart { thread })
+}
+
 struct Gpu {
     window: Arc<Window>,
     ctx: GpuContext,
     surface: WindowSurface,
     egui_renderer: egui_wgpu::Renderer,
     egui_state: egui_winit::State,
-    scene: SceneRenderer,
+    /// The scene view's renderer, `None` while [`SceneStart`] builds it.
+    scene: Option<SceneRenderer>,
+    /// The scene renderer being built and warmed up on a worker thread at start-up, so
+    /// the window and panels show at once and the viewport says the renderer is starting
+    /// instead of staying black while its shaders compile.
+    scene_start: Option<SceneStart>,
     viewport: Option<ViewportTarget>,
     /// Offscreen renderer of material and model previews (created on first use, see
     /// `previews`).
@@ -142,6 +283,26 @@ struct Gpu {
     /// Offscreen renderer of HDRI previews: its own, so material and model previews (which
     /// use the procedural sky) never make it filter an HDRI's lighting again.
     hdri_previews: Option<SceneRenderer>,
+    /// Renderer of the quad layout's inactive panes (created on first use):
+    /// its own, so their eye adaptation and screen-space history never mix
+    /// with the active view's (see `quad_view`).
+    pane_scene: Option<SceneRenderer>,
+    /// The inactive panes' images, by pane.
+    pane_targets: [Option<ViewportTarget>; crate::core::view_panes::PANES],
+    /// Renderers of the preview pictures (by [`PreviewSlot`]; created on first use): their
+    /// own, so the previews' models and eye adaptation never touch the scene view's.
+    preview_scenes: [Option<SceneRenderer>; 2],
+    /// The preview pictures (by [`PreviewSlot`]).
+    preview_targets: [Option<ViewportTarget>; 2],
+}
+
+/// A preview picture drawn by the app for a panel or window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewSlot {
+    /// The animation graph panel's preview (`anim_preview_ui`).
+    AnimGraph = 0,
+    /// The Retarget Animations window (`retarget_ui`).
+    Retarget = 1,
 }
 
 struct GuiCapture<'a> {
@@ -180,6 +341,14 @@ impl FrameCapture for GuiCapture<'_> {
         crate::host::preview_with(self.ctx, self.previews, core, job)
     }
 
+    fn exposure_reading(
+        &mut self,
+        core: &EditorCore,
+        camera: CameraChoice,
+    ) -> Result<ember_runtime::render::ExposureReading, String> {
+        crate::host::exposure_reading_with(self.ctx, self.scene, core, camera)
+    }
+
     fn frame_stats(&mut self, draws: bool) -> Option<ember_runtime::renderer::FrameStats> {
         if draws {
             self.scene.request_draw_timing();
@@ -201,6 +370,10 @@ struct App {
     last_reload_check: Instant,
     last_disk_check: Instant,
     last_session_save: Instant,
+    /// The session text written last (unchanged sessions are not rewritten).
+    last_session_text: String,
+    /// Last periodic preferences save.
+    last_prefs_save: Instant,
     /// Last copy of unsaved work to the recovery folder.
     last_autosave: Instant,
     /// The window title last set (setting it every frame costs a window
@@ -220,7 +393,8 @@ struct App {
 }
 
 /// What a click in the scene view on the object `id` selects. By default
-/// the group root first, then the part (the rule box selection uses too,
+/// the model, prefab instance or group it is part of first, then the part
+/// (the rule box selection uses too,
 /// see [`crate::core::viewport::pick_target`]); with the "click selects
 /// objects directly" preference (`direct`, as in Godot) the object itself.
 pub fn click_target(
@@ -236,11 +410,31 @@ pub fn click_target(
     }
 }
 
+/// The status bar's note after a click selected the whole `picked` object
+/// instead of the part under the cursor: what a second click selects
+/// (`next`), named as a part of it ("Selected Wall (the whole object) —
+/// click again to select the part Deck inside Wall").
+pub fn part_click_hint(
+    world: &ember_runtime::core::World,
+    picked: EntityId,
+    next: EntityId,
+) -> String {
+    let whole = inspector::entity_label(world, picked);
+    if next == picked {
+        return format!("Selected {whole}");
+    }
+    format!(
+        "Selected {whole} (the whole object) — click again to select the part {} inside {whole}",
+        inspector::entity_label(world, next)
+    )
+}
+
 /// Selects what a viewport click hit and reveals it in the hierarchy: the
 /// part of [`Action::Pick`] after the GPU ray test (`hit`, the nearest
-/// object under the cursor). The group root is preferred over one of its
-/// parts unless the root is already selected ([`click_target`]); with no
-/// object hit, `fallback` (a game-UI element) is selected; `add` toggles.
+/// object under the cursor). The model or group root is preferred over one
+/// of its parts unless the root is already selected ([`click_target`]),
+/// and the status bar says how to reach the part; with no object hit,
+/// `fallback` (a game-UI element) is selected; `add` toggles.
 pub(crate) fn apply_pick(
     core: &mut EditorCore,
     ui: &mut UiState,
@@ -248,16 +442,30 @@ pub(crate) fn apply_pick(
     add: bool,
     fallback: Option<EntityId>,
 ) {
+    let part = hit;
+    let only = core.local_view_entities();
     let hit = hit
         .map(|id| {
-            click_target(
+            let target = click_target(
                 core.active_world(),
                 id,
                 core.selection.ids(),
                 ui.prefs.direct_pick,
-            )
+            );
+            // Never a group above what a local view shows.
+            crate::core::viewport::pick_in_view(core.active_world(), id, target, only.as_ref())
         })
         .or(fallback);
+    if let (Some(part), Some(picked)) = (part, hit)
+        && part != picked
+        && !add
+    {
+        let world = core.active_world();
+        // What the next click on the same spot selects (one level down,
+        // which may be a group inside the object rather than the mesh).
+        let next = click_target(world, part, &[picked], ui.prefs.direct_pick);
+        ui.status(part_click_hint(world, picked, next));
+    }
     if hit.is_some() {
         ui.entity_clicked();
     }
@@ -480,25 +688,51 @@ pub fn load_session(project: &Path) -> ProjectSession {
         .unwrap_or_default()
 }
 
-fn save_session(core: &EditorCore, ui: &UiState) {
+/// The session as saved text (see [`save_session`]).
+fn session_text(core: &EditorCore, ui: &UiState) -> Option<String> {
     let s = ProjectSession {
         // While the scene view is maximized, remember the full layout.
         layout: Some(ui.maximized.clone().unwrap_or_else(|| ui.dock.clone())),
-        camera: Some(core.editor_camera.to_array()),
-        camera_ortho: core.editor_camera.ortho,
+        // Outside a local view: it is not part of the session.
+        camera: Some(core.camera_outside_local_view().to_array()),
+        camera_ortho: core.camera_outside_local_view().ortho,
         view: ui.view,
         asset_dir: ui.assets.dir.clone(),
+        docs_page: ui.doc_viewer.as_ref().map(|v| v.page.clone()),
+        panes: core.pane_session(),
+        game_resolution: core.game_resolution,
     };
-    if let Ok(text) = ron::to_string(&s)
-        && let Err(e) = write_atomic(&session_path(&core.project_dir), text.as_bytes())
-    {
-        log::warn!("cannot save the editor layout: {e}");
+    ron::to_string(&s).ok()
+}
+
+/// Saves the per-project session (layout, camera, view options) unless
+/// it equals `last` (the text saved last). Returns the text saved.
+fn save_session_if_changed(core: &EditorCore, ui: &UiState, last: &str) -> Option<String> {
+    let text = session_text(core, ui)?;
+    if text == last {
+        return None;
     }
+    if let Err(e) = write_atomic(&session_path(&core.project_dir), text.as_bytes()) {
+        log::warn!("cannot save the editor layout: {e}");
+        return None;
+    }
+    Some(text)
+}
+
+fn save_session(core: &EditorCore, ui: &UiState) {
+    let _ = save_session_if_changed(core, ui, "");
 }
 
 // ---------------------------------------------------------------- GPU helpers
 
 fn create_viewport(gpu: &mut Gpu, size: (u32, u32)) {
+    let old = gpu.viewport.take();
+    gpu.viewport = Some(new_view_target(gpu, size, old));
+}
+
+/// A render target shown by egui of `size` pixels, reusing the egui
+/// texture id of `old`.
+fn new_view_target(gpu: &mut Gpu, size: (u32, u32), old: Option<ViewportTarget>) -> ViewportTarget {
     let texture = gpu.ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("editor viewport"),
         size: wgpu::Extent3d {
@@ -514,7 +748,7 @@ fn create_viewport(gpu: &mut Gpu, size: (u32, u32)) {
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let id = match &gpu.viewport {
+    let id = match &old {
         Some(v) => {
             gpu.egui_renderer.update_egui_texture_from_wgpu_texture(
                 &gpu.ctx.device,
@@ -530,13 +764,228 @@ fn create_viewport(gpu: &mut Gpu, size: (u32, u32)) {
             wgpu::FilterMode::Linear,
         ),
     };
-    gpu.viewport = Some(ViewportTarget { view, id, size });
+    ViewportTarget { view, id, size }
+}
+
+/// The quad layout's inactive panes, each through its own camera, into
+/// their own targets (shown by `quad_view` on the next frame). Lines and
+/// selection outlines are drawn like in the active view; the game's HUD
+/// and UI preview only in the active one.
+fn render_panes(gpu: &mut Gpu, core: &mut EditorCore, ui: &mut UiState) {
+    if !ui.quad.shown {
+        // Back to one view: the panes' memory goes, the renderer stays.
+        for t in gpu.pane_targets.iter_mut() {
+            if let Some(t) = t.take() {
+                gpu.egui_renderer.free_texture(&t.id);
+            }
+        }
+        ui.quad.textures = Default::default();
+        return;
+    }
+    if gpu.pane_scene.is_none() {
+        match SceneRenderer::new(&gpu.ctx, VIEWPORT_FORMAT) {
+            Ok(r) => gpu.pane_scene = Some(r),
+            Err(e) => {
+                core.log.error("viewport", format!("quad view: {e}"));
+                return;
+            }
+        }
+    }
+    let mut errors = Vec::new();
+    render_pane_images(gpu, core, ui, &mut errors);
+    for e in errors {
+        core.log.error("assets", e);
+    }
+}
+
+/// [`render_panes`] once the renderer exists; asset errors go to `errors`.
+fn render_pane_images(
+    gpu: &mut Gpu,
+    core: &EditorCore,
+    ui: &mut UiState,
+    errors: &mut Vec<String>,
+) {
+    let active = core.view_panes().active();
+    let (world, settings, lines) = match &core.play {
+        Some(p) => (
+            &p.sim.state.world,
+            &p.sim.state.settings,
+            p.sim.debug_lines(),
+        ),
+        None => (&core.world, &core.settings, &[][..]),
+    };
+    let view = ember_runtime::renderer::DebugView::ALL
+        .get(usize::from(ui.view.debug_view))
+        .copied()
+        .unwrap_or_default();
+    // The panes show the scene as the main view does (see `core::show_flags`).
+    let flags = core.show_flags();
+    let view_settings = flags.apply_settings(settings);
+    let isolation = core.local_view_entities();
+    for pane in 0..crate::core::view_panes::PANES {
+        let Some(cam) = core.pane_camera(pane).filter(|_| pane != active) else {
+            continue;
+        };
+        let size = ui.quad.pixels[pane];
+        if gpu.pane_targets[pane]
+            .as_ref()
+            .is_none_or(|t| t.size != size)
+        {
+            let old = gpu.pane_targets[pane].take();
+            gpu.pane_targets[pane] = Some(new_view_target(gpu, size, old));
+        }
+        let Some(main_scene) = gpu.scene.as_mut() else {
+            return;
+        };
+        let overlay = {
+            let scene = std::cell::RefCell::new(main_scene);
+            let ctx = &gpu.ctx;
+            let bounds = |id: EntityId| {
+                scene
+                    .borrow_mut()
+                    .local_bounds(ctx, core.assets.as_ref(), core.active_world(), id)
+                    .map(|b| (b.min, b.max))
+            };
+            viewport::overlay_lines_from(core, ui, &cam, &bounds)
+        };
+        let (Some(scene), Some(target)) =
+            (gpu.pane_scene.as_mut(), gpu.pane_targets[pane].as_ref())
+        else {
+            continue;
+        };
+        scene.set_debug_view(view);
+        scene.set_baked_gi(flags.baked_gi);
+        scene.set_lod_overrides(core.lod_previews());
+        scene.set_isolation(isolation.as_ref());
+        scene.sync_probe_bakes(core.probe_bake_generation());
+        scene.set_background_loading(Some(
+            core.assets.clone() as Arc<dyn ember_runtime::core::assets::AssetSource>
+        ));
+        scene.render(
+            &gpu.ctx,
+            world,
+            &view_settings,
+            core.assets.as_ref(),
+            flags.apply_camera(cam.desc(), world, settings),
+            lines,
+            &overlay,
+            &[],
+            &target.view,
+            size.0,
+            size.1,
+        );
+        errors.extend(scene.take_errors());
+        ui.quad.textures[pane] = Some(target.id);
+    }
+}
+
+/// The preview pictures panels and windows asked for this frame (the animation graph
+/// panel's, see `anim_preview_ui`; the Retarget Animations window's, see `retarget_ui`);
+/// a picture's memory goes when nothing shows it.
+fn render_previews(gpu: &mut Gpu, core: &mut EditorCore, ui: &mut UiState) {
+    render_preview(gpu, core, ui, PreviewSlot::AnimGraph);
+    render_preview(gpu, core, ui, PreviewSlot::Retarget);
+}
+
+/// Draws one preview picture (see [`render_previews`]).
+fn render_preview(gpu: &mut Gpu, core: &mut EditorCore, ui: &mut UiState, slot: PreviewSlot) {
+    let i = slot as usize;
+    let frame = match slot {
+        PreviewSlot::AnimGraph => &mut ui.anim_preview,
+        PreviewSlot::Retarget => &mut ui.retarget_preview,
+    };
+    let Some(req) = frame.request.take() else {
+        if let Some(t) = gpu.preview_targets[i].take() {
+            gpu.egui_renderer.free_texture(&t.id);
+        }
+        gpu.preview_scenes[i] = None;
+        frame.texture = None;
+        return;
+    };
+    if gpu.preview_scenes[i].is_none() {
+        match SceneRenderer::new(&gpu.ctx, VIEWPORT_FORMAT) {
+            Ok(r) => gpu.preview_scenes[i] = Some(r),
+            Err(e) => {
+                core.log
+                    .error("animation", format!("animation preview: {e}"));
+                return;
+            }
+        }
+    }
+    if gpu.preview_targets[i]
+        .as_ref()
+        .is_none_or(|t| t.size != req.size)
+    {
+        let old = gpu.preview_targets[i].take();
+        gpu.preview_targets[i] = Some(new_view_target(gpu, req.size, old));
+    }
+    let color = anim_preview_ui::SKELETON_COLOR;
+    let (world, settings, lines) = match slot {
+        PreviewSlot::AnimGraph => {
+            let Some(p) = core.anim_preview(&req.graph) else {
+                return;
+            };
+            let lines = if req.skeleton {
+                p.skeleton_lines(color)
+            } else {
+                Vec::new()
+            };
+            (p.world(), p.settings(), lines)
+        }
+        PreviewSlot::Retarget => {
+            let Some(p) = core.retarget_preview() else {
+                return;
+            };
+            let lines = p.skeleton_lines(color, req.skeleton);
+            (p.world(), p.settings(), lines)
+        }
+    };
+    use ember_runtime::renderer::DebugLine as RDebugLine;
+    let overlay: Vec<RDebugLine> = lines
+        .into_iter()
+        .map(|l| RDebugLine {
+            a: l.a,
+            b: l.b,
+            color: l.color,
+            depth_test: false,
+        })
+        .collect();
+    let (Some(scene), Some(target)) = (
+        gpu.preview_scenes[i].as_mut(),
+        gpu.preview_targets[i].as_ref(),
+    ) else {
+        return;
+    };
+    scene.render(
+        &gpu.ctx,
+        world,
+        settings,
+        core.assets.as_ref(),
+        req.camera,
+        &[],
+        &overlay,
+        &[],
+        &target.view,
+        req.size.0,
+        req.size.1,
+    );
+    let errors = scene.take_errors();
+    let frame = match slot {
+        PreviewSlot::AnimGraph => &mut ui.anim_preview,
+        PreviewSlot::Retarget => &mut ui.retarget_preview,
+    };
+    frame.texture = Some((req.graph, target.id));
+    for e in errors {
+        core.log.error("assets", e);
+    }
 }
 
 /// Nearest mesh hit along a ray: (entity, distance).
 fn pick_hit(gpu: &mut Gpu, core: &EditorCore, origin: Vec3, dir: Vec3) -> Option<(EntityId, f32)> {
     let world = core.active_world();
     let mut best: Option<(EntityId, f32)> = None;
+    // A local view hides the rest of the scene from picking too.
+    let only = core.local_view_entities();
     let mut ids: Vec<EntityId> = world
         .entities()
         .into_iter()
@@ -544,12 +993,15 @@ fn pick_hit(gpu: &mut Gpu, core: &EditorCore, origin: Vec3, dir: Vec3) -> Option
             world
                 .get::<ember_runtime::core::MeshRenderer>(id)
                 .is_some_and(|m| m.visible)
+                && !world.is_pick_locked(id)
+                && only.as_ref().is_none_or(|o| o.contains(&id))
         })
         .collect();
     ids.sort_unstable();
     for id in ids {
         let Some(b) = gpu
             .scene
+            .as_mut()?
             .local_bounds(&gpu.ctx, core.assets.as_ref(), world, id)
         else {
             continue;
@@ -565,6 +1017,11 @@ fn pick_hit(gpu: &mut Gpu, core: &EditorCore, origin: Vec3, dir: Vec3) -> Option
 }
 
 impl App {
+    /// A mouse button is held (a splitter or panel may be mid-drag).
+    fn ctx_pointer_down(&self) -> bool {
+        self.egui_ctx.input(|i| i.pointer.any_down())
+    }
+
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         // Fit the window on the screen (laptops, small monitors).
         let mut size: LogicalSize<f64> = LogicalSize::new(1600.0, 960.0);
@@ -584,6 +1041,11 @@ impl App {
             .with_maximized(true)
             .with_min_inner_size(LogicalSize::new(720.0, 480.0));
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
+        // Some window managers ignore the maximized state of a window that
+        // is not mapped yet: ask again now that it exists.
+        if !window.is_maximized() {
+            window.set_maximized(true);
+        }
         let (ctx, surface) = create_window_gpu(event_loop, window.clone(), true, false)
             .map_err(|e| e.to_string())?;
         let egui_renderer = egui_wgpu::Renderer::new(
@@ -600,13 +1062,21 @@ impl App {
             None,
             Some(max_side),
         );
-        let scene = SceneRenderer::new(&ctx, VIEWPORT_FORMAT).map_err(|e| e.to_string())?;
+        // The scene renderer compiles its shaders on a worker thread while the window
+        // shows the editor; in place only when no thread can start.
+        let scene_start = start_scene_renderer(&ctx, &self.core.settings, self.egui_ctx.clone());
+        let scene = match scene_start {
+            Some(_) => None,
+            None => Some(SceneRenderer::new(&ctx, VIEWPORT_FORMAT).map_err(|e| e.to_string())?),
+        };
         // Crash reports name the GPU and driver.
         ember_runtime::crash::set_gpu(Some(ember_runtime::crash::GpuInfo::from_adapter(
             &ctx.adapter.get_info(),
         )));
         // The previews' worker filters skies on this device (never the UI thread).
         self.ui.previews.set_gpu(ctx.clone());
+        // The viewport draws the world every frame: emitters may simulate on the GPU.
+        self.core.set_gpu_particles(true);
         self.gpu = Some(Gpu {
             window,
             ctx,
@@ -614,9 +1084,14 @@ impl App {
             egui_renderer,
             egui_state,
             scene,
+            scene_start,
             previews: None,
             hdri_previews: None,
             viewport: None,
+            pane_scene: None,
+            pane_targets: Default::default(),
+            preview_scenes: [None, None],
+            preview_targets: [None, None],
         });
         Ok(())
     }
@@ -638,8 +1113,9 @@ impl App {
 
     fn selection_bounds(&mut self, id: EntityId) -> Option<(Vec3, Vec3)> {
         let gpu = self.gpu.as_mut()?;
-        let world = self.core.active_world();
+        let world = viewport::shown_world(&self.core);
         gpu.scene
+            .as_mut()?
             .local_bounds(&gpu.ctx, self.core.assets.as_ref(), world, id)
             .map(|b| (b.min, b.max))
     }
@@ -649,16 +1125,14 @@ impl App {
     /// none (the same rule as [`EditorCore::world_bounds`], without
     /// touching vertices).
     fn selection_world_bounds(&mut self) -> Option<(Vec3, Vec3)> {
-        let roots = self.core.selection.roots(self.core.active_world());
+        let roots = self.core.selection.roots(viewport::shown_world(&self.core));
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         for root in roots {
             let (a, b) = match self.subtree_bounds(root) {
                 Some(b) => b,
                 None => {
-                    let p = self
-                        .core
-                        .active_world()
+                    let p = viewport::shown_world(&self.core)
                         .global_transform(root)
                         .translation();
                     (p, p)
@@ -673,7 +1147,7 @@ impl App {
     /// World-space bounds of an entity subtree (active meshes only).
     fn subtree_bounds(&mut self, root: EntityId) -> Option<(Vec3, Vec3)> {
         let ids: Vec<EntityId> = {
-            let w = self.core.active_world();
+            let w = viewport::shown_world(&self.core);
             std::iter::once(root)
                 .chain(w.descendants(root))
                 .filter(|id| w.is_active(*id))
@@ -685,7 +1159,9 @@ impl App {
             let Some((a, b)) = self.selection_bounds(id) else {
                 continue;
             };
-            let m = self.core.active_world().global_transform(id).matrix();
+            let m = viewport::shown_world(&self.core)
+                .global_transform(id)
+                .matrix();
             for i in 0..8 {
                 let c = Vec3::new(
                     if i & 1 == 0 { a.x } else { b.x },
@@ -698,74 +1174,6 @@ impl App {
             }
         }
         (min.is_finite() && max.is_finite()).then_some((min, max))
-    }
-
-    /// Moves each selected object straight down until its bounds rest on the
-    /// first surface below (or the ground plane), as one undo step.
-    fn drop_to_floor(&mut self) {
-        let roots = self.core.selection.roots(&self.core.world);
-        let mut moves: Vec<(EntityId, f32)> = Vec::new();
-        for root in roots {
-            let Some((min, max)) = self.subtree_bounds(root).or_else(|| {
-                let p = self.core.world.global_transform(root).translation();
-                Some((p, p))
-            }) else {
-                continue;
-            };
-            let subtree: Vec<EntityId> = std::iter::once(root)
-                .chain(self.core.world.descendants(root))
-                .collect();
-            let origin = Vec3::new((min.x + max.x) * 0.5, min.y + 1e-3, (min.z + max.z) * 0.5);
-            let mut best: Option<f32> = if origin.y > 0.0 { Some(0.0) } else { None };
-            if let Some(gpu) = &mut self.gpu {
-                let world = &self.core.world;
-                for id in world.entities() {
-                    if subtree.contains(&id)
-                        || world
-                            .get::<ember_runtime::core::MeshRenderer>(id)
-                            .is_none_or(|m| !m.visible)
-                    {
-                        continue;
-                    }
-                    let Some(b) =
-                        gpu.scene
-                            .local_bounds(&gpu.ctx, self.core.assets.as_ref(), world, id)
-                    else {
-                        continue;
-                    };
-                    let m = world.global_transform(id).matrix();
-                    if let Some(t) = ray_obb(origin, Vec3::NEG_Y, m, b) {
-                        let y = origin.y - t;
-                        if best.is_none_or(|by| y > by) {
-                            best = Some(y);
-                        }
-                    }
-                }
-            }
-            if let Some(y) = best {
-                moves.push((root, y - min.y));
-            }
-        }
-        if moves.is_empty() {
-            self.ui.status("Nothing below the selection");
-            return;
-        }
-        let r = self.core.edit("Drop to floor", |w, _| {
-            for (id, dy) in &moves {
-                if let Some(mut t) = w.get::<ember_runtime::core::Transform>(*id).map(|t| *t) {
-                    let parent = w.parent(*id).map(|p| w.global_transform(p).0);
-                    let world_pos = w.global_transform(*id).translation() + Vec3::Y * *dy;
-                    t.translation = match parent {
-                        Some(p) => p.inverse().transform_point3(world_pos),
-                        None => world_pos,
-                    };
-                    let _ = w.insert(*id, t);
-                }
-            }
-            w.update_global_transforms();
-            Ok(())
-        });
-        self.ui.report(r, |_| "Dropped to floor".into());
     }
 
     /// Lifts a freshly placed object so its bottom rests at height `y`.
@@ -790,6 +1198,20 @@ impl App {
         }
     }
 
+    /// Settles a just-dropped object on the surface it was dropped on:
+    /// resting on it, and with Align to surface normal tilted with it
+    /// ([`EditorCore::settle_dropped`]); level ground keeps the GPU-measured
+    /// rest of [`Self::rest_on`].
+    fn settle(&mut self, root: EntityId, point: Vec3, normal: Vec3) {
+        let align = self.ui.prefs.surface_align && normal.angle_between(Vec3::Y) > 1e-3;
+        if !align {
+            self.rest_on(root, point.y);
+        } else if let Err(e) = self.core.settle_dropped(root, point, normal, true) {
+            log::warn!("could not align the dropped object: {e}");
+            self.rest_on(root, point.y);
+        }
+    }
+
     fn handle_actions(&mut self) {
         for action in std::mem::take(&mut self.ui.actions) {
             match action {
@@ -809,51 +1231,24 @@ impl App {
                     let size = Vec2::new(rect.width(), rect.height());
                     let cam = self.core.editor_camera.desc();
                     let (o, d) = screen_ray(&cam, pos, size);
-                    let hit = pick_hit(gpu, &self.core, o, d)
+                    self.ui.view_tools.menu_hit = pick_hit(gpu, &self.core, o, d)
                         .map(|(id, _)| self.prefab_root_for_pick(id));
-                    match hit {
-                        Some(id) if self.core.selection.contains(id) => {}
-                        Some(id) => self.core.selection.set(Some(id)),
-                        None => self.core.selection.clear(),
-                    }
                 }
-                Action::DropToFloor => self.drop_to_floor(),
                 Action::FrameSelection => {
-                    let ids = self.core.selection.ids().to_vec();
-                    if ids.is_empty() {
-                        continue;
-                    }
-                    let mut min = Vec3::splat(f32::INFINITY);
-                    let mut max = Vec3::splat(f32::NEG_INFINITY);
-                    for id in ids {
-                        let world = self.core.active_world();
-                        if !world.contains(id) {
-                            continue;
+                    // The whole of each selected subtree (a model instance's root has no
+                    // mesh of its own), the same bounds `camera.frame` uses over RPC; with
+                    // nothing selected, the whole scene (like Maya's F or Blender's Home).
+                    if self.core.selection.is_empty() {
+                        if let Some((min, max)) = self.core.scene_bounds() {
+                            let r = self.ui.viewport_rect;
+                            let aspect = if r.height() > 1.0 {
+                                r.width() / r.height()
+                            } else {
+                                16.0 / 9.0
+                            };
+                            self.core.editor_camera.frame_box(min, max, aspect);
                         }
-                        let m = world.global_transform(id).matrix();
-                        let pos = m.transform_point3(Vec3::ZERO);
-                        let (lo, hi) = match self.selection_bounds(id) {
-                            Some((a, b)) => {
-                                let mut lo = Vec3::splat(f32::INFINITY);
-                                let mut hi = Vec3::splat(f32::NEG_INFINITY);
-                                for i in 0..8 {
-                                    let c = Vec3::new(
-                                        if i & 1 == 0 { a.x } else { b.x },
-                                        if i & 2 == 0 { a.y } else { b.y },
-                                        if i & 4 == 0 { a.z } else { b.z },
-                                    );
-                                    let w = m.transform_point3(c);
-                                    lo = lo.min(w);
-                                    hi = hi.max(w);
-                                }
-                                (lo, hi)
-                            }
-                            None => (pos - Vec3::splat(0.5), pos + Vec3::splat(0.5)),
-                        };
-                        min = min.min(lo);
-                        max = max.max(hi);
-                    }
-                    if min.is_finite() && max.is_finite() {
+                    } else if let Some((min, max)) = self.selection_world_bounds() {
                         let center = (min + max) * 0.5;
                         let radius = ((max - min).length() * 0.5).max(0.25);
                         self.core.editor_camera.frame(center, radius);
@@ -861,33 +1256,42 @@ impl App {
                 }
                 Action::ImportModel(path, at) => {
                     // The node layout only (no geometry processing): the viewport loads the
-                    // model itself in the background.
-                    let layout = match ember_runtime::render::load_model_nodes(
-                        self.core.assets.as_ref(),
-                        &path,
-                    ) {
-                        Ok(layout) => layout,
+                    // model itself in the background. The plan applies the import settings
+                    // that act on placement (colliders, older settings' root scale).
+                    let plan = match self.core.model_import_plan(&path) {
+                        Ok(plan) => plan,
                         Err(e) => {
-                            self.ui.error(e);
+                            self.ui.error(e.to_string());
                             continue;
                         }
                     };
                     let name = crate::core::unique_instance_name(
                         self.core.active_world(),
-                        &commands::file_title(&path),
+                        &commands::display_title(&path),
                     );
-                    let pos = at.unwrap_or_else(|| {
-                        commands::spawn_point_snapped(&self.core, self.ui.prefs.snap_translate)
+                    let (pos, normal) = at.unwrap_or_else(|| {
+                        (
+                            commands::spawn_point_snapped(&self.core, self.ui.prefs.snap_translate),
+                            Vec3::Y,
+                        )
                     });
+                    // Into the active (or selected) folder, like Create.
+                    let nest = self.core.placement_nest();
                     let r = self.core.edit(&format!("Import {name}"), |w, _| {
-                        let root = instantiate_model(w, &layout, &path, &name);
-                        let _ =
-                            w.insert(root, ember_runtime::core::Transform::from_translation(pos));
+                        let (root, _) = plan.instantiate_nodes(
+                            w,
+                            Some(ember_runtime::core::Transform::from_translation(pos)),
+                        );
+                        if let Some(mut n) = w.get_mut::<ember_runtime::core::Name>(root) {
+                            n.0.clone_from(&name);
+                        }
+                        crate::core::placement::apply_nest(w, root, nest)
+                            .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))?;
                         Ok(root)
                     });
                     if let Some(root) = self.ui.report(r, |_| format!("Placed {path}")) {
                         // Merge the lift into the placement's undo step.
-                        self.rest_on(root, pos.y);
+                        self.settle(root, pos, normal);
                         self.core.selection.set(Some(root));
                         hierarchy::reveal(self.core.active_world(), &mut self.ui, root);
                     }
@@ -909,6 +1313,12 @@ impl App {
                         (None, Some(g)) if (g - o).length() < 500.0 => g,
                         _ => o + d * 10.0,
                     };
+                    // The surface's normal (the exact cast near the picked point;
+                    // the ground and open space face up).
+                    let normal = hit
+                        .and_then(|_| self.core.raycast_surface(o, d, &[], false))
+                        .filter(|h| h.point.distance(point) < 0.05 * (1.0 + point.distance(o)))
+                        .map_or(Vec3::Y, |h| h.normal);
                     let lower = path.to_lowercase();
                     // Models dropped onto a player character (or the model it wears)
                     // become its look; in play mode they are imported as usual.
@@ -930,6 +1340,21 @@ impl App {
                     // the cast cannot see, takes the whole mesh.
                     if lower.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION) {
                         let cast = self.core.raycast_surface(o, d, &[], false);
+                        // An editable mesh takes it on the face under the
+                        // cursor (or the selected faces it belongs to).
+                        if !whole
+                            && !self.core.is_playing()
+                            && let Some(id) = cast.as_ref().and_then(|h| h.entity)
+                            && mesh_edit_ui::drop_material(
+                                &mut self.core,
+                                &mut self.ui,
+                                id,
+                                (o, d),
+                                &path,
+                            )
+                        {
+                            continue;
+                        }
                         let (target, part) = match cast.and_then(|h| Some((h.entity?, h.primitive)))
                         {
                             Some((id, part)) => (Some(id), part.filter(|_| !whole)),
@@ -948,12 +1373,18 @@ impl App {
                         continue;
                     }
                     let before = self.core.selection.primary();
-                    commands::drop_asset(&mut self.core, &mut self.ui, &path, Some(point), onto);
+                    commands::drop_asset(
+                        &mut self.core,
+                        &mut self.ui,
+                        &path,
+                        Some((point, normal)),
+                        onto,
+                    );
                     if path.to_lowercase().ends_with(".prefab.ron")
                         && let Some(root) = self.core.selection.primary()
                         && Some(root) != before
                     {
-                        self.rest_on(root, point.y);
+                        self.settle(root, point, normal);
                     }
                 }
             }
@@ -1026,6 +1457,13 @@ impl App {
         if self.core.watch_project_names() {
             self.egui_ctx.request_repaint();
         }
+        // A changed module: the scripts importing it are checked again.
+        if changes.everything || changes.paths.iter().any(|p| p.ends_with(".spk")) {
+            self.core.scripts_changed_on_disk();
+            self.egui_ctx.request_repaint();
+        }
+        // Scripts other programs added or deleted are named in the console.
+        self.core.note_script_files(&changes);
         assets::refresh(&self.core, &mut self.ui, true);
         self.thumbs.forget(&changes);
         self.ui.previews.recheck_all();
@@ -1051,11 +1489,17 @@ impl App {
         // Game UI previews and layout queries use the window's scale factor (not egui's
         // pixels per point, which includes the editor's own zoom).
         self.core.ui_dpi_scale = self.ui.game_scale;
+        let game_screen = self.core.game_screen;
         if let Some(play) = &mut self.core.play {
-            let (w, h) = self.ui.viewport_pixels;
-            let scale = self.ui.game_scale;
+            // The game view's size (its letterboxed image, or a fixed
+            // resolution; see `core::game_resolution`).
+            let (screen, scale) = game_screen.unwrap_or_else(|| {
+                let (w, h) = self.ui.viewport_pixels;
+                let scale = self.ui.game_scale;
+                (Vec2::new(w as f32, h as f32) / scale, scale)
+            });
             play.sim.state.scale_factor = scale;
-            play.sim.state.screen_size = Vec2::new(w as f32, h as f32) / scale;
+            play.sim.state.screen_size = screen;
             // Real gamepads reach the running game like in the player.
             let pads = self
                 .gamepads
@@ -1065,22 +1509,43 @@ impl App {
         // Input given to a paused game must not pile up until it resumes.
         self.core.absorb_paused_input();
         self.core.tick(dt);
+        // The editor's own work shows in the Profiler next to the game's
+        // (`core::profiling`): panels, painting, waiting for the display.
+        let ui_scope = ember_runtime::core::profiler::scope("editor: ui");
         self.sync_cursor_grab();
+        let (egui_now, primary_down) = self.egui_ctx.input(|i| (i.time, i.pointer.primary_down()));
+        self.ui.handover_click.update(egui_now, primary_down);
+        if self
+            .core
+            .play
+            .as_ref()
+            .is_some_and(|p| p.sim.state.quit_requested)
+            && self.ui.handover_click.holds_back_quit(egui_now)
+        {
+            if let Some(play) = &mut self.core.play {
+                play.sim.state.quit_requested = false;
+            }
+            self.ui.handover_click.clear();
+            self.ui.status(handover_click::HELD_BACK);
+        }
         if self
             .core
             .play
             .as_ref()
             .is_some_and(|p| p.sim.state.quit_requested)
         {
+            self.ui.handover_click.clear();
             self.core.stop_play();
             self.ui.game_input = false;
             self.ui.status("The game requested quit; play mode stopped");
         }
         let effects = {
-            let mut capture = self.gpu.as_mut().map(|g| GuiCapture {
-                ctx: &g.ctx,
-                scene: &mut g.scene,
-                previews: &mut g.previews,
+            let mut capture = self.gpu.as_mut().and_then(|g| {
+                Some(GuiCapture {
+                    ctx: &g.ctx,
+                    scene: g.scene.as_mut()?,
+                    previews: &mut g.previews,
+                })
             });
             pump_requests(
                 &mut self.core,
@@ -1117,9 +1582,20 @@ impl App {
             self.last_autosave = now;
             data_safety::autosave(&mut self.core, &mut self.ui);
         }
-        if now.duration_since(self.last_session_save) > Duration::from_secs(20) {
+        // A dragged splitter or moved panel is kept within seconds (not
+        // only on a clean exit): the session is written when it changed.
+        if now.duration_since(self.last_session_save) > Duration::from_secs(2) {
             self.last_session_save = now;
-            save_session(&self.core, &self.ui);
+            if !self.ui.layout_auto
+                && !self.ctx_pointer_down()
+                && let Some(text) =
+                    save_session_if_changed(&self.core, &self.ui, &self.last_session_text)
+            {
+                self.last_session_text = text;
+            }
+        }
+        if now.duration_since(self.last_prefs_save) > Duration::from_secs(20) {
+            self.last_prefs_save = now;
             if self.ui.prefs_dirty {
                 self.ui.prefs_dirty = false;
                 save_prefs(&mut self.ui);
@@ -1211,61 +1687,107 @@ impl App {
             gpu.window.set_title(&title);
             self.last_title = title;
         }
+        drop(ui_scope);
         let scene_start = Instant::now();
 
         // Overlay lines need renderer bounds.
         let mut overlay = {
             let gpu = self.gpu.as_mut().expect("gpu initialized");
             let core = &self.core;
-            let scene = std::cell::RefCell::new(&mut gpu.scene);
+            let scene = std::cell::RefCell::new(gpu.scene.as_mut());
             let ctx = &gpu.ctx;
             let bounds = |id: EntityId| {
                 scene
                     .borrow_mut()
+                    .as_mut()?
                     .local_bounds(ctx, core.assets.as_ref(), core.active_world(), id)
                     .map(|b| (b.min, b.max))
             };
             viewport::overlay_lines(core, &self.ui, &bounds)
         };
         overlay.extend_from_slice(nav_tools::overlay_lines(&self.core, &self.ui));
+        let probes_shown =
+            self.ui.view.probes && !play_follow::through_game_camera(&self.core, &self.ui);
+        if probes_shown {
+            self.ui.probe_view.update(
+                self.core.active_world(),
+                self.core.assets.as_ref(),
+                &self.core.editor_camera.desc(),
+            );
+            overlay.extend_from_slice(self.ui.probe_view.lines());
+        } else {
+            self.ui.probe_view.clear();
+        }
         let gpu = self.gpu.as_mut().expect("gpu initialized");
-        // The navmesh fill is depth-tested by the renderer like its outline.
-        gpu.scene
-            .set_overlay_triangles(nav_tools::overlay_triangles(&self.core, &self.ui));
-
+        // The scene renderer started on a worker thread joins when it is ready.
+        poll_scene_start(gpu, &mut self.core);
+        self.ui.renderer_starting = gpu.scene_start.is_some();
         // Scene into the viewport texture (only when the Scene tab is visible).
         let wanted = self.ui.viewport_pixels;
         if gpu.viewport.as_ref().is_none_or(|v| v.size != wanted) {
             create_viewport(gpu, wanted);
         }
-        // Assets decoded by an asynchronous scene load of the running game
-        // reach the GPU within a per-frame budget.
-        if let Some(play) = &mut self.core.play {
-            let state = &mut play.sim.state;
-            gpu.scene.upload_pending(
-                &gpu.ctx,
-                state.assets.as_ref(),
-                &mut state.asset_uploads,
-                ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET,
-            );
-        }
-        if let Some(vp) = &gpu.viewport {
-            let (world, settings, lines) = match &self.core.play {
-                Some(p) => (
+        if let (Some(vp), Some(scene)) = (&gpu.viewport, gpu.scene.as_mut()) {
+            // The navmesh fill and the probe diamonds are depth-tested by the renderer
+            // like the lines.
+            let nav_fill = nav_tools::overlay_triangles(&self.core, &self.ui);
+            if probes_shown && !self.ui.probe_view.triangles().is_empty() {
+                let mut fill = nav_fill.to_vec();
+                fill.extend_from_slice(self.ui.probe_view.triangles());
+                scene.set_overlay_triangles(&fill);
+            } else {
+                scene.set_overlay_triangles(nav_fill);
+            }
+            // Assets decoded by an asynchronous scene load of the running game
+            // reach the GPU within a per-frame budget.
+            if let Some(play) = &mut self.core.play {
+                let state = &mut play.sim.state;
+                scene.upload_pending(
+                    &gpu.ctx,
+                    state.assets.as_ref(),
+                    &mut state.asset_uploads,
+                    ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET,
+                );
+            }
+            // Textures being painted show each dab before the stroke saves them.
+            for (path, w, h, pixels) in self.core.take_texture_previews() {
+                if let Err(e) =
+                    scene.preview_texture(&gpu.ctx, self.core.assets.as_ref(), &path, w, h, &pixels)
+                {
+                    log::warn!("{e}");
+                }
+            }
+            let (world, settings, lines) = match (&self.core.play, self.core.sequence_preview()) {
+                (Some(p), _) => (
                     &p.sim.state.world,
                     &p.sim.state.settings,
                     p.sim.debug_lines(),
                 ),
-                None => (&self.core.world, &self.core.settings, &[][..]),
+                // A timeline shows its sequence at the playhead (a posed copy of the scene).
+                (None, Some(preview)) => (preview.world(), preview.settings(), &[][..]),
+                (None, None) => (&self.core.world, &self.core.settings, &[][..]),
             };
             let game_view = play_follow::through_game_camera(&self.core, &self.ui);
             // The game's HUD is also drawn over the view that follows the player.
             let hud = play_follow::game_owns_view(&self.core, &self.ui);
-            let camera = if game_view {
-                game_camera(world)
+            // The editor camera shows the scene as its show flags say (the game
+            // camera's look by default, see `core::show_flags`); the game and a
+            // sequence's cameras show the final image.
+            let (camera, settings, baked_gi) = if game_view {
+                (
+                    game_camera(world),
+                    std::borrow::Cow::Borrowed(settings),
+                    true,
+                )
+            } else if let Some(shot) = self.ui.sequence_camera.filter(|_| self.core.play.is_none())
+            {
+                // Locked to the sequence's camera cuts: its lens, exposure and depth of field.
+                (shot, std::borrow::Cow::Borrowed(settings), true)
             } else {
-                self.core.editor_camera.desc()
+                let (camera, settings) = self.core.edit_view(world, settings);
+                (camera, settings, self.core.show_flags().baked_gi)
             };
+            scene.set_baked_gi(baked_gi);
             // HUD commands are in logical pixels; scale them to the view.
             let ui_cmds: std::borrow::Cow<'_, [ember_runtime::hud::UiCommand]> =
                 match (&self.core.play, hud) {
@@ -1277,15 +1799,27 @@ impl App {
                     // Edit mode: the scene's retained UI as the game will lay it out at
                     // this view's logical size, world-space canvases seen through the
                     // editor camera (the same layout the UI handles use).
-                    (None, _) if self.ui.view.game_ui => {
+                    (None, _)
+                        if ui_preview::preview_shown(
+                            &self.core.world,
+                            self.core.selection.primary(),
+                            self.ui.view.game_ui_always,
+                            self.ui.view.fade_game_ui,
+                        )
+                        .is_some() =>
+                    {
                         let map = ui_tools::ViewMap::new(
                             self.ui.viewport_rect,
                             wanted,
                             self.ui.game_scale,
                         );
                         let view = Vec2::new(wanted.0 as f32, wanted.1 as f32);
-                        let (layout, mut cmds) =
-                            self.core.ui_preview_with(map.screen, map.dpi, &camera);
+                        let (layout, mut cmds) = self.core.ui_preview_with(
+                            map.screen,
+                            map.dpi,
+                            &camera,
+                            self.ui.view.text_placeholders,
+                        );
                         let alpha = ui_preview::preview_alpha(
                             &self.core.world,
                             self.core.selection.primary(),
@@ -1316,25 +1850,44 @@ impl App {
                     .copied()
                     .unwrap_or_default()
             };
-            gpu.scene.set_debug_view(view);
+            scene.set_debug_view(view);
+            // The exposure meter runs while the Exposure card or the false
+            // colour view shows it.
+            scene.set_exposure_metering(
+                !game_view
+                    && (scene_settings::exposure::metering_wanted(&self.egui_ctx)
+                        || view == ember_runtime::renderer::DebugView::FalseColor),
+            );
             // GPU timing costs queries and readbacks every frame: only
             // while the statistics overlay shows it (render.stats asks for
             // a while on its own).
-            gpu.scene
-                .set_gpu_timing(viewport::stats_timing(self.ui.view.stats));
-            gpu.scene
-                .set_draw_timing(self.ui.view.stats && self.ui.view.draw_timing);
-            gpu.scene.set_lod_overrides(self.core.lod_previews());
-            gpu.scene
-                .sync_probe_bakes(self.core.probe_bake_generation());
+            // ... and while the Profiler records (its GPU view lists the pass groups).
+            scene.set_gpu_timing(viewport::stats_timing(
+                self.ui.view.stats || self.core.profiler.is_recording(),
+            ));
+            scene.set_draw_timing(self.ui.view.stats && self.ui.view.draw_timing);
+            scene.set_lod_overrides(self.core.lod_previews());
+            // Local view (Shift+H): only the isolated objects are drawn.
+            scene.set_isolation(self.core.local_view_entities().as_ref());
+            // A material asset being dragged in the inspector shows before it is saved.
+            let mut drafts: Vec<(String, ember_runtime::core::Material)> = self
+                .ui
+                .material_asset
+                .as_ref()
+                .and_then(material_ui::MaterialAssetEdit::draft)
+                .into_iter()
+                .collect();
+            drafts.extend(material_ui::inline_drafts(&self.egui_ctx));
+            scene.set_material_drafts(&drafts.into_iter().collect());
+            scene.sync_probe_bakes(self.core.probe_bake_generation());
             // Models load on worker threads: a big import never freezes the editor.
-            gpu.scene.set_background_loading(Some(
+            scene.set_background_loading(Some(
                 self.core.assets.clone() as Arc<dyn ember_runtime::core::assets::AssetSource>
             ));
-            gpu.scene.render(
+            scene.render(
                 &gpu.ctx,
                 world,
-                settings,
+                &settings,
                 self.core.assets.as_ref(),
                 camera,
                 lines,
@@ -1344,38 +1897,76 @@ impl App {
                 vp.size.0,
                 vp.size.1,
             );
-            for e in gpu.scene.take_errors() {
+            for e in scene.take_errors() {
                 self.core.log.error("assets", e);
             }
-            self.ui.model_loads = gpu.scene.model_loads();
+            self.ui.model_loads = scene.model_loads();
             if !self.ui.model_loads.is_empty() {
                 // Finished loads are picked up by the next frame, even while idle.
                 self.egui_ctx
                     .request_repaint_after(Duration::from_millis(100));
             }
             if self.ui.view.stats {
-                self.ui.render_stats = Some(gpu.scene.frame_stats());
+                self.ui.render_stats = Some(scene.frame_stats());
+            }
+            if let Some(reading) = scene.exposure_reading() {
+                self.egui_ctx.data_mut(|d| {
+                    d.insert_temp(scene_settings::exposure::reading_id(), reading);
+                });
             }
             // The inspector's LOD section shows what the viewport drew.
             if let Some(sel) = self.core.selection.primary() {
-                let drawn = gpu.scene.lod_choice(sel);
+                let drawn = scene.lod_choice(sel);
                 self.egui_ctx.data_mut(|d| {
                     d.insert_temp(inspector_vfx::lod_drawn_key(), (sel, drawn));
                 });
             }
         }
 
+        render_panes(gpu, &mut self.core, &mut self.ui);
+        render_previews(gpu, &mut self.core, &mut self.ui);
+
         // A few probes of a running irradiance bake per frame (see `lighting_bake`).
-        crate::lighting_bake::drive(
-            &gpu.ctx,
-            &mut gpu.scene,
-            &mut self.core,
-            crate::lighting_bake::GUI_FRAME_BUDGET,
-        );
+        if let Some(scene) = gpu.scene.as_mut() {
+            crate::lighting_bake::drive(
+                &gpu.ctx,
+                scene,
+                &mut self.core,
+                crate::lighting_bake::GUI_FRAME_BUDGET,
+            );
+        }
+        // "Baking N irradiance volume(s)" gives way to the outcome when the queue ends.
+        let baking = self.core.irradiance_bake_state().is_active()
+            || !self.core.queued_irradiance_bakes().is_empty();
+        if self.ui.lighting_bake_running && !baking {
+            let (text, failed) =
+                lighting_ui::bake_outcome_status(self.core.irradiance_bake_state());
+            if failed {
+                self.ui.error(text);
+            } else {
+                self.ui.status(text);
+            }
+        }
+        self.ui.lighting_bake_running = baking;
+        let baking = self.core.lightmap_bake_state().is_active();
+        if self.ui.lightmap_bake_running && !baking {
+            let (text, failed) =
+                lightmap_ui::lightmap_outcome_status(self.core.lightmap_bake_state());
+            if failed {
+                self.ui.error(text);
+            } else {
+                self.ui.status(text);
+            }
+        }
+        self.ui.lightmap_bake_running = baking;
 
         // egui into the window.
         let present_start = Instant::now();
-        let frame = match gpu.surface.acquire(&gpu.ctx) {
+        let wait_scope = ember_runtime::core::profiler::scope(crate::core::profiling::WAIT_SCOPE);
+        let acquired = gpu.surface.acquire(&gpu.ctx);
+        drop(wait_scope);
+        let paint_scope = ember_runtime::core::profiler::scope("editor: paint");
+        let frame = match acquired {
             Ok(Some(f)) => f,
             Ok(None) => {
                 gpu.window.request_redraw();
@@ -1439,7 +2030,10 @@ impl App {
         gpu.ctx
             .queue
             .submit(extra.into_iter().chain([encoder.finish()]));
+        drop(paint_scope);
+        let wait_scope = ember_runtime::core::profiler::scope(crate::core::profiling::WAIT_SCOPE);
         gpu.surface.present(&gpu.ctx, frame);
+        drop(wait_scope);
         for id in &frees {
             gpu.egui_renderer.free_texture(id);
         }
@@ -1556,13 +2150,17 @@ impl ApplicationHandler for App {
                 }
                 gpu.window.request_redraw();
             }
-            WindowEvent::Focused(true) => self.focused = true,
+            WindowEvent::Focused(true) => {
+                self.focused = true;
+                commands::window_focus_changed(&mut self.core, &mut self.ui, true);
+            }
             WindowEvent::Focused(false) => {
                 self.focused = false;
                 // Never leave game keys stuck when the window loses focus.
                 if let Some(p) = &mut self.core.play {
                     p.sim.state.input.reset();
                 }
+                commands::window_focus_changed(&mut self.core, &mut self.ui, false);
             }
             _ => {}
         }
@@ -1580,6 +2178,9 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let egui_ctx = egui::Context::default();
     theme::install(&egui_ctx);
+    // Which modifier the window manager drags windows with (the automatic
+    // orbit modifier avoids it).
+    wm_drag::start_detection();
     let project_dir = core.project_dir.clone();
     let (prefs, prefs_file) = prefs_file::PrefsFile::load(core.prefs_path.clone());
     let mut ui = UiState {
@@ -1590,6 +2191,8 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     };
     ui.prefs.touch_recent(&project_dir);
     ui.prefs_dirty = true;
+    // A first start greets the user with the interactive tutorial.
+    tour::offer_on_start(&mut ui);
     let session = load_session(&project_dir);
     let mut core = core;
     if let Some(layout) = session.layout {
@@ -1608,8 +2211,13 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         core.editor_camera.set_from_array(c);
         core.editor_camera.ortho = session.camera_ortho;
     }
+    if let Some(panes) = &session.panes {
+        core.restore_panes(panes);
+    }
     ui.view = session.view;
+    core.game_resolution = session.game_resolution.validate().unwrap_or_default();
     ui.assets.dir = session.asset_dir;
+    doc_viewer::restore(&mut ui, session.docs_page.as_deref());
     assets::refresh(&core, &mut ui, true);
     // Work left by an editor that crashed on this project.
     data_safety::offer_recovery(&mut core, &mut ui);
@@ -1624,6 +2232,8 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         last_reload_check: Instant::now(),
         last_disk_check: Instant::now(),
         last_session_save: Instant::now(),
+        last_session_text: String::new(),
+        last_prefs_save: Instant::now(),
         last_autosave: Instant::now(),
         last_title: String::new(),
         error: None,
@@ -1665,6 +2275,19 @@ pub(crate) fn ran_context() -> egui::Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_part_hint_names_what_the_next_click_selects() {
+        let mut w = ember_runtime::core::World::new();
+        let wall = w.spawn_named("Wall");
+        let deck = w.spawn_named("Deck");
+        w.set_parent(deck, Some(wall)).unwrap();
+        assert_eq!(
+            part_click_hint(&w, wall, deck),
+            "Selected Wall (the whole object) — click again to select the part Deck inside Wall"
+        );
+        assert_eq!(part_click_hint(&w, wall, wall), "Selected Wall");
+    }
 
     #[test]
     fn prefs_load_defaults_and_sanitize() {

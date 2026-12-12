@@ -28,7 +28,13 @@ pub const LUT_INPUTS: [(ColorLutInput, &str, &str); 2] = [
 
 fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
     let env = &mut ctx.settings.environment;
-    let fields = &mut *ctx.fields;
+    // The picker offers .cube tables and LUT strips only, not every image.
+    let mut fields = reflect::FieldCtx {
+        files: ctx.lut_files,
+        dragging_asset: &mut *ctx.fields.dragging_asset,
+        dragging_entities: &mut *ctx.fields.dragging_entities,
+        entities: ctx.fields.entities,
+    };
     let lut = &mut env.color_lut;
     let input = &mut env.color_lut_input;
     let default_input = ctx.defaults.environment.color_lut_input;
@@ -38,7 +44,15 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
             "LUT",
             "A 3D colour look-up table: a .cube file or a PNG strip (size² × size pixels). Post-process volumes blend its strength.",
             lut.is_some(),
-            |u| reflect::asset_field(u, "scene_lut", lut, &[".cube", ".png"], fields),
+            |u| {
+                reflect::asset_field(
+                    u,
+                    "scene_lut",
+                    lut,
+                    &[".cube", ".png", ".jpg", ".jpeg"],
+                    &mut fields,
+                )
+            },
         );
         if reset {
             *lut = None;
@@ -66,7 +80,7 @@ pub const SECTION: Section = Section {
     id: "grading",
     title: "Colour Grading",
     icon: icons::PALETTE,
-    keywords: "color colour grading white balance temperature tint contrast saturation lift gamma gain wheels lut look up table hdr acescct cube vignette chromatic aberration grain lens exposure offset",
+    keywords: "post-processing postprocessing color colour grading white balance temperature tint contrast saturation lift gamma gain wheels lut look up table hdr acescct cube vignette chromatic aberration grain lens exposure offset",
     owns: &[
         "environment.grading",
         "environment.color_lut",

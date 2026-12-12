@@ -259,6 +259,7 @@ mod without_a_gpu {
             deform: None,
             fade: 0.0,
             lod: crate::frame::DrawLod::ALL,
+            lightmap: None,
         }
     }
 
@@ -321,11 +322,39 @@ mod without_a_gpu {
             count: 1,
             ..Default::default()
         }];
+        // A GPU-simulated emitter: its compute passes and pool billboards.
+        let gpu_particles = [crate::GpuParticleEmitter {
+            pool: 1,
+            capacity: 8,
+            active: 2,
+            clock: 0.1,
+            spawns_count: 2,
+            noise: crate::GpuParticleNoise {
+                strength: 1.0,
+                frequency: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let gpu_spawns = [crate::GpuParticleSpawn {
+            slot: 0,
+            serial: 0,
+            position: Vec3::ZERO,
+            velocity: Vec3::Y,
+            age: 0.0,
+            lifetime: 1.0,
+            size: 0.5,
+            rotation: 0.0,
+            spin: 0.0,
+            color: Vec4::ONE,
+            start_frame: 0,
+        }; 2];
         let mut settings = crate::RenderSettings::default();
         settings.auto_exposure.enabled = true;
         settings.depth_of_field.enabled = true;
         settings.volumetric_fog.enabled = true;
         settings.ssr.enabled = true;
+        settings.ssgi.enabled = true;
         settings.fog.enabled = true;
         let camera = CameraDesc::look_at(Vec3::new(0.0, 1.0, 6.0), Vec3::ZERO, 0.9, 0.1, 100.0);
         for samples in [1, 4] {
@@ -337,6 +366,8 @@ mod without_a_gpu {
                 trail_points: &trail_points,
                 trail_strips: &trail_strips,
                 trail_batches: &trail_batches,
+                gpu_particles: &gpu_particles,
+                gpu_particle_spawns: &gpu_spawns,
                 ..FrameDesc::new(camera, &settings)
             };
             renderer.render_to_rgba(&ctx, &frame, 64, 48).unwrap();

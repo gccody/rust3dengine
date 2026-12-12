@@ -231,7 +231,10 @@ native). `Generator::all_functions` compiles everything the translator
 accepts. A function the library has no code for runs in the interpreter
 (the JIT does not compile functions of a module that has a library). Any
 function the generator cannot translate is left out, and the rest of the
-module still gets code.
+module still gets code. Functions that wait (coroutine bodies, see
+[jit.md](jit.md#coroutines)) are always left out: they run in the
+interpreter, which can park their frames, while everything they call gets
+code.
 
 ### Matching code to modules
 

@@ -78,7 +78,7 @@ mod shapes;
 mod vehicle_model;
 mod vehicles;
 
-pub use character::{CharacterMove, MAX_CHARACTER_DT, MAX_CHARACTER_MOTION};
+pub use character::{CharacterDebug, CharacterMove, MAX_CHARACTER_DT, MAX_CHARACTER_MOTION};
 pub use character_motor::MAX_JUMP_HEIGHT;
 pub use character_touch::TOUCH_GRACE;
 pub use error::PhysicsError;
@@ -855,6 +855,9 @@ enum Command {
     TorqueImpulse(Vec3),
 }
 
+/// Most entries [`Physics::take_moved_fixed`] keeps between calls.
+const MAX_MOVED_FIXED: usize = 4096;
+
 /// Problems with authored data, reported once each.
 #[derive(Debug, Default)]
 struct Diagnostics {
@@ -911,6 +914,10 @@ pub struct Physics {
     joint_breaks: Vec<JointBreak>,
     broken_joints: Vec<EntityId>,
     diagnostics: Diagnostics,
+    /// Static (fixed) bodies the syncs since the last
+    /// [`Physics::take_moved_fixed`] teleported to a pose a script or the
+    /// editor wrote, in sync order (an entity may repeat).
+    moved_fixed: Vec<EntityId>,
     mesh_provider: Option<Box<dyn MeshProvider>>,
     shape_cache: ShapeCache,
     /// Bodies teleported or created since the last query refresh.
@@ -1010,6 +1017,7 @@ impl Physics {
             joint_breaks: Vec::new(),
             broken_joints: Vec::new(),
             diagnostics: Diagnostics::default(),
+            moved_fixed: Vec::new(),
             mesh_provider: None,
             shape_cache: ShapeCache::default(),
             dirty_bodies: Vec::new(),
@@ -1151,6 +1159,16 @@ impl Physics {
     /// reported once): invalid mesh colliders, joints without bodies, etc.
     pub fn drain_diagnostics(&mut self) -> Vec<String> {
         std::mem::take(&mut self.diagnostics.pending)
+    }
+
+    /// The Static (fixed) bodies teleported since the last call because a
+    /// script (or the editor) wrote their transform, in sync order (an
+    /// entity moved in several syncs appears once per sync). A fixed body is
+    /// meant to stay put: moved this way it has no velocity, so it carries
+    /// nothing standing on it — the runtime warns when one moves step after
+    /// step (a moving platform left Static). Bounded per call.
+    pub fn take_moved_fixed(&mut self) -> Vec<EntityId> {
+        std::mem::take(&mut self.moved_fixed)
     }
 
     fn remove_body(&mut self, id: EntityId) {
@@ -1635,6 +1653,7 @@ impl Physics {
                         &mut self.world.bodies,
                         &mut self.dirty_bodies,
                         &mut self.touched,
+                        &mut self.moved_fixed,
                         mass_dirty,
                         (id, state),
                         authored,
@@ -1705,6 +1724,7 @@ impl Physics {
         bodies: &mut rp::RigidBodySet,
         dirty_bodies: &mut Vec<rp::RigidBodyHandle>,
         touched: &mut Vec<EntityId>,
+        moved_fixed: &mut Vec<EntityId>,
         mass_dirty: &mut BTreeSet<EntityId>,
         (id, state): (EntityId, &mut BodyState),
         authored: RigidBody,
@@ -1730,6 +1750,15 @@ impl Physics {
                 body.set_next_kinematic_position(target);
             } else {
                 body.set_position(target, true);
+                // A trigger may jump around: it carries nothing, and overlaps
+                // follow it all the same.
+                let trigger = world.get::<Collider>(id).is_some_and(|c| c.is_sensor);
+                if authored.body_type == BodyType::Fixed
+                    && !trigger
+                    && moved_fixed.len() < MAX_MOVED_FIXED
+                {
+                    moved_fixed.push(id);
+                }
                 // A teleport is not motion: never interpolate across it.
                 state.previous = (translation, rotation);
                 state.current = state.previous;

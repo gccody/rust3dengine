@@ -1,0 +1,63 @@
+// Jump pad: throws the player up into the air when it steps on it, like a
+// trampoline or a launch pad in an obby. Make its collider a trigger
+// (Is trigger) that reaches a little above the pad, so a walking player is
+// inside it (Create > Gameplay > Jump Pad has one).
+// It works on a walking player (a Character Controller) and on anything
+// with a Dynamic body, like a rolling ball: setting `velocity` launches both.
+export var target_tag: str = "player"
+// How fast the player flies up (m/s). 10 is about 5 m high, 14 about 10 m.
+export var launch_speed: float = 14.0
+// How high to throw the player (m above the pad); when set (> 0) it is used
+// instead of Launch Speed. Select the pad to see the throw in the Scene view.
+export var target_height: float = 0.0
+// Extra speed along the pad's forward direction (the blue arrow of the move
+// tool, -Z): a pad that throws the player across a gap. 0: straight up.
+export var push_forward: float = 0.0
+// A sound to play on each jump ("" for none), e.g. one from Starter Content.
+export var sound: str = ""
+// Seconds before the same pad launches again (so one touch is one jump).
+export var cooldown: float = 0.3
+
+var wait = 0.0
+// Set once the console was told about a missing player tag.
+var hinted = false
+
+fn on_update(dt: float) {
+    wait = math.max(wait - dt, 0.0)
+}
+
+fn on_collision(other: entity) {
+    if not other.has_tag(target_tag) {
+        hint(other)
+        return
+    }
+    if wait > 0.0 {
+        return
+    }
+    wait = cooldown
+    // Up along the pad, plus the push: a tilted pad throws the player sideways.
+    other.velocity = self.up * speed_up() + self.forward * push_forward
+    if sound != "" {
+        audio.play(sound)
+    }
+}
+
+// The launch speed: enough to reach Target Height under the scene's gravity
+// when that is set, else Launch Speed.
+fn speed_up() -> float {
+    if target_height <= 0.0 {
+        return launch_speed
+    }
+    let g = math.max(-physics.gravity().y, 0.1)
+    return math.sqrt(2.0 * g * target_height)
+}
+
+// Says once why touching the pad does nothing when nothing in the game
+// carries `target_tag` (an untagged player, or a typo in Target Tag).
+fn hint(other: entity) {
+    if hinted or world.find_tagged(target_tag).valid() {
+        return
+    }
+    hinted = true
+    print(other.name + " touched a jump pad, but nothing is tagged \"" + target_tag + "\", so nothing happens: select the player and add the tag (+ add tag in the inspector), or change Target Tag.")
+}

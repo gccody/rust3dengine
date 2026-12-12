@@ -37,6 +37,27 @@ pub enum Tab {
     Script(String),
     /// The script debugger: call stack, variables, watches, breakpoints.
     Debug,
+    /// The built-in Starter Content library (models, materials, sounds, music).
+    Library,
+    /// The Profiler: frame timeline, call tree and hot spots.
+    Profiler,
+    /// Every signal connection of the open document and the prefabs.
+    Connections,
+    /// The Saves inspector: play-mode save slots, preferences and the
+    /// running game's working save.
+    Saves,
+    /// The Test Runner: the project's Spark tests and their results.
+    Tests,
+    /// An animation graph (`.animgraph.ron`) open in the graph editor.
+    AnimGraph(String),
+    /// A material graph (`.matgraph`) open in the node material editor.
+    MaterialGraph(String),
+    /// A sequence (`.sequence`) open in the timeline.
+    Sequence(String),
+    /// The Undo History: every step, click one to go back to it.
+    History,
+    /// The documentation viewer, docked (see `gui::doc_viewer`).
+    Docs,
 }
 
 impl Tab {
@@ -44,19 +65,22 @@ impl Tab {
     pub fn is_permanent(&self) -> bool {
         matches!(self, Tab::Scene)
     }
+
+    /// A tab showing a project file (a script or an animation graph): such tabs belong to
+    /// the project, so saved layouts leave them out and layout changes keep them open.
+    pub fn is_document(&self) -> bool {
+        matches!(
+            self,
+            Tab::Script(_) | Tab::AnimGraph(_) | Tab::MaterialGraph(_) | Tab::Sequence(_)
+        )
+    }
 }
 
-/// The default dock layout: hierarchy left, scene centre, inspector and
-/// world settings right, assets and console at the bottom.
+/// The default dock layout (hierarchy column left, scene centre with the
+/// assets and console below, inspector column right) proportioned for a
+/// 1600×900 window; see `gui::layouts::default_layout_for`.
 pub fn default_layout() -> DockState<Tab> {
-    let mut dock = DockState::new(vec![Tab::Scene]);
-    let tree = dock.main_surface_mut();
-    let root = egui_dock::NodeIndex::root();
-    let [center, right] = tree.split_right(root, 0.76, vec![Tab::Inspector, Tab::World]);
-    let _ = right;
-    let [center, _left] = tree.split_left(center, 0.2, vec![Tab::Hierarchy]);
-    let [_scene, _bottom] = tree.split_below(center, 0.7, vec![Tab::Assets, Tab::Console]);
-    dock
+    super::layouts::default_layout_for(super::layouts::REFERENCE_SCREEN)
 }
 
 /// Modal dialogs.
@@ -71,25 +95,78 @@ pub enum Dialog {
     SaveAs(String),
     /// Create a script (optionally attaching it to an entity).
     NewScript {
-        /// Script name (file name derived from it).
+        /// Script name (file name derived from it), possibly with
+        /// sub-folders (`lib/combat`).
         name: String,
+        /// Project folder it is created in (`scripts`, the browser's).
+        dir: String,
         /// Template index.
         template: usize,
         /// Attach to this entity after creating.
         attach_to: Option<EntityId>,
     },
+    /// Edit a breakpoint's condition, hit count or logpoint message.
+    Breakpoint(Box<super::debugger::BreakpointEdit>),
     /// Export a standalone build.
     Export(Box<super::export_dialog::ExportDialog>),
     /// Import files from outside the project (File → Import, dropped files).
     Import(Box<super::import_dialog::ImportDialog>),
     /// Edit a model's import settings.
     ImportSettings(Box<super::import_dialog::ImportSettingsDialog>),
+    /// Create a data asset of a script struct.
+    NewDataAsset {
+        /// Folder (project-relative, "" for the root).
+        dir: String,
+        /// File name (the extension is added).
+        name: String,
+        /// The structs it can follow: (script, struct), read when the
+        /// dialog first shows.
+        schemas: Option<Vec<(String, String)>>,
+        /// The chosen one (index into `schemas`).
+        pick: usize,
+    },
     /// Create a material asset.
     NewMaterial {
         /// Folder (project-relative, "" for the root).
         dir: String,
         /// Material name (the file name is derived from it).
         name: String,
+    },
+    /// Create a material graph.
+    NewMaterialGraph {
+        /// Folder (project-relative, "" for the root).
+        dir: String,
+        /// Graph name (the file name is derived from it).
+        name: String,
+    },
+    /// Create a material function (or a material layer).
+    NewMaterialFunction {
+        /// Folder (project-relative, "" for the root).
+        dir: String,
+        /// Function name (the file name is derived from it).
+        name: String,
+        /// Start as a material layer (an attributes output).
+        layer: bool,
+    },
+    /// Create a sequence (cinematic).
+    NewSequence {
+        /// Folder (project-relative, "" for the root).
+        dir: String,
+        /// Sequence name (the file name is derived from it).
+        name: String,
+    },
+    /// Render a sequence to frames or a video (File → Render Sequence…).
+    RenderSequence(Box<super::sequence_render::RenderDialog>),
+    /// Create an animation graph.
+    NewAnimGraph {
+        /// Folder (project-relative, "" for the root).
+        dir: String,
+        /// Graph name (the file name is derived from it).
+        name: String,
+        /// Model whose clips the graph starts with ("" for an empty graph).
+        model: String,
+        /// Assign the new graph to this entity's animator.
+        attach_to: Option<EntityId>,
     },
     /// Save an entity subtree as a prefab.
     CreatePrefab(EntityId, String),
@@ -109,6 +186,11 @@ pub enum Dialog {
         /// Where it is still referenced.
         usages: Vec<crate::core::AssetUsage>,
     },
+    /// Save the dock layout under a name (View › Layout).
+    SaveLayout {
+        /// Layout name.
+        name: String,
+    },
     /// Create a folder under a directory.
     NewFolder {
         /// Parent directory (project-relative, "" for the root).
@@ -122,6 +204,8 @@ pub enum Dialog {
     Shortcuts,
     /// The project's input actions and bindings.
     InputActions,
+    /// File → Project Settings: the settings being edited and the open tab.
+    ProjectSettings(Box<super::project_settings_ui::ProjectSettingsDraft>),
     /// About Ember.
     About,
     /// Starting play mode with script errors.
@@ -135,6 +219,14 @@ pub enum Dialog {
     Recover(Vec<crate::core::recovery::RecoverySession>),
     /// Relink instances of a prefab that went missing.
     RelinkPrefab(Box<super::data_safety::RelinkState>),
+    /// Confirm deleting many objects at once (more than
+    /// `commands::CONFIRM_DELETE_OVER` or every object of the scene).
+    DeleteObjects {
+        /// The selected roots to delete.
+        ids: Vec<EntityId>,
+        /// How many entities go with them (children included).
+        entities: usize,
+    },
     /// Duplicate the selection several times with an offset.
     DuplicateArray {
         /// Number of copies.
@@ -171,19 +263,18 @@ pub enum Action {
         /// Select this (a game-UI element under the pointer) when no 3D object is hit.
         fallback: Option<EntityId>,
     },
-    /// Right-click in the viewport: select what is under the cursor for
-    /// the context menu (keeping a multi-selection that contains it;
-    /// nothing under the cursor clears the selection).
+    /// Right-click in the viewport: find the object under the cursor for
+    /// the context menu's "Select …" entry (`ViewToolsState::menu_hit`).
+    /// The selection stays as it is.
     PickForMenu {
         /// Cursor position relative to the viewport.
         pos: Vec2,
     },
     /// Frame the selected entities.
     FrameSelection,
-    /// Drop the selected entities onto the surface below them.
-    DropToFloor,
-    /// Import a glTF model as an entity hierarchy at a position.
-    ImportModel(String, Option<Vec3>),
+    /// Import a glTF model as an entity hierarchy at a position (and the
+    /// normal of the surface it was dropped on, for Align to surface normal).
+    ImportModel(String, Option<(Vec3, Vec3)>),
     /// An asset was dropped on the viewport at a viewport-local position.
     DropAsset {
         /// Asset path.
@@ -212,12 +303,18 @@ pub struct ScriptDoc {
     /// The project's names and tags the diagnostics were checked against
     /// (`EditorCore::project_names_version`).
     pub names_version: u64,
+    /// [`crate::core::EditorCore::scripts_version`] at the last check.
+    pub scripts_version: u64,
     /// Disk modification time when loaded/saved (external-change detection).
     pub disk_mtime: Option<std::time::SystemTime>,
     /// The file changed on disk while this document had unsaved edits.
     pub conflict: bool,
     /// Requested cursor position (line, column; 1-based) for the next frame.
     pub goto: Option<(usize, usize)>,
+    /// The next [`Self::goto`] only reveals the line (scroll and caret)
+    /// and leaves keyboard focus where it is: set when the debugger shows
+    /// a paused line, which the user did not ask to type into.
+    pub goto_reveal_only: bool,
     /// Find & replace bar (None when hidden).
     pub find: Option<super::find::FindState>,
     /// Matches of the find query, recomputed only when it or the text
@@ -227,6 +324,10 @@ pub struct ScriptDoc {
     pub find_request: Option<super::find::FindRequest>,
     /// Move keyboard focus to the find field on the next frame.
     pub focus_find: bool,
+    /// Go to Line bar (Ctrl+G): the typed line, `None` when hidden.
+    pub goto_line: Option<String>,
+    /// Move keyboard focus to the Go to Line field on the next frame.
+    pub focus_goto_line: bool,
     /// Byte range to select (and scroll to) on the next frame.
     pub select: Option<(usize, usize)>,
     /// Open completion list: candidates and the highlighted index.
@@ -237,10 +338,10 @@ pub struct ScriptDoc {
     /// The user moved through the completion list with the arrow keys, so
     /// Enter accepts the highlighted item (otherwise Enter is a newline).
     pub completion_nav: bool,
-    /// Indentation the editor inserted after Enter and the user has not
-    /// touched yet: indentation they type there replaces it (see
-    /// [`super::code_input`]).
-    pub auto_indent: Option<super::code_input::AutoIndent>,
+    /// The editor's own edits it still remembers: indentation inserted
+    /// after Enter that the user has not touched yet, and closers it
+    /// inserted (see [`super::code_input`]).
+    pub typing: super::code_input::EditState,
     /// Breakpoints as shown for `last_checked` (the buffer, unsaved edits
     /// included). The saved breakpoints stay relative to the file on disk;
     /// these follow the buffer's edits and become the saved ones on save.
@@ -251,6 +352,27 @@ pub struct ScriptDoc {
     /// Lines of `last_checked` a breakpoint can stop at (`None` while it
     /// does not compile); breakpoints elsewhere are drawn as unverified.
     pub code_lines: Option<std::collections::BTreeSet<u32>>,
+    /// Cached hover and signature-help answers (see [`super::code_nav`]).
+    pub nav: super::code_nav::NavCache,
+    /// Signature help was asked for (Ctrl+Shift+Space) and shows even
+    /// before anything is typed in the call.
+    pub signature_forced: bool,
+    /// Byte offset and line of the last right-click in the text (what the
+    /// context menu acts on).
+    pub context_at: Option<(usize, usize)>,
+    /// What "Add to Watch" in that menu adds: the selected text, or the
+    /// expression under the pointer (`other.pos.x`).
+    pub context_watch: Option<String>,
+    /// The run of edits Ctrl+Z currently undoes as one step (see
+    /// `script_editor::undo_boundary`).
+    pub undo_group: Option<super::script_editor::UndoGroup>,
+    /// Extra cursors added with Ctrl+D (anchor, caret as char indices);
+    /// the text field's own cursor is the main one (see
+    /// [`super::line_edits`]).
+    pub extra_cursors: Vec<(usize, usize)>,
+    /// Typing with the current extra cursors has begun (its undo point is
+    /// set: everything typed with them is one Ctrl+Z).
+    pub multi_edit_started: bool,
 }
 
 impl ScriptDoc {
@@ -258,6 +380,18 @@ impl ScriptDoc {
     pub fn dirty(&self) -> bool {
         self.text != self.saved
     }
+}
+
+/// Where the Documentation panel splits the scene view's `width` (the
+/// scene's share): a reading column of about 38% (340 to 480 px), so a
+/// tutorial is read beside the scene without squashing it. Without a
+/// laid-out width yet, 60%.
+pub fn docs_split(width: f32) -> f32 {
+    if !width.is_finite() || width < 200.0 {
+        return 0.6;
+    }
+    let docs = (width * 0.38).clamp(340.0, 480.0).min(width * 0.5);
+    1.0 - docs / width
 }
 
 /// User preferences (persisted per user).
@@ -272,6 +406,10 @@ pub struct Prefs {
     pub look_sensitivity: f32,
     /// Invert vertical mouse-look.
     pub invert_y: bool,
+    /// Gizmo and keyboard transforms snap to the increments below (on by
+    /// default, like Unreal's grid snapping, so blocked-out pieces line up;
+    /// holding Ctrl while dragging inverts it).
+    pub snap: bool,
     /// Translation snap increment (units).
     pub snap_translate: f32,
     /// Rotation snap increment (degrees).
@@ -281,26 +419,57 @@ pub struct Prefs {
     /// Dragging the move gizmo's centre handle places the selection on the
     /// surface under the cursor.
     pub surface_snap: bool,
-    /// Surface snapping also turns the selection's up axis to the surface
-    /// normal.
+    /// Surface snapping, and assets dropped into the scene view, turn the
+    /// object's up axis to the surface normal (Unreal's "rotate to surface
+    /// normal"; off: they keep their own rotation and rest on the surface).
     pub surface_align: bool,
-    /// Clear the console when entering play mode.
-    pub clear_console_on_play: bool,
+    /// Moved objects snap to their neighbours: faces meet, edges and
+    /// corners line up when they come within a few pixels (see
+    /// `level_tools::drag_override`). On by default, like the level-design
+    /// snapping of Unreal and Hammer.
+    pub snap_to_objects: bool,
+    /// Clear the console when entering play mode (on by default, like
+    /// Unity's Clear on Play). The older `clear_console_on_play` key held
+    /// the old default (off) for everyone, so it is deliberately not read.
+    pub console_clear_on_play: bool,
+    /// Pause the game while the editor window is in the background and
+    /// resume it on return. Off by default, like Unity: a game keeps
+    /// running while you read docs or a chat next to it.
+    pub pause_on_focus_loss: bool,
+    /// The script editor wraps long lines at its edge instead of scrolling
+    /// sideways (VS Code's word wrap, Alt+Z). Off by default.
+    pub code_soft_wrap: bool,
+    /// The script editor draws JetBrains Mono's ligatures (`->` as an
+    /// arrow) in code, never in strings or comments. Off by default, like
+    /// VS Code and the JetBrains IDEs: what you see is what you typed.
+    pub code_ligatures: bool,
+    /// A game started with Play From Here starts on that spot again when
+    /// it restarts its scene (R in the templates), as Unreal's PIE from
+    /// here does; off, a restart starts where the scene puts the player.
+    pub play_from_restarts_on_spot: bool,
     /// Orbiting turns around the selection (when it is in view) instead
     /// of the point the camera looks at.
     pub orbit_selection: bool,
     /// A click in the scene view selects the object under the cursor
-    /// itself (Godot) instead of its group first (Unity; click again to
-    /// drill down).
+    /// itself (Godot) instead of the model, prefab instance or group it is
+    /// part of first (Unity; click again to drill down: see
+    /// `crate::core::viewport::pick_target`).
     pub direct_pick: bool,
+    /// Hierarchy rows at their compact height (more objects in view).
+    pub hierarchy_compact: bool,
     /// What a middle-button drag does in the scene view.
     pub middle_drag: super::view_tools::MiddleDrag,
+    /// The modifier for orbiting with a left drag (zooming with a right
+    /// drag) in the scene view.
+    pub orbit_modifier: super::view_tools::OrbitModifier,
     /// Recently opened projects (most recent first).
     pub recent_projects: Vec<PathBuf>,
     /// The export target chosen last (`linux`, `windows` or `macos`).
     pub export_target: Option<String>,
     /// Player executables chosen in the export dialog, by target name.
     pub export_players: BTreeMap<String, PathBuf>,
+    /// The itch.io project (`user/game`) uploads went to, by project folder.
+    pub itch_projects: BTreeMap<String, String>,
     /// Keyboard shortcuts: preset and the user's remapped commands.
     pub keymap: super::keymap::KeymapPrefs,
     /// Opening scripts in an external code editor.
@@ -309,14 +478,46 @@ pub struct Prefs {
     /// saving would destroy it, so nothing is saved this session.
     #[serde(skip)]
     pub save_blocked: bool,
-    /// Light intensities are typed in lux / candela instead of Ember units.
-    pub physical_light_units: bool,
-    /// Placed pieces rise away from the camera instead of arriving
-    /// world-aligned (see `place_palette::placement_yaw`).
-    pub place_facing_camera: bool,
+    /// Light intensities are typed in Ember units (what scenes store) instead of
+    /// lux for a sun and lumens for lamps and panels. Off by default; the
+    /// older `physical_light_units` key (Ember units first) is not read, so
+    /// everyone starts in physical units.
+    pub ember_light_units: bool,
+    /// The Inspector and Scene Settings show the beginner's Simple view:
+    /// advanced settings left at their defaults are hidden and some rows
+    /// have plainer names (see [`super::simple_mode`]).
+    pub inspector_simple: bool,
+    /// Placed pieces arrive world-aligned (stairs and ramps rise along +Z)
+    /// instead of rising away from the camera (their low end towards the
+    /// viewer, turned in quarter turns; see `place_palette::placement_yaw`).
+    /// Off by default: facing away is how one walks up a ramp just placed
+    /// in front of the camera. (This replaces the older
+    /// `place_facing_camera`, whose saved `false` was the old default rather
+    /// than a choice, so it is deliberately not read back.)
+    pub place_world_aligned: bool,
+    /// The placement strip names its pieces under their icons when the
+    /// scene view is wide enough (off: icons only).
+    pub place_labels: bool,
+    /// The documentation viewer is a dock panel beside the scene view
+    /// (off: a floating window over it).
+    pub docs_docked: bool,
     /// Size of the gizmo and blockout handles on screen and of their hit
     /// areas (1 = default; bigger for touchpads and high-DPI laptops).
     pub handle_scale: f32,
+    /// Dock layouts the user saved by name (View › Layout › Save Layout
+    /// As…), as RON text (dock layouts hold infinite floats JSON cannot).
+    pub layouts: BTreeMap<String, String>,
+    /// Inspector cards the user collapsed, by component kind (`rigid_body`):
+    /// a kind folded once stays folded on every object.
+    pub collapsed_components: std::collections::BTreeSet<String>,
+    /// The transform inspector's scale link: typing or dragging one scale
+    /// axis scales all three in proportion.
+    pub scale_linked: bool,
+    /// The folder File › Import browsed last: the next import starts there
+    /// (the project folder before the first one).
+    pub last_import_dir: Option<PathBuf>,
+    /// The interactive tutorial: where it was left, or turned off for good.
+    pub tour: super::tour::TourPrefs,
 }
 
 impl Default for Prefs {
@@ -326,24 +527,41 @@ impl Default for Prefs {
             camera_speed: 1.0,
             look_sensitivity: 1.0,
             invert_y: false,
+            snap: true,
             snap_translate: 0.5,
             snap_rotate: 15.0,
             snap_scale: 0.1,
             surface_snap: false,
+            snap_to_objects: true,
             surface_align: false,
-            clear_console_on_play: false,
+            console_clear_on_play: true,
+            pause_on_focus_loss: false,
+            code_soft_wrap: false,
+            code_ligatures: false,
+            play_from_restarts_on_spot: true,
             orbit_selection: true,
             direct_pick: false,
+            hierarchy_compact: false,
             middle_drag: super::view_tools::MiddleDrag::Pan,
+            orbit_modifier: super::view_tools::OrbitModifier::Auto,
             recent_projects: Vec::new(),
             export_target: None,
             export_players: BTreeMap::new(),
+            itch_projects: BTreeMap::new(),
             keymap: Default::default(),
             external_editor: Default::default(),
             save_blocked: false,
-            physical_light_units: false,
-            place_facing_camera: false,
+            ember_light_units: false,
+            inspector_simple: false,
+            place_world_aligned: false,
+            place_labels: true,
+            docs_docked: true,
             handle_scale: 1.0,
+            layouts: BTreeMap::new(),
+            collapsed_components: Default::default(),
+            scale_linked: false,
+            last_import_dir: None,
+            tour: Default::default(),
         }
     }
 }
@@ -368,8 +586,30 @@ impl Prefs {
         }
         self.export_players
             .retain(|name, path| known(name) && !path.as_os_str().is_empty());
+        self.itch_projects
+            .retain(|_, p| crate::core::itch::check_project(p).is_ok());
+        while self.itch_projects.len() > 64 {
+            self.itch_projects.pop_first();
+        }
         self.keymap.sanitize();
         self.external_editor.sanitize();
+        super::layouts::sanitize_saved(&mut self.layouts);
+        // Component kind names: short identifiers, a bounded set.
+        self.collapsed_components.retain(|k| {
+            !k.is_empty()
+                && k.len() <= 64
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        while self.collapsed_components.len() > 256 {
+            self.collapsed_components.pop_last();
+        }
+        if self
+            .last_import_dir
+            .as_ref()
+            .is_some_and(|d| d.as_os_str().is_empty() || d.is_relative())
+        {
+            self.last_import_dir = None;
+        }
     }
 
     /// Records a project as most recently used.
@@ -396,6 +636,13 @@ pub struct ProjectSession {
     pub view: ViewOptions,
     /// Expanded asset folders.
     pub asset_dir: String,
+    /// The documentation page open when the editor closed (it opens again
+    /// with the Documentation panel, see `doc_viewer::restore`).
+    pub docs_page: Option<String>,
+    /// The scene view's quad layout and its panes' cameras.
+    pub panes: Option<crate::core::view_panes::PaneSession>,
+    /// The game view's size while playing.
+    pub game_resolution: crate::core::game_resolution::GameResolution,
 }
 
 /// Viewport display options.
@@ -418,11 +665,16 @@ pub struct ViewOptions {
     /// Render mode of the edit view: an index into
     /// `ember_runtime::renderer::DebugView::ALL` (0 = lit).
     pub debug_view: u8,
-    /// Draw the scene's game UI in the edit view (and pick UI elements by clicking them).
-    pub game_ui: bool,
+    /// Always draw the scene's game UI in the edit view (and pick UI elements by
+    /// clicking them). Off (the default), it shows only while a UI canvas or element is
+    /// selected, so menus never cover the level being built (see `ui_preview`).
+    pub game_ui_always: bool,
     /// Fade that preview while a 3D object (not a UI element) is selected, so the level
     /// shows through a full-screen menu.
     pub fade_game_ui: bool,
+    /// Empty game-UI texts show a small faint `‹Name›` placeholder in the
+    /// scene view, so texts a script fills stay visible and pickable.
+    pub text_placeholders: bool,
     /// Always draw the navmesh (it is also shown while a navigation component is
     /// selected).
     pub navmesh: bool,
@@ -433,6 +685,17 @@ pub struct ViewOptions {
     pub follow_player: bool,
     /// The axis widget in the view's corner.
     pub orientation: bool,
+    /// Draw every irradiance volume's probes (coloured by their baked light) and every
+    /// reflection probe's capture point and box (see `gui::probe_view`).
+    pub probes: bool,
+    /// While playing, draw every character's collision shape, coloured by
+    /// its ground state, with the ground contact and the wall it touches
+    /// (see `core::character_debug`).
+    pub character_collision: bool,
+    /// While playing, draw every collider of the game: solid green,
+    /// triggers blue, kill zones and hazards red (see
+    /// `core::collision_view`).
+    pub play_collision: bool,
 }
 
 impl Default for ViewOptions {
@@ -445,12 +708,16 @@ impl Default for ViewOptions {
             stats: false,
             draw_timing: false,
             debug_view: 0,
-            game_ui: true,
+            game_ui_always: false,
             fade_game_ui: true,
+            text_placeholders: true,
             navmesh: false,
             dimensions: true,
             follow_player: false,
             orientation: true,
+            probes: false,
+            character_collision: false,
+            play_collision: false,
         }
     }
 }
@@ -501,18 +768,47 @@ pub struct UiState {
     pub gizmo_mode: GizmoMode,
     /// Gizmo orientation.
     pub gizmo_space: GizmoSpace,
-    /// Always snap gizmo edits.
-    pub snap: bool,
     /// Viewport overlays.
     pub view: ViewOptions,
+    /// The light probe overlay's cached data and geometry.
+    pub probe_view: super::probe_view::ProbeView,
     /// Open script documents by path.
     pub scripts: BTreeMap<String, ScriptDoc>,
+    /// Open animation graphs by path (see `gui::anim_graph_ui`).
+    pub anim_graphs: BTreeMap<String, super::anim_graph_ui::GraphDoc>,
+    /// Open material graphs by path (see `gui::material_graph_ui`).
+    pub material_graphs: BTreeMap<String, super::material_graph_ui::GraphDoc>,
+    /// Open sequences by path (see `gui::sequence_ui`).
+    pub sequences: BTreeMap<String, super::sequence_ui::SequenceDoc>,
+    /// The timeline shown last: the inspector's key buttons key into it.
+    pub active_sequence: Option<String>,
+    /// A timeline was drawn this frame (else the sequence preview ends).
+    pub sequence_shown: bool,
+    /// The view through the previewed sequence's camera cuts, when its timeline locks the
+    /// viewport to them.
+    pub sequence_camera: Option<ember_runtime::renderer::CameraDesc>,
+    /// A sequence render running in the background (File → Render Sequence…).
+    pub sequence_render: Option<super::sequence_render::RenderTask>,
     /// Status message: (text, is_error, when).
     pub status: Option<(String, bool, Instant)>,
+    /// Floating dock windows whose Dock button was clicked (see
+    /// `gui::float_windows`).
+    pub dock_window_requests: Vec<egui_dock::SurfaceIndex>,
+    /// A lighting bake was running last frame (its end replaces the "Baking…"
+    /// status with the outcome).
+    pub lighting_bake_running: bool,
+    /// A lightmap bake was running last frame (its end shows the outcome).
+    pub lightmap_bake_running: bool,
     /// Toasts.
     pub toasts: Vec<Toast>,
+    /// The game's runtime error count when the error banner was closed
+    /// (see `gui::error_banner`); 0 outside play mode.
+    pub error_banner_dismissed: u64,
     /// Open dialog.
     pub dialog: Option<Dialog>,
+    /// A dialog that replaces the one closing this frame (the export result page
+    /// handing over to Project Settings).
+    pub pending_dialog: Option<Dialog>,
     /// Viewport rectangle in points.
     pub viewport_rect: Rect,
     /// Viewport size in physical pixels.
@@ -522,6 +818,28 @@ pub struct UiState {
     pub game_scale: f32,
     /// Keyboard/mouse go to the running game.
     pub game_input: bool,
+    /// The game is paused because the editor window went to the
+    /// background (see [`super::commands::window_focus_changed`]); it
+    /// resumes when the window comes back.
+    pub focus_paused: bool,
+    /// When (egui seconds) a text field last had the keyboard: Backspace
+    /// right after leaving one (a search box) is meant for the text, never
+    /// to delete objects (see `commands::backspace_meant_for_text`).
+    pub text_focus_at: Option<f64>,
+    /// When (egui seconds) the "Click to control the game" hint last appeared: it shows
+    /// for [`super::viewport::CONTROL_HINT_SECONDS`] after play starts or the game lets go
+    /// of the input, then fades, so it is not baked into every capture of the game (the
+    /// status bar keeps saying it). `None` while the hint does not apply.
+    pub control_hint_since: Option<f64>,
+    /// The click that gave the game the input (a click into the view, or
+    /// the Play button's) is still in flight: its release is not the
+    /// game's either (the focus click never fires a weapon) and it does
+    /// not take the input back as a click elsewhere. A click on one of the
+    /// game's own buttons is passed on instead (see `viewport`).
+    pub capture_click: bool,
+    /// The handover click that pressed a game button: a quit it causes is
+    /// held back (see `handover_click`).
+    pub handover_click: super::handover_click::HandoverClick,
     /// Keeps keys held for the game out of the editor after it loses them.
     pub input_guard: super::input_guard::InputGuard,
     /// Active gizmo drag: (drag, entity) for each moved root.
@@ -541,10 +859,23 @@ pub struct UiState {
     pub console: ConsoleState,
     /// Asset browser state.
     pub assets: AssetBrowserState,
+    /// The LUT pickers' candidates among the project files.
+    pub lut_files: super::lut_files::LutFiles,
     /// Hierarchy state.
     pub hierarchy: HierarchyState,
     /// Viewport texture to display.
     pub viewport_texture: Option<egui::TextureId>,
+    /// The scene renderer is still starting (on a worker thread at launch): the scene
+    /// view says so instead of showing an empty image.
+    pub renderer_starting: bool,
+    /// The quad layout's panes as laid out this frame (see `gui::quad_view`).
+    pub quad: super::quad_view::QuadPanes,
+    /// The animation graph panel's preview picture (see `gui::anim_preview_ui`).
+    pub anim_preview: super::anim_preview_ui::PreviewFrame,
+    /// The Retarget Animations window (see `gui::retarget_ui`).
+    pub retarget: Option<super::retarget_ui::RetargetWindow>,
+    /// The Retarget Animations window's preview picture.
+    pub retarget_preview: super::anim_preview_ui::PreviewFrame,
     /// Box selection in progress.
     pub marquee: Option<Marquee>,
     /// Preferences.
@@ -560,6 +891,16 @@ pub struct UiState {
     pub external_watch: super::external_editor::ExternalWatch,
     /// Code editors found installed (`None` until Preferences looks).
     pub detected_editors: Option<Vec<super::external_editor::DetectedEditor>>,
+    /// The Spark extension install started from Preferences.
+    pub extension_install: super::external_editor::ExtensionInstall,
+    /// The Profiler window's selection and options.
+    pub profiler: super::profiler_panel::ProfilerUi,
+    /// The Connections panel's list and filter.
+    pub connections: super::connections_panel::ConnectionsUi,
+    /// The Saves panel's selection and cached slot list.
+    pub saves: super::saves_panel::SavesUi,
+    /// The Test Runner's test list and results.
+    pub tests: super::test_panel::TestsUi,
     /// Pictures of the documentation window.
     pub doc_images: super::doc_images::DocImages,
     /// Who asked to read the system clipboard this frame (the app reads it
@@ -584,6 +925,10 @@ pub struct UiState {
     pub model_loads: Vec<ember_runtime::render::ModelLoad>,
     /// Asset path being dragged (from the asset browser).
     pub dragging_asset: Option<String>,
+    /// The Starter Content panel.
+    pub library: super::library::LibraryState,
+    /// The interactive tutorial (Help → Interactive Tutorial).
+    pub tour: super::tour::TourState,
     /// Last known pointer position over the viewport (drop target).
     pub viewport_hover: Option<Pos2>,
     /// Entity whose name is being edited inline in the hierarchy.
@@ -605,12 +950,38 @@ pub struct UiState {
     pub tab_close_requests: Vec<Tab>,
     /// The full layout while the scene view is maximized.
     pub maximized: Option<DockState<Tab>>,
+    /// Where each panel last sat in the dock, so closing one and showing
+    /// it again from the View menu puts it back there (see
+    /// `gui::layouts::remember_homes`).
+    pub panel_homes: Vec<(Tab, super::layouts::PanelHome)>,
+    /// The custom size typed in the game view size menu.
+    pub custom_game_size: (u32, u32),
     /// A dock tab title was double-clicked: maximize that panel (or restore)
     /// once the dock is drawn.
     pub maximize_request: Option<Tab>,
     /// No layout was saved for this project: the first frame chooses one
     /// for the screen size (see `gui::layouts::auto_choose`).
     pub layout_auto: bool,
+    /// Progress of the automatic layout (see `gui::layouts::auto_choose`).
+    pub layout_auto_state: super::layouts::AutoLayout,
+    /// This frame's dock tab buttons (see `gui::layouts::reveal_active_tabs`).
+    pub dock_tab_rects: Vec<(Tab, Rect)>,
+    /// The tabs that were active in their tab bars last frame.
+    pub dock_active: Vec<Tab>,
+    /// The dock tab the user clicked this frame: its panel opens if it was
+    /// collapsed.
+    pub expand_request: Option<Tab>,
+    /// Panels collapsed to their tab bar (see [`super::dock_fit`]).
+    pub collapsed_panels: Vec<super::dock_fit::Collapsed>,
+    /// Tabs drawn as an icon only this frame (their tab bar is too narrow).
+    pub compact_tabs: Vec<Tab>,
+    /// Characters of its name each compact document tab keeps (see
+    /// [`super::dock_fit::document_name_chars`]).
+    pub compact_name_chars: Vec<(Tab, usize)>,
+    /// Each tab's button width with its full title (measured when drawn so).
+    pub tab_full_widths: Vec<(Tab, f32)>,
+    /// Close buttons, names and hover of the dock's tab bars.
+    pub tab_bars: super::dock_fit::TabBars,
     /// Script debugger panel state.
     pub debug: super::debugger::DebugUi,
     /// Game UI handles in the scene view.
@@ -626,6 +997,12 @@ pub struct UiState {
     /// Scene-view navigation and level-design aids (ruler, palette,
     /// orbit pivot, blockout handles).
     pub view_tools: super::view_tools::ViewToolsState,
+    /// Path point and patrol waypoint dragging (see `gui::spline_edit`).
+    pub spline: super::spline_edit::SplineEditState,
+    /// Mesh edit mode (see `gui::mesh_edit_ui`).
+    pub mesh: super::mesh_edit_ui::MeshEditUi,
+    /// The draw-to-create tool (see `gui::draw_tool`).
+    pub draw: super::draw_tool::DrawTool,
     /// Which panel owns the keyboard.
     pub focus: super::focus::FocusState,
     /// The effective keymap of the preferences.
@@ -636,6 +1013,8 @@ pub struct UiState {
     pub input_actions: super::input_actions_ui::InputActionsEdit,
     /// The documentation viewer window, when open.
     pub doc_viewer: Option<super::doc_viewer::DocViewer>,
+    /// The Rename Symbol window, when open.
+    pub rename: Option<super::code_nav::RenameDialog>,
     /// The exported game being zipped (or the last zip made); outlives the
     /// Export dialog (see `export_dialog`).
     pub export_zip: Option<super::export_dialog::ZipJob>,
@@ -648,6 +1027,11 @@ pub struct UiState {
     pub material_asset: Option<super::material_ui::MaterialAssetEdit>,
     /// The image, HDRI or LUT the inspector shows instead of the entity selection.
     pub texture_asset: Option<super::texture_ui::TextureAssetView>,
+    /// The data asset the inspector shows instead of the entity selection.
+    pub data_asset: Option<super::data_asset_ui::DataAssetEdit>,
+    /// Editor plugins' inspector widgets: what the user did with them this
+    /// frame (delivered to the plugins next frame) and fields being edited.
+    pub plugins: super::plugins_ui::PluginUi,
 }
 
 /// Console filters.
@@ -659,6 +1043,10 @@ pub struct ConsoleState {
     pub warn: bool,
     /// Show errors.
     pub error: bool,
+    /// Show the `[audio] Playing …` line of every sound the game starts
+    /// (off by default: a busy game buries everything else in them; the
+    /// toggle shows how many there are).
+    pub sounds: bool,
     /// Text filter.
     pub filter: String,
     /// Collapse identical messages (also from different entities) into
@@ -684,6 +1072,7 @@ impl Default for ConsoleState {
             info: true,
             warn: true,
             error: true,
+            sounds: false,
             filter: String::new(),
             collapse: true,
             expanded: Default::default(),
@@ -725,10 +1114,29 @@ pub struct HierarchyState {
     pub anchor: Option<EntityId>,
     /// Scroll the primary selection into view on the next frame.
     pub reveal: bool,
-    /// Collapsed entities (everything else is expanded).
+    /// Scroll this row into view on the next frame instead of the
+    /// selection (a folder made active without selecting it).
+    pub reveal_target: Option<EntityId>,
+    /// Frames the current reveal has scrolled so far: it scrolls again
+    /// until the row is fully in view (a row just added lies past the end
+    /// the list had last frame), a few times at most.
+    pub reveal_tries: u8,
+    /// Entities the user collapsed.
     pub collapsed: std::collections::HashSet<EntityId>,
+    /// Entities the user expanded that start collapsed (imported models,
+    /// prefab instances: see `hierarchy::starts_collapsed`); everything
+    /// else not in `collapsed` is expanded.
+    pub expanded: std::collections::HashSet<EntityId>,
     /// Entities being dragged.
     pub dragging: Option<Vec<EntityId>>,
+    /// The rename (`UiState::renaming`) is typed in a small window over
+    /// the scene view instead of the hierarchy row (the hierarchy is
+    /// closed, or the scene view maximized).
+    pub rename_popup: bool,
+    /// The renamed entity's row was drawn this frame.
+    pub rename_drawn: bool,
+    /// Frames in a row the renamed entity's row was not drawn.
+    pub rename_missed: u8,
 }
 
 /// Command palette state.
@@ -744,18 +1152,35 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             dock: default_layout(),
+            text_focus_at: None,
             gizmo_mode: GizmoMode::Translate,
             gizmo_space: GizmoSpace::World,
-            snap: false,
             view: ViewOptions::default(),
+            probe_view: super::probe_view::ProbeView::default(),
             scripts: BTreeMap::new(),
+            anim_graphs: BTreeMap::new(),
+            material_graphs: BTreeMap::new(),
+            sequences: BTreeMap::new(),
+            active_sequence: None,
+            sequence_shown: false,
+            sequence_camera: None,
+            sequence_render: None,
             status: None,
+            lighting_bake_running: false,
+            lightmap_bake_running: false,
+            dock_window_requests: Vec::new(),
             toasts: Vec::new(),
+            error_banner_dismissed: 0,
             dialog: None,
+            pending_dialog: None,
             viewport_rect: Rect::from_min_size(Pos2::ZERO, EVec2::new(640.0, 480.0)),
             viewport_pixels: (640, 480),
             game_scale: 1.0,
             game_input: false,
+            focus_paused: false,
+            control_hint_since: None,
+            capture_click: false,
+            handover_click: Default::default(),
             input_guard: Default::default(),
             drag: None,
             hovered_axis: None,
@@ -764,12 +1189,18 @@ impl Default for UiState {
             inspector: InspectorState::default(),
             actions: Vec::new(),
             console: ConsoleState::default(),
+            lut_files: super::lut_files::LutFiles::default(),
             assets: AssetBrowserState {
                 tile: 76.0,
                 ..Default::default()
             },
             hierarchy: HierarchyState::default(),
             viewport_texture: None,
+            renderer_starting: false,
+            quad: Default::default(),
+            anim_preview: Default::default(),
+            retarget: None,
+            retarget_preview: Default::default(),
             marquee: None,
             prefs: Prefs::default(),
             prefs_dirty: false,
@@ -777,6 +1208,11 @@ impl Default for UiState {
             prefs_file: Default::default(),
             external_watch: Default::default(),
             detected_editors: None,
+            extension_install: Default::default(),
+            profiler: Default::default(),
+            connections: Default::default(),
+            saves: Default::default(),
+            tests: Default::default(),
             doc_images: Default::default(),
             clipboard_wanted: None,
             clipboard_text: None,
@@ -786,6 +1222,8 @@ impl Default for UiState {
             render_stats: None,
             model_loads: Vec::new(),
             dragging_asset: None,
+            library: Default::default(),
+            tour: Default::default(),
             viewport_hover: None,
             renaming: None,
             clipboard: None,
@@ -796,7 +1234,18 @@ impl Default for UiState {
             tab_requests: Vec::new(),
             tab_close_requests: Vec::new(),
             maximized: None,
+            panel_homes: Vec::new(),
+            custom_game_size: (1920, 1080),
             layout_auto: false,
+            layout_auto_state: Default::default(),
+            dock_tab_rects: Vec::new(),
+            dock_active: Vec::new(),
+            expand_request: None,
+            collapsed_panels: Vec::new(),
+            compact_tabs: Vec::new(),
+            compact_name_chars: Vec::new(),
+            tab_full_widths: Vec::new(),
+            tab_bars: Default::default(),
             maximize_request: None,
             debug: Default::default(),
             ui_tools: Default::default(),
@@ -805,16 +1254,22 @@ impl Default for UiState {
             search: Default::default(),
             safety: Default::default(),
             view_tools: Default::default(),
+            spline: Default::default(),
+            mesh: Default::default(),
+            draw: Default::default(),
             focus: Default::default(),
             keymap: Default::default(),
             keymap_edit: Default::default(),
             input_actions: Default::default(),
             doc_viewer: None,
+            rename: None,
             export_zip: None,
             previews: Default::default(),
             native_dialogs: Default::default(),
             material_asset: None,
             texture_asset: None,
+            data_asset: None,
+            plugins: Default::default(),
         }
     }
 }
@@ -825,6 +1280,9 @@ impl UiState {
     /// already selected and the selection did not change.
     pub fn entity_clicked(&mut self) {
         if let Some(view) = &mut self.texture_asset {
+            view.dismiss();
+        }
+        if let Some(view) = &mut self.data_asset {
             view.dismiss();
         }
     }
@@ -919,6 +1377,15 @@ impl UiState {
             if let Tab::Script(p) = &t {
                 self.scripts.remove(p);
             }
+            if let Tab::AnimGraph(p) = &t {
+                self.anim_graphs.remove(p);
+            }
+            if let Tab::MaterialGraph(p) = &t {
+                self.material_graphs.remove(p);
+            }
+            if let Tab::Sequence(p) = &t {
+                self.sequences.remove(p);
+            }
             self.tab_requests.retain(|r| *r != t);
             let path = self
                 .dock
@@ -934,6 +1401,12 @@ impl UiState {
         }
         // A closed panel no longer owns the keyboard.
         super::focus::validate_scope(self);
+    }
+
+    /// [`Self::focus_tab_now`] for tests in other modules.
+    #[cfg(test)]
+    pub(crate) fn focus_tab_now_for_tests(&mut self, tab: Tab) {
+        self.focus_tab_now(tab);
     }
 
     fn focus_tab_now(&mut self, tab: Tab) {
@@ -959,16 +1432,43 @@ impl UiState {
             self.focus_tab_now(tab);
             return;
         }
+        // A panel closed earlier goes back where it was.
+        if self.maximized.is_none()
+            && super::layouts::restore_home(&mut self.dock, &self.panel_homes, &tab)
+        {
+            self.focus_tab_now(tab);
+            return;
+        }
         let near = match &tab {
-            Tab::Script(_) | Tab::Scene => Some(Tab::Scene),
-            Tab::Inspector | Tab::World | Tab::Debug => Some(Tab::Inspector),
-            Tab::Assets | Tab::Console | Tab::Search => Some(Tab::Console),
-            Tab::Hierarchy => None,
+            Tab::Script(_) | Tab::AnimGraph(_) | Tab::MaterialGraph(_) | Tab::Scene => {
+                Some(Tab::Scene)
+            }
+            Tab::Inspector | Tab::World | Tab::Debug | Tab::History => Some(Tab::Inspector),
+            Tab::Assets
+            | Tab::Console
+            | Tab::Search
+            | Tab::Library
+            | Tab::Profiler
+            | Tab::Sequence(_)
+            | Tab::Connections
+            | Tab::Saves
+            | Tab::Tests => Some(Tab::Console),
+            // Beside the scene view, so a tutorial is read while it is done.
+            Tab::Hierarchy | Tab::Docs => None,
         };
         let target = near.and_then(|n| {
             self.dock
                 .iter_all_tabs()
-                .find(|(_, t)| **t == n || matches!((&n, t), (Tab::Scene, Tab::Script(_))))
+                .find(|(_, t)| {
+                    **t == n
+                        || matches!(
+                            (&n, t),
+                            (
+                                Tab::Scene,
+                                Tab::Script(_) | Tab::AnimGraph(_) | Tab::MaterialGraph(_)
+                            )
+                        )
+                })
                 .map(|(p, _)| p.node_path())
         });
         match target {
@@ -985,7 +1485,12 @@ impl UiState {
                 let scene = self
                     .dock
                     .iter_all_tabs()
-                    .find(|(_, t)| matches!(t, Tab::Scene | Tab::Script(_)))
+                    .find(|(_, t)| {
+                        matches!(
+                            t,
+                            Tab::Scene | Tab::Script(_) | Tab::AnimGraph(_) | Tab::MaterialGraph(_)
+                        )
+                    })
                     .map(|(p, _)| p.node_path())
                     .filter(|p| p.surface == egui_dock::SurfaceIndex::main());
                 match scene {
@@ -996,6 +1501,10 @@ impl UiState {
                             Tab::Hierarchy => tree.split_left(np.node, 0.2, tabs),
                             Tab::Inspector | Tab::World | Tab::Debug => {
                                 tree.split_right(np.node, 0.75, tabs)
+                            }
+                            Tab::Docs => {
+                                let width = tree[np.node].rect().map_or(f32::NAN, |r| r.width());
+                                tree.split_right(np.node, docs_split(width), tabs)
                             }
                             _ => tree.split_below(np.node, 0.7, tabs),
                         };
@@ -1027,15 +1536,15 @@ impl UiState {
         super::focus::validate_scope(self);
     }
 
-    /// Resets the dock layout (keeping open script tabs).
+    /// Resets the dock layout (keeping open script and graph tabs).
     pub fn reset_layout(&mut self) {
         let scripts: Vec<Tab> = self
             .dock
             .iter_all_tabs()
-            .filter(|(_, t)| matches!(t, Tab::Script(_)))
+            .filter(|(_, t)| t.is_document())
             .map(|(_, t)| t.clone())
             .collect();
-        self.dock = default_layout();
+        self.dock = super::layouts::default_layout_for(self.screen);
         for s in scripts {
             self.open_tab_now(s);
         }
@@ -1046,11 +1555,29 @@ impl UiState {
     pub fn has_tab(&self, tab: &Tab) -> bool {
         self.dock.iter_all_tabs().any(|(_, t)| t == tab)
     }
+
+    /// Is `tab` asked to open (or come forward) on the next frame?
+    pub fn tab_requested(&self, tab: &Tab) -> bool {
+        self.tab_requests.contains(tab)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_docs_column_is_a_reading_width() {
+        // A wide scene view: 38%, at most 480 px.
+        let f = docs_split(1600.0);
+        assert!(((1.0 - f) * 1600.0 - 480.0).abs() < 0.5);
+        let f = docs_split(1000.0);
+        assert!(((1.0 - f) * 1000.0 - 380.0).abs() < 0.5);
+        // Narrow: 340 px, but never more than half.
+        let f = docs_split(600.0);
+        assert!((f - 0.5).abs() < 1e-6 || (1.0 - f) * 600.0 <= 340.5);
+        assert_eq!(docs_split(f32::NAN), 0.6);
+    }
 
     #[test]
     fn frame_parts_start_exact_then_smooth() {
@@ -1073,6 +1600,7 @@ mod tests {
             Tab::Inspector,
             Tab::World,
             Tab::Assets,
+            Tab::Library,
             Tab::Console,
         ] {
             assert!(ui.has_tab(&t), "{t:?} in the default layout");
@@ -1197,6 +1725,18 @@ mod tests {
     }
 
     #[test]
+    fn pieces_face_away_from_the_camera_even_with_an_old_saved_default() {
+        // Older prefs saved `place_facing_camera: false` because that was
+        // the default; it was never a choice, so it must not stick.
+        let old: Prefs =
+            serde_json::from_value(serde_json::json!({"place_facing_camera": false})).unwrap();
+        assert!(!old.place_world_aligned);
+        let chosen: Prefs =
+            serde_json::from_value(serde_json::json!({"place_world_aligned": true})).unwrap();
+        assert!(chosen.place_world_aligned);
+    }
+
+    #[test]
     fn session_round_trips_through_json() {
         let s = ProjectSession {
             layout: Some(default_layout()),
@@ -1204,14 +1744,29 @@ mod tests {
             camera_ortho: true,
             view: ViewOptions::default(),
             asset_dir: "scripts".into(),
+            docs_page: Some("getting-started.md".into()),
+            panes: Some(crate::core::view_panes::PaneSession {
+                quad: true,
+                active: 2,
+                cameras: [crate::camera::EditorCamera::default().bookmark(); 4],
+            }),
+            game_resolution: crate::core::game_resolution::GameResolution::Aspect { w: 4, h: 3 },
         };
         let text = ron::to_string(&s).unwrap();
         let back: ProjectSession = ron::from_str(&text).unwrap();
         assert_eq!(back.asset_dir, "scripts");
+        assert_eq!(back.docs_page.as_deref(), Some("getting-started.md"));
+        assert_eq!(back.panes.map(|p| (p.quad, p.active)), Some((true, 2)));
         assert!(back.layout.is_some());
         assert!(back.camera_ortho);
+        assert_eq!(
+            back.game_resolution,
+            crate::core::game_resolution::GameResolution::Aspect { w: 4, h: 3 },
+            "the game view's size is kept per project"
+        );
         // Sessions saved before orthographic views existed still load.
         let old: ProjectSession = ron::from_str("(asset_dir: \"a\")").unwrap();
         assert!(!old.camera_ortho && old.view.dimensions);
+        assert_eq!(old.game_resolution, Default::default());
     }
 }

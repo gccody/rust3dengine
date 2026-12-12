@@ -33,6 +33,14 @@
 //! Text input goes through the platform input method (IME) while a UI text
 //! field is edited or a script asked for it (`ember_runtime::text_input`).
 //!
+//! The game's clock starts with the first frame on screen, after the
+//! optional splash screen (`ember_runtime::splash`): opening the window and
+//! compiling the first frame's shaders never count as game time, and
+//! neither does a frame that switched scenes. The window starts as the
+//! project asks (`window.mode`, size, vsync) with the game's icon
+//! (`ember_runtime::game_icon`); without "run in background" the game
+//! pauses while its window is not focused.
+//!
 //! Escape opens a small built-in pause menu (Resume / Quit) unless the game
 //! uses Escape itself (`ember_runtime::pause_menu`); the game is paused
 //! while it shows. `--version` prints what kind of build the player is
@@ -80,15 +88,18 @@ use ember_runtime::display;
 use ember_runtime::export::bundle_for_executable;
 use ember_runtime::export_scripts;
 use ember_runtime::frame_pacing::{PresentTracker, WindowSituation};
+use ember_runtime::game_icon::{GameIcon, WINDOW_ICON_SIZE};
 use ember_runtime::gamepad::GamepadBackend;
 use ember_runtime::hud::{UiCommand, scale_commands};
 use ember_runtime::input_map::{map_key, map_mouse_button};
 use ember_runtime::logfile;
 use ember_runtime::movie::{self, MovieSettings};
+use ember_runtime::net;
 use ember_runtime::pause_menu::{self, MenuInput, PauseMenu, Routing};
 use ember_runtime::profiling::ProfileSession;
 use ember_runtime::render::{ExtractedScene, SceneRenderer, game_camera};
 use ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET;
+use ember_runtime::splash::{Advance, Splash, Startup};
 use ember_runtime::submit::{FrameSubmitter, Submitted};
 use ember_runtime::surface_recovery::{AcquireOutcome, RecoveryAction, SurfaceRecovery};
 use ember_runtime::text_input::{ImeApplier, ImeTarget, ime_request};
@@ -104,7 +115,7 @@ use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseScrollDelta, W
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::monitor::MonitorHandle;
-use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Icon, Window, WindowAttributes, WindowId};
 
 /// mimalloc: script structs, arrays and strings are many small,
 /// short-lived allocations, several times cheaper than in the system
@@ -188,6 +199,12 @@ struct Player {
     last_asset_poll: Instant,
     /// The built-in pause menu (Escape), see `ember_runtime::pause_menu`.
     pause_menu: PauseMenu,
+    /// The splash screen and when the game's clock starts.
+    startup: Startup,
+    /// Has a frame reached the screen yet?
+    shown_any: bool,
+    /// The game's icon for the window's title bar and task switcher.
+    window_icon: Option<Icon>,
     error: Option<anyhow::Error>,
     /// The frame profile being recorded (`EMBER_PROFILE`).
     profile: Option<ProfileSession>,
@@ -371,17 +388,33 @@ fn monitors(window: &Window) -> Vec<MonitorHandle> {
 impl Player {
     fn init_graphics(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let w = &self.manifest.window;
+        let mode = FullscreenMode::from(w.start_mode());
         let mut attrs = Window::default_attributes()
             .with_title(w.title.clone())
             .with_inner_size(LogicalSize::new(w.width.max(64), w.height.max(64)))
-            .with_resizable(w.resizable);
-        if w.fullscreen {
+            .with_resizable(w.resizable)
+            .with_window_icon(self.window_icon.clone());
+        attrs = with_platform_identity(attrs, self.window_icon.as_ref());
+        if mode == FullscreenMode::Borderless {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
+        let (width, height) = (w.width, w.height);
         let window = Arc::new(event_loop.create_window(attrs).context("creating window")?);
         self.window = Some(window.clone());
         self.gfx = Some(self.build_gfx(event_loop, window)?);
+        // The window draws the world every frame: emitters may simulate on the GPU.
+        self.sim.state.particles.set_gpu(true);
         self.sync_window_state();
+        if mode == FullscreenMode::Exclusive {
+            // A video mode needs the monitor's list of modes, which the
+            // window has now: switched like a script's request, after the
+            // first frame.
+            let state = &mut self.sim.state.window;
+            state.request_fullscreen(FullscreenMode::Exclusive);
+            if let Err(e) = state.request_size(i64::from(width), i64::from(height)) {
+                log::warn!("window size {width}x{height}: {e}");
+            }
+        }
         Ok(())
     }
 
@@ -572,9 +605,30 @@ impl Player {
         };
         // Script output and errors are forwarded to the `log` crate by the
         // engine log, so they appear on stderr and in the log file.
-        // While the pause menu is open the game stands still, input given
-        // to it meanwhile is dropped and unpausable audio keeps playing.
-        pause_menu::advance(&mut self.sim, dt);
+        // The clock starts with the first frame on screen, after the splash
+        // (a window that cannot show anything does not hold the game back).
+        let can_show = self.gfx.is_some() && !minimized && !self.occluded;
+        let switches = self.sim.scene_switches();
+        match self.startup.advance(dt, self.shown_any || !can_show) {
+            Advance::Hold => {
+                self.sim.absorb_paused_input();
+                self.sim.idle_audio(dt);
+            }
+            Advance::Prepare => {
+                if !self.sim.is_paused() {
+                    // `on_start` and a first HUD, no time passing.
+                    self.sim.frame(0.0);
+                }
+            }
+            // While the pause menu is open the game stands still, input given
+            // to it meanwhile is dropped and unpausable audio keeps playing.
+            Advance::Run(dt) => pause_menu::advance(&mut self.sim, dt),
+        }
+        if self.sim.scene_switches() != switches {
+            // Loading the new scene is not game time: the next frame's clock
+            // starts now.
+            self.last_frame = Instant::now();
+        }
         for request in std::mem::take(&mut self.sim.state.rumble_requests) {
             self.gamepads.rumble(&request);
         }
@@ -600,7 +654,10 @@ impl Player {
             rendered
         });
         match rendered {
-            Some(Rendered::Presented(presenting)) => self.presenting = presenting,
+            Some(Rendered::Presented(presenting)) => {
+                self.presenting = presenting;
+                self.shown_any |= presenting;
+            }
             Some(Rendered::Recover(presenting, action, msg)) => {
                 self.presenting = presenting;
                 self.recover(event_loop, action, msg);
@@ -643,6 +700,7 @@ impl Player {
         );
         let mut ui = state.ui.clone();
         ui.extend(self.pause_menu.commands(state.screen_size));
+        ui.extend(self.startup.overlay(state.screen_size));
         Some(RenderJob {
             extracted,
             ui,
@@ -984,8 +1042,34 @@ impl ApplicationHandler for Player {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if self.startup.splash_showing() {
+            // Input belongs to the splash: a key or click skips it.
+            match &event {
+                WindowEvent::KeyboardInput { event, .. } => {
+                    if event.state == ElementState::Pressed && !event.repeat {
+                        self.startup.skip();
+                    }
+                    return;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    ..
+                } => {
+                    self.startup.skip();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.pause_menu_event(event_loop, &event) {
             return;
+        }
+        if let WindowEvent::Focused(focused) = event
+            && !self.manifest.window.run_in_background
+        {
+            // The game stops while another window has the focus (the pause
+            // menu keeps it stopped once the focus is back).
+            self.sim.set_paused(!focused || self.pause_menu.is_open());
         }
         let scale = self.sim.state.scale_factor.max(0.25);
         let input = &mut self.sim.state.input;
@@ -1089,6 +1173,44 @@ impl ApplicationHandler for Player {
     }
 }
 
+/// What the desktop shows for the game's window besides its title: on
+/// Linux the window is named after the executable (`slime-quest`), the
+/// class desktops match with the exported game's `.desktop` entry
+/// (`StartupWMClass`) for its icon and name; on Windows the icon also goes
+/// to the taskbar and Alt+Tab (the big icon; the title bar takes the small
+/// one, set on every system). macOS takes the app's icon from its bundle.
+fn with_platform_identity(attrs: WindowAttributes, icon: Option<&Icon>) -> WindowAttributes {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        let _ = icon;
+        let stem = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "ember-player".into());
+        let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(
+            attrs,
+            stem.clone(),
+            stem.clone(),
+        );
+        winit::platform::x11::WindowAttributesExtX11::with_name(attrs, stem.clone(), stem)
+    }
+    #[cfg(windows)]
+    {
+        winit::platform::windows::WindowAttributesExtWindows::with_taskbar_icon(
+            attrs,
+            icon.cloned(),
+        )
+    }
+    #[cfg(not(any(
+        windows,
+        all(unix, not(target_os = "macos"), not(target_os = "android"))
+    )))]
+    {
+        let _ = icon;
+        attrs
+    }
+}
+
 fn open_assets() -> Result<Arc<dyn AssetSource>> {
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--project") {
@@ -1103,10 +1225,15 @@ fn open_assets() -> Result<Arc<dyn AssetSource>> {
         println!(
             "usage: ember-player [--project <dir>] [--version]\n       \
              ember-player [--project <dir>] --write-movie <dir> [--movie-fps 60] [--movie-frames 600]\n       \
-             \x20            [--movie-size 1280x720] [--movie-scene <scene>] [--movie-input <events.ron>]\n\n\
+             \x20            [--movie-size 1280x720] [--movie-scene <scene>] [--movie-input <events.ron>]\n       \
+             \x20            [--movie-sequence <path.sequence>]\n       \
+             ember-player [--project <dir>] [--host [port] | --join <host:port>]\n\n\
              Without arguments the game bundle next to the executable is loaded.\n\
              --write-movie renders the game offscreen at a fixed frame rate into numbered PNG files\n\
-             (no window; input from the optional event script, audio silent)."
+             (no window; input from the optional event script, audio silent). With --movie-sequence\n\
+             a sequence plays from the first frame and the recording ends with it.\n\
+             --host starts an online game on a UDP port (default 7777, 0 for any free port) before\n\
+             the first frame; --join connects to one."
         );
         std::process::exit(0);
     }
@@ -1212,7 +1339,9 @@ fn main() -> Result<()> {
     // Windows have no console to print them to).
     let result = match MovieSettings::from_args(&args, &manifest) {
         Ok(Some(movie)) => record_movie(assets, &manifest, &movie),
-        Ok(None) => run(assets, manifest, game_dir, &session_env),
+        Ok(None) => net::launch_from_args(&args)
+            .map_err(anyhow::Error::msg)
+            .and_then(|online| run(assets, manifest, game_dir, &session_env, online)),
         Err(e) => Err(e.into()),
     };
     if let Err(e) = &result {
@@ -1251,6 +1380,7 @@ fn run(
     manifest: ProjectManifest,
     game_dir: Option<PathBuf>,
     session_env: &[(&'static str, String)],
+    online: Option<net::NetLaunch>,
 ) -> Result<()> {
     // Who handles Escape is decided from what the game ships (again after
     // hot reload, see `Player::recheck_escape`).
@@ -1261,6 +1391,18 @@ fn run(
     );
     let pause_menu = PauseMenu::new(escape.menu);
     log::info!("{}", escape.note);
+    // Steam first: started outside Steam, a game that must run through it
+    // quits here and Steam starts it again.
+    let steam = match ember_runtime::steam::Steam::start(&manifest.steam) {
+        ember_runtime::steam::SteamStart::RestartThroughSteam => {
+            log::info!("steam: restarting the game through the Steam client");
+            return Ok(());
+        }
+        ember_runtime::steam::SteamStart::Run(steam) => steam,
+    };
+    if manifest.steam.enabled() {
+        log::info!("steam: {}", steam.status());
+    }
     let mut sim = Simulation::from_scene_path(
         &manifest.startup_scene,
         assets,
@@ -1272,24 +1414,54 @@ fn run(
     sim.configure_audio(&manifest.audio);
     match &game_dir {
         Some(dir) => {
-            sim.set_save_backend(Arc::new(FsSaveBackend::new(userdata::saves_root(dir))));
-            log::info!("save data in {}", dir.display());
+            let local: Arc<dyn ember_runtime::core::save::SaveBackend> =
+                Arc::new(FsSaveBackend::new(userdata::saves_root(dir)));
+            // Steam Cloud mirrors the save files when the project asks.
+            match steam.cloud_backend(&manifest.steam) {
+                Some(cloud) => {
+                    sim.set_save_backend(Arc::new(
+                        ember_runtime::core::save::MirroredSaveBackend::new(local, cloud),
+                    ));
+                    log::info!("save data in {}, mirrored to Steam Cloud", dir.display());
+                }
+                None => {
+                    sim.set_save_backend(local);
+                    log::info!("save data in {}", dir.display());
+                }
+            }
         }
         None => log::warn!(
             "no per-user data directory (set {}); saves will not persist",
             userdata::DATA_DIR_ENV
         ),
     }
+    sim.state.steam = steam;
+    // Players of other games, or of another version of this one, are
+    // turned away when they try to join.
+    sim.state
+        .net
+        .set_game(&manifest.data_identity(), &manifest.version);
+    if let Some(online) = &online {
+        net::launch(&mut sim.state, online).map_err(anyhow::Error::msg)?;
+    }
     let w = &manifest.window;
-    sim.state.window.set_actual(
-        if w.fullscreen {
-            FullscreenMode::Borderless
-        } else {
-            FullscreenMode::Windowed
-        },
-        (w.width, w.height),
-        w.vsync,
-    );
+    sim.state
+        .window
+        .set_actual(w.start_mode().into(), (w.width, w.height), w.vsync);
+    let icon =
+        GameIcon::load(sim.state.assets.as_ref(), &manifest.player.icon).unwrap_or_else(|e| {
+            log::warn!("{e}; using Ember's icon");
+            GameIcon::Ember
+        });
+    let image = icon.image(WINDOW_ICON_SIZE);
+    let window_icon = Icon::from_rgba(image.rgba, image.size, image.size)
+        .inspect_err(|e| log::warn!("no window icon: {e}"))
+        .ok();
+    let splash =
+        Splash::load(sim.state.assets.as_ref(), &manifest.player.splash).unwrap_or_else(|e| {
+            log::warn!("no splash screen: {e}");
+            None
+        });
     for (k, v) in session_env {
         log::info!("{k} was not set; using the desktop session's {k}={v}");
     }
@@ -1320,6 +1492,9 @@ fn run(
         last_frame: Instant::now(),
         last_asset_poll: Instant::now(),
         pause_menu,
+        startup: Startup::new(splash),
+        shown_any: false,
+        window_icon,
         error: None,
         profile: ProfileSession::from_env(),
     };

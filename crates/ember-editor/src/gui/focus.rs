@@ -53,6 +53,10 @@ pub struct FocusState {
     surface_layers: Vec<(LayerId, SurfaceIndex)>,
     /// Panels drawn in the current frame, with their layer.
     drawn: Vec<(LayerId, Tab)>,
+    /// The world's next entity id at the end of the last frame: a selected
+    /// entity at or above it was created this frame (see
+    /// [`follow_new_selection`]). `None` before the first frame.
+    seen_next_id: Option<u64>,
 }
 
 impl Default for FocusState {
@@ -65,6 +69,7 @@ impl Default for FocusState {
             next_scene_layers: Vec::new(),
             surface_layers: Vec::new(),
             drawn: Vec::new(),
+            seen_next_id: None,
         }
     }
 }
@@ -94,6 +99,38 @@ pub fn end_dock(ui: &mut UiState) {
         }
     }
     ui.focus.surface_layers = layers;
+}
+
+/// Hands the keyboard to the Hierarchy when this frame selected an entity
+/// it created (a Create menu item, a prefab or model dropped from Assets or
+/// the Starter Content) while another panel owned the keyboard, so the
+/// arrow keys walk the hierarchy from the new object at once (Unity and
+/// Godot focus their hierarchy after creating). A creation in the scene
+/// view keeps the keyboard there; the hierarchy's arrows work from it too.
+/// A copy made with a shortcut (Ctrl+D, Ctrl+V) leaves the keyboard where
+/// the user is typing. Call once per frame, after the panels.
+pub fn follow_new_selection(ctx: &egui::Context, core: &EditorCore, ui: &mut UiState) {
+    let world = core.active_world();
+    let next = world.next_id().0;
+    let seen = ui.focus.seen_next_id.replace(next);
+    let Some(seen) = seen else {
+        return;
+    };
+    let created = core
+        .selection
+        .primary()
+        .is_some_and(|p| p.0 >= seen && world.contains(p));
+    let elsewhere = !matches!(ui.focus.scope, Some(Tab::Scene | Tab::Hierarchy));
+    // Shortcut events are consumed by now; the held modifier remains.
+    let shortcut = ctx.input(|i| i.modifiers.command);
+    if created
+        && elsewhere
+        && !shortcut
+        && ui.dock.find_tab(&Tab::Hierarchy).is_some()
+        && !core.is_playing()
+    {
+        ui.focus.scope = Some(Tab::Hierarchy);
+    }
 }
 
 /// The dock panel shown at `pos` on `surface`.
@@ -157,6 +194,36 @@ pub fn begin_frame(ctx: &egui::Context, ui: &mut UiState) {
     validate_scope(ui);
 }
 
+/// Is `tab` shown (the active tab of its leaf)?
+pub fn tab_visible(ui: &UiState, tab: &Tab) -> bool {
+    let Some(path) = ui.dock.find_tab(tab) else {
+        return false;
+    };
+    ui.dock
+        .iter_leaves()
+        .find(|(p, _)| p.surface == path.surface && p.node == path.node)
+        .is_some_and(|(_, leaf)| leaf.tabs.get(leaf.active.0) == Some(tab))
+}
+
+/// May the running game keep the keyboard and mouse this frame? Only while
+/// the Scene view is shown and nothing outside the game's picture was
+/// pressed: a click into a script tab (or its title), the inspector or any
+/// other panel takes the keyboard back for the editor before the panels
+/// see the frame's keys, so Ctrl+S there saves the script instead of
+/// reaching the game.
+pub fn game_keeps_input(ctx: &egui::Context, ui: &UiState) -> bool {
+    if !tab_visible(ui, &Tab::Scene) {
+        return false;
+    }
+    let press = ctx.input(|i| {
+        i.pointer
+            .any_pressed()
+            .then(|| i.pointer.press_origin().or(i.pointer.interact_pos()))
+            .flatten()
+    });
+    press.is_none_or(|p| ui.viewport_rect.contains(p))
+}
+
 /// Keeps the keyboard on a visible panel: when the owning panel was closed
 /// (Ctrl+W, its close button, a layout reset) or hidden behind another tab
 /// of its leaf, the keyboard moves to the panel shown in its place, else
@@ -213,6 +280,23 @@ pub fn scene_keys_active(ctx: &egui::Context, ui: &UiState) -> bool {
     }
 }
 
+/// May the selection's edit commands (Duplicate, Delete, Copy, Cut,
+/// Paste, Frame, Rename; see `Command::works_from_inspector`) run from the
+/// keyboard? Wherever scene keys work, and also while the Inspector, which
+/// shows that selection, owns the keyboard or is under the pointer: once a
+/// typed value is committed, Ctrl+D duplicates the inspected object as in
+/// Unity. (A focused text field still keeps its own keys.)
+pub fn selection_keys_active(ctx: &egui::Context, ui: &UiState) -> bool {
+    if scene_keys_active(ctx, ui) {
+        return true;
+    }
+    match hovered(ctx, ui) {
+        Some(None) => false,
+        Some(Some(Tab::Inspector)) => true,
+        _ => ui.focus.scope == Some(Tab::Inspector),
+    }
+}
+
 /// A short name of the panel owning the keyboard, for hints.
 pub fn scope_name(ui: &UiState) -> &'static str {
     match &ui.focus.scope {
@@ -224,7 +308,17 @@ pub fn scope_name(ui: &UiState) -> &'static str {
         Some(Tab::Console) => "Console",
         Some(Tab::Debug) => "Debug panel",
         Some(Tab::Search) => "Search panel",
+        Some(Tab::Library) => "Starter Content",
+        Some(Tab::Profiler) => "Profiler",
+        Some(Tab::Connections) => "Connections panel",
+        Some(Tab::Saves) => "Saves panel",
+        Some(Tab::Tests) => "Test Runner",
+        Some(Tab::History) => "Undo History",
+        Some(Tab::Docs) => "Documentation",
         Some(Tab::Script(_)) => "script editor",
+        Some(Tab::AnimGraph(_)) => "animation graph",
+        Some(Tab::MaterialGraph(_)) => "material graph",
+        Some(Tab::Sequence(_)) => "timeline",
         None => "window",
     }
 }

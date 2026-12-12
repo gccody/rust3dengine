@@ -48,10 +48,15 @@ pub struct VisualState {
 /// Opacity of an empty text's placeholder relative to the text's color.
 pub const PLACEHOLDER_ALPHA: f32 = 0.4;
 
+/// Largest font size (canvas units) of an empty text's placeholder: a big
+/// message text (a 72-unit "You win") is previewed by a small label, not a
+/// banner across the scene view.
+pub const PLACEHOLDER_MAX_SIZE: f32 = 28.0;
+
 /// The stand-in drawn for an empty text in the editor preview (see
 /// [`VisualState::placeholders`]): the entity's name in angle quotes (`‹Score›`), faint,
-/// with a thin translucent dark outline (readable on light and dark backgrounds) and no
-/// shadow.
+/// at most [`PLACEHOLDER_MAX_SIZE`] high, with a thin translucent dark outline (readable
+/// on light and dark backgrounds) and no shadow.
 pub fn placeholder_text(world: &World, e: EntityId, text: &UiText) -> UiText {
     let name = world.name(e);
     let label = if name.trim().is_empty() {
@@ -62,6 +67,11 @@ pub fn placeholder_text(world: &World, e: EntityId, text: &UiText) -> UiText {
     UiText {
         text: format!("\u{2039}{label}\u{203a}"),
         color: with_alpha(text.color, PLACEHOLDER_ALPHA),
+        size: if text.size.is_finite() {
+            text.size.min(PLACEHOLDER_MAX_SIZE)
+        } else {
+            PLACEHOLDER_MAX_SIZE
+        },
         rich_text: false,
         outline_width: 1.5,
         outline_color: Vec4::new(0.0, 0.0, 0.0, 0.5 * PLACEHOLDER_ALPHA),
@@ -1080,5 +1090,16 @@ mod tests {
         );
         assert_eq!((p.outline_width, p.shadow_offset), (1.5, Vec2::ZERO));
         assert!(p.outline_color.w < 0.5);
+        // A big message is previewed small.
+        let big = placeholder_text(
+            &w,
+            EntityId(1),
+            &UiText {
+                size: 72.0,
+                ..UiText::default()
+            },
+        );
+        assert_eq!(big.size, PLACEHOLDER_MAX_SIZE);
+        assert_eq!(p.size, UiText::default().size.min(PLACEHOLDER_MAX_SIZE));
     }
 }

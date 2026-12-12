@@ -131,11 +131,45 @@ pub(crate) struct UnitImport {
     pub(crate) span: Span,
 }
 
+/// An import of a *script* (a file with per-instance state, see
+/// [`Program::is_script`]): the importer sees its handle type, not its
+/// code, so the edge needs no ordering and may form cycles.
+#[derive(Clone, Debug)]
+pub(crate) struct ScriptImport {
+    /// The name the script type is visible under (`health`).
+    pub(crate) alias: Ident,
+    /// Canonical path of the script.
+    pub(crate) path: Rc<str>,
+    /// Span of the `import` declaration.
+    pub(crate) span: Span,
+}
+
+/// A script reached through a [`ScriptImport`]: parsed (to tell it from a
+/// module) but not checked as part of the compilation; its interface is
+/// extracted separately.
+pub(crate) struct ScriptSource {
+    pub(crate) path: Rc<str>,
+    pub(crate) program: Program,
+    pub(crate) diags: Vec<Diagnostic>,
+    pub(crate) hash: u64,
+    pub(crate) len: usize,
+}
+
+impl fmt::Debug for ScriptSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScriptSource")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One source file of the compilation.
 pub(crate) struct Unit {
     pub(crate) path: Rc<str>,
     pub(crate) program: Program,
     pub(crate) imports: Vec<UnitImport>,
+    /// Scripts imported for their handle type.
+    pub(crate) script_imports: Vec<ScriptImport>,
     /// Diagnostics located in this file.
     pub(crate) diags: Vec<Diagnostic>,
     pub(crate) hash: u64,
@@ -156,6 +190,8 @@ impl fmt::Debug for Unit {
 pub(crate) struct Graph {
     pub(crate) units: Vec<Unit>,
     pub(crate) order: Vec<usize>,
+    /// Scripts imported for their handle type (any unit), by path.
+    pub(crate) scripts: Vec<ScriptSource>,
 }
 
 impl Graph {
@@ -166,16 +202,28 @@ impl Graph {
             .any(|u| u.diags.iter().any(Diagnostic::is_error))
     }
 
-    /// Dependencies of the root module, sorted by path.
+    /// Dependencies of the root module, sorted by path: the imported
+    /// modules and scripts (a script importing itself is not listed).
     pub(crate) fn dependencies(&self) -> Vec<Dependency> {
+        let root = &self.units[0].path;
         let mut deps: Vec<Dependency> = self.units[1..]
             .iter()
             .map(|u| Dependency {
                 path: u.path.to_string(),
                 hash: u.hash,
             })
+            .chain(
+                self.scripts
+                    .iter()
+                    .filter(|s| s.path != *root)
+                    .map(|s| Dependency {
+                        path: s.path.to_string(),
+                        hash: s.hash,
+                    }),
+            )
             .collect();
         deps.sort_by(|a, b| a.path.cmp(&b.path));
+        deps.dedup_by(|a, b| a.path == b.path);
         deps
     }
 
@@ -278,9 +326,19 @@ fn import_alias(path: &str) -> Option<String> {
     valid.then(|| stem.to_string())
 }
 
+/// Where an import leads.
+enum Edge {
+    /// A module: checked and linked into the importer.
+    Module(usize),
+    /// A script: only its handle type is visible.
+    Script(Rc<str>),
+}
+
 struct Loader<'r> {
     resolver: &'r mut dyn ImportResolver,
     units: Vec<Unit>,
+    scripts: Vec<ScriptSource>,
+    script_paths: HashMap<Rc<str>, usize>,
     by_path: HashMap<Rc<str>, usize>,
     stack: Vec<usize>,
     order: Vec<usize>,
@@ -296,6 +354,23 @@ pub(crate) fn load(
     root_diags: Vec<Diagnostic>,
     resolver: &mut dyn ImportResolver,
 ) -> Graph {
+    load_sized(
+        root_path,
+        root_source.len(),
+        root_program,
+        root_diags,
+        resolver,
+    )
+}
+
+/// [`load`] for a root whose source is `root_len` bytes long.
+pub(crate) fn load_sized(
+    root_path: &str,
+    root_len: usize,
+    root_program: Program,
+    root_diags: Vec<Diagnostic>,
+    resolver: &mut dyn ImportResolver,
+) -> Graph {
     let path: Rc<str> = Rc::from(root_path);
     let mut loader = Loader {
         resolver,
@@ -303,21 +378,25 @@ pub(crate) fn load(
             path: Rc::clone(&path),
             program: root_program,
             imports: Vec::new(),
+            script_imports: Vec::new(),
             diags: root_diags,
             // Only the hashes of imported modules are reported; hashing the
             // root would cost a pass over the whole source.
             hash: 0,
         }],
         by_path: HashMap::from([(path, 0)]),
+        scripts: Vec::new(),
+        script_paths: HashMap::new(),
         stack: vec![0],
         order: Vec::new(),
-        total_source: root_source.len(),
+        total_source: root_len,
         limit_reported: false,
     };
     loader.visit(0);
     Graph {
         units: loader.units,
         order: loader.order,
+        scripts: loader.scripts,
     }
 }
 
@@ -325,7 +404,7 @@ impl Loader<'_> {
     fn visit(&mut self, u: usize) {
         let decls = self.units[u].program.imports.clone();
         for decl in decls {
-            if let Some(target) = self.import(u, &decl.path, decl.path_span) {
+            if let Some(edge) = self.import(u, &decl.path, decl.path_span) {
                 let alias = match &decl.alias {
                     Some(a) => a.clone(),
                     None => match import_alias(&decl.path) {
@@ -347,11 +426,18 @@ impl Loader<'_> {
                         }
                     },
                 };
-                self.units[u].imports.push(UnitImport {
-                    alias,
-                    target,
-                    span: decl.span,
-                });
+                match edge {
+                    Edge::Module(target) => self.units[u].imports.push(UnitImport {
+                        alias,
+                        target,
+                        span: decl.span,
+                    }),
+                    Edge::Script(path) => self.units[u].script_imports.push(ScriptImport {
+                        alias,
+                        path,
+                        span: decl.span,
+                    }),
+                }
             }
         }
         self.order.push(u);
@@ -362,7 +448,25 @@ impl Loader<'_> {
     }
 
     /// Resolves one import of unit `u`, loading the target if needed.
-    fn import(&mut self, u: usize, path: &str, span: Span) -> Option<usize> {
+    /// The edge of a script importing itself (for its own handle type).
+    fn self_import(&mut self, target: usize) -> Edge {
+        let path = Rc::clone(&self.units[target].path);
+        if let Some(&s) = self.script_paths.get(&path) {
+            return Edge::Script(Rc::clone(&self.scripts[s].path));
+        }
+        self.script_paths
+            .insert(Rc::clone(&path), self.scripts.len());
+        self.scripts.push(ScriptSource {
+            path: Rc::clone(&path),
+            program: self.units[target].program.clone(),
+            diags: Vec::new(),
+            hash: 0,
+            len: 0,
+        });
+        Edge::Script(path)
+    }
+
+    fn import(&mut self, u: usize, path: &str, span: Span) -> Option<Edge> {
         if path.is_empty() {
             self.error(u, Diagnostic::error("import path is empty", span));
             return None;
@@ -378,6 +482,11 @@ impl Loader<'_> {
             return None;
         }
         let from = Rc::clone(&self.units[u].path);
+        if u == 0 && *from == *path && self.units[0].program.is_script() {
+            // A script naming its own handle type needs no resolver: its
+            // source is the root's.
+            return Some(self.self_import(0));
+        }
         let resolved = match self.resolver.resolve(&from, path) {
             Ok(r) => r,
             Err(msg) => {
@@ -388,7 +497,13 @@ impl Loader<'_> {
                 return None;
             }
         };
+        if let Some(&s) = self.script_paths.get(resolved.path.as_str()) {
+            return Some(Edge::Script(Rc::clone(&self.scripts[s].path)));
+        }
         if let Some(&target) = self.by_path.get(resolved.path.as_str()) {
+            if self.units[target].program.is_script() {
+                return Some(self.self_import(target));
+            }
             if let Some(pos) = self.stack.iter().position(|&s| s == target) {
                 let mut chain: Vec<&str> = self.stack[pos..]
                     .iter()
@@ -403,7 +518,7 @@ impl Loader<'_> {
                 );
                 return None;
             }
-            return Some(target);
+            return Some(Edge::Module(target));
         }
         if self.units.len() >= MAX_MODULES || self.stack.len() >= MAX_IMPORT_DEPTH {
             if !self.limit_reported {
@@ -436,21 +551,36 @@ impl Loader<'_> {
             return None;
         }
         self.total_source += resolved.source.len();
-        let (program, diags) = crate::parser::parse(&resolved.source);
-        let index = self.units.len();
+        let (mut program, diags) = crate::parser::parse(&resolved.source);
+        // Only the file being tested runs its tests.
+        program.strip_tests();
         let canonical: Rc<str> = Rc::from(resolved.path.as_str());
+        if program.is_script() {
+            self.script_paths
+                .insert(Rc::clone(&canonical), self.scripts.len());
+            self.scripts.push(ScriptSource {
+                path: Rc::clone(&canonical),
+                hash: source_hash(&resolved.source),
+                len: resolved.source.len(),
+                program,
+                diags,
+            });
+            return Some(Edge::Script(canonical));
+        }
+        let index = self.units.len();
         self.by_path.insert(Rc::clone(&canonical), index);
         self.units.push(Unit {
             path: canonical,
             hash: source_hash(&resolved.source),
             program,
             imports: Vec::new(),
+            script_imports: Vec::new(),
             diags,
         });
         self.stack.push(index);
         self.visit(index);
         self.stack.pop();
-        Some(index)
+        Some(Edge::Module(index))
     }
 }
 

@@ -19,7 +19,7 @@
 use std::sync::OnceLock;
 
 /// Placeholder receivers the API reference uses for builtin value methods.
-const VALUE_RECEIVERS: &[&str] = &["s", "a", "m", "parts"];
+const VALUE_RECEIVERS: &[&str] = &["s", "a", "m", "parts", "target", "h"];
 
 use crate::rpc::methods::SCRIPT_API_DOC;
 
@@ -46,12 +46,22 @@ struct Catalog {
     hooks: Vec<Item>,
 }
 
-const KEYWORDS: &[&str] = &[
-    "fn", "let", "var", "export", "if", "else", "while", "for", "in", "return", "break",
-    "continue", "true", "false", "and", "or", "not", "self",
+/// Every keyword of the language (`spark::lexer::TokenKind::keyword`).
+pub const KEYWORDS: &[&str] = &[
+    "fn", "let", "var", "const", "export", "if", "else", "while", "for", "in", "match", "return",
+    "break", "continue", "true", "false", "and", "or", "not", "self", "struct", "enum", "import",
 ];
-const TYPES: &[&str] = &[
-    "int", "float", "bool", "str", "vec2", "vec3", "quat", "entity",
+/// The built-in type names.
+pub const TYPES: &[&str] = &[
+    "int",
+    "float",
+    "bool",
+    "str",
+    "vec2",
+    "vec3",
+    "quat",
+    "entity",
+    "coroutine",
 ];
 const BUILTIN_MODULES: &[(&str, &[&str])] = &[
     (
@@ -80,6 +90,80 @@ const BUILTIN_MODULES: &[(&str, &[&str])] = &[
     (
         "vec3",
         &["length", "normalized", "dot", "cross", "distance", "lerp"],
+    ),
+];
+
+/// The language's free functions (`docs/spark/spec.md` §9.1): name,
+/// signature, description.
+const BUILTIN_FUNCTIONS: &[(&str, &str, &str)] = &[
+    (
+        "print",
+        "(values...)",
+        "Logs the values, joined with spaces, to the console.",
+    ),
+    ("vec2", "(x: float, y: float) -> vec2", "A 2D vector."),
+    (
+        "vec3",
+        "(x: float, y: float, z: float) -> vec3",
+        "A 3D vector.",
+    ),
+    (
+        "quat",
+        "(x: float, y: float, z: float, w: float) -> quat",
+        "A quaternion from its raw components.",
+    ),
+    ("int", "(x) -> int", "Converts to an integer."),
+    ("float", "(x) -> float", "Converts to a float."),
+    ("str", "(x) -> str", "Converts to text."),
+    (
+        "assert",
+        "(cond: bool, msg: str)",
+        "Raises a runtime error when `cond` is false (the message is optional).",
+    ),
+    (
+        "assert_eq",
+        "(left, right, msg: str)",
+        "Raises a runtime error showing both values when `left != right` (one type; the message is optional). For tests: `test \"name\" { assert_eq(score, 3) }`.",
+    ),
+    (
+        "assert_ne",
+        "(left, right, msg: str)",
+        "Raises a runtime error showing both values when `left == right` (one type; the message is optional).",
+    ),
+    (
+        "wait",
+        "(seconds: float)",
+        "Suspends the coroutine for `seconds` of game time (scaled by `time.set_scale`).",
+    ),
+    (
+        "wait_realtime",
+        "(seconds: float)",
+        "Suspends the coroutine for `seconds` of real time (ignores the time scale).",
+    ),
+    (
+        "wait_frames",
+        "(n: int)",
+        "Suspends the coroutine for `n` frames (`wait_frames(1)`: until the next frame).",
+    ),
+    (
+        "wait_until",
+        "(cond: bool)",
+        "Suspends the coroutine until `cond` is true, checking once a frame.",
+    ),
+    (
+        "wait_signal",
+        "(signal)",
+        "Suspends the coroutine until the signal (`opened` or `door.opened`) is emitted.",
+    ),
+    (
+        "start",
+        "(f, args...) -> coroutine",
+        "Starts function `f` as a coroutine; it runs in this frame's coroutine pass, after `on_update`.",
+    ),
+    (
+        "stop_coroutines",
+        "()",
+        "Stops every coroutine of this script.",
     ),
 ];
 
@@ -204,22 +288,31 @@ fn parse_reference(doc: &str) -> Catalog {
     }
 }
 
-/// Identifiers declared in a script (functions, variables, parameters).
+/// Identifiers declared in a script: functions, variables, constants,
+/// types, parameters, loop variables and import aliases.
 pub fn local_identifiers(source: &str) -> Vec<String> {
+    use spark::lexer::TokenKind as K;
     let mut out: Vec<String> = Vec::new();
     let (tokens, _) = spark::lexer::tokenize(source);
-    let mut prev_decl = false;
-    for t in &tokens {
-        use spark::lexer::TokenKind as K;
-        match &t.kind {
-            K::Fn | K::Let | K::Var => prev_decl = true,
-            K::Ident(name) => {
-                if prev_decl && !out.contains(name) {
-                    out.push(name.clone());
-                }
-                prev_decl = false;
-            }
-            _ => prev_decl = false,
+    let mut push = |name: &String| {
+        if !out.contains(name) {
+            out.push(name.clone());
+        }
+    };
+    for (i, t) in tokens.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|p| &tokens[p].kind);
+        let next = tokens.get(i + 1).map(|n| &n.kind);
+        let K::Ident(name) = &t.kind else {
+            continue;
+        };
+        let declared = matches!(
+            prev,
+            Some(K::Fn | K::Let | K::Var | K::Const | K::Struct | K::Enum | K::For)
+        ) || matches!(prev, Some(K::Ident(w)) if w == "as");
+        // `name: type` in a parameter list (`(` or `,` before it).
+        let param = matches!(next, Some(K::Colon)) && matches!(prev, Some(K::LParen | K::Comma));
+        if declared || param {
+            push(name);
         }
     }
     out
@@ -274,7 +367,7 @@ fn rank(items: Vec<Item>, partial: &str) -> Vec<Item> {
 
 /// The catalog's documentation for member `name` of a receiver described
 /// by `receiver_name` (`"module input"`, `"entity"`, ...).
-fn catalog_doc(receiver_name: &str, name: &str) -> String {
+pub fn catalog_doc(receiver_name: &str, name: &str) -> String {
     let cat = catalog();
     let list = match receiver_name.strip_prefix("module ") {
         Some(m) => cat
@@ -377,6 +470,79 @@ pub fn complete_typed(
     complete(text, cursor, forced)
 }
 
+/// The modules of the engine API and the language (`world`, `input`,
+/// `math`, ...), as completion offers them after their name.
+pub fn module_names() -> Vec<String> {
+    catalog().modules.iter().map(|(m, _)| m.clone()).collect()
+}
+
+/// The API reference entry of an engine or built-in name as the type
+/// checker spells it (`audio.play`, `entity.look_at`, `array.push`,
+/// `math.sqrt`, `print`): its signature with parameter names and its
+/// description. Module functions are looked up in their module; methods
+/// and properties of values by their name.
+pub fn api_entry(name: &str) -> Option<Item> {
+    let cat = catalog();
+    if let Some((module, member)) = name.rsplit_once('.') {
+        if let Some((_, fns)) = cat.modules.iter().find(|(m, _)| m == module)
+            && let Some(it) = fns.iter().find(|i| i.label == member)
+        {
+            return Some(it.clone());
+        }
+        return cat.members.iter().find(|i| i.label == member).cloned();
+    }
+    // A bare name is a free function of the language (`vec3(x, y, z)`) or
+    // a member; never a module's function of the same name (`tween.vec3`),
+    // which is always written with its module.
+    if let Some((label, sig, doc)) = BUILTIN_FUNCTIONS.iter().find(|(n, _, _)| *n == name) {
+        return Some(Item {
+            label: label.to_string(),
+            insert: format!("{label}("),
+            detail: sig.to_string(),
+            doc: doc.to_string(),
+        });
+    }
+    cat.members.iter().find(|i| i.label == name).cloned()
+}
+
+/// Can the reference's signature `documented` (`"(a: vec3, b: vec3)"`)
+/// describe the checked signature `exact` (`"lerp(vec3, vec3) -> vec3"`)?
+/// Same-named functions of different receivers or modules have different
+/// parameter counts; a list the checker leaves open (`"(...)"`) or a
+/// variadic one matches anything.
+pub fn same_arity(documented: &str, exact: &str) -> bool {
+    match (param_count(documented), param_count(exact)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// The number of parameters of the first parenthesised list in `sig`, or
+/// `None` when it is open-ended (`...`) or there is none.
+fn param_count(sig: &str) -> Option<usize> {
+    let open = sig.find('(')?;
+    let mut depth = 0usize;
+    let mut count = 0usize;
+    let mut any = false;
+    for (i, c) in sig[open + 1..].char_indices() {
+        match c {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' if depth > 0 => depth -= 1,
+            ')' => {
+                let inner = &sig[open + 1..open + 1 + i];
+                if inner.contains("...") {
+                    return None;
+                }
+                return Some(if any { count + 1 } else { 0 });
+            }
+            ',' if depth == 0 => count += 1,
+            c if !c.is_whitespace() => any = true,
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Completion candidates for the word at `cursor` (byte offset).
 /// `forced` (Ctrl+Space) lists candidates even for an empty word.
 pub fn complete(text: &str, cursor: usize, forced: bool) -> Vec<Item> {
@@ -415,6 +581,27 @@ pub fn complete(text: &str, cursor: usize, forced: bool) -> Vec<Item> {
                     doc: String::new(),
                 });
             }
+            for (t, exts) in ember_runtime::bindings::ASSET_TYPES {
+                items.push(Item {
+                    label: t.to_string(),
+                    insert: t.to_string(),
+                    detail: "asset type (a str path)".into(),
+                    doc: format!(
+                        "A project path to a {t} file ({}). Declare `export var x: {t}` to get a file picker in the inspector.",
+                        exts.join(", ")
+                    ),
+                });
+            }
+            for (t, base) in ember_runtime::bindings::VALUE_TYPES {
+                items.push(Item {
+                    label: t.to_string(),
+                    insert: t.to_string(),
+                    detail: format!("value type (a {base})"),
+                    doc: format!(
+                        "A {base} the inspector edits with a colour picker. Declare `export var x: {t} = vec3(1.0, 0.5, 0.0)`."
+                    ),
+                });
+            }
             for (m, _) in &cat.modules {
                 items.push(Item {
                     label: m.clone(),
@@ -425,6 +612,14 @@ pub fn complete(text: &str, cursor: usize, forced: bool) -> Vec<Item> {
             }
             for h in &cat.hooks {
                 items.push(h.clone());
+            }
+            for (name, sig, doc) in BUILTIN_FUNCTIONS {
+                items.push(Item {
+                    label: name.to_string(),
+                    insert: format!("{name}("),
+                    detail: sig.to_string(),
+                    doc: doc.to_string(),
+                });
             }
             for id in local_identifiers(text) {
                 if id != partial {
@@ -445,6 +640,22 @@ pub fn complete(text: &str, cursor: usize, forced: bool) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_names_include_params_types_constants_and_aliases() {
+        let src = "import \"scripts/ai.spk\" as brain\nconst MAX = 3\nstruct P { x: int }\nenum S { A }\n\
+                   fn hit(amount: int, from: entity) {\n    for e in world.all() { let d = 1 }\n}\n";
+        let ids = local_identifiers(src);
+        for n in ["brain", "MAX", "P", "S", "hit", "amount", "from", "e", "d"] {
+            assert!(ids.contains(&n.to_string()), "{n}: {ids:?}");
+        }
+        let items = complete("fn f() {\n    pri", 17, false);
+        assert!(
+            items
+                .iter()
+                .any(|i| i.label == "print" && i.insert == "print(")
+        );
+    }
 
     #[test]
     fn catalog_comes_from_the_api_reference() {
@@ -534,6 +745,19 @@ mod tests {
         // Maps.
         let m = probe("var hp = {\"a\": 1}\nfn on_start() {\n    hp.ke|\n}\n");
         assert_eq!(m.first().map(String::as_str), Some("keys"), "{m:?}");
+        // Coroutine handles.
+        let h = probe(
+            "fn tick() { wait(1.0) }\nfn on_start() {\n    let h = start(tick)\n    h.|\n}\n",
+        );
+        let mut h = h;
+        h.sort();
+        assert_eq!(h, ["running", "stop"]);
+        let w = complete("fn on_start() {\n    wait_fr", 27, false);
+        assert!(
+            w.iter()
+                .any(|i| i.label == "wait_frames" && i.insert == "wait_frames("),
+            "{w:?}"
+        );
         // Strings rank by the typed prefix.
         let s = probe("fn on_start() {\n    let n = \"x\"\n    n.sp|\n}\n");
         assert_eq!(s.first().map(String::as_str), Some("split"), "{s:?}");

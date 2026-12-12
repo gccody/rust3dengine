@@ -54,6 +54,145 @@ pub enum Type {
     Struct(Rc<StructType>),
     /// A user-declared `enum` (value semantics).
     Enum(Rc<EnumType>),
+    /// A script type: a typed handle to the instance of a script (an
+    /// imported `.spk` file that declares variables, signals or `pub fn`s)
+    /// attached to an entity. Represented at run time as the entity
+    /// ([`Value::Entity`]); its members are reached through the host
+    /// (see [`HostRegistry::enable_script_handles`](crate::HostRegistry::enable_script_handles)).
+    Script(Rc<ScriptType>),
+    /// `coroutine` — a handle to a coroutine started with `start(f, ...)`
+    /// (see `docs/spark/spec.md`, "Coroutines"). Represented at run time
+    /// as an [`Value::Int`] id; `0` (the default) is no coroutine.
+    Coroutine,
+    /// A function type `fn(int, str) -> bool`: named functions used as
+    /// values and lambdas (`fn(x: int) => x * 2`). Represented at run time
+    /// as a struct value whose first field identifies the function and
+    /// whose other fields hold the captured variables (see
+    /// `docs/spark/abi.md`, "Function values").
+    Func(Rc<FuncType>),
+}
+
+/// Descriptor of a [`Type::Func`]: parameter and result types.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FuncType {
+    pub(crate) params: Vec<Type>,
+    pub(crate) ret: Type,
+}
+
+impl FuncType {
+    /// A function type taking `params` and returning `ret` (`unit` for
+    /// none).
+    #[must_use]
+    pub fn new(params: Vec<Type>, ret: Type) -> Self {
+        Self { params, ret }
+    }
+
+    /// The parameter types.
+    #[must_use]
+    pub fn params(&self) -> &[Type] {
+        &self.params
+    }
+
+    /// The result type (`unit` when the function returns nothing).
+    #[must_use]
+    pub fn ret(&self) -> &Type {
+        &self.ret
+    }
+}
+
+impl fmt::Display for FuncType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("fn(")?;
+        for (i, p) in self.params.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{p}")?;
+        }
+        f.write_str(")")?;
+        if self.ret != Type::Unit {
+            write!(f, " -> {}", self.ret)?;
+        }
+        Ok(())
+    }
+}
+
+/// Name of the field of a function value that identifies the function.
+pub(crate) const FN_TAG_FIELD: &str = "fn";
+/// Name of the field of a function value that counts how deeply it nests
+/// other function values (see `docs/spark/abi.md`, "Function values").
+pub(crate) const FN_DEPTH_FIELD: &str = "nesting";
+
+/// Descriptor of a [`Type::Script`]: the script file a handle refers to.
+/// Two descriptors are the same type when they name the same file.
+#[derive(Clone, Debug)]
+pub struct ScriptType {
+    pub(crate) path: Rc<str>,
+    pub(crate) name: String,
+}
+
+impl ScriptType {
+    /// The descriptor of the script at `path` (its canonical path, as the
+    /// host's import resolver returns it).
+    #[must_use]
+    pub fn new(path: &str) -> Self {
+        if let Some((_, name)) = path.split_once('#') {
+            return Self {
+                path: Rc::from(path),
+                name: name.to_string(),
+            };
+        }
+        let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let name = file.split('.').next().unwrap_or(file).to_string();
+        Self {
+            path: Rc::from(path),
+            name,
+        }
+    }
+
+    /// The type of handles of the interface `name` declared in the file
+    /// `module`: its path is `module#name` (see `check::iface`).
+    #[must_use]
+    pub fn interface(module: &str, name: &str) -> Self {
+        Self {
+            path: Rc::from(format!("{module}#{name}").as_str()),
+            name: name.to_string(),
+        }
+    }
+
+    /// Is this the type of an interface's handles (rather than one
+    /// script's)?
+    #[must_use]
+    pub fn is_interface(&self) -> bool {
+        self.path.contains('#')
+    }
+
+    /// The script's path.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The name the type is shown with: the file stem (`health` for
+    /// `scripts/health.spk`).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl PartialEq for ScriptType {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
+}
+
+impl Eq for ScriptType {}
+
+impl Hash for ScriptType {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.path.hash(state);
+    }
 }
 
 /// One field of a [`StructType`].
@@ -63,6 +202,9 @@ pub struct FieldDef {
     pub(crate) ty: Type,
     /// The declared default (a constant) or the type's default.
     pub(crate) default: Value,
+    /// The host asset or value type the field was declared with (`icon:
+    /// texture`, `tint: color`), like [`ExportInfo::asset`](crate::ExportInfo::asset).
+    pub(crate) asset: Option<Rc<str>>,
 }
 
 impl FieldDef {
@@ -83,6 +225,14 @@ impl FieldDef {
     pub fn default(&self) -> &Value {
         &self.default
     }
+
+    /// The host asset or value type the field was declared with
+    /// (`texture`, `prefab`, `color`): editors pick its widget by the name;
+    /// the field has the type it stands for.
+    #[must_use]
+    pub fn asset(&self) -> Option<&str> {
+        self.asset.as_deref()
+    }
 }
 
 /// Descriptor of a user-declared `struct` type.
@@ -98,6 +248,11 @@ pub struct StructType {
     pub(crate) has_container: bool,
     /// `==` is defined for the type.
     pub(crate) comparable: bool,
+    /// Values can hold a function value (see [`Type::contains_func`]).
+    pub(crate) has_func: bool,
+    /// Values can hold a function value inside an array or map (see
+    /// [`Type::func_in_container`]).
+    pub(crate) func_in_container: bool,
 }
 
 impl StructType {
@@ -115,6 +270,8 @@ impl StructType {
         let depth = 1 + fields.iter().map(|f| type_depth(&f.ty)).max().unwrap_or(0);
         let has_container = fields.iter().any(|f| f.ty.has_container());
         let comparable = fields.iter().all(|f| f.ty.is_comparable());
+        let has_func = fields.iter().any(|f| f.ty.contains_func());
+        let func_in_container = fields.iter().any(|f| f.ty.func_in_container());
         Self {
             name,
             module,
@@ -123,6 +280,8 @@ impl StructType {
             depth,
             has_container,
             comparable,
+            has_func,
+            func_in_container,
         }
     }
 
@@ -236,6 +395,11 @@ pub struct EnumType {
     pub(crate) has_container: bool,
     /// `==` is defined for the type.
     pub(crate) comparable: bool,
+    /// Values can hold a function value (see [`Type::contains_func`]).
+    pub(crate) has_func: bool,
+    /// Values can hold a function value inside an array or map (see
+    /// [`Type::func_in_container`]).
+    pub(crate) func_in_container: bool,
 }
 
 impl EnumType {
@@ -264,6 +428,12 @@ impl EnumType {
         let comparable = variants
             .iter()
             .all(|v| v.fields.iter().all(Type::is_comparable));
+        let has_func = variants
+            .iter()
+            .any(|v| v.fields.iter().any(Type::contains_func));
+        let func_in_container = variants
+            .iter()
+            .any(|v| v.fields.iter().any(Type::func_in_container));
         Self {
             name,
             module,
@@ -272,6 +442,8 @@ impl EnumType {
             depth,
             has_container,
             comparable,
+            has_func,
+            func_in_container,
         }
     }
 
@@ -291,6 +463,13 @@ impl EnumType {
     #[must_use]
     pub fn variants(&self) -> &[VariantDef] {
         &self.variants
+    }
+
+    /// `true` when no variant carries values (`enum Mode { Idle, Patrol }`):
+    /// such an enum can be exported and stored by variant name.
+    #[must_use]
+    pub fn is_fieldless(&self) -> bool {
+        !self.variants.is_empty() && self.variants.iter().all(|v| v.fields.is_empty())
     }
 
     /// Tag of the variant called `name`.
@@ -410,6 +589,14 @@ pub(crate) fn type_depth(t: &Type) -> u32 {
         Type::Enum(e) => e.depth,
         Type::Array(e) => type_depth(e).saturating_add(1),
         Type::Map(kv) => type_depth(&kv.0).max(type_depth(&kv.1)).saturating_add(1),
+        Type::Func(f) => f
+            .params
+            .iter()
+            .chain(std::iter::once(&f.ret))
+            .map(type_depth)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1),
         _ => 1,
     }
 }
@@ -420,9 +607,21 @@ fn type_fingerprint(t: &Type) -> u64 {
     match t {
         Type::Struct(s) => return s.fingerprint,
         Type::Enum(e) => return e.fingerprint,
+        Type::Script(s) => {
+            h.write_str("script");
+            h.write_str(&s.path);
+        }
         Type::Array(e) => {
             h.write_str("[]");
             h.write_u64(type_fingerprint(e));
+        }
+        Type::Func(f) => {
+            h.write_str("fn");
+            for p in &f.params {
+                h.write_u64(type_fingerprint(p));
+            }
+            h.write_str("->");
+            h.write_u64(type_fingerprint(&f.ret));
         }
         Type::Map(kv) => {
             h.write_str("{}");
@@ -460,13 +659,23 @@ impl Type {
             "vec3" => Type::Vec3,
             "quat" => Type::Quat,
             "entity" => Type::Entity,
+            "coroutine" => Type::Coroutine,
             _ => return None,
         })
     }
 
     /// Names of the built-in named types.
     pub(crate) const BUILTIN_NAMES: &'static [&'static str] = &[
-        "unit", "bool", "int", "float", "str", "vec2", "vec3", "quat", "entity",
+        "unit",
+        "bool",
+        "int",
+        "float",
+        "str",
+        "vec2",
+        "vec3",
+        "quat",
+        "entity",
+        "coroutine",
     ];
 
     /// Returns `true` for `int` and `float`.
@@ -481,7 +690,12 @@ impl Type {
     pub fn is_heap(&self) -> bool {
         matches!(
             self,
-            Type::Str | Type::Array(_) | Type::Map(..) | Type::Struct(_) | Type::Enum(_)
+            Type::Str
+                | Type::Array(_)
+                | Type::Map(..)
+                | Type::Struct(_)
+                | Type::Enum(_)
+                | Type::Func(_)
         )
     }
 
@@ -513,19 +727,30 @@ impl Type {
 
     /// Returns `true` if the type can be used for an `export var` directly
     /// (structs whose leaves are exportable are exported field by field).
+    /// Enums are exportable when no variant carries values: an editor
+    /// shows them as a choice of variant names.
     #[must_use]
     pub fn is_exportable(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Type::Bool
-                | Type::Int
-                | Type::Float
-                | Type::Str
-                | Type::Vec2
-                | Type::Vec3
-                | Type::Quat
-                | Type::Entity
-        )
+            | Type::Int
+            | Type::Float
+            | Type::Str
+            | Type::Vec2
+            | Type::Vec3
+            | Type::Quat
+            | Type::Entity
+            | Type::Script(_) => true,
+            Type::Enum(e) => e.is_fieldless(),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` for types whose run-time values are entity handles
+    /// (`entity` and script types).
+    #[must_use]
+    pub fn is_entity_like(&self) -> bool {
+        matches!(self, Type::Entity | Type::Script(_))
     }
 
     /// Returns `true` if `==` is defined for the type: scalars, strings,
@@ -534,7 +759,7 @@ impl Type {
     #[must_use]
     pub fn is_comparable(&self) -> bool {
         match self {
-            Type::Unit | Type::Array(_) | Type::Map(..) => false,
+            Type::Unit | Type::Array(_) | Type::Map(..) | Type::Func(_) => false,
             Type::Struct(s) => s.comparable,
             Type::Enum(e) => e.comparable,
             _ => true,
@@ -594,13 +819,75 @@ impl Type {
             Type::Vec2 => Value::Vec2(glam::Vec2::ZERO),
             Type::Vec3 => Value::Vec3(glam::Vec3::ZERO),
             Type::Quat => Value::from(glam::Quat::IDENTITY),
-            Type::Entity => Value::Entity(crate::INVALID_ENTITY),
+            Type::Entity | Type::Script(_) => Value::Entity(crate::INVALID_ENTITY),
+            Type::Coroutine => Value::Int(0),
             Type::Array(_) => Value::array(Vec::new()),
             Type::Map(..) => Value::empty_map(),
             Type::Struct(s) => s.default_value(),
             Type::Enum(e) => e.default_value(),
+            Type::Func(_) => unset_fn_value(),
         }
     }
+
+    /// Returns `true` if values of the type contain a function value
+    /// somewhere (directly, in a field, an element or a payload).
+    #[must_use]
+    pub fn contains_func(&self) -> bool {
+        match self {
+            Type::Func(_) => true,
+            Type::Array(e) => e.contains_func(),
+            Type::Map(kv) => kv.1.contains_func(),
+            Type::Struct(s) => s.has_func,
+            Type::Enum(e) => e.has_func,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if values of the type can hold a function value
+    /// inside an array or map (directly or through fields). Lambdas
+    /// cannot capture such values: a lambda stored in the array it
+    /// captured would be a reference cycle.
+    #[must_use]
+    pub(crate) fn func_in_container(&self) -> bool {
+        match self {
+            Type::Array(e) => e.contains_func(),
+            Type::Map(kv) => kv.1.contains_func(),
+            Type::Struct(s) => s.func_in_container,
+            Type::Enum(e) => e.func_in_container,
+            _ => false,
+        }
+    }
+}
+
+/// The struct type of function values that hold no function: the default
+/// of every function type. Calling one is a runtime error.
+pub(crate) fn unset_fn_type() -> Rc<StructType> {
+    thread_local! {
+        static UNSET: Rc<StructType> = Rc::new(StructType::new(
+            "fn".to_string(),
+            String::new(),
+            vec![
+                FieldDef {
+                    name: Rc::from(FN_TAG_FIELD),
+                    ty: Type::Int,
+                    default: Value::Int(-1),
+                    asset: None,
+                },
+                FieldDef {
+                    name: Rc::from(FN_DEPTH_FIELD),
+                    ty: Type::Int,
+                    default: Value::Int(0),
+                    asset: None,
+                },
+            ],
+        ));
+    }
+    UNSET.with(Rc::clone)
+}
+
+/// A function value that holds no function (see [`unset_fn_type`]).
+fn unset_fn_value() -> Value {
+    unset_fn_type().default_value()
 }
 
 /// `util.Point` for a type declared in `scripts/util.spk`.
@@ -623,6 +910,15 @@ impl Type {
             Type::Map(kv) => format!("{{{}: {}}}", kv.0.qualified(), kv.1.qualified()),
             Type::Struct(s) => qualified_name(&s.module, &s.name),
             Type::Enum(e) => qualified_name(&e.module, &e.name),
+            Type::Script(s) => s.path.to_string(),
+            Type::Func(ft) => {
+                let params: Vec<String> = ft.params.iter().map(Type::qualified).collect();
+                if ft.ret == Type::Unit {
+                    format!("fn({})", params.join(", "))
+                } else {
+                    format!("fn({}) -> {}", params.join(", "), ft.ret.qualified())
+                }
+            }
             other => other.to_string(),
         }
     }
@@ -655,6 +951,9 @@ impl fmt::Display for Type {
             Type::Map(kv) => write!(f, "{{{}: {}}}", kv.0, kv.1),
             Type::Struct(s) => f.write_str(&s.name),
             Type::Enum(e) => f.write_str(&e.name),
+            Type::Script(s) => f.write_str(&s.name),
+            Type::Coroutine => f.write_str("coroutine"),
+            Type::Func(ft) => write!(f, "{ft}"),
         }
     }
 }
@@ -725,6 +1024,7 @@ mod tests {
                     name: Rc::from(*n),
                     ty: t.clone(),
                     default: t.default_value(),
+                    asset: None,
                 })
                 .collect(),
         ))

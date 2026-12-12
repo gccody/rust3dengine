@@ -1,7 +1,8 @@
 //! References from materials to custom material shaders, and their parameter values.
 //!
-//! A [`crate::Material`] may name a shader in [`crate::Material::shader`]: either one of the
-//! engine's built-in presets (`builtin:dissolve`) or a `.wgsl` file of the project. The
+//! A [`crate::Material`] may name a shader in [`crate::Material::shader`]: one of the
+//! engine's built-in presets (`builtin:dissolve`), a `.wgsl` file of the project, or a
+//! material graph (`.matgraph`, see [`crate::material_graph`]) that compiles to one. The
 //! shader itself is compiled and validated by the renderer (it is untrusted code); this
 //! module only validates what scenes, material assets, the editor and scripts store, so a
 //! hostile scene cannot name a file outside the project or grow the parameter table without
@@ -32,7 +33,7 @@ pub const PARAM_LIMIT: f32 = 1.0e6;
 pub enum ShaderRef {
     /// A built-in preset by id (`builtin:wind` → `"wind"`).
     Builtin(String),
-    /// A normalized project path of a `.wgsl` file.
+    /// A normalized project path of a `.wgsl` file or a `.matgraph` material graph.
     Asset(String),
 }
 
@@ -49,9 +50,10 @@ impl ShaderRef {
 /// Why a shader reference or parameter is rejected.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ShaderRefError {
-    /// Not `builtin:<id>` with a lowercase id, nor a project path ending in `.wgsl`.
+    /// Not `builtin:<id>` with a lowercase id, nor a project path ending in `.wgsl` or
+    /// `.matgraph`.
     #[error(
-        "`{0}` is not a shader reference (expected `builtin:<name>` or a project path ending in .wgsl)"
+        "`{0}` is not a shader reference (expected `builtin:<name>` or a project path ending in .wgsl or .matgraph)"
     )]
     BadReference(String),
     /// A parameter name that no shader can declare.
@@ -73,7 +75,7 @@ pub enum ShaderRefError {
 /// # Errors
 ///
 /// [`ShaderRefError::BadReference`] for anything else than `builtin:<id>` (lowercase
-/// letters, digits, `_`) or a valid project path ending in `.wgsl`.
+/// letters, digits, `_`) or a valid project path ending in `.wgsl` or `.matgraph`.
 pub fn parse_shader_ref(reference: &str) -> Result<ShaderRef, ShaderRefError> {
     let bad = || ShaderRefError::BadReference(reference.to_string());
     if let Some(id) = reference.strip_prefix(BUILTIN_PREFIX) {
@@ -89,10 +91,14 @@ pub fn parse_shader_ref(reference: &str) -> Result<ShaderRef, ShaderRefError> {
         };
     }
     let path = normalize_path(reference).map_err(|_| bad())?;
-    let file = path.rsplit('/').next().unwrap_or("");
-    if !file.to_ascii_lowercase().ends_with(SHADER_EXTENSION)
-        || file.len() <= SHADER_EXTENSION.len()
-    {
+    let file = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    let ok = [
+        SHADER_EXTENSION,
+        crate::material_graph::MATERIAL_GRAPH_EXTENSION,
+    ]
+    .iter()
+    .any(|ext| file.ends_with(ext) && file.len() > ext.len());
+    if !ok {
         return Err(bad());
     }
     Ok(ShaderRef::Asset(path))
@@ -209,6 +215,11 @@ mod tests {
             parse_shader_ref("shaders/./water.wgsl"),
             Ok(ShaderRef::Asset("shaders/water.wgsl".into()))
         );
+        assert_eq!(
+            parse_shader_ref("materials/lava.matgraph"),
+            Ok(ShaderRef::Asset("materials/lava.matgraph".into()))
+        );
+        assert!(parse_shader_ref("materials/.matgraph").is_err());
         for bad in [
             "",
             "builtin:",

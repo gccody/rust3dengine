@@ -31,11 +31,21 @@ pub enum Arrange {
     /// geometry rests on the surface under its pivot, turned so its up
     /// axis follows the surface normal.
     AlignToSurface,
+    /// Move each object straight down (or up), keeping its rotation, until
+    /// the lowest point of its geometry rests on the highest surface below
+    /// the top of its bounds (under its centre or the corners of its
+    /// footprint; the ground plane counts).
+    DropToFloor,
 }
+
+/// How far above an object's top the surface probes start (metres): a
+/// surface the object is sunk into (its top within the object's height)
+/// still counts as below it.
+const PROBE_ABOVE: f32 = 0.01;
 
 impl Arrange {
     /// Parses the RPC name (`align_x`, `distribute_y`, `snap_to_grid`,
-    /// `align_to_surface`); `step` is the grid step of `snap_to_grid`.
+    /// `align_to_surface`, `drop_to_floor`); `step` is the grid step of `snap_to_grid`.
     pub fn from_name(name: &str, step: Option<f32>) -> Option<Arrange> {
         let axis = |c: &str| match c {
             "x" => Some(0),
@@ -52,6 +62,7 @@ impl Arrange {
         match name {
             "snap_to_grid" => Some(Arrange::SnapToGrid(step.unwrap_or(1.0))),
             "align_to_surface" => Some(Arrange::AlignToSurface),
+            "drop_to_floor" => Some(Arrange::DropToFloor),
             _ => None,
         }
     }
@@ -63,6 +74,7 @@ impl Arrange {
             Arrange::Distribute(_) => "Distribute",
             Arrange::SnapToGrid(_) => "Snap to grid",
             Arrange::AlignToSurface => "Align to surface",
+            Arrange::DropToFloor => "Drop to floor",
         }
     }
 
@@ -70,7 +82,7 @@ impl Arrange {
     pub fn min_objects(self) -> usize {
         match self {
             Arrange::Align(_) | Arrange::Distribute(_) => 2,
-            Arrange::SnapToGrid(_) | Arrange::AlignToSurface => 1,
+            Arrange::SnapToGrid(_) | Arrange::AlignToSurface | Arrange::DropToFloor => 1,
         }
     }
 }
@@ -91,6 +103,17 @@ pub fn distributed(positions: &[Vec3], axis: usize) -> Vec<Vec3> {
         out[i][axis] = lo + (hi - lo) * rank as f32 / n;
     }
     out
+}
+
+/// The bounds of `points` (just `fallback`, the pivot, when there are none).
+fn bounds_of(points: &[Vec3], fallback: Vec3) -> (Vec3, Vec3) {
+    if points.is_empty() {
+        return (fallback, fallback);
+    }
+    points.iter().fold(
+        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+        |(lo, hi), p| (lo.min(*p), hi.max(*p)),
+    )
 }
 
 /// `p` rounded to the grid of `step` on every axis.
@@ -174,14 +197,11 @@ impl EditorCore {
                 let mut plans = Vec::new();
                 for (&r, &pivot) in roots.iter().zip(&origins) {
                     let points: Vec<Vec3> = self.subtree_vertices(&[r]);
-                    let bottom = points
-                        .iter()
-                        .map(|p| p.y)
-                        .fold(f32::INFINITY, f32::min)
-                        .min(pivot.y);
-                    // From just above the object's lowest point, straight
-                    // down, past every object being arranged.
-                    let origin = Vec3::new(pivot.x, bottom + 0.05, pivot.z);
+                    let (_, max) = bounds_of(&points, pivot);
+                    // From just above the object's top, straight down past
+                    // every object being arranged: a surface it is sunk into
+                    // counts as the one below.
+                    let origin = Vec3::new(pivot.x, max.y + PROBE_ABOVE, pivot.z);
                     let Some(hit) = self.raycast_surface(origin, Vec3::NEG_Y, &roots, true) else {
                         continue;
                     };
@@ -191,6 +211,41 @@ impl EditorCore {
                         surface_placement(hit.point, hit.normal, rot, true, &local);
                     let turn = (new_rot * rot.inverse()).normalize();
                     plans.push((r, pivot, pos, turn));
+                }
+                if plans.is_empty() {
+                    return Err(invalid("nothing below the selection to rest on"));
+                }
+                plans
+            }
+            Arrange::DropToFloor => {
+                let mut plans = Vec::new();
+                for (&r, &pivot) in roots.iter().zip(&origins) {
+                    let points: Vec<Vec3> = self.subtree_vertices(&[r]);
+                    let (min, max) = bounds_of(&points, pivot);
+                    let centre = (min + max) * 0.5;
+                    let reach = (max - min) * 0.25;
+                    let top = max.y + PROBE_ABOVE;
+                    let floor = [
+                        (0.0, 0.0),
+                        (-1.0, -1.0),
+                        (1.0, -1.0),
+                        (-1.0, 1.0),
+                        (1.0, 1.0),
+                    ]
+                    .into_iter()
+                    .filter_map(|(sx, sz)| {
+                        let origin =
+                            Vec3::new(centre.x + sx * reach.x, top, centre.z + sz * reach.z);
+                        self.raycast_surface(origin, Vec3::NEG_Y, &roots, true)
+                    })
+                    .map(|hit| hit.point.y)
+                    .reduce(f32::max);
+                    if let Some(y) = floor {
+                        plans.push((r, pivot, pivot + Vec3::Y * (y - min.y), Quat::IDENTITY));
+                    }
+                }
+                if plans.is_empty() {
+                    return Err(invalid("nothing below the selection to rest on"));
                 }
                 plans
             }
@@ -366,6 +421,66 @@ mod tests {
         assert!(
             low_p.abs_diff_eq(Vec3::new(10.0, 0.5, 0.0), 1e-3),
             "on the ground: {low_p}"
+        );
+    }
+
+    /// Objects sunk into the floor, overhanging a ledge or floating: Drop to
+    /// Floor and Align to Surface agree on the surface below (dmitri's robot
+    /// head half inside the floor was "Nothing below" for one and "Already in
+    /// place" for the other).
+    #[test]
+    fn sunk_and_overhanging_objects_rest_on_the_surface_below() {
+        let (_d, mut core) = project();
+        // A floor slab whose top is at y = 0, and a ledge 1 m high on its left.
+        let mut floor = Transform::from_translation(Vec3::new(0.0, -0.5, 0.0));
+        floor.scale = Vec3::new(20.0, 1.0, 20.0);
+        cube(&mut core, "Floor", floor);
+        let mut ledge = Transform::from_translation(Vec3::new(-2.0, 0.5, 0.0));
+        ledge.scale = Vec3::new(2.0, 1.0, 2.0);
+        cube(&mut core, "Ledge", ledge);
+        for (x, op) in [(4.0, Arrange::DropToFloor), (7.0, Arrange::AlignToSurface)] {
+            // Half sunk into the floor (bottom at -0.3).
+            let sunk = cube(
+                &mut core,
+                "Sunk",
+                Transform::from_translation(Vec3::new(x, 0.2, 0.0)),
+            );
+            assert_eq!(core.arrange(&[sunk], op).unwrap(), 1, "{op:?}");
+            assert!(
+                pos(&core, sunk).abs_diff_eq(Vec3::new(x, 0.5, 0.0), 1e-3),
+                "{op:?}: {}",
+                pos(&core, sunk)
+            );
+            // Resting already: nothing moves, and that is not an error.
+            assert_eq!(core.arrange(&[sunk], op).unwrap(), 0, "{op:?}");
+        }
+        // Overhanging the ledge's edge (centre just past it): the ledge
+        // holds it up, not the floor further down.
+        let over = cube(
+            &mut core,
+            "Over",
+            Transform::from_translation(Vec3::new(-0.8, 3.0, 0.0)),
+        );
+        assert_eq!(core.arrange(&[over], Arrange::DropToFloor).unwrap(), 1);
+        assert!(
+            (pos(&core, over).y - 1.5).abs() < 1e-3,
+            "{}",
+            pos(&core, over)
+        );
+        // Nothing below (under the ground plane, past the floor): an error,
+        // not "already in place".
+        let lost = cube(
+            &mut core,
+            "Lost",
+            Transform::from_translation(Vec3::new(50.0, -5.0, 0.0)),
+        );
+        for op in [Arrange::DropToFloor, Arrange::AlignToSurface] {
+            let e = core.arrange(&[lost], op).unwrap_err().to_string();
+            assert!(e.contains("nothing below"), "{op:?}: {e}");
+        }
+        assert_eq!(
+            Arrange::from_name("drop_to_floor", None),
+            Some(Arrange::DropToFloor)
         );
     }
 }

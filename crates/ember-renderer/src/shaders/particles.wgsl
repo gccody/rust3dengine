@@ -47,25 +47,37 @@ var<private> PARTICLE_CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
 
 @vertex
 fn vs_particle(in: ParticleIn) -> ParticleOut {
-    let corner = PARTICLE_CORNERS[in.vertex % 6u];
-    let s = sin(in.misc.x);
-    let c = cos(in.misc.x);
-    let offset = vec2<f32>(corner.x * c - corner.y * s, corner.x * s + corner.y * c) * in.pos_size.w;
+    return particle_billboard(in.vertex, in.pos_size, in.color, in.uv_rect, in.misc);
+}
+
+// Corner `vertex % 6` of a camera-facing quad (the fields as in `ParticleIn`); shared by the
+// CPU particles' instances and the GPU pools (`gpu_particles.wgsl`).
+fn particle_billboard(
+    vertex: u32,
+    pos_size: vec4<f32>,
+    color: vec4<f32>,
+    uv_rect: vec4<f32>,
+    misc: vec4<f32>,
+) -> ParticleOut {
+    let corner = PARTICLE_CORNERS[vertex % 6u];
+    let s = sin(misc.x);
+    let c = cos(misc.x);
+    let offset = vec2<f32>(corner.x * c - corner.y * s, corner.x * s + corner.y * c) * pos_size.w;
     // Camera right and up axes: the first two rows of the view matrix.
     let right = vec3<f32>(view.view[0].x, view.view[1].x, view.view[2].x);
     let up = vec3<f32>(view.view[0].y, view.view[1].y, view.view[2].y);
-    let world = in.pos_size.xyz + right * offset.x + up * offset.y;
+    let world = pos_size.xyz + right * offset.x + up * offset.y;
     var out: ParticleOut;
     out.clip = view.view_proj * vec4<f32>(world, 1.0);
-    out.uv = in.uv_rect.xy + vec2<f32>(corner.x + 0.5, 0.5 - corner.y) * in.uv_rect.zw;
-    out.color = in.color;
+    out.uv = uv_rect.xy + vec2<f32>(corner.x + 0.5, 0.5 - corner.y) * uv_rect.zw;
+    out.color = color;
     out.world_pos = world;
     out.local = corner;
-    out.textured = in.misc.y;
-    out.rect = in.uv_rect;
-    out.soft_lit = in.misc.zw;
+    out.textured = misc.y;
+    out.rect = uv_rect;
+    out.soft_lit = misc.zw;
     // Bent towards the corner like a sphere's normal, so lit puffs read as volumes.
-    let to_camera = view_dir_to_camera(in.pos_size.xyz);
+    let to_camera = view_dir_to_camera(pos_size.xyz);
     out.normal = to_camera + (right * corner.x + up * corner.y) * 1.4;
     return out;
 }
@@ -111,7 +123,7 @@ fn particle_light(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
         let view_depth = -(view.view * vec4<f32>(world_pos, 1.0)).z;
         let shadow = sun_shadow(world_pos, l, 1.0, view_depth);
         let w = clamp((dot(n, l) + wrap) / (1.0 + wrap), 0.0, 1.0);
-        light += lights.sun_color.rgb * (w * shadow / PI);
+        light += lights.sun_color.rgb * sun_cookie(world_pos) * (w * shadow / PI);
     }
     let dir_count = min(lights.counts.y, MAX_DIR_LIGHTS);
     for (var i = 0u; i < dir_count; i++) {
@@ -129,7 +141,7 @@ fn particle_light(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
             let w = clamp((dot(n, l) + wrap) / (1.0 + wrap), 0.0, 1.0);
             let falloff = range_attenuation(dist, ll.position_range.w) * cone_attenuation(ll, l);
             let shadow = local_shadow_taps(ll, world_pos, l, l, 1u);
-            light += ll.color_shadow.rgb * (w * falloff * shadow / PI);
+            light += ll.color_shadow.rgb * light_cookie(ll, l) * (w * falloff * shadow / PI);
         }
     }
     return light;

@@ -68,8 +68,24 @@ fn project() -> tempfile::TempDir {
     .unwrap();
     std::fs::write(root.join("scenes/main.scene.ron"), SCENE).unwrap();
     std::fs::write(root.join("scripts/mover.spk"), SCRIPT).unwrap();
+    std::fs::create_dir_all(root.join("cine")).unwrap();
+    std::fs::write(root.join("cine/rise.sequence"), RISE).unwrap();
     dir
 }
+
+// Lifts the cube 2 m in 0.2 s.
+const RISE: &str = r#"(
+  duration: 0.2,
+  tracks: [
+    (
+      name: "Cube",
+      target: "Cube",
+      kind: Transform((
+        position: ([], [(time: 0.0, value: 0.0, interp: Linear), (time: 0.2, value: 2.0, interp: Linear)], []),
+      )),
+    ),
+  ],
+)"#;
 
 fn decode(path: &std::path::Path) -> image::RgbaImage {
     image::open(path).unwrap().to_rgba8()
@@ -93,6 +109,7 @@ fn records_frames_with_scripted_input_until_the_game_quits() {
         scene: None,
         // D is held during frames 3 and 4 only.
         input: parse_input(r#"[(frame: 3, press: "D"), (frame: 5, release: "D")]"#).unwrap(),
+        sequence: None,
     };
     let report = movie::record(assets, &manifest, &settings).unwrap();
     assert_eq!(report.frames, 8, "the game quit on its 8th frame");
@@ -132,4 +149,69 @@ fn records_frames_with_scripted_input_until_the_game_quits() {
             .collect()
     };
     assert_ne!(hud(&frames[0]), hud(&frames[1]), "the HUD is drawn");
+
+    // Rendering a sequence (File > Render Sequence in the editor) plays it from the first
+    // frame and stops when it ends, however many frames were allowed; the in-memory
+    // scene is rendered, not the file.
+    let seq_out = out.path().join("sequence");
+    let settings = MovieSettings {
+        out_dir: seq_out.clone(),
+        fps: 30,
+        frames: 1000,
+        size: (64, 48),
+        scene: None,
+        input: Vec::new(),
+        sequence: Some("cine/rise.sequence".into()),
+    };
+    let text = std::fs::read_to_string(game.path().join("scenes/main.scene.ron")).unwrap();
+    let file = ember_runtime::core::scene::SceneFile::from_ron(&text).unwrap();
+    let assets: Arc<dyn AssetSource> = Arc::new(FsAssetSource::new(game.path()));
+    let mut seen = Vec::new();
+    let report = movie::record_scene(
+        assets.clone(),
+        &manifest,
+        &settings,
+        Some(&file),
+        &mut |n| {
+            seen.push(n);
+            true
+        },
+    )
+    .unwrap();
+    assert!(
+        (6..=7).contains(&report.frames),
+        "0.2 s at 30 fps: {}",
+        report.frames
+    );
+    assert_eq!(
+        seen,
+        (1..=report.frames).collect::<Vec<_>>(),
+        "progress after every frame"
+    );
+    let first = decode(&seq_out.join(frame_file(0)));
+    let last = decode(&seq_out.join(frame_file(report.frames - 1)));
+    assert_ne!(first, last, "the cube rose");
+    // Cancelling keeps what was written.
+    let cancelled = out.path().join("cancelled");
+    let settings = MovieSettings {
+        out_dir: cancelled.clone(),
+        ..settings
+    };
+    let report = movie::record_scene(
+        assets.clone(),
+        &manifest,
+        &settings,
+        Some(&file),
+        &mut |n| n < 2,
+    )
+    .unwrap();
+    assert_eq!(report.frames, 2);
+    // A missing sequence fails before writing anything.
+    let settings = MovieSettings {
+        sequence: Some("cine/none.sequence".into()),
+        out_dir: out.path().join("none"),
+        ..settings
+    };
+    assert!(movie::record_scene(assets, &manifest, &settings, Some(&file), &mut |_| true).is_err());
+    assert!(!out.path().join("none").join(frame_file(0)).exists());
 }

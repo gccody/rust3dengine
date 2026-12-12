@@ -1,7 +1,30 @@
-// Spins the entity around the Y axis.
-export var degrees_per_second: float = 90.0
+// Spinner / rotator: spins the entity forever. For spinning obstacles,
+// fans, windmills, propellers, saw blades and coins.
+// Pick the `axis` it turns around (its own axes, so a tilted fan still
+// spins on itself): Up turns it like a merry-go-round, Forward like a
+// wheel facing you, Side like a rolling log. `speed` is in degrees per
+// second (360 is one full turn every second); tick `reverse` to spin the
+// other way.
+// A spinning obstacle with a collider pushes the player away: it needs a
+// Kinematic rigid body (attaching the script makes the body Kinematic).
+enum Axis { Up, Forward, Side }
 
-fn on_update(dt: float) {
-    // quat.from_euler takes radians.
-    self.rotate(quat.from_euler(0, math.radians(degrees_per_second) * dt, 0))
+export var axis = Axis.Up
+export var speed: float = 90.0
+export var reverse: bool = false
+
+// Turned in fixed steps, like the physics it pushes.
+fn on_fixed_update(dt: float) {
+    var turn = math.radians(speed) * dt
+    if reverse {
+        turn = -turn
+    }
+    var spin = quat.from_euler(0.0, turn, 0.0)
+    if axis == Axis.Forward {
+        spin = quat.from_euler(0.0, 0.0, turn)
+    } else if axis == Axis.Side {
+        spin = quat.from_euler(turn, 0.0, 0.0)
+    }
+    // Multiplying on the right turns the entity around its own axes.
+    self.rotation = self.rotation * spin
 }

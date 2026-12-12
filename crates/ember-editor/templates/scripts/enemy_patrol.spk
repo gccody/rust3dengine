@@ -1,0 +1,234 @@
+// Enemy patrol: a guard that walks its route, chases the player who comes
+// too close, and walks back to its route when the player gets away. It
+// hurts the player on touch, like the Enemy chaser.
+//
+// The route: make an empty entity (the route) with one empty child per
+// stop, in the order to visit them, and drag the route onto `route`.
+// Without a route it walks back and forth `patrol_distance` metres along
+// its own X axis (red arrow).
+//
+// It knows what it is doing through a *state*: one of the values of the
+// `State` enum below. Each fixed step `match` runs the code of the current
+// state, and that code decides when to switch to another one. Add your own
+// states (Attack, Flee, Sleep...) the same way.
+// Give it a collider (a capsule works best); it gets a Character
+// Controller at start. With a navmesh in the scene it walks around walls.
+export var route: entity
+export var patrol_distance: float = 4.0
+export var walk_speed: float = 2.0
+export var chase_speed: float = 4.0
+// Seconds it waits at each stop.
+export var wait_time: float = 0.5
+// It starts chasing a player closer than this (m)...
+export var sight_range: float = 6.0
+// ...and gives up when the player is farther than this.
+export var lose_range: float = 10.0
+export var target_tag: str = "player"
+// Hits, as the Enemy chaser's: damage sent as a number, at most one per
+// `hit_cooldown` seconds, and a knockback (m/s).
+export var damage: float = 1.0
+export var hit_range: float = 1.3
+export var hit_cooldown: float = 1.0
+export var knockback: float = 6.0
+export var turn_speed: float = 8.0
+// The current state, for the inspector and other scripts.
+export var state_name: str = "Patrol"
+
+enum State {
+    // Walking from stop to stop.
+    Patrol
+    // Running after the player.
+    Chase
+    // Walking back to the route after losing the player.
+    Return
+}
+
+var state = State.Patrol
+// The stops of the route (world positions) and the one it walks to.
+var stops: [vec3] = []
+var next = 0
+var waited = 0.0
+var player: entity
+var search_in = 0.0
+var cooldown = 0.0
+// The navmesh path it follows (see `direction_to`).
+var path: [vec3] = []
+var corner = 0
+var path_end = vec3(0, 0, 0)
+var replan_in = 0.0
+var broken = false
+var hinted = false
+
+fn on_start() {
+    if self.has_component("mesh_collider") {
+        broken = true
+        print(self.name + ": an Enemy patrol needs a simple collider (a capsule, box or sphere), not a mesh collider, so it stands still.")
+        return
+    }
+    if not self.has_component("collider") {
+        self.add_capsule_collider(0.5, 0.5)
+    }
+    self.add_character_controller()
+    let here = self.world_position
+    if route.valid() {
+        for stop in route.children() {
+            stops.push(stop.world_position)
+        }
+        if stops.len() == 0 {
+            // A route without children: walk between here and the route.
+            stops = [here, route.world_position]
+        }
+    } else {
+        stops = [here, here + self.right * patrol_distance]
+    }
+}
+
+fn on_fixed_update(dt: float) {
+    if broken {
+        return
+    }
+    find_player(dt)
+    let distance = player_distance()
+    var wish = vec3(0, 0, 0)
+    match state {
+        Patrol => {
+            if distance < sight_range {
+                switch_to(State.Chase)
+            } else {
+                wish = patrol(dt) * walk_speed
+            }
+        }
+        Chase => {
+            if distance > lose_range {
+                switch_to(State.Return)
+            } else {
+                wish = direction_to(player.world_position, dt) * chase_speed
+            }
+        }
+        Return => {
+            if distance < sight_range {
+                switch_to(State.Chase)
+            } else if arrived(stops[next]) {
+                switch_to(State.Patrol)
+            } else {
+                wish = direction_to(stops[next], dt) * walk_speed
+            }
+        }
+    }
+    self.walk(wish, dt)
+    face(wish, dt)
+    try_to_hit(dt)
+}
+
+fn switch_to(s: State) {
+    state = s
+    match s {
+        Patrol => state_name = "Patrol"
+        Chase => state_name = "Chase"
+        Return => state_name = "Return"
+    }
+}
+
+// Walks towards the next stop; waits there, then picks the one after it.
+fn patrol(dt: float) -> vec3 {
+    if arrived(stops[next]) {
+        waited += dt
+        if waited < wait_time {
+            return vec3(0, 0, 0)
+        }
+        waited = 0.0
+        next = (next + 1) % stops.len()
+    }
+    return direction_to(stops[next], dt)
+}
+
+// Close enough to `stop` (heights do not count: stops may be on the floor).
+fn arrived(stop: vec3) -> bool {
+    return flat(stop - self.world_position).length() < 0.5
+}
+
+// How far away the player is (very far when there is none).
+fn player_distance() -> float {
+    if not player.valid() {
+        return 1000000.0
+    }
+    return self.world_position.distance(player.world_position)
+}
+
+// Looks for the player a few times a second while there is none.
+fn find_player(dt: float) {
+    if player.valid() {
+        return
+    }
+    search_in -= dt
+    if search_in > 0.0 {
+        return
+    }
+    search_in = 0.33
+    player = world.find_tagged(target_tag)
+    if not player.valid() and not hinted {
+        hinted = true
+        print(self.name + ": nothing is tagged \"" + target_tag + "\", so there is nobody to chase: select the player and add the tag (+ add tag in the inspector), or change Target Tag.")
+    }
+}
+
+// The way to walk (a flat unit vector) to reach `target`: along a path on
+// the navmesh when the scene has one, straight at it otherwise.
+fn direction_to(target: vec3, dt: float) -> vec3 {
+    let here = self.world_position
+    if nav.has_mesh() {
+        // Plan a new path twice a second, or at once for a new target.
+        replan_in -= dt
+        if replan_in <= 0.0 or path_end.distance(target) > 2.0 {
+            replan_in = 0.5
+            path_end = target
+            path = nav.find_path(here, target)
+            corner = 1
+        }
+        while corner < path.len() and flat(path[corner] - here).length() < 0.4 {
+            corner += 1
+        }
+        if corner < path.len() {
+            return flat(path[corner] - here).normalized()
+        }
+    }
+    return flat(target - here).normalized()
+}
+
+// `v` without its up-down part.
+fn flat(v: vec3) -> vec3 {
+    return vec3(v.x, 0, v.z)
+}
+
+// Turns smoothly towards `direction`.
+fn face(direction: vec3, dt: float) {
+    let along = flat(direction)
+    if turn_speed <= 0.0 or along.length() < 0.01 {
+        return
+    }
+    let want = quat.look_rotation(along, vec3(0, 1, 0))
+    self.rotation = self.rotation.slerp(want, math.min(1.0, turn_speed * dt))
+}
+
+// Hurts the player when it is close enough and the cooldown is over.
+fn try_to_hit(dt: float) {
+    cooldown = math.max(cooldown - dt, 0.0)
+    if cooldown > 0.0 or player_distance() > hit_range {
+        return
+    }
+    cooldown = hit_cooldown
+    player.send(damage)
+    if knockback <= 0.0 {
+        return
+    }
+    var away = flat(player.world_position - self.world_position)
+    if away.length() < 0.01 {
+        away = self.forward * -1.0
+    }
+    let throw = away.normalized() * knockback + vec3(0, knockback * 0.5, 0)
+    if player.has_component("character_controller") {
+        player.character_velocity = throw
+    } else if player.has_component("rigid_body") {
+        player.apply_impulse((throw - player.velocity) * player.mass)
+    }
+}

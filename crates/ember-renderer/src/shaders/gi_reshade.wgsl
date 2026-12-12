@@ -164,7 +164,7 @@ fn rs_shade(world_pos: vec3<f32>, eye: vec3<f32>, base: u32, pixel: vec2<f32>) -
         let n_dot_l = dot(n, l);
         if n_dot_l > 0.0 {
             let shadow = rs_sun_shadow(world_pos, n, clamp(n_dot_l, 0.0, 1.0), distance(world_pos, eye));
-            direct += brdf(n, v, l, diffuse_color, f0, a) * lights.sun_color.rgb * shadow;
+            direct += brdf(n, v, l, diffuse_color, f0, a) * lights.sun_color.rgb * sun_cookie(world_pos) * shadow;
         }
     }
     let dir_count = min(lights.counts.y, MAX_DIR_LIGHTS);
@@ -186,11 +186,11 @@ fn rs_shade(world_pos: vec3<f32>, eye: vec3<f32>, base: u32, pixel: vec2<f32>) -
             if cone > 0.0 && dot(n, l) > 0.0 {
                 let shadow = local_shadow(ll, world_pos, n, l);
                 let falloff = range_attenuation(dist, ll.position_range.w) * cone;
-                direct += brdf(n, v, l, diffuse_color, f0, a) * ll.color_shadow.rgb * (falloff * shadow);
+                direct += brdf(n, v, l, diffuse_color, f0, a) * ll.color_shadow.rgb * light_cookie(ll, l) * (falloff * shadow);
             }
         }
     }
-    direct += area_lighting(world_pos, n, n, pixel, v, diffuse_color, f0, a, vec4<f32>(0.0), highlight, &reaching);
+    direct += area_lighting(world_pos, n, n, pixel, v, diffuse_color, f0, a, Layers(1.0, 0.0, 1.0, 1.0, vec3<f32>(0.0)), vec4<f32>(0.0), highlight, &reaching);
 
     let r = reflect(-v, n);
     let ambient = ambient_light(world_pos, n, r, perceptual_roughness);

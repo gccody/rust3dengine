@@ -8,13 +8,15 @@ use std::sync::Arc;
 
 use ember_runtime::audio::Audio;
 use ember_runtime::core::assets::{AssetSource, FsAssetSource, normalize_path};
+use ember_runtime::core::glam::Vec2;
 use ember_runtime::core::prefab::PrefabCache;
-use ember_runtime::core::project::{ProjectManifest, create_project};
+use ember_runtime::core::project::{PROJECT_FILE, ProjectManifest, create_project};
 use ember_runtime::core::scene::{Prefab, SceneFile, SceneSettings};
 use ember_runtime::core::{EntityId, Name, OutsideRefs, Transform, World};
 use ember_runtime::export::{ExportOptions, ExportReport, ExportTarget, export_game};
 use ember_runtime::export_zip::{ZipReport, default_zip_path, zip_export};
-use ember_runtime::{EngineLog, ScriptDiagnostic, ScriptRuntime, Simulation};
+use ember_runtime::log::is_compile_problem;
+use ember_runtime::{EngineLog, LogLevel, ScriptDiagnostic, ScriptRuntime, Simulation};
 
 use crate::camera::EditorCamera;
 use crate::history::{Change, History, Snapshot};
@@ -22,22 +24,60 @@ use crate::selection::Selection;
 
 pub mod arrange;
 pub mod blockout;
+pub mod brush;
+pub mod character_debug;
 mod character_model;
 mod clipboard;
+mod code_nav;
+mod collider_fit;
+pub mod collision_view;
+pub mod connections;
 pub mod debugger;
 mod disk_sync;
+mod effect_assets;
 mod effects;
 mod find_lint;
 mod gameplay;
 mod input_actions;
+pub mod light_defaults;
+pub mod local_view;
+pub mod mesh_edit;
+mod name_check;
+pub mod paint;
+pub mod retarget;
+pub mod scatter;
 mod script_attach;
+pub mod script_list;
+mod script_tests;
+pub mod show_flags;
+pub mod sky_presets;
+pub use collider_fit::{FitShape, fit_shape};
+pub use script_attach::{AttachOutcome, body_label, body_name};
+pub use sky_presets::SkyPreset;
+pub mod game_resolution;
+pub mod gameplay_presets;
+pub mod itch;
+pub mod project_settings;
+pub mod static_movers;
+pub use gameplay_presets::GameplayPreset;
+pub use project_settings::ProjectSettings;
+mod music;
 mod sound_log;
+pub mod starter_gameplay;
+pub mod steam;
+pub use music::{looks_like_music, music_source};
 pub use sound_log::{PlayingSound, SOUND_LOG_SOURCE};
+pub mod folders;
 mod level;
 mod log_groups;
-mod organize;
+pub mod net_play;
+pub(crate) mod organize;
+pub mod piece_look;
 pub mod placement;
 pub mod playtest;
+pub mod plugins;
+pub mod profiling;
+pub mod splines;
 pub mod trigger_check;
 mod trigger_geometry;
 pub use character_model::{
@@ -51,21 +91,33 @@ pub use prefabs::{is_numbered_copy, visible_overrides};
 mod preview;
 pub mod recovery;
 mod replace;
+mod script_files;
+pub use script_files::ScriptFileNote;
+pub mod data_assets;
 mod search;
+pub mod state_machines;
 pub mod trash;
 mod usages;
+pub mod view_panes;
 pub mod viewport;
 pub mod watcher;
 pub use viewport::PreviewEnvironment;
 
 pub use debugger::{DebugAction, DebugSettings, DebugState, WatchResult, shift_breakpoints};
 
+pub use code_nav::{
+    MAX_RENAME_FILES, Reference, RenameFile, RenamePlan, SymbolHit, SymbolInfo, SymbolLocation,
+    doc_comment, valid_new_name,
+};
 pub use gameplay::{MAX_TYPED_TEXT, PlaySaveMode, PlaySaves};
 pub use level::{
     MAX_ARRAY_COPIES, MAX_ARRAY_ENTITIES, MAX_ARRAY_OFFSET, SurfaceHit, VertexSnap, orientation,
     top_level,
 };
-pub use log_groups::{LogGroup, entity_prefix, group_entries};
+/// Play sessions whose start the console remembers for grouping.
+pub const MAX_PLAY_SESSIONS: usize = 256;
+
+pub use log_groups::{LogGroup, entity_prefix, group_entries, group_entries_by_session};
 pub use organize::{selection_center, unique_instance_name};
 pub use preview::{AUDIO_EXTENSIONS, MAX_PREVIEW_BYTES, PreviewState, is_audio_path};
 pub use replace::{MAX_REPLACE_FILES, ReplaceFile, ReplaceReport, ReplacedFile};
@@ -99,6 +151,15 @@ pub enum EditorError {
 /// Result alias for editor operations.
 pub type EditorResult<T> = Result<T, EditorError>;
 
+/// The normalized path of a script that runs in the editor (a plugin or a
+/// module of `editor/` or `addons/`): compiled against the plugin API, not
+/// the game's (see [`plugins`]).
+fn editor_script(path: &str) -> Option<String> {
+    normalize_path(path)
+        .ok()
+        .filter(|p| ember_runtime::export::is_editor_only(p))
+}
+
 fn invalid(msg: impl Into<String>) -> EditorError {
     EditorError::Invalid(msg.into())
 }
@@ -110,14 +171,82 @@ pub struct PlayState {
     pub sim: Simulation,
     /// Paused games do not advance in real time (but can be stepped).
     pub paused: bool,
+    /// The clients of Play with N clients (see [`net_play`]), stepped and
+    /// stopped with the game.
+    pub clients: Vec<net_play::PlayClient>,
+    /// The scripts' state machines and their recent transitions (see
+    /// [`state_machines`]).
+    pub machines: state_machines::MachineMonitor,
 }
 
 /// Cached exports of a script (see [`EditorCore::script_exports`]).
 #[derive(Debug)]
 struct CachedExports {
     hash: u64,
-    deps: Vec<(String, u64)>,
+    /// Every other file the compile read (its imports, transitively), with
+    /// the hash of what it held then, or `None` when it was missing or
+    /// unreadable: a failed compile records them too, so creating or
+    /// fixing an imported file recompiles the script.
+    deps: Vec<(String, Option<u64>)>,
     exports: Vec<spark::ExportInfo>,
+    /// Public variables, `pub fn`s and signals (`None` when it does not
+    /// compile).
+    interface: Option<spark::ScriptInterface>,
+    /// Entity exports the script reads somewhere (computed on first ask).
+    used_entities: Option<std::collections::BTreeSet<String>>,
+    /// The struct types the script declares (schemas of data assets).
+    structs: Vec<std::rc::Rc<spark::types::StructType>>,
+    /// Its compile errors (empty when it compiles).
+    errors: Vec<ScriptDiagnostic>,
+}
+
+/// An asset source that remembers every file read through it, so a
+/// compile's inputs are known even when it fails (a missing import ends
+/// the compile before the module lists its dependencies).
+#[derive(Debug)]
+struct RecordingSource<'a> {
+    inner: &'a dyn AssetSource,
+    reads: std::sync::Mutex<Vec<(String, Option<u64>)>>,
+}
+
+impl RecordingSource<'_> {
+    fn note(&self, path: &str, bytes: Option<&[u8]>) {
+        let hash = bytes.map(|b| spark::source_hash(&String::from_utf8_lossy(b)));
+        if let Ok(mut reads) = self.reads.lock()
+            && !reads.iter().any(|(p, _)| p == path)
+        {
+            reads.push((path.to_string(), hash));
+        }
+    }
+}
+
+impl AssetSource for RecordingSource<'_> {
+    fn read(&self, path: &str) -> Result<Vec<u8>, ember_runtime::core::assets::AssetError> {
+        let r = self.inner.read(path);
+        self.note(path, r.as_ref().ok().map(Vec::as_slice));
+        r
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.inner.exists(path)
+    }
+
+    fn list(&self) -> Vec<String> {
+        self.inner.list()
+    }
+}
+
+/// The undo history's steps by label (see [`EditorCore::history_steps`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct HistorySteps {
+    /// Steps that are done, oldest first: the last is what Undo undoes.
+    pub done: Vec<String>,
+    /// Steps that can be redone, next first.
+    pub undone: Vec<String>,
+    /// The number of done steps at which the scene is the saved file
+    /// (`None`: no state in the history is; see
+    /// [`crate::history::History::saved_at`]).
+    pub saved: Option<usize>,
 }
 
 /// The editor model.
@@ -138,6 +267,10 @@ pub struct EditorCore {
     pub settings: SceneSettings,
     /// Selected entities (the last one is the primary/active entity).
     pub selection: Selection,
+    /// The hierarchy folder new objects go into (Blender's active
+    /// collection), with the document it belongs to (see
+    /// [`EditorCore::active_folder`]).
+    active_folder: Option<(String, EntityId)>,
     /// Undo/redo history.
     pub history: History,
     /// Unsaved changes?
@@ -148,6 +281,11 @@ pub struct EditorCore {
     pub log: EngineLog,
     /// Viewport camera (also used for `camera: "editor"` screenshots).
     pub editor_camera: EditorCamera,
+    /// The scene view's local view, if one is on (see [`local_view`]).
+    local_view: Option<local_view::LocalView>,
+    /// The scene view's panes (quad layout); the active pane's camera is
+    /// `editor_camera` (see [`view_panes`]).
+    panes: view_panes::ViewPanes,
     /// Content hash of the open document's file when it was last opened or
     /// saved by the editor (external-change detection).
     scene_hash: Option<u64>,
@@ -169,12 +307,39 @@ pub struct EditorCore {
     /// Exports per script path, keyed by a hash of the source text and the
     /// `(path, hash)` of every module it imports.
     export_cache: std::cell::RefCell<std::collections::HashMap<String, CachedExports>>,
+    /// The last data asset field edit that a quick next edit of the same
+    /// field joins (one undo step).
+    last_data_edit: Option<data_assets::LastDataEdit>,
+    /// Compile results found by [`EditorCore::script_exports`] since the
+    /// console last heard (see [`EditorCore::pump_script_errors`]): a
+    /// script's errors, or none once it compiles again.
+    script_error_reports: std::cell::RefCell<BTreeMap<String, Vec<ScriptDiagnostic>>>,
+    /// When the attached scripts were last checked for compile errors.
+    last_script_scan: Option<std::time::Instant>,
+    /// Which scripts are modules, by path (source hash, module?).
+    module_cache: std::cell::RefCell<std::collections::HashMap<String, (u64, bool)>>,
     pending: Option<(String, Snapshot)>,
     play_log_seq: u64,
     audio_enabled: bool,
     play_saves: PlaySaves,
+    /// The simulated Steam play mode talks to (kept for the session, see
+    /// `core::steam`).
+    steam_sim: Arc<std::sync::Mutex<ember_runtime::steam::SimulatedSteam>>,
+    /// How Play starts clients of an online game (see [`net_play`]).
+    play_clients: net_play::PlayClientSettings,
+    /// The itch.io upload running or finished last (the export result page
+    /// and the `export.itch_push` RPC share it; see `core::itch`).
+    pub itch_push: Option<itch::PushJob>,
     /// Animation previews: cached clip libraries and the last preview's undo entry.
     animation_preview: animation::PreviewState,
+    /// Animation graph previews by graph path (see `core::anim_preview`).
+    anim_previews: BTreeMap<String, anim_preview::AnimPreview>,
+    /// Counts preview uses (the least recently used preview closes first).
+    anim_preview_clock: u64,
+    /// The sequence shown in the viewport while the timeline scrubs (see `core::sequence`).
+    sequence_preview: Option<SequencePreview>,
+    /// The timeline's sounds while it previews (see `core::sequence_audio`).
+    sequence_audio: sequence_audio::SequenceAudio,
     /// The cached navmesh of the edited scene.
     navigation: navigation::NavEditorState,
     /// Live particle preview of the edited scene.
@@ -186,10 +351,25 @@ pub struct EditorCore {
     /// to the window's scale factor; headless and RPC use 1. (The running game reads its
     /// own `GameState::scale_factor`, which the host sets.)
     pub ui_dpi_scale: f32,
+    /// The game view's size rule while playing (see [`game_resolution`]).
+    pub game_resolution: game_resolution::GameResolution,
+    /// The screen size and scale factor the game view gives the game, as
+    /// the GUI last laid it out (`None` headless): what a game starting
+    /// now sees in its `on_start`.
+    pub game_screen: Option<(Vec2, f32)>,
     /// Prefab documents and expansions (linked instances).
     prefabs: PrefabCache,
+    /// Effect assets read for linked particle emitters (see [`effect_assets`]).
+    effects: effect_assets::EffectCache,
+    /// Mesh painting caches (geometry, pictures being painted); see `paint`.
+    paint: paint::PaintState,
+    /// The animation retarget preview (see `core::retarget`).
+    retarget: Option<retarget::RetargetPreview>,
     /// The prefab open for editing (the scene waits inside).
     prefab_mode: Option<prefabs::PrefabMode>,
+    /// Opened for tools ([`EditorCore::open_for_tools`], the language
+    /// server): no document is open, every scene is read from disk.
+    tools_only: bool,
     /// Where the viewport camera was when each prefab was last closed (this
     /// session), so reopening one shows it as it was left.
     prefab_views: BTreeMap<String, EditorCamera>,
@@ -199,6 +379,15 @@ pub struct EditorCore {
     debug: DebugSettings,
     /// Number of debugger pauses so far (see [`EditorCore::debug_pause_count`]).
     debug_pauses: u64,
+    /// Log sequence numbers at which play sessions began (see
+    /// [`EditorCore::play_session_starts`]).
+    play_session_starts: Vec<u64>,
+    /// The project's scripts as [`EditorCore::note_script_files`] last saw
+    /// them (`None` until its first call).
+    known_scripts: Option<std::collections::BTreeSet<String>>,
+    /// The entity of the last debugger pause (live watches read its
+    /// scripts when nothing is selected).
+    last_paused_entity: Option<EntityId>,
     /// See [`EditorCore::breakpoint_generation`].
     breakpoint_generation: u64,
     /// Mesh geometry for vertex snapping and surface placement.
@@ -213,6 +402,8 @@ pub struct EditorCore {
     probe_bakes: u64,
     /// The irradiance bake queue (see [`lighting`]).
     light_bake: lighting::LightBake,
+    /// The lightmap bake (see [`lightmaps`]).
+    lightmap_bake: lightmaps::LightmapBaker,
     /// Entity names and tags of the project's scenes, prefabs and scripts,
     /// for the script checks and the trigger checks (see [`find_lint`]).
     find_names: find_lint::NameIndex,
@@ -224,6 +415,11 @@ pub struct EditorCore {
     /// `prefs.*` RPC methods. `None` (the default) until the editor binary
     /// sets it, so tests and embedders never touch the user's settings.
     pub prefs_path: Option<PathBuf>,
+    /// The latest profiler frames for the Profiler window and the
+    /// `profiler.*` methods (see [`profiling`]).
+    pub profiler: profiling::ProfilerSession,
+    /// Editor plugins and tool scripts (see [`plugins`]).
+    plugins: plugins::Plugins,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -241,6 +437,21 @@ impl EditorCore {
     /// Opens a project directory (creating a new project there if
     /// `create_if_missing` and it has no manifest).
     pub fn open(project_dir: &Path, create_if_missing: bool) -> EditorResult<Self> {
+        Self::open_with(project_dir, create_if_missing, true)
+    }
+
+    /// Opens a project for tools that only read its scripts (the language
+    /// server): nothing in the project is changed (no trash purge, no
+    /// per-project editor state read) and no scene is loaded, so opening a
+    /// script in another code editor is quick and has no side effects. A
+    /// folder without a manifest opens with the default settings (loose
+    /// scripts are still checked); a manifest that does not load is an
+    /// error.
+    pub fn open_for_tools(project_dir: &Path) -> EditorResult<Self> {
+        Self::open_with(project_dir, false, false)
+    }
+
+    fn open_with(project_dir: &Path, create_if_missing: bool, full: bool) -> EditorResult<Self> {
         let manifest = match ProjectManifest::load(project_dir) {
             Ok(m) => m,
             Err(_) if create_if_missing => {
@@ -250,6 +461,10 @@ impl EditorCore {
                     .unwrap_or("New Game")
                     .to_string();
                 create_project(project_dir, &name).map_err(|e| EditorError::Io(e.to_string()))?
+            }
+            // A loose folder of scripts: checked with the default settings.
+            Err(_) if !full && !project_dir.join(PROJECT_FILE).exists() => {
+                ProjectManifest::default()
             }
             Err(e) => return Err(EditorError::Io(e.to_string())),
         };
@@ -265,17 +480,27 @@ impl EditorCore {
             world: World::new(),
             settings: SceneSettings::default(),
             selection: Selection::new(),
+            active_folder: None,
             history: History::new(256),
             dirty: false,
             play: None,
             log: EngineLog::default(),
             editor_camera: EditorCamera::default(),
+            local_view: None,
+            panes: view_panes::ViewPanes::default(),
             checker,
             export_cache: Default::default(),
+            last_data_edit: None,
+            script_error_reports: Default::default(),
+            last_script_scan: None,
+            module_cache: Default::default(),
             pending: None,
             play_log_seq: 0,
             audio_enabled: true,
             play_saves: PlaySaves::default(),
+            steam_sim: Default::default(),
+            play_clients: Default::default(),
+            itch_push: None,
             scene_hash: None,
             reload_undone: None,
             disk_probe: Default::default(),
@@ -283,29 +508,49 @@ impl EditorCore {
             recovery: recovery::RecoveryState::default(),
             prefab_problems: BTreeMap::new(),
             animation_preview: animation::PreviewState::default(),
+            anim_previews: BTreeMap::new(),
+            anim_preview_clock: 0,
+            sequence_preview: None,
             navigation: navigation::NavEditorState::default(),
             particle_preview: vfx::ParticlePreview::default(),
             ui_resources: Default::default(),
             ui_dpi_scale: 1.0,
+            game_resolution: game_resolution::GameResolution::Free,
+            game_screen: None,
             manifest,
             level: level::LevelGeometry::new(shared.clone()),
             prefabs: PrefabCache::new(shared),
+            effects: effect_assets::EffectCache::default(),
+            paint: paint::PaintState::default(),
+            retarget: None,
             prefab_mode: None,
+            tools_only: !full,
             prefab_views: Default::default(),
             scene_header: String::new(),
             debug: DebugSettings::default(),
             debug_pauses: 0,
+            play_session_starts: Vec::new(),
+            known_scripts: None,
+            last_paused_entity: None,
             breakpoint_generation: 0,
             sound_preview: preview::SoundPreview::default(),
+            sequence_audio: sequence_audio::SequenceAudio::default(),
             viewport: viewport::ViewportState::default(),
             model_materials: Default::default(),
             probe_bakes: 0,
             light_bake: lighting::LightBake::default(),
+            lightmap_bake: lightmaps::LightmapBaker::default(),
             find_names: find_lint::NameIndex::default(),
             disk_watcher: None,
             sound_watch: sound_log::SoundWatch::default(),
             prefs_path: None,
+            profiler: Default::default(),
+            plugins: plugins::Plugins::default(),
         };
+        if !full {
+            core.scene_name = "Main".into();
+            return Ok(core);
+        }
         core.load_debug_settings();
         core.load_viewport_state();
         core.purge_trash();
@@ -319,6 +564,7 @@ impl EditorCore {
             );
             core.scene_name = "Main".into();
         }
+        core.reload_changed_plugins();
         Ok(core)
     }
 
@@ -389,9 +635,11 @@ impl EditorCore {
         self.scene_header = scene.header.clone();
         self.scene_path = path.clone();
         self.selection.clear();
+        self.active_folder = None;
         self.history.clear();
         self.pending = None;
         self.dirty = false;
+        self.refresh_effect_instances();
         self.refresh_prefab_problems();
         Ok(())
     }
@@ -408,6 +656,7 @@ impl EditorCore {
         self.scene_header.clear();
         self.scene_path = path;
         self.selection.clear();
+        self.active_folder = None;
         self.history.clear();
         // Never saved: dirty until it is, whatever is undone.
         self.history.mark_unsaved();
@@ -492,6 +741,7 @@ impl EditorCore {
         self.remember_scene_on_disk();
         self.refresh_recovery();
         self.log.info("editor", format!("saved scene {path}"));
+        self.notify_plugins_saved(&path);
         Ok(path)
     }
 
@@ -560,11 +810,25 @@ impl EditorCore {
             if let Some((_, e)) = failed.into_iter().next() {
                 result = Err(invalid(e));
             }
+            // Hierarchy folders never move what they hold.
+            match folders::settle(world) {
+                Ok(true) => after = Snapshot::capture(world, settings),
+                Ok(false) => {}
+                Err(e) => result = Err(invalid(e)),
+            }
         }
         if recording && result.is_ok() {
             // Linked prefab instances the edit touched record their new
             // overrides in the same undo step.
             prefabs::sync_touched(&mut self.prefabs, world, &before, &mut after);
+            // Linked particle emitters record what now differs from their effect.
+            effect_assets::sync_touched(
+                &mut self.effects,
+                &self.assets,
+                world,
+                &before,
+                &mut after,
+            );
         }
         let change = Change::diff(label, &before, &after);
         match (&result, change) {
@@ -582,6 +846,42 @@ impl EditorCore {
         self.log_prefab_warnings();
         self.prune_selection();
         result
+    }
+
+    /// Runs `f`, whose edits become a single undo step named `label` (an
+    /// asset dropped on several selected objects, each its own edit). Edits
+    /// that also wrote files keep their own steps (see
+    /// [`History::merge_since`]); play mode records nothing anyway.
+    pub fn grouped<T>(&mut self, label: &str, f: impl FnOnce(&mut Self) -> T) -> T {
+        if self.play.is_some() {
+            return f(self);
+        }
+        let mark = self.history.mark();
+        let before = Snapshot::capture(&self.world, &self.settings);
+        let out = f(self);
+        let after = Snapshot::capture(&self.world, &self.settings);
+        if let Some(change) = Change::diff(label, &before, &after) {
+            self.history.merge_since(mark, change);
+        }
+        out
+    }
+
+    /// Runs `f` (which may make several edits) as one undo step, labelled
+    /// like its first edit (see [`crate::history::History::squash_last`]).
+    pub fn as_one_step<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let start = self.history.undo_len();
+        let before = (self.play.is_none()).then(|| Snapshot::capture(&self.world, &self.settings));
+        let out = f(self);
+        let added = self.history.undo_len().saturating_sub(start);
+        if let Some(before) = before
+            && added > 1
+            && self.play.is_none()
+        {
+            let after = Snapshot::capture(&self.world, &self.settings);
+            self.history.squash_last(added, &before, &after);
+            self.dirty = self.history.is_dirty();
+        }
+        out
     }
 
     /// Starts a long edit (e.g. a gizmo drag); [`EditorCore::end_edit`]
@@ -604,10 +904,30 @@ impl EditorCore {
                 blockout::restore_piece(&mut self.world, *id, &before);
                 self.log.warn("editor", e.clone());
             }
+            match folders::settle(&mut self.world) {
+                Ok(true) => after = Snapshot::capture(&self.world, &self.settings),
+                Ok(false) => {}
+                Err(e) => {
+                    self.log.warn("editor", e);
+                }
+            }
             if rebuilt > 0 || !failed.is_empty() {
                 after = Snapshot::capture(&self.world, &self.settings);
             }
+            self.align_instance_scripts(&before, &mut after);
             prefabs::sync_touched(&mut self.prefabs, &mut self.world, &before, &mut after);
+            effect_assets::sync_touched(
+                &mut self.effects,
+                &self.assets,
+                &mut self.world,
+                &before,
+                &mut after,
+            );
+            let label = if label == crate::history::DESCRIBED_EDIT {
+                crate::history::describe_edit(&before, &after).unwrap_or(label)
+            } else {
+                label
+            };
             if let Some(change) = Change::diff(label, &before, &after) {
                 self.history.push(change);
             }
@@ -616,6 +936,19 @@ impl EditorCore {
             // or returned to the saved state, leaves it clean).
             self.sync_dirty();
             self.log_prefab_warnings();
+        }
+    }
+
+    /// Abandons a long edit started with [`EditorCore::begin_edit`]: what
+    /// changed since is reverted and no undo step is recorded.
+    pub fn cancel_edit(&mut self) {
+        if let Some((label, before)) = self.pending.take() {
+            let after = Snapshot::capture(&self.world, &self.settings);
+            if let Some(change) = Change::diff(label, &before, &after) {
+                change.revert(&mut self.world, &mut self.settings);
+            }
+            self.world.update_global_transforms();
+            self.prune_selection();
         }
     }
 
@@ -668,6 +1001,8 @@ impl EditorCore {
                     "cannot {what}: moving `{from}` to `{to}` failed ({e}); nothing was changed"
                 ))
             })?;
+        find_lint::project_files_changed();
+        script_files_changed();
         // A model's import settings go with it, as they are now.
         self.move_import_settings(&from, &to);
         Ok(())
@@ -818,6 +1153,55 @@ impl EditorCore {
         let label = self.finish_step(step);
         self.note_reload_step(label.as_deref(), false);
         Ok(label)
+    }
+
+    /// The undo history as the Undo History panel lists it: the steps that
+    /// are done (oldest first) and those that can be redone (next first).
+    pub fn history_steps(&self) -> HistorySteps {
+        HistorySteps {
+            done: self
+                .history
+                .undo_labels()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            undone: self
+                .history
+                .redo_labels()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            saved: self.history.saved_at(),
+        }
+    }
+
+    /// Undoes or redoes until exactly `done` steps of the history are done
+    /// (0: the state before the oldest remembered step), like clicking a
+    /// step in Photoshop's or Unity's history list. Stops at the first step
+    /// that cannot be undone or redone (its error is returned; the steps
+    /// before it stay applied). Returns the labels of the steps undone or
+    /// redone, in order.
+    pub fn jump_history(&mut self, done: usize) -> EditorResult<Vec<String>> {
+        let total = self.history.undo_len() + self.history.redo_len();
+        if done > total {
+            return Err(invalid(format!(
+                "the history has {total} steps; cannot have {done} done"
+            )));
+        }
+        let mut moved = Vec::new();
+        while self.history.undo_len() > done {
+            match self.undo()? {
+                Some(label) => moved.push(label),
+                None => break,
+            }
+        }
+        while self.history.undo_len() < done {
+            match self.redo()? {
+                Some(label) => moved.push(label),
+                None => break,
+            }
+        }
+        Ok(moved)
     }
 
     /// Creates an entity with a name, optional parent and transform.
@@ -1118,6 +1502,8 @@ impl EditorCore {
             .assets
             .full_path(&normalized)
             .map_err(|e| invalid(e.to_string()))?;
+        // The watcher's echo of this change is not "outside the editor".
+        script_files::note_editor_touch(&full);
         Ok((normalized, full))
     }
 
@@ -1195,6 +1581,10 @@ impl EditorCore {
         }
         std::fs::rename(&from_full, &to_full)
             .map_err(|e| EditorError::Io(format!("{}: {e}", from_full.display())))?;
+        // Searches, checks and open scripts see the move at once, without
+        // waiting for the disk watcher.
+        find_lint::project_files_changed();
+        script_files_changed();
         // A model's import settings move with it (see `import`); undo and
         // redo move them along with the model (see `move_for_step`).
         self.move_import_settings(&from_n, &to_n);
@@ -1307,6 +1697,14 @@ impl EditorCore {
     /// Compiles one script from source (without saving). Empty when it
     /// compiles; otherwise its errors (and the warnings found with them).
     pub fn check_script_source(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
+        if let Some(p) = editor_script(path) {
+            let diags = self.lint_plugin_source(&p, source, &std::collections::HashMap::new());
+            return if diags.iter().any(ScriptDiagnostic::is_error) {
+                diags
+            } else {
+                Vec::new()
+            };
+        }
         self.checker
             .compile_in(self.assets.as_ref(), path, source)
             .err()
@@ -1318,9 +1716,38 @@ impl EditorCore {
     /// name the engine never calls, for example). The script editor and
     /// `script.check` show these.
     pub fn lint_script_source(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
-        let (module, mut diags) = self.checker.lint_in(self.assets.as_ref(), path, source);
-        if module.is_some() {
-            diags.extend(self.project_lints(path, source));
+        if let Some(p) = editor_script(path) {
+            return self.lint_plugin_source(&p, source, &std::collections::HashMap::new());
+        }
+        // `test` blocks are checked too (games compile without them).
+        let no_overrides = std::collections::HashMap::new();
+        let (module, mut diags) =
+            self.checker
+                .lint_tests_with(self.assets.as_ref(), &no_overrides, path, source);
+        if let Some(module) = &module {
+            diags.extend(self.project_lints(path, source, module));
+        }
+        diags
+    }
+
+    /// [`EditorCore::lint_script_source`] with `overrides` (script path →
+    /// unsaved text) standing in for the files `import`s read, so a script
+    /// is checked against the edited, unsaved modules it imports (the
+    /// language server's open documents).
+    pub fn lint_script_with(
+        &self,
+        path: &str,
+        source: &str,
+        overrides: &std::collections::HashMap<String, String>,
+    ) -> Vec<ScriptDiagnostic> {
+        if let Some(p) = editor_script(path) {
+            return self.lint_plugin_source(&p, source, overrides);
+        }
+        let (module, mut diags) =
+            self.checker
+                .lint_tests_with(self.assets.as_ref(), overrides, path, source);
+        if let Some(module) = &module {
+            diags.extend(self.project_lints(path, source, module));
         }
         diags
     }
@@ -1336,6 +1763,8 @@ impl EditorCore {
             watcher::ProjectWatcher::start(&self.project_dir, wake).map_err(EditorError::Io)?;
         self.find_names.follow_disk(watcher.changes());
         self.disk_watcher = Some(watcher);
+        // What other programs add or delete from now on is reported.
+        self.known_scripts = Some(self.script_paths().into_iter().collect());
         Ok(())
     }
 
@@ -1355,6 +1784,22 @@ impl EditorCore {
             .watch(self.assets.as_ref(), &self.project_dir)
     }
 
+    /// Changes whenever a script file may have changed: the editor wrote,
+    /// renamed or deleted one, or another program did
+    /// ([`EditorCore::scripts_changed_on_disk`]). Open script tabs check
+    /// themselves again when it moves, so a change to a module they import
+    /// (a new enum variant, a removed function) shows at once.
+    pub fn scripts_version(&self) -> u64 {
+        SCRIPT_FILES_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Tells the editor that script files changed on disk (the GUI's
+    /// watcher saw it; renames and deletes made by the editor count too):
+    /// moves [`EditorCore::scripts_version`] on.
+    pub fn scripts_changed_on_disk(&self) {
+        script_files_changed();
+    }
+
     /// Changes whenever the project's names or tags as the script checker
     /// knows them change (see [`EditorCore::watch_project_names`]).
     pub fn project_names_version(&self) -> u64 {
@@ -1363,24 +1808,107 @@ impl EditorCore {
 
     /// Warnings about a script that compiles which need the project to
     /// find: a `world.find("Name")` that no scene or prefab has an entity
-    /// for (see [`find_lint`]).
-    pub(crate) fn project_lints(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
+    /// for (see [`find_lint`]), an input action, audio bus, file path or
+    /// other name the project does not define (see [`name_check`]).
+    pub(crate) fn project_lints(
+        &self,
+        path: &str,
+        source: &str,
+        module: &spark::Module<ember_runtime::GameState>,
+    ) -> Vec<ScriptDiagnostic> {
         let mut worlds = vec![&self.world];
         if let Some(play) = &self.play {
             worlds.push(&play.sim.state.world);
         }
-        find_lint::find_warnings(
+        let mut diags = find_lint::find_warnings(
             &self.find_names,
             self.assets.as_ref(),
             &worlds,
             path,
             source,
-        )
+        );
+        let literals = module.named_literals();
+        if !literals.is_empty() {
+            let project = self.find_names.project(self.assets.as_ref());
+            diags.extend(name_check::name_warnings(
+                literals,
+                source,
+                path,
+                &project,
+                &self.project_name_facts(),
+                self.assets.as_ref(),
+            ));
+            diags.sort_by_key(|d| (d.line, d.col));
+        }
+        diags
+    }
+
+    /// The names the project's settings define, for [`name_check`]: input
+    /// actions and contexts, audio buses, collision layers.
+    fn project_name_facts(&self) -> name_check::ProjectFacts {
+        let map = self.input_action_map().ok();
+        let mut buses: std::collections::BTreeSet<String> =
+            ember_runtime::audio::bus::BUILTIN_BUSES
+                .iter()
+                .map(|(n, _)| (*n).to_string())
+                .collect();
+        buses.extend(self.manifest.audio.buses.iter().map(|b| b.name.clone()));
+        name_check::ProjectFacts {
+            actions: map.as_ref().map(|m| m.names().into_iter().collect()),
+            contexts: map
+                .as_ref()
+                .map(|m| m.context_names().into_iter().collect()),
+            buses,
+            layers: self
+                .manifest
+                .simulation
+                .collision_layers
+                .iter()
+                .filter(|l| !l.is_empty())
+                .cloned()
+                .collect(),
+            input_file: self.input_actions_path(),
+        }
     }
 
     /// Compiles every script in the project.
     pub fn check_all_scripts(&self) -> Vec<ScriptDiagnostic> {
         self.checker.check_all(self.assets.as_ref())
+    }
+
+    /// Every error and warning of every script in the project, the project
+    /// checks included (unknown entity names, tags, fields, input actions,
+    /// file paths, ...): what `ember-editor check` prints. Sorted by path
+    /// and position.
+    pub fn lint_all_scripts(&self) -> Vec<ScriptDiagnostic> {
+        let mut paths: Vec<String> = self
+            .assets
+            .list()
+            .into_iter()
+            .filter(|p| p.ends_with(".spk"))
+            .collect();
+        paths.sort();
+        let mut out = Vec::new();
+        for path in paths {
+            match self.assets.read_string(&path) {
+                Ok(source) => out.extend(self.lint_script_source(&path, &source)),
+                Err(e) => out.push(ScriptDiagnostic {
+                    path: path.clone(),
+                    line: 0,
+                    col: 0,
+                    end_col: 0,
+                    severity: ember_runtime::ScriptSeverity::Error,
+                    message: e.to_string(),
+                    help: Vec::new(),
+                    suggestion: None,
+                    replaces: None,
+                    rendered: format!("error: {path}: {e}"),
+                    unnecessary: false,
+                    removal: None,
+                }),
+            }
+        }
+        out
     }
 
     /// Saves a script. It is compiled first; with errors nothing is written
@@ -1402,11 +1930,17 @@ impl EditorCore {
         let before = self.assets.read_string(&path).ok();
         self.write_asset_text(&path, source)?;
         self.script_saved(&path);
+        // The console lists what the saved version has (nothing when it
+        // compiles: earlier errors of the script are removed).
+        self.report_script_problems(&path, &diags);
         // Breakpoints stay on their statements.
         if let Some(before) = before {
             self.rebase_breakpoints(&path, &before, source);
         }
-        if diags.is_empty()
+        if editor_script(&path).is_some() {
+            // An editor plugin (or a module one imports): reload it now.
+            self.reload_changed_plugins();
+        } else if diags.is_empty()
             && let Some(play) = &mut self.play
         {
             let _ = play.sim.hot_reload(&path, source);
@@ -1449,11 +1983,14 @@ impl EditorCore {
             return Vec::new();
         };
         let hash = spark::source_hash(&source);
-        let dep_changed = |deps: &[(String, u64)]| {
+        let dep_changed = |deps: &[(String, Option<u64>)]| {
             deps.iter().any(|(p, h)| {
-                self.assets
-                    .read_string(p)
-                    .map_or(true, |text| spark::source_hash(&text) != *h)
+                let now = self
+                    .assets
+                    .read(p)
+                    .ok()
+                    .map(|b| spark::source_hash(&String::from_utf8_lossy(&b)));
+                now != *h
             })
         };
         if let Some(cached) = self.export_cache.borrow().get(path)
@@ -1462,25 +1999,156 @@ impl EditorCore {
         {
             return cached.exports.clone();
         }
-        let (exports, deps) = match self.checker.compile_in(self.assets.as_ref(), path, &source) {
-            Ok(m) => (
-                m.exports().to_vec(),
-                m.dependencies()
-                    .iter()
-                    .map(|d| (d.path.clone(), d.hash))
-                    .collect(),
-            ),
-            Err(_) => (Vec::new(), Vec::new()),
+        let recorder = RecordingSource {
+            inner: self.assets.as_ref(),
+            reads: Default::default(),
         };
+        let (exports, interface, structs, errors) =
+            match self.checker.compile_in(&recorder, path, &source) {
+                Ok(m) => (
+                    m.exports().to_vec(),
+                    Some(m.interface().clone()),
+                    m.structs().to_vec(),
+                    Vec::new(),
+                ),
+                Err(diags) => {
+                    let errors: Vec<ScriptDiagnostic> = diags
+                        .into_iter()
+                        .filter(ScriptDiagnostic::is_error)
+                        .collect();
+                    (Vec::new(), None, Vec::new(), errors)
+                }
+            };
+        self.script_error_reports
+            .borrow_mut()
+            .insert(path.to_string(), errors.clone());
+        let deps = recorder
+            .reads
+            .into_inner()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(p, _)| p != path)
+            .collect();
         self.export_cache.borrow_mut().insert(
             path.to_string(),
             CachedExports {
                 hash,
                 deps,
                 exports: exports.clone(),
+                interface,
+                used_entities: None,
+                structs,
+                errors,
             },
         );
         exports
+    }
+
+    /// The compile errors of a script as it is on disk (empty when it
+    /// compiles or is missing). Cached with [`EditorCore::script_exports`];
+    /// the inspector shows the first on every object using the script.
+    pub fn script_compile_errors(&self, path: &str) -> Vec<ScriptDiagnostic> {
+        let _ = self.script_exports(path);
+        self.export_cache
+            .borrow()
+            .get(path)
+            .map(|c| c.errors.clone())
+            .unwrap_or_default()
+    }
+
+    /// Puts the compile errors found since the last call into the console
+    /// (each listed once, like a save's; a script that compiles again takes
+    /// its old errors out), after checking the scripts of the edited scene
+    /// at most once a second. A script with errors can then not sit on an
+    /// object with only a quiet inspector hint: the console counts it. Hosts
+    /// call it every frame ([`EditorCore::tick`]).
+    pub fn pump_script_errors(&mut self) {
+        let due = self
+            .last_script_scan
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
+        if due && self.play.is_none() {
+            self.last_script_scan = Some(std::time::Instant::now());
+            let mut paths = std::collections::BTreeSet::new();
+            for script in self
+                .world
+                .ecs()
+                .query::<&ember_runtime::core::Script>()
+                .iter()
+            {
+                for entry in script.entries() {
+                    if !entry.path.is_empty() {
+                        paths.insert(entry.path);
+                    }
+                }
+            }
+            for path in &paths {
+                let _ = self.script_exports(path);
+            }
+        }
+        let reports = std::mem::take(&mut *self.script_error_reports.borrow_mut());
+        for (path, errors) in reports {
+            let current: Vec<&str> = errors.iter().map(|d| d.rendered.as_str()).collect();
+            self.log.retain(|e| {
+                !(is_compile_problem(e, &path) && e.level == LogLevel::Error)
+                    || current.contains(&e.message.as_str())
+            });
+            for message in current {
+                let listed = self.log.entries().any(|e| {
+                    e.level == LogLevel::Error && e.source == path && e.message == message
+                });
+                if !listed {
+                    self.log.push(LogLevel::Error, path.clone(), message);
+                }
+            }
+        }
+    }
+
+    /// The `export var name: entity` fields of a script that its code uses
+    /// (reads or calls methods on anywhere besides the declaration). The
+    /// inspector marks such a field "not set" while no entity is assigned:
+    /// `target.send(...)` on it would reach no one. A field the code checks
+    /// with `name.valid()` is optional by design (a title screen's `hud`,
+    /// hidden only when there is one) and left out. Cached with
+    /// [`EditorCore::script_exports`].
+    pub fn script_used_entity_exports(&self, path: &str) -> std::collections::BTreeSet<String> {
+        let exports = self.script_exports(path);
+        let entity: Vec<&str> = exports
+            .iter()
+            .filter(|e| e.ty == spark::Type::Entity)
+            .map(|e| e.name.as_str())
+            .collect();
+        if entity.is_empty() {
+            return Default::default();
+        }
+        if let Some(used) = self
+            .export_cache
+            .borrow()
+            .get(path)
+            .and_then(|c| c.used_entities.clone())
+        {
+            return used;
+        }
+        let Ok(source) = self.assets.read_string(path) else {
+            return Default::default();
+        };
+        let index = self.script_symbols(path, &source, &std::collections::HashMap::new());
+        let used: std::collections::BTreeSet<String> = entity
+            .into_iter()
+            .filter(|name| {
+                index.occurrences.iter().any(|o| {
+                    !o.declaration
+                        && o.key.kind == spark::symbols::SymbolKind::Global
+                        && o.key.name == *name
+                        && o.key.file == path
+                })
+            })
+            .filter(|name| !checks_valid(&source, name))
+            .map(str::to_string)
+            .collect();
+        if let Some(c) = self.export_cache.borrow_mut().get_mut(path) {
+            c.used_entities = Some(used.clone());
+        }
+        used
     }
 
     /// The project's named collision layers (bit `i` is the name at index
@@ -1509,6 +2177,24 @@ impl EditorCore {
 
     // ------------------------------------------------------------ play mode
 
+    /// Chooses the game view's size (see [`game_resolution`]). Without a
+    /// GUI to lay the view out, a running game gets the size at once.
+    pub fn set_game_resolution(
+        &mut self,
+        resolution: game_resolution::GameResolution,
+    ) -> EditorResult<()> {
+        let resolution = resolution.validate().map_err(invalid)?;
+        self.game_resolution = resolution;
+        if self.game_screen.is_none()
+            && let Some(play) = &mut self.play
+            && let Some((screen, scale)) = resolution.headless_screen()
+        {
+            play.sim.state.screen_size = screen;
+            play.sim.state.scale_factor = scale;
+        }
+        Ok(())
+    }
+
     /// Enters play mode with a copy of the edited scene.
     pub fn start_play(&mut self) -> EditorResult<()> {
         self.start_play_with(|_| {})
@@ -1517,7 +2203,10 @@ impl EditorCore {
     /// [`EditorCore::start_play`], calling `prepare` on the game's copy of
     /// the scene before any script's `on_start` runs (Play From Here moves
     /// the player there). Does nothing when already playing.
-    pub fn start_play_with(&mut self, prepare: impl FnOnce(&mut World)) -> EditorResult<()> {
+    pub fn start_play_with(
+        &mut self,
+        prepare: impl FnOnce(&mut ember_runtime::state::GameState),
+    ) -> EditorResult<()> {
         if self.play.is_some() {
             return Ok(());
         }
@@ -1528,6 +2217,9 @@ impl EditorCore {
         }
         self.end_edit();
         self.stop_sound_preview();
+        self.stop_sequence_audio();
+        // The game shows the whole scene: a local view ends (the camera goes back).
+        self.leave_local_view();
         // The game rebuilds linked instances from their prefabs and the
         // overrides, which must therefore be current.
         self.prefabs.sync_all(&mut self.world);
@@ -1543,6 +2235,8 @@ impl EditorCore {
         let scene = self.scene_file();
         let mut sim = Simulation::new(&scene, assets, audio, &self.manifest.simulation)
             .map_err(EditorError::State)?;
+        // Headless clients play the same scene, unsaved edits included.
+        let client_scene = (self.play_clients.count > 0).then(|| scene.clone());
         // `scene.current()` names the edited scene's file, as in the player,
         // and loading it (a restart) loads the scene being played, with its
         // unsaved edits, not the file on disk.
@@ -1551,22 +2245,71 @@ impl EditorCore {
             sim.set_scene_override(&self.scene_path, scene)
                 .map_err(EditorError::State)?;
         }
-        self.log.info("editor", "play mode started");
+        let start = self.log.info("editor", "play mode started");
+        // The console's Collapse keeps each play session's counts apart.
+        if self.play_session_starts.len() >= MAX_PLAY_SESSIONS {
+            self.play_session_starts.remove(0);
+        }
+        self.play_session_starts.push(start);
         // A bake captures and saves the edited scene; the game's world must not receive it.
         self.cancel_irradiance_bake_for("play mode started");
+        self.cancel_lightmap_bake_for("play mode started");
         self.warn_about_triggers();
         sim.configure_audio(&self.manifest.audio);
-        sim.set_save_backend(self.play_save_backend()?);
+        sim.set_save_backend(self.play_save_backend_with_cloud()?);
+        sim.state.steam = self.simulated_steam();
+        // The viewport's renderer simulates GPU emitters, as in the player.
+        sim.state.particles.set_gpu(self.gpu_particles());
         self.configure_debugger(&mut sim);
-        prepare(&mut sim.state.world);
+        let port = self.prepare_play_host(&mut sim);
+        // The game starts at the game view's size (the GUI's layout, or
+        // the chosen size headless).
+        if let Some((screen, scale)) = self
+            .game_screen
+            .or_else(|| self.game_resolution.headless_screen())
+        {
+            sim.state.screen_size = screen;
+            sim.state.scale_factor = scale;
+        }
+        prepare(&mut sim.state);
         sim.start();
+        let clients = match (port, &client_scene) {
+            (Some(port), Some(scene)) => self.start_play_clients(port, scene),
+            _ => Vec::new(),
+        };
         self.play_log_seq = 0;
         self.sound_watch.reset();
-        self.play = Some(PlayState { sim, paused: false });
+        let mut machines = state_machines::MachineMonitor::default();
+        machines.sample(sim.state.state_machines(), sim.state.time.elapsed);
+        self.play = Some(PlayState {
+            sim,
+            paused: false,
+            clients,
+            machines,
+        });
         // `on_start` may already have stopped at a breakpoint.
         self.note_debug_pause(false);
         self.pump_play_log();
         Ok(())
+    }
+
+    /// The running game's state machines (`ember/state_machine.spk`) with
+    /// their current state, time in it and recent transitions, by entity
+    /// (all of them when `entity` is `None`). Empty outside play mode.
+    pub fn state_machines(&self, entity: Option<EntityId>) -> Vec<&state_machines::MachineEntry> {
+        let Some(play) = &self.play else {
+            return Vec::new();
+        };
+        match entity {
+            Some(e) => play.machines.of_entity(e).collect(),
+            None => play.machines.machines().collect(),
+        }
+    }
+
+    /// Log sequence numbers at which the latest play sessions began,
+    /// ascending (the console's Collapse groups within one session).
+    pub fn play_session_starts(&self) -> &[u64] {
+        &self.play_session_starts
     }
 
     /// Leaves play mode, discarding the game state. Every sound stops,
@@ -1581,6 +2324,13 @@ impl EditorCore {
     /// Is the game running?
     pub fn is_playing(&self) -> bool {
         self.play.is_some()
+    }
+
+    /// Every runtime error the running game's scripts raised (counted
+    /// before the console's flood control), with the latest one; `None`
+    /// outside play mode.
+    pub fn play_errors(&self) -> Option<&ember_runtime::ScriptErrorSummary> {
+        self.play.as_ref().map(|p| p.sim.scripts().errors())
     }
 
     /// Current value of a running script's exported field (play mode).
@@ -1708,14 +2458,37 @@ impl EditorCore {
                 play.sim.idle_audio(real_dt);
             } else {
                 play.sim.frame(real_dt);
+                net_play::step_clients(&mut play.clients, real_dt);
+                play.machines
+                    .sample(play.sim.state.state_machines(), play.sim.state.time.elapsed);
             }
         }
         self.note_debug_pause(was);
+        self.prune_local_view();
+        self.tick_plugins();
+        self.pump_script_errors();
         self.tick_particle_preview(real_dt);
         self.pump_play_log();
         self.update_sound_preview(real_dt);
+        self.update_sequence_audio(real_dt);
         // One editor tick is one profiler frame (see `profiler.start`).
+        self.end_profiler_frame();
+    }
+
+    /// Ends the profiler frame (with this frame's counters) and lets the
+    /// Profiler window's session take it.
+    fn end_profiler_frame(&mut self) {
+        if ember_runtime::core::profiler::is_enabled() {
+            match &self.play {
+                Some(play) => profiling::record_counters(
+                    play.sim.state.world.len(),
+                    Some(play.sim.state.physics.body_count()),
+                ),
+                None => profiling::record_counters(self.world.len(), None),
+            }
+        }
         ember_runtime::core::profiler::end_frame();
+        self.profiler.update();
     }
 
     /// Steps play mode by `frames` frames of `dt` seconds, even if paused.
@@ -1733,8 +2506,13 @@ impl EditorCore {
             ));
         }
         for _ in 0..frames {
-            play.sim.step_frames(1, dt);
-            ember_runtime::core::profiler::end_frame();
+            if let Some(play) = &mut self.play {
+                play.sim.step_frames(1, dt);
+                net_play::step_clients(&mut play.clients, dt);
+                play.machines
+                    .sample(play.sim.state.state_machines(), play.sim.state.time.elapsed);
+            }
+            self.end_profiler_frame();
         }
         self.note_debug_pause(false);
         self.pump_play_log();
@@ -1747,10 +2525,62 @@ impl EditorCore {
         if let Some(play) = &self.play {
             for e in play.sim.state.log.since(self.play_log_seq) {
                 self.play_log_seq = e.seq;
+                if is_compile_problem(&e, &e.source) && self.has_problem_entry(&e) {
+                    // Already listed (the editor reported the same save).
+                    continue;
+                }
+                if e.level == LogLevel::Info && e.message.starts_with("hot reloaded") {
+                    // It compiles again: its old compile errors are history.
+                    let path = e.source.clone();
+                    self.log.retain(|old| !is_compile_problem(old, &path));
+                }
                 self.log.push_quiet(e.level, e.source, e.message);
             }
         }
         self.log_new_sounds();
+    }
+
+    /// Is this compile problem already in the console?
+    fn has_problem_entry(&self, entry: &ember_runtime::LogEntry) -> bool {
+        self.log.entries().any(|old| {
+            old.level == entry.level && old.source == entry.source && old.message == entry.message
+        })
+    }
+
+    /// Makes the console list `diags` as the compile problems `path` has now
+    /// (call after a save checked it, in the editor or another program):
+    /// its earlier compile errors and warnings that are gone are removed, so
+    /// the console's error count is the project's current problems, and one
+    /// already listed is not logged again (the running game's hot reload
+    /// reports the same save). Entries look like the game's own: the
+    /// script as source, the checker's rendered text with its excerpt.
+    pub fn report_script_problems(&mut self, path: &str, diags: &[ScriptDiagnostic]) {
+        let current: Vec<(LogLevel, &str)> = diags
+            .iter()
+            .map(|d| {
+                let level = if d.is_error() {
+                    LogLevel::Error
+                } else {
+                    LogLevel::Warn
+                };
+                (level, d.rendered.as_str())
+            })
+            .collect();
+        self.log.retain(|e| {
+            !is_compile_problem(e, path)
+                || current
+                    .iter()
+                    .any(|(l, m)| *l == e.level && *m == e.message)
+        });
+        for (level, message) in current {
+            let listed = self
+                .log
+                .entries()
+                .any(|e| e.level == level && e.source == path && e.message == message);
+            if !listed {
+                self.log.push(level, path, message);
+            }
+        }
     }
 
     /// Hot-reloads assets changed on disk: scripts (and sounds, models,
@@ -1758,7 +2588,9 @@ impl EditorCore {
     /// Same as [`EditorCore::poll_asset_changes`]; hosts call it a few times
     /// per second.
     pub fn reload_changed_scripts(&mut self) -> Vec<String> {
-        self.poll_asset_changes()
+        let mut changed = self.reload_changed_plugins();
+        changed.extend(self.poll_asset_changes());
+        changed
     }
 
     // ------------------------------------------------------------ export
@@ -1815,6 +2647,15 @@ impl EditorCore {
         Ok(report)
     }
 
+    /// The zip an earlier export of `out_dir` left next to it (where
+    /// [`EditorCore::zip_export`] writes), if there is one: after a new
+    /// export it describes the old files, so every export path brings it
+    /// up to date rather than leaving a stale zip to be shared by mistake.
+    pub fn existing_zip(report: &ExportReport, out_dir: &Path) -> Option<PathBuf> {
+        let path = default_zip_path(report, out_dir);
+        path.is_file().then_some(path)
+    }
+
     /// Zips the game `report` describes (exported into `out_dir`) for
     /// sharing, next to `out_dir` (see `ember_runtime::export_zip`).
     pub fn zip_export(&mut self, report: &ExportReport, out_dir: &Path) -> EditorResult<ZipReport> {
@@ -1832,33 +2673,61 @@ impl EditorCore {
     }
 }
 
+mod anim_graph;
+pub mod anim_preview;
+pub use anim_graph::GraphWrite;
 mod animation;
 mod export_text;
-pub use export_text::{export_summary, identifier_message};
+pub use export_text::{export_summary, export_summary_at, identifier_message};
 mod navigation;
 pub use navigation::{NavBakeReport, default_navmesh_path, default_navmesh_path_for};
 mod import;
+mod model_info;
+mod model_transform;
 pub use import::{
-    CollisionImport, ColorSpace, IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES,
-    ModelImportSettings, NormalsImport, TEXTURE_SIZES, TangentsImport, TextureCompression,
-    TextureImportSettings, TextureInfo, UpAxis, collect_folder, default_import_dir,
-    gltf_dependencies, has_import_settings, is_import_settings, is_model_path, is_texture_path,
-    settings_path as import_settings_path,
+    CollisionImport, ColorSpace, IMPORT_SUFFIX, ImportFileOverride, ImportOptions, ImportReport,
+    MAX_IMPORT_FILES, ModelImportOptions, ModelImportSettings, NormalsImport, TEXTURE_SIZES,
+    TangentsImport, TextureCompression, TextureImportSettings, TextureInfo, UpAxis, collect_folder,
+    default_import_dir, gltf_dependencies, has_import_settings, is_import_settings, is_model_path,
+    is_texture_path, settings_path as import_settings_path,
+};
+pub use model_info::{
+    ModelDimensions, ModelPart, ScaleSuggestion, file_dimensions, instance_model, kit_parts,
+    metres as format_metres, placed_kit_stacked, spread_offsets,
+};
+mod material_graph;
+pub use material_graph::{
+    GraphCheck, MaterialGraphWrite, check_graph, check_graph_with, editable_graph_path,
+    material_path_for, starter_graph,
 };
 mod materials;
 pub(crate) use materials::lod_level_nodes;
+mod sequence;
+mod sequence_audio;
 pub use materials::{
-    EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials, reset_asset_tint,
+    EffectiveMaterial, ExtractedMaterials, MATTE_ROUGHNESS, MaterialSource, ModelMaterials,
+    looks_like_glossy_plastic, reset_asset_tint,
 };
+pub use sequence::{
+    SequenceAction, SequencePreview, SequenceRenderJob, SequenceRenderReport, SequenceWrite,
+    add_camera_cut, encode_video, key_property, key_setting, key_transform, player_of, target_path,
+    track_title,
+};
+pub use sequence_audio::{GRAIN_INTERVAL, GRAIN_SECONDS, MAX_CLIPS, MAX_GRAINS, SequenceSound};
 mod rendering;
 pub use rendering::{GradingTarget, probe_count, profile_path};
 mod shaders;
 pub use shaders::{
     PresetSummary, SHADER_TEMPLATE, ShaderCheck, ShaderParamInfo, ShaderSummary, is_color,
 };
+pub mod dynamic_gi;
 pub mod lighting;
+pub mod lighting_scenarios;
 pub use lighting::{BakeState, BakeStep};
+pub mod lightmaps;
+pub use lightmaps::{LightmapBakeState, LightmapsReport};
 mod vfx;
+pub mod vfx_modules;
 pub use vfx::{MAX_PREVIEW_STEP, ParticleAction};
 #[cfg(test)]
 mod data_safety_review_tests;
@@ -1922,6 +2791,8 @@ fn writable_path(assets: &FsAssetSource, path: &str) -> EditorResult<(String, Pa
     let full = assets
         .full_path(&normalized)
         .map_err(|e| invalid(e.to_string()))?;
+    // The watcher's echo of this change is not "outside the editor".
+    script_files::note_editor_touch(&full);
     Ok((normalized, full))
 }
 
@@ -1940,13 +2811,27 @@ pub(crate) fn write_project_file(
     let written = ember_runtime::core::fsutil::atomic_write(&full, bytes)
         .map_err(|e| EditorError::Io(format!("{}: {e}", full.display())));
     find_lint::project_files_changed();
+    if path.ends_with(".spk") {
+        script_files_changed();
+    }
     written
+}
+
+/// Bumped whenever a script file may have changed (see
+/// [`EditorCore::scripts_version`]).
+static SCRIPT_FILES_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn script_files_changed() {
+    SCRIPT_FILES_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Deletes a project file (missing files are fine).
 pub(crate) fn remove_project_file(assets: &FsAssetSource, path: &str) -> EditorResult<()> {
     let (_, full) = writable_path(assets, path)?;
     find_lint::project_files_changed();
+    if path.ends_with(".spk") {
+        script_files_changed();
+    }
     match std::fs::remove_file(&full) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -2045,4 +2930,16 @@ fn remap_strings(v: &mut serde_json::Value, f: &dyn Fn(&str) -> Option<String>) 
             .fold(false, |acc, x| remap_strings(x, f) | acc),
         _ => false,
     }
+}
+
+/// Whether `source` calls `name.valid()` (the variable `name`, not a longer
+/// one ending in it): the script handles the entity being missing.
+fn checks_valid(source: &str, name: &str) -> bool {
+    let needle = format!("{name}.valid()");
+    source.match_indices(&needle).any(|(at, _)| {
+        !source[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+    })
 }

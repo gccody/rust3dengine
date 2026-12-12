@@ -54,7 +54,7 @@ use super::icons;
 use super::state::{Dialog, Prefs, UiState};
 use super::theme::PALETTE;
 use super::widgets;
-use crate::core::{EditorCore, export_summary};
+use crate::core::{EditorCore, export_summary_at};
 
 /// What a finished export left behind, for the result page.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,6 +81,23 @@ pub struct ExportOutcome {
     pub report: ExportReport,
     /// Where "Create .zip" writes the zip.
     pub zip_path: PathBuf,
+    /// butler, itch.io's uploader, as found when the page first showed
+    /// (`None`: not looked for yet).
+    pub butler: Option<crate::core::itch::ButlerStatus>,
+    /// The itch.io project typed on the page (`user/game`).
+    pub itch_project: String,
+    /// The itch.io API key being pasted (never shown in debug output).
+    pub itch_key: SecretText,
+}
+
+/// Text that must not appear in logs or debug output (a pasted API key).
+#[derive(Clone, Default, PartialEq)]
+pub struct SecretText(pub String);
+
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_empty() { "\"\"" } else { "\"…\"" })
+    }
 }
 
 /// Zips an export on a background thread (a debug player is hundreds of
@@ -96,6 +113,9 @@ pub struct ZipJob {
     pub path: PathBuf,
     /// The result was announced (status bar, console).
     pub reported: bool,
+    /// It brings the zip of an earlier export up to date (started by the
+    /// export, not by "Create .zip").
+    pub updating: bool,
     slot: Arc<OnceLock<Result<ZipReport, String>>>,
     cancel: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -124,6 +144,7 @@ impl ZipJob {
             folder,
             path,
             reported: false,
+            updating: false,
             slot,
             cancel,
             thread,
@@ -160,6 +181,7 @@ impl ZipJob {
             folder,
             path,
             reported: false,
+            updating: false,
             slot: Arc::new(OnceLock::new()),
             cancel: Arc::new(AtomicBool::new(false)),
             thread: None,
@@ -186,6 +208,22 @@ pub fn forget_finished_zip(job: &mut Option<ZipJob>) {
     }
 }
 
+/// After an export: when the zip of an earlier export is next to the
+/// folder, zips the new files over it (on the background thread), so the
+/// file people send is never the old game. Returns whether it started.
+pub fn start_zip_update(ui: &mut UiState, outcome: Option<&ExportOutcome>) -> bool {
+    let Some(o) = outcome else {
+        return false;
+    };
+    if !o.zip_path.is_file() || ui.export_zip.as_ref().is_some_and(ZipJob::running) {
+        return false;
+    }
+    let mut job = ZipJob::start(o.report.clone(), o.folder.clone(), o.zip_path.clone());
+    job.updating = true;
+    ui.export_zip = Some(job);
+    true
+}
+
 /// Do `a` and `b` name the same folder (typed relative or absolute,
 /// with or without a trailing separator)?
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -204,13 +242,22 @@ pub fn share_text(report: &ExportReport, zip: &Path) -> String {
             "To share the game, send your friends one file: \"Create .zip\" packs the app into {zip_name}. They unzip it and open the app."
         ),
         t => {
-            let exe = report
-                .executable
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let name = |p: &Path| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            };
+            let exe = name(&report.executable);
+            let packed = match &report.native_scripts {
+                Some(n) => format!(
+                    "{exe}, its assets ({}) and its compiled scripts ({})",
+                    name(&report.bundle),
+                    name(&n.library)
+                ),
+                None => format!("{exe} and its assets ({})", name(&report.bundle)),
+            };
             format!(
-                "To share the game, send your friends one file: \"Create .zip\" packs {exe} and its .pak into {zip_name}. They unzip it on {} and start {exe}.",
+                "To share the game, send your friends one file: \"Create .zip\" packs {packed} into {zip_name}. They unzip it on {} and start {exe}.",
                 t.label()
             )
         }
@@ -222,7 +269,7 @@ impl ExportOutcome {
     pub fn from_report(report: &ExportReport, out_dir: &Path) -> ExportOutcome {
         let zip_path = default_zip_path(report, out_dir);
         ExportOutcome {
-            summary: export_summary(report),
+            summary: export_summary_at(report, &widgets::short_path(&report.package)),
             folder: out_dir.to_path_buf(),
             executable: report.executable.clone(),
             playable_here: Some(report.target) == ExportTarget::host(),
@@ -234,6 +281,9 @@ impl ExportOutcome {
             share: share_text(report, &zip_path),
             report: report.clone(),
             zip_path,
+            butler: None,
+            itch_project: String::new(),
+            itch_key: SecretText::default(),
         }
     }
 }
@@ -452,6 +502,23 @@ pub fn code_spans(text: &str) -> Vec<(bool, &str)> {
         .collect()
 }
 
+/// A warning whose technical part ([`ember_runtime::build_info::DEVELOPER_DETAILS`]) is
+/// folded away under "Details for developers".
+fn warning_with_details(u: &mut Ui, text: &str, salt: (&str, usize)) {
+    let (plain, details) = ember_runtime::build_info::split_details(text);
+    warning_line(u, plain);
+    if let Some(details) = details {
+        u.indent(salt, |u| {
+            egui::CollapsingHeader::new(
+                RichText::new("Details for developers").color(PALETTE.text_dim),
+            )
+            .id_salt(salt)
+            .default_open(false)
+            .show(u, |u| rich_line(u, details));
+        });
+    }
+}
+
 fn rich_line(u: &mut Ui, text: &str) {
     let mut job = egui::text::LayoutJob::default();
     let style = u.style().clone();
@@ -502,20 +569,56 @@ fn play_command(executable: &Path) -> std::io::Result<std::process::Command> {
 
 /// What the result page asked for.
 enum ResultAction {
+    /// Open File → Project Settings (the Escape menu choice).
+    ProjectSettings,
     OpenFolder,
     Play,
     Zip,
     ShowZip,
+    /// Upload the export to itch.io with butler.
+    UploadItch(String),
+    /// Save the pasted itch.io API key in the project.
+    SaveItchKey(String),
+    /// Forget the project's itch.io API key.
+    ForgetItchKey,
     Close,
 }
 
+/// What the itch.io part of the result page asked for.
+enum ItchAction {
+    Upload(String),
+    SaveKey(String),
+    ForgetKey,
+}
+
 /// Draws the result page; returns whether the dialog stays open.
-fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &mut ExportOutcome) -> bool {
+fn show_result(
+    ctx: &egui::Context,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    outcome: &mut ExportOutcome,
+) -> bool {
+    let typing = ctx.memory(|m| m.focused().is_some());
+    if outcome.butler.is_none() {
+        // Looked for once per result page (one quick local command).
+        outcome.butler = Some(core.itch_status());
+        let dir = core.project_dir.display().to_string();
+        outcome.itch_project = ui
+            .prefs
+            .itch_projects
+            .get(&dir)
+            .cloned()
+            .unwrap_or_default();
+    }
     let zip_state = ui
         .export_zip
         .as_ref()
         .filter(|j| j.path == outcome.zip_path)
         .map(|j| j.result().cloned());
+    let updating = ui
+        .export_zip
+        .as_ref()
+        .is_some_and(|j| j.path == outcome.zip_path && j.updating);
     // Another export's zip is still running: one at a time.
     let other_zip = zip_state.is_none() && ui.export_zip.as_ref().is_some_and(ZipJob::running);
     let (action, esc) = modal(
@@ -525,7 +628,8 @@ fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &mut ExportOutcom
         icons::CHECK_CIRCLE,
         520.0,
         |u| {
-            u.label(RichText::new(&outcome.summary).color(PALETTE.success));
+            u.label(RichText::new(&outcome.summary).color(PALETTE.success))
+                .on_hover_text(outcome.report.package.display().to_string());
             u.add_space(4.0);
             for line in &outcome.info {
                 u.horizontal_top(|u| {
@@ -533,8 +637,16 @@ fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &mut ExportOutcom
                     rich_line(u, line);
                 });
             }
-            for note in &outcome.notes {
-                warning_line(u, note);
+            let mut settings = false;
+            if !outcome.info.is_empty()
+                && u.small_button(format!("{}  Project Settings…", icons::GEAR))
+                    .on_hover_text("Choose what Escape does in the exported game")
+                    .clicked()
+            {
+                settings = true;
+            }
+            for (i, note) in outcome.notes.iter().enumerate() {
+                warning_with_details(u, note, ("export-note", i));
             }
             u.add_space(6.0);
             u.horizontal_top(|u| {
@@ -545,19 +657,33 @@ fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &mut ExportOutcom
                 Some(None) => {
                     u.horizontal(|u| {
                         u.spinner();
-                        u.label(RichText::new("Creating the zip…").color(PALETTE.text_dim));
+                        let text = if updating {
+                            format!(
+                                "Updating {} to this export (it held the previous one)…",
+                                widgets::short_path(&outcome.zip_path)
+                            )
+                        } else {
+                            "Creating the zip…".to_string()
+                        };
+                        u.label(RichText::new(text).color(PALETTE.text_dim));
                     });
                 }
                 Some(Some(Ok(z))) => {
                     u.label(
                         RichText::new(format!(
-                            "{}  Created {} ({})",
+                            "{}  {} {} ({})",
                             icons::CHECK_CIRCLE,
-                            z.path.display(),
+                            if updating {
+                                "Updated the zip of the earlier export:"
+                            } else {
+                                "Created"
+                            },
+                            widgets::short_path(&z.path),
                             format_size(z.bytes)
                         ))
                         .color(PALETTE.success),
-                    );
+                    )
+                    .on_hover_text(z.path.display().to_string());
                 }
                 Some(Some(Err(e))) => {
                     u.label(
@@ -570,8 +696,16 @@ fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &mut ExportOutcom
                 }
                 None => {}
             }
+            let mut action = settings.then_some(ResultAction::ProjectSettings);
+            match itch_section(u, outcome, core.itch_push.as_ref()) {
+                Some(ItchAction::Upload(project)) => {
+                    action = Some(ResultAction::UploadItch(project));
+                }
+                Some(ItchAction::SaveKey(key)) => action = Some(ResultAction::SaveItchKey(key)),
+                Some(ItchAction::ForgetKey) => action = Some(ResultAction::ForgetItchKey),
+                None => {}
+            }
             u.add_space(10.0);
-            let mut action = None;
             u.horizontal_wrapped(|u| {
                 if widgets::icon_text_button(u, icons::FOLDER_OPEN, "Open Folder").clicked() {
                     action = Some(ResultAction::OpenFolder);
@@ -610,12 +744,17 @@ fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &mut ExportOutcom
                     }
                 }
                 u.with_layout(egui::Layout::right_to_left(egui::Align::Min), |u| {
-                    if widgets::primary_button(u, "Close").clicked() {
+                    if widgets::primary_button(u, "Done")
+                        .on_hover_text("Close this page (Enter)")
+                        .clicked()
+                    {
                         action = Some(ResultAction::Close);
                     }
                 });
             });
-            if u.input(|i| i.key_pressed(egui::Key::Enter)) {
+            // Enter closes the page, except the Enter that ends typing in
+            // the itch.io field.
+            if !typing && action.is_none() && u.input(|i| i.key_pressed(egui::Key::Enter)) {
                 action = Some(ResultAction::Close);
             }
             action
@@ -653,8 +792,219 @@ fn show_result(ctx: &egui::Context, ui: &mut UiState, outcome: &mut ExportOutcom
             }
             true
         }
+        Some(ResultAction::UploadItch(project)) => {
+            let dir = core.project_dir.display().to_string();
+            ui.prefs.itch_projects.insert(dir, project.clone());
+            ui.prefs_dirty = true;
+            let folder = outcome.folder.clone();
+            let status = outcome.butler.clone();
+            match core.start_itch_push(&folder, &project, outcome.report.target, status.as_ref()) {
+                Ok(job) => {
+                    let msg = format!("Uploading to itch.io ({})…", job.destination);
+                    ui.status(msg);
+                }
+                Err(e) => ui.error(format!("Cannot upload to itch.io: {e}")),
+            }
+            true
+        }
+        Some(ResultAction::SaveItchKey(key)) => {
+            match core.set_itch_key(Some(&key)) {
+                Ok(()) => {
+                    outcome.itch_key = SecretText::default();
+                    outcome.butler = Some(core.itch_status());
+                    ui.status("Saved the itch.io API key for this project");
+                }
+                Err(e) => ui.error(format!("Cannot save the API key: {e}")),
+            }
+            true
+        }
+        Some(ResultAction::ForgetItchKey) => {
+            match core.set_itch_key(None) {
+                Ok(()) => {
+                    outcome.butler = Some(core.itch_status());
+                    ui.status("Forgot the project's itch.io API key");
+                }
+                Err(e) => ui.error(format!("Cannot forget the API key: {e}")),
+            }
+            true
+        }
         Some(ResultAction::Close) => false,
+        Some(ResultAction::ProjectSettings) => {
+            ui.pending_dialog = Some(Dialog::ProjectSettings(Box::new(
+                super::project_settings_ui::ProjectSettingsDraft::new(core.project_settings()),
+            )));
+            false
+        }
         None => !esc,
+    }
+}
+
+/// The "Upload to itch.io" part of the result page: what to do first, or
+/// the project field and the Upload button with the upload's progress.
+/// Returns the project to upload to when Upload was clicked.
+fn itch_section(
+    u: &mut Ui,
+    outcome: &mut ExportOutcome,
+    job: Option<&crate::core::itch::PushJob>,
+) -> Option<ItchAction> {
+    let butler = outcome.butler.clone()?;
+    u.add_space(6.0);
+    u.horizontal_top(|u| {
+        u.label(RichText::new(icons::GLOBE_HEMISPHERE_WEST).color(PALETTE.accent));
+        rich_line(
+            u,
+            "To put it online, upload the zip on your game's page at itch.io (Upload new project, Kind: Downloadable).",
+        );
+    });
+    if let Some(advice) = butler.advice() {
+        u.horizontal_top(|u| {
+            u.label(RichText::new(icons::INFO).color(PALETTE.text_dim));
+            rich_line(u, &advice);
+        });
+        butler.path.as_ref()?;
+        // Installed, no login: paste an API key here instead of a terminal.
+        let mut save = None;
+        u.horizontal(|u| {
+            u.label("API key");
+            let edit = u.add(
+                egui::TextEdit::singleline(&mut outcome.itch_key.0)
+                    .password(true)
+                    .hint_text("paste your itch.io API key")
+                    .desired_width(220.0),
+            );
+            let checked = crate::core::itch::check_key(&outcome.itch_key.0);
+            let entered = edit.lost_focus() && u.input(|i| i.key_pressed(egui::Key::Enter));
+            let tip = match &checked {
+                Ok(_) => "Kept in this project (.ember/itch_api_key, readable by you only and kept out of version control and exports)".to_string(),
+                Err(e) => e.clone(),
+            };
+            let clicked = u
+                .add_enabled(checked.is_ok(), egui::Button::new("Save key"))
+                .on_hover_text(tip.clone())
+                .on_disabled_hover_text(tip)
+                .clicked();
+            if (clicked || entered)
+                && let Ok(key) = checked
+            {
+                save = Some(ItchAction::SaveKey(key));
+            }
+            u.hyperlink_to("Get a key", "https://itch.io/user/settings/api-keys")
+                .on_hover_text("itch.io → Settings → API keys → Generate new API key");
+        });
+        return save;
+    }
+    let mut forget = false;
+    if butler.project_key {
+        u.horizontal(|u| {
+            u.label(
+                RichText::new(format!(
+                    "{}  Uploads use the API key saved in this project",
+                    icons::KEY
+                ))
+                .color(PALETTE.text_dim)
+                .small(),
+            );
+            forget = u
+                .small_button("Forget key")
+                .on_hover_text("Delete the saved key (.ember/itch_api_key)")
+                .clicked();
+        });
+    }
+    if forget {
+        return Some(ItchAction::ForgetKey);
+    }
+    let mine = job.filter(|j| same_dir(&j.folder, &outcome.folder));
+    let busy = job.is_some_and(|j| j.result().is_none());
+    let checked = crate::core::itch::check_project(&outcome.itch_project);
+    let mut upload = None;
+    u.horizontal(|u| {
+        u.label("itch.io project");
+        u.add(
+            egui::TextEdit::singleline(&mut outcome.itch_project)
+                .hint_text("your-name/your-game")
+                .desired_width(200.0),
+        );
+        let channel = crate::core::itch::channel(outcome.report.target);
+        let tip = match &checked {
+            Ok(p) => format!("butler push {} {p}:{channel}", outcome.folder.display()),
+            Err(e) => e.clone(),
+        };
+        if u.add_enabled(
+            checked.is_ok() && !busy,
+            egui::Button::new(format!("{}  Upload to itch.io", icons::CLOUD)),
+        )
+        .on_hover_text(tip.clone())
+        .on_disabled_hover_text(if busy {
+            "An upload is running".to_string()
+        } else {
+            tip
+        })
+        .clicked()
+        {
+            upload = checked.clone().ok();
+        }
+    });
+    match mine.map(|j| (j.result(), j.progress(), j.fraction(), &j.destination)) {
+        Some((None, progress, fraction, dest)) => {
+            u.horizontal(|u| {
+                u.spinner();
+                u.label(RichText::new(format!("Uploading to {dest}…")).color(PALETTE.text_dim));
+            });
+            if let Some(f) = fraction {
+                u.add(
+                    egui::ProgressBar::new(f)
+                        .show_percentage()
+                        .desired_width(u.available_width().min(360.0)),
+                );
+            } else if let Some(line) = progress {
+                u.label(RichText::new(line).color(PALETTE.text_faint).small());
+            }
+            u.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        Some((Some(Ok(())), _, _, dest)) => {
+            u.label(
+                RichText::new(format!("{}  Uploaded to {dest}", icons::CHECK_CIRCLE))
+                    .color(PALETTE.success),
+            );
+        }
+        Some((Some(Err(e)), _, _, _)) => {
+            u.label(
+                RichText::new(format!("{}  Upload failed: {e}", icons::WARNING_CIRCLE))
+                    .color(PALETTE.error),
+            );
+        }
+        None => {}
+    }
+    upload.map(ItchAction::Upload)
+}
+
+/// Tells the console and the status bar when an itch.io upload finished
+/// (once), with the result page open or not.
+pub fn poll_itch(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
+    let Some(job) = &mut core.itch_push else {
+        return;
+    };
+    let Some(result) = job.result().cloned() else {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        return;
+    };
+    if job.reported {
+        return;
+    }
+    job.reported = true;
+    let dest = job.destination.clone();
+    match result {
+        Ok(()) => {
+            let msg = format!("Uploaded the game to itch.io ({dest})");
+            core.log.info("editor", msg.clone());
+            ui.status(msg);
+        }
+        Err(e) => {
+            core.log
+                .warn("export", format!("itch.io upload to {dest} failed: {e}"));
+            ui.error(format!("The itch.io upload failed: {e}"));
+        }
     }
 }
 
@@ -676,8 +1026,13 @@ pub fn poll_zip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
     match result {
         Ok(z) => {
             let msg = format!(
-                "Created {} ({}); send this file to share the game",
-                z.path.display(),
+                "{} {} ({}); send this file to share the game",
+                if job.updating {
+                    "Updated the zip of the earlier export,"
+                } else {
+                    "Created"
+                },
+                widgets::short_path(&z.path),
                 format_size(z.bytes)
             );
             core.log.info("editor", msg.clone());
@@ -693,10 +1048,11 @@ pub fn poll_zip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
 /// Draws the dialog and runs the export when confirmed.
 pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d: ExportDialog) {
     if let Some(outcome) = &mut d.result {
-        if show_result(ctx, ui, outcome) {
+        if show_result(ctx, core, ui, outcome) {
             ui.dialog = Some(Dialog::Export(Box::new(d)));
         } else {
-            ui.dialog = None;
+            // The result page can hand over to Project Settings.
+            ui.dialog = ui.pending_dialog.take();
         }
         return;
     }
@@ -756,15 +1112,20 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
         match (&d.status.player, &d.status.guidance) {
             (Some(p), _) => {
                 u.label(
-                    RichText::new(format!("{}  Ships {}", icons::CHECK_CIRCLE, p.display()))
-                        .color(PALETTE.success)
-                        .small(),
-                );
+                    RichText::new(format!(
+                        "{}  Ships {}",
+                        icons::CHECK_CIRCLE,
+                        widgets::short_path(p)
+                    ))
+                    .color(PALETTE.success)
+                    .small(),
+                )
+                .on_hover_text(p.display().to_string());
                 if let Some(summary) = d.player_summary() {
                     widgets::hint(u, &summary);
                 }
-                for warning in d.warnings() {
-                    warning_line(u, warning);
+                for (i, warning) in d.warnings().iter().enumerate() {
+                    warning_with_details(u, warning, ("export-warning", i));
                 }
             }
             (None, Some(_)) if d.checking_tools() && Toolchain::last_known().is_none() => {
@@ -780,17 +1141,27 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
                 u.label(
                     RichText::new(format!("{}  {}", icons::INFO, g.summary)).color(PALETTE.warning),
                 );
-                for (i, step) in g.steps.iter().enumerate() {
-                    u.horizontal_top(|u| {
-                        u.label(RichText::new(format!("{}.", i + 1)).color(PALETTE.text_faint));
-                        rich_line(u, step);
-                    });
-                }
-                if let Some(cmd) = &g.build_command
-                    && widgets::icon_text_button(u, icons::COPY, "Copy build command").clicked()
-                {
-                    copy = Some(cmd.clone());
-                }
+                // What it means, for someone who downloaded the editor; the build steps
+                // are for people who build Ember themselves.
+                rich_line(u, &g.advice);
+                egui::CollapsingHeader::new(
+                    RichText::new("Details for developers").color(PALETTE.text_dim),
+                )
+                .id_salt(("export-guidance", d.target.name()))
+                .default_open(false)
+                .show(u, |u| {
+                    for (i, step) in g.steps.iter().enumerate() {
+                        u.horizontal_top(|u| {
+                            u.label(RichText::new(format!("{}.", i + 1)).color(PALETTE.text_faint));
+                            rich_line(u, step);
+                        });
+                    }
+                    if let Some(cmd) = &g.build_command
+                        && widgets::icon_text_button(u, icons::COPY, "Copy build command").clicked()
+                    {
+                        copy = Some(cmd.clone());
+                    }
+                });
                 if d.checking_tools() {
                     u.horizontal(|u| {
                         u.spinner();
@@ -842,9 +1213,13 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
     if let Some(player) = d.status.player.clone() {
         match core.export(Path::new(d.out_dir.trim()), &player, d.target, true) {
             Ok(report) => {
-                ui.status(export_summary(&report));
+                ui.status(export_summary_at(
+                    &report,
+                    &widgets::short_path(&report.package),
+                ));
                 d.finish(&report);
                 forget_finished_zip(&mut ui.export_zip);
+                start_zip_update(ui, d.result.as_ref());
             }
             Err(e) => {
                 ui.error(format!("Export failed: {e}"));
@@ -1124,6 +1499,7 @@ mod tests {
             identifier_assigned: Some("space-game".into()),
             escape: "Escape opens the built-in pause menu.".into(),
             native_scripts: None,
+            icon: String::new(),
         }
     }
 
@@ -1141,6 +1517,24 @@ mod tests {
             "{}",
             r.summary
         );
+        assert!(r.summary.contains("/out/game"), "{}", r.summary);
+        // A giant folder path loses its middle on the page (the label's
+        // tooltip has all of it).
+        let deep: PathBuf = std::iter::once("/home".to_string())
+            .chain((0..12).map(|i| format!("folder-number-{i}")))
+            .chain(["game-build".to_string(), "windows".to_string()])
+            .collect();
+        let long = ExportOutcome::from_report(&report(ExportTarget::Windows, &deep), &deep);
+        assert!(
+            long.summary.contains('…') && long.summary.contains("game-build"),
+            "{}",
+            long.summary
+        );
+        assert!(
+            !long.summary.contains("folder-number-5"),
+            "{}",
+            long.summary
+        );
         // The new save name is the console's business, not the page's.
         assert_eq!(r.info.len(), 1, "{:?}", r.info);
         assert!(r.info[0].contains("pause menu"), "{:?}", r.info);
@@ -1153,7 +1547,8 @@ mod tests {
         // The page describes what the zip holds: the game and its .pak.
         assert!(
             r.share.contains("one file")
-                && r.share.contains("space-game.exe and its .pak")
+                && r.share
+                    .contains("space-game.exe and its assets (space-game.pak)")
                 && r.share.contains("space-game-windows.zip")
                 && !r.share.contains("folder"),
             "{}",
@@ -1204,6 +1599,47 @@ mod tests {
         assert!(text.contains("open the app"), "{text}");
     }
 
+    /// Re-exporting next to a zip of the earlier export re-zips it, so the
+    /// file people send is never the old game; without a zip, none is made.
+    #[test]
+    fn a_new_export_brings_the_earlier_zip_up_to_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("linux");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut r = report(ExportTarget::Linux, &out);
+        r.executable = out.join("space-game");
+        std::fs::write(&r.executable, b"old player").unwrap();
+        std::fs::write(&r.bundle, b"old assets").unwrap();
+        let outcome = ExportOutcome::from_report(&r, &out);
+        let mut ui = UiState::default();
+        // No zip yet: nothing is zipped unasked.
+        assert!(!start_zip_update(&mut ui, Some(&outcome)));
+        assert!(ui.export_zip.is_none());
+        let mut first = ZipJob::start(r.clone(), out.clone(), outcome.zip_path.clone());
+        first.wait();
+        let old_len = std::fs::metadata(&outcome.zip_path).unwrap().len();
+        // The game is exported again, bigger.
+        std::fs::write(&r.bundle, vec![7u8; 4096]).unwrap();
+        assert_eq!(
+            EditorCore::existing_zip(&r, &out),
+            Some(outcome.zip_path.clone())
+        );
+        assert!(start_zip_update(&mut ui, Some(&outcome)));
+        let job = ui.export_zip.as_mut().unwrap();
+        assert!(job.updating);
+        job.wait();
+        let z = job.result().cloned().unwrap().unwrap();
+        assert_eq!(z.path, outcome.zip_path);
+        let new_len = std::fs::metadata(&outcome.zip_path).unwrap().len();
+        assert!(new_len > old_len, "{old_len} -> {new_len}");
+        let ctx = egui::Context::default();
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir2.path(), true).unwrap();
+        poll_zip(&ctx, &mut core, &mut ui);
+        let status = ui.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.contains("Updated the zip"), "{status}");
+    }
+
     #[test]
     fn exporting_waits_while_its_folder_is_zipped() {
         let dir = tempfile::tempdir().unwrap();
@@ -1240,6 +1676,173 @@ mod tests {
         let mut slot = Some(job);
         forget_finished_zip(&mut slot);
         assert!(slot.is_some());
+    }
+
+    #[test]
+    fn the_share_text_names_every_file_the_zip_packs() {
+        let out = Path::new("/out/game");
+        let mut r = report(ExportTarget::Windows, out);
+        let text = share_text(&r, Path::new("/out/space-game-windows.zip"));
+        assert!(
+            text.contains("space-game.exe and its assets (space-game.pak)"),
+            "{text}"
+        );
+        r.native_scripts = Some(ember_runtime::export_scripts::NativeScripts {
+            library: out.join("space-game_scripts.dll"),
+            modules: 3,
+            functions: 12,
+            bytes: 1 << 20,
+        });
+        let text = share_text(&r, Path::new("/out/space-game-windows.zip"));
+        for file in [
+            "space-game.exe",
+            "space-game.pak",
+            "space-game_scripts.dll",
+            "space-game-windows.zip",
+        ] {
+            assert!(text.contains(file), "{file} missing: {text}");
+        }
+    }
+
+    #[test]
+    fn done_closes_the_result_page() {
+        let mut h = crate::gui::harness::Harness::new();
+        let mut d = ExportDialog::with_toolchain("/out".into(), &Prefs::default(), no_tools());
+        d.finish(&report(ExportTarget::Windows, Path::new("/out/game")));
+        h.ui.dialog = Some(Dialog::Export(Box::new(d)));
+        h.idle();
+        h.idle();
+        assert!(h.find("Game Exported").is_some(), "{:?}", h.texts());
+        let done = h.find("Done").expect("a Done button");
+        h.click(done.center());
+        h.idle();
+        assert!(h.ui.dialog.is_none(), "Done closes the page");
+        // Enter closes it as well.
+        let mut d = ExportDialog::with_toolchain("/out".into(), &Prefs::default(), no_tools());
+        d.finish(&report(ExportTarget::Windows, Path::new("/out/game")));
+        h.ui.dialog = Some(Dialog::Export(Box::new(d)));
+        h.idle();
+        h.key(egui::Key::Enter, egui::Modifiers::NONE);
+        h.idle();
+        assert!(h.ui.dialog.is_none(), "Enter closes the page");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_result_page_uploads_to_itch_with_butler_when_it_is_ready() {
+        use crate::core::itch::ButlerStatus;
+        use std::os::unix::fs::PermissionsExt;
+        let mut h = crate::gui::harness::Harness::new();
+        let dir = tempfile::tempdir().unwrap();
+        let butler = dir.path().join("butler");
+        std::fs::write(&butler, "#!/bin/sh\necho \"pushed $3\"\n").unwrap();
+        std::fs::set_permissions(&butler, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let open = |h: &mut crate::gui::harness::Harness, status: ButlerStatus| {
+            let mut d = ExportDialog::with_toolchain("/out".into(), &Prefs::default(), no_tools());
+            d.out_dir = dir.path().display().to_string();
+            d.finish(&report(ExportTarget::Windows, dir.path()));
+            d.result.as_mut().unwrap().butler = Some(status);
+            h.ui.dialog = Some(Dialog::Export(Box::new(d)));
+            h.idle();
+            h.idle();
+        };
+        // Not installed: what to do instead.
+        open(
+            &mut h,
+            ButlerStatus {
+                path: None,
+                version: None,
+                logged_in: false,
+                project_key: false,
+            },
+        );
+        assert!(h.find_containing("install butler").is_some());
+        assert!(h.find_containing("Upload to itch.io").is_none());
+        // Installed without a login: paste an API key on the page.
+        open(
+            &mut h,
+            ButlerStatus {
+                path: Some(butler.clone()),
+                version: Some("v15".into()),
+                logged_in: false,
+                project_key: false,
+            },
+        );
+        assert!(h.find_containing("Upload to itch.io").is_none());
+        let field = h
+            .find_containing("paste your itch.io API key")
+            .unwrap()
+            .center();
+        h.click(field);
+        h.type_text("secret-key-123");
+        h.idle();
+        let save = h.find_containing("Save key").unwrap().center();
+        h.click(save);
+        h.idle();
+        h.idle();
+        assert_eq!(
+            crate::core::itch::saved_key(&h.core.project_dir).as_deref(),
+            Some("secret-key-123")
+        );
+        let Some(Dialog::Export(d)) = &h.ui.dialog else {
+            panic!("the page stays open");
+        };
+        let outcome = d.result.as_ref().unwrap();
+        assert!(outcome.itch_key.0.is_empty(), "the field is cleared");
+        assert!(
+            !format!("{outcome:?}").contains("secret-key"),
+            "never in debug output"
+        );
+        assert!(
+            !h.core
+                .log
+                .entries()
+                .any(|e| e.message.contains("secret-key")),
+            "never logged"
+        );
+        // Ready: type the project, upload.
+        open(
+            &mut h,
+            ButlerStatus {
+                path: Some(butler.clone()),
+                version: Some("v15".into()),
+                logged_in: true,
+                project_key: true,
+            },
+        );
+        assert!(h.find_containing("Forget key").is_some());
+        let field = h.find_containing("your-name/your-game").unwrap().center();
+        h.click(field);
+        h.type_text("Slime/Quest");
+        h.key(egui::Key::Enter, egui::Modifiers::NONE);
+        h.idle();
+        assert!(
+            h.ui.dialog.is_some(),
+            "Enter in the field keeps the page open"
+        );
+        let upload = h.find_containing("Upload to itch.io").unwrap().center();
+        h.click(upload);
+        h.idle();
+        let start = std::time::Instant::now();
+        while h.core.itch_push.as_ref().unwrap().result().is_none() {
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::yield_now();
+        }
+        h.idle();
+        h.idle();
+        assert_eq!(
+            h.core.itch_push.as_ref().unwrap().destination,
+            "slime/quest:windows"
+        );
+        assert!(
+            h.find_containing("Uploaded to slime/quest:windows")
+                .is_some()
+        );
+        let key = h.core.project_dir.display().to_string();
+        assert_eq!(
+            h.ui.prefs.itch_projects.get(&key).map(String::as_str),
+            Some("slime/quest")
+        );
     }
 
     #[test]

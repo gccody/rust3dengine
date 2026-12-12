@@ -63,6 +63,166 @@ impl Snapshot {
     }
 }
 
+/// The label of a long edit that is named after what it changed when it
+/// ends ([`describe_edit`]): inspector and mini-inspector edits, so the
+/// Edit menu reads "Undo Set Door › Script › Open Height".
+pub const DESCRIBED_EDIT: &str = "Inspector edit";
+
+/// `snake_case` as words: `open_height` → "Open Height".
+fn words(key: &str) -> String {
+    let named = match key {
+        "translation" => "position",
+        "rigid_body" => "rigid body",
+        other => other,
+    };
+    named
+        .split(['_', ' '])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().chain(c).collect::<String>(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The changed leaves of two JSON values: for each, the path of object
+/// keys leading to it (array indices and enum tags left out).
+fn changed_paths(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+    path: &mut Vec<String>,
+    out: &mut Vec<Vec<String>>,
+) {
+    use serde_json::Value;
+    if out.len() > 64 {
+        return;
+    }
+    match (before, after) {
+        (Value::Object(a), Value::Object(b)) => {
+            let keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+            for k in keys {
+                let (x, y) = (
+                    a.get(k).unwrap_or(&Value::Null),
+                    b.get(k).unwrap_or(&Value::Null),
+                );
+                if x != y {
+                    // Enum variant tags ("Float", "Box") are not names of
+                    // what changed.
+                    let tag = k.chars().next().is_some_and(char::is_uppercase);
+                    if !tag {
+                        path.push(k.clone());
+                    }
+                    changed_paths(x, y, path, out);
+                    if !tag {
+                        path.pop();
+                    }
+                }
+            }
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            for (x, y) in a.iter().zip(b) {
+                if x != y {
+                    changed_paths(x, y, path, out);
+                }
+            }
+        }
+        _ => {
+            if before != after {
+                out.push(path.clone());
+            }
+        }
+    }
+}
+
+/// Names an edit after what it changed: "Set Door › Script › Open Height"
+/// (one field of one component), "Set Door › Transform" (several fields),
+/// "Edit Door" (several components), "Set 3 objects › Transform ›
+/// Position" (the same field of several objects). `None` when entities
+/// were added or removed or nothing changed (the caller keeps its label).
+pub fn describe_edit(before: &Snapshot, after: &Snapshot) -> Option<String> {
+    if before.records.len() != after.records.len() {
+        return None;
+    }
+    let mut names = Vec::new();
+    // (component, field path) changed per entity, merged across entities.
+    let mut changes: std::collections::BTreeSet<(String, Vec<String>)> = Default::default();
+    for (id, b) in &before.records {
+        let a = after.records.get(id)?;
+        if a == b {
+            continue;
+        }
+        let (Ok(jb), Ok(ja)) = (serde_json::to_value(b), serde_json::to_value(a)) else {
+            return None;
+        };
+        let mut out = Vec::new();
+        changed_paths(&jb, &ja, &mut Vec::new(), &mut out);
+        let mut named = false;
+        for p in out {
+            let Some((component, rest)) = p.split_first() else {
+                continue;
+            };
+            // Sibling order follows other edits, and a prefab instance's
+            // override list follows edits of its members: bookkeeping that
+            // names nothing (an edit of one field of a door in a prefab
+            // instance is "Set Door › Script › Swing", not "Edit 2
+            // objects").
+            if component == "sibling_order" || component == "prefab_instance" {
+                continue;
+            }
+            changes.insert((component.clone(), rest.to_vec()));
+            named = true;
+        }
+        if !named {
+            continue;
+        }
+        names.push(
+            a.name
+                .as_ref()
+                .map(|n| n.0.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("Entity #{}", id.0)),
+        );
+    }
+    let who = match names.as_slice() {
+        [] => return None,
+        [one] => one.clone(),
+        many => format!("{} objects", many.len()),
+    };
+    let components: std::collections::BTreeSet<&String> = changes.iter().map(|(c, _)| c).collect();
+    match components.into_iter().collect::<Vec<_>>().as_slice() {
+        [] => None,
+        [component] => {
+            let component = component.as_str();
+            if component == "name" {
+                return Some(format!("Rename {who}"));
+            }
+            // The field: the last named key of the changed leaves, when
+            // they all agree (a script's exported field, a vector).
+            let fields: std::collections::BTreeSet<String> = changes
+                .iter()
+                .filter_map(|(_, rest)| {
+                    rest.iter()
+                        .rev()
+                        .find(|k| k.parse::<usize>().is_err())
+                        .cloned()
+                })
+                .collect();
+            let fields: Vec<String> = fields.into_iter().collect();
+            Some(match fields.as_slice() {
+                [field] if field != component => {
+                    format!("Set {who} › {} › {}", words(component), words(field))
+                }
+                _ => format!("Set {who} › {}", words(component)),
+            })
+        }
+        _ => Some(format!("Edit {who}")),
+    }
+}
+
 /// One entity's change.
 #[derive(Clone, Debug, PartialEq)]
 struct EntityChange {
@@ -455,6 +615,112 @@ impl History {
         }
     }
 
+    /// The id of the newest undo step, unless a step was undone since it
+    /// (then nothing can be added to it): see [`History::amend_last_file`].
+    pub fn last_id(&self) -> Option<u64> {
+        if self.redo.is_empty() {
+            self.undo.last().map(|c| c.id)
+        } else {
+            None
+        }
+    }
+
+    /// Makes the newest step (if it is still step `id`) also cover a later
+    /// write of `path`: undo then restores what the file held before the
+    /// step, redo writes `after`. Edits of one field made in quick
+    /// succession (a dragged number) are one undo step this way. Returns
+    /// false, changing nothing, when step `id` is not the newest or did not
+    /// write `path`.
+    pub fn amend_last_file(&mut self, id: u64, path: &str, after: Option<Vec<u8>>) -> bool {
+        if !self.redo.is_empty() {
+            return false;
+        }
+        let Some(change) = self.undo.last_mut().filter(|c| c.id == id) else {
+            return false;
+        };
+        let Some(file) = change.files.iter_mut().find(|f| f.path == path) else {
+            return false;
+        };
+        file.after = after;
+        self.revision += 1;
+        true
+    }
+
+    /// A marker for [`History::merge_since`]: steps pushed after this call
+    /// come after it.
+    pub fn mark(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Replaces the steps pushed since `mark` (two or more) by `change`,
+    /// one undo step for edits made together (an asset dropped on several
+    /// selected objects, overrides applied from several prefab instances).
+    /// The files those steps wrote go with it: each file goes back to what
+    /// it held before the first of them and forward to what the last one
+    /// wrote. Steps that moved or trashed files or edited a text document
+    /// stay as they are: returns false and changes nothing then.
+    pub fn merge_since(&mut self, mark: u64, mut change: Change) -> bool {
+        let start = self
+            .undo
+            .iter()
+            .position(|c| c.id >= mark)
+            .unwrap_or(self.undo.len());
+        let steps = &self.undo[start..];
+        let plain = |c: &Change| {
+            c.renamed.is_none()
+                && !c.trash
+                && c.doc.is_none()
+                && (c.document || !c.files.is_empty())
+        };
+        if steps.len() < 2
+            || !steps.iter().all(plain)
+            || !change.files.is_empty()
+            || !plain(&change)
+        {
+            return false;
+        }
+        let mut files: Vec<FileChange> = Vec::new();
+        for f in steps.iter().flat_map(|c| &c.files) {
+            match files.iter_mut().find(|m| m.path == f.path) {
+                Some(m) => m.after = f.after.clone(),
+                None => files.push(f.clone()),
+            }
+        }
+        // A file written back to what it held changes nothing.
+        files.retain(|f| f.before != f.after);
+        change.files = files;
+        self.undo.truncate(start);
+        self.push(change);
+        true
+    }
+
+    /// Replaces the last `count` changes with one: the difference between
+    /// `before` (the state below them) and `after` (the current state),
+    /// labelled like the first of them, so one action that took several
+    /// edits undoes in one step. Changes that touched files, renamed or
+    /// trashed assets or switched documents are left alone (their file
+    /// steps cannot be merged into a world diff); returns whether it
+    /// squashed.
+    pub fn squash_last(&mut self, count: usize, before: &Snapshot, after: &Snapshot) -> bool {
+        if count < 2 || count > self.undo.len() {
+            return false;
+        }
+        let tail = &self.undo[self.undo.len() - count..];
+        if tail
+            .iter()
+            .any(|c| !c.files.is_empty() || c.renamed.is_some() || c.trash || c.doc.is_some())
+        {
+            return false;
+        }
+        let label = tail[0].label.clone();
+        let Some(change) = Change::diff(label, before, after) else {
+            return false;
+        };
+        self.undo.truncate(self.undo.len() - count);
+        self.push(change);
+        true
+    }
+
     /// Undoes the last change. The caller must perform the returned file
     /// writes (each only if the file still holds what it expects) and move.
     pub fn undo(&mut self, world: &mut World, settings: &mut SceneSettings) -> Option<Step> {
@@ -507,6 +773,25 @@ impl History {
         self.redo.last().and_then(|c| c.moved(true))
     }
 
+    /// Did the next undo step (`redo`: redo step) write the file `path`
+    /// with exactly `content` (undo: as its result; redo: as what it
+    /// replaced)? Then that step, not the text editor's own undo, is what
+    /// Undo means in the file's editor (a rename or a replace across files
+    /// is undone everywhere at once).
+    pub fn next_step_wrote(&self, path: &str, content: &[u8], redo: bool) -> bool {
+        let step = if redo {
+            self.redo.last()
+        } else {
+            self.undo.last()
+        };
+        step.is_some_and(|c| {
+            c.files.iter().any(|f| {
+                let written = if redo { &f.before } else { &f.after };
+                f.path == path && written.as_deref() == Some(content)
+            })
+        })
+    }
+
     /// Label of the next undo step.
     pub fn undo_label(&self) -> Option<&str> {
         self.undo.last().map(|c| c.label.as_str())
@@ -515,6 +800,18 @@ impl History {
     /// Label of the next redo step.
     pub fn redo_label(&self) -> Option<&str> {
         self.redo.last().map(|c| c.label.as_str())
+    }
+
+    /// Labels of the undo steps, oldest first (the last is what Undo
+    /// undoes).
+    pub fn undo_labels(&self) -> Vec<&str> {
+        self.undo.iter().map(|c| c.label.as_str()).collect()
+    }
+
+    /// Labels of the redo steps in the order Redo applies them (the first
+    /// is what Redo redoes).
+    pub fn redo_labels(&self) -> Vec<&str> {
+        self.redo.iter().rev().map(|c| c.label.as_str()).collect()
     }
 
     /// Number of undo steps available.
@@ -565,6 +862,35 @@ impl History {
     pub fn is_dirty(&self) -> bool {
         self.unsaved || self.saved != Some(self.document_version())
     }
+
+    /// Where the saved state is in the history: the number of done steps
+    /// (the undo stack's length) at which the document is the saved one,
+    /// the nearest to the current state when several are (steps that do
+    /// not change the document). `None` when no reachable state is saved
+    /// (an edit after undoing past it, or a change made outside the
+    /// history). Undo and redo crossing it say so (see
+    /// `gui::commands::undo_note`), and the Undo History panel marks it.
+    pub fn saved_at(&self) -> Option<usize> {
+        let saved = self.saved?;
+        if self.unsaved {
+            return None;
+        }
+        // Every state in order: the undo stack, then the redo stack (whose
+        // next step is its last).
+        let steps: Vec<&Change> = self.undo.iter().chain(self.redo.iter().rev()).collect();
+        let mut version = self.base;
+        let mut matches = Vec::new();
+        for done in 0..=steps.len() {
+            if done > 0 && steps[done - 1].document {
+                version = steps[done - 1].id;
+            }
+            if version == saved {
+                matches.push(done);
+            }
+        }
+        let here = self.undo.len();
+        matches.into_iter().min_by_key(|&d| d.abs_diff(here))
+    }
 }
 
 #[cfg(test)]
@@ -586,6 +912,100 @@ mod tests {
         if let Some(c) = Change::diff(label, &before, &after) {
             history.push(c);
         }
+    }
+
+    #[test]
+    fn steps_made_together_merge_into_one() {
+        let mut w = World::new();
+        let mut s = SceneSettings::default();
+        let mut h = History::new(100);
+        let a = w.spawn_named("A");
+        let b = w.spawn_named("B");
+        edit(&mut w, &mut s, &mut h, "Earlier", |w, _| {
+            w.insert(a, Camera::default()).unwrap();
+        });
+        let mark = h.mark();
+        let before = Snapshot::capture(&w, &s);
+        for id in [a, b] {
+            edit(&mut w, &mut s, &mut h, "Move", |w, _| {
+                w.insert(id, Transform::from_translation(Vec3::X)).unwrap();
+            });
+        }
+        let after = Snapshot::capture(&w, &s);
+        assert!(h.merge_since(mark, Change::diff("Move both", &before, &after).unwrap()));
+        assert_eq!(h.undo_labels(), vec!["Earlier", "Move both"]);
+        assert_eq!(
+            h.undo(&mut w, &mut s).map(|s| s.label).as_deref(),
+            Some("Move both")
+        );
+        for id in [a, b] {
+            assert_ne!(w.get::<Transform>(id).map(|t| t.translation), Some(Vec3::X));
+        }
+        assert!(w.has::<Camera>(a), "the earlier step stays");
+        // Steps that wrote files merge with their files: each file goes
+        // back to before the first write and forward to the last one.
+        let mark = h.mark();
+        let before = Snapshot::capture(&w, &s);
+        edit(&mut w, &mut s, &mut h, "Move", |w, _| {
+            w.insert(a, Transform::from_translation(Vec3::Y)).unwrap();
+        });
+        for (old, new) in [(None, b"x".to_vec()), (Some(b"x".to_vec()), b"y".to_vec())] {
+            h.push(
+                Change::files_only(
+                    "Write",
+                    vec![FileChange {
+                        path: "x.txt".into(),
+                        before: old,
+                        after: Some(new),
+                    }],
+                )
+                .unwrap(),
+            );
+        }
+        let after = Snapshot::capture(&w, &s);
+        assert!(h.merge_since(mark, Change::diff("Both", &before, &after).unwrap()));
+        assert_eq!(h.undo_len(), 2);
+        let step = h.undo(&mut w, &mut s).unwrap();
+        assert_eq!(step.label, "Both");
+        assert_eq!(
+            step.files,
+            vec![FileWrite {
+                path: "x.txt".into(),
+                expected: Some(b"y".to_vec()),
+                contents: None,
+            }]
+        );
+        assert_ne!(w.get::<Transform>(a).map(|t| t.translation), Some(Vec3::Y));
+        h.redo(&mut w, &mut s).unwrap();
+        // A step that moved a file keeps its own step.
+        let mark = h.mark();
+        let before = Snapshot::capture(&w, &s);
+        edit(&mut w, &mut s, &mut h, "Move", |w, _| {
+            w.insert(a, Transform::from_translation(Vec3::Z)).unwrap();
+        });
+        let mut renamed = Change::files_only(
+            "Rename",
+            vec![FileChange {
+                path: "x.txt".into(),
+                before: Some(b"y".to_vec()),
+                after: None,
+            }],
+        )
+        .unwrap();
+        renamed.renamed = Some(("x.txt".into(), "z.txt".into()));
+        h.push(renamed);
+        let after = Snapshot::capture(&w, &s);
+        assert!(!h.merge_since(mark, Change::diff("Both", &before, &after).unwrap()));
+        assert_eq!(h.undo_len(), 4);
+        // A single step is left as it is.
+        let mark = h.mark();
+        let before = Snapshot::capture(&w, &s);
+        edit(&mut w, &mut s, &mut h, "Move", |w, _| {
+            w.insert(b, Transform::from_translation(Vec3::Z)).unwrap();
+        });
+        let after = Snapshot::capture(&w, &s);
+        assert!(!h.merge_since(mark, Change::diff("One", &before, &after).unwrap()));
+        assert_eq!(h.undo_label(), Some("Move"));
     }
 
     #[test]
@@ -855,6 +1275,28 @@ mod tests {
         assert!(h.is_dirty(), "the saved state was the one with A only");
         h.redo(&mut w, &mut s);
         assert!(h.is_dirty());
+        assert_eq!(h.saved_at(), None, "the saved state is gone");
+    }
+
+    #[test]
+    fn the_save_point_is_found_on_either_side() {
+        let mut w = World::new();
+        let mut s = SceneSettings::default();
+        let mut h = History::new(10);
+        assert_eq!(h.saved_at(), Some(0), "opened: the saved state");
+        for l in ["A", "B", "C"] {
+            edit(&mut w, &mut s, &mut h, l, |w, _| {
+                w.spawn();
+            });
+        }
+        assert_eq!(h.saved_at(), Some(0), "three undos away");
+        h.undo(&mut w, &mut s);
+        h.mark_saved();
+        assert_eq!(h.saved_at(), Some(2), "here");
+        h.undo(&mut w, &mut s);
+        assert_eq!(h.saved_at(), Some(2), "one redo away");
+        h.mark_unsaved();
+        assert_eq!(h.saved_at(), None);
     }
 
     #[test]
@@ -913,5 +1355,74 @@ mod tests {
         h.redo(&mut w, &mut s);
         h.undo(&mut w, &mut s);
         assert!(!h.is_dirty());
+    }
+
+    #[test]
+    fn edits_are_named_after_what_changed() {
+        use ember_core::{FieldValue, Script};
+        let fresh = || {
+            let mut w = World::new();
+            let door = w.spawn_named("Door");
+            w.insert(door, Transform::default()).unwrap();
+            w.insert(door, Script::new("scripts/door.spk")).unwrap();
+            let other = w.spawn_named("Other");
+            w.insert(other, Transform::default()).unwrap();
+            (w, door, other)
+        };
+        let (w, door, other) = fresh();
+        let settings = SceneSettings::default();
+        let before = Snapshot::capture(&w, &settings);
+        let edit = |f: &dyn Fn(&mut World)| {
+            let (mut w2, _, _) = fresh();
+            f(&mut w2);
+            describe_edit(&before, &Snapshot::capture(&w2, &settings))
+        };
+        assert_eq!(
+            edit(&|w| {
+                w.get_mut::<Script>(door)
+                    .unwrap()
+                    .fields
+                    .insert("open_height".into(), FieldValue::Float(2.0));
+            })
+            .as_deref(),
+            Some("Set Door › Script › Open Height")
+        );
+        assert_eq!(
+            edit(&|w| w.get_mut::<Transform>(door).unwrap().translation.x = 1.0).as_deref(),
+            Some("Set Door › Transform › Position")
+        );
+        assert_eq!(
+            edit(&|w| {
+                let mut t = w.get_mut::<Transform>(door).unwrap();
+                t.translation.x = 1.0;
+                t.scale.y = 2.0;
+            })
+            .as_deref(),
+            Some("Set Door › Transform")
+        );
+        assert_eq!(
+            edit(&|w| {
+                w.get_mut::<Transform>(door).unwrap().scale.y = 2.0;
+                w.get_mut::<Transform>(other).unwrap().scale.y = 2.0;
+            })
+            .as_deref(),
+            Some("Set 2 objects › Transform › Scale")
+        );
+        assert_eq!(
+            edit(&|w| {
+                w.get_mut::<Transform>(door).unwrap().scale.y = 2.0;
+                w.get_mut::<Script>(door).unwrap().disabled = true;
+            })
+            .as_deref(),
+            Some("Edit Door")
+        );
+        assert_eq!(edit(&|_| {}), None, "nothing changed");
+        assert_eq!(
+            edit(&|w| {
+                w.spawn_named("New");
+            }),
+            None,
+            "entities added: the caller names it"
+        );
     }
 }

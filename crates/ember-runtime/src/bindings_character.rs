@@ -10,6 +10,7 @@
 
 use ember_core::CharacterController;
 use ember_core::EntityId;
+use ember_core::glam::Vec3;
 use ember_physics::MAX_JUMP_HEIGHT;
 use spark::{HostRegistry, Type, Value};
 
@@ -41,6 +42,27 @@ fn edit(s: &mut GameState, id: EntityId, f: impl FnOnce(&mut CharacterController
     f(&mut c);
     s.world.insert(id, c).map_err(|e| e.to_string())?;
     unit()
+}
+
+/// Fastest character velocity scripts may set (m/s).
+const MAX_CHARACTER_SPEED: f32 = 1.0e4;
+
+/// Replaces the velocity of the walking character `id` (its controller's up axis is
+/// `up`): `character_velocity = v`, and `velocity = v` on a character controller.
+pub(crate) fn set_character_velocity(
+    s: &mut GameState,
+    id: EntityId,
+    up: Vec3,
+    v: Vec3,
+) -> Result<(), String> {
+    if v.length() > MAX_CHARACTER_SPEED {
+        return Err(format!(
+            "a character's velocity must be at most {MAX_CHARACTER_SPEED} m/s, got {}",
+            v.length()
+        ));
+    }
+    s.physics.set_character_velocity(id, up, v);
+    Ok(())
 }
 
 /// Registers every binding of this module.
@@ -91,14 +113,8 @@ pub(crate) fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let id = entity(a, 0)?;
             alive(s, id)?;
             let v = finite3(vec3(a, 1)?, "character_velocity")?;
-            if v.length() > 1.0e4 {
-                return Err(format!(
-                    "character_velocity must be at most 10000 m/s, got {}",
-                    v.length()
-                ));
-            }
             let up = controller(s, id)?.up;
-            s.physics.set_character_velocity(id, up, v);
+            set_character_velocity(s, id, up, v)?;
             unit()
         }
     ));

@@ -245,6 +245,11 @@ The editor creates elements from presets — UI Canvas, World Space Canvas,
 Panel, Text, Image, Button, Toggle, Slider, Text Field, Dropdown, Scroll View and
 Vertical/Horizontal/Grid Layout — each with working defaults and a canvas
 created when the scene has none (`EditorCore::create_ui`, RPC `ui.create`).
+**Create → Gameplay → Title Screen** builds a whole start menu instead: a
+canvas drawn over the HUD with the game's title, Play / Options / Quit
+buttons and an Options panel with a volume slider, run by the *Title screen*
+script template (see [Script templates](scripting-api.md#script-templates));
+it is a good starting point to restyle or extend.
 `ui.layout` returns every element's screen rect, corners, anchors and pivot
 for any resolution and DPI; `ui.hit`, `ui.set_rect`, `ui.anchor_preset` and
 `ui.native_size` support in-viewport editing; every change is undoable. In
@@ -257,16 +262,23 @@ In the GUI editor:
 * **Preview.** The scene view draws the game UI in edit mode: screen
   canvases at the view's resolution, world-space canvases through the
   editor camera. The view's toolbars sit in a strip above the image, so
-  nothing covers the UI's edges where HUDs usually go. The **Game UI**
-  button in that toolbar (or View › Game UI) hides and shows the preview,
-  and it fades to 30% while a 3D object is selected so the level shows
-  through a full-screen menu (View › Fade game UI while editing 3D
-  objects).
+  nothing covers the UI's edges where HUDs usually go. While you build
+  the level the preview is hidden: it shows as soon as a canvas or UI
+  element is selected (select the canvas in the Hierarchy; a canvas and its
+  elements start collapsed there), so a full-screen menu never covers the
+  level. The **UI** button in that toolbar says which it is (**UI hidden**,
+  **UI editing** while a UI element is selected, **UI on**): switch it on
+  (or View › Game UI and play › Always show game UI) to see the UI all the
+  time and pick its elements in the view; it is then faded to 30% while a
+  3D object is selected (View › Fade game UI unless a UI element is
+  selected).
 * **Empty texts.** A new Text element starts empty, since scores and
   messages are usually set by a script (`ui.set_text`). In the editor, an
   empty text (other than the text a Text Field shows) displays its entity
-  name as a faint placeholder (`‹Score›`) so it can be found and placed; the game
-  draws nothing. The inspector's Text box says so too.
+  name as a faint placeholder (`‹Score›`, at most 28 units high so a big
+  message text does not cover the view) so it can be found and placed; the game
+  draws nothing. The inspector's Text box says so too, and View › Placeholders
+  for empty texts switches them off.
 * **Selecting.** Clicking a UI element selects it. A click on a widget's
   part (a button's label, a slider's handle) selects the widget first, and a
   second click selects the part. Invisible elements (a faded-out UI Group,

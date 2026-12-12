@@ -162,6 +162,78 @@ fn scripts_are_checked_before_saving() {
     assert!(core.write_script("scripts/x.txt", "", false).is_err());
 }
 
+/// Every runtime error is counted (the console reports a repeating one
+/// once) and the latest names the hook it cut short: what the error banner
+/// and `play.state` show.
+#[test]
+fn play_errors_count_every_occurrence_and_name_the_hook() {
+    let (_dir, mut core) = project();
+    core.set_audio_enabled(false);
+    core.write_script(
+        "scripts/hud.spk",
+        "fn on_update(dt: float) {\n    let a = [1]\n    let b = a[5]\n}",
+        false,
+    )
+    .unwrap();
+    let cube = core.world.find_by_name("Cube").unwrap();
+    core.edit("Add script", |w, _| {
+        w.insert(cube, ember_runtime::core::Script::new("scripts/hud.spk"))
+            .map_err(|e| EditorError::Invalid(e.to_string()))
+    })
+    .unwrap();
+    assert!(core.play_errors().is_none());
+    core.start_play().unwrap();
+    core.step(5, 1.0 / 60.0).unwrap();
+    let errors = core.play_errors().unwrap();
+    assert!(errors.count >= 5, "{errors:?}");
+    let latest = errors.latest.as_ref().unwrap();
+    assert_eq!((latest.path.as_str(), latest.line), ("scripts/hud.spk", 3));
+    assert_eq!(latest.hook, "on_update");
+    let state = crate::rpc::methods::dispatch(
+        &mut core,
+        None,
+        "play.state",
+        &serde_json::json!({}),
+        &mut crate::rpc::methods::Effects::default(),
+    )
+    .unwrap();
+    assert_eq!(state["latest_error"]["hook"], "on_update");
+    assert!(state["errors"].as_u64().unwrap() >= 5);
+    core.stop_play();
+    assert!(core.play_errors().is_none());
+}
+
+/// Names the engine looks up at run time are checked against the project
+/// before the game runs: an input action, a sound path, an audio bus.
+#[test]
+fn unknown_input_actions_and_paths_are_warned_with_a_quick_fix() {
+    let (dir, core) = project();
+    std::fs::write(
+        dir.path().join("input.ron"),
+        "(version: 1, actions: {\"quicksave\": (bindings: [Key(F5)]), \"jump\": (bindings: [Key(Space)])})",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("sounds")).unwrap();
+    std::fs::write(dir.path().join("sounds/coin.wav"), b"RIFF").unwrap();
+    find_lint::project_files_changed();
+    let src = "fn on_update(dt: float) {\n    if input.action_pressed(\"quiksave\") { }\n    if input.action_down(\"jump\") { }\n    audio.play(\"sounds/coin.wav\")\n    audio.play(\"sounds/con.wav\")\n    audio.play_on(\"sounds/coin.wav\", \"sfx\")\n    audio.play_on(\"sounds/coin.wav\", \"musik\")\n}\n";
+    let diags = core.lint_script_source("scripts/inventory.spk", src);
+    let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(diags.len(), 3, "{messages:#?}");
+    assert!(messages[0].contains("no input action is named \"quiksave\""));
+    assert_eq!(diags[0].suggestion.as_deref(), Some("\"quicksave\""));
+    assert_eq!((diags[0].line, diags[0].col), (2, 29));
+    assert_eq!(diags[1].suggestion.as_deref(), Some("\"sounds/coin.wav\""));
+    assert_eq!(diags[2].suggestion.as_deref(), Some("\"music\""));
+    // `ember-editor check` sees the same.
+    std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    std::fs::write(dir.path().join("scripts/inventory.spk"), src).unwrap();
+    find_lint::project_files_changed();
+    let all = core.lint_all_scripts();
+    assert_eq!(all.len(), 3, "{all:#?}");
+    assert!(all.iter().all(|d| !d.is_error()));
+}
+
 #[test]
 fn play_mode_runs_a_copy_and_supports_hot_reload() {
     let (_dir, mut core) = project();
@@ -228,6 +300,24 @@ fn play_mode_runs_a_copy_and_supports_hot_reload() {
 }
 
 #[test]
+fn each_play_session_start_is_remembered_for_the_console() {
+    let (_dir, mut core) = project();
+    assert!(core.play_session_starts().is_empty());
+    core.start_play().unwrap();
+    core.stop_play();
+    core.start_play().unwrap();
+    let starts = core.play_session_starts().to_vec();
+    assert_eq!(starts.len(), 2);
+    assert!(starts[0] < starts[1]);
+    let started = core
+        .log
+        .entries()
+        .find(|e| e.seq == starts[1])
+        .map(|e| e.message.clone());
+    assert_eq!(started.as_deref(), Some("play mode started"));
+}
+
+#[test]
 fn edits_during_play_are_not_recorded() {
     let (_dir, mut core) = project();
     core.set_audio_enabled(false);
@@ -282,6 +372,36 @@ fn script_exports_are_listed_and_cached() {
         "cache invalidated by new source"
     );
     assert!(core.script_exports("scripts/missing.spk").is_empty());
+}
+
+/// A script saved while an import it names is missing fails to compile;
+/// creating the imported file afterwards must bring its exports into the
+/// inspector without touching the script (the failed compile used to be
+/// cached with no dependencies, so the fields stayed hidden until the
+/// editor restarted).
+#[test]
+fn script_exports_follow_imports_created_after_a_failed_compile() {
+    let (_dir, mut core) = project();
+    let plate = "import \"scripts/lib/sig.spk\"\nexport var target: entity\nexport var tag: str = \"player\"\nfn on_start() { let s = sig.ON }";
+    let _ = core.write_script("scripts/plate.spk", plate, true);
+    assert!(
+        core.script_exports("scripts/plate.spk").is_empty(),
+        "the import is missing"
+    );
+    core.write_script("scripts/lib/sig.spk", "const ON = 1", false)
+        .unwrap();
+    let names: Vec<_> = core
+        .script_exports("scripts/plate.spk")
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, vec!["target", "tag"]);
+    // Breaking the import again hides them, fixing it shows them again.
+    let _ = core.write_script("scripts/lib/sig.spk", "const OFF = 1", true);
+    assert!(core.script_exports("scripts/plate.spk").is_empty());
+    core.write_script("scripts/lib/sig.spk", "const ON = 2", false)
+        .unwrap();
+    assert_eq!(core.script_exports("scripts/plate.spk").len(), 2);
 }
 
 #[test]
@@ -714,6 +834,91 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 #[test]
+fn fit_to_scene_sizes_the_bake_box_to_the_level_as_one_undo_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    assert!(core.nav_fit_bounds(None).is_err(), "no surface yet");
+    let (floor, volume, child_host) = {
+        let w = &mut core.world;
+        let floor = w.spawn_named("Floor");
+        w.insert(
+            floor,
+            Transform {
+                translation: Vec3::new(30.0, 0.0, -10.0),
+                scale: Vec3::new(40.0, 1.0, 20.0),
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+        w.insert(floor, ember_runtime::core::Collider::default())
+            .unwrap();
+        let volume = w.spawn_named("NavMesh");
+        w.insert(volume, Transform::default()).unwrap();
+        w.insert(volume, ember_runtime::core::NavMeshSurface::default())
+            .unwrap();
+        let host = w.spawn_named("Level Root");
+        w.insert(host, Transform::default()).unwrap();
+        w.insert(
+            host,
+            ember_runtime::core::NavMeshSurface {
+                agent_type: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let kid = w.spawn_named("Kid");
+        w.set_parent(kid, Some(host)).unwrap();
+        (floor, volume, host)
+    };
+    let _ = floor;
+    let fitted = core.nav_fit_bounds(None).unwrap();
+    assert_eq!(fitted.len(), 2);
+    // The pure volume moved into the level; its box covers the floor (and the
+    // template scene's own geometry) with room to stand on it.
+    let t = core.world.get::<Transform>(volume).unwrap().translation;
+    assert_ne!(t, Vec3::ZERO, "the volume moved to the geometry's middle");
+    let b = core
+        .world
+        .get::<ember_runtime::core::NavMeshSurface>(volume)
+        .unwrap()
+        .bounds;
+    for corner in [Vec3::new(10.0, 0.5, -20.0), Vec3::new(50.0, 0.5, 0.0)] {
+        let d = (corner - t).abs();
+        assert!(d.x <= b.x && d.z <= b.z, "{corner} in {t} ± {b}");
+    }
+    assert!(t.y + b.y >= 0.5 + 1.8, "room to stand: {t} ± {b}");
+    assert!(b.x < 40.0, "no larger than the level needs: {b}");
+    // A surface on an entity with children stays put and grows around it.
+    assert_eq!(
+        core.world.get::<Transform>(child_host).unwrap().translation,
+        Vec3::ZERO
+    );
+    let b = core
+        .world
+        .get::<ember_runtime::core::NavMeshSurface>(child_host)
+        .unwrap()
+        .bounds;
+    assert!(b.x >= 50.0 && b.z >= 20.0, "{b}");
+    assert_eq!(core.undo().unwrap().as_deref(), Some("Fit NavMesh Bounds"));
+    assert_eq!(
+        core.world.get::<Transform>(volume).unwrap().translation,
+        Vec3::ZERO
+    );
+    assert_eq!(
+        core.world
+            .get::<ember_runtime::core::NavMeshSurface>(volume)
+            .unwrap()
+            .bounds,
+        Vec3::ZERO
+    );
+    // Not in play mode.
+    core.start_play().unwrap();
+    assert!(core.nav_fit_bounds(None).is_err());
+    core.stop_play();
+}
+
+#[test]
 fn sandbox_navmesh_bakes_interactively_and_draws_debug_geometry() {
     let dir = tempfile::tempdir().unwrap();
     let sandbox = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/sandbox");
@@ -833,6 +1038,13 @@ fn sandbox_navmesh_bakes_interactively_and_draws_debug_geometry() {
     }
 }
 
+fn layout_rect(
+    layout: &ember_runtime::ui::layout::ComputedLayout,
+    id: EntityId,
+) -> ember_runtime::ui::layout::Rect2 {
+    layout.node(id).unwrap().rect
+}
+
 #[test]
 fn every_ui_preset_builds_a_laid_out_element() {
     use ember_runtime::core::glam::Vec2;
@@ -889,6 +1101,33 @@ fn every_ui_preset_builds_a_laid_out_element() {
     let field = core.create_ui(UiPreset::TextField, None).unwrap();
     let f = (*core.world.get::<UiTextField>(field).unwrap()).clone();
     assert_eq!(core.world.parent(f.text_entity), Some(field));
+    // Texts are outlined so they read over a bright sky; the HUD text is a big score
+    // in the top-left corner, left-aligned.
+    let text = core.create_ui(UiPreset::Text, None).unwrap();
+    let t = (*core
+        .world
+        .get::<ember_runtime::core::ui::UiText>(text)
+        .unwrap())
+    .clone();
+    assert!(t.outline_width > 0.0 && t.size >= 32.0);
+    let hud = core.create_ui(UiPreset::HudText, None).unwrap();
+    let h = (*core
+        .world
+        .get::<ember_runtime::core::ui::UiText>(hud)
+        .unwrap())
+    .clone();
+    assert_eq!(h.align, ember_runtime::core::ui::UiHAlign::Left);
+    assert!(h.outline_width > 0.0 && h.size >= 48.0);
+    let r = layout_rect(&core.ui_layout(screen, 1.0), hud);
+    assert!(
+        r.min.x > 0.0 && r.min.x < 64.0 && r.min.y > 0.0 && r.min.y < 64.0,
+        "top-left corner with a margin: {r:?}"
+    );
+    let r = layout_rect(&core.ui_layout(Vec2::new(1280.0, 720.0), 1.0), hud);
+    assert!(
+        r.min.x < 64.0 && r.min.y < 64.0,
+        "stays there on any screen: {r:?}"
+    );
     // Elements created into a layout are placed by it.
     let column = core.create_ui(UiPreset::VerticalLayout, None).unwrap();
     let b1 = core.create_ui(UiPreset::Button, Some(column)).unwrap();
@@ -936,6 +1175,14 @@ fn every_ui_preset_builds_a_laid_out_element() {
     assert!(
         !game_texts.iter().any(|t| t.contains('\u{2039}')),
         "{game_texts:?}"
+    );
+    // The View menu can switch the placeholders off in the scene view.
+    let camera = ember_runtime::render::game_camera(core.active_world());
+    let (_, hidden) = core.ui_preview_with(screen, 1.0, &camera, false);
+    assert!(
+        !hidden.iter().any(|c| matches!(c,
+            ember_runtime::hud::UiCommand::TextBox(t) if t.style.text().contains('\u{2039}'))),
+        "no placeholder with the option off"
     );
     // ... and clicking that placeholder in the scene view selects the text.
     let layout = core.ui_layout(screen, 1.0);
@@ -1473,5 +1720,172 @@ fn volume_gradings_set_their_overrides() {
     assert_eq!(
         core.grading_overrides(target),
         Some(GradingOverrides::all())
+    );
+}
+
+#[test]
+fn console_lists_each_compile_problem_once_and_drops_it_when_fixed() {
+    let (_dir, mut core) = project();
+    core.set_audio_enabled(false);
+    let good =
+        "export var speed: float = 1.0\nfn on_update(dt: float) { self.position.x += speed * dt }";
+    let bad = "export var speed: float = 1.0\nfn on_update(dt: float) { self.position.x += speed + \"fast\" }";
+    core.write_script("scripts/mover.spk", good, false).unwrap();
+    let cube = core.world.find_by_name("Cube").unwrap();
+    core.edit("Add script", |w, _| {
+        w.insert(cube, ember_runtime::core::Script::new("scripts/mover.spk"))
+            .map_err(|e| EditorError::Invalid(e.to_string()))
+    })
+    .unwrap();
+    core.start_play().unwrap();
+    core.step(2, 1.0 / 60.0).unwrap();
+    let errors = |core: &EditorCore| core.log.error_count();
+    assert_eq!(errors(&core), 0);
+    // Saved with an error while playing: the editor lists it, the game's
+    // reload (which fails on the same text) does not list it again.
+    core.write_script("scripts/mover.spk", bad, true).unwrap();
+    assert_eq!(errors(&core), 1, "{:?}", core.log.since(0));
+    core.reload_changed_scripts();
+    core.step(2, 1.0 / 60.0).unwrap();
+    core.reload_changed_scripts();
+    assert_eq!(errors(&core), 1, "reported once: {:?}", core.log.since(0));
+    let entry = core
+        .log
+        .entries()
+        .find(|e| e.level == LogLevel::Error)
+        .unwrap();
+    assert_eq!(entry.source, "scripts/mover.spk");
+    assert!(entry.message.starts_with("error"), "{}", entry.message);
+    // Fixed: the error leaves the console, so its count is what is wrong now.
+    core.write_script("scripts/mover.spk", good, false).unwrap();
+    core.step(2, 1.0 / 60.0).unwrap();
+    assert_eq!(errors(&core), 0, "{:?}", core.log.since(0));
+    // Another program saves it broken: the game's reload reports it, once.
+    std::fs::write(core.project_dir.join("scripts/mover.spk"), bad).unwrap();
+    core.reload_changed_scripts();
+    core.step(2, 1.0 / 60.0).unwrap();
+    assert_eq!(errors(&core), 1);
+    core.report_script_problems(
+        "scripts/mover.spk",
+        &core.lint_script_source("scripts/mover.spk", bad),
+    );
+    assert_eq!(errors(&core), 1, "the editor's check adds no second line");
+    // ...and the game's successful reload of the fix clears it.
+    std::fs::write(core.project_dir.join("scripts/mover.spk"), good).unwrap();
+    core.reload_changed_scripts();
+    core.step(2, 1.0 / 60.0).unwrap();
+    assert_eq!(errors(&core), 0, "{:?}", core.log.since(0));
+}
+
+#[test]
+fn the_history_lists_its_steps_and_jumps_to_any_of_them() {
+    use crate::rpc::methods::{Effects, dispatch};
+    let (_dir, mut core) = project();
+    let rpc = |core: &mut EditorCore, method: &str, params: serde_json::Value| {
+        dispatch(core, None, method, &params, &mut Effects::default()).map_err(|e| format!("{e:?}"))
+    };
+    let base = core.history_steps().done.len();
+    let a = core.create_entity("Wall", None, None).unwrap();
+    core.create_entity("Pillar", None, None).unwrap();
+    core.create_entity("Ramp", None, None).unwrap();
+    let list = rpc(&mut core, "history.list", serde_json::json!({})).unwrap();
+    let done: Vec<String> = serde_json::from_value(list["done"].clone()).unwrap();
+    assert_eq!(
+        &done[base..],
+        ["Create Wall", "Create Pillar", "Create Ramp"]
+    );
+    // The opened scene is the saved one (the panel's "saved" tag).
+    assert_eq!(list["saved"], serde_json::json!(0));
+    // Back to right after the wall: two steps undone at once.
+    let r = rpc(
+        &mut core,
+        "history.jump",
+        serde_json::json!({"done": base + 1}),
+    )
+    .unwrap();
+    assert_eq!(
+        r["steps"],
+        serde_json::json!(["Create Ramp", "Create Pillar"])
+    );
+    assert_eq!(r["undone"], 2);
+    assert!(core.world.contains(a));
+    assert!(core.world.find_by_name("Ramp").is_none());
+    assert_eq!(
+        core.history_steps().undone,
+        ["Create Pillar", "Create Ramp"]
+    );
+    // And forward again.
+    rpc(
+        &mut core,
+        "history.jump",
+        serde_json::json!({"done": base + 3}),
+    )
+    .unwrap();
+    assert!(core.world.find_by_name("Ramp").is_some());
+    assert!(
+        rpc(
+            &mut core,
+            "history.jump",
+            serde_json::json!({"done": base + 4})
+        )
+        .is_err()
+    );
+    assert!(rpc(&mut core, "history.jump", serde_json::json!({"done": -1})).is_err());
+}
+
+#[test]
+fn scene_bounds_cover_the_visible_level_not_lights_or_hidden_objects() {
+    use ember_runtime::core::{Inactive, MeshSource, PointLight, Primitive, Transform};
+    let (_dir, mut core) = project();
+    core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
+    assert_eq!(
+        core.scene_bounds(),
+        None,
+        "an empty scene has nothing to frame"
+    );
+    // Only a light: its origin.
+    let light = core.create_entity("Lamp", None, None).unwrap();
+    core.edit("setup", |w, _| {
+        w.insert(
+            light,
+            Transform::from_translation(Vec3::new(50.0, 9.0, 0.0)),
+        )
+        .unwrap();
+        w.insert(light, PointLight::default()).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let (lo, hi) = core.scene_bounds().unwrap();
+    assert!((lo - Vec3::new(50.0, 9.0, 0.0)).length() < 1e-3 && lo == hi);
+    // A cube at the origin: the level is the cube, the far light does not stretch it,
+    // and an inactive cube far away is left out.
+    let cube = |core: &mut EditorCore, name: &str, at: Vec3| {
+        let id = core.create_entity(name, None, None).unwrap();
+        core.edit("setup", |w, _| {
+            w.insert(id, Transform::from_translation(at)).unwrap();
+            w.insert(
+                id,
+                MeshRenderer {
+                    mesh: MeshSource::Primitive(Primitive::Cube),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        id
+    };
+    cube(&mut core, "Box", Vec3::ZERO);
+    let hidden = cube(&mut core, "Hidden", Vec3::new(-80.0, 0.0, 0.0));
+    core.edit("hide", |w, _| {
+        w.insert(hidden, Inactive::default()).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let (lo, hi) = core.scene_bounds().unwrap();
+    assert!(
+        lo.cmpge(Vec3::splat(-0.51)).all() && hi.cmple(Vec3::splat(0.51)).all(),
+        "{lo} {hi}"
     );
 }

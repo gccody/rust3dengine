@@ -60,6 +60,28 @@ pub enum PanelAction {
     CreateSun,
     /// Select an entity (and show it in the inspector).
     Select(ember_runtime::core::EntityId),
+    /// Set how an irradiance volume is relit at run time (one undo step).
+    SetVolumeUpdate(
+        ember_runtime::core::EntityId,
+        ember_runtime::core::lighting::GiUpdate,
+    ),
+    /// Apply a sky preset (sky, exposure and sun; its own undo step).
+    SkyPreset(crate::core::SkyPreset),
+    /// Show the Scene view in a debug view, or back in the lit view when it
+    /// already shows it (the Exposure card's False colour button).
+    ToggleDebugView(ember_runtime::renderer::DebugView),
+    /// Create a post-process volume (a global one applies everywhere) and
+    /// select it.
+    CreatePostVolume {
+        /// Whether it applies everywhere instead of in its box.
+        global: bool,
+    },
+    /// A Lighting Scenarios operation (one undo step).
+    Scenario(super::scenarios::ScenarioAction),
+    /// Apply a dynamic GI quality preset (one undo step).
+    DynamicGiQuality(ember_runtime::core::lighting::LightingQuality),
+    /// Add a level-wide dynamic GI volume at a quality (one undo step).
+    AddDynamicGi(ember_runtime::core::lighting::LightingQuality),
 }
 
 /// What a section's rows may read and change.
@@ -70,6 +92,8 @@ pub struct SectionCtx<'a, 'f> {
     pub defaults: &'a SceneSettings,
     /// Asset pickers and drag-and-drop state.
     pub fields: &'a mut FieldCtx<'f>,
+    /// The files a LUT picker offers (`.cube` tables and LUT strips).
+    pub lut_files: &'a [String],
     /// The scene being edited (read only; e.g. the sun's entity).
     pub world: &'a World,
     /// The scene's sun, when it has one, editable in place (see
@@ -82,6 +106,8 @@ pub struct SectionCtx<'a, 'f> {
     pub playing: bool,
     /// The irradiance bake queue (the Baked Lighting section's progress).
     pub bake: &'a super::super::lighting_ui::BakeView,
+    /// The lightmap bake and the scene's lightmaps (the Lightmaps section).
+    pub lightmaps: &'a super::super::lightmap_ui::LightmapView,
     /// Whether the section's header checkbox is on (rows are disabled when
     /// off).
     pub section_enabled: bool,
@@ -236,11 +262,56 @@ pub fn unowned_environment_keys(sections: &[Section], settings: &SceneSettings) 
         .collect()
 }
 
-/// Whether `section` matches a search: every word of `query` appears in its
-/// title or keywords (case-insensitive). An empty query matches everything.
+/// Words people search for that the sections name differently: the
+/// abbreviations and other engines' names of the same things (a technical
+/// artist from Unreal types "post", "PP", "GI" or "DOF"). A query word
+/// equal to an alias also matches its expansions.
+pub const SEARCH_ALIASES: &[(&str, &[&str])] = &[
+    ("post", &["post-processing"]),
+    ("pp", &["post-processing"]),
+    ("postfx", &["post-processing"]),
+    ("postprocess", &["post-processing"]),
+    ("postprocessing", &["post-processing"]),
+    ("post-process", &["post-processing"]),
+    ("effects", &["post-processing"]),
+    ("fx", &["post-processing"]),
+    ("gi", &["global illumination"]),
+    ("lumen", &["global illumination"]),
+    ("ao", &["ambient occlusion"]),
+    ("hbao", &["ambient occlusion"]),
+    ("gtao", &["ambient occlusion"]),
+    ("dof", &["depth of field"]),
+    ("bokeh", &["depth of field"]),
+    ("tonemap", &["tonemapping"]),
+    ("tone-mapping", &["tonemapping"]),
+    ("cc", &["grading"]),
+    ("correction", &["grading"]),
+    ("lut", &["look up table"]),
+    ("luts", &["look up table"]),
+    ("taa", &["anti-aliasing"]),
+    ("smaa", &["anti-aliasing"]),
+    ("antialiasing", &["anti-aliasing"]),
+    ("skylight", &["ambient"]),
+    ("godrays", &["god rays"]),
+    ("adaptation", &["eye adaptation"]),
+    ("histogram", &["metering"]),
+    ("brightness", &["exposure"]),
+    ("color", &["colour"]),
+    ("grey", &["gray"]),
+];
+
+/// Whether `section` matches a search: every word of `query` (or one of
+/// its [`SEARCH_ALIASES`]) appears in its title or keywords
+/// (case-insensitive). An empty query matches everything.
 pub fn matches(section: &Section, query: &str) -> bool {
     let hay = format!("{} {} {}", section.title, section.keywords, section.id).to_lowercase();
-    query
-        .split_whitespace()
-        .all(|w| hay.contains(&w.to_lowercase()))
+    query.split_whitespace().all(|w| {
+        let w = w.to_lowercase();
+        hay.contains(&w)
+            || SEARCH_ALIASES
+                .iter()
+                .filter(|(alias, _)| *alias == w)
+                .flat_map(|(_, expansions)| expansions.iter())
+                .any(|e| hay.contains(e))
+    })
 }

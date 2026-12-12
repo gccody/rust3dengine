@@ -654,17 +654,25 @@ impl Value {
     pub fn shallow_matches(&self, ty: &Type) -> bool {
         match (self, ty) {
             (Value::Struct(s), Type::Struct(t)) => *s.ty == **t,
+            // A function value (see `check::lambda`): any function's.
+            (Value::Struct(s), Type::Func(_)) => {
+                s.ty.name == "fn"
+                    && s.ty
+                        .fields
+                        .first()
+                        .is_some_and(|f| &*f.name == crate::types::FN_TAG_FIELD)
+            }
             (Value::Enum(e), Type::Enum(t)) => *e.ty == **t,
             _ => matches!(
                 (self, ty),
                 (Value::Unit, Type::Unit)
                     | (Value::Bool(_), Type::Bool)
-                    | (Value::Int(_), Type::Int)
+                    | (Value::Int(_), Type::Int | Type::Coroutine)
                     | (Value::Float(_), Type::Float)
                     | (Value::Vec2(_), Type::Vec2)
                     | (Value::Vec3(_), Type::Vec3)
                     | (Value::Quat(_), Type::Quat)
-                    | (Value::Entity(_), Type::Entity)
+                    | (Value::Entity(_), Type::Entity | Type::Script(_))
                     | (Value::Str(_), Type::Str)
                     | (Value::Array(_), Type::Array(_))
                     | (Value::Map(_), Type::Map(..))
@@ -686,12 +694,12 @@ impl Value {
                             || matches!(
                                 (typed.kind(), &**elem),
                                 (ArrayKind::Bool, Type::Bool)
-                                    | (ArrayKind::Int, Type::Int)
+                                    | (ArrayKind::Int, Type::Int | Type::Coroutine)
                                     | (ArrayKind::Float, Type::Float)
                                     | (ArrayKind::Vec2, Type::Vec2)
                                     | (ArrayKind::Vec3, Type::Vec3)
                                     | (ArrayKind::Quat, Type::Quat)
-                                    | (ArrayKind::Entity, Type::Entity)
+                                    | (ArrayKind::Entity, Type::Entity | Type::Script(_))
                             )
                     }
                 },
@@ -917,6 +925,30 @@ impl Value {
             #[allow(clippy::cast_precision_loss)]
             (Value::Int(v), Type::Float) => Some(Value::Float(v as f64)),
             (v, ty) if v.matches_type(ty) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// [`Value::coerce_to`] for exported variables: also turns a `str`
+    /// naming a variant into that variant of a payload-free enum, the form
+    /// editors and scene files store enum exports in (names survive
+    /// reordering the declaration).
+    #[must_use]
+    pub fn coerce_export(self, ty: &Type) -> Option<Value> {
+        match (self, ty) {
+            (Value::Str(name), Type::Enum(e)) if e.is_fieldless() => {
+                Value::new_enum(e, e.variant_index(&name)?, &[])
+            }
+            (v, ty) => v.coerce_to(ty),
+        }
+    }
+
+    /// The name a payload-free enum value is stored under ([`Value::coerce_export`]
+    /// reads it back); `None` for other values.
+    #[must_use]
+    pub fn export_variant_name(&self) -> Option<&str> {
+        match self {
+            Value::Enum(e) if e.payload().is_empty() => Some(e.variant()),
             _ => None,
         }
     }
@@ -1222,6 +1254,7 @@ mod tests {
                 name: Rc::from(format!("f{i}").as_str()),
                 ty: Type::Int,
                 default: Value::Int(0),
+                asset: None,
             })
             .collect();
         Rc::new(StructType::new("P".into(), "t.spk".into(), fields))

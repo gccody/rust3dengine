@@ -38,6 +38,8 @@ pub enum MemberKind {
     Constant,
     /// A type declared in an imported module.
     Type,
+    /// A signal of a script handle (`h.died.connect(f)`).
+    Signal,
 }
 
 impl MemberKind {
@@ -52,6 +54,7 @@ impl MemberKind {
             MemberKind::Function => "function",
             MemberKind::Constant => "constant",
             MemberKind::Type => "type",
+            MemberKind::Signal => "signal",
         }
     }
 
@@ -124,8 +127,9 @@ pub fn members_at<C>(
     };
     let offset = u32::try_from(offset).ok()?;
     let (program, diags) = parser::parse(text);
-    let graph = modules::load(path, text, program, diags, resolver);
-    check::probe_members(&graph, registry, offset)
+    let mut graph = modules::load(path, text, program, diags, resolver);
+    let interfaces = crate::interface::extract_all(&mut graph, registry, resolver);
+    check::probe_members(&graph, registry, interfaces, offset)
 }
 
 #[cfg(test)]
@@ -177,6 +181,32 @@ mod tests {
 
     fn names(m: &MemberList) -> Vec<&str> {
         m.members.iter().map(|m| m.name.as_str()).collect()
+    }
+
+    #[test]
+    fn script_handles_list_their_public_members() {
+        let health = "signal died(by: entity)\npub var hp: float = 1.0\npub let max_hp: float = 2.0\nvar secret = 0\npub fn take_hit(n: float) -> bool {\n    return true\n}\nfn private() {\n}\n";
+        let mut reg = registry();
+        reg.enable_script_handles(|_: &mut (), _, _| Ok(Value::Unit));
+        for src in [
+            "import \"scripts/health.spk\"\nfn on_start() {\n    let h = self.script(health)\n    h.|\n}\n",
+            "import \"scripts/health.spk\"\nfn on_start() {\n    self.script(health).|ta\n}\n",
+        ] {
+            let at = src.find('|').unwrap();
+            let text = format!("{}{}", &src[..at], &src[at + 1..]);
+            let mut files = SourceMap::new().with("scripts/health.spk", health);
+            let m = members_at(&text, "test.spk", &reg, &mut files, at).unwrap();
+            assert_eq!(
+                names(&m),
+                ["died", "entity", "hp", "max_hp", "take_hit", "valid"]
+            );
+            let get = |n: &str| m.members.iter().find(|x| x.name == n).unwrap();
+            assert_eq!(get("take_hit").detail, "(n: float) -> bool");
+            assert_eq!(get("take_hit").kind, MemberKind::Method);
+            assert_eq!(get("died").kind, MemberKind::Signal);
+            assert_eq!(get("died").detail, "(by: entity)");
+            assert_eq!(get("max_hp").detail, ": float (read-only)");
+        }
     }
 
     #[test]

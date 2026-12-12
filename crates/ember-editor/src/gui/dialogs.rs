@@ -30,7 +30,43 @@ pub(super) fn modal<R>(
     width: f32,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
-    let resp = egui::Modal::new(egui::Id::unique(id))
+    modal_at(ctx, id, title, icon, width, false, body)
+}
+
+/// Top margin of a dialog shown with [`modal_top`].
+pub(super) const MODAL_TOP: f32 = 40.0;
+
+/// [`modal`] hanging from near the top of the window instead of centred: a dialog whose
+/// height changes as it is used (the Import dialog growing with each file added) keeps its
+/// controls where they were, so the next click lands on what the pointer is over.
+pub(super) fn modal_top<R>(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    icon: &str,
+    width: f32,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    modal_at(ctx, id, title, icon, width, true, body)
+}
+
+fn modal_at<R>(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    icon: &str,
+    width: f32,
+    top: bool,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    let uid = egui::Id::unique(id);
+    let mut modal = egui::Modal::new(uid);
+    if top {
+        modal = modal.area(
+            egui::Modal::default_area(uid).anchor(Align2::CENTER_TOP, egui::vec2(0.0, MODAL_TOP)),
+        );
+    }
+    let resp = modal
         .backdrop_color(Color32::from_black_alpha(140))
         .frame(
             egui::Frame::popup(&ctx.global_style())
@@ -48,6 +84,13 @@ pub(super) fn modal<R>(
         });
     let escaped = resp.should_close();
     (resp.inner, escaped)
+}
+
+/// The tallest a dialog's scrolling body may be so the whole dialog (title, body and
+/// `reserve` points of buttons and margins) fits the window: long dialogs scroll their body
+/// and keep their buttons on screen, also on a 1366×768 laptop.
+pub(super) fn body_max_height(ctx: &egui::Context, reserve: f32) -> f32 {
+    (ctx.content_rect().height() - reserve).max(160.0)
 }
 
 /// Gives a dialog's first input the keyboard when the dialog opens, and
@@ -148,6 +191,60 @@ pub(super) fn save_as_replaces(core: &EditorCore, path: &str) -> bool {
         .is_ok_and(|p| p != core.scene_path && core.assets.exists(&p))
 }
 
+/// The folder a new script goes into by default: the folder the asset
+/// browser shows when the script is created from there (`from_browser`,
+/// its New menu or a folder's context menu), or when it is a scripts folder
+/// (`scripts/lib`); else the project's `scripts` folder, where the
+/// templates and the docs put scripts.
+pub fn default_script_dir(browser_dir: &str, from_browser: bool) -> String {
+    let d = browser_dir.trim_matches('/');
+    let in_scripts = d == "scripts" || d.starts_with("scripts/");
+    if (from_browser && !d.is_empty()) || in_scripts {
+        d.to_string()
+    } else {
+        "scripts".to_string()
+    }
+}
+
+/// The file of a new script named `name` in `dir`. The name may carry
+/// sub-folders (`lib/combat` → `<dir>/lib/combat.spk`, the folders are
+/// created); its last part becomes a file name the way entity names do
+/// ("Enemy AI" → `enemy_ai`). Paths leaving the project are refused.
+pub fn new_script_path(dir: &str, name: &str) -> Result<String, String> {
+    let name = name.trim().replace('\\', "/");
+    let name = name.strip_suffix(".spk").unwrap_or(&name);
+    if name.starts_with('/') {
+        return Err("Use a path inside the folder, not an absolute one".into());
+    }
+    let mut parts: Vec<&str> = name.split('/').map(str::trim).collect();
+    let file = parts.pop().unwrap_or_default();
+    if file.is_empty() {
+        return Err("Enter a name".into());
+    }
+    let mut segments: Vec<String> = Vec::new();
+    for d in dir
+        .trim()
+        .split('/')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        segments.push(d.to_string());
+    }
+    for d in parts {
+        if d.is_empty() {
+            return Err("Folder names cannot be empty".into());
+        }
+        if d == "." || d == ".." || d.starts_with('.') {
+            return Err("Folder names cannot be `..` or start with a dot".into());
+        }
+        segments.push(d.to_string());
+    }
+    segments.push(format!("{}.spk", commands::file_stem(file)));
+    let path = segments.join("/");
+    ember_runtime::core::assets::normalize_path(&path)
+        .map_err(|_| "Use a project-relative path without `..`".to_string())
+}
+
 /// The folder a new material goes into by default: the folder the asset
 /// browser shows when it is a materials folder, else the project's
 /// materials folder (`assets/materials`), so materials do not end up among
@@ -201,6 +298,72 @@ pub fn folder_row(
     changed
 }
 
+/// The New Animation Graph dialog for `model` (`""` for an empty graph) in `dir`, named
+/// after the model; `attach_to` gets the graph in its animator once created.
+pub fn new_anim_graph(dir: &str, model: &str, attach_to: Option<EntityId>) -> Dialog {
+    let stem = model
+        .rsplit('/')
+        .next()
+        .and_then(|f| f.split('.').next())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("New Graph");
+    Dialog::NewAnimGraph {
+        dir: dir.to_string(),
+        name: stem.to_string(),
+        model: model.to_string(),
+        attach_to,
+    }
+}
+
+/// Where new animation graphs go: the browsed folder when it is an animation folder, else
+/// the project's existing animation folder (`assets/anim`, `animations`, …: the
+/// shallowest folder whose name starts with "anim", one under `assets/` first), else
+/// `assets/animation`.
+pub fn default_anim_graph_dir(browser_dir: &str, dirs: &[String]) -> String {
+    let is_anim = |d: &str| {
+        d.rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_lowercase()
+            .starts_with("anim")
+    };
+    if is_anim(browser_dir) {
+        return browser_dir.to_string();
+    }
+    dirs.iter()
+        .filter(|d| is_anim(d))
+        .min_by_key(|d| {
+            (
+                !d.starts_with("assets/"),
+                d.matches('/').count(),
+                (*d).clone(),
+            )
+        })
+        .cloned()
+        .unwrap_or_else(|| "assets/animation".to_string())
+}
+
+/// The file of a new animation graph named `name` in `dir` (spaces become underscores).
+pub fn new_anim_graph_path(dir: &str, name: &str) -> Result<String, String> {
+    use ember_runtime::core::anim_graph::{ANIM_GRAPH_EXTENSION, graph_path};
+    let stem = name.trim().replace(' ', "_");
+    if stem.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if stem.contains('/') || stem.contains('\\') || stem.starts_with('.') {
+        return Err("The name cannot contain slashes or start with a dot".into());
+    }
+    let stem = stem.strip_suffix(ANIM_GRAPH_EXTENSION).unwrap_or(&stem);
+    let file = format!("{stem}{ANIM_GRAPH_EXTENSION}");
+    let dir = dir.trim().trim_end_matches('/');
+    let path = if dir.is_empty() {
+        file
+    } else {
+        format!("{dir}/{file}")
+    };
+    graph_path(&path).map_err(|e| e.to_string())
+}
+
 /// The file of a new material named `name` in `dir` (spaces become underscores).
 pub fn new_material_path(dir: &str, name: &str) -> Result<String, String> {
     let stem = name.trim().replace(' ', "_");
@@ -221,6 +384,147 @@ pub fn new_material_path(dir: &str, name: &str) -> Result<String, String> {
         format!("{dir}/{file}")
     };
     ember_runtime::core::lookdev::material_path(&path).map_err(|e| e.to_string())
+}
+
+/// The New Data Asset dialog for the Assets browser's folder: the folder when it is
+/// named for data (`data`, `items`, ...), else `assets/data`.
+pub fn new_data_asset(browser_dir: &str) -> Dialog {
+    let last = browser_dir.rsplit('/').next().unwrap_or("").to_lowercase();
+    let dataish = ["data", "item", "stat", "config", "table", "def"]
+        .iter()
+        .any(|w| last.contains(w));
+    new_data_asset_in(if dataish { browser_dir } else { "assets/data" })
+}
+
+/// The New Data Asset dialog creating in `dir`.
+pub fn new_data_asset_in(dir: &str) -> Dialog {
+    Dialog::NewDataAsset {
+        dir: dir.to_string(),
+        name: String::new(),
+        schemas: None,
+        pick: 0,
+    }
+}
+
+/// The project path of a new data asset called `name` in `dir`.
+///
+/// # Errors
+/// A message for an empty name, slashes, or an invalid path.
+pub fn new_data_asset_path(dir: &str, name: &str) -> Result<String, String> {
+    use ember_runtime::core::data_asset::{DATA_EXTENSION, data_path};
+    let stem = name.trim().replace(' ', "_");
+    if stem.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if stem.contains('/') || stem.contains('\\') || stem.starts_with('.') {
+        return Err("The name cannot contain slashes or start with a dot".into());
+    }
+    let stem = stem.strip_suffix(DATA_EXTENSION).unwrap_or(&stem);
+    let file = format!("{stem}{DATA_EXTENSION}");
+    let dir = dir.trim().trim_end_matches('/');
+    let path = if dir.is_empty() {
+        file
+    } else {
+        format!("{dir}/{file}")
+    };
+    data_path(&path).map_err(|e| e.to_string())
+}
+
+/// A file name for a new asset of struct `name`: `Item` → `new_item`.
+pub fn data_asset_name(name: &str) -> String {
+    let mut out = String::from("new_");
+    for (i, c) in name.chars().enumerate() {
+        if c.is_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
+}
+
+/// The folder new sequences go to: the browser's folder when it holds sequences (or is
+/// named for them), else `assets/sequences`.
+pub fn default_sequence_dir(browser_dir: &str) -> String {
+    let last = browser_dir.rsplit('/').next().unwrap_or("").to_lowercase();
+    if last.contains("sequence") || last.contains("cinematic") || last.contains("cutscene") {
+        browser_dir.to_string()
+    } else {
+        "assets/sequences".to_string()
+    }
+}
+
+/// The project path of a new sequence called `name` in `dir`.
+///
+/// # Errors
+/// A message for an empty name, slashes, or an invalid path.
+pub fn new_sequence_path(dir: &str, name: &str) -> Result<String, String> {
+    use ember_runtime::core::sequence::{SEQUENCE_EXTENSION, sequence_path};
+    let stem = name.trim().replace(' ', "_");
+    if stem.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if stem.contains('/') || stem.contains('\\') || stem.starts_with('.') {
+        return Err("The name cannot contain slashes or start with a dot".into());
+    }
+    let stem = stem.strip_suffix(SEQUENCE_EXTENSION).unwrap_or(&stem);
+    let file = format!("{stem}{SEQUENCE_EXTENSION}");
+    let dir = dir.trim().trim_end_matches('/');
+    let path = if dir.is_empty() {
+        file
+    } else {
+        format!("{dir}/{file}")
+    };
+    sequence_path(&path).map_err(|e| e.to_string())
+}
+
+/// The project path of a new material graph called `name` in `dir`.
+///
+/// # Errors
+/// A message for an empty name, slashes, or an invalid path.
+pub fn new_material_graph_path(dir: &str, name: &str) -> Result<String, String> {
+    use ember_runtime::core::material_graph::{MATERIAL_GRAPH_EXTENSION, graph_path};
+    let stem = name.trim().replace(' ', "_");
+    if stem.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if stem.contains('/') || stem.contains('\\') || stem.starts_with('.') {
+        return Err("The name cannot contain slashes or start with a dot".into());
+    }
+    let stem = stem.strip_suffix(MATERIAL_GRAPH_EXTENSION).unwrap_or(&stem);
+    let file = format!("{stem}{MATERIAL_GRAPH_EXTENSION}");
+    let dir = dir.trim().trim_end_matches('/');
+    let path = if dir.is_empty() {
+        file
+    } else {
+        format!("{dir}/{file}")
+    };
+    graph_path(&path).map_err(|e| e.to_string())
+}
+
+/// The project path of a new material function called `name` in `dir`.
+///
+/// # Errors
+/// A message for an empty name, slashes, or an invalid path.
+pub fn new_material_function_path(dir: &str, name: &str) -> Result<String, String> {
+    use ember_runtime::core::material_graph::{MATERIAL_FUNCTION_EXTENSION, function_path};
+    let stem = name.trim().replace(' ', "_");
+    if stem.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if stem.contains('/') || stem.contains('\\') || stem.starts_with('.') {
+        return Err("The name cannot contain slashes or start with a dot".into());
+    }
+    let stem = stem
+        .strip_suffix(MATERIAL_FUNCTION_EXTENSION)
+        .unwrap_or(&stem);
+    let file = format!("{stem}{MATERIAL_FUNCTION_EXTENSION}");
+    let dir = dir.trim().trim_end_matches('/');
+    let path = if dir.is_empty() {
+        file
+    } else {
+        format!("{dir}/{file}")
+    };
+    function_path(&path).map_err(|e| e.to_string())
 }
 
 fn path_error(path: &str, must_end: &str) -> Option<String> {
@@ -421,12 +725,14 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
         }
         Dialog::NewScript {
             mut name,
+            mut dir,
             mut template,
             attach_to,
         } => {
-            let stem = commands::file_stem(&name);
-            let path = format!("scripts/{stem}.spk");
-            let exists = core.project_dir.join(&path).exists();
+            let path = new_script_path(&dir, &name);
+            let exists = path
+                .as_ref()
+                .is_ok_and(|p| core.project_dir.join(p).exists());
             let ((ok, cancel), esc) = modal(
                 ctx,
                 "newscript",
@@ -434,10 +740,32 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 icons::FILE_CODE,
                 460.0,
                 |u| {
-                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
-                    widgets::row(u, "File", |u| {
-                        u.label(RichText::new(&path).monospace().color(PALETTE.text_dim))
-                    });
+                    widgets::row_with_tip(
+                        u,
+                        "Name",
+                        Some(
+                            "A name, or a path inside the folder: lib/combat creates lib/combat.spk (folders are created)",
+                        ),
+                        |u| name_field(u, &mut name, false),
+                    );
+                    folder_row(
+                        u,
+                        "Folder",
+                        "Project folder for the new script (created if missing).",
+                        &mut dir,
+                        "project root",
+                        || core.asset_dirs(),
+                    );
+                    match &path {
+                        Ok(p) => {
+                            widgets::row(u, "File", |u| {
+                                u.label(RichText::new(p).monospace().color(PALETTE.text_dim))
+                            });
+                        }
+                        Err(e) => {
+                            u.label(RichText::new(e).color(PALETTE.error).small());
+                        }
+                    }
                     u.add_space(4.0);
                     u.label(RichText::new("Template").color(PALETTE.text_dim));
                     // A compact grid (fits small screens); the chosen
@@ -473,25 +801,21 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                             .color(PALETTE.accent),
                         );
                     }
-                    if exists {
+                    if let (true, Ok(p)) = (exists, &path) {
                         u.label(
                             RichText::new(format!(
-                                "{}  {path} already exists — it will be attached, not overwritten.",
+                                "{}  {p} already exists — it will be attached, not overwritten.",
                                 icons::INFO
                             ))
                             .color(PALETTE.warning),
                         );
                     }
-                    buttons(
-                        u,
-                        if exists { "Attach" } else { "Create" },
-                        !stem.is_empty(),
-                    )
+                    buttons(u, if exists { "Attach" } else { "Create" }, path.is_ok())
                 },
             );
             if cancel || esc {
                 ui.dialog = None;
-            } else if ok {
+            } else if let (true, Ok(path)) = (ok, &path) {
                 ui.dialog = None;
                 let created = if exists {
                     true
@@ -499,24 +823,30 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     let src = SCRIPT_TEMPLATES
                         .get(template)
                         .map_or(SCRIPT_TEMPLATES[0].source, |t| t.source);
-                    let r = core.write_script(&path, src, true);
+                    let r = core.write_script(path, src, true);
                     ui.report(r, |_| format!("Created {path}")).is_some()
                 };
                 if created {
                     super::assets::refresh(core, ui, true);
+                    // The browser shows the new file where it was made.
+                    ui.assets.filter.clear();
+                    ui.assets.dir = super::assets::parent_dir(path).to_string();
+                    ui.assets.selected = Some(path.clone());
                     if let Some(id) = attach_to {
-                        commands::attach_script(core, ui, id, &path);
+                        commands::attach_script(core, ui, id, path);
                     }
-                    super::external_editor::open_script(core, ui, &path, None);
+                    super::external_editor::open_script(core, ui, path, None);
                 }
             } else {
                 ui.dialog = Some(Dialog::NewScript {
                     name,
+                    dir,
                     template,
                     attach_to,
                 });
             }
         }
+        Dialog::Breakpoint(edit) => super::debugger::edit_dialog(ctx, core, ui, *edit),
         Dialog::Export(d) => super::export_dialog::show(ctx, core, ui, *d),
         Dialog::Import(d) => super::import_dialog::show(ctx, core, ui, *d),
         Dialog::ImportSettings(d) => super::import_dialog::show_settings(ctx, core, ui, *d),
@@ -572,13 +902,439 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 ui.dialog = Some(Dialog::NewMaterial { dir, name });
             }
         }
+        Dialog::NewDataAsset {
+            mut dir,
+            mut name,
+            schemas,
+            mut pick,
+        } => {
+            let schemas = schemas.unwrap_or_else(|| {
+                core.data_schemas()
+                    .into_iter()
+                    .map(|(script, s)| (script, s.name().to_string()))
+                    .collect()
+            });
+            pick = pick.min(schemas.len().saturating_sub(1));
+            if name.is_empty()
+                && let Some((_, s)) = schemas.get(pick)
+            {
+                name = data_asset_name(s);
+            }
+            let path = new_data_asset_path(&dir, &name);
+            let err = path.as_ref().err().cloned();
+            let exists = path
+                .as_ref()
+                .is_ok_and(|p| core.project_dir.join(p).is_file());
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "newdataasset",
+                "New Data Asset",
+                icons::LIST_BULLETS,
+                420.0,
+                |u| {
+                    if schemas.is_empty() {
+                        widgets::hint(
+                            u,
+                            "A data asset holds the values of a struct declared in one of your scripts. Declare one first, for example in scripts/items.spk:",
+                        );
+                        u.label(
+                            RichText::new(
+                                "struct Item {\n    name: str = \"Item\"\n    damage: int = 1\n}",
+                            )
+                            .monospace(),
+                        );
+                        return buttons(u, "Create", false);
+                    }
+                    let labels: Vec<String> = schemas
+                        .iter()
+                        .map(|(script, s)| format!("{s}  ({script})"))
+                        .collect();
+                    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                    let before = pick;
+                    widgets::combo_row(u, "Struct", "newdata_struct", &mut pick, &refs);
+                    if pick != before
+                        && let (Some((_, old)), Some((_, new))) =
+                            (schemas.get(before), schemas.get(pick))
+                        && name == data_asset_name(old)
+                    {
+                        name = data_asset_name(new);
+                    }
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
+                    folder_row(
+                        u,
+                        "Folder",
+                        "Project folder for the new data asset (created if missing).",
+                        &mut dir,
+                        "project root",
+                        || core.asset_dirs(),
+                    );
+                    match (&err, &path) {
+                        (Some(e), _) => {
+                            u.label(RichText::new(e).color(PALETTE.error).small());
+                        }
+                        (None, Ok(p)) if exists => {
+                            u.label(
+                                RichText::new(format!("{p} already exists"))
+                                    .color(PALETTE.error)
+                                    .small(),
+                            );
+                        }
+                        (None, Ok(p)) => {
+                            let s = schemas.get(pick).map_or("", |(_, s)| s.as_str());
+                            widgets::hint(
+                                u,
+                                &format!(
+                                    "Creates {p} with every field at its default; edit it in the inspector. Scripts load it with data.load<{s}>(\"{p}\")."
+                                ),
+                            );
+                        }
+                        _ => {}
+                    }
+                    buttons(u, "Create", err.is_none() && !exists)
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if let (true, Ok(p), Some((script, s))) = (ok, &path, schemas.get(pick)) {
+                ui.dialog = None;
+                let r = core.create_data_asset(p, script, s);
+                if let Some(p) = ui.report(r, |p| format!("Created {p}")) {
+                    super::assets::refresh(core, ui, true);
+                    super::assets::open_data(core, ui, &p);
+                }
+            } else {
+                ui.dialog = Some(Dialog::NewDataAsset {
+                    dir,
+                    name,
+                    schemas: Some(schemas),
+                    pick,
+                });
+            }
+        }
+        Dialog::NewSequence { mut dir, mut name } => {
+            let path = new_sequence_path(&dir, &name);
+            let err = path.as_ref().err().cloned();
+            let exists = path
+                .as_ref()
+                .is_ok_and(|p| core.project_dir.join(p).is_file());
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "newsequence",
+                "New Sequence",
+                icons::FILM_STRIP,
+                400.0,
+                |u| {
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
+                    folder_row(
+                        u,
+                        "Folder",
+                        "Project folder for the new sequence (created if missing).",
+                        &mut dir,
+                        "project root",
+                        || core.asset_dirs(),
+                    );
+                    match (&err, &path) {
+                        (Some(e), _) => {
+                            u.label(RichText::new(e).color(PALETTE.error).small());
+                        }
+                        (None, Ok(p)) if exists => {
+                            u.label(
+                                RichText::new(format!("{p} already exists"))
+                                    .color(PALETTE.error)
+                                    .small(),
+                            );
+                        }
+                        (None, Ok(p)) => widgets::hint(
+                            u,
+                            &format!(
+                                "Creates {p}: a five-second cinematic (like Unreal's Sequencer) that opens in the timeline. Select an entity and press Key to animate it."
+                            ),
+                        ),
+                        _ => {}
+                    }
+                    buttons(u, "Create", err.is_none() && !exists)
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if let (true, Ok(p)) = (ok, &path) {
+                ui.dialog = None;
+                let r = core.create_sequence(p, None);
+                if let Some(p) = ui.report(r, |p| format!("Created {p}")) {
+                    super::assets::refresh(core, ui, true);
+                    super::sequence_ui::open(ui, &p);
+                }
+            } else {
+                ui.dialog = Some(Dialog::NewSequence { dir, name });
+            }
+        }
+        Dialog::RenderSequence(mut d) => {
+            let keep = super::sequence_render::dialog(ctx, core, ui, &mut d);
+            ui.dialog = keep.then_some(Dialog::RenderSequence(d));
+        }
+        Dialog::NewMaterialGraph { mut dir, mut name } => {
+            let path = new_material_graph_path(&dir, &name);
+            let err = path.as_ref().err().cloned();
+            let exists = path
+                .as_ref()
+                .is_ok_and(|p| core.project_dir.join(p).is_file());
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "newmaterialgraph",
+                "New Material Graph",
+                icons::CIRCLE_HALF,
+                400.0,
+                |u| {
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
+                    folder_row(
+                        u,
+                        "Folder",
+                        "Project folder for the new graph (created if missing).",
+                        &mut dir,
+                        "project root",
+                        || core.asset_dirs(),
+                    );
+                    match (&err, &path) {
+                        (Some(e), _) => {
+                            u.label(RichText::new(e).color(PALETTE.error).small());
+                        }
+                        (None, Ok(p)) if exists => {
+                            u.label(
+                                RichText::new(format!("{p} already exists"))
+                                    .color(PALETTE.error)
+                                    .small(),
+                            );
+                        }
+                        (None, Ok(p)) => widgets::hint(
+                            u,
+                            &format!(
+                                "Creates {p}: a node material (like Unreal's Material Editor) that starts with a colour and a roughness parameter. Use it on meshes through Create Material."
+                            ),
+                        ),
+                        _ => {}
+                    }
+                    buttons(u, "Create", err.is_none() && !exists)
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if let (true, Ok(p)) = (ok, &path) {
+                ui.dialog = None;
+                let r = core.create_material_graph(p, None);
+                if let Some(p) = ui.report(r, |p| format!("Created {p}")) {
+                    super::assets::refresh(core, ui, true);
+                    super::material_graph_ui::open(ui, &p);
+                }
+            } else {
+                ui.dialog = Some(Dialog::NewMaterialGraph { dir, name });
+            }
+        }
+        Dialog::NewMaterialFunction {
+            mut dir,
+            mut name,
+            mut layer,
+        } => {
+            let path = new_material_function_path(&dir, &name);
+            let err = path.as_ref().err().cloned();
+            let exists = path
+                .as_ref()
+                .is_ok_and(|p| core.project_dir.join(p).is_file());
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "newmaterialfunction",
+                "New Material Function",
+                icons::CIRCLE_HALF,
+                400.0,
+                |u| {
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
+                    folder_row(
+                        u,
+                        "Folder",
+                        "Project folder for the new function (created if missing).",
+                        &mut dir,
+                        "project root",
+                        || core.asset_dirs(),
+                    );
+                    widgets::row(u, "Kind", |u| {
+                        u.radio_value(&mut layer, false, "Function");
+                        u.radio_value(&mut layer, true, "Material layer");
+                    });
+                    match (&err, &path) {
+                        (Some(e), _) => {
+                            u.label(RichText::new(e).color(PALETTE.error).small());
+                        }
+                        (None, Ok(p)) if exists => {
+                            u.label(
+                                RichText::new(format!("{p} already exists"))
+                                    .color(PALETTE.error)
+                                    .small(),
+                            );
+                        }
+                        (None, Ok(p)) => widgets::hint(
+                            u,
+                            &if layer {
+                                format!(
+                                    "Creates {p}: a material layer (a whole surface: colour, roughness, normal…). Blend layers with Layer Blend into a graph's Material Attributes."
+                                )
+                            } else {
+                                format!(
+                                    "Creates {p}: nodes you build once and use in any material graph (Add node → Functions), like Unreal's Material Functions."
+                                )
+                            },
+                        ),
+                        _ => {}
+                    }
+                    buttons(u, "Create", err.is_none() && !exists)
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if let (true, Ok(p)) = (ok, &path) {
+                ui.dialog = None;
+                let r = core.create_material_function(p, layer);
+                if let Some(p) = ui.report(r, |p| format!("Created {p}")) {
+                    super::assets::refresh(core, ui, true);
+                    super::material_graph_ui::open(ui, &p);
+                }
+            } else {
+                ui.dialog = Some(Dialog::NewMaterialFunction { dir, name, layer });
+            }
+        }
+        Dialog::NewAnimGraph {
+            mut dir,
+            mut name,
+            mut model,
+            attach_to,
+        } => {
+            let path = new_anim_graph_path(&dir, &name);
+            let err = path.as_ref().err().cloned();
+            let exists = path
+                .as_ref()
+                .is_ok_and(|p| core.project_dir.join(p).is_file());
+            let models: Vec<String> = ui
+                .assets
+                .files
+                .iter()
+                .filter(|f| {
+                    let l = f.to_lowercase();
+                    l.ends_with(".glb") || l.ends_with(".gltf")
+                })
+                .cloned()
+                .collect();
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "newanimgraph",
+                "New Animation Graph",
+                icons::GRAPH,
+                420.0,
+                |u| {
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
+                    folder_row(
+                        u,
+                        "Folder",
+                        "Project folder for the new graph (created if missing).",
+                        &mut dir,
+                        "project root",
+                        || core.asset_dirs(),
+                    );
+                    widgets::row_with_tip(
+                        u,
+                        "Model",
+                        Some(
+                            "The animated model the graph is for: it starts with one state per clip and, when the model has walk and run clips, a Locomotion blend space driven by a `speed` parameter.",
+                        ),
+                        |u| {
+                            egui::ComboBox::from_id_salt("new_graph_model")
+                                .selected_text(if model.is_empty() {
+                                    "(none: empty graph)"
+                                } else {
+                                    model.as_str()
+                                })
+                                .width((u.available_width() - 8.0).max(80.0))
+                                .height(300.0)
+                                .show_ui(u, |u| {
+                                    if u.selectable_label(model.is_empty(), "(none: empty graph)")
+                                        .clicked()
+                                    {
+                                        model.clear();
+                                    }
+                                    for m in &models {
+                                        if u.selectable_label(model == *m, m).clicked() {
+                                            model = m.clone();
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    match (&err, &path) {
+                        (Some(e), _) => {
+                            u.label(RichText::new(e).color(PALETTE.error).small());
+                        }
+                        (None, Ok(p)) if exists => {
+                            u.label(
+                                RichText::new(format!("{p} already exists"))
+                                    .color(PALETTE.error)
+                                    .small(),
+                            );
+                        }
+                        (None, Ok(p)) => widgets::hint(
+                            u,
+                            &match attach_to {
+                                Some(id) => format!(
+                                    "Creates {p} and makes {}'s animator use it",
+                                    core.active_world().name(id)
+                                ),
+                                None => format!("Creates {p}"),
+                            },
+                        ),
+                        _ => {}
+                    }
+                    buttons(u, "Create", err.is_none() && !exists)
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if let (true, Ok(p)) = (ok, &path) {
+                ui.dialog = None;
+                let r = core.create_anim_graph(p, Some(model.as_str()));
+                if let Some(p) = ui.report(r, |p| format!("Created {p}")) {
+                    if let Some(id) = attach_to {
+                        let r = core.assign_anim_graph(id, &p);
+                        if ui
+                            .report(r, |_| format!("Created {p} and assigned it"))
+                            .is_some()
+                            && core.add_locomotion_driver(id, &p).unwrap_or(false)
+                        {
+                            ui.status(format!(
+                                "Created {p}: its speed follows how the object moves (Animator → Drive parameters)"
+                            ));
+                        }
+                    }
+                    super::assets::refresh(core, ui, true);
+                    super::anim_graph_ui::open(ui, &p);
+                }
+            } else {
+                ui.dialog = Some(Dialog::NewAnimGraph {
+                    dir,
+                    name,
+                    model,
+                    attach_to,
+                });
+            }
+        }
         Dialog::CreatePrefab(id, mut path) => {
             let err = path_error(&path, ".prefab.ron");
             let exists = err.is_none() && core.project_dir.join(path.trim()).is_file();
+            // Saving an instance root makes a variant of its prefab.
+            let base = core.prefab_info(id).filter(|m| m.is_root).map(|m| m.path);
             let ((ok, cancel), esc) = modal(
                 ctx,
                 "prefab",
-                "Save as Prefab",
+                if base.is_some() {
+                    "Save as Prefab Variant"
+                } else {
+                    "Save as Prefab"
+                },
                 icons::PACKAGE,
                 420.0,
                 |u| {
@@ -596,10 +1352,18 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                             .small(),
                         );
                     }
-                    widgets::hint(
-                        u,
-                        "Saves this entity and its children so you can place copies from the Assets panel.",
-                    );
+                    match &base {
+                        Some(base) => widgets::hint(
+                            u,
+                            &format!(
+                                "A variant of {base}: it keeps this instance's changes as its own, and later edits of {base} still reach it. This instance becomes an instance of the variant."
+                            ),
+                        ),
+                        None => widgets::hint(
+                            u,
+                            "Saves this entity and its children so you can place copies from the Assets panel.",
+                        ),
+                    }
                     buttons(u, if exists { "Replace" } else { "Save" }, err.is_none())
                 },
             );
@@ -691,6 +1455,41 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 ui.dialog = Some(Dialog::DuplicateArray { count, offset });
             }
         }
+        Dialog::DeleteObjects { ids, entities } => {
+            let ((ok, cancel), esc) =
+                modal(ctx, "delete_objects", "Delete", icons::TRASH, 420.0, |u| {
+                    let names: Vec<String> = ids
+                        .iter()
+                        .take(4)
+                        .map(|id| core.active_world().name(*id))
+                        .collect();
+                    let more = ids.len().saturating_sub(names.len());
+                    let list = if more > 0 {
+                        format!("{} and {more} more", names.join(", "))
+                    } else {
+                        names.join(", ")
+                    };
+                    u.label(
+                        RichText::new(format!(
+                            "Delete {} objects ({entities} entities)?",
+                            ids.len()
+                        ))
+                        .strong(),
+                    );
+                    u.label(RichText::new(list).color(PALETTE.text_dim));
+                    widgets::hint(u, "One undo step: Edit → Undo brings them all back.");
+                    buttons(u, "Delete", true)
+                });
+            if cancel || esc {
+                ui.dialog = None;
+                ui.status("Nothing deleted");
+            } else if ok {
+                ui.dialog = None;
+                commands::delete_roots(core, ui, ids);
+            } else {
+                ui.dialog = Some(Dialog::DeleteObjects { ids, entities });
+            }
+        }
         Dialog::DeleteAsset { path, usages } => {
             let mut show = false;
             let width = if usages.is_empty() { 400.0 } else { 520.0 };
@@ -745,6 +1544,53 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 }
             } else {
                 ui.dialog = Some(Dialog::NewFolder { parent, name });
+            }
+        }
+        Dialog::ProjectSettings(draft) => {
+            super::project_settings_ui::show(ctx, core, ui, draft);
+        }
+        Dialog::SaveLayout { mut name } => {
+            let check = super::layouts::layout_name(&name);
+            let exists = check
+                .as_ref()
+                .is_ok_and(|n| ui.prefs.layouts.contains_key(n));
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "savelayout",
+                "Save Layout",
+                icons::SQUARES_FOUR,
+                360.0,
+                |u| {
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
+                    if exists {
+                        u.label(
+                            RichText::new("A layout of this name is replaced")
+                                .small()
+                                .color(PALETTE.warning),
+                        );
+                    }
+                    u.label(
+                        RichText::new(
+                            "Saved layouts are kept in your editor preferences and \
+                             listed in View › Layout in every project.",
+                        )
+                        .small()
+                        .color(PALETTE.text_faint),
+                    );
+                    buttons(u, if exists { "Replace" } else { "Save" }, check.is_ok())
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if ok {
+                ui.dialog = None;
+                let r = super::layouts::save_named(ui, &name);
+                match r {
+                    Ok(n) => ui.status(format!("Saved layout `{n}`")),
+                    Err(e) => ui.error(e),
+                }
+            } else {
+                ui.dialog = Some(Dialog::SaveLayout { name });
             }
         }
         Dialog::DiskConflict(then) => super::data_safety::conflict_dialog(ctx, core, ui, then),
@@ -839,124 +1685,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
             let max_h = (ui.screen.y * 0.7).max(240.0);
             let (ok, esc) = modal(ctx, "prefs", "Preferences", icons::GEAR, 480.0, |u| {
                 egui::ScrollArea::vertical().max_height(max_h).show(u, |u| {
-                    let mut c = false;
-                    u.label(RichText::new("Interface").color(PALETTE.text_dim));
-                    c |= widgets::row(u, "UI scale", |u| {
-                        u.add(egui::Slider::new(&mut ui.prefs.ui_scale, 0.6..=2.5).step_by(0.05))
-                            .changed()
-                    });
-                    c |= widgets::bool_row(
-                        u,
-                        "Clear console on play",
-                        &mut ui.prefs.clear_console_on_play,
-                    );
-                    u.add_space(6.0);
-                    u.label(RichText::new("Scene view camera").color(PALETTE.text_dim));
-                    c |= widgets::f32_row(
-                        u,
-                        "Fly speed",
-                        &mut ui.prefs.camera_speed,
-                        0.05,
-                        0.05..=50.0,
-                    );
-                    c |= widgets::f32_row(
-                        u,
-                        "Look sensitivity",
-                        &mut ui.prefs.look_sensitivity,
-                        0.05,
-                        0.1..=5.0,
-                    );
-                    c |= widgets::bool_row(u, "Invert Y", &mut ui.prefs.invert_y);
-                    c |= widgets::row_with_tip(
-                        u,
-                        "Middle drag",
-                        Some(
-                            "Pan: Shift+middle orbits. Orbit: Shift+middle pans. Ctrl+middle zooms in both. Neither needs Alt, which many window managers take for moving windows.",
-                        ),
-                        |u| {
-                            let mut changed = false;
-                            for (mode, name) in [
-                                (super::view_tools::MiddleDrag::Pan, "Pan"),
-                                (super::view_tools::MiddleDrag::Orbit, "Orbit"),
-                            ] {
-                                changed |= u
-                                    .radio_value(&mut ui.prefs.middle_drag, mode, name)
-                                    .on_hover_text(mode.label())
-                                    .changed();
-                            }
-                            changed
-                        },
-                    );
-                    c |= widgets::bool_row(u, "Orbit around selection", &mut ui.prefs.orbit_selection);
-                    c |= widgets::row_with_tip(
-                        u,
-                        "Click selects",
-                        Some(
-                            "Group first: a click on a part of a model, blockout or level folder selects the whole group; click again to drill down (Unity). Object: a click selects exactly the object under the cursor (Godot). Box selection selects whole groups in both.",
-                        ),
-                        |u| {
-                            let mut changed = false;
-                            for (direct, name) in [(false, "Group first"), (true, "Object")] {
-                                changed |= u
-                                    .radio_value(&mut ui.prefs.direct_pick, direct, name)
-                                    .changed();
-                            }
-                            changed
-                        },
-                    );
-                    c |= widgets::row_with_tip(
-                        u,
-                        "Handle size",
-                        Some("Size of the move/rotate/scale gizmo and the resize and blockout handles, and how close the mouse must be to grab them. Raise it on a touchpad or a small high-DPI screen."),
-                        |u| {
-                            u.add(
-                                egui::Slider::new(
-                                    &mut ui.prefs.handle_scale,
-                                    crate::gizmo::HANDLE_SCALE_RANGE,
-                                )
-                                .step_by(0.05),
-                            )
-                            .changed()
-                        },
-                    );
-                    u.add_space(6.0);
-                    u.label(RichText::new("Snapping").color(PALETTE.text_dim));
-                    c |= widgets::f32_row(
-                        u,
-                        "Move step",
-                        &mut ui.prefs.snap_translate,
-                        0.01,
-                        0.001..=1000.0,
-                    );
-                    c |= widgets::f32_row(
-                        u,
-                        "Rotate step (°)",
-                        &mut ui.prefs.snap_rotate,
-                        0.5,
-                        0.1..=180.0,
-                    );
-                    c |= widgets::f32_row(
-                        u,
-                        "Scale step",
-                        &mut ui.prefs.snap_scale,
-                        0.01,
-                        0.001..=100.0,
-                    );
-                    u.add_space(6.0);
-                    if super::keymap_ui::prefs_section(u, ui) {
-                        ui.prefs_save_now = true;
-                        c = true;
-                    }
-                    u.add_space(6.0);
-                    // Not sanitized while typing (an emptied command field would
-                    // snap back); saved when the window closes.
-                    if super::external_editor::prefs_section(u, ui) {
-                        ui.prefs_dirty = true;
-                    }
-                    if c {
-                        ui.prefs.sanitize();
-                        ui.prefs_dirty = true;
-                    }
+                    preferences_body(u, ui);
                 });
                 u.add_space(10.0);
                 button_row(u, |u| widgets::primary_button(u, "Done").clicked()).inner
@@ -968,7 +1697,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 ui.prefs_save_now |= ui.prefs_dirty;
             }
         }
-        Dialog::Shortcuts => super::keymap_ui::dialog(ctx, ui),
+        Dialog::Shortcuts => super::keymap_ui::dialog(ctx, ui, &super::plugins_ui::actions(core)),
         Dialog::InputActions => super::input_actions_ui::dialog(ctx, core, ui),
         Dialog::About => {
             let (done, esc) = modal(ctx, "about", "About Ember", icons::FIRE, 380.0, |u| {
@@ -991,6 +1720,209 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
             }
         }
     }
+}
+
+/// The rows of the Preferences window (also drawn offscreen by
+/// `settings_search` to index them for the command palette).
+pub fn preferences_body(u: &mut Ui, ui: &mut UiState) {
+    let scope = super::settings_search::SettingsPlace::Preferences.scope();
+    super::settings_search::set_scope(u.ctx(), Some(scope));
+    let mut c = false;
+    u.label(RichText::new("Interface").color(PALETTE.text_dim));
+    c |= widgets::row(u, "UI scale", |u| {
+        u.add(egui::Slider::new(&mut ui.prefs.ui_scale, 0.6..=2.5).step_by(0.05))
+            .changed()
+    });
+    c |= widgets::bool_row(
+        u,
+        "Clear console on play",
+        &mut ui.prefs.console_clear_on_play,
+    );
+    c |= widgets::row_with_tip(
+        u,
+        "Pause when the editor loses focus",
+        Some(
+            "Pause the game while the editor window is in the background and resume it when you come back. Off by default (like Unity): the game keeps running. Also in the Play menu.",
+        ),
+        |u| widgets::checkbox(u, &mut ui.prefs.pause_on_focus_loss).changed(),
+    );
+    c |= widgets::row_with_tip(
+        u,
+        "Restart at Play From Here spot",
+        Some(
+            "A game started with Play From Here (Ctrl+Shift+F5, or right-click in the scene) starts on that spot again when it restarts its scene (R in the templates). Off: a restart puts the player where the scene does.",
+        ),
+        |u| widgets::checkbox(u, &mut ui.prefs.play_from_restarts_on_spot).changed(),
+    );
+    c |= widgets::row_with_tip(
+        u,
+        "Simple inspector",
+        Some(
+            "The beginner's view of the Inspector and Scene Settings: advanced settings left at their defaults are hidden and some rows have plainer names. Also in the Inspector's header and View ▸ Simple inspector.",
+        ),
+        |u| widgets::checkbox(u, &mut ui.prefs.inspector_simple).changed(),
+    );
+    u.add_space(6.0);
+    u.label(RichText::new("Scene view camera").color(PALETTE.text_dim));
+    c |= widgets::f32_row(
+        u,
+        "Fly speed",
+        &mut ui.prefs.camera_speed,
+        0.05,
+        0.05..=50.0,
+    );
+    c |= widgets::f32_row(
+        u,
+        "Look sensitivity",
+        &mut ui.prefs.look_sensitivity,
+        0.05,
+        0.1..=5.0,
+    );
+    c |= widgets::bool_row(u, "Invert Y", &mut ui.prefs.invert_y);
+    c |= widgets::row_with_tip(
+        u,
+        "Middle drag",
+        Some(
+            "Pan: Shift+middle orbits. Orbit: Shift+middle pans. Ctrl+middle zooms in both. Neither needs Alt, which many window managers take for moving windows.",
+        ),
+        |u| {
+            let mut changed = false;
+            for (mode, name) in [
+                (super::view_tools::MiddleDrag::Pan, "Pan"),
+                (super::view_tools::MiddleDrag::Orbit, "Orbit"),
+            ] {
+                changed |= u
+                    .radio_value(&mut ui.prefs.middle_drag, mode, name)
+                    .on_hover_text(mode.label())
+                    .changed();
+            }
+            changed
+        },
+    );
+    c |= widgets::row_with_tip(
+        u,
+        "Orbit modifier",
+        Some(
+            "Held with a left drag to orbit, with a right drag to zoom (Alt in Unity and Unreal). Automatic uses Alt, or Ctrl+Alt where the window manager moves windows on Alt+drag (Xfce, Cinnamon, MATE, KDE Plasma 5…). Alt+middle drag and dragging the orientation widget orbit with any choice.",
+        ),
+        |u| {
+            let mut changed = false;
+            u.vertical(|u| {
+                u.horizontal_wrapped(|u| {
+                    for o in super::view_tools::OrbitModifier::ALL {
+                        changed |= u
+                            .radio_value(&mut ui.prefs.orbit_modifier, o, o.label())
+                            .changed();
+                    }
+                });
+                if ui.prefs.orbit_modifier == super::view_tools::OrbitModifier::Auto {
+                    let here = super::view_tools::OrbitModifier::Auto.effective();
+                    u.label(
+                        RichText::new(if super::wm_drag::takes_alt() {
+                            format!(
+                                "Here: {} (the window manager moves windows on Alt+drag)",
+                                here.label()
+                            )
+                        } else {
+                            format!("Here: {}", here.label())
+                        })
+                        .small()
+                        .color(PALETTE.text_dim),
+                    );
+                }
+            });
+            changed
+        },
+    );
+    c |= widgets::bool_row(u, "Orbit around selection", &mut ui.prefs.orbit_selection);
+    c |= widgets::bool_row(u, "Compact hierarchy rows", &mut ui.prefs.hierarchy_compact);
+    c |= widgets::row_with_tip(
+        u,
+        "Click selects",
+        Some(
+            "Group first: a click on a part of an imported model, prefab instance, blockout piece or Ctrl+G group selects the whole; click again for the part (Unity). Parts of plain parents and folders are picked directly. Object: a click selects exactly the object under the cursor (Godot). Locked objects (hierarchy lock icon) are never picked.",
+        ),
+        |u| {
+            let mut changed = false;
+            for (direct, name) in [(false, "Group first"), (true, "Object")] {
+                changed |= u
+                    .radio_value(&mut ui.prefs.direct_pick, direct, name)
+                    .changed();
+            }
+            changed
+        },
+    );
+    c |= widgets::row_with_tip(
+        u,
+        "Handle size",
+        Some(
+            "Size of the move/rotate/scale gizmo and the resize and blockout handles, and how close the mouse must be to grab them. Raise it on a touchpad or a small high-DPI screen.",
+        ),
+        |u| {
+            u.add(
+                egui::Slider::new(&mut ui.prefs.handle_scale, crate::gizmo::HANDLE_SCALE_RANGE)
+                    .step_by(0.05),
+            )
+            .changed()
+        },
+    );
+    u.add_space(6.0);
+    u.label(RichText::new("Snapping").color(PALETTE.text_dim));
+    c |= widgets::f32_row(
+        u,
+        "Move step",
+        &mut ui.prefs.snap_translate,
+        0.01,
+        0.001..=1000.0,
+    );
+    c |= widgets::f32_row(
+        u,
+        "Rotate step (°)",
+        &mut ui.prefs.snap_rotate,
+        0.5,
+        0.1..=180.0,
+    );
+    c |= widgets::f32_row(
+        u,
+        "Scale step",
+        &mut ui.prefs.snap_scale,
+        0.01,
+        0.001..=100.0,
+    );
+    u.add_space(6.0);
+    if super::keymap_ui::prefs_section(u, ui) {
+        ui.prefs_save_now = true;
+        c = true;
+    }
+    u.add_space(6.0);
+    u.label(RichText::new("Script editor").color(PALETTE.text_dim));
+    c |= widgets::row_with_tip(
+        u,
+        "Soft wrap long lines",
+        Some(
+            "Wrap long lines at the editor's edge instead of scrolling sideways (Alt+Z, also in the editor's ⋮ menu).",
+        ),
+        |u| widgets::checkbox(u, &mut ui.prefs.code_soft_wrap).changed(),
+    );
+    c |= widgets::row_with_tip(
+        u,
+        "Font ligatures",
+        Some(
+            "Draw -> != >= … as joined symbols in code. Never inside strings or comments. Off by default: every character shows as typed.",
+        ),
+        |u| widgets::checkbox(u, &mut ui.prefs.code_ligatures).changed(),
+    );
+    u.add_space(6.0);
+    // Not sanitized while typing (an emptied command field would
+    // snap back); saved when the window closes.
+    if super::external_editor::prefs_section(u, ui) {
+        ui.prefs_dirty = true;
+    }
+    if c {
+        ui.prefs.sanitize();
+        ui.prefs_dirty = true;
+    }
+    super::settings_search::set_scope(u.ctx(), None);
 }
 
 /// Moves open script documents and their tabs after a file or folder rename.
@@ -1105,7 +2037,7 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     let r = widgets::search_field(
                         a,
                         &mut st.query,
-                        "Type a command, asset, entity or component name…",
+                        "Type a command, asset or object name, or ask (\"how do I make a coin\")…",
                     );
                     r.request_focus();
                     if r.changed() {
@@ -1168,6 +2100,33 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_graphs_land_in_the_projects_animation_folder() {
+        let dirs = |d: &[&str]| d.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The browsed folder wins when it is an animation folder.
+        assert_eq!(
+            default_anim_graph_dir("art/anims", &dirs(&["assets/anim"])),
+            "art/anims"
+        );
+        // Else the project's own (a tester's graph went to a new assets/animation next to
+        // the existing assets/anim).
+        assert_eq!(
+            default_anim_graph_dir(
+                "scripts",
+                &dirs(&["assets", "assets/anim", "assets/models/anim_x", "anim"])
+            ),
+            "assets/anim"
+        );
+        assert_eq!(
+            default_anim_graph_dir("", &dirs(&["Animations", "scripts"])),
+            "Animations"
+        );
+        assert_eq!(
+            default_anim_graph_dir("scripts", &dirs(&["scripts"])),
+            "assets/animation"
+        );
+    }
 
     /// The height of a modal with `lines` rows above the OK / Cancel row,
     /// after a few frames (egui sizes areas from the previous frame).
@@ -1240,6 +2199,60 @@ mod tests {
             "assets/materials/Moss.material.ron"
         );
         assert!(new_material_path("../outside", "Moss").is_err());
+    }
+
+    #[test]
+    fn new_script_paths_accept_sub_folders_and_stay_in_the_project() {
+        assert_eq!(
+            new_script_path("scripts", "Player").unwrap(),
+            "scripts/player.spk"
+        );
+        assert_eq!(
+            new_script_path("scripts", "lib/combat").unwrap(),
+            "scripts/lib/combat.spk"
+        );
+        assert_eq!(
+            new_script_path("scripts/lib", " Enemy AI.spk ").unwrap(),
+            "scripts/lib/enemy_ai.spk"
+        );
+        assert_eq!(
+            new_script_path("", "lib\\util").unwrap(),
+            "lib/util.spk",
+            "backslashes are folders too"
+        );
+        assert!(new_script_path("scripts", "  ").is_err());
+        assert!(new_script_path("scripts", "lib/").is_err());
+        assert!(new_script_path("scripts", "../x").is_err());
+        assert!(new_script_path("scripts", "a//b").is_err());
+        assert!(new_script_path("scripts", "/etc/x").is_err());
+        assert!(new_script_path("..", "x").is_err());
+        assert!(new_script_path("scripts", ".hidden/x").is_err());
+        // Where a script goes by default.
+        assert_eq!(default_script_dir("", false), "scripts");
+        assert_eq!(default_script_dir("textures", false), "scripts");
+        assert_eq!(default_script_dir("scripts/lib", false), "scripts/lib");
+        assert_eq!(default_script_dir("textures", true), "textures");
+        assert_eq!(default_script_dir("", true), "scripts");
+    }
+
+    #[test]
+    fn new_data_asset_paths_and_names() {
+        assert_eq!(
+            new_data_asset_path("items", " Iron Sword ").unwrap(),
+            "items/Iron_Sword.data.ron"
+        );
+        assert_eq!(new_data_asset_path("", "a.data.ron").unwrap(), "a.data.ron");
+        assert!(new_data_asset_path("items", "").is_err());
+        assert!(new_data_asset_path("items", "../x").is_err());
+        assert_eq!(data_asset_name("EnemyStats"), "new_enemy_stats");
+        assert!(matches!(
+            new_data_asset("assets/items"),
+            Dialog::NewDataAsset { dir, .. } if dir == "assets/items"
+        ));
+        assert!(matches!(
+            new_data_asset("scripts"),
+            Dialog::NewDataAsset { dir, .. } if dir == "assets/data"
+        ));
     }
 
     #[test]

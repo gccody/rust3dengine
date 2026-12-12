@@ -63,6 +63,11 @@ fn skies_are_filtered_on_the_worker_cached_and_light_previews() {
         }
     }
 
+    // Previews are lit by a neutral studio by default; this part checks the
+    // "like the open scene" choice.
+    core.set_preview_environment(PreviewEnvironment::Scene)
+        .unwrap();
+
     // A worker thread filters (and keeps) the skies; this thread only draws.
     let red_sky = PreviewJob::for_asset(&core, "red.hdr", 32).unwrap();
     let red_big = PreviewJob::for_asset(&core, "red.hdr", 64).unwrap();

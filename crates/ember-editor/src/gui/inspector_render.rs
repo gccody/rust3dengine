@@ -16,8 +16,9 @@ use ember_runtime::core::EntityId;
 use ember_runtime::core::lookdev::ColorGradingSettings;
 use ember_runtime::core::render_features::{
     DepthOfField, DofQuality, GRADING_PROFILE_EXTENSION, GradingField, GradingOverrides,
-    GradingPreset, MAX_OUTLINE_WIDTH, MAX_TOON_BANDS, MAX_VOLUME_SIZE, PROBE_RESOLUTIONS,
-    PostProcessVolume, ProbeUpdate, ReflectionProbe, StylizedShading, nearest_resolution,
+    GradingPreset, MAX_OUTLINE_WIDTH, MAX_TOON_BANDS, MAX_VOLUME_SIZE, MaterialLayers,
+    PROBE_RESOLUTIONS, PostProcessVolume, ProbeUpdate, ReflectionProbe, StylizedShading,
+    nearest_resolution,
 };
 use serde_json::Value as Json;
 
@@ -120,7 +121,7 @@ fn slider(
 ) -> bool {
     row_with_tip(u, label, Some(tip), |u| {
         u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-        u.add(widgets::slider(v, range).max_decimals(2)).changed()
+        widgets::add_slider(u, widgets::slider(v, range).max_decimals(2)).changed()
     })
 }
 
@@ -139,7 +140,7 @@ pub fn stylized_ui(u: &mut Ui, salt: u64, s: &mut StylizedShading) -> bool {
             "Toon bands",
             Some("Cel shading: the light falls into this many flat bands. 0 = realistic shading."),
             |u| {
-                u.add(egui::DragValue::new(&mut s.toon_bands).range(0..=MAX_TOON_BANDS))
+                widgets::number(u, egui::DragValue::new(&mut s.toon_bands).range(0..=MAX_TOON_BANDS))
                     .changed()
             },
         );
@@ -191,6 +192,64 @@ pub fn stylized_ui(u: &mut Ui, salt: u64, s: &mut StylizedShading) -> bool {
     c
 }
 
+/// The clearcoat, sheen and specular rows of a material, in a collapsible block (open when
+/// the material uses any of them). Returns true when a value changed.
+pub fn layers_ui(u: &mut Ui, salt: u64, l: &mut MaterialLayers) -> bool {
+    let mut c = false;
+    egui::CollapsingHeader::new(
+        RichText::new(format!("{}  Clearcoat, sheen and specular", icons::STACK))
+            .color(PALETTE.text_dim),
+    )
+    .id_salt(("layers", salt))
+    .default_open(!l.is_default())
+    .show(u, |u| {
+        c |= slider(
+            u,
+            "Clearcoat",
+            "A thin glossy varnish on top (car paint, lacquer): a second, sharp reflection. 0 = none.",
+            &mut l.clearcoat,
+            0.0..=1.0,
+        );
+        // Rows that need a non-zero value above stay visible but disabled, so the card
+        // never reflows under the cursor.
+        u.add_enabled_ui(l.clearcoat > 0.0, |u| {
+            c |= slider(
+                u,
+                "Coat roughness",
+                "0 = a mirror-like coat, 1 = a satin one.",
+                &mut l.clearcoat_roughness,
+                0.0..=1.0,
+            );
+        });
+        // The soft glow of fibres at grazing angles (velvet, cloth); black = none.
+        c |= widgets::color3_row(u, "Sheen color", &mut l.sheen_color);
+        u.add_enabled_ui(l.sheen_color.max_element() > 0.0, |u| {
+            c |= slider(
+                u,
+                "Sheen roughness",
+                "Low: a thin rim of light at grazing angles. High: a broad, soft sheen.",
+                &mut l.sheen_roughness,
+                0.0..=1.0,
+            );
+        });
+        c |= slider(
+            u,
+            "Specular",
+            "How strongly a non-metal reflects (1 = as its IOR says, 0 = no reflection at all).",
+            &mut l.specular,
+            0.0..=1.0,
+        );
+        c |= widgets::color3_row(u, "Specular tint", &mut l.specular_color);
+        c |= row_with_tip(
+            u,
+            "IOR",
+            Some("Index of refraction of a non-metal: 1.5 is typical (4 % reflection head-on), water 1.33, glass 1.5–1.9, diamond 2.4."),
+            |u| widgets::drag_f32(u, &mut l.ior, 0.01, 1.0..=5.0).changed(),
+        );
+    });
+    c
+}
+
 /// The depth-of-field rows of a camera. Returns true when a value changed.
 pub fn depth_of_field_ui(u: &mut Ui, id: EntityId, d: &mut DepthOfField) -> bool {
     heading(u, icons::CIRCLE_HALF, "Depth of field");
@@ -198,7 +257,7 @@ pub fn depth_of_field_ui(u: &mut Ui, id: EntityId, d: &mut DepthOfField) -> bool
         u,
         "Enabled",
         Some("Blur what is nearer or farther than the focus distance, like a real lens."),
-        |u| u.checkbox(&mut d.enabled, "").changed(),
+        |u| widgets::checkbox(u, &mut d.enabled).changed(),
     );
     // Off: the rows stay (disabled) so the camera card does not reflow.
     u.add_enabled_ui(d.enabled, |u| c |= dof_rows(u, id, d));
@@ -219,7 +278,8 @@ fn dof_rows(u: &mut Ui, id: EntityId, d: &mut DepthOfField) -> bool {
         Some("f-number: small values (1.4) blur strongly, large values (16) keep more in focus."),
         |u| {
             u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-            u.add(
+            widgets::add_slider(
+                u,
                 widgets::slider(&mut d.f_stop, 0.7..=64.0)
                     .logarithmic(true)
                     .prefix("f/")
@@ -276,7 +336,7 @@ pub fn reflection_probe_ui(
         Some(
             "Parallax-correct reflections against the box: right for rooms whose walls match it. Off for open areas.",
         ),
-        |u| u.checkbox(&mut p.box_projection, "").changed(),
+        |u| widgets::checkbox(u, &mut p.box_projection).changed(),
     );
     c |= row_with_tip(
         u,
@@ -307,7 +367,7 @@ pub fn reflection_probe_ui(
         u,
         "Priority",
         Some("Where probes overlap, the higher priority wins (then the smaller box)."),
-        |u| u.add(egui::DragValue::new(&mut p.priority)).changed(),
+        |u| widgets::number(u, egui::DragValue::new(&mut p.priority)).changed(),
     );
     let mut ui_index = update_index(p.update);
     let labels = ProbeUpdate::ALL.map(ProbeUpdate::label);
@@ -383,7 +443,7 @@ pub fn post_process_volume_ui(
         u,
         "Global",
         Some("Affect the camera everywhere instead of only inside the box."),
-        |u| u.checkbox(&mut v.global, "").changed(),
+        |u| widgets::checkbox(u, &mut v.global).changed(),
     );
     // A global volume has no extent: its box rows stay in place, disabled,
     // so ticking Global never moves the rows below under the cursor.
@@ -405,7 +465,7 @@ pub fn post_process_volume_ui(
         u,
         "Priority",
         Some("Volumes blend from low to high priority, so higher ones win where they overlap."),
-        |u| u.add(egui::DragValue::new(&mut v.priority)).changed(),
+        |u| widgets::number(u, egui::DragValue::new(&mut v.priority)).changed(),
     );
     c |= slider(
         u,
@@ -516,7 +576,7 @@ fn override_rows(u: &mut Ui, overrides: &mut GradingOverrides) -> bool {
     for field in GradingField::ALL {
         let mut on = overrides.get(field);
         if row_with_tip(u, field.label(), None, |u| {
-            u.checkbox(&mut on, "").changed()
+            widgets::checkbox(u, &mut on).changed()
         }) {
             overrides.set(field, on);
             c = true;
@@ -528,6 +588,30 @@ fn override_rows(u: &mut Ui, overrides: &mut GradingOverrides) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_rows_draw_and_open_for_layered_materials() {
+        // The rows a material's layers show (closed for plain materials, open with the
+        // clearcoat rows for coated ones); nothing changes without input.
+        let shown = |mut l: MaterialLayers| {
+            let ctx = egui::Context::default();
+            let mut changed = true;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |u| {
+                changed = layers_ui(u, 7, &mut l);
+            });
+            out.textures_delta.clear();
+            assert!(!changed);
+            format!("{:?}", out.shapes)
+        };
+        assert!(!shown(MaterialLayers::default()).contains("Coat roughness"));
+        assert!(
+            shown(MaterialLayers {
+                clearcoat: 1.0,
+                ..MaterialLayers::default()
+            })
+            .contains("Coat roughness")
+        );
+    }
 
     #[test]
     fn editing_a_volume_value_overrides_just_that_field() {

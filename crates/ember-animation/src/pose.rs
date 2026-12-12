@@ -62,15 +62,30 @@ pub struct NodePose {
 pub type Pose = BTreeMap<usize, NodePose>;
 
 /// Evaluation options.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EvalOptions {
-    /// Root-motion node: on the base layer, the horizontal (X/Z) translation of this node is
-    /// held at each clip's first frame, so that the motion can be applied to the animated
-    /// object instead (see [`root_motion_delta`]). Other layers are not pinned.
+    /// Root-motion node: on the base layer and the slot layers, the horizontal (X/Z)
+    /// translation of this node is held at each clip's first frame, so that the motion can
+    /// be applied to the animated object instead (see [`root_motion_delta`]). Other layers
+    /// are not pinned.
     pub root_motion_node: Option<usize>,
     /// Also hold the root-motion node's rotation about +Y (yaw) at each clip's first frame
     /// (see [`root_motion_yaw_delta`]).
     pub root_motion_yaw: bool,
+    /// The up direction in the root-motion node's parent space (unit length; `None`: +Y).
+    /// A rig exported Z-up has a turned node above its hips: there the vertical axis of the
+    /// hips' translation is not their Y, and only the motion across it is pinned and
+    /// extracted (see [`root_motion_delta_up`]).
+    pub root_motion_up: Option<Vec3>,
+}
+
+/// `v` with its motion away from `start` across `up` removed (only the change along `up`
+/// is kept). Exact for +Y.
+fn pin_across(v: Vec3, start: Vec3, up: Option<Vec3>) -> Vec3 {
+    match up {
+        Some(up) if up != Vec3::Y => start + up * (v - start).dot(up),
+        _ => Vec3::new(start.x, v.y, start.z),
+    }
 }
 
 /// [`NodeSlot::animated`] bit of the translation.
@@ -491,7 +506,8 @@ fn evaluate_nodes(
             a.clear();
         }
         let additive = layer.mode() == BlendMode::Additive;
-        let pin_layer = layer_index == 0 && !additive;
+        let pin_layer =
+            (layer_index == 0 || crate::player::is_slot_layer(layer_index)) && !additive;
         for playback in layer.playbacks() {
             if playback.weight <= 0.0 {
                 continue;
@@ -517,9 +533,7 @@ fn evaluate_nodes(
                         Property::Translation | Property::Scale => {
                             let mut v = channel.vec3_at(key);
                             if pin.is_some() && property == Property::Translation {
-                                let start = channel.sample_vec3(0.0);
-                                v.x = start.x;
-                                v.z = start.z;
+                                v = pin_across(v, channel.sample_vec3(0.0), options.root_motion_up);
                             }
                             if additive {
                                 v = additive_vec3(property, v, channel.sample_vec3(0.0));
@@ -740,51 +754,105 @@ pub fn yaw_displacement(
 }
 
 /// The weighted X/Z root-motion displacement of the base layer for the last
-/// [`AnimationPlayer::advance`], in the root node's parent space.
+/// [`AnimationPlayer::advance`], in the root node's parent space. Slot layers (montages,
+/// see [`crate::player::SLOT_LAYER_BASE`]) that animate the node blend their own motion
+/// over it by their weight, as they do the pose.
 #[must_use]
 pub fn root_motion_delta(player: &AnimationPlayer, clips: &[Clip], node: usize) -> Vec3 {
-    let mut total = Vec3::ZERO;
-    for_base_playbacks(
-        player,
-        clips,
-        node,
-        Property::Translation,
-        |p, m, c, d, w| {
-            let from = wrap_time(m.prev_time, d, p.looping);
-            total += displacement(c, from, m.delta, d, p.looping) * w;
-        },
-    );
-    Vec3::new(total.x, 0.0, total.z)
+    root_motion_delta_up(player, clips, node, Vec3::Y)
 }
 
-/// The weighted root-motion yaw change (radians about +Y) of the base layer for the last
-/// [`AnimationPlayer::advance`].
+/// [`root_motion_delta`] for a parent space whose up direction is `up` (unit length; see
+/// [`EvalOptions::root_motion_up`]): the displacement across `up`.
+#[must_use]
+pub fn root_motion_delta_up(
+    player: &AnimationPlayer,
+    clips: &[Clip],
+    node: usize,
+    up: Vec3,
+) -> Vec3 {
+    let total = blend_root_layers(player, node, Vec3::ZERO, |layer| {
+        let mut sum = Vec3::ZERO;
+        for_layer_playbacks(
+            player,
+            layer,
+            clips,
+            node,
+            Property::Translation,
+            |p, m, c, d, w| {
+                let from = wrap_time(m.prev_time, d, p.looping);
+                sum += displacement(c, from, m.delta, d, p.looping) * w;
+            },
+        );
+        sum
+    });
+    if up == Vec3::Y {
+        Vec3::new(total.x, 0.0, total.z)
+    } else {
+        total - up * total.dot(up)
+    }
+}
+
+/// The weighted root-motion yaw change (radians about +Y) of the base layer (and the slot
+/// layers over it, like [`root_motion_delta`]) for the last [`AnimationPlayer::advance`].
 #[must_use]
 pub fn root_motion_yaw_delta(player: &AnimationPlayer, clips: &[Clip], node: usize) -> f32 {
-    let mut total = 0.0;
-    for_base_playbacks(player, clips, node, Property::Rotation, |p, m, c, d, w| {
-        let from = wrap_time(m.prev_time, d, p.looping);
-        total += yaw_displacement(c, from, m.delta, d, p.looping) * w;
-    });
+    blend_root_layers(player, node, 0.0, |layer| {
+        let mut sum = 0.0;
+        for_layer_playbacks(
+            player,
+            layer,
+            clips,
+            node,
+            Property::Rotation,
+            |p, m, c, d, w| {
+                let from = wrap_time(m.prev_time, d, p.looping);
+                sum += yaw_displacement(c, from, m.delta, d, p.looping) * w;
+            },
+        );
+        sum
+    })
+}
+
+/// The base layer's root motion (`of(layer 0)` scaled by its weight) with every
+/// overriding slot layer that animates `node` blended over it by its weight.
+fn blend_root_layers<T>(
+    player: &AnimationPlayer,
+    node: usize,
+    zero: T,
+    mut of: impl FnMut(&crate::player::Layer) -> T,
+) -> T
+where
+    T: Copy + std::ops::Add<Output = T> + std::ops::Mul<f32, Output = T>,
+{
+    let usable = |l: &crate::player::Layer| {
+        l.mode() == BlendMode::Override && l.weight() > 0.0 && l.includes(node)
+    };
+    let mut total = match player.layer(0) {
+        Some(l) if usable(l) => of(l) * l.weight(),
+        _ => zero,
+    };
+    for (index, layer) in player.layers().iter().enumerate() {
+        if !crate::player::is_slot_layer(index) || !usable(layer) || layer.current().is_none() {
+            continue;
+        }
+        let w = layer.weight();
+        total = total * (1.0 - w) + of(layer) * w;
+    }
     total
 }
 
-/// Calls `f(playback, member, channel, clip duration, effective weight)` for every clip of a
-/// base-layer playback (the clip itself, or a blend space's member clips) that animates
-/// `property` of `node`.
-fn for_base_playbacks(
+/// Calls `f(playback, member, channel, clip duration, weight within the layer)` for every
+/// clip of a playback of `layer` (the clip itself, or a blend space's member clips) that
+/// animates `property` of `node`.
+fn for_layer_playbacks(
     player: &AnimationPlayer,
+    layer: &crate::player::Layer,
     clips: &[Clip],
     node: usize,
     property: Property,
     mut f: impl FnMut(&Playback, MemberSample, &Channel, f32, f32),
 ) {
-    let Some(layer) = player.layer(0) else {
-        return;
-    };
-    if layer.mode() != BlendMode::Override || layer.weight() <= 0.0 || !layer.includes(node) {
-        return;
-    }
     for playback in layer.playbacks() {
         player.members(playback, clips, |clip, member| {
             if let Some(channel) = clip.channel(node, property) {
@@ -793,7 +861,7 @@ fn for_base_playbacks(
                     member,
                     channel,
                     clip.duration(),
-                    playback.weight * member.weight * layer.weight(),
+                    playback.weight * member.weight,
                 );
             }
         });
@@ -1035,6 +1103,7 @@ mod tests {
         let opts = EvalOptions {
             root_motion_node: Some(0),
             root_motion_yaw: false,
+            ..EvalOptions::default()
         };
         let mut travelled = Vec3::ZERO;
         for _ in 0..30 {
@@ -1056,6 +1125,94 @@ mod tests {
         assert!(root_motion_delta(&p, &clips, 0).abs_diff_eq(Vec3::new(0.0, 0.0, 5.0), 1e-4));
         // A node without a translation channel moves nothing.
         assert_eq!(root_motion_delta(&p, &clips, 1), Vec3::ZERO);
+    }
+
+    #[test]
+    fn root_motion_follows_the_up_axis_of_a_turned_parent() {
+        // The same walk under a parent turned −90° about X (a Z-up export): the world's up
+        // is the parent's +Z, the walk's world +Z travel is the parent's −Y.
+        let turn = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let up = turn.inverse() * Vec3::Y;
+        let local = |v: Vec3| turn.inverse() * v;
+        let t = Channel::translation(
+            0,
+            Interpolation::Linear,
+            vec![0.0, 0.5, 1.0],
+            &[
+                local(Vec3::ZERO),
+                local(Vec3::new(0.0, 0.2, 1.0)),
+                local(Vec3::new(0.0, 0.0, 2.0)),
+            ],
+        )
+        .unwrap();
+        let clips = vec![Clip::new("walk", vec![t], 1).unwrap()];
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, true, 1.0);
+        let opts = EvalOptions {
+            root_motion_node: Some(0),
+            root_motion_up: Some(up),
+            ..EvalOptions::default()
+        };
+        p.advance(0.5, &clips);
+        let d = turn * root_motion_delta_up(&p, &clips, 0, up);
+        assert!(d.abs_diff_eq(Vec3::new(0.0, 0.0, 1.0), 1e-5), "{d}");
+        let pinned = turn * evaluate(&p, &clips, &rest(), opts)[&0].translation.unwrap();
+        assert!(
+            pinned.abs_diff_eq(Vec3::new(0.0, 0.2, 0.0), 1e-5),
+            "only the bob stays: {pinned}"
+        );
+        // Taking the parent's Y as up instead loses the travel and lifts the character by
+        // the bob.
+        let wrong = turn * root_motion_delta(&p, &clips, 0);
+        assert!(wrong.abs_diff_eq(Vec3::new(0.0, 0.2, 0.0), 1e-5), "{wrong}");
+    }
+
+    #[test]
+    fn slot_layers_pin_the_root_and_blend_their_root_motion_over_the_base() {
+        // A lunge: node 0 moves +X by 1 unit in its 1 s.
+        let lunge = Clip::new(
+            "lunge",
+            vec![
+                Channel::translation(
+                    0,
+                    Interpolation::Linear,
+                    vec![0.0, 1.0],
+                    &[Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0)],
+                )
+                .unwrap(),
+            ],
+            3,
+        )
+        .unwrap();
+        let clips = vec![walk(), lunge];
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, true, 1.0);
+        let slot = p.layer_mut(crate::SLOT_LAYER_BASE).unwrap();
+        slot.play(1, false, 1.0);
+        slot.set_weight(0.5);
+        p.advance(0.5, &clips);
+        // Half the walk (0.5 s of 2 units/s) and half the lunge (0.5 s of 1 unit/s).
+        let d = root_motion_delta(&p, &clips, 0);
+        assert!(d.abs_diff_eq(Vec3::new(0.25, 0.0, 0.5), 1e-4), "{d}");
+        let opts = EvalOptions {
+            root_motion_node: Some(0),
+            root_motion_yaw: false,
+            ..EvalOptions::default()
+        };
+        let t = evaluate(&p, &clips, &rest(), opts)[&0].translation.unwrap();
+        assert_eq!((t.x, t.z), (0.0, 0.0), "the slot layer is pinned too");
+        // At full weight the slot replaces the base layer's motion.
+        p.layer_mut(crate::SLOT_LAYER_BASE).unwrap().set_weight(1.0);
+        p.advance(0.25, &clips);
+        let d = root_motion_delta(&p, &clips, 0);
+        assert!(d.abs_diff_eq(Vec3::new(0.25, 0.0, 0.0), 1e-4), "{d}");
+        // A regular upper layer does not take part in root motion.
+        let mut q = AnimationPlayer::new();
+        q.layer_mut(0).unwrap().play(0, true, 1.0);
+        q.layer_mut(1).unwrap().play(1, false, 1.0);
+        q.advance(0.5, &clips);
+        let d = root_motion_delta(&q, &clips, 0);
+        assert!(d.abs_diff_eq(Vec3::new(0.0, 0.0, 1.0), 1e-4), "{d}");
     }
 
     #[test]
@@ -1150,6 +1307,7 @@ mod tests {
         let opts = EvalOptions {
             root_motion_node: Some(0),
             root_motion_yaw: true,
+            ..EvalOptions::default()
         };
         let pose = evaluate(&p, &clips, &[RestPose::default()], opts);
         assert!(
@@ -1204,6 +1362,7 @@ mod tests {
         let pinned = EvalOptions {
             root_motion_node: Some(0),
             root_motion_yaw: true,
+            ..EvalOptions::default()
         };
         let cases = [
             (&crossfading, rest(), EvalOptions::default()),

@@ -12,7 +12,10 @@ use ember_runtime::core::input::Key;
 use ember_runtime::core::pak::{PakAssetSource, PakWriter};
 use ember_runtime::core::project::SimulationSettings;
 use ember_runtime::core::scene::{SceneFile, SceneSettings};
-use ember_runtime::core::{EntityId, FloatRange, ParticleEmitter, Script, Transform, World};
+use ember_runtime::core::{
+    EntityId, FloatRange, ParticleEmitter, Script, ScriptEntry, Transform, World,
+};
+use ember_runtime::scripts::OriginKind;
 use ember_runtime::spark::{Resume, Value};
 use ember_runtime::{LogLevel, Simulation, particles};
 
@@ -266,6 +269,35 @@ fn on_update(dt: float) {
     assert!(!s.debug_resume(Resume::StepOver));
     assert_eq!(errors(&s).len(), 1, "{:?}", errors(&s));
     assert_eq!(int(&s, ids[0], "reached"), 0);
+}
+
+#[test]
+fn pause_on_error_stops_after_a_send_to_an_unset_entity_and_continue_goes_on() {
+    let src = "export var target: entity
+export var after: int = 0
+fn on_update(dt: float) {
+    target.send(1)
+    after += 1
+}
+";
+    let (sc, ids) = scene(1, "e.spk");
+    let mut s = sim(&sc, &[("e.spk", src)]);
+    s.set_pause_on_error(true);
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    let p = s.debug_pause().unwrap();
+    assert_eq!(p.reason, "warning");
+    assert!(p.error.as_deref().unwrap().contains("not set"), "{p:?}");
+    assert_eq!(p.frames[0].line, 4);
+    // Continue runs the rest of the hook.
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, ids[0], "after"), 1);
+    assert!(errors(&s).is_empty());
+    // Without the option the game only warns.
+    s.set_pause_on_error(false);
+    s.frame(DT);
+    assert!(!s.is_debug_paused());
+    assert_eq!(int(&s, ids[0], "after"), 2);
 }
 
 #[test]
@@ -795,5 +827,690 @@ fn on_update(dt: float) {
     s.debug_resume(Resume::Continue);
     s.set_breakpoints("w.spk", &[]).unwrap();
     s.frame(DT);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn watches_read_public_variables_through_script_handles() {
+    let health = "pub var health: int = 7
+export var armor: float = 1.5
+var secret: int = 3
+pub fn hit() { health -= 1 }
+";
+    let shield = "pub var armor: float = 4.0\n";
+    let src = "import \"health.spk\"
+fn on_update(dt: float) {
+    let other = world.find(\"Target\")
+    let h = other.script(health)
+    let left = h.health - 1
+}
+";
+    let mut w = World::new();
+    let me = w.spawn_named("Me");
+    w.insert(me, Script::new("w.spk")).unwrap();
+    let target = w.spawn_named("Target");
+    let mut scripts = Script::new("health.spk");
+    scripts.push(ScriptEntry::new("shield.spk"));
+    w.insert(target, scripts).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(
+        &sc,
+        &[
+            ("w.spk", src),
+            ("health.spk", health),
+            ("shield.spk", shield),
+        ],
+    );
+    s.set_breakpoints("w.spk", &[5]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused(), "{:?}", errors(&s));
+    assert_eq!(s.debug_watch(0, "h.health").unwrap().value, "7");
+    assert_eq!(s.debug_watch(0, "h.health * 2").unwrap().value, "14");
+    assert_eq!(
+        s.debug_watch(0, "h.entity.name").unwrap().value,
+        "\"Target\""
+    );
+    // Private variables stay private, as in the compiler.
+    let err = s.debug_watch(0, "h.secret").unwrap_err();
+    assert!(err.contains("no property `secret`"), "{err}");
+    // Two scripts with the member: named, not guessed.
+    let err = s.debug_watch(0, "h.armor").unwrap_err();
+    assert!(err.contains("health.spk, shield.spk"), "{err}");
+    s.debug_resume(Resume::Continue);
+    s.set_breakpoints("w.spk", &[]).unwrap();
+    s.frame(DT);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn breakpoint_conditions_hit_counts_and_logpoints() {
+    use ember_runtime::scripts::{BreakpointRule, HitCount};
+    use std::collections::BTreeMap;
+    let (sc, ids) = scene(1, "c.spk");
+    let mut s = sim(&sc, &[("c.spk", COUNTER)]);
+    let rule = |r: BreakpointRule| BTreeMap::from([(6, r)]);
+    s.set_breakpoints("c.spk", &[6]).unwrap();
+
+    // A condition: only the frame where it holds stops.
+    s.set_breakpoint_rules(
+        "c.spk",
+        &rule(BreakpointRule {
+            condition: Some("n == 3".into()),
+            ..BreakpointRule::default()
+        }),
+    )
+    .unwrap();
+    s.step_frames(2, DT);
+    assert!(!s.is_debug_paused());
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    assert_eq!(int(&s, ids[0], "n"), 3);
+    assert!(!s.debug_resume(Resume::Continue));
+
+    // A hit count (counted from the rule's change): the second hit stops.
+    s.set_breakpoint_rules(
+        "c.spk",
+        &rule(BreakpointRule {
+            hit_count: Some(HitCount::Equals(2)),
+            ..BreakpointRule::default()
+        }),
+    )
+    .unwrap();
+    s.frame(DT);
+    assert!(!s.is_debug_paused());
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    assert_eq!(int(&s, ids[0], "n"), 5);
+    assert!(!s.debug_resume(Resume::Continue));
+    s.frame(DT);
+    assert!(!s.is_debug_paused(), "only the second hit stops");
+
+    // A logpoint logs with the frame's values and never stops.
+    s.set_breakpoint_rules(
+        "c.spk",
+        &rule(BreakpointRule {
+            log: Some("n={n} d={doubled} {{x}} {nope}".into()),
+            ..BreakpointRule::default()
+        }),
+    )
+    .unwrap();
+    s.step_frames(2, DT);
+    assert!(!s.is_debug_paused());
+    let logged: Vec<(String, String)> = s
+        .state
+        .log
+        .entries()
+        .filter(|e| e.source == "c.spk:6")
+        .map(|e| (format!("{:?}", e.level), e.message.clone()))
+        .collect();
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert_eq!(logged[1].1, "n=8 d=16 {x} <nope: no variable named `nope`>");
+    assert_eq!(int(&s, ids[0], "after"), 16);
+
+    // A condition that cannot be checked stops and says why.
+    s.set_breakpoint_rules(
+        "c.spk",
+        &rule(BreakpointRule {
+            condition: Some("n + 1".into()),
+            ..BreakpointRule::default()
+        }),
+    )
+    .unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    let warned = s
+        .state
+        .log
+        .entries()
+        .any(|e| e.level == LogLevel::Warn && e.message.contains("not a bool"));
+    assert!(warned);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert!(
+        s.set_breakpoint_rules(
+            "c.spk",
+            &rule(BreakpointRule {
+                hit_count: Some(HitCount::Every(0)),
+                ..BreakpointRule::default()
+            }),
+        )
+        .is_err()
+    );
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+/// Priya's report: stopped in a function a signal called, the stack had
+/// one frame and stepping off its end landed in an unrelated script.
+#[test]
+fn a_signal_handler_shows_its_emitter_and_stepping_off_it_does_not_wander() {
+    let door = "\
+signal opened(by: entity)
+export var ticks: int = 0
+fn on_update(dt: float) {
+    ticks += 1
+    announce()
+}
+fn announce() {
+    opened.emit(self)
+}
+";
+    let alarm = "\
+import \"door.spk\"
+export var gate: entity
+export var heard: int = 0
+fn on_start() {
+    gate.script(door).opened.connect(on_open)
+}
+fn on_open(by: entity) {
+    heard += 1
+    let twice = heard * 2
+}
+";
+    let other = "\
+export var n: int = 0
+fn on_update(dt: float) {
+    n += 1
+}
+";
+    let mut w = World::new();
+    let d = w.spawn_named("Door");
+    w.insert(d, Script::new("door.spk")).unwrap();
+    let a = w.spawn_named("Alarm");
+    let mut script = Script::new("alarm.spk");
+    script
+        .fields
+        .insert("gate".into(), ember_runtime::core::FieldValue::Entity(d));
+    w.insert(a, script).unwrap();
+    let o = w.spawn_named("Other");
+    w.insert(o, Script::new("other.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(
+        &sc,
+        &[
+            ("door.spk", door),
+            ("alarm.spk", alarm),
+            ("other.spk", other),
+        ],
+    );
+    s.set_breakpoints("alarm.spk", &[8]).unwrap();
+    s.frame(DT);
+    let p = s.debug_pause().expect("paused in the connected function");
+    assert_eq!((p.entity, p.frames[0].line), (a.0, 8));
+    assert_eq!(p.frames.len(), 1, "the connected function runs on its own");
+    let origin = p.origin.clone().expect("the emitter is shown");
+    assert_eq!(
+        (origin.kind, origin.name.as_str()),
+        (OriginKind::Signal, "opened")
+    );
+    assert_eq!((origin.source, origin.source_name.as_str()), (d.0, "Door"));
+    let where_: Vec<(&str, u32)> = origin
+        .frames
+        .iter()
+        .map(|f| (f.function.as_str(), f.line))
+        .collect();
+    assert_eq!(where_, [("announce", 8), ("on_update", 5)]);
+    assert!(
+        p.stack_text()
+            .contains("called by signal `opened` emitted by entity"),
+        "{}",
+        p.stack_text()
+    );
+    // Step over to the end of the handler, then off it: the emitter has
+    // returned, so the game goes on instead of stopping in `other.spk`.
+    s.set_breakpoints("alarm.spk", &[]).unwrap();
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(s.debug_pause().unwrap().frames[0].line, 9);
+    assert!(!s.debug_resume(Resume::StepOver));
+    assert!(!s.is_debug_paused());
+    s.frame(DT);
+    assert!(!s.is_debug_paused(), "{:?}", s.debug_pause());
+    assert_eq!(int(&s, o, "n"), 2);
+    assert_eq!(int(&s, a, "heard"), 2);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+/// The same for a message handler: the sender's lines are shown, and
+/// stepping off the handler goes on with the game (the next receiver of a
+/// broadcast is still where a step stops).
+#[test]
+fn a_message_handler_shows_its_sender_and_stepping_off_it_does_not_wander() {
+    let sender = "\
+import \"hits.spk\"
+export var target: entity
+fn on_update(dt: float) {
+    strike()
+}
+fn strike() {
+    target.send(hits.Hit { damage: 3 })
+}
+";
+    let receiver = "\
+import \"hits.spk\"
+export var hp: int = 100
+fn on_message(msg: hits.Hit) {
+    hp -= msg.damage
+    let left = hp
+}
+";
+    let other = "\
+export var n: int = 0
+fn on_update(dt: float) {
+    n += 1
+}
+";
+    let mut w = World::new();
+    let r = w.spawn_named("Target");
+    w.insert(r, Script::new("receiver.spk")).unwrap();
+    let a = w.spawn_named("Attacker");
+    let mut script = Script::new("attacker.spk");
+    script
+        .fields
+        .insert("target".into(), ember_runtime::core::FieldValue::Entity(r));
+    w.insert(a, script).unwrap();
+    let o = w.spawn_named("Other");
+    w.insert(o, Script::new("other.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(
+        &sc,
+        &[
+            ("hits.spk", "struct Hit { damage: int }"),
+            ("attacker.spk", sender),
+            ("receiver.spk", receiver),
+            ("other.spk", other),
+        ],
+    );
+    s.set_breakpoints("receiver.spk", &[4]).unwrap();
+    s.frame(DT);
+    let p = s.debug_pause().expect("paused in the handler");
+    assert_eq!((p.entity, p.frames[0].line), (r.0, 4));
+    let origin = p.origin.clone().expect("the sender is shown");
+    assert_eq!(
+        (origin.kind, origin.name.as_str()),
+        (OriginKind::Message, "hits.Hit")
+    );
+    assert_eq!(
+        (origin.source, origin.source_name.as_str()),
+        (a.0, "Attacker")
+    );
+    let where_: Vec<(&str, u32)> = origin
+        .frames
+        .iter()
+        .map(|f| (f.function.as_str(), f.line))
+        .collect();
+    assert_eq!(where_, [("strike", 7), ("on_update", 4)]);
+    assert!(
+        p.stack_text()
+            .contains("called by message `hits.Hit` sent by entity"),
+        "{}",
+        p.stack_text()
+    );
+    s.set_breakpoints("receiver.spk", &[]).unwrap();
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(s.debug_pause().unwrap().frames[0].line, 5);
+    assert!(!s.debug_resume(Resume::StepOver));
+    assert!(!s.is_debug_paused());
+    let said = s
+        .state
+        .log
+        .entries()
+        .any(|e| e.message.contains("stepped out of an `on_message` handler"));
+    assert!(said, "the console says why the game went on");
+    s.frame(DT);
+    assert!(!s.is_debug_paused(), "{:?}", s.debug_pause());
+    assert_eq!(int(&s, o, "n"), 2);
+    assert_eq!(int(&s, r, "hp"), 94);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+const HANDLE_TARGET: &str = "export var hits: int = 0
+pub fn hit(amount: int) -> int {
+    hits += amount
+    let left = 10 - hits
+    return left
+}
+";
+
+const HANDLE_CALLER: &str = "import \"target.spk\"
+export var got: int = 0
+export var after: int = 0
+fn on_update(dt: float) {
+    let t = world.find(\"Target\").script(target)
+    got = t.hit(3)
+    after = got + 1
+}
+";
+
+/// A caller entity whose `on_update` calls `hit` of the target's script
+/// through a handle.
+fn handle_game() -> (Simulation, EntityId, EntityId) {
+    let mut w = World::new();
+    let caller = w.spawn_named("Caller");
+    w.insert(caller, Script::new("caller.spk")).unwrap();
+    let target = w.spawn_named("Target");
+    w.insert(target, Script::new("target.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let s = sim(
+        &sc,
+        &[("caller.spk", HANDLE_CALLER), ("target.spk", HANDLE_TARGET)],
+    );
+    (s, caller, target)
+}
+
+fn frames(s: &Simulation) -> Vec<(String, u32)> {
+    s.debug_pause()
+        .unwrap()
+        .frames
+        .iter()
+        .map(|f| (f.path.clone(), f.line))
+        .collect()
+}
+
+#[test]
+fn breakpoints_in_functions_called_through_handles_stop_with_the_whole_stack() {
+    let (mut s, caller, target) = handle_game();
+    s.set_breakpoints("target.spk", &[4]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused(), "{:?}", errors(&s));
+    let p = s.debug_pause().unwrap();
+    assert_eq!(p.reason, "breakpoint");
+    assert_eq!(p.entity, target.0);
+    assert_eq!(p.script, "target.spk");
+    // The called function, then the caller waiting at the handle call.
+    assert_eq!(
+        frames(&s),
+        [("target.spk".to_string(), 4), ("caller.spk".to_string(), 6)]
+    );
+    assert_eq!(p.frames[0].function, "hit");
+    // Locals and watches of both: frame 0 is `hit`, frame 1 `on_update`.
+    let scopes = s.debug_scopes(0).unwrap();
+    assert!(
+        scopes
+            .locals
+            .iter()
+            .any(|v| v.name == "amount" && v.value == "3")
+    );
+    assert!(
+        scopes
+            .globals
+            .iter()
+            .any(|v| v.name == "hits" && v.value == "3")
+    );
+    assert_eq!(s.debug_watch(0, "hits + amount").unwrap().value, "6");
+    let outer = s.debug_scopes(1).unwrap();
+    assert!(outer.locals.iter().any(|v| v.name == "t"), "{outer:?}");
+    assert!(outer.globals.iter().any(|v| v.name == "got"));
+    assert_eq!(s.debug_watch(1, "got").unwrap().value, "0");
+    assert!(s.debug_scopes(2).is_err());
+    // Exports of the paused callee stay readable.
+    assert_eq!(int(&s, target, "hits"), 3);
+
+    // Continue: the result reaches the caller, the frame completes.
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, caller, "got"), 7);
+    assert_eq!(int(&s, caller, "after"), 8);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    // It stops again next frame, and the game goes on normally after.
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    s.set_breakpoints("target.spk", &[]).unwrap();
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, caller, "got"), 4);
+    s.frame(DT);
+    assert_eq!(int(&s, caller, "got"), 1);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn step_into_enters_a_handle_call_and_step_out_returns_to_the_caller() {
+    let (mut s, caller, _) = handle_game();
+    s.set_breakpoints("caller.spk", &[6]).unwrap();
+    s.frame(DT);
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 6)]);
+    // Step Into: the first line of `hit` on the target.
+    assert!(s.debug_resume(Resume::StepInto));
+    assert_eq!(
+        frames(&s),
+        [("target.spk".to_string(), 3), ("caller.spk".to_string(), 6)]
+    );
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(frames(&s)[0], ("target.spk".to_string(), 4));
+    // Step Out: back in the caller at the call site (the calling line,
+    // right after the call returned, like Rider and Visual Studio); Step
+    // Over then finishes the line, assigning the result.
+    assert!(s.debug_resume(Resume::StepOut));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 6)]);
+    assert_eq!(s.debug_pause().unwrap().reason, "step");
+    assert_eq!(int(&s, caller, "after"), 0);
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 7)]);
+    assert_eq!(int(&s, caller, "got"), 7);
+    assert_eq!(int(&s, caller, "after"), 0);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, caller, "after"), 8);
+
+    // Stepping off the end of the called function also lands on the
+    // call site.
+    s.frame(DT);
+    assert!(s.debug_resume(Resume::StepInto));
+    let mut steps = 0;
+    while frames(&s).len() > 1 && steps < 10 {
+        assert!(s.debug_resume(Resume::StepOver));
+        steps += 1;
+    }
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 6)]);
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 7)]);
+    // Step Over a handle call does not stop inside it.
+    s.set_breakpoints("caller.spk", &[]).unwrap();
+    assert!(!s.debug_resume(Resume::Continue));
+    s.set_breakpoints("caller.spk", &[6]).unwrap();
+    s.frame(DT);
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 7)]);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn an_error_in_a_paused_handle_call_fails_the_caller_at_the_call() {
+    let target = "pub fn hit(amount: int) -> int {
+    let zero = amount - amount
+    return 10 / zero
+}
+";
+    let mut w = World::new();
+    let caller = w.spawn_named("Caller");
+    w.insert(caller, Script::new("caller.spk")).unwrap();
+    let t = w.spawn_named("Target");
+    w.insert(t, Script::new("target.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(
+        &sc,
+        &[("caller.spk", HANDLE_CALLER), ("target.spk", target)],
+    );
+    s.set_breakpoints("target.spk", &[3]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    assert!(!s.debug_resume(Resume::Continue));
+    let errs = errors(&s);
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("in `target.hit`") && e.contains("division by zero")),
+        "{errs:?}"
+    );
+    assert_eq!(int(&s, caller, "after"), 0);
+    // The target's instance is back: the next call works up to the error.
+    s.set_breakpoints("target.spk", &[]).unwrap();
+    s.frame(DT);
+    assert!(!s.is_debug_paused());
+}
+
+#[test]
+fn loading_a_scene_while_a_handle_call_is_paused_abandons_both_calls() {
+    let (mut s, _, _) = handle_game();
+    s.set_breakpoints("target.spk", &[4]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    // The same scene again: fresh instances, nothing of the abandoned
+    // calls leaks into them.
+    let mut w = World::new();
+    let caller = w.spawn_named("Caller");
+    w.insert(caller, Script::new("caller.spk")).unwrap();
+    let target = w.spawn_named("Target");
+    w.insert(target, Script::new("target.spk")).unwrap();
+    s.load_scene(&SceneFile::from_world(&w, "Test", SceneSettings::default()))
+        .unwrap();
+    assert!(!s.is_debug_paused());
+    assert!(s.debug_pause().is_none());
+    s.set_breakpoints("target.spk", &[]).unwrap();
+    s.frame(DT);
+    let caller = s.state.world.find_by_name("Caller").unwrap();
+    let target = s.state.world.find_by_name("Target").unwrap();
+    assert_eq!(int(&s, caller, "got"), 7);
+    assert_eq!(int(&s, target, "hits"), 3);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn handle_calls_inside_handle_calls_pause_and_step_out_level_by_level() {
+    let mid = "import \"target.spk\"
+pub fn relay(n: int) -> int {
+    let t = world.find(\"Target\").script(target)
+    let r = t.hit(n)
+    return r * 100
+}
+";
+    let caller = "import \"mid.spk\"
+export var got: int = 0
+fn on_update(dt: float) {
+    let m = world.find(\"Mid\").script(mid)
+    got = m.relay(2)
+    got += 1
+}
+";
+    let mut w = World::new();
+    let c = w.spawn_named("Caller");
+    w.insert(c, Script::new("caller.spk")).unwrap();
+    let m = w.spawn_named("Mid");
+    w.insert(m, Script::new("mid.spk")).unwrap();
+    let t = w.spawn_named("Target");
+    w.insert(t, Script::new("target.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(
+        &sc,
+        &[
+            ("caller.spk", caller),
+            ("mid.spk", mid),
+            ("target.spk", HANDLE_TARGET),
+        ],
+    );
+    s.set_breakpoints("target.spk", &[4]).unwrap();
+    s.frame(DT);
+    assert_eq!(
+        frames(&s),
+        [
+            ("target.spk".to_string(), 4),
+            ("mid.spk".to_string(), 4),
+            ("caller.spk".to_string(), 5)
+        ]
+    );
+    assert_eq!(s.debug_watch(1, "n").unwrap().value, "2");
+    // Each Step Out stops at the call site one level up.
+    assert!(s.debug_resume(Resume::StepOut));
+    assert_eq!(
+        frames(&s),
+        [("mid.spk".to_string(), 4), ("caller.spk".to_string(), 5)]
+    );
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(frames(&s)[0], ("mid.spk".to_string(), 5));
+    assert_eq!(s.debug_watch(0, "r").unwrap().value, "8");
+    assert!(s.debug_resume(Resume::StepOut));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 5)]);
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 6)]);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, c, "got"), 801);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn a_coroutine_waits_at_a_paused_handle_call_and_steps_back_into_it() {
+    let caller_src = "import \"target.spk\"
+export var got: int = 0
+fn on_start() { start(drive) }
+fn drive() {
+    wait_frames(1)
+    let t = world.find(\"Target\").script(target)
+    got = t.hit(2)
+    got += 100
+}
+";
+    let mut w = World::new();
+    let caller = w.spawn_named("Caller");
+    w.insert(caller, Script::new("caller.spk")).unwrap();
+    let target = w.spawn_named("Target");
+    w.insert(target, Script::new("target.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(
+        &sc,
+        &[("caller.spk", caller_src), ("target.spk", HANDLE_TARGET)],
+    );
+    s.set_breakpoints("target.spk", &[4]).unwrap();
+    for _ in 0..3 {
+        if s.is_debug_paused() {
+            break;
+        }
+        s.frame(DT);
+    }
+    assert!(s.is_debug_paused(), "{:?}", errors(&s));
+    assert_eq!(
+        frames(&s),
+        [("target.spk".to_string(), 4), ("caller.spk".to_string(), 7)]
+    );
+    assert_eq!(s.debug_pause().unwrap().frames[1].function, "drive");
+    // Stepping past the end of `hit` lands on the coroutine's call site,
+    // then on its next line.
+    assert!(s.debug_resume(Resume::StepOver));
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 7)]);
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 8)]);
+    assert_eq!(int(&s, caller, "got"), 8);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, caller, "got"), 108);
+    assert_eq!(int(&s, target, "hits"), 2);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn live_watches_read_a_running_entitys_scripts() {
+    let (mut s, caller, target) = handle_game();
+    s.frame(DT);
+    assert!(!s.is_debug_paused());
+    // Variables of the entity's scripts, entity properties, handles.
+    assert_eq!(s.live_watch(caller, "got").unwrap().value, "7");
+    assert_eq!(s.live_watch(caller, "after * 2").unwrap().value, "16");
+    assert_eq!(s.live_watch(target, "hits").unwrap().value, "3");
+    assert_eq!(
+        s.live_watch(caller, "self.name").unwrap().value,
+        "\"Caller\""
+    );
+    // Names no script of the entity has are "not in scope", like a
+    // paused frame's.
+    let e = s.live_watch(caller, "hits").unwrap_err();
+    assert!(spark::watch::is_unknown_name(&e), "{e}");
+    // Only reading: no call, and the game is unchanged.
+    assert!(s.live_watch(caller, "got = 3").is_err());
+    assert!(s.live_watch(caller, "print(1)").is_err());
+    assert_eq!(int(&s, caller, "got"), 7);
+    // The next frame's values.
+    s.frame(DT);
+    assert_eq!(s.live_watch(caller, "got").unwrap().value, "4");
+    // While paused, watches belong to the paused frame.
+    s.set_breakpoints("target.spk", &[4]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    assert!(s.live_watch(caller, "got").is_err());
+    s.set_breakpoints("target.spk", &[]).unwrap();
+    assert!(!s.debug_resume(Resume::Continue));
     assert!(errors(&s).is_empty(), "{:?}", errors(&s));
 }

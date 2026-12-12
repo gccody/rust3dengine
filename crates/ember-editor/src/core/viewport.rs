@@ -22,6 +22,7 @@ use ember_runtime::renderer::CameraDesc;
 use serde::{Deserialize, Serialize};
 
 use super::level::subtree_corners;
+use super::sky_presets::SkyPreset;
 use super::{EditorCore, EditorError, EditorResult, SurfaceHit, invalid};
 use crate::camera::{AxisView, CameraBookmark, world_to_screen};
 use crate::snapping::snap_on_surface;
@@ -36,40 +37,64 @@ const MAX_STATE_BYTES: u64 = 64 * 1024;
 /// grid plane in front of the camera.
 const MAX_PLACE_DISTANCE: f32 = 10_000.0;
 
-/// Where asset previews (material spheres, model thumbnails) are lit.
+/// Where asset previews are lit (material spheres, model thumbnails, the material graph
+/// preview).
 ///
-/// A material that looks right under a neutral studio sky can look wrong in
-/// the game's own light, so previews follow the open scene by default; a
-/// fixed choice keeps thumbnails stable while the scene's lighting is
-/// being worked on. HDRI previews always show their own sky. Stored as its
-/// RPC form ([`PreviewEnvironment::as_str`]).
+/// Like Unreal's material editor and Blender's material preview, previews use a neutral
+/// studio by default, so a material looks the same whatever mood the open scene is in (a
+/// tester previewing under the Sunset preset saw every material orange). The other choices
+/// are the open scene's lighting (to judge an asset in the game's own light), a built-in
+/// outdoor sky ([`SkyPreset`]) or one of the project's `.hdr` skies. HDRI previews always
+/// show their own sky. Stored as its RPC form ([`PreviewEnvironment::as_str`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub enum PreviewEnvironment {
+    /// A neutral studio: a grey sky and a fixed white key light.
+    #[default]
+    Studio,
     /// The open scene's sky (HDRI or gradient), ambient light, exposure,
     /// tone mapping and first active directional light.
-    #[default]
     Scene,
-    /// A neutral studio: the built-in sky and a fixed key light.
-    Studio,
+    /// A built-in sky preset's sky, sun and exposure (one of [`PREVIEW_SKIES`]).
+    Sky(SkyPreset),
     /// A chosen `.hdr` sky of the project (path) with the studio key light.
     Hdri(String),
 }
 
+/// The built-in skies previews can be lit by, in menu order.
+pub const PREVIEW_SKIES: [SkyPreset; 4] = [
+    SkyPreset::Day,
+    SkyPreset::Overcast,
+    SkyPreset::Sunset,
+    SkyPreset::Night,
+];
+
 impl PreviewEnvironment {
-    /// Parses the form the RPC methods use: `"scene"`, `"studio"` or the
-    /// project path of an `.hdr` file (normalized, not checked for
-    /// existence).
+    /// Parses the form the RPC methods use: `"studio"`, `"scene"`, `"sky:<preset>"`
+    /// (`day`, `overcast`, `sunset`, `night`) or the project path of an `.hdr` file
+    /// (normalized, not checked for existence).
     pub fn parse(text: &str) -> EditorResult<Self> {
         match text.trim() {
             "scene" => Ok(Self::Scene),
             "studio" => Ok(Self::Studio),
+            t if t.starts_with("sky:") => {
+                let name = &t["sky:".len()..];
+                PREVIEW_SKIES
+                    .into_iter()
+                    .find(|p| p.name() == name)
+                    .map(Self::Sky)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "unknown preview sky `{name}`: use day, overcast, sunset or night"
+                        ))
+                    })
+            }
             path => {
                 let path = ember_runtime::core::assets::normalize_path(path)
                     .map_err(|e| invalid(e.to_string()))?;
                 if !path.to_ascii_lowercase().ends_with(".hdr") {
                     return Err(invalid(format!(
-                        "preview environment must be \"scene\", \"studio\" or an .hdr path, not `{path}`"
+                        "preview environment must be \"studio\", \"scene\", \"sky:<day|overcast|sunset|night>\" or an .hdr path, not `{path}`"
                     )));
                 }
                 Ok(Self::Hdri(path))
@@ -78,18 +103,19 @@ impl PreviewEnvironment {
     }
 
     /// The RPC form ([`Self::parse`] reads it back).
-    pub fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> String {
         match self {
-            Self::Scene => "scene",
-            Self::Studio => "studio",
-            Self::Hdri(path) => path,
+            Self::Scene => "scene".into(),
+            Self::Studio => "studio".into(),
+            Self::Sky(p) => format!("sky:{}", p.name()),
+            Self::Hdri(path) => path.clone(),
         }
     }
 }
 
 impl From<PreviewEnvironment> for String {
     fn from(env: PreviewEnvironment) -> Self {
-        env.as_str().to_string()
+        env.as_str()
     }
 }
 
@@ -111,8 +137,14 @@ pub struct ViewportState {
     pub grid_height: f32,
     /// Saved camera views, slot 1 first.
     pub bookmarks: [Option<CameraBookmark>; BOOKMARK_SLOTS],
-    /// Where asset previews are lit.
+    /// Where asset previews are lit. Stored as `preview_lighting`: files
+    /// written before the studio became the default kept the old default
+    /// (`preview_environment: "scene"`) without anyone choosing it, so that key
+    /// is read only for an explicit other choice.
+    #[serde(rename = "preview_lighting")]
     pub preview_environment: PreviewEnvironment,
+    /// The scene view's render switches (see [`super::show_flags`]).
+    pub show: super::show_flags::ShowFlags,
     /// Changed since the last save (a grid-height drag saves on release).
     #[serde(skip)]
     unsaved: bool,
@@ -148,9 +180,22 @@ fn parse_viewport_state(text: &str) -> Result<(ViewportState, usize), String> {
         Some(_) => dropped += 1,
         None => {}
     }
-    if let Some(v) = field("preview_environment") {
+    if let Some(v) = field("preview_lighting") {
         match v.into_rust::<PreviewEnvironment>() {
             Ok(e) => state.preview_environment = e,
+            Err(_) => dropped += 1,
+        }
+    } else if let Some(v) = field("preview_environment") {
+        // The key of older editors, whose default was the scene (see the field).
+        match v.into_rust::<PreviewEnvironment>() {
+            Ok(PreviewEnvironment::Scene) => {}
+            Ok(e) => state.preview_environment = e,
+            Err(_) => dropped += 1,
+        }
+    }
+    if let Some(v) = field("show") {
+        match v.into_rust::<super::show_flags::ShowFlags>() {
+            Ok(f) => state.show = f,
             Err(_) => dropped += 1,
         }
     }
@@ -172,7 +217,7 @@ impl ViewportState {
         if let PreviewEnvironment::Hdri(path) = &self.preview_environment
             && PreviewEnvironment::parse(path).is_err()
         {
-            self.preview_environment = PreviewEnvironment::Scene;
+            self.preview_environment = PreviewEnvironment::Studio;
         }
         self
     }
@@ -193,35 +238,161 @@ fn ancestry(world: &World, id: EntityId) -> Vec<EntityId> {
     chain
 }
 
-/// What a click on `id` selects. With nothing on its ancestry selected:
-/// the top-level group the object belongs to (an empty root such as an
-/// imported model, a blockout piece or a level folder). Once a group on
-/// the ancestry is selected, the next level down towards the object
-/// (click again to drill down one level at a time, like Unity); once the
-/// object itself is selected, the object. Roots that own a mesh or have
-/// scripts below them are not groups: their parts stay individually
-/// selectable.
+/// Is `id` the root of an imported model placed before models were marked
+/// as selection roots: an object with no mesh and no script of its own
+/// whose direct children draw meshes of one glTF file and have no scripts
+/// (a gameplay object built from a model's parts is picked part by part).
+/// Looks at the direct children only: the hierarchy asks for every row.
+fn is_legacy_model_root(world: &World, id: EntityId) -> bool {
+    use ember_runtime::core::MeshSource;
+    if world.has::<MeshRenderer>(id) || world.has::<Script>(id) {
+        return false;
+    }
+    let mut path: Option<String> = None;
+    let mut any = false;
+    for c in world.children(id) {
+        if world.has::<Script>(c) {
+            return false;
+        }
+        if let Some(m) = world.get::<MeshRenderer>(c) {
+            match &m.mesh {
+                MeshSource::Gltf { path: p, .. } => {
+                    if path.as_ref().is_some_and(|q| q != p) {
+                        return false;
+                    }
+                    path = Some(p.clone());
+                    any = true;
+                }
+                _ => return false,
+            }
+        }
+    }
+    any
+}
+
+/// Is `id` a *selection root*: an object a click on one of its parts
+/// selects first (click again for the part, like a prefab in Unity)? Prefab
+/// instance roots, imported models, animated characters, character
+/// controllers (a player whose look is a child), blockout pieces and
+/// objects marked "Select as Group" (groups made with Ctrl+G are) are;
+/// plain parents and hierarchy folders are not, so their parts are picked
+/// directly.
+pub fn is_selection_root(world: &World, id: EntityId) -> bool {
+    use ember_runtime::core::{Animator, Blockout, CharacterController, prefab::membership_of};
+    let flags = world.editor_flags(id);
+    if flags.folder {
+        return false;
+    }
+    flags.select_as_group
+        || membership_of(world, id).is_some_and(|m| m.is_root)
+        || world.has::<Blockout>(id)
+        || world.has::<Animator>(id)
+        || world.has::<CharacterController>(id)
+        || is_legacy_model_root(world, id)
+}
+
+/// Is `id` a group the user made (Ctrl+G, "Select as Group" on an empty
+/// parent): picked as one object, but what it holds are the user's own
+/// objects, not parts of a piece.
+fn is_plain_group(world: &World, id: EntityId) -> bool {
+    let flags = world.editor_flags(id);
+    flags.select_as_group
+        && world.record(id).is_ok_and(|r| {
+            r.kinds().iter().all(|k| {
+                matches!(
+                    k.name(),
+                    "name"
+                        | "transform"
+                        | "parent"
+                        | "sibling_order"
+                        | "editor_flags"
+                        | "tags"
+                        | "inactive"
+                )
+            })
+        })
+}
+
+/// The status bar's count, `(objects, parts)`: objects are what the user
+/// placed or created (folders and groups included); parts are the
+/// entities inside pieces built of several (imported models, prefab
+/// instances, blockout pieces with parts, Create → Gameplay pieces,
+/// characters), which are details of one object. One Goal is one object
+/// however many entities it has. Sums to the world's entity count.
+pub fn object_and_part_counts(world: &World) -> (usize, usize) {
+    let ids = world.entities();
+    let mut parts = 0;
+    for &id in &ids {
+        let mut cursor = world.parent(id);
+        let mut steps = 0;
+        while let Some(p) = cursor {
+            if is_selection_root(world, p) && !is_plain_group(world, p) {
+                parts += 1;
+                break;
+            }
+            steps += 1;
+            if steps > ids.len() {
+                break;
+            }
+            cursor = world.parent(p);
+        }
+    }
+    (ids.len() - parts, parts)
+}
+
+/// What a click on `id` selects (Unity's rule). With nothing on its
+/// ancestry selected: the outermost selection root above the object (see
+/// [`is_selection_root`]), or the object itself when there is none. Once
+/// an entity on the ancestry is selected, the next selection root below it
+/// towards the object, else the object (click again to drill down); once
+/// the object itself is selected, the object.
+///
+/// Parts of a prefab instance whose children are locked (Godot's Editable
+/// Children off) are never picked: a click on one is a click on the
+/// instance.
 pub fn pick_target(world: &World, id: EntityId, selected: &[EntityId]) -> EntityId {
-    let chain = ancestry(world, id);
+    if let Some(owner) = ember_runtime::core::prefab::locked_owner(world, id) {
+        return pick_target(world, owner, selected);
+    }
     if selected.contains(&id) {
         return id;
     }
-    // The selected ancestor closest to the object: drill one level below it.
-    if let Some(k) = chain.iter().position(|a| selected.contains(a)) {
-        return chain[k.saturating_sub(1)];
+    let chain = ancestry(world, id);
+    // Indices on the chain (object = 0, root last) of selection roots.
+    let roots: Vec<usize> = (1..chain.len())
+        .filter(|&i| is_selection_root(world, chain[i]))
+        .collect();
+    let below = match chain.iter().position(|a| selected.contains(a)) {
+        Some(k) => k,
+        None => chain.len(),
+    };
+    roots
+        .iter()
+        .rev()
+        .find(|&&i| i < below)
+        .map_or(id, |&i| chain[i])
+}
+
+/// `target` (what a click on `part` selects, [`pick_target`]) kept inside a local view
+/// showing `only`: a group above the isolated objects is not in view, so the highest
+/// ancestor of `part` that is shown is selected instead. Without a local view (`None`),
+/// `target` itself.
+#[must_use]
+pub fn pick_in_view(
+    world: &World,
+    part: EntityId,
+    target: EntityId,
+    only: Option<&ember_runtime::core::IdSet>,
+) -> EntityId {
+    let Some(only) = only else { return target };
+    if only.contains(&target) {
+        return target;
     }
-    let top = chain[chain.len() - 1];
-    if top != id
-        && world.get::<MeshRenderer>(top).is_none()
-        && world
-            .descendants(top)
-            .iter()
-            .all(|d| world.get::<Script>(*d).is_none())
-    {
-        top
-    } else {
-        id
-    }
+    ancestry(world, part)
+        .into_iter()
+        .take_while(|e| only.contains(e))
+        .last()
+        .unwrap_or(part)
 }
 
 /// Entities a box selection between the viewport pixels `a` and `b`
@@ -231,9 +402,10 @@ pub fn pick_target(world: &World, id: EntityId, selected: &[EntityId]) -> Entity
 /// `selected` (see [`pick_target`]), but a group only when all of its
 /// visible parts are inside the box: a box around a whole imported model
 /// selects the model, a box around three crates of a level folder selects
-/// the three crates (or the smallest groups wholly inside). In ascending id
-/// order, without duplicates. Boxes smaller than 4 pixels select nothing
-/// (they are clicks).
+/// the three crates (or the smallest groups wholly inside). Pick-locked
+/// entities are skipped. In ascending id order, without duplicates. Boxes
+/// smaller than 4 pixels select nothing (they are clicks). In a local view
+/// showing `only`, the rest of the scene is out of reach ([`pick_in_view`]).
 pub fn box_select_targets(
     world: &World,
     cam: &CameraDesc,
@@ -241,6 +413,7 @@ pub fn box_select_targets(
     a: Vec2,
     b: Vec2,
     selected: &[EntityId],
+    only: Option<&ember_runtime::core::IdSet>,
 ) -> Vec<EntityId> {
     let lo = a.min(b);
     let hi = a.max(b);
@@ -248,7 +421,12 @@ pub fn box_select_targets(
         return Vec::new();
     }
     let inactive = world.inactive_entities();
-    let shown = |id: EntityId| !inactive.contains(&id) && selectable_in_view(world, id);
+    let shown = |id: EntityId| {
+        !inactive.contains(&id)
+            && only.is_none_or(|o| o.contains(&id))
+            && selectable_in_view(world, id)
+            && !world.is_pick_locked(id)
+    };
     let inside: BTreeSet<EntityId> = world
         .entities()
         .into_iter()
@@ -271,7 +449,7 @@ pub fn box_select_targets(
     };
     let mut out = BTreeSet::new();
     for &id in &inside {
-        let target = pick_target(world, id, selected);
+        let target = pick_in_view(world, id, pick_target(world, id, selected), only);
         // From the target down towards the object: the first level whose
         // parts all lie inside the box.
         let chain = ancestry(world, id);
@@ -282,6 +460,12 @@ pub fn box_select_targets(
             .copied()
             .find(|g| *g == id || wholly_inside(*g))
             .unwrap_or(id);
+        // Never a part of an instance whose children are locked.
+        let pick = if ember_runtime::core::prefab::locked_owner(world, pick).is_some() {
+            target
+        } else {
+            pick
+        };
         out.insert(pick);
     }
     out.into_iter().collect()
@@ -393,7 +577,7 @@ impl EditorCore {
 
     /// Saves the state; a failure is a warning (the change is in effect
     /// for this session anyway).
-    fn persist_viewport_state(&mut self) {
+    pub(super) fn persist_viewport_state(&mut self) {
         self.viewport.unsaved = false;
         if let Err(e) = self.save_viewport_state() {
             self.log
@@ -545,6 +729,37 @@ impl EditorCore {
         (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
     }
 
+    /// What F frames with nothing selected: the bounds of every active top-level object
+    /// with something visible in it (a level's geometry; lights, cameras and empty
+    /// helpers without meshes do not stretch it), or of every top-level object's origin
+    /// when nothing has geometry. `None` for an empty scene.
+    pub fn scene_bounds(&mut self) -> Option<(Vec3, Vec3)> {
+        let (shown, all) = {
+            let world = self.active_world();
+            let all: Vec<EntityId> = world
+                .roots()
+                .into_iter()
+                .filter(|r| world.is_active(*r))
+                .collect();
+            let shown: Vec<EntityId> = all
+                .iter()
+                .copied()
+                .filter(|r| {
+                    std::iter::once(*r).chain(world.descendants(*r)).any(|e| {
+                        world.is_active(e)
+                            && world.get::<MeshRenderer>(e).is_some_and(|m| m.visible)
+                    })
+                })
+                .collect();
+            (shown, all)
+        };
+        if shown.is_empty() {
+            self.world_bounds(&all)
+        } else {
+            self.world_bounds(&shown)
+        }
+    }
+
     /// Where something placed along the ray lands: the nearest visible mesh
     /// surface, else the grid plane (at [`EditorCore::grid_height`]) in front
     /// of the camera, else a point 10 m along the ray. With `snap`, the hit
@@ -614,7 +829,14 @@ impl EditorCore {
         point: Vec3,
         normal: Vec3,
     ) -> EditorResult<EntityId> {
-        self.place_prefab_in(path, point, normal, 0.0, super::placement::Nest::ROOT)
+        self.place_prefab_in(
+            path,
+            point,
+            normal,
+            0.0,
+            super::placement::Nest::ROOT,
+            false,
+        )
     }
 
     /// The bounding box of a prefab's geometry around its root pivot (in
@@ -735,11 +957,21 @@ mod tests {
     #[test]
     fn the_preview_environment_is_validated_and_persists() {
         let (dir, mut core) = project();
-        assert_eq!(core.preview_environment(), &PreviewEnvironment::Scene);
+        assert_eq!(core.preview_environment(), &PreviewEnvironment::Studio);
         assert_eq!(
-            PreviewEnvironment::parse("studio").unwrap(),
-            PreviewEnvironment::Studio
+            PreviewEnvironment::parse("scene").unwrap(),
+            PreviewEnvironment::Scene
         );
+        assert_eq!(
+            PreviewEnvironment::parse("sky:sunset").unwrap(),
+            PreviewEnvironment::Sky(SkyPreset::Sunset)
+        );
+        for sky in PREVIEW_SKIES {
+            let env = PreviewEnvironment::Sky(sky);
+            assert_eq!(PreviewEnvironment::parse(&env.as_str()).unwrap(), env);
+        }
+        assert!(PreviewEnvironment::parse("sky:studio").is_err());
+        assert!(PreviewEnvironment::parse("sky:dusk").is_err());
         assert_eq!(
             PreviewEnvironment::parse("./skies//noon.HDR").unwrap(),
             PreviewEnvironment::Hdri("skies/noon.HDR".into())
@@ -754,17 +986,43 @@ mod tests {
         );
         std::fs::write(dir.path().join("sky.hdr"), b"#?RADIANCE").unwrap();
         core.set_preview_environment(sky.clone()).unwrap();
-        assert_eq!(PreviewEnvironment::parse(sky.as_str()).unwrap(), sky);
+        assert_eq!(PreviewEnvironment::parse(&sky.as_str()).unwrap(), sky);
         drop(core);
         let core = EditorCore::open(dir.path(), false).unwrap();
         assert_eq!(core.preview_environment(), &sky);
-        // A bad path in the (user-editable) file falls back to the scene.
+        // A bad path in the (user-editable) file falls back to the studio.
         let s = ViewportState {
             preview_environment: PreviewEnvironment::Hdri("../x.hdr".into()),
             ..Default::default()
         }
         .sanitized();
-        assert_eq!(s.preview_environment, PreviewEnvironment::Scene);
+        assert_eq!(s.preview_environment, PreviewEnvironment::Studio);
+    }
+
+    #[test]
+    fn old_viewport_files_move_from_the_old_scene_default_to_the_studio() {
+        // Written by an editor whose default was the scene: nobody chose it.
+        let (state, dropped) =
+            parse_viewport_state(r#"(grid_height: 1.0, preview_environment: "scene")"#).unwrap();
+        assert_eq!(dropped, 0);
+        assert_eq!(state.preview_environment, PreviewEnvironment::Studio);
+        assert_eq!(state.grid_height, 1.0);
+        // An explicit other choice survives.
+        let (state, _) =
+            parse_viewport_state(r#"(preview_environment: "skies/noon.hdr")"#).unwrap();
+        assert_eq!(
+            state.preview_environment,
+            PreviewEnvironment::Hdri("skies/noon.hdr".into())
+        );
+        // The new key keeps the scene when chosen, and round-trips.
+        let state = ViewportState {
+            preview_environment: PreviewEnvironment::Scene,
+            ..Default::default()
+        };
+        let text = ron::to_string(&state).unwrap();
+        assert!(text.contains("preview_lighting"), "{text}");
+        let (back, _) = parse_viewport_state(&text).unwrap();
+        assert_eq!(back.preview_environment, PreviewEnvironment::Scene);
     }
 
     #[test]
@@ -863,6 +1121,8 @@ mod tests {
     fn click_and_box_select_the_same_group() {
         let (_d, mut core) = project();
         let group = core.create_entity("Model", None, None).unwrap();
+        core.set_editor_flags(&[group], "Select as group", |f| f.select_as_group = true)
+            .unwrap();
         let part = mesh(&mut core, "Part", Vec3::new(0.0, 0.5, 0.0), Some(group));
         let lone = mesh(&mut core, "Lone", Vec3::new(3.0, 0.5, 0.0), None);
         let world = &core.world;
@@ -872,31 +1132,35 @@ mod tests {
         assert_eq!(pick_target(world, lone, &[]), lone);
         let cam = EditorCamera::default().desc();
         let size = Vec2::new(800.0, 600.0);
-        let all = box_select_targets(world, &cam, size, Vec2::ZERO, size, &[]);
+        let all = box_select_targets(world, &cam, size, Vec2::ZERO, size, &[], None);
         assert!(all.contains(&group) && all.contains(&lone), "{all:?}");
         assert!(!all.contains(&part), "the box picks the group like a click");
         // A tiny box is a click; an empty area selects nothing.
-        assert!(box_select_targets(world, &cam, size, Vec2::ONE, Vec2::splat(2.0), &[]).is_empty());
+        assert!(
+            box_select_targets(world, &cam, size, Vec2::ONE, Vec2::splat(2.0), &[], None)
+                .is_empty()
+        );
         let s = world_to_screen(&cam, Vec3::new(3.0, 0.5, 0.0), size).unwrap();
-        let only = box_select_targets(world, &cam, size, s - 10.0, s + 10.0, &[]);
+        let only = box_select_targets(world, &cam, size, s - 10.0, s + 10.0, &[], None);
         assert_eq!(only, vec![lone]);
-        // A root with a script below it keeps its parts selectable.
-        let scripted = core.create_entity("Player", None, None).unwrap();
-        let body = mesh(&mut core, "Body", Vec3::new(-3.0, 0.5, 0.0), Some(scripted));
-        core.edit("script", |w, _| {
-            w.insert(body, Script::default())
-                .map_err(|e| invalid(e.to_string()))
-        })
-        .unwrap();
+        // A plain parent is no selection root: its parts are picked.
+        let plain = core.create_entity("Player", None, None).unwrap();
+        let body = mesh(&mut core, "Body", Vec3::new(-3.0, 0.5, 0.0), Some(plain));
         assert_eq!(pick_target(&core.world, body, &[]), body);
+        // Locked objects are never box-selected.
+        core.set_editor_flags(&[lone], "Lock", |f| f.locked = true)
+            .unwrap();
+        let only = box_select_targets(&core.world, &cam, size, s - 10.0, s + 10.0, &[], None);
+        assert!(only.is_empty(), "{only:?}");
     }
 
     #[test]
-    fn clicks_drill_one_level_and_boxes_pick_parts_of_a_level_folder() {
+    fn plain_groups_and_folders_pick_parts_selection_roots_pick_whole() {
         let (_d, mut core) = project();
         core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
-        // Environment / Crates / Crate 0..3 and Environment / Wall.
-        let env = core.create_entity("Environment", None, None).unwrap();
+        // Environment (folder) / Crates (plain group) / Crate 0..3, and a
+        // model (selection root) inside the plain group.
+        let env = core.create_scene_folder("Environment", None, &[]).unwrap();
         let crates = core.create_entity("Crates", Some(env), None).unwrap();
         let c: Vec<EntityId> = (0..4)
             .map(|i| {
@@ -908,50 +1172,67 @@ mod tests {
                 )
             })
             .collect();
-        let wall = mesh(&mut core, "Wall", Vec3::new(0.0, 0.5, -6.0), Some(env));
+        let model = core.create_entity("Model", Some(crates), None).unwrap();
+        core.set_editor_flags(&[model], "Select as group", |f| f.select_as_group = true)
+            .unwrap();
+        let inner = core.create_entity("Inner", Some(model), None).unwrap();
+        core.set_editor_flags(&[inner], "Select as group", |f| f.select_as_group = true)
+            .unwrap();
+        let wheel = mesh(&mut core, "Wheel", Vec3::new(0.0, 0.5, 4.0), Some(inner));
         let world = &core.world;
-        // Clicks: top group, then one level at a time.
-        assert_eq!(pick_target(world, c[0], &[]), env);
-        assert_eq!(pick_target(world, c[0], &[env]), crates);
-        assert_eq!(pick_target(world, c[0], &[crates]), c[0]);
-        assert_eq!(pick_target(world, c[0], &[c[0]]), c[0]);
+        // A part of a plain group or folder is picked directly.
+        assert_eq!(pick_target(world, c[0], &[]), c[0]);
+        assert_eq!(pick_target(world, c[0], &[env]), c[0]);
+        // A model part: the outermost selection root, then the next one
+        // down, then the part.
+        assert_eq!(pick_target(world, wheel, &[]), model);
+        assert_eq!(pick_target(world, wheel, &[model]), inner);
+        assert_eq!(pick_target(world, wheel, &[inner]), wheel);
+        assert_eq!(pick_target(world, wheel, &[wheel]), wheel);
         assert_eq!(
-            pick_target(world, wall, &[crates]),
-            env,
-            "other branch: top"
+            pick_target(world, wheel, &[c[1]]),
+            model,
+            "another branch selected"
         );
+        assert!(!is_selection_root(world, env) && !is_selection_root(world, crates));
+        // Boxes pick the crates themselves, never the plain group.
         let cam = EditorCamera::default().desc();
         let size = Vec2::new(800.0, 600.0);
-        let px = |p: Vec3| world_to_screen(&cam, p, size).unwrap();
-        let around = |ids: &[EntityId]| {
-            let pts: Vec<Vec2> = ids
-                .iter()
-                .map(|i| px(world.global_transform(*i).translation()))
-                .collect();
-            let lo = pts.iter().fold(Vec2::splat(f32::MAX), |a, p| a.min(*p)) - 6.0;
-            let hi = pts.iter().fold(Vec2::splat(f32::MIN), |a, p| a.max(*p)) + 6.0;
-            (lo, hi)
-        };
-        // Three crates in the box: the crates, not the whole level.
-        let (lo, hi) = around(&c[..3]);
-        assert_eq!(
-            box_select_targets(world, &cam, size, lo, hi, &[]),
-            c[..3].to_vec()
-        );
-        // All four crates: their folder.
-        let (lo, hi) = around(&c);
-        assert_eq!(
-            box_select_targets(world, &cam, size, lo, hi, &[]),
-            vec![crates]
-        );
-        // Everything: the level.
-        assert_eq!(
-            box_select_targets(world, &cam, size, Vec2::ZERO, size, &[]),
-            vec![env]
-        );
-        // With the level selected, a box around everything drills a level.
-        let drilled = box_select_targets(world, &cam, size, Vec2::ZERO, size, &[env]);
-        assert_eq!(drilled, vec![crates, wall]);
+        let all = box_select_targets(world, &cam, size, Vec2::ZERO, size, &[], None);
+        for crate_ in &c {
+            assert!(all.contains(crate_), "{all:?}");
+        }
+        assert!(all.contains(&model) && !all.contains(&crates) && !all.contains(&env));
+    }
+
+    #[test]
+    fn older_model_roots_and_blockouts_are_selection_roots() {
+        let (_d, mut core) = project();
+        let root = core.create_entity("Crate Stack", None, None).unwrap();
+        let part = core.create_entity("CrateLarge", Some(root), None).unwrap();
+        core.edit("mesh", |w, _| {
+            w.insert(
+                part,
+                MeshRenderer {
+                    mesh: ember_runtime::core::MeshSource::Gltf {
+                        path: "models/crates.glb".into(),
+                        node: 0,
+                    },
+                    ..MeshRenderer::default()
+                },
+            )
+            .map_err(|e| invalid(e.to_string()))
+        })
+        .unwrap();
+        assert!(is_selection_root(&core.world, root));
+        assert_eq!(pick_target(&core.world, part, &[]), root);
+        // A script below makes it a gameplay object whose parts are picked.
+        core.edit("script", |w, _| {
+            w.insert(part, Script::default())
+                .map_err(|e| invalid(e.to_string()))
+        })
+        .unwrap();
+        assert!(!is_selection_root(&core.world, root));
     }
 
     #[test]
@@ -967,7 +1248,50 @@ mod tests {
         .unwrap();
         let cam = EditorCamera::default().desc();
         let size = Vec2::new(800.0, 600.0);
-        assert!(!box_select_targets(&core.world, &cam, size, Vec2::ZERO, size, &[]).contains(&a));
+        assert!(
+            !box_select_targets(&core.world, &cam, size, Vec2::ZERO, size, &[], None).contains(&a)
+        );
+    }
+
+    /// In a local view a click or a box never selects what is out of view: not the
+    /// rest of the scene, not a model root above the isolated part.
+    #[test]
+    fn a_local_view_keeps_clicks_and_boxes_inside_it() {
+        let (_d, mut core) = project();
+        let root = core.create_entity("Crate Stack", None, None).unwrap();
+        let part = core.create_entity("CrateLarge", Some(root), None).unwrap();
+        core.edit("mesh", |w, _| {
+            w.insert(
+                part,
+                MeshRenderer {
+                    mesh: ember_runtime::core::MeshSource::Gltf {
+                        path: "models/crates.glb".into(),
+                        node: 0,
+                    },
+                    ..MeshRenderer::default()
+                },
+            )
+            .map_err(|e| invalid(e.to_string()))
+        })
+        .unwrap();
+        let other = mesh(&mut core, "Other", Vec3::new(0.5, 0.0, 0.0), None);
+        let target = pick_target(&core.world, part, &[]);
+        assert_eq!(target, root, "a click picks the model");
+        assert_eq!(pick_in_view(&core.world, part, target, None), root);
+
+        core.enter_local_view(&[part]).unwrap();
+        let only = core.local_view_entities().unwrap();
+        assert_eq!(
+            pick_in_view(&core.world, part, target, Some(&only)),
+            part,
+            "the model root is out of view: the part itself"
+        );
+        let cam = EditorCamera::default().desc();
+        let size = Vec2::new(800.0, 600.0);
+        let hits = box_select_targets(&core.world, &cam, size, Vec2::ZERO, size, &[], Some(&only));
+        assert_eq!(hits, vec![part]);
+        let all = box_select_targets(&core.world, &cam, size, Vec2::ZERO, size, &[], None);
+        assert!(all.contains(&root) && all.contains(&other), "{all:?}");
     }
 
     #[test]

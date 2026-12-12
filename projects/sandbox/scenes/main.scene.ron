@@ -14,7 +14,10 @@
 // post-process volume, toon, rim-lit and outlined materials, soft lit smoke
 // and a depth-of-field "Lab Camera"), and the full Spark scripting API (api_test.spk; its
 // "API Test" entity is inactive so Play shows the scene without test output:
-// activate it to run the test).
+// activate it to run the test), and a hinged "Door" (door.spk) that the
+// example editor plugins work on: Tools > Sandbox > Spawn Ring of Objects
+// (editor/ring_tool.spk) and the Door Tools inspector section
+// (addons/door_tools).
 (
   version: 1,
   name: "Sandbox",
@@ -307,12 +310,15 @@
       name: "Bone1",
       parent: 202,
       transform: (translation: (0.0, 1.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      look_at_ik: (weight: 0.0),
+      foot_ik: (weight: 0.0),
     ),
     (
       id: 204,
       name: "Bone2",
       parent: 203,
       transform: (translation: (0.0, 1.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      two_bone_ik: (weight: 0.0),
     ),
     (
       id: 205,
@@ -377,7 +383,7 @@
       id: 303,
       name: "NavMesh",
       transform: (translation: (-50.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      nav_mesh_surface: (bounds: (10.5, 4.0, 10.5), bake_at_runtime: true, area_costs: [1.0, 1.0, 3.0]),
+      nav_mesh_surface: (bounds: (65.5, 4.5, 15.5), bake_at_runtime: true, area_costs: [1.0, 1.0, 3.0]),
     ),
     (
       id: 304,
@@ -674,7 +680,7 @@
       id: 408,
       name: "NavMesh Large",
       transform: (translation: (-50.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      nav_mesh_surface: (agent_type: 1, agent_radius: 0.7, bounds: (10.5, 4.0, 10.5), bake_at_runtime: true, area_costs: [1.0, 1.0, 3.0]),
+      nav_mesh_surface: (agent_type: 1, agent_radius: 0.7, bounds: (65.5, 4.5, 15.5), bake_at_runtime: true, area_costs: [1.0, 1.0, 3.0]),
     ),
     (
       id: 409,
@@ -689,6 +695,48 @@
       mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.85, 0.35, 0.9, 1.0), roughness: 0.4)),
       nav_agent: (agent_type: 1, speed: 5.0, radius: 0.7, base_offset: 1.0),
       script: (path: "scripts/nav_jumper.spk"),
+    ),
+    (
+      id: 411,
+      name: "Cutscene",
+      transform: (translation: (6.0, 0.0, 6.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      sequence_player: (sequence: "assets/sequences/api_test.sequence", play_on_start: false),
+      script: (path: "scripts/cutscene_probe.spk"),
+    ),
+    (
+      id: 412,
+      name: "Door",
+      transform: (translation: (-3.0, 0.0, 6.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      tags: ["door"],
+      script: (path: "scripts/door.spk"),
+    ),
+    (
+      id: 413,
+      name: "Door Panel",
+      parent: 412,
+      transform: (translation: (0.6, 1.1, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.2, 2.2, 0.1)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.55, 0.35, 0.2, 1.0), roughness: 0.7)),
+    ),
+    (
+      id: 414,
+      name: "Nav Guard",
+      transform: (translation: (-55.0, 0.6, 1.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.6, 0.6, 0.6)),
+      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.9, 0.3, 0.3, 1.0), roughness: 0.4)),
+      nav_agent: (base_offset: 0.6, radius: 0.3, speed: 3.0),
+      nav_patrol: (waypoints: [(-55.0, 0.0, 4.0), (-55.0, 0.0, 1.0)], mode: PingPong, wait: 0.2),
+    ),
+    (
+      id: 415,
+      name: "Rail",
+      transform: (translation: (-30.0, 8.0, 30.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      spline: (points: [(position: (0.0, 0.0, 0.0)), (position: (4.0, 0.0, 0.0)), (position: (4.0, 0.0, 4.0)), (position: (0.0, 0.0, 4.0))], closed: true),
+    ),
+    (
+      id: 416,
+      name: "Rail Car",
+      transform: (translation: (-30.0, 8.0, 30.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.5, 0.5, 0.5)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.3, 0.6, 0.95, 1.0), roughness: 0.5)),
+      path_follower: (path: 415, speed: 2.0),
     ),
   ],
 )

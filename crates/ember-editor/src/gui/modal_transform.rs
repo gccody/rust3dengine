@@ -500,7 +500,18 @@ pub fn start(core: &mut EditorCore, ui: &mut UiState, kind: ModalKind) {
         return;
     };
     let world = core.active_world();
-    let roots = core.selection.roots(world);
+    // Folders only organise the hierarchy (Unreal's outliner folders):
+    // they have no place of their own to move.
+    let roots: Vec<EntityId> = core
+        .selection
+        .roots(world)
+        .into_iter()
+        .filter(|r| !world.is_folder(*r))
+        .collect();
+    if roots.is_empty() {
+        ui.status("Folders have no place in the scene: select the objects in them to move those");
+        return;
+    }
     // The root holding the primary first: its axes are the local ones.
     let (mut ids, rest): (Vec<EntityId>, Vec<EntityId>) = roots
         .iter()
@@ -646,7 +657,7 @@ pub fn input(
     });
     let to_local = |p: Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
     let cursor = pointer.map(to_local).unwrap_or(m.start_cursor);
-    let snap = (ui.snap != ctrl).then_some(Snap {
+    let snap = (ui.prefs.snap != ctrl).then_some(Snap {
         translate: ui.prefs.snap_translate,
         rotate_degrees: ui.prefs.snap_rotate,
         scale: ui.prefs.snap_scale,

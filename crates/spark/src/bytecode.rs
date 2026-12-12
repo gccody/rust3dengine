@@ -9,7 +9,7 @@
 
 use crate::builtins::Builtin;
 use crate::diagnostic::Diagnostic;
-use crate::host::{GenericHostFn, HookId, HostFn};
+use crate::host::{GenericHostFn, HookId, HostFn, ScriptCall, ScriptHostFn};
 use crate::modules::Dependency;
 use crate::span::Span;
 use crate::types::{EnumType, StructType, Type};
@@ -878,6 +878,83 @@ pub(crate) enum Instr {
         a: Reg,
         b: Reg,
     },
+    /// Suspends the running coroutine (see `docs/spark/spec.md`,
+    /// "Coroutines"): `kind` is a [`WaitKind`] code, `src` its operand
+    /// (seconds, frames, or the entity of a signal) and `sig` the index of
+    /// the awaited signal in [`Module::wait_signals`] (signals only).
+    /// Execution continues at the next instruction when the host resumes
+    /// the coroutine.
+    Wait {
+        kind: u8,
+        src: Reg,
+        sig: u16,
+    },
+    /// Starts function `func` as a coroutine with the arguments in
+    /// `args..` (copied); `dst` receives its handle. It first runs in the
+    /// instance's next coroutine pass.
+    StartCo {
+        func: u16,
+        args: Reg,
+        dst: Reg,
+    },
+    /// A coroutine handle operation ([`CoOp`] code `op`) on `r[src]`;
+    /// `running` writes a `bool` to `dst`.
+    CoOp {
+        op: u8,
+        dst: Reg,
+        src: Reg,
+    },
+}
+
+/// What a [`Instr::Wait`] waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum WaitKind {
+    /// `wait(seconds)`: scaled game time.
+    Seconds = 0,
+    /// `wait_realtime(seconds)`: unscaled time.
+    Realtime = 1,
+    /// `wait_frames(n)` (and each frame of `wait_until`).
+    Frames = 2,
+    /// `wait_signal(sig)`.
+    Signal = 3,
+}
+
+impl WaitKind {
+    /// The kind with code `k`.
+    pub(crate) fn from_code(k: u8) -> Option<Self> {
+        Some(match k {
+            0 => Self::Seconds,
+            1 => Self::Realtime,
+            2 => Self::Frames,
+            3 => Self::Signal,
+            _ => return None,
+        })
+    }
+}
+
+/// Operations of [`Instr::CoOp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum CoOp {
+    /// `h.running()`.
+    Running = 0,
+    /// `h.stop()`.
+    Stop = 1,
+    /// `stop_coroutines()` (operand unused).
+    StopAll = 2,
+}
+
+impl CoOp {
+    /// The operation with code `k`.
+    pub(crate) fn from_code(k: u8) -> Option<Self> {
+        Some(match k {
+            0 => Self::Running,
+            1 => Self::Stop,
+            2 => Self::StopAll,
+            _ => return None,
+        })
+    }
 }
 
 impl Instr {
@@ -938,6 +1015,11 @@ pub(crate) struct Function {
     /// `mut fn` method: register 0 is not cleared on return, so the caller
     /// can write the (modified) receiver back.
     pub(crate) keep_receiver: bool,
+    /// The function can suspend: it waits (`wait`, `wait_frames`, ...) or
+    /// calls a function that does. It only runs inside a coroutine, always
+    /// in the interpreter (the native-code tiers refuse it; what it calls
+    /// is compiled as usual).
+    pub(crate) suspends: bool,
     /// Jump tables of `Switch` instructions (absolute pcs, indexed by tag).
     pub(crate) jump_tables: Vec<Box<[u32]>>,
     /// Debug information: where each named local lives and when it is in
@@ -989,16 +1071,61 @@ pub(crate) enum ImportFn<C> {
     Plain(HostFn<C>),
     /// A generic function and the type this import instantiates it at.
     Generic(GenericHostFn<C>, Type),
+    /// A script-handle operation, answered by the host's script handler.
+    Script(ScriptHostFn<C>, Box<crate::check::ScriptImportKey>),
 }
 
 impl<C> HostImport<C> {
     /// Calls the host function.
     #[inline]
     pub(crate) fn call(&self, ctx: &mut C, args: &[Value]) -> Result<Value, String> {
+        self.call_at(ctx, args, &[], None)
+    }
+
+    /// Calls the host function; a script-handle operation receives `site`,
+    /// the stack of the calling code (see [`ScriptCall::site`]).
+    #[inline]
+    pub(crate) fn call_at(
+        &self,
+        ctx: &mut C,
+        args: &[Value],
+        site: &[crate::vm::TraceFrame],
+        debugger: Option<&crate::Debugger>,
+    ) -> Result<Value, String> {
         match &self.func {
             ImportFn::Plain(f) => f(ctx, args),
             ImportFn::Generic(f, ty) => f(ctx, args, ty),
+            ImportFn::Script(f, op) => f(
+                ctx,
+                &ScriptCall {
+                    script: &op.script,
+                    op: &op.op,
+                    params: &op.params,
+                    ret: &op.ret,
+                    site,
+                    debugger,
+                },
+                args,
+            ),
         }
+    }
+
+    /// Is this a call of a `pub fn` through a script handle (which may
+    /// pause in the debugger, see [`ScriptCall::debugger`])?
+    pub(crate) fn is_handle_call(&self) -> bool {
+        matches!(&self.func, ImportFn::Script(_, k) if matches!(k.op, crate::host::ScriptOp::Call(_)))
+    }
+
+    /// Is this a signal emission (whose host call gets the emitting
+    /// stack)?
+    pub(crate) fn is_emit(&self) -> bool {
+        matches!(&self.func, ImportFn::Script(_, k) if matches!(k.op, crate::host::ScriptOp::Emit(_)))
+    }
+
+    /// Is this a script-handle operation? Its errors are the host's whole
+    /// message (they describe the script and entity themselves).
+    pub(crate) fn is_script(&self) -> bool {
+        matches!(self.func, ImportFn::Script(..))
     }
 }
 
@@ -1026,6 +1153,21 @@ pub struct GlobalInfo {
     pub exported: bool,
 }
 
+/// A `test "name" { ... }` block of a module compiled with tests (see
+/// [`Module::tests`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestInfo {
+    /// The name as written.
+    pub name: String,
+    /// The function to call (`Instance::call` with this name and no
+    /// arguments): `test "name"`.
+    pub function: String,
+    /// 1-based line of the `test` keyword.
+    pub line: u32,
+    /// 1-based column of the `test` keyword.
+    pub col: u32,
+}
+
 /// Metadata about an `export var`, for editors and serialization.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExportInfo {
@@ -1035,6 +1177,14 @@ pub struct ExportInfo {
     pub ty: Type,
     /// The value of the (constant) initializer, or the type default.
     pub default: Value,
+    /// The host asset or value type the variable was declared with
+    /// (`export var enemy: prefab` gives `Some("prefab")`; see
+    /// [`HostRegistry::asset_type`](crate::HostRegistry::asset_type)). The
+    /// value of an asset type is a `str` path; editors offer files of that
+    /// kind. A value type (`export var tint: color`, see
+    /// [`HostRegistry::value_type`](crate::HostRegistry::value_type)) has
+    /// the type it stands for; editors pick its widget by the name.
+    pub asset: Option<String>,
 }
 
 /// A compiled script, ready to be instantiated any number of times.
@@ -1044,6 +1194,9 @@ pub struct ExportInfo {
 /// compiled against. Share it between instances with `Rc<Module<C>>`.
 pub struct Module<C> {
     pub(crate) path: Rc<str>,
+    /// The file's `test` blocks (compiled only with
+    /// `CompileOptions::tests`).
+    pub(crate) tests: Vec<TestInfo>,
     pub(crate) functions: Vec<Function>,
     /// Indices of the script's own top-level functions (declaration order).
     pub(crate) root_functions: Vec<u32>,
@@ -1062,7 +1215,10 @@ pub struct Module<C> {
     pub(crate) consts: Vec<(String, Value)>,
     /// The script's enum types by name (sorted), for watch expressions.
     pub(crate) enums: Vec<Rc<EnumType>>,
-    pub(crate) message_handler: Option<MessageHandler>,
+    /// The script's own non-generic struct types by name (sorted).
+    pub(crate) structs: Vec<Rc<StructType>>,
+    /// The message handlers, one per message type, in declaration order.
+    pub(crate) message_handlers: Vec<MessageHandler>,
     pub(crate) dependencies: Vec<Dependency>,
     pub(crate) fn_map: HashMap<String, u32>,
     /// Script function implementing each registry hook (by hook id).
@@ -1077,6 +1233,18 @@ pub struct Module<C> {
     /// Hotness counters and machine code of the native-code tier (released
     /// with the module).
     pub(crate) jit: crate::jit::JitState<C>,
+    /// What other scripts see of this script.
+    pub(crate) interface: crate::interface::ScriptInterface,
+    /// Signals awaited by `wait_signal`: `(script path, signal name)`,
+    /// indexed by [`Instr::Wait`]'s `sig`.
+    pub(crate) wait_signals: Vec<(Rc<str>, Rc<str>)>,
+    /// The module starts, stops or queries coroutines (it has
+    /// `StartCo`/`CoOp`/`Wait` instructions): calls hand the instance's
+    /// coroutine table to the VM only then.
+    pub(crate) uses_coroutines: bool,
+    /// String constants the script passes where a host function expects a
+    /// name (see [`Module::named_literals`]).
+    pub(crate) named_literals: Vec<crate::host::NamedLiteral>,
 }
 
 /// Counters of what the native-code tier did for one module
@@ -1209,6 +1377,14 @@ impl<C> Module<C> {
         &self.exports
     }
 
+    /// The struct types the script declares (not imported ones, not
+    /// generic ones), sorted by name: a host builds values of them from
+    /// data files (see [`Value::new_struct`](crate::Value::new_struct)).
+    #[must_use]
+    pub fn structs(&self) -> &[Rc<StructType>] {
+        &self.structs
+    }
+
     /// All global variables in declaration order.
     #[must_use]
     pub fn globals(&self) -> &[GlobalInfo] {
@@ -1219,6 +1395,23 @@ impl<C> Module<C> {
     #[must_use]
     pub fn warnings(&self) -> &[Diagnostic] {
         &self.warnings
+    }
+
+    /// The string constants the script's own functions pass where a host
+    /// function expects a name (declared with
+    /// [`HostRegistry::name_arg`](crate::HostRegistry::name_arg)), in source
+    /// order: what a host checks against the project
+    /// (`input.action_pressed("quiksave")` naming no action).
+    #[must_use]
+    pub fn named_literals(&self) -> &[crate::host::NamedLiteral] {
+        &self.named_literals
+    }
+
+    /// The file's `test` blocks in source order (empty unless it was
+    /// compiled with `CompileOptions::tests`).
+    #[must_use]
+    pub fn tests(&self) -> &[TestInfo] {
+        &self.tests
     }
 
     /// Names of the script's own top-level functions in declaration order
@@ -1274,11 +1467,44 @@ impl<C> Module<C> {
         &self.dependencies
     }
 
-    /// The type of message the script's message handler accepts, if it
-    /// defines one (see [`HostRegistry::enable_messages`](crate::HostRegistry::enable_messages)).
+    /// The type of message the script's first message handler accepts, if
+    /// it defines one (see [`HostRegistry::enable_messages`](crate::HostRegistry::enable_messages)
+    /// and [`Module::message_types`]).
     #[must_use]
     pub fn message_type(&self) -> Option<&Type> {
-        self.message_handler.as_ref().map(|h| &h.ty)
+        self.message_handlers.first().map(|h| &h.ty)
+    }
+
+    /// What other scripts see of this script through its handle: public
+    /// variables, `pub fn`s and signals (see [`crate::interface`]).
+    #[must_use]
+    pub fn interface(&self) -> &crate::interface::ScriptInterface {
+        &self.interface
+    }
+
+    /// Is `name` a `pub fn` of the script?
+    #[must_use]
+    pub fn is_public_function(&self, name: &str) -> bool {
+        self.interface.function(name).is_some()
+    }
+
+    /// The message types the script handles: one `on_message` handler per
+    /// type, in declaration order.
+    pub fn message_types(&self) -> impl Iterator<Item = &Type> {
+        self.message_handlers.iter().map(|h| &h.ty)
+    }
+
+    /// The handler a message value is delivered to: the one declared for
+    /// exactly its type, else (for an `int`) a `float` handler.
+    pub(crate) fn message_handler_for(&self, value: &Value) -> Option<&MessageHandler> {
+        self.message_handlers
+            .iter()
+            .find(|h| value.matches_type(&h.ty))
+            .or_else(|| {
+                matches!(value, Value::Int(_))
+                    .then(|| self.message_handlers.iter().find(|h| h.ty == Type::Float))
+                    .flatten()
+            })
     }
 
     /// The lines of file `path` (the script or one of its imports) where a
@@ -1315,10 +1541,35 @@ impl<C> Module<C> {
         lines
     }
 
+    /// Does the script (or code it imports) start, stop or wait in
+    /// coroutines? Instances of scripts that do not never have any, so
+    /// hosts can skip them in coroutine passes.
+    #[must_use]
+    pub fn uses_coroutines(&self) -> bool {
+        self.uses_coroutines
+    }
+
+    /// Does the script wait for signals (`wait_signal`)? Hosts only need
+    /// to tell instances of such scripts about emitted signals
+    /// ([`crate::Instance::signal_emitted`]).
+    #[must_use]
+    pub fn waits_for_signals(&self) -> bool {
+        !self.wait_signals.is_empty()
+    }
+
     /// Returns `true` if the script defines a function with this name.
     #[must_use]
     pub fn has_function(&self, name: &str) -> bool {
         self.fn_map.contains_key(name)
+    }
+
+    /// The parameter types of the top-level function `name`.
+    #[must_use]
+    pub fn function_params(&self, name: &str) -> Option<&[Type]> {
+        let index = *self.fn_map.get(name)?;
+        self.functions
+            .get(index as usize)
+            .map(|f| f.params.as_slice())
     }
 
     /// Returns `true` if the script implements the hook.

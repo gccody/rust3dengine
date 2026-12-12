@@ -1,6 +1,6 @@
 //! GPU tests for the round-6 lighting features: baked irradiance volumes (bounce light,
 //! no sky leaking into closed rooms, probe validity), screen-space reflections, volumetric
-//! fog light shafts and area lights. Dynamic volumes relight and blend their probes. Each asserts that the effect shows in the pixels.
+//! fog light shafts, screen-space GI and area lights. Dynamic volumes relight and blend their probes. Each asserts that the effect shows in the pixels.
 //! Bakes that reuse prepared draws across probes and frames and cull capture faces by
 //! level-of-detail range match bakes that prepare every face from scratch.
 //! Skip without an adapter.
@@ -178,6 +178,7 @@ fn irradiance_volume_bounces_sunlight_into_a_room() {
         color: Vec3::ONE,
         intensity: 6.0,
         cast_shadows: true,
+        ..Default::default()
     };
     let frame = FrameDesc {
         draws: &items,
@@ -213,6 +214,47 @@ fn irradiance_volume_bounces_sunlight_into_a_room() {
     assert!(with.total_luma() > without.total_luma());
 }
 
+/// The reference for the bake's scale: inside a closed room whose walls glow with radiance
+/// `L` (black, so nothing bounces), the irradiance is `π L` from every direction, so a
+/// probe must store `L` (the renderer's irradiance / π convention) facing any way. A bake
+/// that lost energy here would make bounce light too faint everywhere.
+#[test]
+fn a_probe_in_a_glowing_room_stores_its_radiance() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let cube = renderer.create_mesh(&ctx, &MeshData::cube(1.0));
+    let glow = Vec3::new(1.0, 0.5, 0.25);
+    let mut items = room(cube, false);
+    for item in &mut items {
+        item.material = MaterialParams {
+            emissive: glow,
+            emissive_strength: 1.0,
+            ..MaterialParams::color(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0)
+        };
+    }
+    let settings = dark_settings();
+    let frame = FrameDesc {
+        draws: &items,
+        ..FrameDesc::new(room_camera(), &settings)
+    };
+    let data = bake(&ctx, &mut renderer, &frame, [1, 1, 1], interior());
+    let probe = &data.probes[0];
+    assert!(probe.validity > 0.99, "{probe:?}");
+    for n in [
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Y,
+        Vec3::NEG_Y,
+        Vec3::Z,
+        Vec3::NEG_Z,
+    ] {
+        let e = probe.irradiance(n);
+        let error = ((e - glow) / glow).abs().max_element();
+        assert!(error < 0.1, "facing {n}: {e} vs {glow}");
+    }
+}
+
 #[test]
 fn captures_render_their_shadows_once_for_all_six_faces() {
     let Some((ctx, mut renderer)) = setup() else {
@@ -227,6 +269,7 @@ fn captures_render_their_shadows_once_for_all_six_faces() {
         color: Vec3::ONE,
         intensity: 6.0,
         cast_shadows: true,
+        ..Default::default()
     };
     let lamp = [PointLightDesc {
         position: Vec3::new(2.0, 3.0, 2.0),
@@ -234,6 +277,7 @@ fn captures_render_their_shadows_once_for_all_six_faces() {
         intensity: 2.0,
         range: 8.0,
         cast_shadows: true,
+        ..Default::default()
     }];
     let frame = FrameDesc {
         draws: &items,
@@ -503,6 +547,7 @@ fn dynamic_volumes_follow_light_changes() {
         color: Vec3::ONE,
         intensity: 6.0,
         cast_shadows: true,
+        ..Default::default()
     };
     let lit = FrameDesc {
         draws: &items,
@@ -586,6 +631,7 @@ fn bakes_save_surfaces_that_dynamic_volumes_relight_from_at_once() {
             color: Vec3::ONE,
             intensity: 6.0,
             cast_shadows: true,
+            ..Default::default()
         }),
         ..FrameDesc::new(room_camera(), &settings)
     };
@@ -812,6 +858,7 @@ fn relights_match_bakes_of_local_lights_sky_fog_and_emissive_surfaces() {
         intensity: 30.0,
         range: 12.0,
         cast_shadows: true,
+        ..Default::default()
     }];
     let spot = [SpotLightDesc {
         position: Vec3::new(-3.0, 3.6, 3.0),
@@ -822,6 +869,7 @@ fn relights_match_bakes_of_local_lights_sky_fog_and_emissive_surfaces() {
         inner_angle: 0.4,
         outer_angle: 0.7,
         cast_shadows: true,
+        ..Default::default()
     }];
     let area = [AreaLightDesc {
         position: Vec3::new(0.0, 3.7, -3.0),
@@ -1038,6 +1086,7 @@ fn bakes_reusing_draws_match_bakes_preparing_every_face() {
         intensity: 20.0,
         range: 12.0,
         cast_shadows: true,
+        ..Default::default()
     }];
     let frame_of = |scene: usize, draw_changes: Option<DrawChanges<'static>>| FrameDesc {
         draws: &scenes[scene],
@@ -1577,6 +1626,205 @@ fn screen_space_reflections_through_volumetric_fog_are_fogged_once() {
     }
 }
 
+/// A white rough floor in front of a bright red emissive wall (its face at z = −1.9), no
+/// other light unless `settings` add sky light.
+fn bounce_scene(ctx: &GpuContext, renderer: &mut Renderer) -> (Vec<DrawItem>, CameraDesc) {
+    let floor = renderer.create_mesh(ctx, &MeshData::plane(Vec2::splat(20.0), 0));
+    let cube = renderer.create_mesh(ctx, &MeshData::cube(1.0));
+    let glow = MaterialParams {
+        emissive: Vec3::new(1.0, 0.05, 0.02),
+        emissive_strength: 2.0,
+        ..MaterialParams::color(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0)
+    };
+    let items = vec![
+        draw(floor, gray(0.8, 1.0), Mat4::IDENTITY, false),
+        slab(
+            cube,
+            Vec3::new(0.0, 1.0, -2.0),
+            Vec3::new(4.0, 2.0, 0.2),
+            glow,
+        ),
+    ];
+    let camera = CameraDesc::look_at(
+        Vec3::new(0.0, 2.5, 3.0),
+        Vec3::new(0.0, 0.0, -1.0),
+        0.9,
+        0.1,
+        50.0,
+    );
+    (items, camera)
+}
+
+fn scene_frame<'a>(
+    items: &'a [DrawItem],
+    camera: CameraDesc,
+    settings: &'a RenderSettings,
+) -> FrameDesc<'a> {
+    FrameDesc {
+        draws: items,
+        ..FrameDesc::new(camera, settings)
+    }
+}
+
+#[test]
+fn screen_space_gi_bounces_the_light_of_what_is_on_screen() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let (items, camera) = bounce_scene(&ctx, &mut renderer);
+    let mut settings = dark_settings();
+    settings.shadows.enabled = false;
+    let near = project(&camera, SIZE, SIZE, Vec3::new(0.0, 0.0, -1.4));
+    let off = render(
+        &mut renderer,
+        &ctx,
+        &scene_frame(&items, camera, &settings),
+        SIZE,
+        SIZE,
+    );
+    let unlit = off.mean_rgb(near.0, near.1, 2);
+    assert!(unlit.x < 2.0, "nothing lights the floor: {unlit}");
+    let base_memory = renderer.screen_effects_memory();
+
+    settings.ssgi.enabled = true;
+    // A few frames: the first reads the previous one, the next ones accumulate.
+    let mut on = render(
+        &mut renderer,
+        &ctx,
+        &scene_frame(&items, camera, &settings),
+        SIZE,
+        SIZE,
+    );
+    for _ in 0..3 {
+        on = render(
+            &mut renderer,
+            &ctx,
+            &scene_frame(&items, camera, &settings),
+            SIZE,
+            SIZE,
+        );
+    }
+    on.save("ssgi_on");
+    let lit = on.mean_rgb(near.0, near.1, 2);
+    assert!(
+        lit.x > unlit.x + 12.0,
+        "the wall's light reaches the floor: {unlit} -> {lit}"
+    );
+    assert!(lit.x > lit.y * 3.0, "and it is red: {lit}");
+    let far = project(&camera, SIZE, SIZE, Vec3::new(0.0, 0.0, 1.5));
+    assert!(
+        on.mean_rgb(far.0, far.1, 2).x < lit.x * 0.6,
+        "less of it further away"
+    );
+    let with_gi = renderer.screen_effects_memory();
+    assert!(with_gi > base_memory);
+
+    // Every option renders (no history, no denoiser, every quality).
+    for (quality, temporal, denoise) in [
+        (ember_renderer::LightingQuality::Low, false, false),
+        (ember_renderer::LightingQuality::High, true, false),
+        (ember_renderer::LightingQuality::Medium, false, true),
+    ] {
+        settings.ssgi.quality = quality;
+        settings.ssgi.temporal = temporal;
+        settings.ssgi.denoise = denoise;
+        let image = render(
+            &mut renderer,
+            &ctx,
+            &scene_frame(&items, camera, &settings),
+            SIZE,
+            SIZE,
+        );
+        let red = image.mean_rgb(near.0, near.1, 2).x;
+        assert!(
+            red > unlit.x + 8.0,
+            "{quality:?} {temporal} {denoise}: {red}"
+        );
+    }
+
+    // With MSAA (new targets, so the first frame warms the history up again).
+    settings.msaa_samples = 4;
+    let image = render(
+        &mut renderer,
+        &ctx,
+        &scene_frame(&items, camera, &settings),
+        SIZE,
+        SIZE,
+    );
+    let red = image.mean_rgb(near.0, near.1, 2).x;
+    assert!(red > unlit.x + 8.0, "with MSAA: {red}");
+
+    // Off again: the buffers go and the floor is dark.
+    settings.ssgi.enabled = false;
+    let again = render(
+        &mut renderer,
+        &ctx,
+        &scene_frame(&items, camera, &settings),
+        SIZE,
+        SIZE,
+    );
+    assert!(again.mean_rgb(near.0, near.1, 2).x < 2.0);
+    assert!(renderer.screen_effects_memory() < with_gi);
+}
+
+#[test]
+fn screen_space_gi_keeps_the_probe_light_where_its_rays_miss() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let (mut items, camera) = bounce_scene(&ctx, &mut renderer);
+    // A gray wall: only the sky lights the scene.
+    items[1].material = gray(0.5, 1.0);
+    let mut settings = plain_settings();
+    settings.tonemapper = Tonemapper::None;
+    settings.fxaa = false;
+    settings.show_skybox = false;
+    let open = project(&camera, SIZE, SIZE, Vec3::new(0.0, 0.0, 2.0));
+    let corner = project(&camera, SIZE, SIZE, Vec3::new(0.0, 0.0, -1.75));
+    let off = render(
+        &mut renderer,
+        &ctx,
+        &scene_frame(&items, camera, &settings),
+        SIZE,
+        SIZE,
+    );
+    settings.ssgi.enabled = true;
+    let mut on = render(
+        &mut renderer,
+        &ctx,
+        &scene_frame(&items, camera, &settings),
+        SIZE,
+        SIZE,
+    );
+    for _ in 0..3 {
+        on = render(
+            &mut renderer,
+            &ctx,
+            &scene_frame(&items, camera, &settings),
+            SIZE,
+            SIZE,
+        );
+    }
+    on.save("ssgi_sky");
+    let (sky, kept) = (
+        off.mean_luma(open.0, open.1, 2),
+        on.mean_luma(open.0, open.1, 2),
+    );
+    assert!(sky > 20.0, "the sky lights the floor: {sky}");
+    assert!(
+        (kept - sky).abs() < sky * 0.15,
+        "the open floor keeps its sky light: {sky} -> {kept}"
+    );
+    let (lit, occluded) = (
+        off.mean_luma(corner.0, corner.1, 1),
+        on.mean_luma(corner.0, corner.1, 1),
+    );
+    assert!(
+        occluded < lit * 0.95,
+        "the wall shadows the sky at its foot: {lit} -> {occluded}"
+    );
+}
+
 /// A roof of four slabs with a 2 × 2 hole over the origin, at height 8.
 fn shaft_scene(ctx: &GpuContext, renderer: &mut Renderer) -> Vec<DrawItem> {
     let cube = renderer.create_mesh(ctx, &MeshData::cube(1.0));
@@ -1622,6 +1870,7 @@ fn volumetric_fog_shows_shadowed_light_shafts() {
         color: Vec3::ONE,
         intensity: 8.0,
         cast_shadows: true,
+        ..Default::default()
     };
     let camera = CameraDesc::look_at(
         Vec3::new(0.0, 3.0, 12.0),
@@ -1686,6 +1935,7 @@ fn volumetric_fog_scatters_point_lights_and_hides_the_background() {
         intensity: 40.0,
         range: 6.0,
         cast_shadows: false,
+        ..Default::default()
     }];
     let camera = CameraDesc::look_at(
         Vec3::new(0.0, 2.0, 8.0),
@@ -2085,6 +2335,7 @@ fn small_distant_area_lights_match_point_lights() {
         intensity: 60.0,
         range: 50.0,
         cast_shadows: false,
+        ..Default::default()
     }];
     let (x, y) = project(&camera, SIZE, SIZE, Vec3::ZERO);
     let a = render(

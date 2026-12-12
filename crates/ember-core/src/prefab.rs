@@ -35,7 +35,13 @@
 //!   the placement in the root's `transform`.
 //! * **Root name.** Instances are routinely renamed (`Crate (2)`), so the
 //!   root's name is an override that applying never writes into the prefab
-//!   (that would rename every instance); reverting restores it.
+//!   (that would rename every instance); reverting restores it (the editor
+//!   keeps it, treating it as the instance's own, as Unity does).
+//! * **Deleted members** remember their entity id
+//!   ([`PrefabInstance::removed_entities`]): references to a deleted member
+//!   are not overrides, and reverting the deletion restores it (with the
+//!   prefab children deleted with it) under the same id, so every
+//!   reference resolves again.
 //! * The entity state is the truth while editing: [`PrefabCache::sync_instance`]
 //!   recomputes the overrides from the instance's entities, and
 //!   [`PrefabCache::rebuild_instance`] rebuilds the entities from the
@@ -116,6 +122,20 @@ pub struct PrefabInstance {
     pub overrides: BTreeMap<String, EntityOverride>,
     /// Keys of prefab entities deleted from this instance.
     pub removed: BTreeSet<String>,
+    /// The entity each deleted prefab entity had (by key). Restoring it
+    /// (a revert) gives it back the same id, so every reference to it
+    /// (entity fields of the instance, of other scene objects, signal
+    /// connections) resolves again exactly as before the deletion, and
+    /// references to it while deleted are not overrides.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub removed_entities: BTreeMap<String, EntityId>,
+    /// Editor only: the instance is edited as one piece (Godot's Editable
+    /// Children turned off). The Hierarchy shows no rows inside it and a
+    /// click in the scene view on any of its parts selects the root, so
+    /// its parts cannot be changed or deleted by accident. Not an
+    /// override; the game ignores it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub children_locked: bool,
     /// The expansion the instance's entities were last built from (never
     /// saved). Overrides are computed against it (see the module docs).
     #[serde(skip)]
@@ -140,6 +160,9 @@ impl PrefabInstance {
                         | ComponentKind::Skin
                         | ComponentKind::Animator
                         | ComponentKind::ParticleEmitter
+                        | ComponentKind::TwoBoneIk
+                        | ComponentKind::LookAtIk
+                        | ComponentKind::FootIk
                 ) {
                     continue;
                 }
@@ -195,13 +218,32 @@ fn is_entity_position(kind: ComponentKind, segments: &[String]) -> bool {
     match kind {
         ComponentKind::Joint => segments.len() == 1 && segments[0] == "target",
         ComponentKind::Script => {
-            segments.len() == 3 && segments[0] == "fields" && segments[2] == "Entity"
+            // The scripts after the first sit under `more/<n>`.
+            let s = match segments {
+                [more, n, rest @ ..] if more == "more" && n.parse::<usize>().is_ok() => rest,
+                _ => segments,
+            };
+            match s {
+                [list, _, last] => {
+                    (list == "fields" && last == "Entity")
+                        || (list == "connections" && last == "target")
+                }
+                [conns, _, args, _, tag] => {
+                    conns == "connections" && args == "args" && tag == "Entity"
+                }
+                _ => false,
+            }
         }
         ComponentKind::Skin => segments.len() == 2 && segments[0] == "joints",
         ComponentKind::Animator => segments.len() == 2 && segments[0] == "nodes",
         ComponentKind::ParticleEmitter => {
             segments.len() == 3 && segments[0] == "sub_emitters" && segments[2] == "emitter"
         }
+        ComponentKind::TwoBoneIk => {
+            segments.len() == 1 && (segments[0] == "target" || segments[0] == "pole")
+        }
+        ComponentKind::LookAtIk => segments.len() == 1 && segments[0] == "target",
+        ComponentKind::FootIk => segments.len() == 1 && segments[0] == "pelvis",
         _ => false,
     }
 }
@@ -350,6 +392,59 @@ impl ExpandedPrefab {
     pub fn root(&self) -> Option<&ExpandedEntity> {
         self.get(&self.root_key)
     }
+
+    /// The key of the prefab parent of the entity with `key` (`None` for
+    /// the root).
+    pub fn parent_key(&self, key: &str) -> Option<&str> {
+        let parent = self.get(key)?.record.parent?;
+        self.key_of(parent.0)
+    }
+
+    /// How people know the entity with `key`: its name path below the
+    /// prefab root as the prefab has it (`Gate/Panel`; the root's own
+    /// name for the root). Unnamed entities show as `#<key>`.
+    pub fn label(&self, key: &str) -> String {
+        let name_of = |k: &str| {
+            self.get(k)
+                .and_then(|e| e.record.name.as_ref())
+                .map(|n| n.0.clone())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("#{k}"))
+        };
+        if key == self.root_key {
+            return name_of(key);
+        }
+        let mut parts = vec![name_of(key)];
+        let mut cursor = self.parent_key(key);
+        let mut steps = 0;
+        while let Some(k) = cursor {
+            if k == self.root_key || steps > self.entities.len() {
+                break;
+            }
+            parts.push(name_of(k));
+            cursor = self.parent_key(k);
+            steps += 1;
+        }
+        parts.reverse();
+        parts.join("/")
+    }
+
+    /// Is the entity with `key` below the one with `ancestor`?
+    fn is_below(&self, key: &str, ancestor: &str) -> bool {
+        let mut cursor = self.parent_key(key);
+        let mut steps = 0;
+        while let Some(k) = cursor {
+            if k == ancestor {
+                return true;
+            }
+            steps += 1;
+            if steps > self.entities.len() {
+                return false;
+            }
+            cursor = self.parent_key(k);
+        }
+        false
+    }
 }
 
 /// What a single override entry is, as listed by
@@ -383,18 +478,27 @@ pub struct OverrideInfo {
     pub entity: Option<EntityId>,
     /// Component name (`None` for entity-level entries).
     pub component: Option<String>,
+    /// The prefab entity's name path below the prefab root (`Gate/Panel`,
+    /// see [`ExpandedPrefab::label`]): how to name it in override lists,
+    /// also when the instance deleted it.
+    pub label: String,
     /// What changed.
     #[serde(flatten)]
     pub kind: OverrideKind,
 }
 
-/// Selects overrides by entity key and/or component (`None` = all).
+/// Selects overrides by entity key, component and field (`None` = all).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OverrideFilter {
     /// Prefab entity key.
     pub key: Option<String>,
     /// Component.
     pub component: Option<ComponentKind>,
+    /// One field of the component: an override path as
+    /// [`OverrideKind::Modified`] lists it (`translation`, `fields/speed`),
+    /// covering the leaves below it too. Only modified fields are selected
+    /// this way (an added or removed component is applied as a whole).
+    pub field: Option<String>,
 }
 
 impl OverrideFilter {
@@ -404,7 +508,20 @@ impl OverrideFilter {
     }
 
     fn is_all(&self) -> bool {
-        self.key.is_none() && self.component.is_none()
+        self.key.is_none() && self.component.is_none() && self.field.is_none()
+    }
+
+    /// Does the override leaf at `path` fall under the field filter?
+    fn path_matches(&self, path: &str) -> bool {
+        match self.field.as_deref() {
+            None => true,
+            Some(f) => {
+                path == f
+                    || path
+                        .strip_prefix(f)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+        }
     }
 
     fn key_matches(&self, key: &str) -> bool {
@@ -1031,11 +1148,22 @@ impl PrefabCache {
                     .is_some_and(|id| !world.contains(*id))
             {
                 new.removed.insert(e.key.clone());
-                new.entities.remove(&e.key);
+                if let Some(id) = new.entities.remove(&e.key) {
+                    new.removed_entities.insert(e.key.clone(), id);
+                }
             }
         }
         let detached = detach_moved_members(world, root, &mut new, exp);
-        let assign = current_assignment(world, root, &new, exp);
+        new.removed_entities
+            .retain(|k, id| new.removed.contains(k) && !world.contains(*id));
+        let mut assign = current_assignment(world, root, &new, exp);
+        // References to a deleted member keep its id (it comes back with
+        // it on revert), so they are not overrides.
+        for e in &exp.entities {
+            if let Some(id) = new.removed_entities.get(&e.key) {
+                assign.entry(e.record.id).or_insert(*id);
+            }
+        }
         for e in &exp.entities {
             if new.removed.contains(&e.key) {
                 continue;
@@ -1153,6 +1281,7 @@ impl PrefabCache {
         let mut out = Vec::new();
         for (key, ov) in &inst.overrides {
             let entity = entity_of(&inst, &exp, root, key);
+            let label = exp.label(key);
             let base = exp.get(key).map(|e| &e.record);
             for (name, fields) in &ov.set {
                 let added = fields.contains_key("")
@@ -1162,6 +1291,7 @@ impl PrefabCache {
                     key: key.clone(),
                     entity,
                     component: Some(name.clone()),
+                    label: label.clone(),
                     kind: if added {
                         OverrideKind::Added
                     } else {
@@ -1176,20 +1306,31 @@ impl PrefabCache {
                     key: key.clone(),
                     entity,
                     component: Some(name.clone()),
+                    label: label.clone(),
                     kind: OverrideKind::Removed,
                 });
             }
         }
+        // A deleted entity's prefab children went with it: one entry
+        // stands for the whole subtree (reverting it restores them all).
         for key in &inst.removed {
+            if exp
+                .parent_key(key)
+                .is_some_and(|p| inst.removed.contains(p))
+            {
+                continue;
+            }
             out.push(OverrideInfo {
                 key: key.clone(),
                 entity: None,
                 component: None,
+                label: exp.label(key),
                 kind: OverrideKind::EntityRemoved,
             });
         }
         for (key, child) in added_entities(world, root, &inst) {
             out.push(OverrideInfo {
+                label: world.name(child),
                 key,
                 entity: Some(child),
                 component: None,
@@ -1202,7 +1343,9 @@ impl PrefabCache {
     /// Reverts overrides of an instance to the prefab's values. Reverting
     /// everything also restores deleted prefab entities and deletes entities
     /// the instance added; reverting one key restores that entity if it was
-    /// deleted. Returns the number of entries reverted.
+    /// deleted, together with the prefab children deleted with it, under
+    /// their old ids (see [`PrefabInstance::removed_entities`]). Returns the
+    /// number of entries reverted.
     pub fn revert(
         &mut self,
         world: &mut World,
@@ -1216,6 +1359,21 @@ impl PrefabCache {
             if !filter.key_matches(key) {
                 continue;
             }
+            if filter.field.is_some() {
+                // One field: only its leaves of modified components.
+                for (name, leaves) in ov.set.iter_mut() {
+                    let matches =
+                        ComponentKind::from_name(name).is_some_and(|k| filter.component_matches(k));
+                    if !matches || leaves.contains_key("") {
+                        continue;
+                    }
+                    let before = leaves.len();
+                    leaves.retain(|path, _| !filter.path_matches(path));
+                    count += before - leaves.len();
+                }
+                ov.set.retain(|_, leaves| !leaves.is_empty());
+                continue;
+            }
             let before = ov.set.len() + ov.removed.len();
             ov.set.retain(|name, _| {
                 ComponentKind::from_name(name).is_some_and(|k| !filter.component_matches(k))
@@ -1226,9 +1384,18 @@ impl PrefabCache {
             count += before - ov.set.len() - ov.removed.len();
         }
         inst.overrides.retain(|_, ov| !ov.is_empty());
-        if filter.component.is_none() {
+        if filter.component.is_none() && filter.field.is_none() {
+            // Restoring an entity restores the prefab children deleted
+            // with it (they are listed as one entry).
+            let exp = self.baseline(&inst)?;
             let before = inst.removed.len();
-            inst.removed.retain(|k| !filter.key_matches(k));
+            inst.removed.retain(|k| {
+                !filter.key_matches(k)
+                    && !filter
+                        .key
+                        .as_deref()
+                        .is_some_and(|top| exp.is_below(k, top))
+            });
             count += before - inst.removed.len();
         }
         if filter.is_all() {
@@ -1483,6 +1650,39 @@ impl PrefabCache {
                     || structural(kind, is_root)
                     || (is_root && kind == ComponentKind::Name)
                 {
+                    continue;
+                }
+                if let Some(field) = &filter.field {
+                    // One field: copy only its leaves into the prefab's
+                    // component (a modified component on both sides).
+                    let leaves = ov.set.get(name.as_str());
+                    if leaves.is_none_or(|l| l.contains_key("")) {
+                        continue;
+                    }
+                    if is_root && kind == ComponentKind::Transform && field != "scale" {
+                        // The root's placement stays the instance's.
+                        continue;
+                    }
+                    let (Some(from), Some(to)) = (mapped.get_json(kind), target.get_json(kind))
+                    else {
+                        continue;
+                    };
+                    let (from, mut to) = (from?, to?);
+                    let mut copied = 0;
+                    for path in leaves.into_iter().flat_map(|l| l.keys()) {
+                        if !filter.path_matches(path) {
+                            continue;
+                        }
+                        if let Some(v) = value_at_path(&from, path)
+                            && set_at_path(&mut to, path, v.clone(), true)
+                        {
+                            copied += 1;
+                        }
+                    }
+                    if copied > 0 {
+                        target.set_json(kind, Some(to))?;
+                        applied += copied;
+                    }
                     continue;
                 }
                 if is_root && kind == ComponentKind::Transform {
@@ -1916,6 +2116,81 @@ pub fn membership_of(world: &World, id: EntityId) -> Option<PrefabMembership> {
     })
 }
 
+/// The outermost instance root above `id` (not `id` itself) whose
+/// children are locked ([`PrefabInstance::children_locked`]): what a
+/// click on `id` selects, and why its row is not listed.
+pub fn locked_owner(world: &World, id: EntityId) -> Option<EntityId> {
+    let mut owner = None;
+    let mut cursor = world.parent(id);
+    let mut steps = 0usize;
+    while let Some(p) = cursor {
+        if world
+            .get::<PrefabInstance>(p)
+            .is_some_and(|i| i.children_locked)
+        {
+            owner = Some(p);
+        }
+        steps += 1;
+        if steps > 100_000 {
+            break;
+        }
+        cursor = world.parent(p);
+    }
+    owner
+}
+
+/// A prefab entity an instance deleted, listed under the instance entity
+/// it was a child of (see [`removed_children`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovedChild {
+    /// The instance root.
+    pub root: EntityId,
+    /// The deleted entity's prefab key.
+    pub key: String,
+    /// Its name path below the prefab root (`Gate/Panel`).
+    pub label: String,
+}
+
+/// Prefab entities the instances of `world` deleted, by the instance
+/// entity each one was a child of: the hierarchy marks that row so a
+/// deleted prefab part (an override) stays visible and can be restored.
+/// Only the top of each deleted subtree is listed. Instances not built in
+/// this session (no expansion at hand) list nothing.
+pub fn removed_children(world: &World) -> BTreeMap<EntityId, Vec<RemovedChild>> {
+    let mut out: BTreeMap<EntityId, Vec<RemovedChild>> = BTreeMap::new();
+    for root in instance_roots(world) {
+        let Some(inst) = world.get::<PrefabInstance>(root) else {
+            continue;
+        };
+        if inst.removed.is_empty() {
+            continue;
+        }
+        let Some(exp) = inst.built.get() else {
+            continue;
+        };
+        for key in &inst.removed {
+            let Some(parent_key) = exp.parent_key(key) else {
+                continue;
+            };
+            if inst.removed.contains(parent_key) {
+                continue;
+            }
+            let Some(&parent) = inst.entities.get(parent_key) else {
+                continue;
+            };
+            if !world.contains(parent) {
+                continue;
+            }
+            out.entry(parent).or_default().push(RemovedChild {
+                root,
+                key: key.clone(),
+                label: exp.label(key),
+            });
+        }
+    }
+    out
+}
+
 /// Raises the world's id allocator above every id claimed by an instance
 /// map, so materializing one instance never takes an id another claims.
 fn reserve_instance_ids(world: &mut World, roots: &[EntityId]) {
@@ -2227,13 +2502,18 @@ fn apply_expansion(
         if inst.removed.contains(&e.key) {
             continue;
         }
-        let reusable = inst.entities.get(&e.key).copied().filter(|id| {
-            id.is_valid()
-                && *id <= EntityId::MAX
-                && !used.contains(id)
-                && !claims_elsewhere(id)
-                && (!world.contains(*id) || under_root(world, *id))
-        });
+        let reusable = inst
+            .entities
+            .get(&e.key)
+            .or_else(|| inst.removed_entities.get(&e.key))
+            .copied()
+            .filter(|id| {
+                id.is_valid()
+                    && *id <= EntityId::MAX
+                    && !used.contains(id)
+                    && !claims_elsewhere(id)
+                    && (!world.contains(*id) || under_root(world, *id))
+            });
         match reusable {
             Some(id) => {
                 used.insert(id);
@@ -2242,9 +2522,29 @@ fn apply_expansion(
             None => fresh.push(i),
         }
     }
+    // Deleted members keep their id for a revert (see
+    // `PrefabInstance::removed_entities`) while nothing else has it.
+    let removed_entities: BTreeMap<String, EntityId> = inst
+        .removed_entities
+        .iter()
+        .filter(|(k, id)| {
+            inst.removed.contains(*k)
+                && exp.get(k).is_some()
+                && id.is_valid()
+                && **id <= EntityId::MAX
+                && !world.contains(**id)
+                && !claims_elsewhere(id)
+        })
+        .map(|(k, id)| (k.clone(), *id))
+        .collect();
     // Fresh ids must not take an id this instance claims but has not
     // spawned yet.
-    if let Some(max) = assign.iter().map(|(_, id)| *id).max() {
+    if let Some(max) = assign
+        .iter()
+        .map(|(_, id)| *id)
+        .chain(removed_entities.values().copied())
+        .max()
+    {
         world.reserve_ids_through(max);
     }
     // Validate fresh allocations up front so a failure leaves no trace.
@@ -2276,10 +2576,15 @@ fn apply_expansion(
         }
         world.despawn_one(old)?;
     }
-    let local_to_owner: HashMap<EntityId, EntityId> = assign
+    let mut local_to_owner: HashMap<EntityId, EntityId> = assign
         .iter()
         .map(|(i, id)| (exp.entities[*i].record.id, *id))
         .collect();
+    for e in &exp.entities {
+        if let Some(id) = removed_entities.get(&e.key) {
+            local_to_owner.entry(e.record.id).or_insert(*id);
+        }
+    }
     let mut new_inst = PrefabInstance {
         path: path.to_string(),
         entities: BTreeMap::new(),
@@ -2290,6 +2595,8 @@ fn apply_expansion(
             .filter(|k| exp.get(k).is_some() && **k != exp.root_key)
             .cloned()
             .collect(),
+        removed_entities,
+        children_locked: inst.children_locked,
         built: BuiltFrom(Some(exp.clone())),
     };
     let mut records = Vec::with_capacity(assign.len());
@@ -2399,7 +2706,9 @@ fn diff_records(
                     for (path, v) in leaves.iter_mut() {
                         normalize_floats(v, kind, last_segment(path));
                     }
-                    ov.set.insert(kind.name().to_string(), leaves);
+                    if !leaves.is_empty() {
+                        ov.set.insert(kind.name().to_string(), leaves);
+                    }
                 }
             }
             (Some(_), None) => {
@@ -2443,19 +2752,63 @@ fn join_path(base: &str, key: &str) -> String {
 
 /// Is `path` of a `kind` component a map whose entries are overridden one
 /// by one, even when the instance added entries (script fields)?
+///
+/// A script component's own object and every script entry are keyed too,
+/// so an instance that adds scripts (`more`) or connections overrides just
+/// those instead of the whole component.
 fn is_keyed_map(kind: ComponentKind, path: &str) -> bool {
-    kind == ComponentKind::Script && path == "fields"
+    if kind != ComponentKind::Script {
+        return false;
+    }
+    let segments = split_path(path);
+    let s: &[String] = match segments.as_slice() {
+        [more, n, rest @ ..] if more == "more" && n.parse::<usize>().is_ok() => {
+            if rest.is_empty() {
+                return true;
+            }
+            rest
+        }
+        s => s,
+    };
+    s.is_empty() || (s.len() == 1 && s[0] == "fields")
 }
 
 /// Is `path` an entry of a keyed map (see [`is_keyed_map`]), which an
 /// override may add when the prefab lacks it?
 fn is_keyed_map_entry(kind: ComponentKind, path: &str) -> bool {
     let segments = split_path(path);
-    segments.len() == 2 && is_keyed_map(kind, &escape_segment(&segments[0]))
+    let Some((_, parent)) = segments.split_last() else {
+        return false;
+    };
+    let parent: Vec<String> = parent.iter().map(|s| escape_segment(s)).collect();
+    is_keyed_map(kind, &parent.join("/"))
+}
+
+/// Do two JSON values differ only by float rounding? Numbers within a
+/// millionth (relative) of each other are equal: placing an instance under
+/// a rotated parent and back turns a prefab's `0.6` scale into
+/// `0.6000001`, and a freshly placed instance must not show an override.
+fn nearly_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() <= 1e-6 * x.abs().max(y.abs()).max(1.0),
+            _ => x == y,
+        },
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| nearly_equal(a, b))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| nearly_equal(v, w)))
+        }
+        _ => a == b,
+    }
 }
 
 /// Collects the leaves at which `target` differs from `base` (see the
-/// module docs for when objects and arrays are descended into).
+/// module docs for when objects and arrays are descended into). Values
+/// that differ only by float rounding are not differences.
 fn diff_json(
     kind: ComponentKind,
     base: &Value,
@@ -2463,7 +2816,7 @@ fn diff_json(
     path: String,
     out: &mut BTreeMap<String, Value>,
 ) {
-    if base == target {
+    if base == target || nearly_equal(base, target) {
         return;
     }
     match (base, target) {
@@ -2494,6 +2847,19 @@ fn diff_json(
             out.insert(path, target.clone());
         }
     }
+}
+
+/// The value at a field path (object keys and array indices), if any.
+fn value_at_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut cursor = v;
+    for seg in split_path(path) {
+        cursor = match cursor {
+            Value::Object(map) => map.get(&seg)?,
+            Value::Array(items) => items.get(seg.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cursor)
 }
 
 /// Sets the value at an existing field path (object keys and array
@@ -2622,6 +2988,8 @@ fn nested_instances_in_owner(
                 entities,
                 overrides: BTreeMap::new(),
                 removed,
+                removed_entities: BTreeMap::new(),
+                children_locked: false,
                 built: BuiltFrom::default(),
             },
         ));

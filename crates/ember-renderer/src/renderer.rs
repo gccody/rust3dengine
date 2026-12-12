@@ -18,8 +18,14 @@ mod gi_relight;
 mod gi_surface;
 pub(crate) use gi_surface::SURFACE_ATLAS_FORMAT;
 mod instances;
+mod lightmaps;
+pub use lightmaps::LightmapDraw;
+mod meter;
+pub(crate) use lightmaps::{LIGHTMAP_BINDING, LightmapResources};
+pub use meter::{ExposureMeter, METER_BINS, METER_MAX_EV, METER_MIN_EV};
 mod outline_flood;
 pub use instances::MAX_FRAME_MESH_INSTANCES;
+mod gpu_particles;
 mod particles;
 mod passes;
 mod probes;
@@ -27,6 +33,9 @@ pub use probes::{ProbeRefreshRequest, ProbeRefreshStep};
 mod scale;
 pub use scale::{MAX_RENDER_SCALE, MIN_RENDER_SCALE, clamp_render_scale, scaled_size};
 mod screen_fx;
+mod settle;
+mod ssgi;
+pub(crate) use ssgi::SsgiTargets;
 mod stats;
 mod trails;
 mod wire;
@@ -534,6 +543,8 @@ struct ViewStorage {
     joint_buffer: GrowBuffer,
     morph_weight_buffer: GrowBuffer,
     view_group: wgpu::BindGroup,
+    /// [`LightmapResources::generation`] `view_group` was made with.
+    view_lightmaps: u64,
     shadow_map: ShadowMap,
     shadow_atlas: ShadowAtlas,
     shadow_cache: crate::shadow_cache::ShadowTileCache,
@@ -543,7 +554,12 @@ struct ViewStorage {
 
 impl ViewStorage {
     /// Empty storage: small buffers that grow on use, a placeholder shadow map and atlas.
-    fn new(device: &wgpu::Device, pipelines: &Pipelines, view_buffer: &wgpu::Buffer) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        pipelines: &Pipelines,
+        view_buffer: &wgpu::Buffer,
+        lightmaps: &LightmapResources,
+    ) -> Self {
         let storage = wgpu::BufferUsages::STORAGE;
         let draw_buffer = GrowBuffer::new(
             device,
@@ -563,6 +579,7 @@ impl ViewStorage {
                 instances: &instance_buffer.buffer,
                 joints: &joint_buffer.buffer,
                 morph_weights: &morph_weight_buffer.buffer,
+                lightmap_uvs: &lightmaps.uvs,
             },
         );
         Self {
@@ -572,6 +589,7 @@ impl ViewStorage {
             joint_buffer,
             morph_weight_buffer,
             view_group,
+            view_lightmaps: lightmaps.generation,
             shadow_map: ShadowMap::new(device, 1024, 1),
             shadow_atlas: ShadowAtlas::new(device, 1),
             shadow_cache: crate::shadow_cache::ShadowTileCache::default(),
@@ -1065,9 +1083,18 @@ pub struct Renderer {
     tonemap_buffer: wgpu::Buffer,
     sky_buffer: wgpu::Buffer,
     exposure_params_buffer: wgpu::Buffer,
-    /// Adapted EV of eye adaptation (persists across frames).
+    /// Adapted EV of eye adaptation (persists across frames), the metered average and the
+    /// histogram (see [`meter`]).
     exposure_state_buffer: wgpu::Buffer,
+    /// Run the exposure meter every frame and read it back ([`Self::set_exposure_metering`]).
+    exposure_metering: bool,
+    /// The meter's readback.
+    meter: meter::MeterReadback,
     view_group: wgpu::BindGroup,
+    /// [`LightmapResources::generation`] `view_group` was made with.
+    view_lightmaps: u64,
+    /// The uploaded lightmaps ([`Self::set_lightmaps`]).
+    lightmaps: LightmapResources,
 
     /// The 3D color LUT (`None`: no LUT, an identity placeholder is bound).
     lut: Option<LutInfo>,
@@ -1107,6 +1134,10 @@ pub struct Renderer {
     lighting_group: Option<wgpu::BindGroup>,
     sky_group: Option<wgpu::BindGroup>,
     tonemap_group: Option<wgpu::BindGroup>,
+    /// The lens dirt texture of the bloom ([`Renderer::set_lens_dirt`]).
+    lens_dirt: Option<TextureHandle>,
+    /// IES profiles and cookies ([`Renderer::set_light_textures`]).
+    light_textures: LightTextures,
     readback: Option<Readback>,
     scratch: Scratch,
     /// The draws and shadows of reflection probe captures, swapped with the main view's
@@ -1143,6 +1174,9 @@ pub struct Renderer {
     gi: gi::GiState,
     /// Screen-space reflections, volumetric fog and area lights.
     fx: screen_fx::ScreenFxState,
+    /// How far the main view's frame-averaged effects and eye adaptation have come
+    /// ([`Self::settling`]).
+    settle: settle::Settle,
     /// Draw calls and triangles of the frame being encoded.
     draw_counter: stats::DrawCounter,
     /// Draw calls and triangles of the last finished frame.
@@ -1291,6 +1325,7 @@ impl Renderer {
         let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
         let view_stride = (size_of::<ViewUniform>() as u64).div_ceil(alignment) * alignment;
         let view_buffer = uniform_buffer(device, "view uniforms", view_stride * VIEW_SLOTS);
+        let lightmaps = LightmapResources::new(device);
         let storage = wgpu::BufferUsages::STORAGE;
         let draw_buffer = GrowBuffer::new(
             device,
@@ -1311,9 +1346,15 @@ impl Renderer {
                 instances: &instance_buffer.buffer,
                 joints: &joint_buffer.buffer,
                 morph_weights: &morph_weight_buffer.buffer,
+                lightmap_uvs: &lightmaps.uvs,
             },
         );
-        let capture_storage = Some(Box::new(ViewStorage::new(device, &pipelines, &view_buffer)));
+        let capture_storage = Some(Box::new(ViewStorage::new(
+            device,
+            &pipelines,
+            &view_buffer,
+            &lightmaps,
+        )));
         let empty_deform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("empty morph deltas"),
             size: 32,
@@ -1332,8 +1373,10 @@ impl Renderer {
         let ssao_buffer = uniform_buffer(device, "ssao params", size_of::<SsaoUniform>() as u64);
         let exposure_state_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("eye adaptation state"),
-            contents: bytemuck::cast_slice(&[0.0f32; 4]),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            contents: bytemuck::cast_slice(&[0.0f32; meter::STATE_FLOATS]),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         });
         let lut_view = Self::upload_lut(ctx, &ColorLut::identity(2));
         let renderer = Self {
@@ -1387,7 +1430,11 @@ impl Renderer {
                 size_of::<ExposureUniform>() as u64,
             ),
             exposure_state_buffer,
+            exposure_metering: false,
+            meter: meter::MeterReadback::new(device),
             view_group,
+            view_lightmaps: lightmaps.generation,
+            lightmaps,
             lut: None,
             lut_view,
             tony_lut_view: None,
@@ -1406,6 +1453,8 @@ impl Renderer {
             lighting_group: None,
             sky_group: None,
             tonemap_group: None,
+            lens_dirt: None,
+            light_textures: LightTextures::default(),
             readback: None,
             scratch: Scratch::default(),
             capture_storage,
@@ -1429,6 +1478,7 @@ impl Renderer {
             decals: decals::DecalPass::new(device, &pipelines.view_layout),
             gi: gi::GiState::new(device),
             fx: screen_fx::ScreenFxState::new(device),
+            settle: settle::Settle::default(),
             draw_counter: stats::DrawCounter::default(),
             last_counts: (0, 0),
             last_shadow_tiles: Vec::new(),
@@ -1491,6 +1541,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: buffers.morph_weights.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: buffers.lightmap_uvs.as_entire_binding(),
                 },
             ],
         })
@@ -1678,6 +1732,12 @@ impl Renderer {
     fn insert_mesh(&mut self, mesh: GpuMesh) -> MeshHandle {
         let (index, generation) = self.meshes.insert(mesh);
         MeshHandle { index, generation }
+    }
+
+    /// Index count of a mesh (`None` for unknown handles; 0 for empty meshes).
+    #[must_use]
+    pub fn mesh_index_count(&self, mesh: MeshHandle) -> Option<u32> {
+        Some(self.meshes.get(mesh.index, mesh.generation)?.index_count)
     }
 
     /// Local-space bounds of a mesh (`None` for unknown handles and empty meshes).
@@ -1958,6 +2018,7 @@ impl Renderer {
             sampler: crate::frame::SamplerOptions::default(),
             texture_samplers: m.samplers.map(Some),
             stylized: crate::effects::StylizedShading::default(),
+            layers: m.layers,
             custom: None,
         };
         let default_material = to_params(&GltfMaterial::default(), &[]);
@@ -2421,6 +2482,61 @@ impl Renderer {
         if let Some(t) = &mut self.gpu_timer {
             t.after_submit();
         }
+        self.meter.after_submit();
+    }
+
+    /// Runs the exposure meter on every shaded frame, even with a fixed exposure, and reads
+    /// it back asynchronously for [`Self::exposure_meter`] (an exposure readout and
+    /// histogram in a tool). Costs one small compute dispatch and a 272-byte readback per
+    /// frame; off by default.
+    pub fn set_exposure_metering(&mut self, on: bool) {
+        self.exposure_metering = on;
+    }
+
+    /// Whether the exposure meter runs on every frame ([`Self::set_exposure_metering`]).
+    #[must_use]
+    pub fn exposure_metering(&self) -> bool {
+        self.exposure_metering
+    }
+
+    /// Whether drawing the same view again would still change the image: screen-space GI
+    /// or temporal volumetric fog has not yet averaged enough frames since the view, the
+    /// settings or the scene ([`Self::restart_settling`]) last changed, or eye adaptation
+    /// has not arrived at its target. A host that draws only when something happens (a tool
+    /// view that redraws on input) keeps drawing while this holds, so it never stops on a
+    /// half-converged frame; a game drawing every frame can ignore it.
+    #[must_use]
+    pub fn settling(&self) -> bool {
+        let adapting = self
+            .settle
+            .auto_exposure()
+            .then(|| self.meter.latest())
+            .flatten()
+            .is_some_and(|m| {
+                m.auto_exposure && (m.adapted_ev - m.target_ev).abs() > settle::ADAPTED_STOPS
+            });
+        self.settle.settling(adapting)
+    }
+
+    /// Tells [`Self::settling`] that the scene changed (an object moved, a light changed):
+    /// the effects averaged over frames start converging again. View and settings
+    /// changes are noticed without it.
+    pub fn restart_settling(&mut self) {
+        self.settle.restart();
+    }
+
+    /// What the exposure meter measured in a recent frame (a frame or two behind), while
+    /// metering is on or auto exposure ran; `None` until a reading arrived.
+    #[must_use]
+    pub fn exposure_meter(&self) -> Option<&ExposureMeter> {
+        self.meter.latest()
+    }
+
+    /// Waits for the exposure meter's readback in flight and returns the latest reading
+    /// (tools and tests that render a frame and want its measurement at once).
+    pub fn read_exposure_meter(&mut self, ctx: &GpuContext) -> Option<&ExposureMeter> {
+        self.meter.collect(ctx, true);
+        self.meter.latest()
     }
 
     /// Renders offscreen and reads the result back as tightly packed sRGB-encoded RGBA8
@@ -2590,6 +2706,117 @@ impl Renderer {
         self.tonemap_dof_group = None;
     }
 
+    /// Sets the textures that shape lights: IES profiles of point and spot lights and
+    /// cookies of spot lights and the primary sun ([`crate::ies`]). Lights refer to them
+    /// by their index in `textures` ([`crate::LightTextureId`]); a light whose index is
+    /// past the list is drawn without it. Replaces the previous set; at most
+    /// [`MAX_LIGHT_TEXTURES`]. They are layers of the texture array that also holds the
+    /// BRDF and area-light tables, so this costs one array allocation and upload (half a
+    /// megabyte per texture), done only when the set changes.
+    pub fn set_light_textures(
+        &mut self,
+        ctx: &GpuContext,
+        textures: &[LightTexture],
+    ) -> Result<(), RenderError> {
+        if textures.len() > MAX_LIGHT_TEXTURES {
+            return Err(RenderError::LimitExceeded(format!(
+                "{} light textures (at most {MAX_LIGHT_TEXTURES})",
+                textures.len()
+            )));
+        }
+        self.lighting_group = None;
+        if textures.is_empty() {
+            self.light_textures = LightTextures::default();
+            return Ok(());
+        }
+        let device = &ctx.device;
+        let base = crate::ibl::BRDF_LUT_LAYERS;
+        let size = crate::ies::LIGHT_TEXTURE_SIZE;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("brdf lut + light textures"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: base + textures.len() as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: gpu_util::HDR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("light textures"),
+        });
+        encoder.copy_texture_to_texture(
+            self.ibl.brdf_lut.as_image_copy(),
+            texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: base,
+            },
+        );
+        ctx.queue.submit([encoder.finish()]);
+        for (i, t) in textures.iter().enumerate() {
+            let texels = match t {
+                LightTexture::Profile(p) => p.texels(),
+                LightTexture::Cookie(image) => crate::ies::cookie_texels(image),
+            };
+            ctx.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: base + i as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&texels),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size * 8),
+                    rows_per_image: Some(size),
+                },
+                wgpu::Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("brdf lut + light textures"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        self.light_textures = LightTextures {
+            count: textures.len() as u32,
+            view: Some(view),
+        };
+        Ok(())
+    }
+
+    /// How many light textures [`Self::set_light_textures`] holds.
+    #[must_use]
+    pub fn light_texture_count(&self) -> u32 {
+        self.light_textures.count
+    }
+
+    /// Sets the lens dirt texture of the bloom (a texture made with this renderer, e.g.
+    /// [`Self::create_texture_from_bytes`] in sRGB), stretched over the view and multiplying
+    /// the glow by `1 + dirt × BloomSettings::dirt_intensity`; `None` removes it.
+    pub fn set_lens_dirt(&mut self, dirt: Option<TextureHandle>) {
+        if self.lens_dirt != dirt {
+            self.lens_dirt = dirt;
+            self.tonemap_group = None;
+            self.tonemap_dof_group = None;
+        }
+    }
+
     /// Whether the depth-of-field targets exist. They are created the first time a frame
     /// uses the effect (a full-resolution HDR image and two small tile images) and then kept
     /// with the view's other size-dependent targets.
@@ -2664,6 +2891,18 @@ impl Renderer {
 
     /// Largest MSAA sample count `<= requested` that the device supports for every
     /// multisampled target format (1 when none is).
+    /// Compiles the pipelines nearly every lit frame needs (static and skinned meshes,
+    /// their shadows, the sky) for `msaa` samples ahead of time: creating them costs the
+    /// first frame that draws such meshes a second or more on some drivers, so a host
+    /// warms them up while it shows something else (the editor does it on a worker
+    /// thread while its window opens).
+    pub fn warm_up_pipelines(&mut self, ctx: &GpuContext, msaa: u32) {
+        let samples = self.supported_samples(ctx, msaa);
+        for deformed in [false, true] {
+            self.pipelines.ensure_mesh(&ctx.device, deformed, samples);
+        }
+    }
+
     fn supported_samples(&mut self, ctx: &GpuContext, requested: u32) -> u32 {
         if requested <= 1 {
             return 1;
@@ -2773,9 +3012,21 @@ impl Renderer {
                     wgpu::BindingResource::Sampler(&self.samplers.shadow),
                     wgpu::BindingResource::TextureView(&self.environment.irradiance_view),
                     wgpu::BindingResource::TextureView(&self.environment.prefiltered_view),
-                    wgpu::BindingResource::TextureView(&self.ibl.brdf_lut_view),
+                    wgpu::BindingResource::TextureView(
+                        self.light_textures
+                            .view
+                            .as_ref()
+                            .unwrap_or(&self.ibl.brdf_lut_view),
+                    ),
                     wgpu::BindingResource::Sampler(&self.samplers.ibl),
-                    wgpu::BindingResource::TextureView(&targets.ao_view),
+                    // Screen-space GI takes the SSAO slot while it runs.
+                    wgpu::BindingResource::TextureView(
+                        targets
+                            .fx
+                            .as_ref()
+                            .and_then(|f| f.ssgi.as_ref())
+                            .map_or(&targets.ao_view, |g| &g.output),
+                    ),
                     self.fog_buffer.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&self.shadow_atlas.view),
                     self.probes_buffer.as_entire_binding(),
@@ -2799,10 +3050,13 @@ impl Renderer {
                     ),
                     self.fx.area.as_entire_binding(),
                 ],
-                &[(
-                    DECAL_BINDING,
-                    wgpu::BindingResource::TextureView(self.decals.view()),
-                )],
+                &[
+                    (
+                        DECAL_BINDING,
+                        wgpu::BindingResource::TextureView(self.decals.view()),
+                    ),
+                    (LIGHTMAP_BINDING, self.lightmaps.texels.as_entire_binding()),
+                ],
             ));
         }
         if self.sky_group.is_none() {
@@ -2823,6 +3077,10 @@ impl Renderer {
             && self.targets.as_ref().is_some_and(|t| t.dof.is_some());
         if self.tonemap_group.is_none() || dof_missing {
             let targets = self.targets.as_ref().expect("targets exist before tonemap");
+            let dirt = self
+                .lens_dirt
+                .and_then(|h| self.textures.get(h.index, h.generation))
+                .map_or_else(|| self.black_view.clone(), |t| t.view.clone());
             let group = |label: &str, source: &wgpu::TextureView| {
                 bind_group(
                     device,
@@ -2838,6 +3096,7 @@ impl Renderer {
                         wgpu::BindingResource::TextureView(
                             self.tony_lut_view.as_ref().unwrap_or(&self.lut_view),
                         ),
+                        wgpu::BindingResource::TextureView(&dirt),
                     ],
                 )
             };
@@ -2997,6 +3256,28 @@ struct ViewBuffers<'a> {
     instances: &'a wgpu::Buffer,
     joints: &'a wgpu::Buffer,
     morph_weights: &'a wgpu::Buffer,
+    lightmap_uvs: &'a wgpu::Buffer,
+}
+
+/// Most textures [`Renderer::set_light_textures`] takes.
+pub const MAX_LIGHT_TEXTURES: usize = 32;
+
+/// A texture that shapes a light ([`Renderer::set_light_textures`]).
+#[derive(Clone, Debug)]
+pub enum LightTexture {
+    /// An IES photometric profile (point and spot lights).
+    Profile(crate::ies::IesProfile),
+    /// A cookie image (spot lights and the primary sun), sRGB colour times alpha.
+    Cookie(Rgba8Image),
+}
+
+/// The light texture array: the BRDF and LTC tables followed by the light textures.
+#[derive(Debug, Default)]
+struct LightTextures {
+    /// Light textures in the array.
+    count: u32,
+    /// The array; `None` without light textures (the plain BRDF table is bound then).
+    view: Option<wgpu::TextureView>,
 }
 
 /// Converts a linear color to the `Vec4` expected by [`MaterialParams::base_color`] from an
@@ -3064,6 +3345,7 @@ mod tests {
                 }),
                 fade: 0.0,
                 lod: crate::frame::DrawLod::ALL,
+                lightmap: None,
             });
         }
         let settings = crate::RenderSettings::default();

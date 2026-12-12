@@ -10,6 +10,20 @@
 //! Blend spaces (`define_blend_space`, `set_blend_position`) are defined by scripts on the
 //! running animator and then played by name like clips.
 //!
+//! Animators with an animation graph (`.animgraph.ron`, see [`crate::anim_graph`]) are
+//! driven through the graph's parameters: `set_anim_float`, `set_anim_int`, `set_anim_bool`
+//! and `set_anim_trigger` (one per parameter type, so a typo'd type is a clear error),
+//! read back with `anim_float` and friends; `anim_state(layer)` names the current state.
+//!
+//! Montages (`play_montage(clip, slot)`, see [`crate::montage`]) play one-shot clips on a
+//! named slot over the layers and the graph, with a blend in and out and the
+//! `on_montage_ended(clip, slot, interrupted)` hook.
+//!
+//! IK components (`two_bone_ik`, `look_at_ik`, `foot_ik`) are tuned from scripts with
+//! `set_ik_weight`, `set_ik_target` (a world position), `set_ik_target_entity`,
+//! `clear_ik_target` and `set_ik_pole`, written to the components like the editor would;
+//! `is_foot_grounded` reads the IK pass's ground check (see [`crate::ik`]).
+//!
 //! Every argument is validated: entities must be alive, floats finite, layers in range and
 //! clip names known (errors list the available clips).
 
@@ -18,12 +32,18 @@ use ember_animation::{
     wrap_time,
 };
 use ember_core::glam::{Quat, Vec2, Vec3};
-use ember_core::{AnimationEvent, Animator, EntityId, MeshRenderer, MeshSource, MorphWeights};
+use ember_core::{
+    AnimationEvent, Animator, EntityId, FootIk, LookAtIk, MeshRenderer, MeshSource, MorphWeights,
+    TwoBoneIk,
+};
 use ember_renderer::MAX_MORPH_TARGETS;
 use spark::{HostRegistry, Type, Value};
 
-use crate::animation::{AnimatorRuntime, MAX_SPEED, blend_mode, clip_index, with_runtime};
+use crate::animation::{
+    AnimatorRuntime, MAX_SPEED, blend_mode, clip_index, with_graph, with_runtime,
+};
 use crate::state::GameState;
+use ember_core::anim_graph::{ParamKind, graph_path};
 
 /// Name of the script hook called when playback crosses an animation event.
 pub const ANIMATION_EVENT_HOOK: &str = "on_animation_event";
@@ -93,7 +113,7 @@ fn alive(state: &GameState, id: EntityId) -> Result<(), String> {
     } else if id.is_valid() {
         Err(format!("entity {id} does not exist (it was destroyed)"))
     } else {
-        Err("invalid entity (did `world.find` fail?)".to_string())
+        Err(crate::bindings::UNSET_ENTITY_ERROR.to_string())
     }
 }
 
@@ -119,7 +139,7 @@ fn morph_weights(state: &mut GameState, id: EntityId) -> Vec<f32> {
         .get::<MeshRenderer>(id)
         .and_then(|m| match &m.mesh {
             MeshSource::Gltf { path, node } => Some((path.clone(), *node)),
-            MeshSource::Primitive(_) => None,
+            MeshSource::Primitive(_) | MeshSource::Editable(_) => None,
         });
     let mut weights = source
         .and_then(|(path, node)| {
@@ -220,13 +240,23 @@ fn edit_layer(
 /// Only fails if the binding table itself is inconsistent.
 pub fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     reg!(r.hook(ANIMATION_EVENT_HOOK, &[Type::Str]));
-    reg!(r.hook(LATE_UPDATE_HOOK, &[Type::Float]));
+    let late = reg!(r.hook(LATE_UPDATE_HOOK, &[Type::Float]));
+    // Runs every frame: a wait there would start a new coroutine a frame.
+    r.forbid_waiting(late);
+    reg!(r.hook(
+        crate::montage::MONTAGE_ENDED_HOOK,
+        &[Type::Str, Type::Str, Type::Bool]
+    ));
     register_playback(r)?;
+    register_montages(r)?;
     register_layers(r)?;
     register_blend_spaces(r)?;
+    register_graph(r)?;
     register_queries(r)?;
     register_settings(r)?;
     register_tween(r)?;
+    register_callback_functions(r)?;
+    register_ik(r)?;
     Ok(())
 }
 
@@ -674,6 +704,314 @@ fn register_blend_spaces(r: &mut HostRegistry<GameState>) -> Result<(), String> 
     Ok(())
 }
 
+/// Sets graph parameter `name` of `id`'s animator.
+fn set_param(state: &mut GameState, id: EntityId, name: &str, kind: ParamKind, value: f32) -> R {
+    alive(state, id)?;
+    with_graph(state, id, |g, _| g.set(name, kind, value))?;
+    unit()
+}
+
+/// Reads graph parameter `name` of `id`'s animator.
+fn get_param(state: &mut GameState, id: EntityId, name: &str) -> Result<f32, String> {
+    alive(state, id)?;
+    with_graph(state, id, |g, _| g.get(name))
+}
+
+/// A graph layer index argument (`0..MAX_LAYERS`).
+fn graph_layer(args: &[Value], i: usize) -> Result<usize, String> {
+    layer_index(args, i)
+}
+
+fn register_graph(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    let e = Type::Entity;
+    reg!(r.property(
+        e.clone(),
+        "animation_graph",
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let graph = s
+                .world
+                .get::<Animator>(id)
+                .map(|a| a.graph.clone())
+                .ok_or_else(|| format!("entity {id} has no animator"))?;
+            Ok(Value::str(&graph))
+        },
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let path = string(a, 1)?;
+            let path = if path.is_empty() {
+                String::new()
+            } else {
+                graph_path(path).map_err(|e| e.to_string())?
+            };
+            edit_animator(s, id, |an| an.graph = path)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_anim_float",
+        &[Type::Str, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = float(a, 2, "parameter value")?;
+            set_param(s, entity(a, 0)?, string(a, 1)?, ParamKind::Float, v)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_anim_int",
+        &[Type::Str, Type::Int],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = int(a, 2)?;
+            let max = ember_core::anim_graph::MAX_INT_PARAMETER;
+            let v = v.clamp(-max, max) as f32;
+            set_param(s, entity(a, 0)?, string(a, 1)?, ParamKind::Int, v)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_anim_bool",
+        &[Type::Str, Type::Bool],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let v = if boolean(a, 2)? { 1.0 } else { 0.0 };
+            set_param(s, entity(a, 0)?, string(a, 1)?, ParamKind::Bool, v)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_anim_trigger",
+        &[Type::Str],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            set_param(s, entity(a, 0)?, string(a, 1)?, ParamKind::Trigger, 1.0)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "reset_anim_trigger",
+        &[Type::Str],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            set_param(s, entity(a, 0)?, string(a, 1)?, ParamKind::Trigger, 0.0)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "anim_float",
+        &[Type::Str],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let v = get_param(s, entity(a, 0)?, string(a, 1)?)?;
+            Ok(Value::Float(f64::from(v)))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "anim_int",
+        &[Type::Str],
+        Type::Int,
+        |s: &mut GameState, a: &[Value]| {
+            let v = get_param(s, entity(a, 0)?, string(a, 1)?)?;
+            Ok(Value::Int(v.round() as i64))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "anim_bool",
+        &[Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let v = get_param(s, entity(a, 0)?, string(a, 1)?)?;
+            Ok(Value::Bool(v != 0.0))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "anim_state",
+        &[Type::Int],
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let layer = graph_layer(a, 1)?;
+            alive(s, id)?;
+            let name = with_graph(s, id, |g, _| Ok(g.state_name(layer).to_string()))?;
+            Ok(Value::str(&name))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "anim_state_time",
+        &[Type::Int],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let layer = graph_layer(a, 1)?;
+            alive(s, id)?;
+            let t = with_graph(s, id, |g, _| {
+                Ok(g.layers.get(layer).map_or(0.0, |l| l.normalized))
+            })?;
+            Ok(Value::Float(f64::from(t)))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "anim_in_transition",
+        &[Type::Int],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let layer = graph_layer(a, 1)?;
+            alive(s, id)?;
+            let t = with_graph(s, id, |g, _| {
+                Ok(g.layers.get(layer).is_some_and(|l| l.transition.is_some()))
+            })?;
+            Ok(Value::Bool(t))
+        }
+    ));
+    reg!(r.method(
+        e,
+        "play_anim_state",
+        &[Type::Int, Type::Str, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let layer = graph_layer(a, 1)?;
+            let name = string(a, 2)?.to_owned();
+            let fade = float(a, 3, "fade")?;
+            if fade < 0.0 {
+                return Err(format!("fade must be >= 0, got {fade}"));
+            }
+            alive(s, id)?;
+            with_graph(s, id, |g, player| {
+                let state = g.state_index(layer, &name)?;
+                g.force_state(player, layer, state, fade);
+                Ok(())
+            })?;
+            unit()
+        }
+    ));
+    Ok(())
+}
+
+fn register_montages(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    use crate::montage::{self, DEFAULT_BLEND};
+    let e = Type::Entity;
+    reg!(r.method(
+        e.clone(),
+        "play_montage",
+        &[Type::Str, Type::Str],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let clip = string(a, 1)?.to_owned();
+            let slot = string(a, 2)?.to_owned();
+            let length = montage::play(s, id, &clip, &slot, DEFAULT_BLEND, DEFAULT_BLEND, 1.0)?;
+            Ok(Value::Float(f64::from(length)))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "play_montage_blend",
+        &[Type::Str, Type::Str, Type::Float, Type::Float, Type::Float],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let clip = string(a, 1)?.to_owned();
+            let slot = string(a, 2)?.to_owned();
+            let blend_in = float(a, 3, "blend_in")?;
+            let blend_out = float(a, 4, "blend_out")?;
+            let speed = float(a, 5, "speed")?;
+            let length = montage::play(s, id, &clip, &slot, blend_in, blend_out, speed)?;
+            Ok(Value::Float(f64::from(length)))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "stop_montage",
+        &[Type::Str, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let slot = string(a, 1)?.to_owned();
+            montage::stop(s, id, &slot, float(a, 2, "blend_out")?)?;
+            unit()
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "montage_playing",
+        &[Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let slot = string(a, 1)?.to_owned();
+            Ok(Value::Bool(montage::current(s, id, &slot)?.is_some()))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "montage_clip",
+        &[Type::Str],
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let slot = string(a, 1)?.to_owned();
+            let clip = montage::current(s, id, &slot)?.map(|(c, _, _)| c);
+            Ok(Value::str(clip.as_deref().unwrap_or("")))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "montage_time",
+        &[Type::Str],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let slot = string(a, 1)?.to_owned();
+            let t = montage::current(s, id, &slot)?.map_or(0.0, |(_, t, _)| t);
+            Ok(Value::Float(f64::from(t)))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "montage_weight",
+        &[Type::Str],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let slot = string(a, 1)?.to_owned();
+            let w = montage::current(s, id, &slot)?.map_or(0.0, |(_, _, w)| w);
+            Ok(Value::Float(f64::from(w)))
+        }
+    ));
+    reg!(r.method(
+        e,
+        "define_montage_slot",
+        &[Type::Str, Type::Str],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let name = string(a, 1)?.to_owned();
+            let bones = string(a, 2)?.to_owned();
+            montage::define_slot(s, id, &name, &bones)?;
+            unit()
+        }
+    ));
+    Ok(())
+}
+
 fn register_queries(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     let e = Type::Entity;
     reg!(r.method(
@@ -1028,6 +1366,61 @@ fn register_tween(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     Ok(())
 }
 
+/// `tween.run` and `time.after`/`time.every`: callback APIs written in
+/// Spark itself on top of coroutines (`start` of a lambda that waits), so
+/// they run deterministically in the coroutine pass, in every execution
+/// tier, stop with the script's other coroutines and return a handle
+/// (`.stop()`, `.running()`).
+const CALLBACK_FUNCTIONS: &str = r#"
+fn after(seconds: float, f: fn()) -> coroutine {
+    return start(fn() {
+        if seconds > 0.0 { wait(seconds) } else { wait_frames(1) }
+        f()
+    })
+}
+
+fn every(seconds: float, f: fn()) -> coroutine {
+    return start(fn() {
+        while true {
+            if seconds > 0.0 { wait(seconds) } else { wait_frames(1) }
+            f()
+        }
+    })
+}
+"#;
+
+const TWEEN_FUNCTIONS: &str = r#"
+fn run(seconds: float, curve: str, step: fn(float)) -> coroutine {
+    return run(seconds, curve, step, fn() { })
+}
+
+fn run(seconds: float, curve: str, step: fn(float), done: fn()) -> coroutine {
+    // Checks the curve name now, at the call, rather than in the coroutine.
+    let _first = tween.ease(curve, 0.0)
+    return start(fn() {
+        let begin = time.elapsed()
+        while true {
+            var t = 1.0
+            if seconds > 0.0 { t = (time.elapsed() - begin) / seconds }
+            if t >= 1.0 {
+                step(tween.ease(curve, 1.0))
+                done()
+                return
+            }
+            step(tween.ease(curve, t))
+            wait_frames(1)
+        }
+    })
+}
+"#;
+
+/// Registers the Spark-written callback functions of `tween` and `time`.
+pub(crate) fn register_callback_functions(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.script_functions("time", CALLBACK_FUNCTIONS));
+    reg!(r.script_functions("tween", TWEEN_FUNCTIONS));
+    Ok(())
+}
+
 fn tween_t(args: &[Value], i: usize) -> Result<f64, String> {
     finite64(args, i, "t")
 }
@@ -1068,6 +1461,156 @@ fn quat(args: &[Value], i: usize) -> Result<Quat, String> {
             "argument {i} must be a finite, non-zero quaternion"
         ))
     }
+}
+
+/// The error for an entity without the IK components a call needs.
+fn no_ik(state: &GameState, id: EntityId, needs: &str) -> String {
+    format!(
+        "{} (entity {id}) has no {needs}: add one in the inspector (Add Component > Animation)",
+        state.world.name(id)
+    )
+}
+
+/// Points the two-bone and look-at IK of `id` at an entity or a position; errors when it
+/// has neither.
+fn set_ik_goal(s: &mut GameState, id: EntityId, target: EntityId, position: Option<Vec3>) -> R {
+    alive(s, id)?;
+    let mut found = false;
+    if let Some(mut ik) = s.world.get_mut::<TwoBoneIk>(id) {
+        ik.target = target;
+        ik.target_position = position;
+        found = true;
+    }
+    if let Some(mut ik) = s.world.get_mut::<LookAtIk>(id) {
+        ik.target = target;
+        ik.target_position = position;
+        found = true;
+    }
+    if found {
+        unit()
+    } else {
+        Err(no_ik(s, id, "Two Bone IK or Look At IK"))
+    }
+}
+
+fn register_ik(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    let e = Type::Entity;
+    reg!(r.method(
+        e.clone(),
+        "set_ik_weight",
+        &[Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let w = float(a, 1, "IK weight")?.clamp(0.0, 1.0);
+            let mut found = false;
+            if let Some(mut ik) = s.world.get_mut::<TwoBoneIk>(id) {
+                ik.weight = w;
+                found = true;
+            }
+            if let Some(mut ik) = s.world.get_mut::<LookAtIk>(id) {
+                ik.weight = w;
+                found = true;
+            }
+            if let Some(mut ik) = s.world.get_mut::<FootIk>(id) {
+                ik.weight = w;
+                found = true;
+            }
+            if found {
+                unit()
+            } else {
+                Err(no_ik(s, id, "IK component"))
+            }
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "ik_weight",
+        &[],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let w = s
+                .world
+                .get::<TwoBoneIk>(id)
+                .map(|ik| ik.weight)
+                .or_else(|| s.world.get::<LookAtIk>(id).map(|ik| ik.weight))
+                .or_else(|| s.world.get::<FootIk>(id).map(|ik| ik.weight))
+                .ok_or_else(|| no_ik(s, id, "IK component"))?;
+            Ok(Value::Float(f64::from(w)))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_ik_target",
+        &[Type::Vec3],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let p = vec3(a, 1)?;
+            set_ik_goal(s, id, EntityId::INVALID, Some(p))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_ik_target_entity",
+        &[Type::Entity],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let target = entity(a, 1)?;
+            alive(s, target)?;
+            set_ik_goal(s, id, target, None)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "clear_ik_target",
+        &[],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            set_ik_goal(s, id, EntityId::INVALID, None)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_ik_pole",
+        &[Type::Entity],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let pole = entity(a, 1)?;
+            if pole.is_valid() {
+                alive(s, pole)?;
+            }
+            match s.world.get_mut::<TwoBoneIk>(id) {
+                Some(mut ik) => {
+                    ik.pole = pole;
+                    unit()
+                }
+                None => Err(no_ik(s, id, "Two Bone IK")),
+            }
+        }
+    ));
+    reg!(r.method(
+        e,
+        "is_foot_grounded",
+        &[],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            if !s.world.has::<FootIk>(id) {
+                return Err(no_ik(s, id, "Foot IK"));
+            }
+            Ok(Value::Bool(s.ik.is_grounded(id)))
+        }
+    ));
+    Ok(())
 }
 
 /// Shortest-path slerp that also extrapolates for `k` outside `[0, 1]`.

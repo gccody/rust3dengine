@@ -40,7 +40,7 @@
 //! Every instruction it completes behaves exactly as in `interpret`: same
 //! result, same budget and allocation charges (`tests/fast_path.rs` checks
 //! this by running programs both ways). `run` is only used while no
-//! write-back sequence is open and no debugger watches lines.
+//! write-back sequence is open and no debugger is armed.
 
 use super::{
     Frame, WINDOW, concat, concat_n, for_each, for_map, host_result_error, new_array, new_map,

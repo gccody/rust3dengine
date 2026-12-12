@@ -20,6 +20,12 @@ pub fn identifier_message(id: &str) -> String {
 /// One line about a finished export: what, where and how big, and
 /// whether the scripts were compiled to native code.
 pub fn export_summary(report: &ExportReport) -> String {
+    export_summary_at(report, &report.package.display().to_string())
+}
+
+/// [`export_summary`] naming the package folder as `place` (the export
+/// dialog shortens a long path and shows the whole one on hover).
+pub fn export_summary_at(report: &ExportReport, place: &str) -> String {
     let scripts = report.native_scripts.as_ref().map_or(0, |n| n.bytes);
     let compiled = match &report.native_scripts {
         Some(n) => format!(
@@ -31,7 +37,7 @@ pub fn export_summary(report: &ExportReport) -> String {
     format!(
         "Exported for {} to {} ({} assets; game size {}).{compiled}",
         report.target.label(),
-        report.package.display(),
+        place,
         report.asset_count,
         format_size(report.executable_bytes + report.bundle_bytes + scripts)
     )
@@ -66,6 +72,7 @@ mod tests {
             identifier_assigned: None,
             escape: String::new(),
             native_scripts: None,
+            icon: String::new(),
         };
         let s = export_summary(&report);
         assert!(s.starts_with("Exported for Windows to "), "{s}");

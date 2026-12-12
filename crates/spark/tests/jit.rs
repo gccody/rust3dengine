@@ -649,6 +649,224 @@ fn ordinary_code_computes_the_same_in_every_mode() {
 }
 
 #[test]
+fn script_handles_are_the_same_in_every_mode() {
+    let src = r#"
+import "test.spark"
+pub var hp = 3
+signal hurt(by: entity, amount: int)
+var seen: [test] = []
+pub fn hit(n: int) -> int { return n * 2 }
+fn on_hurt(by: entity, amount: int) { }
+fn handles() -> int {
+    var total = 0
+    for i in 0..20 {
+        let h = self.script(test)
+        if h.valid() {
+            h.hp += i
+            total += h.hp + h.hit(i)
+            seen.push(h)
+        }
+        hurt.emit(h.entity, i)
+    }
+    hurt.connect(on_hurt)
+    return total + seen.len()
+}
+fn failing() -> int { return self.script(test).hit(1) + 1 }
+"#;
+    let out = same(src, "handles", &[], 3, &unlimited);
+    assert!(out[0].result.starts_with("ok: Int("), "{}", out[0].result);
+    assert!(
+        out[0].log.iter().any(|l| l.contains("Emit")),
+        "{:?}",
+        out[0].log
+    );
+    // A host error inside native code reports the same as interpreted.
+    let failing = |_: &mut VmConfig| {};
+    let reference = {
+        let module = compile_ok(src);
+        let mut vm = Vm::new();
+        let mut world = World::new();
+        world.keys_down.push("fail".into());
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        failing(vm.config_mut());
+        inst.call(&mut vm, "failing", &[], &mut world)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(reference.contains("no such script"), "{reference}");
+    for mode in [JitMode::Auto, JitMode::Eager] {
+        let module = compile_ok(src);
+        let mut vm = Vm::new();
+        vm.config_mut().jit = mode;
+        let mut world = World::new();
+        world.keys_down.push("fail".into());
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        for _ in 0..3 {
+            let got = inst
+                .call(&mut vm, "failing", &[], &mut world)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(got, reference, "{mode:?}");
+        }
+    }
+}
+
+#[test]
+fn generics_are_the_same_in_every_mode() {
+    // Generic functions and structs are instantiated per type before code
+    // generation: every tier runs ordinary functions.
+    let src = r#"
+struct Stack<T> {
+    items: [T]
+    mut fn push(v: T) { this.items.push(v) }
+    mut fn pop() -> T { return this.items.pop() }
+    fn size() -> int { return this.items.len() }
+}
+struct Pair<A, B> { a: A, b: B }
+fn max_of<T>(xs: [T]) -> T {
+    var best = xs[0]
+    for x in xs { if x > best { best = x } }
+    return best
+}
+fn map<T, U>(xs: [T], f: fn(T) -> U) -> [U] {
+    var out: [U] = []
+    for x in xs { out.push(f(x)) }
+    return out
+}
+fn fold<T, A>(xs: [T], init: A, f: fn(A, T) -> A) -> A {
+    var acc = init
+    for x in xs { acc = f(acc, x) }
+    return acc
+}
+fn zip<A, B>(xs: [A], ys: [B]) -> [Pair<A, B>] {
+    var out: [Pair<A, B>] = []
+    for i in 0..math.min(xs.len(), ys.len()) { out.push(Pair<A, B> { a: xs[i], b: ys[i] }) }
+    return out
+}
+fn generics() -> str {
+    var xs: [int] = []
+    for i in 0..60 { xs.push(i * 7 % 23) }
+    var s = Stack<float> { items: [] }
+    for x in xs { s.push(float(x) * 0.5) }
+    var popped = 0.0
+    for i in 0..10 { popped += s.pop() }
+    let names = map(xs, fn(x) => f"n{x}")
+    let total = fold(names, 0, fn(acc, n) => acc + n.len())
+    let pairs = zip(xs, names)
+    let last = pairs[pairs.len() - 1]
+    return f"{max_of(xs)} {max_of([1.5, -2.0])} {popped} {s.size()} {total} {last.a} {last.b}"
+}
+fn empty() -> int { return max_of<int>([]) }
+"#;
+    let out = same(src, "generics", &[], 3, &unlimited);
+    assert_eq!(
+        out[0].result, r#"ok: Str("22 1.5 56.0 50 154 22 n22")"#,
+        "{}",
+        out[0].result
+    );
+    let out = same(src, "empty", &[], 2, &unlimited);
+    assert!(out[0].result.contains("out of bounds"), "{}", out[0].result);
+}
+
+#[test]
+fn callback_functions_are_the_same_in_every_mode() {
+    // The array methods taking a function and a host's module functions
+    // written in Spark are compiled into the script: every tier runs
+    // them, and calls the callbacks, the same way.
+    let src = r#"
+struct Racer { name: str, time: int }
+fn callbacks() -> str {
+    var xs: [int] = []
+    for i in 0..40 { xs.push(i * 7 % 23) }
+    let evens = xs.filter(fn(x) => x % 2 == 0)
+    let names = evens.map(fn(x) => f"n{x}")
+    let total = xs.reduce(0, fn(acc, x) => acc + x)
+    let at = xs.find(fn(x) => x > 20)
+    var rs: [Racer] = []
+    for i in 0..30 { rs.push(Racer { name: f"r{i}", time: i * 7 % 5 }) }
+    rs.sort_by(fn(a, b) => a.time < b.time)
+    let order = rs.map(fn(r) => r.name)
+    world.log_each([1, 2], fn(x) => f"v{x}")
+    let two = world.twice(3, fn(x) => x * 2)
+    let three = world.twice(3, fn(x) => x + 1, fn(x) => x * 10)
+    return f"{evens.len()} {names[0]} {total} {at} {xs.any(fn(x) => x == 22)} {xs.all(fn(x) => x < 23)} {xs.count(fn(x) => x > 10)} {order[0]} {order[1]} {order[29]} {two} {three}"
+}
+fn failing() -> [int] { return [1, 0].map(fn(x) => 10 / x) }
+"#;
+    let out = same(src, "callbacks", &[], 3, &unlimited);
+    assert_eq!(
+        out[0].result, r#"ok: Str("20 n0 446 3 true true 21 r0 r5 r27 12 50")"#,
+        "{}",
+        out[0].result
+    );
+    assert_eq!(out[0].log, ["v1", "v2"]);
+    let out = same(src, "failing", &[], 2, &unlimited);
+    assert!(
+        out[0].result.contains("division by zero"),
+        "{}",
+        out[0].result
+    );
+}
+
+#[test]
+fn function_values_are_the_same_in_every_mode() {
+    let src = r#"
+struct Rule { name: str, score: fn(int) -> float }
+var calls = 0
+var unset: fn(int) -> int
+fn square(x: int) -> int { calls += 1
+ return x * x }
+fn make_scale(k: float) -> fn(int) -> float { return fn(x) => float(x) * k }
+fn fold(xs: [int], init: int, f: fn(int, int) -> int) -> int {
+    var acc = init
+    for x in xs { acc = f(acc, x) }
+    return acc
+}
+fn values() -> str {
+    var xs: [int] = []
+    for i in 0..50 { xs.push(i * 7 % 13) }
+    let base = 3
+    let sum = fold(xs, 0, fn(a, b) => a + b + base)
+    let maxed = fold(xs, -1, fn(a: int, b: int) -> int { if b > a { return b }
+ return a })
+    var rules: [Rule] = []
+    for i in 0..4 { rules.push(Rule { name: f"r{i}", score: make_scale(float(i) + 0.5) }) }
+    var total = 0.0
+    for r in rules { for x in xs { total += r.score(x) } }
+    var f: fn(int) -> int = square
+    for i in 0..10 { let g = f
+ f = fn(x: int) => g(x) + i }
+    let v = vec3(1, 2, 3)
+    let shift = fn(p: vec3) => p + v
+    return f"{sum} {maxed} {total:.2} {f(3)} {calls} {shift(v)}"
+}
+fn bad() -> int { return unset(1) + 1 }
+fn deep() -> int {
+    var f = fn(x: int) => x
+    for i in 0..60 { let g = f
+ f = fn(x: int) => g(x) + 1 }
+    return f(0)
+}
+"#;
+    let out = same(src, "values", &[], 3, &unlimited);
+    assert!(out[0].result.starts_with("ok: Str("), "{}", out[0].result);
+    let out = same(src, "bad", &[], 2, &unlimited);
+    assert!(
+        out[0].result.contains("holds no function"),
+        "{}",
+        out[0].result
+    );
+    let out = same(src, "deep", &[], 2, &unlimited);
+    assert!(
+        out[0].result.contains("nest too deeply"),
+        "{}",
+        out[0].result
+    );
+}
+
+#[test]
 fn faults_are_the_same_in_every_mode() {
     let src = program();
     let cases: [(&str, Vec<Value>, &str); 7] = [
@@ -5252,5 +5470,75 @@ fn inline_vector_builtins_match_the_interpreter() {
             2,
             &unlimited,
         );
+    }
+}
+
+/// Coroutine bodies stay interpreted on every tier; what they call, and
+/// the functions that start, query and stop them, run as machine code.
+/// Logs, globals, outcomes and instruction counts of every resumption
+/// must agree.
+#[test]
+fn coroutines_run_the_same_on_every_tier() {
+    let src = r#"
+var total = 0
+var handles: [coroutine] = []
+fn work(n: int) -> int {
+    var s = 0
+    for i in 0..n { s += i * 3 % 7 }
+    return s
+}
+fn body(id: int) {
+    for k in 0..4 {
+        total += work(50 + id)
+        world.log(f"{id}:{k}:{total}")
+        if k == 1 { wait(0.03) } else { wait_frames(1) }
+    }
+}
+fn launch() -> int {
+    for i in 0..3 { handles.push(start(body, i)) }
+    var alive = 0
+    for h in handles { if h.running() { alive += 1 } }
+    return alive
+}
+fn stop_one() { handles[1].stop() }
+fn alive() -> int {
+    var n = 0
+    for h in handles { if h.running() { n += 1 } }
+    return n
+}
+"#;
+    let mut reference: Option<Vec<String>> = None;
+    for mode in MODES {
+        let module = compile_ok(src);
+        let mut vm = Vm::new();
+        vm.config_mut().jit = mode;
+        let mut world = World::new();
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        let mut trace = Vec::new();
+        let started = inst.call(&mut vm, "launch", &[], &mut world).unwrap();
+        trace.push(format!(
+            "launch {started:?} {}",
+            vm.last_instruction_count()
+        ));
+        for frame in 0..8 {
+            if frame == 2 {
+                inst.call(&mut vm, "stop_one", &[], &mut world).unwrap();
+            }
+            vm.begin_frame();
+            inst.advance_coroutines(&vm, 0.016, 0.016);
+            while let Some(r) = inst.resume_next_coroutine(&mut vm, &mut world) {
+                trace.push(format!("{frame}: {r:?} {}", vm.last_instruction_count()));
+            }
+            let alive = inst.call(&mut vm, "alive", &[], &mut world).unwrap();
+            trace.push(format!("{frame}: alive {alive:?}"));
+        }
+        trace.extend(world.log.iter().cloned());
+        trace.push(format!("{:?}", inst.get_global("total")));
+        assert!(!inst.has_coroutines());
+        match &reference {
+            None => reference = Some(trace),
+            Some(r) => assert_eq!(r, &trace, "{mode:?} disagrees with the interpreter"),
+        }
     }
 }

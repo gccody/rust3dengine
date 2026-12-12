@@ -1224,6 +1224,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ember-net"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "renet",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ember-physics"
 version = "0.1.0"
 dependencies = [
@@ -1275,6 +1284,7 @@ dependencies = [
  "ember-audio",
  "ember-core",
  "ember-navigation",
+ "ember-net",
  "ember-physics",
  "ember-renderer",
  "env_logger",
@@ -1294,6 +1304,7 @@ dependencies = [
  "serde",
  "serde_json",
  "spark-lang",
+ "steamworks",
  "tempfile",
  "thiserror 2.0.21",
  "unicode-bidi",
@@ -3206,6 +3217,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "octets"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d59d30d3ad7f7e1c9a66e51c9cb71ae1c794b28ffe7053fd785defb0d180069"
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3806,6 +3823,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
+name = "renet"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ff4fbced648dbc74405b8aa88a95e8392c83ce7585ce74a8b3e140a0cf6f27a"
+dependencies = [
+ "bytes",
+ "log",
+ "octets",
+]
+
+[[package]]
 name = "rfd"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4268,6 +4296,24 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "steamworks"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ff29921f6a7e8c85b0c971ec3c42002b9f535e3b8f4358cb22911d43709739a"
+dependencies = [
+ "bitflags 2.13.2",
+ "paste",
+ "steamworks-sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "steamworks-sys"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae139f051204a4af015d4f0ed3a1f7a51020d03a44c7cf249168c543d88131e9"
 
 [[package]]
 name = "strict-num"

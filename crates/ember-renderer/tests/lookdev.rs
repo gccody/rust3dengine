@@ -49,6 +49,7 @@ fn down_spot(cast_shadows: bool) -> SpotLightDesc {
         inner_angle: 15f32.to_radians(),
         outer_angle: 25f32.to_radians(),
         cast_shadows,
+        ..Default::default()
     }
 }
 
@@ -85,6 +86,118 @@ fn spot_light_cone_falls_off_between_inner_and_outer_angle() {
     assert!(inner > mid && mid > outside, "{inner} > {mid} > {outside}");
     assert!(mid > 10.0 && mid < inner - 10.0, "smooth falloff: {mid}");
     assert!(outside < 2.0, "no light outside the cone: {outside}");
+}
+
+/// IES profiles shape point lights, cookies project through spot lights and tile under
+/// the sun, and an index past the renderer's light textures is ignored.
+#[test]
+fn light_textures_shape_point_spot_and_sun_light() {
+    use ember_renderer::image_data::Rgba8Image;
+    use ember_renderer::{IesProfile, LightTexture, LightTextureId, SunCookie};
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    // Full intensity to 30° from the nadir, half at 45°, dark from 60°.
+    let downlight = IesProfile::parse(
+        b"TILT=NONE\n1 1000 1 5 1 1 2 0 0 0\n1 1 50\n0 30 45 60 90\n0\n400 400 200 0 0\n",
+    )
+    .unwrap();
+    // Left half white, right half black.
+    let halves = Rgba8Image {
+        width: 2,
+        height: 1,
+        pixels: vec![255, 255, 255, 255, 0, 0, 0, 255],
+    };
+    renderer
+        .set_light_textures(
+            &ctx,
+            &[
+                LightTexture::Profile(downlight),
+                LightTexture::Cookie(halves),
+            ],
+        )
+        .unwrap();
+    assert_eq!(renderer.light_texture_count(), 2);
+    let floor = ground(&mut renderer, &ctx, 30.0);
+    let settings = dark_settings();
+    let draws = [draw(floor, gray(1.0, 1.0), Mat4::IDENTITY, false)];
+    let camera = top_down_camera();
+    let (w, h) = (200, 200);
+    let shot = |renderer: &mut ember_renderer::Renderer,
+                points: &[PointLightDesc],
+                spots: &[SpotLightDesc],
+                sun: Option<DirectionalLightDesc>| {
+        let frame = FrameDesc {
+            draws: &draws,
+            point_lights: points,
+            spot_lights: spots,
+            sun,
+            ..FrameDesc::new(camera, &settings)
+        };
+        render(renderer, &ctx, &frame, w, h)
+    };
+    let luma = |img: &Image, p: Vec3| {
+        let (x, y) = project(&camera, w, h, p);
+        img.mean_luma(x, y, 1)
+    };
+    // A point light 2 m up: the same below it, dark beyond 60° with the profile.
+    let point = |profile| PointLightDesc {
+        position: Vec3::new(0.0, 2.0, 0.0),
+        intensity: 8.0,
+        range: 30.0,
+        profile,
+        ..Default::default()
+    };
+    let bare = shot(&mut renderer, &[point(None)], &[], None);
+    let shaped = shot(&mut renderer, &[point(Some(LightTextureId(0)))], &[], None);
+    let below = Vec3::ZERO;
+    let wide = Vec3::new(2.0 * 70f32.to_radians().tan(), 0.0, 0.0);
+    assert!((luma(&bare, below) - luma(&shaped, below)).abs() < 3.0);
+    assert!(luma(&bare, wide) > 10.0, "{}", luma(&bare, wide));
+    assert!(luma(&shaped, wide) < 2.0, "{}", luma(&shaped, wide));
+    // A missing texture leaves the light unshaped.
+    let missing = shot(&mut renderer, &[point(Some(LightTextureId(7)))], &[], None);
+    assert!((luma(&missing, wide) - luma(&bare, wide)).abs() < 2.0);
+    // A spot cookie: the image's left half lights the floor on the light's -X side
+    // (rotation identity, looking down: right is +X, so the left half falls on -X).
+    let spot = SpotLightDesc {
+        cookie: Some(LightTextureId(1)),
+        ..down_spot(false)
+    };
+    let img = shot(&mut renderer, &[], &[spot], None);
+    img.save("spot_cookie");
+    let (left, right) = (
+        luma(&img, Vec3::new(-1.2, 0.0, 0.0)),
+        luma(&img, Vec3::new(1.2, 0.0, 0.0)),
+    );
+    assert!(left > 40.0 && right < 3.0, "left {left}, right {right}");
+    // The sun's cookie repeats every 2 m along +X: lit on [0, 0.5], dark on [1.5, 2]
+    // (the two pixels blend in between).
+    let sun = DirectionalLightDesc {
+        direction: Vec3::NEG_Y,
+        intensity: 2.0,
+        cast_shadows: false,
+        cookie: Some(SunCookie {
+            texture: LightTextureId(1),
+            size: 2.0,
+            origin: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+        }),
+        ..Default::default()
+    };
+    let img = shot(&mut renderer, &[], &[], Some(sun));
+    img.save("sun_cookie");
+    for x in [0.5, 2.5, -1.5] {
+        let (lit, dark) = (
+            luma(&img, Vec3::new(x - 0.25, 0.0, 0.3)),
+            luma(&img, Vec3::new(x + 1.25, 0.0, 0.3)),
+        );
+        assert!(lit > 40.0 && dark < 3.0, "at {x}: lit {lit}, dark {dark}");
+    }
+    // Clearing the textures drops every cookie.
+    renderer.set_light_textures(&ctx, &[]).unwrap();
+    let img = shot(&mut renderer, &[], &[spot], None);
+    assert!(luma(&img, Vec3::new(1.2, 0.0, 0.0)) > 40.0);
 }
 
 /// Floor lit by a shadow-casting local light with a cube hovering between them. Returns the
@@ -947,6 +1060,136 @@ fn eye_adaptation_meters_and_adapts_over_time() {
 }
 
 #[test]
+fn eye_adaptation_limits_bound_the_camera_whatever_the_fixed_exposure() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mut settings = dark_settings();
+    settings.tonemapper = Tonemapper::Aces;
+    // A dim scene, four stops brighter by the fixed exposure (a night's compensation).
+    settings.exposure = 16.0;
+    let manual = exposure_scene(&mut renderer, &ctx, 0.01, &settings, 0.0);
+    // Limits at the fixed exposure's own camera exposure (EV −4 from the reference):
+    // the meter cannot brighten it, however dark it is.
+    settings.auto_exposure.enabled = true;
+    settings.auto_exposure.min_ev = -4.0;
+    settings.auto_exposure.max_ev = -4.0;
+    let held = exposure_scene(&mut renderer, &ctx, 0.01, &settings, 0.0);
+    assert!(
+        (held - manual).abs() < 3.0,
+        "held at the night's exposure: {held} vs {manual}"
+    );
+    // Two stops of room: at most four times brighter, not daylight.
+    settings.auto_exposure.min_ev = -6.0;
+    let room = exposure_scene(&mut renderer, &ctx, 0.01, &settings, 0.0);
+    assert!(
+        room > held + 10.0,
+        "brightens within the limit: {room} vs {held}"
+    );
+    settings.auto_exposure.min_ev = -12.0;
+    let unbounded = exposure_scene(&mut renderer, &ctx, 0.01, &settings, 0.0);
+    assert!(unbounded > room + 10.0, "{unbounded} vs {room}");
+}
+
+#[test]
+fn the_exposure_meter_reads_back_with_a_fixed_exposure() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mut settings = dark_settings();
+    settings.tonemapper = Tonemapper::Aces;
+    assert!(renderer.exposure_meter().is_none(), "off by default");
+    renderer.set_exposure_metering(true);
+    // Middle grey (0.18) fills the view: an average of 0 EV.
+    exposure_scene(&mut renderer, &ctx, 0.18, &settings, 0.0);
+    let grey = renderer
+        .read_exposure_meter(&ctx)
+        .expect("a reading")
+        .clone();
+    assert!(!grey.auto_exposure);
+    assert!(grey.average_ev.abs() < 0.3, "{grey:?}");
+    assert!(grey.exposure_stops.abs() < 1e-3);
+    let total: f32 = grey.histogram.iter().sum();
+    assert!((total - 1.0).abs() < 0.01, "shares sum to one: {total}");
+    let peak = grey
+        .histogram
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| ember_renderer::ExposureMeter::bin_ev(i))
+        .unwrap();
+    assert!(peak.abs() < 0.5, "the histogram peaks at 0 EV: {peak}");
+    // Sixteen times brighter: four stops more.
+    exposure_scene(&mut renderer, &ctx, 0.18 * 16.0, &settings, 0.0);
+    let bright = renderer
+        .read_exposure_meter(&ctx)
+        .expect("a reading")
+        .clone();
+    assert!((bright.average_ev - 4.0).abs() < 0.3, "{bright:?}");
+    // The fixed exposure is reported, not metered.
+    settings.exposure = 4.0;
+    exposure_scene(&mut renderer, &ctx, 0.18, &settings, 0.0);
+    let exposed = renderer
+        .read_exposure_meter(&ctx)
+        .expect("a reading")
+        .clone();
+    assert!((exposed.exposure_stops - 2.0).abs() < 1e-3 && exposed.average_ev.abs() < 0.3);
+    assert!((exposed.applied_stops() - 2.0).abs() < 1e-3);
+}
+
+#[test]
+fn false_colour_bands_the_exposure_in_stops() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let settings = dark_settings();
+    let colour = |renderer: &mut ember_renderer::Renderer, radiance: f32| {
+        let wall = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::splat(50.0), 0));
+        let material = MaterialParams {
+            emissive: Vec3::splat(radiance),
+            ..MaterialParams::color(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0)
+        };
+        let draws = [draw(
+            wall,
+            material,
+            Mat4::from_rotation_translation(
+                Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+                Vec3::new(0.0, 0.0, -5.0),
+            ),
+            false,
+        )];
+        let camera = CameraDesc::look_at(Vec3::ZERO, Vec3::NEG_Z, 0.8, 0.1, 100.0);
+        let frame = FrameDesc {
+            draws: &draws,
+            debug_view: DebugView::FalseColor,
+            ..FrameDesc::new(camera, &settings)
+        };
+        let img = render(renderer, &ctx, &frame, 32, 32);
+        renderer.destroy_mesh(wall);
+        img.pixel(16, 16)
+    };
+    // Middle grey is green, ten times brighter (3.3 stops) yellow, far brighter red, far
+    // darker blue or purple.
+    let grey = colour(&mut renderer, 0.18);
+    assert!(
+        grey[1] > grey[0] + 60 && grey[1] > grey[2] + 60,
+        "green: {grey:?}"
+    );
+    let yellow = colour(&mut renderer, 1.8);
+    assert!(
+        yellow[0] > 180 && yellow[1] > 180 && yellow[2] < 80,
+        "yellow: {yellow:?}"
+    );
+    let clip = colour(&mut renderer, 100.0);
+    assert!(
+        clip[0] > 200 && clip[1] < 40 && clip[2] < 40,
+        "red: {clip:?}"
+    );
+    let dark = colour(&mut renderer, 0.18 / 32.0);
+    assert!(dark[2] > dark[1] && dark[2] > 100, "blue: {dark:?}");
+}
+
+#[test]
 fn environment_rotation_intensity_and_tint() {
     let Some((ctx, mut renderer)) = setup() else {
         return;
@@ -1058,6 +1301,24 @@ fn debug_views_produce_expected_channels() {
     );
     let lit = debug_view_pixel(DebugView::Lit).expect("gpu");
     assert!(lit[0] > lit[2], "lit keeps the albedo {lit:?}");
+    // Indirect lighting: the sky's light alone on the grey material, so darker than all
+    // the lights together and not tinted by the red albedo.
+    let luma = |p: [u8; 4]| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]);
+    let indirect = debug_view_pixel(DebugView::IndirectLighting).expect("gpu");
+    assert!(
+        luma(indirect) > 0 && luma(indirect) < luma(lighting),
+        "indirect {indirect:?} vs all lighting {lighting:?}"
+    );
+    assert!(
+        indirect[0] <= indirect[2] + 3,
+        "indirect ignores the red albedo: {indirect:?}"
+    );
+    // Reflections: only the reflected sky, dimmer than the lit image.
+    let reflections = debug_view_pixel(DebugView::Reflections).expect("gpu");
+    assert!(
+        luma(reflections) > 0 && luma(reflections) < luma(lit),
+        "reflections {reflections:?} vs lit {lit:?}"
+    );
 }
 
 #[test]

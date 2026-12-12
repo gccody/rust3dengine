@@ -21,6 +21,94 @@ pub fn row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     row_with_tip(ui, label, None, add)
 }
 
+/// The prefab overrides of the component card being drawn: rows whose
+/// label names an overridden field are marked in the prefab colour and
+/// their label's context menu applies or reverts that field alone (Unity's
+/// per-property prefab menu). Set by the inspector around each card.
+#[derive(Clone, Debug, Default)]
+pub struct OverrideRows {
+    /// (row label in lower case, override path).
+    pub fields: Vec<(String, String)>,
+    /// What a row's menu chose: (override path, apply rather than revert).
+    pub picked: Option<(String, bool)>,
+}
+
+fn next_row_tip_id() -> egui::Id {
+    egui::Id::unique("ember_next_row_tip")
+}
+
+fn card_id() -> egui::Id {
+    egui::Id::unique("ember_card_component")
+}
+
+/// The tooltip the next property row's label shows when its caller gives
+/// none (the generic inspector sets each field's, see
+/// [`super::field_docs`]); `None` clears it.
+pub fn set_next_row_tip(ctx: &egui::Context, tip: Option<&'static str>) {
+    ctx.data_mut(|d| match tip {
+        Some(t) => {
+            d.insert_temp(next_row_tip_id(), t);
+        }
+        None => d.remove::<&'static str>(next_row_tip_id()),
+    });
+}
+
+/// The component whose card is being drawn (its JSON name), or `None`:
+/// rows of hand-made component inspectors find their tooltip from it and
+/// their label ("Cell size" → `cell_size`, see [`super::field_docs`]).
+pub fn set_card_component(ctx: &egui::Context, component: Option<&'static str>) {
+    ctx.data_mut(|d| match component {
+        Some(c) => {
+            d.insert_temp(card_id(), c);
+        }
+        None => d.remove::<&'static str>(card_id()),
+    });
+}
+
+/// The tooltip for a row labelled `label` that was given none: the one
+/// set for it by [`set_next_row_tip`] (taken), else the documented field
+/// of the current card's component the label names.
+fn implicit_row_tip(ctx: &egui::Context, label: &str) -> Option<&'static str> {
+    if let Some(t) = ctx.data_mut(|d| d.remove_temp::<&'static str>(next_row_tip_id())) {
+        return Some(t);
+    }
+    let card = ctx.data(|d| d.get_temp::<&'static str>(card_id()))?;
+    super::field_docs::label_doc(card, label)
+}
+
+fn override_rows_id() -> egui::Id {
+    egui::Id::unique("ember_override_rows")
+}
+
+/// Installs (or with `None` clears) the override rows of the card drawn next.
+pub fn set_override_rows(ctx: &egui::Context, rows: Option<OverrideRows>) {
+    ctx.data_mut(|d| match rows {
+        Some(r) => {
+            d.insert_temp(override_rows_id(), r);
+        }
+        None => d.remove::<OverrideRows>(override_rows_id()),
+    });
+}
+
+/// Takes the apply/revert a row's menu chose, if any.
+pub fn take_override_pick(ctx: &egui::Context) -> Option<(String, bool)> {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<OverrideRows>(override_rows_id())
+            .picked
+            .take()
+    })
+}
+
+/// The override path of the row labelled `label`, if it is overridden.
+fn overridden_path(ctx: &egui::Context, label: &str) -> Option<String> {
+    let rows = ctx.data(|d| d.get_temp::<OverrideRows>(override_rows_id()))?;
+    let key = label.trim_end_matches("  ≠").trim().to_lowercase();
+    rows.fields
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, path)| path.clone())
+}
+
 /// [`row`] with a hover explanation on the label.
 pub fn row_with_tip<R>(
     ui: &mut Ui,
@@ -29,48 +117,121 @@ pub fn row_with_tip<R>(
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let lw = label_width(ui.available_width());
+    super::settings_search::record(ui.ctx(), label, tip);
+    let flash = super::settings_search::reserve(ui, label);
+    let tip = tip.or_else(|| implicit_row_tip(ui.ctx(), label));
+    let overridden = overridden_path(ui.ctx(), label);
+    let mixed_mask = super::mixed::row_mask(ui.ctx(), label);
     // Widgets in the row get ids from the row's label, not from their
     // position, so rows appearing above never hand focus or typed text to
     // another field (see `stable_ids`).
     let scope = super::stable_ids::row_scope(ui, label);
     let r = ui.horizontal(|ui| {
         ui.set_min_height(ROW_HEIGHT);
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(lw, ROW_HEIGHT), Sense::hover());
+        let sense = if overridden.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(lw, ROW_HEIGHT), sense);
+        let label_color = if overridden.is_some() {
+            // An overridden prefab field: a bar at the edge, like Unity.
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.min.x - 5.0, rect.min.y + 3.0),
+                    egui::vec2(2.0, rect.height() - 6.0),
+                ),
+                CornerRadius::ZERO,
+                PALETTE.prefab,
+            );
+            PALETTE.prefab
+        } else if mixed_mask != 0 {
+            super::reflect::MIXED
+        } else {
+            PALETTE.text_dim
+        };
+        if let Some(path) = &overridden {
+            resp.context_menu(|m| {
+                let mut pick = None;
+                if m.button(format!("{}  Apply to prefab", super::icons::ARROW_FAT_UP))
+                    .on_hover_text("Write this value into the prefab (updates all instances)")
+                    .clicked()
+                {
+                    pick = Some((path.clone(), true));
+                }
+                if m.button(format!(
+                    "{}  Revert to prefab",
+                    super::icons::ARROW_COUNTER_CLOCKWISE
+                ))
+                .on_hover_text("Back to the prefab's value")
+                .clicked()
+                {
+                    pick = Some((path.clone(), false));
+                }
+                if let Some(p) = pick {
+                    m.ctx().data_mut(|d| {
+                        d.get_temp_mut_or_default::<OverrideRows>(override_rows_id())
+                            .picked = Some(p);
+                    });
+                    m.close();
+                }
+            });
+        }
+        // The Simple view's plainer name, drawn only: ids, overrides and
+        // mixed marks above still key on the real label.
+        let shown = super::simple_mode::display_label(ui.ctx(), label);
         let galley = ui.painter().layout(
-            label.to_string(),
+            shown.to_string(),
             egui::FontId::proportional(theme::BODY_SIZE - 0.5),
-            PALETTE.text_dim,
+            label_color,
             lw - 6.0,
         );
         let truncated = galley.rows.len() > 1;
         let text_pos = egui::pos2(rect.min.x, rect.center().y - galley.rows[0].height() / 2.0);
         if truncated {
             let one = ui.painter().layout_no_wrap(
-                ellipsize(label, lw - 6.0, ui),
+                ellipsize(&shown, lw - 6.0, ui),
                 egui::FontId::proportional(theme::BODY_SIZE - 0.5),
-                PALETTE.text_dim,
+                label_color,
             );
-            ui.painter().galley(text_pos, one, PALETTE.text_dim);
+            ui.painter().galley(text_pos, one, label_color);
         } else {
-            ui.painter().galley(text_pos, galley, PALETTE.text_dim);
+            ui.painter().galley(text_pos, galley, label_color);
         }
+        let resp = if overridden.is_some() {
+            resp.on_hover_text("Overridden in this prefab instance: right-click to apply or revert")
+        } else {
+            resp
+        };
+        let resp = if mixed_mask != 0 {
+            resp.on_hover_text(super::mixed::TIP)
+        } else {
+            resp
+        };
         match (tip, truncated) {
             (Some(t), _) => {
-                resp.on_hover_text(format!("{label}\n\n{t}"));
+                resp.on_hover_text(format!("{shown}\n\n{t}"));
             }
             (None, true) => {
-                resp.on_hover_text(label);
+                resp.on_hover_text(shown.as_ref());
             }
             _ => {}
         }
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .scope_id(scope)
-                .layout(Layout::left_to_right(Align::Center)),
-            add,
-        )
-        .inner
+        let guard = super::mixed::begin_row(ui.ctx(), label, mixed_mask);
+        let inner = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .scope_id(scope)
+                    .layout(Layout::left_to_right(Align::Center)),
+                add,
+            )
+            .inner;
+        super::mixed::end_row(ui.ctx(), guard);
+        inner
     });
+    if let Some(slot) = flash {
+        super::settings_search::paint(ui, slot, r.response.rect);
+    }
     r.inner
 }
 
@@ -107,6 +268,31 @@ pub fn clipped_galley(
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('…');
     painter.layout_job(job)
+}
+
+/// `text` cut to at most `max` characters by replacing its middle with
+/// "…", keeping more of the end: a long folder path keeps its root and the
+/// folders that tell it apart (show the whole path on hover).
+pub fn elide_middle(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    if n <= max || max < 5 {
+        return text.to_string();
+    }
+    let keep = max - 1;
+    let head = keep / 3;
+    let tail = keep - head;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(n - tail).collect();
+    format!("{start}…{end}")
+}
+
+/// How many characters of a path the dialogs show before eliding its
+/// middle.
+pub const PATH_CHARS: usize = 56;
+
+/// A path as dialogs show it: [`elide_middle`] at [`PATH_CHARS`].
+pub fn short_path(path: &std::path::Path) -> String {
+    elide_middle(&path.display().to_string(), PATH_CHARS)
 }
 
 fn ellipsize(text: &str, width: f32, ui: &Ui) -> String {
@@ -159,6 +345,24 @@ pub fn fit_decimals(ui: &Ui, v: f32, wanted: usize, width: f32) -> usize {
     d
 }
 
+/// `x` with `decimals` decimals, never "-0.00": a value that rounds to
+/// zero shows without a sign (a wall rotated back by float noise is at 0,
+/// not at minus 0; Unity and Godot show 0 too).
+pub fn fixed(x: f64, decimals: usize) -> String {
+    let text = format!("{x:.decimals$}");
+    match text.strip_prefix('-') {
+        Some(rest) if rest.chars().all(|c| c == '0' || c == '.') => rest.to_string(),
+        _ => text,
+    }
+}
+
+/// The `f64` written as the shortest decimal that reads back as `x`: an
+/// edit made with an `f32` widget stores `0.6`, not `0.6000000238418579`,
+/// in an `f64` value (script fields), so scene files stay readable.
+pub fn short_f64(x: f32) -> f64 {
+    format!("{x}").parse().unwrap_or(f64::from(x))
+}
+
 /// A float drag value with consistent formatting. The range limits what the user enters;
 /// a stored value outside it is shown as it is and never rewritten just by being displayed
 /// (egui would clamp it and report a change, saving an edit nobody made).
@@ -169,15 +373,95 @@ pub fn drag_f32(
     range: std::ops::RangeInclusive<f32>,
 ) -> Response {
     let d = decimals(speed);
-    ui.add(
+    let mixed = super::mixed::next_field(ui);
+    add_number(
+        ui,
         DragValue::new(v)
             .speed(speed)
             .range(range)
             .clamp_existing_to_range(false)
             .fixed_decimals(d)
+            .custom_formatter(move |x, _| fixed(x, d))
             .update_while_editing(false)
             .custom_parser(parse_finite),
+        (mixed != 0).then_some(mixed),
     )
+}
+
+/// Adds a number field in a property row, showing a mixed value as "—" (see
+/// [`add_number`]; the row's fields are counted as vector axes).
+pub fn number(ui: &mut Ui, dv: DragValue<'_>) -> Response {
+    let m = super::mixed::next_field(ui);
+    add_number(ui, dv, (m != 0).then_some(m))
+}
+
+/// Adds a number field. When `mixed` names the axes of a field whose value differs
+/// between the selected objects it shows [`super::mixed::DASH`] instead of the
+/// primary's number, and a value typed or dragged into it is reported
+/// ([`super::mixed::touch`]): typing the primary's own value still sets it on all.
+pub fn add_number(ui: &mut Ui, dv: DragValue<'_>, mixed: Option<u8>) -> Response {
+    let Some(mask) = mixed else {
+        return ui.add(dv);
+    };
+    let typed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = typed.clone();
+    let mut r = ui.add(
+        dv.custom_formatter(|_, _| super::mixed::DASH.to_string())
+            .custom_parser(move |t| {
+                let v = parse_finite(t);
+                if v.is_some() {
+                    seen.set(true);
+                }
+                v
+            }),
+    );
+    if typed.get() {
+        super::mixed::touch(ui, mask, true);
+        r.mark_changed();
+    } else if r.changed() {
+        super::mixed::touch(ui, mask, false);
+    }
+    r
+}
+
+/// Adds a slider; a mixed value shows [`super::mixed::DASH`] in its number field
+/// (see [`add_number`]).
+pub fn add_slider(ui: &mut Ui, s: egui::Slider<'_>) -> Response {
+    if super::mixed::current(ui) != super::mixed::ALL {
+        return ui.add(s);
+    }
+    let typed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = typed.clone();
+    let mut r = ui.add(
+        s.custom_formatter(|_, _| super::mixed::DASH.to_string())
+            .custom_parser(move |t| {
+                let v = parse_finite(t);
+                if v.is_some() {
+                    seen.set(true);
+                }
+                v
+            }),
+    );
+    if typed.get() {
+        super::mixed::touch(ui, super::mixed::ALL, true);
+        r.mark_changed();
+    } else if r.changed() {
+        super::mixed::touch(ui, super::mixed::ALL, false);
+    }
+    r
+}
+
+/// A checkbox without text that shows a mixed value as indeterminate; clicking a
+/// mixed box turns it on for every selected object.
+pub fn checkbox(ui: &mut Ui, v: &mut bool) -> Response {
+    let mixed = super::mixed::current(ui) == super::mixed::ALL;
+    let mut r = ui.add(egui::Checkbox::without_text(v).indeterminate(mixed));
+    if mixed && r.changed() {
+        *v = true;
+        super::mixed::touch(ui, super::mixed::ALL, false);
+        r.mark_changed();
+    }
+    r
 }
 
 /// Parses a typed number like egui does (whitespace ignored, `−` read as `-`), refusing
@@ -218,21 +502,42 @@ pub fn slider_row(
 ) -> bool {
     row(ui, label, |ui| {
         ui.spacing_mut().slider_width = (ui.available_width() - 72.0).max(40.0);
-        ui.add(slider(v, range).max_decimals(3)).changed()
+        add_slider(ui, slider(v, range).max_decimals(3)).changed()
     })
 }
 
 /// A checkbox row (label on the left like every other property).
 pub fn bool_row(ui: &mut Ui, label: &str, v: &mut bool) -> bool {
-    row(ui, label, |ui| ui.checkbox(v, "").changed())
+    row(ui, label, |ui| checkbox(ui, v).changed())
 }
 
 /// A single-line text row.
 pub fn text_row(ui: &mut Ui, label: &str, v: &mut String) -> bool {
-    row(ui, label, |ui| {
-        ui.add(egui::TextEdit::singleline(v).desired_width(f32::INFINITY))
-            .changed()
-    })
+    row(ui, label, |ui| text_field(ui, v))
+}
+
+/// A single-line text field; a mixed value shows empty with a "—" hint and is only
+/// written when the user types in it.
+pub fn text_field(ui: &mut Ui, v: &mut String) -> bool {
+    if super::mixed::current(ui) != super::mixed::ALL {
+        return ui
+            .add(egui::TextEdit::singleline(v).desired_width(f32::INFINITY))
+            .changed();
+    }
+    let buf_id = ui.scope_id().with("ember_mixed_text");
+    let mut buf: String = ui.data(|d| d.get_temp(buf_id)).unwrap_or_default();
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut buf)
+            .hint_text(super::mixed::DASH)
+            .desired_width(f32::INFINITY),
+    );
+    ui.data_mut(|d| d.insert_temp(buf_id, buf.clone()));
+    if r.changed() {
+        *v = buf;
+        super::mixed::touch(ui, super::mixed::ALL, true);
+        return true;
+    }
+    false
 }
 
 /// One axis component of a vector editor: a coloured axis letter followed
@@ -240,12 +545,14 @@ pub fn text_row(ui: &mut Ui, label: &str, v: &mut String) -> bool {
 /// Unity.
 fn axis_field(
     ui: &mut Ui,
-    axis: &str,
+    (axis, index): (&str, u8),
     color: Color32,
     v: &mut f32,
     speed: f64,
     width: f32,
 ) -> bool {
+    let mask = super::mixed::current(ui);
+    let mixed = super::mixed::axis_mixed(mask, index);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(14.0, ROW_HEIGHT - 2.0), Sense::DRAG);
     ui.painter()
         .rect_filled(rect, CornerRadius::same(3), color.gamma_multiply(0.85));
@@ -262,12 +569,15 @@ fn axis_field(
         if dx != 0.0 {
             *v += dx * speed as f32;
             changed = true;
+            if mixed {
+                super::mixed::touch(ui, 1 << index, false);
+            }
         }
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     let _ = resp;
     ui.add_space(-4.0);
-    changed |= narrow_drag_value(ui, v, speed, width);
+    changed |= narrow_drag_value(ui, v, speed, width, mixed.then_some(1 << index));
     changed
 }
 
@@ -276,28 +586,74 @@ fn axis_field(
 /// but the value keeps its precision: while the field is typed in or
 /// dragged it uses the full decimals (egui writes the field's text back
 /// when it loses focus, and rounds drags to the decimals it uses).
-fn narrow_drag_value(ui: &mut Ui, v: &mut f32, speed: f64, width: f32) -> bool {
+///
+/// Clicking the field selects its whole text, so typing replaces the value (egui
+/// selects the text it showed on the click, which in a narrow field had fewer
+/// decimals than the text it then edits: typing `8` into `4.00` gave `80`).
+fn narrow_drag_value(ui: &mut Ui, v: &mut f32, speed: f64, width: f32, mixed: Option<u8>) -> bool {
     let full = decimals(speed);
     let layout = Layout::centered_and_justified(ui.layout().main_dir());
     ui.allocate_ui_with_layout(egui::vec2(width, ROW_HEIGHT - 2.0), layout, |u| {
         // The id the drag value will take, to see whether it is in use.
         let id = u.next_auto_id();
-        let in_use = u.memory(|m| m.has_focus(id)) || u.ctx().is_being_dragged(id);
+        let focused = u.memory(|m| m.has_focus(id));
+        let in_use = focused || u.ctx().is_being_dragged(id);
         let shown = if in_use {
             full
         } else {
             fit_decimals(u, *v, full, width)
         };
-        u.add(
+        let r = add_number(
+            u,
             DragValue::new(v)
                 .speed(speed)
                 .fixed_decimals(full)
-                .custom_formatter(move |x, _| format!("{x:.shown$}"))
+                .custom_formatter(move |x, _| fixed(x, shown))
+                .custom_parser(parse_finite)
                 .update_while_editing(false),
-        )
+            mixed,
+        );
+        let text = match mixed {
+            Some(_) => super::mixed::DASH.to_string(),
+            None => fixed(f64::from(*v), full),
+        };
+        select_all_after_click(u, id, focused, &r, text.chars().count());
+        r
     })
     .inner
     .changed()
+}
+
+/// After a click gave the number field `id` the keyboard focus, selects all of the
+/// text it edits on the next frame (whatever decimals the edited text shows).
+pub fn select_all_after_click(
+    ui: &Ui,
+    id: egui::Id,
+    was_focused: bool,
+    r: &Response,
+    text_len: usize,
+) {
+    let pending = id.with("ember_select_all");
+    let focused = ui.memory(|m| m.has_focus(id));
+    if focused && !was_focused {
+        ui.data_mut(|d| d.insert_temp(pending, true));
+    } else if focused
+        && ui
+            .data_mut(|d| d.remove_temp::<bool>(pending))
+            .unwrap_or(false)
+    {
+        if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), r.id) {
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(text_len),
+                )));
+            state.store(ui.ctx(), r.id);
+        }
+    } else if !focused {
+        ui.data_mut(|d| d.remove::<bool>(pending));
+    }
 }
 
 /// An XYZ vector editor (without a label).
@@ -317,10 +673,219 @@ pub fn vec3_fields(ui: &mut Ui, v: &mut Vec3, speed: f64) -> bool {
     // panel's right edge.
     let w = ((ui.available_width() - 3.0 * 10.0 - 5.0 * gap - 2.0) / 3.0).clamp(16.0, 120.0);
     let mut c = false;
-    c |= axis_field(ui, "X", PALETTE.axis_x, &mut v.x, speed, w);
-    c |= axis_field(ui, "Y", PALETTE.axis_y, &mut v.y, speed, w);
-    c |= axis_field(ui, "Z", PALETTE.axis_z, &mut v.z, speed, w);
+    c |= axis_field(ui, ("X", 0), PALETTE.axis_x, &mut v.x, speed, w);
+    c |= axis_field(ui, ("Y", 1), PALETTE.axis_y, &mut v.y, speed, w);
+    c |= axis_field(ui, ("Z", 2), PALETTE.axis_z, &mut v.z, speed, w);
     c
+}
+
+/// Plain number fields sharing the room left in a row equally (two to four
+/// values without axis badges: a vec2, a rect, a border), compact like
+/// [`vec3_fields`], so a row never runs past the panel's right edge.
+pub fn floats_fields(ui: &mut Ui, values: &mut [f32], speed: f64) -> bool {
+    if values.is_empty() {
+        return false;
+    }
+    ui.spacing_mut().button_padding.x = 3.0;
+    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.style_mut()
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(12.5));
+    let n = values.len() as f32;
+    let gap = ui.spacing().item_spacing.x;
+    let w = ((ui.available_width() - (n - 1.0) * gap - 2.0) / n).clamp(16.0, 120.0);
+    // A field is at least this wide; its text is cut to fit it.
+    ui.spacing_mut().interact_size.x = w;
+    let d = decimals(speed);
+    let mut changed = false;
+    for v in values.iter_mut() {
+        let before = *v;
+        let shown = fit_decimals(ui, *v, d, w);
+        let mixed = super::mixed::next_field(ui);
+        let r = add_number(
+            ui,
+            DragValue::new(v)
+                .speed(speed)
+                .clamp_existing_to_range(false)
+                .custom_formatter(move |x, _| fixed(x, shown))
+                .update_while_editing(false)
+                .custom_parser(parse_finite),
+            (mixed != 0).then_some(mixed),
+        );
+        if !v.is_finite() {
+            *v = before;
+        } else if r.changed() {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Scale fields with a link toggle in front: while linked (or while Ctrl
+/// is held during a drag or as a typed value is committed) changing one
+/// axis scales all three in proportion ([`uniform_scale`]), like the
+/// scale lock of Unity and Unreal: the axis you edit drives, the other two
+/// keep their ratio to it. While linked, a bracket under the three fields
+/// shows they move together, and each linked edit is recorded for
+/// [`take_linked_scale_edit`] so the caller can say which axis drove.
+/// Returns whether the scale changed.
+pub fn scale_fields(ui: &mut Ui, s: &mut Vec3, linked: &mut bool) -> bool {
+    let before = *s;
+    let icon = if *linked {
+        super::icons::LINK
+    } else {
+        super::icons::LINK_BREAK
+    };
+    let tip = if *linked {
+        "Scale linked (on): the axis you type in or drag drives, and the other two scale by the same factor, keeping the proportions. Click to unlink and edit one axis at a time."
+    } else {
+        "Scale unlinked: each axis changes on its own. Click to link them, so editing one axis scales all three by the same factor (or hold Ctrl while dragging or typing)."
+    };
+    // Clickable but not focusable: Tab goes from Rotation Z straight to
+    // Scale X, as the fields read.
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::CLICK);
+    let color = if r.hovered() {
+        PALETTE.text
+    } else if *linked {
+        PALETTE.accent
+    } else {
+        PALETTE.text_faint
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(13.0),
+        color,
+    );
+    let r = r
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip);
+    if r.clicked() {
+        *linked = !*linked;
+    }
+    let fields_left = ui.cursor().min.x;
+    let changed = vec3_fields(ui, s, 0.01);
+    if *linked {
+        // A bracket joining the three fields: they move together.
+        let row = ui.min_rect();
+        let y = row.max.y + 1.5;
+        let (l, rgt) = (fields_left + 2.0, row.max.x - 2.0);
+        let stroke = Stroke::new(1.0, PALETTE.accent.gamma_multiply(0.7));
+        ui.painter()
+            .line_segment([egui::pos2(l, y), egui::pos2(rgt, y)], stroke);
+        for x in [l, rgt] {
+            ui.painter()
+                .line_segment([egui::pos2(x, y - 3.0), egui::pos2(x, y)], stroke);
+        }
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.center().x, rect.max.y),
+                egui::pos2(rect.center().x, y),
+            ],
+            stroke,
+        );
+        ui.painter()
+            .line_segment([egui::pos2(rect.center().x, y), egui::pos2(l, y)], stroke);
+    }
+    let ctrl = ui.input(|i| i.modifiers.command);
+    if changed && (*linked || ctrl) {
+        // The axis edited, read before the others follow it.
+        let driver = driving_axis(before, *s);
+        *s = uniform_scale(before, *s);
+        if let Some(axis) = driver {
+            let ratio = if before[axis].abs() < 1e-6 {
+                None
+            } else {
+                Some(s[axis] / before[axis])
+            };
+            ui.data_mut(|d| {
+                d.insert_temp(linked_scale_id(), LinkedScaleEdit { axis, ratio });
+            });
+        }
+    }
+    if !s.is_finite() {
+        *s = before;
+        return false;
+    }
+    changed && *s != before
+}
+
+/// A linked scale edit ([`scale_fields`]): which axis drove it and by what
+/// factor the others followed (`None` when the driving axis was 0, so all
+/// three took its new value).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LinkedScaleEdit {
+    /// The axis typed in or dragged (0 = X, 1 = Y, 2 = Z).
+    pub axis: usize,
+    /// The factor every axis was multiplied by.
+    pub ratio: Option<f32>,
+}
+
+impl LinkedScaleEdit {
+    /// What the status bar says after the edit: which axis drove, which followed.
+    #[must_use]
+    pub fn message(&self) -> String {
+        let names = ["X", "Y", "Z"];
+        let driver = names[self.axis.min(2)];
+        let others: Vec<&str> = (0..3)
+            .filter(|&i| i != self.axis)
+            .map(|i| names[i])
+            .collect();
+        let how = match self.ratio {
+            Some(r) => format!("scaled ×{} with it", trim_ratio(r)),
+            None => "took the same value (it was 0)".to_string(),
+        };
+        format!(
+            "Scale linked: {driver} drove, {} and {} {how}. Click the link icon before Scale to edit one axis.",
+            others[0], others[1]
+        )
+    }
+}
+
+/// A factor for messages: up to three decimals, no trailing zeros.
+fn trim_ratio(r: f32) -> String {
+    let s = format!("{r:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn linked_scale_id() -> egui::Id {
+    egui::Id::unique("widgets_linked_scale_edit")
+}
+
+/// The linked scale edit [`scale_fields`] made this frame, if any (taken: a
+/// second call returns `None`).
+pub fn take_linked_scale_edit(ctx: &egui::Context) -> Option<LinkedScaleEdit> {
+    ctx.data_mut(|d| d.remove_temp::<LinkedScaleEdit>(linked_scale_id()))
+}
+
+/// The axis that changed most from `before` to `after`: the one a uniform
+/// scale edit follows. `None` when nothing changed.
+pub fn driving_axis(before: Vec3, after: Vec3) -> Option<usize> {
+    let delta = (after - before).abs();
+    let axis = if delta.x >= delta.y && delta.x >= delta.z {
+        0
+    } else if delta.y >= delta.z {
+        1
+    } else {
+        2
+    };
+    (delta[axis] > 0.0).then_some(axis)
+}
+
+/// The uniform version of a scale edit from `before` to `after`: the axis
+/// that changed most sets the ratio all three follow. An axis that was 0
+/// cannot give a ratio: then every axis takes its new value.
+pub fn uniform_scale(before: Vec3, after: Vec3) -> Vec3 {
+    let Some(axis) = driving_axis(before, after) else {
+        return after;
+    };
+    if before[axis].abs() < 1e-6 {
+        return Vec3::splat(after[axis]);
+    }
+    let ratio = after[axis] / before[axis];
+    let out = before * ratio;
+    if out.is_finite() { out } else { after }
 }
 
 /// A labelled XYZ vector row.
@@ -381,18 +946,29 @@ pub fn combo(
     options: &[&str],
 ) -> bool {
     let mut changed = false;
-    let current = options.get(*selected).copied().unwrap_or("—");
+    let mixed = super::mixed::current(ui) == super::mixed::ALL;
+    let current = if mixed {
+        super::mixed::DASH
+    } else {
+        options.get(*selected).copied().unwrap_or("—")
+    };
     egui::ComboBox::from_id_salt(id)
         .selected_text(current)
+        .truncate()
         .width((ui.available_width() - 30.0).clamp(60.0, 240.0))
         .show_ui(ui, |ui| {
             for (i, o) in options.iter().enumerate() {
-                if ui.selectable_label(*selected == i, *o).clicked() && *selected != i {
+                if ui.selectable_label(!mixed && *selected == i, *o).clicked()
+                    && (mixed || *selected != i)
+                {
                     *selected = i;
                     changed = true;
                 }
             }
         });
+    if mixed && changed {
+        super::mixed::touch(ui, super::mixed::ALL, false);
+    }
     changed
 }
 
@@ -406,10 +982,54 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> Response {
     .on_hover_text(tip)
 }
 
+/// How long the pointer rests on a list row before its tooltip shows
+/// (longer than a button's: a row's tooltip is extra information, and a
+/// list is crossed on the way to something else).
+pub const ROW_TOOLTIP_DELAY: f32 = 0.7;
+
+/// A list row's tooltip, the way desktop lists show them: beside the row
+/// (right of it, top-aligned, so it never covers the rows above or below)
+/// after the pointer has rested for [`ROW_TOOLTIP_DELAY`], and gone as soon
+/// as the pointer moves. `inside` is the part of the row the pointer must
+/// be on: icon buttons on the row show their own tooltips instead.
+pub fn row_tooltip(resp: &Response, inside: egui::Rect, text: &str) {
+    let ctx = &resp.ctx;
+    let (pos, still_for) =
+        ctx.input(|i| (i.pointer.hover_pos(), i.pointer.time_since_last_movement()));
+    let on_row = pos.is_some_and(|p| inside.contains(p));
+    let resting = still_for >= ROW_TOOLTIP_DELAY;
+    if on_row && !resting && resp.hovered() {
+        ctx.request_repaint_after_secs(ROW_TOOLTIP_DELAY - still_for);
+    }
+    let open = on_row && resting && egui::Tooltip::should_show_tooltip(resp, false);
+    let mut tip = egui::Tooltip::for_widget(resp);
+    tip.popup = tip
+        .popup
+        .open(open)
+        .align(egui::RectAlign::RIGHT_START)
+        .align_alternatives(&[egui::RectAlign::BOTTOM_START, egui::RectAlign::TOP_START]);
+    tip.show(|u| {
+        u.label(text);
+    });
+}
+
 /// A toggle button showing an icon, highlighted when on.
 pub fn icon_toggle(ui: &mut Ui, on: bool, icon: &str, tip: &str) -> Response {
     let text = RichText::new(icon)
         .size(15.0)
+        .color(if on { PALETTE.accent } else { PALETTE.text });
+    let b = egui::Button::new(text)
+        .selected(on)
+        .min_size(egui::vec2(26.0, 24.0))
+        .frame_when_inactive(on);
+    ui.add(b).on_hover_text(tip)
+}
+
+/// [`icon_toggle`] with a short word after the icon, for a toolbar toggle
+/// whose icon alone does not say what it shows (the scene view's "UI").
+pub fn icon_text_toggle(ui: &mut Ui, on: bool, icon: &str, text: &str, tip: &str) -> Response {
+    let text = RichText::new(format!("{icon} {text}"))
+        .size(13.0)
         .color(if on { PALETTE.accent } else { PALETTE.text });
     let b = egui::Button::new(text)
         .selected(on)
@@ -446,6 +1066,51 @@ pub fn panel_header<R>(
             .inner
     })
     .inner
+}
+
+/// Keyboard choice in a filtered picker list of `len` entries: Up/Down
+/// move the highlight (kept in egui memory under `id`, reset to the first
+/// entry when the query changes), Enter picks it. Returns the highlighted
+/// index (`None` for an empty list) and whether Enter was pressed; the
+/// caller draws the highlight and picks the entry on Enter, so a single
+/// match is picked by typing its name and pressing Enter.
+pub fn picker_keys(ui: &Ui, id: egui::Id, query: &str, len: usize) -> (Option<usize>, bool) {
+    let key_id = id.with("picker_query");
+    let sel_id = id.with("picker_sel");
+    let (last_query, mut sel) = ui.data(|d| {
+        (
+            d.get_temp::<String>(key_id).unwrap_or_default(),
+            d.get_temp::<usize>(sel_id).unwrap_or(0),
+        )
+    });
+    if last_query != query {
+        sel = 0;
+    }
+    let (down, up, enter) = ui.input_mut(|i| {
+        (
+            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+            i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+            // Enter belongs to the open picker: it must not also press the
+            // default button of the dialog the picker is in.
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+        )
+    });
+    if len == 0 {
+        sel = 0;
+    } else {
+        if down {
+            sel = (sel + 1).min(len - 1);
+        }
+        if up {
+            sel = sel.saturating_sub(1);
+        }
+        sel = sel.min(len - 1);
+    }
+    ui.data_mut(|d| {
+        d.insert_temp(key_id, query.to_string());
+        d.insert_temp(sel_id, sel);
+    });
+    ((len > 0).then_some(sel), enter)
 }
 
 /// A search box with a magnifier icon and a clear button. Returns true when
@@ -502,7 +1167,17 @@ pub struct CardResponse {
     pub changed: bool,
 }
 
-/// Draws a component card. `body` returns whether it changed anything.
+/// Draws a component card, open while `open` (a click on the title
+/// toggles it). `header` adds to the right end of the header row (laid out
+/// right to left, left of the options menu): status that must not move the
+/// body, such as a prefab instance's override badge. `body` returns
+/// whether it changed anything.
+///
+/// The card draws in its own id scope (`id`), so the widgets of different
+/// cards never share an id: two sections may both have a "Layers" header
+/// with the same salt (a material's and a collider's) without egui's
+/// "First use of widget ID" warning or one header opening the other.
+#[allow(clippy::too_many_arguments)]
 pub fn component_card(
     ui: &mut Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
@@ -510,6 +1185,28 @@ pub fn component_card(
     title: &str,
     removable: bool,
     can_paste: bool,
+    open: &mut bool,
+    header: impl FnOnce(&mut Ui),
+    body: impl FnOnce(&mut Ui) -> bool,
+) -> CardResponse {
+    ui.push_id(&id, |ui| {
+        card_in_scope(
+            ui, &id, icon, title, removable, can_paste, open, header, body,
+        )
+    })
+    .inner
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card_in_scope(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    icon: &str,
+    title: &str,
+    removable: bool,
+    can_paste: bool,
+    open: &mut bool,
+    header: impl FnOnce(&mut Ui),
     body: impl FnOnce(&mut Ui) -> bool,
 ) -> CardResponse {
     let mut out = CardResponse {
@@ -521,7 +1218,10 @@ pub fn component_card(
     };
     let id = ui.make_persistent_id(id);
     let mut state =
-        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, *open);
+    if state.is_open() != *open {
+        state.set_open(*open);
+    }
     let header_frame = egui::Frame::new()
         .fill(PALETTE.bg_raised)
         .corner_radius(CornerRadius::same(4))
@@ -529,8 +1229,7 @@ pub fn component_card(
     header_frame.show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.set_min_height(24.0);
-            let open = state.is_open();
-            let caret = if open {
+            let caret = if state.is_open() {
                 super::icons::CARET_DOWN
             } else {
                 super::icons::CARET_RIGHT
@@ -544,6 +1243,7 @@ pub fn component_card(
             );
             if title_resp.clicked() {
                 state.toggle(ui);
+                *open = state.is_open();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button(
@@ -589,6 +1289,7 @@ pub fn component_card(
                 )
                 .response
                 .on_hover_text("Component options");
+                header(ui);
             });
         });
     });
@@ -646,6 +1347,64 @@ pub fn empty_state(ui: &mut Ui, icon: &str, title: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_paths_lose_their_middle() {
+        assert_eq!(elide_middle("/short/path", 40), "/short/path");
+        let long = "/tmp/claude-1000/-home-someone-projects/845ad66e-5c17-4936/scratchpad/ux/Projects/sky_obby-build/windows";
+        let e = elide_middle(long, PATH_CHARS);
+        assert_eq!(e.chars().count(), PATH_CHARS);
+        assert!(
+            e.starts_with("/tmp/clau") && e.ends_with("sky_obby-build/windows"),
+            "{e}"
+        );
+        assert!(e.contains('…'));
+        // Multi-byte characters are cut on character boundaries.
+        assert_eq!(elide_middle("ééééééééééé", 6).chars().count(), 6);
+    }
+
+    #[test]
+    fn uniform_scale_follows_the_changed_axis() {
+        let b = Vec3::new(1.0, 2.0, 4.0);
+        assert_eq!(
+            uniform_scale(b, Vec3::new(2.0, 2.0, 4.0)),
+            Vec3::new(2.0, 4.0, 8.0)
+        );
+        assert_eq!(
+            uniform_scale(b, Vec3::new(1.0, 1.0, 4.0)),
+            Vec3::new(0.5, 1.0, 2.0)
+        );
+        assert_eq!(uniform_scale(b, b), b, "no change");
+        assert_eq!(driving_axis(b, b), None);
+        assert_eq!(driving_axis(b, Vec3::new(1.0, 1.0, 4.0)), Some(1));
+        let msg = LinkedScaleEdit {
+            axis: 1,
+            ratio: Some(2.5),
+        }
+        .message();
+        assert!(
+            msg.starts_with("Scale linked: Y drove, X and Z scaled ×2.5"),
+            "{msg}"
+        );
+        let zero = LinkedScaleEdit {
+            axis: 0,
+            ratio: None,
+        }
+        .message();
+        assert!(
+            zero.contains("X drove, Y and Z took the same value"),
+            "{zero}"
+        );
+        // From a zero axis every axis takes the new value.
+        let z = Vec3::new(0.0, 2.0, 2.0);
+        assert_eq!(uniform_scale(z, Vec3::new(0.5, 2.0, 2.0)), Vec3::splat(0.5));
+        // Negative (mirrored) scales keep their signs.
+        let m = Vec3::new(-1.0, 1.0, 1.0);
+        assert_eq!(
+            uniform_scale(m, Vec3::new(-2.0, 1.0, 1.0)),
+            Vec3::new(-2.0, 2.0, 2.0)
+        );
+    }
 
     #[test]
     fn typed_numbers_must_be_finite() {
@@ -753,7 +1512,7 @@ mod tests {
             let mut out = ctx.run_ui(input, |root| {
                 egui::CentralPanel::default().show(root, |u| {
                     field = u
-                        .horizontal(|u| narrow_drag_value(u, v, 0.01, 40.0))
+                        .horizontal(|u| narrow_drag_value(u, v, 0.01, 40.0, None))
                         .response
                         .rect;
                 });
@@ -803,6 +1562,17 @@ mod tests {
             (v - 98765.43).abs() < 1e-2,
             "the value kept its decimals: {v}"
         );
+    }
+
+    #[test]
+    fn numbers_that_round_to_zero_have_no_sign() {
+        assert_eq!(fixed(-0.0001, 2), "0.00");
+        assert_eq!(fixed(-0.0, 3), "0.000");
+        assert_eq!(fixed(-0.004, 2), "0.00");
+        assert_eq!(fixed(-0.005_1, 2), "-0.01");
+        assert_eq!(fixed(-3.0, 0), "-3");
+        assert_eq!(fixed(-0.4, 0), "0");
+        assert_eq!(fixed(1.25, 1), "1.2");
     }
 
     #[test]

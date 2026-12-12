@@ -228,6 +228,87 @@ impl EditorCore {
         Ok(reports)
     }
 
+    /// Sets the bake box of every surface (or only `agent_type`'s) to cover the scene's
+    /// static geometry ("Fit to Scene"): the half extents around the surface's entity that
+    /// contain every vertex the bake would read, plus room for an agent to stand on the
+    /// highest surface, rounded up to half metres. One undo step. Returns each surface
+    /// with its new bounds.
+    ///
+    /// # Errors
+    /// Play mode, no surface (of that type), or no static geometry to fit.
+    pub fn nav_fit_bounds(
+        &mut self,
+        agent_type: Option<u32>,
+    ) -> EditorResult<Vec<(EntityId, Vec3)>> {
+        if self.is_playing() {
+            return Err(invalid("stop play mode to change the navmesh bounds"));
+        }
+        let provider = AssetMeshProvider::new(self.assets.clone() as Arc<dyn AssetSource>);
+        let mut fitted = Vec::new();
+        for (id, surface) in self.nav_surfaces(agent_type)? {
+            let geo = collect_geometry(&self.world, &provider, &surface).geometry;
+            let to_local = self.world.compute_global_transform(id).0.inverse();
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for v in &geo.vertices {
+                let p = to_local.transform_point3(*v);
+                if p.is_finite() {
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+            }
+            if !lo.is_finite() || !hi.is_finite() {
+                return Err(invalid(format!(
+                    "no static geometry to fit the navmesh of agent type {} to: add colliders or meshes to the scene",
+                    surface.agent_type
+                )));
+            }
+            hi.y += surface.agent_height.max(0.0);
+            // The box is centred on the surface's entity. A surface on an entity of its
+            // own (no parent, children, mesh or collider: a pure volume, like Unity's
+            // NavMeshSurface centre) moves to the middle of the geometry, so the box is
+            // no larger than the level; otherwise the box grows around the entity.
+            let movable = self.world.parent(id).is_none()
+                && self.world.children(id).is_empty()
+                && !self.world.has::<ember_runtime::core::Collider>(id)
+                && !self.world.has::<ember_runtime::core::MeshRenderer>(id);
+            let (centre, lo, hi) = if movable {
+                let c = (lo + hi) / 2.0;
+                (Some(c), lo - c, hi - c)
+            } else {
+                (None, lo, hi)
+            };
+            let margin = Vec3::new(0.5, 0.25, 0.5);
+            let half = (lo.abs().max(hi.abs()) + margin).max(Vec3::splat(0.5));
+            let half = (half * 2.0).ceil() / 2.0;
+            let moved = centre.map(|c| {
+                let world = self
+                    .world
+                    .compute_global_transform(id)
+                    .0
+                    .transform_point3(c);
+                // Whole centimetres keep the scene file tidy.
+                (world * 100.0).round() / 100.0
+            });
+            fitted.push((id, half, moved));
+        }
+        let fits = fitted.clone();
+        self.edit("Fit NavMesh Bounds", move |w, _| {
+            for (id, half, moved) in &fits {
+                if let Some(mut s) = w.get_mut::<NavMeshSurface>(*id) {
+                    s.bounds = *half;
+                }
+                if let Some(p) = moved
+                    && let Some(mut t) = w.get_mut::<ember_runtime::core::Transform>(*id)
+                {
+                    t.translation = *p;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(fitted.into_iter().map(|(id, half, _)| (id, half)).collect())
+    }
+
     /// Bakes one surface into `path` and caches the result.
     fn bake_surface(
         &mut self,

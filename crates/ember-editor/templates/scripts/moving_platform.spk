@@ -2,9 +2,11 @@
 // `travel` metres away, pausing at each end. Characters standing on it ride
 // along. Give it a Rigid Body set to Kinematic Position and a Collider.
 export var travel: vec3 = vec3(0, 0, 4)
-export var speed: float = 2.0
-// Seconds to wait at each end.
-export var pause: float = 0.5
+// Average speed (m/s). It eases in and out, so it is gentle at the ends
+// where the player gets on and off.
+export var speed: float = 1.2
+// Seconds to wait at each end (time to jump on or off).
+export var pause: float = 1.5
 
 var start = vec3(0, 0, 0)
 var progress = 0.0

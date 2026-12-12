@@ -56,8 +56,34 @@ pub struct SearchPanelState {
     pub focus: bool,
     /// The asset whose usages are listed, and the usages.
     pub usages: Option<(String, Vec<AssetUsage>)>,
+    /// The script symbol whose references are listed (Find All
+    /// References); shown in the Usages tab instead of an asset's usages.
+    pub references: Option<SymbolRefs>,
     /// Replace in files.
     pub replace: ReplaceState,
+    /// Signal connections of the open document and the prefabs whose
+    /// signal or function matches the query (scenes and prefabs name
+    /// script functions too).
+    pub connections: Vec<crate::core::connections::ConnectionRow>,
+    /// The script files' version and the unsaved text the results were
+    /// found in: when either moves on (a rename, a replace, an edit), the
+    /// search runs again, as VS Code's search view does.
+    pub stamp: Option<(u64, u64)>,
+}
+
+/// The references of a script symbol, as the Usages tab lists them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolRefs {
+    /// The symbol's name.
+    pub name: String,
+    /// Its signature or type.
+    pub detail: String,
+    /// What it is (`function`, `field`).
+    pub kind: String,
+    /// Where the search started (script, byte offset), to search again.
+    pub origin: (String, usize),
+    /// The references, the declaration included.
+    pub refs: Vec<crate::core::Reference>,
 }
 
 /// Unsaved text of open script documents (searches see what users see).
@@ -69,11 +95,51 @@ pub fn unsaved_scripts(ui: &UiState) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// A fingerprint of the unsaved script text a search sees.
+fn unsaved_fingerprint(overrides: &BTreeMap<String, String>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    overrides.hash(&mut h);
+    h.finish()
+}
+
+/// What the results of a search depend on, as it stands now.
+fn current_stamp(core: &EditorCore, ui: &UiState) -> (u64, u64) {
+    (
+        core.scripts_version(),
+        unsaved_fingerprint(&unsaved_scripts(ui)),
+    )
+}
+
+/// Runs the last find-in-files search again when the scripts changed
+/// since (a file renamed or deleted, a replace, an edit in the code
+/// editor), so the list never points at text that moved. The query being
+/// typed is left alone. Returns true when it ran.
+pub fn refresh_if_stale(core: &EditorCore, ui: &mut UiState) -> bool {
+    let Some((query, options)) = ui.search.searched.clone() else {
+        return false;
+    };
+    if ui.search.stamp == Some(current_stamp(core, ui)) {
+        return false;
+    }
+    let typed = std::mem::replace(&mut ui.search.query, query);
+    let typed_options = std::mem::replace(&mut ui.search.options, options);
+    let mode = ui.search.mode.clone();
+    run_search(core, ui);
+    ui.search.mode = mode;
+    ui.search.query = typed;
+    ui.search.options = typed_options;
+    true
+}
+
 /// Runs the find-in-files search for the panel's query.
 pub fn run_search(core: &EditorCore, ui: &mut UiState) {
     let overrides = unsaved_scripts(ui);
+    let stamp = (core.scripts_version(), unsaved_fingerprint(&overrides));
     let st = &mut ui.search;
+    st.stamp = Some(stamp);
     st.mode = SearchMode::Text;
+    st.connections.clear();
     if st.query.is_empty() {
         st.results.clear();
         st.truncated = false;
@@ -92,6 +158,17 @@ pub fn run_search(core: &EditorCore, ui: &mut UiState) {
             st.truncated = false;
             st.error = Some(e.to_string());
         }
+    }
+    if st.error.is_none() {
+        let (q, o) = (st.query.clone(), st.options);
+        st.connections = core
+            .all_connections()
+            .into_iter()
+            .filter(|r| {
+                !crate::core::find_matches(&r.signal, &q, o).is_empty()
+                    || !crate::core::find_matches(&r.function, &q, o).is_empty()
+            })
+            .collect();
     }
     st.searched = Some((st.query.clone(), st.options));
 }
@@ -125,6 +202,7 @@ pub fn show_usages(core: &mut EditorCore, ui: &mut UiState, path: &str) {
         Ok(list) => {
             let n = list.len();
             ui.search.usages = Some((path.to_string(), list));
+            ui.search.references = None;
             ui.search.mode = SearchMode::Usages;
             ui.focus_tab(Tab::Search);
             ui.status(match n {
@@ -203,16 +281,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         {
             ui.search.mode = SearchMode::Text;
         }
-        let label = match &ui.search.usages {
-            Some((p, _)) => format!("{}  Usages of {}", icons::LINK, file_name(p)),
-            None => format!("{}  Usages", icons::LINK),
+        let label = match (&ui.search.references, &ui.search.usages) {
+            (Some(r), _) => format!("{}  References to {}", icons::LINK, r.name),
+            (None, Some((p, _))) => format!("{}  Usages of {}", icons::LINK, file_name(p)),
+            (None, None) => format!("{}  Usages", icons::LINK),
         };
-        if u.add_enabled(
-            ui.search.usages.is_some(),
-            egui::Button::selectable(!text, label),
-        )
-        .on_hover_text("Right-click an asset → Find usages")
-        .clicked()
+        // Always clickable: without results it explains how to get some.
+        if u.add(egui::Button::selectable(!text, label))
+            .on_hover_text(
+                "Right-click an asset → Find usages, or a name in a script → Find All References (Shift+F12)",
+            )
+            .clicked()
         {
             ui.search.mode = SearchMode::Usages;
         }
@@ -229,6 +308,7 @@ fn file_name(path: &str) -> &str {
 }
 
 fn text_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    refresh_if_stale(core, ui);
     let mut run = false;
     u.horizontal(|u| {
         replace_files::toggle_button(u, ui);
@@ -297,6 +377,11 @@ fn text_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     };
     let files = by_file(&st.results, |m| m.path.as_str());
     let summary = match st.results.len() {
+        0 if !st.connections.is_empty() => format!(
+            "No script matches; {} signal connection{}",
+            st.connections.len(),
+            if st.connections.len() == 1 { "" } else { "s" }
+        ),
         0 => format!("No results for \u{201C}{q}\u{201D}"),
         n => format!(
             "{n}{} match{} in {} file{}",
@@ -308,6 +393,7 @@ fn text_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     };
     u.label(RichText::new(summary).small().color(PALETTE.text_faint));
     let mut open: Option<ScriptMatch> = None;
+    let mut open_connection: Option<crate::core::connections::ConnectionRow> = None;
     let mut toggled: Option<String> = None;
     let replacement = replacing.then_some(st.replace.text.as_str());
     egui::ScrollArea::vertical()
@@ -352,7 +438,54 @@ fn text_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         }
                     });
             }
+            if !st.connections.is_empty() {
+                egui::CollapsingHeader::new(
+                    RichText::new(format!(
+                        "{}  Signal connections in scenes and prefabs  ({})",
+                        icons::LINK,
+                        st.connections.len()
+                    ))
+                    .color(PALETTE.text),
+                )
+                .id_salt("search_connections")
+                .default_open(true)
+                .show(u, |u| {
+                    if replacing {
+                        u.label(
+                            RichText::new(
+                                "Replace does not change connections: rename the function or signal (F2) to update them with the scripts.",
+                            )
+                            .small()
+                            .color(PALETTE.text_faint),
+                        );
+                    }
+                    for r in &st.connections {
+                        let text = format!(
+                            "{}.{} → {}.{}()",
+                            r.emitter_path, r.signal, r.target_path, r.function
+                        );
+                        let col = text.find(&q.to_string()).map_or(0, |b| text[..b].chars().count());
+                        let loc = r.document.rsplit('/').next().unwrap_or(&r.document).to_string();
+                        if result_row(u, &loc, &text, col, q.chars().count(), None).clicked() {
+                            open_connection = Some(r.clone());
+                        }
+                    }
+                });
+            }
         });
+    if let Some(r) = open_connection {
+        let site = crate::core::connections::DocumentSite {
+            document: r.document.clone(),
+            open: r.open,
+            entity: r.emitter,
+            entity_path: r.emitter_path.clone(),
+            what: format!(
+                "{}.{} → {}.{}()",
+                r.emitter_path, r.signal, r.target_path, r.function
+            ),
+        };
+        open_site(core, ui, &site);
+    }
     if let Some(f) = toggled {
         replace_files::toggle_file(ui, &f);
     }
@@ -406,12 +539,16 @@ fn result_row(
 }
 
 fn usages_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    if ui.search.references.is_some() {
+        references_view(u, core, ui);
+        return;
+    }
     let Some((path, usages)) = &ui.search.usages else {
         widgets::empty_state(
             u,
             icons::LINK,
             "Find usages",
-            "Right-click an asset and choose Find usages.",
+            "Right-click an asset and choose Find usages, or right-click a name in a script and choose Find All References (Shift+F12).",
         );
         return;
     };
@@ -480,6 +617,104 @@ fn usages_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
 }
 
+/// Shows a reference in a scene or prefab (a signal connection or field
+/// value): selects its entity in the open document, or opens the document
+/// (a prefab for editing; a scene after asking about unsaved changes) and
+/// selects it there.
+pub fn open_site(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    site: &crate::core::connections::DocumentSite,
+) {
+    if !site.open {
+        assets::open_asset(core, ui, &site.document);
+    }
+    let shown = core.prefab_mode().unwrap_or(&core.scene_path) == site.document;
+    if shown && core.world.contains(site.entity) {
+        core.selection.set(Some(site.entity));
+        ui.focus_tab(Tab::Inspector);
+        ui.status(format!("{}: {}", site.entity_path, site.what));
+    } else if !shown {
+        ui.status(format!(
+            "{} is in {} ({})",
+            site.what, site.document, site.entity_path
+        ));
+    }
+}
+
+/// Lists the references of a script symbol, by file.
+fn references_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let Some(sr) = &ui.search.references else {
+        return;
+    };
+    let mut refresh = false;
+    u.horizontal(|u| {
+        u.label(RichText::new(&sr.detail).monospace().color(PALETTE.text));
+        u.label(
+            RichText::new(format!(
+                "{} · {}",
+                sr.kind,
+                match sr.refs.len() {
+                    1 => "1 reference".to_string(),
+                    n => format!("{n} references"),
+                }
+            ))
+            .color(PALETTE.text_faint),
+        );
+        if widgets::icon_button(u, icons::ARROW_CLOCKWISE, "Search again").clicked() {
+            refresh = true;
+        }
+    });
+    let mut open: Option<crate::core::Reference> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("reference_results")
+        .auto_shrink([false, false])
+        .show(u, |u| {
+            for (file, list) in by_file(&sr.refs, |x| x.location.path.as_str()) {
+                egui::CollapsingHeader::new(
+                    RichText::new(format!("{file}  ({})", list.len())).color(PALETTE.text),
+                )
+                .id_salt(("ref_file", file))
+                .default_open(true)
+                .show(u, |u| {
+                    for r in list {
+                        let col = r
+                            .text
+                            .find(sr.name.as_str())
+                            .map_or(0, |b| r.text[..b].chars().count());
+                        let loc = format!(
+                            "{}{}",
+                            r.location.line,
+                            if r.declaration { " def" } else { "" }
+                        );
+                        if result_row(u, &loc, &r.text, col, sr.name.chars().count(), None)
+                            .clicked()
+                        {
+                            open = Some(r.clone());
+                        }
+                    }
+                });
+            }
+        });
+    if refresh {
+        let (path, at) = sr.origin.clone();
+        super::code_nav::find_references(core, ui, &path, at);
+    }
+    if let Some(r) = open {
+        if let Some(site) = &r.site {
+            open_site(core, ui, site);
+            return;
+        }
+        let l = &r.location;
+        super::script_editor::open_at(core, ui, &l.path, Some((l.line, l.col)));
+        if let Some(doc) = ui.scripts.get_mut(&l.path)
+            && l.end <= doc.text.len()
+        {
+            doc.select = Some((l.start, l.end));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -490,6 +725,40 @@ mod tests {
         let g = by_file(&items, |x| x.0);
         let shape: Vec<(&str, usize)> = g.iter().map(|(f, l)| (*f, l.len())).collect();
         assert_eq!(shape, vec![("a", 2), ("b", 1), ("a", 1)]);
+    }
+
+    #[test]
+    fn find_in_files_lists_signal_connections_naming_the_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.write_script("scripts/plate.spk", "signal pressed()\n", false)
+            .unwrap();
+        core.write_script("scripts/door.spk", "pub fn open_door() {\n}\n", false)
+            .unwrap();
+        let plate = core.create_entity("Plate", None, None).unwrap();
+        let door = core.create_entity("Door", None, None).unwrap();
+        core.attach_script(plate, "scripts/plate.spk").unwrap();
+        core.attach_script(door, "scripts/door.spk").unwrap();
+        core.connect_signal(
+            plate,
+            0,
+            ember_runtime::core::SignalConnection {
+                signal: "pressed".into(),
+                target: door,
+                function: "open_door".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut ui = UiState::default();
+        ui.search.query = "open_door".into();
+        run_search(&core, &mut ui);
+        assert_eq!(ui.search.results.len(), 1, "the declaration");
+        assert_eq!(ui.search.connections.len(), 1);
+        assert_eq!(ui.search.connections[0].target_path, "Door");
+        ui.search.query = "nothing_like_it".into();
+        run_search(&core, &mut ui);
+        assert!(ui.search.connections.is_empty());
     }
 
     #[test]
@@ -526,6 +795,49 @@ mod tests {
         ui.search.query.clear();
         run_search(&core, &mut ui);
         assert!(ui.search.results.is_empty() && ui.search.searched.is_none());
+    }
+
+    #[test]
+    fn find_in_files_results_follow_renames_and_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.write_script(
+            "scripts/a.spk",
+            "fn on_start() {\n    print(\"hp\")\n}\n",
+            false,
+        )
+        .unwrap();
+        let mut ui = UiState::default();
+        ui.search.query = "hp".into();
+        run_search(&core, &mut ui);
+        assert_eq!(ui.search.results[0].path, "scripts/a.spk");
+        assert!(!refresh_if_stale(&core, &mut ui), "nothing changed");
+        // Renamed: the results point at the new file.
+        core.rename_asset("scripts/a.spk", "scripts/health.spk")
+            .unwrap();
+        // Typed but not run: the refresh keeps it and searches "hp" again.
+        ui.search.query = "hpx".into();
+        assert!(refresh_if_stale(&core, &mut ui));
+        assert_eq!(ui.search.query, "hpx");
+        let paths: Vec<_> = ui.search.results.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(paths, vec!["scripts/health.spk"]);
+        // An edit elsewhere adds a match; an unsaved one too.
+        core.write_script("scripts/b.spk", "// hp\n", false)
+            .unwrap();
+        assert!(refresh_if_stale(&core, &mut ui));
+        assert_eq!(ui.search.results.len(), 2);
+        super::super::script_editor::open(&mut core, &mut ui, "scripts/b.spk");
+        ui.scripts.get_mut("scripts/b.spk").unwrap().text = "// nothing\n".into();
+        assert!(refresh_if_stale(&core, &mut ui));
+        assert_eq!(ui.search.results.len(), 1);
+        // Undoing the rename moves the results back.
+        core.undo().unwrap();
+        assert!(refresh_if_stale(&core, &mut ui));
+        assert!(
+            ui.search.results.iter().any(|m| m.path == "scripts/a.spk"),
+            "{:?}",
+            ui.search.results
+        );
     }
 
     #[test]

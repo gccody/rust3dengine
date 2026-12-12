@@ -1,0 +1,56 @@
+// Spinner: a bar or platform that turns forever around one axis. As a
+// spinning kill bar (Kills on touch) touching it sends the player back to
+// the last checkpoint, like a Kill zone; with Kills off it only pushes, or
+// carries the player when it is a spinning platform.
+// It turns with a Kinematic rigid body, so it pushes what it hits.
+enum Axis { Up, Side, Forward }
+// Turn speed in degrees per second (360: one turn a second). Negative
+// numbers turn the other way.
+export var degrees_per_second: float = 90.0
+// What it turns around (its own axes): Up spins like a merry-go-round,
+// Side like a wheel rolling forward, Forward like a wheel facing you.
+export var axis = Axis.Up
+// Touching it sends the player back (to the last checkpoint).
+export var kills: bool = true
+export var target_tag: str = "player"
+
+// The tag of the Spawn point (the Spawn point template adds it).
+const SPAWN_TAG = "spawn_point"
+var told_restart = false
+
+// Turned in fixed steps, like the physics it pushes.
+fn on_fixed_update(dt: float) {
+    let a = math.radians(degrees_per_second * dt)
+    var turn = quat.from_euler(0.0, a, 0.0)
+    if axis == Axis.Side {
+        turn = quat.from_euler(a, 0.0, 0.0)
+    } else if axis == Axis.Forward {
+        turn = quat.from_euler(0.0, 0.0, a)
+    }
+    // Multiplying on the right turns it around its own axis, even tilted.
+    self.rotation = self.rotation * turn
+}
+
+fn on_collision(other: entity) {
+    if not kills or not other.has_tag(target_tag) {
+        return
+    }
+    let spawn = world.find_tagged(SPAWN_TAG)
+    if spawn.valid() {
+        // The Spawn point moves the player back and shows what hit it.
+        if spawn.has_field("respawn_cause") {
+            spawn.set_str("respawn_cause", self.name)
+        }
+        spawn.set_bool("respawn_now", true)
+        return
+    }
+    if not told_restart {
+        told_restart = true
+        print("Spinner: there is no Spawn point, so the level restarts. Add one (Create > Gameplay > Spawn Point) to send the player back to the last checkpoint instead.")
+    }
+    let level = scene.current()
+    if level != "" {
+        time.set_scale(1.0)
+        scene.load(level)
+    }
+}

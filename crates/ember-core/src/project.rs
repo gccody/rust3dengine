@@ -36,22 +36,84 @@ pub enum ProjectError {
     Scene(#[from] SceneError),
 }
 
+/// How the game's window covers the screen when the game starts (Unity's
+/// "Fullscreen Mode", Godot's window mode). Scripts can change it later with
+/// `display.set_fullscreen`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowMode {
+    /// A normal window of the default size.
+    #[default]
+    Windowed,
+    /// A borderless window covering the whole monitor at the desktop
+    /// resolution (fast alt-tab; what most games call "Fullscreen").
+    Borderless,
+    /// Exclusive fullscreen at the default resolution (the monitor switches
+    /// video mode; borderless where the system does not support it).
+    Exclusive,
+}
+
+impl WindowMode {
+    /// Every mode, in menu order.
+    pub const ALL: [WindowMode; 3] = [
+        WindowMode::Windowed,
+        WindowMode::Borderless,
+        WindowMode::Exclusive,
+    ];
+
+    /// The name used in the manifest and over RPC.
+    pub fn name(self) -> &'static str {
+        match self {
+            WindowMode::Windowed => "Windowed",
+            WindowMode::Borderless => "Borderless",
+            WindowMode::Exclusive => "Exclusive",
+        }
+    }
+
+    /// Parses [`WindowMode::name`] (case-insensitive; `"fullscreen"` is
+    /// borderless).
+    pub fn from_name(name: &str) -> Option<Self> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("fullscreen") {
+            return Some(WindowMode::Borderless);
+        }
+        Self::ALL
+            .into_iter()
+            .find(|m| m.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// Smallest default window size accepted (logical pixels).
+pub const MIN_WINDOW_SIZE: u32 = 320;
+/// Largest default window size accepted (logical pixels).
+pub const MAX_WINDOW_SIZE: u32 = 16384;
+
 /// Window configuration for the game.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WindowSettings {
     /// Title bar text.
     pub title: String,
-    /// Initial client width in logical pixels.
+    /// Initial client width in logical pixels (the resolution of
+    /// [`WindowMode::Exclusive`]).
     pub width: u32,
     /// Initial client height in logical pixels.
     pub height: u32,
     /// Synchronize presentation with the display.
     pub vsync: bool,
-    /// Start in borderless fullscreen.
+    /// Start in borderless fullscreen. Superseded by [`WindowSettings::mode`]
+    /// (manifests written before it set this); read through
+    /// [`WindowSettings::start_mode`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub fullscreen: bool,
+    /// How the window starts (see [`WindowMode`]).
+    pub mode: WindowMode,
     /// Allow the user to resize the window.
     pub resizable: bool,
+    /// Keep the game running while its window is in the background (another
+    /// window has the focus, or it is minimized). Off pauses the game and its
+    /// sounds until the player comes back, like Unity's "Run In Background"
+    /// unticked.
+    pub run_in_background: bool,
 }
 
 impl Default for WindowSettings {
@@ -62,8 +124,59 @@ impl Default for WindowSettings {
             height: 720,
             vsync: true,
             fullscreen: false,
+            mode: WindowMode::Windowed,
             resizable: true,
+            run_in_background: true,
         }
+    }
+}
+
+impl WindowSettings {
+    /// How the window starts: [`WindowSettings::mode`], or borderless for a
+    /// manifest that only set the older `fullscreen` flag.
+    pub fn start_mode(&self) -> WindowMode {
+        if self.fullscreen && self.mode == WindowMode::Windowed {
+            WindowMode::Borderless
+        } else {
+            self.mode
+        }
+    }
+}
+
+/// An optional splash screen shown when the exported game starts, while its
+/// first scene gets ready (Unity's Splash Image, Godot's boot splash).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplashSettings {
+    /// A project image (PNG or JPEG) shown centred, scaled to fit; empty for
+    /// none.
+    pub image: String,
+    /// Seconds the splash stays (at least; longer while the game loads).
+    pub seconds: f32,
+    /// Show the Ember logo with "Made with Ember".
+    pub made_with_ember: bool,
+    /// Background colour behind the image (linear RGB 0..1).
+    pub background: [f32; 3],
+}
+
+/// Longest splash screen accepted (seconds).
+pub const MAX_SPLASH_SECONDS: f32 = 10.0;
+
+impl Default for SplashSettings {
+    fn default() -> Self {
+        Self {
+            image: String::new(),
+            seconds: 2.0,
+            made_with_ember: false,
+            background: [0.03, 0.03, 0.035],
+        }
+    }
+}
+
+impl SplashSettings {
+    /// Is there anything to show?
+    pub fn enabled(&self) -> bool {
+        !self.image.trim().is_empty() || self.made_with_ember
     }
 }
 
@@ -125,14 +238,30 @@ pub enum EscapeMenu {
     Off,
 }
 
-/// Behaviour of the game's player executable that is not part of the
-/// game's own code.
+/// Behaviour and identity of the game's player executable that are not part
+/// of the game's own code: what Escape does, and what a shipped game looks
+/// like to the operating system (Unity's Player Settings, Godot's export
+/// presets).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlayerSettings {
     /// What Escape does (see [`EscapeMenu`]).
     pub escape_menu: EscapeMenu,
+    /// The game's icon: a square PNG in the project (256×256 or larger is
+    /// best). It is the window's icon, the Windows executable's icon, the
+    /// macOS app's icon and the Linux `.desktop` icon. Empty: Ember's icon.
+    pub icon: String,
+    /// The company or developer name (the Windows executable's details).
+    pub company: String,
+    /// The copyright line, e.g. "© 2026 Slime Studio" (the Windows
+    /// executable's details, the macOS app's Get Info).
+    pub copyright: String,
+    /// The splash screen (see [`SplashSettings`]).
+    pub splash: SplashSettings,
 }
+
+/// Longest company name and copyright line accepted (characters).
+pub const MAX_PUBLISHER_LEN: usize = 200;
 
 /// The project manifest.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -157,6 +286,10 @@ pub struct ProjectManifest {
     pub audio: AudioProjectSettings,
     /// Player behaviour outside the game's code (the Escape menu).
     pub player: PlayerSettings,
+    /// Steam: the App ID, achievements, stats, leaderboards and DLC
+    /// (left out of the file while unused).
+    #[serde(skip_serializing_if = "crate::steam::SteamSettings::is_default")]
+    pub steam: crate::steam::SteamSettings,
 }
 
 impl Default for ProjectManifest {
@@ -170,6 +303,7 @@ impl Default for ProjectManifest {
             identifier: String::new(),
             audio: AudioProjectSettings::default(),
             player: PlayerSettings::default(),
+            steam: crate::steam::SteamSettings::default(),
         }
     }
 }
@@ -366,6 +500,49 @@ mod tests {
             assert_eq!(ProjectManifest::from_ron(&m.to_ron().unwrap()).unwrap(), m);
         }
         assert!(ProjectManifest::from_ron("(player: (escape_menu: Sometimes))").is_err());
+    }
+
+    #[test]
+    fn window_modes_and_old_fullscreen_manifests() {
+        let m = ProjectManifest::default();
+        assert_eq!(m.window.start_mode(), WindowMode::Windowed);
+        assert!(m.window.run_in_background);
+        // Manifests from before `mode` keep starting borderless.
+        let old = ProjectManifest::from_ron("(window: (fullscreen: true))").unwrap();
+        assert_eq!(old.window.start_mode(), WindowMode::Borderless);
+        let m = ProjectManifest::from_ron("(window: (mode: Exclusive, width: 1920, height: 1080))")
+            .unwrap();
+        assert_eq!(m.window.start_mode(), WindowMode::Exclusive);
+        let text = m.to_ron().unwrap();
+        assert!(
+            !text.contains("fullscreen"),
+            "the old flag is not written: {text}"
+        );
+        assert_eq!(ProjectManifest::from_ron(&text).unwrap(), m);
+        for mode in WindowMode::ALL {
+            assert_eq!(WindowMode::from_name(mode.name()), Some(mode));
+        }
+        assert_eq!(
+            WindowMode::from_name("fullscreen"),
+            Some(WindowMode::Borderless)
+        );
+        assert_eq!(WindowMode::from_name("tiny"), None);
+    }
+
+    #[test]
+    fn shipping_settings_round_trip() {
+        let mut m = ProjectManifest::default();
+        assert!(!m.player.splash.enabled(), "no splash by default");
+        assert!(m.player.icon.is_empty());
+        m.player.icon = "assets/icon.png".into();
+        m.player.company = "Slime Studio".into();
+        m.player.copyright = "© 2026 Slime Studio".into();
+        m.player.splash.made_with_ember = true;
+        m.player.splash.seconds = 3.0;
+        m.window.run_in_background = false;
+        assert!(m.player.splash.enabled());
+        let back = ProjectManifest::from_ron(&m.to_ron().unwrap()).unwrap();
+        assert_eq!(back, m);
     }
 
     #[test]

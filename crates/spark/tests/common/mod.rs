@@ -255,6 +255,40 @@ pub fn registry() -> (HostRegistry<World>, StandardHooks) {
         },
     )
     .unwrap();
+    // Script handles answer from the call's types and log every
+    // operation, so the tiers' host traffic can be compared.
+    r.enable_script_handles(|w, call, args| {
+        let args: Vec<String> = args.iter().map(|a| format!("{a:?}")).collect();
+        w.log
+            .push(format!("{} {:?} {}", call.script, call.op, args.join(",")));
+        if w.keys_down.iter().any(|k| k == "fail") {
+            return Err("no such script".into());
+        }
+        Ok(match call.ret {
+            Type::Bool => Value::Bool(true),
+            Type::Int => Value::Int(41),
+            Type::Float => Value::Float(1.5),
+            Type::Entity => Value::Entity(OTHER),
+            _ => Value::Unit,
+        })
+    });
+    r.asset_type("prefab", &[".prefab.ron"]).unwrap();
+    r.asset_type("sound", &[".wav", ".ogg"]).unwrap();
+    r.value_type("color", Type::Vec3).unwrap();
+    // Module functions written in Spark: they take callbacks, may be
+    // overloaded on their parameter count and generic, and call the
+    // module's host functions.
+    r.script_functions(
+        "world",
+        r#"
+fn twice(x: int, f: fn(int) -> int) -> int { return f(f(x)) }
+fn twice(x: int, f: fn(int) -> int, then: fn(int) -> int) -> int { return then(twice(x, f)) }
+fn log_each<T>(items: [T], show: fn(T) -> str) {
+    for x in items { world.log(show(x)) }
+}
+"#,
+    )
+    .unwrap();
     let hooks = r.register_standard_hooks().unwrap();
     (r, hooks)
 }

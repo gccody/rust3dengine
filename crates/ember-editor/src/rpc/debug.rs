@@ -3,6 +3,8 @@
 //! watch expressions. Kept in its own table like [`super::gameplay`];
 //! `rpc.methods` and `docs/rpc.md` list it with the others.
 
+use ember_runtime::core::EntityId;
+use ember_runtime::scripts::{BreakpointRule, HitCount};
 use serde_json::{Value, json};
 
 use super::methods::MethodDoc;
@@ -14,7 +16,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "debug.state",
         params: "",
-        doc: "Debugger state: {playing, paused, pause: {entity, entity_name, script, reason (breakpoint|step|pause|error), error, frames: [{function, path, line, col}]}|null, breakpoints: {path: [line]}, pause_on_error, watches}.",
+        doc: "Debugger state: {playing, paused, pause: {entity, entity_name, script, reason (breakpoint|step|pause|error|warning), error, frames: [{function, path, line, col}], origin: {kind (signal|message), name, source, source_name, script, frames}|null}|null, breakpoints: {path: [line]}, rules: {path: {line: rule}}, pause_on_error, watches}.",
     },
     MethodDoc {
         name: "debug.set_breakpoints",
@@ -25,6 +27,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "debug.toggle_breakpoint",
         params: "path: string, line: int",
         doc: "Add or remove one breakpoint (a line without code means the next line with code). Returns {path, line, set} with the line actually used.",
+    },
+    MethodDoc {
+        name: "debug.set_breakpoint_rule",
+        params: "path: string, line: int, condition?: string, hit_count?: {equals|at_least|every: int}, log?: string",
+        doc: "Make the breakpoint at path:line conditional (stop only when `condition`, a watch expression, is true), stop only on some hits (`hit_count`, counted while the condition holds), or a logpoint (`log`: log the message, with each {expression} replaced by its value, instead of stopping). Adds the breakpoint if needed; no rule fields make it a plain breakpoint again. Saved with the breakpoints and moved with them. Returns {path, line, rule}.",
     },
     MethodDoc {
         name: "debug.clear_breakpoints",
@@ -49,12 +56,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "debug.step_into",
         params: "",
-        doc: "Run to the next line executed, entering called functions. Returns debug.state.",
+        doc: "Run to the next line executed, entering called functions (also a function of another script called through a script handle). Returns debug.state.",
     },
     MethodDoc {
         name: "debug.step_out",
         params: "",
-        doc: "Run until the paused function returns, stopping at the next line of its caller. Returns debug.state.",
+        doc: "Run until the paused function returns, stopping at the next line of its caller, also a caller in another script that called it through a script handle (a function a signal or message called has none: the game goes on). Returns debug.state.",
     },
     MethodDoc {
         name: "debug.pause",
@@ -77,6 +84,16 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Evaluate a watch expression (variables, constants, enum variants, fields, entity properties, indexing, operators, `f\"...\"`, pure builtins; no script/engine calls, no array/map/struct literals) in a paused frame. Returns a var tree.",
     },
     MethodDoc {
+        name: "debug.coroutines",
+        params: "entity?: int",
+        doc: "The running game's coroutines (of one entity, or all), paused or not: {coroutines: [{entity, entity_name, script, id, function, at_function, path, line, wait, kind (start|seconds|realtime|frames|signal), running}]} in entity, script and start order; `line` is where it waits (0 before it first ran).",
+    },
+    MethodDoc {
+        name: "debug.state_machines",
+        params: "entity?: int",
+        doc: "The running game's state machines (`ember/state_machine.spk` machines kept in a script variable), of one entity or all: {playing, machines: [{entity, entity_name, index, script, variable, state, elapsed, changes, recent: [{from, to, at, after, count}]}]} in entity, script and declaration order; `recent` holds the last 16 transitions, oldest first (`at`: game time, `after`: seconds spent in `from`, `count` > 1: that many changes in one frame). Empty outside play mode.",
+    },
+    MethodDoc {
         name: "debug.set_watches",
         params: "watches: [string]",
         doc: "Replace the watch list (saved per project, at most 64). Returns debug.watches.",
@@ -84,7 +101,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "debug.watches",
         params: "frame?: int (0)",
-        doc: "The watch list evaluated in a frame: {watches: [{expr, value, error}]}.",
+        doc: "The watch list evaluated in a frame of the paused call, or live while the game runs (against the selected entity's scripts, else the last paused entity's; read only): {watches: [{expr, value, error, out_of_scope, live}]} (out_of_scope: it failed only because a name it uses is not in scope; live: evaluated while running).",
     },
 ];
 
@@ -169,6 +186,43 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 .map_err(|e| RpcError::invalid_params(e.to_string()))?;
             Ok(json!({"path": path, "line": line, "set": set}))
         })(),
+        "debug.set_breakpoint_rule" => (|| {
+            let path = req_str(p, "path")?;
+            let line = param(p, "line")
+                .and_then(line_value)
+                .ok_or_else(|| RpcError::invalid_params("`line` must be a line number >= 1"))?;
+            let text = |name: &str| -> Result<Option<String>, RpcError> {
+                match param(p, name) {
+                    None => Ok(None),
+                    Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| {
+                        RpcError::invalid_params(format!("`{name}` must be a string"))
+                    }),
+                }
+            };
+            let hit_count = match param(p, "hit_count") {
+                None => None,
+                Some(v) => Some(serde_json::from_value::<HitCount>(v.clone()).map_err(|_| {
+                    RpcError::invalid_params(
+                        "`hit_count` must be {\"equals\": n}, {\"at_least\": n} or {\"every\": n}",
+                    )
+                })?),
+            };
+            let rule = BreakpointRule {
+                condition: text("condition")?,
+                hit_count,
+                log: text("log")?,
+            };
+            let line = core
+                .set_breakpoint_rule(path, line, &rule)
+                .map_err(from_editor)?;
+            let path = ember_runtime::core::assets::normalize_path(path)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            let rule = core
+                .breakpoint_rule(&path, line)
+                .cloned()
+                .unwrap_or_default();
+            Ok(json!({"path": path, "line": line, "rule": to_json(&rule)?}))
+        })(),
         "debug.clear_breakpoints" => (|| {
             let path = match param(p, "path") {
                 None => None,
@@ -210,6 +264,37 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             let expr = req_str(p, "expr")?;
             let v = core.debug_evaluate(frame(p)?, expr).map_err(from_editor)?;
             to_json(&v)
+        })(),
+        "debug.coroutines" => (|| {
+            let entity = match param(p, "entity") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| RpcError::invalid_params("`entity` must be an entity id"))?,
+                ),
+            };
+            let list = core.debug_coroutines(entity).map_err(from_editor)?;
+            Ok(json!({"coroutines": to_json(&list)?}))
+        })(),
+        "debug.state_machines" => (|| {
+            let entity = match param(p, "entity") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(EntityId(v.as_u64().ok_or_else(|| {
+                    RpcError::invalid_params("`entity` must be an entity id")
+                })?)),
+            };
+            let world = core.active_world();
+            let list: Vec<Value> = core
+                .state_machines(entity)
+                .into_iter()
+                .map(|m| {
+                    let mut v = to_json(m)?;
+                    v["entity"] = json!(m.entity.0);
+                    v["entity_name"] = json!(world.name(m.entity));
+                    Ok(v)
+                })
+                .collect::<Result<_, RpcError>>()?;
+            Ok(json!({"playing": core.is_playing(), "machines": list}))
         })(),
         "debug.set_watches" => (|| {
             let list = param(p, "watches")

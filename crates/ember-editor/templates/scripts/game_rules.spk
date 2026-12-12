@@ -1,0 +1,296 @@
+// Game rules: score, timer, winning, losing and restarting. Put it on one
+// entity, like an empty "Game Rules" (Create > Gameplay > Game Rules).
+//
+// * Score: every coin collected (an entity tagged `coin_tag` that is gone;
+//   the Collectible template tags its entity "coin") adds `points_per_coin`.
+//   Your scripts can add points too (tick Show Score to show them):
+//       let rules = world.find_tagged("game_rules")
+//       rules.set_int("score", rules.get_int("score") + 10)
+// * Win: when every coin is collected (`win_with_all_coins`; a level with a
+//   Goal is won at the Goal instead), or when a script sets `won` (the Goal
+//   template does: rules.set_bool("won", true)).
+// * Lose: when time runs out (`time_limit` seconds; 0 = no limit, and the
+//   timer counts up instead), when the player has used up its `lives`
+//   (respawns at the Spawn point; 0 = unlimited), when the player is
+//   destroyed, or, in a level without a Spawn point, when it falls below
+//   `fall_height` or its `health` drops to 0. A script can also set `lost`.
+// * Texts: "Coins 3 / 7" (`collectible_name` says what is collected, e.g.
+//   "Gems"), the score in front of it with `show_score` (or when there is
+//   nothing to collect), the clock and the end message, shown in the UI texts
+//   `score_label`, `timer_label` and `message_label`. Create > Gameplay >
+//   Game Rules + HUD connects the texts it makes; pick others in the
+//   inspector. Without them, the rules draw their own texts on the screen.
+//   `show_health` adds the player's health; the end messages (`win_text`,
+//   `lose_text`, ...) are yours to change.
+// * At the end the game stops (`freeze_on_end`). `restart_key` restarts the
+//   level, at the end or at any time.
+export var target_tag: str = "player"
+export var coin_tag: str = "coin"
+export var points_per_coin: int = 1
+export var score: int = 0
+// What the HUD calls the collectibles: "Coins 3 / 7".
+export var collectible_name: str = "Coins"
+// Show the score too (it is the same as the coins until a script adds points).
+export var show_score: bool = false
+export var win_with_all_coins: bool = true
+// Seconds to finish the level (0: no limit).
+export var time_limit: float = 0.0
+export var show_timer: bool = true
+// Respawns allowed before the game is lost (0: unlimited).
+export var lives: int = 0
+// Without a Spawn point, falling below this height (m) loses the game.
+export var fall_height: float = -10.0
+export var restart_key: str = "R"
+// Show the player's health next to the score ("Health 3"; the Player
+// controller has a `health`). Create > Gameplay > Game Rules + HUD ticks it
+// in a level with an enemy or a hazard.
+export var show_health: bool = false
+// The messages at the end (a new line with "Press R to play again" follows
+// when `show_restart_hint` is ticked).
+export var win_text: str = "You win!"
+export var lose_text: str = "Game over"
+export var time_up_text: str = "Time's up!"
+export var out_of_lives_text: str = "Out of lives!"
+export var fell_off_text: str = "You fell off!"
+export var show_restart_hint: bool = true
+// Stop everything (time.set_scale(0)) when the game is won or lost.
+export var freeze_on_end: bool = true
+// The UI texts to fill in (empty: the rules draw their own texts).
+export var score_label: entity
+export var timer_label: entity
+export var message_label: entity
+// The result: other scripts can read them, or set them to end the game.
+export var won: bool = false
+export var lost: bool = false
+// The time shown: seconds played, or seconds left with a time limit.
+export var clock: float = 0.0
+
+// The tags of the Spawn point and the Goal (their templates add them).
+const SPAWN_TAG = "spawn_point"
+const GOAL_TAG = "goal"
+
+var player: entity
+var had_player = false
+// Coins at the start (and spawned since), and how many are still there.
+var total_coins = 0
+var coins_left = 0
+var lives_left = 0
+var played = 0.0
+// The game is over (won or lost); the message to show and its colour.
+var over = false
+var message = ""
+var message_color = vec3(1, 1, 1)
+// The player has no `health` field (said once, see `player_health`).
+var no_health = false
+// An entity variable that is never set: the "no entity" value.
+var nobody: entity
+
+fn on_start() {
+    score_label = ui_text_or_nobody(score_label, "Score Label")
+    timer_label = ui_text_or_nobody(timer_label, "Timer Label")
+    message_label = ui_text_or_nobody(message_label, "Message Label")
+    if message_label.valid() {
+        ui.set_visible(message_label, false)
+    }
+    if timer_label.valid() {
+        ui.set_visible(timer_label, show_timer)
+    }
+    total_coins = world.find_all(coin_tag).len()
+    coins_left = total_coins
+    lives_left = lives
+    clock = time_limit
+    player = world.find_tagged(target_tag)
+    had_player = player.valid()
+}
+
+fn on_update(dt: float) {
+    if input.key_pressed(restart_key) {
+        restart()
+        return
+    }
+    if not over {
+        count_coins()
+        played += dt
+        if time_limit > 0.0 {
+            clock = math.max(time_limit - played, 0.0)
+        } else {
+            clock = played
+        }
+        check_the_end()
+    }
+    show_texts()
+}
+
+// Adds points for the coins that disappeared since the last frame.
+fn count_coins() {
+    let left = world.find_all(coin_tag).len()
+    if left < coins_left {
+        score += (coins_left - left) * points_per_coin
+    } else if left > coins_left {
+        // New coins appeared (spawned by a script).
+        total_coins += left - coins_left
+    }
+    coins_left = left
+}
+
+// Decides whether the game is won or lost.
+fn check_the_end() {
+    if won {
+        finish(true, win_text)
+        return
+    }
+    if lost {
+        finish(false, lose_text)
+        return
+    }
+    if win_with_all_coins and total_coins > 0 and coins_left == 0 and not world.find_tagged(GOAL_TAG).valid() {
+        finish(true, win_text)
+        return
+    }
+    if time_limit > 0.0 and clock <= 0.0 {
+        finish(false, time_up_text)
+        return
+    }
+    if not player.valid() {
+        if had_player {
+            finish(false, lose_text)
+        } else {
+            // A player that appears later (spawned by a script).
+            player = world.find_tagged(target_tag)
+            had_player = player.valid()
+        }
+        return
+    }
+    let spawn = world.find_tagged(SPAWN_TAG)
+    if spawn.valid() {
+        // The spawn point brings the player back; each time costs a life.
+        if lives > 0 {
+            lives_left = math.max(lives - spawn.get_int("respawns"), 0)
+            if lives_left == 0 {
+                finish(false, out_of_lives_text)
+            }
+        }
+    } else if player.world_position.y < fall_height {
+        finish(false, fell_off_text)
+    } else if player_health() == 0.0 {
+        finish(false, lose_text)
+    }
+}
+
+// Ends the game: shows the message and stops everything.
+fn finish(win: bool, text: str) {
+    over = true
+    won = win
+    lost = not win
+    message = text
+    if show_restart_hint {
+        message = text + "\nPress " + restart_key + " to play again"
+    }
+    if win {
+        message_color = vec3(1.0, 0.85, 0.3)
+    } else {
+        message_color = vec3(1.0, 0.45, 0.4)
+    }
+    print(text)
+    if message_label.valid() {
+        ui.set_text(message_label, message)
+        ui.set_color(message_label, message_color)
+        ui.set_visible(message_label, true)
+    }
+    if freeze_on_end {
+        time.set_scale(0.0)
+    }
+}
+
+// Loads the running level again, from the start.
+fn restart() {
+    let level = scene.current()
+    if level == "" {
+        print("Game rules: this scene was never saved, so it cannot be restarted. Save it (Ctrl+S) first.")
+        return
+    }
+    time.set_scale(1.0)
+    scene.load(level)
+}
+
+fn show_texts() {
+    var line = ""
+    if show_score or total_coins == 0 {
+        line = f"Score {score}"
+    }
+    if total_coins > 0 {
+        line = joined(line, f"{collectible_name} {total_coins - coins_left} / {total_coins}")
+    }
+    if lives > 0 {
+        line = joined(line, f"Lives {lives_left}")
+    }
+    if show_health and player.valid() and player.has_field("health") {
+        let hp = player.get_float("health")
+        line = joined(line, f"Health {int(math.ceil(hp))}")
+    }
+    let size = ui.screen_size()
+    if score_label.valid() {
+        ui.set_text(score_label, line)
+    } else if line != "" {
+        ui.text(line, vec2(20, 16), 28.0, vec3(1, 1, 1))
+    }
+    if show_timer {
+        var color = vec3(1, 1, 1)
+        if time_limit > 0.0 and clock <= 10.0 {
+            color = vec3(1, 0.4, 0.3)
+        }
+        if timer_label.valid() {
+            ui.set_text(timer_label, minutes(clock))
+        } else {
+            ui.text_centered(minutes(clock), vec2(size.x * 0.5, 16), 36.0, color)
+        }
+    }
+    if over and not message_label.valid() {
+        ui.text_centered(message, vec2(size.x * 0.5, size.y * 0.3), 48.0, message_color)
+    }
+}
+
+// Seconds as m:ss (rounded up while counting down, so 0:00 means time's up).
+fn minutes(t: float) -> str {
+    var whole = int(math.floor(t))
+    if time_limit > 0.0 {
+        whole = int(math.ceil(t))
+    }
+    let secs = whole % 60
+    if secs < 10 {
+        return f"{whole / 60}:0{secs}"
+    }
+    return f"{whole / 60}:{secs}"
+}
+
+// `a` and `b` on one line, with a gap between them.
+fn joined(a: str, b: str) -> str {
+    if a == "" {
+        return b
+    }
+    return a + "   " + b
+}
+
+// `e` when it is a UI text; otherwise no entity (and the console says why).
+fn ui_text_or_nobody(e: entity, field: str) -> entity {
+    if not e.valid() {
+        return nobody
+    }
+    if e.has_component("ui_text") {
+        return e
+    }
+    print("Game rules: " + field + " is " + e.name + ", which is not a UI text (Create > Game UI > Text), so the rules draw that text themselves.")
+    return nobody
+}
+
+// The player's `health`, or -1 when none of its scripts has one.
+fn player_health() -> float {
+    if not player.has_field("health") {
+        if not no_health {
+            no_health = true
+            print("Game rules: " + player.name + " has no `health` field, so losing all health cannot end the game.")
+        }
+        return -1.0
+    }
+    return player.get_float("health")
+}

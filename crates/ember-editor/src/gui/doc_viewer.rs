@@ -26,7 +26,7 @@ use egui::{RichText, Ui};
 use ember_runtime::core::assets::AssetSource;
 
 use super::icons;
-use super::state::UiState;
+use super::state::{Tab, UiState};
 use super::theme::PALETTE;
 use super::widgets;
 use crate::core::EditorCore;
@@ -36,6 +36,10 @@ const EMBEDDED: &[(&str, &str)] = &[
     (
         "getting-started.md",
         include_str!("../../../../docs/getting-started.md"),
+    ),
+    (
+        "editor-reference.md",
+        include_str!("../../../../docs/editor-reference.md"),
     ),
     (
         "scripting-api.md",
@@ -49,6 +53,18 @@ const EMBEDDED: &[(&str, &str)] = &[
         "spark/coming-from-lua.md",
         include_str!("../../../../docs/spark/coming-from-lua.md"),
     ),
+    (
+        "spark/aot.md",
+        include_str!("../../../../docs/spark/aot.md"),
+    ),
+    (
+        "editor-setup.md",
+        include_str!("../../../../docs/editor-setup.md"),
+    ),
+    (
+        "profiling.md",
+        include_str!("../../../../docs/profiling.md"),
+    ),
     ("rpc.md", include_str!("../../../../docs/rpc.md")),
     ("ui.md", include_str!("../../../../docs/ui.md")),
     ("sound.md", include_str!("../../../../docs/sound.md")),
@@ -56,6 +72,20 @@ const EMBEDDED: &[(&str, &str)] = &[
     (
         "navigation.md",
         include_str!("../../../../docs/navigation.md"),
+    ),
+    (
+        "sequencer.md",
+        include_str!("../../../../docs/sequencer.md"),
+    ),
+    ("movie.md", include_str!("../../../../docs/movie.md")),
+    (
+        "editor-plugins.md",
+        include_str!("../../../../docs/editor-plugins.md"),
+    ),
+    ("shipping.md", include_str!("../../../../docs/shipping.md")),
+    (
+        "multiplayer.md",
+        include_str!("../../../../docs/multiplayer.md"),
     ),
 ];
 
@@ -68,10 +98,15 @@ const MAX_DOC_BYTES: u64 = 4 * 1024 * 1024;
 /// Help menu entries: (label, page).
 pub const HELP_PAGES: &[(&str, &str)] = &[
     ("Getting Started tutorial", "getting-started.md"),
+    ("Editor cheat sheet", "editor-reference.md"),
     ("Sound & Effects", "sound.md"),
     ("Scripting API reference", "scripting-api.md"),
     ("Spark language reference", "spark/spec.md"),
     ("Game UI guide", "ui.md"),
+    ("Sequencer & cinematics", "sequencer.md"),
+    ("Shipping your game", "shipping.md"),
+    ("Online multiplayer", "multiplayer.md"),
+    ("Editor plugins & tool scripts", "editor-plugins.md"),
     ("Editor automation (JSON-RPC)", "rpc.md"),
 ];
 
@@ -166,6 +201,9 @@ pub struct DocViewer {
     /// Spark code blocks (by text) and whether each compiles as a script
     /// by itself (only those offer "New script"); filled as pages show.
     pub runnable: HashMap<String, bool>,
+    /// A table row to mark (block index, row index): the API entry that
+    /// Go to Definition opened.
+    pub marked: Option<(usize, usize)>,
 }
 
 /// Files that mark a `docs/` folder as Ember's documentation. A `docs`
@@ -252,6 +290,7 @@ impl DocViewer {
             scroll_to: None,
             reset_scroll: true,
             runnable: HashMap::new(),
+            marked: None,
         })
     }
 
@@ -272,6 +311,42 @@ impl DocViewer {
         self.blocks
             .iter()
             .position(|b| matches!(b, Block::Heading(_, t) if slug(t) == want))
+    }
+
+    /// The table row documenting an API name as the type checker spells it
+    /// (`audio.play`, `entity.look_at`, `array.push`): block and row
+    /// index. The full name is preferred (`` `audio.play(`` ); methods and
+    /// properties are listed by their own name.
+    pub fn find_api(&self, name: &str) -> Option<(usize, usize)> {
+        let short = name.rsplit('.').next().unwrap_or(name);
+        let mut wanted = vec![format!("`{name}("), format!("`{name}`")];
+        if short != name {
+            wanted.extend([
+                format!("`{short}("),
+                format!("`{short}`"),
+                format!(".{short}("),
+            ]);
+        }
+        for want in &wanted {
+            for (b, block) in self.blocks.iter().enumerate() {
+                if let Block::Table(rows) = block
+                    && let Some(r) = rows
+                        .iter()
+                        .skip(1)
+                        .position(|row| row.first().is_some_and(|c| c.contains(want.as_str())))
+                {
+                    return Some((b, r + 1));
+                }
+            }
+        }
+        None
+    }
+
+    /// Scrolls to a table row and marks it.
+    pub fn highlight(&mut self, (block, row): (usize, usize)) {
+        self.marked = Some((block, row));
+        self.scroll_to = Some(block);
+        self.reset_scroll = false;
     }
 
     /// Follows a link; returns an error message for pages that cannot be
@@ -331,13 +406,21 @@ impl DocViewer {
     }
 }
 
-/// Opens a page in the viewer (reporting in the status bar).
+/// Opens a page in the viewer (reporting in the status bar): in the
+/// Documentation panel when docked (the default, so the page never covers
+/// the scene view), else in its window.
 pub fn open(ui: &mut UiState, page: &str) {
     match DocViewer::open(page) {
         Ok(v) => {
-            ui.status(format!("Opened {} in the documentation window", v.title()));
+            let title = v.title();
             ui.doc_viewer = Some(v);
-            ui.focus.scope = None;
+            if ui.prefs.docs_docked {
+                ui.status(format!("Opened {title} in the Documentation panel"));
+                ui.focus_tab(Tab::Docs);
+            } else {
+                ui.status(format!("Opened {title} in the documentation window"));
+                ui.focus.scope = None;
+            }
         }
         Err(e) => ui.error(e),
     }
@@ -458,7 +541,8 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
             && end > i + 2
         {
             flush(&mut plain, &mut out);
-            out.push(Span::Bold(chars[i + 2..end].iter().collect()));
+            let inner: String = chars[i + 2..end].iter().collect();
+            out.extend(styled(&inner, true));
             i = end + 2;
             continue;
         }
@@ -468,7 +552,8 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
             && end > i + 1
         {
             flush(&mut plain, &mut out);
-            out.push(Span::Italic(chars[i + 1..end].iter().collect()));
+            let inner: String = chars[i + 1..end].iter().collect();
+            out.extend(styled(&inner, false));
             i = end + 1;
             continue;
         }
@@ -490,8 +575,10 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
             && let Some(end) = at(&paren, close + 2)
         {
             flush(&mut plain, &mut out);
+            // `[**Create**](…)` shows "Create", not the stars.
+            let text: String = chars[i + 1..close].iter().collect();
             out.push(Span::Link {
-                text: chars[i + 1..close].iter().collect(),
+                text: plain_text(&parse_inline(&text)),
                 target: chars[close + 2..end].iter().collect(),
             });
             i = end + 1;
@@ -502,6 +589,20 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
     }
     flush(&mut plain, &mut out);
     out
+}
+
+/// The spans of bold (`bold`) or italic text: its links and code keep
+/// their own look (a bold `**[Your first obby](#your-first-obby)**` is a
+/// link, not the raw Markdown), the rest takes the emphasis.
+fn styled(inner: &str, bold: bool) -> Vec<Span> {
+    parse_inline(inner)
+        .into_iter()
+        .map(|s| match s {
+            Span::Text(t) | Span::Bold(t) | Span::Italic(t) if bold => Span::Bold(t),
+            Span::Text(t) | Span::Bold(t) | Span::Italic(t) => Span::Italic(t),
+            other => other,
+        })
+        .collect()
 }
 
 fn list_marker(line: &str) -> Option<(usize, Option<String>, &str)> {
@@ -774,13 +875,47 @@ pub fn new_script(core: &mut EditorCore, ui: &mut UiState, code: &str) {
     }
 }
 
-/// Draws the documentation window (when open). Returns the code of a block
-/// whose "New script" button was clicked (the caller creates the script,
-/// see [`new_script`]).
-pub fn show(ctx: &egui::Context, core: &EditorCore, ui: &mut UiState) -> Option<String> {
-    let mut viewer = ui.doc_viewer.take()?;
-    // Which Spark blocks of the page are whole scripts (compiled once per
-    // block text).
+/// The note above a page when the keymap in use (another preset, or
+/// remapped keys) differs from the Ember keys the guides name, listing
+/// the user's own keys: "Your keys differ from the guides': Command
+/// Palette Ctrl+Shift+P (guide: Ctrl+K) · …".
+pub fn keys_note(ctx: &egui::Context) -> Option<String> {
+    let map = super::keymap::current(ctx);
+    let diffs = super::keymap::guide_key_differences(ctx, &map);
+    if diffs.is_empty() {
+        return None;
+    }
+    let list = diffs
+        .iter()
+        .map(|(cmd, mine, guide)| {
+            format!(
+                "{} {mine} (guide: {guide})",
+                cmd.label().trim_end_matches('…')
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Some(format!(
+        "{}  The guides name the Ember preset's keys; yours differ: {list}",
+        icons::KEYBOARD
+    ))
+}
+
+/// What the reader asked for while a page was drawn.
+#[derive(Debug, Default)]
+struct Outcome {
+    follow: Option<String>,
+    copied: Option<String>,
+    new_script: Option<String>,
+    back: bool,
+    browser_error: Option<String>,
+    /// Dock the viewer as a panel (`Some(true)`) or float it (`Some(false)`).
+    dock: Option<bool>,
+}
+
+/// Compiles the page's Spark blocks once each to know which are whole
+/// scripts (only those offer "New script").
+fn check_runnable(core: &EditorCore, viewer: &mut DocViewer) {
     for block in &viewer.blocks {
         if let Block::Code { lang, text } = block
             && is_spark(lang)
@@ -790,13 +925,238 @@ pub fn show(ctx: &egui::Context, core: &EditorCore, ui: &mut UiState) -> Option<
             viewer.runnable.insert(text.clone(), ok);
         }
     }
+}
+
+/// The viewer's toolbar and page (shared by the window and the panel).
+fn viewer_ui(
+    u: &mut Ui,
+    viewer: &mut DocViewer,
+    images: &mut super::doc_images::DocImages,
+    docked: bool,
+) -> Outcome {
+    let mut out = Outcome::default();
+    u.horizontal_wrapped(|u| {
+        if u.add_enabled(
+            !viewer.history.is_empty(),
+            egui::Button::new(icons::ARROW_LEFT),
+        )
+        .on_hover_text("Back")
+        .clicked()
+        {
+            out.back = true;
+        }
+        u.label(RichText::new(viewer.title()).strong());
+        // A panel is narrow: where the page is shows on Copy path.
+        if !docked {
+            u.label(
+                RichText::new(&viewer.page)
+                    .small()
+                    .color(PALETTE.text_faint),
+            );
+        }
+    });
+    if let Some(note) = keys_note(u.ctx()) {
+        u.label(RichText::new(note).small().color(PALETTE.warning));
+    }
+    u.horizontal_wrapped(|u| {
+        let headings: Vec<(usize, u8, String)> = viewer
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| match b {
+                Block::Heading(l, t) if *l <= 3 => Some((i, *l, t.clone())),
+                _ => None,
+            })
+            .collect();
+        egui::ComboBox::from_id_salt("doc_outline")
+            .selected_text(format!("{}  Sections", icons::LIST))
+            .truncate()
+            .height(400.0)
+            .show_ui(u, |u| {
+                for (i, level, text) in &headings {
+                    let indent = "    ".repeat(usize::from(level.saturating_sub(1)));
+                    if u.selectable_label(false, format!("{indent}{text}"))
+                        .clicked()
+                    {
+                        viewer.scroll_to = Some(*i);
+                    }
+                }
+            });
+        let (icon, label, tip) = if docked {
+            (
+                icons::ARROW_SQUARE_OUT,
+                "Float",
+                "Show the documentation in a floating window",
+            )
+        } else {
+            (
+                icons::SQUARES_FOUR,
+                "Dock",
+                "Show the documentation as a panel beside the scene view (remembered)",
+            )
+        };
+        if u.button(format!("{icon}  {label}"))
+            .on_hover_text(tip)
+            .clicked()
+        {
+            out.dock = Some(!docked);
+        }
+        let target = viewer.external_target();
+        if u.button(format!("{}  Open in browser", icons::ARROW_SQUARE_OUT))
+            .on_hover_text(&target)
+            .clicked()
+            && let Err(e) = super::commands::open_external(&target)
+        {
+            // No browser: the path goes to the clipboard and the
+            // message says where the page is.
+            u.ctx().copy_text(target.clone());
+            out.browser_error = Some(format!("{e}. The address was copied: {target}"));
+        }
+        if u.button(format!("{}  Copy path", icons::COPY))
+            .on_hover_text(&target)
+            .clicked()
+        {
+            u.ctx().copy_text(target.clone());
+        }
+        if !docked {
+            let from = match &viewer.source {
+                DocSource::File(p) => p.display().to_string(),
+                DocSource::Embedded => "built into the editor".to_string(),
+            };
+            u.label(RichText::new(from).small().color(PALETTE.text_faint));
+        }
+    });
+    u.separator();
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt(("doc_scroll", viewer.page.as_str()))
+        .auto_shrink([false, false]);
+    if viewer.reset_scroll {
+        scroll = scroll.vertical_scroll_offset(0.0);
+        viewer.reset_scroll = false;
+    }
+    let scroll_to = viewer.scroll_to.take();
+    scroll.show(u, |u| {
+        u.set_max_width(u.available_width().min(820.0));
+        // Documentation is read to be copied from (the editor's
+        // own panels keep labels unselectable).
+        u.style_mut().interaction.selectable_labels = true;
+        let root = viewer.docs_root();
+        let mut pics = Pictures {
+            page: &viewer.page,
+            root: root.as_deref(),
+            images,
+        };
+        for (i, block) in viewer.blocks.iter().enumerate() {
+            let marked = viewer.marked.filter(|m| m.0 == i).map(|m| m.1);
+            match block_ui(
+                u,
+                block,
+                scroll_to == Some(i),
+                marked,
+                &viewer.runnable,
+                &mut pics,
+            ) {
+                Some(PageAction::Follow(t)) => out.follow = Some(t),
+                Some(PageAction::Copy(code)) => out.copied = Some(code),
+                Some(PageAction::NewScript(code)) => out.new_script = Some(code),
+                None => {}
+            }
+        }
+    });
+    out
+}
+
+/// Acts on what the reader asked for; returns the code of a "New script"
+/// button that was pressed.
+fn apply(
+    ctx: &egui::Context,
+    ui: &mut UiState,
+    viewer: &mut DocViewer,
+    out: Outcome,
+) -> Option<String> {
+    if let Some(e) = out.browser_error {
+        ui.error(e);
+    }
+    if let Some(code) = out.copied {
+        let lines = code.lines().count();
+        ctx.copy_text(code);
+        ui.status(format!(
+            "Copied {lines} line{} of code",
+            if lines == 1 { "" } else { "s" }
+        ));
+    }
+    if out.back
+        && let Err(e) = viewer.back()
+    {
+        ui.error(e);
+    }
+    if let Some(target) = out.follow {
+        match viewer.follow(&target) {
+            Ok(Some(url)) => {
+                if let Err(e) = super::commands::open_external(&url) {
+                    ui.error(e);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => ui.error(e),
+        }
+    }
+    if let Some(dock) = out.dock {
+        set_docked(ui, dock);
+    }
+    out.new_script
+}
+
+/// Reopens the page that was open when the editor closed (`page` from the
+/// project session): a Documentation panel restored with the layout shows
+/// it again instead of coming back empty. Nothing happens without a page,
+/// for a page that no longer exists, or when the viewer is docked but the
+/// layout has no Documentation panel.
+pub fn restore(ui: &mut UiState, page: Option<&str>) {
+    let Some(page) = page else {
+        return;
+    };
+    if ui.prefs.docs_docked && !ui.has_tab(&Tab::Docs) {
+        return;
+    }
+    match DocViewer::open(page) {
+        Ok(v) => ui.doc_viewer = Some(v),
+        Err(e) => log::info!("documentation page {page} not reopened: {e}"),
+    }
+}
+
+/// Shows the documentation as a dock panel (`true`, remembered in the
+/// preferences) or in a floating window.
+pub fn set_docked(ui: &mut UiState, docked: bool) {
+    if ui.prefs.docs_docked != docked {
+        ui.prefs.docs_docked = docked;
+        ui.prefs_dirty = true;
+    }
+    if docked {
+        ui.open_tab(Tab::Docs);
+    } else {
+        // Deferred: the panel may be the one asking, while the dock draws.
+        ui.tab_close_requests.push(Tab::Docs);
+    }
+}
+
+/// Draws the floating documentation window, when the viewer is not docked.
+/// Returns the code of a "New script" button that was pressed (the caller
+/// makes the script).
+pub fn show(ctx: &egui::Context, core: &EditorCore, ui: &mut UiState) -> Option<String> {
+    if ui.prefs.docs_docked {
+        // Docked: the panel draws it. A page opened while no panel is
+        // there opens one; closing the panel closes the page.
+        if ui.doc_viewer.is_some() && !ui.has_tab(&Tab::Docs) && !ui.tab_requested(&Tab::Docs) {
+            ui.doc_viewer = None;
+        }
+        return None;
+    }
+    let mut viewer = ui.doc_viewer.take()?;
+    check_runnable(core, &mut viewer);
     let mut open = true;
-    let mut follow: Option<String> = None;
-    let mut copied: Option<String> = None;
-    let mut new_script: Option<String> = None;
-    let mut back = false;
-    let mut browser_error: Option<String> = None;
     let screen = ctx.content_rect();
+    let mut out = Outcome::default();
     egui::Window::new(format!("{}  Documentation", icons::BOOK_OPEN))
         .id(egui::Id::unique("doc_viewer"))
         .open(&mut open)
@@ -808,134 +1168,48 @@ pub fn show(ctx: &egui::Context, core: &EditorCore, ui: &mut UiState) -> Option<
         .collapsible(false)
         .resizable(true)
         .show(ctx, |u| {
-            u.horizontal_wrapped(|u| {
-                if u.add_enabled(
-                    !viewer.history.is_empty(),
-                    egui::Button::new(icons::ARROW_LEFT),
-                )
-                .on_hover_text("Back")
-                .clicked()
-                {
-                    back = true;
-                }
-                u.label(RichText::new(viewer.title()).strong());
-                u.label(
-                    RichText::new(&viewer.page)
-                        .small()
-                        .color(PALETTE.text_faint),
-                );
-            });
-            u.horizontal_wrapped(|u| {
-                let headings: Vec<(usize, u8, String)> = viewer
-                    .blocks
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, b)| match b {
-                        Block::Heading(l, t) if *l <= 3 => Some((i, *l, t.clone())),
-                        _ => None,
-                    })
-                    .collect();
-                egui::ComboBox::from_id_salt("doc_outline")
-                    .selected_text(format!("{}  Sections", icons::LIST))
-                    .height(400.0)
-                    .show_ui(u, |u| {
-                        for (i, level, text) in &headings {
-                            let indent = "    ".repeat(usize::from(level.saturating_sub(1)));
-                            if u.selectable_label(false, format!("{indent}{text}"))
-                                .clicked()
-                            {
-                                viewer.scroll_to = Some(*i);
-                            }
-                        }
-                    });
-                let target = viewer.external_target();
-                if u.button(format!("{}  Open in browser", icons::ARROW_SQUARE_OUT))
-                    .on_hover_text(&target)
-                    .clicked()
-                    && let Err(e) = super::commands::open_external(&target)
-                {
-                    // No browser: the path goes to the clipboard and the
-                    // message says where the page is.
-                    u.ctx().copy_text(target.clone());
-                    browser_error = Some(format!("{e}. The address was copied: {target}"));
-                }
-                if u.button(format!("{}  Copy path", icons::COPY))
-                    .on_hover_text(&target)
-                    .clicked()
-                {
-                    u.ctx().copy_text(target.clone());
-                }
-                let from = match &viewer.source {
-                    DocSource::File(p) => p.display().to_string(),
-                    DocSource::Embedded => "built into the editor".to_string(),
-                };
-                u.label(RichText::new(from).small().color(PALETTE.text_faint));
-            });
-            u.separator();
-            let mut scroll = egui::ScrollArea::vertical()
-                .id_salt(("doc_scroll", viewer.page.as_str()))
-                .auto_shrink([false, false]);
-            if viewer.reset_scroll {
-                scroll = scroll.vertical_scroll_offset(0.0);
-                viewer.reset_scroll = false;
-            }
-            let scroll_to = viewer.scroll_to.take();
-            scroll.show(u, |u| {
-                u.set_max_width(u.available_width().min(820.0));
-                // Documentation is read to be copied from (the editor's
-                // own panels keep labels unselectable).
-                u.style_mut().interaction.selectable_labels = true;
-                let root = viewer.docs_root();
-                let mut pics = Pictures {
-                    page: &viewer.page,
-                    root: root.as_deref(),
-                    images: &mut ui.doc_images,
-                };
-                for (i, block) in viewer.blocks.iter().enumerate() {
-                    match block_ui(u, block, scroll_to == Some(i), &viewer.runnable, &mut pics) {
-                        Some(PageAction::Follow(t)) => follow = Some(t),
-                        Some(PageAction::Copy(code)) => copied = Some(code),
-                        Some(PageAction::NewScript(code)) => new_script = Some(code),
-                        None => {}
-                    }
-                }
-            });
+            out = viewer_ui(u, &mut viewer, &mut ui.doc_images, false);
         });
-    if let Some(e) = browser_error {
-        ui.error(e);
-    }
-    if let Some(code) = copied {
-        let lines = code.lines().count();
-        ctx.copy_text(code);
-        ui.status(format!(
-            "Copied {lines} line{} of code",
-            if lines == 1 { "" } else { "s" }
-        ));
-    }
-    if back && let Err(e) = viewer.back() {
-        ui.error(e);
-    }
-    if let Some(target) = follow {
-        match viewer.follow(&target) {
-            Ok(Some(url)) => {
-                if let Err(e) = super::commands::open_external(&url) {
-                    ui.error(e);
-                }
-            }
-            Ok(None) => {}
-            Err(e) => ui.error(e),
-        }
-    }
+    let code = apply(ctx, ui, &mut viewer, out);
     if open {
         ui.doc_viewer = Some(viewer);
     }
-    new_script
+    code
+}
+
+/// The Documentation panel (the viewer docked): the open page, or the
+/// Help pages to choose from.
+pub fn panel(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let Some(mut viewer) = ui.doc_viewer.take() else {
+        u.add_space(8.0);
+        u.label(RichText::new("Documentation").strong());
+        u.add_space(4.0);
+        for &(label, page) in HELP_PAGES {
+            if u.link(format!("{}  {label}", icons::BOOK_OPEN)).clicked() {
+                open(ui, page);
+            }
+        }
+        return;
+    };
+    check_runnable(core, &mut viewer);
+    let out = egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(6, 4))
+        .show(u, |u| viewer_ui(u, &mut viewer, &mut ui.doc_images, true))
+        .inner;
+    let ctx = u.ctx().clone();
+    let code = apply(&ctx, ui, &mut viewer, out);
+    // Floated: the window takes the page over.
+    ui.doc_viewer = Some(viewer);
+    if let Some(code) = code {
+        new_script(core, ui, &code);
+    }
 }
 
 fn block_ui(
     u: &mut Ui,
     block: &Block,
     scroll_here: bool,
+    marked_row: Option<usize>,
     runnable: &HashMap<String, bool>,
     pics: &mut Pictures<'_>,
 ) -> Option<PageAction> {
@@ -948,6 +1222,7 @@ fn block_ui(
                 3 => 16.0,
                 _ => 14.0,
             };
+            let text = plain_text(&parse_inline(text));
             let r = u.label(RichText::new(text).size(size).strong().color(PALETTE.text));
             if scroll_here {
                 r.scroll_to_me(Some(egui::Align::TOP));
@@ -1025,6 +1300,7 @@ fn block_ui(
         Block::Table(rows) => {
             let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
             let width = u.available_width();
+            let mut followed = None;
             egui::Grid::new(u.next_auto_id())
                 .striped(true)
                 .num_columns(cols)
@@ -1032,20 +1308,41 @@ fn block_ui(
                 .max_col_width((width / cols.max(1) as f32).max(80.0))
                 .show(u, |u| {
                     for (r, row) in rows.iter().enumerate() {
-                        for cell in row {
-                            let text = plain_text(&parse_inline(cell));
+                        let marked = marked_row == Some(r);
+                        for (c, cell) in row.iter().enumerate() {
+                            let spans = parse_inline(cell);
+                            // Cells with links draw them as links.
+                            if r > 0
+                                && !marked
+                                && spans.iter().any(|s| matches!(s, Span::Link { .. }))
+                            {
+                                let cell_w = (width / cols.max(1) as f32).max(80.0);
+                                u.scope(|u| {
+                                    u.set_max_width(cell_w);
+                                    if let Some(t) = spans_ui(u, &spans, pics) {
+                                        followed = Some(t);
+                                    }
+                                });
+                                continue;
+                            }
+                            let text = plain_text(&spans);
                             let t = if r == 0 {
                                 RichText::new(text).strong()
+                            } else if marked {
+                                RichText::new(text).strong().color(PALETTE.accent)
                             } else {
                                 RichText::new(text)
                             };
-                            u.add(egui::Label::new(t).wrap());
+                            let resp = u.add(egui::Label::new(t).wrap());
+                            if marked && c == 0 && scroll_here {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                            }
                         }
                         u.end_row();
                     }
                 });
             u.add_space(6.0);
-            None
+            followed.map(PageAction::Follow)
         }
         Block::Rule => {
             u.separator();
@@ -1057,6 +1354,29 @@ fn block_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Documentation panel restored with the layout after a restart shows
+    /// the page it had, not the empty page list.
+    #[test]
+    fn a_restored_docs_panel_gets_its_page_back() {
+        let mut ui = UiState::default();
+        ui.prefs.docs_docked = true;
+        // No panel in the layout: nothing to show it in.
+        restore(&mut ui, Some("editor-reference.md"));
+        assert!(ui.doc_viewer.is_none());
+        let first = ui.dock.iter_all_tabs().next().map(|(p, _)| p).unwrap();
+        ui.dock[first.surface].push_to_first_leaf(Tab::Docs);
+        restore(&mut ui, Some("editor-reference.md"));
+        assert_eq!(
+            ui.doc_viewer.as_ref().map(|v| v.page.as_str()),
+            Some("editor-reference.md")
+        );
+        // A page that went away (or a hostile path) is skipped.
+        ui.doc_viewer = None;
+        restore(&mut ui, Some("../../etc/passwd"));
+        restore(&mut ui, Some("no-such-page.md"));
+        assert!(ui.doc_viewer.is_none());
+    }
 
     #[test]
     fn inline_formatting() {
@@ -1275,8 +1595,163 @@ mod tests {
     }
 
     #[test]
+    fn the_tutorial_and_the_cheat_sheet_link_to_sections_that_exist() {
+        for page in ["getting-started.md", "editor-reference.md"] {
+            let v = DocViewer::open(page).unwrap();
+            let mut links = Vec::new();
+            for block in &v.blocks {
+                if let Block::Paragraph(spans) | Block::Item(_, _, spans) | Block::Quote(spans) =
+                    block
+                {
+                    for span in spans {
+                        if let Span::Link { target, .. } = span {
+                            links.push(target.clone());
+                        }
+                    }
+                }
+            }
+            assert!(!links.is_empty(), "{page} has links");
+            for link in links {
+                if link.starts_with("http") {
+                    continue;
+                }
+                let (target, anchor) = match link.split_once('#') {
+                    Some((t, a)) => (t, Some(a)),
+                    None => (link.as_str(), None),
+                };
+                let dest = if target.is_empty() {
+                    v.clone()
+                } else {
+                    let mut w = v.clone();
+                    assert!(w.follow(target).is_ok(), "{page}: {link}");
+                    w
+                };
+                if let Some(a) = anchor {
+                    assert!(
+                        dest.find_anchor(a).is_some(),
+                        "{page}: {link} names a section that does not exist"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Text a page shows as plain words (code and code blocks excluded).
+    fn shown_words(blocks: &[Block]) -> Vec<String> {
+        let words = |spans: Vec<Span>| -> Vec<String> {
+            spans
+                .into_iter()
+                .filter_map(|s| match s {
+                    Span::Text(t) | Span::Bold(t) | Span::Italic(t) => Some(t),
+                    Span::Link { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut out = Vec::new();
+        for b in blocks {
+            match b {
+                Block::Paragraph(spans) | Block::Item(_, _, spans) | Block::Quote(spans) => {
+                    out.extend(words(spans.clone()));
+                }
+                Block::Heading(_, text) => out.extend(words(parse_inline(text))),
+                Block::Table(rows) => {
+                    for cell in rows.iter().flatten() {
+                        out.extend(words(parse_inline(cell)));
+                    }
+                }
+                Block::Code { .. } | Block::Rule => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn links_inside_bold_and_italic_are_links() {
+        assert_eq!(
+            parse_inline("**[Your first obby](#your-first-obby)** (15 minutes)"),
+            vec![
+                Span::Link {
+                    text: "Your first obby".into(),
+                    target: "#your-first-obby".into()
+                },
+                Span::Text(" (15 minutes)".into()),
+            ]
+        );
+        assert_eq!(
+            parse_inline("*see [the API](scripting-api.md) and `x`*"),
+            vec![
+                Span::Italic("see ".into()),
+                Span::Link {
+                    text: "the API".into(),
+                    target: "scripting-api.md".into()
+                },
+                Span::Italic(" and ".into()),
+                Span::Code("x".into()),
+            ]
+        );
+        assert_eq!(
+            parse_inline("[**Create**](a.md)"),
+            vec![Span::Link {
+                text: "Create".into(),
+                target: "a.md".into()
+            }]
+        );
+    }
+
+    /// No page of the built-in documentation shows raw Markdown link
+    /// syntax: every `[text](target)` becomes a link wherever it is (bold,
+    /// italics, tables, headings).
+    #[test]
+    fn no_embedded_page_shows_raw_link_markdown() {
+        for (page, md) in EMBEDDED {
+            for word in shown_words(&parse(md)) {
+                assert!(
+                    !word.contains("]("),
+                    "{page} shows raw link Markdown: {word:?}"
+                );
+            }
+        }
+    }
+
+    /// Anchor links in the built-in pages lead to sections that exist.
+    #[test]
+    fn every_embedded_anchor_link_finds_its_section() {
+        for (page, md) in EMBEDDED {
+            let mut links = Vec::new();
+            for b in parse(md) {
+                let spans = match b {
+                    Block::Paragraph(s) | Block::Item(_, _, s) | Block::Quote(s) => s,
+                    Block::Table(rows) => rows
+                        .iter()
+                        .flatten()
+                        .flat_map(|c| parse_inline(c))
+                        .collect(),
+                    _ => continue,
+                };
+                for s in spans {
+                    if let Span::Link { target, .. } = s
+                        && let Some(anchor) = target.strip_prefix('#')
+                    {
+                        links.push(anchor.to_string());
+                    }
+                }
+            }
+            let v = DocViewer::open(page).unwrap();
+            for a in links {
+                assert!(
+                    v.find_anchor(&a).is_some(),
+                    "{page}: #{a} names a section that does not exist"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn help_opens_a_visible_window() {
         let mut ui = UiState::default();
+        // The floating window (the panel is the default; see laptop_tests).
+        ui.prefs.docs_docked = false;
         open(&mut ui, "getting-started.md");
         assert!(ui.doc_viewer.is_some());
         let (msg, err, _) = ui.status.clone().unwrap();
@@ -1361,6 +1836,8 @@ mod tests {
             );
             assert_eq!(v.docs_root(), Some(docs.clone()));
         }
+        // The Documentation panel opens on the first frame, draws on the next.
+        h.idle();
         h.idle();
         assert_eq!(h.ui.doc_images.loading(), 1, "read off the UI thread");
         let ctx = h.ctx.clone();
@@ -1416,9 +1893,7 @@ mod tests {
             "fn on_start() {\n    print(\"hi\")\n}\n"
         );
         assert!(
-            h.ui.dock
-                .find_tab(&crate::gui::state::Tab::Script(path.into()))
-                .is_some(),
+            h.ui.dock.find_tab(&Tab::Script(path.into())).is_some(),
             "opened in the script editor"
         );
         // The window is out of the way: the new script is in front.
@@ -1505,6 +1980,29 @@ mod tests {
             "selected text copied: {:?}",
             h.clipboard
         );
+    }
+
+    #[test]
+    fn the_page_names_the_users_own_keys_when_the_preset_differs() {
+        let mut h = harness_with_sample();
+        assert!(
+            h.find_containing("yours differ").is_none(),
+            "no note with the Ember keys"
+        );
+        h.ui.prefs.keymap.preset = crate::gui::keymap::KeymapPreset::Godot;
+        h.idle();
+        h.idle();
+        let note = h
+            .texts_containing("yours differ")
+            .into_iter()
+            .next()
+            .expect("the note is drawn");
+        assert!(
+            note.contains("Command Palette Ctrl+Shift+P (guide: Ctrl+K)"),
+            "{note}"
+        );
+        assert!(note.contains("Save All Ctrl+Alt+Shift+S"), "{note}");
+        assert!(!note.contains("Undo"), "same keys are not listed: {note}");
     }
 
     #[test]

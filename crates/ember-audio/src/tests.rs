@@ -1473,3 +1473,43 @@ fn recorded_starts_outlive_their_voices() {
     a.record_starts(false);
     assert_eq!(a.started_voices().count(), 0);
 }
+
+#[test]
+fn voices_start_part_way_through_their_clip() {
+    let mut a = Audio::simulated_device();
+    a.load_clip("long", wav(2.0, 8000)).unwrap();
+    let v = a
+        .play(
+            "long",
+            PlayParams {
+                start: 1.5,
+                ..PlayParams::default()
+            },
+        )
+        .unwrap();
+    assert!((a.voice_playback_position(v).unwrap() - 1.5).abs() < 1e-9);
+    a.update(0.25);
+    let p = a.voice_playback_position(v).unwrap();
+    assert!((1.6..1.9).contains(&p), "{p}");
+    // The last half second plays, then the voice ends.
+    a.update(0.5);
+    a.update(0.1);
+    assert!(!a.is_playing(v));
+    // Past the end, negative or not finite: clamped.
+    for (start, at) in [(9.0, 2.0), (-1.0, 0.0), (f64::NAN, 0.0)] {
+        let mut a = audio_with(&[("long", 2.0)]);
+        let v = a
+            .play(
+                "long",
+                PlayParams {
+                    start,
+                    ..PlayParams::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            (a.voice_playback_position(v).unwrap() - at).abs() < 1e-3,
+            "{start}"
+        );
+    }
+}

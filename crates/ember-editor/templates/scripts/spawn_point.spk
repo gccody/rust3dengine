@@ -1,0 +1,206 @@
+// Spawn point: where the player starts, and where it comes back when it
+// falls off the level, loses all its health or touches a Kill zone. The
+// level keeps going (nothing is reloaded): only the player is moved back.
+// Put it on a flat pad (Create > Gameplay > Spawn Point makes one).
+//
+// The player is the entity tagged `target_tag` (the Player controller and
+// Rolling ball templates tag theirs "player"). Other templates find this
+// spawn point by its tag, "spawn_point" (added when the script is attached):
+// * a Checkpoint moves the respawn point: it sets `respawn_position`;
+// * a Kill zone asks for a respawn: it sets `respawn_now`. Your scripts can
+//   do the same: world.find_tagged("spawn_point").set_bool("respawn_now", true)
+// * Game rules read `respawns` to count lives.
+export var target_tag: str = "player"
+// Move the player onto the pad when the game starts (not with the editor's
+// Play From Here, which starts it on the spot you chose).
+export var place_at_start: bool = true
+// How high above the pad the player appears (it then drops onto it).
+export var spawn_height: float = 1.2
+// Falling below this height (m) respawns the player.
+export var fall_height: float = -10.0
+// Respawn when the player's `health` drops to 0 (the Player controller and
+// Rolling ball templates have a `health`).
+export var respawn_at_zero_health: bool = true
+// Seconds after a respawn during which the player's health stays full.
+export var protect_time: float = 1.5
+// What the player sees and hears when it comes back: the screen flashes
+// (`flash_color`; 0 seconds: no flash), `respawn_message` shows for a moment
+// (empty: none) and `respawn_sound` plays (Create > Gameplay > Spawn Point
+// picks the starter "hurt" sound; empty: silent).
+export var flash_seconds: float = 0.6
+export var flash_color: color = vec3(0.9, 0.1, 0.1)
+export var respawn_message: str = "Try again!"
+export var respawn_sound: sound
+// Where the player comes back: above the pad at start, then where the last
+// checkpoint says.
+export var respawn_position: vec3 = vec3(0, 0, 0)
+// Set it to true (from any script) to respawn the player.
+export var respawn_now: bool = false
+// How many times the player came back (read it to count lives).
+export var respawns: int = 0
+// What sent the player back, shown under the respawn message so the
+// player learns what to avoid ("Touched Spinning Bar"): a Kill zone puts
+// its name in `respawn_cause` when it asks for the respawn, and Hazards
+// and Enemies put theirs in `last_hurt_by` whenever they hurt the player.
+// Your scripts can do the same: spawn.set_str("respawn_cause", self.name)
+export var respawn_cause: str = ""
+export var last_hurt_by: str = ""
+// Show what sent the player back.
+export var show_cause: bool = true
+
+var player: entity
+// Seconds until the next look for a player (when there is none yet).
+var search_in = 0.0
+// The player's health at the start, given back on every respawn (-1: the
+// player has no `health`), and whether it was read yet.
+var start_health = -1.0
+var health_read = false
+// Seconds of protection left after a respawn.
+var protect_for = 0.0
+// The player has no `health` field (said once, see `player_health`).
+var no_health = false
+// Set once the console was told about a missing player (see `hint`).
+var hinted = false
+// Seconds of the respawn flash and message left.
+var feedback_for = 0.0
+// The line under the message: what sent the player back.
+var cause_text = ""
+
+fn on_start() {
+    respawn_position = self.world_position + vec3(0, spawn_height, 0)
+    player = world.find_tagged(target_tag)
+    if player.valid() and game.play_from_here() {
+        // The editor's Play From Here put the player on a chosen spot: it
+        // starts there, and comes back there until a checkpoint is reached.
+        respawn_position = player.world_position
+        return
+    }
+    if player.valid() and place_at_start {
+        move_player()
+    }
+}
+
+fn on_update(dt: float) {
+    show_feedback(dt)
+    if not player.valid() {
+        // No player yet (or it was destroyed): look again a few times a
+        // second instead of every frame.
+        respawn_now = false
+        search_in -= dt
+        if search_in > 0.0 {
+            return
+        }
+        search_in = 0.33
+        player = world.find_tagged(target_tag)
+        if not player.valid() {
+            hint()
+            return
+        }
+        health_read = false
+    }
+    if not health_read {
+        // Read once, at the first update (before anything hurt the player).
+        start_health = player_health()
+        health_read = true
+    }
+    if protect_for > 0.0 {
+        protect_for -= dt
+        // Hits do not count for a moment after coming back.
+        if start_health > 0.0 and player_health() < start_health {
+            player.set_float("health", start_health)
+        }
+    }
+    // One respawn per frame, whatever asked for it.
+    if respawn_now {
+        if respawn_cause != "" {
+            respawn("Touched " + respawn_cause)
+        } else {
+            respawn("Touched a kill zone")
+        }
+    } else if player.world_position.y < fall_height {
+        respawn("Fell off the level")
+    } else if respawn_at_zero_health and start_health > 0.0 and player_health() <= 0.0 {
+        if last_hurt_by != "" {
+            respawn("Out of health: hit by " + last_hurt_by)
+        } else {
+            respawn("Ran out of health")
+        }
+    }
+}
+
+// `cause` says what sent the player back ("Touched Lava").
+fn respawn(cause: str) {
+    respawn_now = false
+    respawn_cause = ""
+    last_hurt_by = ""
+    cause_text = cause
+    respawns += 1
+    move_player()
+    // Full health again.
+    if start_health > 0.0 {
+        player.set_float("health", start_health)
+        protect_for = protect_time
+    }
+    print(f"{player.name}: {cause}. Back to the spawn point (respawns: {respawns})")
+    feedback_for = math.max(flash_seconds, 1.2)
+    if respawn_sound != "" {
+        audio.play(respawn_sound)
+    }
+}
+
+// The flash fading out over the screen and the message over the player.
+fn show_feedback(dt: float) {
+    if feedback_for <= 0.0 {
+        return
+    }
+    // Real time: a paused or slowed game still fades the flash out.
+    feedback_for -= time.unscaled_delta()
+    let size = ui.screen_size()
+    if flash_seconds > 0.0 and feedback_for > 0.0 {
+        let left = math.max(feedback_for - (math.max(flash_seconds, 1.2) - flash_seconds), 0.0)
+        ui.rect(vec2(0, 0), size, flash_color, 0.55 * left / flash_seconds)
+    }
+    if respawn_message != "" and feedback_for > 0.0 {
+        let alpha = math.min(feedback_for / 0.4, 1.0)
+        ui.text_centered_alpha(respawn_message, vec2(size.x * 0.5, size.y * 0.32), 48.0, vec3(1, 1, 1), alpha)
+    }
+    if show_cause and cause_text != "" and feedback_for > 0.0 {
+        let alpha = math.min(feedback_for / 0.4, 1.0)
+        ui.text_centered_alpha(cause_text, vec2(size.x * 0.5, size.y * 0.32 + 52.0), 30.0, vec3(1.0, 0.85, 0.5), alpha)
+    }
+}
+
+// Puts the player at the respawn position, standing still.
+fn move_player() {
+    player.position = respawn_position
+    if player.has_component("character_controller") {
+        // A Player Character: stop its walking, jumping and falling.
+        player.character_velocity = vec3(0, 0, 0)
+    } else if player.has_component("rigid_body") {
+        // A physics ball: stop it rolling and spinning.
+        player.velocity = vec3(0, 0, 0)
+        player.angular_velocity = vec3(0, 0, 0)
+    }
+}
+
+// The player's `health`, or -1 when none of its scripts has one.
+fn player_health() -> float {
+    if not player.has_field("health") {
+        if not no_health {
+            no_health = true
+            print("Spawn point: " + player.name + " has no `health` field, so it is only respawned when it falls or touches a kill zone.")
+        }
+        return -1.0
+    }
+    return player.get_float("health")
+}
+
+// Says once why nobody is respawned when nothing carries `target_tag` (an
+// untagged player, or a typo in Target Tag).
+fn hint() {
+    if hinted {
+        return
+    }
+    hinted = true
+    print("Spawn point: nothing is tagged \"" + target_tag + "\", so there is no player to place: select the player and add the tag (+ add tag in the inspector), or change Target Tag.")
+}

@@ -33,7 +33,7 @@
 //! forward shader has no texture slot left, so area lights share the point and spot lights'
 //! atlas texture and 64-entry tile table.
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 
 use crate::color::luminance;
 use crate::frame::{DirectionalLightDesc, PointLightDesc, SpotLightDesc};
@@ -337,6 +337,68 @@ const CUBE_FACES: [Vec3; 6] = [
     Vec3::NEG_Z,
 ];
 
+/// A light texture index as the shader reads it (−1 for none).
+fn texture_layer(id: Option<crate::frame::LightTextureId>) -> f32 {
+    id.map_or(-1.0, |t| t.0 as f32)
+}
+
+/// A light's (nadir, right) axes from its rotation: `nadir` and +X turned by `rotation`
+/// (identity for a rotation that is not finite).
+pub(crate) fn light_basis(rotation: Quat, nadir: Vec3) -> (Vec3, Vec3) {
+    let r = if rotation.is_finite() && rotation.length_squared() > 1e-6 {
+        rotation.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    (r * nadir, r * Vec3::X)
+}
+
+/// A spot light's right axis: its rotation's +X made square to the axis `dir` (any
+/// square direction when they are parallel).
+pub(crate) fn spot_right(rotation: Quat, dir: Vec3) -> Vec3 {
+    let x = light_basis(rotation, Vec3::NEG_Z).1;
+    (x - dir * x.dot(dir))
+        .try_normalize()
+        .unwrap_or_else(|| dir.any_orthonormal_vector())
+}
+
+/// The primary sun's cookie as the shader reads it: (u row, v row), where
+/// `u = dot(world, row.xyz) + row.w`. `None` when the cookie is unusable: a texture the
+/// renderer does not hold (`count`), a size that is not positive, an origin that is not
+/// finite or a degenerate direction `dir` (the way the light travels).
+pub(crate) fn sun_cookie_rows(
+    cookie: &crate::frame::SunCookie,
+    dir: Vec3,
+    count: u32,
+) -> Option<([f32; 4], [f32; 4])> {
+    let size = cookie.size;
+    if cookie.texture.0 >= count || !size.is_finite() || size < 1e-3 || !cookie.origin.is_finite() {
+        return None;
+    }
+    let d = dir.try_normalize()?;
+    let right = spot_right(cookie.rotation, d);
+    // The image's up: square to the right and the travel direction (+Y of a light
+    // looking along -Z).
+    let up = right.cross(d);
+    let row = |axis: Vec3| {
+        let a = axis / size;
+        a.extend(-a.dot(cookie.origin)).to_array()
+    };
+    // v runs down the image.
+    Some((row(right), row(-up)))
+}
+
+/// Turns light texture layers the renderer does not hold (`count` and up) off.
+pub(crate) fn drop_missing_textures(lights: &mut [GpuLocalLight], count: u32) {
+    for l in lights {
+        for layer in &mut l.cone[2..4] {
+            if *layer >= count as f32 {
+                *layer = -1.0;
+            }
+        }
+    }
+}
+
 /// Selects the local lights of a frame and assigns shadow tiles, to them and to the
 /// shadowed area lights `areas` (already selected by the area pass; their tiles are in
 /// [`LocalLightPlan::area_tiles`]). `previous` holds the tiles of the atlas with the
@@ -363,8 +425,16 @@ pub(crate) fn plan_local_lights(
                     light: GpuLocalLight {
                         position_range: l.position.extend(l.range).to_array(),
                         color_shadow: color.extend(-1.0).to_array(),
-                        direction_kind: [0.0, -1.0, 0.0, 0.0],
-                        cone: [0.0, 1.0, 0.0, 0.0],
+                        // The profile's nadir is the light's local -Y.
+                        direction_kind: light_basis(l.rotation, Vec3::NEG_Y)
+                            .0
+                            .extend(0.0)
+                            .to_array(),
+                        cone: [0.0, 1.0, texture_layer(l.profile), -1.0],
+                        basis: light_basis(l.rotation, Vec3::NEG_Y)
+                            .1
+                            .extend(0.0)
+                            .to_array(),
                     },
                     position: l.position,
                     range: l.range,
@@ -402,7 +472,15 @@ pub(crate) fn plan_local_lights(
                         position_range: l.position.extend(l.range).to_array(),
                         color_shadow: color.extend(-1.0).to_array(),
                         direction_kind: dir.extend(1.0).to_array(),
-                        cone: [scale, -cos_outer * scale, 0.0, 0.0],
+                        cone: [
+                            scale,
+                            -cos_outer * scale,
+                            texture_layer(l.profile),
+                            texture_layer(l.cookie),
+                        ],
+                        basis: spot_right(l.rotation, dir)
+                            .extend(1.0 / outer.tan().max(1e-4))
+                            .to_array(),
                     },
                     position: l.position,
                     range: l.range,
@@ -457,7 +535,8 @@ pub(crate) fn plan_local_lights(
                     position_range: [0.0; 4],
                     color_shadow: [0.0, 0.0, 0.0, -1.0],
                     direction_kind: [0.0; 4],
-                    cone: [0.0; 4],
+                    cone: [0.0, 0.0, -1.0, -1.0],
+                    basis: [0.0; 4],
                 },
                 position: a.position,
                 range: a.reach,

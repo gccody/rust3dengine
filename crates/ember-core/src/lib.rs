@@ -12,7 +12,8 @@
 //!   control server).
 //! * [`components`] — the closed set of built-in components (transform,
 //!   camera, mesh renderer, lights, rigid bodies, colliders, scripts, audio),
-//!   plus the [`animation`] components (animator, skin, morph weights).
+//!   plus the [`animation`] components (animator, skin, morph weights) and the
+//!   [`anim_graph`] state-machine assets animators play.
 //! * [`lookdev`] — spot lights, material texture transforms and samplers, fog, color
 //!   grading, eye adaptation and `.material.ron` assets.
 //! * [`physics`] — joints, character controllers, mesh colliders, named
@@ -46,6 +47,8 @@
 //! * [`decal`] — projected box decals.
 //! * [`material_shader`] — references to custom material shaders and their
 //!   parameter values.
+//! * [`material_instance`] — material assets that inherit from a parent material and
+//!   override some of its fields.
 //! * [`lighting`] — baked irradiance volumes, area lights, volumetric fog and
 //!   screen-space reflection settings.
 //! * [`profiler`] — the frame profiler (CPU scopes, GPU pass times,
@@ -53,31 +56,44 @@
 
 pub mod actions;
 pub mod activation;
+pub mod anim_graph;
 pub mod animation;
 pub mod assets;
+pub mod atmosphere;
 pub mod audio;
 pub mod blockout;
 pub mod changes;
 pub mod compact;
 pub mod components;
+pub mod data_asset;
 pub mod decal;
+pub mod editable_mesh;
+pub mod editor_flags;
+pub mod effect_asset;
 pub mod finite;
 pub mod fsutil;
 mod global_pass;
 pub mod hierarchy;
 pub mod id;
+pub mod ik;
 pub mod import_settings;
 pub mod input;
 pub mod input_labels;
 pub mod lighting;
+pub mod lighting_scenarios;
 pub mod lod;
 pub mod lookdev;
+pub mod material_graph;
+pub mod material_instance;
 pub mod material_shader;
 pub mod navigation;
+pub mod network;
 pub mod pak;
 pub mod par_write;
+pub mod particle_modules;
 pub mod particle_presets;
 pub mod particles;
+pub mod parts;
 pub mod persistent;
 pub mod physics;
 pub mod prefab;
@@ -86,34 +102,43 @@ pub mod project;
 pub mod render_features;
 pub mod save;
 pub mod scene;
+pub mod sequence;
+pub mod spline;
+pub mod steam;
 pub mod time;
 pub mod ui;
 pub mod userdata;
 pub mod vehicle;
+pub mod vertex_paint;
 pub mod world;
 
 pub use activation::Inactive;
-pub use animation::{AnimationEvent, Animator, MorphWeights, Skin};
+pub use animation::{AnimationEvent, Animator, DriverSource, MorphWeights, ParamDriver, Skin};
 pub use audio::{AudioBusSettings, AudioEffectSettings, AudioProjectSettings, AudioRolloff};
-pub use blockout::{BLOCKOUT_PART_TAG, Blockout, BlockoutShape};
+pub use blockout::{BLOCKOUT_PART_TAG, Blockout, BlockoutPivot, BlockoutShape};
 pub use changes::{ChangeCursor, Changes, ContentChanges, ContentCursor};
 pub use components::*;
 pub use decal::Decal;
+pub use editable_mesh::{EditableMesh, FaceUv, MeshFace};
+pub use editor_flags::EditorFlags;
 pub use hierarchy::SiblingOrder;
 pub use id::{EntityId, IdMap, IdSet};
+pub use ik::{AimAxis, FootIk, LookAtIk, TwoBoneIk};
 pub use lod::{Lod, LodChoice, LodLevel};
-pub use lookdev::SpotLight;
+pub use lookdev::{LightCookie, LightProfile, SpotLight};
 pub use navigation::{
     NavAgent, NavArea, NavAreaShape, NavGeometrySource, NavLink, NavLinkKind, NavMeshSurface,
     NavObstacle, NavObstacleShape,
 };
+pub use network::NetworkSync;
 pub use par_write::WriteTargets;
 pub use particle_presets::EffectPreset;
 pub use particles::{
-    CollisionPlane, CurveInterpolation, EmitterShape, Flipbook, FloatRange, MeshParticleAlign,
+    BUILTIN_TEXTURE_PREFIX, BuiltinParticleTexture, CollisionPlane, CurveInterpolation,
+    EmitterShape, Flipbook, FloatRange, MAX_GPU_PARTICLES, MAX_NOISE_OCTAVES, MeshParticleAlign,
     ParticleBlend, ParticleBurst, ParticleCollision, ParticleCurve, ParticleEmitter,
-    ParticleGradient, ParticleMesh, ParticleTrails, SimulationSpace, SubEmitter, SubEmitterTrigger,
-    TrailMode, TrailTextureMode,
+    ParticleGradient, ParticleLights, ParticleMesh, ParticleNoise, ParticleTrails, SimulationSpace,
+    SubEmitter, SubEmitterTrigger, TrailMode, TrailTextureMode,
 };
 pub use persistent::Persistent;
 pub use physics::{
@@ -121,6 +146,8 @@ pub use physics::{
     JointMotor, MeshCollider, MeshColliderShape,
 };
 pub use prefab::{EntityOverride, PrefabInstance};
+pub use sequence::SequencePlayer;
+pub use spline::{NavPatrol, PathFollower, PathMode, Spline, SplinePath, SplinePoint, TangentMode};
 pub use ui::{
     UiButton, UiCanvas, UiContentFit, UiDropdown, UiGroup, UiImage, UiLayout, UiLayoutElement,
     UiNavigation, UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,

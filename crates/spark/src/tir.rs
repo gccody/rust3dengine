@@ -149,6 +149,28 @@ pub(crate) enum TExprKind {
     Send(Box<TExpr>, Box<TExpr>),
     /// `broadcast(message)`.
     Broadcast(Box<TExpr>),
+    /// A signal as the receiver of `emit`/`connect`/`disconnect`: an index
+    /// into the checker's pending signal references. Consumed by the
+    /// method call; never reaches code generation.
+    SignalRef(u32),
+    /// A function as the argument of `connect`: an index into the
+    /// checker's pending function references (never reaches code
+    /// generation).
+    FnRef(u32),
+    /// `wait(s)`, `wait_realtime(s)`, `wait_frames(n)`: suspends the
+    /// coroutine ([`crate::bytecode::WaitKind`] code, operand).
+    Wait(u8, Box<TExpr>),
+    /// `wait_until(cond)`: re-evaluates `cond` once per frame until it
+    /// holds.
+    WaitUntil(Box<TExpr>),
+    /// `wait_signal(sig)`: the emitting entity and the index of the
+    /// signal in [`TProgram::wait_signals`].
+    WaitSignal(Box<TExpr>, u32),
+    /// `start(f, args...)`: function index and arguments.
+    StartCo(u32, Vec<TExpr>),
+    /// A coroutine handle operation ([`crate::bytecode::CoOp`] code) on
+    /// the handle (`None` for `stop_coroutines()`).
+    CoOp(u8, Option<Box<TExpr>>),
     /// Placeholder for an expression that failed to type check.
     Error,
 }
@@ -297,6 +319,9 @@ pub(crate) struct TFunction {
     /// Name and (if known) type of every local, indexed by [`LocalId`]
     /// (parameters first). Debug information only.
     pub(crate) locals: Vec<(String, Option<Type>)>,
+    /// The function waits or calls a function that does (set by the
+    /// checker's suspension pass once every body is known).
+    pub(crate) suspends: bool,
 }
 
 /// How a global gets its initial value.
@@ -317,6 +342,9 @@ pub(crate) struct TGlobal {
     pub(crate) ty: Type,
     pub(crate) mutable: bool,
     pub(crate) exported: bool,
+    /// The host asset type an exported variable was declared with
+    /// (`export var enemy: prefab`).
+    pub(crate) asset: Option<String>,
     pub(crate) init: TGlobalInit,
 }
 
@@ -338,19 +366,31 @@ pub(crate) struct TProgram {
     /// order.
     pub(crate) root_functions: Vec<u32>,
     /// Registry entry ids (and, for generic functions, the type the call is
-    /// instantiated at), indexed by module import index.
-    pub(crate) imports: Vec<(u32, Option<Type>)>,
+    /// instantiated at) or script-handle operations, indexed by module
+    /// import index.
+    pub(crate) imports: Vec<crate::check::ImportKey>,
+    /// What other scripts see of the root script.
+    pub(crate) interface: crate::interface::ScriptInterface,
     /// `(hook id, function index)` for every hook the script defines.
     pub(crate) hooks: Vec<(u32, u32)>,
     /// Struct types referenced by `NewStruct`, by index.
     pub(crate) struct_types: Vec<Rc<StructType>>,
     /// Enum variant constructors referenced by `NewVariant`, by index.
     pub(crate) variant_ctors: Vec<(Rc<EnumType>, u32)>,
-    pub(crate) message_handler: Option<TMessageHandler>,
+    /// The message handlers (one per message type), in declaration order.
+    pub(crate) message_handlers: Vec<TMessageHandler>,
     /// The root script's constants by name (sorted), for watch expressions:
     /// uses are inlined, so nothing else keeps them.
     pub(crate) consts: Vec<(String, Value)>,
     /// The root script's enum types by name (sorted), for watch
     /// expressions (`State.Idle`).
     pub(crate) enums: Vec<Rc<EnumType>>,
+    /// The root script's own (non-generic) struct types by name (sorted),
+    /// for hosts that build values of them (data files).
+    pub(crate) structs: Vec<Rc<StructType>>,
+    /// Signals awaited by `wait_signal`: `(script path, signal name)`.
+    pub(crate) wait_signals: Vec<(Rc<str>, Rc<str>)>,
+    /// String constants the root script passes where a host function
+    /// expects a name (see [`crate::host::HostRegistry::name_arg`]).
+    pub(crate) named_literals: Vec<crate::host::NamedLiteral>,
 }

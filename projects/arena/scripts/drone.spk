@@ -97,7 +97,7 @@ fn die() {
     e.set_float("radius", 2.5)
     e.set_float("knockback", 4.0)
     e.set_entity("owner", self)
-    for i in 0..8 {
+    for _i in 0..8 {
         let g = world.instantiate("prefabs/bluespark.prefab.ron", p)
         let r = vec3(math.random_range(-1.0, 1.0), math.random_range(-0.2, 1.2), math.random_range(-1.0, 1.0))
         g.set_vec3("velocity", r * math.random_range(4.0, 9.0))

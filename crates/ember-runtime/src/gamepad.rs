@@ -57,6 +57,13 @@ pub struct RumbleRequest {
     pub seconds: f64,
 }
 
+/// True the first time it is called in this process (see
+/// [`GamepadBackend::new`]).
+fn unavailable_first_time() -> bool {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    !SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Maps a `gilrs` button to an engine button. `gilrs` calls the shoulder
 /// buttons "triggers" and the analog triggers "trigger 2".
 pub fn map_button(button: gilrs::Button) -> Option<GamepadButton> {
@@ -348,7 +355,14 @@ impl GamepadBackend {
                 None
             }
             Err(e) => {
-                log::warn!("gamepads unavailable: {e}");
+                // Said once per run, as information: every play session in
+                // the editor opens a backend, and a machine without gamepad
+                // access is not a problem to warn about each time.
+                if unavailable_first_time() {
+                    log::info!(
+                        "gamepads are not available here ({e}); the game runs with keyboard and mouse"
+                    );
+                }
                 None
             }
         };
@@ -535,6 +549,13 @@ impl Default for GamepadBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_gamepad_access_is_said_once() {
+        // Whatever ran before in this process, the second answer is no.
+        let _ = unavailable_first_time();
+        assert!(!unavailable_first_time());
+    }
 
     fn traits(name: &str, face_buttons: usize, sticks: usize, dpad: bool) -> DeviceTraits {
         DeviceTraits {

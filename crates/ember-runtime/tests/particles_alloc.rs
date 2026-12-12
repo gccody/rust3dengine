@@ -1,6 +1,7 @@
 //! Allocation-free steady state of the per-frame particle update (collisions with planes
-//! and colliders, sub-emitters included) and extraction (billboards, trails and ribbons,
-//! mesh particles), and of the per-view reflection probe and
+//! and colliders, sub-emitters, customised module stacks and GPU-simulated emitters
+//! included) and extraction
+//! (billboards, trails and ribbons, mesh particles, GPU emitters), and of the per-view reflection probe and
 //! post-process volume gathering of scenes without either.
 //!
 //! This test binary installs a counting global allocator, so it lives in its own file: the
@@ -12,10 +13,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ember_runtime::core::glam::{Mat4, Quat, Vec3};
+use ember_runtime::core::particle_modules::ParticleModule;
 use ember_runtime::core::{
     CollisionPlane, EmitterShape, EntityId, FloatRange, ParticleBurst, ParticleCollision,
-    ParticleEmitter, ParticleMesh, ParticleTrails, SimulationSpace, SubEmitter, SubEmitterTrigger,
-    TrailMode, Transform, World,
+    ParticleCurve, ParticleEmitter, ParticleMesh, ParticleNoise, ParticleTrails, SimulationSpace,
+    SubEmitter, SubEmitterTrigger, TrailMode, Transform, World,
 };
 use ember_runtime::particle_collisions::{ColliderHit, ParticleColliders};
 use ember_runtime::particle_meshes::{self, MeshExtraction};
@@ -71,8 +73,9 @@ impl ParticleColliders for Wall {
 
 /// Allocations made by `frames` particle updates plus extractions of a world with `n` looping
 /// emitters (continuous rate, repeating bursts, every shape, both spaces, per-particle trails,
-/// ribbons, mesh particles, collisions and sub-emitters firing the next emitter) moving each
-/// frame, after a warm-up long enough for every buffer to reach its final size.
+/// ribbons, mesh particles, collisions, sub-emitters firing the next emitter, and customised
+/// module stacks with every stackable module) moving each frame, after a warm-up long enough
+/// for every buffer to reach its final size.
 fn allocations(n: usize, frames: usize) -> usize {
     let mut world = World::new();
     let shapes = [
@@ -89,6 +92,13 @@ fn allocations(n: usize, frames: usize) -> usize {
             half_extents: Vec3::splat(0.5),
         },
     ];
+    let curve = |on: bool| {
+        if on {
+            ParticleCurve::from_keys(&[(0.0, 0.2), (0.3, 1.5), (1.0, 0.5)])
+        } else {
+            ParticleCurve::default()
+        }
+    };
     let mut ids = Vec::new();
     for i in 0..n {
         let id = world.spawn_named(format!("Emitter{i}"));
@@ -125,6 +135,16 @@ fn allocations(n: usize, frames: usize) -> usize {
                     },
                     mesh: (i % 4 == 3).then(ParticleMesh::default),
                     gravity: Vec3::new(0.0, -9.81, 0.0),
+                    // Lifetime curves, the rate curve and turbulence on half the emitters.
+                    rate_over_time: curve(i % 2 == 0),
+                    speed_over_lifetime: curve(i % 2 == 0),
+                    spin_over_lifetime: curve(i % 2 == 1),
+                    alpha_over_lifetime: curve(i % 2 == 0),
+                    noise: ParticleNoise {
+                        strength: if i % 2 == 0 { 2.0 } else { 0.0 },
+                        octaves: 4,
+                        ..ParticleNoise::default()
+                    },
                     collision: ParticleCollision {
                         enabled: i % 2 == 1,
                         planes: vec![CollisionPlane {
@@ -158,8 +178,52 @@ fn allocations(n: usize, frames: usize) -> usize {
             inherit_color: true,
         }];
     }
+    // Customised module stacks on every third emitter (those no sub-emitter links, so the
+    // chains keep the population the warm-up reaches): every stackable module, a reordered
+    // update stage and a module switched off.
+    for &id in ids.iter().skip(2).step_by(3) {
+        let mut e = world.get_mut::<ParticleEmitter>(id).unwrap();
+        for m in ParticleModule::catalog()
+            .into_iter()
+            .filter(ParticleModule::is_stackable)
+        {
+            e.add_module(m).unwrap();
+        }
+        let stack = e.module_stack();
+        let update = |id: &str| stack.iter().position(|s| s.module.info().id == id).unwrap();
+        e.move_module(update("speed_limit"), update("gravity"))
+            .unwrap();
+        e.set_module_enabled(update("color_over_life"), false)
+            .unwrap();
+        assert!(!e.has_plain_stack());
+    }
+    // A GPU-simulated emitter per four (slot bookkeeping and the GPU extraction).
+    for i in 0..n.div_ceil(4) {
+        let id = world.spawn_named(format!("Gpu{i}"));
+        world.insert(id, Transform::default()).unwrap();
+        world
+            .insert(
+                id,
+                ParticleEmitter {
+                    gpu: true,
+                    rate: 240.0,
+                    lifetime: FloatRange { min: 0.5, max: 1.0 },
+                    speed_over_lifetime: curve(true),
+                    alpha_over_lifetime: curve(i % 2 == 0),
+                    noise: ParticleNoise {
+                        strength: 1.0,
+                        ..ParticleNoise::default()
+                    },
+                    seed: 1000 + i as u64,
+                    ..ParticleEmitter::default()
+                },
+            )
+            .unwrap();
+        ids.push(id);
+    }
     world.update_global_transforms();
     let mut system = ParticleSystem::new();
+    system.set_gpu(true);
     let mut extraction = ParticleExtraction::default();
     let mut trails = TrailExtraction::default();
     let mut meshes = MeshExtraction::default();
@@ -175,11 +239,12 @@ fn allocations(n: usize, frames: usize) -> usize {
         // Only the particle work is counted (the transform update is not part of it).
         let before = ALLOCATIONS.load(Ordering::Relaxed);
         system.update_with(world, 1.0 / 60.0, 1.0 / 60.0, Some(&Wall));
-        particles::extract(world, &mut extraction, &transform, &mut |_| None);
+        particles::extract(world, 0.0, &mut extraction, &transform, &mut |_| None);
         particle_trails::extract(world, &mut trails, &transform, &mut |_| None);
         particle_meshes::extract(world, &mut meshes, &transform);
         let allocated = ALLOCATIONS.load(Ordering::Relaxed) - before;
         let drawn = extraction.instances.len() + meshes.instances.len();
+        assert_eq!(extraction.gpu.len(), n.div_ceil(4));
         (allocated, drawn, trails.points.len())
     };
     // Three seconds: every emitter has looped and its pool reached its peak.

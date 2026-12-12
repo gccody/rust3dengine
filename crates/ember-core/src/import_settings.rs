@@ -16,7 +16,11 @@
 //!   largest edge (downscaled on load), mipmaps and GPU block compression.
 //! * [`ModelImportSettings`]: placement (scale, up axis, extracted materials, generated
 //!   colliders), geometry processing (normals, tangents, mesh optimisation, generated
-//!   levels of detail) and the size and compression of the images embedded in the model.
+//!   levels of detail), the size and compression of the images embedded in the model, and
+//!   the animations it borrows from other models ([`AnimationSource`], retargeted when the
+//!   model's clips load).
+
+use std::collections::BTreeMap;
 
 use glam::Quat;
 use serde::de::DeserializeOwned;
@@ -33,6 +37,12 @@ pub const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 pub const TEXTURE_SIZES: [u32; 9] = [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192];
 /// Most levels of detail generated per mesh ([`ModelImportSettings::lod_count`]).
 pub const MAX_GENERATED_LODS: u32 = 4;
+/// Most models a model borrows animations from ([`ModelImportSettings::animation_sources`]).
+pub const MAX_ANIMATION_SOURCES: usize = 16;
+/// Most entries of one [`AnimationSource::bone_map`].
+pub const MAX_BONE_MAP_ENTRIES: usize = 1024;
+/// Longest bone or clip name kept in an [`AnimationSource`].
+pub const MAX_BONE_NAME_LEN: usize = 256;
 
 /// Why an import settings file could not be read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -458,14 +468,72 @@ impl CollisionImport {
     }
 }
 
+/// Animations borrowed from another model: its clips, retargeted onto this model's
+/// skeleton when the model's clips load (see `ember_animation::retarget`), play like the
+/// model's own: in the Animator, animation graphs, sequences and scripts. Like Unreal's
+/// retargeted animation assets or Godot's shared animation libraries, without copies to keep
+/// in sync: re-exporting the source model updates every model using it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnimationSource {
+    /// The model (`.glb`/`.gltf`) whose clips are borrowed.
+    pub model: String,
+    /// The clips taken from it (empty: all of them).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<String>,
+    /// Explicit bone matches: this model's bone name → the source model's bone name (an
+    /// empty name leaves the bone out). Bones not listed match by name, then by a canonical
+    /// form of the name (`LeftUpLeg` = `thigh_l`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub bone_map: BTreeMap<String, String>,
+}
+
+impl AnimationSource {
+    /// The source with a valid model path (normalized; `None` for an invalid path or one
+    /// that is not a glTF model), at most [`MAX_BONE_MAP_ENTRIES`] map entries and names cut
+    /// to [`MAX_BONE_NAME_LEN`] bytes.
+    #[must_use]
+    pub fn sanitized(mut self) -> Option<Self> {
+        let model = crate::assets::normalize_path(&self.model).ok()?;
+        let lower = model.to_ascii_lowercase();
+        if !(lower.ends_with(".glb") || lower.ends_with(".gltf")) {
+            return None;
+        }
+        self.model = model;
+        let short = |s: &str| s.len() <= MAX_BONE_NAME_LEN;
+        self.clips.retain(|c| short(c) && !c.is_empty());
+        self.clips.truncate(MAX_BONE_MAP_ENTRIES);
+        self.bone_map = std::mem::take(&mut self.bone_map)
+            .into_iter()
+            .filter(|(k, v)| short(k) && short(v) && !k.is_empty())
+            .take(MAX_BONE_MAP_ENTRIES)
+            .collect();
+        Some(self)
+    }
+}
+
 /// What a model's `.import.ron` stores (see the module docs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelImportSettings {
-    /// Uniform scale applied to every placed instance (0.01 for centimetre files).
+    /// Uniform import scale of the model (0.01 for centimetre files). Part of the asset
+    /// (see [`Self::baked`]): every instance shows the model at this size.
     pub scale: f32,
-    /// The model's up axis.
+    /// The model's up axis (a Z-up file is turned upright as part of the asset).
     pub up_axis: UpAxis,
+    /// Whether [`Self::scale`] and [`Self::up_axis`] are baked into the model when it loads
+    /// ([`Self::baked_transform`]): its root nodes and their animation are scaled and turned,
+    /// so every instance (placed before or after a change, by the editor, a script or a
+    /// prefab) shows the model at its import size and orientation with an untouched root
+    /// transform, and changing the settings updates them all, like Unreal's import uniform
+    /// scale followed by a reimport. Every settings file written by the editor has it on.
+    ///
+    /// Off in settings files written before the import transform was part of the asset:
+    /// there the scale and axis fix were applied to the root transform of each instance when
+    /// it was placed, and they keep working that way (nothing loads differently) until the
+    /// settings are saved again, which moves the model's instances over.
+    #[serde(default)]
+    pub baked: bool,
     /// Material asset per glTF material index (written by material extraction); placed
     /// instances get them as per-primitive material slots.
     pub materials: Vec<Option<String>>,
@@ -498,6 +566,11 @@ pub struct ModelImportSettings {
     pub texture_max_size: Option<u32>,
     /// GPU block compression of those images (see [`TextureCompression`]).
     pub texture_compression: TextureCompression,
+    /// Models whose animations this one plays, retargeted onto its skeleton (see
+    /// [`AnimationSource`]). Their clips follow the model's own; a clip whose name the
+    /// model already has is skipped.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub animation_sources: Vec<AnimationSource>,
 }
 
 impl Default for ModelImportSettings {
@@ -505,6 +578,7 @@ impl Default for ModelImportSettings {
         Self {
             scale: 1.0,
             up_axis: UpAxis::Y,
+            baked: true,
             materials: Vec::new(),
             material_names: Vec::new(),
             collision: CollisionImport::None,
@@ -516,6 +590,7 @@ impl Default for ModelImportSettings {
             lod_reduction: 0.5,
             texture_max_size: None,
             texture_compression: TextureCompression::Auto,
+            animation_sources: Vec::new(),
         }
     }
 }
@@ -578,6 +653,11 @@ impl ModelImportSettings {
             0.5
         };
         self.texture_max_size = sanitized_size(self.texture_max_size);
+        self.animation_sources = std::mem::take(&mut self.animation_sources)
+            .into_iter()
+            .filter_map(AnimationSource::sanitized)
+            .take(MAX_ANIMATION_SOURCES)
+            .collect();
         self
     }
 
@@ -608,10 +688,27 @@ impl ModelImportSettings {
         }
     }
 
-    /// Whether placing the model changes its root transform.
+    /// Whether the scale or up axis differ from the file's (the import transform is not the
+    /// identity).
     #[must_use]
     pub fn changes_transform(&self) -> bool {
         self.scale != 1.0 || self.up_axis != UpAxis::Y
+    }
+
+    /// The rotation and uniform scale baked into the model when it loads (see
+    /// [`Self::baked`]); `None` when nothing is baked (identity, or older settings that
+    /// apply to placed instances instead, [`Self::placement_transform`]).
+    #[must_use]
+    pub fn baked_transform(&self) -> Option<(Quat, f32)> {
+        (self.baked && self.changes_transform()).then(|| (self.rotation(), self.scale))
+    }
+
+    /// The rotation and uniform scale a newly placed instance's root gets: only for older
+    /// settings written before the import transform was baked into the model (see
+    /// [`Self::baked`]); `None` otherwise.
+    #[must_use]
+    pub fn placement_transform(&self) -> Option<(Quat, f32)> {
+        (!self.baked && self.changes_transform()).then(|| (self.rotation(), self.scale))
     }
 
     /// Whether loading the model changes its geometry (normals, tangents, optimisation or
@@ -694,6 +791,50 @@ mod tests {
                 .extracted_materials(&keys(&["a"]))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn animation_sources_round_trip_and_are_sanitized() {
+        let mut map = BTreeMap::new();
+        map.insert("spine_01".to_string(), "mixamorig:Spine".to_string());
+        map.insert("calf_r".to_string(), String::new());
+        map.insert(String::new(), "dropped".to_string());
+        let settings = ModelImportSettings {
+            animation_sources: vec![
+                AnimationSource {
+                    model: "./models\\mannequin.glb".into(),
+                    clips: vec!["Walk".into(), String::new()],
+                    bone_map: map,
+                },
+                AnimationSource {
+                    model: "../outside.glb".into(),
+                    ..AnimationSource::default()
+                },
+                AnimationSource {
+                    model: "textures/rock.png".into(),
+                    ..AnimationSource::default()
+                },
+            ],
+            ..ModelImportSettings::default()
+        }
+        .sanitized();
+        assert_eq!(
+            settings.animation_sources.len(),
+            1,
+            "only valid models stay"
+        );
+        let source = &settings.animation_sources[0];
+        assert_eq!(source.model, "models/mannequin.glb");
+        assert_eq!(source.clips, ["Walk"]);
+        assert_eq!(source.bone_map.len(), 2);
+        let text = settings_text("model import settings", &settings).unwrap();
+        assert!(text.contains("animation_sources"), "{text}");
+        let back: ModelImportSettings = ron::from_str(&text).unwrap();
+        assert_eq!(back, settings);
+        // Settings without sources do not mention them.
+        let plain =
+            settings_text("model import settings", &ModelImportSettings::default()).unwrap();
+        assert!(!plain.contains("animation_sources"));
     }
 
     use crate::assets::FsAssetSource;

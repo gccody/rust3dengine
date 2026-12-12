@@ -38,6 +38,9 @@ pub(crate) mod src {
     pub const LINES: &str = include_str!("shaders/lines.wgsl");
     pub const PARTICLES: &str = include_str!("shaders/particles.wgsl");
     pub const TRAILS: &str = include_str!("shaders/trails.wgsl");
+    pub const GPU_PARTICLE_TYPES: &str = include_str!("shaders/gpu_particle_types.wgsl");
+    pub const GPU_PARTICLE_SIM: &str = include_str!("shaders/gpu_particle_sim.wgsl");
+    pub const GPU_PARTICLES: &str = include_str!("shaders/gpu_particles.wgsl");
     pub const SSAO_PREPARE: &str = include_str!("shaders/ssao_prepare.wgsl");
     pub const SSAO: &str = include_str!("shaders/ssao.wgsl");
     pub const SSAO_BLUR: &str = include_str!("shaders/ssao_blur.wgsl");
@@ -61,6 +64,11 @@ pub(crate) mod src {
     pub const FX_COMMON: &str = include_str!("shaders/fx_common.wgsl");
     pub const SCREEN_FX: &str = include_str!("shaders/screen_fx.wgsl");
     pub const SCREEN_PASSES: &str = include_str!("shaders/screen_passes.wgsl");
+    pub const SSGI_COMMON: &str = include_str!("shaders/ssgi_common.wgsl");
+    pub const SSGI_TRACE: &str = include_str!("shaders/ssgi_trace.wgsl");
+    pub const SSGI_TEMPORAL: &str = include_str!("shaders/ssgi_temporal.wgsl");
+    pub const SSGI_DENOISE: &str = include_str!("shaders/ssgi_denoise.wgsl");
+    pub const SSGI_RESOLVE: &str = include_str!("shaders/ssgi_resolve.wgsl");
     pub const VFOG_COMMON: &str = include_str!("shaders/vfog_common.wgsl");
     pub const VFOG_INJECT: &str = include_str!("shaders/vfog_inject.wgsl");
     pub const VFOG_INTEGRATE: &str = include_str!("shaders/vfog_integrate.wgsl");

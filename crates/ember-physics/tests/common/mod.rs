@@ -139,6 +139,13 @@ impl MeshProvider for TestMeshes {
                 .cloned()
                 .ok_or_else(|| format!("{path}: not found")),
             MeshSource::Primitive(p) => Err(format!("no primitive {p:?} in tests")),
+            MeshSource::Editable(m) => {
+                let (vertices, triangles) = m.collision_triangles();
+                Ok(Arc::new(MeshGeometry {
+                    vertices,
+                    triangles,
+                }))
+            }
         }
     }
 

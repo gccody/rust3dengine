@@ -1,0 +1,276 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Spark",
+  "scopeName": "source.spark",
+  "fileTypes": ["spk"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#import" },
+    { "include": "#declarations" },
+    { "include": "#expression" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.spark",
+          "begin": "//",
+          "beginCaptures": { "0": { "name": "punctuation.definition.comment.spark" } },
+          "end": "$"
+        },
+        { "include": "#block-comment" }
+      ]
+    },
+    "block-comment": {
+      "name": "comment.block.spark",
+      "begin": "/\\*",
+      "end": "\\*/",
+      "captures": { "0": { "name": "punctuation.definition.comment.spark" } },
+      "patterns": [ { "include": "#block-comment" } ]
+    },
+    "import": {
+      "match": "\\b(import)\\s+(\"[^\"]*\")(?:\\s+(as)\\s+([A-Za-z_][A-Za-z0-9_]*))?",
+      "captures": {
+        "1": { "name": "keyword.control.import.spark" },
+        "2": { "name": "string.quoted.double.spark" },
+        "3": { "name": "keyword.control.import.spark" },
+        "4": { "name": "entity.name.namespace.spark" }
+      }
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(mut\\s+)?(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(<)([A-Za-z0-9_,\\s]*)(>)",
+          "captures": {
+            "1": { "name": "storage.modifier.spark" },
+            "2": { "name": "storage.type.function.spark" },
+            "3": { "name": "entity.name.function.spark" },
+            "4": { "name": "punctuation.definition.typeparameters.begin.spark" },
+            "5": { "name": "entity.name.type.parameter.spark" },
+            "6": { "name": "punctuation.definition.typeparameters.end.spark" }
+          }
+        },
+        {
+          "match": "\\b(struct)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(<)([A-Za-z0-9_,\\s]*)(>)",
+          "captures": {
+            "1": { "name": "storage.type.struct.spark" },
+            "2": { "name": "entity.name.type.spark" },
+            "3": { "name": "punctuation.definition.typeparameters.begin.spark" },
+            "4": { "name": "entity.name.type.parameter.spark" },
+            "5": { "name": "punctuation.definition.typeparameters.end.spark" }
+          }
+        },
+        {
+          "match": "\\b(mut\\s+)?(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.spark" },
+            "2": { "name": "storage.type.function.spark" },
+            "3": { "name": "entity.name.function.spark" }
+          }
+        },
+        {
+          "match": "^\\s*(pub)(?=\\s+(fn|var|let)\\b)",
+          "captures": { "1": { "name": "storage.modifier.spark" } }
+        },
+        {
+          "match": "^\\s*(signal)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.signal.spark" },
+            "2": { "name": "entity.name.function.signal.spark" }
+          }
+        },
+        {
+          "match": "^\\s*(interface)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.interface.spark" },
+            "2": { "name": "entity.name.type.interface.spark" }
+          }
+        },
+        {
+          "match": "^\\s*(test)(?=\\s+\")",
+          "captures": { "1": { "name": "storage.type.test.spark" } }
+        },
+        {
+          "match": "^\\s*(implements)\\s+([A-Za-z_][A-Za-z0-9_.]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.implements.spark" },
+            "2": { "name": "entity.name.type.spark" }
+          }
+        },
+        {
+          "match": "\\b(struct|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.$1.spark" },
+            "2": { "name": "entity.name.type.spark" }
+          }
+        },
+        {
+          "match": "\\b(export)?\\s*\\b(var|let|const)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.spark" },
+            "2": { "name": "storage.type.spark" },
+            "3": { "name": "variable.other.declaration.spark" }
+          }
+        }
+      ]
+    },
+    "expression": {
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#format-string" },
+        { "include": "#string" },
+        { "include": "#number" },
+        {
+          "name": "keyword.control.spark",
+          "match": "\\b(if|else|while|for|in|match|return|break|continue)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.spark",
+          "match": "\\b(and|or|not)\\b"
+        },
+        {
+          "name": "storage.type.spark",
+          "match": "\\b(fn|let|var|const|struct|enum)\\b"
+        },
+        {
+          "name": "storage.modifier.spark",
+          "match": "\\b(export|mut)\\b"
+        },
+        {
+          "name": "keyword.control.import.spark",
+          "match": "\\b(import)\\b"
+        },
+        {
+          "name": "constant.language.boolean.spark",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "variable.language.self.spark",
+          "match": "\\b(self|this)\\b"
+        },
+        {
+          "name": "meta.type.arguments.spark",
+          "begin": "\\b([A-Za-z_][A-Za-z0-9_]*)(<)(?=[A-Za-z_\\[{][A-Za-z0-9_\\[\\]{}():,. <>-]*>)",
+          "beginCaptures": {
+            "1": { "name": "entity.name.type.spark" },
+            "2": { "name": "punctuation.definition.typeparameters.begin.spark" }
+          },
+          "end": ">",
+          "endCaptures": { "0": { "name": "punctuation.definition.typeparameters.end.spark" } },
+          "patterns": [ { "include": "#expression" } ]
+        },
+        {
+          "name": "support.type.primitive.spark",
+          "match": "\\b(int|float|bool|str|vec2|vec3|quat|entity|unit|coroutine)\\b(?!\\s*\\()"
+        },
+        {
+          "match": "\\b(on_[a-z0-9_]+)\\b(?=\\s*\\()",
+          "name": "support.function.hook.spark"
+        },
+        {
+          "match": "\\b(world|input|audio|physics|camera|data|display|env|gamepad|keys|nav|net|prefs|save|scene|settings|shadows|simulation|spline|steam|tween|ui|debug|time|math|vec2|vec3|quat|str)\\b(?=\\s*\\.)",
+          "name": "support.class.module.spark"
+        },
+        {
+          "match": "\\b(print|assert|assert_eq|assert_ne|int|float|str|vec2|vec3|quat|wait|wait_realtime|wait_frames|wait_until|wait_signal|start|stop_coroutines)\\b(?=\\s*\\()",
+          "name": "support.function.builtin.spark"
+        },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\b(?=\\s*\\()",
+          "name": "entity.name.function.call.spark"
+        },
+        {
+          "match": "\\b([A-Z][A-Za-z0-9_]*)\\b",
+          "name": "entity.name.type.spark"
+        },
+        {
+          "name": "keyword.operator.arrow.spark",
+          "match": "->|=>"
+        },
+        {
+          "name": "keyword.operator.comparison.spark",
+          "match": "==|!=|<=|>=|<|>"
+        },
+        {
+          "name": "keyword.operator.assignment.spark",
+          "match": "(?:\\+|-|\\*|/|%|&|\\||\\^|<<|>>)?="
+        },
+        {
+          "name": "keyword.operator.arithmetic.spark",
+          "match": "\\+|-|\\*|/|%|&|\\||\\^|<<|>>"
+        },
+        {
+          "name": "keyword.operator.range.spark",
+          "match": "\\.\\."
+        },
+        {
+          "name": "punctuation.accessor.spark",
+          "match": "\\."
+        },
+        {
+          "name": "punctuation.separator.spark",
+          "match": "[,;:]"
+        },
+        {
+          "name": "variable.other.spark",
+          "match": "\\b[a-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "escape": {
+      "name": "constant.character.escape.spark",
+      "match": "\\\\(?:[nrt0\\\\\"'{}]|u\\{[0-9A-Fa-f]+\\})"
+    },
+    "string": {
+      "name": "string.quoted.double.spark",
+      "begin": "\"",
+      "end": "\"|$",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.spark" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.spark" } },
+      "patterns": [ { "include": "#escape" } ]
+    },
+    "format-string": {
+      "name": "string.quoted.double.format.spark",
+      "begin": "\\bf\"",
+      "end": "\"|$",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.spark" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.spark" } },
+      "patterns": [
+        { "include": "#escape" },
+        { "name": "constant.character.escape.spark", "match": "\\{\\{|\\}\\}" },
+        {
+          "name": "meta.interpolation.spark",
+          "begin": "\\{",
+          "end": "(:[^}\"]*)?\\}",
+          "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.spark" } },
+          "endCaptures": {
+            "0": { "name": "punctuation.section.interpolation.end.spark" },
+            "1": { "name": "constant.other.format-spec.spark" }
+          },
+          "contentName": "source.spark.embedded",
+          "patterns": [ { "include": "#expression" } ]
+        }
+      ]
+    },
+    "number": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.spark",
+          "match": "\\b0[xX][0-9A-Fa-f_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.spark",
+          "match": "\\b0[bB][01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.spark",
+          "match": "(?:\\b[0-9][0-9_]*\\.(?![.A-Za-z_])[0-9_]*|\\B\\.[0-9][0-9_]*)(?:[eE][+-]?[0-9_]+)?|\\b[0-9][0-9_]*[eE][+-]?[0-9_]+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.spark",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    }
+  }
+}

@@ -315,6 +315,7 @@ pub(super) extern "C" fn jit_step<C>(
                 print_handler: &mut *ctx.print_handler,
                 output: &mut *ctx.output,
                 outbox: &mut *ctx.outbox,
+                co: &mut *ctx.co,
                 self_entity: ctx.self_entity,
                 critical: &mut critical,
                 deferred: &mut deferred,
@@ -462,6 +463,7 @@ fn call_interp_body<C>(
                 print_handler: &mut *ctx.print_handler,
                 output: &mut *ctx.output,
                 outbox: &mut *ctx.outbox,
+                co: &mut *ctx.co,
                 self_entity: ctx.self_entity,
             }
         };

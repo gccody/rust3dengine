@@ -43,12 +43,129 @@ impl MiddleDrag {
     /// Display name for menus.
     pub fn label(self) -> &'static str {
         match self {
-            MiddleDrag::Pan => {
-                "Pan (Unity/Godot; Shift+middle, Alt+middle or Alt+left drag orbits)"
-            }
+            MiddleDrag::Pan => "Pan (Unity/Godot; Shift+middle or Alt+middle drag orbits)",
             MiddleDrag::Orbit => "Orbit (Blender; Shift pans, Ctrl zooms)",
         }
     }
+}
+
+/// The modifier that turns a left drag into an orbit and a right drag
+/// into a zoom (Unity, Unreal and Maya use Alt). Many Linux window
+/// managers take Alt+drag for moving windows; [`OrbitModifier::Auto`] (the
+/// default) then orbits with Ctrl+Alt instead (see [`super::wm_drag`]).
+/// Alt+middle drag orbits whatever this is, and so does dragging the
+/// orientation widget.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrbitModifier {
+    /// Alt, or Ctrl+Alt where the window manager takes Alt+drag. Written
+    /// `Alt` in preference files, as the old default was: files saved
+    /// before this choice existed mean this, and keep reading back
+    /// unchanged (no "replaced value" warning, no backup copy).
+    #[default]
+    #[serde(rename = "Alt", alias = "Auto")]
+    Auto,
+    /// Alt (Unity, Unreal, Maya) even where the window manager takes it.
+    #[serde(rename = "AltAlways")]
+    Alt,
+    /// Ctrl+Alt.
+    CtrlAlt,
+    /// Shift+Alt.
+    ShiftAlt,
+}
+
+impl OrbitModifier {
+    /// Every choice, in menu order.
+    pub const ALL: [OrbitModifier; 4] = [
+        OrbitModifier::Auto,
+        OrbitModifier::Alt,
+        OrbitModifier::CtrlAlt,
+        OrbitModifier::ShiftAlt,
+    ];
+
+    /// Display name (`"Ctrl+Alt"`).
+    pub fn label(self) -> &'static str {
+        match self {
+            OrbitModifier::Auto => "Automatic",
+            OrbitModifier::Alt => "Alt",
+            OrbitModifier::CtrlAlt => "Ctrl+Alt",
+            OrbitModifier::ShiftAlt => "Shift+Alt",
+        }
+    }
+
+    /// The combination in effect: [`OrbitModifier::Auto`] is Alt unless
+    /// the window manager takes Alt+drag (`wm_takes_alt`), then Ctrl+Alt.
+    pub fn resolve(self, wm_takes_alt: bool) -> OrbitModifier {
+        match self {
+            OrbitModifier::Auto if wm_takes_alt => OrbitModifier::CtrlAlt,
+            OrbitModifier::Auto => OrbitModifier::Alt,
+            other => other,
+        }
+    }
+
+    /// The combination in effect on this desktop.
+    pub fn effective(self) -> OrbitModifier {
+        self.resolve(super::wm_drag::takes_alt())
+    }
+
+    /// Whether exactly this modifier combination is held (on this desktop).
+    pub fn held(self, m: Modifiers) -> bool {
+        self.effective().held_exactly(m)
+    }
+
+    /// Whether exactly this (resolved) combination is held.
+    pub fn held_exactly(self, m: Modifiers) -> bool {
+        m.alt
+            && match self {
+                OrbitModifier::Auto | OrbitModifier::Alt => !m.command && !m.shift,
+                OrbitModifier::CtrlAlt => m.command && !m.shift,
+                OrbitModifier::ShiftAlt => m.shift && !m.command,
+            }
+    }
+
+    /// The hint shown while it is held over the scene view without a drag
+    /// (the window manager may be about to take the drag).
+    pub fn hint(self) -> String {
+        format!(
+            "{}+drag orbits · if the window moves instead, use Alt+middle drag, drag the orientation widget, or choose another orbit modifier in Preferences › Scene View",
+            self.effective().label()
+        )
+    }
+}
+
+/// Whether an Alt drag on a gizmo handle duplicates the selection in this
+/// gizmo mode: move, rotate and scale (Unreal); the resize tool's faces
+/// extrude with Shift instead.
+pub fn alt_duplicates(mode: crate::gizmo::GizmoMode) -> bool {
+    use crate::gizmo::GizmoMode;
+    matches!(
+        mode,
+        GizmoMode::Translate | GizmoMode::Rotate | GizmoMode::Scale
+    )
+}
+
+/// The handle a primary press grabs for an Alt+drag duplicate: the handle
+/// under the cursor when the press comes with the duplicate gesture's
+/// modifiers (`gesture`: the orbit modifier in effect, Alt unless the
+/// window manager takes Alt+drag, then Ctrl+Alt) in a mode that
+/// duplicates; `None` leaves the press to the camera (orbit). Orbit and
+/// duplicate share one combination: on a handle it copies, elsewhere it
+/// orbits, so a desktop that steals Alt+drag loses neither.
+pub fn alt_duplicate_press(
+    pressed: bool,
+    modifiers: Modifiers,
+    gesture: OrbitModifier,
+    mode: crate::gizmo::GizmoMode,
+    handle: Option<crate::gizmo::Axis>,
+) -> Option<crate::gizmo::Axis> {
+    (pressed && gesture.held_exactly(modifiers) && alt_duplicates(mode))
+        .then_some(handle)
+        .flatten()
+}
+
+/// The modifiers of the duplicate drag in effect, for hints and menus
+/// (`"Alt"`, or `"Ctrl+Alt"` where the window manager takes Alt+drag).
+pub fn duplicate_drag_label(orbit: OrbitModifier) -> &'static str {
+    orbit.effective().label()
 }
 
 /// What a mouse drag in the scene view does to the camera.
@@ -81,21 +198,24 @@ pub struct NavInput {
     pub shift: bool,
     /// Ctrl (Cmd) held.
     pub ctrl: bool,
+    /// The orbit modifier ([`OrbitModifier`], Alt by default) held.
+    pub orbit: bool,
 }
 
 /// The camera action for the buttons held: right drag flies (pans in an
-/// orthographic view, where looking around would leave it), Alt+left
-/// orbits, Alt+right zooms, and the middle button follows `scheme`.
+/// orthographic view, where looking around would leave it), the orbit
+/// modifier (Alt) with left orbits and with right zooms, and the middle
+/// button follows `scheme`.
 /// Alt+middle orbits in every scheme: many Linux window managers take
 /// Alt+left drag to move windows but leave Alt+middle alone.
 pub fn nav_mode(scheme: MiddleDrag, b: NavInput, ortho: bool) -> NavMode {
-    if b.secondary && !b.alt {
+    if b.secondary && !b.alt && !b.orbit {
         return if ortho { NavMode::Pan } else { NavMode::Fly };
     }
-    if b.alt && (b.primary || b.middle) {
+    if (b.orbit && b.primary) || (b.alt && b.middle) {
         return NavMode::Orbit;
     }
-    if b.alt && b.secondary {
+    if b.orbit && b.secondary {
         return NavMode::Zoom;
     }
     if b.middle {
@@ -110,13 +230,6 @@ pub fn nav_mode(scheme: MiddleDrag, b: NavInput, ortho: bool) -> NavMode {
     }
     NavMode::None
 }
-
-/// The hint shown while Alt is held over the scene view without a drag:
-/// on Linux desktops the window manager often takes Alt+left drag (the
-/// window moves instead of the camera), so it names the bindings that
-/// always reach the editor.
-pub const ALT_ORBIT_HINT: &str =
-    "Alt+drag orbits · if the window moves instead, use Alt+middle or Shift+middle drag";
 
 /// The point an orbit turns around: the centre of the selection's bounds
 /// when orbiting around the selection is on and that centre is in view,
@@ -171,6 +284,12 @@ pub enum ViewCmd {
     GridToSelection,
     /// Turn the pieces placed next a quarter turn about +Y.
     PlaceRotate,
+    /// Four panes (perspective, Top, Front, Side) or one.
+    QuadView,
+    /// Show or hide the baked GI of irradiance volumes in the edit view.
+    ShowBakedGi,
+    /// Show or hide screen-space GI in the edit view.
+    ShowScreenSpaceGi,
 }
 
 const SAVE_LABELS: [&str; BOOKMARK_SLOTS] = [
@@ -214,15 +333,23 @@ const DIGITS: [Key; BOOKMARK_SLOTS] = [
 /// any modifier. Returns whether a tool ended.
 pub fn cancel_tools(ctx: &egui::Context, ui: &mut UiState) -> bool {
     let t = &ui.view_tools;
-    if !(t.ruler_on || t.placing.is_some()) || !consume_cancel(ctx, ui) {
+    if !(t.ruler_on || t.placing.is_some() || t.scatter.on || t.paint.on)
+        || !consume_cancel(ctx, ui)
+    {
         return false;
     }
     let t = &mut ui.view_tools;
-    let msg = if t.ruler_on {
+    let msg = if t.paint.on {
+        "Paint tool off"
+    } else if t.scatter.on {
+        "Scatter brush off"
+    } else if t.ruler_on {
         "Ruler off"
     } else {
         "Placement ended"
     };
+    t.scatter.on = false;
+    t.paint.on = false;
     t.ruler_on = false;
     t.ruler = None;
     t.ruler_drag = false;
@@ -276,6 +403,9 @@ impl ViewCmd {
             ViewCmd::GridDown => "Lower Grid",
             ViewCmd::GridToSelection => "Grid to Selection Bottom",
             ViewCmd::PlaceRotate => "Rotate Placement 90°",
+            ViewCmd::QuadView => "Quad View (Perspective, Top, Front, Side)",
+            ViewCmd::ShowBakedGi => "Show Baked GI (Irradiance Volumes)",
+            ViewCmd::ShowScreenSpaceGi => "Show Screen-space GI",
         }
     }
 
@@ -297,6 +427,9 @@ impl ViewCmd {
             ViewCmd::GridDown => "grid_down".into(),
             ViewCmd::GridToSelection => "grid_to_selection".into(),
             ViewCmd::PlaceRotate => "place_rotate".into(),
+            ViewCmd::QuadView => "quad_view".into(),
+            ViewCmd::ShowBakedGi => "show_baked_gi".into(),
+            ViewCmd::ShowScreenSpaceGi => "show_screen_space_gi".into(),
         }
     }
 
@@ -314,13 +447,15 @@ impl ViewCmd {
             ViewCmd::GridDown => icons::ARROW_DOWN,
             ViewCmd::GridToSelection => icons::GRID_FOUR,
             ViewCmd::PlaceRotate => icons::ARROWS_CLOCKWISE,
+            ViewCmd::QuadView => icons::SQUARES_FOUR,
+            ViewCmd::ShowBakedGi | ViewCmd::ShowScreenSpaceGi => icons::LIGHTBULB,
         }
     }
 
     /// Keyboard shortcut: Alt+J/H/K top/front/right (Unreal), with Shift
     /// for the opposite sides, Alt+G perspective, Ctrl+1..9 / 1..9 saved
     /// views, M ruler, B place, `.` turns placed pieces, Page Up / Page
-    /// Down grid height.
+    /// Down grid height, Alt+Q quad view.
     pub fn shortcut(self) -> Option<KeyboardShortcut> {
         let alt = Modifiers::ALT;
         let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
@@ -341,7 +476,10 @@ impl ViewCmd {
             ViewCmd::GridUp => k(Modifiers::NONE, Key::PageUp),
             ViewCmd::GridDown => k(Modifiers::NONE, Key::PageDown),
             ViewCmd::PlaceRotate => k(Modifiers::NONE, Key::Period),
+            ViewCmd::QuadView => k(alt, Key::Q),
             ViewCmd::ToggleOrtho
+            | ViewCmd::ShowBakedGi
+            | ViewCmd::ShowScreenSpaceGi
             | ViewCmd::Palette
             | ViewCmd::Dimensions
             | ViewCmd::GridToSelection => None,
@@ -425,12 +563,44 @@ impl ViewCmd {
                 let r = core.set_grid_height(h);
                 ui.report(r, |_| format!("Grid height {}", fmt_m(h)));
             }
+            ViewCmd::QuadView => {
+                let quad = !core.view_panes().quad;
+                core.set_quad_view(quad);
+                let key = key_hint(ui, Command::View(ViewCmd::QuadView))
+                    .map(|k| format!("; {k} shows the active one alone"))
+                    .unwrap_or_default();
+                ui.status(if quad {
+                    format!("Quad view: click or scroll in a pane to work in it{key}")
+                } else {
+                    "Single view".to_string()
+                });
+            }
             ViewCmd::GridToSelection => {
                 let ids = core.selection.ids().to_vec();
                 if let Some((lo, _)) = core.world_bounds(&ids) {
                     let r = core.set_grid_height(lo.y);
                     ui.report(r, |_| format!("Grid height {}", fmt_m(lo.y)));
                 }
+            }
+            ViewCmd::ShowBakedGi => {
+                let mut f = core.show_flags();
+                f.baked_gi = !f.baked_gi;
+                core.set_show_flags(f);
+                ui.status(if f.baked_gi {
+                    "Scene view: baked GI shown"
+                } else {
+                    "Scene view: without baked GI (as before the bake)"
+                });
+            }
+            ViewCmd::ShowScreenSpaceGi => {
+                let mut f = core.show_flags();
+                f.screen_space_gi = !f.screen_space_gi;
+                core.set_show_flags(f);
+                ui.status(if f.screen_space_gi {
+                    "Scene view: screen-space GI shown"
+                } else {
+                    "Scene view: without screen-space GI (the baked GI on its own)"
+                });
             }
         }
     }
@@ -468,6 +638,70 @@ pub fn fmt_m(v: f32) -> String {
     } else {
         format!("{v:.2} m")
     }
+}
+
+/// `v` metres in centimetres (`in_cm`) or metres, without switching
+/// unit by size: labels shown together use one unit (see
+/// [`dimension_unit_cm`]).
+pub fn fmt_len(v: f32, in_cm: bool) -> String {
+    if in_cm {
+        format!("{:.1} cm", v * 100.0)
+    } else {
+        format!("{v:.2} m")
+    }
+}
+
+/// Do the dimension labels of a box of `size` speak centimetres? Only
+/// when every side is under a metre (a small prop): one unit for the set.
+pub fn dimension_unit_cm(size: Vec3) -> bool {
+    size.max_element() < 1.0
+}
+
+/// Places label boxes of `sizes` centred at `wanted` points, pushed along
+/// their `away` directions (unit or zero) until they overlap neither each
+/// other nor the `keep_clear` rectangles, within `bounds`. Returns each
+/// label's box, or `None` when it found no free spot (dropped rather than
+/// drawn over another).
+pub fn place_labels(
+    wanted: &[(Pos2, egui::Vec2, egui::Vec2)],
+    keep_clear: &[Rect],
+    bounds: Rect,
+) -> Vec<Option<Rect>> {
+    let mut placed: Vec<Rect> = Vec::new();
+    let mut out = Vec::with_capacity(wanted.len());
+    for &(at, away, size) in wanted {
+        let away = if away.length() > 1e-3 {
+            away.normalized()
+        } else {
+            egui::vec2(0.0, -1.0)
+        };
+        // Along the outward direction, then sideways either way.
+        let side = egui::vec2(-away.y, away.x);
+        let mut spot = None;
+        'search: for step in 0..8 {
+            let push = away * (step as f32 * 10.0);
+            for shift in [0.0, 1.0, -1.0] {
+                let centre = at + push + side * shift * (size.y + 4.0) * (step.min(3) as f32);
+                let r = Rect::from_center_size(centre, size);
+                let free = placed
+                    .iter()
+                    .chain(keep_clear)
+                    .all(|o| !o.expand(2.0).intersects(r));
+                if free && bounds.contains_rect(r) {
+                    spot = Some(r);
+                    break 'search;
+                }
+                if step == 0 {
+                    break;
+                }
+            }
+        }
+        if let Some(r) = spot {
+            placed.push(r);
+        }
+        out.push(spot);
+    }
+    out
 }
 
 // ------------------------------------------------------------------ state
@@ -508,7 +742,8 @@ impl BoundsCache {
 pub fn selection_key(core: &EditorCore) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let world = core.active_world();
+    // The outline follows a previewed sequence's poses.
+    let world = super::viewport::shown_world(core);
     world.generation().hash(&mut h);
     core.history.undo_len().hash(&mut h);
     core.history.redo_len().hash(&mut h);
@@ -544,6 +779,9 @@ pub fn selection_key(core: &EditorCore) -> u64 {
 /// Scene-view tool state (not persisted except through preferences).
 #[derive(Clone, Debug, Default)]
 pub struct ViewToolsState {
+    /// Watches for the window manager taking Alt+drag (see
+    /// [`super::wm_drag::AltWatch`]).
+    pub alt_watch: super::wm_drag::AltWatch,
     /// World bounds of the selection (orbit pivot, dimension labels), kept
     /// by the app through [`BoundsCache`] while something needs them.
     pub selection_bounds: Option<(Vec3, Vec3)>,
@@ -554,6 +792,8 @@ pub struct ViewToolsState {
     pub prefab_extent: std::cell::RefCell<Option<(String, (Vec3, Vec3))>>,
     /// The pivot of the orbit in progress.
     pub orbit_pivot: Option<Vec3>,
+    /// The pivot of an orbit by dragging the orientation widget.
+    pub widget_pivot: Option<Vec3>,
     /// The ruler is active (drags measure instead of selecting).
     pub ruler_on: bool,
     /// The last measurement (from, to).
@@ -566,6 +806,9 @@ pub struct ViewToolsState {
     pub placing: Option<super::place_palette::PaletteItem>,
     /// The piece last placed (B places it again).
     pub last_placed: Option<super::place_palette::PaletteItem>,
+    /// The object the last placement created: while it is still the
+    /// selection, the next placement goes into the same folder.
+    pub last_stamp: Option<EntityId>,
     /// Palette placement rounds to the grid (on by default).
     pub palette_free: bool,
     /// The primary selection seen last frame (selection changes reveal it).
@@ -576,14 +819,38 @@ pub struct ViewToolsState {
     /// The band below the scene image the placement strip is drawn in
     /// (`None` while the strip is hidden).
     pub place_band: Option<Rect>,
+    /// How the placement strip laid out last frame (labels or icons, rows).
+    pub strip_fit: super::place_palette::StripFit,
     /// Quarter turns about +Y of the pieces placed next, in radians (0:
     /// world-aligned; see [`super::place_palette::placement_yaw`]).
     pub place_yaw: f32,
     /// The blockout handle being dragged.
     pub handle_drag: Option<super::blockout_handles::HandleDrag>,
+    /// What the dragged blockout handle can snap to (the other objects'
+    /// bounds, gathered when the drag starts with snapping to objects on).
+    pub handle_ledges: Vec<(EntityId, crate::snapping::Aabb)>,
+    /// The ledge the dragged blockout handle snapped to this frame.
+    pub handle_snap: Option<super::blockout_handles::LedgeView>,
+    /// The side resized last, whose exact size the view lets you type.
+    pub last_resize: Option<super::brush_tools::LastResize>,
+    /// The prop scatter brush.
+    pub scatter: super::scatter_tool::ScatterToolState,
+    /// The mesh paint tool.
+    pub paint: super::paint_tool::PaintToolState,
+    /// The gizmo handle under the cursor while Alt is held (last frame):
+    /// an Alt press there duplicates instead of orbiting.
+    pub alt_handle: Option<crate::gizmo::Axis>,
+    /// The handle an Alt press grabbed: the drag duplicates the selection
+    /// and moves the copies (Unreal's Alt+drag). Cleared on release.
+    pub alt_duplicate: Option<crate::gizmo::Axis>,
+    /// The box a Shift+drag is extruding and the box it grows from.
+    pub extruding: Option<(EntityId, EntityId)>,
     /// Where the scene view's context menu creates objects (the surface
     /// point that was right-clicked).
     pub menu_point: Option<super::place_palette::Placement>,
+    /// The object under the right-clicked spot (the menu offers to select
+    /// it; a right click never changes the selection itself).
+    pub menu_hit: Option<EntityId>,
     /// "Editor camera follows the player" between frames.
     pub follow: super::play_follow::FollowState,
     /// Where the left button last went down over the scene view (a drag
@@ -926,6 +1193,17 @@ pub fn draw_dimensions(
     if !ui.view.dimensions || core.is_playing() || core.selection.is_empty() {
         return;
     }
+    // While a move snaps to objects, its contact and gap readouts speak
+    // instead (the two sets of labels would cover each other).
+    if ui.drag.is_some()
+        && ui
+            .level
+            .object_snap
+            .as_ref()
+            .is_some_and(|v| !v.snaps.is_empty() || !v.gaps.is_empty())
+    {
+        return;
+    }
     let Some((lo, hi)) = ui.view_tools.selection_bounds else {
         return;
     };
@@ -935,8 +1213,12 @@ pub fn draw_dimensions(
     };
     let colors = [PALETTE.axis_x, PALETTE.axis_y, PALETTE.axis_z];
     let names = ["W", "H", "D"];
-    // Labels sit just outside the box, away from its centre on screen.
+    let in_cm = dimension_unit_cm(hi - lo);
+    // Labels sit just outside the box, away from its centre on screen,
+    // never over each other or the gizmo's centre.
     let centre = to_screen((lo + hi) * 0.5);
+    let mut wanted = Vec::new();
+    let mut galleys = Vec::new();
     for (a, b, axis) in dimension_edges(lo, hi, cam.position) {
         let len = (b - a).abs()[axis];
         if len < 1e-3 {
@@ -958,9 +1240,23 @@ pub fn draw_dimensions(
         if !rect.contains(mid) {
             continue;
         }
-        let text = format!("{} {}", names[axis], fmt_m(len));
+        let text = format!("{} {}", names[axis], fmt_len(len, in_cm));
         let g = painter.layout_no_wrap(text, FontId::monospace(11.0), Color32::WHITE);
-        let r = Rect::from_center_size(mid, g.size() + egui::vec2(8.0, 4.0));
+        wanted.push((mid, out, g.size() + egui::vec2(8.0, 4.0)));
+        galleys.push((g, axis));
+    }
+    // The move gizmo's centre handle sits on the primary object's origin.
+    let gizmo = core
+        .selection
+        .primary()
+        .filter(|&id| core.active_world().contains(id))
+        .and_then(|id| to_screen(core.active_world().global_transform(id).translation()))
+        .map(|c| Rect::from_center_size(c, egui::vec2(28.0, 28.0)));
+    let spots = place_labels(&wanted, gizmo.as_slice(), rect);
+    for ((g, axis), spot) in galleys.into_iter().zip(spots) {
+        let Some(r) = spot else {
+            continue;
+        };
         painter.rect_filled(r, 3.0, Color32::from_black_alpha(170));
         painter.rect_stroke(
             r,
@@ -984,6 +1280,7 @@ pub fn view_picker(a: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     } else {
         icons::PERSPECTIVE
     };
+    let quad = core.view_panes().quad;
     a.menu_button(format!("{icon}  {name}"), |m| {
         let cam = core.editor_camera;
         let mut item = |m: &mut Ui, cmd: ViewCmd, selected: bool| {
@@ -1002,6 +1299,7 @@ pub fn view_picker(a: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             item(m, ViewCmd::Axis(v), cam.ortho && cam.axis_view() == Some(v));
         }
         item(m, ViewCmd::ToggleOrtho, false);
+        item(m, ViewCmd::QuadView, quad);
         m.separator();
         m.label(
             egui::RichText::new("Saved views")
@@ -1192,14 +1490,26 @@ mod tests {
         );
         let alt_left = held(|b| {
             b.alt = true;
+            b.orbit = true;
             b.primary = true;
         });
         assert_eq!(nav_mode(MiddleDrag::Pan, alt_left, false), NavMode::Orbit);
         let alt_right = held(|b| {
             b.alt = true;
+            b.orbit = true;
             b.secondary = true;
         });
         assert_eq!(nav_mode(MiddleDrag::Pan, alt_right, false), NavMode::Zoom);
+        // Alt alone while another orbit modifier is chosen: a left drag
+        // is no orbit (it is the gizmo's or the selection's).
+        let alt_only_left = held(|b| {
+            b.alt = true;
+            b.primary = true;
+        });
+        assert_eq!(
+            nav_mode(MiddleDrag::Pan, alt_only_left, false),
+            NavMode::None
+        );
         // Alt+middle orbits in both schemes (window managers rarely take it).
         let alt_mid = held(|b| {
             b.alt = true;
@@ -1229,6 +1539,106 @@ mod tests {
         assert_eq!(
             nav_mode(MiddleDrag::Pan, NavInput::default(), false),
             NavMode::None
+        );
+    }
+
+    #[test]
+    fn an_alt_press_on_a_handle_duplicates_instead_of_orbiting() {
+        use crate::gizmo::{Axis, GizmoMode};
+        let alt = Modifiers::ALT;
+        let ctrl_alt = alt | Modifiers::COMMAND;
+        let on = Some(Axis::X);
+        let a = OrbitModifier::Alt;
+        assert_eq!(
+            alt_duplicate_press(true, alt, a, GizmoMode::Translate, on),
+            on
+        );
+        assert_eq!(alt_duplicate_press(true, alt, a, GizmoMode::Rotate, on), on);
+        assert_eq!(alt_duplicate_press(true, alt, a, GizmoMode::Scale, on), on);
+        // Off a handle, without Alt, with Ctrl+Alt, in the resize tool or
+        // without a press: the camera's (or nothing).
+        assert_eq!(
+            alt_duplicate_press(true, alt, a, GizmoMode::Translate, None),
+            None
+        );
+        assert_eq!(
+            alt_duplicate_press(true, Modifiers::NONE, a, GizmoMode::Translate, on),
+            None
+        );
+        assert_eq!(
+            alt_duplicate_press(true, ctrl_alt, a, GizmoMode::Translate, on),
+            None
+        );
+        assert_eq!(
+            alt_duplicate_press(true, alt, a, GizmoMode::Resize, on),
+            None
+        );
+        assert_eq!(
+            alt_duplicate_press(false, alt, a, GizmoMode::Translate, on),
+            None
+        );
+        // Where the window manager takes Alt+drag the gesture is Ctrl+Alt,
+        // like orbiting, and a plain Alt press does nothing here.
+        let ca = OrbitModifier::Auto.resolve(true);
+        assert_eq!(
+            alt_duplicate_press(true, ctrl_alt, ca, GizmoMode::Translate, on),
+            on
+        );
+        assert_eq!(
+            alt_duplicate_press(true, alt, ca, GizmoMode::Translate, on),
+            None
+        );
+    }
+
+    #[test]
+    fn the_orbit_modifier_is_matched_exactly() {
+        let m = |alt, command, shift| Modifiers {
+            alt,
+            command,
+            ctrl: command,
+            shift,
+            ..Default::default()
+        };
+        assert!(OrbitModifier::Alt.held(m(true, false, false)));
+        assert!(!OrbitModifier::Alt.held(m(true, true, false)));
+        assert!(!OrbitModifier::Alt.held(m(false, false, false)));
+        assert!(OrbitModifier::CtrlAlt.held(m(true, true, false)));
+        assert!(!OrbitModifier::CtrlAlt.held(m(true, false, false)));
+        assert!(OrbitModifier::ShiftAlt.held(m(true, false, true)));
+        assert!(!OrbitModifier::ShiftAlt.held(m(false, false, true)));
+        for o in OrbitModifier::ALL {
+            assert!(o.hint().starts_with(o.effective().label()), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn automatic_orbit_avoids_a_window_manager_that_takes_alt() {
+        let auto = OrbitModifier::default();
+        assert_eq!(auto, OrbitModifier::Auto);
+        assert_eq!(auto.resolve(false), OrbitModifier::Alt);
+        assert_eq!(auto.resolve(true), OrbitModifier::CtrlAlt);
+        assert_eq!(OrbitModifier::Alt.resolve(true), OrbitModifier::Alt);
+        assert_eq!(
+            OrbitModifier::ShiftAlt.resolve(true),
+            OrbitModifier::ShiftAlt
+        );
+        // Preferences saved with the old default mean "automatic"; an
+        // explicit Alt keeps its own name.
+        let old: OrbitModifier = serde_json::from_str("\"Alt\"").unwrap();
+        assert_eq!(old, OrbitModifier::Auto);
+        let alt = serde_json::to_string(&OrbitModifier::Alt).unwrap();
+        assert_eq!(
+            serde_json::from_str::<OrbitModifier>(&alt).unwrap(),
+            OrbitModifier::Alt
+        );
+        // An old preferences file reads back without a "replaced" warning.
+        let (prefs, problems) = crate::gui::parse_prefs(r#"{"orbit_modifier":"Alt"}"#);
+        assert_eq!(prefs.orbit_modifier, OrbitModifier::Auto);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            crate::gui::state::Prefs::default().orbit_modifier,
+            OrbitModifier::Auto,
+            "a fresh install avoids the window manager's Alt+drag"
         );
     }
 
@@ -1321,6 +1731,31 @@ mod tests {
         assert_eq!(fmt_m(2.5), "2.50 m");
         assert_eq!(fmt_m(0.25), "25.0 cm");
         assert_eq!(fmt_m(0.0), "0.00 m");
+        // One unit for a set of labels: metres unless every side is small.
+        assert!(!dimension_unit_cm(Vec3::new(2.17, 0.25, 1.0)));
+        assert!(dimension_unit_cm(Vec3::new(0.5, 0.25, 0.1)));
+        assert_eq!(fmt_len(0.25, false), "0.25 m");
+        assert_eq!(fmt_len(0.25, true), "25.0 cm");
+        // Overlapping labels are pushed apart, never drawn over each other.
+        let bounds = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let size = egui::vec2(60.0, 16.0);
+        let spots = place_labels(
+            &[
+                (Pos2::new(100.0, 100.0), egui::vec2(0.0, 1.0), size),
+                (Pos2::new(110.0, 104.0), egui::vec2(1.0, 0.0), size),
+                (Pos2::new(5.0, 5.0), egui::vec2(-1.0, 0.0), size),
+            ],
+            &[Rect::from_center_size(
+                Pos2::new(200.0, 200.0),
+                egui::vec2(28.0, 28.0),
+            )],
+            bounds,
+        );
+        let a = spots[0].unwrap();
+        let b = spots[1].unwrap();
+        assert!(!a.intersects(b), "{a:?} {b:?}");
+        assert_eq!(a.center(), Pos2::new(100.0, 100.0), "the first stays put");
+        assert!(spots[2].is_none_or(|r| bounds.contains_rect(r)));
         let (main, detail) = ruler_text(Vec3::ZERO, Vec3::new(3.0, 0.0, 4.0));
         assert_eq!(main, "5.00 m");
         assert!(detail.contains("Δz 4.00") && detail.contains("horizontal 5.00"));
@@ -1345,6 +1780,10 @@ mod tests {
             ViewCmd::GridUp,
             ViewCmd::GridDown,
             ViewCmd::GridToSelection,
+            ViewCmd::PlaceRotate,
+            ViewCmd::QuadView,
+            ViewCmd::ShowBakedGi,
+            ViewCmd::ShowScreenSpaceGi,
         ];
         all.extend(AxisView::ALL.map(ViewCmd::Axis));
         for n in 1..=9 {
@@ -1418,7 +1857,8 @@ mod tests {
             let id = core.selection.primary().unwrap();
             assert!(!core.off_grid(id, 0.5), "{preset} is off the grid");
         }
-        // Pieces are world-aligned, from whatever angle the view looks.
+        // Stairs rise away from the camera (turned in quarter turns), from
+        // whatever angle the view looks.
         let stairs = core
             .active_world()
             .entities()
@@ -1426,11 +1866,25 @@ mod tests {
             .find(|e| core.active_world().name(*e) == "Stairs")
             .unwrap();
         let rot = core.world.global_transform(stairs).to_transform().rotation;
-        assert!(rot.abs_diff_eq(glam::Quat::IDENTITY, 1e-5), "{rot}");
-        // A spot light points down onto the spot.
+        let yaw = super::super::commands::facing_yaw(&core.editor_camera);
+        assert!(
+            rot.abs_diff_eq(glam::Quat::from_rotation_y(yaw), 1e-5),
+            "{rot}"
+        );
+        let fwd = core.editor_camera.forward();
+        assert!((rot * Vec3::Z).dot(Vec3::new(fwd.x, 0.0, fwd.z)) > 0.0);
+        // A spot light shines down onto what the middle of the view shows
+        // (the objects made above), from the camera's side.
         let spot = core.selection.primary().unwrap();
-        let down = core.world.global_transform(spot).to_transform().rotation * Vec3::NEG_Z;
-        assert!(down.abs_diff_eq(Vec3::NEG_Y, 1e-4), "{down}");
+        let t = core.world.global_transform(spot).to_transform();
+        let (eye, fwd) = (core.editor_camera.eye(), core.editor_camera.forward());
+        let target = core.placement_point(eye, fwd, None, &[spot]).unwrap().point;
+        let towards = (target - t.translation).normalize();
+        assert!(
+            (t.rotation * Vec3::NEG_Z).abs_diff_eq(towards, 1e-4),
+            "{towards}"
+        );
+        assert!(towards.y < -0.5, "{towards}");
         // New objects stand on a raised grid.
         core.set_grid_height(2.0).unwrap();
         super::super::commands::create_preset(&mut core, &mut ui, "Cube", None);

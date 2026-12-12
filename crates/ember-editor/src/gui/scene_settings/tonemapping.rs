@@ -7,7 +7,7 @@ use ember_runtime::core::scene::Tonemapping;
 
 use super::super::icons;
 use super::super::prop_rows;
-use super::super::widgets;
+use super::super::theme::PALETTE;
 use super::section::{Section, SectionCtx};
 
 /// The tone mappers in menu order, with their explanations.
@@ -71,7 +71,15 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
         ctx.defaults.environment.tonemapping,
         &TONEMAPPERS,
     );
-    widgets::hint(u, guidance(env.tonemapping));
+    // The space of the longest explanation, so picking another tone
+    // mapper never moves the cards below.
+    let all: Vec<&str> = TONEMAPPERS.iter().map(|(t, _, _)| guidance(*t)).collect();
+    prop_rows::reserved_note(
+        u,
+        Some((guidance(env.tonemapping), PALETTE.text_faint)),
+        &all,
+        egui::TextStyle::Body,
+    );
     c
 }
 
@@ -80,7 +88,7 @@ pub const SECTION: Section = Section {
     id: "tonemapping",
     title: "Tone Mapping",
     icon: icons::CIRCLE_HALF,
-    keywords: "tonemapper tonemapping aces agx hue preserving tony mcmapface bevy filmic clamp highlights emissive white",
+    keywords: "post-processing postprocessing tonemapper tonemapping aces agx hue preserving tony mcmapface bevy filmic clamp highlights emissive white",
     owns: &["environment.tonemapping"],
     enabled: None,
     default_open: true,

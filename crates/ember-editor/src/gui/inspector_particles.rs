@@ -1,23 +1,24 @@
-//! The "Mesh particles", "Trails", "Collision" and "Sub-emitters" parts of the particle
-//! emitter inspector.
+//! The settings of the Mesh Renderer, Trails, Lights, Collision and Sub-emitters modules
+//! of the particle emitter's module stack.
 //!
-//! All are optional, off by default, so each starts with one checkbox (or an empty list)
-//! and only shows its settings once switched on: a beginner's emitter card stays as short
-//! as before. They live apart from [`super::inspector_vfx`] (which lays out the
-//! rest of the card and calls [`mesh_and_trails_ui`]) to keep that file about emission.
-//! Choices that are not plain widgets (which rows a mode shows) are small functions with
-//! unit tests.
+//! All are optional modules: a beginner's stack does not have them, and adding one from
+//! the stack ([`super::particle_stack_ui`]) switches it on, so these bodies show the
+//! settings of a module that is there (with a "Turn on" button when its data says off,
+//! which only an old or hand-edited file has). They live apart from the stack to keep that
+//! file about order and presence. Choices that are not plain widgets (which rows a mode
+//! shows) are small functions with unit tests.
 
 use egui::{RichText, Ui};
 use ember_runtime::core::particles::{
-    CollisionPlane, MAX_COLLISION_PLANES, MAX_LIFETIME, MAX_SUB_EMITTER_COUNT, MAX_SUB_EMITTERS,
-    MAX_TRAIL_LENGTH, MAX_TRAIL_POINTS, MeshParticleAlign, ParticleCollision, ParticleMesh,
+    CollisionPlane, MAX_COLLISION_PLANES, MAX_LIFETIME, MAX_PARTICLE_LIGHTS,
+    MAX_PARTICLE_LIGHTS_PER_EMITTER, MAX_SUB_EMITTER_COUNT, MAX_SUB_EMITTERS, MAX_TRAIL_LENGTH,
+    MAX_TRAIL_POINTS, MeshParticleAlign, ParticleCollision, ParticleLights, ParticleMesh,
     ParticleTrails, SubEmitter, SubEmitterTrigger, TrailMode, TrailTextureMode,
 };
 use ember_runtime::core::{EntityId, ParticleEmitter};
 
 use super::icons;
-use super::inspector_vfx::{heading, mesh_source_ui};
+use super::inspector_vfx::mesh_source_ui;
 use super::reflect::{self, FieldCtx};
 use super::theme::PALETTE;
 use super::widgets::{self, row, row_with_tip};
@@ -29,21 +30,35 @@ pub fn records_history(mode: TrailMode) -> bool {
     mode == TrailMode::PerParticle
 }
 
-/// The mesh particle settings. Returns true when they changed.
-fn mesh_ui(u: &mut Ui, id: EntityId, e: &mut ParticleEmitter, ctx: &mut FieldCtx<'_>) -> bool {
+/// A module whose settings say "off" (an old or hand-edited file): a note and a button
+/// that switches the settings on. Returns true when clicked.
+fn turned_off(u: &mut Ui, what: &str) -> bool {
+    let mut on = false;
+    u.horizontal_wrapped(|u| {
+        u.label(
+            RichText::new(format!("{what} are switched off in the settings."))
+                .color(PALETTE.text_dim),
+        );
+        on = u.button("Turn on").clicked();
+    });
+    on
+}
+
+/// The Mesh Renderer module: draws a mesh per particle instead of a billboard. Returns
+/// true when the settings changed.
+pub(super) fn mesh_body(
+    u: &mut Ui,
+    id: EntityId,
+    e: &mut ParticleEmitter,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
     let mut c = false;
-    heading(u, icons::CUBE, "Mesh particles");
-    let mut on = e.mesh.is_some();
-    if row_with_tip(
-        u,
-        "Draw as meshes",
-        Some(
-            "Draw a mesh per particle instead of a billboard (debris, leaves, shards): lit, shadowed and turning in 3D. Size scales the mesh.",
-        ),
-        |u| u.checkbox(&mut on, "").changed(),
-    ) {
-        e.mesh = on.then(ParticleMesh::default);
-        c = true;
+    if e.mesh.is_none() {
+        if turned_off(u, "Mesh particles") {
+            e.mesh = Some(ParticleMesh::default());
+            return true;
+        }
+        return false;
     }
     if let Some(warning) = e.mesh_particle_warning() {
         u.label(RichText::new(format!("{}  {warning}", icons::WARNING)).color(PALETTE.warning));
@@ -88,18 +103,18 @@ fn mesh_ui(u: &mut Ui, id: EntityId, e: &mut ParticleEmitter, ctx: &mut FieldCtx
     c
 }
 
-/// The trail settings. Returns true when they changed.
-fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCtx<'_>) -> bool {
+/// The Trails module: a strip behind the particles (sparks, magic, tracers, ribbons).
+/// Returns true when the settings changed.
+pub(super) fn trails_body(
+    u: &mut Ui,
+    id: EntityId,
+    t: &mut ParticleTrails,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
     let mut c = false;
-    heading(u, icons::PATH, "Trails");
-    c |= row_with_tip(
-        u,
-        "Trails",
-        Some("Draw a strip behind the particles (sparks, magic, tracers, ribbons)."),
-        |u| u.checkbox(&mut t.enabled, "").changed(),
-    );
     if !t.enabled {
-        return c;
+        t.enabled = turned_off(u, "Trails");
+        return t.enabled;
     }
     let mut mode = TrailMode::ALL
         .iter()
@@ -123,8 +138,11 @@ fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCt
             "Points",
             Some("Most points kept per trail (more = smoother curves, more memory)."),
             |u| {
-                u.add(egui::DragValue::new(&mut t.max_points).range(2..=MAX_TRAIL_POINTS))
-                    .changed()
+                widgets::number(
+                    u,
+                    egui::DragValue::new(&mut t.max_points).range(2..=MAX_TRAIL_POINTS),
+                )
+                .changed()
             },
         );
         c |= row_with_tip(
@@ -147,7 +165,7 @@ fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCt
         u,
         "Width × size",
         Some("Multiply the width by the particle's current size."),
-        |u| u.checkbox(&mut t.inherit_size, "").changed(),
+        |u| widgets::checkbox(u, &mut t.inherit_size).changed(),
     );
     egui::CollapsingHeader::new(RichText::new("Width over trail").color(PALETTE.text_dim))
         .id_salt(("pt_width_curve", id.0))
@@ -165,7 +183,7 @@ fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCt
         Some(
             "Multiply the trail colour by the particle's colour (start colour, colour over lifetime, intensity).",
         ),
-        |u| u.checkbox(&mut t.inherit_color, "").changed(),
+        |u| widgets::checkbox(u, &mut t.inherit_color).changed(),
     );
     egui::CollapsingHeader::new(RichText::new("Colour over trail").color(PALETTE.text_dim))
         .id_salt(("pt_color_grad", id.0))
@@ -216,26 +234,104 @@ fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCt
         u,
         "Show particles",
         Some("Keep drawing the particles themselves; off shows only the trails."),
-        |u| u.checkbox(&mut t.show_particles, "").changed(),
+        |u| widgets::checkbox(u, &mut t.show_particles).changed(),
     );
     c
 }
 
-/// The collision settings. `layers` names the project's physics layers. Returns true when
-/// they changed.
-fn collision_ui(u: &mut Ui, id: EntityId, col: &mut ParticleCollision, layers: &[String]) -> bool {
+/// What the "Lights" part says about its budget: how many lights the emitter can carry at
+/// most given its particle count, and the frame-wide cap they share with other emitters.
+#[must_use]
+pub fn lights_budget_note(l: &ParticleLights, max_particles: u32) -> String {
+    let most = l.max_lights_clamped().min(max_particles);
+    format!(
+        "Up to {most} light{} at once. All emitters share {MAX_PARTICLE_LIGHTS} particle lights per frame (the nearest to the camera); placed lights always keep their slot.",
+        if most == 1 { "" } else { "s" }
+    )
+}
+
+/// The Lights module: some particles carry a point light that follows them and takes
+/// their colour (sparks lighting the floor, embers on a wall; lights are expensive, so keep
+/// the count low). Returns true when the settings changed.
+pub(super) fn lights_body(u: &mut Ui, l: &mut ParticleLights, max_particles: u32) -> bool {
     let mut c = false;
-    heading(u, icons::MAGNET, "Collision");
+    if !l.enabled {
+        l.enabled = turned_off(u, "Particle lights");
+        return l.enabled;
+    }
     c |= row_with_tip(
         u,
-        "Collide",
-        Some(
-            "Particles bounce off planes and, during play, the physics colliders (rain on the ground, sparks off walls).",
-        ),
-        |u| u.checkbox(&mut col.enabled, "").changed(),
+        "Ratio",
+        Some("Share of the particles that carry a light (1 = every particle, up to Max lights)."),
+        |u| {
+            u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
+            u.add(egui::Slider::new(&mut l.ratio, 0.0..=1.0).max_decimals(2))
+                .changed()
+        },
     );
+    c |= row_with_tip(
+        u,
+        "Max lights",
+        Some("Most lights this emitter carries at once; the oldest lit particles keep theirs."),
+        |u| {
+            u.add(
+                egui::DragValue::new(&mut l.max_lights).range(1..=MAX_PARTICLE_LIGHTS_PER_EMITTER),
+            )
+            .changed()
+        },
+    );
+    c |= row_with_tip(
+        u,
+        "Intensity",
+        Some("Brightness of each light (illuminance at 1 m, like a Point Light's intensity)."),
+        |u| widgets::drag_f32(u, &mut l.intensity, 0.05, 0.0..=100_000.0).changed(),
+    );
+    c |= row_with_tip(
+        u,
+        "Range",
+        Some("Distance in metres at which each light fades to nothing."),
+        |u| widgets::drag_f32(u, &mut l.range, 0.05, 0.01..=1000.0).changed(),
+    );
+    c |= row_with_tip(
+        u,
+        "Range × size",
+        Some("Multiply the range by the particle's current size (bigger flames reach further)."),
+        |u| u.checkbox(&mut l.size_affects_range, "").changed(),
+    );
+    c |= row_with_tip(
+        u,
+        "Particle colour",
+        Some("Tint each light with its particle's colour; off uses the colour below."),
+        |u| u.checkbox(&mut l.use_particle_color, "").changed(),
+    );
+    if !l.use_particle_color {
+        c |= widgets::color3_row(u, "Colour", &mut l.color);
+    }
+    c |= row_with_tip(
+        u,
+        "Fade with alpha",
+        Some(
+            "Dim each light with its particle's opacity, so lights fade out with their particles.",
+        ),
+        |u| u.checkbox(&mut l.alpha_affects_intensity, "").changed(),
+    );
+    u.label(RichText::new(lights_budget_note(l, max_particles)).color(PALETTE.text_dim));
+    c
+}
+
+/// The Collision module: particles bounce off planes and, during play, the physics
+/// colliders (rain on the ground, sparks off walls). `layers` names the project's physics
+/// layers. Returns true when the settings changed.
+pub(super) fn collision_body(
+    u: &mut Ui,
+    id: EntityId,
+    col: &mut ParticleCollision,
+    layers: &[String],
+) -> bool {
+    let mut c = false;
     if !col.enabled {
-        return c;
+        col.enabled = turned_off(u, "Collisions");
+        return col.enabled;
     }
     c |= row_with_tip(
         u,
@@ -243,7 +339,7 @@ fn collision_ui(u: &mut Ui, id: EntityId, col: &mut ParticleCollision, layers: &
         Some(
             "Also hit the physics colliders on the layers below (one ray per particle and frame; the edit-mode preview only shows planes).",
         ),
-        |u| u.checkbox(&mut col.colliders, "").changed(),
+        |u| widgets::checkbox(u, &mut col.colliders).changed(),
     );
     if col.colliders {
         c |= super::inspector::layer_mask_row(
@@ -294,8 +390,11 @@ fn collision_ui(u: &mut Ui, id: EntityId, col: &mut ParticleCollision, layers: &
         "Bounce",
         Some("Share of the speed into the surface kept after a hit (0 = no bounce, 1 = elastic)."),
         |u| {
-            u.add(egui::Slider::new(&mut col.bounce, 0.0..=1.0).max_decimals(2))
-                .changed()
+            widgets::add_slider(
+                u,
+                egui::Slider::new(&mut col.bounce, 0.0..=1.0).max_decimals(2),
+            )
+            .changed()
         },
     );
     c |= row_with_tip(
@@ -303,8 +402,11 @@ fn collision_ui(u: &mut Ui, id: EntityId, col: &mut ParticleCollision, layers: &
         "Friction",
         Some("Share of the speed along the surface lost per hit."),
         |u| {
-            u.add(egui::Slider::new(&mut col.friction, 0.0..=1.0).max_decimals(2))
-                .changed()
+            widgets::add_slider(
+                u,
+                egui::Slider::new(&mut col.friction, 0.0..=1.0).max_decimals(2),
+            )
+            .changed()
         },
     );
     c |= row_with_tip(
@@ -312,28 +414,31 @@ fn collision_ui(u: &mut Ui, id: EntityId, col: &mut ParticleCollision, layers: &
         "Lifetime loss",
         Some("Share of the particle's lifetime lost per impact (sparks dying as they bounce)."),
         |u| {
-            u.add(egui::Slider::new(&mut col.lifetime_loss, 0.0..=1.0).max_decimals(2))
-                .changed()
+            widgets::add_slider(
+                u,
+                egui::Slider::new(&mut col.lifetime_loss, 0.0..=1.0).max_decimals(2),
+            )
+            .changed()
         },
     );
     c |= row_with_tip(
         u,
         "Kill on hit",
         Some("Particles die when they touch a surface (rain drops, bullets)."),
-        |u| u.checkbox(&mut col.kill_on_hit, "").changed(),
+        |u| widgets::checkbox(u, &mut col.kill_on_hit).changed(),
     );
     c
 }
 
-/// The sub-emitter list. Returns true when it changed.
-fn sub_emitters_ui(
+/// The Sub-emitters module: the list of emitters fired by births, deaths and hits.
+/// Returns true when it changed.
+pub(super) fn sub_emitters_body(
     u: &mut Ui,
     id: EntityId,
     subs: &mut Vec<SubEmitter>,
     ctx: &mut FieldCtx<'_>,
 ) -> bool {
     let mut c = false;
-    heading(u, icons::TREE_STRUCTURE, "Sub-emitters");
     let labels = SubEmitterTrigger::ALL.map(SubEmitterTrigger::label);
     let mut remove = None;
     for (i, sub) in subs.iter_mut().enumerate() {
@@ -374,23 +479,29 @@ fn sub_emitters_ui(
             c = true;
         }
         c |= row_with_tip(u, "Count", Some("Particles spawned per event."), |u| {
-            u.add(egui::DragValue::new(&mut sub.count).range(0..=MAX_SUB_EMITTER_COUNT))
-                .changed()
+            widgets::number(
+                u,
+                egui::DragValue::new(&mut sub.count).range(0..=MAX_SUB_EMITTER_COUNT),
+            )
+            .changed()
         });
         c |= row_with_tip(
             u,
             "Inherit velocity",
             Some("Share of the triggering particle's velocity the new particles start with."),
             |u| {
-                u.add(egui::Slider::new(&mut sub.inherit_velocity, 0.0..=1.0).max_decimals(2))
-                    .changed()
+                widgets::add_slider(
+                    u,
+                    egui::Slider::new(&mut sub.inherit_velocity, 0.0..=1.0).max_decimals(2),
+                )
+                .changed()
             },
         );
         c |= row_with_tip(
             u,
             "Inherit colour",
             Some("Multiply the new particles' start colour by the triggering particle's."),
-            |u| u.checkbox(&mut sub.inherit_color, "").changed(),
+            |u| widgets::checkbox(u, &mut sub.inherit_color).changed(),
         );
     }
     if let Some(i) = remove {
@@ -410,22 +521,6 @@ fn sub_emitters_ui(
     c
 }
 
-/// The mesh particle, trail, collision and sub-emitter parts of the emitter card. `layers`
-/// names the project's physics layers. Returns true when they changed.
-pub(super) fn mesh_and_trails_ui(
-    u: &mut Ui,
-    id: EntityId,
-    e: &mut ParticleEmitter,
-    layers: &[String],
-    ctx: &mut FieldCtx<'_>,
-) -> bool {
-    let mut c = mesh_ui(u, id, e, ctx);
-    c |= trails_ui(u, id, &mut e.trails, ctx);
-    c |= collision_ui(u, id, &mut e.collision, layers);
-    c |= sub_emitters_ui(u, id, &mut e.sub_emitters, ctx);
-    c
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +529,18 @@ mod tests {
     fn only_per_particle_trails_record_history() {
         assert!(records_history(TrailMode::PerParticle));
         assert!(!records_history(TrailMode::Ribbon));
+    }
+
+    #[test]
+    fn the_lights_note_counts_what_the_emitter_can_carry() {
+        let l = ParticleLights {
+            enabled: true,
+            max_lights: 8,
+            ..ParticleLights::default()
+        };
+        let note = lights_budget_note(&l, 1000);
+        assert!(note.starts_with("Up to 8 lights"), "{note}");
+        assert!(note.contains(&MAX_PARTICLE_LIGHTS.to_string()), "{note}");
+        assert!(lights_budget_note(&l, 1).starts_with("Up to 1 light at"));
     }
 }

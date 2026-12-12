@@ -20,7 +20,8 @@
 //!
 //! [`Simulation::debug_resume`]: super::Simulation::debug_resume
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use ember_core::{AudioSource, EntityId, Script, world::Uid};
 use spark::{Message, MessageTarget, Value};
@@ -34,18 +35,37 @@ use crate::ui::UiEvent;
 /// Which entities a queued hook call still runs on when its turn comes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Check {
+    /// Any entity that still has the instance (`on_destroy` of doomed
+    /// entities).
+    Any,
     /// Alive entities.
     Alive,
     /// Alive entities that are active in the hierarchy.
     AliveActive,
 }
 
-/// One queued hook call.
+/// One queued hook call: the hook runs on every script of the entity in
+/// list order (each script's call is its own step, so any of them can
+/// pause in the debugger).
 #[derive(Clone, Debug)]
 pub(super) struct Call {
     pub(super) id: EntityId,
     pub(super) hook: Hook,
     pub(super) args: Vec<Value>,
+    /// Position in the entity's script list of the next script to run.
+    pub(super) slot: usize,
+}
+
+impl Call {
+    /// `hook` on every script of `id`.
+    pub(super) fn new(id: EntityId, hook: Hook, args: Vec<Value>) -> Self {
+        Self {
+            id,
+            hook,
+            args,
+            slot: 0,
+        }
+    }
 }
 
 /// A piece of the frame.
@@ -61,7 +81,8 @@ pub(super) enum Step {
     FixedSteps,
     /// Start of one fixed step.
     FixedBegin,
-    /// Moves the nav agents and queues `on_destination_reached`.
+    /// Moves the path followers, patrols and nav agents and queues
+    /// `on_destination_reached` and `on_path_end`.
     Navigation { dt: f64 },
     /// Physics step, write-back and the physics callbacks.
     Physics { dt: f64 },
@@ -83,6 +104,8 @@ pub(super) enum Step {
     Messages(Box<MessagePump>),
     /// Advances the animators and queues `on_animation_event`.
     Animation { dt: f64 },
+    /// Plays the sequences and queues their events and endings.
+    Sequences { dt: f64 },
     /// The end of `start()`: refreshes the cached global transforms (so
     /// whatever `on_start` moved is seen by rendering, picking and queries
     /// before the first frame) and syncs audio.
@@ -90,8 +113,22 @@ pub(super) enum Step {
     /// Transforms, audio, UI drawing and scene switches at the end of a
     /// frame.
     FrameEnd { real_dt: f64 },
-    /// Drops an instance after its `on_destroy` ran.
-    RemoveInstance { id: EntityId, forget: bool },
+    /// Drops one script instance (`serial`) or all of an entity's after
+    /// their `on_destroy` ran.
+    RemoveInstance {
+        id: EntityId,
+        serial: Option<u64>,
+        forget: bool,
+    },
+    /// Delivers the signals emitted by the call that just returned.
+    Signals(Box<crate::signals::SignalPump>),
+    /// The frame's coroutine pass (see `scripts::coroutines`): `None`
+    /// until it began, then the script slots with coroutines and the one
+    /// being resumed.
+    Coroutines {
+        hosts: Option<Vec<(EntityId, u64)>>,
+        next: usize,
+    },
     /// Logs an engine message at this point of the frame.
     Info(String),
 }
@@ -112,9 +149,11 @@ impl Step {
             Self::Lifecycle(_) | Self::RemoveInstance { .. } => "sim: lifecycle",
             Self::Messages(_) => "sim: messages",
             Self::Animation { .. } => "sim: animation",
+            Self::Sequences { .. } => "sim: sequences",
             Self::StartEnd => "sim: start end",
             Self::FrameEnd { .. } => "sim: frame end",
             Self::Info(_) => "sim: log",
+            Self::Signals(_) | Self::Coroutines { .. } => "scripts",
         }
     }
 }
@@ -132,9 +171,10 @@ pub(super) struct Lifecycle {
 enum LcPhase {
     /// Collect the scripted entities.
     Scan,
-    /// `on_destroy` for instances whose script component went away.
+    /// `on_destroy` for instances whose script went away (removed from
+    /// the list, disabled, swapped for another).
     Stale {
-        ids: Vec<EntityId>,
+        stale: Vec<(EntityId, u64)>,
         next: usize,
         scripted: Vec<(EntityId, Script)>,
     },
@@ -145,7 +185,7 @@ enum LcPhase {
     },
     /// `on_start` for instances that have not started.
     Start {
-        ids: Option<Vec<EntityId>>,
+        ids: Option<Vec<(EntityId, u64)>>,
         next: usize,
     },
     /// `on_destroy` for destroyed entities, then despawning.
@@ -170,9 +210,57 @@ impl Lifecycle {
 pub(super) struct MessagePump {
     processed: usize,
     deliveries: usize,
-    /// A broadcast being delivered: the message, its receivers and the next
-    /// receiver.
-    broadcast: Option<(Message, Vec<EntityId>, usize)>,
+    /// A message being delivered.
+    current: Option<Delivering>,
+    /// A handler of the current message ran (so a pending step may have
+    /// begun in one, see `ScriptRuntime::end_step_after_delivery`).
+    ran: bool,
+}
+
+/// A message on its way to its receivers: each receiving entity's scripts
+/// get it in list order.
+#[derive(Debug)]
+struct Delivering {
+    msg: Message,
+    /// The receivers (one for `send`, every scripted entity for
+    /// `broadcast`).
+    targets: Vec<EntityId>,
+    /// The receiver being delivered to.
+    next: usize,
+    /// Its next script.
+    slot: usize,
+    /// Sent to one entity (undelivered messages are warned about).
+    direct: bool,
+    /// What the receiver's scripts made of it so far.
+    outcome: Option<spark::Delivery>,
+    /// Where it was sent, for the debugger (`None` while it is detached).
+    origin: Option<Rc<crate::scripts::DebugOrigin>>,
+}
+
+/// The script instances of an entity that its list (`script`) still asks
+/// for, matched in order by path: `(slot serial, list position)` for the
+/// kept ones and the list positions with no instance. Slots left out are
+/// stale.
+fn match_slots(
+    slots: &[crate::state::InstanceSlot],
+    script: Option<&Script>,
+) -> (Vec<(u64, usize)>, Vec<usize>) {
+    let mut kept = Vec::new();
+    let mut missing = Vec::new();
+    let mut from = 0;
+    for slot in script.into_iter().flat_map(Script::slots) {
+        if slot.disabled || slot.path.is_empty() {
+            continue;
+        }
+        match slots[from..].iter().position(|s| s.path == slot.path) {
+            Some(k) => {
+                kept.push((slots[from + k].serial, slot.index));
+                from += k + 1;
+            }
+            None => missing.push(slot.index),
+        }
+    }
+    (kept, missing)
 }
 
 impl Simulation {
@@ -184,10 +272,16 @@ impl Simulation {
         }
     }
 
-    /// Drains the step queue until it is empty or a hook pauses.
+    /// Drains the step queue until it is empty or a hook pauses. Signals
+    /// a step's script calls emitted are delivered right after it.
     pub(super) fn run_steps(&mut self) -> Flow {
         while let Some(step) = self.steps.pop_front() {
-            if self.exec(step) == Flow::Paused {
+            let flow = self.exec(step);
+            if !self.state.signals.is_empty() {
+                let pump = crate::signals::SignalPump::take(&mut self.state);
+                self.steps.push_front(Step::Signals(pump));
+            }
+            if flow == Flow::Paused {
                 return Flow::Paused;
             }
         }
@@ -205,10 +299,17 @@ impl Simulation {
         self.steps = saved;
     }
 
-    /// Dispatches one hook through the debugger-aware path.
+    /// Dispatches a hook to every script of an entity through the
+    /// debugger-aware path (the scripts after the first run as queued
+    /// steps).
     fn hook(&mut self, id: EntityId, hook: Hook, args: &[Value]) -> Flow {
+        self.next_call(vec![Call::new(id, hook, args.to_vec())], 0, Check::Any)
+    }
+
+    /// Dispatches a hook to one script instance of an entity.
+    fn hook_slot(&mut self, id: EntityId, serial: u64, hook: Hook) -> Flow {
         self.scripts
-            .call_debuggable(&mut self.state, id, hook, args)
+            .call_debuggable(&mut self.state, id, serial, hook, &[])
     }
 
     #[allow(clippy::too_many_lines)]
@@ -219,11 +320,14 @@ impl Simulation {
                 self.state.world.update_global_transforms();
                 self.state.physics.sync_from_world(&self.state.world);
                 crate::navigation::start(&mut self.state);
+                crate::paths::start(&mut self.state);
                 Flow::Done
             }
             Step::FrameBegin { real_dt } => {
                 self.begin_frame_drawing();
                 self.state.rumble_requests.clear();
+                self.state.signal_calls = 0;
+                self.scripts.begin_frame();
                 self.state.time.advance(real_dt);
                 self.state.input.set_fixed_context(false);
                 // UI input first: clicks on UI are captured before gameplay (scripts and
@@ -232,6 +336,22 @@ impl Simulation {
                 crate::ui::begin_frame(&mut self.state);
                 let unscaled = self.state.time.unscaled_delta;
                 self.update_actions(unscaled);
+                // Online play: remote state is applied before anything runs, and the
+                // network hooks and messages run after the UI's (so a Host button
+                // clicked this frame sees its peers next frame, as everyone does).
+                let net = crate::net::begin_frame(&mut self.state, real_dt);
+                if !net.hooks.is_empty() || !net.functions.is_empty() {
+                    let mut steps: Vec<Step> = net
+                        .hooks
+                        .into_iter()
+                        .map(|(hook, args)| Step::CallAll { hook, args })
+                        .collect();
+                    steps.push(Step::Signals(crate::signals::SignalPump::with_calls(
+                        net.functions,
+                    )));
+                    steps.push(Step::Lifecycle(Lifecycle::new()));
+                    self.push_front(steps);
+                }
                 if !self.state.ui_system.events().is_empty() {
                     let events = self.state.ui_system.events().to_vec();
                     self.push_front([
@@ -282,13 +402,19 @@ impl Simulation {
                 if let Some(started) = self.state.fixed_hooks_started.take() {
                     self.state.fixed_hooks_seconds = started.elapsed().as_secs_f64();
                 }
-                let calls = crate::navigation::fixed_update(&mut self.state, dt)
+                // Path followers and patrols move first, like scripts moving
+                // things in `on_fixed_update`.
+                let ended = crate::paths::fixed_update(&mut self.state, dt);
+                let reached = crate::navigation::fixed_update(&mut self.state, dt);
+                crate::paths::arrived(&mut self.state, &reached);
+                let calls = reached
                     .into_iter()
-                    .map(|id| Call {
-                        id,
-                        hook: Hook::DestinationReached,
-                        args: Vec::new(),
-                    })
+                    .map(|id| Call::new(id, Hook::DestinationReached, Vec::new()))
+                    .chain(
+                        ended
+                            .into_iter()
+                            .map(|id| Call::new(id, Hook::PathEnd, Vec::new())),
+                    )
                     .collect();
                 self.push_front([Step::Calls {
                     calls,
@@ -326,12 +452,18 @@ impl Simulation {
                         hook: Hook::Update,
                         args: vec![Value::Float(dt)],
                     },
+                    // Coroutines resume after `on_update`, like Unity's.
+                    Step::Coroutines {
+                        hosts: None,
+                        next: 0,
+                    },
                     Step::Lifecycle(Lifecycle::new()),
                     // Messages are delivered after the lifecycle pass (new entities
                     // have run `on_start`, destroyed ones are gone); handlers may
                     // spawn or destroy entities, which a second pass takes care of.
                     Step::Messages(Box::default()),
                     Step::Animation { dt },
+                    Step::Sequences { dt },
                     Step::CallAll {
                         hook: Hook::LateUpdate,
                         args: vec![Value::Float(dt)],
@@ -345,11 +477,7 @@ impl Simulation {
                     .state
                     .instances
                     .keys()
-                    .map(|&id| Call {
-                        id,
-                        hook,
-                        args: args.clone(),
-                    })
+                    .map(|&id| Call::new(id, hook, args.clone()))
                     .collect();
                 self.push_front([Step::Calls {
                     calls,
@@ -364,14 +492,36 @@ impl Simulation {
             Step::Animation { dt } => {
                 // After `on_update`, before global transforms are refreshed; the
                 // animation events the animators crossed go to `on_animation_event`.
-                let calls = crate::animation::update(&mut self.state, dt)
+                let mut calls: Vec<Call> = crate::animation::update(&mut self.state, dt)
                     .into_iter()
-                    .map(|(id, name)| Call {
-                        id,
-                        hook: Hook::AnimationEvent,
-                        args: vec![Value::str(&name)],
-                    })
+                    .map(|(id, name)| Call::new(id, Hook::AnimationEvent, vec![Value::str(&name)]))
                     .collect();
+                // Montages that ended (after their last notifies).
+                calls.extend(
+                    crate::montage::take_ended(&mut self.state)
+                        .into_iter()
+                        .map(|m| {
+                            Call::new(
+                                m.entity,
+                                Hook::MontageEnded,
+                                vec![
+                                    Value::str(&m.clip),
+                                    Value::str(&m.slot),
+                                    Value::Bool(m.interrupted),
+                                ],
+                            )
+                        }),
+                );
+                // IK adjusts the poses the animators just wrote; `on_late_update` still
+                // has the last word.
+                let state = &mut self.state;
+                crate::ik::update(
+                    &state.world,
+                    Some(&state.physics),
+                    &mut state.ik,
+                    &mut state.log,
+                    dt as f32,
+                );
                 self.push_front([Step::Calls {
                     calls,
                     next: 0,
@@ -379,8 +529,40 @@ impl Simulation {
                 }]);
                 Flow::Done
             }
+            Step::Sequences { dt } => {
+                // After the animators (animation sections override their pose), before
+                // `on_late_update`; events run first, then the functions event keys call,
+                // then `on_sequence_finished`.
+                let calls = crate::sequencer::update(&mut self.state, dt);
+                let event = |(id, name): (EntityId, String)| {
+                    Call::new(id, Hook::SequenceEvent, vec![Value::str(&name)])
+                };
+                let events: Vec<Call> = calls.events.into_iter().map(event).collect();
+                let finished: Vec<Call> = calls
+                    .finished
+                    .into_iter()
+                    .map(|(id, path)| {
+                        Call::new(id, Hook::SequenceFinished, vec![Value::str(&path)])
+                    })
+                    .collect();
+                self.push_front([
+                    Step::Calls {
+                        calls: events,
+                        next: 0,
+                        check: Check::AliveActive,
+                    },
+                    Step::Signals(crate::signals::SignalPump::with_calls(calls.functions)),
+                    Step::Calls {
+                        calls: finished,
+                        next: 0,
+                        check: Check::AliveActive,
+                    },
+                ]);
+                Flow::Done
+            }
             Step::StartEnd => {
                 self.state.world.update_global_transforms();
+                self.keep_play_from_spot();
                 self.sync_audio(0.0);
                 Flow::Done
             }
@@ -392,41 +574,74 @@ impl Simulation {
                 self.state.log.info("engine", message);
                 Flow::Done
             }
-            Step::RemoveInstance { id, forget } => {
-                self.state.instances.remove(&id);
+            Step::RemoveInstance { id, serial, forget } => {
+                match serial {
+                    Some(serial) => {
+                        if let Some(slots) = self.state.instances.get_mut(&id) {
+                            slots.retain(|s| s.serial != serial);
+                            if slots.is_empty() {
+                                self.state.instances.remove(&id);
+                            }
+                        }
+                    }
+                    None => {
+                        self.state.instances.remove(&id);
+                    }
+                }
                 if forget {
                     self.scripts.forget(id);
                 }
                 Flow::Done
             }
+            Step::Signals(pump) => self.signals(pump),
+            Step::Coroutines { hosts, next } => self.coroutines(hosts, next),
         }
     }
 
-    /// Runs `calls[next]` (if its entity still qualifies) after queueing
-    /// the rest.
+    /// Runs `calls[next]` on its entity's next script (if the entity
+    /// still qualifies) after queueing the rest: the entity's later
+    /// scripts, then the later calls.
     fn next_call(&mut self, mut calls: Vec<Call>, next: usize, check: Check) -> Flow {
         let Some(call) = calls.get_mut(next) else {
             return Flow::Done;
         };
         let id = call.id;
         let hook = call.hook;
-        let args = std::mem::take(&mut call.args);
-        let more = next + 1 < calls.len();
-        if more {
+        let (serial, more_slots) = match self.state.instances.get(&id) {
+            Some(slots) => (
+                slots.get(call.slot).map(|s| s.serial),
+                call.slot + 1 < slots.len(),
+            ),
+            None => (None, false),
+        };
+        let args = if more_slots {
+            call.args.clone()
+        } else {
+            std::mem::take(&mut call.args)
+        };
+        if more_slots {
+            call.slot += 1;
+            self.steps.push_front(Step::Calls { calls, next, check });
+        } else if next + 1 < calls.len() {
             self.steps.push_front(Step::Calls {
                 calls,
                 next: next + 1,
                 check,
             });
         }
+        let Some(serial) = serial else {
+            return Flow::Done;
+        };
         let runs = match check {
+            Check::Any => true,
             Check::Alive => self.state.is_alive(id),
             // Activity is checked right before each call, so an entity
             // deactivated by an earlier script this frame is skipped too.
             Check::AliveActive => self.state.is_alive(id) && self.state.world.is_active(id),
         };
         if runs {
-            self.hook(id, hook, &args)
+            self.scripts
+                .call_debuggable(&mut self.state, id, serial, hook, &args)
         } else {
             Flow::Done
         }
@@ -469,7 +684,7 @@ impl Simulation {
                 break;
             }
             if self.scripts.has_hook(&self.state, t, hook) {
-                return self.hook(t, hook, &args);
+                return self.next_call(vec![Call::new(t, hook, args)], 0, Check::Alive);
             }
             target = self.state.world.parent(t);
             depth += 1;
@@ -488,7 +703,7 @@ impl Simulation {
             match std::mem::replace(&mut lc.phase, LcPhase::Scan) {
                 LcPhase::Scan => {
                     lc.changed = false;
-                    // Script components added, removed or swapped.
+                    // Scripts added, removed, disabled, swapped or reordered.
                     let scripted: Vec<(EntityId, Script)> = {
                         let mut v: Vec<(EntityId, Script)> = self
                             .state
@@ -496,72 +711,131 @@ impl Simulation {
                             .ecs()
                             .query::<(&Uid, &Script)>()
                             .iter()
-                            .filter(|(_, s)| !s.disabled && !s.path.is_empty())
+                            .filter(|(_, s)| s.slots().any(|x| !x.disabled && !x.path.is_empty()))
                             .map(|(u, s)| (u.0, s.clone()))
                             .collect();
                         v.sort_by_key(|(id, _)| *id);
                         v
                     };
-                    let wanted: BTreeSet<EntityId> = scripted.iter().map(|(id, _)| *id).collect();
-                    let ids: Vec<EntityId> = self
-                        .state
-                        .instances
-                        .keys()
-                        .filter(|id| !wanted.contains(id))
-                        .copied()
-                        .collect();
+                    let wanted: BTreeMap<EntityId, &Script> =
+                        scripted.iter().map(|(id, s)| (*id, s)).collect();
+                    let mut stale: Vec<(EntityId, u64)> = Vec::new();
+                    for (id, slots) in &self.state.instances {
+                        let (kept, _) = match_slots(slots, wanted.get(id).copied());
+                        stale.extend(
+                            slots
+                                .iter()
+                                .filter(|s| !kept.iter().any(|(k, _)| *k == s.serial))
+                                .map(|s| (*id, s.serial)),
+                        );
+                    }
                     lc.phase = LcPhase::Stale {
-                        ids,
+                        stale,
                         next: 0,
                         scripted,
                     };
                 }
                 LcPhase::Stale {
-                    ids,
+                    stale,
                     next,
                     scripted,
                 } => {
-                    let Some(&id) = ids.get(next) else {
+                    let Some(&(id, serial)) = stale.get(next) else {
                         lc.phase = LcPhase::Scripted { scripted, next: 0 };
                         continue;
                     };
+                    let last = self
+                        .state
+                        .instances
+                        .get(&id)
+                        .is_none_or(|slots| slots.iter().all(|s| s.serial == serial));
+                    let forget = last && !scripted.iter().any(|(e, _)| *e == id);
                     lc.phase = LcPhase::Stale {
-                        ids,
+                        stale,
                         next: next + 1,
                         scripted,
                     };
                     self.push_front([
-                        Step::RemoveInstance { id, forget: true },
+                        Step::RemoveInstance {
+                            id,
+                            serial: Some(serial),
+                            forget,
+                        },
                         Step::Lifecycle(lc),
                     ]);
-                    return self.hook(id, Hook::Destroy, &[]);
+                    return self.hook_slot(id, serial, Hook::Destroy);
                 }
                 LcPhase::Scripted { scripted, next } => {
                     let Some((id, script)) = scripted.get(next).cloned() else {
                         lc.phase = LcPhase::Start { ids: None, next: 0 };
                         continue;
                     };
-                    let swap = self
-                        .state
-                        .instances
-                        .get(&id)
-                        .is_some_and(|slot| slot.path != script.path);
-                    if swap {
-                        // Destroy the old instance, then look at this entity again
-                        // (it has no instance any more).
+                    let slots = self.state.instances.get(&id);
+                    let (kept, missing) =
+                        match_slots(slots.map_or(&[][..], |v| v.as_slice()), Some(&script));
+                    // A script that went away while earlier hooks of this
+                    // pass ran: destroy it, then look at this entity again.
+                    let gone = slots.and_then(|slots| {
+                        slots
+                            .iter()
+                            .find(|s| !kept.iter().any(|(k, _)| *k == s.serial))
+                            .map(|s| s.serial)
+                    });
+                    if let Some(serial) = gone {
                         lc.phase = LcPhase::Scripted { scripted, next };
                         self.push_front([
-                            Step::RemoveInstance { id, forget: false },
+                            Step::RemoveInstance {
+                                id,
+                                serial: Some(serial),
+                                forget: false,
+                            },
                             Step::Lifecycle(lc),
                         ]);
-                        return self.hook(id, Hook::Destroy, &[]);
+                        return self.hook_slot(id, serial, Hook::Destroy);
                     }
-                    if !self.state.instances.contains_key(&id)
+                    let creates = !missing.is_empty()
                         && !self.state.pending_destroy.contains(&id)
-                        && self.state.world.is_active(id)
-                    {
-                        self.scripts.instantiate(&mut self.state, id, &script);
+                        && self.state.world.is_active(id);
+                    let fresh: Vec<crate::state::InstanceSlot> = if creates {
+                        let mut v = Vec::with_capacity(missing.len());
+                        for &index in &missing {
+                            if let Some(slot) = script.slot(index) {
+                                v.push(self.scripts.create_slot(
+                                    &mut self.state,
+                                    id,
+                                    index,
+                                    slot.path,
+                                    slot.fields,
+                                ));
+                            }
+                        }
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    let reorder = kept
+                        .iter()
+                        .zip(self.state.instances.get(&id).into_iter().flatten())
+                        .any(|((serial, index), slot)| {
+                            slot.serial != *serial || slot.source != *index
+                        });
+                    if !fresh.is_empty() || reorder {
+                        let mut old = self.state.instances.remove(&id).unwrap_or_default();
+                        let mut all: Vec<crate::state::InstanceSlot> = Vec::new();
+                        for (serial, index) in &kept {
+                            if let Some(k) = old.iter().position(|s| s.serial == *serial) {
+                                let mut slot = old.swap_remove(k);
+                                slot.source = *index;
+                                all.push(slot);
+                            }
+                        }
+                        all.extend(fresh);
+                        all.sort_by_key(|s| s.source);
+                        self.state.instances.insert(id, all);
                         lc.changed = true;
+                        if creates {
+                            self.scripts.check_connections(&mut self.state, id, &script);
+                        }
                     }
                     lc.phase = LcPhase::Scripted {
                         scripted,
@@ -573,11 +847,16 @@ impl Simulation {
                         self.state
                             .instances
                             .iter()
-                            .filter(|(id, s)| !s.started && self.state.world.is_active(**id))
-                            .map(|(id, _)| *id)
+                            .filter(|(id, _)| self.state.world.is_active(**id))
+                            .flat_map(|(id, slots)| {
+                                slots
+                                    .iter()
+                                    .filter(|s| !s.started)
+                                    .map(move |s| (*id, s.serial))
+                            })
                             .collect()
                     });
-                    let Some(&id) = ids.get(next) else {
+                    let Some(&(id, serial)) = ids.get(next) else {
                         self.lifecycle_audio();
                         lc.phase = LcPhase::Destroy {
                             doomed: None,
@@ -595,12 +874,13 @@ impl Simulation {
                     if !self.state.is_alive(id) || !self.state.world.is_active(id) {
                         continue;
                     }
-                    if let Some(slot) = self.state.instances.get_mut(&id) {
-                        slot.started = true;
+                    match self.state.slot_mut(id, serial) {
+                        Some(slot) if !slot.started => slot.started = true,
+                        _ => continue,
                     }
                     lc.changed = true;
                     self.steps.push_front(Step::Lifecycle(lc));
-                    return self.hook(id, Hook::Start, &[]);
+                    return self.hook_slot(id, serial, Hook::Start);
                 }
                 LcPhase::Destroy { doomed, next } => {
                     let doomed = match doomed {
@@ -629,6 +909,7 @@ impl Simulation {
                     let Some(&id) = doomed.get(next) else {
                         for &id in &doomed {
                             self.state.instances.remove(&id);
+                            crate::signals::forget_entity(&mut self.state, id);
                             self.scripts.forget(id);
                             bindings_audio::release_entity_voices(&mut self.state, id);
                             self.audio_started.remove(&id);
@@ -686,47 +967,125 @@ impl Simulation {
         Flow::Done
     }
 
+    /// Ends a line step that outlived the signal or message receiver it was
+    /// made in (see `ScriptRuntime::end_step_after_delivery`) and says so
+    /// in the console: `what` ran, its `sender` already returned.
+    fn end_step_after_delivery(&mut self, what: &str, sender: &str) {
+        if self.scripts.end_step_after_delivery() {
+            self.state.log.info(
+                "debugger",
+                format!(
+                    "stepped out of {what}: its {sender} already returned, so the game continues"
+                ),
+            );
+        }
+    }
+
+    /// Where `msg` was sent, for the debugger.
+    fn message_origin(&self, msg: &Message) -> crate::scripts::DebugOrigin {
+        let source = EntityId(msg.sender);
+        let mut frames = crate::signals::origin_frames(&msg.trace);
+        if frames.is_empty()
+            && let Some(site) = &msg.site
+        {
+            frames.push(crate::scripts::DebugFrame {
+                function: String::new(),
+                path: site.path.to_string(),
+                line: site.line,
+                col: site.col,
+            });
+        }
+        let script = frames
+            .first()
+            .map(|f| f.path.clone())
+            .or_else(|| self.state.script_path(source).map(str::to_string))
+            .unwrap_or_default();
+        crate::scripts::DebugOrigin {
+            kind: crate::scripts::OriginKind::Message,
+            name: crate::messages::type_name(&msg.value),
+            source: msg.sender,
+            source_name: self.state.world.name(source),
+            script,
+            frames,
+        }
+    }
+
     /// Delivers the next queued message (see [`crate::messages`]): budgets,
-    /// dead receivers, broadcasts. A lifecycle pass follows if any handler
-    /// ran.
+    /// dead receivers, broadcasts, every script of a receiver in list
+    /// order. A lifecycle pass follows if any handler ran.
     fn messages(&mut self, mut pump: Box<MessagePump>) -> Flow {
-        if pump.processed == 0 && pump.broadcast.is_none() {
+        if pump.processed == 0 && pump.current.is_none() {
             if self.state.messages.is_empty() {
                 return Flow::Done;
             }
             self.state.message_queue_overflowed = false;
         }
         loop {
-            if let Some((msg, targets, next)) = pump.broadcast.take() {
-                let Some(&id) = targets.get(next) else {
+            if let Some(mut d) = pump.current.take() {
+                let Some(&id) = d.targets.get(d.next) else {
                     continue;
                 };
-                if pump.deliveries >= MAX_DELIVERIES_PER_FRAME {
-                    // Cut off: the remaining receivers miss it.
-                    self.state.message_stats.dropped_budget += 1;
-                    self.state.log.warn(
-                        "engine",
-                        format!(
-                            "message budget exceeded: a broadcast reached only some receivers (at most {MAX_DELIVERIES_PER_FRAME} deliveries per frame)"
-                        ),
-                    );
+                if d.slot == 0 && !d.direct {
+                    if pump.deliveries >= MAX_DELIVERIES_PER_FRAME {
+                        // Cut off: the remaining receivers miss it.
+                        self.state.message_stats.dropped_budget += 1;
+                        self.state.log.warn(
+                            "engine",
+                            format!(
+                                "message budget exceeded: a broadcast reached only some receivers (at most {MAX_DELIVERIES_PER_FRAME} deliveries per frame)"
+                            ),
+                        );
+                        continue;
+                    }
+                    // Broadcasts skip inactive entities (see `crate::messages`).
+                    if !self.state.is_alive(id) || !self.state.world.is_active(id) {
+                        d.next += 1;
+                        pump.current = Some(d);
+                        continue;
+                    }
+                }
+                let serial = self
+                    .state
+                    .instances
+                    .get(&id)
+                    .and_then(|slots| slots.get(d.slot))
+                    .map(|s| s.serial);
+                let Some(serial) = serial else {
+                    // Every script of this receiver had its turn.
+                    if d.outcome == Some(spark::Delivery::Delivered) {
+                        pump.deliveries += 1;
+                    } else if d.direct {
+                        self.state.message_stats.dropped_unhandled += 1;
+                        self.scripts
+                            .warn_unhandled(&mut self.state, id, &d.msg, d.outcome);
+                    }
+                    d.next += 1;
+                    d.slot = 0;
+                    d.outcome = None;
+                    pump.current = Some(d);
                     continue;
+                };
+                pump.ran = true;
+                self.scripts.call_origin = d.origin.clone();
+                let (delivery, flow) =
+                    self.scripts
+                        .deliver_debuggable(&mut self.state, id, serial, &d.msg);
+                if flow == Flow::Done {
+                    self.scripts.call_origin = None;
                 }
-                // Broadcasts skip inactive entities (see `crate::messages`).
-                if !self.state.is_alive(id) || !self.state.world.is_active(id) {
-                    pump.broadcast = Some((msg, targets, next + 1));
-                    continue;
-                }
-                let (delivery, flow) = self.scripts.deliver_debuggable(&mut self.state, id, &msg);
-                if delivery == Some(spark::Delivery::Delivered) {
-                    pump.deliveries += 1;
-                }
-                pump.broadcast = Some((msg, targets, next + 1));
+                d.outcome = crate::scripts::merge_delivery(d.outcome, delivery);
+                d.slot += 1;
+                pump.current = Some(d);
                 if flow == Flow::Paused {
                     self.steps.push_front(Step::Messages(pump));
                     return Flow::Paused;
                 }
                 continue;
+            }
+            // The next message (or the rest of the frame) is not where a
+            // step made in a handler of the last one should stop.
+            if std::mem::take(&mut pump.ran) {
+                self.end_step_after_delivery("an `on_message` handler", "sender");
             }
             let Some(msg) = self.state.messages.pop_front() else {
                 break;
@@ -746,35 +1105,45 @@ impl Simulation {
                 break;
             }
             pump.processed += 1;
+            let origin = self
+                .scripts
+                .is_debugging()
+                .then(|| Rc::new(self.message_origin(&msg)));
             match msg.target {
                 MessageTarget::Entity(raw) => {
                     let id = EntityId(raw);
                     if !self.state.is_alive(id) {
                         self.state.message_stats.dropped_dead += 1;
+                        if !id.is_valid() {
+                            crate::messages::warn_unset_target(&mut self.state, &msg);
+                        }
                         continue;
                     }
                     if !self.state.world.is_active(id) {
                         self.state.message_stats.dropped_inactive += 1;
                         continue;
                     }
-                    let (delivery, flow) =
-                        self.scripts.deliver_debuggable(&mut self.state, id, &msg);
-                    match delivery {
-                        Some(spark::Delivery::Delivered) => pump.deliveries += 1,
-                        other => {
-                            self.state.message_stats.dropped_unhandled += 1;
-                            self.scripts
-                                .warn_unhandled(&mut self.state, id, &msg, other);
-                        }
-                    }
-                    if flow == Flow::Paused {
-                        self.steps.push_front(Step::Messages(pump));
-                        return Flow::Paused;
-                    }
+                    pump.current = Some(Delivering {
+                        msg,
+                        targets: vec![id],
+                        next: 0,
+                        slot: 0,
+                        direct: true,
+                        outcome: None,
+                        origin,
+                    });
                 }
                 MessageTarget::Broadcast => {
                     let targets: Vec<EntityId> = self.state.instances.keys().copied().collect();
-                    pump.broadcast = Some((msg, targets, 0));
+                    pump.current = Some(Delivering {
+                        msg,
+                        targets,
+                        next: 0,
+                        slot: 0,
+                        direct: false,
+                        outcome: None,
+                        origin,
+                    });
                 }
             }
         }
@@ -783,5 +1152,71 @@ impl Simulation {
             self.steps.push_front(Step::Lifecycle(Lifecycle::new()));
         }
         Flow::Done
+    }
+
+    /// Runs the coroutine pass from host `next` on: one coroutine per
+    /// step, so a pause in the debugger stops right after it and the
+    /// signals it emitted are delivered before the next one runs.
+    fn coroutines(&mut self, hosts: Option<Vec<(EntityId, u64)>>, mut next: usize) -> Flow {
+        let hosts = match hosts {
+            Some(h) => h,
+            None => self.scripts.begin_coroutine_pass(&mut self.state),
+        };
+        while let Some(&(id, serial)) = hosts.get(next) {
+            match self.scripts.resume_coroutine(&mut self.state, id, serial) {
+                None => next += 1,
+                Some(flow) => {
+                    self.steps.push_front(Step::Coroutines {
+                        hosts: Some(hosts),
+                        next,
+                    });
+                    return flow;
+                }
+            }
+        }
+        Flow::Done
+    }
+
+    /// Delivers the signals of `pump` (see [`crate::signals`]): each
+    /// connected function is its own debuggable call.
+    fn signals(&mut self, mut pump: Box<crate::signals::SignalPump>) -> Flow {
+        let before = pump.origin();
+        let next = pump.next(&mut self.state);
+        let origin = pump.origin();
+        // A step made in a connected function that ran to its end: the
+        // next connected function of the same emission is where it stops;
+        // anything else (the game's next hook) is not "the caller".
+        let same_emission =
+            next.is_some() && matches!((&before, &origin), (Some(a), Some(b)) if Rc::ptr_eq(a, b));
+        if pump.ran && !same_emission {
+            let what = before.as_ref().map_or_else(
+                || "the event function".to_string(),
+                |o| format!("signal `{}`", o.name),
+            );
+            self.end_step_after_delivery(&what, "emitter");
+        }
+        let Some((id, serial, function, args)) = next else {
+            return Flow::Done;
+        };
+        pump.ran = true;
+        self.steps.push_front(Step::Signals(pump));
+        // An entity `world.destroy` scheduled this frame still exists until
+        // the frame's destroy pass, so its connected functions run: a
+        // `died` handler on the dying entity itself (or on another one
+        // destroyed this frame) sees the signal emitted before the destroy,
+        // like Godot's `queue_free` and Unity's `Destroy`.
+        if !self.state.world.contains(id) || !self.state.world.is_active(id) {
+            return Flow::Done;
+        }
+        // The debugger shows where the signal came from while the
+        // connected function is paused.
+        self.scripts.call_origin = origin;
+        let flow =
+            self.scripts
+                .call_function_debuggable(&mut self.state, id, serial, &function, &args);
+        if flow == Flow::Done {
+            self.scripts.call_origin = None;
+        }
+        flow
     }
 }

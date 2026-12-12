@@ -179,8 +179,11 @@ true false and or not self struct enum match import const
 Type names (`int`, `float`, `bool`, `str`, `vec2`, `vec3`, `quat`, `entity`,
 `unit`) are not keywords; they are resolved by context. `step` (after a
 range in `for`), `as` (after an import path), `mut` (before `fn` in a type
-body) and `this` (inside methods) are *contextual*: they keep their meaning
-as ordinary names everywhere else.
+body), `pub` (before a top-level `fn`, `var` or `let`), `signal`,
+`interface` and `implements` (at the start of a top-level item followed by
+a name), `test` (at the start of a top-level item followed by a string) and
+`this` (inside methods) are *contextual*: they keep their meaning as
+ordinary names everywhere else.
 
 ### 2.4 Literals
 
@@ -229,6 +232,10 @@ let s = f"hp {hp}/{MAX_HP}  speed {speed:.1} m/s  {{literal braces}}"
 * `{{` and `}}` are literal braces. Escapes work as in normal strings.
 * An interpolation must end on the same line; format strings may be nested
   up to 8 levels (`f"{f"{x}"}"`).
+* The expression inside `{ }` is ordinary code, so its string literals use
+  plain quotes, as in Python 3.12: `f"Sword: {items["sword"]}"`. Escaping
+  them (`{items[\"sword\"]}`) is one error that says so; the rest of the
+  script is still checked as if the quotes were plain.
 * A format string whose parts are all constants is folded at compile time;
   otherwise it compiles to one concatenation of all parts.
 
@@ -240,24 +247,33 @@ EBNF. `NL` is a newline token, `term` a statement terminator.
 
 ```ebnf
 program      = { NL | ";" | item } EOF ;
-item         = fn_decl | global_decl | const_decl | import_decl
-             | struct_decl | enum_decl ;
+item         = [ "pub" ] fn_decl | global_decl | const_decl | import_decl
+             | struct_decl | enum_decl | signal_decl
+             | interface_decl | implements_decl | test_decl ;
 
-global_decl  = [ "export" ] ( "var" | "let" ) ident [ ":" type ] [ "=" expr ] term ;
+global_decl  = [ "export" | "pub" ] ( "var" | "let" ) ident [ ":" type ] [ "=" expr ] term ;
+signal_decl  = "signal" ident "(" [ param { "," param } [ "," ] ] ")" term ;
+interface_decl = "interface" ident "{" { NL | ";" | "," | iface_fn } "}" ;
+iface_fn     = "fn" ident "(" [ param { "," param } [ "," ] ] ")" [ "->" type ] ;
+implements_decl = "implements" ident [ "." ident ] term ;
+test_decl    = "test" string block ;
 const_decl   = "const" ident [ ":" type ] "=" expr term ;
 import_decl  = "import" string [ "as" ident ] term ;
-fn_decl      = "fn" ident "(" [ param { "," param } [ "," ] ] ")"
+fn_decl      = "fn" ident [ type_params ] "(" [ param { "," param } [ "," ] ] ")"
                [ "->" type ] block ;
+type_params  = "<" ident { "," ident } ">" ;      (* generics, §5.13 *)
 param        = ident ":" type ;
-struct_decl  = "struct" ident "{" { NL | ";" | "," | field | method } "}" ;
+struct_decl  = "struct" ident [ type_params ] "{" { NL | ";" | "," | field | method } "}" ;
 field        = ident ":" type [ "=" expr ] ;          (* ends at NL, ";", "," or "}" *)
 enum_decl    = "enum" ident "{" { NL | ";" | "," | variant | method } "}" ;
 variant      = ident [ "(" [ type { "," type } [ "," ] ] ")" ] ;
 method       = [ "mut" ] fn_decl ;
-type         = ident                    (* built-in, struct or enum name *)
+type         = ident                    (* built-in, struct, enum, interface or imported script name *)
              | ident "." ident          (* type of an imported module *)
+             | ( ident | ident "." ident ) type_args   (* generic struct: Stack<int> *)
              | "[" type "]"
-             | "{" type ":" type "}" ;  (* map *)
+             | "{" type ":" type "}"    (* map *)
+             | "fn" "(" [ type { "," type } [ "," ] ] ")" [ "->" type ] ;  (* function type *)
 
 block        = "{" { NL | ";" | stmt } "}" ;
 stmt         = local_decl | if_stmt | while_stmt | for_stmt | match_stmt | block
@@ -289,17 +305,22 @@ shift_expr   = add_expr { ( "<<" | ">>" ) add_expr } ;
 add_expr     = mul_expr { ( "+" | "-" ) mul_expr } ;
 mul_expr     = unary_expr { ( "*" | "/" | "%" ) unary_expr } ;
 unary_expr   = "-" unary_expr | postfix_expr ;
-postfix_expr = primary { "." ident [ call_args ] | "[" expr "]" } ;
+postfix_expr = primary { "." ident [ type_args ] [ call_args ] | "[" expr "]" | call_args } ;
+type_args    = "<" type { "," type } ">" ;         (* ">>" closes two lists *)
 primary      = int | float | string | fstring | "true" | "false" | "self"
-             | ident [ call_args ]
+             | ident [ type_args ] [ call_args ]
+             | lambda
              | struct_lit
              | "(" expr ")"
              | "[" [ expr { "," expr } [ "," ] ] "]"
              | "{" [ expr ":" expr { "," expr ":" expr } [ "," ] ] "}" ;   (* map *)
-struct_lit   = ident [ "." ident ] "{" [ field_init { "," field_init } [ "," ] ] "}" ;
+struct_lit   = ident [ "." ident ] [ type_args ] "{" [ field_init { "," field_init } [ "," ] ] "}" ;
 field_init   = ident [ ":" expr ] ;
 fstring      = 'f"' { text | "{" expr [ ":" spec ] "}" } '"' ;
 call_args    = "(" [ expr { "," expr } [ "," ] ] ")" ;
+lambda       = "fn" "(" [ lparam { "," lparam } [ "," ] ] ")" [ "->" type ]
+               ( block | "=>" expr ) ;
+lparam       = ident [ ":" type ] ;
 ```
 
 In the header of `if`, `while`, `for` and `match` (`hexpr`) a `{` starts the
@@ -307,6 +328,13 @@ body, so `Name {` is not read as a struct literal there and `{` not as a map
 literal; parenthesize them to use them in a condition
 (`if (p == Point { x: 0 }) { }`). Newlines are allowed inside struct and map
 literals.
+
+In an expression, `name<` starts type arguments only when what follows up
+to the matching `>` is type syntax and the `>` is followed by `(` (a
+generic call) or, outside such headers, `{` (a generic struct literal);
+otherwise `<` is the comparison. As in C#, `f(a < b, c > (d))` is
+therefore a call of a generic `a<b, c>`: parenthesize the comparison
+(`(c > (d))`) when that is not meant.
 
 ### 3.1 Operator precedence (lowest to highest)
 
@@ -329,7 +357,8 @@ literals.
 `a < b and b < c`. As in Rust, bitwise operators bind tighter than
 comparisons: `flags & MASK == 0` means `(flags & MASK) == 0`.
 
-Only named functions are callable: `f(x)`, `v.method(x)`, `module.fn(x)`.
+Calls name a function (`f(x)`, `v.method(x)`, `module.fn(x)`) or call a
+function value (`handlers[i](x)`, `make_adder(2)(3)`, §5.10).
 Assignment is a statement, not an expression.
 
 ---
@@ -345,11 +374,13 @@ Assignment is a statement, not an expression.
 | `vec3` | value | 3 × `f32` (`glam::Vec3`) | `vec3(0, 0, 0)` |
 | `quat` | value | 4 × `f32` (`glam::Quat`) | identity `quat(0, 0, 0, 1)` |
 | `entity` | value | opaque 64-bit handle | the invalid entity (`0`) |
+| `coroutine` | value | handle of a coroutine (§8.1), an `int` at run time | no coroutine (`running()` is `false`) |
 | `str` | reference (immutable) | `Rc<str>` | `""` |
 | `[T]` | reference (mutable) | `Rc<RefCell<Array>>`: unboxed elements for `bool`, `int`, `float`, `vec2`, `vec3`, `quat`, `entity` (1–16 bytes each), boxed `Value`s otherwise | a new empty array |
 | `{K: V}` | reference (mutable) | ordered map (`Rc<RefCell<SparkMap>>`: hashed lookups, ascending-key iteration) | a new empty map |
 | struct | value (copy on write) | `Rc<StructValue>`: one allocation, fields inline | every field at its default |
 | enum | value (copy on write) | `Rc<EnumValue>`: one allocation, payload inline | the first variant (default payload) |
+| `fn(A, B) -> R` | value (immutable) | a function value (§5.10): a struct value naming the function, with the captured variables inline | no function (calling it is a runtime error) |
 | `unit` | — | no value; return type of procedures | — |
 
 * **Value types** are copied on assignment: `var b = a; b.x = 1` does not
@@ -450,11 +481,37 @@ let GRAVITY = 9.81               // immutable
   by zero) are left to fail at run time.
 * `export var` declares an editor-visible variable. Exported variables must
   be `var` (not `let`), must have one of the types `bool`, `int`, `float`,
-  `str`, `vec2`, `vec3`, `quat`, `entity` — or be a struct whose fields
-  (recursively) have these types, which is exported field by field as
-  `name.field` (`stats.hp`, `stats.pos`) — and their initializer (if any)
-  must be a constant expression — the editor shows the default before the
-  script runs.
+  `str`, `vec2`, `vec3`, `quat`, `entity`, a script type, an enum whose
+  variants carry no values (`enum Mode { Idle, Patrol }`; editors offer the
+  variants as a choice and store the chosen variant by name) — or be a
+  struct whose fields (recursively) have these types, which is exported
+  field by field as `name.field` (`stats.hp`, `stats.pos`) — and their
+  initializer (if any) must be a constant expression — the editor shows the
+  default before the script runs. Without an initializer an enum export
+  starts at its first variant.
+* **Asset types.** A host may declare asset type names (Ember: `prefab`,
+  `scene`, `material`, `sound`, `texture`, `model`, `data`). They can be written
+  wherever a type goes and mean `str` — a project path — so their values
+  mix freely with strings (`world.instantiate(enemy, pos)`). Their purpose
+  is the export: `export var enemy: prefab = "prefabs/grunt.prefab.ron"`
+  tells the editor to offer a file picker of that kind instead of a text
+  box. A constant default naming a file of another kind is a warning. A
+  struct, enum or imported script of the same name takes precedence over
+  an asset type; inside an exported struct a field of an asset type is a
+  plain `str`.
+* **Value types.** A host may also declare value type names that stand for
+  a built-in type (Ember: `color`, a `vec3` of red, green and blue). They
+  mean that type everywhere (`let c: vec3 = tint` works); an exported one
+  tells the editor which widget to show (a colour picker). Shadowing works
+  as for asset types.
+
+  ```spark
+  enum Mode { Idle, Patrol, Chase }
+  export var mode = Mode.Patrol                        // a dropdown
+  export var enemy: prefab = "prefabs/grunt.prefab.ron" // a prefab picker
+  export var hit: sound                                // "" until chosen
+  export var tint: color = vec3(1.0, 0.5, 0.0)         // a colour picker
+  ```
 
 ### 5.1.1 Constants
 
@@ -508,6 +565,11 @@ every module registered by the host (e.g. `input`, `world`) and the modules a
 script imports — cannot be used as variable or parameter names. Within a
 file, functions, global variables, constants, types and import names share
 one namespace.
+
+The coroutine functions (`wait`, `wait_realtime`, `wait_frames`,
+`wait_until`, `wait_signal`, `start`, `stop_coroutines`, §8.1) are not
+reserved: a top-level function of the same name hides the builtin in its
+file, with a warning.
 
 ### 5.5 Structs
 
@@ -610,17 +672,327 @@ fn on_message(h: combat.Hit) { ... }
 * Imports are not transitive: a module only sees what it imports itself.
   A file imported along several paths is loaded once, so its types are the
   same everywhere.
-* Import cycles (`a` imports `b` imports `a`) are errors naming the cycle.
+* Import cycles between modules (`a` imports `b` imports `a`) are errors
+  naming the cycle. Scripts may import each other (and themselves), because
+  importing a script only needs its declarations.
   At most 256 modules per compilation and import chains of at most 32.
-* An imported module may only declare functions, constants (`const`, or
-  `let` with a constant initializer) and types; `var` and `export var` are
-  errors there (per-entity state belongs to the script attached to the
-  entity). Hooks in an imported module are ordinary functions.
+* A file that declares a variable (`var`, `export var`, `pub var`, a
+  `pub let`), a `signal` or a `pub fn` is a **script**, not a module:
+  importing it does not link its functions but makes its name a *script
+  type* for handles (§5.9). A module only declares functions, constants
+  (`const`, or `let` with a constant initializer) and types. Hooks in an
+  imported module are ordinary functions. Naming a script's types from
+  outside (`hits.Hit`) is an error ("`hits` is a script; put shared types
+  in a module"): types shared between scripts belong in a module both
+  import.
 * Errors inside an imported module are reported at the `import` that brought
   it in, with the module's own locations in the notes.
 * Imported functions are compiled into the importing script (static
   linking). When an imported file changes, the scripts that import it are
   recompiled (the engine does this automatically on hot reload).
+
+### 5.9 Scripts, handles and signals
+
+An entity can run several scripts. They talk to each other through
+**handles**: typed references to the instance of a script on an entity.
+
+```spark
+// scripts/health.spk
+export var hp = 10.0          // public: shown in the editor, readable and writable
+pub let max = 20.0            // public, read-only for other scripts
+var regen = 0.5               // private
+signal died(by: entity)       // other scripts and the editor connect to it
+
+pub fn damage(amount: float, by: entity) {
+    hp -= amount
+    if hp <= 0.0 { died.emit(by) }
+}
+
+// scripts/sword.spk
+import "scripts/health.spk"   // `health` is now a script type
+
+fn on_collision(other: entity) {
+    let h = other.script(health)          // a `health` handle
+    if h.valid() { h.damage(5.0, self) }  // calls the instance on `other`
+}
+```
+
+* **Public members.** `export var` and `pub var` variables can be read and
+  assigned through a handle, `pub let` ones only read; `pub fn` functions
+  can be called. Everything else (plain `var`/`let`, functions without
+  `pub`) is private to the script. Using a member that is not public, or
+  with the wrong types, is a compile error naming the member.
+* **Getting a handle.** `e.script(name)` on an `entity` (`self` included)
+  returns a handle of type `name`; it does not check anything at that
+  point. `h.valid()` is `true` while `h.entity` exists and runs the
+  script. Reading, assigning or calling through a handle whose entity does
+  not run the script is a runtime error naming the script and the entity.
+  If an entity runs the same script twice, a handle refers to the first.
+* **Handle values.** A script type works like any other type: in
+  variables, parameters, arrays, maps and `export var` (the editor then
+  offers a picker of entities running the script). Handles compare with
+  `==` (same entity), `h.entity` gives the entity back, and the default
+  value is the null entity.
+* **Calls are synchronous** and run in the other instance with its own
+  `self` and globals. A call that would re-enter an instance that is
+  already running (`a` calls `b` which calls back into `a`) is a runtime
+  error; use a signal or a message for that direction instead. Calls
+  through handles may nest at most 32 deep.
+* **The script's own type.** A script that needs handles to its own type
+  imports itself: `import "scripts/health.spk"` inside `health.spk`.
+* **Signals.** `signal name(params)` declares an event the script emits
+  with `name.emit(args)`; only the declaring script can emit it. Other
+  code subscribes functions with `h.name.connect(f)` (and removes them
+  with `disconnect`), where `f` is a function of the connecting script,
+  `other_handle.f` for a `pub fn` of another, or a function value taking
+  exactly the signal's values (`h.died.connect(fn(by) { score += 1 })`;
+  function values cannot be disconnected, and a hot reload of the
+  connecting script drops its function-value connections); the editor's Events section
+  connects them without code and can add constant arguments. A connected
+  function takes exactly the signal's parameters, followed by the bound
+  constant arguments if any, or only the bound arguments (an `int` value
+  may go to a `float` parameter); anything else is a compile error (in
+  code) or a warning in the editor and once at play (in a scene). Emitting
+  queues the call: connected functions run, in connection order, right
+  after the call that emitted returns, as ordinary calls of their
+  instances. A signal is not a value: it can only be emitted, connected or
+  disconnected.
+
+
+### 5.10 Function values and lambdas
+
+Functions are values: a *function type* `fn(int, str) -> bool` (no
+`-> T` for functions that return nothing) is the type of named functions
+used as values and of *lambdas*, anonymous functions written in an
+expression.
+
+```spark
+fn by_score(a: Player, b: Player) -> bool { return a.score > b.score }
+
+struct Button {
+    label: str
+    on_click: fn()                     // a field holding a function
+}
+
+fn make_counter(step: int) -> fn(int) -> int {
+    return fn(x) => x + step           // captures `step`
+}
+
+fn on_start() {
+    let add5 = make_counter(5)
+    print(add5(1))                     // 6
+    let ranked = best(players, by_score)    // a named function as a value
+    let b = Button { label: "Play", on_click: fn() { start_game() } }
+    b.on_click()                       // calls the function in the field
+    let total = fold(scores, 0, fn(acc: int, s: int) => acc + s)
+}
+```
+
+* **Lambdas.** `fn(x: int) -> int { return x * 2 }` has a block body;
+  `fn(x: int) => x * 2` returns the expression (its result type is the
+  expression's). Where the lambda's type is known from context — a
+  typed variable, field or parameter, a `return` of a function returning a
+  function type — parameter types and the result type may be left out:
+  `let f: fn(int) -> int = fn(x) => x * 2`.
+* **Captures are copies.** A lambda may use the local variables and
+  parameters around it; it gets a copy of each one's value when it is
+  created (`var n = 1; let f = fn() => n; n = 2` — `f()` is `1`).
+  Assigning a captured variable inside the lambda is a compile error.
+  Arrays and maps are references, so a captured array is the same array.
+  Script variables (`var` at the top level) are not captured: a lambda
+  reads and writes them directly, like any function of the script.
+* **Calls.** `f(x)` calls a local or script variable `f` of function
+  type (a variable shadows a function of the same name), `s.f(x)` a
+  struct field of function type, and any expression producing a function
+  can be called (`fs[i](x)`, `make_counter(2)(3)`). Calling a function
+  value that holds no function (a `fn(...)` variable never assigned) is a
+  runtime error.
+* **Named functions** of the file are values of their function type:
+  `let f: fn(int) -> int = square`. Methods, host functions, builtins and
+  message handlers with several overloads are not.
+* **Equality and printing.** Function values cannot be compared with `==`,
+  printed, formatted or converted with `str()`, used as map keys, or saved.
+* **They stay in their script.** Function values cannot appear in
+  `export` or `pub` variables, the parameters and results of `pub fn`s,
+  signal parameters, messages, or host functions that take any type:
+  a function value only means something to the code that created it.
+  Hot reload resets variables that hold function values (their
+  initializers run again; the reload report says so).
+* **No waiting.** A function value may be called from anywhere, including
+  hooks that must finish at once, so a lambda or named function used as a
+  value cannot wait (compile error naming the wait). To run code over
+  several frames, start a lambda as a coroutine: `start(fn() { wait(1.0);
+  open() })` — that lambda takes no parameters, may wait and may use the
+  variables around it. `start(f, args...)` with a function value `f`
+  starts it as a coroutine too.
+* **Cycles cannot form.** A lambda cannot capture a variable whose value
+  can hold function values inside an array or map (`[fn()]`, a struct
+  with such a field): a lambda stored in an array it captured would keep
+  itself alive. Keep such lists in script variables, which lambdas use
+  without capturing. Chains of lambdas capturing lambdas may nest at most
+  32 levels (creating a deeper one is a runtime error), which keeps
+  copying and freeing them shallow.
+
+### 5.11 Interfaces
+
+A handle (§5.9) names one script. An *interface* names what several
+scripts have in common, so code can talk to any of them — a sword that
+hurts barrels, crates and enemies alike:
+
+```spark
+// scripts/shared.spk
+interface Damageable {
+    fn hurt(amount: float)
+    fn alive() -> bool
+}
+
+// scripts/barrel.spk
+import "scripts/shared.spk"
+implements shared.Damageable
+var hp = 3.0
+pub fn hurt(amount: float) { hp -= amount }
+pub fn alive() -> bool { return hp > 0.0 }
+
+// scripts/sword.spk
+import "scripts/shared.spk"
+fn on_collision(other: entity) {
+    let d = other.script(shared.Damageable)   // any script implementing it
+    if d.valid() and d.alive() { d.hurt(5.0) }
+}
+```
+
+* **Declaring.** `interface Name { fn f(params) -> ret ... }` lists
+  function signatures, without bodies. Interfaces are declared at the top
+  level of any file; other files use them as `module.Name` after
+  importing it (an interface in the script's own file is just `Name`).
+  Interfaces hold functions only — variables and signals are reached
+  through a handle to the concrete script.
+* **Implementing.** `implements Name` (or `implements module.Name`) at
+  the top level makes the script promise every function of the interface
+  as a `pub fn` with exactly the same parameter and result types; a
+  missing, non-`pub` or mismatched function is a compile error naming it
+  and showing the signature to write. A script may implement several
+  interfaces.
+* **Interface handles.** An interface is a type: `e.script(module.Name)`
+  returns a handle to the *first* script on `e` that implements it, in
+  the entity's script order. `valid()` is `true` while the entity exists
+  and runs such a script; calling a function through a handle whose
+  entity has none is a runtime error saying no script there implements
+  the interface. A handle of a script that implements an interface can be
+  used wherever that interface is expected (`let d: shared.Damageable =
+  e.script(barrel)`), not the other way round. Handles compare with `==`
+  and have `.entity`, as script handles do. An interface handle cannot
+  be an `export var` (the editor picks entities for a concrete script).
+
+### 5.12 Tests
+
+A `test` block is a unit test, written next to the code it checks, in a
+script or a module:
+
+```spark
+fn add(a: int, b: int) -> int { return a + b }
+
+test "adds two numbers" {
+    assert_eq(add(2, 3), 5)
+    assert_ne(add(2, 3), 6, "addition is not multiplication")
+}
+```
+
+* The name is a string literal on one line, at most 200 bytes, without
+  quotes; two tests of a file may not share a name.
+* The block is a function without parameters or result that only a test
+  runner calls: no code can call it, and it is not a hook. It sees the
+  file's functions, constants, types and variables like any function of
+  the file. It cannot wait (§8.1): a test runs to its end at once.
+* A test passes when its block finishes and fails at the first runtime
+  error: a failing `assert`, `assert_eq` or `assert_ne` (§9.1), or any
+  other fault, reported with its message and line.
+* Tests are compiled only when asked for (`CompileOptions::tests` in the
+  host API, `docs/spark/abi.md`). A normal compile, as for a game or play
+  mode, leaves them out entirely (neither checked nor compiled), so a
+  broken test never stops a game and an exported game contains none. The
+  tests of imported modules are always left out: each file runs its own.
+* Ember runs every test in a fresh, empty game (see "Testing" in
+  `docs/scripting-api.md`): the Test Runner panel, `ember-editor test`
+  and the `test.*` RPC methods.
+
+### 5.13 Generics
+
+Functions and structs can take *type parameters*, written in `<...>` after
+their name, and are then used at any types:
+
+```spark
+fn max_of<T>(items: [T]) -> T {
+    var best = items[0]
+    for x in items { if x > best { best = x } }
+    return best
+}
+
+fn map<T, U>(items: [T], f: fn(T) -> U) -> [U] {
+    var out: [U] = []
+    for x in items { out.push(f(x)) }
+    return out
+}
+
+struct Stack<T> {
+    items: [T]
+    mut fn push(v: T) { this.items.push(v) }
+    mut fn pop() -> T { return this.items.pop() }
+}
+
+fn on_start() {
+    let best = max_of([3, 9, 2])                  // T = int
+    let names = map([1, 2], fn(x) => f"#{x}")     // T = int, U = str
+    var s = Stack<float> { items: [] }
+    s.push(2)                                     // ints widen to float
+    var t: Stack<str> = Stack { items: [] }       // arguments from the type
+    let z = max_of<float>([])                     // written explicitly
+}
+```
+
+* **Instantiation.** Each distinct list of type arguments makes its own
+  copy of the function (or of the struct with its methods), checked in the
+  file that declares the generic with the parameters replaced by the
+  arguments (*monomorphisation*). The copy is an ordinary function or
+  struct: it costs exactly what writing it out by hand would, in every
+  tier (interpreter, JIT, ahead-of-time C). Its name in traces and the
+  profiler includes the arguments (`max_of<int>`, `Stack<str>.push`).
+* **Type parameters are unconstrained.** A body may do anything with a
+  `T`; an instantiation at a type that does not support it is an error at
+  the offending line of the generic, with a note naming the instantiation
+  and the line that required it (`in \`max_of<str>\`, required at line
+  12`). Errors that do not depend on a type parameter (an unknown name, a
+  missing `return`) are reported even when the generic is never used.
+* **Inference.** A call's type arguments come from its arguments: each
+  parameter's written type is matched against the argument's type
+  (`[T]` against `[int]` gives `T = int`). Lambda arguments are checked
+  last, so their parameter types can come from the other arguments and
+  their result type from their body (`map(xs, fn(x) => x * 2)`; a block
+  body's result type is the type of its first `return` with a value). When a
+  parameter is matched against `int` and `float`, it is `float` (ints
+  widen as in ordinary calls); other disagreements are errors. A type
+  parameter no argument mentions (`fn make<T>() -> [T]`) must be written:
+  `make<int>()`, and explicit arguments always win.
+* **Generic structs** are named with their arguments wherever a type is
+  written (`Stack<int>`, `[Pair<str, float>]`, `util.Box<vec3>`). A
+  literal takes them from its written type (`Stack<int> { items: [] }`)
+  or, without them, from the expected type (a typed variable, parameter,
+  field or `return`). Methods use the struct's parameters; they cannot
+  declare their own. A struct may not contain itself through its type
+  arguments (`struct Node<T> { next: [Node<T>] }` is a recursive type, as
+  for ordinary structs).
+* **Imports.** Generic functions and structs of a module are used like
+  its other members: `util.max_of(xs)`, `util.Box<int> { ... }`; they are
+  instantiated and checked in the module's scope.
+* **Restrictions.** A `pub fn`, an engine hook or a test cannot be
+  generic (they are called from outside the script, with no types to
+  instantiate at), and a generic function cannot be used as a value
+  (wrap a call in a lambda with concrete types). Enums and interfaces
+  are not generic. A generic has at most 8 type parameters and at most
+  64 instantiations; more almost always means it instantiates itself at
+  ever larger types (`f<T>` calling `f<[T]>`), which is an error.
+* Type parameters are names like any type; built-in type names (`int`)
+  cannot be used. They shadow types of the same name inside the generic.
 
 ---
 
@@ -664,12 +1036,18 @@ except for the right operand of `and`/`or`.
 * `math.sin(x)`, `input.key_down("W")` — module functions. A host may
   register a *generic* module function with one parameter of the type
   variable `T` (shown as `T` in signature help, e.g. `save.get_value(key:
-  str, default: T) -> T`): `T` is the static type of that argument, which is
-  checked without an expected type (an empty `[]` or `{}` literal there is
-  an error; pass a typed variable), the host may reject the type at
-  compile time, and a result of type `T` has the argument's type. Each
-  distinct `T` is a separate host import (see `abi.md` §3.1.1).
-* `f(x)` — script function, builtin function or host global function.
+  str, default: T) -> T`), or with `T` only in its result (`data.load(path:
+  str) -> T`). A call may name `T` after the function's name
+  (`save.get_value<Stats>("k", Stats {})`, `data.load<Item>("items/sword.data.ron")`)
+  and must when no parameter has it; otherwise `T` is the static type of
+  that argument, which is checked without an expected type (an empty `[]`
+  or `{}` literal there is an error; pass a typed variable or name the
+  type). The host may reject the type at compile time, and a result of
+  type `T` has that type. Each distinct `T` is a separate host import (see
+  `abi.md` §3.1.1).
+* `f(x)` — script function, builtin function, host global function, or a
+  variable of function type (§5.10); `expr(x)` calls any expression of
+  function type.
 * `a[i]` — array element; `i` must be an `int`; out-of-range indices
   (including negative ones) are runtime errors.
 * `m[k]` — map entry; reading a missing key is a runtime error (use
@@ -801,7 +1179,13 @@ match key {
   match whose arms all return counts as returning (§5.3).
 * Enum matches compile to one jump-table dispatch on the variant's tag.
 * An expression statement that has no effect (not a call) produces an
-  "unused expression result" warning.
+  "unused expression result" warning; a call of a pure built-in whose
+  result is dropped (`v.normalized()`, `s.to_upper()`, `math.abs(x)`)
+  produces "unused result of `name()`".
+* A local variable (`let`, `var`, loop variable, pattern binding) that is
+  never used produces an "unused variable" warning whose fix renames it
+  `_name`. Names starting with `_` and parameters are exempt, and the
+  warning is held back while the file has errors.
 
 ---
 
@@ -827,16 +1211,127 @@ like any other function. A function whose name is a near miss of a hook
 
 **Messages.** If the host enables messages (the Ember engine does), scripts
 can send any non-`unit` value to another entity with `target.send(value)` or
-to every script with `broadcast(value)`, and receive values with a handler
-`fn on_message(msg: T)` or `fn on_message(msg: T, from: entity)` for one
-message type `T` of the script's choosing — usually an enum shared through
-an imported module, matched with `match`. Messages are queued (values are
-deep-copied) and delivered by the host; a handler only receives values of
-exactly its type `T`. A single call may send at most 1024 messages by
-default.
+to every script with `broadcast(value)`, and receive values with handlers
+`fn on_message(msg: T)` or `fn on_message(msg: T, from: entity)` — one per
+message type `T`, so a script can define several `on_message` functions as
+long as their message types differ (usually enums or structs shared
+through an imported module). Messages are queued (values are deep-copied)
+and delivered by the host to every script of the target with a handler for
+the value's exact type (an `int` reaches a `float` handler when no `int`
+handler exists). Calling `on_message(...)` directly picks the handler by
+the static type of its first argument. A single call may send at most 1024
+messages by default.
 
 `self` is an implicit `entity` bound to the entity the instance belongs to.
 It cannot be assigned.
+
+### 8.1 Coroutines
+
+A *coroutine* is a function call that runs over several frames: it can
+stop at a `wait` and continue later where it left off, with its locals
+intact.
+
+```spark
+signal opened()
+
+fn on_start() {
+    start(open_slowly, 2.0)          // runs alongside the game
+}
+
+fn open_slowly(seconds: float) {
+    let steps = 20
+    for i in 0..steps {
+        self.position += vec3(0, 0.1, 0)
+        wait(seconds / float(steps))     // game time (stops when time.set_scale(0))
+    }
+    opened.emit()
+}
+
+fn on_collision(other: entity) {     // an event hook may wait: it runs as a coroutine
+    self.color = vec3(1, 0, 0)
+    wait_frames(10)
+    self.color = vec3(1, 1, 1)
+}
+```
+
+| Function | Meaning |
+|---|---|
+| `wait(seconds)` | suspends for `seconds` of game time (scaled; non-finite is a runtime error, negative is 0) |
+| `wait_realtime(seconds)` | suspends for `seconds` of real time (ignores the time scale) |
+| `wait_frames(n)` | suspends for `n` frames (at least 1: `wait_frames(1)` continues next frame) |
+| `wait_until(cond)` | evaluates `cond` now and then once a frame; continues in the frame it is `true` |
+| `wait_signal(sig)` | suspends until the signal `sig` (`opened` of this script, or `h.opened` of another entity's script through a handle) is emitted |
+| `start(f, args...)` | starts the function `f` of this file (or a function value, §5.10) with `args` as a coroutine; returns a `coroutine` handle |
+| `start(fn() { ... })` | starts a lambda as a coroutine: it may wait and uses the variables around it (captured as copies) |
+| `h.running()` | `bool`: the coroutine has not finished, failed or been stopped |
+| `h.stop()` | stops it (a coroutine that stops itself ends at its next wait) |
+| `stop_coroutines()` | stops every coroutine of this script instance |
+
+**Which functions wait.** A function *suspends* if it calls a `wait*` or
+calls (directly or indirectly) a function that suspends; the compiler
+works this out over the call graph. Calling a suspending function from a
+coroutine is an ordinary call: when the callee waits, the whole coroutine
+waits (as in Lua). Suspending functions can only run as coroutines:
+
+* started with `start(f, ...)`;
+* hooks the host allows to wait (in Ember: `on_start`, the collision,
+  contact, joint, animation, sequence, navigation and UI event
+  hooks, and `on_message`): such a hook runs as a coroutine that starts
+  at once and continues later;
+* functions other code calls as events: signal handlers and handle calls
+  of a `pub fn` without a result.
+
+These are compile errors, each naming the line that waits (or the call
+leading to it): a wait in a hook the host runs every frame (`on_update`,
+`on_fixed_update`, `on_late_update`, `on_destroy`), in a method (`fn`
+inside a `struct` or `enum`), in a `pub fn` that returns a value, and in a
+global initializer. A suspending function's value cannot be used (it has
+none until it finishes): suspending functions return `unit`.
+
+**When coroutines run.** Once a frame the host runs a *coroutine pass*
+(Ember: right after every script's `on_update`, before the frame's
+lifecycle and messages, as Unity resumes coroutines after `Update`). A
+coroutine `start`ed in a frame first runs in that frame's pass (one
+started in `on_start` at the start of the game runs in the first frame's
+pass); a hook that waits runs at once up to its first wait. Waits count
+from the frame they begin in: `wait(0.25)` begun in frame N at 0.1 s per
+frame continues in frame N+3; `wait_frames(1)` in frame N+1. Within a
+pass, entities run in ascending entity id, an entity's scripts in list
+order and a script's coroutines in start order, each at most once per
+pass (one started during the pass runs later in the same pass), so
+coroutine order is deterministic. Each resumption has the normal
+instruction and allocation budgets of a hook call.
+
+**Cancellation.** Coroutines belong to their script instance: destroying
+the entity, removing or replacing the script, loading another scene and
+stopping play all stop them, with nothing left to clean up. While an
+entity is inactive its coroutines are frozen (their timers do not run). A
+runtime error ends the coroutine (it is reported like any script error);
+the script's other coroutines go on. Handles are only meaningful to the
+script that started the coroutine: `stop`/`running` on another script's
+handle is a runtime error. A `coroutine` variable that was never assigned
+holds no coroutine (`running()` is `false`, `stop()` does nothing).
+
+**Hot reload** stops the coroutines of every migrated instance (their
+suspended frames belong to the old code; the log says how many). Start
+them again from code that runs after the reload. **Save games** do not
+contain coroutines: `save` stores values, never running code; on load,
+restart what should be running from `on_start` or the loading code.
+
+**Debugger.** Breakpoints and stepping work inside coroutines (stepping
+over a `wait` continues on the next line when the coroutine resumes). The
+debugger lists the suspended coroutines (Debug panel, RPC
+`debug.coroutines`) with what each waits for and where.
+
+**Execution tiers.** Suspending functions always run in the interpreter
+(whose frames can be saved and restored); everything they call that does
+not wait runs on any tier, including the JIT and ahead-of-time code
+(`docs/spark/jit.md`). Scripts without coroutines pay nothing.
+
+**Lambdas as coroutines.** `start(fn() { ... })` runs a lambda literal as
+a coroutine; it may wait and sees the variables around it as they were
+when it started (captures are copies, §5.10). A lambda used as a value
+(stored, passed, called) cannot wait.
 
 ---
 
@@ -852,6 +1347,9 @@ It cannot be assigned.
 | `quat(x, y, z, w)` | `(float, float, float, float) -> quat` (raw components) |
 | `int(x)`, `float(x)`, `str(x)` | conversions (§4.2) |
 | `assert(cond)` / `assert(cond, msg)` | runtime error `assertion failed[: msg]` if `cond` is false |
+| `assert_eq(a, b)` / `assert_eq(a, b, msg)` | `a` and `b` of one type (not `unit`, no functions), compared like `==`; when they differ, the runtime error `assert_eq failed: the values differ[: msg]` with both values on the next lines (`  left:  1` / `  right: 2`, strings quoted) |
+| `assert_ne(a, b)` / `assert_ne(a, b, msg)` | the same, failing when they are equal (`assert_ne failed: the values are equal[: msg]`) |
+| `wait(s)`, `wait_realtime(s)`, `wait_frames(n)`, `wait_until(c)`, `wait_signal(sig)`, `start(f, ...)`, `stop_coroutines()` | coroutines (§8.1) |
 
 ### 9.2 `math`
 
@@ -920,9 +1418,16 @@ seed; identical seeds give identical sequences on every platform.
 | | `clear()` | removes all elements |
 | | `copy() -> [T]` | a deep copy: nested arrays and maps (also inside structs and enums) are copied, so changing the copy never changes the original |
 | | `reverse()` | reverses the order of the elements in place |
+| | `sort_by(less: fn(T, T) -> bool)` | sorts in place, `less(x, y)` meaning "`x` goes before `y`"; stable (a merge sort) and deterministic for any `less`, which is called O(n log n) times |
+| | `map(f: fn(T) -> U) -> [U]` | a new array of `f(x)` for each element, in order |
+| | `filter(keep: fn(T) -> bool) -> [T]` | a new array of the elements `keep` accepts |
+| | `find(pred: fn(T) -> bool) -> int` | index of the first element `pred` accepts, or `-1` |
+| | `any(pred: fn(T) -> bool) -> bool`, `all(pred)` | some / every element accepted (`all` of `[]` is `true`); stop at the first answer |
+| | `count(pred: fn(T) -> bool) -> int` | number of elements accepted |
+| | `reduce(init: A, f: fn(A, T) -> A) -> A` | `f(...f(f(init, a[0]), a[1])..., a[n-1])` |
 | `[str]` | `join(sep: str) -> str` | the elements with `sep` between them |
 | `[int]`, `[float]`, `[str]` | `sort()` | sorts the elements in ascending order in place: numbers by value, strings by Unicode code point (`"B" < "a" < "é"`). The sort is stable (elements that are equal, such as `-0.0` and `0.0`, keep their order) and deterministic. A `NaN` element is a runtime error, and the array is left unchanged |
-| | `sorted_indices() -> [int]` | the indices of the elements in the order `sort()` would put them (equal elements in ascending index order); the array is not changed. Spark has no function values, so there is no comparator argument: to order other elements (structs, entities), build an array of keys and read the others through its `sorted_indices()` |
+| | `sorted_indices() -> [int]` | the indices of the elements in the order `sort()` would put them (equal elements in ascending index order); the array is not changed. To order other elements (structs, entities) use `sort_by` |
 | `{K: V}` | `len()` | `int`, number of entries |
 | | `has(k: K) -> bool` | |
 | | `get(k: K, default: V) -> V` | the value, or `default` if the key is missing |
@@ -933,6 +1438,16 @@ seed; identical seeds give identical sequences on every platform.
 | | `copy() -> {K: V}` | a deep copy, as for arrays |
 | `entity` | `valid()` | `false` only for the invalid entity handle (the host may override `valid` to check liveness) |
 | | `send(value)` | queues a message for the entity (when the host enables messages) |
+
+The methods taking a function (`sort_by` to `reduce`) take a lambda (its
+parameter types come from the array) or a named function, and are
+implemented in Spark as generic functions (§5.13) that the compiler
+instantiates per element type: they run as ordinary script code in every
+tier, count against the instruction budget, and appear in traces as
+`array.map<int, str>` at the location `<builtin>`. The debugger never
+stops inside them, so Step Into from such a call enters the lambda.
+Hosts can add functions written in Spark to their modules the same way
+(`HostRegistry::script_functions`, `docs/spark/abi.md`).
 
 `broadcast(value)` queues a message for every script whose handler accepts
 the value's type (when the host enables messages).
@@ -971,6 +1486,11 @@ state modified before the fault is kept. Faults never crash the engine.
 | zero `for` step | `the step of a `for` loop must not be zero` |
 | too many messages | `message limit exceeded: a single call may send at most 1024 messages` |
 | message queue full | `message queue full (65536 messages are waiting to be delivered)` |
+| a wait outside a coroutine (a host calling a suspending function directly) | `` `wait` can only run in a coroutine: start the function with `start(f)` `` |
+| non-finite `wait` | `` `wait` needs a finite number of seconds, got NaN `` |
+| `wait_signal` through a handle without an entity | `` `wait_signal` on a handle whose entity is not set (it would wait forever) `` |
+| too many coroutines | `too many coroutines (at most 4096 per script instance); is `start` called every frame?` |
+| another script's handle | `this coroutine was started by another script: only the script that started a coroutine can stop or query it (...)` |
 
 ---
 
@@ -999,6 +1519,9 @@ state modified before the fault is kept. Faults never crash the engine.
 | default allocation budget per top-level call | 256 MiB (configurable) |
 | buffered `print` output kept by the VM | 4 MiB (oldest lines dropped) |
 | default maximum call depth | 1 024 (configurable) |
+| coroutines per script instance | 4 096 |
+| type parameters of a generic function or struct | 8 |
+| instantiations of one generic function or struct | 64 |
 
 Exceeding a compile-time limit produces a diagnostic, never a crash.
 

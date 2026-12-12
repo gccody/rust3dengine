@@ -23,6 +23,21 @@ pub fn unique_instance_name(world: &World, base: &str) -> String {
     }
 }
 
+/// Position of every entity in the fully expanded hierarchy (depth first,
+/// in sibling order).
+pub fn display_order(world: &World) -> std::collections::HashMap<EntityId, usize> {
+    let mut out = std::collections::HashMap::new();
+    let mut stack: Vec<EntityId> = world.roots_ordered();
+    stack.reverse();
+    while let Some(e) = stack.pop() {
+        out.insert(e, out.len());
+        let mut kids = world.children_ordered(e);
+        kids.reverse();
+        stack.extend(kids);
+    }
+    out
+}
+
 /// The centre of the entities' current world positions.
 pub fn selection_center(world: &World, ids: &[EntityId]) -> Option<Vec3> {
     if ids.is_empty() {
@@ -38,9 +53,24 @@ pub fn selection_center(world: &World, ids: &[EntityId]) -> Option<Vec3> {
 impl EditorCore {
     /// Groups the subtrees rooted at `ids` under a new entity called `name`,
     /// placed at the centre of their current world positions and under the
-    /// first entity's parent. Entities keep their world transforms. Returns
-    /// the group (one undo step).
+    /// first entity's parent, picked as one object in the scene view
+    /// ([`ember_runtime::core::EditorFlags::select_as_group`]). Entities
+    /// keep their world transforms. Returns the group (one undo step).
     pub fn group_entities(&mut self, ids: &[EntityId], name: &str) -> EditorResult<EntityId> {
+        self.group_entities_on_grid(ids, name, 0.0)
+    }
+
+    /// [`EditorCore::group_entities`] with the group's pivot rounded to
+    /// multiples of `step` in its parent's space (the move snap step: with
+    /// snapping on, Ctrl+G puts the pivot on the grid, so pieces placed on
+    /// the grid keep on-grid positions inside the group). `step` 0 (or not
+    /// finite) leaves the pivot at the centre.
+    pub fn group_entities_on_grid(
+        &mut self,
+        ids: &[EntityId],
+        name: &str,
+        step: f32,
+    ) -> EditorResult<EntityId> {
         let world = self.active_world();
         let mut all = std::collections::BTreeSet::new();
         for &id in ids {
@@ -85,6 +115,11 @@ impl EditorCore {
         } else {
             Vec3::ZERO
         };
+        let offset = if step.is_finite() && step > 0.0 {
+            (offset / step).round() * step
+        } else {
+            offset
+        };
         // The group takes the place of the first grouped sibling.
         let siblings = match parent {
             Some(p) => world.children_ordered(p),
@@ -96,6 +131,16 @@ impl EditorCore {
             let g = w.spawn_named(name);
             w.insert(g, Transform::from_translation(offset))
                 .map_err(|e| invalid(e.to_string()))?;
+            // A group is picked as one object in the scene view (click
+            // again for a part), like a group in a 3D package.
+            w.insert(
+                g,
+                ember_runtime::core::EditorFlags {
+                    select_as_group: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| invalid(e.to_string()))?;
             if let Some(p) = parent {
                 w.set_parent(g, Some(p))
                     .map_err(|e| invalid(e.to_string()))?;
@@ -132,6 +177,40 @@ mod tests {
         assert_eq!(unique_instance_name(&w, "Crate"), "Crate (2)");
         w.spawn_named("Crate (2)");
         assert_eq!(unique_instance_name(&w, "Crate"), "Crate (3)");
+    }
+
+    #[test]
+    fn a_group_on_the_grid_keeps_its_pieces_on_the_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let at = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.5, 0.0),
+            Vec3::new(1.0, 0.0, 2.5),
+        ];
+        let ids: Vec<EntityId> = at
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                core.create_entity(&format!("P{i}"), None, Some(Transform::from_translation(p)))
+                    .unwrap()
+            })
+            .collect();
+        let g = core.group_entities_on_grid(&ids, "G", 0.5).unwrap();
+        let w = core.active_world();
+        let on_grid = |v: Vec3| (v / 0.5 - (v / 0.5).round()).abs().max_element() < 1e-4;
+        let pivot = w.get::<Transform>(g).unwrap().translation;
+        assert!(on_grid(pivot), "pivot {pivot}");
+        for (&id, &p) in ids.iter().zip(&at) {
+            let local = w.get::<Transform>(id).unwrap().translation;
+            assert!(on_grid(local), "{local}");
+            assert!((w.live_global_transform(id).translation() - p).length() < 1e-4);
+        }
+        // Without a step the pivot is the plain centre (1/3 here).
+        core.undo().unwrap();
+        let g = core.group_entities(&ids, "G").unwrap();
+        let pivot = core.active_world().get::<Transform>(g).unwrap().translation;
+        assert!((pivot.x - 1.0 / 3.0).abs() < 1e-4, "{pivot}");
     }
 
     #[test]

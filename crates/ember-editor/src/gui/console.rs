@@ -1,10 +1,12 @@
 //! The console panel: engine and game log with level filters, search,
 //! collapsing of repeated messages and clickable script locations.
 //!
-//! Collapse mode groups repeated messages across the whole log, including
-//! the same script error reported by many entities or with other values
-//! each frame (see [`crate::core::group_entries`]): one line with a count
-//! badge, expandable into the entities it came from.
+//! Collapse mode groups repeated messages within one play session,
+//! including the same script error reported by many entities or with other
+//! values each frame (see [`crate::core::group_entries_by_session`]): one
+//! line with a count badge, expandable into the entities it came from. A
+//! new Play starts new groups, so counts never add up across runs; **Clear
+//! on Play** (on by default, like Unity's) empties the console instead.
 //!
 //! A line shows the first line of its message, cut to the panel width. The
 //! whole text is one hover away (the tooltip), in the details pane under the
@@ -22,7 +24,7 @@ use super::icons;
 use super::state::{ConsoleState, UiState};
 use super::theme::PALETTE;
 use super::widgets;
-use crate::core::{EditorCore, LogGroup, group_entries};
+use crate::core::{EditorCore, LogGroup, group_entries_by_session};
 
 /// Key of a console line: (level, source, grouping key).
 pub type GroupKey = (LogLevel, String, String);
@@ -58,9 +60,16 @@ pub enum Row {
     Entity(usize, EntityId),
 }
 
+/// A "sound started" line (`[audio] Playing …`), shown with the Sounds
+/// toggle only. Audio warnings are not.
+pub fn is_sound_line(e: &LogEntry) -> bool {
+    e.level == LogLevel::Info && e.source == crate::core::SOUND_LOG_SOURCE
+}
+
 /// Does an entry pass the level toggles and the text filter (lowercase)?
 pub fn passes(st: &ConsoleState, e: &LogEntry, filter: &str) -> bool {
     let shown = match e.level {
+        LogLevel::Info if is_sound_line(e) => st.info && st.sounds,
         LogLevel::Info => st.info,
         LogLevel::Warn => st.warn,
         LogLevel::Error => st.error,
@@ -77,10 +86,20 @@ pub fn console_lines<'a>(
     st: &ConsoleState,
     entries: impl IntoIterator<Item = &'a LogEntry>,
 ) -> Vec<LogGroup> {
+    console_lines_by_session(st, entries, &[])
+}
+
+/// [`console_lines`] whose groups stay within one play session
+/// (`session_starts`: see [`EditorCore::play_session_starts`]).
+pub fn console_lines_by_session<'a>(
+    st: &ConsoleState,
+    entries: impl IntoIterator<Item = &'a LogEntry>,
+    session_starts: &[u64],
+) -> Vec<LogGroup> {
     let filter = st.filter.to_lowercase();
     let visible = entries.into_iter().filter(|e| passes(st, e, &filter));
     if st.collapse {
-        group_entries(visible)
+        group_entries_by_session(visible, session_starts)
     } else {
         visible
             .map(|e| LogGroup {
@@ -197,9 +216,10 @@ fn level_icon(level: LogLevel) -> &'static str {
 /// Draws the console.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     ui.console.seen_seq = core.log.last_seq();
-    let (mut n_info, mut n_warn, mut n_err) = (0usize, 0usize, 0usize);
+    let (mut n_info, mut n_warn, mut n_err, mut n_sound) = (0usize, 0usize, 0usize, 0usize);
     for e in core.log.entries() {
         match e.level {
+            LogLevel::Info if is_sound_line(e) => n_sound += 1,
             LogLevel::Info => n_info += 1,
             LogLevel::Warn => n_warn += 1,
             LogLevel::Error => n_err += 1,
@@ -252,12 +272,25 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             PALETTE.error,
             "Show errors",
         );
+        toggle(
+            u,
+            &mut ui.console.sounds,
+            icons::SPEAKER_HIGH,
+            n_sound,
+            PALETTE.text,
+            "Show a line for every sound the game plays (\"Playing sounds/coin.wav\"), to check that a sound started",
+        );
         u.separator();
         u.checkbox(&mut ui.console.collapse, "Collapse")
             .on_hover_text("Show repeated messages once with a count");
         u.checkbox(&mut ui.console.wrap, "Wrap")
             .on_hover_text("Show every message in full, wrapped to the panel width");
-        u.checkbox(&mut ui.prefs.clear_console_on_play, "Clear on play");
+        if u.checkbox(&mut ui.prefs.console_clear_on_play, "Clear on Play")
+            .on_hover_text("Empty the console when Play starts (otherwise each run's messages are collapsed separately)")
+            .changed()
+        {
+            ui.prefs_save_now = true;
+        }
         u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
             u.set_max_width(260.0);
             widgets::search_field(u, &mut ui.console.filter, "Filter");
@@ -265,7 +298,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     });
     u.separator();
 
-    let lines = console_lines(&ui.console, core.log.entries());
+    let lines =
+        console_lines_by_session(&ui.console, core.log.entries(), core.play_session_starts());
     // Forget expanded groups that no longer exist (log cleared).
     if !ui.console.expanded.is_empty() {
         let keys: BTreeSet<GroupKey> = lines.iter().map(group_key).collect();
@@ -682,6 +716,26 @@ mod tests {
                 Row::Line(1),
             ]
         );
+        // Sound lines need the Sounds toggle; audio warnings do not.
+        let sounds = [
+            entry(
+                90,
+                LogLevel::Info,
+                crate::core::SOUND_LOG_SOURCE,
+                "Playing sounds/coin.wav",
+            ),
+            entry(
+                91,
+                LogLevel::Warn,
+                crate::core::SOUND_LOG_SOURCE,
+                "cannot play x.wav",
+            ),
+        ];
+        let shown = |st: &ConsoleState| sounds.iter().filter(|e| passes(st, e, "")).count();
+        assert_eq!(shown(&st), 1, "only the warning by default");
+        st.sounds = true;
+        assert_eq!(shown(&st), 2);
+        st.sounds = false;
         // Filters apply before grouping.
         st.info = false;
         assert_eq!(console_lines(&st, &log).len(), 1);
@@ -712,6 +766,39 @@ mod tests {
             .map(|g| (g.message.as_str(), g.count))
             .collect();
         assert_eq!(order, vec![("hello", 2), ("boom", 4)]);
+    }
+
+    #[test]
+    fn collapse_counts_each_play_session_on_its_own() {
+        // Play started at 1 and again at 4: the same error in both runs
+        // is two lines, each with its own count.
+        let log = [
+            entry(1, LogLevel::Info, "editor", "play mode started"),
+            entry(2, LogLevel::Error, "scripts/e.spk", "entity #3: boom"),
+            entry(3, LogLevel::Error, "scripts/e.spk", "entity #3: boom"),
+            entry(4, LogLevel::Info, "editor", "play mode started"),
+            entry(5, LogLevel::Error, "scripts/e.spk", "entity #3: boom"),
+        ];
+        let st = ConsoleState::default();
+        let lines = console_lines_by_session(&st, &log, &[1, 4]);
+        let counts: Vec<(&str, usize)> = lines
+            .iter()
+            .map(|g| (g.message.as_str(), g.count))
+            .collect();
+        assert_eq!(
+            counts,
+            vec![
+                ("play mode started", 1),
+                ("boom", 2),
+                ("play mode started", 1),
+                ("boom", 1)
+            ]
+        );
+        assert_ne!(group_key(&lines[1]), group_key(&lines[3]));
+        // Without sessions (edit mode only) everything groups as before.
+        assert_eq!(console_lines(&st, &log).len(), 2);
+        // The console starts empty for each run unless the user opts out.
+        assert!(crate::gui::state::Prefs::default().console_clear_on_play);
     }
 
     #[test]

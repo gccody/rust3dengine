@@ -4,8 +4,14 @@
 //! ember-editor [--project <dir>] [--new] [--headless] [--port <n>] [--no-auth] [--no-gpu]
 //! ember-editor new <dir> [--name <name>] [--template empty|starter]
 //! ember-editor check [--project <dir>]
+//! ember-editor test [--project <dir>] [<script> [<test name>]] [--filter <text>]
 //! ember-editor export [--project <dir>] --out <dir> [--target linux|windows|macos] [--player <path>] [--zip] [--no-native-scripts]
+//! ember-editor lsp [--stdio]
+//! ember-editor vscode-extension [--out <dir>]
 //! ```
+//!
+//! `lsp` runs the Spark language server on stdin/stdout for other code
+//! editors (`docs/editor-setup.md`).
 //!
 //! The editor always runs a JSON-RPC server on 127.0.0.1 (see `docs/rpc.md`);
 //! `--headless` runs it without a window for automation.
@@ -45,8 +51,22 @@ usage:
   ember-editor [--project <dir>] [--new] [--headless] [--launcher] [--port <n>] [--no-auth] [--no-gpu]
   ember-editor new <dir> [--name <name>] [--template empty|starter]
   ember-editor check [--project <dir>]
+                      check every script: compile errors, warnings and the
+                      project checks (unknown input actions, file paths,
+                      entity names, tags, fields); fails on errors
+  ember-editor test [--project <dir>] [<script> [<test name>]] [--filter <text>]
+                      run the Spark tests (`test \"name\" { ... }` blocks) of
+                      every game script, one script's (`scripts/player.spk`)
+                      or one; fails when a test fails or does not compile
   ember-editor export [--project <dir>] --out <dir> [--target <os>] [--player <path>] [--zip]
                       [--no-native-scripts]
+  ember-editor lsp [--stdio]
+                      run the Spark language server on stdin/stdout, for
+                      VS Code, Neovim, Helix, Zed, JetBrains, Sublime Text...
+                      (see docs/editor-setup.md)
+  ember-editor vscode-extension [--out <dir>]
+                      write the VS Code extension (.vsix) into <dir>
+                      (default: the current directory)
 
 options:
   --project <dir>  project directory (default: current directory; without a
@@ -57,6 +77,7 @@ options:
   --port <n>       RPC port on 127.0.0.1 (default: 0 = any free port)
   --no-auth        do not require the session token
   --no-gpu         headless: disable GPU screenshots
+  --filter <text>  test: only tests whose name or script path contains it
   --template <t>   new / --new: `starter` (default; a small finished game
                    to learn from) or `empty` (camera, sun, floor, cube)
   --target <os>    export: `linux`, `windows` or `macos` (default: this
@@ -83,6 +104,7 @@ struct Args {
     player: Option<PathBuf>,
     template: Option<String>,
     target: Option<String>,
+    filter: Option<String>,
     port: u16,
     new: bool,
     headless: bool,
@@ -107,6 +129,7 @@ fn parse() -> Result<Args, String> {
             "--player" => a.player = Some(PathBuf::from(value("--player")?)),
             "--template" => a.template = Some(value("--template")?),
             "--target" => a.target = Some(value("--target")?),
+            "--filter" => a.filter = Some(value("--filter")?),
             "--port" => {
                 let v = value("--port")?;
                 a.port = v.parse().map_err(|_| format!("invalid port `{v}`"))?;
@@ -118,12 +141,25 @@ fn parse() -> Result<Args, String> {
             "--no-gpu" => a.no_gpu = true,
             "--zip" => a.zip = true,
             "--no-native-scripts" => a.no_native_scripts = true,
+            // Language clients pass it; stdio is the only transport.
+            "--stdio" => {}
             crash::monitor::TEST_CRASH_FLAG => {
                 a.crash_test = Some(value(crash::monitor::TEST_CRASH_FLAG)?)
             }
             "--help" | "-h" => a.command = Some("help".into()),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
-            s if a.command.is_none() && ["new", "check", "export", "help"].contains(&s) => {
+            s if a.command.is_none()
+                && [
+                    "new",
+                    "check",
+                    "test",
+                    "export",
+                    "lsp",
+                    "vscode-extension",
+                    "help",
+                ]
+                .contains(&s) =>
+            {
                 a.command = Some(s.into())
             }
             s => a.positional.push(s.into()),
@@ -156,17 +192,52 @@ fn run(a: Args) -> Result<(), String> {
             );
             Ok(())
         }
+        Some("lsp") => match ember_editor::lsp::run_stdio() {
+            Ok(0) => Ok(()),
+            Ok(_) => Err("the language client exited without shutting the server down".into()),
+            Err(e) => Err(e.to_string()),
+        },
+        Some("vscode-extension") => {
+            let out = a.out.clone().unwrap_or_else(|| PathBuf::from("."));
+            let path = ember_editor::lsp::vsix::write_vsix(&out)
+                .map_err(|e| format!("cannot write the extension into {}: {e}", out.display()))?;
+            println!("{}", path.display());
+            Ok(())
+        }
         Some("check") => {
             let core = EditorCore::open(&project, false).map_err(|e| e.to_string())?;
-            let diags = core.check_all_scripts();
+            let diags = core.lint_all_scripts();
             for d in &diags {
                 println!("{}", d.rendered);
             }
-            if diags.is_empty() {
-                println!("all scripts compile");
+            let errors = diags.iter().filter(|d| d.is_error()).count();
+            let warnings = diags.len() - errors;
+            match (errors, warnings) {
+                (0, 0) => {
+                    println!("all scripts compile");
+                    Ok(())
+                }
+                (0, w) => {
+                    println!("all scripts compile ({w} warning(s))");
+                    Ok(())
+                }
+                (e, w) => Err(format!("{e} error(s), {w} warning(s)")),
+            }
+        }
+        Some("test") => {
+            let mut core = EditorCore::open(&project, false).map_err(|e| e.to_string())?;
+            core.set_audio_enabled(false);
+            let selection = ember_runtime::testing::TestSelection {
+                path: a.positional.first().cloned(),
+                name: a.positional.get(1).cloned(),
+                filter: a.filter.clone(),
+            };
+            let report = core.run_script_tests(&selection);
+            print!("{}", ember_runtime::testing::report_text(&report));
+            if report.ok() {
                 Ok(())
             } else {
-                Err(format!("{} error(s)", diags.len()))
+                Err("tests failed".into())
             }
         }
         Some("export") => {
@@ -207,7 +278,8 @@ fn run(a: Args) -> Result<(), String> {
             for note in &report.notes {
                 println!("note: {note}");
             }
-            if a.zip {
+            // A zip an earlier export left is brought up to date too.
+            if a.zip || EditorCore::existing_zip(&report, &out).is_some() {
                 let z = core.zip_export(&report, &out).map_err(|e| e.to_string())?;
                 println!(
                     "  zip:    {} (send this file to share the game)",
@@ -271,9 +343,21 @@ fn run(a: Args) -> Result<(), String> {
                 core.set_audio_enabled(false);
                 run_headless(core, a.port, !a.no_auth, !a.no_gpu).map_err(|e| e.to_string())
             } else {
+                register_language_server();
                 run_gui(core, a.port, !a.no_auth)
             }
         }
+    }
+}
+
+/// Records this editor as the Spark language server for code editors (the
+/// VS Code extension reads it; see `lsp::register_server`).
+fn register_language_server() {
+    let (Some(dir), Ok(exe)) = (ember_editor::gui::config_dir(), std::env::current_exe()) else {
+        return;
+    };
+    if let Err(e) = ember_editor::lsp::register_server(&dir, &exe) {
+        log::debug!("could not register the language server: {e}");
     }
 }
 

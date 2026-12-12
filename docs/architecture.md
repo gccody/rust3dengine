@@ -31,10 +31,11 @@ dependencies. Lower layers never know about higher ones.
 | `spark` (`spark-lang`) | glam, cranelift (feature `jit`) | Spark compiler + VM. Engine-agnostic: the host registers bindings. Hot functions are compiled to machine code by a Cranelift JIT tier (`crates/spark/src/jit/`, see `docs/spark/jit.md`); the interpreter remains the reference and the fallback. |
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders/joints with rapier, events, layered queries, character controller, raycast vehicles, mesh colliders, render interpolation. |
 | `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
-| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, screen-space reflections, baked irradiance volumes (L1 SH probe grids), rectangle and disc area lights, froxel volumetric fog, toon/rim/outline materials, debug views, GPU skinning and morph targets, custom material shaders (validated WGSL hooks), projected box decals, instanced soft and lit particle billboards and trail strips; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
-| `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
+| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, screen-space reflections, screen-space global illumination, baked irradiance volumes (L1 SH probe grids), rectangle and disc area lights, froxel volumetric fog, toon/rim/outline materials, debug views, GPU skinning and morph targets, custom material shaders (validated WGSL hooks), projected box decals, instanced soft and lit particle billboards and trail strips; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
+| `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves, retargeting between skeletons (`retarget.rs`: bone matching, world-space rotation transfer relative to the rest poses, hips motion scaled by leg length). Knows nothing about entities, files or GPUs. |
 | `ember-navigation` | glam | Engine-agnostic navigation: tiled Recast-style navmesh baking, A* with funnel smoothing, partial paths, raycasts, area costs, off-mesh links, carving obstacles, ORCA crowds, validated binary format. Knows nothing about entities, files or physics. See `navigation.md`. |
-| `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), particle simulation, `SceneRenderer` (with LOD selection), gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
+| `ember-net` | renet, thiserror | Engine-agnostic online sessions: Ember's UDP handshake (cookie, game and version check, tokens), host/client peers with relaying, reliable and unreliable channels (renet), per-client rate and size limits, timeouts, a seeded bad-network conditioner and an in-process link for tests. Knows nothing about entities or scripts; the runtime's `net/` module replicates entities over it. See `multiplayer.md`. |
+| `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), particle simulation, online multiplayer (`net/`: replication, ownership, network messages and RPCs, Steam lobbies), `SceneRenderer` (with LOD selection), gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
 | `ember-editor` | ember-runtime, egui | `ember-editor` (GUI + headless) and `ember-ctl` (RPC client). |
 
 **World units are metres**, Y is up and coordinates are right-handed (cameras
@@ -71,7 +72,9 @@ there is no unit factor.
    dynamic ones.
 3. Global transforms → `Physics::update_interpolation(fixed_alpha)` stores
    each body's render pose (`InterpolatedPose`) → `on_update(dt)` for every
-   script instance (stable entity-id order).
+   script instance (stable entity-id order) → the coroutine pass: suspended
+   Spark coroutines that are due resume, entity id, script and start order
+   (`scripts/coroutines.rs`; skipped for scripts without coroutines).
 4. Lifecycle: instances are created (and `on_start` runs) for new `Script`
    components; entities destroyed via `world.destroy` run `on_destroy` and are
    despawned.
@@ -80,10 +83,16 @@ there is no unit factor.
    budget (`ember_runtime::messages`); messages to inactive entities are
    dropped like every other hook; if any handler ran, a second lifecycle
    pass applies the spawns and destructions it caused.
-5. Animation (`animation::update`): every `Animator` advances by `dt` (entity-id
-   order), crossed event markers call `on_animation_event(name)`, root motion
+5. Animation (`animation::update`): animators with an animation graph first
+   evaluate it (`anim_graph.rs`: transitions, blend parameters), then every
+   `Animator` advances by `dt` (entity-id order), crossed event markers call `on_animation_event(name)`, root motion
    moves the animator entity (unless manual) and the blended pose is written
-   into the bound entities' `Transform`s and `MorphWeights`; then
+   into the bound entities' `Transform`s and `MorphWeights`; the IK pass
+   (`ik::update`: Foot IK, then Two Bone IK, then Look At IK, entity-id order,
+   math in `ember_animation::ik`) adjusts those poses; sequence players
+   (`sequencer::update`, entity-id order) then write their keyed transforms,
+   properties, animation sections and camera cuts and call
+   `on_sequence_event` / `on_sequence_finished`; then
    `on_late_update(dt)` runs for every script and a lifecycle pass settles
    entities spawned or destroyed by those hooks.
 6. Global transforms recomputed; particle emitters advance
@@ -492,6 +501,32 @@ resets one. Clip math lives in `ember-animation` and is unit-tested in
 isolation; `ember-renderer` imports raw keyframes and deforms vertices but
 never sees clips, and the runtime glues the two together.
 
+Animation graphs (`.animgraph.ron`, `ember_core::anim_graph`) are data the
+runtime compiles once per graph and model (`ember_runtime::anim_graph`:
+names become clip, state and parameter indices) and evaluates per animator in
+front of its player, so the player stays unaware of state machines. The
+editor's graph panel (`gui/anim_graph_ui.rs`, geometry in
+`gui/anim_graph_view.rs`) edits the file through `EditorCore::write_anim_graph`
+(one undo step per interaction; a running game reloads it). See
+[animation.md](animation.md).
+
+Sequences (`.sequence`, `ember_core::sequence`, [sequencer.md](sequencer.md)) are
+plain data with pure sampling (`sequence::eval`), shared by three consumers so that what
+the timeline shows is what the game plays and what a movie records: the runtime
+(`ember_runtime::sequencer`: one `PlayerState` per Sequence Player in
+`GameState::sequencer`, files cached per path and reloaded when they change, camera cuts
+through one runtime "Sequence Camera"), movie mode (`movie::record_scene` with a
+sequence: the recording ends with it), and the editor. The editor's timeline
+(`gui/sequence_ui.rs`, geometry and pure edits in `gui/sequence_view.rs`) edits a
+`SequenceDoc` copy and writes it through `EditorCore::write_sequence` (one file-change
+undo step per interaction). Its viewport preview (`core/sequence.rs`, `SequencePreview`)
+poses a private copy of the edit world, kept in step through the world's change
+tracking and resampled only when the playhead, the sequence or the scene changes; the
+viewport renders that copy while the timeline is open, so scrubbing never dirties the
+scene and the inspector keeps editing the real values. File → Render Sequence…
+(`gui/sequence_render.rs`) runs `record_scene` on a worker thread with its own GPU device
+and a snapshot of the scene.
+
 Crowds animate in parallel: with 64 or more playing animators, advancing the
 players, finding crossed event markers and sampling the poses runs on rayon's
 thread pool (each animator needs only its own state and its shared clip
@@ -614,6 +649,13 @@ with `<name>_LOD<n>` siblings become one entity with a `lod` component at
 import. Status of the parity checklist items "particles/VFX" and
 "LOD": done (see `renderer.md` for the component fields and limitations).
 
+The editor's local view (Shift+H) is the same kind of transient view state:
+`SceneRenderer::set_isolation` limits what live frames draw (meshes, decals,
+particles, trails) to a set of entities; the lights, sky and exposure stay,
+so an isolated prop is seen under the scene's lighting (objects left out
+neither draw nor cast shadows). `EditorCore` (`core/local_view.rs`) owns the set,
+the camera to return to and its end conditions; nothing reaches the scene.
+
 ## Reflection probes, post-process volumes, stylised shading
 
 The data lives in `ember_core::render_features` (pure, GPU-free math: volume
@@ -659,6 +701,17 @@ Decals follow the same split: `ember_core::decal` (component and sanitising),
 `ember-runtime/src/decals.rs` (extraction), `ember-renderer/src/renderer/decals.rs`
 (screen-space decal pass) and `gui/inspector_decal.rs`. See
 [custom-shaders.md](custom-shaders.md) and `renderer.md`.
+
+Material graphs (`.matgraph`, [materials.md](materials.md)) sit on top of that
+mechanism rather than beside it: `ember_core::material_graph` holds the node model,
+the catalog and a compiler that type-checks the graph (promotion rules, errors tied
+to a node and pin) and emits ordinary custom-shader WGSL, deterministically. A
+material whose `shader` names a graph goes through the same sandbox, cache and hot
+reload as a `.wgsl` file (`material_shaders.rs` compiles the graph first and maps
+WGSL errors back to nodes), so the graph can never do what hand-written code could
+not. The editor adds the node editor (`gui/material_graph_ui.rs`, geometry in
+`gui/material_graph_view.rs`), previews (`asset_preview.rs`) and the `matgraph.*`
+RPC methods (`core/material_graph.rs`, `rpc/material_graph.rs`).
 
 ## Baked and volumetric lighting
 
@@ -765,8 +818,14 @@ deterministically: every component without the fields equal to their
 default (`ember_core::compact` captures the serde calls of a value and of
 its `Default`, prunes equal fields and verifies by a RON round trip that the
 result reads back identically, falling back to less pruning when a type
-would not), one line per component, entities in id order, the leading
-comment block kept. Documents carry a format version (up to 2; files are
+would not), one line per component (a linked prefab instance too long for
+120 columns instead puts each field, entity override and overridden field
+path on its own line, keys sorted, so one changed override is one changed
+line), floats in their shortest exact form (`0.6`; override values of
+`f32` fields are narrowed to it, script `Float` fields typed in the
+inspector are stored as typed), entities in id order, the leading
+comment block kept. Older files, with instances on one line and long
+floats, load unchanged. Documents carry a format version (up to 2; files are
 written with the lowest version that represents them, so scenes without
 newer features stay readable by older engines); older
 versions go through migration functions (`SCENE_MIGRATIONS`,
@@ -782,10 +841,15 @@ from a field path such as `material/base_color` to the value; objects are
 only descended into when both sides have the same keys, so applying a patch
 is exact, except script fields, which are merged per field so an instance
 adding one never hides later prefab changes to the others; arrays of objects
-of equal length are compared per element, vectors and colors whole), and the
-prefab entities the instance deleted. While editing, the entities are the
+of equal length are compared per element, vectors and colors whole), the
+prefab entities the instance deleted, and the editor-only `children_locked`
+flag (Godot's Editable Children turned off: the Hierarchy lists no parts and
+`viewport::pick_target` answers the root for any of them; never an override). While editing, the entities are the
 truth: `PrefabCache::sync_instance` recomputes the overrides after an edit
-(the editor syncs only the instances the edit touched), `rebuild_instance`
+(the editor syncs only the instances the edit touched; before that,
+`EditorCore::align_instance_scripts` gives script fields set back to the
+prefab's value, the script's default included, the prefab's form, so they
+stop being overrides), `rebuild_instance`
 rebuilds the entities from the prefab plus the overrides when a prefab
 changes (added and removed prefab entities propagate, children the instance
 added are kept). Overrides are always computed against the expansion the
@@ -913,6 +977,19 @@ rotation (`snapping::turned_local_rotation`) instead of rebuilding it from
 a decomposed world matrix, so mirrored objects and children of
 non-uniformly scaled parents keep their orientation.
 
+**Editable meshes.** A mesh edited face by face is stored in the scene as
+`MeshSource::Editable` (`ember_core::editable_mesh`: polygons with a
+material slot and UV transform each, triangulated for rendering and for a
+`TriMesh` collider that follows every edit). The operations (extrude,
+inset, bevel, loop cut, merge, weld in `core::mesh_edit::ops`; booleans by
+BSP-tree CSG in `core::mesh_edit::csg`) are pure functions on the mesh;
+`EditorCore`'s mesh methods (`core::mesh_edit`) wrap each in one undo step and convert blockout pieces
+and built-in shapes first, and the `mesh.*` RPC methods call them.
+`gui::mesh_edit_ui` is the edit mode (element picking against the
+mesh's own faces, a gizmo on the sub-selection, toolbar and keys) and
+`gui::draw_tool` the draw-to-create tool; both keep their geometry in
+plain tested functions.
+
 **Scene view.** The editor camera (`ember_editor::camera`) is perspective
 or orthographic; orthographic axis views keep the eye at the orbit
 position (shadow distance, LOD selection, fog and light importance all
@@ -922,11 +999,20 @@ focus is cut off; the orbit distance sizes the view. What the
 scene view and automation share lives in `ember_editor::core::viewport`:
 axis views, saved views and the grid height (per project in
 `.ember/viewport.ron`, written atomically), what a click or a box selects
-(`pick_target`: the top group first, then one level down per click; a box
-takes a group only when all its parts are inside), grid-snapped
+(`pick_target`: the outermost *selection root* first (prefab instance,
+imported model, animated character, blockout piece or a group marked
+"select as group", see `is_selection_root`), then the next one down per
+click; plain parents and hierarchy folders are never picked for their
+parts, and pick-locked entities not at all; a box takes a group only when
+all its parts are inside), grid-snapped
 placement points and prefab placement resting on a surface, selection
 bounds and measurements; the `camera.*`, `viewport.grid`, `selection.box`
 and `level.place*`/`bounds`/`measure` RPC methods call these functions.
+The quad layout (`core::view_panes`, `camera.layout`) keeps a camera per
+pane; the active pane's is `EditorCore::editor_camera`, so everything
+above acts on the pane being worked in, and `gui::quad_view` draws the
+other panes with a second scene renderer (their eye adaptation and
+screen-space history stay apart from the active view's).
 The GUI-only parts are `gui::view_tools` (axis/saved-view commands, mouse
 schemes and the orbit pivot, ortho-aware grid, ruler, dimension labels,
 selection sync with the hierarchy and inspector), `gui::place_palette`
@@ -934,8 +1020,8 @@ selection sync with the hierarchy and inspector), `gui::place_palette`
 handles and uphill arrows of ramps and stairs, which edit the `blockout`
 parameters rather than the scale); their math is in plain tested
 functions and every operation is a `gui::commands` command. Where a new
-piece goes (into the selected group or next to the selection, numbered)
-is `core::placement`; Edit → Arrange is `core::arrange` (`level.arrange`).
+piece goes (the end of the scene root or the selected hierarchy folder,
+numbered) is `core::placement`; Edit → Arrange is `core::arrange` (`level.arrange`).
 The modal grab/rotate/scale (`gui::modal_transform`) is a keymap command
 that opens one long edit and then owns the viewport's keys and pointer
 until it is confirmed or cancelled, so it records one undo step and
@@ -945,6 +1031,10 @@ before `on_start` runs, so the edited scene never changes;
 `gui::play_follow` moves the editor camera with the player while playing.
 On small screens the first frame picks the compact dock layout
 (`gui::layouts`); the maximized scene view floats `gui::mini_inspector`.
+`gui::float_windows` keeps egui_dock's floating windows inside the work
+area (it reads their drawn rects from egui's area memory, since
+egui_dock 0.22 never records them in `WindowState`) and adds the Dock
+button that moves a window's tabs back beside the Scene tab.
 
 **Import and materials.** `EditorCore::import_files` (File → Import, files
 dropped on the window, `asset.import`) copies outside files into the
@@ -959,7 +1049,9 @@ opens the system file dialog first when the desktop has one
 run time and no GTK, `zenity` when no portal answers, the platform dialogs on
 Windows and macOS; `EMBER_FILE_DIALOG=builtin|system` overrides the probe);
 the Import dialog's built-in browser stays next to it and is the only one on a
-bare X session. Models keep *import settings* next to them
+bare X session. Both start in the folder the last import browsed (the
+`last_import_dir` preference), or in the project folder
+(`import_dialog::start_dir`). Models keep *import settings* next to them
 (`<model>.import.ron`: scale, up axis, extracted materials and generated
 colliders, which every later placement applies to the instance; normals,
 tangents, optimisation and generated levels of detail, which every load
@@ -979,7 +1071,19 @@ re-export that reorders primitives and reach LOD levels with materials of
 their own (`ModelMaterials::slots_for`).
 `EditorCore::effective_materials` resolves what each primitive renders with
 by the renderer's rules (`lookdev::layer_material`), so the inspector shows
-effective values instead of inline fields that do not apply. Asset
+effective values instead of inline fields that do not apply. Materials
+dropped or assigned on a blockout piece go onto every generated part, and
+on a model onto every mesh under it (`core::materials::material_targets`).
+A model material that looks like glossy plastic (roughness ≤ 0.02, not
+metal, opaque; common in exports that lost their roughness map) gets a hint
+with a one-click **Make matte** (`EditorCore::make_materials_matte`, RPC
+`material.make_matte`: extracts the model's materials and sets their
+roughness to 0.6). A collider added to a mesh, or fitted with **Fit to
+mesh** (`EditorCore::fit_collider`, RPC `collider.fit`), encloses the
+local-space bounds of the entity's meshes and its children's
+(`core::collider_fit`): primitives get their own shape (sphere, capsule,
+cylinder, box), anything else a box, with the offset at the bounds' centre.
+Asset
 thumbnails and the material preview sphere are rendered by separate
 offscreen `SceneRenderer`s in the GUI (one for materials and models, one for
 HDRIs, so neither evicts the other's environment). A worker thread reads and
@@ -991,13 +1095,18 @@ with `SceneRenderer::set_filtered_environment`); the UI thread only uploads
 the decoded data and draws, one preview per frame (`gui::previews`). The
 worker is joined when the previews are dropped, so a thread that used the
 GPU never exits while the device is destroyed. Materials and models are lit
-by a `PreviewStage`: the open scene's sky, ambient light, exposure and first
-active sun by default, or a studio or chosen HDRI
+by a `PreviewStage`: a neutral studio by default (as in Unreal's material
+editor, so a scene's mood never tints every thumbnail), or the open scene's
+sky, ambient light, exposure and first active sun, a built-in sky preset or
+a chosen HDRI
 (`core::PreviewEnvironment`, per project in `.ember/viewport.ron`,
 `asset.preview_environment` over RPC). Pictures are cached by the
 modification times of the asset and its dependencies (textures, `.gltf`
-buffers and images, import settings, extracted materials) and the stage's
-fingerprint, least recently shown first out. A `notify` watcher on the
+buffers and images, import settings, extracted materials; for a prefab its
+nested prefabs and the models and materials it places) and the stage's
+fingerprint, least recently shown first out. A prefab's picture is a plain
+copy of its expansion at the origin, framed by what it draws; a prefab that
+draws nothing keeps its icon. A `notify` watcher on the
 project folder (`core::watcher`, started by `EditorCore::watch_disk` in the
 GUI and in headless mode) wakes the idle editor when another program
 changes a file: the asset list refreshes, changed image thumbnails decode
@@ -1084,21 +1193,32 @@ one line. To add a section:
    from `gui::prop_rows` (sliders with units and ranges, log sliders,
    dropdowns of valid values, colour swatches, toggles, min/max pairs); every
    row gets a reset arrow and a tooltip. Rows that do not apply are disabled
-   with `u.add_enabled_ui`, never hidden. Bake buttons push
+   with `u.add_enabled_ui`, never hidden; a note that comes and goes with
+   another setting (or changes length) goes through
+   `prop_rows::reserved_note`, which always takes the space of its longest
+   text, so a switch never moves the card under the cursor. Bake buttons push
    `PanelAction::Command(..)`.
 2. Add `pub mod my_feature;` to `scene_settings/mod.rs` and one line to
    `SECTIONS`.
 
 A test fails when an environment setting belongs to no section (it would
 otherwise be edited generically under "Other settings") or two sections own
-the same path. Edits are one undo step per gesture ("Scene settings"); while
-playing they change the running game only. The Sun section edits the
+the same path. Edits are one undo step per gesture, named like the inspector's after
+the card and the row (`prop_rows` records the label of the row that
+changed): "Set Fog › Density", "Turn on Bloom", "Reset Fog", "Paste Fog"
+(`scene_settings::edit_name`); while playing they change the running game
+only. The Sun section edits the
 scene's first shadowed directional light in place with the light
-inspector's rows. Baked Lighting owns no setting: it lists the scene's
-irradiance volumes and pushes the shared `Command::BakeLighting` (through
+inspector's rows. Baked Lighting owns the dynamic volumes' budget
+(`environment.dynamic_gi`): it lists the scene's irradiance volumes, each with
+its Update mode (Static, On Light Change, Realtime; changed through
+`PanelAction::SetVolumeUpdate` and `EditorCore::set_volume_update`, one undo
+step), and pushes the shared `Command::BakeLighting` (through
 `PanelAction::Command`), reading the bake queue from `SectionCtx::bake`, so
 its button, the inspector's and the menus agree on when a bake can start
-(`lighting_ui::bake_blocked_reason`: never while playing).
+(`lighting_ui::bake_blocked_reason`: never while playing). Screen-space GI
+(`environment.ssgi`) has its own section next to Ambient Occlusion, which it
+replaces while on (both sections say so).
 
 **Displaying never edits.** A row writes the scene only when the user changes
 it: sliders and drag values never clamp a stored value just by showing it
@@ -1126,15 +1246,21 @@ lift/gamma/gain colour wheels from `gui/color_wheels.rs`, LUT, lens) is the
 same code in Scene Settings and on post-process volumes. Every colour field
 is `gui/color_field.rs` (swatch, picker, a hex field that commits a typed
 6-digit value). Lights share `gui/inspector_lights.rs` (colour,
-temperature in Kelvin with presets, intensity in Ember units or lux/cd,
-range, cone angles, elevation/azimuth, shadows); lights turn in local space
+temperature in Kelvin with presets, intensity in lux for a sun and lumens
+for lamps and panels, with candela or nits and Ember units next to it, range, cone angles, elevation/azimuth, shadows); lights turn in local space
 under the rotate gizmo so the pitch ring changes elevation alone.
 
 **Stable widget ids.** Inspector rows scope their widgets' ids by the row
 label and its occurrence (`gui/stable_ids.rs`), not by position: two cards
 with a "Colour" row (a light and a particle emitter on one entity) once
 shared one hex field's text buffer, and rows appearing above a field moved
-typed text into another field.
+typed text into another field. Each component card also draws in its own id
+scope (`widgets::component_card`), so collapsible sections of different cards
+never clash (a material's and a collider's "Layers" headers once did, and egui
+painted its red "First use of widget ID" warning over the inspector);
+`gui/inspector_tests.rs` opens every section of an entity carrying every
+component and fails on any id clash or on text cut off by a 1366-point
+laptop's inspector column.
 
 ## Editor ↔ AI control
 
@@ -1144,3 +1270,40 @@ inspection and editing, script authoring/compilation, play mode with
 deterministic stepping, simulated input, screenshots, export, the script
 debugger — is an RPC method. `ember-editor --headless` runs the same core
 without a window. See [rpc.md](rpc.md).
+
+## Editor plugins
+
+Projects extend the editor in Spark: `.spk` files directly in `editor/` or
+`addons/<name>/` are plugins (`ember-editor/src/core/plugins/`). They are
+compiled against a second host registry whose context is the `EditorCore`
+itself (`plugins/api.rs`: `editor`, `scene`, entity members, `gui`,
+`gizmo`, `assets`), never the game's `GameState`, and run on their own VM
+with the JIT off and an instruction budget per call. Every call goes
+through one envelope (`EditorCore::call_plugin`): API functions that change
+the scene first open a long edit (`begin_edit`), so the whole call becomes
+one undo step at `end_edit`; a failing call is reverted with `cancel_edit`
+and its plugin stopped. Draw-only calls (`on_load`, `on_draw_gizmos`, an
+inspector redraw) refuse changes, and play mode refuses them all. The game
+side never sees these files: the runtime's script check and the exporter
+skip `editor/` and `addons/` (`ember_runtime::export::is_editor_only`).
+See [editor-plugins.md](editor-plugins.md).
+
+## Spark language server
+
+`ember-editor lsp` (module `ember_editor::lsp`) serves the Language
+Server Protocol on stdio, so any code editor gets the built-in script
+editor's help. It reuses the editor's analysis rather than duplicating
+it: diagnostics and quick fixes come from `EditorCore::lint_script_with`
+(the runtime's checker plus project lints), completion, hover, signature
+help, references and rename from `gui::completion`, `gui::code_nav` and
+`core::code_nav`, the outline from the Spark parser and formatting from
+`spark::format`. Each project (found by `ember.project.ron` upward from a
+script) is opened once with `EditorCore::open_for_tools`, which loads the
+manifest and nothing that writes; open documents override the files on
+disk, so unsaved imports are seen. Messages are handled in batches: a
+`$/cancelRequest` in the same batch cancels its request before it runs,
+and diagnostics are published once per batch, which debounces typing.
+The VS Code extension in `editors/vscode/` is a dependency-free client;
+the editor embeds its files and writes the `.vsix` itself
+(`lsp/vsix.rs`). Setup for other editors: [editor-setup.md](editor-setup.md).
+

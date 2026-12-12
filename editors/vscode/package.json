@@ -1,0 +1,108 @@
+{
+  "name": "ember-spark",
+  "displayName": "Ember Spark",
+  "description": "Spark scripting for the Ember engine: syntax highlighting, live errors with quick fixes, completion of the engine API, hover, go to definition, find references, rename, outline and formatting.",
+  "version": "0.1.0",
+  "publisher": "ember-engine",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gccody/rust3dengine"
+  },
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "keywords": [
+    "ember",
+    "spark",
+    "spk",
+    "game engine",
+    "gamedev"
+  ],
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onLanguage:spark",
+    "workspaceContains:**/ember.project.ron"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "In Restricted Mode the language server path set in the workspace's settings is ignored; the one from your user settings (or the Ember editor) is used.",
+      "restrictedConfigurations": [
+        "ember.server.path",
+        "ember.server.args"
+      ]
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "spark",
+        "aliases": [
+          "Spark",
+          "spark"
+        ],
+        "extensions": [
+          ".spk"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "spark",
+        "scopeName": "source.spark",
+        "path": "./syntaxes/spark.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Ember Spark",
+      "properties": {
+        "ember.server.path": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Path of the `ember-editor` program that runs the Spark language server. Leave empty to use the Ember editor you started last (it registers itself) or `ember-editor` on your `PATH`.",
+          "scope": "machine-overridable"
+        },
+        "ember.server.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "lsp"
+          ],
+          "description": "Arguments that start the language server.",
+          "scope": "machine-overridable"
+        },
+        "ember.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages"
+          ],
+          "default": "off",
+          "description": "Log the messages exchanged with the language server in the Ember Spark output."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "ember.restartServer",
+        "title": "Restart Spark Language Server",
+        "category": "Ember"
+      },
+      {
+        "command": "ember.showOutput",
+        "title": "Show Spark Language Server Output",
+        "category": "Ember"
+      }
+    ]
+  }
+}

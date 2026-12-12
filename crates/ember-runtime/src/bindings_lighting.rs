@@ -1,6 +1,7 @@
 //! Spark bindings for the indirect, area and volumetric lighting: area light shape and size,
-//! the brightness and update mode of irradiance volumes, the scene's volumetric fog and
-//! screen-space reflections, and the reflection probe and dynamic GI budgets.
+//! the brightness and update mode of irradiance volumes, the scene's volumetric fog,
+//! screen-space reflections and screen-space GI, and the reflection probe and dynamic GI
+//! budgets.
 //!
 //! Gameplay drives these for mood and for graphics options: a power cut dims a room's
 //! bounce light, a door opening onto a dusty hall thickens its fog, an options menu turns
@@ -30,6 +31,63 @@ macro_rules! reg {
     ($e:expr) => {
         $e.map_err(|e| e.to_string())?
     };
+}
+
+/// The scene's lighting scenarios (`ember_core::lighting_scenarios`): which is active, all
+/// their names, and switching (the sky, exposure, post, lights and baked bounce light of
+/// the scenario take over at once; the running game only).
+fn register_scenarios(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.function(
+        "env",
+        "lighting_scenario",
+        &[],
+        Type::Str,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::str(
+                s.settings.lighting_scenarios.active_name().unwrap_or(""),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "lighting_scenarios",
+        &[],
+        Type::array(Type::Str),
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::array(
+                s.settings
+                    .lighting_scenarios
+                    .names()
+                    .map(Value::str)
+                    .collect(),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "set_lighting_scenario",
+        &[Type::Str],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let name = string(a, 0)?;
+            let GameState {
+                settings, world, ..
+            } = s;
+            settings
+                .lighting_scenarios
+                .switch(name, world, &mut settings.environment)
+                .map_err(|e| {
+                    let known: Vec<&str> = settings.lighting_scenarios.names().collect();
+                    if known.is_empty() {
+                        format!("{e}: this scene has no lighting scenarios")
+                    } else {
+                        format!("{e} (the scene has: {})", known.join(", "))
+                    }
+                })?;
+            unit()
+        }
+    ));
+    Ok(())
 }
 
 /// Registers the lighting bindings.
@@ -205,6 +263,7 @@ macro_rules! env_pair {
 }
 
 fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    register_scenarios(r)?;
     env_pair!(
         r,
         "volumetric_fog_enabled",
@@ -268,6 +327,36 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     );
     env_pair!(
         r,
+        "ssgi_enabled",
+        "set_ssgi_enabled",
+        Type::Bool,
+        |e| Value::Bool(e.ssgi.enabled),
+        |e, a| {
+            e.ssgi.enabled = boolean(a, 0)?;
+        }
+    );
+    env_pair!(
+        r,
+        "ssgi_quality",
+        "set_ssgi_quality",
+        Type::Str,
+        |e| Value::Str(e.ssgi.quality.name().into()),
+        |e, a| {
+            e.ssgi.quality = quality(string(a, 0)?)?;
+        }
+    );
+    env_pair!(
+        r,
+        "ssgi_intensity",
+        "set_ssgi_intensity",
+        Type::Float,
+        |e| f(e.ssgi.intensity),
+        |e, a| {
+            e.ssgi.intensity = finite(a, 0, "ssgi_intensity")?.clamp(0.0, 1.0);
+        }
+    );
+    env_pair!(
+        r,
         "reflection_probes_per_frame",
         "set_reflection_probes_per_frame",
         Type::Int,
@@ -308,6 +397,16 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |e, a| {
             let n = crate::bindings::int(a, 0)?.clamp(0, i64::from(MAX_SURFACE_CAPTURES_PER_FRAME));
             e.dynamic_gi.captures_per_frame = n as u32;
+        }
+    );
+    env_pair!(
+        r,
+        "gi_quality",
+        "set_gi_quality",
+        Type::Str,
+        |e| Value::Str(e.dynamic_gi.preset().map_or("custom", |q| q.name()).into()),
+        |e, a| {
+            e.dynamic_gi = quality(string(a, 0)?)?.dynamic_gi();
         }
     );
     env_pair!(

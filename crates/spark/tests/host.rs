@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use glam::{Quat, Vec3};
-use spark::{HostRegistry, Instance, Type, Value, Vm, compile};
+use spark::{HostRegistry, Instance, RegistryError, Type, Value, Vm, compile};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -389,4 +389,55 @@ fn helper(a: float, b: float) -> float { return a * b }
         h.call_ok("helper", &[Value::Float(2.0), Value::Float(4.0)]),
         Value::Float(8.0)
     );
+}
+
+/// `name_arg` marks `str` arguments that name something the host knows;
+/// the module lists the constants scripts pass there, with their spans.
+#[test]
+fn named_arguments_list_the_literals_scripts_pass() {
+    let mut r: HostRegistry<()> = HostRegistry::new();
+    r.function("input", "pressed", &[Type::Str], Type::Bool, |_, _| {
+        Ok(Value::Bool(false))
+    })
+    .unwrap();
+    r.method(
+        Type::Entity,
+        "play",
+        &[Type::Int, Type::Str],
+        Type::Unit,
+        |_, _| Ok(Value::Unit),
+    )
+    .unwrap();
+    r.name_arg("input.pressed", 0, "action").unwrap();
+    r.name_arg("entity.play", 1, "state").unwrap();
+    assert!(matches!(
+        r.name_arg("input.nope", 0, "action"),
+        Err(RegistryError::Unknown(_))
+    ));
+    assert!(matches!(
+        r.name_arg("entity.play", 0, "state"),
+        Err(RegistryError::Unknown(_))
+    ));
+    let src = "const JUMP = \"jump\"\nfn f(e: entity, s: str) {\n    if input.pressed(\"quiksave\") { }\n    if input.pressed(JUMP) { }\n    if input.pressed(s) { }\n    e.play(0, \"Run\")\n}\n";
+    let m = compile(src, "t.spk", &r).unwrap();
+    let lits: Vec<(&str, &str, &str)> = m
+        .named_literals()
+        .iter()
+        .map(|l| {
+            (
+                &*l.kind,
+                l.text.as_str(),
+                &src[l.span.start as usize..l.span.end as usize],
+            )
+        })
+        .collect();
+    assert_eq!(
+        lits,
+        [
+            ("action", "quiksave", "\"quiksave\""),
+            ("action", "jump", "JUMP"),
+            ("state", "Run", "\"Run\""),
+        ]
+    );
+    assert_eq!(m.named_literals()[2].function, "entity.play");
 }

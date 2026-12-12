@@ -168,9 +168,14 @@ fn stepping_over_into_and_out() {
     inst.resume(&mut vm, &mut ctx, Resume::StepInto).unwrap();
     assert_eq!(line(&inst, &vm), 4);
     assert_eq!(local(&inst, &vm, 0, "s"), Some(Value::Int(3)));
+    // Step Out stops at the call site (Rider, Visual Studio), then Step
+    // Over finishes the calling line.
     inst.resume(&mut vm, &mut ctx, Resume::StepOut).unwrap();
-    assert_eq!(line(&inst, &vm), 9);
+    assert_eq!(line(&inst, &vm), 8);
     assert_eq!(inst.paused_stack(&vm).len(), 1);
+    assert_eq!(vm.pause_reason(), Some(&PauseReason::Step));
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
+    assert_eq!(line(&inst, &vm), 9);
     assert_eq!(
         inst.resume(&mut vm, &mut ctx, Resume::Continue).unwrap(),
         CallOutcome::Done(Value::Unit)
@@ -502,6 +507,8 @@ fn message_handlers_can_pause() {
         sender: 3,
         target: MessageTarget::Entity(7),
         value: Value::Int(41),
+        site: None,
+        trace: Vec::new(),
     };
     assert_eq!(
         inst.deliver_message_debuggable(&mut vm, &msg, &mut ctx)
@@ -622,14 +629,19 @@ fn recursion_steps_by_frame() {
         assert_eq!(local(&inst, &vm, frame, "n"), Some(Value::Int(n)));
     }
     vm.debugger_mut().unwrap().clear_breakpoints();
-    // Step out lands in the caller's frame of the same function, then step
-    // over stays in that frame until it returns.
+    // Step out lands in the caller's frame of the same function, at the
+    // call site; step over stays in that frame until it returns, which
+    // stops at the call site one frame further out.
     inst.resume(&mut vm, &mut ctx, Resume::StepOut).unwrap();
     assert_eq!(inst.paused_stack(&vm).len(), 4);
+    assert_eq!(line(&inst, &vm), 5);
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
     assert_eq!(line(&inst, &vm), 6);
     assert_eq!(local(&inst, &vm, 0, "r"), Some(Value::Int(2)));
     inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
     assert_eq!(inst.paused_stack(&vm).len(), 3);
+    assert_eq!(line(&inst, &vm), 5);
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
     assert_eq!(line(&inst, &vm), 6);
     assert_eq!(local(&inst, &vm, 0, "r"), Some(Value::Int(6)));
     inst.resume(&mut vm, &mut ctx, Resume::Continue).unwrap();
@@ -675,4 +687,159 @@ fn watches_read_the_scripts_constants_and_enums() {
     assert!(w("State.Run").unwrap_err().contains("no variant"));
     inst.resume(&mut vm, &mut ctx, Resume::Continue).unwrap();
     assert_eq!(ctx.log, vec!["2"]);
+}
+
+#[test]
+fn step_out_of_the_top_level_call_continues_instead_of_stopping_elsewhere() {
+    let s = build(
+        "fn on_start() {\n    game.log(\"start\")\n}\nfn on_update(dt: float) {\n    game.log(\"update\")\n}\n",
+    );
+    let mut ctx = Ctx::default();
+    let mut vm = Vm::new();
+    let mut inst = instance(&s, &mut vm, &mut ctx);
+    vm.set_debugger(Some(debugger("main.spk", &[5])));
+    let args = [Value::Float(0.1)];
+    assert_eq!(
+        inst.call_hook_debuggable(&mut vm, s.update, &args, &mut ctx)
+            .unwrap(),
+        CallOutcome::Paused
+    );
+    vm.debugger_mut().unwrap().clear_breakpoints();
+    // Out of `on_update`: no script caller, so the step is over...
+    inst.resume(&mut vm, &mut ctx, Resume::StepOut).unwrap();
+    assert!(!vm.debugger().unwrap().is_stepping());
+    // ...and the next hook runs through instead of pausing.
+    assert_eq!(
+        inst.call_hook_debuggable(&mut vm, s.start, &[], &mut ctx)
+            .unwrap(),
+        CallOutcome::Done(Value::Unit)
+    );
+    // A step over past the end still stops at the next line that runs.
+    vm.debugger_mut()
+        .unwrap()
+        .set_breakpoints("main.spk", [5])
+        .unwrap();
+    assert_eq!(
+        inst.call_hook_debuggable(&mut vm, s.update, &args, &mut ctx)
+            .unwrap(),
+        CallOutcome::Paused
+    );
+    vm.debugger_mut().unwrap().clear_breakpoints();
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
+    assert_eq!(
+        inst.call_hook_debuggable(&mut vm, s.start, &[], &mut ctx)
+            .unwrap(),
+        CallOutcome::Paused
+    );
+    assert_eq!(line(&inst, &vm), 2);
+}
+
+#[test]
+fn skipping_a_breakpoint_keeps_the_step_that_was_pending() {
+    let s = build(SCRIPT);
+    let mut ctx = Ctx::default();
+    let mut vm = Vm::new();
+    let mut inst = instance(&s, &mut vm, &mut ctx);
+    let args = [Value::Float(0.5)];
+    // A breakpoint inside `add` hit while stepping over the call to it:
+    // skipping it finishes the step over on the next line of `on_update`.
+    vm.set_debugger(Some(debugger("main.spk", &[8, 3])));
+    assert_eq!(
+        inst.call_hook_debuggable(&mut vm, s.update, &args, &mut ctx)
+            .unwrap(),
+        CallOutcome::Paused
+    );
+    assert_eq!(line(&inst, &vm), 8);
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
+    assert_eq!(vm.pause_reason(), Some(&PauseReason::Breakpoint));
+    assert_eq!(line(&inst, &vm), 3);
+    inst.resume(&mut vm, &mut ctx, Resume::Skip).unwrap();
+    assert_eq!(vm.pause_reason(), Some(&PauseReason::Step));
+    assert_eq!(line(&inst, &vm), 9);
+    assert_eq!(local(&inst, &vm, 0, "y"), Some(Value::Int(3)));
+    // A step landing on a line with a breakpoint stops there either way.
+    vm.debugger_mut()
+        .unwrap()
+        .set_breakpoints("main.spk", [10])
+        .unwrap();
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
+    assert_eq!(vm.pause_reason(), Some(&PauseReason::Breakpoint));
+    inst.resume(&mut vm, &mut ctx, Resume::Skip).unwrap();
+    assert_eq!(vm.pause_reason(), Some(&PauseReason::Step));
+    assert_eq!(line(&inst, &vm), 10);
+    assert!(ctx.log.is_empty());
+    // Without a pending step, skipping is Continue.
+    vm.debugger_mut()
+        .unwrap()
+        .set_breakpoints("main.spk", [8])
+        .unwrap();
+    inst.resume(&mut vm, &mut ctx, Resume::Continue).unwrap();
+    assert_eq!(
+        inst.call_hook_debuggable(&mut vm, s.update, &args, &mut ctx)
+            .unwrap(),
+        CallOutcome::Paused
+    );
+    assert_eq!(
+        inst.resume(&mut vm, &mut ctx, Resume::Skip).unwrap(),
+        CallOutcome::Done(Value::Unit)
+    );
+    assert_eq!(ctx.log, vec!["total 3", "total 6"]);
+    assert!(!vm.debugger().unwrap().is_stepping());
+}
+
+#[test]
+fn steps_go_through_array_methods_into_their_callbacks() {
+    // `map` is Spark code compiled into the script, but not the user's:
+    // Step Into on the call stops in the lambda, Step Out of the lambda
+    // returns to the calling line, and nothing stops inside `map`.
+    let src = "\
+fn on_update(dt: float) {
+    let xs = [1, 2]
+    let ys = xs.map(fn(x) {
+        let doubled = x * 2
+        return doubled
+    })
+    game.log(f\"{ys}\")
+}
+";
+    let s = build(src);
+    let mut ctx = Ctx::default();
+    let mut vm = Vm::new();
+    let mut inst = instance(&s, &mut vm, &mut ctx);
+    vm.set_debugger(Some(debugger("main.spk", &[3])));
+    let out = inst
+        .call_hook_debuggable(&mut vm, s.update, &[Value::Float(0.1)], &mut ctx)
+        .unwrap();
+    assert_eq!(out, CallOutcome::Paused);
+    assert_eq!(line(&inst, &vm), 3);
+    inst.resume(&mut vm, &mut ctx, Resume::StepInto).unwrap();
+    let stack = inst.paused_stack(&vm);
+    assert_eq!(stack[0].line, 4, "{stack:?}");
+    assert_eq!(stack[0].path, "main.spk");
+    assert!(
+        stack.iter().any(|f| f.function.starts_with("array.map")),
+        "{stack:?}"
+    );
+    assert_eq!(local(&inst, &vm, 0, "x"), Some(Value::Int(1)));
+    // Stepping on goes through the lambda's lines only.
+    inst.resume(&mut vm, &mut ctx, Resume::StepInto).unwrap();
+    assert_eq!(line(&inst, &vm), 5);
+    inst.resume(&mut vm, &mut ctx, Resume::StepInto).unwrap();
+    assert_eq!(
+        line(&inst, &vm),
+        4,
+        "the second element {:?}",
+        inst.paused_stack(&vm)
+    );
+    assert_eq!(local(&inst, &vm, 0, "x"), Some(Value::Int(2)));
+    inst.resume(&mut vm, &mut ctx, Resume::StepOut).unwrap();
+    assert_eq!(line(&inst, &vm), 3, "the call site of `map`");
+    assert_eq!(inst.paused_stack(&vm).len(), 1);
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
+    assert_eq!(line(&inst, &vm), 7);
+    assert_eq!(
+        inst.resume(&mut vm, &mut ctx, Resume::Continue).unwrap(),
+        CallOutcome::Done(Value::Unit)
+    );
+    assert_eq!(ctx.log, vec!["[2, 4]"]);
 }

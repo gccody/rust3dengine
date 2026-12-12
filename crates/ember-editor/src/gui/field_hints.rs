@@ -54,6 +54,41 @@ fn obstacle_cylinder() -> Value {
     json!({"Cylinder": {"radius": 0.5, "height": 2.0}})
 }
 
+/// Fields of the object at `path` the inspector shows first, in this
+/// order: what people change most. The others follow alphabetically (the
+/// JSON form's order), except the [`advanced_fields`].
+pub fn primary_fields(path: &str) -> &'static [&'static str] {
+    match path.rsplit('.').next().unwrap_or(path) {
+        "ui_text" => &[
+            "text", "size", "color", "font", "align", "valign", "wrap", "overflow",
+        ],
+        "ui_text_field" => &["text", "placeholder", "max_length"],
+        "sequence_player" => &["sequence", "play_on_start", "looping", "speed"],
+        _ => &[],
+    }
+}
+
+/// Fields of the object at `path` the inspector folds under a collapsed
+/// "Advanced" heading at the end: rarely changed fine-tuning that pushed
+/// the common fields out of view on small screens.
+pub fn advanced_fields(path: &str) -> &'static [&'static str] {
+    match path.rsplit('.').next().unwrap_or(path) {
+        "ui_text" => &[
+            "fallback_fonts",
+            "direction",
+            "min_size",
+            "line_spacing",
+            "rich_text",
+            "outline_width",
+            "outline_color",
+            "shadow_offset",
+            "shadow_color",
+            "raycast_target",
+        ],
+        _ => &[],
+    }
+}
+
 /// The hint for field `key` of the object at `path` (`"ui_slider"`, `"env.fog"`, ...):
 /// only the last path segment names the owner, so a struct nested anywhere (a material
 /// inside a mesh renderer, fog inside the environment) is recognised.
@@ -79,6 +114,8 @@ pub fn hint(path: &str, key: &str) -> Option<FieldHint> {
         ("ui_text", "direction") => Enum(&["Auto", "LeftToRight", "RightToLeft"]),
         ("ui_dropdown", "options") => Lines,
         ("ui_dropdown", "option_icons") => Lines,
+        // The script variables a networked entity sends, one per line.
+        ("network_sync", "fields") => Lines,
         ("ui_dropdown", "list_image") => Asset(IMAGES),
         ("ui_dropdown", "item_image") => Asset(IMAGES),
         ("ui_dropdown", "item_align") => Enum(ALIGN_H),
@@ -109,6 +146,7 @@ pub fn hint(path: &str, key: &str) -> Option<FieldHint> {
         ("ui_navigation", "up" | "down" | "left" | "right") => Entity,
         ("nav_mesh_surface", "geometry") => Enum(&["Colliders", "Meshes", "Both"]),
         ("nav_mesh_surface", "baked_path") => Asset(&[".navmesh"]),
+        ("sequence_player", "sequence") => Asset(&[".sequence"]),
         ("nav_obstacle", "shape") => {
             Tagged(&[("Box", obstacle_box), ("Cylinder", obstacle_cylinder)])
         }
@@ -331,6 +369,7 @@ mod tests {
             Some(FieldHint::Asset(IMAGES))
         );
         assert_eq!(hint("ui_text", "fallback_fonts"), Some(FieldHint::Lines));
+        assert_eq!(hint("network_sync", "fields"), Some(FieldHint::Lines));
         let v = json!(["Low", "High"]);
         assert_eq!(lines_text(&v).as_deref(), Some("Low\nHigh"));
         assert_eq!(lines_text(&json!([1, 2])), None, "not strings");
@@ -371,5 +410,33 @@ mod tests {
         assert_eq!(entity_of(&json!(0)), None);
         assert_eq!(entity_of(&json!(-3)), None);
         assert_eq!(entity_of(&json!("x")), None);
+    }
+
+    #[test]
+    fn ui_text_orders_common_fields_first_and_folds_the_rest() {
+        let fields: Vec<String> = serde_json::to_value(UiText::default())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let primary = primary_fields("ui_text");
+        let advanced = advanced_fields("ui_text");
+        for f in primary.iter().chain(advanced) {
+            assert!(fields.iter().any(|k| k == f), "{f} is a UiText field");
+            assert!(!(primary.contains(f) && advanced.contains(f)), "{f} twice");
+        }
+        assert_eq!(primary[0], "text");
+        let field: Vec<String> = serde_json::to_value(UiTextField::default())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        for f in primary_fields("ui_text_field") {
+            assert!(field.iter().any(|k| k == f), "{f} is a UiTextField field");
+        }
     }
 }

@@ -306,17 +306,17 @@ fn blockout_pieces_regenerate_as_undoable_steps() {
     // The flight is walkable from the ground: a ray down the middle of the
     // first tread hits it at the first step's height.
     let first = core
-        .raycast_surface(Vec3::new(5.0, 3.0, -1.05), Vec3::NEG_Y, &[], false)
+        .raycast_surface(Vec3::new(5.0, 3.0, 0.15), Vec3::NEG_Y, &[], false)
         .unwrap();
     assert!((first.point.y - 0.15).abs() < 1e-4, "{}", first.point);
     // Edit: more, taller steps.
     core.set_blockout(
         stairs,
         BlockoutShape::Stairs {
-            steps: 10,
-            rise: 0.2,
-            run: 0.3,
+            height: 2.0,
+            length: 3.0,
             width: 3.0,
+            steps: 10,
         },
     )
     .unwrap();
@@ -334,10 +334,10 @@ fn blockout_pieces_regenerate_as_undoable_steps() {
     // Invalid shapes and non-pieces are refused without a step.
     let depth = core.history.undo_len();
     let bad = BlockoutShape::Stairs {
-        steps: 0,
-        rise: 0.2,
-        run: 0.3,
+        height: 0.0,
+        length: 0.0,
         width: 3.0,
+        steps: 0,
     };
     assert!(core.set_blockout(stairs, bad).is_err());
     let cube = core.world.find_by_name("Cube").unwrap();
@@ -559,10 +559,10 @@ fn array_duplicate_bounds_the_entities_it_creates() {
     let stairs = core
         .create_blockout(
             BlockoutShape::Stairs {
-                steps: 200,
-                rise: 0.1,
-                run: 0.2,
+                height: 20.0,
+                length: 40.0,
                 width: 1.0,
+                steps: 200,
             },
             None,
             Transform::IDENTITY,
@@ -597,13 +597,8 @@ fn every_edit_of_blockout_parameters_rebuilds_the_parts() {
     assert_eq!(blockout::parts(&core.world, piece).len(), 8);
     // Changing (or resetting/pasting) the parameters rebuilds them.
     core.edit("Edit", |w, _| {
-        w.insert(
-            piece,
-            Blockout {
-                shape: BlockoutShape::DEFAULT_RAMP,
-            },
-        )
-        .map_err(|e| invalid(e.to_string()))
+        w.insert(piece, Blockout::new(BlockoutShape::DEFAULT_RAMP))
+            .map_err(|e| invalid(e.to_string()))
     })
     .unwrap();
     assert_eq!(blockout::parts(&core.world, piece).len(), 1);
@@ -611,14 +606,12 @@ fn every_edit_of_blockout_parameters_rebuilds_the_parts() {
     let bad = core.edit("Edit", |w, _| {
         w.insert(
             piece,
-            Blockout {
-                shape: BlockoutShape::Stairs {
-                    steps: 0,
-                    rise: 0.1,
-                    run: 0.1,
-                    width: 1.0,
-                },
-            },
+            Blockout::new(BlockoutShape::Stairs {
+                height: 0.0,
+                length: 0.0,
+                width: 1.0,
+                steps: 0,
+            }),
         )
         .map_err(|e| invalid(e.to_string()))
     });
@@ -653,15 +646,15 @@ fn prefab_pieces_keep_parameters_that_match_their_parts() {
     core.create_prefab(stairs, "prefabs/stairs.prefab.ron")
         .unwrap();
     let more = BlockoutShape::Stairs {
-        steps: 9,
-        rise: 0.15,
-        run: 0.3,
+        height: 1.35,
+        length: 2.7,
         width: 2.0,
+        steps: 9,
     };
     // A plain edit fails and is rolled back.
     let err = core
         .edit("Edit", |w, _| {
-            w.insert(stairs, Blockout { shape: more })
+            w.insert(stairs, Blockout::new(more))
                 .map_err(|e| invalid(e.to_string()))
         })
         .unwrap_err()
@@ -674,14 +667,14 @@ fn prefab_pieces_keep_parameters_that_match_their_parts() {
     // A long edit (the inspector) puts the parameters back, live and at
     // the end, with a warning.
     core.begin_edit("Inspector edit");
-    core.world.insert(stairs, Blockout { shape: more }).unwrap();
+    core.world.insert(stairs, Blockout::new(more)).unwrap();
     let errors = core.regenerate_blockouts(&[stairs]);
     assert_eq!(errors.len(), 1);
     assert_eq!(
         core.world.get::<Blockout>(stairs).unwrap().shape,
         BlockoutShape::DEFAULT_STAIRS
     );
-    core.world.insert(stairs, Blockout { shape: more }).unwrap();
+    core.world.insert(stairs, Blockout::new(more)).unwrap();
     core.end_edit();
     assert_eq!(
         core.world.get::<Blockout>(stairs).unwrap().shape,

@@ -35,8 +35,10 @@ pub enum UiPreset {
     WorldCanvas,
     /// A rounded, translucent background.
     Panel,
-    /// A text label.
+    /// A text label (outlined, so it reads over any background).
     Text,
+    /// A big outlined score / timer text anchored to the top-left corner of the screen.
+    HudText,
     /// An image.
     Image,
     /// A button with a label.
@@ -61,11 +63,12 @@ pub enum UiPreset {
 
 impl UiPreset {
     /// Every preset, in menu order.
-    pub const ALL: [UiPreset; 14] = [
+    pub const ALL: [UiPreset; 15] = [
         UiPreset::Canvas,
         UiPreset::WorldCanvas,
         UiPreset::Panel,
         UiPreset::Text,
+        UiPreset::HudText,
         UiPreset::Image,
         UiPreset::Button,
         UiPreset::Toggle,
@@ -85,6 +88,7 @@ impl UiPreset {
             UiPreset::WorldCanvas => "world_canvas",
             UiPreset::Panel => "panel",
             UiPreset::Text => "text",
+            UiPreset::HudText => "hud_text",
             UiPreset::Image => "image",
             UiPreset::Button => "button",
             UiPreset::Toggle => "toggle",
@@ -105,6 +109,7 @@ impl UiPreset {
             UiPreset::WorldCanvas => "World Space Canvas",
             UiPreset::Panel => "Panel",
             UiPreset::Text => "Text",
+            UiPreset::HudText => "HUD Text",
             UiPreset::Image => "Image",
             UiPreset::Button => "Button",
             UiPreset::Toggle => "Toggle",
@@ -148,6 +153,18 @@ fn solid(color: Vec4, radius: f32) -> UiImage {
         color,
         corner_radius: radius,
         ..UiImage::default()
+    }
+}
+
+/// `text` with a dark outline `width` units thick and a soft drop shadow: readable over
+/// any background (a white text over a bright sky disappears without them).
+fn readable(text: UiText, width: f32) -> UiText {
+    UiText {
+        outline_width: width,
+        outline_color: Vec4::new(0.0, 0.0, 0.0, 0.9),
+        shadow_offset: Vec2::new(width * 0.75, width * 0.75),
+        shadow_color: Vec4::new(0.0, 0.0, 0.0, 0.45),
+        ..text
     }
 }
 
@@ -209,9 +226,29 @@ fn build(w: &mut World, preset: UiPreset, parent: EntityId) -> EditorResult<Enti
         }
         UiPreset::Text => {
             // Empty: most texts are filled by the game (scores, messages); the editor
-            // previews an empty text as a faint `‹Text›` until one is typed.
+            // previews an empty text as a faint `‹Text›` until one is typed. Outlined, so
+            // white text stays readable over a bright sky or floor.
             let e = spawn(w, "Text", parent, fixed(Vec2::new(300.0, 60.0)))?;
-            put(w, e, label_text("", 32.0, UiHAlign::Center))?;
+            put(w, e, readable(label_text("", 36.0, UiHAlign::Center), 2.5))?;
+            e
+        }
+        UiPreset::HudText => {
+            // A score or timer: big, outlined, left-aligned in the top-left corner, with
+            // a margin, growing to the right as the number gets longer.
+            let rect = UiRect {
+                anchor_min: Vec2::ZERO,
+                anchor_max: Vec2::ZERO,
+                pivot: Vec2::ZERO,
+                position: Vec2::new(32.0, 24.0),
+                size: Vec2::new(560.0, 72.0),
+                ..UiRect::default()
+            };
+            let e = spawn(w, "HUD Text", parent, rect)?;
+            put(
+                w,
+                e,
+                readable(label_text("Score: 0", 56.0, UiHAlign::Left), 4.0),
+            )?;
             e
         }
         UiPreset::Image => {
@@ -450,6 +487,264 @@ fn build(w: &mut World, preset: UiPreset, parent: EntityId) -> EditorResult<Enti
     Ok(root)
 }
 
+/// The parts of a title screen menu (see [`build_title_menu`]), by the Title screen
+/// template's field names.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TitleMenu {
+    /// `(script field, entity)` for every part the template talks to.
+    pub fields: [(&'static str, EntityId); 8],
+}
+
+/// Builds a title screen's menu under the screen canvas `canvas` (laid out for its
+/// 1920×1080 reference): a full-screen dimmed background holding the game's `title`, a
+/// column of Play / Options / Quit buttons and a hidden Options panel with a Volume slider
+/// and Back. The Title screen template shows, hides and answers them.
+pub(super) fn build_title_menu(
+    w: &mut World,
+    canvas: EntityId,
+    title: &str,
+) -> EditorResult<TitleMenu> {
+    let menu = spawn(w, "Menu", canvas, UiRect::stretch())?;
+    // Dims the level behind it and catches the clicks meant for the menu.
+    put(w, menu, solid(Vec4::new(0.03, 0.04, 0.07, 0.82), 0.0))?;
+    let heading = spawn(
+        w,
+        "Title",
+        menu,
+        UiRect::centered(Vec2::new(0.0, -230.0), Vec2::new(1600.0, 200.0)),
+    )?;
+    put(
+        w,
+        heading,
+        readable(label_text(title, 120.0, UiHAlign::Center), 5.0),
+    )?;
+    let column = spawn(
+        w,
+        "Buttons",
+        menu,
+        UiRect::centered(Vec2::new(0.0, 130.0), Vec2::new(400.0, 300.0)),
+    )?;
+    let button = |w: &mut World,
+                  parent: EntityId,
+                  name: &str,
+                  text: &str,
+                  y: f32,
+                  color: Vec4|
+     -> EditorResult<EntityId> {
+        let b = build(w, UiPreset::Button, parent)?;
+        w.insert(b, ember_runtime::core::Name(name.into()))
+            .map_err(err)?;
+        put(
+            w,
+            b,
+            UiRect::centered(Vec2::new(0.0, y), Vec2::new(400.0, 84.0)),
+        )?;
+        put(w, b, solid(color, 10.0))?;
+        for label in w.children_ordered(b) {
+            put(w, label, label_text(text, 38.0, UiHAlign::Center))?;
+        }
+        Ok(b)
+    };
+    let play = button(w, column, "Play Button", "Play", -106.0, ACCENT)?;
+    let options = button(w, column, "Options Button", "Options", 0.0, CONTROL)?;
+    let quit = button(w, column, "Quit Button", "Quit", 106.0, CONTROL)?;
+    // The Options panel replaces the buttons while it is open.
+    let panel = spawn(
+        w,
+        "Options",
+        menu,
+        UiRect {
+            visible: false,
+            ..UiRect::centered(Vec2::new(0.0, 110.0), Vec2::new(760.0, 420.0))
+        },
+    )?;
+    put(w, panel, solid(Vec4::new(0.08, 0.09, 0.12, 0.95), 14.0))?;
+    let panel_title = spawn(
+        w,
+        "Options Title",
+        panel,
+        UiRect::centered(Vec2::new(0.0, -140.0), Vec2::new(600.0, 80.0)),
+    )?;
+    put(
+        w,
+        panel_title,
+        label_text("Options", 56.0, UiHAlign::Center),
+    )?;
+    let volume_label = spawn(
+        w,
+        "Volume Label",
+        panel,
+        UiRect::centered(Vec2::new(-240.0, -20.0), Vec2::new(200.0, 60.0)),
+    )?;
+    put(w, volume_label, label_text("Volume", 34.0, UiHAlign::Left))?;
+    let slider = build(w, UiPreset::Slider, panel)?;
+    w.insert(slider, ember_runtime::core::Name("Volume Slider".into()))
+        .map_err(err)?;
+    put(
+        w,
+        slider,
+        UiRect::centered(Vec2::new(90.0, -20.0), Vec2::new(440.0, 40.0)),
+    )?;
+    let fill_handle = w
+        .get::<UiSlider>(slider)
+        .map(|s| (s.fill, s.handle))
+        .ok_or_else(|| invalid("the slider preset has no slider"))?;
+    put(
+        w,
+        slider,
+        UiSlider {
+            value: 1.0,
+            step: 0.05,
+            fill: fill_handle.0,
+            handle: fill_handle.1,
+            ..UiSlider::default()
+        },
+    )?;
+    let back = button(w, panel, "Back Button", "Back", 130.0, CONTROL)?;
+    Ok(TitleMenu {
+        fields: [
+            ("menu", menu),
+            ("buttons", column),
+            ("play_button", play),
+            ("options_button", options),
+            ("quit_button", quit),
+            ("options_panel", panel),
+            ("volume_slider", slider),
+            ("back_button", back),
+        ],
+    })
+}
+
+/// Builds the Multiplayer piece's menu under the screen canvas `canvas`: a centred
+/// panel with a title, Host, an address field and Join; a status line at the top of
+/// the screen and a Leave button in the top-right corner (hidden until the game is
+/// online). Returns `(Multiplayer template field, entity)` for every part.
+pub(super) fn build_multiplayer_menu(
+    w: &mut World,
+    canvas: EntityId,
+) -> EditorResult<[(&'static str, EntityId); 6]> {
+    let menu = spawn(
+        w,
+        "Menu",
+        canvas,
+        UiRect::centered(Vec2::ZERO, Vec2::new(760.0, 520.0)),
+    )?;
+    put(w, menu, solid(Vec4::new(0.05, 0.06, 0.09, 0.92), 16.0))?;
+    let title = spawn(
+        w,
+        "Title",
+        menu,
+        UiRect::centered(Vec2::new(0.0, -190.0), Vec2::new(680.0, 90.0)),
+    )?;
+    put(
+        w,
+        title,
+        readable(label_text("Multiplayer", 64.0, UiHAlign::Center), 3.0),
+    )?;
+    let button = |w: &mut World,
+                  parent: EntityId,
+                  name: &str,
+                  text: &str,
+                  rect: UiRect,
+                  color: Vec4|
+     -> EditorResult<EntityId> {
+        let b = build(w, UiPreset::Button, parent)?;
+        w.insert(b, ember_runtime::core::Name(name.into()))
+            .map_err(err)?;
+        put(w, b, rect)?;
+        put(w, b, solid(color, 10.0))?;
+        for label in w.children_ordered(b) {
+            put(w, label, label_text(text, 36.0, UiHAlign::Center))?;
+        }
+        Ok(b)
+    };
+    let host = button(
+        w,
+        menu,
+        "Host Button",
+        "Host",
+        UiRect::centered(Vec2::new(0.0, -70.0), Vec2::new(560.0, 84.0)),
+        ACCENT,
+    )?;
+    let field = build(w, UiPreset::TextField, menu)?;
+    w.insert(field, ember_runtime::core::Name("Address Field".into()))
+        .map_err(err)?;
+    put(
+        w,
+        field,
+        UiRect::centered(Vec2::new(-90.0, 60.0), Vec2::new(380.0, 72.0)),
+    )?;
+    if let Some(mut f) = w.get_mut::<UiTextField>(field) {
+        f.placeholder = "127.0.0.1:7777".into();
+        f.max_length = 64;
+    }
+    let join = button(
+        w,
+        menu,
+        "Join Button",
+        "Join",
+        UiRect::centered(Vec2::new(200.0, 60.0), Vec2::new(160.0, 72.0)),
+        CONTROL,
+    )?;
+    let hint = spawn(
+        w,
+        "Hint",
+        menu,
+        UiRect::centered(Vec2::new(0.0, 170.0), Vec2::new(680.0, 60.0)),
+    )?;
+    put(
+        w,
+        hint,
+        label_text(
+            "Join: the host's address (host:port)",
+            26.0,
+            UiHAlign::Center,
+        ),
+    )?;
+    let status = spawn(
+        w,
+        "Status Text",
+        canvas,
+        UiRect {
+            anchor_min: Vec2::new(0.5, 0.0),
+            anchor_max: Vec2::new(0.5, 0.0),
+            pivot: Vec2::new(0.5, 0.0),
+            position: Vec2::new(0.0, 20.0),
+            size: Vec2::new(1200.0, 50.0),
+            ..UiRect::default()
+        },
+    )?;
+    put(
+        w,
+        status,
+        readable(label_text("", 30.0, UiHAlign::Center), 2.5),
+    )?;
+    let leave = button(
+        w,
+        canvas,
+        "Leave Button",
+        "Leave",
+        UiRect {
+            anchor_min: Vec2::new(1.0, 0.0),
+            anchor_max: Vec2::new(1.0, 0.0),
+            pivot: Vec2::new(1.0, 0.0),
+            position: Vec2::new(-24.0, 24.0),
+            size: Vec2::new(180.0, 64.0),
+            visible: false,
+            ..UiRect::default()
+        },
+        CONTROL,
+    )?;
+    Ok([
+        ("menu", menu),
+        ("host_button", host),
+        ("join_button", join),
+        ("leave_button", leave),
+        ("address_field", field),
+        ("status_label", status),
+    ])
+}
+
 fn unreachable_preset(preset: UiPreset) -> EditorResult<EntityId> {
     Err(invalid(format!(
         "{} is created without a parent",
@@ -627,16 +922,18 @@ impl EditorCore {
         dpi: f32,
         camera: &CameraDesc,
     ) -> Vec<UiCommand> {
-        self.ui_preview_with(screen, dpi, camera).1
+        self.ui_preview_with(screen, dpi, camera, true).1
     }
 
     /// [`EditorCore::ui_preview_commands_with`] plus the layout it drew, so the GUI can
-    /// reuse it for handles and picking instead of laying the UI out again.
+    /// reuse it for handles and picking instead of laying the UI out again; without
+    /// `placeholders` empty texts stay empty (the scene view's View menu option).
     pub fn ui_preview_with(
         &self,
         screen: Vec2,
         dpi: f32,
         camera: &CameraDesc,
+        placeholders: bool,
     ) -> (ComputedLayout, Vec<UiCommand>) {
         let mut res = self.ui_resources.borrow_mut();
         ember_runtime::ui::preview(
@@ -646,7 +943,7 @@ impl EditorCore {
             screen.max(Vec2::ONE),
             dpi,
             camera,
-            true,
+            placeholders,
         )
     }
 

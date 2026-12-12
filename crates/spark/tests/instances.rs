@@ -36,7 +36,8 @@ let CONST = 1
         ExportInfo {
             name: "speed".into(),
             ty: Type::Float,
-            default: Value::Float(5.0)
+            default: Value::Float(5.0),
+            asset: None,
         }
     );
     assert_eq!(m.exports()[1].default, Value::Int(2));
@@ -305,4 +306,152 @@ fn hot_reload_to_identical_module_preserves_everything() {
         new_inst.call(&mut h.vm, "describe", &[], &mut h.world),
         Ok(Value::str("v1 1"))
     );
+}
+
+#[test]
+fn enum_exports_are_stored_by_variant_name() {
+    let src = "enum Mode { Idle, Patrol, Chase }\nexport var mode = Mode.Patrol\nexport var other: Mode\nfn is_chasing() -> bool { return mode == Mode.Chase }";
+    let mut h = Harness::new(src);
+    let m = h.inst.module().clone();
+    let info = &m.exports()[0];
+    let Type::Enum(e) = &info.ty else {
+        panic!("enum export has type {}", info.ty)
+    };
+    let names: Vec<&str> = e.variants().iter().map(|v| v.name()).collect();
+    assert_eq!(names, ["Idle", "Patrol", "Chase"]);
+    assert_eq!(info.default.export_variant_name(), Some("Patrol"));
+    // Without an initializer the first variant is the default.
+    assert_eq!(m.exports()[1].default.export_variant_name(), Some("Idle"));
+    // Editors and scene files store the variant's name.
+    h.inst.set_export("mode", Value::str("Chase")).unwrap();
+    assert_eq!(h.call_ok("is_chasing", &[]), Value::Bool(true));
+    assert_eq!(
+        h.inst
+            .get_export("mode")
+            .and_then(Value::export_variant_name),
+        Some("Chase")
+    );
+    // A renamed or removed variant is a type mismatch, the default stays.
+    assert!(matches!(
+        h.inst.set_export("mode", Value::str("Sleep")),
+        Err(ExportError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        h.inst.set_export("mode", Value::Int(1)),
+        Err(ExportError::TypeMismatch { .. })
+    ));
+    // The value itself is accepted too (live edits from an inspector).
+    let idle = Value::str("Idle").coerce_export(&info.ty).unwrap();
+    h.inst.set_export("mode", idle).unwrap();
+    assert_eq!(h.call_ok("is_chasing", &[]), Value::Bool(false));
+}
+
+#[test]
+fn enums_with_payloads_cannot_be_exported() {
+    let d = compile_errs("enum Hit { Miss, Damage(int) }\nexport var last = Hit.Miss");
+    assert!(
+        d.iter().any(|d| d.message.contains("cannot be exported")
+            && d.notes.iter().any(|n| n.contains("carry no values"))),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn asset_typed_exports_name_their_kind_and_are_strings() {
+    let src = "export var enemy: prefab = \"prefabs/grunt.prefab.ron\"\nexport var hit: sound\nexport var plain = \"x\"\nfn path() -> str { let p: str = enemy\n return p + \"!\" }\nfn take(s: sound) -> str { return s }";
+    let mut h = Harness::new(src);
+    let m = h.inst.module().clone();
+    let kinds: Vec<(&str, Option<&str>, &Type)> = m
+        .exports()
+        .iter()
+        .map(|e| (e.name.as_str(), e.asset.as_deref(), &e.ty))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("enemy", Some("prefab"), &Type::Str),
+            ("hit", Some("sound"), &Type::Str),
+            ("plain", None, &Type::Str)
+        ]
+    );
+    assert_eq!(m.exports()[1].default, Value::str(""));
+    assert_eq!(
+        h.call_ok("path", &[]),
+        Value::str("prefabs/grunt.prefab.ron!")
+    );
+    assert_eq!(
+        h.call_ok("take", &[Value::str("a.wav")]),
+        Value::str("a.wav")
+    );
+    assert!(m.warnings().is_empty(), "{:?}", m.warnings());
+}
+
+#[test]
+fn value_typed_exports_name_their_kind_and_keep_their_type() {
+    let src = "export var tint: color = vec3(1, 0.5, 0)\nexport var plain = vec3(0, 0, 0)\nfn red(c: color) -> float { return c.x }\nfn g() -> float { let c: vec3 = tint\n return c.y }";
+    let mut h = Harness::new(src);
+    let m = h.inst.module().clone();
+    let kinds: Vec<(&str, Option<&str>, &Type)> = m
+        .exports()
+        .iter()
+        .map(|e| (e.name.as_str(), e.asset.as_deref(), &e.ty))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("tint", Some("color"), &Type::Vec3),
+            ("plain", None, &Type::Vec3)
+        ]
+    );
+    assert_eq!(h.call_ok("g", &[]), Value::Float(0.5));
+    assert!(m.warnings().is_empty(), "{:?}", m.warnings());
+    // A colour is a vec3: a number is not one.
+    let d = compile_errs("export var tint: color = 3.0");
+    assert!(!d.is_empty());
+    // A struct named like the value type is that struct.
+    let m = compile_ok("struct color { r: float }\nexport var c: color");
+    assert_eq!(m.exports()[0].name, "c.r");
+    assert_eq!(m.exports()[0].asset, None);
+    // Struct fields keep the asset or value type they were declared with,
+    // for editors of data built from the struct.
+    let m = compile_ok("struct Item { tint: color, drop: prefab, n: int }");
+    let fields: Vec<(&str, Option<&str>, &Type)> = m.structs()[0]
+        .fields()
+        .iter()
+        .map(|f| (f.name(), f.asset(), f.ty()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("tint", Some("color"), &Type::Vec3),
+            ("drop", Some("prefab"), &Type::Str),
+            ("n", None, &Type::Int)
+        ]
+    );
+}
+
+#[test]
+fn asset_typed_defaults_of_another_kind_are_warned() {
+    let m = compile_ok(
+        "export var enemy: prefab = \"art/grunt.png\"\nexport var ok: prefab = \"a/B.PREFAB.RON\"",
+    );
+    let msgs: Vec<String> = m
+        .warnings()
+        .iter()
+        .map(|w| format!("{} | {}", w.message, w.notes.join(" ")))
+        .collect();
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert!(
+        msgs[0].contains("`art/grunt.png` is not a prefab file"),
+        "{msgs:?}"
+    );
+    assert!(msgs[0].contains("`.prefab.ron`"), "{msgs:?}");
+}
+
+#[test]
+fn script_types_shadow_asset_type_names() {
+    // A struct named like an asset type is that struct, not a path.
+    let m = compile_ok("struct prefab { n: int }\nexport var p: prefab");
+    assert_eq!(m.exports()[0].name, "p.n");
+    assert_eq!(m.exports()[0].asset, None);
 }

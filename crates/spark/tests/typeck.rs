@@ -538,12 +538,9 @@ fn reserved_names() {
         2,
         13,
     );
-    assert_error(
-        "fn g() { }\nfn f() {\n    let m = g\n}",
-        "`g` is a function; call it with `g(...)`",
-        3,
-        13,
-    );
+    // A function named without a call is a function value (§5.10);
+    // using it as a number says what it is.
+    assert_error("fn g() { }\nfn f() {\n    let m = g + 1\n}", "fn()", 3, 13);
     assert_error(
         "fn f() {\n    let p = math.pi\n}",
         "`math` is a module; module members must be called, e.g. `math.pi()`",
@@ -679,7 +676,7 @@ fn errors_do_not_cascade_from_poisoned_values() {
 
 #[test]
 fn warnings_do_not_fail_compilation() {
-    let m = compile_ok("fn f() -> int {\n    return 1\n    let x = 2\n}\nfn g() {\n    1 + 2\n}");
+    let m = compile_ok("fn f() -> int {\n    return 1\n    let _x = 2\n}\nfn g() {\n    1 + 2\n}");
     let w = m.warnings();
     assert_eq!(w.len(), 2, "{w:#?}");
     assert!(w.iter().all(|d| d.severity == Severity::Warning));
@@ -688,6 +685,84 @@ fn warnings_do_not_fail_compilation() {
     assert_eq!(w[1].message, "unused expression result");
     let m = compile_ok("fn g(a: int) {\n    a == 1\n}");
     assert!(m.warnings()[0].notes[0].contains("did you mean"));
+}
+
+/// Calls whose result is optional to use (a coroutine handle, `wait`, a
+/// popped element, a script function's result) are valid statements, as
+/// in C# and GDScript; only value-only expressions are flagged.
+#[test]
+fn calls_used_as_statements_are_not_unused_results() {
+    let src = "fn die_slowly() {\n    wait(0.05)\n    wait_frames(1)\n    wait_until(true)\n}\nfn score() -> int {\n    return 1\n}\nfn f() {\n    start(die_slowly)\n    let c = start(die_slowly)\n    c.stop()\n    c.running()\n    score()\n    var a = [1, 2]\n    a.pop()\n    let m: {str: int} = {}\n    m.remove(\"x\")\n    a.len() > 0 and m.remove(\"y\")\n}";
+    let m = compile_ok(src);
+    assert!(m.warnings().is_empty(), "{:#?}", m.warnings());
+    // Value-only expressions are still mistakes.
+    let m = compile_ok("fn f(a: int) {\n    a + 1\n    a > 0 and a < 3\n}");
+    let w = m.warnings();
+    assert_eq!(w.len(), 2, "{w:#?}");
+    assert!(w.iter().all(|d| d.message == "unused expression result"));
+}
+
+#[test]
+fn unused_variables_are_warned_with_a_quick_fix() {
+    let src = "fn f(unused_param: int) {\n    let a = 1\n    var b = 2\n    b += 1\n    let _c = 3\n    for i in 0..3 {\n        print(a)\n    }\n}";
+    let m = compile_ok(src);
+    let w = m.warnings();
+    let names: Vec<&str> = w.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(names, ["unused variable `i`"], "{w:#?}");
+    assert_eq!(w[0].suggestion.as_deref(), Some("_i"));
+    assert_eq!((w[0].span.line, w[0].span.col), (6, 9));
+    // Pattern bindings too; not while the file has errors.
+    let m = compile_ok(
+        "enum E { A(int) }\nfn f(e: E) {\n    match e {\n        A(n) => print(1),\n    }\n}",
+    );
+    assert_eq!(m.warnings()[0].message, "unused variable `n`");
+    let d = compile_errs("fn f() {\n    let a = 1\n    nope()\n}");
+    assert!(d.iter().all(|d| !d.message.starts_with("unused")), "{d:#?}");
+}
+
+#[test]
+fn unused_variables_are_faded_and_removable_when_that_changes_nothing() {
+    let src = "fn g() -> int {\n    return 1\n}\nfn f(xs: [int]) {\n    let a = xs[0] * 2 + xs.len()\n    let b = g()\n    var c: int\n    for i in 0..3 {\n    }\n}";
+    let m = compile_ok(src);
+    let w = m.warnings();
+    let names: Vec<&str> = w.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "unused variable `a`",
+            "unused variable `b`",
+            "unused variable `c`",
+            "unused variable `i`"
+        ],
+        "{w:#?}"
+    );
+    assert!(w.iter().all(|d| d.unnecessary));
+    let removal = |n: &str| {
+        w.iter()
+            .find(|d| d.message.contains(&format!("`{n}`")))
+            .unwrap()
+            .removal
+            .map(|s| &src[s.start as usize..s.end as usize])
+    };
+    assert_eq!(removal("a"), Some("let a = xs[0] * 2 + xs.len()"));
+    assert_eq!(removal("b"), None, "calling `g` could matter");
+    assert_eq!(removal("c"), Some("var c: int"));
+    assert_eq!(removal("i"), None, "a loop variable is not a statement");
+}
+
+#[test]
+fn dropped_results_of_pure_calls_are_warned() {
+    let m = compile_ok(
+        "fn f(v: vec3, s: str) {\n    v.normalized()\n    s.to_upper()\n    let a = [1]\n    a.push(2)\n}",
+    );
+    let w: Vec<&str> = m.warnings().iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(
+        w,
+        [
+            "unused result of `normalized()`: the call changes nothing",
+            "unused result of `to_upper()`: the call changes nothing"
+        ]
+    );
 }
 
 #[test]

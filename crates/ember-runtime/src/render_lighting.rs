@@ -102,6 +102,23 @@ pub fn screen_space_reflections(
     }
 }
 
+/// The renderer's screen-space global illumination for a scene's.
+#[must_use]
+pub fn screen_space_gi(
+    s: &core_lighting::ScreenSpaceGiSettings,
+) -> ember_renderer::ScreenSpaceGiSettings {
+    let s = s.sanitized();
+    ember_renderer::ScreenSpaceGiSettings {
+        enabled: s.enabled,
+        quality: quality(s.quality),
+        intensity: s.intensity,
+        max_distance: s.max_distance,
+        thickness: s.thickness,
+        temporal: s.temporal,
+        denoise: s.denoise,
+    }
+}
+
 /// The renderer's area light for an area light component on an entity with world matrix
 /// `world` (`None` when the matrix is degenerate). The light lies in the entity's XY plane
 /// and faces its −Z; the entity's scale scales its size.
@@ -314,6 +331,7 @@ pub struct LightKey {
 pub struct SkyKey {
     hdri: Option<String>,
     gradient: Option<SkyGradient>,
+    physical: Option<ember_core::atmosphere::PhysicalSky>,
     scalars: [f32; 6],
     colors: [Vec3; 4],
     show_skybox: bool,
@@ -326,6 +344,7 @@ impl SkyKey {
         Self {
             hdri: env.hdri.clone(),
             gradient: env.sky_gradient,
+            physical: env.physical_sky,
             scalars: [
                 env.ibl_intensity,
                 env.sky_intensity,
@@ -555,6 +574,23 @@ impl LightingCache {
     #[must_use]
     pub fn relight_warm(&self, id: EntityId) -> bool {
         self.dynamic.get(&id).is_some_and(|v| v.warm)
+    }
+
+    /// Whether a shown dynamic volume is still working towards its light: capturing its
+    /// probes' surfaces, running a relight that is due, or blending the result in. A host
+    /// that draws only when something happens keeps drawing meanwhile (see
+    /// [`crate::render::SceneRenderer::settling`]), since relights advance one frame at a
+    /// time.
+    #[must_use]
+    pub fn relighting(&self, renderer: &Renderer) -> bool {
+        self.dynamic.values().any(|v| {
+            let Some(handle) = v.handle else {
+                return false;
+            };
+            v.shown.is_some()
+                && !v.failed
+                && (!v.warm || v.due || renderer.irradiance_volume_settling(handle))
+        })
     }
 
     /// Load errors since the last call (each failed file is reported once).
@@ -1172,6 +1208,16 @@ mod tests {
         };
         let r = screen_space_reflections(&ssr);
         assert!(r.enabled && r.max_roughness == 1.0);
+        let gi = core_lighting::ScreenSpaceGiSettings {
+            enabled: true,
+            intensity: 7.0,
+            quality: LightingQuality::Low,
+            temporal: false,
+            ..Default::default()
+        };
+        let r = screen_space_gi(&gi);
+        assert!(r.enabled && r.intensity == 1.0 && !r.temporal && r.denoise);
+        assert_eq!(r.quality, ember_renderer::LightingQuality::Low);
     }
 
     #[test]

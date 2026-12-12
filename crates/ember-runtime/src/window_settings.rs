@@ -69,6 +69,18 @@ impl FullscreenMode {
     }
 }
 
+impl From<ember_core::project::WindowMode> for FullscreenMode {
+    /// The mode a game starts in (`window.mode` in the project manifest).
+    fn from(mode: ember_core::project::WindowMode) -> Self {
+        use ember_core::project::WindowMode;
+        match mode {
+            WindowMode::Windowed => FullscreenMode::Windowed,
+            WindowMode::Borderless => FullscreenMode::Borderless,
+            WindowMode::Exclusive => FullscreenMode::Exclusive,
+        }
+    }
+}
+
 impl fmt::Display for FullscreenMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
@@ -341,6 +353,16 @@ impl WindowState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_modes_map_to_window_modes() {
+        use ember_core::project::WindowMode;
+        for m in WindowMode::ALL {
+            let f = FullscreenMode::from(m);
+            // Same names, so the manifest, scripts and RPC agree.
+            assert!(f.name().eq_ignore_ascii_case(m.name()), "{f} {m:?}");
+        }
+    }
 
     #[test]
     fn mode_names() {

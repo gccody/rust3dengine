@@ -41,7 +41,18 @@ struct DrawData {
     outline: vec4<f32>,
     // Parameters of the material's custom shader (packed by `CustomShaderInfo::pack`).
     custom: array<vec4<f32>, 4>,
+    // Layers (`MaterialLayers::packed`): x clearcoat, y clearcoat roughness, z sheen roughness.
+    coat: vec4<f32>,
+    // rgb: sheen color.
+    sheen: vec4<f32>,
+    // rgb: dielectric head-on reflectance (0.04 for IOR 1.5), w: specular strength.
+    specular: vec4<f32>,
+    // Lightmap (`NO_LIGHTMAP` in x: none): x first lightmap UV, y the mesh's base vertex, z
+    // first texel of its page, w page size.
+    lightmap: vec4<u32>,
 };
+
+const NO_LIGHTMAP: u32 = 0xffffffffu;
 
 @group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var<storage, read> draws: array<DrawData>;

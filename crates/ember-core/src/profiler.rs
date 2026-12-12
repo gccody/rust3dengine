@@ -40,6 +40,14 @@
 //! encode / submit, HUD, acquire and present). Start a capture with
 //! `EMBER_PROFILE=<trace.json>` when running the player, or with the
 //! editor's `profiler.start` / `profiler.stop` RPC methods.
+//!
+//! The editor's Profiler window watches a capture while it runs: a
+//! *rolling* capture ([`start_rolling`]) keeps only the latest frames, and
+//! [`poll`] hands out the frames that ended since the last look. Script
+//! scopes are named at run time (`scripts/player.spk::on_update`), so their
+//! names are interned ([`intern`]) into a bounded set of `'static` strings.
+//! [`set_deep`] asks the script runtime for per-function timing, recorded
+//! as spans nested under the hook that ran them ([`record_nested_span`]).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,7 +63,60 @@ pub const MAX_FRAMES: usize = 100_000;
 const MAX_SPANS: usize = 4_000_000;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static DEEP: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<Option<Recorder>> = Mutex::new(None);
+static NEXT_CAPTURE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Distinct names [`intern`] keeps at most; later new names share
+/// [`OVERFLOW_NAME`].
+pub const MAX_INTERNED: usize = 16_384;
+/// Longest name [`intern`] keeps (longer ones are cut at a character
+/// boundary).
+pub const MAX_NAME_LEN: usize = 256;
+/// The name of scopes whose own name did not fit in the interned set.
+pub const OVERFLOW_NAME: &str = "(other)";
+
+static NAMES: Mutex<Option<std::collections::HashSet<&'static str>>> = Mutex::new(None);
+
+/// A `'static` copy of a scope name made at run time (a script path and
+/// function). Each distinct name is allocated once and kept for the rest
+/// of the process (at most [`MAX_INTERNED`] of them, each at most
+/// [`MAX_NAME_LEN`] bytes, so the memory is bounded); callers that run per
+/// frame should cache the result.
+pub fn intern(name: &str) -> &'static str {
+    let mut cut = name.len().min(MAX_NAME_LEN);
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let name = &name[..cut];
+    let mut guard = NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let set = guard.get_or_insert_with(std::collections::HashSet::new);
+    if let Some(found) = set.get(name) {
+        return found;
+    }
+    if set.len() >= MAX_INTERNED {
+        return OVERFLOW_NAME;
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    set.insert(leaked);
+    leaked
+}
+
+/// Asks for per-function script timing ("deep profiling") while a capture
+/// runs. The script runtime then records every Spark function call as a
+/// span nested under its hook; scripts run slower while it is on (see
+/// `spark::Vm::set_call_profiling`).
+pub fn set_deep(on: bool) {
+    DEEP.store(on, Ordering::Relaxed);
+}
+
+/// Is per-function script timing asked for and a capture running?
+#[inline]
+pub fn is_deep() -> bool {
+    is_enabled() && DEEP.load(Ordering::Relaxed)
+}
 
 thread_local! {
     static DEPTH: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
@@ -75,11 +136,22 @@ pub struct Span {
     pub depth: u16,
     /// Small per-capture thread number (0: the first thread that recorded).
     pub thread: u32,
+    /// The entity the scope ran for (a script hook's entity, see
+    /// [`entity_scope`]); 0 when it is not about one entity.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub entity: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 /// One recorded frame.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Frame {
+    /// Number of the frame in its capture (0: the first frame recorded),
+    /// counting frames a rolling capture has since forgotten.
+    pub index: u64,
     /// Start, in microseconds since the capture began (the end of the
     /// previous frame).
     pub start_us: f64,
@@ -97,10 +169,16 @@ pub struct Frame {
 
 #[derive(Debug)]
 struct Recorder {
+    /// Identifies the capture for [`poll`].
+    id: u64,
     origin: Instant,
     frame_start: Instant,
     max_frames: usize,
-    frames: Vec<Frame>,
+    /// Keep recording when full, forgetting the oldest frame.
+    rolling: bool,
+    frames: std::collections::VecDeque<Frame>,
+    /// Frames ended so far (including forgotten ones).
+    ended: u64,
     current: Frame,
     spans: usize,
     dropped: u64,
@@ -131,7 +209,7 @@ impl Recorder {
         })
     }
 
-    fn push(&mut self, name: &'static str, start: Instant, dur: Duration, depth: u16) {
+    fn push(&mut self, name: &'static str, start: Instant, dur: Duration, depth: u16, entity: u64) {
         if self.spans >= MAX_SPANS {
             self.dropped += 1;
             return;
@@ -143,6 +221,7 @@ impl Recorder {
             dur_us: dur.as_secs_f64() * 1e6,
             depth,
             thread,
+            entity,
         };
         self.current.spans.push(span);
         self.spans += 1;
@@ -164,23 +243,87 @@ fn with_recorder<R>(f: impl FnOnce(&mut Recorder) -> R) -> Option<R> {
 }
 
 /// Starts a capture of at most `max_frames` frames (clamped to
-/// 1..=[`MAX_FRAMES`]), discarding one already running.
+/// 1..=[`MAX_FRAMES`]), discarding one already running. Recording stops
+/// when it is full.
 pub fn start(max_frames: usize) {
+    begin(max_frames, false);
+}
+
+/// Starts a capture that keeps the latest `keep` frames (clamped to
+/// 1..=[`MAX_FRAMES`]) and records until stopped, forgetting the oldest
+/// frame for each new one; discards a capture already running.
+pub fn start_rolling(keep: usize) {
+    begin(keep, true);
+}
+
+fn begin(max_frames: usize, rolling: bool) {
     let now = Instant::now();
     let mut guard = STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *guard = Some(Recorder {
+        id: NEXT_CAPTURE.fetch_add(1, Ordering::Relaxed),
         origin: now,
         frame_start: now,
         max_frames: max_frames.clamp(1, MAX_FRAMES),
-        frames: Vec::new(),
+        rolling,
+        frames: std::collections::VecDeque::new(),
+        ended: 0,
         current: Frame::default(),
         spans: 0,
         dropped: 0,
-        threads: Vec::new(),
+        // The thread that starts the capture is the main one (0), whichever
+        // finishes a scope first.
+        threads: vec![std::thread::current().id()],
     });
     ENABLED.store(true, Ordering::Relaxed);
+}
+
+/// Where a reader of the running capture is (see [`poll`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cursor {
+    capture: u64,
+    next: u64,
+}
+
+/// What [`poll`] found.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Polled {
+    /// A different capture than at the last poll is running (the reader's
+    /// earlier frames belong to another one).
+    pub restarted: bool,
+    /// The frames that ended since the last poll, oldest first (cloned:
+    /// the capture keeps them).
+    pub frames: Vec<Frame>,
+}
+
+/// The frames of the running capture that ended since `cursor` last
+/// looked (all frames it still keeps, for a capture the cursor has not
+/// seen), advancing the cursor. Nothing when no capture runs.
+pub fn poll(cursor: &mut Cursor) -> Polled {
+    if !is_enabled() {
+        return Polled::default();
+    }
+    with_recorder(|r| {
+        let restarted = cursor.capture != r.id;
+        if restarted {
+            *cursor = Cursor {
+                capture: r.id,
+                next: 0,
+            };
+        }
+        let first_kept = r.ended - r.frames.len() as u64;
+        let skip = cursor.next.saturating_sub(first_kept) as usize;
+        let frames: Vec<Frame> = r.frames.iter().skip(skip).cloned().collect();
+        cursor.next = r.ended;
+        Polled { restarted, frames }
+    })
+    .unwrap_or_default()
+}
+
+/// The running capture's thread count so far (0 when none runs).
+pub fn threads_recorded() -> u32 {
+    with_recorder(|r| r.threads.len() as u32).unwrap_or(0)
 }
 
 /// Stops the capture and returns it (`None` when none was running). The
@@ -191,7 +334,7 @@ pub fn stop() -> Option<Capture> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.take().map(|r| Capture {
-        frames: r.frames,
+        frames: r.frames.into(),
         dropped_spans: r.dropped,
         threads: r.threads.len().max(1) as u32,
     })
@@ -203,9 +346,9 @@ pub fn frames_recorded() -> usize {
 }
 
 /// Is the running capture full (it recorded the frames it was started
-/// for)? `false` when none runs.
+/// for)? `false` when none runs, and always for a rolling capture.
 pub fn is_full() -> bool {
-    with_recorder(|r| r.frames.len() >= r.max_frames).unwrap_or(false)
+    with_recorder(|r| !r.rolling && r.frames.len() >= r.max_frames).unwrap_or(false)
 }
 
 /// Ends the current frame. The frame loop calls it once per frame, after
@@ -217,14 +360,21 @@ pub fn end_frame() {
     let now = Instant::now();
     with_recorder(|r| {
         if r.frames.len() >= r.max_frames {
-            r.current = Frame::default();
-            return;
+            if !r.rolling {
+                r.current = Frame::default();
+                return;
+            }
+            if let Some(old) = r.frames.pop_front() {
+                r.spans = r.spans.saturating_sub(old.spans.len());
+            }
         }
         let mut frame = std::mem::take(&mut r.current);
+        frame.index = r.ended;
         frame.start_us = r.us(r.frame_start);
         frame.dur_us = now.saturating_duration_since(r.frame_start).as_secs_f64() * 1e6;
         r.frame_start = now;
-        r.frames.push(frame);
+        r.frames.push_back(frame);
+        r.ended += 1;
     });
 }
 
@@ -251,7 +401,19 @@ pub fn record_span(name: &'static str, start: Instant, duration: Duration) {
         return;
     }
     let depth = DEPTH.with(std::cell::Cell::get);
-    with_recorder(|r| r.push(name, start, duration, depth));
+    with_recorder(|r| r.push(name, start, duration, depth, 0));
+}
+
+/// Records a span measured elsewhere `below` levels deeper than the
+/// innermost scope open on this thread would nest it (0: like
+/// [`record_span`]). The script runtime records the functions a hook
+/// called this way, while the hook's own scope is still open.
+pub fn record_nested_span(name: &'static str, start: Instant, duration: Duration, below: u16) {
+    if !is_enabled() {
+        return;
+    }
+    let depth = DEPTH.with(std::cell::Cell::get).saturating_add(below);
+    with_recorder(|r| r.push(name, start, duration, depth, 0));
 }
 
 /// Times the enclosing block: the returned guard records a span named
@@ -259,6 +421,14 @@ pub fn record_span(name: &'static str, start: Instant, duration: Duration) {
 #[inline]
 #[must_use = "the scope ends when this guard is dropped"]
 pub fn scope(name: &'static str) -> Scope {
+    entity_scope(name, 0)
+}
+
+/// [`scope`] for work done for one entity (a script hook), so a profiler
+/// can break a scope's time down by entity (`entity` 0: none).
+#[inline]
+#[must_use = "the scope ends when this guard is dropped"]
+pub fn entity_scope(name: &'static str, entity: u64) -> Scope {
     if !is_enabled() {
         return Scope { open: None };
     }
@@ -268,23 +438,23 @@ pub fn scope(name: &'static str) -> Scope {
         v
     });
     Scope {
-        open: Some((name, Instant::now(), depth)),
+        open: Some((name, Instant::now(), depth, entity)),
     }
 }
 
 /// Guard returned by [`scope`].
 #[derive(Debug)]
 pub struct Scope {
-    open: Option<(&'static str, Instant, u16)>,
+    open: Option<(&'static str, Instant, u16, u64)>,
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        if let Some((name, start, depth)) = self.open.take() {
+        if let Some((name, start, depth, entity)) = self.open.take() {
             let dur = start.elapsed();
             DEPTH.with(|d| d.set(depth));
             if is_enabled() {
-                with_recorder(|r| r.push(name, start, dur, depth));
+                with_recorder(|r| r.push(name, start, dur, depth, entity));
             }
         }
     }
@@ -335,6 +505,21 @@ fn stats(name: String, mut values: Vec<f64>, calls: usize) -> ScopeStats {
 }
 
 impl Capture {
+    /// A capture of frames collected elsewhere (e.g. by [`poll`]), to
+    /// summarise or export them.
+    pub fn from_frames(frames: Vec<Frame>) -> Self {
+        let threads = frames
+            .iter()
+            .flat_map(|f| f.spans.iter().map(|s| s.thread + 1))
+            .max()
+            .unwrap_or(1);
+        Self {
+            frames,
+            dropped_spans: 0,
+            threads,
+        }
+    }
+
     /// The recorded frames, oldest first.
     pub fn frames(&self) -> &[Frame] {
         &self.frames
@@ -481,9 +666,9 @@ impl Capture {
             };
             events.push(json!({"ph": "M", "name": "thread_name", "pid": PID, "tid": t, "args": {"name": name}}));
         }
-        for (i, frame) in self.frames.iter().enumerate() {
+        for frame in &self.frames {
             events.push(json!({
-                "ph": "X", "name": format!("frame {i}"), "pid": PID, "tid": frame_tid,
+                "ph": "X", "name": format!("frame {}", frame.index), "pid": PID, "tid": frame_tid,
                 "ts": frame.start_us, "dur": frame.dur_us,
             }));
             for s in &frame.spans {
@@ -639,5 +824,107 @@ mod tests {
         let worker = spans.iter().find(|s| s.name == "worker").unwrap();
         let main = spans.iter().find(|s| s.name == "main").unwrap();
         assert_ne!(worker.thread, main.thread);
+    }
+
+    #[test]
+    fn rolling_captures_keep_the_latest_frames_and_polls_see_each_once() {
+        let _g = serial();
+        let mut cursor = Cursor::default();
+        assert_eq!(poll(&mut cursor), Polled::default(), "nothing runs");
+        start_rolling(3);
+        let mut seen = Vec::new();
+        for i in 0..5 {
+            {
+                let _s = scope("work");
+            }
+            end_frame();
+            if i % 2 == 1 {
+                let p = poll(&mut cursor);
+                assert_eq!(p.restarted, seen.is_empty());
+                seen.extend(p.frames.iter().map(|f| f.index));
+            }
+        }
+        assert!(!is_full(), "a rolling capture never fills");
+        assert_eq!(frames_recorded(), 3);
+        // Frames 0..=3 were polled; 4 is new.
+        let p = poll(&mut cursor);
+        assert!(!p.restarted);
+        seen.extend(p.frames.iter().map(|f| f.index));
+        assert_eq!(seen, [0, 1, 2, 3, 4]);
+        assert!(poll(&mut cursor).frames.is_empty());
+        // A reader that fell behind gets what is still kept.
+        let mut late = Cursor::default();
+        let p = poll(&mut late);
+        assert!(p.restarted);
+        assert_eq!(
+            p.frames.iter().map(|f| f.index).collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+        // A new capture restarts the readers.
+        start_rolling(3);
+        end_frame();
+        let p = poll(&mut cursor);
+        assert!(p.restarted);
+        assert_eq!(p.frames.len(), 1);
+        assert_eq!(p.frames[0].index, 0);
+        let capture = stop().unwrap();
+        let trace = Capture::from_frames(capture.frames().to_vec()).chrome_trace();
+        assert!(
+            trace["traceEvents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["name"] == "frame 0")
+        );
+    }
+
+    #[test]
+    fn nested_spans_and_the_deep_switch() {
+        let _g = serial();
+        set_deep(true);
+        assert!(!is_deep(), "deep needs a running capture");
+        start(4);
+        assert!(is_deep());
+        {
+            let _hook = scope("scripts/a.spk::on_update");
+            record_nested_span(
+                "scripts/a.spk::helper",
+                Instant::now(),
+                Duration::from_micros(5),
+                0,
+            );
+            record_nested_span(
+                "scripts/a.spk::leaf",
+                Instant::now(),
+                Duration::from_micros(1),
+                1,
+            );
+        }
+        end_frame();
+        set_deep(false);
+        assert!(!is_deep());
+        let capture = stop().unwrap();
+        let depth = |n: &str| {
+            capture.frames()[0]
+                .spans
+                .iter()
+                .find(|s| s.name == n)
+                .map(|s| s.depth)
+        };
+        assert_eq!(depth("scripts/a.spk::on_update"), Some(0));
+        assert_eq!(depth("scripts/a.spk::helper"), Some(1));
+        assert_eq!(depth("scripts/a.spk::leaf"), Some(2));
+        let from = Capture::from_frames(capture.frames().to_vec());
+        assert_eq!(from.summary(), capture.summary());
+    }
+
+    #[test]
+    fn interned_names_are_shared_bounded_and_cut() {
+        let a = intern("scripts/x.spk::on_update");
+        let b = intern(&String::from("scripts/x.spk::on_update"));
+        assert!(std::ptr::eq(a, b));
+        let long = "é".repeat(MAX_NAME_LEN);
+        let cut = intern(&long);
+        assert!(cut.len() <= MAX_NAME_LEN && long.starts_with(cut));
     }
 }

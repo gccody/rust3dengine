@@ -20,7 +20,7 @@ fn tint() -> vec3 {
 
 fn on_start() {
     math.seed(seed)
-    for i in 0..count {
+    for _i in 0..count {
         // Uniform direction on the sphere, folded mostly below the plane.
         let z = math.random_range(-1.0, 1.0)
         let a = math.random() * math.tau()

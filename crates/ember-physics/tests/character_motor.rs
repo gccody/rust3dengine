@@ -830,3 +830,102 @@ fn inactive_characters_do_not_move() {
     }
     assert_eq!(pos(&w, c), before);
 }
+
+/// The layout of a user test where the player looked wedged: a 2 m deck
+/// against a 4 m tower, a flight of 13 steps on the deck rising to the
+/// tower's top, and a flight from the ground arriving on the deck beside the
+/// upper flight's foot. Returns the world and the player standing on the
+/// lower flight's foot (radius 0.5 capsule, 2 m tall).
+fn deck_with_side_flight() -> (World, Physics, EntityId) {
+    let (mut w, p) = world_with_floor();
+    fixed_box(&mut w, Vec3::new(1.0, 2.0, -3.5), Vec3::new(2.0, 2.0, 2.0));
+    fixed_box(&mut w, Vec3::new(1.0, 1.0, 0.5), Vec3::new(2.0, 1.0, 2.0));
+    let count = 13;
+    let rise = 2.0 / count as f32;
+    let run = 4.0 / count as f32;
+    for i in 0..count {
+        let h = rise * (i + 1) as f32;
+        let z = run * (i as f32 + 0.5);
+        // The upper flight on the deck (x 1..3), rising towards -z from the
+        // deck's front edge (z 2.5) to the tower (z -1.5).
+        fixed_box(
+            &mut w,
+            Vec3::new(2.0, 2.0 + h / 2.0, 2.5 - z),
+            Vec3::new(1.0, h / 2.0, run / 2.0),
+        );
+        // The lower flight (x -1..1) from the ground up to the deck's edge.
+        fixed_box(
+            &mut w,
+            Vec3::new(0.0, h / 2.0, 6.5 - z),
+            Vec3::new(1.0, h / 2.0, run / 2.0),
+        );
+    }
+    let c = w.spawn_named("Player");
+    w.insert(c, Transform::from_translation(Vec3::new(0.0, 1.02, 8.0)))
+        .unwrap();
+    w.insert(
+        c,
+        RigidBody {
+            body_type: BodyType::KinematicPosition,
+            ..RigidBody::default()
+        },
+    )
+    .unwrap();
+    w.insert(
+        c,
+        Collider {
+            shape: ColliderShape::Capsule {
+                half_height: 0.5,
+                radius: 0.5,
+            },
+            ..Collider::default()
+        },
+    )
+    .unwrap();
+    w.insert(c, CharacterController::default()).unwrap();
+    (w, p, c)
+}
+
+#[test]
+fn the_corner_beside_a_flights_side_is_a_stand_not_a_wedge() {
+    // Up the lower flight, then forward-right: the character slides along
+    // the upper flight's side (1.85 m tall there, a wall) into the corner
+    // with the tower. It stands on the deck there, touching a wall, and the
+    // debug state says so.
+    let (mut w, mut p, c) = deck_with_side_flight();
+    step(&mut p, &mut w, 1);
+    walk(&mut p, &mut w, c, Vec3::new(0.0, 0.0, -4.0), 120);
+    walk(&mut p, &mut w, c, Vec3::new(4.0, 0.0, -4.0), 120);
+    let at = pos(&w, c);
+    assert!((at.y - 3.02).abs() < 0.05, "stands on the deck: {at}");
+    assert!((at.z + 0.98).abs() < 0.05, "against the tower: {at}");
+    let debug = p.character_debug(c).unwrap();
+    assert!(debug.grounded && !debug.sliding, "{debug:?}");
+    assert!(debug.on_wall, "{debug:?}");
+    let (ground, normal) = debug.ground.unwrap();
+    assert!(
+        (ground.y - 2.0).abs() < 0.05 && normal.y > 0.99,
+        "{debug:?}"
+    );
+    assert!(debug.wall_normal.unwrap().y.abs() < 0.1, "{debug:?}");
+    // It walks back out to the upper flight's foot...
+    let mut back = 0;
+    while pos(&w, c).z < 2.25 && back < 120 {
+        walk(&mut p, &mut w, c, Vec3::new(0.0, 0.0, 2.0), 1);
+        back += 1;
+    }
+    let foot = pos(&w, c);
+    assert!(
+        foot.z > 2.2 && foot.y > 2.9,
+        "walked out to the foot: {foot}"
+    );
+    // ...and enters the upper flight by side-stepping there, where its
+    // first step is 15 cm high, then climbs it to the tower's top.
+    walk(&mut p, &mut w, c, Vec3::ZERO, 20);
+    walk(&mut p, &mut w, c, Vec3::new(3.0, 0.0, 0.0), 30);
+    let on = pos(&w, c);
+    assert!(on.x > 1.5 && on.y > 3.1, "on the first step: {on}");
+    let peak = walk(&mut p, &mut w, c, Vec3::new(0.0, 0.0, -3.0), 120);
+    assert!(peak > 5.0, "climbed to the tower top, peaked at {peak}");
+    assert!(pos(&w, c).y > 5.0, "on the tower: {}", pos(&w, c));
+}

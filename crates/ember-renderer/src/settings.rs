@@ -4,7 +4,9 @@
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-use crate::lighting::{ScreenSpaceReflectionSettings, VolumetricFogSettings};
+use crate::lighting::{
+    ScreenSpaceGiSettings, ScreenSpaceReflectionSettings, VolumetricFogSettings,
+};
 
 /// Tonemapping operator applied when converting the HDR scene to display range.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -53,6 +55,13 @@ pub struct BloomSettings {
     pub intensity: f32,
     /// Upsample tent filter radius in texels (larger = wider glow).
     pub radius: f32,
+    /// How much each coarser (wider) level of the blur chain adds relative to the finer
+    /// one, clamped to 0.25–2: below 1 a tight halo, above 1 a wide haze. The glow is
+    /// normalized so its total stays the same.
+    pub spread: f32,
+    /// Strength of the lens dirt texture ([`crate::Renderer::set_lens_dirt`]) multiplying
+    /// the glow: the glow becomes `glow × (1 + dirt × dirt_intensity)`.
+    pub dirt_intensity: f32,
 }
 
 impl Default for BloomSettings {
@@ -63,6 +72,8 @@ impl Default for BloomSettings {
             knee: 0.5,
             intensity: 0.25,
             radius: 1.0,
+            spread: 1.0,
+            dirt_intensity: 1.0,
         }
     }
 }
@@ -333,8 +344,12 @@ impl Default for ColorGradingSettings {
 /// Automatic exposure (eye adaptation) from a luminance histogram of the HDR image.
 ///
 /// The metered EV is `log2(average luminance / 0.18)` over the histogram between
-/// `low_percent` and `high_percent` (center weighted), clamped to `min_ev..=max_ev`. The
-/// image is multiplied by `2^-EV` on top of the manual exposure and compensation, and the EV
+/// `low_percent` and `high_percent` (center weighted). The image is multiplied by `2^-EV`
+/// on top of the fixed exposure `E` (the manual exposure and compensations, in stops), so
+/// the fixed exposure works as a compensation; the EV is clamped so that the exposure the
+/// camera ends up with, `E − EV`, stays between `−max_ev` and `−min_ev` stops: the image is
+/// never brightened by more than `2^-min_ev` nor darkened by more than `2^-max_ev`
+/// whatever the fixed exposure (a host maps these to absolute camera EV100 limits). The EV
 /// adapts towards its target at `speed_up` (getting brighter) or `speed_down` stops per
 /// second (exponential approach).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -342,9 +357,11 @@ impl Default for ColorGradingSettings {
 pub struct AutoExposureSettings {
     /// Enables eye adaptation.
     pub enabled: bool,
-    /// Lowest metered EV (limits how much dark scenes are brightened).
+    /// Lowest camera EV relative to the exposure reference (limits how much dark scenes
+    /// are brightened: at most `2^-min_ev`).
     pub min_ev: f32,
-    /// Highest metered EV (limits how much bright scenes are darkened).
+    /// Highest camera EV relative to the exposure reference (limits how much bright scenes
+    /// are darkened: at most `2^-max_ev`).
     pub max_ev: f32,
     /// Adaptation rate towards a brighter scene (1/s).
     pub speed_up: f32,
@@ -506,6 +523,8 @@ pub struct RenderSettings {
     pub volumetric_fog: VolumetricFogSettings,
     /// Screen-space reflections (off by default).
     pub ssr: ScreenSpaceReflectionSettings,
+    /// Screen-space global illumination (off by default).
+    pub ssgi: ScreenSpaceGiSettings,
     /// Reflection probes shaded per frame (clamped to
     /// `1..=`[`crate::effects::MAX_FRAME_PROBES`], default
     /// [`crate::effects::DEFAULT_FRAME_PROBES`]): the most relevant visible probes are kept
@@ -538,6 +557,7 @@ impl Default for RenderSettings {
             depth_of_field: DepthOfFieldSettings::default(),
             volumetric_fog: VolumetricFogSettings::default(),
             ssr: ScreenSpaceReflectionSettings::default(),
+            ssgi: ScreenSpaceGiSettings::default(),
             max_reflection_probes: crate::effects::DEFAULT_FRAME_PROBES as u32,
         }
     }
@@ -600,6 +620,8 @@ mod tests {
                 knee: 0.1,
                 intensity: 0.9,
                 radius: 2.0,
+                spread: 1.5,
+                dirt_intensity: 0.5,
             },
             ssao: SsaoSettings {
                 enabled: false,
@@ -693,6 +715,15 @@ mod tests {
                 max_roughness: 0.3,
                 max_distance: 12.0,
                 thickness: 0.2,
+            },
+            ssgi: ScreenSpaceGiSettings {
+                enabled: true,
+                quality: crate::lighting::LightingQuality::High,
+                intensity: 0.75,
+                max_distance: 3.0,
+                thickness: 0.25,
+                temporal: false,
+                denoise: false,
             },
             max_reflection_probes: 6,
         };

@@ -18,9 +18,12 @@ this page is compiled by the test suite
 * **A script belongs to one entity**, like a Roblox `Script` under a part:
   `self` is that entity (`script.Parent`), top-level `var`s are its own
   state, and the engine calls hook functions such as `on_update`.
-* **No closures, coroutines or metatables.** Functions are declared at the
-  top level; timers and state machines replace `wait()` and coroutines;
-  structs with methods replace metatable classes.
+* **Closures copy, and there are no metatables.** Lambdas
+  (`fn(x: int) => x * 2`) capture the local variables they use *by value*
+  (a copy taken when the lambda is created), unlike Lua upvalues, which are
+  shared; script variables are shared as usual. Structs with methods
+  replace metatable classes. Coroutines and `wait` exist (see below),
+  scheduled by the engine.
 
 ## Cheat sheet
 
@@ -56,6 +59,7 @@ this page is compiled by the test suite
 | `print(a, b)` | `print(a, b)` (goes to the editor console) |
 | `require("util")` | `import "scripts/util.spk"` (then `util.fn_name()`) |
 | `error("bad")` / `assert(x, "bad")` | `assert(false, "bad")` / `assert(x, "bad")` |
+| busted's `it("adds", function() assert.are.equal(5, add(2, 3)) end)` | `test "adds" { assert_eq(add(2, 3), 5) }` in the script itself (run by the Test Runner or `ember-editor test`) |
 
 ### Roblox
 
@@ -77,8 +81,17 @@ this page is compiled by the test suite
 | `UserInputService:IsKeyDown(Enum.KeyCode.W)` | `input.key_down("W")` |
 | `InputBegan` for a key | `input.key_pressed("Space")` (true for one frame) |
 | `part:ApplyImpulse(v)` | `e.apply_impulse(v)` |
-| `part.AssemblyLinearVelocity` | `e.velocity` |
-| `task.wait(2)` | a timer in `on_update` (see below) |
+| `part.AssemblyLinearVelocity` | `e.velocity` (a physics body, or a player's character: `other.velocity = vec3(0, 14, 0)` is a jump pad) |
+| `Humanoid.WalkSpeed` / `Humanoid.JumpPower` | the Player script's `speed` field / `self.set_jump_height(2.0)` |
+| `Humanoid:Move(dir)` | `self.walk(dir * speed, dt)` in `on_fixed_update` |
+| `Humanoid.Jump = true` | `self.jump()` |
+| `task.wait(2)` | `wait(2.0)` in a coroutine (see below) |
+| `task.spawn(f, a)` / `task.defer(f, a)` | `start(f, a)` (runs in this frame's coroutine pass, like `task.defer`) |
+| `task.cancel(thread)` | `h.stop()` where `h = start(...)` |
+| `coroutine.status(co) ~= "dead"` | `h.running()` |
+| `task.delay(2, f)` | `start(later)` with `fn later() { wait(2.0); f() }` |
+| `event.Event:Wait()` | `wait_signal(h.opened)` |
+| `repeat task.wait() until cond` | `wait_until(cond)` |
 | `BindableEvent:Fire(data)` | `target.send(value)` / `broadcast(value)`, received by `fn on_message(msg: T)` |
 | `TweenService:Create(...)` | `tween.vec3(a, b, t, "quad_out")` and friends |
 | `TextLabel.Text = "..."` | `ui.set_text(label, "...")` (see [ui.md](../ui.md)) |
@@ -178,8 +191,27 @@ fn on_start() {
 ```
 
 Functions can be called before they are declared, and from any other
-function in the same script. They cannot be stored in variables or passed
-around.
+function in the same script. They are values too: store them in variables
+and fields or pass them around, and write anonymous ones as lambdas:
+
+```lua
+local function apply(list, f) for i, v in ipairs(list) do list[i] = f(v) end end
+apply(scores, function(s) return s * bonus end)
+```
+
+```spark
+fn apply(list: [int], f: fn(int) -> int) {
+    for i, v in list { list[i] = f(v) }
+}
+fn on_start() {
+    let bonus = 2
+    let scores = [10, 20, 30]
+    apply(scores, fn(s) => s * bonus)    // `bonus` is copied into the lambda
+}
+```
+
+A lambda's copy of `bonus` does not change when `bonus` does later, and a
+lambda cannot assign it (assign a script variable instead).
 
 ### Tables as lists
 
@@ -318,14 +350,50 @@ if door.valid() {          // invalid when nothing is called "Door"
 
 ### `wait()` and timers
 
-There is no `wait`: hooks must return every frame. Count time instead.
+`wait` works as in Luau, inside a *coroutine*: a function started with
+`start(f)` (Luau's `task.spawn`), or a hook such as `on_start` or
+`on_collision` that waits. `on_update` must return every frame, so it
+cannot wait: the compiler points at the wait and suggests `start`.
 
 ```lua
-while true do
-  task.wait(2)
-  spawnEnemy()
-end
+task.spawn(function()
+  while true do
+    task.wait(2)
+    spawnEnemy()
+  end
+end)
 ```
+
+```spark
+export var interval: float = 2.0
+
+fn on_start() {
+    start(spawn_forever)
+}
+
+fn spawn_forever() {
+    while true {
+        wait(interval)
+        world.spawn_primitive("sphere", self.world_position)
+    }
+}
+```
+
+| Luau | Spark |
+|------|-------|
+| `task.wait(s)` | `wait(s)` (game time; `wait_realtime(s)` ignores the time scale) |
+| `task.wait()` / `RunService.Heartbeat:Wait()` | `wait_frames(1)` |
+| `task.spawn(f, ...)` | `start(f, ...)` returns a `coroutine` handle |
+| `task.spawn(function() ... end)` | `start(fn() { ... })` |
+| `task.cancel(t)` | `h.stop()`; `stop_coroutines()` stops them all |
+| `signal:Wait()` | `wait_signal(sig)` |
+
+Differences: `start` does not run the function immediately but in the
+frame's coroutine pass after `on_update` (like `task.defer`); coroutines
+end with their entity or script (no leaked threads); and a lambda
+started this way sees copies of the variables around it, taken when it
+starts. A plain timer in `on_update` still works and is
+the cheapest choice for something that repeats every frame anyway:
 
 ```spark
 export var interval: float = 2.0

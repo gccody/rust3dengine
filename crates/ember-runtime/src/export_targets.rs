@@ -192,9 +192,10 @@ pub fn binary_format_of(path: &Path) -> std::io::Result<Option<BinaryFormat>> {
     Ok(detect_binary_format(&head))
 }
 
-/// The smallest file [`detect_binary_format`] accepts as an x86-64
-/// executable of `format`: a stand-in player for tests and tools that
-/// exercise exporting without building real players.
+/// A minimal file [`detect_binary_format`] accepts as an x86-64 executable
+/// of `format` (for PE a complete tiny image whose resources an export can
+/// patch): a stand-in player for tests and tools that exercise exporting
+/// without building real players.
 pub fn sample_header(format: BinaryFormat) -> Vec<u8> {
     let mut b = vec![0u8; 128];
     match format {
@@ -212,12 +213,40 @@ pub fn sample_header(format: BinaryFormat) -> Vec<u8> {
             b[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
         }
         BinaryFormat::Pe => {
+            // A whole (tiny) PE32+ image: headers and one `.text` section, so
+            // exporting can patch its resources (`crate::pe_resources`).
+            b.resize(0x400, 0);
+            let put16 = |b: &mut Vec<u8>, at: usize, v: u16| {
+                b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+            };
+            let put32 = |b: &mut Vec<u8>, at: usize, v: u32| {
+                b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            };
             b[..2].copy_from_slice(b"MZ");
-            b[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+            put32(&mut b, 0x3c, 0x40);
             b[0x40..0x44].copy_from_slice(b"PE\0\0");
-            b[0x44..0x46].copy_from_slice(&PE_MACHINES[0].to_le_bytes());
+            put16(&mut b, 0x44, PE_MACHINES[0]);
+            put16(&mut b, 0x46, 1); // one section
+            put16(&mut b, 0x54, 240); // optional header size
             // Executable image, large-address aware.
-            b[0x56..0x58].copy_from_slice(&0x0022u16.to_le_bytes());
+            put16(&mut b, 0x56, 0x0022);
+            let opt = 0x58;
+            put16(&mut b, opt, 0x20b); // PE32+
+            put32(&mut b, opt + 16, 0x1000); // entry point
+            put32(&mut b, opt + 32, 0x1000); // section alignment
+            put32(&mut b, opt + 36, 0x200); // file alignment
+            put32(&mut b, opt + 56, 0x2000); // image size
+            put32(&mut b, opt + 60, 0x200); // header size
+            put16(&mut b, opt + 68, 2); // GUI subsystem
+            put32(&mut b, opt + 108, 16); // data directories
+            let section = opt + 240;
+            b[section..section + 8].copy_from_slice(b".text\0\0\0");
+            put32(&mut b, section + 8, 1);
+            put32(&mut b, section + 12, 0x1000);
+            put32(&mut b, section + 16, 0x200);
+            put32(&mut b, section + 20, 0x200);
+            put32(&mut b, section + 36, 0x6000_0020);
+            b[0x200] = 0xc3; // ret
         }
     }
     b
@@ -597,6 +626,11 @@ impl PartialEq for ToolchainProbe {
 pub struct PlayerGuidance {
     /// One sentence saying what is missing.
     pub summary: String,
+    /// What it means and what to do, in words for someone who downloaded the editor
+    /// (no commands): the official download ships the players, so a missing one is
+    /// usually an incomplete download or an editor built from source. The editor shows
+    /// it above the steps, which are for developers.
+    pub advice: String,
     /// Steps, in order; commands are in backticks.
     pub steps: Vec<String>,
     /// The `cargo` command that builds the player, when this machine can
@@ -642,6 +676,9 @@ pub fn guidance(
         ));
         return PlayerGuidance {
             summary: format!("No {} player was found next to the editor.", target.label()),
+            advice: format!(
+                "Ember turns your project into a game with its player program ({file}). The official Ember download includes it in the `players` folder next to the editor: if you downloaded Ember, unpack the whole download again so that folder is there. If you built the editor from source code yourself, see the details."
+            ),
             steps,
             build_command: Some(
                 "cargo build --profile dist -p ember-runtime --bin ember-player".into(),
@@ -670,6 +707,7 @@ pub fn guidance(
             steps.push(prebuilt);
             let ready = toolchain.cargo && has_target && toolchain.mingw;
             PlayerGuidance {
+                advice: "To make a Windows version of your game, Ember needs its Windows player (ember-player.exe). The official Ember download includes it, so exporting for Windows works out of the box there. If you have that file (from an Ember download for Windows, for example), choose it as the Player above. If you built the editor from source code yourself, see the details.".into(),
                 summary: if ready {
                     "No Windows player yet; this computer has everything to build one.".into()
                 } else {
@@ -682,6 +720,7 @@ pub fn guidance(
         }
         ExportTarget::MacOs => PlayerGuidance {
             summary: "macOS players can only be built on a Mac (Apple's SDK is required).".into(),
+            advice: "To make a Mac version of your game, export it with Ember on a Mac (or ask someone with a Mac to). If you have a macOS ember-player, choose it as the Player above.".into(),
             steps: vec![
                 format!("On a Mac with Rust installed, in the Ember source folder: `cargo build --profile dist -p ember-runtime --bin ember-player`. It lands in `target/dist/{file}`."),
                 format!("For Intel Macs, add `--target x86_64-apple-darwin` on an Apple Silicon Mac and take `target/x86_64-apple-darwin/dist/{file}` instead."),
@@ -695,6 +734,10 @@ pub fn guidance(
             summary: format!(
                 "{} players are built on {}.",
                 target.label(),
+                target.label()
+            ),
+            advice: format!(
+                "To make a {0} version of your game, Ember needs its {0} player ({file}). The official Ember download for {0} includes it: choose that file as the Player above, or export from Ember on a {0} computer.",
                 target.label()
             ),
             steps: vec![
@@ -894,7 +937,7 @@ pub fn target_status(
 /// (probes the toolchain).
 pub fn missing_player_help(target: ExportTarget) -> String {
     let g = guidance_here(target, ExportTarget::host(), &Toolchain::cached());
-    let mut out = g.summary;
+    let mut out = format!("{} {}", g.summary, g.advice.replace('`', ""));
     for step in &g.steps {
         out.push_str("\n  - ");
         out.push_str(step);
@@ -958,6 +1001,20 @@ pub fn bundle_version(version: &str) -> String {
 /// (see [`bundle_identifier`]), `version` is reduced with
 /// [`bundle_version`], and control characters are dropped from the names.
 pub fn info_plist(display_name: &str, executable: &str, version: &str, identifier: &str) -> String {
+    branded_info_plist(display_name, executable, version, identifier, "", None)
+}
+
+/// [`info_plist`] with the app's copyright line (Finder's Get Info;
+/// omitted when empty) and icon file in `Contents/Resources` (`None`: the
+/// generic app icon).
+pub fn branded_info_plist(
+    display_name: &str,
+    executable: &str,
+    version: &str,
+    identifier: &str,
+    copyright: &str,
+    icon_file: Option<&str>,
+) -> String {
     let esc = |s: &str| {
         s.chars()
             .filter(|c| !c.is_control())
@@ -975,6 +1032,19 @@ pub fn info_plist(display_name: &str, executable: &str, version: &str, identifie
     };
     let version = bundle_version(version);
     let bundle_id = bundle_identifier(identifier, executable);
+    let mut extra = String::new();
+    if let Some(icon) = icon_file {
+        extra.push_str(&format!(
+            "    <key>CFBundleIconFile</key>\n    <string>{}</string>\n",
+            esc(icon)
+        ));
+    }
+    let copyright = esc(copyright);
+    if !copyright.is_empty() {
+        extra.push_str(&format!(
+            "    <key>NSHumanReadableCopyright</key>\n    <string>{copyright}</string>\n"
+        ));
+    }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -998,7 +1068,7 @@ pub fn info_plist(display_name: &str, executable: &str, version: &str, identifie
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
-</dict>
+{extra}</dict>
 </plist>
 "#,
         exe = esc(executable),
@@ -1305,7 +1375,7 @@ pub(crate) mod tests {
         assert!(is_cargo_debug_build(&exe));
         let d = player_details(&exe);
         assert_eq!(d.build, None);
-        assert_eq!(d.size_bytes, 128);
+        assert_eq!(d.size_bytes, fake_binary(BinaryFormat::Pe).len() as u64);
         assert_eq!(d.warnings.len(), 1);
         assert!(d.warnings[0].contains("debug"), "{:?}", d.warnings);
         let status = target_status(
@@ -1488,6 +1558,21 @@ pub(crate) mod tests {
         );
         let from_windows = guidance(ExportTarget::Linux, Some(ExportTarget::Windows), &ready);
         assert!(from_windows.steps[0].contains("WSL"));
+
+        // Every case explains itself in plain words first: no commands, and a missing
+        // Windows player is "included in the official download", not a cargo recipe.
+        for g in [&g, &mac_host, &mac, &native, &from_windows] {
+            assert!(
+                !g.advice.is_empty() && !g.advice.contains("cargo") && !g.advice.contains("rustup"),
+                "{}",
+                g.advice
+            );
+        }
+        assert!(
+            g.advice.contains("official Ember download includes it"),
+            "{}",
+            g.advice
+        );
     }
 
     #[test]
@@ -1527,6 +1612,18 @@ pub(crate) mod tests {
         // "macOS players can only be built on a Mac", or on a Mac "No macOS
         // player was found".
         assert!(missing_player_help(ExportTarget::MacOs).contains("macOS"));
+    }
+
+    #[test]
+    fn info_plist_names_the_icon_and_copyright() {
+        let p = branded_info_plist("G", "g", "1", "", "© 2026 <Us>", Some("g.icns"));
+        assert!(p.contains("<key>CFBundleIconFile</key>\n    <string>g.icns</string>"));
+        assert!(p.contains(
+            "<key>NSHumanReadableCopyright</key>\n    <string>© 2026 &lt;Us&gt;</string>"
+        ));
+        assert!(p.ends_with("</dict>\n</plist>\n"));
+        let plain = info_plist("G", "g", "1", "");
+        assert!(!plain.contains("CFBundleIconFile") && !plain.contains("Copyright"));
     }
 
     #[test]

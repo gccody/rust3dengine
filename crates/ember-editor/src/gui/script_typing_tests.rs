@@ -152,17 +152,20 @@ fn braces_typed_with_option_are_typing() {
 }
 
 #[test]
-fn text_after_escape_is_not_typed() {
-    // Escape leaves the editor; letters after it in the same frame are
-    // not typed into the script (as before the in-order typing).
+fn escape_keeps_the_keyboard_in_the_editor() {
+    // Escape closes popups but the editor keeps the keyboard: what is
+    // typed after it lands in the script, also within the same frame.
     let mut h = editor();
     type_keys(&mut h, "\nab", 40);
     let mut ev = vec![press(Key::Escape)];
     ev.extend(keyboard("cd"));
     h.burst(ev);
     h.idle();
-    assert_eq!(text(&h), format!("{FIRST}\nab"));
-    // The same with the completion list open (Escape closes it).
+    assert_eq!(text(&h), format!("{FIRST}\nabcd"));
+    h.key(Key::Escape, Modifiers::NONE);
+    type_keys(&mut h, "e", 1);
+    assert_eq!(text(&h), format!("{FIRST}\nabcde"));
+    // With the completion list open, Escape closes it and typing goes on.
     let mut h = editor();
     type_keys(&mut h, "\nvar done = fal", 1);
     assert!(h.ui.scripts[PATH].completion.is_some(), "list open");
@@ -170,7 +173,45 @@ fn text_after_escape_is_not_typed() {
     ev.extend(keyboard("x"));
     h.burst(ev);
     h.idle();
-    assert_eq!(text(&h), format!("{FIRST}\nvar done = fal"));
+    assert_eq!(text(&h), format!("{FIRST}\nvar done = falx"));
+}
+
+#[test]
+fn enter_in_a_comment_is_a_newline() {
+    // `an` in a comment: no list, Enter is a line break (it used to insert
+    // `and` and join the lines).
+    let mut h = editor();
+    type_keys(&mut h, " an", 1);
+    assert!(
+        h.ui.scripts[PATH].completion.is_none(),
+        "no list in comments"
+    );
+    type_keys(&mut h, "\nvar x = 1", 1);
+    assert_eq!(text(&h), format!("{FIRST} an\nvar x = 1"));
+    // In code a list pops up, but Enter is still a newline unless an item
+    // was picked with the arrows; Tab takes it.
+    let mut h = editor();
+    type_keys(&mut h, "\nvar ok = tr", 1);
+    assert!(h.ui.scripts[PATH].completion.is_some(), "list open");
+    type_keys(&mut h, "\n", 1);
+    assert_eq!(text(&h), format!("{FIRST}\nvar ok = tr\n"));
+    let mut h = editor();
+    type_keys(&mut h, "\nvar ok = tr", 1);
+    type_keys(&mut h, "\t", 1);
+    assert_eq!(text(&h), format!("{FIRST}\nvar ok = true"));
+}
+
+#[test]
+fn a_completed_call_and_a_typed_parenthesis_make_one_pair() {
+    let mut h = editor();
+    type_keys(&mut h, "\nfn on_start() {\naudio.pl", 1);
+    assert!(h.ui.scripts[PATH].completion.is_some(), "list open");
+    type_keys(&mut h, "\t", 1);
+    type_keys(&mut h, "(\"a.wav\")", 1);
+    assert_eq!(
+        text(&h),
+        format!("{FIRST}\nfn on_start() {{\n    audio.play(\"a.wav\")")
+    );
 }
 
 #[test]
@@ -259,15 +300,11 @@ fn a_blank_line_typed_while_the_completion_list_is_open() {
             "split {split}"
         );
     }
-    // Enter that takes a suggestion, then Enter, Enter: both newlines stay.
+    // Tab that takes a suggestion, then Enter, Enter: both newlines stay.
     let mut h = editor();
     type_keys(&mut h, "\nvar done = fal", 1);
     assert!(h.ui.scripts[PATH].completion.is_some(), "list open");
-    h.burst(vec![
-        press(Key::Enter),
-        press(Key::Enter),
-        press(Key::Enter),
-    ]);
+    h.burst(vec![press(Key::Tab), press(Key::Enter), press(Key::Enter)]);
     type_keys(&mut h, "fn on_start() {", 1);
     assert_eq!(
         text(&h),
@@ -295,4 +332,159 @@ fn undo_after_typing_restores_the_text() {
         h.key(Key::Z, Modifiers::COMMAND);
     }
     assert_eq!(text(&h), FIRST, "undo walks back to the file");
+}
+
+#[test]
+fn the_problems_strip_is_resized_by_dragging_its_handle() {
+    // Enough problems to fill a taller strip (without any, it is one line).
+    let source: String = (0..9)
+        .map(|i| format!("fn f{i}() {{\n    let unused_{i} = {i}\n}}\n"))
+        .collect();
+    let mut h = Harness::new();
+    h.core.write_script(PATH, &source, false).unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, PATH);
+    for _ in 0..4 {
+        h.idle();
+    }
+    let before = super::script_editor::problems_height(&h.ctx, 900.0);
+    let strip = h
+        .find_containing("unused variable `unused_0`")
+        .expect("problems strip drawn");
+    // The handle sits right above the strip's frame.
+    let handle = egui::pos2(strip.center().x, strip.min.y - 4.0 - 3.0);
+    h.drag(handle, handle - egui::vec2(0.0, 120.0), 6);
+    h.idle();
+    let after = super::script_editor::problems_height(&h.ctx, 900.0);
+    assert!(
+        after > before + 100.0,
+        "dragging up grew the strip: {before} -> {after}"
+    );
+    let moved = h
+        .find_containing("unused variable `unused_0`")
+        .expect("problems strip drawn");
+    assert!(moved.min.y < strip.min.y - 100.0, "the strip starts higher");
+    assert_eq!(text(&h), source, "the drag typed nothing");
+}
+
+#[test]
+fn soft_wrap_keeps_long_lines_inside_the_editor() {
+    let mut h = Harness::new();
+    let long = format!("// {} end_of_the_long_line", "word ".repeat(80));
+    h.core.write_script(PATH, &long, false).unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, PATH);
+    h.idle();
+    h.idle();
+    let panel = h.panel(&super::state::Tab::Script(PATH.into()));
+    let code = h.find_containing("end_of_the_long_line").unwrap();
+    assert!(
+        code.width() > panel.width(),
+        "off: the line runs past the edge"
+    );
+
+    let ctx = h.ctx.clone();
+    super::commands::run(
+        super::commands::Command::ToggleSoftWrap,
+        &ctx,
+        &mut h.core,
+        &mut h.ui,
+    );
+    assert!(h.ui.prefs.code_soft_wrap);
+    h.idle();
+    h.idle();
+    let code = h.find_containing("end_of_the_long_line").unwrap();
+    assert!(
+        code.right() <= panel.right() + 1.0,
+        "on: wrapped inside the panel ({code:?} in {panel:?})"
+    );
+    assert!(code.height() > 3.0 * 13.0, "on several rows: {code:?}");
+}
+
+/// VS Code's line keys work in the editor: Alt+Down moves the line (the
+/// caret does not move to the next line), Shift+Alt+Down copies it,
+/// Ctrl+Shift+K deletes it, each one Ctrl+Z, and Ctrl+D picks the word and
+/// then its next occurrence, after which typing edits both.
+/// Puts the caret of the editor at char `at`.
+fn set_caret(h: &mut Harness, at: usize) {
+    let id = super::script_editor::editor_id(PATH);
+    let mut st = egui::TextEdit::load_state(&h.ctx, id).unwrap();
+    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+        egui::text::CCursor::new(at),
+    )));
+    st.store(&h.ctx, id);
+}
+
+#[test]
+fn vs_code_line_keys_edit_lines_and_add_cursors() {
+    let mut h = Harness::new();
+    h.core
+        .write_script(
+            PATH,
+            "var hp = 1\nvar speed = 2\nvar total = hp + hp",
+            false,
+        )
+        .unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, PATH);
+    h.idle();
+    h.idle();
+    h.click(h.find_containing("var hp").expect("the code").center());
+    set_caret(&mut h, 0);
+    h.key(Key::ArrowDown, Modifiers::ALT);
+    h.idle();
+    assert_eq!(text(&h), "var speed = 2\nvar hp = 1\nvar total = hp + hp");
+    // The caret followed the line: moving it back restores the text.
+    h.key(Key::ArrowUp, Modifiers::ALT);
+    h.idle();
+    assert_eq!(text(&h), "var hp = 1\nvar speed = 2\nvar total = hp + hp");
+    h.key(Key::ArrowDown, Modifiers::ALT | Modifiers::SHIFT);
+    h.idle();
+    assert_eq!(
+        text(&h),
+        "var hp = 1\nvar hp = 1\nvar speed = 2\nvar total = hp + hp"
+    );
+    h.key(Key::K, Modifiers::COMMAND | Modifiers::SHIFT);
+    h.idle();
+    assert_eq!(text(&h), "var hp = 1\nvar speed = 2\nvar total = hp + hp");
+    h.key(Key::Z, Modifiers::COMMAND);
+    h.idle();
+    assert_eq!(
+        text(&h),
+        "var hp = 1\nvar hp = 1\nvar speed = 2\nvar total = hp + hp",
+        "one undo step per line command"
+    );
+    h.key(Key::K, Modifiers::COMMAND | Modifiers::SHIFT);
+    h.idle();
+    // Ctrl+D on `hp` of the last line, twice, then type over both.
+    let at = text(&h).find("hp +").unwrap();
+    set_caret(&mut h, at);
+    h.key(Key::D, Modifiers::COMMAND);
+    h.idle();
+    h.key(Key::D, Modifiers::COMMAND);
+    h.idle();
+    assert_eq!(h.ui.scripts[PATH].extra_cursors.len(), 1, "two cursors");
+    type_keys(&mut h, "life", 1);
+    let both = "var hp = 1\nvar speed = 2\nvar total = life + life";
+    assert_eq!(text(&h), both);
+    // Typed over several frames, it is still one Ctrl+Z (and Ctrl+Y).
+    h.key(Key::Z, Modifiers::COMMAND);
+    h.idle();
+    assert_eq!(text(&h), "var hp = 1\nvar speed = 2\nvar total = hp + hp");
+    h.key(Key::Y, Modifiers::COMMAND);
+    h.idle();
+    assert_eq!(text(&h), both);
+    // Esc leaves one cursor; typing goes there only.
+    let end = text(&h).chars().count();
+    set_caret(&mut h, end);
+    h.key(Key::Escape, Modifiers::NONE);
+    h.idle();
+    assert!(h.ui.scripts[PATH].extra_cursors.is_empty());
+    type_keys(&mut h, "!", 1);
+    assert_eq!(
+        text(&h),
+        "var hp = 1\nvar speed = 2\nvar total = life + life!"
+    );
+    // Ctrl+L selects the line; typing replaces it.
+    h.key(Key::L, Modifiers::COMMAND);
+    h.idle();
+    type_keys(&mut h, "x", 1);
+    assert_eq!(text(&h), "var hp = 1\nvar speed = 2\nx");
 }

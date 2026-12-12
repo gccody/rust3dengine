@@ -1,5 +1,6 @@
-//! Offscreen pictures of assets: a material on a sphere, a model framed by its bounds, an
-//! HDRI sky around a mirror ball.
+//! Offscreen pictures of assets: a material on a sphere, a material graph on its chosen
+//! preview mesh (sphere, cube or plane), a model or a prefab framed by its bounds, an HDRI
+//! sky around a mirror ball.
 //!
 //! The asset browser's thumbnails, the material inspector's preview sphere
 //! ([`crate::gui::previews`]) and the `asset.preview` RPC method all draw through
@@ -22,14 +23,17 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use ember_runtime::asset_import::{self, ModelDetail};
 use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{EulerRot, Quat, Vec3, Vec4};
 use ember_runtime::core::import_settings::TextureUse;
-use ember_runtime::core::lookdev::{self, MATERIAL_EXTENSION};
+use ember_runtime::core::lookdev::MATERIAL_EXTENSION;
+use ember_runtime::core::prefab::{ExpandedPrefab, PrefabCache};
 use ember_runtime::core::scene::SceneSettings;
+use ember_runtime::core::world::{EntityRecord, OutsideRefs};
 use ember_runtime::core::{
     DirectionalLight, Material, MeshRenderer, MeshSource, Primitive, Transform, World,
 };
@@ -41,7 +45,7 @@ use ember_runtime::renderer::{
     CameraDesc, EnvironmentFilter, EnvironmentOptions, FilteredEnvironment, GpuContext,
 };
 use ember_runtime::scene_manager::{
-    AssetUploadQueue, DecodedAsset, add_material_textures, material_asset_textures,
+    AssetUploadQueue, DecodedAsset, add_material_textures, material_asset_textures, scene_assets,
 };
 use ember_runtime::texture_cache;
 use serde::Serialize;
@@ -64,10 +68,16 @@ pub const SIZE_RANGE: (u32, u32) = (16, 1024);
 pub enum PreviewKind {
     /// A `.material.ron` on a sphere.
     Material,
+    /// A `.matgraph` material graph on its preview mesh.
+    MaterialGraph,
     /// A glTF model framed by its bounds.
     Model,
     /// An HDRI sky around a mirror ball.
     Hdri,
+    /// A `.prefab.ron`: everything it draws (nested prefabs expanded), framed by its
+    /// bounds. A prefab that draws nothing (a light, an empty with a script) has no
+    /// picture and keeps its icon.
+    Prefab,
 }
 
 impl PreviewKind {
@@ -76,10 +86,16 @@ impl PreviewKind {
         let p = path.to_ascii_lowercase();
         if p.ends_with(MATERIAL_EXTENSION) {
             Some(Self::Material)
+        } else if ember_runtime::core::material_graph::is_graph_path(&p)
+            || ember_runtime::core::material_graph::is_function_path(&p)
+        {
+            Some(Self::MaterialGraph)
         } else if p.ends_with(".glb") || p.ends_with(".gltf") {
             Some(Self::Model)
         } else if p.ends_with(".hdr") {
             Some(Self::Hdri)
+        } else if p.ends_with(".prefab.ron") {
+            Some(Self::Prefab)
         } else {
             None
         }
@@ -95,7 +111,9 @@ pub struct PreviewJob {
     pub size: u32,
     /// What to draw.
     pub kind: PreviewKind,
-    /// Rotation of a model's root from its import settings (Z-up models stand up).
+    /// Rotation of a model's root from older import settings that apply the up-axis fix to
+    /// placed instances ([`crate::core::ModelImportSettings::placement_transform`]); newer
+    /// settings bake it into the model itself, and this is the identity.
     pub root_rotation: Quat,
     /// A model's extracted material assets by glTF material index (its import settings):
     /// the preview shows what placing the model shows.
@@ -106,6 +124,11 @@ pub struct PreviewJob {
     pub material_names: Vec<String>,
     /// How materials and models are lit (HDRI previews light with their own sky).
     pub stage: PreviewStage,
+    /// For a material: unsaved values to show instead of the file's (the material editor
+    /// while a value is dragged).
+    pub draft: Option<Material>,
+    /// For a prefab: its expansion (nested prefabs resolved), or why it cannot be read.
+    pub prefab: Option<Result<Arc<ExpandedPrefab>, String>>,
 }
 
 impl PreviewJob {
@@ -115,9 +138,17 @@ impl PreviewJob {
             .map_err(|e| EditorError::Invalid(e.to_string()))?;
         let kind = PreviewKind::of(&path).ok_or_else(|| {
             EditorError::Invalid(format!(
-                "`{path}` has no preview (materials, .glb/.gltf models and .hdr skies do)"
+                "`{path}` has no preview (materials, .glb/.gltf models, prefabs and .hdr skies do)"
             ))
         })?;
+        // Expanding reads only the small prefab files; the models and textures they draw
+        // are decoded by `prepare`, off the UI thread.
+        let prefab = (kind == PreviewKind::Prefab).then(|| {
+            let assets: Arc<dyn AssetSource> = core.assets.clone();
+            PrefabCache::new(assets)
+                .expand(&path)
+                .map_err(|e| e.to_string())
+        });
         let settings = match kind {
             PreviewKind::Model => core.model_import_settings(&path).unwrap_or_default(),
             _ => crate::core::ModelImportSettings::default(),
@@ -130,10 +161,14 @@ impl PreviewJob {
             path,
             size: size.clamp(SIZE_RANGE.0, SIZE_RANGE.1),
             kind,
-            root_rotation: settings.rotation(),
+            root_rotation: settings
+                .placement_transform()
+                .map_or(Quat::IDENTITY, |(rotation, _)| rotation),
             materials: settings.materials,
             material_names: settings.material_names,
             stage,
+            draft: None,
+            prefab,
         })
     }
 
@@ -178,6 +213,8 @@ impl PreviewStage {
     /// The neutral studio: the built-in sky and a fixed key light from the upper left.
     pub fn studio() -> Self {
         let mut environment = SceneSettings::default().environment;
+        // A neutral grey sky: the default procedural sky is blue and tinted every material.
+        environment.sky_gradient = Some(crate::core::sky_presets::studio_gradient());
         environment.show_skybox = false;
         environment.clear_color = Vec3::new(0.035, 0.037, 0.045);
         environment.fog.enabled = false;
@@ -200,11 +237,21 @@ impl PreviewStage {
         match choice {
             PreviewEnvironment::Studio => {}
             PreviewEnvironment::Hdri(path) => stage.environment.hdri = Some(path.clone()),
+            PreviewEnvironment::Sky(preset) => {
+                preset.apply_environment(&mut stage.environment);
+                stage.environment.show_skybox = false;
+                let (elevation, intensity, _) = preset.sun_and_exposure();
+                if let Some(sun) = stage.sun.as_mut() {
+                    sun.rotation = crate::core::sky_presets::sun_rotation(elevation, 200.0);
+                    sun.light.intensity = intensity;
+                }
+            }
             PreviewEnvironment::Scene => {
                 let scene = &core.settings.environment;
                 let env = &mut stage.environment;
                 env.hdri = scene.hdri.clone();
                 env.sky_gradient = scene.sky_gradient;
+                env.physical_sky = scene.physical_sky;
                 env.hdri_rotation = scene.hdri_rotation;
                 env.ibl_intensity = scene.ibl_intensity;
                 env.ibl_tint = scene.ibl_tint;
@@ -280,6 +327,12 @@ fn stage_settings(job: &PreviewJob) -> SceneSettings {
 /// A world with the preview's key light.
 fn stage_world(job: &PreviewJob) -> World {
     let mut world = World::new();
+    add_stage_light(&mut world, job);
+    world
+}
+
+/// Adds the preview's key light to `world`.
+fn add_stage_light(world: &mut World, job: &PreviewJob) {
     if let Some(sun) = job.light() {
         let id = world.spawn_named("Preview light");
         let _ = world.insert(
@@ -291,7 +344,6 @@ fn stage_world(job: &PreviewJob) -> World {
         );
         let _ = world.insert(id, sun.light);
     }
-    world
 }
 
 fn sphere(world: &mut World, renderer: MeshRenderer) {
@@ -313,8 +365,10 @@ fn sphere(world: &mut World, renderer: MeshRenderer) {
 pub struct Prepared {
     /// Model, textures and HDRI decoded for upload.
     pub decoded: Vec<DecodedAsset>,
-    /// The previewed material (material previews).
+    /// The previewed material (material and material graph previews).
     pub material: Option<Material>,
+    /// The mesh a material graph previews on.
+    pub shape: ember_runtime::core::material_graph::PreviewShape,
     /// The model's node structure (model previews).
     pub layout: Option<ModelLayout>,
     /// The model's primitive materials and slot keys with the extracted material of each
@@ -324,6 +378,46 @@ pub struct Prepared {
     /// The sky, filtered by a worker ([`PreviewSkies`]); without it the renderer filters
     /// the sky itself when it draws.
     pub environment: Option<FilteredEnvironment>,
+    /// A prefab's entities (prefab previews).
+    pub world: Option<World>,
+}
+
+/// A plain copy of an expanded prefab in a world of its own (no instance links), as
+/// placing it would draw it.
+pub fn prefab_world(prefab: &ExpandedPrefab) -> Result<World, String> {
+    let records: Vec<EntityRecord> = prefab
+        .entities
+        .iter()
+        .map(|e| EntityRecord {
+            prefab_instance: None,
+            ..e.record.clone()
+        })
+        .collect();
+    let mut world = World::new();
+    let ids = world
+        .instantiate_records(&records, OutsideRefs::Clear)
+        .map_err(|e| format!("{}: {e}", prefab.path))?;
+    // At the origin, as a fresh placement shows it (the root keeps the position it was
+    // made at).
+    if let Some(&root) = ids.first()
+        && let Some(mut t) = world.get_mut::<Transform>(root)
+    {
+        t.translation = Vec3::ZERO;
+    }
+    Ok(world)
+}
+
+/// The files a prefab's picture depends on besides the prefab itself: the prefabs nested
+/// in it, the models it draws and their material assets.
+pub fn prefab_dependencies(prefab: &ExpandedPrefab) -> Vec<String> {
+    let mut files: BTreeSet<String> = prefab.dependencies.clone();
+    if let Ok(world) = prefab_world(prefab) {
+        let used = scene_assets(&world);
+        files.extend(used.models);
+        files.extend(used.materials);
+    }
+    files.remove(&prefab.path);
+    files.into_iter().collect()
 }
 
 /// Reads and decodes an HDRI for a preview, scaled down to [`PREVIEW_SKY_WIDTH`].
@@ -448,15 +542,53 @@ pub fn prepare_with_skies(
     Ok(prepared)
 }
 
-/// Reads a material asset (bounded).
-fn read_material(assets: &dyn AssetSource, path: &str) -> Result<Material, String> {
-    let path = lookdev::material_path(path).map_err(|e| e.to_string())?;
-    let bytes = assets.read(&path).map_err(|e| format!("{path}: {e}"))?;
-    if bytes.len() > lookdev::MAX_MATERIAL_BYTES {
+/// Reads a material asset (bounded) with its parents applied.
+fn read_graph(
+    assets: &dyn AssetSource,
+    path: &str,
+) -> Result<ember_runtime::core::material_graph::MaterialGraph, String> {
+    use ember_runtime::core::material_graph::{MAX_GRAPH_BYTES, parse_graph};
+    if assets
+        .size(path)
+        .is_some_and(|n| n > MAX_GRAPH_BYTES as u64)
+    {
         return Err(format!("{path} is too large"));
     }
+    let bytes = assets.read(path).map_err(|e| format!("{path}: {e}"))?;
     let text = String::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8 text"))?;
-    lookdev::parse_material(&text).map_err(|e| format!("{path}: {e}"))
+    parse_graph(&text).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The material a graph preview shows: a neutral material whose shader is the graph, with
+/// the graph's default textures and an alpha mode that lets its opacity show.
+pub fn graph_preview_material(assets: &dyn AssetSource, path: &str) -> Result<Material, String> {
+    let graph = read_graph(assets, path)?;
+    let mut material = Material {
+        base_color: Vec4::new(0.8, 0.8, 0.8, 1.0),
+        roughness: 0.5,
+        shader: Some(path.to_string()),
+        shader_textures: graph.default_textures(),
+        ..Material::default()
+    };
+    let compiled = ember_runtime::material_shaders::graph_shader(assets, path);
+    if let Ok(shader) = compiled {
+        if shader.uses_opacity {
+            material.alpha_mode = ember_runtime::core::AlphaMode::Blend;
+        }
+        if shader.moves_vertices {
+            material.double_sided = true;
+        }
+    }
+    Ok(material)
+}
+
+fn read_material(assets: &dyn AssetSource, path: &str) -> Result<Material, String> {
+    // Instances preview with their parents applied.
+    ember_runtime::core::material_instance::load_material(path, &mut |f| {
+        assets.read(f).map_err(|e| e.to_string())
+    })
+    .map(|l| l.material)
+    .map_err(|e| format!("{path}: {e}"))
 }
 
 /// Decodes textures for upload (or reads their stored compressed version; a preview never
@@ -493,9 +625,23 @@ pub fn prepare(assets: &dyn AssetSource, job: &PreviewJob) -> Result<Prepared, S
             if !assets.exists(&job.path) {
                 return Err(format!("{} does not exist", job.path));
             }
-            let material = read_material(assets, &job.path)?;
+            let material = match &job.draft {
+                Some(draft) => draft.clone(),
+                None => read_material(assets, &job.path)?,
+            };
             let mut textures = BTreeSet::new();
             add_material_textures(&material, &mut textures);
+            out.decoded = decode_textures(assets, textures);
+            out.material = Some(material);
+        }
+        PreviewKind::MaterialGraph => {
+            let material = graph_preview_material(assets, &job.path)?;
+            out.shape = read_graph(assets, &job.path)?.preview;
+            let mut textures = BTreeSet::new();
+            add_material_textures(&material, &mut textures);
+            textures.extend(ember_runtime::material_shaders::shader_texture_uses(
+                assets, &material,
+            ));
             out.decoded = decode_textures(assets, textures);
             out.material = Some(material);
         }
@@ -548,6 +694,38 @@ pub fn prepare(assets: &dyn AssetSource, job: &PreviewJob) -> Result<Prepared, S
                 scene: Box::new(scene),
                 files: parsed.files,
             });
+        }
+        PreviewKind::Prefab => {
+            let prefab = match &job.prefab {
+                Some(Ok(p)) => p.clone(),
+                Some(Err(e)) => return Err(e.clone()),
+                None => return Err(format!("{} was not expanded", job.path)),
+            };
+            let world = prefab_world(&prefab)?;
+            let used = scene_assets(&world);
+            let mut textures = used.textures;
+            // Materials extracted from the placed models replace theirs (the renderer
+            // reads the import settings): their textures are decoded here too.
+            let mut materials = used.materials.clone();
+            for model in &used.models {
+                let (settings, _) = asset_import::model_settings(assets, model);
+                materials.extend(settings.materials.into_iter().flatten());
+            }
+            textures.extend(material_asset_textures(assets, &materials));
+            out.decoded = decode_textures(assets, textures);
+            for model in &used.models {
+                // A model that cannot be read is left out of the picture (the renderer
+                // reports it when the prefab is placed).
+                match asset_import::parse_model(assets, model, ModelDetail::Full) {
+                    Ok(parsed) => out.decoded.push(DecodedAsset::Model {
+                        path: model.clone(),
+                        scene: Box::new(parsed.scene),
+                        files: parsed.files,
+                    }),
+                    Err(e) => log::debug!("preview of {}: {model}: {e}", job.path),
+                }
+            }
+            out.world = Some(world);
         }
     }
     Ok(out)
@@ -611,6 +789,50 @@ pub fn render_prepared(
             world.update_global_transforms();
             CameraDesc::look_at(Vec3::new(0.0, 0.0, 1.55), Vec3::ZERO, 0.75, 0.05, 20.0)
         }
+        PreviewKind::MaterialGraph => {
+            use ember_runtime::core::material_graph::PreviewShape;
+            let material = prepared
+                .material
+                .ok_or_else(|| format!("{} was not prepared", job.path))?;
+            let id = world.spawn_named("Preview mesh");
+            let (primitive, transform, eye) = match prepared.shape {
+                PreviewShape::Sphere => (
+                    Primitive::Sphere,
+                    Transform::default(),
+                    Vec3::new(0.0, 0.0, 1.55),
+                ),
+                PreviewShape::Cube => (
+                    Primitive::Cube,
+                    Transform {
+                        scale: Vec3::splat(0.62),
+                        ..Transform::default()
+                    },
+                    Vec3::new(0.85, 0.7, 1.15),
+                ),
+                PreviewShape::Plane => (
+                    Primitive::Plane,
+                    Transform {
+                        // Facing the camera (+Z).
+                        rotation: Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+                        scale: Vec3::splat(0.95),
+                        ..Transform::default()
+                    },
+                    Vec3::new(0.0, 0.0, 1.45),
+                ),
+            };
+            let _ = world.insert(id, transform);
+            let _ = world.insert(
+                id,
+                MeshRenderer {
+                    mesh: MeshSource::Primitive(primitive),
+                    cast_shadows: false,
+                    material,
+                    ..MeshRenderer::default()
+                },
+            );
+            world.update_global_transforms();
+            CameraDesc::look_at(eye, Vec3::ZERO, 0.75, 0.05, 20.0)
+        }
         PreviewKind::Hdri => {
             let mut mirror = MeshRenderer::default();
             mirror.material.base_color = Vec4::ONE;
@@ -655,6 +877,17 @@ pub fn render_prepared(
                 .ok_or_else(|| format!("{} has no visible meshes", job.path))?;
             framing_camera(center, radius)
         }
+        PreviewKind::Prefab => {
+            let mut prefab = prepared
+                .world
+                .ok_or_else(|| format!("{} was not prepared", job.path))?;
+            add_stage_light(&mut prefab, job);
+            world = prefab;
+            world.update_global_transforms();
+            let (center, radius) = model_bounds(ctx, renderer, assets, &world)
+                .ok_or_else(|| format!("{} draws nothing", job.path))?;
+            framing_camera(center, radius)
+        }
     };
     let pixels = renderer
         .render_to_rgba(
@@ -686,8 +919,9 @@ fn model_bounds(
     ids.sort();
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let inactive = world.inactive_entities();
     for id in ids {
-        if world.get::<MeshRenderer>(id).is_none() {
+        if !world.get::<MeshRenderer>(id).is_some_and(|mr| mr.visible) || inactive.contains(&id) {
             continue;
         }
         let Some(b) = renderer.local_bounds(ctx, assets, world, id) else {
@@ -740,7 +974,7 @@ mod tests {
     }
 
     #[test]
-    fn only_materials_models_and_skies_have_previews() {
+    fn materials_models_prefabs_and_skies_have_previews() {
         assert_eq!(
             PreviewKind::of("a/b.material.ron"),
             Some(PreviewKind::Material)
@@ -748,6 +982,10 @@ mod tests {
         assert_eq!(PreviewKind::of("m.GLB"), Some(PreviewKind::Model));
         assert_eq!(PreviewKind::of("m.gltf"), Some(PreviewKind::Model));
         assert_eq!(PreviewKind::of("sky.hdr"), Some(PreviewKind::Hdri));
+        assert_eq!(
+            PreviewKind::of("prefabs/Lamp.PREFAB.ron"),
+            Some(PreviewKind::Prefab)
+        );
         assert_eq!(PreviewKind::of("t.png"), None);
         assert_eq!(PreviewKind::of("main.scene.ron"), None);
         assert_eq!(PreviewKind::of("m.glb.import.ron"), None);
@@ -766,7 +1004,11 @@ mod tests {
         .unwrap();
         let job = PreviewJob::for_asset(&core, "models/crate.glb", 5000).unwrap();
         assert_eq!(job.size, SIZE_RANGE.1);
-        assert_ne!(job.root_rotation, Quat::IDENTITY, "Z-up stands up");
+        assert_eq!(
+            job.root_rotation,
+            Quat::IDENTITY,
+            "Z-up stands up in the model itself"
+        );
         assert!(PreviewJob::for_asset(&core, "../x.glb", 64).is_err());
         assert!(PreviewJob::for_asset(&core, "a.png", 64).is_err());
     }
@@ -833,6 +1075,60 @@ mod tests {
             centre[0] > centre[1] * 2 && centre[0] > centre[2] * 2,
             "the crate is red: {centre:?}"
         );
+
+        // A prefab: the model it places (red here), wherever it was made, framed in the
+        // middle; its nested files are what the picture depends on.
+        let placed = core
+            .import_model(
+                "models/crate.glb",
+                None,
+                Some(Transform {
+                    translation: Vec3::new(40.0, 3.0, -7.0),
+                    ..Transform::default()
+                }),
+            )
+            .unwrap();
+        let mut ids = core.world.entities();
+        ids.sort();
+        for id in ids {
+            if let Some(mut mr) = core.world.get_mut::<MeshRenderer>(id) {
+                mr.material_asset = Some("red.material.ron".into());
+            }
+        }
+        core.create_prefab(placed, "prefabs/crate.prefab.ron")
+            .unwrap();
+        let job = PreviewJob::for_asset(&core, "prefabs/crate.prefab.ron", 64).unwrap();
+        let expanded = job.prefab.clone().unwrap().unwrap();
+        let deps = prefab_dependencies(&expanded);
+        assert!(
+            deps.contains(&"models/crate.glb".to_string())
+                && deps.contains(&"red.material.ron".to_string()),
+            "{deps:?}"
+        );
+        let prepared = prepare(core.assets.as_ref(), &job).unwrap();
+        assert!(
+            prepared.decoded.iter().any(
+                |d| matches!(d, DecodedAsset::Model { path, .. } if path == "models/crate.glb")
+            ),
+            "the model is decoded off the UI thread"
+        );
+        let pixels =
+            render_prepared(&gpu, &mut renderer, core.assets.as_ref(), &job, prepared).unwrap();
+        let centre = &pixels[(32 * 64 + 32) * 4..][..4];
+        assert!(
+            centre[0] > 60 && centre[0] > centre[1] * 2 && centre[0] > centre[2] * 2,
+            "the red crate fills the middle: {centre:?}"
+        );
+        // A prefab that draws nothing keeps its icon; a broken one says why.
+        let empty = core.create_entity("Marker", None, None).unwrap();
+        core.create_prefab(empty, "prefabs/marker.prefab.ron")
+            .unwrap();
+        let job = PreviewJob::for_asset(&core, "prefabs/marker.prefab.ron", 64).unwrap();
+        let err = render(&gpu, &mut renderer, core.assets.as_ref(), &job).unwrap_err();
+        assert!(err.contains("draws nothing"), "{err}");
+        std::fs::write(core.project_dir.join("prefabs/broken.prefab.ron"), "(oops").unwrap();
+        let job = PreviewJob::for_asset(&core, "prefabs/broken.prefab.ron", 64).unwrap();
+        assert!(render(&gpu, &mut renderer, core.assets.as_ref(), &job).is_err());
 
         // An HDRI sky: decoded by `prepare`, filtered and drawn by `render_prepared`.
         let hdr = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

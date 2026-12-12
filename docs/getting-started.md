@@ -1,143 +1,104 @@
 # Getting started: your first game in Ember
 
-This tutorial takes you from nothing to a small game you can play and share:
-a character you walk around a platform to collect coins, with a score on
-screen, a lava pit to stay out of, a way to win, ways to lose and a key to
-play again. No prior engine experience is needed. It takes about 30 minutes.
+![The Ember editor with the starter game open](images/editor.png)
 
-Coming from Roblox, LÖVE or another Lua engine? Keep
-[spark/coming-from-lua.md](spark/coming-from-lua.md) open next to this page.
+This page takes you from nothing to a small game you can play and share. No
+engine experience is needed. Pick a track:
+
+* **[Your first obby](#your-first-obby)** (15 minutes, no code): an obstacle
+  course with platforms, a moving platform, a kill brick, coins, checkpoints
+  and a finish line, built from ready-made pieces.
+* **The coin game** (steps 1–11 below, about 30 minutes, a little code): a
+  character you walk around a platform to collect coins, with a score on
+  screen, a lava pit to stay out of, a way to win, ways to lose and a key to
+  play again. You write the game's rules yourself, one small script at a
+  time.
+
+Rather be shown around inside the editor? **Help → Interactive Tutorial**
+points at each menu and button in turn and moves on as soon as you have done
+what it asks: make a player, give it a script, play, add a coin. It starts by
+itself the first time you open the editor; **Not now** hides it until you
+open it again, **Don't show again** turns it off for good.
+
+![The interactive tutorial pointing at the Create menu](images/tour-step.png)
+
+Every key, panel and option of the editor is listed in the
+[Editor cheat sheet](editor-reference.md). Coming from Roblox, LÖVE or
+another Lua engine? Keep [spark/coming-from-lua.md](spark/coming-from-lua.md)
+open next to this page.
 
 ## 1. Create a project
 
-Start the editor without arguments:
+1. Start the editor (`ember-editor`, or `cargo run --release -p
+   ember-editor` from the Ember sources). The **project launcher** opens.
+2. Click **New Project**, type a name and choose where the project folder
+   goes (**Location**).
+3. Pick a template:
+   * **Starter game** — a small finished game (run around an island, jump,
+     collect every coin, don't fall off) to learn from. Press **Play** to try
+     it right away, then change anything.
+   * **Empty 3D** — a camera, a sun, a floor and a cube. This tutorial uses
+     it.
+4. Click **Create & Open**.
 
-```sh
-ember-editor            # or: cargo run --release -p ember-editor
-```
+![The New Project page of the launcher](images/new-project.png)
 
-The **project launcher** opens. Click **New Project**, type a name, choose
-where the project folder goes (**Location**), and pick a template:
-
-* **Starter game** — a small finished game (run around an island, jump,
-  collect every coin, don't fall off) to learn from. Press **Play** to try
-  it right away, then change anything.
-* **Empty 3D** — a camera, a sun, a floor and a cube. This tutorial uses it.
-
-Click **Create & Open**. (Command line alternative:
-`ember-editor new my_game --name "My Game" --template empty` then
-`ember-editor --project my_game`. Without `--template` you get the starter
-game, as in the launcher.)
+From a terminal: `ember-editor new my_game --name "My Game" --template empty`
+then `ember-editor --project my_game` (without `--template` you get the
+starter game, as in the launcher).
 
 ## 2. Find your way around
 
 | Panel | What it is for |
 |-------|----------------|
-| **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another. |
-| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag (or Alt+left-drag, or Alt+middle-drag where the desktop takes Alt+left-drag) orbits, the wheel zooms, **F** frames the selection. A click on part of an imported model or a level folder selects the whole group first; click again to select the part (**File → Preferences → Click selects: Object** selects the part at once, as in Godot). The hierarchy scrolls to what you pick. |
-| **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. Click a number to type a new value. |
+| **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag one onto another to put it inside. |
+| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** to fly; the wheel zooms, **F** frames the selection. |
+| **Inspector** (right) | What the selected object is made of: position, mesh, physics, script… Hover any label for an explanation; click a number to type a new value. New to all this? Click **Simple** in its header: advanced settings you have not touched are hidden and some rows get plainer names. |
 | **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. |
-| **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. **Delete** moves a file into the project's trash (`.ember/trash`, emptied after a week): **Undo** puts it back. |
-| **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line and see the whole message in the details pane below the list (hovering shows it too; **Wrap** shows every line in full). **Collapse** shows an error reported by many entities, or the same error at one script line with other values (`index 178`, `index 179`), once with a count; expand it to see (and select) the entities. A script that keeps failing the same way reports it at most every two seconds. |
-| **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. **Ctrl+Shift+H** (or the ⇄ button) replaces: the results preview every change, untick a file to leave it out, and the whole replacement is one **Undo**. |
+| **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. |
+| **Starter Content** (bottom) | Free models, materials and sounds to drag into your game (see [Starter Content](#starter-content)). |
+| **Console** (bottom) | Messages from the engine and your scripts. Click an error to jump to its line. |
 
-On a small screen (a 1366×768 laptop) the editor opens in the **compact
-layout**: a big Scene view, with the Inspector and the other panels in a
-narrow column on the right (**View → Layout** switches between it and the
-default layout). Double-click any panel's tab, or press **Shift+Space** over
-the Scene view, to maximize it; a maximized Scene view floats a small
-inspector with the selection's position, rotation, scale and blockout
-parameters. While flying, the mouse wheel changes the fly speed, and flying
-slows down close to what you look at.
+Four things worth knowing from the start:
 
-**Building a level.** The **Place** strip under the Scene view (toolbar
-button, **B** places again) puts walls, walls with a door or window,
-platforms, ramps, stairs and lights where you click. Pieces arrive
-world-aligned; **.** (period) turns the next ones a quarter turn, and **Face
-camera** on the strip makes them rise away from you instead. A new piece goes
-into the selected group (or next to the selected object) with a numbered
-name (`Wall (2)`) and the Hierarchy scrolls to it. For exact moves press
-**G** (grab), **Shift+E** (rotate) or **Shift+R** (scale) over the Scene
-view, then **X**, **Y** or **Z** to lock an axis (twice for the object's own
-axis), type a number such as `2` or `-90`, and **Enter** (or a click) to
-confirm; **Escape** or a right-click cancels. Hold **Ctrl** to toggle
-snapping. Scaling never goes below 0.01, and a world-axis lock scales the
-object along that world axis even when it is turned. In a text field these
-Shift keys just type capitals. These keys can be changed like every other. **Edit → Arrange**
-lines up, distributes (also along Y), snaps pivots to the grid and sets
-objects' bottoms down on the surface below. **File → Preferences → Handle
-size** makes the gizmo and the blockout handles bigger. To try a jump you
-just built, right-click the spot in the Scene view and choose **Play from
-here** (or press **Ctrl+Shift+F5** with the mouse over it): the player
-starts there. **Play → Editor camera follows the player** keeps the Scene
-view on the player while you play.
+* **Ctrl+Z** undoes anything, **Ctrl+S** saves.
+* **Ctrl+K** opens the command palette: type what you want ("sphere",
+  "export", "gravity") instead of hunting through menus. (This guide names
+  the default keys; with the Godot, Unity or Unreal keymap preset chosen in
+  **Help → Keyboard Shortcuts** the menus show yours, and the palette is
+  Ctrl+Shift+P in Godot and Ctrl+P in Unreal.)
+* **Play** (the triangle at the top, or **Ctrl+P** / **F5**) runs the game
+  inside the editor; press it again (or **Shift+F5**) to stop, and everything
+  goes back to how it was.
+* The **Help** menu opens this tutorial and the other guides in a window
+  inside the editor; **Help → Keyboard Shortcuts** lists (and changes) every
+  key, with presets that feel like Unity or Godot.
 
-In a script, **Ctrl+F** finds, **Ctrl+H** replaces and **Ctrl+W** closes the
-tab; typing `.` after a value lists what that value has (`len` on arrays,
-`get` on maps, the fields of your structs, …). In the suggestion list
-**Tab** always takes the highlighted entry; **Enter** takes it when you have
-typed the start of a longer name (`ret` → `return`) or picked it with the
-arrow keys, and is a plain new line when the word is already complete.
-A new line starts at the indentation of the one above (one step further
-after `{`); if you type your own indentation there (spaces or Tab) it
-replaces that, so code typed from this tutorial keeps its shape, and a `}`
-on such a line moves back a step. Pasted code keeps its indentation, moved
-as a block to where you paste it. **Tab** and **Shift+Tab** indent or
-outdent the selected lines. Code blocks in the documentation window have a
-**Copy** button, and Spark examples a **New script** button that puts the
-example in a new script and opens it.
-Prefer VS Code, Rider or another editor? **File → Preferences → External
-script editor** opens scripts there instead (double-click in Assets, console
-errors, the inspector's script button). Editors installed on your computer
-(VS Code, Zed, Sublime Text, Kate, Neovim in a terminal, …) are listed first.
-When that editor saves a script, Ember checks it and reports the result in
-the console; a tab of the same script with unsaved edits here asks which
-version to keep.
-
-Every command is in the menus and in the command palette (**Ctrl+K**), which
-also finds files, entities and components to add to the selection.
-**Help → Keyboard Shortcuts** lists all shortcuts and lets you change them:
-click a key to record a new one, **+** adds a second key, and a key that
-another command already uses asks before it moves. Presets make the editor
-feel like **Unity** (Ctrl+P plays) or **Godot** (F5 plays, F8 stops); each
-preset keeps its own changes, so trying another one loses nothing. Your
-changes are saved with your preferences and every menu shows the keys you
-chose. Ctrl+C, Ctrl+X and Ctrl+V are the system clipboard keys and cannot be
-recorded (they run whatever is bound to them, Copy, Cut and Paste by
-default); the hierarchy's arrow keys, the scene view's held V (vertex snap)
-and S (drop onto a surface) and the script editor's Ctrl+Space and Ctrl+/ are
-fixed. A plain letter on **Pause Scripts (Break)** gets a warning: it works
-while the game has the keyboard, so the game would never see that key. The camera views (Alt+J/H/K, Alt+G), saved views (Ctrl+1..9, 1..9),
-the ruler (M), placing again (B) and the grid height (Page Up / Page Down)
-are scene commands like the others and can be changed the same way. The **Help** menu also opens this tutorial and the other guides in a
-documentation window inside the editor.
-
-The panel you last clicked owns the keyboard, and an undocked panel is no
-different. Scene commands — Select All, Delete, Duplicate, the W/E/R/T
-tools, F to frame, H to hide — work while the Scene view or the Hierarchy
-has it (or the mouse is over them), so a stray Ctrl+A after clicking next
-to an inspector field, or inside a window floating over the scene, cannot
-select the whole scene. When
-Select All did select everything, the inspector says so in a yellow banner,
-because an edit then changes every entity.
+Layouts, building tools, the script editor's keys, the debugger and more are
+in the [Editor cheat sheet](editor-reference.md).
 
 ## 3. Make the player
 
-1. Open the **Create** menu and click **Player Character** (in the
-   *Physics* group). A blue capsule named `Player` appears on the ground in
-   front of the camera. It already has everything a walking character
-   needs: a **Character Controller** (walks up steps and slopes, sticks to
-   the ground going down them, rides moving platforms), a kinematic **Rigid
-   Body** and a capsule **Collider** (it bumps into things).
-2. Look at the inspector header: the capsule is tagged `player`. Tags let
+1. Open the **Create** menu and click **Physics → Player Character**. A
+   character named `Player` appears on the ground in front of the camera:
+   the Starter Content humanoid (copied into `assets/starter/models/`),
+   with idle, walk, run, jump and fall animations that play from how it
+   moves. It already has everything a walking character needs: a
+   **Character Controller** (walks up steps and slopes, sticks to the
+   ground going down them, rides moving platforms), a kinematic **Rigid
+   Body** and a capsule **Collider** (it bumps into things; the humanoid is
+   only its look).
+2. Look at the inspector header: the player is tagged `player`. Tags let
    scripts recognise objects (type into **+ add tag** and press Enter to add
    one).
 3. Press **Play** (or **Ctrl+P** / **F5**, which also work while you type in
-   a script). The capsule stands on the floor; it does not move yet. Press
+   a script). The player stands on the floor, breathing; it does not move yet. Press
    **Play** again (it shows a stop square while playing) or **Shift+F5** to
    stop — everything goes back to how it was.
 
-**Rather have a rolling ball?** Use **Create → Physics Sphere** instead: a
+![Create → Physics → Player Character](images/create-player.png)
+
+**Rather have a rolling ball?** Use **Create → Physics → Physics Sphere** instead: a
 ball with a *Dynamic* **Rigid Body**, moved by physics. In the next step the
 editor suggests the **Rolling ball** template, which spins the ball with the
 keys, jumps with **Space** and tags the ball `player` when you attach it.
@@ -146,8 +107,8 @@ and the game script find the player by its `player` tag, whatever its name.
 
 **Have your own character model?** Drag a glTF or GLB file from **Assets**
 onto `Player` in the hierarchy (or onto it in the Scene view). The model
-becomes the player's look — standing on the capsule's feet, sized to it —
-the capsule mesh is removed (its collider stays), and if the model has
+replaces the humanoid as the player's look — standing on the capsule
+collider's feet, sized to it — and if the model has
 animations, a **Character animation** script plays its idle, walk, run and
 jump clips from the controller's speed. See
 [Use your own character](#use-your-own-character).
@@ -157,51 +118,49 @@ jump clips from the controller's speed. See
 1. Right-click `Player` in the hierarchy → **Attach new script…**
 2. The name is already `player` and the editor suggests the **Player
    controller** template for a character; keep it and click **Create**. The
-   script opens in its own tab and is attached to the capsule.
+   script opens in its own tab and is attached to the capsule. (New scripts
+   go into `scripts/`; the dialog's **Folder** changes that, a name like
+   `lib/combat` creates `scripts/lib/combat.spk`, and **New → Script…** in a
+   folder's right-click menu in the Assets panel creates it in that folder.)
+
+   ![The New Script dialog suggesting the Player controller](images/attach-script.png)
+
 3. Read the script: `export var speed` and `export var health` show up in
    the inspector, so you can tune them without editing code.
    `on_fixed_update` runs every physics step: it turns the keys into a
    direction and calls `self.walk(...)`, and **Space** calls `self.jump()`.
    The Character Controller does the rest: gravity, steps, slopes and
    jumps.
-4. Press **Play**, then **click the Scene view** so the game receives the
-   keyboard (that click also reaches the game, so it can press a menu
-   button right away). Walk with **W A S D** (or the arrow keys), jump with **Space**.
-   Press **Shift+Esc** to give the mouse and keyboard back to the editor.
+4. Press **Play**: the game gets the keyboard and mouse at once. Walk with
+   **W A S D** (or the arrow keys), jump with **Space**. Press
+   **Shift+Esc**, or click any other panel or a script tab, to give the
+   mouse and keyboard back to the editor; click the Scene view to hand them
+   to the game again (that click only hands the input over, unless it lands
+   on one of the game's buttons, which it presses too).
+
+![Playing in the editor](images/play-mode.png)
 
 Change `speed` in the inspector while playing — the change applies
 immediately. Edit the script and press **Ctrl+S** while playing: it reloads
-without restarting the game. The inspector's **Character Controller**
-section tunes how the character moves: **Step height** (0.3 m: it walks up
-stairs and kerbs that high), **Max slope degrees** (45: steeper ramps are
-walls), **Jump height** and more. Try **Create → Stairs** and **Create →
-Ramp** and walk up them, or **Create → Wall with Door** and walk through it
-(the inspector sizes and moves the opening; a sill height above 0 makes it a
+without restarting the game.
+
+The inspector's **Character Controller** section tunes how the character
+moves: **Step height** (0.3 m: it walks up stairs and kerbs that high),
+**Max slope degrees** (45: steeper ramps are walls), **Jump height** and
+more. Try **Create → Blockout → Stairs** and **Create → Blockout → Ramp**
+and walk up them, or **Create → Blockout → Wall with Door** and walk through
+it (the inspector sizes and moves the opening; a sill height above 0 makes it a
 window). Its 1.2 m doorway also lets a navigation agent of the default
 0.4 m radius through; a narrower door blocks the navmesh (see
 [navigation.md](navigation.md)).
 
 If you make a mistake in a script, the code is underlined with a red wavy
-line and the problem is listed below the code; click it to jump there.
-Hover the underlined code to read the message. Misspell a name — say
-`self.positon` — and Spark suggests the one you meant ("did you mean
-`position`?"): click **Change to position** under the code to fix it. Yellow
-underlines are warnings: the script still runs, but something looks wrong,
-such as a hook named `on_fixed_updat` that the engine would never call.
-
-To see what a script does while it runs, click a line number in the script
-editor (or press **F9** on a line): a red dot marks a breakpoint. Press
-**Play**; when the game reaches that line it stops, the line is highlighted
-and the **Debug** panel shows the call stack, the local variables and the
-script's variables. Step with **F10** (over), **F11** (into) and
-**Shift+F11** (out), continue with **F5**. Add expressions such as `score`,
-`items[i].hp`, `hp < MAX_HP` or `other.name` to the watch list (expressions
-as you write them in the script: variables, constants, enum variants,
-operators and builtins that only read; calls that could change the game and
-array or struct literals are not evaluated), click a frame of the call stack to look at
-its caller, and use **Copy stack** to paste the stack into a bug report.
-Tick **Pause on errors** to stop at a script's runtime error instead of
-only logging it; errors in the console link to their line.
+line and the problem is listed below the code; click it to jump there. A
+misspelt name comes with a fix: click **Change to position** (or whatever
+Spark suggests) under the code. To watch a script run line by line, click a
+line number to set a breakpoint and press **Play**. The
+[cheat sheet](editor-reference.md#debugging-scripts) explains warnings,
+breakpoints, stepping and watches.
 
 ## 5. Make the camera follow the player
 
@@ -211,7 +170,7 @@ Walk a few steps and the player leaves the screen: the game shows what
 1. Right-click `Main Camera` in the hierarchy → **Attach new script…**. The
    editor suggests the **Follow camera** template for a camera; keep it and
    click **Create**.
-2. Press **Play**, click the view and walk around: the camera follows from
+2. Press **Play** and walk around: the camera follows from
    behind and above, and moves in front of walls that would hide the
    player.
 
@@ -223,7 +182,7 @@ catches up.
 
 ## 6. Add coins to collect
 
-1. **Create → Cylinder.** Rename it `Coin`. In **Transform**, set
+1. **Create → 3D Objects → Cylinder.** Rename it `Coin`. In **Transform**, set
    **Scale** to `0.6`, `0.1`, `0.6` and **Rotation** X to `90` so it stands
    up like a coin.
 2. In **Mesh Renderer → Material**, set **Base color** to `#FFC83D` (type
@@ -240,12 +199,17 @@ catches up.
    it.
 6. Click the **Scene** tab, select the coin and press **Ctrl+D** a few
    times; move each copy with the move gizmo (drag the arrows, or the
-   squares to move on a plane; hold **Ctrl** to snap to the step shown in
-   the viewport toolbar, which `[` and `]` halve and double). Copies keep
+   squares to move on a plane; moves snap to the step shown in the
+   viewport toolbar, which `[` and `]` halve and double, and holding
+   **Ctrl** moves freely). Copies keep
    the tag, the trigger and the script. **Edit → Duplicate Array…**
    (Ctrl+Shift+D) makes several evenly spaced copies in one go.
 7. Press **Play** and collect them all. Each pickup prints a message in the
    **Console**.
+
+**Shortcut:** **Create → Gameplay → Coin** makes a ready coin (gold disc,
+trigger, `coin` tag and Collectible script) in one click. Building one by
+hand once shows you what it is made of.
 
 ## 7. Show the score on screen
 
@@ -256,8 +220,10 @@ everything it can do.
 1. **Create → Game UI → Text.** This adds a `Canvas` with a `Text` inside
    it. Rename the text to `Score`. A new text is empty — the script below
    fills it — so the Scene view shows its name as a faint placeholder,
-   `‹Score›`, in the middle of the view. The placeholder is only drawn in
-   the editor; the game shows nothing until the script sets the text.
+   `‹Score›`, in the middle of the view (small, whatever the text's size).
+   The placeholder is only drawn in the editor; the game shows nothing until
+   the script sets the text. **View → Placeholders for empty texts** hides
+   them.
 2. Pin it to the top-left corner. In **UI Rect**, open **Anchors, pivot &
    rotation** and set **Anchor min** and **Anchor max** to `0`, `0` (the
    top-left of the screen) and **Pivot** to `0`, `0` (the text's own
@@ -267,11 +233,15 @@ everything it can do.
 3. In **UI Text**, set **Align** to `Left`, **Outline width** to `2` (easy
    to read on any background) and **Size** to `48`. Leave **Text** empty.
 4. `‹Score›` now sits in the top-left corner of the Scene view, where the
-   game will show the score. The Scene view previews the game UI: the
-   **Game UI** button in the view's toolbar (the four squares) hides and
-   shows it, and it fades while a 3D object is selected so the level shows
-   through (**View → Fade game UI while editing 3D objects** turns that
-   off).
+   game will show the score. The Scene view previews the game UI while a
+   UI element is selected and hides it while you work on the level, so
+   menus never cover what you build; the **UI** button in the view's
+   toolbar (**UI hidden** / **UI editing** / **UI on**) switches it on for
+   good.
+
+**Shortcut:** **Create → Game UI → HUD Text** does steps 1 to 3 in one
+click: a big outlined text pinned to the top-left corner (rename it
+`Score`).
 
 Now make it count. Right-click `Canvas` → **Attach new script…**, name it
 `game`, choose the **Empty** template, click **Create** and replace the
@@ -372,7 +342,7 @@ restarts.
 A game gets interesting when something can go wrong. Add a lava pit that
 hurts the player: touch it three times and you lose.
 
-1. Click the **Scene** tab, then **Create → Cube**. Rename it `Lava`. In
+1. Click the **Scene** tab, then **Create → 3D Objects → Cube**. Rename it `Lava`. In
    **Transform**, set **Position** to `4`, `0.05`, `0` and **Scale** to `3`,
    `0.1`, `3`: a flat slab on the floor, a few metres to the right of the
    cube the project started with.
@@ -393,7 +363,7 @@ hurts the player: touch it three times and you lose.
    nothing in the scene is tagged `player` (`target_tag`), the inspector
    says so in red, and the console says so (once per hazard) when something
    touches the lava.
-5. Press **Play**, click the view and walk into the lava. The player is
+5. Press **Play** and walk into the lava. The player is
    thrown back and blinks for a moment (it cannot be hurt again while it
    blinks), and the console shows `ouch! health 2.0`: the Player controller
    from step 4 has `health` 3 and loses one point per hit. At 0 it stops
@@ -450,10 +420,33 @@ fn show_message(text: str) {
 Press **Ctrl+S** and **Play**. The score line shows the health; walk into
 the lava three times and **The lava got you!** appears.
 
-Other gameplay templates work the same way: **Moving platform** (attach it
-to a cube with a **Rigid Body** set to *Kinematic Position*; the player
-rides it), **Timer** (a countdown that sets `time_up` at zero) and **Health**
-(health for enemies and props, destroyed at 0).
+You don't have to write every rule yourself. **Create → Gameplay** makes
+ready-to-play pieces with their script already attached — **Spawn Point**,
+**Checkpoint**, **Kill Zone**, **Jump Pad**, **Goal**, **Coin**, **Moving
+Platform**, **Disappearing Platform** (flashes, vanishes under the player and
+comes back), **Spinner** (a spinning bar that sends the player back; untick
+**Kills** to make it only push), **Spinning Platform**, **Enemy**, **Game Rules + HUD** (a score, a timer, win and lose messages
+and R to restart), **Title Screen** (the menu the game opens on: Play,
+Options with a volume slider, Quit) — and **Create → Game UI → HUD Text** is a big outlined
+text already pinned to the top-left corner, like the `Score` you made in
+step 7. [Your first obby](#your-first-obby) builds a whole game from them.
+
+![Create → Gameplay](images/create-gameplay.png)
+
+The **Attach new script…** dialog has more templates: **Moving platform**
+(the player rides it), **Rotator**, **Door** and **Switch**, **Enemy
+patrol** and **Enemy chaser**, **Timer** (a countdown that sets `time_up` at
+zero), **Health** (health for enemies and props, destroyed at 0), **Timed
+attack** (winds up, strikes, cools down: the example to copy for anything
+timed, written with `wait`; see
+[attack and cooldown](scripting-api.md#a-gameplay-example-attack-and-cooldown))
+and more, each described in [Script templates](scripting-api.md#script-templates).
+The dialog suggests the one that fits the object's name and components. A
+script that moves its own object needs a **Kinematic** Rigid Body: attaching
+a template that does (Moving platform, Rotator, Door…) sets that for you,
+and if a Static object is moved by a script anyway, the inspector warns on
+its Rigid Body with a **Make it Kinematic** button (and the console says so
+once when you press Play).
 
 ## 10. Play again
 
@@ -538,94 +531,40 @@ next.
 
 ## 11. Save and share
 
-* **Ctrl+S** saves the scene (and, in a script tab, the script). The editor
-  asks before closing if you have unsaved changes. The dot after the scene
-  name means unsaved changes; undoing back to the saved state clears it.
-* If the scene changes on disk while you have unsaved changes (another
-  program, a teammate, a version-control update), a banner offers
-  **Reload from disk** (Undo brings your version back, and a banner then
-  reminds you that saving replaces the version on disk), **Keep mine** or
-  **Compare…**. Saving over a newer file always asks first, and so does
-  **Save Scene As…** onto a file that exists. A script tab works the same
-  way: saving a script changed elsewhere since you opened it shows **Reload
-  from disk** / **Keep my version** in the tab (keeping yours, the next save
-  replaces the file).
-* Unsaved work (scene, prefab, script tabs) is copied every 30 seconds to
-  the project's `.ember/recovery` folder, never over your files. If the
-  editor crashes, the next start offers to **Restore** it; **File → Recover
-  Unsaved Work…** offers it again later.
-* A prefab moved or deleted outside the editor marks its instances with a
-  warning icon in the hierarchy; the inspector offers **Relink…** (files
-  with the same name are listed first) and **Unpack**.
+* **Ctrl+S** saves what you are working on: the script in a script tab,
+  otherwise the scene. **File → Save All** (**Ctrl+Alt+S**) saves both; the
+  status bar reminds you when the scene is unsaved while you edit a
+  script. The dot after the scene name means unsaved changes; the editor asks before closing
+  if there are any. Unsaved work is also copied aside every 30 seconds: if
+  the editor crashes, the next start offers to **Restore** it.
 * **File → Export Game…** builds a standalone game that runs without the
-  editor: an executable plus a `.pak` file with your assets (on macOS, one
-  `.app` bundle). Choose the **Target** — Windows, macOS or Linux; the
-  dialog starts on the system you are using — and click **Export**. Each
-  system gets its own output folder next to the project,
-  `<project>-build/linux`, `<project>-build/windows`, …, so exports for
-  different systems never mix.
+  editor. Choose the **Target** — Windows, macOS or Linux; the dialog starts
+  on the system you are using — and click **Export**. The game goes into a
+  folder next to the project (`<project>-build/linux`,
+  `<project>-build/windows`, …). The dialog tells you in plain words if
+  something is missing, such as the player program for another system.
+* To share the game, send your friends one file: **Create .zip** (on the
+  dialog's result page) packs the game into `<game>-<system>.zip`. They
+  unzip it and start the game. Export again later and the zip is updated
+  with it.
+* **File → Project Settings** sets the game's name and version, and whether
+  Escape opens a small pause menu (Resume / Quit) in the exported game. By
+  default it does, unless your scripts use Escape themselves. Its other
+  tabs give the game its own **Icon** (a square PNG; you see it at every
+  size), a **Splash Screen** (your logo and/or "Made with Ember") and how
+  the **Window** opens: windowed or fullscreen, its size, and whether the
+  game keeps running in the background.
+* To put the game online, upload the zips to a page on
+  [itch.io](https://itch.io/game/new), or let the result page upload it
+  with itch.io's butler tool. [Shipping a game](shipping.md) walks through
+  it, with what Windows shows players for an unsigned game and how to sell
+  on Steam.
 
-Every target needs an `ember-player` built for that system. Editors
-downloaded as a package (built with `tools/build_dist.py`; the Windows
-package is cross-built on Linux with `--os windows`) bring players
-for Linux and Windows in their `players/` folder, and the dialog finds them
-automatically: choose a target and click **Export** — no Rust toolchain
-needed. The dialog shows the player it will ship, what kind of build it is
-and how big the game will be, or exactly how to get a player on your
-computer:
-
-| Target | Player |
-|--------|--------|
-| Any target the editor package includes | Found in `players/<target>/` next to the editor. |
-| The system the editor runs on, from the Ember sources | Found in cargo's target folder (`cargo build --profile dist -p ember-runtime --bin ember-player` builds it). |
-| Windows, from Linux or macOS, from the Ember sources | Cross-compiled: `rustup target add x86_64-pc-windows-gnu`, install MinGW-w64 (`sudo apt install gcc-mingw-w64-x86-64`, `brew install mingw-w64`, …), then `cargo build --profile dist -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu`. The dialog finds the result and can copy the command for you. |
-| macOS, from another system | Needs Apple's SDK, so build `ember-player` on a Mac and choose it in the **Player** field. |
-| Any target | A prebuilt `ember-player` for that system, chosen in the **Player** field. The editor remembers it per target and refuses a player built for another system. |
-
-**Game size.** A release player (cargo's `dist` profile: whole-program
-optimisation, no debug information; function names are kept so crash
-reports are readable) is about 40 MB (16 MB zipped); a debug build
-of the same player is about 233 MB and much slower. Every player records
-how it was built, and the dialog (like `ember-editor export` and the
-`export.game` RPC) warns before shipping a debug player, says how big it
-is and where to get a release one. It also records which engine sources it
-was built from: when several players are around, the one built from the
-same sources as the editor wins, and a stale one (say, an old
-`target/release` build) gets a warning.
-
-When the export is done the dialog shows where the game is, its size and
-anything left to do, with **Open Folder** and, for the system the editor
-runs on, **Play**. To share the game, send your friends one file:
-**Create .zip** packs the game and its `.pak` (or the macOS app) into
-`<game>-<system>.zip` next to the system's folder (for example
-`my_game-build/my-game-windows.zip`; inside the folder when you typed
-another one), with the executable permission Linux and macOS need
-recorded inside, whichever system you export on. They unzip it and start
-the game. The zip is made in the background: you can close the result
-page meanwhile, the status bar says when it is done, and exporting into
-the same folder waits until then. From the command line:
-`ember-editor export --project my_game --out dist/my_game --target windows --zip`.
-
-**Native scripts.** An export also compiles your scripts to native code
-with a C compiler (any `cc`, `clang` or `gcc` for your own system; MinGW-w64
-to export for Windows from Linux or macOS). The library ships next to the
-game and makes script-heavy games faster from the first frame. If no
-compiler is found, the export still works, the scripts run as they do in
-the editor, and the export notes say what to install. See
-[spark/aot.md](spark/aot.md).
-
-**Escape in your game.** Exported games pause on Escape with a small
-Resume / Quit menu, so players can always leave, unless your scripts use
-Escape themselves (for example `input.key_pressed("escape")` for your own
-pause menu); then Escape is yours. The export result says which it is and
-why (for example "left to the game because scripts/pause.spk line 12 calls
-`input.key_pressed("escape")`"). Only literal key names are detected: if
-your script builds the name at run time, decide yourself by adding
-`player: (escape_menu: Off)` (Escape always goes to your scripts) or
-`player: (escape_menu: Always)` to `ember.project.ron`. A click on **Quit
-game** quits at once; with the keyboard it takes two steps (select **Quit
-game** with the arrow keys or Tab, then press Enter), so a stray key never
-ends the game.
+Where the players for each system come from, how big a game is, native
+scripts and the details of Escape are in
+[Exporting in detail](editor-reference.md#exporting-in-detail); saving,
+recovery and files changed by other programs in
+[Saving and recovery](editor-reference.md#saving-and-recovery).
 
 After exporting, the editor's console lists anything left to do before you
 share the game:
@@ -646,9 +585,207 @@ share the game:
   `chmod +x my-game.app/Contents/MacOS/my-game`), or tell players to run
   that command once.
 
+## Your first obby
+
+An *obby* (obstacle course) is a row of platforms to jump across, with
+things that send you back and a finish line at the end. You can build one
+without writing a line of code: every piece comes from **Create →
+Gameplay**, with its script already attached. Below, "set **Position** to
+`0`, `1`, `-9`" means: select the object and type those three numbers into
+**Transform → Position** in the inspector (X is left/right, Y up, and
+negative Z goes away from the camera).
+
+![Playing the finished obby](images/obby-play.png)
+
+**The start**
+
+1. Create a project with the **Empty 3D** template (step 1). Select `Floor`
+   and press **Delete**, then the same for `Cube`: the course floats in the
+   sky, so falling off means something.
+2. **Create → Gameplay → Spawn Point** and set its **Position** to `0`, `0`,
+   `0`. This blue pad is where the player starts, and where it comes back to
+   after falling.
+3. Make the player as in steps 3 and 4: **Create → Physics → Player
+   Character**, then right-click `Player` → **Attach new script…** →
+   **Create** (the suggested **Player controller**). Set its **Position** to
+   `0`, `1`, `0`, on the pad.
+4. Make the camera follow it as in step 5: right-click `Main Camera` →
+   **Attach new script…** → **Create** (the suggested **Follow camera**).
+
+**The course**
+
+5. **Create → Blockout → Platform** twice. Set the first one's **Position**
+   to `0`, `-0.25`, `-4` and the second one's to `0`, `0.75`, `-9`: a step
+   and a jump up.
+6. **Create → Gameplay → Checkpoint**, **Position** `0`, `1`, `-9`, on the
+   second platform. Once the player has touched it, falling brings it back
+   here instead of to the start.
+7. **Create → Gameplay → Moving Platform**, **Position** `0`, `0.75`,
+   `-17.5`. It slides 4 m towards the second platform and back, and carries
+   the player. Its **Travel**, **Speed** and **Pause** are in the inspector.
+8. Two more **Create → Blockout → Platform**, at `0`, `0.75`, `-21.5` and
+   at `0`, `0.75`, `-25.5`: one long deck where the moving platform turns
+   back.
+9. **Create → Gameplay → Kill Zone**, **Position** `0`, `1.15`, `-23.5` and
+   **Scale** `4`, `0.3`, `0.6`: a red stripe across the middle of the deck
+   that sends the player back to the checkpoint. Walk up to it and jump over.
+10. **Create → Gameplay → Goal**, **Position** `0`, `1`, `-26.5`, at the far
+    end. Touching it wins.
+
+**Coins and rules**
+
+11. **Create → Gameplay → Coin** four times, at `0`, `1`, `-4`, at `1.2`,
+    `2`, `-9`, at `0`, `2.5`, `-15` (over the gap: grab it from the moving
+    platform) and at `-1.2`, `2`, `-25.5`.
+12. **Create → Gameplay → Game Rules + HUD**. It counts the coins, shows a
+    timer, and shows **You win!** at the goal; press **R** to play again.
+    Its options (a time limit, a number of lives, the restart key) are in the
+    inspector when you select `Game Rules`.
+13. **Create → Gameplay → Title Screen**. The game now opens on a menu with
+    the project's name, **Play**, **Options** (a volume slider) and
+    **Quit**; the level waits behind it until you press Play, and the arrow
+    keys, Enter and a gamepad work too. Change the title, the button texts
+    and colours by selecting them under `Title Screen` in the Hierarchy.
+
+Press **Play** and run the course: walk off the pad,
+jump up to the checkpoint, ride the moving platform, hop the red stripe and
+touch the flag. Then make it yours: duplicate platforms with **Ctrl+D**,
+spread them further apart, put a **Create → Gameplay → Jump Pad** in front
+of a high platform (its **Launch Speed** sets how high it throws you), add
+**Create → Gameplay → Enemy**, or give the
+platforms colours and models from the [Starter Content](#starter-content).
+For a harder course add **Create → Gameplay → Disappearing Platform** and
+**Spinner** (its **Degrees Per Second** and **Axis** are in the inspector).
+
+**Why did I go back?** The respawn message says what sent you back
+("Touched Spinner", "Fell off the level"). To see every invisible trigger
+and kill zone while you play, click the see-through cube on the play
+toolbar (**Show collision shapes while playing**, also in the View menu):
+solid things are drawn green, triggers blue, and whatever kills or hurts
+red.
+
+**See-through or walk-through platforms.** A blockout platform draws and
+collides through its part (the `Deck` child). Its inspector has a **Parts**
+card with **Solid** (untick it and the player walks through, like Roblox's
+CanCollide), **Visible**, **Transparency** and **Colour**, and in a script
+`self.solid = false` or `self.alpha = 0.3` on the platform itself works the
+same way.
+The **Place** strip under the Scene view (**B**) puts platforms, ramps and
+stairs where you click, which is quicker than typing positions once you get
+going.
+
+**Try a jump without running the whole course.** Right-click a platform in
+the Scene view and choose **Play From Here** (or point at it and press
+**Ctrl+Shift+F5**): the game starts with the player standing right there, skipping the
+title screen, and falling brings you back to that spot until you touch a
+checkpoint. Restarting the game (**R**) starts you there again too (turn that
+off in **File → Preferences → Restart at Play From Here spot**). Press the stop button (or **Ctrl+P**) to go back to editing, move
+the platform, and try again. Select the `Player` or the `Spawn Point` to see
+how far and how high the player can jump (the green arc in the Scene view);
+select a Jump Pad to see where it throws you.
+
+## Block out a level
+
+Blocking out means building a level from plain shapes first, to try its
+sizes and paths before anything is modelled. Ember draws those shapes
+straight into the scene, edits them like ProBuilder, and cuts doors with
+booleans. Start from any project with a player (step 3, or the **Starter**
+template) and a floor.
+
+1. **Draw a room's floor.** Press **Shift+D** over the Scene view (or click
+   the pencil in its toolbar; right-click the pencil and pick **Platform**).
+   Drag a rectangle on the floor about 8 m by 6 m (the panel at the bottom
+   left shows the sizes, snapped to the grid), let go, move the mouse up a
+   little and click. Or, while dragging, type `8`, **Tab**, `6`, **Tab**,
+   `0.5` and press **Enter** for exact sizes.
+2. **Draw the walls.** Right-click the pencil and pick **Wall**, then drag
+   along one edge of the platform, let go, pull the height to 3 m and click.
+   Draw the other three walls the same way. **Esc** stops drawing.
+3. **Cut a doorway.** Pick **Box** in the pencil's menu and draw a box 1.2 m
+   wide and 2.3 m high pushed through the middle of a wall. Click the wall,
+   **Shift**+click the box (the box is now the active object), and choose
+   **Tools → Mesh → Boolean: Subtract Active from First**. The box is gone
+   and the wall has a door. **Ctrl+Z** would bring both back.
+4. **Add a balcony.** Draw a box 2 m wide, 1 m deep and 3 m high against
+   the back wall, select it and press **Ctrl+E** to edit its mesh. Press
+   **3** for faces, click the face pointing into the room, then hold
+   **Shift** and drag the gizmo arrow that points into the room: the face
+   extrudes into a ledge. Click **Done** (or press **Esc**).
+5. **Stairs up.** Pick **Stairs** in the pencil's menu and drag from the
+   floor towards the balcony: the stairs climb along the drag. Pull their
+   height to the ledge's top and click.
+6. **Check it from every side.** Press **Alt+Q**: the Scene view shows
+   perspective, top, front and side views at once. Click in the top view
+   and drag the stairs until they meet the ledge; press **Alt+Q** again to
+   go back to one view.
+7. **Paint a face.** Edit the floor (**Ctrl+E**, **3**) and drag a material
+   from Assets onto one face: only that face changes. The **Mesh editing**
+   card in the inspector moves and turns its texture.
+8. **Walk it.** Turn on **View → Character collision (playing)** and press
+   **Play**. Walk through the door and up the stairs. The player's capsule
+   is drawn green while it stands on ground; if it ever gets stuck, the
+   view shows on what.
+
+Every drawn shape is solid in the game right away (its collider follows
+every edit), and all of it is saved with the scene. The full list of mesh
+operations, shortcuts and options is in the
+[editor reference](editor-reference.md#level-geometry).
+
+## Set the mood
+
+Open **Scene Settings** (the tab next to the Inspector). **Quick setup** at
+the top has what you need most: pick a **Sky** (**Day**, **Sunset**,
+**Night**, **Overcast**, **Space** or **Studio**; each sets the sky, the sun
+and the exposure in one step, and Ctrl+Z undoes it), drag **Time of day** to
+move the sun from sunrise through noon to night, switch **Fog** on, and make
+the picture lighter or darker with **Brightness**. The same presets are
+buttons in **Sky & Ambient Light**. With the *Physical* sky, the sun's
+**Elevation** in the **Sun** section is the time of day: lower it and the sky
+turns red and the light orange; below the horizon the stars and the moon come
+out and the sun becomes moonlight. **Sky → Sky colour** is the quick
+alternative: one colour, and the horizon and ground follow it.
+
+Lights from **Create → Lights** cast shadows, and spot and area lights hang in
+front of the camera, aimed at what you are looking at. A model that looks
+like shiny plastic gets a **Make matte** button in its material section.
+
+## Starter Content
+
+The **Starter Content** tab (next to **Assets**; **View → Show Starter
+Content** or **Assets → New → From Starter Content…** also open it) holds
+free models, materials, sounds and music that come with the editor: a
+character, a coin, a gem, a heart, a key, a crate, a tree, a rock, spikes and a flag; grid
+"prototype" materials for blocking out levels, and textured brick, concrete,
+cobblestones, floor tiles, wood planks, grass, brushed steel, gold, fabric and
+glowing lava (full PBR: colour, normal, roughness and occlusion maps); jump, pickup, hurt, checkpoint, win and lose
+sounds and more; two music loops. They are all CC0, so you can use them in any
+game. The materials are projected in world space, so they tile at the same
+size on a stretched floor, a wall or a small box without any UVs to set up.
+
+![The Starter Content tab](images/starter-content.png)
+
+* **Drag** a model into the Scene view to place it there, or a material onto
+  an object to paint it.
+* **Double-click** a tile: a model is placed in front of the camera, a
+  material goes onto the selected objects, a sound plays (so does the play
+  button on its tile).
+* **Add to project** only copies the file.
+
+Some models arrive ready to play, as the piece they picture: the **coin**
+and the **gem** as collectibles, the **key** as a pickup named Key, the
+**flag** as the Goal and the **spikes** as a hazard that hurts and knocks
+the player back. Each has its trigger and script, like the pieces of
+**Create → Gameplay**; remove the script in the inspector to keep only the
+look. The **character** is what new Player Characters wear; drop it onto
+another character to dress it.
+
+Whatever you use is copied into your project, under `assets/starter/`, and
+exported with your game; a tile with a check mark is already there. A drag
+you drop on nothing copies nothing.
+
 ## Use your own character
 
-The blue capsule is only the player's stand-in. To give it a real look,
+The Starter Content humanoid is only the player's stand-in. To give it your own look,
 import a glTF or GLB character (drag the file into **Assets**, or **File →
 Import…**), then drag it from **Assets** onto `Player` — its row in the
 hierarchy, or the capsule in the Scene view. In one undo step the editor:
@@ -683,12 +820,15 @@ speed.
 
 ## Where next
 
+* [Editor cheat sheet](editor-reference.md) — every panel, key and option
+  of the editor, building tools, the debugger and exporting in detail.
 * [Sound & Effects](sound.md) — sounds, music and particle effects (fire,
   sparkles, smoke) for your game.
 * [spark/coming-from-lua.md](spark/coming-from-lua.md) — Spark for Lua,
   Roblox and LÖVE developers.
 * [scripting-api.md](scripting-api.md) — everything scripts can do (physics,
-  input, audio, UI, scenes, saves…).
+  input, audio, UI, scenes, saves…), and every
+  [script template](scripting-api.md#script-templates).
 * [ui.md](ui.md) — game UI: menus, buttons, sliders, layouts and HUDs.
 * [spark/spec.md](spark/spec.md) — the Spark language reference.
 * `projects/` — complete example games (a starter game, Tetris, an arena

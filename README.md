@@ -2,11 +2,43 @@
 
 # Ember
 
-Ember is a 3D game engine written in Rust, with its own scripting language,
-**Spark**. It runs on Windows, macOS and Linux. It ships with an editor, a
-standalone player and an exporter, and every editor feature can be driven
-over a JSON-RPC API, so AI agents and scripts can build and test games
-without a human at the keyboard.
+Ember is a free 3D game engine for making your own games: walk-around
+adventures, obstacle courses, racers, shooters, puzzles. You build levels in
+the **editor**, give objects behaviour with **Spark**, a small scripting
+language that is easy to pick up (and familiar if you know Lua or Roblox),
+press **Play** to try them, and export a game your friends can run on
+Windows, macOS or Linux.
+
+![The Ember editor with the starter game open](docs/images/editor.png)
+
+## Get started
+
+1. **Get the editor.** Download the editor package for your system and unzip
+   it (packages are built with `tools/build_dist.py`; to build the editor
+   yourself, see [Building from source](#building-from-source)).
+2. **Run `ember-editor`.** The project launcher opens.
+3. **Click New Project**, keep the **Starter game** template and click
+   **Create & Open**. Press **Play** (the triangle at the top), click the
+   Scene view and run around: WASD walks, Space jumps.
+4. **Follow the interactive tutorial.** It starts by itself the first time
+   and walks you through making a player, giving it a script, playing and
+   adding a coin (**Help → Interactive Tutorial** brings it back).
+5. **Make your first game** with
+   **[the Getting Started guide](docs/getting-started.md)** (**Help →
+   Getting Started** in the editor): an obstacle course without code in 15
+   minutes, or a coin game with score, win, lose, restart and export in 30.
+
+Coming from Lua, Roblox or LÖVE?
+**[docs/spark/coming-from-lua.md](docs/spark/coming-from-lua.md)** maps what
+you know to Spark. Every key and panel of the editor is in the
+**[Editor cheat sheet](docs/editor-reference.md)**.
+
+## What is inside
+
+Ember is written in Rust. It ships with an editor, a standalone player and
+an exporter, and every editor feature can be driven over a JSON-RPC API, so
+AI agents and scripts can build and test games without a human at the
+keyboard.
 
 | | |
 |---|---|
@@ -19,14 +51,11 @@ without a human at the keyboard.
 | **Scenes & prefabs** | Compact, diff-friendly RON files (defaults omitted, versioned with migrations); linked prefab instances with per-component overrides, apply/revert/unpack, nested prefabs and a prefab edit mode; atomic scene switches with `on_destroy`, persistent entities, additive and asynchronous loading; hot reload of scripts, textures, models, sounds and prefabs |
 | **Input** | Keyboard, mouse and hot-pluggable gamepads (gilrs, rumble); rebindable input actions from `input.ron` with radial/axial deadzones and 2D composites; typed text for name entry; exact press/release edges in both `on_update` and `on_fixed_update` |
 | **Saves** | Typed save slots and player preferences in the per-user data directory: atomic writes, checksummed versioned format, validated slot names; in-memory while playing in the editor |
-| **Editor** | egui: hierarchy, inspector, transform gizmos, play/pause/step, console, asset browser, script editor with live diagnostics, undo/redo |
+| **Editor** | egui: hierarchy, inspector, transform gizmos, play/pause/step, console, asset browser, script editor with live diagnostics and a debugger, undo/redo; ready-to-play gameplay pieces (spawn point, checkpoint, kill zone, goal, coin, moving platform, enemy, game rules + HUD), script templates, a CC0 starter content library and a guided first-run tutorial |
 | **Automation** | Localhost JSON-RPC server (100+ methods, including simulated gamepads and typed text), `ember-ctl` CLI client, headless mode |
 | **Shipping** | `ember-editor export` produces a standalone executable (a `.app` bundle on macOS) and a checksummed `.pak` asset bundle for Windows, macOS or Linux, from any of them given a player built for the target (`tools/build_dist.py` packages the editor, also cross-built for Windows on Linux, with ~40 MB release players for Linux and Windows, found automatically; the export dialog warns before shipping a debug player and says what is missing and how to get it); exported games pause on Escape with a Resume / Quit menu unless the game uses Escape; the player writes rotating log files, crash reports and minidumps of native crashes (segfaults, aborts; via an out-of-process monitor) to the per-user data directory, recovers from lost surfaces and GPU devices, scales HUDs on HiDPI displays, lets games switch fullscreen/resolution/vsync at runtime, and runs without a console window on Windows; every file the engine saves is written atomically |
 
-## Quick start
-
-New to Ember? Follow **[docs/getting-started.md](docs/getting-started.md)** — your first game (score, win, lose, restart, export) in 30 minutes.
-Coming from Lua, Roblox or LÖVE? **[docs/spark/coming-from-lua.md](docs/spark/coming-from-lua.md)** maps what you know to Spark.
+## Building from source
 
 ```sh
 # Requirements: Rust (stable), a Vulkan/Metal/DX12 GPU.
@@ -72,11 +101,13 @@ launchers), they find the user's running Wayland or X11 session themselves.
 Use `--headless` to run the editor without a window.
 
 Editor controls: right-drag to look around (hold it and use WASD/QE to fly),
-Shift+middle-drag or Alt+left-drag to orbit around the selection (the
-middle button can orbit instead of pan in Preferences), middle-drag to pan, scroll to zoom, F to frame the selection, Alt+J/H/K for orthographic
+Shift+middle-drag or Alt+left-drag to orbit around the selection (Ctrl+Alt
+where the window manager takes Alt+drag; dragging the orientation widget
+works with the left button alone; the middle button can orbit instead of pan
+in Preferences), middle-drag to pan, scroll to zoom, F to frame the selection, Alt+J/H/K for orthographic
 top/front/right views (Alt+G back to perspective), Ctrl+1..9 to save a view
 and 1..9 to return to it, M for the ruler, W/E/R/T to switch gizmo modes,
-Ctrl to snap (`[`/`]` halve/double the step, hold V and drag from a vertex to
+snapping on by default with Ctrl to invert it (`[`/`]` halve/double the step, hold V and drag from a vertex to
 snap it onto another, hold S to drop onto a surface), Ctrl+Z/Y to undo/redo,
 Ctrl+S to save, Ctrl+D to duplicate, Del to delete. The placement palette
 (toolbar) places blockout pieces and prefabs with a click, B places again.
@@ -139,6 +170,7 @@ See [docs/rpc.md](docs/rpc.md) for every method.
 ## Documentation
 
 * [docs/getting-started.md](docs/getting-started.md): the first-game tutorial
+* [docs/editor-reference.md](docs/editor-reference.md): the editor cheat sheet (panels, keys, building, debugging, exporting)
 * [docs/spark/coming-from-lua.md](docs/spark/coming-from-lua.md): Spark for Lua, Roblox and LÖVE developers
 * [docs/architecture.md](docs/architecture.md): crates, data flow, determinism
 * [docs/scripting-api.md](docs/scripting-api.md): the engine API available to Spark

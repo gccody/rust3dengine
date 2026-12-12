@@ -3,10 +3,16 @@
 //! Every shortcut — the global shortcut handler, menu entries, the command
 //! palette, tooltips and the shortcut editor — reads its keys from one
 //! [`Keymap`], so remapping a command in Preferences changes it everywhere at
-//! once. A keymap is a *preset* (Ember's own defaults, or the bindings Unity
-//! and Godot users have in their fingers) plus the user's per-command
+//! once. A keymap is a *preset* (Ember's own defaults, or the bindings Unity,
+//! Godot and Unreal users have in their fingers) plus the user's per-command
 //! overrides, stored in the editor preferences as readable text
 //! (`"Ctrl+Shift+S"`) under a stable command id (`"save_as"`).
+//!
+//! Editor plugins' menu items and commands are bindable too
+//! ([`KeymapPrefs::plugins`]): they have no preset keys, are stored by
+//! [`plugin_action_id`] (`"editor/ring_tool.spk::spawn_ring"`) and take
+//! part in the same conflict checks as the commands, so a key never
+//! silently does two things.
 //!
 //! The keymap the GUI uses is installed into the egui context each frame
 //! ([`install`]); code that only has the context (menus, tooltips) reads it
@@ -40,14 +46,18 @@ pub enum KeymapPreset {
     /// Godot: F5 plays, F7 pauses, F8 stops, T toggles local space, Y snap,
     /// Ctrl+Shift+P opens the command palette.
     Godot,
+    /// Unreal: Alt+P plays, Ctrl+W (and Ctrl+D) duplicates, End drops to
+    /// the floor, Ctrl+` toggles local space, Ctrl+P searches commands.
+    Unreal,
 }
 
 impl KeymapPreset {
     /// Every preset, in menu order.
-    pub const ALL: [KeymapPreset; 3] = [
+    pub const ALL: [KeymapPreset; 4] = [
         KeymapPreset::Ember,
         KeymapPreset::Unity,
         KeymapPreset::Godot,
+        KeymapPreset::Unreal,
     ];
 
     /// The preset with this stored name (any case); `None` for a name this
@@ -69,6 +79,7 @@ impl KeymapPreset {
             KeymapPreset::Ember => "Ember (default)",
             KeymapPreset::Unity => "Unity",
             KeymapPreset::Godot => "Godot",
+            KeymapPreset::Unreal => "Unreal",
         }
     }
 
@@ -83,6 +94,9 @@ impl KeymapPreset {
             }
             KeymapPreset::Godot => {
                 "F5 plays, F7 pauses, F8 stops, T toggles local space, Y snaps, Ctrl+Shift+P palette"
+            }
+            KeymapPreset::Unreal => {
+                "Alt+P plays, W/E/R tools, F focuses, End drops to the floor, Ctrl+W duplicates, Alt+drag a gizmo copies"
             }
         }
     }
@@ -117,6 +131,31 @@ pub struct KeymapPrefs {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub other_presets: BTreeMap<String, Overrides>,
+    /// Keys of editor plugins' actions, by [`plugin_action_id`] (the same
+    /// in every preset: plugins have no preset keys).
+    #[serde(
+        deserialize_with = "lenient_overrides",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub plugins: Overrides,
+}
+
+/// The id a plugin action's keys are stored under: its plugin file and
+/// function (`"editor/ring_tool.spk::spawn_ring"`).
+pub fn plugin_action_id(plugin: &str, function: &str) -> String {
+    format!("{plugin}::{function}")
+}
+
+/// Reads bindings from preference texts: readable, distinct, at most
+/// [`MAX_BINDINGS`].
+fn parse_list(texts: &[String]) -> Vec<KeyboardShortcut> {
+    let mut list: Vec<KeyboardShortcut> = Vec::new();
+    for s in texts.iter().filter_map(|t| parse_binding(t)) {
+        if !list.contains(&s) && list.len() < MAX_BINDINGS {
+            list.push(s);
+        }
+    }
+    list
 }
 
 fn lenient_preset<'de, D: serde::Deserializer<'de>>(d: D) -> Result<KeymapPreset, D::Error> {
@@ -208,6 +247,34 @@ impl KeymapPrefs {
                 }
             }
         }
+        let plugins = std::mem::take(&mut self.plugins);
+        for (id, texts) in plugins {
+            if self.plugins.len() >= MAX_OVERRIDES {
+                break;
+            }
+            let list = parse_list(&texts);
+            if id.contains("::") && id.len() <= 512 && !list.is_empty() {
+                self.plugins
+                    .insert(id, list.iter().map(format_binding).collect());
+            }
+        }
+    }
+
+    /// Sets the keys of a plugin action ([`plugin_action_id`]); none
+    /// removes its entry.
+    pub fn set_plugin(&mut self, id: &str, bindings: &[KeyboardShortcut]) {
+        let mut list: Vec<KeyboardShortcut> = Vec::new();
+        for s in bindings {
+            if !list.contains(s) && list.len() < MAX_BINDINGS {
+                list.push(*s);
+            }
+        }
+        if list.is_empty() {
+            self.plugins.remove(id);
+        } else {
+            self.plugins
+                .insert(id.to_string(), list.iter().map(format_binding).collect());
+        }
     }
 
     /// Switches to `preset`: the current overrides are put aside for the
@@ -263,6 +330,9 @@ impl KeymapPrefs {
 pub fn command_id(cmd: Command) -> String {
     if let Command::View(v) = cmd {
         return v.id();
+    }
+    if let Command::Mesh(m) = cmd {
+        return m.id();
     }
     let name = format!("{cmd:?}");
     let name = name.split('(').next().unwrap_or(&name);
@@ -415,12 +485,32 @@ pub fn preset_bindings(preset: KeymapPreset, cmd: Command) -> Vec<KeyboardShortc
             Command::Pause => vec![k(none, Key::F7)],
             Command::Stop => vec![k(none, Key::F8)],
             Command::Step => vec![k(ctrl | Modifiers::ALT, Key::P)],
-            Command::DebugContinue => vec![k(none, Key::F12)],
+            // Godot continues with F12; F5 continues too while a script
+            // is paused (it plays otherwise), so "continue with F5" holds
+            // in every preset.
+            Command::DebugContinue => vec![k(none, Key::F12), k(none, Key::F5)],
             Command::DebugPause => Vec::new(),
             Command::Palette => vec![k(ctrl | Modifiers::SHIFT, Key::P), k(none, Key::F1)],
+            // Godot's "Save All Scenes".
+            Command::SaveAll => vec![k(ctrl | Modifiers::SHIFT | Modifiers::ALT, Key::S)],
             Command::ToggleSpace => vec![k(none, Key::T)],
             Command::ToolResize => Vec::new(),
             Command::ToggleSnap => vec![k(none, Key::Y)],
+            _ => ember_bindings(cmd),
+        },
+        KeymapPreset::Unreal => match cmd {
+            // Play In Editor. Esc (Unreal's stop) stays the game's: games
+            // open their pause menus with it.
+            Command::PlayToggle => vec![k(Modifiers::ALT, Key::P)],
+            Command::Duplicate => vec![k(ctrl, Key::W), k(ctrl, Key::D)],
+            // Ctrl+W duplicates; tabs close with Ctrl+F4 as in Unreal.
+            Command::CloseTab => vec![k(ctrl, Key::F4)],
+            Command::ToggleSpace => vec![k(ctrl, Key::Backtick)],
+            // Unreal's Ctrl+P finds assets; the palette finds those too.
+            Command::Palette => vec![k(ctrl, Key::P), k(ctrl, Key::K)],
+            // Unreal's Save All and Save Current As.
+            Command::SaveAll => vec![k(ctrl | Modifiers::SHIFT, Key::S)],
+            Command::SaveAs => vec![k(ctrl | Modifiers::ALT, Key::S)],
             _ => ember_bindings(cmd),
         },
     }
@@ -476,7 +566,13 @@ pub fn game_key_warning(cmd: Command, s: &KeyboardShortcut) -> Option<String> {
 /// F10 steps a line or a frame). Debug Pause (while the game runs) and
 /// Toggle Breakpoint (any time) compete with every other command.
 pub fn may_share(a: Command, b: Command) -> bool {
+    use super::commands::CommandScope;
+    let scopes = (a.scope(), b.scope());
     paused_only(a) != paused_only(b)
+        // Scene and script commands never compete: one works in the scene
+        // panels, the other in the script editor (Ctrl+G, F2).
+        || scopes == (CommandScope::Scene, CommandScope::Script)
+        || scopes == (CommandScope::Script, CommandScope::Scene)
 }
 
 /// The clipboard operation the windowing layer turns a chord into. egui's
@@ -573,11 +669,6 @@ pub const FIXED_KEYS: &[(Modifiers, Key, &str)] = &[
         Key::Space,
         "Script editor: show completions",
     ),
-    (
-        Modifiers::COMMAND,
-        Key::Slash,
-        "Script editor: toggle comment",
-    ),
     (Modifiers::NONE, Key::F3, "Script editor: find next"),
     (Modifiers::SHIFT, Key::F3, "Script editor: find previous"),
 ];
@@ -673,10 +764,12 @@ pub struct Conflict {
     pub second: Command,
 }
 
-/// Effective bindings of every bindable command.
+/// Effective bindings of every bindable command and plugin action.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Keymap {
     entries: Vec<(Command, Vec<KeyboardShortcut>)>,
+    /// Plugin actions with keys, by [`plugin_action_id`].
+    plugins: Vec<(String, Vec<KeyboardShortcut>)>,
 }
 
 impl Default for Keymap {
@@ -693,21 +786,72 @@ impl Keymap {
             .iter()
             .map(|&cmd| {
                 let bindings = match prefs.overrides.get(&command_id(cmd)) {
-                    Some(texts) => {
-                        let mut list: Vec<KeyboardShortcut> = Vec::new();
-                        for s in texts.iter().filter_map(|t| parse_binding(t)) {
-                            if !list.contains(&s) && list.len() < MAX_BINDINGS {
-                                list.push(s);
-                            }
-                        }
-                        list
-                    }
+                    Some(texts) => parse_list(texts),
                     None => preset_bindings(prefs.preset, cmd),
                 };
                 (cmd, bindings)
             })
             .collect();
-        Self { entries }
+        let plugins = prefs
+            .plugins
+            .iter()
+            .map(|(id, texts)| (id.clone(), parse_list(texts)))
+            .filter(|(_, list)| !list.is_empty())
+            .collect();
+        Self { entries, plugins }
+    }
+
+    /// The keys of a plugin action ([`plugin_action_id`]).
+    pub fn plugin_bindings(&self, id: &str) -> &[KeyboardShortcut] {
+        self.plugins
+            .iter()
+            .find(|(p, _)| p == id)
+            .map(|(_, b)| b.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Every plugin action with keys, by id.
+    pub fn plugin_entries(&self) -> &[(String, Vec<KeyboardShortcut>)] {
+        &self.plugins
+    }
+
+    /// The plugin actions (other than `except`) bound to `shortcut`.
+    pub fn plugin_users_of(
+        &self,
+        shortcut: &KeyboardShortcut,
+        except: Option<&str>,
+    ) -> Vec<String> {
+        self.plugins
+            .iter()
+            .filter(|(id, b)| Some(id.as_str()) != except && b.contains(shortcut))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Every command bound to `shortcut` (what a plugin action would
+    /// compete with).
+    pub fn commands_using(&self, shortcut: &KeyboardShortcut) -> Vec<Command> {
+        self.entries
+            .iter()
+            .filter(|(_, b)| b.contains(shortcut))
+            .map(|(c, _)| *c)
+            .collect()
+    }
+
+    /// Plugin keys that a command or another plugin action also has:
+    /// (plugin action id, key). The command wins such a key.
+    pub fn plugin_conflicts(&self) -> Vec<(String, KeyboardShortcut)> {
+        let mut out = Vec::new();
+        for (i, (id, keys)) in self.plugins.iter().enumerate() {
+            for s in keys {
+                let shared = !self.commands_using(s).is_empty()
+                    || self.plugins[..i].iter().any(|(_, b)| b.contains(s));
+                if shared {
+                    out.push((id.clone(), *s));
+                }
+            }
+        }
+        out
     }
 
     /// The bindings of a command (empty when unbound or not bindable).
@@ -835,6 +979,41 @@ fn default_keymap() -> Arc<Keymap> {
     DEFAULT.get_or_init(|| Arc::new(Keymap::default())).clone()
 }
 
+/// The commands the guides name by key (the palette, saving, playing,
+/// undo): what [`guide_key_differences`] compares.
+pub const GUIDE_COMMANDS: &[Command] = &[
+    Command::Palette,
+    Command::Save,
+    Command::SaveAll,
+    Command::PlayToggle,
+    Command::Stop,
+    Command::Undo,
+    Command::Redo,
+    Command::Duplicate,
+    Command::Frame,
+];
+
+/// The [`GUIDE_COMMANDS`] whose first key in `keymap` differs from the
+/// Ember preset's, the keys the documentation names: (command, the key in
+/// use or "no key", the key the guides name). The documentation window
+/// lists them so a Godot, Unity or Unreal user (or one who remapped) reads
+/// their own keys next to the guide's.
+pub fn guide_key_differences(
+    ctx: &egui::Context,
+    keymap: &Keymap,
+) -> Vec<(Command, String, String)> {
+    let ember = default_keymap();
+    GUIDE_COMMANDS
+        .iter()
+        .filter_map(|&cmd| {
+            let guide = ember.primary_text(ctx, cmd)?;
+            let mine = keymap.primary_text(ctx, cmd);
+            (mine.as_deref() != Some(guide.as_str()))
+                .then(|| (cmd, mine.unwrap_or_else(|| "no key".into()), guide))
+        })
+        .collect()
+}
+
 /// Makes `keymap` the one every menu, tooltip and shortcut uses.
 pub fn install(ctx: &egui::Context, keymap: Arc<Keymap>) {
     ctx.data_mut(|d| d.insert_temp(keymap_id(), keymap));
@@ -867,6 +1046,40 @@ impl KeymapCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_actions_keep_their_keys_and_conflicts_are_found() {
+        let mut prefs = KeymapPrefs::default();
+        let id = plugin_action_id("editor/ring_tool.spk", "spawn_ring");
+        assert_eq!(id, "editor/ring_tool.spk::spawn_ring");
+        let k = parse_binding("Ctrl+Alt+R").unwrap();
+        prefs.set_plugin(&id, &[k]);
+        let map = Keymap::new(&prefs);
+        assert_eq!(map.plugin_bindings(&id), &[k]);
+        assert!(map.plugin_conflicts().is_empty());
+        assert_eq!(map.plugin_users_of(&k, None), vec![id.clone()]);
+        assert!(map.plugin_users_of(&k, Some(&id)).is_empty());
+        // A key a command has is a conflict.
+        let save = map.primary(Command::Save).unwrap();
+        prefs.set_plugin(&id, &[k, save]);
+        let map = Keymap::new(&prefs);
+        assert_eq!(map.plugin_conflicts(), vec![(id.clone(), save)]);
+        // Kept through a save and a hand edit; junk is dropped.
+        let json = serde_json::to_string(&prefs).unwrap();
+        let mut back: KeymapPrefs = serde_json::from_str(&json).unwrap();
+        back.plugins
+            .insert("no separator".into(), vec!["F2".into()]);
+        back.plugins
+            .insert("a.spk::f".into(), vec!["not a key".into()]);
+        back.sanitize();
+        assert_eq!(back.plugins.len(), 1);
+        assert_eq!(Keymap::new(&back).plugin_bindings(&id), &[k, save]);
+        // Switching presets keeps them.
+        back.switch_preset(KeymapPreset::Godot);
+        assert_eq!(Keymap::new(&back).plugin_bindings(&id).len(), 2);
+        prefs.set_plugin(&id, &[]);
+        assert!(prefs.plugins.is_empty());
+    }
 
     #[test]
     fn ids_are_snake_case_and_round_trip() {
@@ -952,6 +1165,52 @@ mod tests {
             !unity
                 .bindings(Command::PlayToggle)
                 .contains(&KeyboardShortcut::new(Modifiers::NONE, Key::F5))
+        );
+        let unreal = Keymap::new(&KeymapPrefs {
+            preset: KeymapPreset::Unreal,
+            ..Default::default()
+        });
+        let ks = KeyboardShortcut::new;
+        assert_eq!(
+            unreal.primary(Command::PlayToggle),
+            Some(ks(Modifiers::ALT, Key::P))
+        );
+        assert!(
+            unreal
+                .bindings(Command::Duplicate)
+                .contains(&ks(Modifiers::COMMAND, Key::W))
+        );
+        assert!(
+            unreal
+                .bindings(Command::Duplicate)
+                .contains(&ks(Modifiers::COMMAND, Key::D))
+        );
+        assert_eq!(
+            unreal.primary(Command::DropToFloor),
+            Some(ks(Modifiers::NONE, Key::End))
+        );
+        assert_eq!(
+            unreal.primary(Command::Frame),
+            Some(ks(Modifiers::NONE, Key::F))
+        );
+        for (cmd, key) in [
+            (Command::ToolMove, Key::W),
+            (Command::ToolRotate, Key::E),
+            (Command::ToolScale, Key::R),
+        ] {
+            assert_eq!(
+                unreal.primary(cmd),
+                Some(ks(Modifiers::NONE, key)),
+                "{cmd:?}"
+            );
+        }
+        assert_eq!(
+            unreal.primary(Command::ToggleSpace),
+            Some(ks(Modifiers::COMMAND, Key::Backtick))
+        );
+        assert_eq!(
+            KeymapPreset::from_name("unreal"),
+            Some(KeymapPreset::Unreal)
         );
         let ember = Keymap::default();
         assert_eq!(
@@ -1191,7 +1450,9 @@ mod tests {
             Command::DebugToggleBreakpoint,
             &[KeyboardShortcut::new(Modifiers::COMMAND, Key::G)],
         );
-        assert_eq!(Keymap::new(&prefs).conflicts().len(), 1, "shadows Group");
+        // It shadows Group (Go to Line shares Ctrl+G with Group: one acts
+        // in scripts, the other in the scene).
+        assert_eq!(Keymap::new(&prefs).conflicts().len(), 2, "shadows Group");
         // Paused-only commands do not share among themselves.
         assert!(!may_share(Command::DebugContinue, Command::DebugStepOver));
         assert!(may_share(Command::DebugStepOver, Command::Step));

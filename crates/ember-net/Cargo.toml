@@ -1,0 +1,17 @@
+[package]
+name = "ember-net"
+description = "Ember engine networking: UDP and in-process links, handshake, peers, reliable and unreliable channels (renet), relays, limits and a network conditioner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+renet.workspace = true
+log.workspace = true
+thiserror.workspace = true

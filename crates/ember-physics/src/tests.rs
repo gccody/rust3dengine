@@ -1521,3 +1521,37 @@ fn a_spawned_pile_is_not_a_small_step() {
     );
     assert!(!p.small_step(), "{} new bodies", SMALL_STEP_BODIES + 1);
 }
+
+#[test]
+fn moved_fixed_bodies_are_reported() {
+    let mut world = World::new();
+    let f = floor(&mut world);
+    let b = ball(&mut world, Vec3::new(0.0, 3.0, 0.0));
+    let mut physics = Physics::new(Vec3::new(0.0, -9.81, 0.0));
+    step(&mut physics, &mut world, 2);
+    assert!(
+        physics.take_moved_fixed().is_empty(),
+        "creating is not moving"
+    );
+    // A script moves the floor (fixed) and the ball (dynamic) every step.
+    for i in 1..=3 {
+        world.get_mut::<Transform>(f).unwrap().translation.x = i as f32 * 0.1;
+        world.get_mut::<Transform>(b).unwrap().translation.x = i as f32 * 0.1;
+        step(&mut physics, &mut world, 1);
+    }
+    assert_eq!(physics.take_moved_fixed(), [f, f, f], "only the fixed body");
+    assert!(physics.take_moved_fixed().is_empty(), "taken");
+    step(&mut physics, &mut world, 2);
+    assert!(physics.take_moved_fixed().is_empty(), "left alone");
+    // A trigger may move however it likes (a spinning coin).
+    world.get_mut::<Collider>(f).unwrap().is_sensor = true;
+    step(&mut physics, &mut world, 1);
+    for i in 1..=3 {
+        world.get_mut::<Transform>(f).unwrap().translation.x = i as f32 * 0.2;
+        step(&mut physics, &mut world, 1);
+    }
+    assert!(
+        physics.take_moved_fixed().is_empty(),
+        "triggers are not reported"
+    );
+}

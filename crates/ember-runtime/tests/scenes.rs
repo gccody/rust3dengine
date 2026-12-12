@@ -255,6 +255,7 @@ fn a_failing_scene_load_keeps_the_running_scene() {
     bad.entities.push(bad.entities[0].clone());
     assert!(sim.load_scene(&bad).is_err());
     assert_eq!(sim.state.world.entities(), before);
+    assert_eq!(sim.scene_switches(), 0, "failed loads switch nothing");
 }
 
 #[test]
@@ -278,9 +279,13 @@ fn on_update(dt: float) {
         ("scenes/b.scene.ron", &scene_b()),
     ]);
     let mut sim = start(assets, "scenes/a.scene.ron");
-    sim.step_frames(3, DT);
+    sim.step_frames(1, DT);
+    assert_eq!(sim.scene_switches(), 0);
+    sim.step_frames(2, DT);
     assert!(sim.state.world.find_by_name("B1").is_some());
     assert!(sim.state.world.find_by_name("Switcher").is_none());
+    // The player sees the switch and keeps its loading time out of the clock.
+    assert_eq!(sim.scene_switches(), 1);
 }
 
 #[test]

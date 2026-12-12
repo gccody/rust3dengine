@@ -121,6 +121,22 @@ fn remapping_a_record_remaps_override_values() {
                 ),
                 ("joint".into(), fields(&[("target", serde_json::json!(6))])),
                 (
+                    "two_bone_ik".into(),
+                    fields(&[
+                        ("target", serde_json::json!(5)),
+                        ("pole", serde_json::json!(6)),
+                        ("weight", serde_json::json!(6.0)),
+                    ]),
+                ),
+                (
+                    "look_at_ik".into(),
+                    fields(&[("target", serde_json::json!(6))]),
+                ),
+                (
+                    "foot_ik".into(),
+                    fields(&[("pelvis", serde_json::json!(5))]),
+                ),
+                (
                     "particle_emitter".into(),
                     fields(&[(
                         "sub_emitters",
@@ -165,6 +181,11 @@ fn remapping_a_record_remaps_override_values() {
         serde_json::json!([6.0, 6.0, 6.0])
     );
     assert_eq!(set["joint"]["target"], serde_json::json!(60));
+    assert_eq!(set["two_bone_ik"]["target"], serde_json::json!(50));
+    assert_eq!(set["two_bone_ik"]["pole"], serde_json::json!(60));
+    assert_eq!(set["two_bone_ik"]["weight"], serde_json::json!(6.0));
+    assert_eq!(set["look_at_ik"]["target"], serde_json::json!(60));
+    assert_eq!(set["foot_ik"]["pelvis"], serde_json::json!(50));
     assert_eq!(
         set["particle_emitter"]["sub_emitters"],
         serde_json::json!([{"emitter": 50, "count": 6}, {"emitter": 0}]),
@@ -826,4 +847,158 @@ fn hostile_documents_are_rejected_cleanly() {
         }
         let _ = cache.edit_world("p/x.prefab.ron");
     }
+}
+
+// ------------------------------------------------- reverting a deleted child
+
+/// "PlateGate": a root whose script points at its "Panel" child, a "Gate"
+/// child whose script field and signal connection point at the same
+/// panel, and the "Panel" itself with a child "Hinge".
+fn write_plate_gate(assets: &MemAssets, cache: &mut PrefabCache) -> String {
+    let mut w = World::new();
+    let root = w.spawn_named("PlateGate");
+    let gate = w.spawn_named("Gate");
+    let panel = w.spawn_named("Panel");
+    let hinge = w.spawn_named("Hinge");
+    w.set_parent(gate, Some(root)).unwrap();
+    w.set_parent(panel, Some(root)).unwrap();
+    w.set_parent(hinge, Some(panel)).unwrap();
+    let mut rs = Script::new("plate.spk");
+    rs.fields.insert("panel".into(), FieldValue::Entity(panel));
+    w.insert(root, rs).unwrap();
+    let mut gs = Script::new("gate.spk");
+    gs.fields.insert("panel".into(), FieldValue::Entity(panel));
+    gs.connections.push(SignalConnection {
+        signal: "opened".into(),
+        target: panel,
+        function: "lift".into(),
+        ..SignalConnection::default()
+    });
+    w.insert(gate, gs).unwrap();
+    let created = cache
+        .create_prefab(&mut w, root, "prefabs/plate_gate.prefab.ron")
+        .unwrap();
+    assets.write(&created.path, &created.text);
+    created.path
+}
+
+/// The keys of the gate prefab: root "1", Gate "2", Panel "3", Hinge "4".
+fn gate_member(w: &World, root: EntityId, name: &str) -> EntityId {
+    let inst = inst_of(w, root);
+    *inst
+        .entities
+        .values()
+        .find(|id| w.contains(**id) && w.name(**id) == name)
+        .unwrap_or_else(|| panic!("no member {name}"))
+}
+
+#[test]
+fn reverting_a_deleted_child_restores_it_with_every_reference() {
+    let (assets, mut cache) = setup();
+    let path = write_plate_gate(&assets, &mut cache);
+    let mut w = World::new();
+    let root = cache.instantiate(&mut w, &path, None, None, true).unwrap();
+    let gate = gate_member(&w, root, "Gate");
+    let panel = gate_member(&w, root, "Panel");
+    let hinge = gate_member(&w, root, "Hinge");
+    // A scene object outside the instance also points at the panel.
+    let outsider = w.spawn_named("Lever");
+    let mut s = Script::new("lever.spk");
+    s.fields.insert("door".into(), FieldValue::Entity(panel));
+    w.insert(outsider, s).unwrap();
+    let panel_key = inst_of(&w, root)
+        .entities
+        .iter()
+        .find(|(_, id)| **id == panel)
+        .map(|(k, _)| k.clone())
+        .unwrap();
+
+    // Deleting the panel (and its hinge) is the only override: the
+    // dangling references to it are not overrides of their own.
+    w.despawn(panel).unwrap();
+    cache.sync_instance(&mut w, root).unwrap();
+    let data = inst_of(&w, root);
+    assert!(data.removed.contains(&panel_key), "{data:?}");
+    assert!(data.overrides.is_empty(), "{:?}", data.overrides);
+    let listed = cache.list_overrides(&mut w, root).unwrap();
+    assert!(
+        listed.iter().all(|o| o.kind == OverrideKind::EntityRemoved),
+        "{listed:?}"
+    );
+
+    // Reverting the deleted entity brings it back under its old id, so
+    // the root, its sibling, the outside object and the connection all
+    // resolve again, with no new override.
+    cache
+        .revert(
+            &mut w,
+            root,
+            &OverrideFilter {
+                key: Some(panel_key.clone()),
+                ..OverrideFilter::default()
+            },
+        )
+        .unwrap();
+    assert!(w.contains(panel), "the panel keeps its id");
+    assert!(w.contains(hinge), "its child keeps its id");
+    assert_eq!(w.name(panel), "Panel");
+    assert_eq!(w.parent(hinge), Some(panel));
+    assert_eq!(entity_field(&w, root, "panel"), panel);
+    assert_eq!(entity_field(&w, gate, "panel"), panel);
+    assert_eq!(entity_field(&w, outsider, "door"), panel);
+    assert_eq!(w.get::<Script>(gate).unwrap().connections[0].target, panel);
+    cache.sync_instance(&mut w, root).unwrap();
+    let data = inst_of(&w, root);
+    assert!(data.removed.is_empty());
+    assert!(data.removed_entities.is_empty());
+    assert!(data.overrides.is_empty(), "{:?}", data.overrides);
+}
+
+#[test]
+fn a_deleted_child_keeps_its_id_through_save_and_load_and_revert_all() {
+    let (assets, mut cache) = setup();
+    let path = write_plate_gate(&assets, &mut cache);
+    let mut w = World::new();
+    let root = cache.instantiate(&mut w, &path, None, None, true).unwrap();
+    let gate = gate_member(&w, root, "Gate");
+    let panel = gate_member(&w, root, "Panel");
+    w.despawn(panel).unwrap();
+    cache.sync_instance(&mut w, root).unwrap();
+    let (mut back, text) = save_load(&w, &mut cache);
+    assert!(text.contains("removed_entities"), "{text}");
+    // Nothing loaded later takes the deleted panel's id.
+    let newcomer = back.spawn_named("Newcomer");
+    assert_ne!(newcomer, panel);
+    cache
+        .revert(&mut back, root, &OverrideFilter::all())
+        .unwrap();
+    assert!(back.contains(panel));
+    assert_eq!(back.name(panel), "Panel");
+    assert_eq!(entity_field(&back, gate, "panel"), panel);
+    assert_eq!(entity_field(&back, root, "panel"), panel);
+    cache.sync_instance(&mut back, root).unwrap();
+    assert!(inst_of(&back, root).overrides.is_empty());
+}
+
+#[test]
+fn a_duplicated_instance_restores_a_deleted_child_with_a_fresh_id() {
+    let (assets, mut cache) = setup();
+    let path = write_plate_gate(&assets, &mut cache);
+    let mut w = World::new();
+    let root = cache.instantiate(&mut w, &path, None, None, true).unwrap();
+    let panel = gate_member(&w, root, "Panel");
+    w.despawn(panel).unwrap();
+    cache.sync_instance(&mut w, root).unwrap();
+    let copy = w.duplicate(root).unwrap();
+    cache.revert(&mut w, copy, &OverrideFilter::all()).unwrap();
+    let copy_panel = gate_member(&w, copy, "Panel");
+    assert_ne!(copy_panel, panel, "the copy never takes the original's id");
+    let copy_gate = gate_member(&w, copy, "Gate");
+    assert_eq!(entity_field(&w, copy_gate, "panel"), copy_panel);
+    cache.revert(&mut w, root, &OverrideFilter::all()).unwrap();
+    assert!(w.contains(panel));
+    assert_eq!(
+        entity_field(&w, gate_member(&w, root, "Gate"), "panel"),
+        panel
+    );
 }

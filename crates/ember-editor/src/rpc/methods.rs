@@ -70,6 +70,16 @@ pub trait FrameCapture {
         Err("this editor host cannot render asset previews".into())
     }
 
+    /// Renders a frame of the active world with the exposure meter on and returns what it
+    /// measured (`render.exposure_meter`). Hosts without a renderer keep this default.
+    fn exposure_reading(
+        &mut self,
+        _core: &EditorCore,
+        _camera: CameraChoice,
+    ) -> Result<ember_runtime::render::ExposureReading, String> {
+        Err("this editor host has no renderer to meter the exposure".into())
+    }
+
     /// Draw calls, triangles and GPU pass timings of the host's last rendered
     /// frame (the viewport, or the last `render.screenshot`). `None` for
     /// hosts without a renderer. GPU timing is off until statistics are
@@ -228,6 +238,41 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Merge a partial SceneSettings object (gravity, environment...); unsupported values (MSAA 3, 5 cascades, non-finite numbers) are refused.",
     },
     MethodDoc {
+        name: "scene.sky_preset",
+        params: "preset: \"day\"|\"sunset\"|\"night\"|\"overcast\"|\"space\"|\"studio\"",
+        doc: "Apply a lighting mood in one undo step: the physical sky (Studio: a neutral grey gradient), the exposure, and the sun's elevation, intensity and colour (a sun is created when the scene has none; it keeps its compass direction). Returns {sun, rebake}: `rebake` is a note when static irradiance volumes or lightmaps were baked under the previous lighting (null otherwise).",
+    },
+    MethodDoc {
+        name: "scene.time_of_day",
+        params: "hours?: number",
+        doc: "The time of day of the scene's sun: with `hours` (0–24) the sun is placed on the time-of-day path (rising due east at 6:00, highest due south at noon, setting due west at 18:00, below the horizon at night; the physical sky follows) in one undo step, a sun being created when the scene has none. Returns {sun, hours, elevation, azimuth} (sun and hours null without a sun).",
+    },
+    MethodDoc {
+        name: "project.settings",
+        params: "",
+        doc: "The settings of File > Project Settings: {name, version, escape_menu, icon, company, copyright, window: {mode, width, height, vsync, resizable, run_in_background}, splash: {image, seconds, made_with_ember, background}} (escape_menu: \"Auto\" (the built-in pause menu unless the game uses Escape), \"Always\" or \"Off\"; window.mode: \"Windowed\", \"Borderless\" or \"Exclusive\"; icon and splash.image: project images, \"\" for none).",
+    },
+    MethodDoc {
+        name: "project.set_settings",
+        params: "name?: string, version?: string, escape_menu?: string, icon?: string, company?: string, copyright?: string, window?: {mode?, width?, height?, vsync?, resizable?, run_in_background?}, splash?: {image?, seconds?, made_with_ember?, background?: [r,g,b]}, steam?: {app_id, achievements: [{id, name, description, hidden}], stats: [{id, kind: Int|Float, default}], leaderboards: [string], dlc: [{app_id, name, owned_in_editor}], cloud_saves, restart_through_steam}",
+        doc: "Change project settings (omitted ones are kept; the shape of project.settings) and save ember.project.ron. The name must not be empty; names and versions are at most 120 characters, company and copyright 200; icon and splash images must be PNG/JPEG files in the project; the window is 320 to 16384 pixels; the splash shows 0.5 to 10 seconds; `steam` replaces the whole Steam section (API names are letters, digits and _, unique; DLC need an App ID). The window title follows the name. Returns the settings and {changed}.",
+    },
+    MethodDoc {
+        name: "steam.simulated",
+        params: "",
+        doc: "The editor's simulated Steam (what steam.* answers in play mode): {app_id, offline, user, achievements: [{id, name, description, unlocked}], unlocked, stats: [{id, kind, value, stored}], stores, rich_presence, overlay, leaderboards: {name: [{rank, name, score}]}, cloud_saves, cloud_slots, owned_dlc}. It lasts the editor session.",
+    },
+    MethodDoc {
+        name: "steam.reset",
+        params: "",
+        doc: "Forgets what games did to the simulated Steam (achievements, stats, leaderboards, rich presence, overlay requests, cloud files); keeps the settings. Returns steam.simulated.",
+    },
+    MethodDoc {
+        name: "steam.set_offline",
+        params: "offline: bool",
+        doc: "Pretends the Steam client is not running (steam.available() is false in play mode, every call a no-op), to test a game outside Steam; false undoes it. Returns steam.simulated.",
+    },
+    MethodDoc {
         name: "physics.layers",
         params: "",
         doc: "The project's named collision layers: {layers: [name], bits: {name: bit}}.",
@@ -298,9 +343,24 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Remove a component.",
     },
     MethodDoc {
+        name: "collider.fit",
+        params: "id: int, shape?: \"box\"|\"sphere\"|\"capsule\"|\"cylinder\"",
+        doc: "Size and centre the entity's collider on the visible meshes of it and its descendants (adds a collider when it has none; keeps its other settings). Without `shape` it keeps the collider's kind (a new one gets the primitive's shape, else a box). One undo step. Returns {collider}.",
+    },
+    MethodDoc {
         name: "prefab.create",
         params: "id: int, path: string, overwrite?: bool",
         doc: "Save an entity subtree as a prefab asset (`*.prefab.ron`); in edit mode the subtree becomes a linked instance of it and instances inside it become nested prefabs. An existing file is an error unless `overwrite: true`. Undoable (the file too). Returns {path}.",
+    },
+    MethodDoc {
+        name: "prefab.create_variant",
+        params: "base: string, path?: string",
+        doc: "Create a prefab variant of the prefab `base` at `path` (default: `<base>_variant.prefab.ron` next to it, numbered when taken): a prefab whose root is a linked instance of the base (its root named `<name> Variant`). Changes made in the variant are overrides, so later edits of the base flow into the variant and its instances. To make a variant from an instance (keeping its overrides) use prefab.create on the instance root. Undoable (the file too). Returns {path}.",
+    },
+    MethodDoc {
+        name: "prefab.base",
+        params: "path: string",
+        doc: "The prefab a variant derives from (its root is a linked instance of it). Returns {base: string | null}.",
     },
     MethodDoc {
         name: "prefab.relink",
@@ -315,7 +375,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "prefab.info",
         params: "id: int",
-        doc: "Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities; `overrides` counts what the inspector shows, see prefab.overrides).",
+        doc: "Prefab link of an entity: {linked, root, path, key, is_root, overrides, children_locked} (`linked: false` for plain entities; `overrides` counts what the inspector shows, see prefab.overrides; `children_locked`: see prefab.lock_children).",
+    },
+    MethodDoc {
+        name: "prefab.lock_children",
+        params: "id: int, locked: bool",
+        doc: "Lock (`true`) or unlock the children of the instance the entity belongs to (Godot's Editable Children off/on): a locked instance is one row in the hierarchy and a click on any of its parts selects the root, so its parts cannot be changed or deleted by accident. Selected parts give way to the root. Saved with the scene, never an override. Undoable. Returns {locked}.",
     },
     MethodDoc {
         name: "prefab.overrides",
@@ -324,12 +389,12 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "prefab.apply",
-        params: "id: int, key?: string, component?: string",
-        doc: "Write the instance's overrides (all, one prefab entity's, and/or one component's) into the prefab and update every instance. Undoable (the prefab file too). Returns {applied}.",
+        params: "id: int, key?: string, component?: string, field?: string",
+        doc: "Write the instance's overrides (all, one prefab entity's, one component's, and/or one field's: an override path from prefab.overrides such as `range` or `fields/speed`) into the prefab and update every instance. Undoable (the prefab file too). Returns {applied}.",
     },
     MethodDoc {
         name: "prefab.revert",
-        params: "id: int, key?: string, component?: string",
+        params: "id: int, key?: string, component?: string, field?: string",
         doc: "Revert the instance's overrides (same selection as prefab.apply); reverting everything also restores deleted and removes added entities. Undoable. Returns {reverted}.",
     },
     MethodDoc {
@@ -379,13 +444,23 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "script.fields",
-        params: "id: int",
-        doc: "Live exported field values of an entity's script (play mode) or its overrides.",
+        params: "id: int, index?: int",
+        doc: "Live exported field values of an entity's scripts (play mode) or their overrides; with `index`, of the script at that position of its list only (a name two scripts export is reported from the first otherwise).",
+    },
+    MethodDoc {
+        name: "script.exports",
+        params: "path: string",
+        doc: "The exported variables a script declares, compiled from disk: [{name, type, default, asset?, extensions?, variants?}] in declaration order. `asset` is the asset type of a path field (`export var enemy: prefab`) with the file `extensions` it accepts; `variants` lists an enum field's choices (set them by name).",
+    },
+    MethodDoc {
+        name: "script.variables",
+        params: "id: int, index?: int (0)",
+        doc: "Every top-level variable of the running script at `index` of an entity's list (play mode): [{name, type, value, exported, public, mutable}] in declaration order, private `var`s and `let`s included (what the inspector shows live).",
     },
     MethodDoc {
         name: "script.set_field",
-        params: "id: int, name: string, value: any",
-        doc: "Set a live exported field of a running script (play mode), e.g. to stage a test.",
+        params: "id: int, name: string, value: any, index?: int",
+        doc: "Set a live exported field of a running script (play mode), e.g. to stage a test: of the script at `index` of the entity's list, or the first that exports `name`.",
     },
     MethodDoc {
         name: "script.api",
@@ -408,6 +483,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Leave play mode (game state discarded).",
     },
     MethodDoc {
+        name: "play.resolution",
+        params: "resolution?: string (free, W:H or WxH; omitted: only read)",
+        doc: "Get or set the game view's size while playing (Unity's Game view resolution menu): `free` (the whole scene view), an aspect such as `16:9` (letterboxed) or a resolution such as `1920x1080` (scaled down to fit, never up). The game sees it: `ui.screen_size()`, HUD layout, mouse positions and the camera's aspect follow it, from `on_start` on. Remembered per project by the GUI. Returns {resolution, label, presets: [{resolution, label}], screen: [w, h] (the running game's, or null)}.",
+    },
+    MethodDoc {
         name: "play.pause",
         params: "paused: bool",
         doc: "Pause or resume real-time play.",
@@ -420,7 +500,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "play.state",
         params: "",
-        doc: "{playing, paused, frame, elapsed, entities, debug_paused} (debug_paused: a script is stopped in the debugger, see debug.state).",
+        doc: "{playing, paused, frame, elapsed, entities, debug_paused, errors, latest_error} (debug_paused: a script is stopped in the debugger, see debug.state; errors: runtime errors the scripts raised so far, every occurrence; latest_error: {entity, path, line, col, message, hook, frame} or null, hook being the function the error cut short).",
     },
     MethodDoc {
         name: "model.import",
@@ -490,7 +570,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "ui.create",
         params: "preset: string, parent?: int",
-        doc: "Create a UI element from a preset (canvas, world_canvas, panel, text, image, button, toggle, slider, text_field, dropdown, scroll_view, vertical_layout, horizontal_layout, grid_layout). Non-canvas presets go under `parent` if it is a canvas or UI element, else under the first screen canvas (created if missing). Undoable. Returns {id}.",
+        doc: "Create a UI element from a preset (canvas, world_canvas, panel, text, hud_text (a big outlined score text in the top-left corner), image, button, toggle, slider, text_field, dropdown, scroll_view, vertical_layout, horizontal_layout, grid_layout). Non-canvas presets go under `parent` if it is a canvas or UI element, else under the first screen canvas (created if missing). Undoable. Returns {id}.",
     },
     MethodDoc {
         name: "ui.layout",
@@ -548,6 +628,16 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Redo.",
     },
     MethodDoc {
+        name: "history.list",
+        params: "",
+        doc: "The undo history: {done: [label], undone: [label], saved}; `done` oldest first (the last is what undo undoes), `undone` next redo first, `saved` the number of done steps at which the scene is its saved file (null: none).",
+    },
+    MethodDoc {
+        name: "history.jump",
+        params: "done: int",
+        doc: "Undo or redo until exactly `done` steps are done (0 = before the oldest remembered step). Returns {steps: [label undone or redone], done, undone}.",
+    },
+    MethodDoc {
         name: "selection.get",
         params: "",
         doc: "The selection: {id: primary id or null, ids: [all selected ids]}.",
@@ -603,9 +693,44 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Statistics of the last rendered frame (the viewport, or the last render.screenshot in headless mode): {draw_calls, triangles, gpu_ms, gpu_passes: [{name, ms}] or null without GPU timestamp support, gpu_details: [{name, group, ms}] (each shadow cascade, local-light shadows and, where the GPU times inside passes, the forward pass's draw groups), gpu_draws: [{mesh, instances, triangles, transparent, ms}] (with `draws`: the 32 costliest forward draws of a frame rendered after the request, costliest first; null when not asked for or the GPU cannot time inside passes)}. Timing switches on with the request: call again after a frame for numbers.",
     },
     MethodDoc {
+        name: "render.exposure_meter",
+        params: "camera?: \"game\"|\"editor\" (\"editor\")",
+        doc: "Meter the exposure of the active world (a light meter on the rendered view, like the Exposure card's): {scene_ev100 (the camera EV100 that exposes the view's average as middle grey), camera_ev100 (what the frame was exposed with, eye adaptation included), stops_over (scene − camera: positive renders brighter than metered), target_ev100 (eye adaptation's target, null when off), histogram: [{ev100, share}] (64 bins of the view's luminance)}.",
+    },
+    MethodDoc {
         name: "profiler.start",
-        params: "frames?: int (100000)",
-        doc: "Start a frame profile (CPU scopes of simulation, scripts, physics, scene extraction and renderer, GPU pass times, draw counts) of at most `frames` frames; replaces one already running. Frames end with each editor tick and each stepped frame.",
+        params: "frames?: int (100000), deep?: bool (false)",
+        doc: "Start a frame profile (CPU scopes of simulation, scripts per hook as `path::hook`, physics, scene extraction and renderer, GPU pass times, counters) of at most `frames` frames; replaces one already running. `deep` also times every Spark function call (scripts run slower meanwhile). Frames end with each editor tick and each stepped frame.",
+    },
+    MethodDoc {
+        name: "profiler.record",
+        params: "on?: bool (true), deep?: bool (false), target?: \"play_mode\"|\"editor\" (unchanged; play_mode at first)",
+        doc: "Start (or with on=false stop) recording like the Profiler window's Record button: a capture that keeps the latest 600 frames until stopped, inspected with profiler.frames / profiler.frame / profiler.hotspots and saved with profiler.export. `target` play_mode keeps only frames in which the game advanced (so stopping the game keeps its frames), editor keeps every editor tick. Returns profiler.status.",
+    },
+    MethodDoc {
+        name: "profiler.status",
+        params: "",
+        doc: "The profiler's state: {recording, deep, target (play_mode or editor), skipped (frames the target left out), frames (kept for inspection), first, last (frame numbers, null when none)}.",
+    },
+    MethodDoc {
+        name: "profiler.frames",
+        params: "last?: int (120)",
+        doc: "The latest kept frames, oldest first: [{index, frame_ms, categories: {scripts, physics, animation, render, simulation} (ms, each scope's self time counted once), other_ms, gpu_ms, counters: {name: value}}].",
+    },
+    MethodDoc {
+        name: "profiler.frame",
+        params: "index?: int (the latest), by_entity?: bool (false)",
+        doc: "One kept frame as a call tree: {index, frame_ms, gpu: [{name, ms}], counters, tree: [{name, calls, total_ms, self_ms, children, entity?}]} (same-named calls under one parent merged, costliest first; one root per thread when several recorded; by_entity splits script hooks into one node per entity, with its id).",
+    },
+    MethodDoc {
+        name: "profiler.hotspots",
+        params: "frames?: int (all kept), limit?: int (30), by_entity?: bool (false)",
+        doc: "Scopes ranked by self time over the latest `frames` kept frames: [{name, self_ms, total_ms, calls (per frame averages), frames, entity?}] (by_entity: one row per script hook and entity).",
+    },
+    MethodDoc {
+        name: "profiler.export",
+        params: "path?: string (.ember/profile.json)",
+        doc: "Write the kept frames as a Chrome trace (open in ui.perfetto.dev) and its summary table (.txt) without stopping. Returns {frames, trace, summary_path}. Relative paths stay inside the project.",
     },
     MethodDoc {
         name: "profiler.stop",
@@ -625,17 +750,47 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "material.read",
         params: "path: string",
-        doc: "Read a material asset. Returns {path, material}.",
+        doc: "Read a material asset. Returns {path, material, resolved, warning}: `material` as the file stores it (for an instance: its `parent` and `overrides`), `resolved` with its parents applied (what renders), `warning` why they could not be (null when fine).",
+    },
+    MethodDoc {
+        name: "material.create_instance",
+        params: "parent: string, path?: string",
+        doc: "Create a material instance of the material asset `parent`: a new .material.ron that inherits every field it does not override (written to `path`, default `<parent name>_instance.material.ron` next to it). Returns {path}.",
+    },
+    MethodDoc {
+        name: "material.reset_override",
+        params: "path: string, field: string",
+        doc: "Make a material instance inherit `field` from its parent again (one undo step). Returns {path, material} (with its parents applied).",
+    },
+    MethodDoc {
+        name: "material.parameters",
+        params: "path: string",
+        doc: "The parameters a material instance of `path` shows (the list its root material exposes, or the standard PBR fields when it exposes none). Returns {parameters: [{field, name, group, overridden}]}; `field` is a material field or an entry such as `shader_params.tint`.",
+    },
+    MethodDoc {
+        name: "material.set_parameters",
+        params: "path: string, parameters: [{field, name?, group?}]",
+        doc: "Expose parameters of a (non-instance) material to its instances, with the names and groups their inspectors show (like Unreal's material parameters; one undo step). Returns {parameters}.",
+    },
+    MethodDoc {
+        name: "material.instance_for",
+        params: "id: int, primitive?: int",
+        doc: "Give one object its own variation of its material: creates a material instance of the asset `primitive` (default: the first drawn with an asset) renders with, named after the entity, and assigns it there (a model's embedded material is extracted first). Returns {path}.",
+    },
+    MethodDoc {
+        name: "material.make_matte",
+        params: "id: int",
+        doc: "Fix materials that render like glossy plastic by accident (a non-metal, opaque material with roughness about 0, as many exporters write): gives those of the entity's mesh and of its model roughness 0.6, extracting the model's embedded materials first. Returns {changed: [material paths]}.",
     },
     MethodDoc {
         name: "material.write",
         params: "path: string, material: object",
-        doc: "Patch a material asset with the given fields (running renderers hot-reload it). Returns {path, material}.",
+        doc: "Patch a material asset with the given fields (running renderers hot-reload it). On a material instance the fields set become overrides unless the patch lists `overrides` itself. Returns {path, material}.",
     },
     MethodDoc {
         name: "shader.presets",
         params: "",
-        doc: "The built-in custom material shaders (toon ramp, triplanar, vertex colour blend, wind, dissolve). Returns {presets: [{id, name, reference, shader: {description, params, hooks, alpha_clip}}]}; a material uses one with `shader: reference`.",
+        doc: "The built-in custom material shaders (toon ramp, triplanar, vertex colour blend, wind, dissolve, blockout grid). Returns {presets: [{id, name, reference, shader: {description, params, hooks, alpha_clip}}]}; a material uses one with `shader: reference`.",
     },
     MethodDoc {
         name: "shader.check",
@@ -654,38 +809,58 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "material.extract_gltf",
-        params: "path: string, out_dir?: string, overwrite?: bool, assign?: bool | int[]",
-        doc: "Extract a glTF model's materials to .material.ron files and its textures to PNGs. With `assign` (true: every instance in the scene, or a list of entity ids) the model remembers them for later placements and they become the instances' per-primitive material slots (one undo step; existing files are reused unless `overwrite`). Returns {materials, textures, assigned}.",
+        params: "path: string, out_dir?: string, overwrite?: bool, reuse?: bool, assign?: bool | int[]",
+        doc: "Extract a glTF model's materials to .material.ron files and its textures to PNGs. With `assign` the model's import settings bind them (its material remap: every instance in every scene renders with them unless it sets a slot of its own); a list of entity ids also makes them those instances' per-primitive material slots (one undo step). Existing files are reused unless `overwrite`. With `reuse` (like asset.import's `reuse_materials`; default false here) a model material named like a material asset the project already has (or identical to one, for exporter default names like `Material.001`) uses that asset instead of a new copy. Returns {materials, textures, reused (the project's materials used instead of copies), assigned} (the entities given slots).",
     },
     MethodDoc {
         name: "asset.preview",
         params: "path: string, size?: int, out?: string",
-        doc: "Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model or an .hdr sky to a PNG (`out`: a `.png` path, absolute or project-relative and not hidden, replaced atomically; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}.",
+        doc: "Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model, a prefab (everything it draws, framed; an error for one that draws nothing) or an .hdr sky to a PNG (`out`: a `.png` path, absolute or project-relative and not hidden, replaced atomically; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}.",
     },
     MethodDoc {
         name: "asset.preview_environment",
         params: "environment?: string",
-        doc: "Where material and model previews (thumbnails, the material inspector, `asset.preview`) are lit: \"scene\" (default: the open scene's sky, ambient light, exposure, tone mapping and first active directional light), \"studio\" (the built-in sky and a fixed key light) or the path of a project .hdr sky (with the studio key light). With `environment`, changes it (saved per project in .ember/viewport.ron). Returns {environment}.",
+        doc: "Where material and model previews (thumbnails, the material inspector, `asset.preview`) are lit: \"studio\" (default: a neutral grey sky and a fixed white key light), \"scene\" (the open scene's sky, ambient light, exposure, tone mapping and first active directional light), \"sky:day\", \"sky:overcast\", \"sky:sunset\" or \"sky:night\" (a built-in sky preset with its sun and exposure) or the path of a project .hdr sky (with the studio key light). With `environment`, changes it (saved per project in .ember/viewport.ron). Returns {environment}.",
     },
     MethodDoc {
         name: "material.effective",
         params: "id: int",
-        doc: "The material each primitive of an entity's mesh renderer renders with: [{source: slot|asset|inline|model, label, material, warning}] (values after overrides and tint).",
+        doc: "The material each primitive of an entity's mesh renderer renders with: [{source: slot|asset|inline|remap|model, label, material, warning}] (values after overrides and tint; remap: the model's material asset from its import settings).",
     },
     MethodDoc {
         name: "asset.import",
-        params: "files: string[], dir?: string, scale?: number, up_axis?: \"Y\"|\"Z\", extract_materials?: bool",
-        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). A folder imports every file below it (hidden files and symbolic links skipped) into a new folder of its name under `dir` (or assets/), keeping its layout. A Wavefront .obj is converted to a .glb with its .mtl materials and textures embedded. Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings. Returns {imported, dependencies, materials, textures, warnings, converted}.",
+        params: "files: string[], dir?: string, scale?: number, up_axis?: \"Y\"|\"Z\", extract_materials?: bool, reuse_materials?: bool, per_file?: {<file>: {scale?, up_axis?, extract_materials?}}",
+        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). A folder imports every file below it (hidden files and symbolic links skipped) into a new folder of its name under `dir` (or assets/), keeping its layout. A Wavefront .obj is converted to a .glb with its .mtl materials and textures embedded. Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings; extraction uses the project's material of the same name (or an identical one, for exporter default names like `Material.001`) instead of a new copy unless `reuse_materials` is false. `per_file` gives single files (by the path given in `files`, or below a folder) their own values. Returns {imported, dependencies, materials, reused_materials, textures, warnings, converted}.",
     },
     MethodDoc {
         name: "model.import_settings",
         params: "path: string",
-        doc: "A model's import settings: {scale, up_axis, materials, collision, normals, smoothing_angle, tangents, optimize, lod_count, lod_reduction, texture_max_size, texture_compression}. Scale, up axis, materials and collision (\"None\"|\"Box\"|\"ConvexHull\"|\"Mesh\") apply when it is placed in a scene; normals (\"Import\"|\"Smooth\"|\"Flat\"), tangents (\"Import\"|\"Generate\"), optimize, generated levels of detail (`<node>_LOD<n>` nodes) and the embedded images' texture_max_size (int|null) and texture_compression (\"Auto\"|\"Off\") apply every time it loads.",
+        doc: "A model's import settings: {scale, up_axis, baked, materials, material_names, collision, normals, smoothing_angle, tangents, optimize, lod_count, lod_reduction, texture_max_size, texture_compression}. Scale and up axis are part of the asset (`baked`: false only in settings files written before that, which applied them to placed instances' roots); materials are the model's material remap (by glTF material, every instance uses them unless it sets a slot); collision (\"None\"|\"Box\"|\"ConvexHull\"|\"Mesh\") applies when it is placed in a scene; normals (\"Import\"|\"Smooth\"|\"Flat\"), tangents (\"Import\"|\"Generate\"), optimize, generated levels of detail (`<node>_LOD<n>` nodes) and the embedded images' texture_max_size (int|null) and texture_compression (\"Auto\"|\"Off\") apply every time it loads. `animation_sources` (listed when there are any): [{model, clips?, bone_map?}], other models whose clips the model plays, retargeted onto its skeleton when it loads (clips: the ones taken, empty for all; bone_map: {<this model's bone>: <source bone>|\"\"} overriding the automatic matches).",
     },
     MethodDoc {
         name: "model.set_import_settings",
-        params: "path: string, settings: {scale?, up_axis?, materials?, collision?, normals?, smoothing_angle?, tangents?, optimize?, lod_count?, lod_reduction?, texture_max_size?, texture_compression?}",
-        doc: "Change a model's import settings (missing fields keep their values; values are clamped: smoothing_angle 0-180, lod_count 0-4, lod_reduction 0.1-0.9). Placement settings affect placements made afterwards, geometry settings reload the model everywhere and rewrite the `lod` of its instances in the open scene (one undo step) and in other scenes and prefabs (on disk). Returns the stored settings.",
+        params: "path: string, settings: {scale?, up_axis?, materials?, collision?, normals?, smoothing_angle?, tangents?, optimize?, lod_count?, lod_reduction?, texture_max_size?, texture_compression?, animation_sources?}",
+        doc: "Change a model's import settings (missing fields keep their values; values are clamped: smoothing_angle 0-180, lod_count 0-4, lod_reduction 0.1-0.9). Scale, up axis, materials and geometry settings reload the model everywhere; a scale or up-axis change re-bases the root nodes of its placed instances in the open scene (one undo step) and in other scenes and prefabs (on disk), keeping parts moved by hand where they were; collision applies to placements made afterwards; geometry settings rewrite the `lod` of its instances in the open scene (one undo step) and in other scenes and prefabs (on disk). Returns the stored settings.",
+    },
+    MethodDoc {
+        name: "model.retarget_report",
+        params: "path: string, source: string, bone_map?: {<bone>: <source bone>|\"\"}",
+        doc: "How the bones of model `path` match those of model `source` when it borrows its animations (see model.set_import_settings `animation_sources`): {bones: [[bone, source bone|null]], source_bones, clips, warnings}. Bones match by name, then by a canonical form (`mixamorig:LeftUpLeg` = `thigh_l`); `bone_map` overrides.",
+    },
+    MethodDoc {
+        name: "model.dimensions",
+        params: "path: string",
+        doc: "A model's size and parts: {min, max (file units, as authored), size (metres at its import scale and up axis), parts: [{node, name, min, max}] (top-level nodes with geometry), stacked (several similar parts overlapping at the origin: a kit that can be split), suggestion: {scale, message, severe}|null (a better import scale when the size is implausible)}.",
+    },
+    MethodDoc {
+        name: "model.split",
+        params: "path: string, dir?: string",
+        doc: "Split a model whose top-level parts are separate objects into one prefab per part (into `dir`, default `<model>_parts` next to it; existing files are never overwritten). The parts keep using the model's meshes and import settings. Animated models are kept whole (error). Returns {prefabs: string[]}.",
+    },
+    MethodDoc {
+        name: "model.spread_parts",
+        params: "id: number",
+        doc: "Line up the parts of a placed kit (entity `id` is the placed model's root; its separate objects were authored at the same spot, so they stand stacked) side by side along X, centred on the instance, as one undo step. The instance keeps its transform. Returns {moved: number}.",
     },
     MethodDoc {
         name: "texture.import_settings",
@@ -700,7 +875,27 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "export.game",
         params: "out_dir: string, target?: string, player?: string, zip?: bool, native_scripts?: bool",
-        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). Unless `native_scripts` is false, the scripts are compiled to native code with the C compiler found for the target and the library ships with the game (`native_scripts: {library, modules, functions, bytes}` in the result, or a note saying why not). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, baked_models, baked_textures, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
+        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). Unless `native_scripts` is false, the scripts are compiled to native code with the C compiler found for the target and the library ships with the game (`native_scripts: {library, modules, functions, bytes}` in the result, or a note saying why not). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, baked_models, baked_textures, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. A zip an earlier export left there is brought up to date even without `zip`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
+    },
+    MethodDoc {
+        name: "export.itch_status",
+        params: "target?: string, project?: string, folder?: string",
+        doc: "Whether exports can be uploaded to itch.io from here: {installed, path, version, logged_in, project_key, ready, advice} for butler (itch.io's uploader; logged in means `butler login` was run, BUTLER_API_KEY is set or the project has a saved API key (`project_key`, see export.itch_set_key); the editor never reads butler's own credentials). With `target`, also `channel` (windows, linux or mac); with `project` (\"user/game\") and `folder` as well, `command`: the butler arguments that upload the export folder.",
+    },
+    MethodDoc {
+        name: "export.itch_set_key",
+        params: "key?: string",
+        doc: "Save an itch.io API key (itch.io → Settings → API keys) for this project's uploads, or forget it (no `key`, or null). It is kept in .ember/itch_api_key (readable by the user only, listed in .ember/.gitignore, never exported or logged) and handed to butler as BUTLER_API_KEY. Returns the export.itch_status fields.",
+    },
+    MethodDoc {
+        name: "export.itch_push",
+        params: "folder: string, project: string, target: string",
+        doc: "Upload the exported game in `folder` (built for `target`: linux, windows or macos) to the itch.io `project` (\"user/game\") with butler, on the target's channel (windows, linux or mac) and versioned with the project's version. Runs in the background, one upload at a time; errors when butler is missing or has no login. Returns the upload's state (see export.itch_push_status).",
+    },
+    MethodDoc {
+        name: "export.itch_push_status",
+        params: "—",
+        doc: "The itch.io upload running or finished last: {destination, folder, running, ok, error, progress (butler's last line), fraction (0-1, from its last percentage)}, or null when there was none.",
     },
     MethodDoc {
         name: "export.targets",
@@ -716,6 +911,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "nav.info",
         params: "agent_type?: int",
         doc: "Navmesh status of the default (or `agent_type`'s) mesh: agent_type, surface, settings, baked_path, asset_exists, loaded, polys, tiles, links, bounds, stale (asset out of date with the scene), play-mode status and agent count, plus `agent_types`: a summary per agent type.",
+    },
+    MethodDoc {
+        name: "nav.fit_bounds",
+        params: "agent_type?: int",
+        doc: "Fit the bake box of every nav_mesh_surface (or `agent_type`'s) to the scene's static geometry (the inspector's Fit to Scene; one undo step). Returns [{surface, agent_type, bounds}] (half extents around the surface's entity).",
     },
     MethodDoc {
         name: "nav.clear",
@@ -778,10 +978,104 @@ pub(super) fn param<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
     params.get(name).filter(|v| !v.is_null())
 }
 
-fn req_str<'a>(params: &'a Value, name: &str) -> Result<&'a str, RpcError> {
+pub(super) fn req_str<'a>(params: &'a Value, name: &str) -> Result<&'a str, RpcError> {
     param(params, name)
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::invalid_params(format!("missing string parameter `{name}`")))
+}
+
+/// `profiler.status`: what the Profiler window shows in its toolbar.
+fn profiler_status(core: &EditorCore) -> Value {
+    let frames = core.profiler.frames();
+    json!({
+        "recording": core.profiler.is_recording(),
+        "deep": core.profiler.is_deep(),
+        "target": core.profiler.target(),
+        "skipped": core.profiler.skipped(),
+        "frames": frames.len(),
+        "first": frames.front().map(|f| f.index),
+        "last": frames.back().map(|f| f.index),
+    })
+}
+
+/// The trace file of `profiler.stop` / `profiler.export`: `path` (inside
+/// the project unless absolute) or `.ember/profile.json`.
+fn profile_path(core: &EditorCore, p: &Value) -> Result<PathBuf, RpcError> {
+    Ok(match opt_str(p, "path")? {
+        Some(path) if std::path::Path::new(path).is_absolute() => PathBuf::from(path),
+        Some(path) => core
+            .assets
+            .full_path(path)
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?,
+        None => core.project_dir.join(".ember").join("profile.json"),
+    })
+}
+
+/// An up axis given as "Y" or "Z" (either case); `None` when absent.
+fn parse_up_axis(v: Option<&str>) -> Result<Option<crate::core::UpAxis>, RpcError> {
+    match v {
+        None => Ok(None),
+        Some("Y" | "y") => Ok(Some(crate::core::UpAxis::Y)),
+        Some("Z" | "z") => Ok(Some(crate::core::UpAxis::Z)),
+        Some(other) => Err(RpcError::invalid_params(format!(
+            "`up_axis` must be \"Y\" or \"Z\", not `{other}`"
+        ))),
+    }
+}
+
+/// `asset.import`'s `per_file`: `{<file>: {scale?, up_axis?, extract_materials?}}`.
+fn parse_import_overrides(
+    v: Option<&Value>,
+) -> Result<std::collections::BTreeMap<PathBuf, crate::core::ImportFileOverride>, RpcError> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Ok(out);
+    };
+    let map = v
+        .as_object()
+        .ok_or_else(|| RpcError::invalid_params("`per_file` must be an object of files"))?;
+    if map.len() > crate::core::MAX_IMPORT_FILES {
+        return Err(RpcError::invalid_params("`per_file` lists too many files"));
+    }
+    for (file, o) in map {
+        let scale = match o.get("scale") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_f64()
+                    .map(|x| x as f32)
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .ok_or_else(|| {
+                        RpcError::invalid_params(format!(
+                            "`per_file.{file}.scale` must be a positive number"
+                        ))
+                    })?,
+            ),
+        };
+        let up_axis = match o.get("up_axis") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                parse_up_axis(Some(v.as_str().ok_or_else(|| {
+                    RpcError::invalid_params("`up_axis` must be a string")
+                })?))?
+            }
+        };
+        let extract_materials =
+            match o.get("extract_materials") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_bool().ok_or_else(|| {
+                    RpcError::invalid_params("`extract_materials` must be a bool")
+                })?),
+            };
+        out.insert(
+            PathBuf::from(file),
+            crate::core::ImportFileOverride {
+                scale,
+                up_axis,
+                extract_materials,
+            },
+        );
+    }
+    Ok(out)
 }
 
 fn opt_str<'a>(params: &'a Value, name: &str) -> Result<Option<&'a str>, RpcError> {
@@ -807,7 +1101,7 @@ pub(super) fn opt_bool(params: &Value, name: &str) -> Result<Option<bool>, RpcEr
     }
 }
 
-fn req_bool(params: &Value, name: &str) -> Result<bool, RpcError> {
+pub(super) fn req_bool(params: &Value, name: &str) -> Result<bool, RpcError> {
     param(params, name)
         .and_then(Value::as_bool)
         .ok_or_else(|| RpcError::invalid_params(format!("missing bool parameter `{name}`")))
@@ -901,7 +1195,7 @@ fn entity_summary(world: &World, id: EntityId) -> Value {
     })
 }
 
-fn require_entity(world: &World, id: EntityId) -> Result<(), RpcError> {
+pub(super) fn require_entity(world: &World, id: EntityId) -> Result<(), RpcError> {
     if world.contains(id) {
         Ok(())
     } else {
@@ -911,7 +1205,7 @@ fn require_entity(world: &World, id: EntityId) -> Result<(), RpcError> {
     }
 }
 
-fn script_value_json(v: &spark::Value) -> Value {
+pub(super) fn script_value_json(v: &spark::Value) -> Value {
     use spark::Value as V;
     match v {
         V::Unit => Value::Null,
@@ -953,9 +1247,27 @@ fn script_value_json(v: &spark::Value) -> Value {
     }
 }
 
+/// One `script.exports` entry: name, type and default, plus the asset type
+/// and its extensions for path fields and the variants of enum fields.
+fn export_json(e: &spark::ExportInfo) -> Value {
+    let mut v = json!({
+        "name": e.name,
+        "type": e.ty.to_string(),
+        "default": script_value_json(&e.default),
+    });
+    if let Some(kind) = &e.asset {
+        v["asset"] = json!(kind);
+        v["extensions"] = json!(ember_runtime::bindings::asset_type_extensions(kind));
+    }
+    if let spark::Type::Enum(en) = &e.ty {
+        v["variants"] = json!(en.variants().iter().map(|x| x.name()).collect::<Vec<_>>());
+    }
+    v
+}
+
 /// Converts JSON (in the shapes [`script_value_json`] produces) to a script
 /// value of the same type as `like`. `None` if the shapes do not match.
-fn json_script_value(v: &Value, like: &spark::Value) -> Option<spark::Value> {
+pub(super) fn json_script_value(v: &Value, like: &spark::Value) -> Option<spark::Value> {
     use spark::Value as V;
     let floats = |n: usize| -> Option<Vec<f32>> {
         let a = v.as_array()?;
@@ -984,6 +1296,12 @@ fn json_script_value(v: &Value, like: &spark::Value) -> Option<spark::Value> {
             V::from(glam::Quat::from_xyzw(f[0], f[1], f[2], f[3]))
         }
         V::Entity(_) => V::Entity(v.get("entity").unwrap_or(v).as_u64()?),
+        // A payload-free enum takes its variant's name (`"Chase"` or
+        // `{"variant": "Chase"}`).
+        V::Enum(e) if e.payload().is_empty() => {
+            let name = v.get("variant").unwrap_or(v).as_str()?;
+            V::str(name).coerce_export(&spark::Type::Enum(e.ty().clone()))?
+        }
         V::Unit | V::Array(_) | V::Map(_) | V::Struct(_) | V::Enum(_) => return None,
     })
 }
@@ -1139,6 +1457,39 @@ pub fn dispatch(
                 ))),
             }
         }
+        "scene.sky_preset" => {
+            let name = req_str(p, "preset")?;
+            let preset = crate::core::SkyPreset::from_name(name).ok_or_else(|| {
+                RpcError::invalid_params(
+                    "`preset` must be day, sunset, night, overcast, space or studio",
+                )
+            })?;
+            let sun = core.apply_sky_preset(preset).map_err(from_editor)?;
+            Ok(json!({"sun": sun.0, "rebake": core.bake_lighting_note()}))
+        }
+        "scene.time_of_day" => {
+            if let Some(v) = param(p, "hours").filter(|v| !v.is_null()) {
+                let hours = v
+                    .as_f64()
+                    .map(|h| h as f32)
+                    .ok_or_else(|| RpcError::invalid_params("`hours` must be a number"))?;
+                core.set_time_of_day(hours).map_err(from_editor)?;
+            }
+            let w = core.active_world();
+            Ok(match crate::core::sky_presets::find_sun(w) {
+                Some(sun) => {
+                    let rot = w.global_transform(sun).to_transform().rotation;
+                    let (elevation, azimuth) = crate::core::sky_presets::sun_direction(rot);
+                    json!({
+                        "sun": sun.0,
+                        "hours": crate::core::sky_presets::time_of_day_of(elevation, azimuth),
+                        "elevation": elevation,
+                        "azimuth": azimuth,
+                    })
+                }
+                None => json!({"sun": null, "hours": null, "elevation": null, "azimuth": null}),
+            })
+        }
         "scene.set_settings" => {
             let patch = param(p, "patch")
                 .cloned()
@@ -1179,6 +1530,27 @@ pub fn dispatch(
             })
             .map_err(from_editor)?;
             serde_json::to_value(&settings).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "project.settings" => Ok(core.project_settings().to_json()),
+        "project.set_settings" => {
+            let mut settings = core.project_settings();
+            crate::core::project_settings::apply_json(&mut settings, p)
+                .map_err(RpcError::invalid_params)?;
+            let changed = core.set_project_settings(settings).map_err(from_editor)?;
+            let mut out = core.project_settings().to_json();
+            out["changed"] = json!(changed);
+            Ok(out)
+        }
+        "steam.simulated" => Ok(core.simulated_steam_json()),
+        "steam.reset" => {
+            core.reset_simulated_steam();
+            Ok(core.simulated_steam_json())
+        }
+        "steam.set_offline" => {
+            let offline = opt_bool(p, "offline")?
+                .ok_or_else(|| RpcError::invalid_params("`offline` (bool) is required"))?;
+            core.set_simulated_steam_offline(offline);
+            Ok(core.simulated_steam_json())
         }
         "physics.layers" => Ok(layers_json(core.collision_layers())),
         "physics.set_layers" => {
@@ -1360,6 +1732,20 @@ pub fn dispatch(
             .map_err(from_editor)?;
             Ok(json!({"removed": kind.name()}))
         }
+        "collider.fit" => {
+            let id = req_id(p, "id")?;
+            require_entity(core.active_world(), id)?;
+            let shape = match opt_str(p, "shape")? {
+                None => None,
+                Some(name) => Some(crate::core::FitShape::from_name(name).ok_or_else(|| {
+                    RpcError::invalid_params(
+                        "`shape` must be \"box\", \"sphere\", \"capsule\" or \"cylinder\"",
+                    )
+                })?),
+            };
+            let collider = core.fit_collider(id, shape).map_err(from_editor)?;
+            Ok(json!({"collider": collider}))
+        }
         "prefab.create" => {
             let id = req_id(p, "id")?;
             require_entity(core.active_world(), id)?;
@@ -1368,6 +1754,16 @@ pub fn dispatch(
                 .create_prefab_with(id, req_str(p, "path")?, overwrite)
                 .map_err(from_editor)?;
             Ok(json!({"path": path}))
+        }
+        "prefab.create_variant" => {
+            let path = core
+                .create_prefab_variant(req_str(p, "base")?, opt_str(p, "path")?)
+                .map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
+        "prefab.base" => {
+            let base = core.prefab_base(req_str(p, "path")?).map_err(from_editor)?;
+            Ok(json!({"base": base}))
         }
         "prefab.relink" => {
             let id = req_id(p, "id")?;
@@ -1413,6 +1809,10 @@ pub fn dispatch(
                         "key": m.key,
                         "is_root": m.is_root,
                         "overrides": overrides,
+                        "children_locked": core
+                            .active_world()
+                            .get::<ember_runtime::core::PrefabInstance>(m.root)
+                            .is_some_and(|i| i.children_locked),
                     }))
                 }
             }
@@ -1434,17 +1834,30 @@ pub fn dispatch(
                 Some(_) => Some(component_kind(p)?),
                 None => None,
             };
+            let field = opt_str(p, "field")?;
+            if field.is_some() && component.is_none() {
+                return Err(RpcError::invalid_params(
+                    "`field` needs the `component` it belongs to",
+                ));
+            }
             if method == "prefab.apply" {
                 let n = core
-                    .apply_prefab_overrides(id, key, component)
+                    .apply_prefab_field(id, key, component, field)
                     .map_err(from_editor)?;
                 Ok(json!({"applied": n}))
             } else {
                 let n = core
-                    .revert_prefab_overrides(id, key, component)
+                    .revert_prefab_field(id, key, component, field)
                     .map_err(from_editor)?;
                 Ok(json!({"reverted": n}))
             }
+        }
+        "prefab.lock_children" => {
+            let id = req_id(p, "id")?;
+            let locked = req_bool(p, "locked")?;
+            core.set_prefab_children_locked(id, locked)
+                .map_err(from_editor)?;
+            Ok(json!({"locked": locked}))
         }
         "prefab.unpack" => {
             let id = req_id(p, "id")?;
@@ -1540,40 +1953,129 @@ pub fn dispatch(
         "script.fields" => {
             let id = req_id(p, "id")?;
             require_entity(core.active_world(), id)?;
-            let fields: Map<String, Value> = match &core.play {
-                Some(play) => play
+            let index = match param(p, "index") {
+                None => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .and_then(|i| usize::try_from(i).ok())
+                        .ok_or_else(|| {
+                            RpcError::invalid_params("`index` must be a non-negative integer")
+                        })?,
+                ),
+            };
+            let fields: Map<String, Value> = match (&core.play, index) {
+                (Some(play), None) => play
                     .sim
                     .state
                     .script_exports(id)
                     .iter()
                     .map(|(k, v)| (k.clone(), script_value_json(v)))
                     .collect(),
-                None => core
-                    .world
-                    .get::<ember_runtime::core::Script>(id)
-                    .map(|s| {
-                        s.fields
-                            .iter()
-                            .map(|(k, v)| (k.clone(), script_value_json(&field_value(v))))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                (Some(play), Some(i)) => play
+                    .sim
+                    .state
+                    .script_exports_at(id, i)
+                    .iter()
+                    .map(|(k, v)| (k.clone(), script_value_json(v)))
+                    .collect(),
+                (None, _) => {
+                    let mut out = Map::new();
+                    if let Some(s) = core.world.get::<ember_runtime::core::Script>(id) {
+                        for slot in s.slots().filter(|s| index.is_none_or(|i| i == s.index)) {
+                            for (k, v) in slot.fields {
+                                out.entry(k.clone())
+                                    .or_insert_with(|| script_value_json(&field_value(v)));
+                            }
+                        }
+                    }
+                    out
+                }
             };
             Ok(Value::Object(fields))
+        }
+        "script.exports" => {
+            let path = ember_runtime::core::assets::normalize_path(req_str(p, "path")?)
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+            let list: Vec<Value> = core.script_exports(&path).iter().map(export_json).collect();
+            Ok(Value::Array(list))
+        }
+        "script.variables" => {
+            let id = req_id(p, "id")?;
+            let index = match param(p, "index") {
+                None => 0,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or_else(|| {
+                        RpcError::invalid_params("`index` must be a non-negative integer")
+                    })?,
+            };
+            let play = core
+                .play
+                .as_ref()
+                .ok_or_else(|| RpcError::app("not playing (play.start first)"))?;
+            let vars: Vec<Value> = play
+                .sim
+                .state
+                .script_variables_at(id, index)
+                .iter()
+                .map(|v| {
+                    json!({
+                        "name": v.name,
+                        "type": v.ty,
+                        "value": script_value_json(&v.value),
+                        "exported": v.exported,
+                        "public": v.public,
+                        "mutable": v.mutable,
+                    })
+                })
+                .collect();
+            Ok(Value::Array(vars))
         }
         "script.set_field" => {
             let id = req_id(p, "id")?;
             let name = req_str(p, "name")?;
             let value = param(p, "value")
                 .ok_or_else(|| RpcError::invalid_params("missing parameter `value`"))?;
-            let current = core.script_field(id, name).map_err(from_editor)?;
+            let index = match param(p, "index") {
+                None => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .and_then(|i| usize::try_from(i).ok())
+                        .ok_or_else(|| {
+                            RpcError::invalid_params("`index` must be a non-negative integer")
+                        })?,
+                ),
+            };
+            let current = match (index, &core.play) {
+                (Some(i), Some(play)) => play
+                    .sim
+                    .state
+                    .script_exports_at(id, i)
+                    .into_iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v)
+                    .ok_or_else(|| {
+                        RpcError::invalid_params(format!(
+                            "script {i} of entity {id} has no running field `{name}`"
+                        ))
+                    })?,
+                _ => core.script_field(id, name).map_err(from_editor)?,
+            };
             let new = json_script_value(value, &current).ok_or_else(|| {
                 RpcError::invalid_params(format!(
                     "`value` does not match the field's current value {}",
                     script_value_json(&current)
                 ))
             })?;
-            core.set_script_field(id, name, new).map_err(from_editor)?;
+            match (index, &mut core.play) {
+                (Some(i), Some(play)) => play
+                    .sim
+                    .state
+                    .set_script_export_at(id, i, name, new)
+                    .map_err(RpcError::invalid_params)?,
+                _ => core.set_script_field(id, name, new).map_err(from_editor)?,
+            }
             Ok(json!({"id": id.0, "name": name, "value": value}))
         }
         "script.api" => Ok(json!({"markdown": SCRIPT_API_DOC})),
@@ -1584,6 +2086,26 @@ pub fn dispatch(
         "play.stop" => {
             core.stop_play();
             Ok(play_state(core))
+        }
+        "play.resolution" => {
+            use crate::core::game_resolution::{GameResolution, PRESETS};
+            if let Some(text) = opt_str(p, "resolution")? {
+                let r = GameResolution::parse(text).map_err(RpcError::invalid_params)?;
+                core.set_game_resolution(r).map_err(from_editor)?;
+            }
+            let r = core.game_resolution;
+            Ok(json!({
+                "resolution": r.spec(),
+                "label": r.label(),
+                "presets": PRESETS
+                    .iter()
+                    .map(|(label, r)| json!({"resolution": r.spec(), "label": label}))
+                    .collect::<Vec<_>>(),
+                "screen": core
+                    .play
+                    .as_ref()
+                    .map(|p| json!([p.sim.state.screen_size.x, p.sim.state.screen_size.y])),
+            }))
         }
         "play.pause" => {
             core.set_paused(req_bool(p, "paused")?)
@@ -1841,6 +2363,18 @@ pub fn dispatch(
         }
         "history.undo" => Ok(json!({"undone": core.undo().map_err(from_editor)?})),
         "history.redo" => Ok(json!({"redone": core.redo().map_err(from_editor)?})),
+        "history.list" => Ok(json!(core.history_steps())),
+        "history.jump" => {
+            let done = params
+                .get("done")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| RpcError::invalid_params("`done` must be a non-negative integer"))?;
+            let steps = core
+                .jump_history(usize::try_from(done).unwrap_or(usize::MAX))
+                .map_err(from_editor)?;
+            let h = core.history_steps();
+            Ok(json!({"steps": steps, "done": h.done.len(), "undone": h.undone.len()}))
+        }
         "selection.get" => Ok(selection_json(core)),
         "selection.set" => {
             if param(p, "ids").is_some() {
@@ -2072,26 +2606,162 @@ pub fn dispatch(
                 .ok_or_else(|| RpcError::app("this editor host has no renderer statistics"))?;
             Ok(frame_stats_json(&stats))
         }
+        "render.exposure_meter" => {
+            let capture =
+                capture.ok_or_else(|| RpcError::app("no GPU renderer available to meter"))?;
+            let camera = match param(p, "camera").and_then(Value::as_str) {
+                None | Some("editor") => CameraChoice::Editor,
+                Some("game") => CameraChoice::Game,
+                Some(other) => {
+                    return Err(RpcError::invalid_params(format!(
+                        "camera must be \"game\" or \"editor\", not {other:?}"
+                    )));
+                }
+            };
+            let r = capture
+                .exposure_reading(core, camera)
+                .map_err(RpcError::app)?;
+            let histogram: Vec<Value> = r
+                .histogram
+                .iter()
+                .enumerate()
+                .map(|(i, share)| {
+                    json!({"ev100": ember_runtime::render::ExposureReading::bin_ev100(i), "share": share})
+                })
+                .collect();
+            Ok(json!({
+                "scene_ev100": r.scene_ev100,
+                "camera_ev100": r.camera_ev100,
+                "stops_over": r.stops_over(),
+                "target_ev100": r.target_ev100,
+                "histogram": histogram,
+            }))
+        }
         "profiler.start" => {
             let frames = param(p, "frames")
                 .and_then(Value::as_u64)
                 .unwrap_or(ember_runtime::core::profiler::MAX_FRAMES as u64);
+            let deep = opt_bool(p, "deep")?.unwrap_or(false);
+            ember_runtime::core::profiler::set_deep(deep);
             ember_runtime::core::profiler::start(frames.min(usize::MAX as u64) as usize);
-            Ok(json!({"started": true}))
+            Ok(json!({"started": true, "deep": deep}))
+        }
+        "profiler.record" => {
+            let on = opt_bool(p, "on")?.unwrap_or(true);
+            let deep = opt_bool(p, "deep")?.unwrap_or(false);
+            if let Some(t) = opt_str(p, "target")? {
+                let target = crate::core::profiling::ProfileTarget::parse(t).ok_or_else(|| {
+                    RpcError::invalid_params("`target` must be \"play_mode\" or \"editor\"")
+                })?;
+                core.profiler.set_target(target);
+            }
+            if on {
+                core.profiler.start(deep);
+            } else {
+                core.profiler.stop();
+            }
+            Ok(profiler_status(core))
+        }
+        "profiler.status" => Ok(profiler_status(core)),
+        "profiler.frames" => {
+            let last = param(p, "last").and_then(Value::as_u64).unwrap_or(120);
+            let frames = core.profiler.frames();
+            let skip = frames
+                .len()
+                .saturating_sub(usize::try_from(last).unwrap_or(usize::MAX));
+            let rows: Vec<Value> = frames
+                .iter()
+                .skip(skip)
+                .map(|f| {
+                    let b = crate::core::profiling::breakdown(f);
+                    let categories: Map<String, Value> = b
+                        .categories
+                        .iter()
+                        .map(|(c, ms)| {
+                            (json!(c).as_str().unwrap_or_default().to_string(), json!(ms))
+                        })
+                        .collect();
+                    let counters: Map<String, Value> = f
+                        .counters
+                        .iter()
+                        .map(|(n, v)| ((*n).to_string(), json!(v)))
+                        .collect();
+                    json!({
+                        "index": b.index,
+                        "frame_ms": b.frame_ms,
+                        "categories": categories,
+                        "other_ms": b.other_ms,
+                        "gpu_ms": b.gpu_ms,
+                        "counters": counters,
+                    })
+                })
+                .collect();
+            Ok(json!(rows))
+        }
+        "profiler.frame" => {
+            let frames = core.profiler.frames();
+            let frame = match param(p, "index").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let index = v.as_u64().ok_or_else(|| {
+                        RpcError::invalid_params("`index` must be a frame number")
+                    })?;
+                    core.profiler.frame(index).ok_or_else(|| {
+                        RpcError::app(format!("frame {index} is not kept (see profiler.status)"))
+                    })?
+                }
+                None => frames
+                    .back()
+                    .ok_or_else(|| RpcError::app("no frames recorded (profiler.record)"))?,
+            };
+            Ok(json!({
+                "index": frame.index,
+                "frame_ms": frame.dur_us / 1000.0,
+                "gpu": frame.gpu.iter().map(|(n, ms)| json!({"name": n, "ms": ms})).collect::<Vec<_>>(),
+                "counters": frame.counters.iter().map(|(n, v)| ((*n).to_string(), json!(v))).collect::<Map<_, _>>(),
+                "tree": if param(p, "by_entity").and_then(Value::as_bool).unwrap_or(false) {
+                    crate::core::profiling::frame_tree_by_entity(frame)
+                } else {
+                    crate::core::profiling::frame_tree(frame)
+                },
+            }))
+        }
+        "profiler.hotspots" => {
+            let frames = core.profiler.frames();
+            let n = param(p, "frames")
+                .and_then(Value::as_u64)
+                .map_or(frames.len(), |n| usize::try_from(n).unwrap_or(usize::MAX));
+            let limit = param(p, "limit")
+                .and_then(Value::as_u64)
+                .map_or(30, |n| usize::try_from(n).unwrap_or(usize::MAX));
+            let skip = frames.len().saturating_sub(n);
+            let kept = frames.iter().skip(skip);
+            Ok(json!(if param(p, "by_entity")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                crate::core::profiling::hot_spots_by_entity(kept, limit)
+            } else {
+                crate::core::profiling::hot_spots(kept, limit)
+            }))
+        }
+        "profiler.export" => {
+            core.profiler.update();
+            let path = profile_path(core, p)?;
+            let out = core.profiler.export(&path).map_err(RpcError::app)?;
+            Ok(json!({
+                "frames": core.profiler.frames().len(),
+                "trace": out.trace.display().to_string(),
+                "summary_path": out.summary.display().to_string(),
+            }))
         }
         "profiler.stop" => {
+            core.profiler.update();
+            ember_runtime::core::profiler::set_deep(false);
             let mut capture = ember_runtime::core::profiler::stop()
                 .ok_or_else(|| RpcError::app("no profile is running (profiler.start)"))?;
             let skip = param(p, "skip").and_then(Value::as_u64).unwrap_or(0);
             capture.skip_frames(skip.min(usize::MAX as u64) as usize);
-            let path = match opt_str(p, "path")? {
-                Some(path) if std::path::Path::new(path).is_absolute() => PathBuf::from(path),
-                Some(path) => core
-                    .assets
-                    .full_path(path)
-                    .map_err(|e| RpcError::invalid_params(e.to_string()))?,
-                None => core.project_dir.join(".ember").join("profile.json"),
-            };
+            let path = profile_path(core, p)?;
             let out = ember_runtime::profiling::write_capture(&capture, &path)
                 .map_err(|e| RpcError::app(e.to_string()))?;
             Ok(json!({
@@ -2135,6 +2805,72 @@ pub fn dispatch(
         "material.read" => {
             let path = req_str(p, "path")?;
             let material = core.read_material(path).map_err(from_editor)?;
+            let loaded = core.load_material(path).map_err(from_editor)?;
+            Ok(json!({
+                "path": path,
+                "material": material,
+                "resolved": loaded.material,
+                "warning": loaded.warning,
+            }))
+        }
+        "material.create_instance" => {
+            let parent = req_str(p, "parent")?;
+            let path = param(p, "path").and_then(Value::as_str);
+            let path = core
+                .create_material_instance(parent, path)
+                .map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
+        "material.parameters" => {
+            let list = core
+                .material_parameters(req_str(p, "path")?)
+                .map_err(from_editor)?;
+            let parameters: Vec<Value> = list
+                .into_iter()
+                .map(|(m, on)| {
+                    json!({"field": m.field, "name": m.label(), "group": m.group_label(), "overridden": on})
+                })
+                .collect();
+            Ok(json!({"parameters": parameters}))
+        }
+        "material.set_parameters" => {
+            let path = req_str(p, "path")?;
+            let list: Vec<ember_runtime::core::material_instance::MaterialParameter> =
+                serde_json::from_value(param(p, "parameters").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| {
+                        RpcError::invalid_params(format!(
+                            "`parameters` must be [{{field, name?, group?}}]: {e}"
+                        ))
+                    })?;
+            let stored = core
+                .set_material_parameters(path, list)
+                .map_err(from_editor)?;
+            Ok(json!({"parameters": stored}))
+        }
+        "material.instance_for" => {
+            let id = req_id(p, "id")?;
+            let primitive = match param(p, "primitive") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64().map(|x| x as usize).ok_or_else(|| {
+                    RpcError::invalid_params("`primitive` must be a non-negative integer")
+                })?),
+            };
+            let path = core
+                .make_material_instance_for(id, primitive)
+                .map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
+        "material.make_matte" => {
+            let id = req_id(p, "id")?;
+            let changed = core.make_materials_matte(id).map_err(from_editor)?;
+            Ok(json!({"changed": changed}))
+        }
+        "material.reset_override" => {
+            let path = req_str(p, "path")?;
+            let field = req_str(p, "field")?;
+            let material = core
+                .reset_material_override(path, field)
+                .map_err(from_editor)?;
             Ok(json!({"path": path, "material": material}))
         }
         "material.write" => {
@@ -2170,16 +2906,22 @@ pub fn dispatch(
             let overwrite = param(p, "overwrite")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let reuse = match param(p, "reuse") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(RpcError::invalid_params("`reuse` must be a boolean")),
+            };
             let path = req_str(p, "path")?;
             let out_dir = opt_str(p, "out_dir")?;
             let only: Option<Vec<EntityId>> = match param(p, "assign") {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => {
                     let out = core
-                        .extract_gltf_materials(path, out_dir, overwrite)
+                        .extract_gltf_materials_with(path, out_dir, overwrite, reuse)
                         .map_err(from_editor)?;
                     return Ok(json!({
                         "materials": out.materials,
                         "textures": out.textures,
+                        "reused": out.reused,
                         "assigned": [],
                     }));
                 }
@@ -2200,11 +2942,12 @@ pub fn dispatch(
                 }
             };
             let (out, assigned) = core
-                .extract_and_assign_materials(path, out_dir, overwrite, only.as_deref())
+                .extract_and_assign_materials_with(path, out_dir, overwrite, reuse, only.as_deref())
                 .map_err(from_editor)?;
             Ok(json!({
                 "materials": out.materials,
                 "textures": out.textures,
+                "reused": out.reused,
                 "assigned": assigned.iter().map(|e| e.0).collect::<Vec<_>>(),
             }))
         }
@@ -2232,15 +2975,8 @@ pub fn dispatch(
                     .filter(|x| x.is_finite() && *x > 0.0)
                     .ok_or_else(|| RpcError::invalid_params("`scale` must be a positive number"))?,
             };
-            let up_axis = match opt_str(p, "up_axis")? {
-                None | Some("Y") | Some("y") => crate::core::UpAxis::Y,
-                Some("Z") | Some("z") => crate::core::UpAxis::Z,
-                Some(other) => {
-                    return Err(RpcError::invalid_params(format!(
-                        "`up_axis` must be \"Y\" or \"Z\", not `{other}`"
-                    )));
-                }
-            };
+            let up_axis = parse_up_axis(opt_str(p, "up_axis")?)?.unwrap_or_default();
+            let per_file = parse_import_overrides(param(p, "per_file"))?;
             let options = crate::core::ImportOptions {
                 dest_dir: opt_str(p, "dir")?.map(str::to_string),
                 scale,
@@ -2248,7 +2984,11 @@ pub fn dispatch(
                 extract_materials: param(p, "extract_materials")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                reuse_materials: param(p, "reuse_materials")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
                 folders: Vec::new(),
+                per_file,
             };
             let report = core.import_files(&files, &options).map_err(from_editor)?;
             serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))
@@ -2278,6 +3018,46 @@ pub fn dispatch(
                 .set_model_import_settings(path, settings)
                 .map_err(from_editor)?;
             serde_json::to_value(&stored).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "model.retarget_report" => {
+            let path = req_str(p, "path")?;
+            let bone_map = match param(p, "bone_map") {
+                None | Some(Value::Null) => Default::default(),
+                Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                    RpcError::invalid_params(format!("`bone_map` must map names to names: {e}"))
+                })?,
+            };
+            let source = ember_runtime::core::import_settings::AnimationSource {
+                model: req_str(p, "source")?.to_string(),
+                clips: Vec::new(),
+                bone_map,
+            };
+            let report = core.retarget_report(path, &source).map_err(from_editor)?;
+            serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))
+        }
+        "model.dimensions" => {
+            let path = req_str(p, "path")?;
+            let dims = core.model_dimensions(path).map_err(from_editor)?;
+            let settings = core.model_import_settings(path).unwrap_or_default();
+            Ok(json!({
+                "min": dims.min,
+                "max": dims.max,
+                "size": dims.size(&settings),
+                "parts": dims.parts,
+                "stacked": dims.stacked(),
+                "suggestion": dims.suggestion(&settings),
+            }))
+        }
+        "model.split" => {
+            let path = req_str(p, "path")?;
+            let dir = opt_str(p, "dir")?;
+            let prefabs = core.split_model(path, dir).map_err(from_editor)?;
+            Ok(json!({"prefabs": prefabs}))
+        }
+        "model.spread_parts" => {
+            let id = req_id(p, "id")?;
+            let moved = core.spread_model_parts(id).map_err(from_editor)?;
+            Ok(json!({"moved": moved}))
         }
         "texture.import_settings" => {
             let path = req_str(p, "path")?;
@@ -2338,6 +3118,8 @@ pub fn dispatch(
             let report = core
                 .export(&out, &player, target, native)
                 .map_err(from_editor)?;
+            // A zip of an earlier export is brought up to date, asked or not.
+            let zip = zip || EditorCore::existing_zip(&report, &out).is_some();
             let mut value =
                 serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))?;
             if zip {
@@ -2352,6 +3134,63 @@ pub fn dispatch(
                 }
             }
             Ok(value)
+        }
+        "export.itch_set_key" => {
+            let key = param(p, "key").and_then(Value::as_str);
+            core.set_itch_key(key).map_err(from_editor)?;
+            Ok(core.itch_status().to_json())
+        }
+        "export.itch_push" => {
+            let target = req_str(p, "target")?;
+            let target = ExportTarget::from_name(target).ok_or_else(|| {
+                RpcError::invalid_params(format!("unknown export target `{target}`"))
+            })?;
+            let folder = PathBuf::from(req_str(p, "folder")?);
+            let folder = if folder.is_absolute() {
+                folder
+            } else {
+                core.project_dir.join(folder)
+            };
+            let job = core
+                .start_itch_push(&folder, req_str(p, "project")?, target, None)
+                .map_err(from_editor)?;
+            Ok(job.to_json())
+        }
+        "export.itch_push_status" => Ok(core
+            .itch_push
+            .as_ref()
+            .map_or(Value::Null, crate::core::itch::PushJob::to_json)),
+        "export.itch_status" => {
+            use crate::core::itch;
+            let mut out = core.itch_status().to_json();
+            let target = match param(p, "target").and_then(Value::as_str) {
+                Some(t) => Some(ExportTarget::from_name(t).ok_or_else(|| {
+                    RpcError::invalid_params(format!("unknown export target `{t}`"))
+                })?),
+                None => None,
+            };
+            if let Some(t) = target {
+                out["channel"] = json!(itch::channel(t));
+            }
+            if let (Some(t), Some(project), Some(folder)) = (
+                target,
+                param(p, "project").and_then(Value::as_str),
+                param(p, "folder").and_then(Value::as_str),
+            ) {
+                let project = itch::check_project(project).map_err(RpcError::invalid_params)?;
+                let args = itch::push_args(
+                    std::path::Path::new(folder),
+                    &project,
+                    itch::channel(t),
+                    &core.manifest.version,
+                );
+                out["command"] = json!(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                );
+            }
+            Ok(out)
         }
         "export.targets" => {
             let mut players = std::collections::HashMap::new();
@@ -2395,6 +3234,23 @@ pub fn dispatch(
         }
         "nav.info" => core.nav_info(opt_agent_type(p)?).map_err(from_editor),
         "nav.clear" => core.nav_clear(opt_agent_type(p)?).map_err(from_editor),
+        "nav.fit_bounds" => {
+            let fitted = core
+                .nav_fit_bounds(opt_agent_type(p)?)
+                .map_err(from_editor)?;
+            Ok(Value::Array(
+                fitted
+                    .iter()
+                    .map(|(id, b)| {
+                        let t = core
+                            .world
+                            .get::<ember_runtime::core::NavMeshSurface>(*id)
+                            .map(|s| s.agent_type);
+                        json!({"surface": id.0, "agent_type": t, "bounds": [b.x, b.y, b.z]})
+                    })
+                    .collect(),
+            ))
+        }
         "nav.path" => {
             let from = vec3_param(p, "from")?
                 .ok_or_else(|| RpcError::invalid_params("missing `from` ([x, y, z])"))?;
@@ -2443,13 +3299,25 @@ pub fn dispatch(
             .or_else(|| super::gameplay::dispatch(core, method, p))
             .or_else(|| super::debug::dispatch(core, method, p))
             .or_else(|| super::level::dispatch(core, method, p))
+            .or_else(|| super::paths::dispatch(core, method, p))
+            .or_else(|| super::paint::dispatch(core, method, p))
+            .or_else(|| super::retarget::dispatch(core, method, p))
+            .or_else(|| super::mesh::dispatch(core, method, p))
             .or_else(|| super::workflow::dispatch(core, method, p))
             .or_else(|| super::vfx::dispatch(core, method, p))
             .or_else(|| super::data_safety::dispatch(core, method, p))
+            .or_else(|| super::data_assets::dispatch(core, method, p))
             .or_else(|| super::viewport::dispatch(core, method, p))
             .or_else(|| super::rendering::dispatch(core, method, p))
             .or_else(|| super::lighting::dispatch(core, method, p))
             .or_else(|| super::authoring::dispatch(core, method, p))
+            .or_else(|| super::anim_graph::dispatch(core, method, p))
+            .or_else(|| super::material_graph::dispatch(core, method, p))
+            .or_else(|| super::sequence::dispatch(core, method, p))
+            .or_else(|| super::behaviours::dispatch(core, method, p))
+            .or_else(|| super::plugins::dispatch(core, method, p))
+            .or_else(|| super::script_tests::dispatch(core, method, p))
+            .or_else(|| super::multiplayer::dispatch(core, method, p))
             .unwrap_or_else(|| {
                 Err(RpcError::new(
                     codes::METHOD_NOT_FOUND,
@@ -2497,27 +3365,52 @@ pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
         .chain(super::gameplay::METHODS)
         .chain(super::debug::METHODS)
         .chain(super::level::METHODS)
+        .chain(super::paths::METHODS)
+        .chain(super::mesh::METHODS)
+        .chain(super::paint::METHODS)
+        .chain(super::retarget::METHODS)
         .chain(super::workflow::METHODS)
         .chain(super::vfx::METHODS)
         .chain(super::data_safety::METHODS)
+        .chain(super::data_assets::METHODS)
         .chain(super::viewport::METHODS)
         .chain(super::rendering::METHODS)
         .chain(super::lighting::METHODS)
         .chain(super::authoring::METHODS)
+        .chain(super::anim_graph::METHODS)
+        .chain(super::material_graph::METHODS)
+        .chain(super::sequence::METHODS)
+        .chain(super::behaviours::METHODS)
         .chain(super::prefs::METHODS)
+        .chain(super::plugins::METHODS)
+        .chain(super::script_tests::METHODS)
+        .chain(super::multiplayer::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {
     match &core.play {
-        Some(play) => json!({
-            "playing": true,
-            "paused": play.paused,
-            "frame": play.sim.state.time.frame,
-            "elapsed": play.sim.state.time.elapsed,
-            "entities": play.sim.state.world.len(),
-            "quit_requested": play.sim.state.quit_requested,
-            "debug_paused": play.sim.is_debug_paused(),
-        }),
+        Some(play) => {
+            let errors = play.sim.scripts().errors();
+            json!({
+                "playing": true,
+                "paused": play.paused,
+                "frame": play.sim.state.time.frame,
+                "elapsed": play.sim.state.time.elapsed,
+                "entities": play.sim.state.world.len(),
+                "quit_requested": play.sim.state.quit_requested,
+                "debug_paused": play.sim.is_debug_paused(),
+                "errors": errors.count,
+                "latest_error": errors.latest.as_ref().map(|e| json!({
+                    "entity": e.entity.0,
+                    "path": e.path,
+                    "line": e.line,
+                    "col": e.col,
+                    "message": e.message,
+                    "hook": e.hook,
+                    "frame": e.frame,
+                })),
+            })
+        }
         None => json!({"playing": false}),
     }
 }
@@ -2619,6 +3512,41 @@ mod tests {
         assert_eq!(core.settings.environment.exposure_ev, 1.0);
         let r = set(&mut core, json!({"bloom": {"enabled": false}}));
         assert_eq!(r["environment"]["exposure_ev"], json!(1.0), "kept");
+    }
+
+    #[test]
+    fn itch_uploads_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        assert_eq!(
+            rpc(&mut core, "export.itch_push_status", json!({})).unwrap(),
+            Value::Null,
+            "no upload yet"
+        );
+        // A pasted key is saved in the project and counts as butler's login.
+        let r = rpc(&mut core, "export.itch_set_key", json!({"key": "abc123"})).unwrap();
+        assert_eq!(r["project_key"], true);
+        assert_eq!(r["logged_in"], true);
+        assert!(r.get("key").is_none(), "the key is never sent back");
+        assert!(rpc(&mut core, "export.itch_set_key", json!({"key": "a b"})).is_err());
+        let r = rpc(&mut core, "export.itch_set_key", json!({})).unwrap();
+        assert_eq!(r["project_key"], false, "forgotten");
+        // Bad requests fail before butler is looked for.
+        std::fs::create_dir_all(dir.path().join("build/linux")).unwrap();
+        for params in [
+            json!({"folder": "build/linux", "project": "not a project", "target": "linux"}),
+            json!({"folder": "build/nope", "project": "me/game", "target": "linux"}),
+            json!({"folder": "build/linux", "project": "me/game", "target": "amiga"}),
+        ] {
+            assert!(
+                rpc(&mut core, "export.itch_push", params.clone()).is_err(),
+                "{params}"
+            );
+        }
     }
 
     #[test]
@@ -2795,6 +3723,97 @@ mod tests {
     /// Importing a model that carries glTF physics (`OMI_physics_body` / `OMI_physics_shape`)
     /// gives its nodes their bodies, colliders and triggers, as one undo step; the import
     /// settings' generated colliders do not replace them.
+    /// A model borrows another's animations over RPC: the bone report, the settings, the
+    /// placed model's animator and its clip list (with where each clip comes from).
+    #[test]
+    fn models_borrow_animations_over_rpc() {
+        use ember_runtime::renderer::samples::{BipedStyle, biped_glb};
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        core.write_asset_bytes(
+            "chars/mannequin.glb",
+            &biped_glb(BipedStyle::Mannequin).unwrap(),
+        )
+        .unwrap();
+        core.write_asset_bytes("chars/hero.glb", &biped_glb(BipedStyle::Hero).unwrap())
+            .unwrap();
+        let report = rpc(
+            &mut core,
+            "model.retarget_report",
+            json!({"path": "chars/hero.glb", "source": "chars/mannequin.glb"}),
+        )
+        .unwrap();
+        let bones = report["bones"].as_array().unwrap();
+        assert!(bones.contains(&json!(["thigh_l", "mixamorig:LeftUpLeg"])));
+        assert!(
+            bones.contains(&json!(["spine_01", null])),
+            "spine ≠ spine_01"
+        );
+        assert_eq!(report["clips"], json!(["Walk", "Wave"]));
+        // The map fills the gap.
+        let report = rpc(
+            &mut core,
+            "model.retarget_report",
+            json!({"path": "chars/hero.glb", "source": "chars/mannequin.glb",
+                   "bone_map": {"spine_01": "mixamorig:Spine"}}),
+        )
+        .unwrap();
+        assert!(
+            report["bones"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(["spine_01", "mixamorig:Spine"]))
+        );
+        for bad in [
+            json!({"path": "chars/hero.glb", "source": "chars/missing.glb"}),
+            json!({"path": "chars/hero.glb", "source": "../x.glb"}),
+            json!({"path": "chars/hero.glb", "source": "chars/hero.glb"}),
+            json!({"path": "chars/hero.glb", "source": "chars/mannequin.glb", "bone_map": [1]}),
+        ] {
+            assert!(
+                rpc(&mut core, "model.retarget_report", bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+
+        let s = rpc(
+            &mut core,
+            "model.set_import_settings",
+            json!({"path": "chars/hero.glb", "settings": {"animation_sources": [
+                {"model": "chars/mannequin.glb", "bone_map": {"spine_01": "mixamorig:Spine"}}
+            ]}}),
+        )
+        .unwrap();
+        assert_eq!(
+            s["animation_sources"][0]["model"],
+            json!("chars/mannequin.glb")
+        );
+        let got = rpc(
+            &mut core,
+            "model.import_settings",
+            json!({"path": "chars/hero.glb"}),
+        )
+        .unwrap();
+        assert_eq!(got["animation_sources"], s["animation_sources"]);
+        // Placed, the hero gets an animator whose clips include the borrowed Walk.
+        let root = rpc(&mut core, "model.import", json!({"path": "chars/hero.glb"})).unwrap();
+        let root = EntityId(root["id"].as_u64().unwrap());
+        let clips = core.animation_clips(root).unwrap();
+        let clips = clips["clips"].as_array().unwrap();
+        let from = |name: &str| {
+            clips
+                .iter()
+                .find(|c| c["name"] == json!(name))
+                .map(|c| c["from"].clone())
+        };
+        assert_eq!(from("Walk"), Some(json!("chars/mannequin.glb")));
+        assert_eq!(from("Wave"), Some(Value::Null), "the hero's own Wave stays");
+    }
+
     #[test]
     fn model_import_creates_gltf_physics() {
         use ember_runtime::core::{BodyType, Collider, MeshColliderShape, RigidBody};
@@ -3122,6 +4141,36 @@ mod tests {
             .is_err()
         );
         assert!(rpc(&mut core, "asset.import", json!({"files": "x"})).is_err());
+        // A batch with one file's own settings.
+        let s = src.to_str().unwrap();
+        let report = rpc(
+            &mut core,
+            "asset.import",
+            json!({"files": [s], "dir": "batch", "per_file": {s: {"scale": 0.01, "up_axis": "z"}}}),
+        )
+        .unwrap();
+        let settings = rpc(
+            &mut core,
+            "model.import_settings",
+            json!({"path": report["imported"][0]}),
+        )
+        .unwrap();
+        assert_eq!(settings["scale"], json!(0.01f32));
+        assert_eq!(settings["up_axis"], json!("Z"));
+        for bad in [
+            json!([1]),
+            json!({s: {"scale": 0}}),
+            json!({s: {"up_axis": "W"}}),
+        ] {
+            assert!(
+                rpc(
+                    &mut core,
+                    "asset.import",
+                    json!({"files": [s], "per_file": bad})
+                )
+                .is_err()
+            );
+        }
         assert!(
             rpc(
                 &mut core,
@@ -3139,7 +4188,76 @@ mod tests {
             .is_err()
         );
 
-        // Place it: the import settings scale the root.
+        // Extracting the same model's materials again reuses them (by name, or
+        // as identical copies), unless `reuse_materials` is false.
+        let first = rpc(
+            &mut core,
+            "asset.import",
+            json!({"files": [s], "dir": "kit_a", "extract_materials": true}),
+        )
+        .unwrap();
+        assert!(!first["materials"].as_array().unwrap().is_empty());
+        let again = rpc(
+            &mut core,
+            "asset.import",
+            json!({"files": [s], "dir": "kit_b", "extract_materials": true}),
+        )
+        .unwrap();
+        assert_eq!(again["materials"], json!([]));
+        assert_eq!(again["reused_materials"], first["materials"]);
+        let copies = rpc(
+            &mut core,
+            "asset.import",
+            json!({"files": [s], "dir": "kit_c", "extract_materials": true, "reuse_materials": false}),
+        )
+        .unwrap();
+        assert_eq!(copies["reused_materials"], json!([]));
+        assert_eq!(
+            copies["materials"].as_array().unwrap().len(),
+            first["materials"].as_array().unwrap().len()
+        );
+        // material.extract_gltf takes the same choice as `reuse`.
+        let model = copies["imported"][0].as_str().unwrap().to_string();
+        let shared = rpc(
+            &mut core,
+            "material.extract_gltf",
+            json!({"path": model, "out_dir": "kit_d", "reuse": true}),
+        )
+        .unwrap();
+        assert_eq!(shared["reused"], shared["materials"]);
+        assert!(!shared["reused"].as_array().unwrap().is_empty());
+        assert!(
+            shared["materials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| !m.as_str().unwrap().starts_with("kit_d/")),
+            "no new copies: {shared}"
+        );
+        let own = rpc(
+            &mut core,
+            "material.extract_gltf",
+            json!({"path": model, "out_dir": "kit_e"}),
+        )
+        .unwrap();
+        assert_eq!(own["reused"], json!([]));
+        assert!(
+            own["materials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m.as_str().unwrap().starts_with("kit_e/"))
+        );
+        assert!(
+            rpc(
+                &mut core,
+                "material.extract_gltf",
+                json!({"path": model, "reuse": "yes"}),
+            )
+            .is_err()
+        );
+
+        // Place it: the import scale is part of the model, the root keeps a scale of 1.
         let root = rpc(
             &mut core,
             "model.import",
@@ -3151,7 +4269,31 @@ mod tests {
             .world
             .get::<ember_runtime::core::Transform>(root)
             .unwrap();
-        assert!((t.scale.x - 0.5).abs() < 1e-6, "{t:?}");
+        assert!((t.scale - glam::Vec3::ONE).length() < 1e-6, "{t:?}");
+        let dims = rpc(
+            &mut core,
+            "model.dimensions",
+            json!({"path": "art/textured_crate.glb"}),
+        )
+        .unwrap();
+        // Z up at half size: the file's height (Y) becomes the depth.
+        let file_height = dims["max"][1].as_f64().unwrap() - dims["min"][1].as_f64().unwrap();
+        assert!(
+            (dims["size"][2].as_f64().unwrap() - file_height * 0.5).abs() < 1e-4,
+            "{dims}"
+        );
+        assert!(dims["suggestion"].is_null() && dims["stacked"] == json!(false));
+        assert!(
+            rpc(
+                &mut core,
+                "model.split",
+                json!({"path": "art/textured_crate.glb"})
+            )
+            .is_err(),
+            "one part: nothing to split"
+        );
+        let err = rpc(&mut core, "model.spread_parts", json!({"id": root.0})).unwrap_err();
+        assert!(err.message.contains("single part"), "{}", err.message);
         let mesh = core
             .world
             .entities()
@@ -3172,9 +4314,9 @@ mod tests {
             json!({"path": "art/textured_crate.glb", "assign": true}),
         )
         .unwrap();
-        assert!(out["assigned"].as_array().unwrap().contains(&json!(mesh.0)));
+        assert!(out["assigned"].as_array().unwrap().is_empty());
         let after = rpc(&mut core, "material.effective", json!({"id": mesh.0})).unwrap();
-        assert_eq!(after[0]["source"], json!("slot"));
+        assert_eq!(after[0]["source"], json!("remap"));
         assert_eq!(after[0]["label"], out["materials"][0]);
         assert!(after[0]["material"]["base_color_texture"].is_string());
         assert!(
@@ -3253,7 +4395,8 @@ mod tests {
         assert!(refused(&mut core, &mut fx, ".git/hooks/x.png"));
         assert!(!dir.path().join(".git/hooks/x.png").exists());
 
-        // Where previews are lit: the scene by default, a studio, or a project sky.
+        // Where previews are lit: a studio by default, the scene, a built-in sky or a
+        // project sky.
         assert_eq!(
             dispatch(
                 &mut core,
@@ -3263,19 +4406,21 @@ mod tests {
                 &mut fx
             )
             .unwrap(),
-            json!({"environment": "scene"})
+            json!({"environment": "studio"})
         );
-        assert_eq!(
-            dispatch(
-                &mut core,
-                None,
-                "asset.preview_environment",
-                &json!({"environment": "studio"}),
-                &mut fx
-            )
-            .unwrap()["environment"],
-            json!("studio")
-        );
+        for env in ["scene", "sky:sunset", "studio"] {
+            assert_eq!(
+                dispatch(
+                    &mut core,
+                    None,
+                    "asset.preview_environment",
+                    &json!({"environment": env}),
+                    &mut fx
+                )
+                .unwrap()["environment"],
+                json!(env)
+            );
+        }
         assert!(
             dispatch(
                 &mut core,
@@ -3502,6 +4647,69 @@ mod tests {
         assert_eq!(stats, json!({}), "reset");
     }
 
+    #[test]
+    fn script_exports_describe_enum_and_asset_fields_and_set_them_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        rpc(
+            &mut core,
+            "script.write",
+            json!({"path": "scripts/guard.spk", "source": "enum Mode { Idle, Patrol, Chase }\nexport var mode = Mode.Patrol\nexport var hit: sound\nexport var speed = 2.0\nfn on_start() {\n}\n"}),
+        )
+        .unwrap();
+        let ex = rpc(
+            &mut core,
+            "script.exports",
+            json!({"path": "scripts/guard.spk"}),
+        )
+        .unwrap();
+        assert_eq!(ex[0]["name"], "mode");
+        assert_eq!(ex[0]["type"], "Mode");
+        assert_eq!(ex[0]["variants"], json!(["Idle", "Patrol", "Chase"]));
+        assert_eq!(ex[0]["default"]["variant"], "Patrol");
+        assert_eq!(ex[1]["asset"], "sound");
+        assert_eq!(ex[1]["type"], "str");
+        assert_eq!(
+            ex[1]["extensions"],
+            json!([".wav", ".ogg", ".mp3", ".flac"])
+        );
+        assert!(ex[2].get("asset").is_none() && ex[2].get("variants").is_none());
+        assert!(rpc(&mut core, "script.exports", json!({"path": "../x.spk"})).is_err());
+
+        let cube = core.world.find_by_name("Cube").unwrap();
+        rpc(
+            &mut core,
+            "component.set",
+            json!({"id": cube.0, "component": "script", "value": {"path": "scripts/guard.spk", "fields": {"mode": {"Str": "Chase"}}}}),
+        )
+        .unwrap();
+        rpc(&mut core, "play.start", json!({})).unwrap();
+        let fields = rpc(&mut core, "script.fields", json!({"id": cube.0})).unwrap();
+        assert_eq!(fields["mode"]["variant"], "Chase", "the scene's override");
+        rpc(
+            &mut core,
+            "script.set_field",
+            json!({"id": cube.0, "name": "mode", "value": "Idle"}),
+        )
+        .unwrap();
+        let fields = rpc(&mut core, "script.fields", json!({"id": cube.0})).unwrap();
+        assert_eq!(fields["mode"]["variant"], "Idle");
+        assert!(
+            rpc(
+                &mut core,
+                "script.set_field",
+                json!({"id": cube.0, "name": "mode", "value": "Sleep"}),
+            )
+            .is_err(),
+            "not a variant"
+        );
+    }
+
     /// A capture host that renders a flat image and keeps the default (lit-only) debug view
     /// support.
     struct FlatCapture;
@@ -3588,7 +4796,14 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["ramp", "triplanar", "vertex_blend", "wind", "dissolve"]
+            [
+                "ramp",
+                "triplanar",
+                "vertex_blend",
+                "wind",
+                "dissolve",
+                "grid"
+            ]
         );
         let created = rpc(&mut core, "shader.create", json!({"preset": "dissolve"})).unwrap();
         assert_eq!(created["path"], "shaders/dissolve.wgsl");
@@ -3660,6 +4875,170 @@ mod tests {
     }
 
     #[test]
+    fn material_parameters_and_instances_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let paint = "m/paint.material.ron";
+        rpc(&mut core, "material.create", json!({"path": paint})).unwrap();
+        let set = rpc(
+            &mut core,
+            "material.set_parameters",
+            json!({"path": paint, "parameters": [{"field": "base_color", "name": "Paint", "group": "Car"}, {"field": "roughness"}]}),
+        )
+        .unwrap();
+        assert_eq!(set["parameters"][0]["name"], "Paint");
+        assert!(
+            rpc(
+                &mut core,
+                "material.set_parameters",
+                json!({"path": paint, "parameters": [{"field": "nope"}]})
+            )
+            .is_err()
+        );
+        assert!(
+            rpc(
+                &mut core,
+                "material.set_parameters",
+                json!({"path": paint, "parameters": 3})
+            )
+            .is_err()
+        );
+        let inst = rpc(
+            &mut core,
+            "material.create_instance",
+            json!({"parent": paint}),
+        )
+        .unwrap();
+        let inst = inst["path"].as_str().unwrap().to_string();
+        rpc(
+            &mut core,
+            "material.write",
+            json!({"path": inst, "material": {"roughness": 0.1}}),
+        )
+        .unwrap();
+        let params = rpc(&mut core, "material.parameters", json!({"path": inst})).unwrap();
+        assert_eq!(
+            params["parameters"],
+            json!([
+                {"field": "base_color", "name": "Paint", "group": "Car", "overridden": false},
+                {"field": "roughness", "name": "Roughness", "group": "Parameters", "overridden": true}
+            ])
+        );
+        // An object gets its own instance of the material it uses.
+        let id = core.create_entity("Car", None, None).unwrap();
+        core.edit("mesh", |w, _| {
+            w.insert(id, ember_runtime::core::MeshRenderer::default())
+                .map_err(|e| EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+        core.assign_material(id, paint).unwrap();
+        assert_eq!(
+            rpc(&mut core, "material.make_matte", json!({"id": id.0})).unwrap()["changed"],
+            json!([])
+        );
+        assert!(rpc(&mut core, "material.make_matte", json!({"id": 999_999})).is_err());
+        let own = rpc(&mut core, "material.instance_for", json!({"id": id.0})).unwrap();
+        assert_eq!(own["path"], "m/paint_car.material.ron");
+        assert!(
+            rpc(
+                &mut core,
+                "material.instance_for",
+                json!({"id": id.0, "primitive": -1})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sky_presets_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let r = rpc(&mut core, "scene.sky_preset", json!({"preset": "sunset"})).unwrap();
+        assert!(r["sun"].as_u64().is_some());
+        assert!(core.settings.environment.physical_sky.is_some());
+        assert!(rpc(&mut core, "scene.sky_preset", json!({"preset": "dusk"})).is_err());
+        // The time of day moves the same sun.
+        let t = rpc(&mut core, "scene.time_of_day", json!({"hours": 7.5})).unwrap();
+        assert_eq!(t["sun"], r["sun"]);
+        assert!((t["hours"].as_f64().unwrap() - 7.5).abs() < 0.01);
+        assert!(t["elevation"].as_f64().unwrap() > 0.0, "morning sun is up");
+        let read = rpc(&mut core, "scene.time_of_day", json!({})).unwrap();
+        assert_eq!(read, t);
+        for bad in [json!({"hours": 30}), json!({"hours": "noon"})] {
+            assert!(rpc(&mut core, "scene.time_of_day", bad).is_err());
+        }
+        // The physical sky is an ordinary setting too.
+        rpc(
+            &mut core,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"physical_sky": {"haze": 5.0}}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            core.settings.environment.physical_sky.map(|s| s.haze),
+            Some(5.0)
+        );
+    }
+
+    #[test]
+    fn colliders_fit_the_meshes_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let id = core
+            .edit("Spawn", |w, _| {
+                let id = w.spawn_named("tall");
+                w.insert(
+                    id,
+                    ember_runtime::core::MeshRenderer::primitive(
+                        ember_runtime::core::Primitive::Cube,
+                        ember_runtime::core::Material::default(),
+                    ),
+                )
+                .unwrap();
+                Ok(id)
+            })
+            .unwrap();
+        let r = rpc(&mut core, "collider.fit", json!({"id": id.0})).unwrap();
+        assert_eq!(
+            r["collider"]["shape"]["Box"]["half_extents"],
+            json!([0.5, 0.5, 0.5])
+        );
+        let r = rpc(
+            &mut core,
+            "collider.fit",
+            json!({"id": id.0, "shape": "sphere"}),
+        )
+        .unwrap();
+        assert_eq!(r["collider"]["shape"]["Sphere"]["radius"], json!(0.5));
+        assert!(
+            rpc(
+                &mut core,
+                "collider.fit",
+                json!({"id": id.0, "shape": "cone"})
+            )
+            .is_err()
+        );
+        let empty = core.edit("Spawn", |w, _| Ok(w.spawn_named("e"))).unwrap();
+        assert!(rpc(&mut core, "collider.fit", json!({"id": empty.0})).is_err());
+        assert!(rpc(&mut core, "collider.fit", json!({"id": 999_999})).is_err());
+    }
+
+    #[test]
     fn material_assets_and_debug_views_over_rpc() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = EditorCore::open(dir.path(), true).unwrap();
@@ -3707,6 +5086,58 @@ mod tests {
             .is_err()
         );
         assert!(rpc(&mut core, "material.read", json!({"path": "nope.png"})).is_err());
+
+        // Instances: inherit the parent, override what is written, reset back.
+        let inst = rpc(
+            &mut core,
+            "material.create_instance",
+            json!({"parent": "assets/m/gold.material.ron"}),
+        )
+        .unwrap();
+        assert_eq!(inst["path"], "assets/m/gold_instance.material.ron");
+        let inst = json!({"path": "assets/m/gold_instance.material.ron"});
+        rpc(
+            &mut core,
+            "material.write",
+            json!({"path": inst["path"], "material": {"metallic": 0.25}}),
+        )
+        .unwrap();
+        rpc(
+            &mut core,
+            "material.write",
+            json!({"path": "assets/m/gold.material.ron", "material": {"roughness": 0.7}}),
+        )
+        .unwrap();
+        let read = rpc(&mut core, "material.read", inst.clone()).unwrap();
+        assert_eq!(read["material"]["parent"], "assets/m/gold.material.ron");
+        assert_eq!(read["material"]["overrides"], json!(["metallic"]));
+        assert_eq!(read["resolved"]["metallic"], json!(0.25));
+        assert!((read["resolved"]["roughness"].as_f64().unwrap() - 0.7).abs() < 1e-6);
+        assert!(read["warning"].is_null());
+        let reset = rpc(
+            &mut core,
+            "material.reset_override",
+            json!({"path": inst["path"], "field": "metallic"}),
+        )
+        .unwrap();
+        assert_eq!(reset["material"]["metallic"], json!(1.0));
+        assert!(
+            rpc(
+                &mut core,
+                "material.reset_override",
+                json!({"path": inst["path"], "field": "metallic"})
+            )
+            .is_err(),
+            "nothing to reset"
+        );
+        assert!(
+            rpc(
+                &mut core,
+                "material.create_instance",
+                json!({"parent": "assets/m/missing.material.ron"})
+            )
+            .is_err()
+        );
 
         let glb = ember_runtime::renderer::samples::crate_glb().unwrap();
         core.write_asset_bytes("assets/crate.glb", &glb).unwrap();

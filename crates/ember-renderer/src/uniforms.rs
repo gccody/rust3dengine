@@ -126,7 +126,20 @@ pub(crate) struct GpuDraw {
     pub outline: [f32; 4],
     /// Parameters of the material's custom shader (see [`crate::CustomShading`]).
     pub custom: [[f32; 4]; 4],
+    /// Clearcoat, clearcoat roughness, sheen roughness, unused
+    /// ([`crate::MaterialLayers::packed`]).
+    pub coat: [f32; 4],
+    /// Sheen color, unused.
+    pub sheen: [f32; 4],
+    /// Dielectric head-on reflectance (rgb) and specular strength (w).
+    pub specular: [f32; 4],
+    /// Lightmap: first UV ([`NO_LIGHTMAP`]: none), the mesh's base vertex (filled in when
+    /// the draw is prepared), first texel of its page, page size.
+    pub lightmap: [u32; 4],
 }
+
+/// [`GpuDraw::lightmap`] of draws without a lightmap (`NO_LIGHTMAP` in `common.wgsl`).
+pub(crate) const NO_LIGHTMAP: u32 = u32::MAX;
 
 impl GpuDraw {
     /// The model and normal matrices of `model`.
@@ -166,6 +179,7 @@ impl GpuDraw {
         );
         let emissive = clamp_radiance(emissive * strength);
         let stylized = m.stylized.packed();
+        let layers = m.layers.packed();
         let mut toon = stylized[0];
         toon[3] = crate::frame::sanitized_fade(item.fade);
         Self {
@@ -194,6 +208,15 @@ impl GpuDraw {
                 .custom
                 .as_ref()
                 .map_or([[0.0; 4]; 4], crate::CustomShading::packed_params),
+            coat: layers[0],
+            sheen: layers[1],
+            specular: layers[2],
+            lightmap: match item.lightmap {
+                Some(l) if l.page_size > 0 && l.first_uv != NO_LIGHTMAP => {
+                    [l.first_uv, 0, l.first_texel, l.page_size]
+                }
+                _ => [NO_LIGHTMAP, 0, 0, 0],
+            },
         }
     }
 }
@@ -227,8 +250,13 @@ pub(crate) struct GpuLocalLight {
     /// xyz: spot axis (direction the light shines), w: 0 point, 1 spot.
     pub direction_kind: [f32; 4],
     /// x: cone scale `1 / (cos inner − cos outer)`, y: cone offset `−cos outer × scale`
-    /// (point lights: 0 and 1, so the cone factor is always 1).
+    /// (point lights: 0 and 1, so the cone factor is always 1), z: IES profile layer, w:
+    /// cookie layer (light texture indices, −1 for none).
     pub cone: [f32; 4],
+    /// xyz: the light's right axis (the profile's 0° horizontal angle, the cookie's +u),
+    /// square to `direction_kind.xyz` (the profile's nadir: the spot axis, a point
+    /// light's local −Y); w: `1 / tan(outer angle)` (cookie projection).
+    pub basis: [f32; 4],
 }
 
 /// Additional (unshadowed) directional light.
@@ -281,6 +309,12 @@ pub(crate) struct LightsUniform {
     pub counts: [u32; 4],
     /// x: local PCF radius (atlas texels), y: 1 / atlas size.
     pub local_shadow: [f32; 4],
+    /// The primary sun's cookie: u = dot(world, xyz) + w.
+    pub sun_cookie_u: [f32; 4],
+    /// v = dot(world, xyz) + w.
+    pub sun_cookie_v: [f32; 4],
+    /// x: cookie layer (light texture index, −1 for none).
+    pub sun_cookie: [f32; 4],
     pub dir_lights: [GpuDirLight; MAX_DIRECTIONAL_LIGHTS],
     pub local_lights: [GpuLocalLight; MAX_LOCAL_LIGHTS],
     pub shadow_tiles: [GpuShadowTile; MAX_SHADOW_TILES],
@@ -384,7 +418,7 @@ pub(crate) struct TonemapUniform {
     pub misc: [f32; 4],
     /// rgb: LUT domain minimum.
     pub lut_min: [f32; 4],
-    /// rgb: `1 / (domain max − domain min)`.
+    /// rgb: `1 / (domain max − domain min)`, w: lens dirt intensity (0 without dirt).
     pub lut_scale: [f32; 4],
 }
 
@@ -394,7 +428,7 @@ pub(crate) struct TonemapUniform {
 pub(crate) struct BloomUniform {
     /// x: threshold, y: knee, z: upsample radius (texels), w: exposure.
     pub params: [f32; 4],
-    /// x: auto exposure enabled.
+    /// x: auto exposure enabled, y: spread (weight of each coarser level in the upsample).
     pub auto: [f32; 4],
 }
 
@@ -538,6 +572,13 @@ pub(crate) fn merge_batches(items: &[SortItem], instances: &mut Vec<u32>) -> Vec
 }
 
 /// Number of bloom mips for a half-resolution chain of the given size (0 = no bloom).
+/// The weight of the whole bloom chain when each coarser of its `levels` adds `spread`
+/// times the finer one: the glow is divided by it so its total does not depend on the
+/// spread (`levels` for a spread of 1).
+pub(crate) fn bloom_chain_weight(levels: usize, spread: f32) -> f32 {
+    (0..levels.max(1)).map(|k| spread.powi(k as i32)).sum()
+}
+
 pub(crate) fn bloom_mip_count(width: u32, height: u32, max_mips: u32) -> u32 {
     let (w, h) = (width / 2, height / 2);
     if w < 4 || h < 4 {
@@ -561,21 +602,77 @@ mod tests {
     use glam::Vec4;
 
     #[test]
+    fn material_layers_pack_reflectance_and_stay_finite() {
+        use crate::frame::MaterialLayers;
+        let [coat, sheen, spec] = MaterialLayers::default().packed();
+        assert_eq!(coat, [0.0; 4]);
+        assert_eq!(sheen, [0.0; 4]);
+        // IOR 1.5: 4 % head-on, the core glTF material.
+        for c in &spec[..3] {
+            assert!((c - 0.04).abs() < 1e-6, "{spec:?}");
+        }
+        assert_eq!(spec[3], 1.0);
+        let water = MaterialLayers {
+            ior: 1.33,
+            specular_color: Vec3::new(1.0, 0.5, 0.0),
+            ..MaterialLayers::default()
+        };
+        let spec = water.packed()[2];
+        assert!((spec[0] - 0.02).abs() < 1e-3 && (spec[1] - 0.01).abs() < 1e-3);
+        assert_eq!(spec[2], 0.0);
+        let nan = MaterialLayers {
+            clearcoat: f32::NAN,
+            clearcoat_roughness: f32::INFINITY,
+            sheen_color: Vec3::splat(f32::NAN),
+            sheen_roughness: -3.0,
+            specular: f32::NAN,
+            specular_color: Vec3::splat(1e30),
+            ior: f32::NAN,
+        };
+        let packed = nan.packed();
+        assert!(packed.iter().flatten().all(|v| v.is_finite()), "{packed:?}");
+        assert!(packed[2][..3].iter().all(|v| *v <= 1.0));
+        // The draw carries them.
+        let item = DrawItem {
+            mesh: MeshHandle {
+                index: 0,
+                generation: 0,
+            },
+            material: MaterialParams {
+                layers: MaterialLayers {
+                    clearcoat: 0.5,
+                    ..MaterialLayers::default()
+                },
+                ..MaterialParams::default()
+            },
+            transform: Mat4::IDENTITY,
+            cast_shadows: false,
+            single_sided_shadows: false,
+            decal_layers: 1,
+            deform: None,
+            fade: 0.0,
+            lod: crate::frame::DrawLod::ALL,
+            lightmap: None,
+        };
+        assert_eq!(GpuDraw::new(&item).coat[0], 0.5);
+    }
+
+    #[test]
     fn layouts_match_wgsl() {
         assert_eq!(size_of::<ViewUniform>(), 368);
-        assert_eq!(size_of::<GpuDraw>(), 320);
+        assert_eq!(size_of::<GpuDraw>(), 384);
         assert_eq!(size_of::<UvTransformUniform>(), 160);
-        assert_eq!(size_of::<GpuLocalLight>(), 64);
+        assert_eq!(size_of::<GpuLocalLight>(), 80);
         assert_eq!(size_of::<GpuDirLight>(), 32);
         assert_eq!(size_of::<GpuShadowTile>(), 96);
-        // Must match `struct Lights` in mesh.wgsl: 2 + 16 + 5 + 7 vec4s, then the arrays.
+        // Must match `struct Lights` in mesh.wgsl: 2 + 16 + 5 + 10 vec4s, then the arrays.
         assert_eq!(
             size_of::<LightsUniform>(),
             32 + 256
                 + 5 * 16
-                + 7 * 16
+                + 10 * 16
                 + MAX_DIRECTIONAL_LIGHTS * 32
-                + MAX_LOCAL_LIGHTS * 64
+                + MAX_LOCAL_LIGHTS * 80
                 + MAX_SHADOW_TILES * 96
         );
         // Uniform blocks stay below the guaranteed 64 KiB binding size.
@@ -607,6 +704,7 @@ mod tests {
             deform: None,
             fade: 0.0,
             lod: crate::frame::DrawLod::ALL,
+            lightmap: None,
         };
         let d = GpuDraw::new(&item);
         let n = Mat4::from_cols_array_2d(&d.normal_matrix);
@@ -644,6 +742,7 @@ mod tests {
             deform: None,
             fade: 0.0,
             lod: crate::frame::DrawLod::ALL,
+            lightmap: None,
         };
         let d = GpuDraw::new(&item);
         assert_eq!(d.params[0], 0.0);
@@ -672,6 +771,7 @@ mod tests {
             deform: None,
             fade: 0.0,
             lod: crate::frame::DrawLod::ALL,
+            lightmap: None,
         };
         let d = GpuDraw::new(&item);
         assert_eq!(d.base_color, [1.0, 1.0, 0.0, 1.0]);
@@ -770,6 +870,14 @@ mod tests {
     }
 
     #[test]
+    fn bloom_chain_weights_keep_the_total() {
+        assert_eq!(bloom_chain_weight(6, 1.0), 6.0);
+        assert_eq!(bloom_chain_weight(0, 1.0), 1.0);
+        assert!((bloom_chain_weight(3, 2.0) - 7.0).abs() < 1e-6);
+        assert!((bloom_chain_weight(3, 0.5) - 1.75).abs() < 1e-6);
+    }
+
+    #[test]
     fn bloom_mips_and_row_padding() {
         assert_eq!(bloom_mip_count(4, 4, 6), 0);
         assert_eq!(bloom_mip_count(16, 16, 6), 2);
@@ -799,6 +907,7 @@ mod tests {
             deform: None,
             fade: 0.0,
             lod: crate::frame::DrawLod::ALL,
+            lightmap: None,
         };
         assert_eq!(
             GpuDraw::new(&item(AlphaMode::Opaque)).alpha[..2],
@@ -870,6 +979,7 @@ mod tests {
             deform: None,
             fade,
             lod: crate::frame::DrawLod::ALL,
+            lightmap: None,
         };
         assert_eq!(GpuDraw::new(&item(0.0)).toon[3], 0.0);
         assert_eq!(GpuDraw::new(&item(0.5)).toon[3], 0.5);

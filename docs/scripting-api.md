@@ -9,6 +9,12 @@ All calls are statically type-checked at compile time. Runtime failures
 current hook with an error in the log that names the script, line and
 column; the game keeps running.
 
+Timed gameplay (a warning before an attack, a cooldown after it) is a
+coroutine with `wait`: see [Coroutines: waiting](#coroutines-waiting) and
+its [attack-and-cooldown example](#a-gameplay-example-attack-and-cooldown).
+Finished behaviours to start from (player, enemies, pickups, a timed
+attack, …) are listed under [Script templates](#script-templates).
+
 ## Lifecycle hooks
 
 Define any of these functions in a script; the engine calls them for each
@@ -25,9 +31,13 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_joint_break(other: entity)` | This entity's joint exceeded its break force or torque and was removed (`other` is the body it was attached to, invalid for a world anchor). |
 | `fn on_destroy()` | Before the entity is destroyed (or the script is removed), and once for every script that goes away when the scene changes (not for persistent entities). |
 | `fn on_animation_event(name: str)` | Playback of this entity's animator crossed an event marker (see [Animation](#animation)). Runs after `on_update`, once per crossing. |
+| `fn on_sequence_event(name: str)` | The sequence played by this entity's Sequence Player passed an event key named `name` (see [Sequences](#sequences)). Runs after `on_update`, before `on_late_update`. |
+| `fn on_montage_ended(clip: str, slot: str, interrupted: bool)` | A montage of this entity's animator ended: blended out at its clip's end, or (`interrupted`) stopped with `stop_montage` or replaced by another montage on its slot (see [Montages](#montages)). Runs in the animation step, after the montage's last `on_animation_event`. |
+| `fn on_sequence_finished(sequence: str)` | This entity's sequence reached its end (not when it loops or is stopped); `sequence` is its path. |
 | `fn on_message(msg: T)` / `fn on_message(msg: T, from: entity)` | A message of type `T` arrived (see [Messages](#messages-between-entities)). |
 | `fn on_late_update(dt: float)` | Every rendered frame after the animators posed their models (look-at, aiming, IK, reading this frame's bones, applying manual root motion). |
 | `fn on_destination_reached()` | This entity's nav agent reached the end of its path (once per `set_destination`; see [Navigation](#navigation)). Runs in the fixed step, after `on_fixed_update`. |
+| `fn on_path_end()` | This entity's path follower reached the end of a `Once` route (see [Splines and paths](#splines-and-paths)). Runs in the fixed step, after `on_fixed_update`. |
 | `fn on_ui_click(e: entity)` | UI button or toggle `e` was clicked (or submitted with Enter/Space while focused). See [Retained UI](#retained-ui). |
 | `fn on_ui_hover(e: entity, entered: bool)` | The pointer entered or left interactive UI element `e`. |
 | `fn on_ui_value_changed(e: entity, value: float)` | The player moved slider `e` (its new value) or flipped toggle `e` (1 or 0). |
@@ -36,6 +46,14 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_ui_focus(e: entity, focused: bool)` | UI element `e` gained or lost keyboard focus. |
 | `fn on_ui_cancel(e: entity)` | Escape was pressed while `e` had focus (a text field also stops editing). |
 | `fn on_ui_selection_changed(e: entity, index: int, text: str)` | The player picked option `index` (its text `text`) in dropdown `e`. |
+| `fn on_peer_joined(id: int)` | A player joined the online game (on the host and every client). See [`net`](#net-online-multiplayer). |
+| `fn on_peer_left(id: int)` | A player left, timed out or was kicked. |
+| `fn on_connected()` | This client joined the game (`net.id()` is its player id now). |
+| `fn on_disconnected(reason: str)` | This client could not join, was kicked or timed out, or the host ended the game. |
+| `fn on_net_message(from: int, msg: T)` | A network message of type `T` arrived from player `from` (`net.send`, `net.broadcast`). One handler per type; several kinds of message share an enum. |
+| `fn on_data_changed(path: str)` | A data asset the game loaded changed on disk while it runs (edited in the inspector or another program; never in an exported game): load it again. See [Data assets](#data-assets). |
+
+Network hooks run at the start of the frame too, after the UI hooks.
 
 UI hooks run at the start of the frame, before `on_fixed_update` and
 `on_update`, on the script of the element itself or, if it has none that
@@ -57,6 +75,45 @@ fn on_update(dt: float) {
 }
 ```
 
+The inspector picks the right control from the type: a checkbox, number,
+vector or entity picker, and three kinds that need a declaration:
+
+* **Choices.** An enum whose variants carry no values is a dropdown of its
+  variants. The scene stores the variant's name, so reordering or adding
+  variants keeps every entity's choice; a variant renamed away is flagged
+  under the field (the default runs until you pick another).
+* **Asset references.** The asset types `prefab`, `scene`, `material`,
+  `sound`, `texture`, `model` and `data` ([data assets](#data-assets)) are paths (`str`) in code, but an
+  exported one is a file picker offering only that kind of file, with
+  search, Enter to pick, drag and drop from **Assets**, and a warning when
+  the file has been moved or deleted. A default of the wrong kind
+  (`export var enemy: prefab = "art/grunt.png"`) is a compile warning.
+* **Colours.** `color` is a `vec3` of red, green and blue (0 to 1) in code;
+  an exported one is a colour swatch with a picker and a `#RRGGBB` field
+  instead of three numbers.
+
+```spark
+enum Mode { Idle, Patrol, Chase }
+export var mode = Mode.Patrol                         // dropdown
+export var enemy: prefab = "prefabs/grunt.prefab.ron"  // prefab picker
+export var alarm: sound                               // "" until chosen
+export var glow: color = vec3(1.0, 0.6, 0.1)          // colour picker
+
+fn on_start() {
+    if mode == Mode.Chase and alarm != "" { audio.play(alarm) }
+    world.instantiate(enemy, self.position)           // a prefab path is a str
+}
+```
+
+| Asset type | Files offered |
+|------------|---------------|
+| `prefab` | `.prefab.ron` |
+| `scene` | `.scene.ron` |
+| `material` | `.material.ron` |
+| `sound` | `.wav`, `.ogg`, `.mp3`, `.flac` |
+| `texture` | `.png`, `.jpg`, `.jpeg` |
+| `model` | `.glb`, `.gltf` |
+
 `self` is the entity the script runs on.
 
 Entities that are not active in the hierarchy (see `active` below) get no
@@ -69,6 +126,224 @@ until it is active again. Inactive entities receive no messages either.
 
 Module names (`input`, `time`, `save`, `display`, ...) cannot be used as
 variable names.
+
+## Function values and lambdas
+
+Functions are values of a function type such as `fn(entity) -> bool`:
+store them in variables and struct fields, pass them to functions, and
+write anonymous ones as lambdas. A lambda copies the local variables it
+uses when it is created; script variables it reads and writes directly.
+
+```spark
+struct Ability { name: str, cooldown: float, use: fn(entity) }
+
+var abilities: [Ability] = []
+
+fn on_start() {
+    let force = 12.0
+    abilities.push(Ability { name: "Push", cooldown: 1.0, use: fn(target) {
+        target.apply_impulse(vec3(0, 0, -force))
+    } })
+    abilities.push(Ability { name: "Mark", cooldown: 5.0, use: mark })
+}
+
+fn mark(target: entity) { target.add_tag("marked") }
+
+fn use_all(target: entity) {
+    for a in abilities { a.use(target) }
+}
+```
+
+Function values stay inside the script that made them (not in `export`
+or `pub` variables, `pub fn` signatures, signals or messages), cannot be
+compared or printed, and cannot wait — `start(fn() { ... })` runs a lambda
+over several frames instead. See "Function values and lambdas" in
+`docs/spark/spec.md`.
+
+## Generic functions and structs
+
+Type parameters in `<...>` make one function or struct work for many
+types; the compiler makes a copy per type used, so generic code is as
+fast as code written for one type.
+
+```spark
+struct Pool<T> {
+    free: [T]
+    mut fn take(fallback: T) -> T {
+        if this.free.len() == 0 { return fallback }
+        return this.free.pop()
+    }
+}
+
+fn pick_best<T>(items: [T], score: fn(T) -> float) -> T {
+    var best = items[0]
+    for x in items { if score(x) > score(best) { best = x } }
+    return best
+}
+
+var bullets = Pool<entity> { free: [] }
+
+fn on_update(dt: float) {
+    let enemies = world.find_all("enemy")
+    if enemies.len() == 0 { return }
+    let nearest = pick_best(enemies, fn(e) => -e.position.distance(self.position))
+    let shot = bullets.take(world.spawn("Bullet"))
+    shot.position = self.position
+    shot.look_at(nearest.position)
+}
+```
+
+Type arguments are inferred from the arguments (write them when nothing
+says what they are: `pick_best<entity>(...)`, `Pool<entity> { ... }`). A
+type that cannot do what the body does (`>` on a struct) is an error in
+the generic's body naming the use. See "Generics" in
+`docs/spark/spec.md`.
+
+## Coroutines: waiting
+
+A function that calls `wait` runs over several frames as a *coroutine*.
+Start one with `start(f, args...)`; `on_start`, `on_message` and the event
+hooks (collisions, contacts, joints, animation and sequence events,
+navigation, UI) may wait themselves and then run as one. Scripts that
+need a per-frame hook (`on_update`, `on_fixed_update`, `on_late_update`)
+or `on_destroy` to wait get a compile error pointing at the wait: start a
+coroutine there instead.
+
+```spark
+signal alarm(by: entity)
+var patrol: coroutine
+
+fn on_start() {
+    patrol = start(walk_between, vec3(0, 0, 0), vec3(8, 0, 0))
+    start(wait_for_alarm)
+}
+
+fn walk_between(a: vec3, b: vec3) {
+    while true {
+        self.position = a
+        wait(2.0)                 // game seconds (paused by time.set_scale(0.0))
+        self.position = b
+        wait(2.0)
+    }
+}
+
+fn wait_for_alarm() {
+    wait_signal(alarm)            // or another script's: wait_signal(h.opened)
+    patrol.stop()
+    self.emissive = vec3(1, 0, 0)
+}
+
+fn on_collision(other: entity) {  // an event hook that waits
+    if other.has_tag("player") {
+        alarm.emit(other)
+    }
+    self.emissive = vec3(1, 0.2, 0.2)
+    wait_frames(6)
+    self.emissive = vec3(0, 0, 0)
+}
+```
+
+| Builtin | What it does |
+|---------|--------------|
+| `wait(seconds: float)` | Suspends for game time (scaled by `time.set_scale`). |
+| `wait_realtime(seconds: float)` | Suspends for real time (pause menus). |
+| `wait_frames(n: int)` | Suspends for `n` frames (`1`: until the next frame). |
+| `wait_until(cond: bool)` | Checks `cond` now, then once a frame, until it is true. |
+| `wait_signal(sig)` | Until the signal (`opened`, or `h.opened` of a script handle) is emitted. |
+| `start(f, args...) -> coroutine` | Starts function `f` of this file (or a function value) as a coroutine. |
+| `start(fn() { ... }) -> coroutine` | Starts a lambda as a coroutine; it sees copies of the variables around it. |
+| `h.running() -> bool` / `h.stop()` | Query or stop a coroutine this script started. |
+| `time.after(seconds: float, f: fn()) -> coroutine` | Calls `f` once, `seconds` of game time from now (next frame for `0`). |
+| `time.every(seconds: float, f: fn()) -> coroutine` | Calls `f` every `seconds` of game time until stopped (`h.stop()`). |
+| `tween.run(seconds, curve: str, step: fn(float)) -> coroutine` | Calls `step` once a frame with the eased progress (`tween.ease(curve, t)`), the last time with the curve's end value. |
+| `tween.run(seconds, curve, step, done: fn()) -> coroutine` | The same, then calls `done`. |
+| `stop_coroutines()` | Stops every coroutine of this script. |
+
+`time.after`, `time.every` and `tween.run` are coroutines too (written in Spark with
+`start`): they keep this script's order and determinism, freeze while the
+entity is inactive, pause with the time scale and end with the script.
+The handle they return stops them early.
+
+```spark
+var blink: coroutine
+
+fn on_start() {
+    time.after(3.0, fn() { print("three seconds in") })
+    blink = time.every(0.5, fn() { self.visible = not self.visible })
+    let from = self.position
+    tween.run(0.8, "back_out", fn(k) {
+        self.position = from + vec3(0, 3, 0) * k
+    }, fn() { blink.stop() })
+}
+```
+
+### A gameplay example: attack and cooldown
+
+Timed gameplay — a warning before an attack, a cooldown after it, a
+combo — reads best as a coroutine: the steps come in the order they
+happen, and each `wait` holds only that function while the game runs on.
+Without coroutines the same attack needs a state variable and a timer
+counted down in `on_update`. This is the heart of the **Timed attack**
+script template (**New Script → Timed attack**):
+
+```spark
+export var reach: float = 2.5
+export var wind_up: float = 0.6
+export var cooldown: float = 1.5
+var attacking = false
+var target: entity
+
+fn on_update(dt: float) {
+    if attacking { return }
+    if not target.valid() { target = world.find_tagged("player") }
+    if target.valid() and target.world_position.distance(self.world_position) <= reach {
+        attacking = true          // set here, so the next frame starts no second attack
+        start(attack)
+    }
+}
+
+fn attack() {
+    self.emissive = vec3(3, 0.6, 0.1)   // 1. wind up: the warning
+    wait(wind_up)
+    self.emissive = vec3(0, 0, 0)       // 2. strike, if the player stayed close
+    if target.valid() and target.world_position.distance(self.world_position) <= reach {
+        target.send(1.0)                // damage, as the Hazard template sends it
+    }
+    wait(cooldown)                      // 3. rest
+    attacking = false
+}
+```
+
+A player-side version works the same way: start the attack coroutine
+from `on_update` when the attack key is pressed and `attacking` is false,
+`wait` through the swing, and the cooldown is the last `wait` before
+`attacking = false`.
+
+**When they run.** Every frame, right after all `on_update`s, the engine
+resumes the coroutines that are due: entities in ascending id, then
+scripts in list order, then coroutines in the order they were started, so
+runs are deterministic. A coroutine started this frame runs in this
+frame's pass; a hook that waits runs at once up to its first wait. Waits
+count from the frame they begin in.
+
+**Cancellation and activity.** Destroying the entity, removing the
+script, changing scene or stopping play ends its coroutines; nothing else
+needs cleaning up. An inactive entity's coroutines are frozen and resume
+when it is active again. A runtime error ends only that coroutine.
+
+**Hot reload** stops the coroutines of the reloaded script (the console
+says how many); re-run what starts them. **Save games** never contain
+coroutines: restart them after loading.
+
+**Debugging.** Breakpoints and stepping work inside coroutines; the Debug
+panel's Coroutines list (RPC `debug.coroutines`) shows each suspended
+coroutine, what it waits for and the line it waits at (click to open it).
+The profiler times each resumption as `<script>::coroutine`.
+
+Coroutines cost nothing for scripts that do not use them. Functions that
+wait run in the interpreter; whatever they call runs on the JIT as usual.
+See [the language reference](spark/spec.md#81-coroutines) for the exact
+rules.
 
 ## Sharing code: imports
 
@@ -100,6 +375,91 @@ recompiles every script that imports it; running instances keep their state,
 and struct values whose layout changed keep the fields that still exist
 (new fields take their defaults; the log lists what changed).
 
+### The Ember library: state machines and behaviour trees
+
+Ember ships small Spark modules that any script imports by an `ember/`
+path. They are ordinary modules (read them in
+`crates/ember-runtime/src/library/`); a project file at the same path
+replaces one, so a project can copy a module and change it.
+
+**`ember/state_machine.spk`**: a code-first finite state machine over
+any comparable state type, usually an enum of the script.
+
+* `fsm.start(first) -> Machine<S>`: a machine in state `first`.
+* `m.state` / `m.previous`: the current state and the one before the last
+  change; `m.elapsed` / `m.frames` / `m.changes`: seconds and `update`
+  calls in the current state, changes so far.
+* `m.go(to) -> bool` changes state (`on_exit(old, new)`, the change,
+  `on_enter(new, old)`); going to the current state does nothing. It
+  returns whether the state changed. `m.restart()` leaves and re-enters
+  the current state.
+* `m.update(dt)` advances the state's clock; call it once a frame.
+* `m.in_state(s)`, `m.after(seconds)`, `m.just_entered()` are queries;
+  `m.on_enter` and `m.on_exit` are `fn(S, S)` callbacks (none by
+  default).
+
+While the game runs in the editor, every machine a script holds (in a
+script variable) is shown live: the inspector's script card and the Debug
+panel's **State Machines** list give its state, its time in that state
+and its latest transitions, and `debug.state_machines` returns the same
+over RPC.
+
+```spark
+import "ember/state_machine.spk" as fsm
+
+enum Mode { Patrol, Chase, Stunned }
+var brain = fsm.start(Mode.Patrol)
+
+fn on_start() {
+    brain.on_enter = fn(now, before) { print(f"{before} -> {now}") }
+}
+
+fn on_update(dt: float) {
+    brain.update(dt)
+    let player = world.find("Player")
+    let near = self.position.distance(player.position) < 8.0
+    match brain.state {
+        Patrol => if near { brain.go(Mode.Chase) }
+        Chase => if not near and brain.after(2.0) { brain.go(Mode.Patrol) }
+        Stunned => if brain.after(1.5) { brain.go(brain.previous) }
+    }
+}
+
+fn on_message(hit: int) { brain.go(Mode.Stunned) }
+```
+
+**`ember/behavior_tree.spk`**: a behaviour tree evaluated each frame. A
+node is a function returning `bt.Status` (`Success`, `Failure`,
+`Running`); `bt.sequence(nodes)` runs nodes until one does not succeed,
+`bt.selector(nodes)` until one does not fail, `bt.parallel(needed,
+nodes)` runs all of them, and `bt.check(cond)`, `bt.invert(s)` and
+`bt.succeed(s)` are small leaves and decorators. Because the tree is
+code evaluated every frame, a higher-priority branch interrupts a running
+one; what an action needs across frames lives in script variables.
+
+```spark
+import "ember/behavior_tree.spk" as bt
+
+var target: entity
+
+fn sees_player() -> bool {
+    target = world.find("Player")
+    return self.position.distance(target.position) < 10.0
+}
+fn chase(dt: float) -> bt.Status {
+    self.position += (target.position - self.position).normalized() * 4.0 * dt
+    return bt.Status.Running
+}
+fn idle() -> bt.Status { return bt.Status.Success }
+
+fn on_update(dt: float) {
+    bt.selector([
+        fn() => bt.sequence([fn() => bt.check(sees_player()), fn() => chase(dt)]),
+        fn() => idle(),
+    ])
+}
+```
+
 ## Strings, arrays and maps
 
 The full list of builtin methods is in the
@@ -116,6 +476,13 @@ that game code uses most:
 | `a.sort()` | Sorts an `[int]`, `[float]` or `[str]` in place, ascending (strings by code point). Stable and deterministic; a `NaN` is an error. |
 | `keys.sorted_indices()` | `[int]`: the indices of `keys` in sorted order, leaving `keys` as it is. Orders anything by a key: `for i in times.sorted_indices() { ranking.push(racers[i]) }`. |
 | `a.reverse()` | Reverses any array in place (`a.sort()` then `a.reverse()` sorts descending). |
+| `a.sort_by(less)` | Sorts any array in place with `less(x, y) -> bool` ("`x` goes before `y`"): `enemies.sort_by(fn(a, b) => a.hp < b.hp)`. Stable (equal elements keep their order) and deterministic; `less` is called about `n log n` times. |
+| `a.map(f)` | A new array of `f(x)` for every element: `names = players.map(fn(p) => p.name)`. |
+| `a.filter(keep)` | A new array of the elements for which `keep(x)` is true. |
+| `a.find(pred)` | Index of the first element for which `pred(x)` is true, or `-1` (like `s.find`). |
+| `a.any(pred)`, `a.all(pred)` | Whether some / every element passes (`all` is true for an empty array). |
+| `a.count(pred)` | How many elements pass. |
+| `a.reduce(init, f)` | Folds the elements: `total = scores.reduce(0, fn(sum, s) => sum + s)`. |
 | `a.copy()`, `m.copy()` | A deep copy of an array or map: changing it never changes the original (assignment shares arrays and maps). |
 | `a & b`, `a \| b`, `a ^ b`, `a << n`, `a >> n` | Bitwise operators on `int`s (layer masks, packed flags); `n` must be in `0..=63`. |
 
@@ -136,6 +503,26 @@ var inventory = ["sword", "rope"]
 let snapshot = inventory.copy()      // later pushes to `inventory` do not show up here
 ```
 
+The methods taking a function (`sort_by`, `map`, `filter`, `find`, `any`,
+`all`, `count`, `reduce`) take a lambda or a function name; a lambda's
+parameter types come from the array, so they can be left out. They call it
+in element order, from the same frame, so they are deterministic and work
+the same in every execution tier; breakpoints and stepping go into the
+lambda. The function must not change the array it is given.
+
+```spark
+struct Racer { name: str, time: float, finished: bool }
+var racers: [Racer] = []
+
+fn podium() -> [str] {
+    let done = racers.filter(fn(r) => r.finished)
+    done.sort_by(fn(a, b) => a.time < b.time)
+    return done.map(fn(r) => r.name)
+}
+
+fn everyone_finished() -> bool { return racers.all(fn(r) => r.finished) }
+```
+
 ## Messages between entities
 
 Scripts talk to each other with typed messages instead of reading and
@@ -143,7 +530,7 @@ writing each other's fields:
 
 | Call | Description |
 |------|-------------|
-| `target.send(value)` | Queue `value` for `target`'s `on_message`. Any value type except `unit`. |
+| `target.send(value)` | Queue `value` for `target`'s `on_message`. Any value type except `unit`. A `target` that is not set (an `export var` with no entity assigned, a variable never assigned) reaches no one: the console warns once per call and sending entity. |
 | `broadcast(value)` | Queue `value` for every script whose `on_message` accepts its type. |
 
 ```spark
@@ -161,10 +548,13 @@ fn on_message(msg: Alarm, from: entity) {
 }
 ```
 
-* A script declares the type it receives with its `on_message` parameter
-  (one type per script; use an enum, shared through an imported module, for
-  several kinds of messages). A message is delivered only to handlers of
-  exactly its type; unicast messages that no handler accepts are dropped
+* A script declares the types it receives with its `on_message` handlers:
+  one handler per type (`fn on_message(h: combat.Hit)` and
+  `fn on_message(h: combat.Heal)` side by side), usually enums or structs
+  shared through an imported module. A message is delivered only to the
+  handler of exactly its type (an `int` reaches a `float` handler when there
+  is no `int` one), in **every** script of the receiving entity that has
+  one, in list order; unicast messages that no handler accepts are dropped
   with a warning in the log.
 * **When:** messages are delivered once per frame, after every `on_update`
   and the end-of-frame lifecycle pass (entities spawned this frame have run
@@ -184,12 +574,151 @@ fn on_message(msg: Alarm, from: entity) {
   with a warning, so message loops cannot hang the game); at most 65536
   messages wait for delivery at a time.
 
+## Several scripts, handles and signals
+
+An entity runs a **list of scripts** (Add Script in the inspector, or
+`e.add_script(path)`), like a Unity GameObject's components or Godot's
+child nodes: a `health` script, a `loot` script and a `patrol` script can
+sit on the same enemy, each with its own exported fields. Every hook runs
+on each script that defines it, in list order (entities in ascending id
+order); messages reach every script with a handler for their type.
+
+**Handles.** Importing a script that declares variables, signals or
+`pub fn`s gives its name as a type; `e.script(name)` is a typed handle to
+the entity's instance of it:
+
+```text
+import "scripts/health.spk"
+
+fn on_collision(other: entity) {
+    let h = other.script(health)
+    if h.valid() and h.hp > 0.0 {
+        h.damage(5.0, self)      // a `pub fn` of health.spk
+    }
+}
+```
+
+| On a handle `h` | |
+|---|---|
+| `h.valid()` | `true` while `h.entity` exists and runs the script. |
+| `h.entity` | The entity. |
+| Public variable: `h.x` / `h.x = v` | Read or assign a public variable (`export var`, `pub var`; `pub let` is read-only). |
+| Public function: `h.f(args)` | Call a `pub fn`; it runs at once in that instance (its `self`) and returns its result. |
+| Signal: `h.sig.connect(f)` / `h.sig.disconnect(f)` | Connect a function (yours, or `other_handle.g`) to a signal of that script. |
+
+The compiler checks every use against the other script (unknown members,
+wrong types, assigning a `pub let`, calling a function that is not `pub`
+are errors naming the member). At run time, using a handle whose entity does
+not run the script is an error naming the entity and the script (check
+`valid()`); calls nest at most 32 deep, and a call that would re-enter an
+instance that is running (a calls b which calls a) is an error: use a
+signal or a message for the way back. The debugger goes into a function
+called through a handle: its breakpoints stop the game, Step Into enters
+it, the call stack shows it above its caller, and Step Out returns to the
+calling line. A handle can be an `export var`: the
+inspector shows an entity picker and warns when the picked entity does not
+run the script.
+
+**Interfaces.** When several scripts share a role (barrels, crates and
+enemies can all be hurt), declare an `interface` and let each script
+promise it with `implements`; callers then take a handle to whichever
+script an entity runs:
+
+```text
+// shared.spk
+interface Damageable { fn hurt(amount: float) }
+
+// barrel.spk (crate.spk alike)
+import "scripts/shared.spk"
+implements shared.Damageable
+pub fn hurt(amount: float) { hp -= amount }
+
+// sword.spk
+import "scripts/shared.spk"
+fn on_collision(other: entity) {
+    let d = other.script(shared.Damageable)   // first script implementing it
+    if d.valid() { d.hurt(5.0) }
+}
+```
+
+A script missing one of the interface's functions, or with a different
+signature, does not compile. Interfaces list `pub fn`s only; see §5.11 of
+the [language reference](spark/spec.md).
+
+**Signals.** A script declares the events it announces and emits them;
+others listen without the emitter knowing them:
+
+```text
+// door.spk
+signal opened(by: entity)
+fn on_collision(other: entity) { opened.emit(other) }
+
+// alarm.spk: connected in code
+import "scripts/door.spk"
+export var door: entity
+fn on_start() { door.script(door).opened.connect(on_open) }
+fn on_open(by: entity) { print(by.name + " opened the door") }
+```
+
+Most connections are made **in the inspector** instead: the Events section
+of a script lists its signals; each connection picks a target entity and
+one of the `pub fn`s of its scripts that fits the signal, plus optional
+constant arguments (a function may take the signal's values followed by the
+constants, or only the constants). They are saved in the scene, follow the
+entities into prefab instances and duplicates, and a connection that cannot
+work (unknown signal or function, wrong parameters, missing target) is a
+warning in the inspector and once in the console when the game starts.
+
+Connected functions run **right after the call that emitted** returns, in
+connection order (inspector connections first, then code connections in
+the order they were made), each as an ordinary call of its instance (the
+debugger stops in them; the debugger panel lists the recent signal calls).
+A frame makes at most 16384 signal calls (the rest are dropped with a
+warning, so a signal loop cannot hang the game); at most 4096 signals wait
+for delivery. Connections made in code end when either entity is destroyed.
+
+A script that emits and then destroys its entity (`died.emit()` followed
+by `world.destroy(self)`, as the Health template does) still reaches every
+connected function: `world.destroy` only schedules the destruction for the
+end of the frame, so handlers on other entities **and on the dying entity
+itself** (a sibling script that connected `self.script(health).died`) run
+first, in the same frame. Their handles to the dying entity already report
+`valid() == false`.
+
 ## Entities
 
 `entity` values are handles. `world.find` returns an invalid entity when
 nothing matches; check with `e.valid()`.
 
 ### Properties (read/write unless noted)
+
+**Objects built of parts.** A blockout platform draws and collides through
+its generated "Deck" child, a coin through its "Disc", a checkpoint through
+its pad, pole and flag. On such an object the look properties (`color`,
+`alpha`, `transparent`, `alpha_mode`, `metallic`, `roughness`, `emissive`,
+`visible`, `cast_shadows`, ...) and the collision ones (`solid`,
+`collision_layers`, `collision_mask`, `set_sensor`, ...) act on its parts:
+reading gives the first part's value, setting changes every part. For a
+blockout piece the parts are its generated children; for other objects,
+the children (and theirs) down to the next object with its own rigid body
+or script. An object with neither the component nor such parts is an error
+that names it.
+
+```spark
+// On a blockout platform: walk-through and see-through for two seconds.
+fn on_collision(other: entity) {
+    start(vanish)
+}
+
+fn vanish() {
+    self.solid = false
+    self.alpha = 0.3
+    self.transparent = true
+    wait(2.0)
+    self.solid = true
+    self.transparent = false
+}
+```
 
 | Property | Type | Notes |
 |----------|------|-------|
@@ -200,7 +729,7 @@ nothing matches; check with `e.valid()`.
 | `world_position` | `vec3` | Read-only. Computed from the current hierarchy (cheap: O(depth)). |
 | `forward`, `right`, `up` | `vec3` | Read-only world-space axes (-Z, +X, +Y). |
 | `parent` | `entity` | Assigning keeps the world transform; assign an invalid entity to unparent. |
-| `velocity` | `vec3` | Linear velocity of the rigid body (m/s). |
+| `velocity` | `vec3` | Linear velocity of the rigid body (m/s). On an entity with a **Character Controller** it is the character's velocity (`character_velocity`): `other.velocity = vec3(0, 14, 0)` launches a walking player like a jump pad. |
 | `angular_velocity` | `vec3` | Angular velocity (rad/s). |
 | `mass` | `float` | Read-only body mass (0 without a body). |
 | `color` | `vec3` | Base color of the mesh material (linear RGB). |
@@ -236,6 +765,7 @@ nothing matches; check with `e.valid()`.
 | `active_in_hierarchy` | `bool` | Read-only: the entity and all its ancestors are active. |
 | `collision_layers` | `int` | Layer bits of the entity's collider (bit `i` is the project's layer `i`, see `physics.layer`). Errors without a collider; must fit 32 bits. |
 | `collision_mask` | `int` | Layers the collider interacts with. Two colliders touch (and a sensor reports an overlap) only if each one's layers intersect the other's mask. |
+| `solid` | `bool` | Whether the collider blocks (Roblox's CanCollide). `false` makes it a trigger: things pass through it and it still reports touches (`on_trigger_enter`). The opposite of `set_sensor`. |
 | `center_of_mass` | `vec3` | Read-only world-space centre of mass of the body (the world position without one). |
 | `is_grounded` | `bool` | Read-only: the character stood on walkable ground after its last `walk` / `move_and_slide`. |
 | `just_landed` / `just_jumped` | `bool` | Read-only: the character's last move landed it (airborne before, grounded after) / its last `walk` started a jump. Use them for landing dust and jump sounds. |
@@ -243,6 +773,9 @@ nothing matches; check with `e.valid()`.
 | `touching_wall` / `touching_ceiling` | `bool` | Read-only: the last `move_and_slide` touched a wall (steeper than the climbable slope) / a ceiling. |
 | `persistent` | `bool` | The entity (with its children) survives scene changes: it keeps its id, components, script state and playing sounds, and neither `on_destroy` nor `on_start` runs for it. Stored as the `persistent` component, so it can also be set in the scene file. |
 | `render_position` / `render_rotation` | `vec3` / `quat` | Read-only pose the entity is *drawn* at this frame: physics bodies (and their children) are drawn interpolated between the last two physics steps. Follow cameras that track a body should aim at `render_position` to stay perfectly smooth. Equals the world transform for everything else. |
+| `network_owner` | `int` | The player that owns this networked entity (1 the host, 2 and up clients; 0 offline or not networked). Only the host sets it, handing the entity to a player (whose game then sends its state). See [`net`](#net-online-multiplayer). |
+| `is_network_owner` | `bool` | Read-only: this game is the entity's authority: it owns the networked entity (scene entities belong to the host unless given away). True offline and for entities without Network Sync (each game has its own). Ask it before moving an entity or reading input for it. |
+| `network_id` | `int` | Read-only: the id that names this entity on every peer (0 when not networked); `net.entity(id)` finds it. |
 
 ### Methods
 
@@ -258,16 +791,18 @@ nothing matches; check with `e.valid()`.
 | `apply_force(f: vec3)` | | Continuous force for the next physics step. Forces, torques and impulses all act at the next step (reading `velocity` right after an impulse still shows the old value). |
 | `apply_impulse(i: vec3)` | | Instant velocity change × mass. |
 | `apply_torque(t: vec3)` / `apply_torque_impulse(t: vec3)` | | Rotational equivalents. |
-| `set_mesh(shape: str)` | | Primitive mesh: `cube`, `sphere`, `plane`, `cylinder`, `capsule`, `cone`. |
+| `set_mesh(shape: str)` | | Primitive mesh: `cube`, `sphere`, `plane`, `cylinder`, `capsule`, `cone`, `wedge` (a solid ramp rising along +Z; `ramp` works too). |
 | `add_rigid_body(kind: str)` | | `dynamic`, `fixed`, `kinematic`, `kinematic_velocity`. |
 | `add_box_collider(half_extents: vec3)` | | |
 | `add_sphere_collider(radius: float)` | | |
 | `add_capsule_collider(half_height: float, radius: float)` | | |
 | `set_sensor(sensor: bool)` | | Sensors report collisions without blocking. |
-| `add_script(path: str)` | | Attach another script (starts at the end of the frame). |
+| `add_script(path: str)` | | Add a script to the end of the entity's script list (it starts at the end of the frame). |
 | `has_component(name: str)` | `bool` | Component names as in scene files (`rigid_body`, `mesh_renderer`, ...). |
 | `remove_component(name: str)` | | |
-| `get_float(field)` / `set_float(field, v)` | | Read/write another entity's script `export` field. Also `get_int`, `get_bool`, `get_str`, `get_vec2`, `get_vec3`, `get_quat`, `get_entity` and matching setters. |
+| `get_float(field)` / `set_float(field, v)` | | Read/write another entity's script `export` field (the first of its scripts that has it). Also `get_int`, `get_bool`, `get_str`, `get_vec2`, `get_vec3`, `get_quat`, `get_entity` and matching setters. Reading a field the entity does not have is an error: check with `has_field` first, or use a [script handle](#several-scripts-handles-and-signals). The script checker warns when a literal field name is exported by no script of the project (with the closest exported name as a fix) or is declared with a type the accessor cannot read. |
+| `has_field(field: str)` | `bool` | Does one of the entity's scripts export `field`? `false` for entities without scripts, destroyed or unset entities. |
+| `script(name)` | script handle | The entity's instance of the imported script `name` (see [Several scripts, handles and signals](#several-scripts-handles-and-signals)). |
 | `play_sound()` | `int` | Play the entity's `audio_source` and return its voice. Restarts the source's clip if the entity is already playing it (calling it every frame never stacks voices). |
 | `stop_sound()` / `is_playing_sound()` | / `bool` | Stop every sound the entity started, or check whether any still plays. |
 | `play_clip(path: str)` | `int` | Play another clip from the entity as a one-shot with its `audio_source` settings (bus, attenuation, priority; defaults without one); overlaps freely, follows the entity. |
@@ -339,7 +874,8 @@ with Escape (`"key:Escape"`, e.g. for `input.add_binding`) or defines
 `on_ui_cancel`, or an action in `input.ron` is bound to Escape. Then Escape
 reaches the game as usual. Only literal strings count: a key name kept in a
 variable or built at run time is not seen. The export report names the
-script line that decided it. Choose explicitly in `ember.project.ron` with
+script line that decided it. Choose explicitly in **File → Project
+Settings** (the **Escape opens the pause menu** checkboxes), which writes
 `player: (escape_menu: Off)` (never the built-in menu) or `Always` (always
 the built-in menu; scripts see Escape only while a UI text field is being
 edited, where it cancels the edit). `ember-player --project` re-checks
@@ -402,6 +938,18 @@ in their text form or recorded from a key press, kind, context,
 interaction, threshold and the contexts themselves). Every
 binding of an action is live at once, so keyboard, mouse and every connected
 gamepad all work without a settings menu.
+
+An action name that the project does not define is an error only when the
+call runs, so the script checker looks for them first: in the editor, the
+language server and `ember-editor check`, `input.action_pressed("quiksave")`
+is underlined with "no input action is named \"quiksave\"" and the closest
+action as a quick fix. The same check covers every other name the engine
+looks up at run time: input contexts, audio buses (`audio.set_bus_volume`,
+`audio.play_on`), animation graph parameters and states
+(`set_anim_float`, `play_anim_state`), collision layers (`physics.layer`)
+and the paths of scenes (`scene.load`), prefabs (`world.instantiate`),
+sounds (`audio.play`, `play_clip`), models, textures and sequences (a file
+that does not exist, or one of the wrong kind).
 
 ```ron
 (
@@ -1087,11 +1635,12 @@ against them work at every scale.
 
 | Function | Description |
 |----------|-------------|
-| `ui.screen_size() -> vec2` | Size of the game view in (logical) pixels. |
+| `ui.screen_size() -> vec2` | Size of the game view in (logical) pixels (in the editor: the Play → Game View Size the game is shown at). |
 | `ui.scale_factor() -> float` | Physical pixels per HUD pixel (1 on standard displays, 2 on typical HiDPI ones). |
 | `ui.text(text: str, pos: vec2, size: float, color: vec3)` | Text with its top-left at `pos`; `size` is the font height in pixels. |
 | `ui.text_centered(...)` / `ui.text_right(...)` | Same, anchored at the top-centre / top-right. |
 | `ui.text_alpha(text: str, pos: vec2, size: float, color: vec3, alpha: float)` | Like `ui.text` with opacity (`alpha` clamped to 0..1) — fading messages and damage numbers. |
+| `ui.text_centered_alpha(text: str, pos: vec2, size: float, color: vec3, alpha: float)` | `ui.text_centered` with opacity: a fading message centred on `pos`. |
 | `ui.rect(pos: vec2, size: vec2, color: vec3, alpha: float)` | Filled rectangle. |
 | `ui.line(a: vec2, b: vec2, width: float, color: vec3)` | Line segment. |
 | `ui.circle(center: vec2, radius: float, color: vec3, alpha: float)` | Filled circle. |
@@ -1214,16 +1763,22 @@ any reload cost.
 | `env.auto_exposure()` / `env.set_auto_exposure(on: bool)` | `bool` | Eye adaptation (range and speeds are scene settings). |
 | `env.shadow_distance()` / `env.set_shadow_distance(m: float)` | `float` | How far from the camera the sun's shadow cascades reach, in metres (1–10000; the scene's shadow "Distance"). Shorter gives sharper shadows; a script can fit it to a level built at run time. |
 | `env.msaa_samples()` / `env.set_msaa_samples(n: int)` | `int` | Multisample anti-aliasing: 1, 2, 4 or 8 (other values are an error; counts the GPU lacks fall back). |
+| `env.lighting_scenario()` / `env.set_lighting_scenario(name: str)` | `str` | The scene's active lighting scenario (`""` without scenarios) / switch to another: its sky, exposure, post, lights (on/off, colour, intensity, the sun's direction) and baked bounce light take over at once, and reflection probes recapture. The lighting so far is kept in the scenario left. An unknown name is an error listing the scenario names. See `docs/renderer.md` ("Lighting scenarios"). |
+| `env.lighting_scenarios()` | `[str]` | Every lighting scenario name of the scene, in menu order. |
 | `env.volumetric_fog_enabled()` / `env.set_volumetric_fog_enabled(on: bool)` | `bool` | Volumetric fog: fog lit by the sun and the point and spot lights with their shadows (light shafts). Off by default; costs GPU time (`docs/renderer.md`). |
 | `env.volumetric_fog_density()` / `env.set_volumetric_fog_density(v: float)` | `float` | Volumetric fog extinction per world unit (0–10). |
 | `env.volumetric_fog_color()` / `env.set_volumetric_fog_color(c: vec3)` | `vec3` | Scattering albedo of the volumetric fog (0–1 per channel). |
 | `env.volumetric_fog_quality()` / `env.set_volumetric_fog_quality(q: str)` | `str` | `"low"`, `"medium"` or `"high"`: froxel grid resolution. Unknown names are an error. |
 | `env.ssr_enabled()` / `env.set_ssr_enabled(on: bool)` | `bool` | Screen-space reflections on smooth surfaces (reflection probes and the sky fill in what the screen does not show). Off by default. |
 | `env.ssr_quality()` / `env.set_ssr_quality(q: str)` | `str` | `"low"`, `"medium"` or `"high"`: ray-march steps per reflection (16, 32, 64). Unknown names are an error. |
+| `env.ssgi_enabled()` / `env.set_ssgi_enabled(on: bool)` | `bool` | Screen-space global illumination: one bounce of the light on screen (replaces SSAO while on; irradiance volumes, probes and the sky fill in where its rays miss). Off by default. |
+| `env.ssgi_quality()` / `env.set_ssgi_quality(q: str)` | `str` | `"low"`, `"medium"` or `"high"`: rays and steps per half-resolution pixel (2×12, 4×16, 8×24). Unknown names are an error. |
+| `env.ssgi_intensity()` / `env.set_ssgi_intensity(v: float)` | `float` | How much of the traced bounce replaces the probe and sky light, 0 to 1 (clamped; NaN is an error). |
 | `env.reflection_probes_per_frame()` / `env.set_reflection_probes_per_frame(n: int)` | `int` | Reflection probes shaded per frame (1–8, default 4): the most relevant visible ones. Fewer is cheaper; more lets nearby probes blend. |
 | `env.probe_face_budget()` / `env.set_probe_face_budget(n: int)` | `int` | Cube faces the `OnChange` and `Realtime` reflection probes render per frame together (0–24, default 6 = one capture); 0 pauses their refreshes. |
 | `env.gi_probes_per_frame()` / `env.set_gi_probes_per_frame(n: int)` | `int` | Probes the dynamic irradiance volumes light again per frame together (0–65536, default 1024; each costs a few microseconds of GPU time); 0 pauses their relights. |
 | `env.gi_captures_per_frame()` / `env.set_gi_captures_per_frame(n: int)` | `int` | Probes per frame that capture the surfaces they see, together (0–64, default 1; each is six small renders of the scene): every probe once before its volume's first relight, then again in turn for `Realtime` volumes; 0 pauses captures. |
+| `env.gi_quality()` / `env.set_gi_quality(q: str)` | `str` | Dynamic GI quality preset of the relight budget: `"low"` (256 probes relit, 1 captured per frame), `"medium"` (the default: 1024, 1), `"high"` (4096, 4); `"custom"` when the budget is none of them. For a graphics options menu; costs in `docs/renderer.md` ("Dynamic GI quality"). Unknown names are an error. |
 | `env.gi_blend_time()` / `env.set_gi_blend_time(s: float)` | `float` | Seconds over which a finished relight's light replaces the old one (0–60, default 0.5; 0 switches at once). |
 
 Values must be finite and are clamped to the documented ranges (negative
@@ -1293,6 +1848,50 @@ doubled, and layers with weight 0 are silent. Unknown clips, layers outside
 0–7 and non-finite numbers are errors that name the problem (unknown clips
 list the available ones).
 
+### Montages
+
+A montage plays one clip once on a named **slot** over whatever the layers or
+the animation graph play, with a blend in and a blend out (Unreal's montages):
+an attack, a hit reaction or a door-opening gesture that interrupts the
+locomotion and hands back to it, without a state for it in every graph. Every
+animator has the full-body slot `"Default"` (also `""`); an animation graph
+adds named slots with bone masks (`slots: [(name: "UpperBody", mask:
+["Spine"])]`, see [animation.md](animation.md#montages)), and scripts can add
+or reshape them with `define_montage_slot`. Slots sit above every layer and
+override them (only below their mask's bones). The weight rises from the
+slot's current weight to 1 over the blend in and falls to 0 over the last
+`blend_out` seconds of the clip (smoothstep curves on the animator's time), so
+the slot lets go exactly when the clip ends. A montage started on a busy slot
+crossfades from the old clip within the slot, and the old one ends
+interrupted. The clip's event markers fire `on_animation_event` as on any
+layer, and `on_montage_ended(clip, slot, interrupted)` follows the end.
+Slots take part in **root motion**: a lunge on the full-body slot moves the
+character by the slot's weight, and the base layer's motion returns as it
+blends out.
+
+```
+fn attack() {
+    self.play_montage("Slash", "UpperBody")    // keeps walking below the spine
+}
+
+fn on_animation_event(name: str) {
+    if name == "hit" { deal_damage() }         // a marker on the "Slash" clip
+}
+
+fn on_montage_ended(clip: str, slot: str, interrupted: bool) {
+    attacking = false
+}
+```
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `play_montage(clip: str, slot: str)` | `float` | Play `clip` once on `slot` with a 0.2 s blend in and out. Returns its length in seconds. Unknown slots are errors listing the animator's slots. |
+| `play_montage_blend(clip: str, slot: str, blend_in: float, blend_out: float, speed: float)` | `float` | The same with explicit blends (0–60 s; 0 cuts) and speed (non-zero, ±100; negative plays backwards from the end). Returns the length at that speed. |
+| `stop_montage(slot: str, blend_out: float)` | | Blend the slot's montage out from its current weight over `blend_out` seconds (0 stops at once); it ends interrupted. Nothing happens on an idle slot. |
+| `montage_playing(slot: str)` / `montage_clip(slot: str)` | `bool` / `str` | Whether the slot plays a montage, and its clip (`""` when idle). |
+| `montage_time(slot: str)` / `montage_weight(slot: str)` | `float` | The montage's clip time and current weight (0 when idle). |
+| `define_montage_slot(name: str, bones: str)` | | Add slot `name` (or change its mask) animating the subtrees of the comma-separated `bones` (`""`: the whole body). At most 8 slots per animator. |
+
 ### Blend spaces
 
 A blend space places clips at positions on a line (1D, e.g. walk at speed 1,
@@ -1331,6 +1930,127 @@ fn on_update(dt: float) {
     self.set_blend_position("strafe", v)
 }
 ```
+
+### Inverse kinematics
+
+The IK components (**Two Bone IK**, **Look At IK**, **Foot IK**; see
+[animation.md](animation.md#inverse-kinematics)) sit on a bone and are solved every frame
+after the animation, before `on_late_update`. These methods are called on that bone; they
+write the components like the inspector does.
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `set_ik_weight(w: float)` / `ik_weight()` | / `float` | Blend between the animated pose (0) and the solved one (1), clamped to 0–1. Sets every IK component on the entity; `ik_weight()` reads the Two Bone, else Look At, else Foot IK. Error without one. |
+| `set_ik_target(position: vec3)` | | Reach for (Two Bone IK) or look at (Look At IK) a world position; clears the target entity. Error without either component. |
+| `set_ik_target_entity(target: entity)` | | Follow an entity instead (it must exist). |
+| `clear_ik_target()` | | No target: the bone keeps its animated pose. |
+| `set_ik_pole(pole: entity)` | | The entity the elbow or knee points towards (an unset entity keeps the animation's bend). Two Bone IK only. |
+| `is_foot_grounded()` | `bool` | Whether the Foot IK found ground under the foot in the last frame (false before the first). |
+
+```spark
+// On the right hand bone: grab the lever while the player is close.
+export var lever: entity
+
+fn on_update(dt: float) {
+    self.set_ik_target_entity(lever)
+    if self.world_position.distance(lever.world_position) < 1.2 {
+        self.set_ik_weight(1.0)
+    } else {
+        self.set_ik_weight(0.0)
+    }
+}
+```
+
+### Sequences
+
+A **Sequence Player** component plays a `.sequence` cinematic (tracks of transform and
+property keys, camera cuts, animation clips, sounds and events; see
+[sequencer.md](sequencer.md)). These methods are called on the entity that carries it;
+each is an error without one.
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `play_sequence()` | | Start or resume; a finished sequence restarts from its start. |
+| `pause_sequence()` | | Hold the playhead where it is (the values and the camera stay). |
+| `stop_sequence()` | | End playback: its sounds stop, the view goes back to the scene's camera, the next `play_sequence()` starts from the beginning. |
+| `seek_sequence(time: float)` | | Move the playhead to `time` seconds (clamped to the sequence) and apply the values there this frame; the events in between do not fire. |
+| `set_sequence(path: str)` | | Play another `.sequence` asset (stopped; call `play_sequence()`). |
+| `sequence_time()` | `float` | The playhead in seconds. |
+| `sequence_duration()` | `float` | The sequence's length in seconds. |
+| `is_sequence_playing()` | `bool` | Whether it is playing (false when paused, stopped or finished). |
+
+Event keys call `on_sequence_event(name)` on the player's scripts, and when the key names
+a function, that `pub fn` of the track target's scripts runs too.
+
+```spark
+// On the entity with the Sequence Player (play_on_start off): another script calls
+// start_intro() when the player walks in; controls come back when the intro ends.
+var in_cutscene = false
+
+pub fn start_intro() {
+    in_cutscene = true
+    self.seek_sequence(0.0)
+    self.play_sequence()
+}
+
+fn on_sequence_event(name: str) {
+    if name == "door" {
+        print("the door opens")
+    }
+}
+
+fn on_sequence_finished(sequence: str) {
+    in_cutscene = false
+}
+```
+
+### Animation graphs (state machines)
+
+An animator whose `graph` field names an animation graph (`.animgraph.ron`,
+made in the editor's **Animation Graph** panel; see
+[animation.md](animation.md)) is driven by that graph: states play clips or
+blend spaces, transitions crossfade between them when their conditions on the
+graph's *parameters* hold. Scripts only set the parameters; the graph decides
+what plays. The animator's `autoplay` is ignored while a graph is set. Blend
+states are also registered as blend spaces named after their state, so the
+other methods above can address them.
+
+| Method / property | Returns | Description |
+|-------------------|---------|-------------|
+| `animation_graph` | `str` | The animator's graph path (`""`: none). Setting it starts the new graph from its entry states (`""` stops using one). Paths must end in `.animgraph.ron`. |
+| `set_anim_float(name: str, value: float)` | | Set a float parameter (ints accept it too, rounded). Call it every frame for continuous values such as speed. |
+| `set_anim_int(name: str, value: int)` | | Set an int parameter (clamped to ±16,777,216). |
+| `set_anim_bool(name: str, value: bool)` | | Set a bool parameter. |
+| `set_anim_trigger(name: str)` / `reset_anim_trigger(name: str)` | | Set a trigger: it stays set until a transition that tests it fires, which clears it (one jump per press). `reset_anim_trigger` clears it by hand. |
+| `anim_float(name: str)` / `anim_int(name: str)` / `anim_bool(name: str)` | `float` / `int` / `bool` | Read a parameter (bools and triggers read as `anim_bool`). |
+| `anim_state(layer: int)` | `str` | The current state of a graph layer (`""` when the layer has none). |
+| `anim_state_time(layer: int)` | `float` | Loops of the current state's motion played since it was entered (0.5: half way through a clip; 2.0: twice through a looping one). |
+| `anim_in_transition(layer: int)` | `bool` | The crossfade into the current state is still running. |
+| `play_anim_state(layer: int, state: str, fade: float)` | | Jump to a state now, ignoring the transitions (cut-scenes, respawns); `fade` seconds of crossfade (0 cuts). |
+
+Using a parameter of the wrong type (`set_anim_float` on a trigger), an
+unknown parameter or state, or a graph method on an animator without a graph
+is an error that names the parameters, states or problem.
+
+```spark
+fn on_update(dt: float) {
+    let v = self.character_velocity
+    self.set_anim_float("speed", vec2(v.x, v.z).length())
+    self.set_anim_bool("grounded", self.is_grounded)
+    if input.action_pressed("jump") {
+        self.set_anim_trigger("jump")
+    }
+}
+
+fn on_animation_event(name: str) {
+    if name == "footstep" {
+        audio.play("sounds/step.wav")
+    }
+}
+```
+
+The graph's event markers (*notifies*, edited on the clip timeline of the
+graph panel) call `on_animation_event` like the animator's own markers.
 
 The `animator` component also has `unscaled_time` (advance with real time, so
 pause-menu animations keep playing while `time.set_scale(0.0)` freezes the
@@ -1462,16 +2182,87 @@ fn on_update(dt: float) {
 }
 ```
 
+## Splines and paths
+
+A `spline` component is a smooth curve through points placed in the scene
+view (select the entity: drag its points, Ctrl+click on the ground to add
+one, see [editor-reference.md](editor-reference.md)). Two components move
+things along routes without a script:
+
+* `path_follower` moves its entity along the spline of the entity in its
+  `path` field at `speed` m/s: `Once` (stops, then calls `on_path_end()`),
+  `Loop` or `PingPong` (`Back and forth` in the inspector), optionally
+  waiting `wait_at_ends` seconds, easing over `ease_distance` metres near the
+  ends, and facing the direction of travel (`upright` keeps it level). An
+  entity with a character controller walks the route through the controller
+  (it collides, and an animator's speed driver sees it walk); a kinematic
+  body placed on a route carries whoever stands on it, like a moving
+  platform.
+* `nav_patrol` walks a nav agent from waypoint to waypoint, waiting `wait`
+  seconds at each: its own `waypoints` list, or the `route` entity's spline
+  points or child markers. One waypoint with `Once` is a "Move To". The
+  agent calls `on_destination_reached()` at every waypoint.
+
+The `spline` module works in world space and by distance along the curve
+(metres), whatever the spacing of the points. Every function takes the
+entity with the `spline` component; indices are checked and floats must be
+finite.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `spline.length(path: entity)` | `float` | Length of the curve. |
+| `spline.point_at(path: entity, distance: float)` | `vec3` | The point `distance` metres along (wrapped round a closed spline, clamped on an open one). |
+| `spline.direction_at(path: entity, distance: float)` | `vec3` | The unit direction of travel there. |
+| `spline.closest_distance(path: entity, p: vec3)` | `float` | The distance along the curve of the point nearest to `p`. |
+| `spline.point_count(path: entity)` | `int` | Number of points. |
+| `spline.get_point(path: entity, i: int)` / `spline.set_point(path: entity, i: int, p: vec3)` | `vec3` / | Read or move point `i`. |
+| `spline.add_point(path: entity, p: vec3)` | `int` | Append a smooth point; returns its index. |
+| `spline.remove_point(path: entity, i: int)` | | Remove point `i`. |
+| `spline.is_closed(path: entity)` / `spline.set_closed(path: entity, closed: bool)` | `bool` / | Whether the last point joins the first. |
+
+| Method / property | Returns | Description |
+|-------------------|---------|-------------|
+| `add_spline(points: [vec3], closed: bool)` | | Give the entity a spline through `points` (world space), replacing any it had. |
+| `follow_path(path: entity)` | | Follow `path`'s spline from the follower's `start_distance` (adds a `path_follower` with default settings when the entity has none). |
+| `stop_path()` / `resume_path()` | | Pause / go on (resuming a finished `Once` route goes back the other way). |
+| `path_finished()` | `bool` | A `Once` route reached its end. |
+| `path_distance` | `float` | Distance along the path (m); writing it jumps there. |
+| `path_speed` | `float` | Speed along the path (m/s, not negative). |
+| `start_patrol()` / `stop_patrol()` | | Start a `nav_patrol` over from its first waypoint (re-reading its route) / stop where it is. |
+| `patrol_index()` | `int` | The waypoint the patrol walks to or waits at. |
+
+```spark
+export var track: entity
+var laps = 0
+
+fn on_start() {
+    self.follow_path(track)
+    self.path_speed = 4.0
+}
+
+fn on_path_end() {
+    laps += 1
+    print(f"lap {laps}: {spline.length(track)} m")
+}
+
+fn on_update(dt: float) {
+    // A marker 2 m ahead of the follower.
+    let ahead = spline.point_at(track, self.path_distance + 2.0)
+    debug.line(self.position, ahead, vec3(1, 1, 0))
+}
+```
+
 ## Particles
 
 A `particle_emitter` component emits camera-facing particles (fire, smoke,
 sparks, dust, magic): a rate per second plus bursts per cycle, from a point,
 sphere, cone or box, with lifetime, speed, size, rotation and colour ranges,
-gravity and drag, size and colour curves over each particle's life, an
-optional texture or flipbook, additive or alpha blending and world or local
+gravity, drag and turbulence, size, speed, spin, colour and opacity curves
+over each particle's life, an emission-rate curve, an optional texture or
+flipbook (or one of the built-in generated textures), additive or alpha blending and world or local
 simulation space, collisions with planes and physics colliders, and
 sub-emitters fired by births, deaths and impacts. Author emitters in the editor (the inspector previews them
-live in edit mode) or with `set_component`; see [renderer.md](renderer.md#particles)
+live in edit mode; see [vfx.md](vfx.md)) or with `set_component`; see [renderer.md](renderer.md#particles)
 for every field. Emitters with `play_on_start` (the default) start with the
 game; the others wait for `play_particles()`. Particles simulate on game time
 (time scale 0 freezes them unless the emitter has `unscaled_time`), and
@@ -1628,7 +2419,7 @@ by older engines).
 map of field name to value, an array as a list, a map as a map (`int` and
 `bool` keys as text: `"3"`, `"true"`), an enum variant without values as
 its name (`"Hard"`) and one with values as `{"variant": "Hit", "values":
-[...]}`, a `quat` as a list of 4 floats; the editor's save inspector shows
+[...]}`, a `quat` as a list of 4 floats; the editor's Saves Inspector (View → Saves) shows
 them as such. Entities cannot be saved (handles change between runs): a
 type that contains `entity` is a compile error at the call. Nesting is
 limited to 16 levels of lists and maps.
@@ -1706,6 +2497,214 @@ fn on_collision(other: entity) {
 }
 ```
 
+## Data assets
+
+A *data asset* is a file of values for a script `struct`: item
+definitions, enemy stats, wave tables, dialogue lines (Unity's
+ScriptableObject, Godot's custom Resource). The struct is the schema,
+the file (`.data.ron`) holds one value of it, and designers edit it in
+the inspector with a widget per field instead of touching code.
+
+```spark
+enum Rarity { Common, Rare, Legendary }
+struct Item {
+    name: str = "Item"
+    damage: int = 1
+    cooldown: float = 0.5
+    tint: color = vec3(1, 1, 1)
+    rarity: Rarity = Rarity.Common
+    drop: prefab
+}
+
+export var item_file: data = "items/sword.data.ron"
+var item: Item
+
+fn on_start() {
+    item = data.load<Item>(item_file)
+    print(f"{item.name} hits for {item.damage}")
+}
+
+// Edited while the game runs: use the new values right away.
+fn on_data_changed(path: str) {
+    if path == item_file {
+        item = data.load<Item>(item_file)
+    }
+}
+```
+
+Create a data asset with **Assets → New → Data Asset…** (pick the struct,
+name the file), or `data.create` over RPC. Selecting it shows its fields
+in the inspector: numbers, text, check boxes, colour pickers for `color`,
+dropdowns for enums, file pickers for asset fields (`prefab`, `texture`,
+...), lists and nested structs. A field left at its declared default is
+not written to the file, so changing the default in the struct changes
+every asset that did not set it.
+
+`data.load<Item>(path)` names the struct, and the result is an ordinary
+`Item`. The struct can live in any script: one shared by several scripts
+usually has a file of its own (`scripts/items.spk`), which the others
+import and name as `data.load<items.Item>(path)`.
+
+| Function | |
+|---|---|
+| `data.load<T>(path: str) -> T` | The data asset at `path` as a `T`, which must be the struct the file names (else a script error), with no entities or functions in it. Fields the file lacks take their declared defaults; a field holding a value of the wrong type takes its default too, with one warning per file in the console, so a struct can gain, lose or change fields after its data exists. Files are read once and cached. |
+| `data.exists(path: str) -> bool` | Whether `path` is a data asset of the game. |
+| `data.list(folder: str) -> [str]` | The data assets in `folder` and its subfolders (`""` for all), sorted: load every item of `items/` without listing them in code. |
+
+`export var f: data` is a field that picks a `.data.ron` file (its value
+is the path). In the file, values are plain RON: numbers, `"text"`,
+`true`, lists `[...]`, maps `{"key": value}`; a `vec3` or `color` is a
+list of three numbers, an enum variant its name (`"Rare"`), a variant
+with values `{"variant": "Hit", "values": [3]}`, a nested struct a map of
+its fields. Data assets ship in exported games; export stops with the
+file and the reason when one cannot be read. The `on_data_changed` hook
+runs on every script, after the frame's asset changes were applied.
+
+## `steam`
+
+Achievements, stats, leaderboards, rich presence, the overlay, DLC and
+cloud saves for games sold on Steam. Declare the game's App ID and its
+achievements, stats and leaderboards in **File → Project Settings →
+Steam**, and export with a Steam player (see
+[shipping.md](shipping.md#steam)).
+
+Every call works everywhere. When the game runs outside Steam (itch.io, the
+Steam client not running, a player built without Steam, no App ID), calls
+do nothing and return `false`, `0` or `""`; `steam.available()` says which
+case it is, for example to hide a leaderboard button. In the editor a
+**simulated Steam** answers instead (Project Settings → Steam shows what it
+received; RPC `steam.simulated`), and an achievement, stat or leaderboard
+the project does not declare is a warning in the console.
+
+| Function | Returns | |
+|---|---|---|
+| `steam.available()` | `bool` | Steam (or the editor's simulated Steam) is there |
+| `steam.is_simulated()` | `bool` | running in the editor's simulated Steam |
+| `steam.status()` | `str` | one line for logs: `"steam"`, `"simulated"`, or `"off: <why>"` |
+| `steam.user_name()` | `str` | the player's Steam name (`""` when off) |
+| `steam.user_id()` | `str` | the player's SteamID64 as text (`""` when off) |
+| `steam.app_id()` | `int` | the App ID Steam runs the game as (0 when off) |
+| `steam.language()` | `str` | the game language chosen in Steam (`"english"`, `"german"`…; `""` when off) |
+| `steam.unlock_achievement(id)` | `bool` | unlocks an achievement (its API name); Steam shows the pop-up |
+| `steam.clear_achievement(id)` | `bool` | locks it again (for testing) |
+| `steam.is_achievement_unlocked(id)` | `bool` | |
+| `steam.set_stat_int(id, value)` / `steam.set_stat_float(id, value)` | `bool` | sets a stat (whole number or decimal, as declared); a non-finite float is an error |
+| `steam.get_stat_int(id)` / `steam.get_stat_float(id)` | `int` / `float` | the stat's value (its default when never set; 0 when off) |
+| `steam.store_stats()` | `bool` | sends changed stats and achievements to Steam (call at checkpoints, not every frame) |
+| `steam.upload_score(board, score)` | `bool` | uploads a score to a leaderboard; Steam keeps the player's best |
+| `steam.request_scores(board, count)` | `bool` | asks for the top `count` (1 to 1000) entries |
+| `steam.scores_ready(board)` | `bool` | the requested entries arrived |
+| `steam.score_names(board)` / `steam.score_values(board)` | `[str]` / `[int]` | the entries, best first |
+| `steam.set_rich_presence(key, value)` | `bool` | what friends see, e.g. `("steam_display", "#Level")`; keys up to 64, values up to 256 characters |
+| `steam.clear_rich_presence()` | | |
+| `steam.open_overlay(page)` | `bool` | `"friends"`, `"community"`, `"players"`, `"settings"`, `"officialgamegroup"`, `"stats"`, `"achievements"` |
+| `steam.open_store(app_id)` | `bool` | the overlay's store page (0: this game), e.g. to sell DLC |
+| `steam.open_url(url)` | `bool` | an `http(s)` page in the overlay's browser |
+| `steam.overlay_active()` | `bool` | the overlay is open (pause the game) |
+| `steam.owns_dlc(app_id)` | `bool` | the player owns and installed this DLC (the editor answers "Owned in editor") |
+| `steam.cloud_enabled()` | `bool` | saves are mirrored to Steam Cloud (Project Settings → Steam → Cloud saves, and the player allows it) |
+
+**Cloud saves** need no calls: with *Cloud saves* on, every `save.commit`
+also writes the slot to Steam Cloud, and `save.load` reads the newer copy.
+
+```spark
+fn on_level_complete(level: int, seconds: float) {
+    steam.unlock_achievement("ACH_FIRST_LEVEL")
+    steam.set_stat_int("LEVELS_DONE", steam.get_stat_int("LEVELS_DONE") + 1)
+    steam.store_stats()
+    steam.upload_score("Fastest Level 1", int(seconds * 1000.0))
+    steam.set_rich_presence("steam_display", "#Playing")
+}
+
+fn show_leaderboard() {
+    if not steam.available() { return }
+    steam.request_scores("Fastest Level 1", 10)
+}
+
+fn on_update(dt: float) {
+    if steam.scores_ready("Fastest Level 1") {
+        let names = steam.score_names("Fastest Level 1")
+        let times = steam.score_values("Fastest Level 1")
+        for i in 0..names.len() {
+            print(names[i] + ": " + str(times[i]))
+        }
+    }
+}
+```
+
+## `net` (online multiplayer)
+
+Online games: one player hosts (server and player, id 1), the others join
+(ids 2, 3, …). Entities with a **Network Sync** component are shared;
+their owner's game simulates them and the others see them, interpolated.
+The guide, with the editor's Play with clients and the rules the host
+enforces, is [multiplayer.md](multiplayer.md).
+
+Offline every call is safe: `net.is_server()` is true, `net.id()` is 0,
+`net.spawn` makes a normal instance, the send functions return `false`, so
+one set of scripts runs both single-player and online.
+
+| Function | Returns | |
+|---|---|---|
+| `net.host(port: int)` | `bool` | Hosts on a UDP port (0: any free port; the usual one is 7777). False when the port is taken or already online; `net.error()` says why. |
+| `net.join(address: str)` | `bool` | Joins `"host:port"` (the port defaults to 7777). True when connecting started; `on_connected` or `on_disconnected` follows. False for a malformed or unknown address. |
+| `net.leave()` | | Leaves the game; the host leaving ends it for everyone. |
+| `net.is_server()` | `bool` | Hosting, or offline (single-player is its own server). |
+| `net.is_client()` | `bool` | Joined (or joining) someone else's game. |
+| `net.is_online()` | `bool` | Hosting or connected. |
+| `net.status()` | `str` | `"offline"`, `"connecting"`, `"connected"` or `"hosting"`. |
+| `net.error()` | `str` | Why the last host, join or session failed (`""` when it did not). |
+| `net.id()` | `int` | This player's id: 1 hosting, 2 and up as a client, 0 offline or still connecting. |
+| `net.peers()` | `[int]` | The other players' ids, ascending (a client's include the host). |
+| `net.port()` | `int` | The UDP port being hosted on (0 when not hosting). |
+| `net.lan_address()` | `str` | This computer's address on the local network (`"192.168.1.20"`) for others to join; `""` when there is none. |
+| `net.ping(player: int)` | `float` | Round-trip time to a player in milliseconds (clients: to the host, `net.ping(1)`). |
+| `net.set_max_players(n: int)` | | Most players in a hosted game, the host included (2–64, default 8); more are refused. |
+| `net.kick(player: int, reason: str)` | `bool` | Host only: disconnects a player (`on_disconnected(reason)` on their side). False when not hosting or no such player. |
+| `net.send(player: int, value)` | `bool` | Sends any savable value to one player, reliably (in order, never lost). Received by `fn on_net_message(from: int, msg: T)` for its type. |
+| `net.send_unreliable(player: int, value)` | `bool` | The same without retransmission: may be lost, never delayed by a lost one. |
+| `net.broadcast(value)` / `net.broadcast_unreliable(value)` | `bool` | To every other player. |
+| `net.rpc(e: entity, function: str, value)` | `bool` | Calls `pub fn function(value: T)` (or `(value: T, from: int)`) of networked entity `e`'s script on every other peer, reliably. |
+| `net.rpc_to(player: int, e: entity, function: str, value)` | `bool` | The same on one player's game (`1`: the host). |
+| `net.spawn(prefab: str, position: vec3, owner: int)` | `entity` | Host only: an instance of a prefab on every peer (players joining later too), owned by `owner` (1: the host). The prefab's root should have Network Sync. Offline: a normal instance. Error on a client. |
+| `net.entity(network_id: int)` | `entity` | The local copy of the networked entity with that `e.network_id` (invalid when there is none). |
+| `net.host_steam(players: int)` | `bool` | Hosts over Steam P2P and opens a friends-only lobby for `players` (2–64). False without Steam. |
+| `net.join_steam(lobby: str)` | `bool` | Enters a Steam lobby and connects to its owner (`on_connected` or `on_disconnected` follows). |
+| `net.lobby()` | `str` | The Steam lobby of this game (`""` when not in one). |
+| `net.find_lobbies()` | `[str]` | Lobbies Steam reported (asks again every 2 s; the first call starts the search). |
+| `net.invite_friends()` | `bool` | Opens Steam's invite dialog for the hosted lobby. |
+| `net.pending_invite()` | `str` | A lobby a friend invited this player to (the game was started from an invite or "Join Game"), `""` when none. |
+
+Entities: `e.network_owner` (read/write by the host), `e.is_network_owner`,
+`e.network_id` (see [Properties](#properties-readwrite-unless-noted)).
+Hooks: `on_peer_joined`, `on_peer_left`, `on_connected`,
+`on_disconnected`, `on_net_message` (see [Lifecycle hooks](#lifecycle-hooks)).
+
+```spark
+// A lobby menu's script.
+export var host_button: entity
+export var join_button: entity
+export var address_field: entity
+
+fn on_ui_click(e: entity) {
+    if e == host_button and net.host(7777) {
+        net.spawn("prefabs/player.prefab.ron", vec3(0, 1, 0), net.id())
+    } else if e == join_button {
+        net.join(ui.get_text(address_field))
+    }
+}
+
+fn on_peer_joined(id: int) {
+    if net.is_server() {
+        net.spawn("prefabs/player.prefab.ron", vec3(float(id) * 2.0, 1, 0), id)
+    }
+}
+
+fn on_disconnected(reason: str) {
+    print(f"left the game: {reason}")
+}
+```
+
 ## `display`
 
 Window settings for settings menus. Requests are validated immediately and
@@ -1745,6 +2744,137 @@ fn apply_settings(mode: str, fps: int, music: float) {
 }
 ```
 
+## Testing
+
+Write unit tests next to the code they check, in any game script or
+module, as `test "name" { ... }` blocks (language reference §5.12):
+
+```spark
+export var coins: int = 0
+const COIN_VALUE = 5
+
+fn pick_up() {
+    coins += COIN_VALUE
+}
+
+test "a coin is worth five" {
+    pick_up()
+    pick_up()
+    assert_eq(coins, 10)
+}
+
+test "the player starts on the ground" {
+    on_update(0.016)
+    assert(self.position.y >= 0.0, f"y is {self.position.y}")
+}
+```
+
+* `assert_eq(a, b)` and `assert_ne(a, b)` compare two values of one type
+  like `==`; a failure shows both (`assert_eq failed: the values differ`,
+  then `left:  1` and `right: 2`). Both, and `assert(cond)`, take an
+  optional message: `assert_eq(hp, 0, "the spike kills")`.
+* Each test runs on its own, in a fresh, empty game: one entity named
+  `Test` is `self`, the file's variables start at their initial values
+  (exported ones at their defaults), and engine functions act on that game
+  (`world.spawn(...)`, `self.position`, physics queries), so nothing one
+  test does is seen by the next. Hooks do not run by themselves: call them
+  (`on_start()`, `on_update(0.5)`) to drive the code. A test cannot wait;
+  `print` output is shown with its result.
+* A test fails at the first runtime error, with the message and the line
+  (and the call stack when the failure is in a function it called). An
+  instruction budget stops a test whose loop never ends.
+* Games never contain tests: play mode and exports compile scripts without
+  them, so a broken test does not stop the game. The script editor checks
+  them as you type.
+* Run them from **Play → Run All Tests** (or **Run Tests in This Script**,
+  or the ▶ next to a file or a test in **View → Test Runner**), from a
+  terminal or CI with `ember-editor test --project <dir>` (optionally a
+  script path, a test name and `--filter <text>`; the exit code is non-zero
+  when a test fails), or over RPC (`test.list`, `test.run`). Tests run
+  against the saved files; scripts in `editor/` and `addons/` (editor
+  plugins) are not searched.
+
+## Script templates
+
+**New Script** and **Attach new script…** offer finished, commented scripts
+for the parts of a beginner game (the sources are in
+`crates/ember-editor/templates/scripts/`; the new script is your own copy,
+so read it and change it). **Attach new script…** suggests the template that
+fits the entity: its name and tags first ("Enemy", "Checkpoint", "Kill
+Zone", "Spike Trap", tagged `coin`…), then its components (a character
+controller is a player, a trigger a pickup, a camera follows, a kinematic
+body moves back and forth). Attaching a template adds the tags it needs and,
+on a physical entity, the body type it needs (a script that moves its entity
+makes the body Kinematic, in the same undo step, and the status bar says
+so). Create → Gameplay makes the common entities with their template already
+attached (`gameplay.create` over RPC).
+
+A script that moves its own entity (`self.position = …`, `self.translate`,
+`self.rotate`, …) needs a **Kinematic** body: a Static body is teleported
+from frame to frame, so it carries nothing standing on it and pushes nothing.
+When the body is Static (or the entity has a solid collider and no body at
+all) the inspector shows a warning on the Rigid Body with a **Make it
+Kinematic** button, and the console warns once in play mode when a Static
+body keeps moving (`physics.static_movers` lists them over RPC). Triggers may
+move freely.
+
+| Template | What it does | Put it on | Settings (exported) |
+|----------|--------------|-----------|---------------------|
+| **Player controller** | WASD / arrows walk, Space jumps; steps, slopes, moving platforms; takes damage (a `float` message), stops at 0 health. Tags its entity `player`. | A Player Character (capsule with a Character Controller). | `speed`, `health`, `invulnerable_time` |
+| **Rolling ball** | WASD / arrows roll a physics ball, Space jumps; takes damage. Tags its entity `player`. | A sphere with a Dynamic body. | `speed`, `acceleration`, `brake`, `air_control`, `jump_speed`, `health`, `invulnerable_time` |
+| **Follow camera** | Follows the player from behind and above, in front of walls. | The camera. | `target`, `target_tag`, `offset`, `smoothing`, `look_height`, `avoid_walls`, `wall_margin` |
+| **Collectible** | A coin or pickup: spins, disappears when the player touches it. Tags its entity `coin`. | A trigger. | `target_tag`, `spin_degrees` |
+| **Hazard** | Lava, spikes, lasers: hurts and knocks back the player, again every `repeat_every` seconds while touching. | A trigger or a solid. | `damage`, `target_tag`, `repeat_every`, `knockback` |
+| **Moving platform** | Moves back and forth (1.2 m/s on average, easing in and out), pausing 1.5 s at the ends; carries characters. | A Kinematic body with a collider. | `travel`, `speed`, `pause` |
+| **Health** | Takes damage messages, flashes, is destroyed at 0. | Enemies, crates, targets. | `health`, `max_health`, `destroy_at_zero` |
+| **Timer** | Counts down, shows m:ss, sets `time_up`. | Any entity. | `seconds`, `label`, `running`, `time_up` |
+| **Character animation** | Plays idle / walk / run / jump clips from how its parent moves. | The model under the player. | the clip names, `run_speed`, `blend`, `turn_speed` |
+| **Rotator** | Spinner: spins around any of its own axes (obstacles, fans, windmills, coins). | Anything; a Kinematic body to push the player. | `axis` (Up, Forward or Side: a dropdown), `speed` (degrees per second), `reverse` |
+| **Disappearing platform** | When the player touches it: flashes `flash_color` for `warning_time` seconds (faster and faster), then turns non-solid and see-through (`ghost_alpha`; 0 hides it) for `gone_time` seconds and comes back. `gone` is true meanwhile. **Create → Gameplay → Disappearing Platform** makes one. | A platform with a collider, or a blockout piece (its parts vanish). | `target_tag`, `warning_time`, `gone_time`, `ghost_alpha`, `flash_color`, `gone` |
+| **Spinner** | Turns `degrees_per_second` around one of its own axes (`axis`: **Up**, **Side**, **Forward**); with `kills` touching it sends the player back like a kill zone (the respawn message names it), otherwise it pushes and carries. **Create → Gameplay → Spinner** (a kill bar) and **Spinning Platform** make one. | A Kinematic body with colliders (on it or its parts). | `degrees_per_second`, `axis`, `kills`, `target_tag` |
+| **Spawn point** | Moves the player onto it at start (not with the editor's Play From Here: the player starts, and respawns, on the chosen spot); respawns it there (without reloading) when it falls below `fall_height`, its `health` drops to 0, or a kill zone asks; gives the health back and keeps it full for `protect_time`. A respawn is seen and heard: the screen flashes `flash_color` for `flash_seconds`, `respawn_message` ("Try again!") fades out and `respawn_sound` plays (**Create → Gameplay → Spawn Point** picks the starter `hurt.wav`); clear them to turn each off. Under the message it says what sent the player back ("Touched Spinner", "Fell off the level", "Out of health: hit by Enemy"): kill zones and spinners set `respawn_cause` to their name, hazards and enemies set `last_hurt_by` whenever they hurt the player (`show_cause` turns the line off). Tags its entity `spawn_point`. | A flat pad. | `target_tag`, `place_at_start`, `spawn_height`, `fall_height`, `respawn_at_zero_health`, `protect_time`, `flash_seconds`, `flash_color`, `respawn_message`, `respawn_sound`, `respawn_position`, `respawn_now`, `respawns`, `respawn_cause`, `last_hurt_by`, `show_cause` |
+| **Checkpoint** | When the player touches it, the spawn point's `respawn_position` moves above it (the last one touched wins); lights up and says "Checkpoint!" the first time. | A trigger. | `target_tag`, `spawn_height`, `reached_color`, `reached` |
+| **Kill zone** | Sends the player back to the last checkpoint (sets the spawn point's `respawn_now`); without a spawn point, restarts the level. | A trigger (the void under a level) or a solid (a kill brick). | `target_tag` |
+| **Jump pad** | Launches the player up (plus `push_forward` along its forward axis) by setting its `velocity`: a walking character and a dynamic body (a rolling ball) alike; `target_height` (m, when > 0) replaces `launch_speed` with the speed that reaches that height; `cooldown` makes one touch one jump. A selected pad shows its throw in the Scene view. **Create → Gameplay → Jump Pad** makes one. | A trigger reaching a little above the pad. | `target_tag`, `launch_speed`, `target_height`, `push_forward`, `sound`, `cooldown` |
+| **Goal** | The finish line: touching it wins. With `need_all_coins`, only once no entity tagged `coin_tag` is left ("Collect all the coins first (3 left)"). Tells the Game rules (`won`), or shows "You win!" itself and `restart_key` restarts. Tags its entity `goal`. | A trigger. | `target_tag`, `need_all_coins`, `coin_tag`, `restart_key`, `reached` |
+| **Game rules** | Score (`points_per_coin` per collected coin, plus what scripts add), a timer counting up or a `time_limit` counting down, lives (spawn point respawns), win (all coins, unless the level has a Goal; or `won` set) and lose (time up, out of lives, player destroyed; without a spawn point also falling or 0 health); shows them ("Gems 3 / 7" with `collectible_name`, the score in front with `show_score` or when there is nothing to collect) in the UI texts `score_label`, `timer_label`, `message_label` (entity fields: **Create → Gameplay → Game Rules + HUD** connects the texts it makes, so two of them never share a HUD; empty: draws its own), shows the player's health with `show_health` (ticked by **Create → Gameplay → Game Rules + HUD** in a level with an enemy or a hazard), stops the game at the end with `win_text`, `lose_text`, `time_up_text`, `out_of_lives_text` or `fell_off_text` (plus "Press R to play again" with `show_restart_hint`) and restarts on `restart_key`. Tags its entity `game_rules`. | One empty entity (or the HUD canvas). | `target_tag`, `coin_tag`, `points_per_coin`, `score`, `collectible_name`, `show_score`, `win_with_all_coins`, `time_limit`, `show_timer`, `lives`, `fall_height`, `restart_key`, `show_health`, `win_text`, `lose_text`, `time_up_text`, `out_of_lives_text`, `fell_off_text`, `show_restart_hint`, `freeze_on_end`, `score_label`, `timer_label`, `message_label`, `won`, `lost`, `clock` |
+| **Title screen** | The start menu: shows its `menu` (a full-screen background with the game's title) and pauses the game behind it (`pause_game`: `time.set_scale(0)`), hiding the `hud` canvas (empty: the one named `HUD`); **Play** hides the menu and starts the game; **Options** swaps the buttons for the `options_panel`, whose `volume_slider` sets the master volume (`audio.set_master_volume`, kept with `prefs.save_settings()` on **Back** and restored by `prefs.apply_settings()` at the next start); **Quit** calls `game.quit()`. Focuses Play for keyboard and gamepad players. It leaves Escape alone, so the exported game's built-in pause menu stays on. A restart of the level (`scene.load`) goes straight into the game (it remembers it was started in the working save) unless `show_on_restart`. `open` is true while the menu shows. **Create → Gameplay → Title Screen** builds the menu and connects every part. | A screen canvas holding the menu (UI events reach the canvas's script). | `pause_game`, `show_on_restart`, `hud`, `menu`, `buttons`, `play_button`, `options_button`, `quit_button`, `options_panel`, `volume_slider`, `back_button`, `open` |
+| **Enemy chaser** | Chases the player within `sight_range` (8 m) at `speed` (2.5 m/s; the Player controller walks at 6) with the character motor (around walls along a navmesh path when the scene has one, straight otherwise), faces where it walks, hurts on touch every `hit_cooldown` seconds (2) with a knockback and stands still for `pause_after_hit` (1 s) so the player can get away; waits `start_delay` seconds (3) after the game starts before chasing. `difficulty` (**Easy**, **Normal**, **Hard**) scales those in one go: Easy is 30% slower with 30% less sight, waits 2 s longer and hits half as often; Hard is 40% faster, sees 50% further, waits half as long and hits more often; Normal uses the values as set. Tags its entity `enemy`. | A capsule; it adds a Character Controller. **Create → Gameplay → Enemy** puts it at least 11 m from the player, out of sight. | `difficulty`, `target_tag`, `speed`, `sight_range`, `damage`, `hit_range`, `hit_cooldown`, `pause_after_hit`, `start_delay`, `knockback`, `turn_speed`, `chasing` |
+| **Multiplayer** | Hosts or joins an online game: **Host** hosts on `port` and gives the host a character; **Join** (or Enter in the address field) joins the address typed (`host` or `host:port`, default `127.0.0.1`); the host spawns `player_prefab` for every player who joins, owned by them, around `spawn_point` (empty: its own entity), `spacing` apart; **Leave** and losing the host show the menu again; the status line shows the LAN address and the number of players (hosting) or the ping (client). Started online (the editor's Play with clients, `--host`, `--join`) it skips the menu. **Create → Gameplay → Multiplayer** builds the menu, writes the character prefab and connects every part. | A screen canvas holding the menu. | `port`, `max_players`, `player_prefab`, `spawn_point`, `spacing`, `menu`, `host_button`, `join_button`, `leave_button`, `address_field`, `status_label` |
+| **Network player** | A character in an online game: only its owner's keyboard moves it (WASD / arrows, Space jumps), the others move as their owners' games say; takes damage like the Player controller. Tags its own player's character `player` at start, so cameras and rules find the local player. Tags its entity `network_player`. | The root of the networked character prefab (a Character Controller capsule with Network Sync). | `speed`, `health` |
+| **Enemy patrol** | A state machine (`enum State { Patrol, Chase, Return }` and `match`): walks the stops of its `route` (the route entity's children, in order; without one, back and forth along its X axis), chases a player within `sight_range`, gives up beyond `lose_range` and goes back. Hurts like the chaser. Tags its entity `enemy`. | A capsule. | `route`, `patrol_distance`, `walk_speed`, `chase_speed`, `wait_time`, `sight_range`, `lose_range`, `target_tag`, `damage`, `hit_range`, `hit_cooldown`, `knockback`, `turn_speed`, `state_name` |
+| **Timed attack** | An attack on a rhythm, written as one coroutine with `wait` (see [A gameplay example: attack and cooldown](#a-gameplay-example-attack-and-cooldown)): when the player comes within `reach` it winds up for `wind_up` seconds (glows `warning_glow` and swells: the warning), strikes once (damage and knockback, only if the player is still in reach, so it can be dodged) and rests for `cooldown` seconds. A crusher, a slam trap, an enemy's swing. | Anything; with a mesh it glows. | `target_tag`, `reach`, `wind_up`, `damage`, `knockback`, `cooldown`, `warning_glow`, `attacking`, `strikes`, `hits` |
+| **Door** | Opens smoothly (slides up by its height, or swings on its left edge) when the player walks into it once the entity named `key` is gone (picked up), saying "Locked: find the Key" before; or while its `switch` is pressed. Can close again. | A scaled cube with a Kinematic body. | `key`, `switch`, `target_tag`, `swing`, `swing_degrees`, `slide_height`, `open_time`, `stay_open`, `close_after`, `open` |
+| **Switch** | A button or pressure plate: `pressed` while the player stands on it, or flipped on every step with `toggle`; sinks and changes colour. | A flat cube (trigger or solid). | `target_tag`, `toggle`, `pressed`, `sink`, `pressed_color` |
+
+**How they work together.** Templates find each other by tags and talk
+through exported fields, which you can watch in the inspector while the game
+runs and use from your own scripts. The Door (`opened`, `closed`), Switch
+(`turned_on`, `turned_off`) and Health (`damaged`, `died`) templates also
+have signals for the inspector's Events section (a Switch's `turned_on` to
+a Door's `open_door`, say):
+
+* The player is whatever is tagged `player` (`target_tag`). Damage is a
+  plain `float` message: hazards and enemies do `player.send(1.0)`, and the
+  Player controller, Rolling ball and Health templates take it in
+  `fn on_message(damage: float)`.
+* A Checkpoint does `spawn.set_vec3("respawn_position", …)` on the entity
+  tagged `spawn_point`; a Kill zone does `spawn.set_bool("respawn_now",
+  true)`; Game rules read `spawn.get_int("respawns")` for lives.
+* A Goal does `rules.set_bool("won", true)` on the entity tagged
+  `game_rules`; scripts add points with `rules.set_int("score",
+  rules.get_int("score") + 10)`.
+* Coins are entities tagged `coin`; Game rules count the ones that are gone,
+  a Goal waits for none to be left. (Attaching the Collectible template to an
+  entity named like a key, such as "Key" or "Red Key", does not tag it `coin`;
+  remove the tag from any other pickup that should not count.)
+* A Door reads `switch.get_bool("pressed")`.
+
+When a partner is missing, a template does not fail: it falls back (a kill
+zone without a spawn point restarts the level, a goal without game rules
+shows "You win!" itself, a door whose key does not exist opens on touch) and
+says once in the console what to add.
+
 ## `scene`, `game`, `debug`
 
 * `scene.load(path: str)` — switch scenes at the end of the frame. The
@@ -1755,6 +2885,16 @@ fn apply_settings(mode: str, fps: int, music: float) {
   (`scene.load(scene.current())`, a restart) loads it as it was when Play
   was pressed, unsaved edits included, not the file on disk.
 * `game.quit()` — request exit (the player closes; the editor stops play).
+* `game.play_from_here() -> bool` — true while the editor runs the game with
+  **Play From Here** (right-click in the Scene view, or Ctrl+Shift+F5): the player was
+  put on a chosen spot before `on_start`. Scripts that place the player at
+  the start or show a title screen or intro skip that when it is true (the
+  Spawn point and Title screen templates do). The engine also puts the
+  player back on the spot when an `on_start` moved it anyway. A restart
+  (`scene.load(scene.current())`, R in the templates) starts on the spot
+  again and keeps it true, unless **Preferences → Restart at Play From Here
+  spot** is off (then a restart starts normally). False in exported games
+  and after the game loads another scene.
 * `debug.line(a: vec3, b: vec3, color: vec3)` — draw a line this frame.
 * `debug.warn(message: str)` — log a warning. (`print(...)` logs info.)
 

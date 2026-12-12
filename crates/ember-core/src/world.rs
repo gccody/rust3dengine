@@ -16,18 +16,23 @@ use crate::changes::{ChangeCursor, ChangeLog, Changes, ContentChanges, ContentCu
 use crate::compact::{CaptureError, Node};
 use crate::components::*;
 use crate::decal::Decal;
+use crate::editor_flags::EditorFlags;
 use crate::global_pass::GlobalPass;
 use crate::hierarchy::SiblingOrder;
+use crate::ik::{FootIk, LookAtIk, TwoBoneIk};
 use crate::lighting::{AreaLight, IrradianceVolume};
 use crate::lod::Lod;
-use crate::lookdev::SpotLight;
+use crate::lookdev::{LightCookie, LightProfile, SpotLight};
 use crate::navigation::{NavAgent, NavArea, NavLink, NavMeshSurface, NavObstacle};
+use crate::network::NetworkSync;
 use crate::par_write::WriteTargets;
 use crate::particles::ParticleEmitter;
 use crate::persistent::Persistent;
 use crate::physics::{CharacterController, InterpolatedPose, Joint, MeshCollider};
 use crate::prefab::PrefabInstance;
 use crate::render_features::{PostProcessVolume, ReflectionProbe};
+use crate::sequence::SequencePlayer;
+use crate::spline::{NavPatrol, PathFollower, Spline};
 use crate::ui::{
     UiButton, UiCanvas, UiContentFit, UiDropdown, UiGroup, UiImage, UiLayout, UiLayoutElement,
     UiNavigation, UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
@@ -410,8 +415,19 @@ define_components! {
     Decal => decal: Decal,
     IrradianceVolume => irradiance_volume: IrradianceVolume,
     AreaLight => area_light: AreaLight,
+    LightProfile => light_profile: LightProfile,
+    LightCookie => light_cookie: LightCookie,
+    TwoBoneIk => two_bone_ik: TwoBoneIk,
+    LookAtIk => look_at_ik: LookAtIk,
+    FootIk => foot_ik: FootIk,
+    SequencePlayer => sequence_player: SequencePlayer,
     Vehicle => vehicle: Vehicle,
     VehicleWheel => vehicle_wheel: VehicleWheel,
+    NetworkSync => network_sync: NetworkSync,
+    Spline => spline: Spline,
+    PathFollower => path_follower: PathFollower,
+    NavPatrol => nav_patrol: NavPatrol,
+    EditorFlags => editor_flags: EditorFlags,
 }
 
 /// What [`World::instantiate_records`] does with entity references (parent
@@ -431,10 +447,12 @@ pub enum OutsideRefs {
 
 impl EntityRecord {
     /// Rewrites every entity reference the record holds: the parent link,
-    /// a joint target, entity-typed script fields, skin joints, animator
+    /// a joint target, entity-typed script fields and signal connection
+    /// targets (of every script), skin joints, animator
     /// nodes, UI widget references (slider fill/handle, toggle graphic,
     /// text-field text, scroll-view content, navigation targets), particle
-    /// sub-emitter targets, the entity
+    /// sub-emitter targets, IK targets, poles and pelvises, path follower
+    /// paths and patrol routes, the entity
     /// map of a prefab instance and the references held by its override
     /// values. `f` maps an id to its replacement, or to `None` to
     /// drop the reference (the parent is removed, a joint target or script
@@ -454,13 +472,7 @@ impl EntityRecord {
             joint.target = f(joint.target).unwrap_or(EntityId::INVALID);
         }
         if let Some(script) = &mut self.script {
-            for v in script.fields.values_mut() {
-                if let FieldValue::Entity(e) = v
-                    && e.is_valid()
-                {
-                    *e = f(*e).unwrap_or(EntityId::INVALID);
-                }
-            }
+            script.remap_entities(f);
         }
         // Joint and node lists are positional (index = glTF joint/node), so
         // a dropped reference becomes invalid instead of being removed.
@@ -502,6 +514,22 @@ impl EntityRecord {
                 remap_one(&mut sub.emitter);
             }
         }
+        if let Some(ik) = &mut self.two_bone_ik {
+            remap_one(&mut ik.target);
+            remap_one(&mut ik.pole);
+        }
+        if let Some(ik) = &mut self.look_at_ik {
+            remap_one(&mut ik.target);
+        }
+        if let Some(ik) = &mut self.foot_ik {
+            remap_one(&mut ik.pelvis);
+        }
+        if let Some(f) = &mut self.path_follower {
+            remap_one(&mut f.path);
+        }
+        if let Some(p) = &mut self.nav_patrol {
+            remap_one(&mut p.route);
+        }
         if let Some(n) = &mut self.ui_navigation {
             for t in n.targets_mut() {
                 remap_one(t);
@@ -509,6 +537,13 @@ impl EntityRecord {
         }
         if let Some(instance) = &mut self.prefab_instance {
             instance.entities.retain(|_, id| match f(*id) {
+                Some(n) => {
+                    *id = n;
+                    true
+                }
+                None => false,
+            });
+            instance.removed_entities.retain(|_, id| match f(*id) {
                 Some(n) => {
                     *id = n;
                     true
@@ -2060,6 +2095,9 @@ impl World {
                     }
                     None => false,
                 });
+                // Deleted members have no record to copy: a restored one
+                // gets a fresh id in the copy.
+                instance.removed_entities.clear();
                 r.prefab_instance = Some(instance);
             }
             let e = self.ecs.spawn((Uid(id),));

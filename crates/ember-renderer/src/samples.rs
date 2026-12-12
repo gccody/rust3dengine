@@ -451,6 +451,245 @@ pub fn rigged_arm_glb() -> Result<Vec<u8>, RenderError> {
     b.to_glb()
 }
 
+/// The two sample humanoid rigs of [`biped_glb`]: the same posture (T-pose) built the
+/// ways two tools build it, for retargeting tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BipedStyle {
+    /// Mixamo-style names (`mixamorig:LeftUpLeg`), bone frames aligned with the world,
+    /// legs 0.9 long; clips `Walk` (1 s: the hips travel 1.2 units along +Z while the legs
+    /// swing) and `Wave` (2 s: the left arm rises 60° and comes back).
+    Mannequin,
+    /// Unreal-style names (`thigh_l`), every bone frame turned (as exporters that point a
+    /// bone's X axis along it do), a root turned −90° about X (a Z-up export) and legs 1.5
+    /// times as long (1.35); one clip of its own, `Wave` (the head nods).
+    Hero,
+}
+
+impl BipedStyle {
+    /// Leg length (hips height at rest).
+    #[must_use]
+    pub fn leg_length(self) -> f32 {
+        match self {
+            Self::Mannequin => 0.9,
+            Self::Hero => 1.35,
+        }
+    }
+}
+
+/// Bones of the sample bipeds: (Mannequin name, Hero name, parent row).
+const BIPED_BONES: [(&str, &str, Option<usize>); 14] = [
+    ("Armature", "root", None),
+    ("mixamorig:Hips", "pelvis", Some(0)),
+    ("mixamorig:Spine", "spine_01", Some(1)),
+    ("mixamorig:Head", "head", Some(2)),
+    ("mixamorig:LeftUpLeg", "thigh_l", Some(1)),
+    ("mixamorig:LeftLeg", "calf_l", Some(4)),
+    ("mixamorig:LeftFoot", "foot_l", Some(5)),
+    ("mixamorig:RightUpLeg", "thigh_r", Some(1)),
+    ("mixamorig:RightLeg", "calf_r", Some(7)),
+    ("mixamorig:RightFoot", "foot_r", Some(8)),
+    ("mixamorig:LeftArm", "upperarm_l", Some(2)),
+    ("mixamorig:LeftForeArm", "lowerarm_l", Some(10)),
+    ("mixamorig:RightArm", "upperarm_r", Some(2)),
+    ("mixamorig:RightForeArm", "lowerarm_r", Some(12)),
+];
+
+/// Row indices of [`BIPED_BONES`] used by the clips.
+const BIPED_HIPS: usize = 1;
+const BIPED_HEAD: usize = 3;
+const BIPED_THIGHS: [usize; 2] = [4, 7];
+const BIPED_CALVES: [usize; 2] = [5, 8];
+const BIPED_LEFT_ARM: usize = 10;
+
+/// Builds a sample humanoid rig (see [`BipedStyle`]): 14 bones skinning a small box at the
+/// hips, a mesh node and the bones' root. Node `i` of the document is row `i` of the bone
+/// table (root, hips, spine, head, left thigh/calf/foot, right thigh/calf/foot, left
+/// upper/lower arm, right upper/lower arm); the mesh node is node 14.
+pub fn biped_glb(style: BipedStyle) -> Result<Vec<u8>, RenderError> {
+    let leg = style.leg_length();
+    let (torso, arm) = match style {
+        BipedStyle::Mannequin => (0.5, 0.3),
+        BipedStyle::Hero => (0.6, 0.4),
+    };
+    let offsets: [Vec3; 14] = [
+        Vec3::ZERO,
+        Vec3::new(0.0, leg, 0.0),
+        Vec3::new(0.0, torso * 0.6, 0.0),
+        Vec3::new(0.0, torso * 0.4, 0.0),
+        Vec3::new(0.1, 0.0, 0.0),
+        Vec3::new(0.0, -leg * 0.5, 0.0),
+        Vec3::new(0.0, -leg * 0.5, 0.0),
+        Vec3::new(-0.1, 0.0, 0.0),
+        Vec3::new(0.0, -leg * 0.5, 0.0),
+        Vec3::new(0.0, -leg * 0.5, 0.0),
+        Vec3::new(0.15, torso * 0.3, 0.0),
+        Vec3::new(arm, 0.0, 0.0),
+        Vec3::new(-0.15, torso * 0.3, 0.0),
+        Vec3::new(-arm, 0.0, 0.0),
+    ];
+    // World rest rotation of each node.
+    let (root_turn, twist) = match style {
+        BipedStyle::Mannequin => (Quat::IDENTITY, Quat::IDENTITY),
+        BipedStyle::Hero => (
+            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2) * Quat::from_rotation_y(0.4),
+        ),
+    };
+    let world_rot = |i: usize| if i == 0 { root_turn } else { twist };
+    let local = |i: usize| -> (Quat, Vec3) {
+        match BIPED_BONES[i].2 {
+            None => (world_rot(i), Vec3::ZERO),
+            Some(p) => (
+                world_rot(p).inverse() * world_rot(i),
+                world_rot(p).inverse() * offsets[i],
+            ),
+        }
+    };
+    let mut world_pos = [Vec3::ZERO; 14];
+    for i in 0..14 {
+        world_pos[i] = BIPED_BONES[i].2.map_or(Vec3::ZERO, |p| world_pos[p]) + offsets[i];
+    }
+
+    let mut b = GlbBuilder::new();
+    // The builder numbers nodes in insertion order: rows go in order, listing their
+    // children by the indices they will get (the mesh node comes last, under the root).
+    for (i, bone) in BIPED_BONES.iter().enumerate() {
+        let (rotation, translation) = local(i);
+        let children: Vec<usize> = (0..14).filter(|&c| BIPED_BONES[c].2 == Some(i)).collect();
+        let name = match style {
+            BipedStyle::Mannequin => bone.0,
+            BipedStyle::Hero => bone.1,
+        };
+        let index = b.add_node(GlbNode {
+            name: name.into(),
+            translation: translation.to_array(),
+            rotation: rotation.to_array(),
+            children: if i == 0 {
+                children.into_iter().chain([14]).collect()
+            } else {
+                children
+            },
+            ..GlbNode::default()
+        });
+        debug_assert_eq!(index, i);
+    }
+    let mut mesh = MeshData::cube(0.3);
+    for v in &mut mesh.vertices {
+        v.position[1] += leg;
+    }
+    mesh.skin = Some(vec![SkinVertex::single(1); mesh.vertices.len()]);
+    let material = b.add_material(GlbMaterial {
+        name: "BipedPaint".into(),
+        ..GlbMaterial::default()
+    });
+    let mesh = b.add_mesh(
+        "BipedBody",
+        &[(&mesh, Some(material), PrimitiveAttributes::default())],
+    );
+    let joints: Vec<usize> = (0..14).collect();
+    let binds: Vec<Mat4> = (0..14)
+        .map(|i| Mat4::from_rotation_translation(world_rot(i), world_pos[i]).inverse())
+        .collect();
+    let skin = b.add_skin(&joints, &binds);
+    let mesh_node = b.add_node(GlbNode {
+        name: "BipedBody".into(),
+        mesh: Some(mesh),
+        skin: Some(skin),
+        ..GlbNode::default()
+    });
+    debug_assert_eq!(mesh_node, 14);
+    b.set_scene_roots(vec![0]);
+
+    let linear = GltfInterpolation::Linear;
+    let quats = |qs: &[Quat]| -> Vec<f32> { qs.iter().flat_map(|q| q.to_array()).collect() };
+    // A world-space rotation `r` at rest-pose parents, as local keys of row `i`.
+    let local_key = |i: usize, r: Quat| {
+        let parent = BIPED_BONES[i].2.map_or(Quat::IDENTITY, world_rot);
+        parent.inverse() * r * world_rot(i)
+    };
+    match style {
+        BipedStyle::Mannequin => {
+            let times = vec![0.0, 0.25, 0.5, 0.75, 1.0];
+            let swing = [-25.0f32, 0.0, 25.0, 0.0, -25.0];
+            let mut channels = Vec::new();
+            for (side, (&thigh, &calf)) in BIPED_THIGHS.iter().zip(&BIPED_CALVES).enumerate() {
+                let sign = if side == 0 { 1.0 } else { -1.0 };
+                let thigh_keys: Vec<Quat> = swing
+                    .iter()
+                    .map(|a| local_key(thigh, Quat::from_rotation_x((sign * a).to_radians())))
+                    .collect();
+                let bend = if side == 0 {
+                    [0.0f32, 40.0, 0.0, 0.0, 0.0]
+                } else {
+                    [0.0, 0.0, 0.0, 40.0, 0.0]
+                };
+                let calf_keys: Vec<Quat> = bend
+                    .iter()
+                    .map(|a| Quat::from_rotation_x(a.to_radians()))
+                    .collect();
+                channels.push(GlbChannel {
+                    node: thigh,
+                    path: GltfAnimationPath::Rotation,
+                    interpolation: linear,
+                    times: times.clone(),
+                    values: quats(&thigh_keys),
+                });
+                channels.push(GlbChannel {
+                    node: calf,
+                    path: GltfAnimationPath::Rotation,
+                    interpolation: linear,
+                    times: times.clone(),
+                    values: quats(&calf_keys),
+                });
+            }
+            let hips: Vec<f32> = [0.0f32, 0.3, 0.6, 0.9, 1.2]
+                .iter()
+                .enumerate()
+                .flat_map(|(k, z)| [0.0, leg - 0.03 * (k % 2) as f32, *z])
+                .collect();
+            channels.push(GlbChannel {
+                node: BIPED_HIPS,
+                path: GltfAnimationPath::Translation,
+                interpolation: linear,
+                times,
+                values: hips,
+            });
+            b.add_animation("Walk", &channels);
+            let raise: Vec<Quat> = [0.0f32, 60.0, 0.0]
+                .iter()
+                .map(|a| local_key(BIPED_LEFT_ARM, Quat::from_rotation_z(a.to_radians())))
+                .collect();
+            b.add_animation(
+                "Wave",
+                &[GlbChannel {
+                    node: BIPED_LEFT_ARM,
+                    path: GltfAnimationPath::Rotation,
+                    interpolation: linear,
+                    times: vec![0.0, 1.0, 2.0],
+                    values: quats(&raise),
+                }],
+            );
+        }
+        BipedStyle::Hero => {
+            let nod: Vec<Quat> = [0.0f32, 20.0, 0.0]
+                .iter()
+                .map(|a| local_key(BIPED_HEAD, Quat::from_rotation_x(a.to_radians())))
+                .collect();
+            b.add_animation(
+                "Wave",
+                &[GlbChannel {
+                    node: BIPED_HEAD,
+                    path: GltfAnimationPath::Rotation,
+                    interpolation: linear,
+                    times: vec![0.0, 0.5, 1.0],
+                    values: quats(&nod),
+                }],
+            );
+        }
+    }
+    b.to_glb()
+}
+
 /// The sample blend-shape cube: a unit cube with two morph targets, `inflate` (every face
 /// pushed 0.25 outwards along its normal) and `stretch` (the top face raised by 0.5).
 #[must_use]

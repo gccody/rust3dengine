@@ -42,10 +42,15 @@ impl SceneRenderer {
         crate::particle_meshes::extract(world, &mut meshes, transform_of);
         self.instance_batches.clear();
         for emitter in &meshes.emitters {
+            if !self.shown(emitter.id) {
+                continue;
+            }
             let Some(e) = world.get::<ParticleEmitter>(emitter.id) else {
                 continue;
             };
-            let Some(mesh) = &e.mesh else { continue };
+            let Some(mesh) = e.active_mesh() else {
+                continue;
+            };
             let range = ParticleRange {
                 first: emitter.first as u32,
                 count: emitter.count as u32,
@@ -63,6 +68,7 @@ impl SceneRenderer {
         self.mesh_particles = meshes;
 
         let mut trails = std::mem::take(&mut self.trails);
+        trails.only = self.live_isolation();
         crate::particle_trails::extract(world, &mut trails, transform_of, &mut |path| {
             self.particle_texture(ctx, assets, path)
         });
@@ -103,6 +109,15 @@ impl SceneRenderer {
                     None => self.material(ctx, assets, &Material::default()),
                 };
                 self.instance_batches.push(batch(handle, &material));
+            }
+            MeshSource::Editable(m) => {
+                let material = match asset {
+                    Some(m) => m,
+                    None => self.material(ctx, assets, &Material::default()),
+                };
+                for (_, handle) in self.editable(ctx, m) {
+                    self.instance_batches.push(batch(handle, &material));
+                }
             }
             MeshSource::Gltf { path, node } => {
                 let Some(model) = self.model(ctx, assets, path) else {

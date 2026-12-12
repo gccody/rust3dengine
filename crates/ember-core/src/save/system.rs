@@ -197,6 +197,9 @@ pub struct SaveSystem {
     damaged: BTreeSet<(StoreKind, String)>,
     warnings: Vec<String>,
     warned: BTreeSet<(StoreKind, String)>,
+    /// Outcomes of commits finished on a backend replaced by
+    /// [`SaveSystem::set_backend`], not taken yet.
+    carried: Vec<(String, Result<(), SaveError>)>,
 }
 
 impl std::fmt::Debug for SaveSystem {
@@ -232,9 +235,30 @@ impl SaveSystem {
             damaged: BTreeSet::new(),
             warnings: Vec::new(),
             warned: BTreeSet::new(),
+            carried: Vec::new(),
         };
         let warning = s.reload_prefs().err();
         (s, warning)
+    }
+
+    /// Moves to another backend while the game runs (the editor's "save
+    /// games while playing" changed mid-play). The game keeps its working
+    /// save document and its preferences as they are (unsaved preference
+    /// changes are written to the new backend by the next save); commits
+    /// queued on the old backend finish there first and their outcomes are
+    /// still reported by [`SaveSystem::take_commit_results`]. Slots and
+    /// summaries are read from the new backend from now on.
+    pub fn set_backend(&mut self, backend: Arc<dyn SaveBackend>) {
+        self.flush_commits();
+        let finished = self.take_commit_results();
+        self.carried.extend(finished);
+        // Finished: dropping it joins an idle thread.
+        self.writer = None;
+        self.backend = backend;
+        self.info_cache.clear();
+        self.committed_info.clear();
+        self.damaged.clear();
+        self.warned.clear();
     }
 
     /// The backend in use.
@@ -311,10 +335,11 @@ impl SaveSystem {
     /// Background commits whose outcome has not been taken yet with
     /// [`SaveSystem::take_commit_results`] (queued, running or finished).
     pub fn pending_commits(&self) -> usize {
-        self.writer.as_ref().map_or(0, |w| {
-            let s = lock(&w.shared);
-            s.in_flight.values().sum::<usize>() + s.finished.len()
-        })
+        self.carried.len()
+            + self.writer.as_ref().map_or(0, |w| {
+                let s = lock(&w.shared);
+                s.in_flight.values().sum::<usize>() + s.finished.len()
+            })
     }
 
     /// Is a background commit of `slot` queued or running?
@@ -327,10 +352,11 @@ impl SaveSystem {
     /// Outcomes of finished background commits since the last call, in
     /// completion order, as `(slot, result)`.
     pub fn take_commit_results(&mut self) -> Vec<(String, Result<(), SaveError>)> {
-        self.writer
-            .as_ref()
-            .map(|w| std::mem::take(&mut lock(&w.shared).finished))
-            .unwrap_or_default()
+        let mut out = std::mem::take(&mut self.carried);
+        if let Some(w) = &self.writer {
+            out.append(&mut lock(&w.shared).finished);
+        }
+        out
     }
 
     /// Warnings about recovered problems (a damaged slot loaded from its
@@ -587,6 +613,35 @@ mod tests {
 
     fn system(dir: &std::path::Path) -> SaveSystem {
         SaveSystem::new(Arc::new(FsSaveBackend::new(dir))).0
+    }
+
+    #[test]
+    fn switching_backends_mid_game_keeps_the_game_state() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let mut s = system(a.path());
+        s.data.set("coins", SaveValue::Int(7)).unwrap();
+        s.set_pref("volume", SaveValue::Float(0.5)).unwrap();
+        s.commit_async("one").unwrap();
+        s.set_backend(Arc::new(FsSaveBackend::new(b.path())));
+        // The queued commit finished on the old backend and is reported.
+        assert!(a.path().join("saves/one.sav").is_file());
+        assert_eq!(s.pending_commits(), 1);
+        let results = s.take_commit_results();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].1.is_ok());
+        assert_eq!(s.pending_commits(), 0);
+        // The working document and the preferences are the game's.
+        assert_eq!(s.data.get("coins"), Some(&SaveValue::Int(7)));
+        assert_eq!(s.prefs.get("volume"), Some(&SaveValue::Float(0.5)));
+        assert!(s.prefs_dirty(), "unsaved preferences stay unsaved");
+        // Slots come from the new backend now.
+        assert!(!s.exists("one").unwrap());
+        s.commit("two").unwrap();
+        assert!(b.path().join("saves/two.sav").is_file());
+        assert!(!a.path().join("saves/two.sav").exists());
+        s.flush_prefs().unwrap();
+        assert!(b.path().join("prefs/prefs.sav").is_file());
     }
 
     #[test]

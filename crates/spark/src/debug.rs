@@ -85,6 +85,13 @@ pub enum Resume {
     StepOver,
     /// Stop at the next source line after the current function returns.
     StepOut,
+    /// Go on as if this breakpoint were not there: a step (or pause
+    /// request) that was pending when it hit stays pending, and if that
+    /// step would have stopped on this very line the call stays paused,
+    /// now as [`PauseReason::Step`]. Hosts use it for breakpoints that
+    /// decide not to stop (a false condition, a hit count not reached, a
+    /// logpoint). For any other pause it is [`Resume::Continue`].
+    Skip,
 }
 
 /// A pending step: where the interpreter stops next.
@@ -100,6 +107,15 @@ pub(crate) enum Step {
     Out(usize),
 }
 
+/// The error a host's script-handle function returns when the function
+/// it ran for a [`ScriptOp::Call`](crate::ScriptOp::Call) paused in the
+/// debugger (only allowed when [`ScriptCall::debugger`](crate::ScriptCall::debugger)
+/// is set). The calling call then pauses too, waiting at the handle call:
+/// [`Instance::resume_with_result`](crate::Instance::resume_with_result)
+/// continues it with the called function's result once the host has
+/// finished that call.
+pub const PAUSED_IN_CALL: &str = "\u{1}spark: the called function paused in the debugger";
+
 /// Why a debuggable call paused.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PauseReason {
@@ -112,6 +128,11 @@ pub enum PauseReason {
     /// The call raised a runtime error (with [`Debugger::set_pause_on_error`]
     /// enabled). Resuming fails the call with this error.
     Error(RuntimeError),
+    /// The call did something that has no effect and is almost certainly a
+    /// mistake ([`crate::vm::UNSET_TARGET_WARNING`]: a `send` to an entity
+    /// that is not set), with [`Debugger::set_pause_on_error`] enabled. It
+    /// pauses right after that statement; resuming goes on normally.
+    Warning(RuntimeError),
 }
 
 impl fmt::Display for PauseReason {
@@ -121,6 +142,7 @@ impl fmt::Display for PauseReason {
             PauseReason::Step => f.write_str("step"),
             PauseReason::Requested => f.write_str("pause"),
             PauseReason::Error(e) => write!(f, "error: {}", e.message),
+            PauseReason::Warning(e) => write!(f, "warning: {}", e.message),
         }
     }
 }
@@ -250,6 +272,12 @@ impl Debugger {
         self.step.is_some()
     }
 
+    /// Is a step (not a pause request) pending?
+    #[must_use]
+    pub fn is_line_step(&self) -> bool {
+        matches!(self.step, Some(Step::Any | Step::Over(_) | Step::Out(_)))
+    }
+
     /// Is anything set that can stop a debuggable call at a line
     /// (breakpoints or a pending step)? Pause-on-error needs no line checks:
     /// the normal interpreter pauses at a fault by itself.
@@ -274,12 +302,35 @@ impl Debugger {
         self.breakpoints.get(path)
     }
 
+    /// The debugger for a function a paused-capable call runs through a
+    /// script handle on another VM (see [`ScriptCall::debugger`](crate::ScriptCall::debugger)):
+    /// the same breakpoints and pause-on-error switch, and the pending step
+    /// as it applies inside the called function. Step Into and a pause
+    /// request stop at its first line; a step over or out of the calling
+    /// line does not stop inside it (its breakpoints still do).
+    #[must_use]
+    pub fn for_nested_call(&self) -> Debugger {
+        Debugger {
+            breakpoints: self.breakpoints.clone(),
+            pause_on_error: self.pause_on_error,
+            step: match self.step {
+                Some(Step::Any) => Some(Step::Any),
+                Some(Step::Requested) => Some(Step::Requested),
+                Some(Step::Over(_) | Step::Out(_)) | None => None,
+            },
+        }
+    }
+
     /// A debuggable call finished while a step was pending: the step can no
-    /// longer refer to its frames, so it stops at the next line of whatever
-    /// script code runs next.
+    /// longer refer to its frames. A step over stops at the next line of
+    /// whatever script code runs next (the next line executed); a step out
+    /// of the top-level call has no script caller to return to, so it ends
+    /// like Continue instead of stopping in some unrelated script.
     pub(crate) fn call_finished(&mut self) {
-        if matches!(self.step, Some(Step::Over(_) | Step::Out(_))) {
-            self.step = Some(Step::Any);
+        match self.step {
+            Some(Step::Over(_)) => self.step = Some(Step::Any),
+            Some(Step::Out(_)) => self.step = None,
+            _ => {}
         }
     }
 }
@@ -293,20 +344,39 @@ pub(crate) fn line_pause(
     breakpoint: bool,
     depth: usize,
 ) -> Option<PauseReason> {
-    let step_done = match step {
+    if breakpoint {
+        Some(PauseReason::Breakpoint)
+    } else {
+        step_pause(step, depth)
+    }
+}
+
+/// The pause the pending `step` makes on a new line at call depth `depth`,
+/// if it stops there.
+pub(crate) fn step_pause(step: Option<Step>, depth: usize) -> Option<PauseReason> {
+    let done = match step {
         Some(Step::Any | Step::Requested) => true,
         Some(Step::Over(d)) => depth <= d,
         Some(Step::Out(d)) => depth < d,
         None => false,
     };
-    if breakpoint {
-        Some(PauseReason::Breakpoint)
-    } else if !step_done {
-        None
-    } else if step == Some(Step::Requested) {
-        Some(PauseReason::Requested)
-    } else {
-        Some(PauseReason::Step)
+    match step {
+        _ if !done => None,
+        Some(Step::Requested) => Some(PauseReason::Requested),
+        _ => Some(PauseReason::Step),
+    }
+}
+
+/// The pause a pending `step` makes when a function returns to its caller,
+/// leaving `depth` caller frames: a step into, over or out of the
+/// function that just returned stops right there, at the call site on the
+/// calling line (Rider's and Visual Studio's Step Out), instead of running
+/// the rest of the line and stopping on the next one.
+pub(crate) fn return_pause(step: Option<Step>, depth: usize) -> Option<PauseReason> {
+    match step {
+        Some(Step::Any) => Some(PauseReason::Step),
+        Some(Step::Over(d) | Step::Out(d)) if depth < d => Some(PauseReason::Step),
+        _ => None,
     }
 }
 
@@ -639,6 +709,21 @@ mod tests {
             Some(PauseReason::Requested)
         );
         assert_eq!(line_pause(None, true, 0), Some(PauseReason::Breakpoint));
+        // Returning: steps that leave the function stop at the call site.
+        assert_eq!(return_pause(Some(Step::Out(2)), 1), Some(PauseReason::Step));
+        assert_eq!(
+            return_pause(Some(Step::Over(2)), 1),
+            Some(PauseReason::Step)
+        );
+        assert_eq!(
+            return_pause(Some(Step::Over(2)), 2),
+            None,
+            "a call made by the stepped line"
+        );
+        assert_eq!(return_pause(Some(Step::Out(2)), 2), None);
+        assert_eq!(return_pause(Some(Step::Any), 0), Some(PauseReason::Step));
+        assert_eq!(return_pause(Some(Step::Requested), 0), None);
+        assert_eq!(return_pause(None, 0), None);
         assert_eq!(line_pause(None, false, 0), None);
         let mut d = Debugger::new();
         d.step = Some(Step::Over(0));

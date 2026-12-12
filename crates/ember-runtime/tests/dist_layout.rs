@@ -5,7 +5,8 @@
 //! `export_targets::find_player_near`. If either side moves a file, people
 //! who downloaded the editor could no longer export, so this test asks the
 //! script for its layout (`--layout`, no build) and checks the export code
-//! finds every player in it. It also pins the `dist` profile: shipped
+//! finds every player in it (and the Steam players in their `steam/`
+//! folders). It also pins the `dist` profile: shipped
 //! players were 240 MB when they carried debug info, and keep their symbol
 //! table so crash reports name functions.
 
@@ -116,6 +117,20 @@ fn the_export_code_finds_every_player_of_a_dist_folder() {
             "{name}"
         );
         check_player(target, &path).unwrap();
+        // The Steam player sits where the export looks for it.
+        let steam = PathBuf::from(plan["steam_players"][name].as_str().unwrap());
+        assert_eq!(
+            ember_runtime::export_steam::steam_variant(&path),
+            None,
+            "not there yet"
+        );
+        std::fs::create_dir_all(steam.parent().unwrap()).unwrap();
+        std::fs::write(&steam, sample_header(target.binary_format())).unwrap();
+        assert_eq!(
+            ember_runtime::export_steam::steam_variant(&path),
+            Some(steam),
+            "{name}"
+        );
     }
 }
 
@@ -142,6 +157,13 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as tmp:
     info = bd.assemble(ws, td, out, "linux", ["linux"], {}, "0.1.0")
     assert (out / "dist-info.json").is_file()
     assert info["players"]["linux"]["build"]["source"] == "ab"
+    # The VS Code extension ships next to the docs.
+    vsix = [p.name for p in (out / "editors").iterdir()]
+    assert len(vsix) == 1 and vsix[0].startswith("ember-spark-") and vsix[0].endswith(".vsix"), vsix
+    assert info["editors"] == ["editors/" + vsix[0]], info["editors"]
+    import zipfile
+    with zipfile.ZipFile(out / "editors" / vsix[0]) as z:
+        assert "extension/package.json" in z.namelist()
     # A debug player now: the check fails, the previous folder survives.
     (td / "dist" / "ember-player").write_bytes(good.replace(b"assertions=false", b"assertions=true"))
     try:
@@ -203,6 +225,54 @@ with tempfile.TemporaryDirectory(dir=sys.argv[2]) as tmp:
         raise SystemExit("expected failure")
     except bd.DistError as e:
         assert "not a windows one" in str(e), e
+    # Steam players (set aside before the plain build) and players built
+    # elsewhere (--extra-players, --mac-host) land in their places.
+    steam_good = good.replace(b"source=ab}", b"source=ab;steam=true}")
+    stash = td / bd.STEAM_STASH / "linux"
+    stash.mkdir(parents=True)
+    (stash / "ember-player").write_bytes(steam_good)
+    (stash / "libsteam_api.so").write_bytes(b"valve")
+    mac = tmp / "extra" / "macos"
+    (mac / "steam").mkdir(parents=True)
+    macho = b"\xcf\xfa\xed\xfe" + good[4:]
+    (mac / "ember-player").write_bytes(macho)
+    (mac / "steam" / "ember-player").write_bytes(b"\xcf\xfa\xed\xfe" + steam_good[4:])
+    (mac / "steam" / "libsteam_api.dylib").write_bytes(b"valve")
+    assert bd.extra_players(tmp / "extra") == {"macos": mac}
+    (td / "dist" / "ember-player").write_bytes(good)
+    for n in ("ember-editor", "ember-ctl"):
+        (td / "dist" / n).write_bytes(b"\x7fELF editor")
+    sout = tmp / "dist" / "ember-steam-linux"
+    info = bd.assemble(ws, td, sout, "linux", ["linux", "macos"], {}, "0.1.0", "linux", ["linux"],
+                       {"macos": mac})
+    assert (sout / "players/linux/steam/ember-player").read_bytes() == steam_good
+    assert (sout / "players/linux/steam/libsteam_api.so").read_bytes() == b"valve"
+    assert (sout / "players/macos/ember-player").read_bytes() == macho
+    assert (sout / "players/macos/steam/libsteam_api.dylib").is_file()
+    assert info["players"]["linux"]["steam"]["build"]["steam"] == "true", info
+    assert "Steam player" in (sout / "README.txt").read_text()
+    # A plain player in the Steam player's place is refused.
+    (stash / "ember-player").write_bytes(good)
+    try:
+        bd.assemble(ws, td, sout, "linux", ["linux"], {}, "0.1.0", "linux", ["linux"])
+        raise SystemExit("expected failure")
+    except bd.DistError as e:
+        assert "without Steam" in str(e), e
+    # The Mac build: plain player set aside before the Steam build, lipo
+    # for two triples, Valve's library fetched.
+    cmds = bd.mac_commands("ember-build", "/Users/me", list(bd.APPLE_TRIPLES), True, "3", [])
+    text = "\n".join(cmds)
+    assert text.index("lipo -create -output /Users/me/ember-build/out/ember-player") < text.index("--features steam"), text
+    assert "-j 3" in text and "--remap-path-prefix=/Users/me/ember-build/src=<ember>" in text, text
+    assert "libsteam_api.dylib" in cmds[-1], cmds[-1]
+    one = bd.mac_commands("b", "/Users/me", ["aarch64-apple-darwin"], False, None, [])
+    assert not any("lipo" in c or "steam" in c for c in one), one
+    for bad in ("/etc", "../x", "a b"):
+        try:
+            bd.build_on_mac(ws, "nohost", bad, None, False, tmp, [], True)
+            raise SystemExit(f"expected refusal of {bad}")
+        except bd.DistError as e:
+            print("refused:", e)
     # Which packages a machine builds.
     assert bd.package_os("linux", None) == "linux"
     assert bd.package_os("linux", "Windows") == "windows"

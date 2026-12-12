@@ -1,0 +1,16 @@
+// Starter Content: lawn grass. CC0.
+// Procedural tiling PBR textures (base colour, normal, occlusion-roughness-metallic)
+// projected in world space by the triplanar shader, so scaled blocks never stretch
+// them (1.0 m per repeat). Metallic and roughness come from the ORM
+// texture; the factors below multiply it.
+(
+  base_color: (1.0, 1.0, 1.0, 1.0),
+  metallic: 1.0,
+  roughness: 1.0,
+  base_color_texture: "assets/starter/textures/grass_albedo.png",
+  metallic_roughness_texture: "assets/starter/textures/grass_orm.png",
+  normal_texture: "assets/starter/textures/grass_normal.png",
+  occlusion_texture: "assets/starter/textures/grass_orm.png",
+  shader: "builtin:triplanar",
+  shader_params: { "scale": (1.0, 1.0, 1.0, 1.0), "sharpness": (6.0, 6.0, 6.0, 6.0) },
+)

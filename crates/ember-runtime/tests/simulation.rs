@@ -207,6 +207,60 @@ fn field_overrides_apply_before_start() {
 }
 
 #[test]
+fn enum_and_asset_fields_apply_from_the_scene() {
+    let src = "enum Mode { Idle, Patrol, Chase }\n\
+               export var mode = Mode.Idle\n\
+               export var stale = Mode.Patrol\n\
+               export var enemy: prefab = \"prefabs/a.prefab.ron\"\n\
+               export var chasing = false\n\
+               export var spawned = \"\"\n\
+               fn on_start() {\n\
+                   chasing = mode == Mode.Chase\n\
+                   spawned = enemy\n\
+               }";
+    let mut id = EntityId::INVALID;
+    let scene = scene_with(|w| {
+        id = w.spawn();
+        let mut s = Script::new("a.spk");
+        s.fields
+            .insert("mode".into(), FieldValue::Str("Chase".into()));
+        s.fields
+            .insert("stale".into(), FieldValue::Str("Sleep".into()));
+        s.fields.insert(
+            "enemy".into(),
+            FieldValue::Str("prefabs/b.prefab.ron".into()),
+        );
+        w.insert(id, s).unwrap();
+    });
+    let mut s = sim(&scene, &[("a.spk", src)]);
+    s.start();
+    assert_eq!(export(&s, id, "chasing"), Value::Bool(true));
+    assert_eq!(
+        export(&s, id, "spawned"),
+        Value::str("prefabs/b.prefab.ron")
+    );
+    // A variant the enum no longer has keeps the default and warns.
+    assert_eq!(
+        export(&s, id, "stale").export_variant_name(),
+        Some("Patrol")
+    );
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    assert!(
+        s.state
+            .log
+            .entries()
+            .any(|e| e.level == LogLevel::Warn && e.message.contains("stale")),
+        "{:?}",
+        messages(&s)
+    );
+    // Live values convert back to the stored form.
+    assert_eq!(
+        ember_runtime::bindings::value_to_field(&export(&s, id, "mode")),
+        Some(FieldValue::Str("Chase".into()))
+    );
+}
+
+#[test]
 fn destroy_runs_on_destroy_and_removes_children() {
     let src = r#"
         var t = 0
@@ -343,6 +397,46 @@ fn collision_hooks_fire() {
 }
 
 #[test]
+fn an_error_caused_by_a_failed_on_start_names_the_variable_it_never_set() {
+    // `on_start` fails on line 4, before it sets `player` on line 5; the
+    // error in `on_update` is the consequence and says so.
+    let src = r#"var player: entity
+var speed: float = 1.0
+fn on_start() {
+    let parts: [int] = []
+    speed = float(parts[2])
+    player = world.find("Good")
+}
+fn on_update(dt: float) {
+    player.position = vec3(1, 2, 3)
+}
+"#;
+    let scene = scene_with(|w| {
+        scripted(w, "Bad", "bad.spk");
+        scripted(w, "Good", "good.spk");
+    });
+    let mut s = sim(
+        &scene,
+        &[
+            ("bad.spk", src),
+            ("good.spk", "fn on_update(dt: float) { }"),
+        ],
+    );
+    s.step_frames(3, DT);
+    let errs = errors(&s);
+    assert_eq!(errs.len(), 2, "{errs:?}");
+    assert!(errs[0].contains("index"), "the cause first: {}", errs[0]);
+    let later = &errs[1];
+    assert!(later.contains("entity is not set"), "{later}");
+    assert!(
+        later.contains(
+            "`player` (set on line 6) was never set because `on_start` stopped at bad.spk:5"
+        ),
+        "names the root cause: {later}"
+    );
+}
+
+#[test]
 fn runtime_errors_are_logged_once_and_game_continues() {
     let bad = r#"
         fn on_update(dt: float) {
@@ -360,7 +454,7 @@ fn runtime_errors_are_logged_once_and_game_continues() {
     s.step_frames(10, DT);
     let errs = errors(&s);
     assert_eq!(errs.len(), 1, "identical errors are suppressed: {errs:?}");
-    assert!(errs[0].contains("invalid entity"), "{}", errs[0]);
+    assert!(errs[0].contains("entity is not set"), "{}", errs[0]);
     assert!(
         errs[0].contains(":4:"),
         "error has a line number: {}",
@@ -718,6 +812,36 @@ fn script_stats_count_calls_and_instructions() {
     assert!(sim.scripts().stats().is_empty());
     sim.step_frames(1, DT);
     assert_eq!(sim.scripts().stats()["scripts/loop.spk"].calls, 2);
+}
+
+/// An error that cuts a hook short says which hook and what that means, and
+/// is counted every time even though the log reports it once.
+#[test]
+fn an_error_names_the_hook_it_cut_short_and_is_counted_every_frame() {
+    let bad = "fn on_update(dt: float) {
+    let arr = [1]
+    let x = arr[3]
+    print(\"hud\")
+}
+";
+    let scene = scene_with(|w| {
+        scripted(w, "Hud", "hud.spk");
+    });
+    let mut s = sim(&scene, &[("hud.spk", bad)]);
+    s.step_frames(10, DT);
+    let errs = errors(&s);
+    assert_eq!(errs.len(), 1, "{errs:#?}");
+    assert!(
+        errs[0].contains("note: the rest of `on_update` was skipped"),
+        "{}",
+        errs[0]
+    );
+    let summary = s.scripts().errors();
+    assert_eq!(summary.count, 10);
+    let latest = summary.latest.as_ref().unwrap();
+    assert_eq!(latest.path, "hud.spk");
+    assert_eq!((latest.line, latest.hook.as_str()), (3, "on_update"));
+    assert!(latest.message.contains("out of"), "{}", latest.message);
 }
 
 #[test]

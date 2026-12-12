@@ -69,7 +69,7 @@ use crate::bindings::ensure_clip;
 use crate::bindings_audio;
 use crate::scene_manager::{PreparedScene, build_scene, carry_over, persistent_entities, renumber};
 use crate::scripts::{
-    DebugPause, DebugScopes, DebugVar, Flow, Hook, ScriptDiagnostic, ScriptRuntime,
+    CoroutineEntry, DebugPause, DebugScopes, DebugVar, Flow, Hook, ScriptDiagnostic, ScriptRuntime,
 };
 use crate::state::{DebugLine, GameState};
 
@@ -90,6 +90,8 @@ pub struct Simulation {
     started: bool,
     audio_started: BTreeSet<EntityId>,
     scene_name: String,
+    /// Scenes switched to so far (see [`Simulation::scene_switches`]).
+    scene_switches: u64,
     /// Paused by the host (the editor's pause button).
     host_paused: bool,
     /// The rest of the current frame (non-empty only while a hook is paused
@@ -130,6 +132,7 @@ impl Simulation {
         for w in prepared.warnings {
             state.log.warn("engine", w);
         }
+        crate::net::scene_loaded(&mut state, &BTreeSet::new());
         state.actions = ActionSet::new(actions);
         if !settings.input_actions.is_empty() {
             state.watch_asset(&settings.input_actions);
@@ -146,7 +149,9 @@ impl Simulation {
                 );
             }
         }
-        let scripts = ScriptRuntime::new(settings.script_instruction_budget.max(1000))?;
+        let budget = settings.script_instruction_budget.max(1000);
+        let scripts = ScriptRuntime::new(budget)?;
+        crate::signals::set_budget(&mut state, budget);
         Ok(Self {
             state,
             scripts,
@@ -155,6 +160,7 @@ impl Simulation {
             started: false,
             audio_started: BTreeSet::new(),
             scene_name: scene.name.clone(),
+            scene_switches: 0,
             host_paused: false,
             steps: VecDeque::new(),
             pending_reloads: Vec::new(),
@@ -214,6 +220,18 @@ impl Simulation {
                 format!("preferences in {location} could not be loaded ({e}); using defaults"),
             );
         }
+    }
+
+    /// Moves the running game to another save-game backend without
+    /// restarting it: the working save document and the preferences stay
+    /// as the game has them, slots are read from and written to `backend`
+    /// from now on (see [`ember_core::save::SaveSystem::set_backend`]).
+    pub fn switch_save_backend(&mut self, backend: Arc<dyn SaveBackend>) {
+        let location = backend.location();
+        self.state.saves.set_backend(backend);
+        self.state
+            .log
+            .info("engine", format!("save games now go to {location}"));
     }
 
     /// Applies the project's audio configuration (voice limit, streaming
@@ -277,6 +295,15 @@ impl Simulation {
     /// Has [`Simulation::start`] run?
     pub fn is_started(&self) -> bool {
         self.started
+    }
+
+    /// How many times the running scene was replaced (by
+    /// [`Simulation::load_scene`] or a script's scene change). A host that
+    /// sees it change during a frame knows the frame included loading, and
+    /// starts the next frame's clock after it so loading time does not
+    /// count as game time.
+    pub fn scene_switches(&self) -> u64 {
+        self.scene_switches
     }
 
     /// Scene display name.
@@ -412,6 +439,18 @@ impl Simulation {
         self.state.release_orphaned_text_input();
         self.state.input.end_frame();
         self.report_saves();
+        // Despawns, this peer's networked state and what scripts sent leave now.
+        crate::net::end_frame(&mut self.state);
+        // Steam's callbacks (leaderboard answers, the overlay opening) and
+        // what it has to say.
+        self.state.steam.update();
+        for (warning, line) in self.state.steam.take_log() {
+            if warning {
+                self.state.log.warn("steam", line);
+            } else {
+                self.state.log.info("steam", line);
+            }
+        }
         if let Some(path) = self.state.requested_scene.take() {
             // A synchronous load wins over one in flight.
             self.state.cancel_scene_load();
@@ -471,6 +510,19 @@ impl Simulation {
         self.scripts.set_breakpoints(path, lines)
     }
 
+    /// Replaces the conditions, hit counts and logpoints of one script's
+    /// breakpoints, by line.
+    ///
+    /// # Errors
+    /// An invalid rule; nothing changes.
+    pub fn set_breakpoint_rules(
+        &mut self,
+        path: &str,
+        rules: &std::collections::BTreeMap<u32, crate::scripts::BreakpointRule>,
+    ) -> Result<(), String> {
+        self.scripts.set_breakpoint_rules(path, rules)
+    }
+
     /// Every breakpoint, by script path.
     pub fn breakpoints(&self) -> std::collections::BTreeMap<String, Vec<u32>> {
         self.scripts.breakpoints()
@@ -504,6 +556,13 @@ impl Simulation {
         self.scripts.pause_info(&self.state)
     }
 
+    /// The suspended coroutines of `entity`'s scripts (every entity's
+    /// when `None`), in entity, script and start order: what each waits
+    /// for and where it stopped.
+    pub fn debug_coroutines(&self, entity: Option<EntityId>) -> Vec<CoroutineEntry> {
+        self.scripts.coroutines(&self.state, entity)
+    }
+
     /// Locals of frame `frame` (0 = innermost) of the paused hook and the
     /// script's variables.
     ///
@@ -519,6 +578,17 @@ impl Simulation {
     /// Fails when nothing is paused or the expression cannot be evaluated.
     pub fn debug_watch(&mut self, frame: usize, expr: &str) -> Result<DebugVar, String> {
         self.scripts.debug_watch(&mut self.state, frame, expr)
+    }
+
+    /// Evaluates a watch expression against the script variables of
+    /// `entity` while the game runs (live watches; read-only, see
+    /// `ScriptRuntime::live_watch`).
+    ///
+    /// # Errors
+    /// A script is paused, the entity runs no script, or the expression
+    /// cannot be evaluated there.
+    pub fn live_watch(&mut self, entity: EntityId, expr: &str) -> Result<DebugVar, String> {
+        self.scripts.live_watch(&mut self.state, entity, expr)
     }
 
     /// Continues (or steps) the paused hook, then the rest of the frame.
@@ -621,6 +691,13 @@ impl Simulation {
         for message in state.physics.drain_diagnostics() {
             state.log.error("physics", message);
         }
+        let moved = state.physics.take_moved_fixed();
+        if !moved.is_empty() || !state.moved_statics.is_idle() {
+            for id in state.moved_statics.step(moved) {
+                let message = crate::state::moved_static_message(&state.world.name(id));
+                state.log.warn("physics", message);
+            }
+        }
         let mut calls = Vec::new();
         for ev in events {
             let hook = if ev.started {
@@ -637,11 +714,7 @@ impl Simulation {
                 targets.push((ev.body_b, ev.body_a));
             }
             for (target, other) in targets {
-                calls.push(flow::Call {
-                    id: target,
-                    hook,
-                    args: vec![Value::Entity(other.0)],
-                });
+                calls.push(flow::Call::new(target, hook, vec![Value::Entity(other.0)]));
             }
         }
         for impact in impacts {
@@ -666,16 +739,16 @@ impl Simulation {
                     targets.push(body);
                 }
                 for target in targets {
-                    calls.push(flow::Call {
-                        id: target,
-                        hook: Hook::Contact,
-                        args: vec![
+                    calls.push(flow::Call::new(
+                        target,
+                        Hook::Contact,
+                        vec![
                             Value::Entity(other.0),
                             Value::Vec3(impact.point),
                             Value::Vec3(normal),
                             Value::Float(f64::from(impact.impulse)),
                         ],
-                    });
+                    ));
                 }
             }
         }
@@ -685,11 +758,11 @@ impl Simulation {
                 targets.push(b.body);
             }
             for target in targets {
-                calls.push(flow::Call {
-                    id: target,
-                    hook: Hook::JointBreak,
-                    args: vec![Value::Entity(b.other.0)],
-                });
+                calls.push(flow::Call::new(
+                    target,
+                    Hook::JointBreak,
+                    vec![Value::Entity(b.other.0)],
+                ));
             }
         }
         calls
@@ -766,6 +839,59 @@ impl Simulation {
         }
     }
 
+    /// Play From Here: once the first `on_start` pass has run, puts the player back on
+    /// the chosen spot when a script moved it away (see [`crate::state::PlayFrom`]).
+    pub(crate) fn keep_play_from_spot(&mut self) {
+        let Some(from) = self.state.play_from.as_mut() else {
+            return;
+        };
+        if from.placed {
+            return;
+        }
+        from.placed = true;
+        let id = from.entity;
+        if self.move_player_to_spot() {
+            self.state.log.info(
+                "engine",
+                format!(
+                    "Play From Here: {} was moved by a script at the start; put back on the chosen spot",
+                    self.state.world.name(id)
+                ),
+            );
+        }
+    }
+
+    /// Moves the Play From Here player onto its spot (keeping its parent);
+    /// returns whether it had to move.
+    fn move_player_to_spot(&mut self) -> bool {
+        let Some(from) = self.state.play_from else {
+            return false;
+        };
+        let (id, spot) = (from.entity, from.position);
+        let world = &mut self.state.world;
+        if !world.contains(id) || !spot.is_finite() {
+            return false;
+        }
+        world.update_global_transforms();
+        let now = world.compute_global_transform(id).translation();
+        if now.distance(spot) <= 0.01 {
+            return false;
+        }
+        let parent = world
+            .parent(id)
+            .map(|p| world.compute_global_transform(p).0);
+        let Some(mut t) = world.get::<ember_core::Transform>(id).map(|t| *t) else {
+            return false;
+        };
+        t.translation = match parent {
+            Some(p) => p.inverse().transform_point3(spot),
+            None => spot,
+        };
+        let _ = world.insert(id, t);
+        world.update_global_transforms();
+        true
+    }
+
     fn switch_scene(&mut self, path: &str) {
         let prepared = match self.state.scenes.override_for(path).cloned() {
             Some(scene) => {
@@ -822,6 +948,18 @@ impl Simulation {
             decoded: _,
             clips,
         } = prepared;
+        // Play From Here places the player in the scene it was chosen in
+        // only, and again on a restart of that scene when asked to.
+        let restart = self
+            .state
+            .play_from
+            .filter(|f| f.keep_on_restart && path == self.state.scenes.current);
+        self.state.play_from = None;
+        let scene_ids = if restart.is_some() {
+            incoming.entities()
+        } else {
+            Vec::new()
+        };
         let survivors = persistent_entities(&self.state.world);
         // Persistent entities need fresh ids for the incoming scene above
         // everything used so far; refuse before anything runs if they would
@@ -845,6 +983,7 @@ impl Simulation {
         // It runs before persistent entities are copied, so whatever it
         // changes on them (results saved to a game manager on level exit)
         // is carried over.
+        self.scene_switches += 1;
         let had_job = self.state.is_loading_scene();
         let doomed: Vec<EntityId> = self
             .state
@@ -862,11 +1001,13 @@ impl Simulation {
         let doomed_set: std::collections::HashSet<EntityId> = doomed.iter().copied().collect();
         for id in doomed {
             self.state.instances.remove(&id);
+            crate::signals::forget_entity(&mut self.state, id);
             self.scripts.forget(id);
         }
         // What survives is decided now (on_destroy may have marked or
         // spawned entities), except that entities whose scripts were just
         // destroyed never survive.
+        let mut renumbered_from: Option<u64> = None;
         let mut persistent: BTreeSet<EntityId> = persistent_entities(&self.state.world)
             .into_iter()
             .filter(|id| !doomed_set.contains(id))
@@ -878,7 +1019,10 @@ impl Simulation {
             match renumber(&incoming, first)
                 .and_then(|mut w| carry_over(&self.state.world, &mut w, &persistent).map(|()| w))
             {
-                Ok(w) => incoming = w,
+                Ok(w) => {
+                    incoming = w;
+                    renumbered_from = Some(first);
+                }
                 Err(e) => {
                     // Only id exhaustion caused by on_destroy itself gets
                     // here: the switch goes on without persistent entities.
@@ -898,6 +1042,7 @@ impl Simulation {
                     }
                     for id in kept {
                         self.state.instances.remove(&id);
+                        crate::signals::forget_entity(&mut self.state, id);
                         self.scripts.forget(id);
                     }
                     persistent.clear();
@@ -935,6 +1080,8 @@ impl Simulation {
         // Scene-specific state of everything that goes away.
         self.state.messages.clear();
         self.state.navigation.reset();
+        // Sequence players, their cache and camera belong to the old scene.
+        self.state.sequencer.clear();
         // Focus, hover and layout refer to the old scene's ids.
         self.state.ui_system.reset();
         self.state
@@ -971,6 +1118,26 @@ impl Simulation {
         self.scene_name = name;
         let loaded = path.clone();
         self.state.scenes.current = path;
+        if let Some(f) = restart {
+            // The player's id in the restarted scene (renumbered in id
+            // order when persistent entities came along).
+            let entity = match renumbered_from {
+                Some(first) => scene_ids
+                    .iter()
+                    .position(|&id| id == f.scene_entity)
+                    .map(|i| EntityId(first + i as u64)),
+                None => Some(f.scene_entity),
+            };
+            if let Some(entity) = entity.filter(|&e| self.state.world.contains(e)) {
+                self.state.play_from = Some(crate::state::PlayFrom {
+                    entity,
+                    placed: false,
+                    ..f
+                });
+                self.move_player_to_spot();
+            }
+        }
+        crate::net::scene_loaded(&mut self.state, &persistent);
         for w in warnings {
             self.state.log.warn("engine", w);
         }
@@ -1003,6 +1170,29 @@ impl Simulation {
         self.process_lifecycle();
         self.state.world.update_global_transforms();
         removed
+    }
+
+    /// Calls a function of the first script of an entity that defines it
+    /// (tools, tests and editor actions; it cannot pause in the debugger).
+    /// Signals it emits are delivered before this returns.
+    ///
+    /// # Errors
+    /// No script of the entity defines the function, or the call fails
+    /// (the error is also logged like any script error).
+    pub fn call_script_function(
+        &mut self,
+        id: EntityId,
+        function: &str,
+        args: &[Value],
+    ) -> Result<Value, String> {
+        let result = self
+            .scripts
+            .call_function(&mut self.state, id, function, args);
+        if !self.state.signals.is_empty() {
+            let pump = crate::signals::SignalPump::take(&mut self.state);
+            self.run_nested(vec![Step::Signals(pump)]);
+        }
+        result
     }
 
     /// Recompiles a script from new source text and migrates its running
@@ -1048,9 +1238,15 @@ impl Simulation {
         let assets = self.state.assets.clone();
         let files = self.state.asset_watch.changed(assets.as_ref());
         let mut models_changed = false;
+        let mut data_changed = Vec::new();
         for path in files {
             if path == self.settings.input_actions {
                 self.reload_input_actions();
+                changed.push(path);
+                continue;
+            }
+            if self.state.data.invalidate(&path) {
+                data_changed.push(path.clone());
                 changed.push(path);
                 continue;
             }
@@ -1084,9 +1280,32 @@ impl Simulation {
         for p in &changed {
             self.state.log.info("engine", format!("reloaded {p}"));
         }
+        // Scripts load changed data assets again (`on_data_changed`).
+        for p in data_changed {
+            self.scripts
+                .call_all(&mut self.state, Hook::DataChanged, &[Value::str(&p)]);
+        }
         changed.sort();
         changed.dedup();
         changed
+    }
+
+    /// A data asset was written by the host (the editor's inspector): the
+    /// game drops its cached copy and, if a script had loaded it, every
+    /// script's `on_data_changed(path)` runs now instead of at the next
+    /// [`Simulation::poll_asset_changes`] (which then does not report it
+    /// again). While the debugger holds a script paused only the cache is
+    /// dropped. Returns whether a script had loaded the file.
+    pub fn data_asset_changed(&mut self, path: &str) -> bool {
+        self.state.asset_watch.forget(path);
+        if !self.state.data.invalidate(path) {
+            return false;
+        }
+        if !self.scripts.is_paused() {
+            self.scripts
+                .call_all(&mut self.state, Hook::DataChanged, &[Value::str(path)]);
+        }
+        true
     }
 
     /// Re-reads the action map after its file changed (see the module docs).

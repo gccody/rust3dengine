@@ -108,15 +108,16 @@ fn clear_states(world: &mut World) {
     }
 }
 
-/// `{id, name, active, playing, stopped, particles, max_particles}` of one emitter.
+/// `{id, name, active, playing, stopped, particles, max_particles, gpu}` of one emitter.
 fn emitter_json(world: &World, id: EntityId) -> Value {
     let (playing, count) = particles::status(world, id);
     let stopped = world
         .get::<ParticleState>(id)
         .is_some_and(|s| s.is_stopped());
+    let on_gpu = world.get::<ParticleState>(id).is_some_and(|s| s.on_gpu());
     let max = world
         .get::<ParticleEmitter>(id)
-        .map_or(0, |e| e.max_particles_clamped());
+        .map_or(0, |e| e.capacity(on_gpu));
     json!({
         "id": id.0,
         "name": world.name(id),
@@ -125,6 +126,7 @@ fn emitter_json(world: &World, id: EntityId) -> Value {
         "stopped": stopped,
         "particles": count,
         "max_particles": max,
+        "gpu": on_gpu,
     })
 }
 
@@ -142,6 +144,21 @@ impl EditorCore {
         self.particle_preview.held = false;
         if !enabled {
             clear_states(&mut self.world);
+        }
+    }
+
+    /// Whether emitters with `gpu` set may run on the GPU (a renderer draws the viewport:
+    /// the GUI turns this on; headless editors keep every emitter on the CPU).
+    pub fn gpu_particles(&self) -> bool {
+        self.particle_preview.system.gpu()
+    }
+
+    /// Allows GPU particle simulation in the edit-mode preview and in play sessions started
+    /// from now on (see [`ParticleSystem::set_gpu`]).
+    pub fn set_gpu_particles(&mut self, on: bool) {
+        self.particle_preview.system.set_gpu(on);
+        if let Some(play) = &mut self.play {
+            play.sim.state.particles.set_gpu(on);
         }
     }
 
@@ -186,8 +203,9 @@ impl EditorCore {
     }
 
     /// The particle emitters of the active world (edit or play) in entity order:
-    /// `{preview, playing, total_particles, emitters: [{id, name, active, playing, stopped,
-    /// particles, max_particles}]}` (`preview`: the real-time preview runs).
+    /// `{preview, playing, gpu, total_particles, emitters: [{id, name, active, playing,
+    /// stopped, particles, max_particles, gpu}]}` (`preview`: the real-time preview runs;
+    /// `gpu`: GPU simulation is allowed, and per emitter: the GPU simulates it).
     pub fn particles_info(&self) -> Value {
         let world = self.active_world();
         let mut ids: Vec<EntityId> = world
@@ -201,6 +219,7 @@ impl EditorCore {
         json!({
             "preview": self.particle_preview_enabled(),
             "playing": self.is_playing(),
+            "gpu": self.gpu_particles(),
             "total_particles": total,
             "emitters": emitters,
         })

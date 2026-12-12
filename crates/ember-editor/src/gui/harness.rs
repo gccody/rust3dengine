@@ -28,12 +28,17 @@ pub struct Harness {
     thumbs: Thumbnails,
     /// Text painted in the last frame with its screen rect.
     texts: Vec<(String, Rect)>,
+    /// The clip rect of each entry of `texts`.
+    text_clips: Vec<Rect>,
     /// Filled circles painted in the last frame (centre, radius): graph keys and
     /// similar markers.
     circles: Vec<(Pos2, f32)>,
     /// First corner of each filled triangle painted in the last frame (gradient key
     /// markers point up with it).
     triangles: Vec<Pos2>,
+    /// Collapsed, enabled section headers of the last frame (label, rect), read from
+    /// the AccessKit tree once [`Harness::track_sections`] turned it on.
+    collapsed: Vec<(String, Rect)>,
     pointer: Pos2,
     /// The system clipboard as the editor last set it (egui-winit pastes
     /// its text on Ctrl+V).
@@ -74,8 +79,10 @@ impl Harness {
             ui: UiState::default(),
             thumbs: Thumbnails::default(),
             texts: Vec::new(),
+            text_clips: Vec::new(),
             circles: Vec::new(),
             triangles: Vec::new(),
+            collapsed: Vec::new(),
             pointer: Pos2::new(1.0, 1.0),
             clipboard: String::new(),
             screen,
@@ -107,8 +114,27 @@ impl Harness {
         self.texts.clear();
         self.circles.clear();
         self.triangles.clear();
+        self.collapsed.clear();
+        if let Some(update) = &out.platform_output.accesskit_update {
+            for (_, node) in &update.nodes {
+                if node.role() == egui::accesskit::Role::DisclosureTriangle
+                    && node.is_expanded() == Some(false)
+                    && !node.is_disabled()
+                    && let Some(b) = node.bounds()
+                {
+                    let rect = Rect::from_min_max(
+                        Pos2::new(b.x0 as f32, b.y0 as f32),
+                        Pos2::new(b.x1 as f32, b.y1 as f32),
+                    );
+                    let label = node.label().unwrap_or_default().to_string();
+                    self.collapsed.push((label, rect));
+                }
+            }
+        }
+        self.text_clips.clear();
         for clipped in &out.shapes {
             collect_texts(&clipped.shape, &mut self.texts);
+            self.text_clips.resize(self.texts.len(), clipped.clip_rect);
             collect_markers(
                 &clipped.shape,
                 clipped.clip_rect,
@@ -116,6 +142,19 @@ impl Harness {
                 &mut self.triangles,
             );
         }
+    }
+
+    /// Turns on the AccessKit tree, from which every following frame lists the
+    /// collapsed section headers ([`Harness::collapsed_sections`]).
+    pub fn track_sections(&mut self) {
+        self.ctx.enable_accesskit();
+        self.idle();
+    }
+
+    /// The collapsed, enabled collapsing headers of the last frame (label and rect;
+    /// needs [`Harness::track_sections`]).
+    pub fn collapsed_sections(&self) -> &[(String, Rect)] {
+        &self.collapsed
     }
 
     /// A frame without input (lets popups open and layouts settle).
@@ -247,6 +286,21 @@ impl Harness {
         self.frame(vec![Event::Text(text.to_owned())]);
     }
 
+    /// Every text drawn in the last frame, with its rectangle (in drawing
+    /// order).
+    pub fn texts(&self) -> &[(String, Rect)] {
+        &self.texts
+    }
+
+    /// The texts painted in the last frame with their rect and the rect they were
+    /// clipped to (a text box clips its text to itself; a panel to the panel).
+    pub fn texts_with_clip(&self) -> impl Iterator<Item = (&str, Rect, Rect)> {
+        self.texts
+            .iter()
+            .zip(&self.text_clips)
+            .map(|((t, r), c)| (t.as_str(), *r, *c))
+    }
+
     /// Screen rect of the first painted text equal to `text`.
     pub fn find(&self, text: &str) -> Option<Rect> {
         self.texts.iter().find(|(t, _)| t == text).map(|(_, r)| *r)
@@ -326,8 +380,8 @@ impl Harness {
     /// Runs the pick requests the scene view queued, as the app loop does
     /// with the GPU picker, but with a CPU ray cast against the meshes: a
     /// click selects what it hits (toggles with `add`) and clears the
-    /// selection on a miss; a menu pick keeps a selection containing the
-    /// hit. Returns how many requests ran.
+    /// selection on a miss; a menu pick only notes the hit for the menu.
+    /// Returns how many requests ran.
     pub fn run_picks(&mut self) -> usize {
         use super::state::Action;
         let rect = self.ui.viewport_rect;
@@ -349,8 +403,11 @@ impl Harness {
                 .core
                 .raycast_surface(o, d, &[], false)
                 .and_then(|h| h.entity);
+            if menu {
+                self.ui.view_tools.menu_hit = hit;
+                continue;
+            }
             match (hit, add, menu) {
-                (Some(id), _, true) if self.core.selection.contains(id) => {}
                 (Some(id), true, false) => self.core.selection.toggle(id),
                 (Some(id), _, _) => self.core.selection.set(Some(id)),
                 (None, false, _) => self.core.selection.clear(),

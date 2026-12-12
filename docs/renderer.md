@@ -190,10 +190,11 @@ strip parsing).
 | 3a | SSAO input | `Rgba16Float`, half resolution | Packs the normal and linear view depth of the top-left full-resolution pixel of each 2×2 block into one texel. The occlusion spiral and both blurs read this instead of the full-resolution depth and normal targets: one small fetch per tap from a texture a quarter the size (it stays in cache), and depth is unprojected once per pixel instead of once per tap |
 | 3 | SSAO | `R8Unorm` raw, half resolution | Computed at half resolution from the packed input (a quarter of the full-resolution cost, as in most engines). 4–32 samples (default 16) on a golden-angle spiral inside the screen projection of a view-space sphere of `radius`, rotated per pixel by interleaved gradient noise. Each sample is the visible surface point there; it occludes by the sine of its elevation above the receiver's tangent plane (normal-aware, flat surfaces never self-occlude) with a range falloff. Calibrated so a 90° crease reads ≈ 0.5; `intensity` is an exponent |
 | 3b | SSAO blur | `R8Unorm` half then full resolution | Separable 7-tap bilateral Gaussian (horizontal at half resolution, then vertical writing full resolution) weighted by linear-depth and normal similarity (taps from the packed input, the vertical pass's centre from the full-resolution targets), so noise disappears and the half-resolution term is upsampled without bleeding across silhouettes or creases. A packed texel holds the top-left pixel of its 2×2 block, so a pixel in a block's right column blurs the next block's column when its depth is closer (otherwise a silhouette between them would reject every tap). With SSAO disabled the target is cleared to 1 |
+| 3c | Screen-space GI | Half-resolution storage buffers (RGBA16F packed in two words), then a full-resolution `Rgba16Float` storage texture; allocated on first use | Only when `ssgi` is enabled: trace, temporal accumulation, two à-trous denoise passes and a depth-guided upsample, all compute, after the linear depth pass. Replaces passes 3a-3b: the result takes the SSAO target's binding (see *Indirect, area and volumetric lighting*) |
 | 4 | Forward PBR + fog + sky + transparents | `Rgba16Float` HDR (multisampled with MSAA, resolved at the end), depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. Sun with 16-tap Poisson PCF over blended cascades; up to 4 extra directional lights; up to 64 point + 64 spot lights in one loop (spot cone `saturate(cos θ · scale + offset)²`), atlas shadows with 16-tap PCF clamped to the tile. Both filters stop after five taps (the four outermost and one at the centre) when those agree, so only penumbra fragments pay for all sixteen; the centre tap keeps the shadows of casters narrower than the kernel. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera), environment rotated and tinted; inside reflection probe volumes the probes replace the sky (see *Reflection probes*). SSAO and occlusion textures affect ambient and IBL light plus specular occlusion; `direct_lighting_strength` of the SSAO also darkens direct light. Fog is applied per fragment (see *Fog*). Toon and rim shading are part of this shader; outline hulls are drawn right after the opaque batches (see *Stylised materials*). The sky is a fullscreen triangle at depth 0 with the same rotation, tint and (height-integrated) fog. Alpha-blended draws follow in the same pass (see *Transparency*). With screen-space reflections and volumetric fog both on, the pass is split after the sky: the reflection history is taken there, before the fog (see *Indirect, area and volumetric lighting*) |
 | 4a | Particles and trails | `Rgba16Float` HDR (multisampled with MSAA, then resolved), scene depth as a load/store attachment (never written: the pipelines have depth writes off) | A fullscreen pass first copies the scene depth into an `R32Float` image (each pixel's farthest sample with MSAA) for the soft fade, so the particle pass never samples its own depth attachment. Billboards and trail strips then draw in one pass, interleaved back to front. With MSAA they draw into the multisampled colour before its resolve, so silhouettes in front of them stay anti-aliased (see *Particles*). Skipped when there are no particle or trail draws and in the overdraw view |
 | 4b | Eye adaptation | Compute (one 16×16 workgroup) | Only when enabled: see *Eye adaptation* |
-| 5 | Bloom | Half-resolution `Rgba16Float` mip chain (≤ 6 levels) | Prefilter: 13-tap downsample with Karis average, exposure (incl. eye adaptation) and soft-knee threshold. Downsample: 13-tap (Call of Duty: Advanced Warfare). Upsample: 9-tap tent, additive blend |
+| 5 | Bloom | Half-resolution `Rgba16Float` mip chain (≤ 6 levels) | Prefilter: 13-tap downsample with Karis average, exposure (incl. eye adaptation) and soft-knee threshold. Downsample: 13-tap (Call of Duty: Advanced Warfare). Upsample: 9-tap tent, additive blend, each coarser level weighted by `BloomSettings::spread` (0.25–2; the tonemap divides the glow by the chain's total weight, so the spread changes the glow's size, not its amount). Tonemap adds the glow times `1 + lens dirt × dirt_intensity` (`Renderer::set_lens_dirt`, a texture stretched over the view; scene setting `bloom_lens_dirt`, `bloom.size`, `bloom.lens_dirt_intensity`) |
 | 5b | Depth of field | `R16Float` near-blur tiles (1/16 size) ×2, full-resolution `Rgba16Float`; all allocated on first use | Only when the view's depth of field is enabled, the camera is perspective and the view is not a data debug view (see *Depth of field*). Three passes: near-field tile maximum, tile dilation, gather. Tonemapping then reads this image instead of the forward result; bloom is built from the sharp image |
 | 6 | Tonemap + grading | Output format, or `Rgba8Unorm` when FXAA is on | See *Color grading*. sRGB is encoded in the shader for non-sRGB targets (`override ENCODE_SRGB`) |
 | 6b | FXAA | Output format | Runs on the sRGB-encoded image. It decodes to linear when the target is an sRGB format |
@@ -296,8 +297,63 @@ to it, and `RenderSettings::exposure` receives the linear `2^EV`. Scenes written
 `exposure_ev` stored a linear multiplier (`exposure: 0.8`); loading such a scene folds it into
 `exposure_ev = log2(0.8)` so it looks exactly the same (`EnvironmentSettings::
 migrate_legacy_exposure`, logged once), and saving writes only `exposure_ev`. The editor shows
-light intensities in Ember units or, with the unit toggle next to the field, in lux/cd
-(stored values stay Ember units), and the exposure slider shows the matching EV100.
+and takes light intensities in the units artists light with: a sun in **lux**, a point or spot
+light in **lumens** (4π × candela, as a bare bulb; Unreal's convention, so a spot's cone does
+not change its lumens) with the candela next to it, an area light in **lumens** (π × its
+normal intensity per emitting face) with the luminance of its panel in nits next to it. The
+Ember value is shown too, and the button on the row types Ember units instead (the
+`ember_light_units` preference). Stored values stay Ember units, so scenes are unchanged.
+The field accepts thousands separators and `k`/`M` suffixes (`1.5k`, `3M lm`). The exposure
+slider shows the matching EV100.
+
+New lights made in the editor (Create menu, Add Component) are sized for the scene's exposure
+(`core::light_defaults`, also `lighting.new_light_intensity` over RPC): the camera renders an
+illuminance of `3 × 2^-EV` like the default sun at 0 EV, so a new sun gets that and a new lamp
+a fifth of it on what it lights (`intensity = 0.2 × 3 × 2^-EV × d²` for its distance `d`: the
+2 m of a point light above the ground, the 3 m of a spot light, the 2.5 m of an area light, or
+the distance to what a Create-menu spot or area light is aimed at), rounded to a readable
+value in the inspector's unit. A lamp at the default sun's exposure is 1,000,000 lm; at an
+interior exposure (+10 EV, camera EV100 5) about 1,000 lm, a household bulb like Unreal's and
+Unity's default lamps. A fixed default looked right by day and blew the frame out in a night
+or interior scene; half the key (the earlier share) made a torch in a small room a second sun.
+The numbers are large at daylight exposures because they are physical: at camera EV100 13 a
+real 800 lm bulb is invisible, as it is to a camera exposed for the street outside.
+
+### IES profiles and cookies
+
+A point or spot light can be shaped by an **IES profile** (`ember_renderer::ies::IesProfile`,
+IES LM-63 type C files from 1986 to 2019; `TILT=INCLUDE` data is skipped; type A and B
+photometry is rejected), and a spot light or the primary sun by a **cookie** image. Both are
+layers of one texture array: `Renderer::set_light_textures(ctx, &[LightTexture])` (at most
+`MAX_LIGHT_TEXTURES` = 32) appends them, 256 × 256 half-float layers, after the split-sum
+and LTC tables in the array the lighting group already binds, so they cost no extra binding
+(the forward shader is at WebGPU's 16 sampled textures). Lights refer to a layer by its index
+(`LightTextureId`): `PointLightDesc::profile`, `SpotLightDesc::{profile, cookie}`,
+`DirectionalLightDesc::cookie` (`SunCookie`: texture, world `size` of one repeat, `origin`
+and `rotation`, which slide and turn it). An index past the set is dropped at upload, so a
+light never samples a wrong layer.
+
+- **Profiles** are stored as relative intensity over the vertical angle (x, 0–180° from the
+  nadir) and horizontal angle (y, 0–360°), the file's symmetry filled in (0° only: round;
+  0–90°: quadrants; 0–180° and 90–270°: bilateral), normalised to the file's peak. The
+  light's intensity is therefore the peak intensity, and a profile only redistributes it
+  (Unreal's default, without "use IES brightness"). Points aim the nadir along their local
+  −Y, spots along their axis; local +X is the 0° horizontal angle. `cone_attenuation`
+  multiplies the cone by the profile, so mesh lighting, lit particles, volumetric fog and
+  irradiance relighting all follow it.
+- **Spot cookies** are projected through the cone (the image fills the square around the
+  outer angle; the light's +X is the image's right, +Y its top). **Sun cookies** repeat
+  every `size` metres in the plane square to the sun, so a scrolling `origin` drifts cloud
+  shadows. Cookies are sRGB colour times alpha: white passes, black blocks, colours tint.
+  They are sampled without mipmaps (256² bilinear), fine for gobos and soft cloud masks;
+  very fine repeating patterns seen from far away alias.
+
+The runtime gathers the files of active lights (`light_textures::LightTextureCache`):
+components `light_profile` (`ies`: an `.ies` path) on point and spot lights and
+`light_cookie` (`texture`, `size`) on spot and directional lights. It reloads the set when
+it or a file changes on disk; a file that fails is reported once (until it changes) and
+its light renders unshaped. The editor adds them from **Add Component › Rendering** (*IES
+Light Profile*, *Light Cookie*) with file pickers and a note saying which light they shape.
 
 ### Fog
 
@@ -330,6 +386,13 @@ sRGB-encoded values (`lut_strength` blend; an identity LUT is a no-op within 1/2
 files (sizes 2–65, `DOMAIN_MIN/MAX` honoured, values clamped to 0–1) or PNG/JPEG strips of
 `size² × size` pixels (red along x, green along y, blue selecting the slice) and are stored as a
 `Rgb10a2Unorm` 3D texture. `CameraDesc::grading` replaces the settings' grading for that view.
+
+In the editor the LUT picker (Scene Settings › Colour Grading) offers only `.cube` files and
+images whose size makes them a LUT strip (`size² × size`, read from the image header,
+`gui::lut_files`). The lift/gamma/gain wheels respond gently near their centre (the puck's
+offset is the square of its distance, so small moves make small shifts), Shift drags five
+times finer, and each wheel has a luminance bar below it (drag sideways, Shift for fine,
+double-click resets; double-clicking a wheel resets its colour).
 
 A LUT has one of two inputs (`ColorLut::with_input`, scene setting
 `environment.color_lut_input`):
@@ -368,10 +431,32 @@ The editor's Tone Mapping section explains the trade-off next to the menu.
 With `auto_exposure.enabled`, a compute pass meters the resolved HDR image on a 64×64 grid
 (center weighted 4:1) into a 64-bin histogram of `log2(luminance / 0.18)` (−16..16 EV, with
 per-bin EV sums so the mean is exact), averages the bins between `low_percent` and
-`high_percent`, clamps to `min_ev..=max_ev` and moves the stored EV towards it with
-`1 − exp(−dt · speed)` (`speed_up` when the scene got brighter, `speed_down` otherwise). The EV
-lives in a storage buffer that bloom and tonemap read, so there is no CPU readback;
-`delta_time = 0` (screenshots) adapts instantly.
+`high_percent` and moves the stored EV towards it with `1 − exp(−dt · speed)` (`speed_up`
+when the scene got brighter, `speed_down` otherwise). The fixed exposure (manual exposure
+and compensations) works as a compensation on top of the metered one, and the EV is clamped
+so that the camera's resulting exposure stays within `min_ev..=max_ev` stops of the
+reference (`renderer::AutoExposureSettings`); Ember's scenes store these limits as absolute
+camera EV100 (`auto_exposure.min_ev100`/`max_ev100`, 15 a sunny day; scenes saved with the
+older relative `min_ev`/`max_ev` are converted to the same camera exposures on load). A
+night stays a night because its limits sit near its own exposure: the sky presets set
+`AutoExposureSettings::around` their exposure (two stops either way), and so does turning
+auto exposure on in the editor while the limits are the defaults. The EV lives in a storage
+buffer that bloom and tonemap read, so eye adaptation needs no CPU readback; `delta_time = 0`
+(screenshots) adapts instantly.
+
+**Exposure metering.** `Renderer::set_exposure_metering(true)` runs the same pass on every
+shaded frame even with a fixed exposure and copies its state (adapted and target EV, the
+unclamped average and the histogram's share per bin) into a 272-byte staging buffer mapped
+asynchronously, one readback in flight, so it never stalls a frame;
+`Renderer::exposure_meter()` returns what a recent frame measured (`ExposureMeter`), and
+`read_exposure_meter` waits for it. The editor's Exposure card turns it on while it is open
+and shows the scene's metered EV100, the camera's EV100 and the histogram with the camera's
+exposure marked (`render.exposure_meter` over RPC). The **False colour** debug view
+(`DebugView::FalseColor`, `"false_color"`) shows the exposed image (after exposure, eye
+adaptation and bloom, before grading and tone mapping) in bands of stops from middle grey,
+like a cinema camera's exposure tool: purple and blue under-exposed (below −2.5 stops), teal
+−2.5..−1, grey −1..−0.5, green middle grey (±0.5), light grey +0.5..+1.5, pink +1.5..+2.5,
+yellow +2.5..+3.5, orange +3.5..+4.5 and red beyond (clipping under every tone mapper).
 
 ### Anti-aliasing
 
@@ -388,13 +473,42 @@ anti-alias shading or alpha-tested edges (alpha-to-coverage is not used).
 ### Debug views
 
 `FrameDesc::debug_view` selects, per render call: `Lit`, `Unlit` (albedo), `LightingOnly`
-(neutral 0.6 grey material, all lights), `Normals` (world normal × 0.5 + 0.5), `Roughness`,
-`Metallic`, `AmbientOcclusion` (SSAO combined with occlusion textures), `Wireframe` (lit image
-plus edges; edge lists are built from the index buffer the first time a mesh is shown, read back
-once), `Overdraw` (every opaque and transparent surface adds one, no depth test; heat map blue 1
-→ green 4 → red 8+) and `LightComplexity` (point/spot lights reaching each pixel, same heat map).
-Data views write display values directly and skip fog, bloom, eye adaptation, grading and
-FXAA; the sky is black in them.
+(neutral 0.6 grey material, all lights), `IndirectLighting` (only the indirect diffuse light,
+baked irradiance volumes or the sky's irradiance, on the same grey material: where global
+illumination lands), `Reflections` (only the reflected surroundings, reflection probes,
+screen-space reflections and the sky, as each material picks them up, clear coat included),
+`Normals` (world normal × 0.5 + 0.5), `Roughness`, `Metallic`, `AmbientOcclusion` (SSAO combined
+with occlusion textures), `Wireframe` (lit image plus edges; edge lists are built from the index
+buffer the first time a mesh is shown, read back once), `Overdraw` (every opaque and transparent
+surface adds one, no depth test; heat map blue 1 → green 4 → red 8+), `LightComplexity`
+(point/spot lights reaching each pixel, same heat map) and `LightmapDensity` (a checker of
+lightmap texels on lightmapped surfaces, dark red elsewhere; see *Baked lightmaps*). Data views write display values directly
+and skip fog, bloom, eye adaptation, grading and FXAA; the sky is black in them.
+
+`Lit`, `LightingOnly`, `Wireframe`, `IndirectLighting` and `Reflections` are radiance and go
+through exposure and tonemapping like the final image (the last two skip fog). `DebugView::ALL`
+only ever grows at the end, because the editor stores an index into it; each view's shader id is
+fixed (`shader_id`), so the menu order is free (the editor's View › Render mode groups the
+lighting views first), and a chip in the view's top-left corner names the render mode and
+any show flag that differs from the game's view, with a **Reset** button, so a view left in
+*Lighting only* is never mistaken for the final image.
+
+The editor's scene view shows the game's look (`core::show_flags`, View › Show,
+`viewport.show_flags` over RPC, saved in `.ember/viewport.ron`): the editor camera takes the
+primary game camera's exposure compensation and, when it overrides the grading, its grading,
+so what an artist grades in the editor is what the game shows; the game camera's depth of
+field is opt-in. The other switches take a feature out of the edit view only (the scene does
+not change): post-processing (grading, LUT, bloom, vignette, grain, chromatic aberration,
+lens dirt; exposure and tone mapping stay, and post-process volumes are ignored), fog
+(distance, height and volumetric), SSAO, SSR, SSGI and the baked GI of irradiance volumes
+(`SceneRenderer::set_baked_gi`; probe captures keep it). Turning SSGI off shows the baked GI
+on its own; turning baked GI off shows the scene before the bake. The quad panes and
+`render.screenshot` with `camera: "editor"` render the same way. The editor's View › *Light probes* overlay (`gui/probe_view.rs`) draws
+every active irradiance volume's probes as small diamonds whose faces show the light baked from
+that direction (red crosses: probes the bake found inside geometry, grey crosses: a volume not
+baked yet) and every reflection probe's capture point and box. The bake's scale is checked
+against an analytic reference (`tests/lighting.rs`, a probe in a room of glowing walls stores
+their radiance).
 
 ### Cameras
 
@@ -423,6 +537,23 @@ pixel). Baking the sandbox's 4×2×4-probe volume with 2 bounces at 32² per fac
 in 14 steps of the editor's 8 ms budget (median step 6.2 ms, worst 17 ms: the first step
 compiles the capture pipelines). Expect several times these figures on integrated GPUs; both screen effects are
 off by default.
+
+Screen-space GI, same scene, camera and GPU (2026-12-11, `lighting_perf`; the GPU time of
+the "Ambient occlusion & GI" group, which it takes over from SSAO's 0.15 ms):
+
+| Quality | Rays × steps per half-resolution pixel | AO & GI group | Frame (GPU) vs. SSAO |
+|---|---|---|---|
+| Low | 2 × 12 | 0.61 ms | +0.51 ms |
+| Medium (default) | 4 × 16 | 1.08 ms | +0.99 ms |
+| High | 8 × 24 | 2.53 ms | +2.45 ms |
+| Medium without the denoiser | 4 × 16 | 0.93 ms | +0.84 ms |
+
+The two denoise passes cost 0.15 ms; the rest grows with rays × steps, so it is the
+trace, whose rays read the linear depth incoherently. Low with the
+accumulation on is the setting for 60 Hz on mid-range GPUs; High is for stills and
+cinematics (the movie writer renders every frame, so the accumulation converges there
+too). The figures were taken while another test suite used the same GPU (the baseline
+frame was 0.80 ms of GPU time here), so treat them as upper bounds.
 
 Dynamic irradiance volumes relight from surface caches (see *Dynamic volumes*).
 `projects/tps_demo`'s benchmark (`cargo test --release -p ember-runtime --test
@@ -461,6 +592,45 @@ dynamic volume saves the captures instead (a 65 MB `.surfaces` file here), and a
 that loads them relights from its first frame (about 0.1 s to read, check and upload the
 file). The cache takes 18 KiB per probe at 16² (65 MB here, was 30 KiB and 108 MB);
 irradiance volumes hold 71 MB in all.
+
+#### Dynamic GI quality
+
+Dynamic irradiance volumes are Ember's answer to Lumen-style GI: every probe sees all
+around it, so bounce light comes from surfaces off screen and behind the camera (which
+screen-space GI cannot see), and relights follow moving lights, and with `Realtime`
+moving geometry. **Add dynamic GI for the whole level** (Scene Settings › Baked Lighting ›
+Dynamic volumes; `lighting.dynamic_gi` with `add_volume` over RPC) fits one volume to the
+scene's bounds with a preset's probe spacing (`ember_core::lighting::dynamic_gi_volume`),
+so no volume has to be placed by hand; SSGI can stay on for the fine near-field bounce
+on top. The presets (`LightingQuality::dynamic_gi` for the scene's budget,
+`dynamic_volume` for each volume; the **Quality** row, `lighting.dynamic_gi`,
+`env.set_gi_quality` for an options menu):
+
+| Preset | Probes relit / captured per frame | Blend | Volumes | Spacing of a new volume |
+|---|---|---|---|---|
+| Low | 256 / 1 | 1 s | 1 bounce, 8² captures, `OnLightChange` | 4 m |
+| Medium (the default budget) | 1,024 / 1 | 0.5 s | 2 bounces, 16², `Realtime` | 3 m |
+| High | 4,096 / 4 | 0.25 s | 3 bounces, 16², `Realtime` | 2 m |
+
+Measured on `projects/tps_demo` (`lighting_perf -- --ignored --nocapture
+tps_demo_dynamic_gi_presets`: its 24×10×24 volume with each preset's settings, 1280×720,
+RTX 3080, 2026-12-12; each frame interleaved with one without relights, medians of 60;
+the machine was running three other builds, load average 8-9, so the CPU-bound frames
+are about twice what an idle machine gives, compare the table above):
+
+| Preset | Frame (without relights) | Whole relight after a lamp changed |
+|---|---|---|
+| Low, nothing changing | 2.6-2.9 ms (2.6-2.9 ms): free | 14 frames, 51-58 ms |
+| Medium | 8.5-10.1 ms (2.5-3.0 ms) | 7 frames, 22-29 ms |
+| High | 8.6-11.1 ms (2.1-2.7 ms) | 3 frames, 11-19 ms |
+
+What a `Realtime` volume costs per frame is mostly CPU: one relight's shadow passes and
+the batch of surface captures (planning and recording six small views per probe), so
+High's four captures and four times the relit probes cost about what Medium's one does;
+the presets differ in how quickly light settles after a change and how soon moving
+objects show up. Low costs nothing until a light changes and then relights over about
+14 frames; its captures are taken once (56 frames of warm-up at the largest capture
+budget here; a bake with saved surfaces skips them).
 
 ### Frame statistics
 
@@ -569,6 +739,39 @@ premultiplied by alpha and written into the HDR target before bloom, so emissive
 ghosts still glow. Consecutive back-to-front draws with the same mesh, texture set and
 pipeline still merge into one instanced call (instance order is draw order). Double-sided and
 mirrored variants exist for every mode.
+
+### Clearcoat, sheen and specular
+
+`MaterialParams::layers` (`MaterialLayers`; on scene materials `Material::layers`, written to
+files only when set) carries glTF's `KHR_materials_clearcoat`, `KHR_materials_sheen`,
+`KHR_materials_specular` and `KHR_materials_ior` factors. glTF import reads them (malformed
+values keep the defaults, out-of-range ones are clamped; the extensions' textures are not
+read), material extraction keeps them, and the material editor shows them under
+*Clearcoat, sheen and specular*. The defaults are the core glTF material, and they travel in
+three extra `vec4`s of the draw data (`DrawData::coat`, `sheen`, `specular`), packed and
+sanitized by `MaterialLayers::packed`.
+
+- **Specular and IOR.** A dielectric reflects `((ior − 1) / (ior + 1))² × specular_color`
+  head-on (0.04 at IOR 1.5), computed on the CPU. `specular` scales the base layer's whole
+  Fresnel term (head-on and grazing alike, as the extension's `f90 = specular` does), mixed
+  towards 1 by metalness; it scales the split-sum image-based terms the same way.
+- **Clearcoat.** A second GGX lobe at the coat's roughness with a fixed 4 % Fresnel and
+  Kelemen's visibility, on the shading normal; where it reflects (`Fc`, by `v · h` for
+  lights, by `n · v` for the environment) it dims everything under it by `1 − Fc`. Its
+  environment reflection is a second probe/sky lookup at the coat's roughness, with its own
+  screen-space reflection trace, so a rough paint under a glossy coat shows sharp reflections.
+- **Sheen.** A Charlie lobe (Estevez and Kulla) with Neubelt's visibility, tinted by
+  `sheen_color`; the layers under it are dimmed by `1 − max(sheen_color) × 0.157` (a constant
+  directional albedo instead of a lookup table), and its environment light is that albedo
+  times the diffuse irradiance.
+- **Area lights** (`area.wgsl`) apply the specular strength to their LTC lobe, light the
+  sheen like the diffuse term and evaluate the clearcoat as a second LTC lobe (one more table
+  lookup per pixel, one more form factor per light, coated materials only). Toon materials
+  and the irradiance relight ignore the layers.
+
+`tests/material_layers.rs` renders a floor under the sun, a rectangle light and the sky: a
+glossy coat adds a sharp highlight, specular 0 removes the reflection, a higher IOR
+strengthens it, and a white sheen brightens grazing light.
 
 ### Stylised materials
 
@@ -961,9 +1164,16 @@ The module docs of `lighting.rs` explain the choices; in short:
   sees the previous one. Back faces of one-sided surfaces mark probes inside geometry as
   invalid. The result is read back with `map_async` and picked up by a later call: nothing
   in a bake waits for the GPU. One probe costs about six renders of the scene at the capture
-  size, so its cost follows the scene's draw and shadow work, not its pixel count.
-- **Dynamic volumes.** `relight_irradiance_volumes` bakes uploaded volumes again while the
-  game runs, spread over frames (`renderer/gi_relight.rs`). A bake's probe costs six renders
+  size, so its cost follows the scene's draw and shadow work, not its pixel count. In the
+  editor, the bake controls (the volume's inspector, Scene Settings › Baked Lighting) have
+  **Compare in the view** toggles for the scene view's *Baked GI* and *Screen-space GI*
+  show flags (before/after the bake, and the bake on its own), and a note while SSGI is on
+  and shown with the bake, since its bounce light adds to the baked light and near the
+  camera can drown it out. When the queue ends, the status bar's "Baking N irradiance
+  volume(s)" gives way to the outcome.
+- **Dynamic volumes.** (For the editor's one-click level-wide setup and the quality
+  presets, see *Performance › Dynamic GI quality*.) `relight_irradiance_volumes` bakes
+  uploaded volumes again while the game runs, spread over frames (`renderer/gi_relight.rs`). A bake's probe costs six renders
   of the scene, most of it the CPU work of culling and recording draws; a relight cannot
   afford that for thousands of probes. But what a probe sees changes only when geometry
   moves; when lights change, only how it is lit does. So each probe first captures a
@@ -1025,7 +1235,10 @@ The module docs of `lighting.rs` explain the choices; in short:
   scene (on the TPS demo about 0.2 ms of CPU in a batch and 0.7 ms of GPU per probe; see
   *Performance*).
 - **Area lights.** Rectangles and discs (`AreaLightShape`), one- or two-sided, with a
-  range. Both terms integrate the polygon (a disc is an octagon of the same area) edge by
+  range. `intensity` is the luminous intensity straight in front of the panel (Ember units,
+  like a point light's); the editor shows and takes it as the panel's total output in lumens
+  (π · intensity per emitting face) with its luminance in nits (cd/m², for its size in the
+  scene, entity scale included) next to it. Both terms integrate the polygon (a disc is an octagon of the same area) edge by
   edge. Diffuse light is its exact form factor. Specular light uses linearly transformed
   cosines (LTC; Heitz, Dupuy, Hill and Neubelt, SIGGRAPH 2016): in the frame of the normal
   and the view direction, the polygon is transformed by the fitted inverse matrix for the
@@ -1053,6 +1266,10 @@ The module docs of `lighting.rs` explain the choices; in short:
   light's; `range` is measured from the nearest point of the shape, so a long strip lights
   its whole length. At most 16 area lights shade a frame (`MAX_AREA_LIGHTS`, those whose
   reach, range plus half diagonal, comes closest to the camera).
+  In the editor, **Create → Light** makes a 2 × 1 m **Area Light**, a 1 m **Disc
+  Light** or a 2 m × 5 cm **Light Strip**, hanging 2.5 m above the spot and shining
+  down onto it; a selected area light shows its outline and arrows the way it shines
+  (both ways when two-sided).
 
   **Area light shadows.** A light with `cast_shadows` joins the local shadow budget (ranked
   like point and spot lights, by its colour × intensity and its reach) and takes one
@@ -1132,6 +1349,41 @@ The module docs of `lighting.rs` explain the choices; in short:
   of the ray and the roughness cut-off. The steps are offset by a per-pixel noise that
   stays fixed from frame to frame: the reflections are not accumulated over frames, so a
   moving noise would make thin reflected objects flicker in a still image.
+- **Screen-space GI.** One bounce of the light on screen (`RenderSettings::ssgi`, off by
+  default; Unreal's SSGI and Godot's SSIL are the models). There is no albedo G-buffer in
+  a forward renderer, so the effect computes *irradiance* and the forward shader applies it
+  to each surface's diffuse colour like any other indirect diffuse light. Four compute
+  passes run after the linear depth pass (`renderer/ssgi.rs`, `ssgi_*.wgsl`):
+  *trace* (half resolution) marches 2, 4 or 8 cosine-weighted rays of 12, 16 or 24 steps
+  per pixel (`quality`) through the linear depth, up to `max_distance`, with `thickness`
+  for hits, and reads what a ray hits from the previous frame's HDR image (the reflection
+  history, reprojected, from a blurred mip; so light bounces again every frame); *temporal*
+  reprojects the last result and averages exponentially (weight 0.92, about 12 frames,
+  while the view or the scene changes; once they have been still for a while every frame
+  weighs the same until the weight reaches 0.975, about 40 frames, so a still view up
+  close loses the blotches a dozen frames of a few rays leave), rejecting taps whose depth
+  shows another surface; *denoise* runs an edge-aware 5×5
+  à-trous filter twice (steps 1 and 2, depth and normal weights); *resolve* upsamples to
+  full resolution guided by depth. The result's `rgb` is the hits' light averaged over all
+  rays and `a` the fraction of rays that missed; the forward shader computes
+  `rgb + a × irradiance` where `irradiance` is what it would have used anyway (an
+  irradiance volume, the reflection probes or the sky), mixed in by `intensity`. Screen
+  and probe light thus blend ray by ray: in a baked room the bounce of a moving lamp shows
+  where its light is on screen, and the bake fills in the rest. The misses are also the
+  occlusion, so SSAO does not run while SSGI is on: the forward shader's fragment stage is
+  at its 16-texture limit, and the GI image takes the SSAO target's binding. The noise
+  changes every frame with `temporal` (and stays fixed without it, so a still image is
+  still); the first frame after enabling it, a resize or an MSAA change has no previous
+  image, so `render_to_rgba` renders a warm-up frame, as for reflections. GPU cost: see
+  *Performance*.
+- **Settling.** `Renderer::settling` (and `SceneRenderer::settling`, which adds dynamic
+  irradiance volumes still capturing, relighting or blending) says whether drawing the
+  same view again would still change the image: SSGI or temporal fog has averaged fewer
+  than 60 frames since the camera, the settings or the scene last changed, or eye
+  adaptation has not reached its target (given up after 1200 frames). The renderer notices
+  view and settings changes; `SceneRenderer` restarts the count when the world's change
+  cursor moves (`Renderer::restart_settling`). A host that draws on demand keeps drawing
+  while it holds; the count is also what lengthens SSGI's memory on a still view.
 - **Binding budget.** The forward shader's fragment stage may sample 16 textures (the
   WebGPU limit). These features add two (the fog volume and the reflection history, in the
   lighting group at bindings 13–19) and the decal buffer one more (binding 24), for 16 in
@@ -1141,9 +1393,127 @@ The module docs of `lighting.rs` explain the choices; in short:
   shader's declarations, and another checks the particle pipelines, which share the
   lighting group); a new forward texture must replace one, or become a storage buffer or
   an array layer.
-- **Allocation.** The froxel textures, the linear depth buffer and the reflection history
-  exist only while a view enables an effect; their pipelines compile on first use. Captures
-  (reflection probes, bakes) and the data debug views skip both effects.
+- **Allocation.** The froxel textures, the linear depth buffer, the reflection history and
+  the GI buffers exist only while a view enables an effect; their pipelines compile on
+  first use. The GI buffers are dropped when it is turned off (18 bytes per pixel, 37 MB at
+  1920 × 1080, on top of the linear depth and the history it shares with reflections,
+  about 15 bytes per pixel). Captures (reflection probes, bakes) and the data
+  debug views skip these effects.
+
+### Baked lightmaps
+
+Irradiance volumes and screen-space GI cannot hold the sharp contact shading and bounce
+colour of a level's static surfaces: a volume has a probe every metre or so, and SSGI only
+sees the screen. Lightmaps store that light per surface texel. They are *Mixed* lighting:
+the lightmap holds the **indirect diffuse light** (the sky occluded by the level, the
+bounced light of the sun, point and spot lights, and glowing surfaces), and the lights'
+direct light and shadows stay real time, so lights can still be moved and dimmed (only
+their bounce is baked).
+
+- **What is baked.** Every active, visible mesh whose `MeshRenderer::lightmap` is on
+  (`MeshLightmap { enabled, scale }`, off by default; `scale` multiplies the scene's texel
+  density for that mesh). Skinned meshes are left out: they move, so they stay dynamic
+  and keep the volumes' and sky's light like every moving object (the editor says so
+  under the checkbox). Meshes with levels of detail are baked level by level: each
+  distinct level mesh gets its own lightmap (id `entity << 16 | level << 12 | draw`,
+  level 0 keeping the plain ids; up to 16 levels of 4096 draws), the texels of level *n*
+  see that level of the object and level 0 of everything else, and every other object
+  sees level 0 (`BakeMesh::lod`, `lightmap/sources.rs`), so a coarse level is not baked
+  dark inside its full-detail mesh. The drawn level picks its own lightmap. The scene's settings are `EnvironmentSettings::lightmaps`
+  (`LightmapSettings { data, texels_per_meter, page_size, samples, bounces, denoise }`,
+  8 texels/m, 1024² pages, 128 samples, 3 bounces, denoised by default).
+- **Lightmap UVs** (`lightmap/uv.rs`). Generated at bake time in world space, so they
+  follow the object's scale and need nothing from the model: triangles are welded by
+  position and grown into charts while their normals stay within 50° of the chart's;
+  each chart is projected onto its average plane, rotated to its smallest bounding
+  rectangle (convex hull, rotating calipers) and sized at the texel density. Charts are
+  packed with a skyline packer with 2-texel padding, one page per object; an object too
+  large for a page shrinks by 0.8 until it fits. Vertices are split at chart seams, so each
+  lightmapped object is drawn from its own *split mesh*, stored in the lightmap file.
+- **Bake** (`lightmap/bake.rs`, `lightmap/trace.rs`). A CPU path tracer on all cores
+  (rayon) over a binned-SAH BVH of every bake mesh. Charts are rasterized conservatively
+  in UV space into a texel position/normal G-buffer. Per texel: cosine-weighted directions
+  (an R2 sequence rotated per texel), next-event estimation of every light as the
+  forward shader evaluates it (`lightmap/sources.rs`): the sun and directional lights
+  (the primary sun's cookie projected along it), point and spot lights with the shader's
+  range falloff, cone, IES profile (same nadir and 0° axes) and spot cookie, and area
+  lights sampled at 4 random points of their rectangle or disc per shading point, one- or
+  two-sided, in the shader's range window; then emissive hits, the sky, and up to 8
+  bounces with Russian roulette after the first. Alpha-tested surfaces
+  (`BakeMesh::alpha_mask`: base colour alpha × factor through the material's UV
+  transforms, against the cutoff) block rays only where the shader keeps their texels;
+  alpha-blended ones let light through, as they cast no shadow at runtime. A texel whose short rays mostly hit back
+  faces is inside geometry and is dropped (no light leaking through walls). An edge-aware
+  à-trous filter (chart, normal and position guided) removes the noise and the charts are
+  dilated into their padding. The sky is read back from the renderer
+  (`Renderer::lightmap_sky`: the prefiltered environment at roughness 0.25 into a 128 × 64
+  map), so a bake lights with the sky the scene view shows. `BakeControl` reports progress
+  and cancels between texel rows; bakes are deterministic.
+- **Storage.** One file per scene, `scenes/<name>.lightmap` next to the scene
+  (`LightmapData::to_bytes`, magic `EMBRLMAP`): the pages as RGB9E5 irradiance plus an
+  RGBA8 dominant direction per texel, and for every baked draw its id
+  (`entity << 16 | draw`), its *key* (FNV-1a of the mesh source and the transform to a
+  millimetre) and its split mesh with lightmap UVs. Files are written with `atomic_write`
+  and ship in exports like every project file.
+- **Drawing.** `SceneRenderer` loads the file the scene names when the path or the file
+  changes and uploads it (`Renderer::set_lightmaps`): texels in a storage buffer (the
+  fragment stage is at its 16-texture limit, so bilinear filtering is done in the shader)
+  and UVs in a view-group buffer read by vertex index. A draw of a lightmapped entity whose
+  key and index count still match its lightmap uses the split mesh and
+  `DrawData::lightmap`; in `ambient_light` the lightmap's irradiance replaces the volumes',
+  probes' and sky's diffuse light, shaped by the dominant direction for normal maps
+  (`irr × max(n·d + 0.5, 0) / max(n_vertex·d + 0.5, 0.1)`). Specular keeps the reflection
+  probes and sky. An entity moved or changed since the bake is *stale*
+  (`SceneRenderer::stale_lightmapped`, `stale_lightmapped_in` without a renderer) and
+  draws with the volumes' and sky's light until the next bake. The Baked GI show flag hides
+  lightmaps with the volumes.
+- **Editor.** Scene Settings › Lightmaps (`gui/scene_settings/lightmaps.rs`): the summary
+  (objects lightmapped, pages, file size, stale objects), **Bake lightmaps** with a progress
+  bar, time left and Cancel, **Clear**, and the quality rows. The Mesh Renderer has
+  **Lightmapped** and **Lightmap scale**. The bake (`core/lightmaps.rs`) is started on the
+  editor's renderer by `lighting_bake::drive` and runs on worker threads while the editor
+  stays usable; the result is saved as one undo step (the file and the setting). Play mode
+  and loading another scene cancel it. Commands *Bake Lightmaps* / *Cancel Lightmap Bake*
+  (Edit › Rendering, the command palette); RPC `lighting.bake_lightmaps`, `lighting.lightmap_status`,
+  `lighting.cancel_lightmap_bake`, `lighting.lightmaps`, `lighting.set_lightmap_settings`,
+  `lighting.clear_lightmaps`. View › Render mode › *Lightmap density* checks the texel
+  density.
+- **Limits.** Only diffuse indirect light is baked (no baked direct light, no specular
+  from lightmaps). Area lights are not visible to bounce rays as glowing surfaces (their
+  light reaches the bake through the surfaces they light). Vertex colour alpha does not
+  cut out texels in the bake. Skinned meshes are never lightmapped. The bake runs on the
+  CPU: a level with a few hundred thousand texels at 128 samples takes
+  seconds to a minute on a desktop CPU.
+
+### Lighting scenarios
+
+A scene can keep several named lightings ("Day", "Night", "Power cut") over one layout
+(`ember_core::lighting_scenarios`, saved in the scene's settings; Unreal's lighting
+scenarios and Unity's baking sets serve the same purpose). A scenario records:
+
+- the **environment** (sky, sun disc and time of day, ambient light, exposure and eye
+  adaptation, fog, grading and the other post effects, SSAO/SSR/SSGI, the dynamic GI budget,
+  and the lightmap file); anti-aliasing (MSAA, FXAA) stays shared, being a quality choice;
+- every **light**: its components (colour, intensity, range, cones, shadows…), whether the
+  light entity is switched on, and for directional lights the rotation (where the sun or
+  moon stands). Where lights stand is layout and shared, like everything else in the scene;
+- every irradiance volume's **baked file**.
+
+The scene always shows the active scenario: editing the lighting edits it. Switching
+(Scene Settings › Lighting Scenarios, `lighting.scenario_switch` over RPC,
+`env.set_lighting_scenario` in scripts) first records the lighting into the scenario being
+left, then applies the other one. **New** duplicates the current lighting under a new
+name and makes it active, so the usual workflow is: set up the day, add "Day", add
+"Night", make the night, switch back and forth. Bakes made while a scenario is active go
+to files named after it (`scenes/level.night.7.irradiance`, `scenes/level.night.lightmap`),
+so baking the night never overwrites the day's bounce light; the scenario remembers its
+files. Every reflection probe recaptures when the scenario changes (static ones too), so
+reflections follow. A light added after a scenario was recorded keeps its state when that
+scenario is applied, until the scenario is left once (which records it).
+
+Switching costs what loading the other scenario's baked files costs (each volume's file is
+read and uploaded once and then cached by path; a lightmap file is reloaded) plus one
+recapture of every probe; nothing else is rebaked.
 
 ### Particles
 
@@ -1231,6 +1601,31 @@ procedural soft round dot), a flipbook grid and a `ParticleBlendMode`.
   per frame (expansion plus the upload copy) and nothing measurable at the few thousand
   points that 16-point trails on a few hundred particles make, so it is not done.
 
+- **GPU-simulated emitters.** `FrameDesc::gpu_particles` (`GpuParticleEmitter`) and
+  `FrameDesc::gpu_particle_spawns` (`GpuParticleSpawn`) describe emitters whose particles
+  live in a storage buffer the renderer keeps between frames (`gpu_particles.rs`,
+  `renderer/gpu_particles.rs`). The caller spawns: every new particle arrives once, already
+  in its pool slot, with its birth number (`serial`); the renderer keeps per pool the
+  emitter clock it advanced to, the clear `generation` and the last birth it wrote, so a
+  frame only *describes* the emitter and several renderers of one world (the editor's quad
+  view) each keep their own pool in step. Per frame a compute pass (`cs_advance`, 64 per
+  workgroup) advances the pool's active slots by the clock's progress (at most 1 s):
+  gravity, drag, the turbulence field (a WGSL port of the CPU value noise, same constants)
+  and the speed and spin curves, integrated like the CPU step; then `cs_spawn` writes the
+  births the pool does not hold yet, so a particle born this frame is not advanced twice.
+  Curves and the colour × alpha gradient arrive baked to 32 samples. The draw
+  (`vs_gpu_particle` in `gpu_particles.wgsl`) expands every active slot into a billboard
+  through the same `particle_billboard()` and fragment shaders as CPU particles (free slots
+  are moved outside the clip volume); its pool and parameters share bind group 1 with the
+  texture (bindings 9 and 10), which keeps the pipeline within four groups. GPU draws join
+  the back-to-front interleaving of batches and trails by their emitter's centre; their
+  particles are not sorted among themselves. Pools are keyed by `GpuParticleEmitter::pool`,
+  recreated when the capacity changes (at most 2²⁰ slots) and freed after
+  `GPU_POOL_GRACE_FRAMES` frames without a mention. `drawn_gpu_particle_slots()` and
+  `gpu_particle_pool_count()` report them. The runtime side (slot accounting, which
+  emitters qualify) is in `ember-runtime/src/particles.rs`; measured costs in
+  [vfx.md](vfx.md#gpu-simulation).
+
 ### Skinning and morph targets
 
 A `DrawItem` with `deform: Some(Deform { joint_offset, joint_count, weight_offset,
@@ -1286,6 +1681,10 @@ pool cost a level of 1,200 rigid meshes and two characters 0.2 ms a frame.
 
 `COLOR_0` (RGB or RGBA, float or normalized integers) multiplies the base color and its alpha
 (also in alpha-masked prepass and shadow coverage); meshes without colors are white.
+Colors painted onto one instance (`MeshRenderer::vertex_paint`, the editor's Paint Mesh tool)
+replace the mesh's own for that instance only: it draws its own copy of each painted part,
+cached by the painted list (`render/painted_meshes.rs`); a list that no longer fits its part
+(the model changed) is ignored, and skinned or morphed meshes keep their own colors.
 `KHR_texture_transform` (offset, rotation, scale) is imported per texture slot and applied in the
 fragment shader (`MaterialParams::uv_transforms`, order: base color, metallic-roughness,
 normal, occlusion, emissive). A `texCoord` override other than 0 is reported and ignored.
@@ -1389,10 +1788,51 @@ material's filter and wrap for every textured slot, off by default (the slot fol
 material); on, the slot gets its own filter and wrap rows.
 
 **Models** (`.glb`/`.gltf`; the *Import settings…* dialog of the asset's context menu, over RPC
-`model.import_settings` / `model.set_import_settings`). Placement settings are applied when the
-model is placed in a scene (`scale`, `up_axis`, extracted `materials`, and `collision`: a box
-fitted to each mesh's bounds, its convex hull or its exact triangles, on every mesh entity
-except skinned ones). Geometry settings are applied by the glTF importer on every load
+`model.import_settings` / `model.set_import_settings`).
+
+* **Scale and up axis are part of the asset**, like Unreal's import uniform scale: every load
+  bakes them into the model's root nodes and their animation channels
+  (`GltfScene::bake_root_transform`, after geometry processing so the cache does not depend on
+  them), so every instance (placed before or after, by the editor, `world.spawn_model` or a
+  prefab) shows the model at its import size with a root scale of 1. Placed instances keep a
+  copy of each node's transform, so saving a new scale or axis in the editor re-bases the root
+  nodes of the model's instances in the open scene (one undo step) and in the project's other
+  scenes and prefabs on disk (`new × old⁻¹ × current`, so parts moved by hand keep their
+  offset). Settings files written before this (`baked: false`, the field is absent) applied the
+  transform to each placed instance's root and keep doing so until saved again, which moves
+  the transform from the instance roots onto the root nodes.
+* **Size check.** glTF is metres by specification, but centimetre and millimetre files are
+  common. The import dialog lists each model's size, and the import settings show the size at
+  the chosen scale; a model larger than 50 m or smaller than 1 cm gets a one-click suggestion
+  (*This model is 154 m long. Import at 0.01 (1.5 m)?*), one over 10 m a gentler one
+  (`model.dimensions`).
+* **Materials** (`materials`, by glTF material, matched by name) are the model's material
+  remap: the extracted (or picked) material asset that replaces each of the model's own
+  materials for every instance in every scene. An instance can still override a primitive
+  with a slot of its own (`MeshRenderer::material_slots`) or the whole mesh with a material
+  asset; precedence: slot, material asset, inline override, remap, the model's own.
+* **Shared materials on import.** With *Extract materials*, *Use existing materials* (on by
+  default; `asset.import`'s `reuse_materials`) works like Unreal's "use existing": a model
+  material named like a material asset the project already has (`Stone` and
+  `Stone.material.ron`, case ignored, one in the model's own `<model>_materials` folder
+  first) uses that asset, the artist's edits included, instead of a new copy, so a kit of
+  wall, floor and door pieces sharing materials imports each once (the import report lists
+  them as reused). Exporter default names (`Material.001`, `lambert1`, `Material #25`, an
+  empty name) say nothing about the material, so those are shared only with an identical
+  material (same values, textures with the same pixels). Textures only reused materials need
+  are not written, and a name taken by a different file gets a free one. Untick it to give
+  every model copies of its own.
+* **Separate parts.** A file holding several separate models at the origin (a vehicle kit)
+  can be split into one prefab per top-level part (*Split into separate models* in the import
+  settings and the asset's context menu, `model.split`); the prefabs keep using the model's
+  meshes and settings.
+* `collision` (a box fitted to each mesh's bounds, its convex hull or its exact triangles, on
+  every mesh entity except skinned ones) is added when the model is placed.
+* `animation_sources` (*Animations from other models*): other models whose clips this one
+  plays, retargeted onto its skeleton when its clips load; see
+  [animation.md](animation.md#retargeting).
+
+Geometry settings are applied by the glTF importer on every load
 (`ParseOptions::processing`, `mesh_process`):
 
 | Setting | Effect |
@@ -1513,6 +1953,51 @@ pipelines of its own on any thread of the same device (`filter_and_wait` also wa
 so a worker can prepare skies the drawing thread then switches to in well under a millisecond
 (the editor's asset previews do, with panoramas scaled down by `RgbaF32Image::downscaled`).
 
+#### Physical sky
+
+`environment.physical_sky` (`ember_core::atmosphere::PhysicalSky`) computes the sky from
+the primary sun like Unreal's Sky Atmosphere or Unity HDRP's Physically Based Sky, so moving
+the sun changes the time of day. The model is Bruneton's: Rayleigh scattering (sea-level
+coefficients 5.8/13.6/33.1 ×10⁻⁶ m⁻¹, 8 km scale height), Mie haze (4 ×10⁻⁶ m⁻¹, 1.2 km
+scale height, Cornette-Shanks phase with `haze_anisotropy`), an ozone layer and a cheap
+multiple-scattering term, single-scattered along 24 view and 8 sun samples per direction.
+`SkyTable` integrates the sky once per sun direction into a 64×32 table whose rows crowd the
+horizon; the runtime (`render::physical_sky_image`) expands it to a 512×256 panorama with the
+sun disk (limb-darkened, `sun_size` degrees), multiplies it by the sun's colour × intensity
+and uploads it like an HDRI, so the IBL, reflections and fog follow the sky. The panorama is
+rebuilt only when a setting or the sun's quantized direction changes.
+
+Settings: `air` (Rayleigh density, 0 = space), `haze` (Mie density; 30 is an overcast
+whiteout), `haze_anisotropy`, `ground_color` (the ground below the horizon, lit by the sun and
+the sky; under a low sun the haze over distant land keeps the horizon's glow for the first
+tens of degrees below it, so a sunset seen from a platform is not a black void), `intensity`, `sun_disk`, `sun_size`, `drive_sun`, and the night: `stars`,
+`moon`, `moon_intensity`. With `drive_sun` the primary directional light is filtered
+through the same air (`PhysicalSky::sun_light`: transmittance normalised so a clear midday sun
+keeps its colour, so it turns orange at sunset). The direct light fades out as the disk sets
+(`PhysicalSky::sun_visibility`: whole from 0.5° above the horizon, gone 0.8° below it), so a
+sun under the horizon never lights a wall. Night begins as the disk sets (`sun.y` under
+−0.014, about −0.8°) and is whole at −4° (`PhysicalSky::night`, an ease-out: it rises fastest
+just after sunset, where the sky's own light falls fastest), and moonlight fades in with it,
+a cool light of `moon_intensity` times the sun's intensity shining from the moon
+(`PhysicalSky::moon_direction`: opposite the sun in azimuth, at the sun's depth but never
+lower than 25°, so moonlight at dusk comes from high enough to light anything). The Sunset
+and Night presets light the ground about equally at the same exposure, and dusk between them
+dips by less than two stops at the moment of sunset and stays within a stop of night after
+(a test integrates the light on the ground across it); before, the moon came in late and low
+and dusk was four stops darker than either. Meanwhile the sky shows stars and the moon over
+a moonlit sky: the moon scatters through the same air as the sun, `moon_intensity` times dimmer and
+cool, so a night scene has a dark blue sky and the ambient light that keeps its shadows from
+going pure black (without the moon only a faint airglow is left).
+
+The editor's Scene Settings › Sky & Ambient Light has a **Sky** row (Physical, Sky colour,
+Gradient, HDRI map, Default) and presets (`scene.sky_preset`, `EditorCore::apply_sky_preset`):
+Day, Sunset, Night, Overcast and Space set the physical sky, the Sun's elevation and intensity
+(creating a Sun when the scene has none, keeping its compass direction) and the exposure in
+one undo step; Studio sets a neutral grey gradient with a soft key light. *Sky colour* is a
+gradient made from one colour (`SkyGradient::from_sky_color`): the horizon is a paler mix of
+it and the ground a neutral grey of the sky's brightness, so a single pick never gives a
+coloured floor.
+
 Two settings change the ambient light without touching the visible sky:
 `RenderSettings::ibl_tint` multiplies the diffuse and specular IBL (on top of `sky_tint`,
 which tints both), and `RenderSettings::ambient_light` adds a constant radiance to the
@@ -1541,7 +2026,12 @@ of the lights uniform, so they cost nothing per draw.
   console error with the line when it does not compile. Material assets' shaders and
   parameters merge like their other fields (inline parameter values win).
 - Components: `directional_light`, `point_light` and `spot_light` (angles in degrees) all have
-  `use_temperature` + `temperature` (Kelvin) and `cast_shadows`; the `camera` component has
+  `use_temperature` + `temperature` (Kelvin) and `cast_shadows`. The component defaults stay
+  as scenes stored them, but lights made in the editor (Create menu, Add Component) cast
+  shadows, every new light's intensity suits the scene's exposure (`core::light_defaults`, see
+  "Light units"), and spot and area lights made from the Create menu hang between
+  the camera and what the middle of the view shows, aimed at it (`commands::aimed_light_offset`),
+  so they light the visible side of a wall instead of its back; the `camera` component has
   `orthographic`, `ortho_size` (half height), `exposure_compensation` and `override_grading` +
   `grading`. Scene `environment` settings mirror the renderer's (`fog`, `grading`,
   `color_lut` and `color_lut_input` (`Display` or `AcesCct`), `auto_exposure`, `msaa_samples`, `fxaa`, `sky_intensity`, `sky_tint`,
@@ -1550,7 +2040,8 @@ of the lights uniform, so they cost nothing per draw.
   a shadow-casting sun, otherwise not at all; set: that limit, sun or not),
   `hdri_rotation` in degrees, `sky_gradient` (the colours and curves of the procedural sky
   used without an HDRI, Godot's `ProceduralSkyMaterial` formula; the runtime renders it
-  with `vertical_gradient_equirect` and uploads it like an HDRI), `ssao.direct_lighting`, `shadows.local_*`).
+  with `vertical_gradient_equirect` and uploads it like an HDRI), `physical_sky` (see
+  *Physical sky*; wins over `sky_gradient`, loses to `hdri`), `ssao.direct_lighting`, `shadows.local_*`).
 - Material assets: a mesh renderer's `material_asset` (`.material.ron`, every `material`
   field optional) replaces its inline material and, for glTF meshes, the model's own
   materials. glTF meshes also have per-primitive `material_slots` (optional material
@@ -1583,6 +2074,30 @@ of the lights uniform, so they cost nothing per draw.
   every 0.5 s as part of `SceneRenderer::reload_changed_assets`, alongside textures, models and
   the color LUT, or forced with `reload_changed_materials`);
   broken files are reported once through `take_errors` and the inline material is used.
+- Material instances: a material asset with `parent` (a project path to another
+  `.material.ron`) inherits every field from it except those named in `overrides`
+  (`ember_core::material_instance`). The file still stores a full snapshot of its values,
+  so tools that ignore `parent` read sensible values, but renderers resolve the chain (up to
+  8 parents deep) when loading, so editing the parent updates every instance; the cache
+  watches every file of the chain. A missing parent, a cycle or a chain that is too deep
+  is reported once and the instance falls back to its own values. An override names a
+  field (`roughness`) or, for `shader_params`, `shader_textures`, `layers` and `stylized`,
+  one entry (`shader_params.tint`, `layers.clearcoat`), so an instance changing one custom
+  shader parameter keeps inheriting the others.
+  *Parameters* (Unreal's material parameters): a parent material may list the fields it
+  exposes to its instances (`parameters: [(field, name, group)]`), inherited by every
+  instance down the chain; without a list, instances show the standard PBR fields and the
+  custom shader's parameters. The editor creates instances from the Assets panel's context
+  menu, the material inspector's header ("Create material instance"), a material slot's
+  "⋯" menu or a primitive's "Make instance for this object" in the entity inspector
+  (`material.create_instance`, `material.instance_for`). An instance's inspector lists the
+  parameters by group, each with an override checkbox (ticking or editing a value
+  overrides it), its name highlighted while overridden and a reset arrow
+  (`material.reset_override`); "All fields" edits the rest. A parent material edits its
+  list under *Instance parameters* (`material.set_parameters`, `material.parameters`).
+  Shared material assets (a slot, the material asset, or the model's extracted
+  materials) are edited inline in the entity inspector, which says how many objects
+  share the asset; double-clicking the material's header opens it.
 - The color LUT asset is re-uploaded only when `environment.color_lut` or the file changes.
 - Particles: the runtime simulates every `particle_emitter` on the CPU
   (`ember_runtime::particles`: `ParticleSystem` in the game loop, a preview system in the
@@ -1600,7 +2115,16 @@ of the lights uniform, so they cost nothing per draw.
   around local +Y, `Box {half_extents}`), `direction_randomness` (0–1), `color` and optional
   `color_alt` (random between the two), `intensity` (HDR multiplier), `gravity` (world-space
   m/s²), `drag` (1/s), `size_over_lifetime` (curve keys `{t, value}`, empty = 1),
-  `color_over_lifetime` (gradient keys `{t, color}`, empty = white), `texture`, `flipbook`
+  `color_over_lifetime` (gradient keys `{t, color}`, empty = white), the multiplier curves
+  `speed_over_lifetime` (scales the motion along the velocity), `spin_over_lifetime`,
+  `alpha_over_lifetime` (× the gradient's alpha) and `rate_over_time` (× `rate`, over the
+  emission cycle; sampled at the middle of each step's emission window), `noise`
+  (turbulence: `strength` in m/s², 0 = off, `frequency` per metre, `scroll` per second,
+  `octaves` 1–4; deterministic value noise sampled at the particle's position in its
+  simulation space, added to the acceleration), `texture` (a project image, or a built-in
+  `builtin:soft|smoke|flame|spark|dust` generated by `ember_runtime::particle_textures`,
+  uploaded once per renderer and never loaded from disk; `builtin:flame` is a 4×4
+  flipbook that loops), `flipbook`
   (`columns`, `rows`, `fps`: 0 = once over the life, `random_start`), `blend` (`Additive` or
   `Alpha`), `space` (`World`: particles stay where emitted; `Local`: they move with the
   entity), `seed` (0 derives one from the entity id) and `unscaled_time`. The entity's scale
@@ -1612,6 +2136,7 @@ of the lights uniform, so they cost nothing per draw.
   the longest lifetime are skipped without simulating them, burst repetitions before the
   step are not walked and at most `max_particles` spawns are attempted per emitter and step.
   Looping emitters wrap their cycle clock, so they keep their rate however long they run.
+  Unused curves and turbulence are skipped by the update (no per-particle cost).
   The update does not allocate once each emitter's pool has grown
   (`tests/particles_alloc.rs` enforces it). Curves (`size_over_lifetime` and the trail
   curves) have an `interpolation`: `Linear` (the default, and what older scenes load as)
@@ -1646,6 +2171,20 @@ of the lights uniform, so they cost nothing per draw.
   2²⁰ points, so recording and extraction do not allocate in a steady state either; a
   trail ends with its particle. The emitter's blend mode, soft fade and lit amount apply to
   its trails.
+- Particle lights: `particle_emitter.lights` (off by default; Unity's Lights module):
+  `enabled`, `ratio` (0–1 share of the particles that carry a light), `max_lights` (per
+  emitter, at most `MAX_PARTICLE_LIGHTS_PER_EMITTER` = 64), `range` (m), `size_affects_range`
+  (× the particle's current size), `intensity` (like a point light's), `use_particle_color`
+  (start colour × `color_over_lifetime`; off uses `color`) and `alpha_affects_intensity`
+  (lights fade with their particles). Each selected particle becomes a shadowless
+  `PointLightDesc` at its drawn position (`ember_runtime::particles::extract_lights`).
+  Which particles carry one is a hash of their birth number (`Particle::serial`), so
+  turning lights on does not change the random stream, and the oldest selected particles
+  keep their lights while the emitter is over its `max_lights`, so lights do not jump. Across
+  emitters at most `MAX_PARTICLE_LIGHTS` (32) are kept per frame, the nearest to the camera,
+  and only in the point-light slots the scene's own lights leave free: an effect never
+  turns off a placed light. They light meshes, lit particles and volumetric fog like any
+  point light.
 - Collisions: `particle_emitter.collision` (off by default): `enabled`, `planes` (up to 8
   infinite world-space planes `{point, normal}`; particles stay on the side the normal
   points to, and one spawned behind a plane is pushed out), `colliders` (also hit the
@@ -1664,6 +2203,18 @@ of the lights uniform, so they cost nothing per draw.
   left it; the editor's preview, script prewarms and other updates without a physics world
   (`ParticleSystem::update`) collide with the planes only. A depth-buffer collision tier
   was not chosen: it would depend on the camera and the GPU, and miss what is off screen.
+- Module stack: `particle_emitter.modules` (up to 32 `{module, enabled}` entries;
+  `ember_core::particle_modules`) orders and switches the emitter's modules within their
+  stages (Emitter, Spawn, Update, Events, Render). Built-in modules (`SpawnRate`, `Shape`,
+  `Gravity`, `SizeOverLife`, `Sprite`, ...) are unit variants whose settings are the fields
+  above; stackable ones carry theirs (`{"Force": {"acceleration": [0, 2, 0], "local":
+  false}}`, `AddVelocity`, `Attractor`, `Vortex`, `TurbulenceLayer` (a `noise`),
+  `SpeedLimit`). An empty list is the classic stack (required modules plus every built-in
+  in use, in the historical order), so older scenes play unchanged; a built-in in use but
+  missing from a saved list runs at the end of its stage. The simulation compiles the stack
+  into fixed spawn and update programs each step (`ember_runtime::particle_stack`), so
+  custom stacks stay allocation-free; only the classic stack runs on the GPU
+  (`ParticleEmitter::has_plain_stack`). Guide: [vfx.md](vfx.md#the-module-stack).
 - Sub-emitters: `particle_emitter.sub_emitters` (up to 8): `trigger` (`Birth`, `Death` of
   age or by a hit, `Collision` impacts), `emitter` (the entity whose `particle_emitter`
   spawns, usually a child with `play_on_start` off; the edit-mode preview does not auto-play
@@ -1683,7 +2234,10 @@ of the lights uniform, so they cost nothing per draw.
   removes; right-click and Delete remove; the toolbar sets Linear/Smooth and applies presets:
   Constant, Grow, Shrink, Fade in, Fade out, Pulse, Ease in, Ease out) and gradients on a bar
   with draggable key markers (same selection, add and remove gestures, presets such as
-  Fire, Smoke, Sparks, Magic and Rainbow). *Mesh particles*, *Trails* and *Collision* each
+  Fire, Smoke, Sparks, Magic and Rainbow). The rate, speed, spin and opacity curves read
+  "(off)" until they have keys and have a **Turn off** button; turbulence shows its settings
+  once it has a strength; **Built-in** picks a generated texture and sets its flipbook
+  layout. The artist guide is [vfx.md](vfx.md). *Mesh particles*, *Trails* and *Collision* each
   start with one checkbox and show their settings once switched on; *Sub-emitters* is a
   list with an entity picker per entry.
 - Level of detail: a `lod` component lists coarser meshes for an entity's mesh renderer
@@ -2097,6 +2651,13 @@ driver (580.x), in parallel.
   10 000 or fewer). Alpha particles are sorted within a
   batch; separate alpha emitters that overlap in depth are ordered per batch. Lit
   particles take one unfiltered tap of local light shadows (see *Particles*).
+- Screen-space GI only bounces what is on screen, by design: light from a wall behind the
+  camera or around a corner comes from the irradiance volumes, probes or sky (bake a
+  volume, or set its Update to Realtime for moving lights), and a lit wall that leaves the
+  screen takes its bounce with it over the accumulation's dozen frames. It reads the
+  previous frame, so its light lags by a frame, and transparents and particles neither
+  receive nor cast it. It is computed at half resolution: thin objects may miss contact
+  light, and fast camera motion shows noise in newly revealed areas until it accumulates.
 - Screen-space reflections only show what is on screen, by design: where a ray leaves the
   screen, passes behind an object or ends without a hit, the reflection is the reflection
   probes' or the sky's (`ambient_light`, the same lookup surfaces without reflections use),

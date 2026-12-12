@@ -1,0 +1,67 @@
+// Disappearing platform: when the player steps on it, it flashes as a
+// warning, then vanishes (the player falls through) and comes back after a
+// while. The classic obby trap. Works on any object that collides: a
+// platform with its own collider, or a blockout piece (its parts vanish).
+export var target_tag: str = "player"
+// Seconds it flashes after the player touches it, before it goes.
+export var warning_time: float = 1.0
+// Seconds it stays gone.
+export var gone_time: float = 3.0
+// How much of it shows while gone: 0 is invisible, 0.2 a faint ghost that
+// shows where it comes back.
+export var ghost_alpha: float = 0.15
+// The colour it flashes while warning.
+export var flash_color: vec3 = vec3(1.0, 0.25, 0.2)
+// Whether it is gone right now (other scripts can read it).
+export var gone: bool = false
+
+// Its colour, read at the start (the flash goes back to it).
+var base_color = vec3(1, 1, 1)
+var busy = false
+
+fn on_start() {
+    base_color = self.color
+}
+
+fn on_collision(other: entity) {
+    if busy or not other.has_tag(target_tag) {
+        return
+    }
+    busy = true
+    start(vanish)
+}
+
+fn vanish() {
+    // Flash faster and faster, so the player knows to jump.
+    var left = warning_time
+    var on = true
+    while left > 0.0 {
+        if on {
+            self.color = flash_color
+        } else {
+            self.color = base_color
+        }
+        on = not on
+        let step = math.max(0.06, 0.2 * left / math.max(warning_time, 0.01))
+        wait(step)
+        left -= step
+    }
+    self.color = base_color
+    // Gone: things fall through it, and it is see-through or hidden.
+    gone = true
+    self.solid = false
+    if ghost_alpha > 0.0 {
+        self.transparent = true
+        self.alpha = ghost_alpha
+    } else {
+        self.visible = false
+    }
+    wait(gone_time)
+    // Back.
+    self.visible = true
+    self.alpha = 1.0
+    self.transparent = false
+    self.solid = true
+    gone = false
+    busy = false
+}

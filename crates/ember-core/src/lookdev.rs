@@ -1,4 +1,4 @@
-//! Look-development data: the spot light component, per-material texture transforms and
+//! Look-development data: the spot light component, light profiles and cookies, per-material texture transforms and
 //! samplers, fog, color grading and eye adaptation settings, and `.material.ron` assets.
 //!
 //! These types mirror the renderer's settings but live here because scenes, prefabs and
@@ -91,6 +91,73 @@ impl Default for SpotLight {
             cast_shadows: true,
             use_temperature: false,
             temperature: DEFAULT_TEMPERATURE,
+        }
+    }
+}
+
+/// An IES photometric profile shaping the point or spot light on the same entity, the
+/// way a real luminaire spreads its light (a downlight's cone, a wall washer's fan). The
+/// light's intensity stays its peak: the profile only shapes it. Points aim the profile's
+/// nadir (0°) along the entity's local −Y, spots along their axis; the entity's rotation
+/// turns asymmetric profiles.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LightProfile {
+    /// The `.ies` file (project path); empty for none.
+    pub ies: String,
+}
+
+impl LightProfile {
+    /// The profile file, normalised; `None` when empty or invalid.
+    #[must_use]
+    pub fn file(&self) -> Option<String> {
+        (!self.ies.trim().is_empty())
+            .then(|| normalize_path(&self.ies).ok())
+            .flatten()
+    }
+}
+
+/// Default world size of a directional light's cookie, in metres.
+pub const DEFAULT_COOKIE_SIZE: f32 = 10.0;
+
+/// An image projected by the spot light on the same entity (a gobo: a window frame,
+/// leaves) or tiled under the directional light on it (cloud shadows). Colours tint the
+/// light; alpha masks it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LightCookie {
+    /// The image (project path, PNG or JPEG); empty for none.
+    pub texture: String,
+    /// Directional lights: world size of one repeat of the image, in metres. Moving the
+    /// light's entity scrolls it (drifting clouds).
+    pub size: f32,
+}
+
+impl Default for LightCookie {
+    fn default() -> Self {
+        Self {
+            texture: String::new(),
+            size: DEFAULT_COOKIE_SIZE,
+        }
+    }
+}
+
+impl LightCookie {
+    /// The image file, normalised; `None` when empty or invalid.
+    #[must_use]
+    pub fn file(&self) -> Option<String> {
+        (!self.texture.trim().is_empty())
+            .then(|| normalize_path(&self.texture).ok())
+            .flatten()
+    }
+
+    /// [`Self::size`] made usable (finite, 0.01–100 000 m).
+    #[must_use]
+    pub fn size_clamped(&self) -> f32 {
+        if self.size.is_finite() {
+            self.size.clamp(0.01, 100_000.0)
+        } else {
+            DEFAULT_COOKIE_SIZE
         }
     }
 }
@@ -388,6 +455,36 @@ impl SkyGradient {
         }
     }
 
+    /// The gradient of one sky colour (the "Sky colour" mode): `sky` straight
+    /// up, a paler band of it at the horizon, and a ground that follows it
+    /// (a darker, warmer shade of the horizon), at brightness `energy`.
+    #[must_use]
+    pub fn from_sky_color(sky: Vec3, energy: f32) -> Self {
+        let sky = if sky.is_finite() {
+            sky.clamp(Vec3::ZERO, Vec3::splat(1.0e4))
+        } else {
+            Self::default().top
+        };
+        let horizon = sky.lerp(Vec3::splat(sky.max_element()), 0.65);
+        let d = Self::default();
+        Self {
+            top: sky,
+            horizon,
+            curve: d.curve,
+            ground_horizon: horizon * 0.6,
+            ground_bottom: horizon * Vec3::new(0.3, 0.27, 0.23),
+            ground_curve: d.ground_curve,
+            energy,
+        }
+    }
+
+    /// Whether this gradient is the one [`Self::from_sky_color`] makes of its
+    /// top colour (shown as the simple "Sky colour" mode).
+    #[must_use]
+    pub fn is_sky_color(&self) -> bool {
+        *self == Self::from_sky_color(self.top, self.energy)
+    }
+
     /// Linear radiance of the (sanitized) sky in the unit direction `dir` (Y up).
     #[must_use]
     pub fn radiance(&self, dir: Vec3) -> Vec3 {
@@ -463,30 +560,95 @@ impl Default for ColorGradingSettings {
 }
 
 /// Eye adaptation (automatic exposure).
+///
+/// The camera meters the scene and exposes its average luminance as middle grey, like
+/// Unreal's and Unity's auto exposure. The scene's exposure (`exposure_ev`, with the
+/// grading's and the camera's compensation) then works as an *exposure compensation* on
+/// top of the metered exposure, and the result is held between two absolute camera
+/// exposures, [`Self::min_ev100`] and [`Self::max_ev100`] (EV100, the camera scale where
+/// 15 is a sunny day: see [`REFERENCE_EV100`]). The limits are what keep a night a night:
+/// metering a moonlit scene alone would expose it like day, so its preset holds the camera
+/// within a couple of stops of the night's own exposure ([`Self::around`]).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoExposureSettings {
     /// Enable eye adaptation.
     pub enabled: bool,
-    /// Lowest metered EV.
-    pub min_ev: f32,
-    /// Highest metered EV.
-    pub max_ev: f32,
+    /// Lowest camera EV100 the adaptation may reach: how far it brightens a dark view
+    /// (a lower value brightens more).
+    pub min_ev100: f32,
+    /// Highest camera EV100 the adaptation may reach: how far it darkens a bright view.
+    pub max_ev100: f32,
     /// Adaptation rate towards brighter scenes (1/s).
     pub speed_up: f32,
     /// Adaptation rate towards darker scenes (1/s).
     pub speed_down: f32,
+    /// The metering limits of scenes saved before they were absolute EV100 (`min_ev`:
+    /// metered EV relative to the reference, whatever the scene's exposure), converted by
+    /// [`crate::scene::EnvironmentSettings::migrate_legacy_exposure`]. Never saved.
+    #[serde(rename = "min_ev", skip_serializing)]
+    pub legacy_min_ev: Option<f32>,
+    /// See [`Self::legacy_min_ev`] (`max_ev`).
+    #[serde(rename = "max_ev", skip_serializing)]
+    pub legacy_max_ev: Option<f32>,
 }
+
+/// Stops the adaptation of [`AutoExposureSettings::around`] may brighten or darken the
+/// camera from a scene's own exposure.
+pub const AUTO_EXPOSURE_REACH: f32 = 2.0;
 
 impl Default for AutoExposureSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            min_ev: -5.0,
-            max_ev: 5.0,
+            min_ev100: 10.0,
+            max_ev100: 17.0,
             speed_up: 3.0,
             speed_down: 1.0,
+            legacy_min_ev: None,
+            legacy_max_ev: None,
         }
+    }
+}
+
+impl AutoExposureSettings {
+    /// Limits [`AUTO_EXPOSURE_REACH`] stops either side of the camera EV100 of a scene
+    /// exposure of `exposure_ev` stops: adaptation follows a dark corner or a bright window
+    /// but never turns the scene into another time of day.
+    #[must_use]
+    pub fn around(self, exposure_ev: f32) -> Self {
+        let ev = if exposure_ev.is_finite() {
+            exposure_ev
+        } else {
+            0.0
+        };
+        let camera = ev100_of_exposure(ev);
+        Self {
+            min_ev100: camera - AUTO_EXPOSURE_REACH,
+            max_ev100: camera + AUTO_EXPOSURE_REACH,
+            ..self
+        }
+    }
+
+    /// Converts limits saved relative to the reference ([`Self::legacy_min_ev`]) into
+    /// absolute EV100 for a scene exposure of `exposure_ev` stops: the same camera
+    /// exposures as before. Returns whether anything was converted.
+    pub fn migrate_legacy(&mut self, exposure_ev: f32) -> bool {
+        let ev = if exposure_ev.is_finite() {
+            exposure_ev
+        } else {
+            0.0
+        };
+        let mut migrated = false;
+        if let Some(min) = self.legacy_min_ev.take() {
+            self.min_ev100 = REFERENCE_EV100 + min - ev;
+            migrated = true;
+        }
+        if let Some(max) = self.legacy_max_ev.take() {
+            self.max_ev100 = REFERENCE_EV100 + max - ev;
+            migrated = true;
+        }
+        migrated
     }
 }
 
@@ -639,7 +801,16 @@ pub enum MaterialAssetError {
     /// The shader reference inside the material is invalid.
     #[error("invalid shader `{0}` in material asset (expected builtin:<name> or a .wgsl path)")]
     BadShader(String),
+    /// The parent of a material instance is not a material asset path.
+    #[error("invalid parent `{0}` in material asset (expected a .material.ron path)")]
+    BadParent(String),
+    /// The file could not be read.
+    #[error("{0}")]
+    Read(String),
 }
+
+/// Most fields a material instance may list as overridden.
+pub const MAX_MATERIAL_OVERRIDES: usize = 64;
 
 /// Validates and normalizes a material asset path.
 pub fn material_path(path: &str) -> Result<String, MaterialAssetError> {
@@ -681,6 +852,32 @@ pub fn parse_material(text: &str) -> Result<Material, MaterialAssetError> {
     }
     crate::material_shader::sanitize_params(&mut material.shader_params);
     crate::material_shader::sanitize_textures(&mut material.shader_textures);
+    if let Some(parent) = material.parent.as_mut() {
+        *parent =
+            material_path(parent).map_err(|_| MaterialAssetError::BadParent(parent.clone()))?;
+    }
+    // Override names are field (or field entry) names: short, and bounded in number.
+    material
+        .overrides
+        .retain(|f| crate::material_instance::valid_field_name(f));
+    while material.overrides.len() > MAX_MATERIAL_OVERRIDES {
+        material.overrides.pop_last();
+    }
+    // Exposed parameters: valid fields, each once, short names, bounded in number.
+    let mut seen = std::collections::BTreeSet::new();
+    material.parameters.retain(|p| {
+        crate::material_instance::valid_field_name(&p.field) && seen.insert(p.field.clone())
+    });
+    material
+        .parameters
+        .truncate(crate::material_instance::MAX_MATERIAL_PARAMETERS);
+    for p in &mut material.parameters {
+        for text in [&mut p.name, &mut p.group] {
+            if text.chars().count() > 64 {
+                *text = text.chars().take(64).collect();
+            }
+        }
+    }
     Ok(material)
 }
 
@@ -697,6 +894,33 @@ pub fn material_to_ron(material: &Material) -> Result<String, MaterialAssetError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_profiles_and_cookies_name_valid_files() {
+        assert_eq!(LightProfile::default().file(), None);
+        let p = LightProfile {
+            ies: "lights/./down.ies".into(),
+        };
+        assert_eq!(p.file().as_deref(), Some("lights/down.ies"));
+        assert_eq!(
+            LightProfile {
+                ies: "../x.ies".into()
+            }
+            .file(),
+            None
+        );
+        let mut c = LightCookie::default();
+        assert_eq!((c.file(), c.size_clamped()), (None, DEFAULT_COOKIE_SIZE));
+        c.texture = "gobo.png".into();
+        c.size = f32::NAN;
+        assert_eq!(c.file().as_deref(), Some("gobo.png"));
+        assert_eq!(c.size_clamped(), DEFAULT_COOKIE_SIZE);
+        c.size = -3.0;
+        assert_eq!(c.size_clamped(), 0.01);
+        // Old scenes without the components' fields still load.
+        let c: LightCookie = ron::from_str("(texture: \"a.png\")").unwrap();
+        assert_eq!(c.size, DEFAULT_COOKIE_SIZE);
+    }
 
     #[test]
     fn sky_gradient_follows_godots_curves() {
@@ -718,6 +942,30 @@ mod tests {
         assert!(down.y > 0.9, "{down}");
         let doubled = SkyGradient { energy: 2.0, ..sky };
         assert!((doubled.radiance(Vec3::Y) - 2.0 * sky.top).length() < 1e-5);
+    }
+
+    #[test]
+    fn one_sky_colour_makes_a_whole_sky() {
+        let blue = Vec3::new(0.1, 0.25, 0.7);
+        let g = SkyGradient::from_sky_color(blue, 1.0);
+        assert!(g.is_sky_color());
+        assert_eq!(g.radiance(Vec3::Y), blue);
+        // The horizon is paler (less saturated), the ground darker and warmer.
+        let spread = |c: Vec3| c.max_element() - c.min_element();
+        assert!(spread(g.horizon) < spread(blue));
+        let ground = g.radiance(Vec3::NEG_Y);
+        assert!(ground.length() < g.horizon.length() * 0.5);
+        assert!(
+            ground.x / ground.z > g.horizon.x / g.horizon.z,
+            "warmer: {ground}"
+        );
+        // Editing one colour of the gradient makes it a custom gradient.
+        let custom = SkyGradient {
+            horizon: Vec3::ONE,
+            ..g
+        };
+        assert!(!custom.is_sky_color());
+        assert!(SkyGradient::from_sky_color(Vec3::NAN, 1.0).top.is_finite());
     }
 
     #[test]
@@ -904,7 +1152,18 @@ mod tests {
         assert_eq!(g.lut_strength, 0.5);
         assert_eq!(g.saturation, 1.0);
         let a: AutoExposureSettings = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
-        assert!(a.enabled && a.max_ev > a.min_ev);
+        assert!(a.enabled && a.max_ev100 > a.min_ev100);
+        // Relative limits of older scenes become the same camera EV100 limits.
+        let mut old: AutoExposureSettings =
+            serde_json::from_str(r#"{"enabled":true,"min_ev":-5.0,"max_ev":5.0}"#).unwrap();
+        assert!(old.migrate_legacy(2.0));
+        assert_eq!((old.min_ev100, old.max_ev100), (8.0, 18.0));
+        assert!(!old.migrate_legacy(2.0), "once");
+        let saved = serde_json::to_value(old).unwrap();
+        assert!(saved.get("min_ev").is_none() && saved.get("min_ev100").is_some());
+        // A night's limits stay near its exposure.
+        let night = AutoExposureSettings::default().around(2.0);
+        assert_eq!((night.min_ev100, night.max_ev100), (11.0, 15.0));
     }
 
     #[test]

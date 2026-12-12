@@ -8,6 +8,7 @@ struct VertexIn {
     @location(3) tangent: vec4<f32>,
     @location(4) color: vec4<f32>,
     @builtin(instance_index) instance: u32,
+    @builtin(vertex_index) vertex: u32,
 };
 
 struct VertexOut {
@@ -20,7 +21,23 @@ struct VertexOut {
     @location(5) color: vec4<f32>,
     // Sign of the determinant of the vertex's object-to-world transform (skinning included).
     @location(6) mirror: f32,
+    // Lightmap texture coordinate on the draw's page (lightmapped draws only).
+    @location(7) lightmap_uv: vec2<f32>,
 };
+
+// Lightmap UVs of every lightmapped mesh (`renderer/lightmaps.rs`), indexed by the draw's
+// `lightmap.x` plus the vertex's index within its mesh.
+@group(0) @binding(5) var<storage, read> lightmap_uvs: array<vec2<f32>>;
+
+// The lightmap UV of a vertex of a rigid draw (zero when the draw has no lightmap).
+// `vertex_index` counts from the mesh pool page's start, hence the base vertex `lightmap.y`.
+fn lightmap_uv(draw_index: u32, vertex: u32) -> vec2<f32> {
+    let lm = draws[draw_index].lightmap;
+    if lm.x == NO_LIGHTMAP {
+        return vec2<f32>(0.0);
+    }
+    return lightmap_uvs[lm.x + vertex - lm.y];
+}
 
 // World position of a vertex: the draw's transform, then the material's custom `vertex`
 // function (custom shaders only; see `custom_shader.rs`). A displacement that is not finite
@@ -60,6 +77,7 @@ fn finish_vertex(draw_index: u32, position: vec3<f32>, normal: vec3<f32>, uv: ve
     out.draw = draw_index;
     out.color = color;
     out.mirror = skin_mirror;
+    out.lightmap_uv = vec2<f32>(0.0);
     return out;
 }
 
@@ -75,7 +93,10 @@ fn facing(in: VertexOut, front: bool) -> bool {
 
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
-    return finish_vertex(instance_indices[in.instance], in.position, in.normal, in.uv, in.tangent, in.color, 1.0);
+    let draw = instance_indices[in.instance];
+    var out = finish_vertex(draw, in.position, in.normal, in.uv, in.tangent, in.color, 1.0);
+    out.lightmap_uv = lightmap_uv(draw, in.vertex);
+    return out;
 }
 
 // Wireframe lines: the regular vertex output pulled 0.2 % towards the camera in depth
@@ -278,6 +299,9 @@ const VIEW_ROUGHNESS: u32 = 4u;
 const VIEW_METALLIC: u32 = 5u;
 const VIEW_AO: u32 = 6u;
 const VIEW_LIGHT_COMPLEXITY: u32 = 9u;
+const VIEW_INDIRECT: u32 = 10u;
+const VIEW_REFLECTIONS: u32 = 11u;
+const VIEW_LIGHTMAP_DENSITY: u32 = 12u;
 
 struct LocalLight {
     // xyz: position, w: range.
@@ -286,8 +310,11 @@ struct LocalLight {
     color_shadow: vec4<f32>,
     // xyz: spot axis, w: 0 point, 1 spot.
     direction_kind: vec4<f32>,
-    // x: cone scale, y: cone offset (point lights: 0, 1).
+    // x: cone scale, y: cone offset (point lights: 0, 1), z: IES profile layer, w: cookie
+    // layer (light textures, -1: none).
     cone: vec4<f32>,
+    // xyz: right axis (profile 0° horizontal, cookie +u), w: 1 / tan(outer angle).
+    basis: vec4<f32>,
 };
 
 struct DirLight {
@@ -336,6 +363,10 @@ struct Lights {
     counts: vec4<u32>,
     // x: local PCF radius (atlas texels), y: 1 / atlas size.
     local_shadow: vec4<f32>,
+    // The primary sun's cookie: u = dot(world, xyz) + w, v likewise, x: layer (-1: none).
+    sun_cookie_u: vec4<f32>,
+    sun_cookie_v: vec4<f32>,
+    sun_cookie: vec4<f32>,
     dir_lights: array<DirLight, 4>,
     local_lights: array<LocalLight, 128>,
     shadow_tiles: array<ShadowTile, 64>,
@@ -429,6 +460,53 @@ fn probe_direction(p: Probe, world_pos: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
     return world_pos + r * t - p.capture_mips.xyz;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Baked lightmaps (`lightmap/`, `renderer/lightmaps.rs`).
+
+// Every page's texels: x irradiance / pi (RGB9E5), y mean light direction (RGBA8,
+// xyz * 0.5 + 0.5). A storage buffer, filtered by hand: the fragment stage has no sampled
+// texture left (see the lighting layout).
+@group(2) @binding(25) var<storage, read> lightmap_texels: array<vec2<u32>>;
+
+// The light the shaded fragment's lightmap gives (rgb), w 1 when it has one. Set by `shade`
+// before the ambient light is looked up.
+var<private> lightmap_light: vec4<f32>;
+
+fn decode_rgb9e5(v: u32) -> vec3<f32> {
+    let scale = exp2(f32(v >> 27u) - 24.0);
+    return vec3<f32>(f32(v & 0x1ffu), f32((v >> 9u) & 0x1ffu), f32((v >> 18u) & 0x1ffu)) * scale;
+}
+
+// Irradiance (rgb) and mean light direction of a lightmap at `uv`, bilinearly filtered.
+// `lm`: the draw's first UV, base vertex, first texel of its page and the page size.
+fn sample_lightmap(lm: vec4<u32>, uv: vec2<f32>) -> array<vec3<f32>, 2> {
+    let size = i32(max(lm.w, 1u));
+    let p = uv * f32(size) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(p));
+    let f = p - floor(p);
+    var light = vec3<f32>(0.0);
+    var dir = vec3<f32>(0.0);
+    for (var k = 0; k < 4; k++) {
+        let o = vec2<i32>(k & 1, k >> 1u);
+        let t = clamp(base + o, vec2<i32>(0), vec2<i32>(size - 1));
+        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        let texel = lightmap_texels[lm.z + u32(t.y) * u32(size) + u32(t.x)];
+        light += decode_rgb9e5(texel.x) * w;
+        dir += (unpack4x8unorm(texel.y).xyz * 2.0 - vec3<f32>(1.0)) * w;
+    }
+    return array<vec3<f32>, 2>(light, dir);
+}
+
+// The lightmap's light for shading normal `n`: the baked light, re-weighted towards the
+// direction it came from as `n` turns away from the normal it was baked for (`baked_n`),
+// so normal maps keep their relief under baked light.
+fn lightmap_irradiance(lm: vec4<u32>, uv: vec2<f32>, n: vec3<f32>, baked_n: vec3<f32>) -> vec3<f32> {
+    let s = sample_lightmap(lm, uv);
+    let shaded = max(dot(n, s[1]) + 0.5, 0.0);
+    let baked = max(dot(baked_n, s[1]) + 0.5, 0.1);
+    return s[0] * (shaded / baked);
+}
+
 // Image-based light from the probes covering a point, layered in slot order (highest
 // priority, then smallest volume first: see `select_probes`), with the sky lighting the
 // uncovered remainder.
@@ -453,8 +531,12 @@ fn ambient_light(world_pos: vec3<f32>, n: vec3<f32>, r: vec3<f32>, perceptual_ro
             remaining -= w;
         }
     }
-    // Baked irradiance volumes replace the diffuse light of probes and sky inside them.
-    let gi_light = gi_irradiance(world_pos, n);
+    // Baked irradiance volumes replace the diffuse light of probes and sky inside them, and
+    // a lightmapped surface's lightmap replaces all three.
+    var gi_light = gi_irradiance(world_pos, n);
+    if lightmap_light.w > 0.0 {
+        gi_light = vec4<f32>(lightmap_light.rgb, 1.0);
+    }
     if remaining > 0.0 {
         let lod = perceptual_roughness * lights.env_params.y;
         let sky_irradiance = textureSampleLevel(t_irradiance, s_ibl, env_dir(n), 0.0).rgb * tint;
@@ -524,6 +606,86 @@ fn brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, diffuse_color: vec3<f32>, f0: 
     let specular = d * vis * f;
     let diffuse = (vec3<f32>(1.0) - f) * diffuse_color / PI;
     return (diffuse + specular) * n_dot_l;
+}
+
+// Clearcoat, sheen and specular layers of a draw (`MaterialLayers::packed`).
+struct Layers {
+    // Specular strength (KHR_materials_specular), 1 for metals: scales the base layer's
+    // Fresnel, so a dielectric with strength 0 reflects nothing even at grazing angles.
+    spec_weight: f32,
+    clearcoat: f32,
+    // Clearcoat alpha (perceptual roughness squared).
+    coat_a: f32,
+    // Perceptual sheen roughness, kept off 0 where the Charlie lobe is singular.
+    sheen_rough: f32,
+    sheen: vec3<f32>,
+}
+
+// The layers of a draw at a pixel: specular strength and sheen roughness from the draw,
+// clearcoat and sheen colour from the surface (the material's, or a custom `surface`'s).
+fn draw_layers(d: DrawData, s: Surface, metallic: f32) -> Layers {
+    let coat_rough = clamp(s.clearcoat_roughness, 0.03, 1.0);
+    return Layers(
+        mix(clamp(d.specular.w, 0.0, 1.0), 1.0, metallic),
+        clamp(s.clearcoat, 0.0, 1.0),
+        coat_rough * coat_rough,
+        clamp(d.coat.z, 0.07, 1.0),
+        clamp(s.sheen, vec3<f32>(0.0), vec3<f32>(1.0)),
+    );
+}
+
+// Directional albedo of the sheen lobe, roughly (its average over view angles and
+// roughness): how much light the sheen takes from the layers under it.
+const SHEEN_ALBEDO: f32 = 0.157;
+
+// "Charlie" sheen distribution (Estevez and Kulla, 2017).
+fn d_charlie(n_dot_h: f32, rough: f32) -> f32 {
+    let inv_a = 1.0 / (rough * rough);
+    let sin2 = max(1.0 - n_dot_h * n_dot_h, 0.0078125);
+    return (2.0 + inv_a) * pow(sin2, inv_a * 0.5) / (2.0 * PI);
+}
+
+// Neubelt and Pettineo's visibility term for the sheen lobe.
+fn v_neubelt(n_dot_v: f32, n_dot_l: f32) -> f32 {
+    return 1.0 / max(4.0 * (n_dot_l + n_dot_v - n_dot_l * n_dot_v), 1e-4);
+}
+
+// Kelemen's visibility term for the clearcoat lobe.
+fn v_kelemen(l_dot_h: f32) -> f32 {
+    return 0.25 / max(l_dot_h * l_dot_h, 1e-4);
+}
+
+// The clearcoat's Fresnel: a 4 % dielectric (IOR 1.5).
+fn f_coat(cos_theta: f32, clearcoat: f32) -> f32 {
+    return (0.04 + 0.96 * pow(1.0 - cos_theta, 5.0)) * clearcoat;
+}
+
+// How much of the layers under the sheen is left.
+fn sheen_scaling(sheen: vec3<f32>) -> f32 {
+    return 1.0 - max(sheen.r, max(sheen.g, sheen.b)) * SHEEN_ALBEDO;
+}
+
+// `brdf` with the material's layers: the base layer's Fresnel scaled by the specular
+// strength, a sheen lobe that dims the base, and a clearcoat lobe on top that dims both
+// where it reflects.
+fn brdf_layers(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, diffuse_color: vec3<f32>, f0: vec3<f32>, a: f32, ly: Layers) -> vec3<f32> {
+    let h = normalize(v + l);
+    let n_dot_l = clamp(dot(n, l), 0.0, 1.0);
+    let n_dot_v = max(abs(dot(n, v)), 1e-4);
+    let n_dot_h = clamp(dot(n, h), 0.0, 1.0);
+    let v_dot_h = clamp(dot(v, h), 0.0, 1.0);
+    let f = f_schlick(v_dot_h, f0) * ly.spec_weight;
+    let specular = d_ggx(n_dot_h, a) * v_smith_ggx_correlated(n_dot_v, n_dot_l, a) * f;
+    let diffuse = (vec3<f32>(1.0) - f) * diffuse_color / PI;
+    var c = diffuse + specular;
+    if any(ly.sheen > vec3<f32>(0.0)) {
+        c = c * sheen_scaling(ly.sheen) + ly.sheen * (d_charlie(n_dot_h, ly.sheen_rough) * v_neubelt(n_dot_v, n_dot_l));
+    }
+    if ly.clearcoat > 0.0 {
+        let fc = f_coat(v_dot_h, ly.clearcoat);
+        c = c * (1.0 - fc) + vec3<f32>(d_ggx(n_dot_h, ly.coat_a) * v_kelemen(v_dot_h) * fc);
+    }
+    return c * n_dot_l;
 }
 
 // World direction -> environment direction (the environment is rotated around +Y).
@@ -717,11 +879,59 @@ fn range_attenuation(distance: f32, range: f32) -> f32 {
     return w * w / max(distance * distance, 1e-4);
 }
 
-// Spot cone factor (1 for point lights).
+// Spot cone factor (1 for point lights) times the light's IES profile.
 fn cone_attenuation(light: LocalLight, l: vec3<f32>) -> f32 {
     let cd = dot(light.direction_kind.xyz, -l);
     let t = clamp(cd * light.cone.x + light.cone.y, 0.0, 1.0);
-    return select(1.0, t * t, light.direction_kind.w > 0.5);
+    var f = select(1.0, t * t, light.direction_kind.w > 0.5);
+    if light.cone.z >= 0.0 && f > 0.0 {
+        // Vertical angle from the nadir (the axis) along x, horizontal angle around it
+        // from the right axis along y (`ies.rs`).
+        let right = light.basis.xyz;
+        let up = cross(right, light.direction_kind.xyz);
+        let theta = acos(clamp(cd, -1.0, 1.0)) / PI;
+        let phi = fract(atan2(dot(-l, up), dot(-l, right)) / (2.0 * PI));
+        f *= light_texture(light.cone.z, vec2<f32>(theta, phi)).r;
+    }
+    return f;
+}
+
+// The light texture layers follow the split-sum and LTC tables in `t_brdf_lut`
+// (`Renderer::set_light_textures`).
+const LIGHT_TEXTURE_BASE: i32 = 3;
+
+fn light_texture(layer: f32, uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(t_brdf_lut, s_ibl, uv, LIGHT_TEXTURE_BASE + i32(layer), 0.0);
+}
+
+// The colour a spot light's cookie lets through towards direction -l (1 without one).
+fn light_cookie(light: LocalLight, l: vec3<f32>) -> vec3<f32> {
+    if light.cone.w < 0.0 {
+        return vec3<f32>(1.0);
+    }
+    let axis = light.direction_kind.xyz;
+    let right = light.basis.xyz;
+    // The image's up: +Y of a light looking along its -Z axis.
+    let up = cross(right, axis);
+    let d = -l;
+    let z = dot(d, axis);
+    if z <= 1e-4 {
+        return vec3<f32>(0.0);
+    }
+    let uv = vec2<f32>(dot(d, right), -dot(d, up)) / z * light.basis.w * 0.5 + 0.5;
+    return light_texture(light.cone.w, uv).rgb;
+}
+
+// The colour the primary sun's cookie lets through at world point p (1 without one).
+fn sun_cookie(p: vec3<f32>) -> vec3<f32> {
+    if lights.sun_cookie.x < 0.0 {
+        return vec3<f32>(1.0);
+    }
+    let uv = vec2<f32>(
+        dot(p, lights.sun_cookie_u.xyz) + lights.sun_cookie_u.w,
+        dot(p, lights.sun_cookie_v.xyz) + lights.sun_cookie_v.w,
+    );
+    return light_texture(lights.sun_cookie.x, fract(uv)).rgb;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -866,6 +1076,15 @@ fn sanitize_surface(s: Surface, fallback: Surface) -> Surface {
     if finite1(s.occlusion) {
         r.occlusion = clamp(s.occlusion, 0.0, 1.0);
     }
+    if finite1(s.clearcoat) {
+        r.clearcoat = clamp(s.clearcoat, 0.0, 1.0);
+    }
+    if finite1(s.clearcoat_roughness) {
+        r.clearcoat_roughness = clamp(s.clearcoat_roughness, 0.0, 1.0);
+    }
+    if finite3(s.sheen) {
+        r.sheen = clamp(s.sheen, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
     return r;
 }
 
@@ -900,6 +1119,9 @@ fn surface_seen_from(in: VertexOut, front: bool, view_dir: vec3<f32>) -> Surface
         n,
         d.emissive.rgb * emissive_tex,
         1.0 + d.params.w * (occlusion_tex - 1.0),
+        d.coat.x,
+        d.coat.y,
+        d.sheen.rgb,
     );
     if CUSTOM_SURFACE {
         let input = SurfaceInput(
@@ -911,10 +1133,13 @@ fn surface_seen_from(in: VertexOut, front: bool, view_dir: vec3<f32>) -> Surface
             in.color,
             d.base_color,
             base_tex,
+            d.params,
+            d.emissive.rgb,
             d.model[3].xyz,
             in.clip.xy,
             view.time.x,
             front,
+            distance(in.world_pos, view.camera_pos.xyz),
             material_params(in.draw),
         );
         s = sanitize_surface(custom_surface(input, s), s);
@@ -1030,7 +1255,7 @@ fn fs_surface(s: SurfaceVertexOut, @builtin(front_facing) front: bool) -> @locat
     if any(s.clip.xy < t.rect.xy) || any(s.clip.xy >= t.rect.zw) {
         discard;
     }
-    let in = VertexOut(s.clip, s.world_pos, s.normal, s.uv, s.tangent, s.draw, s.color, s.mirror);
+    let in = VertexOut(s.clip, s.world_pos, s.normal, s.uv, s.tangent, s.draw, s.color, s.mirror, vec2<f32>(0.0));
     let d = draws[in.draw];
     if !lod_fade_keeps(d.toon.w, in.clip.xy) {
         discard;
@@ -1167,19 +1392,34 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     if debug_view == VIEW_METALLIC {
         return vec4<f32>(srgb_decode(vec3<f32>(metallic)), alpha);
     }
-    if debug_view == VIEW_LIGHTING_ONLY {
+    if debug_view == VIEW_LIGHTING_ONLY || debug_view == VIEW_INDIRECT {
         base_color = vec3<f32>(0.6);
         metallic = 0.0;
     }
     let geo_n = geometric_frame(in, front).normal;
     let n = s.normal;
+    let lm = d.lightmap;
+    if lm.x != NO_LIGHTMAP {
+        let vertex_n = normalize(select(-in.normal, in.normal, front));
+        lightmap_light = vec4<f32>(lightmap_irradiance(lm, in.lightmap_uv, n, vertex_n), 1.0);
+    }
+    if debug_view == VIEW_LIGHTMAP_DENSITY {
+        // A checker per lightmap texel; surfaces without a lightmap are dark red.
+        if lm.x == NO_LIGHTMAP {
+            return vec4<f32>(srgb_decode(vec3<f32>(0.35, 0.08, 0.08)), alpha);
+        }
+        let t = vec2<i32>(floor(in.lightmap_uv * f32(lm.w)));
+        let odd = ((t.x + t.y) & 1) == 1;
+        return vec4<f32>(srgb_decode(select(vec3<f32>(0.75, 0.85, 0.75), vec3<f32>(0.35, 0.5, 0.35), odd)), alpha);
+    }
     if debug_view == VIEW_NORMALS {
         return vec4<f32>(srgb_decode(n * 0.5 + vec3<f32>(0.5)), alpha);
     }
 
     var ao = s.occlusion;
     var ssao = 1.0;
-    if use_ssao && lights.env_params.z > 0.5 {
+    // (With screen-space GI on, binding 7 holds its irradiance instead.)
+    if use_ssao && lights.env_params.z > 0.5 && screen_fx.ssgi.x < 0.5 {
         ssao = textureLoad(t_ssao, vec2<i32>(in.clip.xy), 0).r;
         ao = min(ao, ssao);
     }
@@ -1190,7 +1430,9 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let v = view_dir_to_camera(in.world_pos);
     let n_dot_v = max(dot(n, v), 1e-4);
     let diffuse_color = base_color * (1.0 - metallic);
-    let f0 = mix(vec3<f32>(0.04), base_color, metallic);
+    // The dielectric's reflectance comes from its IOR and specular tint (0.04 by default).
+    let f0 = mix(d.specular.rgb, base_color, metallic);
+    let ly = draw_layers(d, s, metallic);
     let view_depth = -(view.view * vec4<f32>(in.world_pos, 1.0)).z;
     let toon = d.toon;
     let is_toon = toon.x > 0.5;
@@ -1205,9 +1447,10 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     hook_surface.base_color = base_color;
     hook_surface.metallic = metallic;
 
-    // Primary sun (cascaded shadows).
+    // Primary sun (cascaded shadows, cookie).
     if lights.sun_direction.w > 0.5 {
         let l = lights.sun_direction.xyz;
+        let sun_color = lights.sun_color.rgb * sun_cookie(in.world_pos);
         let n_dot_l = dot(n, l);
         let geo_n_dot_l = dot(geo_n, l);
         if CUSTOM_LIGHT {
@@ -1215,13 +1458,13 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
             if geo_n_dot_l > -0.2 {
                 shadow = sun_shadow(in.world_pos, geo_n, clamp(geo_n_dot_l, 0.0, 1.0), view_depth);
             }
-            direct += safe_light(custom_light(LightInput(l, lights.sun_color.rgb, shadow, n, v, params), hook_surface));
+            direct += safe_light(custom_light(LightInput(l, sun_color, shadow, n, v, params), hook_surface));
         } else if n_dot_l > 0.0 && geo_n_dot_l > -0.2 {
             let shadow = sun_shadow(in.world_pos, geo_n, clamp(geo_n_dot_l, 0.0, 1.0), view_depth);
             if is_toon {
-                direct += toon_light(n, v, l, diffuse_color, highlight, a, shadow, toon) * lights.sun_color.rgb;
+                direct += toon_light(n, v, l, diffuse_color, highlight, a, shadow, toon) * sun_color;
             } else {
-                direct += brdf(n, v, l, diffuse_color, f0, a) * lights.sun_color.rgb * shadow;
+                direct += brdf_layers(n, v, l, diffuse_color, f0, a, ly) * sun_color * shadow;
             }
         }
     }
@@ -1236,7 +1479,7 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
             if is_toon {
                 direct += toon_light(n, v, dl.direction.xyz, diffuse_color, highlight, a, 1.0, toon) * dl.color.rgb;
             } else {
-                direct += brdf(n, v, dl.direction.xyz, diffuse_color, f0, a) * dl.color.rgb;
+                direct += brdf_layers(n, v, dl.direction.xyz, diffuse_color, f0, a, ly) * dl.color.rgb;
             }
         }
     }
@@ -1253,24 +1496,25 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
             let cone = cone_attenuation(ll, l);
             if cone > 0.0 {
                 reaching += 1.0;
+                let color = ll.color_shadow.rgb * light_cookie(ll, l);
                 if CUSTOM_LIGHT {
                     let shadow = local_shadow(ll, in.world_pos, geo_n, l);
                     let falloff = range_attenuation(dist, ll.position_range.w) * cone;
-                    direct += safe_light(custom_light(LightInput(l, ll.color_shadow.rgb * falloff, shadow, n, v, params), hook_surface));
+                    direct += safe_light(custom_light(LightInput(l, color * falloff, shadow, n, v, params), hook_surface));
                 } else if dot(n, l) > 0.0 {
                     let shadow = local_shadow(ll, in.world_pos, geo_n, l);
                     let falloff = range_attenuation(dist, ll.position_range.w) * cone;
                     if is_toon {
-                        direct += toon_light(n, v, l, diffuse_color, highlight, a, shadow, toon) * ll.color_shadow.rgb * falloff;
+                        direct += toon_light(n, v, l, diffuse_color, highlight, a, shadow, toon) * color * falloff;
                     } else {
-                        direct += brdf(n, v, l, diffuse_color, f0, a) * ll.color_shadow.rgb * (falloff * shadow);
+                        direct += brdf_layers(n, v, l, diffuse_color, f0, a, ly) * color * (falloff * shadow);
                     }
                 }
             }
         }
     }
     // Rectangle and disc lights.
-    direct += area_lighting(in.world_pos, n, geo_n, in.clip.xy, v, diffuse_color, f0, a, toon, highlight, &reaching);
+    direct += area_lighting(in.world_pos, n, geo_n, in.clip.xy, v, diffuse_color, f0, a, ly, toon, highlight, &reaching);
     if debug_view == VIEW_LIGHT_COMPLEXITY {
         return vec4<f32>(srgb_decode(heat(reaching)), alpha);
     }
@@ -1287,11 +1531,20 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     if traced.a > 0.0 {
         radiance = mix(radiance, traced.rgb, traced.a);
     }
-    let irradiance = ambient.irradiance;
+    var irradiance = ambient.irradiance;
+    if use_ssao && screen_fx.ssgi.x > 0.5 {
+        // Screen-space GI (`ssgi_*.wgsl`) takes the SSAO slot: rgb is the light its rays
+        // found on screen, a the fraction that missed, which the probes, volumes or sky
+        // light instead.
+        let gi = textureLoad(t_ssao, vec2<i32>(in.clip.xy), 0);
+        let traced = gi.rgb + gi.a * irradiance;
+        irradiance = mix(irradiance, traced, clamp(screen_fx.ssgi.y, 0.0, 1.0));
+    }
     let f_ab = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, perceptual_roughness), 0, 0.0).rg;
     let fr = max(vec3<f32>(1.0 - perceptual_roughness), f0) - f0;
     let k_s = f0 + fr * pow(1.0 - n_dot_v, 5.0);
-    let fss_ess = k_s * f_ab.x + f_ab.y;
+    // The specular strength scales the single- and multiple-scattering terms alike.
+    let fss_ess = (k_s * f_ab.x + f_ab.y) * ly.spec_weight;
     let ess = f_ab.x + f_ab.y;
     let ems = 1.0 - ess;
     let f_avg = f0 + (vec3<f32>(1.0) - f0) / 21.0;
@@ -1300,7 +1553,38 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let k_d = diffuse_color * (vec3<f32>(1.0) - fss_ess - fms_ems);
 
     let specular_ao = clamp(pow(n_dot_v + ao, exp2(-16.0 * a - 1.0)) - 1.0 + ao, 0.0, 1.0);
-    var color = direct + (fss_ess * radiance) * specular_ao + (fms_ems + k_d) * irradiance * ao;
+    let indirect_diffuse = (fms_ems + k_d) * irradiance * ao;
+    if debug_view == VIEW_INDIRECT {
+        return vec4<f32>(clamp(indirect_diffuse, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), alpha);
+    }
+    var reflected = (fss_ess * radiance) * specular_ao;
+    var indirect = reflected + indirect_diffuse;
+    if !is_toon {
+        if any(ly.sheen > vec3<f32>(0.0)) {
+            // The sheen reflects the surroundings softly, like a rough lobe.
+            let scaling = sheen_scaling(ly.sheen);
+            indirect = indirect * scaling + ly.sheen * (SHEEN_ALBEDO * ao) * irradiance;
+            reflected *= scaling;
+        }
+        if ly.clearcoat > 0.0 {
+            // The coat reflects the surroundings at its own (usually low) roughness, with
+            // screen-space reflections where they hit, and dims what is under it.
+            let coat_rough = sqrt(ly.coat_a);
+            var coat_radiance = ambient_light(in.world_pos, n, r, coat_rough).radiance;
+            let coat_traced = ssr_trace(in.world_pos, r, coat_rough, in.clip.xy);
+            if coat_traced.a > 0.0 {
+                coat_radiance = mix(coat_radiance, coat_traced.rgb, coat_traced.a);
+            }
+            let fc = f_coat(n_dot_v, ly.clearcoat);
+            let coat_ao = clamp(pow(n_dot_v + ao, exp2(-16.0 * ly.coat_a - 1.0)) - 1.0 + ao, 0.0, 1.0);
+            indirect = indirect * (1.0 - fc) + coat_radiance * (fc * coat_ao);
+            reflected = reflected * (1.0 - fc) + coat_radiance * (fc * coat_ao);
+        }
+    }
+    if debug_view == VIEW_REFLECTIONS {
+        return vec4<f32>(clamp(reflected, vec3<f32>(0.0), vec3<f32>(MAX_HDR)), alpha);
+    }
+    var color = direct + indirect;
 
     if debug_view != VIEW_LIGHTING_ONLY {
         color += s.emissive;

@@ -14,6 +14,12 @@
 // build and on a 240 Hz display. Physics-driven checks count fixed steps.
 
 import "scripts/lib/api_types.spk" as types
+// Scripts: importing one gives its handle type (`e.script(spinning)`).
+import "scripts/spinner.spk" as spinning
+
+// Signals: emitted in `on_start`, delivered right after it returns.
+signal pinged(n: int)
+var signal_hits = 0
 
 export var failures: int = 0
 export var checks: int = 0
@@ -48,6 +54,17 @@ var pongs = 0
 var ping_from: entity
 var stats = types.Stats { }
 var scores: {str: int}
+// Inspector-typed exports: an enum is a dropdown of its variants, an
+// asset type (`prefab`, `sound`, ...) a file picker; both are plain values
+// in code (asset paths are `str`).
+enum Stance { Guard, Roam, Flee }
+// The schema of assets/data/probe_item.data.ron (a data asset).
+struct ProbeItem { name: str = "?", count: int = 1, weight: float = 0.5, tint: color = vec3(0, 0, 0), stance: Stance = Stance.Guard, parts: [SaveItem] }
+export var stance = Stance.Roam
+export var crate_prefab: prefab = "prefabs/crate.prefab.ron"
+export var no_sound: sound
+// A `color` is a vec3 the inspector edits with a colour picker.
+export var probe_tint: color = vec3(1.0, 0.5, 0.25)
 
 fn on_message(msg: types.Probe, from: entity) {
     match msg {
@@ -59,9 +76,22 @@ fn on_message(msg: types.Probe, from: entity) {
     }
 }
 
+fn takes_path(p: str) -> int {
+    return p.len()
+}
+
 fn language_features() {
+    check(stance == Stance.Roam and stance != Stance.Flee, "export: enum default")
+    check(crate_prefab.ends_with(".prefab.ron") and takes_path(crate_prefab) > 0, "export: prefab-typed path is a str")
+    check(no_sound == "", "export: unset asset path is empty")
+    let tint_v: vec3 = probe_tint
+    check(tint_v.y == 0.5 and probe_tint.z == 0.25, "export: a color is a vec3")
     // Imported constants, functions, structs and methods.
     check(types.MAX_HP == 100 and types.clamp_hp(250) == 100, "import: constants and functions")
+    // assert_eq / assert_ne raise an error (failing this run) when wrong.
+    assert_eq(types.clamp_hp(250), 100, "assert_eq")
+    assert_ne(types.clamp_hp(-5), 100, "assert_ne")
+    check(true, "assert_eq and assert_ne pass when right")
     check(stats.hp == 100 and near(stats.speed, 2.5) and stats.alive(), "import: struct defaults and methods")
     stats.damage(30)
     stats.pos.y += 2.0
@@ -122,7 +152,7 @@ fn language_features() {
     check(scores.len() == 2 and scores["a"] == 11 and scores.has("b") and not scores.has("c"), "map: index and has")
     check(scores.get("c", -1) == -1 and str(scores.keys()) == "[\"a\", \"b\"]", "map: get and ordered keys")
     var total = 0
-    for k, v in scores { total += v }
+    for _k, v in scores { total += v }
     check(total == 13 and scores.remove("b") and scores.len() == 1, "map: iteration and remove")
     // Format strings, `step` and constants.
     check(f"{stats.hp}/{types.MAX_HP} {1.0 / 3.0:.2}" == "70/100 0.33", "format string")
@@ -165,8 +195,112 @@ fn sum_to(n: int) -> int {
     return n + sum_to(n - 1)
 }
 
+// ---- coroutines: `start` queues a function that waits; it runs in the
+// coroutine pass after each frame's `on_update`.
+signal co_bell()
+var co_log = ""
+var co_loop: coroutine
+var co_stopped: coroutine
+
+fn co_sequence() {
+    co_log += "a"
+    wait_frames(2)
+    co_log += "b"
+    wait_until(frames >= 6)
+    co_log += "c"
+    wait_signal(co_bell)
+    co_log += "d"
+    co_pause(0.01)
+    co_log += "e"
+}
+
+// Waiting inside a called function suspends the whole coroutine.
+fn co_pause(seconds: float) {
+    wait_realtime(seconds)
+}
+
+fn co_forever() {
+    while true {
+        wait_frames(1)
+    }
+}
+
+fn co_checks_start() {
+    start(co_sequence)
+    co_loop = start(co_forever)
+    co_stopped = start(co_forever)
+    check(co_loop.running() and co_stopped.running(), "start returns running handles")
+    co_stopped.stop()
+    check(not co_stopped.running(), "coroutine.stop")
+    check(co_log == "", "start runs the coroutine in the next pass")
+}
+
+fn co_checks_update() {
+    if frames == 1 {
+        check(co_log == "", "coroutines run after on_update")
+    }
+    if frames == 2 {
+        check(co_log == "a", "coroutine ran to its first wait")
+    }
+    if frames == 4 {
+        check(co_log == "ab", "wait_frames")
+    }
+    if frames == 7 {
+        check(co_log == "abc", "wait_until")
+        co_bell.emit()
+    }
+    if frames == 8 {
+        check(co_log == "abcd", "wait_signal")
+    }
+    if frames == 9 {
+        check(co_log == "abcde", "wait_realtime in a called function")
+        check(co_loop.running(), "looping coroutine keeps running")
+        stop_coroutines()
+        check(not co_loop.running(), "stop_coroutines")
+    }
+}
+
+// ---- callbacks: array methods taking functions, `timer` and `tween.run`.
+struct CbRacer {
+    name: str
+    time: float
+}
+var cb_log = ""
+var cb_ticks = 0
+var cb_every: coroutine
+
+fn callback_checks_start() {
+    let xs = [5, 3, 8, 1]
+    check(str(xs.map(fn(x) => x * 2)) == "[10, 6, 16, 2]", "array.map")
+    check(str(xs.filter(fn(x) => x > 2)) == "[5, 3, 8]", "array.filter")
+    check(xs.find(fn(x) => x > 5) == 2 and xs.find(fn(x) => x > 50) == -1, "array.find")
+    check(xs.any(fn(x) => x == 8) and not xs.all(fn(x) => x > 1), "array.any / all")
+    check(xs.count(fn(x) => x % 2 == 1) == 3, "array.count")
+    check(xs.reduce(0, fn(sum, x) => sum + x) == 17, "array.reduce")
+    var racers = [CbRacer { name: "b", time: 2.5 }, CbRacer { name: "a", time: 1.0 }, CbRacer { name: "c", time: 2.5 }]
+    racers.sort_by(fn(p, q) => p.time < q.time)
+    check(str(racers.map(fn(r) => r.name)) == "[\"a\", \"b\", \"c\"]", "array.sort_by (stable)")
+}
+
+fn callback_checks_update() {
+    if frames == 10 {
+        time.after(0.0, fn() { cb_log += "a" })
+        cb_every = time.every(0.0, fn() { cb_ticks += 1 })
+        tween.run(0.0, "linear", fn(k) { cb_log += f"{k}" }, fn() { cb_log += "!" })
+    }
+    if frames == 13 {
+        check(cb_log.contains("a"), "time.after")
+        check(cb_log.contains("1.0!"), "tween.run with done")
+        check(cb_ticks >= 2 and cb_every.running(), "time.every")
+        cb_every.stop()
+        check(not cb_every.running(), "time.every stops")
+    }
+}
+
 fn on_start() {
     language_features()
+    callback_checks_start()
+    co_checks_start()
     scene_checks_start()
     // ---- language & math
     check(1 + 2 * 3 == 7, "int precedence")
@@ -267,6 +401,10 @@ fn on_start() {
     let blank = world.spawn("Blank")
     blank.set_mesh("cube")
     check(blank.has_component("mesh_renderer"), "set_mesh")
+    let wedge = world.spawn("Wedge")
+    wedge.set_mesh("wedge")
+    check(wedge.has_component("mesh_renderer"), "set_mesh wedge")
+    world.destroy(wedge)
     blank.visible = false
     blank.alpha = 0.4
     check(not blank.transparent and blank.alpha_mode == "opaque", "alpha < 1 keeps opaque")
@@ -284,6 +422,24 @@ fn on_start() {
     world.destroy(blank)
     check(not blank.valid(), "destroy marks invalid immediately")
 
+    // An object built of parts (a blockout platform's Deck): look and
+    // collision settings on the root act on its parts.
+    let piece = world.spawn("Piece")
+    piece.add_rigid_body("fixed")
+    let deck = world.spawn_primitive("cube", vec3(0, -20, 0))
+    deck.add_box_collider(vec3(0.5, 0.5, 0.5))
+    deck.parent = piece
+    check(piece.solid and deck.solid, "solid")
+    piece.solid = false
+    check(not deck.solid, "solid on parts")
+    piece.collision_mask = physics.mask("player")
+    check(deck.collision_mask == 2 and piece.collision_mask == 2, "collision_mask on parts")
+    piece.color = vec3(0.1, 0.2, 0.3)
+    check(near(deck.color.z, 0.3), "color on parts")
+    piece.visible = false
+    check(not deck.visible and not piece.visible, "visible on parts")
+    world.destroy(piece)
+
     let p = world.instantiate("prefabs/crate.prefab.ron", vec3(-3, 4, 0))
     check(p.valid() and p.has_component("rigid_body"), "instantiate prefab")
     check(p.has_tag("crate"), "prefab tags")
@@ -300,6 +456,20 @@ fn on_start() {
     spinner.set_float("speed", 2.0)
     check(near(spinner.get_float("speed"), 2.0), "set_float field")
     check(spinner.get_vec3("glow").x > 0.0, "get_vec3 field")
+    check(spinner.has_field("speed") and not spinner.has_field("no_such_field"), "has_field")
+    check(not world.find("Ramp").has_field("speed"), "has_field without a script")
+
+    // ---- script handles and signals
+    let sh = spinner.script(spinning)
+    check(sh.valid() and sh.entity == spinner, "script handle valid")
+    check(near(sh.speed, 2.0), "handle reads an export")
+    sh.speed = 2.5
+    check(near(spinner.get_float("speed"), 2.5), "handle writes an export")
+    check(not world.find("Ramp").script(spinning).valid(), "handle of an entity without the script")
+    check(not self.script(spinning).valid(), "handle of another script of self")
+    pinged.connect(on_pinged)
+    pinged.emit(5)
+    check(signal_hits == 0, "signals are delivered after the emitting call")
 
     // ---- lights
     let lamp = world.find("Lamp A")
@@ -417,6 +587,8 @@ fn on_start() {
     ui.text_right("right", vec2(ss.x - 10.0, 10.0), 18.0, vec3(1, 1, 1))
     ui.text_alpha("fading", vec2(10, 40), 18.0, vec3(1, 1, 1), 0.5)
     check(true, "ui.text_alpha")
+    ui.text_centered_alpha("fading", vec2(100, 40), 18.0, vec3(1, 1, 1), 0.5)
+    check(true, "ui.text_centered_alpha")
     ui.rect(vec2(0, 0), vec2(10, 10), vec3(0, 0, 0), 0.5)
     ui.line(vec2(0, 0), vec2(10, 10), 2.0, vec3(1, 0, 0))
     ui.circle(vec2(50, 50), 5.0, vec3(0, 1, 0), 1.0)
@@ -444,6 +616,8 @@ fn on_start() {
     audio_mixer_start()
     gameplay_services_checks()
     nav_checks_start()
+    path_checks_start()
+    sequence_checks_start()
     particle_checks_start()
 }
 
@@ -717,7 +891,11 @@ fn on_update(dt: float) {
     animation_checks_update()
     audio_mixer_frame()
     nav_checks_update()
+    path_checks_update()
     particle_checks_update()
+    sequence_checks_update()
+    co_checks_update()
+    callback_checks_update()
     ui.text("API checks: " + str(checks) + "  failures: " + str(failures), vec2(16, 16), 20.0, vec3(1, 1, 1))
     if frames == 1 {
         check(dt > 0.0, "dt positive")
@@ -754,6 +932,7 @@ fn on_update(dt: float) {
         // Sent in `on_start`; the message to the destroyed entity was dropped.
         check(pings == 3 and ping_from == self, "messages: send and sender")
         check(pongs == 1, "messages: broadcast")
+        check(signal_hits == 5, "signal connected in code")
     }
     if not completed and lab_checked and tick >= 120 {
         check(spawned.position.y < 5.0, "spawned body falls")
@@ -1097,6 +1276,10 @@ fn motor_lab_results() {
     lab_walker.character_velocity = vec3(0, 3, 0)
     check(near(lab_walker.character_velocity.y, 3.0), "character_velocity set")
     lab_walker.character_velocity = vec3(0, 0, 0)
+    // `velocity` on a character controller is its character velocity (a jump pad).
+    lab_walker.velocity = vec3(0, 4, 0)
+    check(near(lab_walker.character_velocity.y, 4.0) and near(lab_walker.velocity.y, 4.0), "velocity on a character controller")
+    lab_walker.velocity = vec3(0, 0, 0)
     check(near(lab_converted.world_position.y, 3.0), "add_character_controller makes a dynamic body kinematic")
     let at = lab_walker.world_position
     check(physics.sphere_cast_from(lab_walker, at, 0.2, vec3(0, -1, 0), 5.0), "physics.sphere_cast_from")
@@ -1129,6 +1312,18 @@ fn animation_checks_start() {
     arm.set_root_motion_node("Bone1")
     check(arm.root_motion_node() == "Bone1", "set_root_motion_node / root_motion_node")
     arm.set_root_motion_node("")
+    // IK on the arm's bones (weights 0 in the scene): Two Bone IK on the hand, Look At
+    // and Foot IK on the elbow.
+    let hand = world.find("Bone2")
+    let elbow = world.find("Bone1")
+    check(near(hand.ik_weight(), 0.0) and near(elbow.ik_weight(), 0.0), "ik_weight")
+    hand.set_ik_target_entity(world.find("Bone0"))
+    hand.set_ik_pole(world.find("Rigged Arm"))
+    hand.set_ik_pole(world.find("No Such Entity"))
+    hand.clear_ik_target()
+    elbow.set_ik_target(vec3(0, 5, 0))
+    elbow.set_ik_weight(0.0)
+    check(not elbow.is_foot_grounded(), "is_foot_grounded")
     arm.add_animation_event("bend", "bend_mid", 0.5)
     arm.play_animation_layer(1, "walk", true, 0.0)
     arm.set_animation_layer(1, 0.0, true)
@@ -1151,6 +1346,26 @@ fn animation_checks_start() {
     arm.stop_animation_layer(2, 0.0)
     check(arm.animation_layer_clip(5) == "", "empty layer clip")
     check(arm.root_motion_delta().length() == 0.0 and near(arm.root_motion_yaw(), 0.0), "root_motion_delta / root_motion_yaw without root motion")
+    // Animation graph (assets/anim/arm.animgraph.ron) on a second arm.
+    let ga = world.spawn_model("assets/models/rigged_arm.glb", vec3(-9, 0, -7))
+    ga.name = "Graph Arm"
+    ga.animation_graph = "assets/anim/arm.animgraph.ron"
+    check(ga.animation_graph == "assets/anim/arm.animgraph.ron", "animation_graph")
+    check(ga.anim_state(0) == "Idle", "anim_state (entry state)")
+    check(ga.animation_clip() == "bend", "graph plays the entry state's clip")
+    ga.set_anim_float("speed", 1.5)
+    check(near(ga.anim_float("speed"), 1.5), "set_anim_float / anim_float")
+    ga.set_anim_bool("armed", true)
+    check(ga.anim_bool("armed"), "set_anim_bool / anim_bool")
+    ga.set_anim_int("combo", 3)
+    check(ga.anim_int("combo") == 3, "set_anim_int / anim_int")
+    ga.set_anim_trigger("wave")
+    ga.reset_anim_trigger("wave")
+    check(not ga.anim_bool("wave"), "set_anim_trigger / reset_anim_trigger")
+    check(near(ga.anim_state_time(0), 0.0) and not ga.anim_in_transition(0), "anim_state_time / anim_in_transition")
+    ga.play_anim_state(0, "Wave", 0.0)
+    check(ga.anim_state(0) == "Wave" and ga.animation_clip() == "wave", "play_anim_state")
+    ga.play_anim_state(0, "Idle", 0.0)
     let cube = world.find("Morph Cube")
     check(cube.animation_clip() == "pulse", "morph cube autoplay")
     let shape = world.find("MorphCube")
@@ -1169,6 +1384,47 @@ fn animation_checks_start() {
 
 fn animation_checks_update() {
     let arm = world.find("Rigged Arm")
+    let ga = world.find("Graph Arm")
+    let hand = world.find("Bone2")
+    if at(30) {
+        hand.set_ik_target(vec3(-5.2, 1.2, -7))
+        hand.set_ik_weight(1.0)
+        check(near(hand.ik_weight(), 1.0), "set_ik_weight")
+    }
+    if at(31) {
+        check(near3(hand.world_position, vec3(-5.2, 1.2, -7)), "set_ik_target: the hand reaches it")
+        hand.set_ik_weight(0.0)
+    }
+    if at(10) {
+        // speed 1.5 > 0.5 moved the graph into the blend space.
+        check(ga.anim_state(0) == "Move" and ga.animation_clip() == "Move", "graph transition by a float condition")
+        check(ga.anim_state_time(0) > 0.0, "anim_state_time advances")
+        ga.set_anim_trigger("wave")
+    }
+    if at(12) {
+        check(ga.anim_state(0) == "Wave", "graph any-state transition by a trigger")
+        check(not ga.anim_bool("wave"), "triggers are consumed")
+        ga.set_anim_float("speed", 0.0)
+    }
+    if at(140) {
+        // The 2 s wave left at its exit time, back to Idle (speed is 0).
+        check(ga.anim_state(0) == "Idle", "graph exit-time transition")
+        // Montages: one-shot clips on a slot over the graph.
+        ga.add_script("scripts/montage_probe.spk")
+        let length = ga.play_montage("wave", "Arm")
+        check(length > 0.0 and ga.montage_playing("Arm") and ga.montage_clip("Arm") == "wave", "play_montage")
+        check(ga.anim_state(0) == "Idle", "a montage leaves the graph's state alone")
+        ga.define_montage_slot("Hand", "Bone2")
+        check(near(ga.play_montage_blend("bend", "Hand", 0.0, 0.0, 2.0), ga.clip_length("bend") / 2.0), "define_montage_slot / play_montage_blend")
+        check(near(ga.montage_weight("Hand"), 1.0) and near(ga.montage_time("Hand"), 0.0), "montage_weight / montage_time")
+        ga.stop_montage("Hand", 0.0)
+    }
+    if at(142) {
+        check(ga.montage_weight("Arm") > 0.0 and ga.montage_time("Arm") > 0.0, "a montage blends in and plays")
+        check(not ga.montage_playing("Hand") and ga.get_int("interrupted") == 1, "stop_montage / on_montage_ended (interrupted)")
+        check(ga.get_str("last") == "Hand:bend", "on_montage_ended names the clip and slot")
+        check(ga.montage_clip("Default") == "", "montage_clip of an idle slot")
+    }
     if at(119) {
         // Seek the crossfaded "bend" clip to its 90° peak; the pose lands this frame.
         arm.animation_time = 0.5
@@ -1201,6 +1457,40 @@ fn animation_checks_update() {
 let nav_west = vec3(-54, 0, -2)
 let nav_east = vec3(-46, 0, -2)
 var probe_goal = vec3(0, 0, 0)
+
+// ---- sequences (the "Cutscene" entity plays assets/sequences/api_test.sequence:
+// a 0.5 s lift of itself with events "a" at 0.1 s and "b" at 0.2 s)
+fn sequence_checks_start() {
+    let c = world.find("Cutscene")
+    check(near(c.sequence_duration(), 0.5), "sequence_duration")
+    check(not c.is_sequence_playing(), "sequence not playing before play_sequence")
+    c.seek_sequence(0.05)
+    check(near(c.sequence_time(), 0.05), "seek_sequence / sequence_time")
+    c.play_sequence()
+    check(c.is_sequence_playing(), "play_sequence")
+}
+
+fn sequence_checks_update() {
+    let c = world.find("Cutscene")
+    if at(3) {
+        c.pause_sequence()
+        check(not c.is_sequence_playing(), "pause_sequence")
+        let t = c.sequence_time()
+        check(t > 0.05 and t < 0.5, "a paused sequence keeps its time")
+        c.play_sequence()
+    }
+    if at(60) {
+        check(c.get_int("events") == 2, "on_sequence_event")
+        check(c.get_str("last") == "b", "on_sequence_event order")
+        check(c.get_int("finished") == 1, "on_sequence_finished")
+        check(near(c.position.y, 1.0), "sequence transform track")
+        check(not c.is_sequence_playing(), "a finished sequence stops")
+        c.stop_sequence()
+        check(near(c.sequence_time(), 0.0), "stop_sequence rewinds")
+        c.set_sequence("assets/sequences/api_test.sequence")
+        check(not c.is_sequence_playing(), "set_sequence")
+    }
+}
 
 fn nav_checks_start() {
     check(nav.has_mesh(), "nav.has_mesh")
@@ -1273,6 +1563,70 @@ fn nav_checks_update() {
         // peaks 0.5 m above the platform.
         check(jumper.get_float("top") > 2.8, "jump arc rises above the platform")
         check(jumper.get_int("arrivals") == 1 and jumper.world_position.distance(vec3(-42, 1, -1.5)) < 0.5, "agent type 1 walks its navmesh over the jump")
+    }
+}
+
+// ======================================================================
+// ---- paths: the "Rail Car" rides the closed "Rail" spline (a path
+// follower), the "Nav Guard" patrols two waypoints (a nav patrol), and a
+// spline made here is queried, edited and followed by a script.
+// ======================================================================
+
+var made_track: entity
+var made_cart: entity
+var cart_ends = 0
+
+fn path_checks_start() {
+    let rail = world.find("Rail")
+    check(spline.point_count(rail) == 4 and spline.is_closed(rail), "spline.point_count / spline.is_closed")
+    check(near3(spline.get_point(rail, 1), vec3(-26, 8, 30)), "spline.get_point (world space)")
+    let len = spline.length(rail)
+    check(len > 16.0 and len < 18.0, "spline.length")
+    check(near3(spline.point_at(rail, 0.0), vec3(-30, 8, 30)), "spline.point_at")
+    check(near(spline.point_at(rail, len + 1.0).y, 8.0) and spline.point_at(rail, len + 1.0).distance(spline.point_at(rail, 1.0)) < 0.01, "spline.point_at wraps round a closed spline")
+    check(near(spline.direction_at(rail, 0.01).length(), 1.0), "spline.direction_at")
+    check(spline.closest_distance(rail, vec3(-30, 20, 30)) < 0.2, "spline.closest_distance")
+    made_track = world.spawn("Made Track")
+    made_track.add_spline([vec3(60, 2, 60), vec3(66, 2, 60)], false)
+    let i = spline.add_point(made_track, vec3(70, 2, 60))
+    check(i == 2 and spline.point_count(made_track) == 3, "add_spline / spline.add_point")
+    spline.set_point(made_track, 2, vec3(68, 2, 60))
+    check(near3(spline.get_point(made_track, 2), vec3(68, 2, 60)), "spline.set_point")
+    spline.remove_point(made_track, 2)
+    check(spline.point_count(made_track) == 2, "spline.remove_point")
+    spline.set_closed(made_track, false)
+    check(not spline.is_closed(made_track), "spline.set_closed")
+    made_cart = world.spawn("Made Cart")
+    made_cart.follow_path(made_track)
+    made_cart.path_speed = 3.0
+    check(near(made_cart.path_speed, 3.0), "path_speed")
+    made_cart.path_distance = 1.0
+    check(near(made_cart.path_distance, 1.0), "path_distance")
+    made_cart.stop_path()
+    let guard = world.find("Nav Guard")
+    check(guard.patrol_index() == 0, "patrol_index")
+}
+
+fn path_checks_update() {
+    let car = world.find("Rail Car")
+    let guard = world.find("Nav Guard")
+    if at(20) {
+        check(car.world_position.distance(vec3(-30, 8, 30)) > 0.3 and near(car.world_position.y, 8.0), "path_follower rides its spline")
+        check(car.path_distance > 0.3, "path_distance advances")
+        check(made_cart.world_position.distance(vec3(61, 2, 60)) < 0.05, "stop_path holds a follower")
+        made_cart.resume_path()
+    }
+    if at(70) {
+        check(made_cart.world_position.x > 62.0, "resume_path")
+        check(not made_cart.path_finished(), "path_finished")
+    }
+    if at(120) {
+        check(guard.patrol_index() >= 1, "nav_patrol walks its waypoints")
+        guard.stop_patrol()
+    }
+    if at(130) {
+        check(not guard.has_path(), "stop_patrol")
+        guard.start_patrol()
     }
 }
 
@@ -1587,6 +1941,8 @@ fn lighting_checks() {
     check(volume.irradiance_update == "on_light_change", "irradiance_update set")
     volume.irradiance_update = "static"
 
+    check(env.lighting_scenario() == "", "env.lighting_scenario (the sandbox has none)")
+    check(env.lighting_scenarios().len() == 0, "env.lighting_scenarios")
     check(not env.volumetric_fog_enabled(), "volumetric fog off by default")
     env.set_volumetric_fog_enabled(true)
     check(env.volumetric_fog_enabled(), "env.set_volumetric_fog_enabled")
@@ -1610,6 +1966,16 @@ fn lighting_checks() {
     check(env.ssr_quality() == "high", "env.ssr_quality")
     env.set_ssr_quality("medium")
     env.set_ssr_enabled(false)
+    check(not env.ssgi_enabled(), "screen-space GI off by default")
+    env.set_ssgi_enabled(true)
+    check(env.ssgi_enabled(), "env.set_ssgi_enabled")
+    env.set_ssgi_quality("low")
+    check(env.ssgi_quality() == "low", "env.ssgi_quality")
+    env.set_ssgi_intensity(3.0)
+    check(env.ssgi_intensity() == 1.0, "env.set_ssgi_intensity clamps")
+    env.set_ssgi_quality("medium")
+    env.set_ssgi_intensity(1.0)
+    env.set_ssgi_enabled(false)
     check(env.reflection_probes_per_frame() == 4, "env.reflection_probes_per_frame")
     env.set_reflection_probes_per_frame(6)
     check(env.reflection_probes_per_frame() == 6, "env.set_reflection_probes_per_frame")
@@ -1640,6 +2006,12 @@ fn lighting_checks() {
     env.set_gi_blend_time(-2.0)
     check(near(env.gi_blend_time(), 0.0), "gi blend time is clamped")
     env.set_gi_blend_time(0.5)
+    check(env.gi_quality() == "medium", "env.gi_quality (the default budget)")
+    env.set_gi_quality("high")
+    check(env.gi_quality() == "high" and env.gi_probes_per_frame() == 4096, "env.set_gi_quality")
+    env.set_gi_probes_per_frame(100)
+    check(env.gi_quality() == "custom", "a budget of no preset is custom")
+    env.set_gi_quality("medium")
 }
 
 // ---- scenes and prefabs: additive loading and unloading, load state,
@@ -1650,10 +2022,73 @@ fn lighting_checks() {
 var additive_handle = 0
 var additive_marker: entity
 
+// Steam is off here (no App ID, no Steam client): every call is a quiet
+// no-op, so games work the same outside Steam.
+fn steam_checks() {
+    check(not steam.available() and not steam.is_simulated(), "steam.available / is_simulated (off)")
+    check(steam.status().starts_with("off"), "steam.status")
+    check(steam.user_name() == "" and steam.user_id() == "" and steam.app_id() == 0, "steam.user_name / user_id / app_id")
+    check(steam.language() == "", "steam.language")
+    check(not steam.unlock_achievement("ACH_TEST") and not steam.is_achievement_unlocked("ACH_TEST"), "steam.unlock_achievement / is_achievement_unlocked")
+    check(not steam.clear_achievement("ACH_TEST"), "steam.clear_achievement")
+    check(not steam.set_stat_int("STAT_A", 3) and steam.get_stat_int("STAT_A") == 0, "steam.set_stat_int / get_stat_int")
+    check(not steam.set_stat_float("STAT_B", 1.5) and steam.get_stat_float("STAT_B") == 0.0, "steam.set_stat_float / get_stat_float")
+    check(not steam.store_stats(), "steam.store_stats")
+    check(not steam.upload_score("Fastest", 100) and not steam.request_scores("Fastest", 10), "steam.upload_score / request_scores")
+    check(not steam.scores_ready("Fastest") and steam.score_names("Fastest").len() == 0 and steam.score_values("Fastest").len() == 0, "steam.scores_ready / score_names / score_values")
+    check(not steam.set_rich_presence("steam_display", "#Testing"), "steam.set_rich_presence")
+    steam.clear_rich_presence()
+    check(not steam.open_overlay("achievements") and not steam.open_store(0) and not steam.open_url("https://example.com"), "steam.open_overlay / open_store / open_url")
+    check(not steam.overlay_active() and not steam.owns_dlc(1234) and not steam.cloud_enabled(), "steam.overlay_active / owns_dlc / cloud_enabled")
+}
+
+// Online multiplayer offline and briefly hosting (sessions with peers are
+// played by crates/ember-runtime/tests/multiplayer.rs). Offline, a game is
+// its own server and owns everything, so single-player code paths work.
+enum NetProbe { Ping(int), Pong }
+
+fn on_net_message(from: int, msg: NetProbe) {
+    check(false, "no network message arrives offline")
+}
+
+pub fn net_probe(v: int) {
+    check(false, "no remote call arrives offline")
+}
+
+fn net_checks() {
+    check(net.status() == "offline" and net.id() == 0 and net.peers().len() == 0, "net.status / id / peers (offline)")
+    check(net.is_server() and not net.is_client() and not net.is_online(), "net.is_server / is_client / is_online (offline)")
+    check(self.is_network_owner and self.network_owner == 0 and self.network_id == 0, "e.is_network_owner / network_owner / network_id (offline)")
+    check(not net.send(1, NetProbe.Ping(3)) and not net.broadcast(NetProbe.Pong), "net.send / broadcast (offline: nothing sent)")
+    check(not net.send_unreliable(2, 5) and not net.broadcast_unreliable("x"), "net.send_unreliable / broadcast_unreliable (offline)")
+    check(not net.rpc(self, "net_probe", 1) and not net.rpc_to(1, self, "net_probe", 1), "net.rpc / rpc_to (offline)")
+    check(not net.entity(12345).valid() and net.ping(1) == 0.0 and net.port() == 0, "net.entity / ping / port (offline)")
+    check(net.lobby() == "" and net.find_lobbies().len() == 0 and net.pending_invite() == "", "net.lobby / find_lobbies / pending_invite (no Steam)")
+    check(not net.host_steam(4) and net.error() != "", "net.host_steam without Steam fails with a reason")
+    check(not net.invite_friends() and not net.join_steam("123"), "net.invite_friends / join_steam without Steam")
+    check(not net.join("no such host:zz") and net.error().contains("port"), "net.join with a bad address fails with a reason")
+    check(not net.kick(2, "bye"), "net.kick (offline)")
+    // Offline, net.spawn is a plain instance.
+    let crate_copy = net.spawn("prefabs/crate.prefab.ron", vec3(40.0, 1.0, 40.0), 1)
+    check(crate_copy.valid() and crate_copy.is_network_owner, "net.spawn (offline: a plain instance)")
+    world.destroy(crate_copy)
+    net.set_max_players(4)
+    check(net.host(0), "net.host on a free port")
+    check(net.status() == "hosting" and net.id() == 1 and net.port() > 0 and net.is_online() and net.is_server(), "net.host: status / id / port")
+    check(net.lan_address() == "" or net.lan_address().contains("."), "net.lan_address")
+    check(not net.host(0), "net.host twice fails")
+    check(net.broadcast(NetProbe.Pong), "net.broadcast while hosting (nobody there yet)")
+    net.leave()
+    check(net.status() == "offline" and net.id() == 0, "net.leave")
+}
+
 fn scene_checks_start() {
     check(not scene.is_loading(), "scene.is_loading when idle")
     check(near(scene.progress(), 1.0), "scene.progress when idle")
     check(scene.current() == "scenes/main.scene.ron", "scene.current")
+    check(not game.play_from_here(), "game.play_from_here (a normal run)")
+    steam_checks()
+    net_checks()
     check(not scene.cancel_load(), "scene.cancel_load when idle")
     scene.load_async("scenes/additive_test.scene.ron")
     check(scene.is_loading(), "scene.load_async starts a load")
@@ -1886,6 +2321,14 @@ fn gameplay_services_checks() {
     prefs.set_value("api_item", SaveItem { name: "lamp", count: 2 })
     check(prefs.get_value("api_item", SaveItem { name: "" }).count == 2 and prefs.remove("api_item"), "prefs.set_value / get_value")
 
+    // ---- data assets
+    let item = data.load<ProbeItem>("assets/data/probe_item.data.ron")
+    check(item.name == "Lantern" and item.count == 3 and item.tint.y == 0.75 and item.stance == Stance.Roam, "data.load of a typed data asset")
+    check(item.weight == 0.5 and item.parts.len() == 2 and item.parts[0].count == 1 and item.parts[1].count == 2, "data.load: missing fields take their defaults")
+    check(data.exists("assets/data/probe_item.data.ron") and not data.exists("assets/data/none.data.ron"), "data.exists")
+    check(data.list("assets/data").len() >= 1 and data.list("assets/data")[0] == "assets/data/probe_item.data.ron", "data.list")
+    check(save.get_value<SaveItem>("missing", SaveItem {}).count == 1, "a generic call can name its type")
+
     // ---- slot metadata, schema versions and background saves
     save.clear()
     save.set_meta("title", "Sandbox - 5 min")
@@ -2000,4 +2443,10 @@ fn gameplay_services_checks() {
     group.active = true
     check(member.active_in_hierarchy, "entity reactivated")
     world.destroy(group)
+}
+
+// Connected to `pinged` in `on_start`.
+fn on_pinged(n: int) {
+    signal_hits += n
+    pinged.disconnect(on_pinged)
 }

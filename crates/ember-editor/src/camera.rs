@@ -130,6 +130,11 @@ const PITCH_LIMIT: f32 = 1.55;
 /// Axis views look exactly straight down or up; interactive turning stops
 /// at [`PITCH_LIMIT`] to keep the controls predictable.
 const AXIS_PITCH: f32 = std::f32::consts::FRAC_PI_2;
+/// Views flatter than this (about 11°) count as level when framing.
+const LEVEL_PITCH: f32 = 0.2;
+/// The downward tilt (about 26°, the default view's) framing gives a level
+/// perspective view.
+pub const FRAME_PITCH: f32 = 0.45;
 
 impl EditorCamera {
     /// Rotation of the camera.
@@ -260,12 +265,67 @@ impl EditorCamera {
     }
 
     /// Frames a sphere so it fills about half the view, leaving context
-    /// around it.
+    /// around it. A perspective view keeps its direction unless it looks
+    /// (almost) level: then it tilts down to [`FRAME_PITCH`], keeping the
+    /// heading, so a floor is not seen edge-on and the eye does not end up
+    /// at floor height inside a large model (a level view is what an axis
+    /// view leaves behind after switching back to perspective).
+    /// Orthographic views keep their axis.
     pub fn frame(&mut self, center: Vec3, radius: f32) {
+        if !center.is_finite() || !radius.is_finite() {
+            return;
+        }
+        if !self.ortho && self.pitch.abs() < LEVEL_PITCH {
+            self.pitch = FRAME_PITCH;
+        }
         self.focus = center;
         let r = radius.max(0.6);
-        self.distance = (r / (self.fov_y_degrees.to_radians() * 0.5).sin() * 2.2)
+        self.distance = (r / (self.fov_y_degrees.to_radians() * 0.5).sin() * 1.6)
             .clamp(MIN_DISTANCE, MAX_DISTANCE);
+    }
+
+    /// Frames a box (a whole level) so each of its corners is in view with a margin, from
+    /// the current heading (a level perspective view tilts down as in [`Self::frame`]),
+    /// in a view `aspect` (width / height) wide. Wide, flat levels fill the view instead
+    /// of sitting small inside the much larger sphere around them. Orthographic views
+    /// frame the box's sphere.
+    pub fn frame_box(&mut self, lo: Vec3, hi: Vec3, aspect: f32) {
+        if !lo.is_finite() || !hi.is_finite() {
+            return;
+        }
+        let center = (lo + hi) * 0.5;
+        if self.ortho {
+            self.frame(center, ((hi - lo).length() * 0.5).max(0.25));
+            return;
+        }
+        if self.pitch.abs() < LEVEL_PITCH {
+            self.pitch = FRAME_PITCH;
+        }
+        self.focus = center;
+        let (right, up, forward) = (self.right(), self.up(), self.forward());
+        // 85 % of the half-angle: a margin around the corners.
+        let t = ((self.fov_y_degrees.to_radians() * 0.5).tan() * 0.85).max(1e-3);
+        let aspect = if aspect.is_finite() {
+            aspect.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let mut distance: f32 = 1.0;
+        for i in 0..8 {
+            let corner = Vec3::new(
+                if i & 1 == 0 { lo.x } else { hi.x },
+                if i & 2 == 0 { lo.y } else { hi.y },
+                if i & 4 == 0 { lo.z } else { hi.z },
+            ) - center;
+            let (x, y, z) = (corner.dot(right), corner.dot(up), corner.dot(forward));
+            // The corner's depth is `distance + z`; it must cover |x| and |y| at the
+            // view's slope, and stay in front of the camera.
+            distance = distance
+                .max(x.abs() / (t * aspect) - z)
+                .max(y.abs() / t - z)
+                .max(0.5 - z);
+        }
+        self.distance = distance.clamp(MIN_DISTANCE, MAX_DISTANCE);
     }
 
     /// Free-look: turns the camera in place (the eye stays put and the focus
@@ -665,5 +725,86 @@ mod tests {
         c.frame(Vec3::new(5.0, 0.0, 0.0), 2.0);
         assert_eq!(c.focus, Vec3::new(5.0, 0.0, 0.0));
         assert!(c.distance > 2.0);
+    }
+
+    #[test]
+    fn framing_a_box_keeps_every_corner_in_view_and_fills_it() {
+        let mut c = EditorCamera::default();
+        let (lo, hi) = (Vec3::new(-25.0, 0.0, -10.0), Vec3::new(25.0, 3.0, 10.0));
+        c.frame_box(lo, hi, 1.0);
+        let t = (c.fov_y_degrees.to_radians() * 0.5).tan();
+        let (eye, f, r, u) = (c.position(), c.forward(), c.right(), c.up());
+        let mut widest: f32 = 0.0;
+        for i in 0..8 {
+            let p = Vec3::new(
+                if i & 1 == 0 { lo.x } else { hi.x },
+                if i & 2 == 0 { lo.y } else { hi.y },
+                if i & 4 == 0 { lo.z } else { hi.z },
+            ) - eye;
+            let depth = p.dot(f);
+            assert!(depth > 0.0);
+            let (sx, sy) = (p.dot(r) / (depth * t), p.dot(u) / (depth * t));
+            assert!(
+                sx.abs() <= 0.86 && sy.abs() <= 0.86,
+                "corner {i} at {sx} {sy}"
+            );
+            widest = widest.max(sx.abs()).max(sy.abs());
+        }
+        // Fills the view (a corner near the margin), unlike the level's bounding sphere.
+        assert!(widest > 0.8, "{widest}");
+        let mut sphere = EditorCamera::default();
+        sphere.frame((lo + hi) * 0.5, (hi - lo).length() * 0.5);
+        assert!(
+            c.distance < sphere.distance * 0.8,
+            "{} vs {}",
+            c.distance,
+            sphere.distance
+        );
+        // A wide view needs less distance for a wide level.
+        let mut wide = EditorCamera::default();
+        wide.frame_box(lo, hi, 16.0 / 9.0);
+        assert!(
+            wide.distance < c.distance,
+            "{} vs {}",
+            wide.distance,
+            c.distance
+        );
+    }
+
+    #[test]
+    fn framing_a_level_view_looks_down_on_the_object() {
+        // Front (orthographic), then back to perspective: the view is level.
+        let mut c = EditorCamera::default();
+        c.set_axis_view(AxisView::Front, true);
+        c.ortho = false;
+        c.yaw = 1.0;
+        c.frame(Vec3::new(0.0, 0.0, 0.0), 10.0);
+        assert_eq!(c.pitch, FRAME_PITCH);
+        assert_eq!(c.yaw, 1.0, "the heading stays");
+        // The eye is above the object's bounding sphere, outside it.
+        let eye = c.position();
+        assert!(eye.y > 10.0, "{eye}");
+        assert!(eye.length() > 10.0);
+
+        // A view that already looks down (or up) keeps its angle.
+        let mut c = EditorCamera {
+            pitch: -0.8,
+            ..EditorCamera::default()
+        };
+        c.frame(Vec3::ZERO, 1.0);
+        assert_eq!(c.pitch, -0.8);
+
+        // Orthographic axis views keep their axis.
+        let mut c = EditorCamera::default();
+        c.set_axis_view(AxisView::Front, true);
+        c.frame(Vec3::ZERO, 1.0);
+        assert_eq!(c.axis_view(), Some(AxisView::Front));
+
+        // Bad input changes nothing.
+        let before = EditorCamera::default();
+        let mut c = before;
+        c.frame(Vec3::NAN, 1.0);
+        c.frame(Vec3::ZERO, f32::INFINITY);
+        assert_eq!(c, before);
     }
 }

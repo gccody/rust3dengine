@@ -47,11 +47,20 @@ struct SurfaceInput {
     tint: vec4<f32>,
     // The base colour texture at `uv` (with the material's texture transform).
     base_texture: vec4<f32>,
+    // The material's metallic, roughness, normal-scale and occlusion-strength factors: what
+    // `s` multiplied the textures at `uv` by, for shaders that sample the textures
+    // themselves (triplanar mapping, for example).
+    factors: vec4<f32>,
+    // The material's emissive colour times its strength (what `s.emissive` multiplied the
+    // emissive texture by).
+    emissive_factor: vec3<f32>,
     origin: vec3<f32>,
     // Pixel coordinates in the render target.
     pixel: vec2<f32>,
     time: f32,
     front_facing: bool,
+    // Distance from the camera to the pixel (world units).
+    camera_distance: f32,
     params: Params,
 };
 
@@ -71,6 +80,11 @@ struct Surface {
     emissive: vec3<f32>,
     // Ambient occlusion (1 = none).
     occlusion: f32,
+    // Clearcoat layer strength (0 none … 1 full lacquer) and its perceptual roughness.
+    clearcoat: f32,
+    clearcoat_roughness: f32,
+    // Sheen colour (0 none; cloth and velvet use a dim tint).
+    sheen: vec3<f32>,
 };
 
 // One direct light arriving at a pixel, for `light`.

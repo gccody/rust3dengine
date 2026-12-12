@@ -1,0 +1,183 @@
+// Door: opens smoothly when the player walks into it, once it is unlocked.
+// * Locked by a key: `key` is the name of the key entity, a pickup with the
+//   Collectible template. Picking the key up removes it from the level, so
+//   the door opens once there is no entity of that name any more. Until
+//   then, walking into the door says "Locked: find the Key". Leave Key
+//   empty for a door that is never locked.
+// * Opened by a switch: drag an entity with the Switch template onto
+//   `switch`. The door then opens while the switch is pressed (and stays
+//   open if `stay_open` is on); the key is not needed.
+// It slides up by its own height, or swings open on its left edge (`swing`)
+// like a hinged door. For a door made from a scaled cube; give it a
+// Kinematic rigid body and a collider (attaching the script makes the body
+// Kinematic).
+// Events: `opened` and `closed` fire when it starts opening or closing;
+// connect them in the inspector's Events section (a light, a sound, a
+// counter...).
+signal opened()
+signal closed()
+export var key: str = "Key"
+export var switch: entity
+export var target_tag: str = "player"
+// Swing open instead of sliding up.
+export var swing: bool = false
+export var swing_degrees: float = 90.0
+// How far it slides up (m); 0: its own height.
+export var slide_height: float = 0.0
+// Seconds to open (and to close).
+export var open_time: float = 1.0
+// Once open, it stays open. Off: it closes `close_after` seconds after the
+// player walked through (or when the switch is released).
+export var stay_open: bool = true
+export var close_after: float = 3.0
+// Open or opening right now (other scripts can set it to open the door).
+export var open: bool = false
+
+var closed_position = vec3(0, 0, 0)
+var closed_rotation = quat.identity()
+// The hinge of a swinging door: its left edge, where it is closed.
+var hinge = vec3(0, 0, 0)
+// 0: closed, 1: open.
+var amount = 0.0
+// The key entity (no entity: no key, or picked up).
+var key_entity: entity
+var touching = false
+var open_for = 0.0
+// A short message on screen ("Locked: find the Key") and how long it stays.
+var note = ""
+var note_for = 0.0
+// `switch` is not a Switch (said once, see `switch_pressed`).
+var bad_switch = false
+var hinted = false
+// `open` at the last update, to fire `opened` and `closed`.
+var was_open = false
+
+fn on_start() {
+    closed_position = self.position
+    closed_rotation = self.rotation
+    hinge = closed_position - closed_rotation.rotate(vec3(self.scale.x * 0.5, 0, 0))
+    if key != "" and not switch.valid() {
+        key_entity = world.find(key)
+        if not key_entity.valid() {
+            print(self.name + ": there is no entity named \"" + key + "\", so the door opens without a key. Name your key \"" + key + "\", or clear Key.")
+        }
+    }
+}
+
+fn on_collision(other: entity) {
+    if not other.has_tag(target_tag) {
+        hint(other)
+        return
+    }
+    touching = true
+    if switch.valid() or open {
+        return
+    }
+    if key_entity.valid() {
+        note = "Locked: find the " + key
+        note_for = 2.0
+        print(note)
+    }
+}
+
+fn on_collision_end(other: entity) {
+    if other.has_tag(target_tag) {
+        touching = false
+    }
+}
+
+fn on_update(dt: float) {
+    if switch.valid() {
+        if switch_pressed() {
+            open = true
+        } else if not stay_open {
+            open = false
+        }
+    } else if touching and not key_entity.valid() {
+        // Unlocked (or the key was just picked up) and the player is here.
+        open = true
+        open_for = close_after
+    } else if open and not stay_open {
+        open_for -= dt
+        if open_for <= 0.0 {
+            open = false
+        }
+    }
+    if open != was_open {
+        was_open = open
+        if open {
+            opened.emit()
+        } else {
+            closed.emit()
+        }
+    }
+    if note_for > 0.0 {
+        note_for -= dt
+        let size = ui.screen_size()
+        ui.text_centered(note, vec2(size.x * 0.5, size.y * 0.2), 32.0, vec3(1, 0.85, 0.3))
+    }
+}
+
+// Moved in fixed steps, so a character standing in the way is pushed.
+fn on_fixed_update(dt: float) {
+    var target = 0.0
+    if open {
+        target = 1.0
+    }
+    if amount == target {
+        return
+    }
+    let step = dt / math.max(open_time, 0.01)
+    if amount < target {
+        amount = math.min(amount + step, target)
+    } else {
+        amount = math.max(amount - step, target)
+    }
+    // Ease in and out: start and stop gently.
+    let t = tween.ease("sine_in_out", amount)
+    if swing {
+        let turn = quat.from_axis_angle(vec3(0, 1, 0), math.radians(swing_degrees) * t)
+        self.rotation = turn * closed_rotation
+        self.position = hinge + turn.rotate(closed_position - hinge)
+    } else {
+        var height = slide_height
+        if height <= 0.0 {
+            height = self.scale.y
+        }
+        self.position = closed_position + vec3(0, height * t, 0)
+    }
+}
+
+// Whether the switch is pressed (false, with a hint once, when `switch`
+// has no `pressed` field: it is not a Switch).
+fn switch_pressed() -> bool {
+    if not switch.has_field("pressed") {
+        if not bad_switch {
+            bad_switch = true
+            print(self.name + ": " + switch.name + " has no `pressed` field: put the Switch template on it.")
+        }
+        return false
+    }
+    return switch.get_bool("pressed")
+}
+
+// Opens the door (connect a signal to it, e.g. a Switch's `turned_on`).
+pub fn open_door() {
+    open = true
+    open_for = close_after
+}
+
+// Closes the door.
+pub fn close_door() {
+    open = false
+}
+
+// Says once why walking into the door does nothing when nothing in the game
+// carries `target_tag` (an untagged player, or a typo in Target Tag).
+fn hint(other: entity) {
+    if hinted or world.find_tagged(target_tag).valid() {
+        return
+    }
+    hinted = true
+    print(other.name + " walked into a door, but nothing is tagged \"" + target_tag + "\", so it stays shut: select the player and add the tag (+ add tag in the inspector), or change Target Tag.")
+}

@@ -1,21 +1,31 @@
 //! Where new pieces go in the hierarchy, and placing prefabs and blockout
 //! pieces there.
 //!
-//! A level designer working on a big level has the piece they are building
-//! next to selected. Appending every new wall at the bottom of an
-//! 85-entity root list, all called "Cube", made them hunt for it after
-//! every click. So placement *nests* a new piece: into the selected group,
-//! or right after the selection among its siblings (inside the group the
-//! selection belongs to), under a numbered name. The rules are plain
-//! functions over the world ([`nest_for`]) so the GUI (Place bar, Create
-//! menus, B) and automation (`level.place_prefab`) share them.
+//! New objects from the Create menus and the Place bar go to the end of
+//! the scene root, as in Unity and Unreal, under a numbered name; the
+//! editor selects them and scrolls the hierarchy to them, so they are
+//! never hunted for. Putting them next to the selection instead surprised
+//! users (a new light landed inside the crate they had selected, and
+//! stamping prefabs shuffled the siblings around the selection). The
+//! hierarchy's **Create child** menu still creates under an object.
+//!
+//! A hierarchy folder can be made the *active folder* (Blender's active
+//! collection, Unreal's current folder): clicking a folder makes it
+//! active, and from then on every new object (Create menus, the Place bar,
+//! prefabs, models and Starter Content dropped into the scene view) goes
+//! into it until another folder is clicked or it is cleared, however the
+//! selection changes in between. Users building a level one area at a time
+//! fill that area's folder without dragging every piece in afterwards.
+//! Without an active folder a selected folder still receives new objects.
+//! [`nest_for`] (beside an object, inside a group) remains for
+//! automation (`level.place_prefab` with `beside`).
 
 use ember_runtime::core::glam::{Quat, Vec3};
 use ember_runtime::core::prefab::membership_of;
 use ember_runtime::core::{BlockoutShape, ComponentKind, EntityId, Transform, World, WorldError};
 
 use super::{EditorCore, EditorResult, invalid};
-use crate::snapping::surface_placement;
+use crate::snapping::{drop_placement, turned_local_rotation};
 
 /// Where a new object goes in the hierarchy: under `parent` (the root list
 /// when `None`), at sibling position `index` (the end when `None`). The
@@ -45,6 +55,7 @@ const GROUP_KINDS: &[&str] = &[
     "inactive",
     "sibling_order",
     "persistent",
+    "editor_flags",
 ];
 
 /// Is `id` a plain group new pieces may go into: active (a piece put into
@@ -119,17 +130,100 @@ pub fn apply_nest(world: &mut World, id: EntityId, nest: Nest) -> Result<(), Wor
     Ok(())
 }
 
+/// Can new objects go into `id`: an existing, shown hierarchy folder (a
+/// piece put into a hidden folder would be invisible)?
+fn is_target_folder(world: &World, id: EntityId) -> bool {
+    world.contains(id) && world.is_folder(id) && world.is_active(id)
+}
+
 impl EditorCore {
-    /// Where a piece placed now goes ([`nest_for`] of the primary
-    /// selection).
+    /// The document the active folder belongs to: the prefab open for
+    /// editing, else the scene (entity ids are per document).
+    fn folder_document(&self) -> String {
+        self.prefab_mode()
+            .map_or_else(|| self.scene_path.clone(), str::to_string)
+    }
+
+    /// The active folder new objects go into, if one is set for the edited
+    /// document and is still a shown folder (a deleted or hidden one is
+    /// ignored until it comes back, as after an undo).
+    pub fn active_folder(&self) -> Option<EntityId> {
+        let (doc, id) = self.active_folder.as_ref()?;
+        (*doc == self.folder_document() && is_target_folder(self.active_world(), *id))
+            .then_some(*id)
+    }
+
+    /// Makes `id` the active folder (see the module docs), or clears it
+    /// (`None`: new objects go to the scene root again). Fails for an
+    /// entity that is not a shown folder.
+    pub fn set_active_folder(&mut self, id: Option<EntityId>) -> EditorResult<()> {
+        match id {
+            None => self.active_folder = None,
+            Some(f) => {
+                let world = self.active_world();
+                if !world.contains(f) {
+                    return Err(invalid(format!("entity {f} does not exist")));
+                }
+                if !world.is_folder(f) {
+                    return Err(invalid(format!(
+                        "`{}` is not a folder: only hierarchy folders can be active",
+                        world.name(f)
+                    )));
+                }
+                if !world.is_active(f) {
+                    return Err(invalid(format!(
+                        "`{}` is hidden: new objects in it would be invisible",
+                        world.name(f)
+                    )));
+                }
+                self.active_folder = Some((self.folder_document(), f));
+            }
+        }
+        Ok(())
+    }
+
+    /// Where an object created or placed now goes: into the active folder,
+    /// else into the selected hierarchy folder, else at the end of the
+    /// scene root (see the module docs).
     pub fn placement_nest(&self) -> Nest {
-        nest_for(self.active_world(), self.selection.primary())
+        let world = self.active_world();
+        let folder = self.active_folder().or_else(|| {
+            self.selection
+                .primary()
+                .filter(|&f| is_target_folder(world, f))
+        });
+        match folder {
+            Some(f) => Nest {
+                parent: Some(f),
+                index: None,
+            },
+            None => Nest::ROOT,
+        }
+    }
+
+    /// Instantiates the prefab at `path` with its root at `position` (the
+    /// prefab's own rotation and scale), nested at `nest` and named
+    /// uniquely: a prefab dropped into the scene view. One undo step.
+    pub fn drop_prefab_in(
+        &mut self,
+        path: &str,
+        position: Vec3,
+        nest: Nest,
+    ) -> EditorResult<EntityId> {
+        if !position.is_finite() {
+            return Err(invalid("position must be finite"));
+        }
+        self.check_nest(nest)?;
+        let (path, mut t, _) = self.prefab_points(path)?;
+        t.translation = position;
+        self.instantiate_prefab_placed(&path, t, nest)
     }
 
     /// Places a linked instance of the prefab at `path` resting on the
     /// surface at `point` (normal `normal`), turned by `yaw` radians about
     /// +Y from the prefab's own orientation, nested at `nest` and named
-    /// uniquely (`Crate (2)`). One undo step. Returns the instance root.
+    /// uniquely (`Crate (2)`); with `align` it tilts with the surface
+    /// ([`drop_placement`]). One undo step. Returns the instance root.
     pub fn place_prefab_in(
         &mut self,
         path: &str,
@@ -137,6 +231,7 @@ impl EditorCore {
         normal: Vec3,
         yaw: f32,
         nest: Nest,
+        align: bool,
     ) -> EditorResult<EntityId> {
         if !point.is_finite() || !normal.is_finite() || !yaw.is_finite() {
             return Err(invalid(
@@ -148,11 +243,67 @@ impl EditorCore {
         let turn = Quat::from_rotation_y(yaw);
         let rotation = (turn * start.rotation).normalize();
         let points: Vec<Vec3> = points.iter().map(|p| turn * *p).collect();
-        let (pos, _) = surface_placement(point, normal, rotation, false, &points);
+        let (pos, rotation) = drop_placement(point, normal, rotation, align, &points);
         let mut t = start;
         t.translation = pos;
         t.rotation = rotation;
         self.instantiate_prefab_placed(&path, t, nest)
+    }
+
+    /// Settles an object just dropped into the scene view onto the surface
+    /// at `point` with normal `normal`: with `align` it tilts with the
+    /// surface and rests on it along the normal ([`drop_placement`]);
+    /// without, it keeps its rotation and moves straight up or down until
+    /// its lowest point is at the point's height. Written into the drop's
+    /// own undo step (the world is changed directly, like the drop's
+    /// lift), so call it right after the drop. Objects without geometry
+    /// rest their origin on the point.
+    pub fn settle_dropped(
+        &mut self,
+        root: EntityId,
+        point: Vec3,
+        normal: Vec3,
+        align: bool,
+    ) -> EditorResult<()> {
+        if !point.is_finite() || !normal.is_finite() {
+            return Err(invalid("the drop point and normal must be finite"));
+        }
+        if !self.active_world().contains(root) {
+            return Err(invalid(format!("entity {root} does not exist")));
+        }
+        let world = self.active_world();
+        let parent = world.parent(root);
+        let parent_world = parent
+            .map(|p| world.compute_global_transform(p).0)
+            .unwrap_or_default();
+        let pivot = Vec3::from(world.compute_global_transform(root).0.translation);
+        let start = world.get::<Transform>(root).map(|t| *t).unwrap_or_default();
+        let parent_rot = super::level::orientation(world, parent);
+        let start_rot = (parent_rot * start.rotation).normalize();
+        let points: Vec<Vec3> = self
+            .subtree_vertices(&[root])
+            .into_iter()
+            .map(|p| p - pivot)
+            .collect();
+        let (pos, rot) = if align {
+            drop_placement(point, normal, start_rot, true, &points)
+        } else {
+            let lowest = points.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+            let lowest = if lowest.is_finite() { lowest } else { 0.0 };
+            (Vec3::new(pivot.x, point.y - lowest, pivot.z), start_rot)
+        };
+        let turn = (rot * start_rot.inverse()).normalize();
+        let local = Transform {
+            translation: parent_world.inverse().transform_point3(pos),
+            rotation: turned_local_rotation(start.rotation, parent_rot, turn),
+            scale: start.scale,
+        };
+        let world = self.active_world_mut();
+        world
+            .insert(root, local)
+            .map_err(|e| invalid(e.to_string()))?;
+        world.update_global_transforms();
+        Ok(())
     }
 
     /// Creates a parametric blockout piece at the world placement
@@ -165,7 +316,12 @@ impl EditorCore {
         nest: Nest,
     ) -> EditorResult<EntityId> {
         self.check_nest(nest)?;
-        let id = self.create_blockout_with(shape, None, transform, Some(nest))?;
+        let id = self.create_blockout_with(
+            ember_runtime::core::Blockout::new(shape),
+            None,
+            transform,
+            Some(nest),
+        )?;
         Ok(id)
     }
 
@@ -327,5 +483,59 @@ mod tests {
                 .abs_diff_eq(Vec3::new(3.0, 0.0, 0.0), 1e-5)
         );
         let _ = a;
+    }
+
+    #[test]
+    fn new_objects_go_into_the_active_folder_whatever_is_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let level = core.create_scene_folder("Level", None, &[]).unwrap();
+        let other = core.create_scene_folder("Other", None, &[]).unwrap();
+        let cube = core.create_entity("Cube", None, None).unwrap();
+        assert_eq!(core.active_folder(), None);
+        // Not a folder, or missing: refused.
+        assert!(core.set_active_folder(Some(cube)).is_err());
+        assert!(core.set_active_folder(Some(EntityId(999_999))).is_err());
+        core.set_active_folder(Some(level)).unwrap();
+        assert_eq!(core.active_folder(), Some(level));
+        // Selecting something else (even another folder) keeps it.
+        core.selection.set(Some(cube));
+        assert_eq!(core.placement_nest().parent, Some(level));
+        core.selection.set(Some(other));
+        assert_eq!(core.placement_nest().parent, Some(level));
+        // A prefab dropped into the scene view lands in it, where dropped.
+        let made = core.create_entity("Crate", None, None).unwrap();
+        core.create_prefab(made, "prefabs/crate.prefab.ron")
+            .unwrap();
+        let at = Vec3::new(4.0, 0.0, -2.0);
+        let nest = core.placement_nest();
+        let inst = core
+            .drop_prefab_in("prefabs/crate.prefab.ron", at, nest)
+            .unwrap();
+        assert_eq!(core.active_world().parent(inst), Some(level));
+        let p = core
+            .active_world()
+            .live_global_transform(inst)
+            .translation();
+        assert!(p.abs_diff_eq(at, 1e-5), "{p}");
+        assert!(
+            core.drop_prefab_in("prefabs/crate.prefab.ron", Vec3::NAN, nest)
+                .is_err()
+        );
+        // Deleted: ignored (new objects go to the root), back after undo.
+        core.delete_entity(level).unwrap();
+        assert_eq!(core.active_folder(), None);
+        core.selection.clear();
+        assert_eq!(core.placement_nest(), Nest::ROOT);
+        core.undo().unwrap();
+        assert_eq!(core.active_folder(), Some(level));
+        // Cleared: the selected folder rule again.
+        core.set_active_folder(None).unwrap();
+        core.selection.set(Some(other));
+        assert_eq!(core.placement_nest().parent, Some(other));
+        // A new scene starts without one.
+        core.set_active_folder(Some(other)).unwrap();
+        core.new_scene("scenes/b.scene.ron", "B").unwrap();
+        assert_eq!(core.active_folder(), None);
     }
 }

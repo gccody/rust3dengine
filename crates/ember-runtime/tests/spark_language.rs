@@ -207,6 +207,40 @@ fn on_update(dt: float) {
 }
 
 #[test]
+fn sends_to_an_unset_entity_are_warned_once_per_call_and_sender() {
+    // `target` is an export nobody assigned in the inspector.
+    let sender = "\
+export var target: entity
+fn on_update(dt: float) {
+    target.send(1)
+}";
+    let scene = scene(&[("A", "s.spk"), ("B", "s.spk"), ("Target", "t.spk")]);
+    let mut s = sim_with(
+        &scene,
+        assets(&[
+            ("s.spk", sender),
+            ("t.spk", "fn on_message(n: int) { print(\"got\") }"),
+        ]),
+    );
+    s.step_frames(5, DT);
+    let warnings = log_lines(&s, LogLevel::Warn);
+    let unset: Vec<&String> = warnings.iter().filter(|l| l.contains("not set")).collect();
+    assert_eq!(
+        unset.len(),
+        2,
+        "one per sender, not per frame: {warnings:?}"
+    );
+    assert!(
+        unset[0].contains("s.spk:3:5"),
+        "names the call: {}",
+        unset[0]
+    );
+    assert!(unset.iter().any(|l| l.contains("(A)")));
+    assert!(unset.iter().any(|l| l.contains("(B)")));
+    assert!(log_lines(&s, LogLevel::Error).is_empty());
+}
+
+#[test]
 fn messages_to_inactive_entities_are_dropped() {
     // A pooled (inactive) entity gets neither direct messages nor
     // broadcasts, and nothing is replayed when it is reactivated.
@@ -501,11 +535,22 @@ fn import_paths_follow_the_asset_rules() {
         e[0].starts_with("cannot import `scripts/lib/missing.spk`:"),
         "{e:?}"
     );
-    // Without assets, imports are not available.
+    // Without assets, only the Ember library can be imported.
     let e = runtime
         .compile("scripts/main.spk", "import \"scripts/lib/a.spk\"")
         .unwrap_err();
-    assert!(e[0].message.contains("does not support imports"), "{e:?}");
+    assert!(
+        e[0].message.contains("not a module of the Ember library"),
+        "{e:?}"
+    );
+    assert!(
+        runtime
+            .compile(
+                "scripts/main.spk",
+                "import \"ember/behavior_tree.spk\" as bt\nfn f() -> bt.Status { return bt.check(true) }"
+            )
+            .is_ok()
+    );
 }
 
 #[test]
@@ -519,4 +564,132 @@ fn check_all_resolves_imports() {
     let diags = runtime.check_all(files.as_ref());
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert_eq!(diags[0].path, "scripts/bad.spk");
+}
+
+const LIBRARY_USER: &str = "\
+import \"ember/state_machine.spk\" as fsm
+import \"ember/behavior_tree.spk\" as bt
+enum Mode { Idle, Chase, Rest }
+var brain = fsm.start(Mode.Idle)
+export var changes_log: str = \"\"
+export var entered: int = 0
+export var changes: int = 0
+export var ticks: int = 0
+export var tree: str = \"\"
+
+fn on_start() {
+    brain.on_enter = fn(now, before) { entered += 1 }
+    brain.on_exit = fn(before, next) { changes_log += f\"{before}>{next} \" }
+}
+
+fn sees() -> bool { return ticks >= 2 }
+fn chase() -> bt.Status {
+    tree += \"c\"
+    return bt.Status.Running
+}
+fn patrol() -> bt.Status {
+    tree += \"p\"
+    return bt.Status.Success
+}
+
+fn on_update(dt: float) {
+    ticks += 1
+    brain.update(dt)
+    match brain.state {
+        Idle => if sees() { brain.go(Mode.Chase) }
+        Chase => if brain.frames >= 2 { brain.go(Mode.Rest) }
+        Rest => if brain.after(0.04) { brain.go(brain.previous) }
+    }
+    changes = brain.changes
+    let s = bt.selector([
+        fn() => bt.sequence([fn() => bt.check(sees()), fn() => chase()]),
+        fn() => patrol(),
+    ])
+    tree += f\"{s};\"
+}
+";
+
+#[test]
+fn the_ember_library_state_machine_and_behavior_tree() {
+    let mut s = sim_with(
+        &scene(&[("Brain", "scripts/brain.spk")]),
+        assets(&[("scripts/brain.spk", LIBRARY_USER)]),
+    );
+    let brain = id(&s, "Brain");
+    let problems: Vec<String> = log_lines(&s, LogLevel::Error)
+        .into_iter()
+        .chain(log_lines(&s, LogLevel::Warn))
+        .collect();
+    assert!(problems.is_empty(), "{problems:?}");
+    s.step_frames(7, DT);
+    assert_eq!(
+        export(&s, brain, "changes_log"),
+        Value::str("Mode.Idle>Mode.Chase Mode.Chase>Mode.Rest Mode.Rest>Mode.Chase ")
+    );
+    assert_eq!(export(&s, brain, "entered"), Value::Int(3));
+    assert_eq!(export(&s, brain, "changes"), Value::Int(3));
+    // The editor's live view finds the machine and reads its state.
+    let machines = s.state.state_machines();
+    assert_eq!(machines.len(), 1, "{machines:?}");
+    let m = &machines[0];
+    assert_eq!(
+        (m.entity, m.index, m.variable.as_str()),
+        (brain, 0, "brain")
+    );
+    assert_eq!(m.script, "scripts/brain.spk");
+    assert_eq!(m.machine.changes, 3);
+    assert_eq!(m.machine.state, "Chase");
+    assert_eq!(m.machine.previous, "Rest");
+    assert_eq!(m.machine.frames, 0, "changed this frame: {m:?}");
+    s.step_frames(1, DT);
+    let m = &s.state.state_machines()[0];
+    assert_eq!(m.machine.frames, 1);
+    assert!((m.machine.elapsed - DT).abs() < 1e-9, "{m:?}");
+    let tree = export(&s, brain, "tree");
+    assert!(
+        tree.as_str()
+            .unwrap()
+            .starts_with("pStatus.Success;cStatus.Running;cStatus.Running;"),
+        "{tree:?}"
+    );
+}
+
+/// A project's own `Machine` struct is not mistaken for the library's.
+#[test]
+fn only_library_machines_are_listed() {
+    let own = "struct Machine { state: str, previous: str, elapsed: float, frames: int, changes: int }\nvar m = Machine { state: \"a\", previous: \"a\", elapsed: 0.0, frames: 0, changes: 0 }\nimport \"ember/state_machine.spk\" as fsm\nvar words = fsm.start(\"idle\")\nfn on_update(dt: float) { words.update(dt) }";
+    let mut s = sim_with(
+        &scene(&[("Own", "scripts/own.spk")]),
+        assets(&[("scripts/own.spk", own)]),
+    );
+    s.step_frames(2, DT);
+    let machines = s.state.state_machines();
+    let names: Vec<&str> = machines.iter().map(|m| m.variable.as_str()).collect();
+    assert_eq!(names, ["words"], "{machines:?}");
+    assert_eq!(
+        machines[0].machine.state, "idle",
+        "string states as written"
+    );
+    assert_eq!(machines[0].machine.frames, 2);
+}
+
+#[test]
+fn a_project_file_takes_the_place_of_a_library_module() {
+    let user = "\
+import \"ember/state_machine.spk\"
+export var got: int = 0
+fn on_start() { got = state_machine.answer() }
+";
+    let s = sim_with(
+        &scene(&[("User", "scripts/user.spk")]),
+        assets(&[
+            ("scripts/user.spk", user),
+            (
+                "ember/state_machine.spk",
+                "fn answer() -> int { return 42 }",
+            ),
+        ]),
+    );
+    let user = id(&s, "User");
+    assert_eq!(export(&s, user, "got"), Value::Int(42));
 }

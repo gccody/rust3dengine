@@ -39,8 +39,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "camera.frame",
-        params: "ids?: [int] (default: the selection)",
-        doc: "Frame the objects (their meshes' bounds, or their origins) like F in the scene view. Returns camera.get.",
+        params: "ids?: [int] (default: the selection; with nothing selected, the whole scene)",
+        doc: "Frame the objects (the meshes of their whole subtrees, or their origins) like F in the scene view; with no ids and nothing selected, every active top-level object with visible geometry (like F with nothing selected). A level perspective view tilts down to look at them from above, keeping its heading; other views keep their angle. Fails for an empty scene. Returns camera.get.",
     },
     MethodDoc {
         name: "camera.bookmark_save",
@@ -63,9 +63,24 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Every bookmark slot: {bookmarks: [null | {slot, focus, yaw, pitch, distance, ortho}]} (index 0 is slot 1).",
     },
     MethodDoc {
+        name: "camera.layout",
+        params: "layout?: \"single\"|\"quad\", pane?: int (0..=3)",
+        doc: "The scene view's layout: one view, or four panes (0 perspective, 1 Top, 2 Front, 3 Side, each with a camera of its own; Ctrl+Alt+Q in the scene view). `pane` makes a pane active: its camera is the one camera.* methods, framing and saved views act on, and the single layout shows it. Returns {layout, active, panes: [camera.get of each pane]} (panes is empty until the quad layout was first opened).",
+    },
+    MethodDoc {
         name: "viewport.grid",
         params: "height?: float (±10000)",
         doc: "Get or set the height of the editor grid, which is also the plane objects are placed on when nothing is under the cursor. Saved per project. Returns {height}.",
+    },
+    MethodDoc {
+        name: "viewport.show_flags",
+        params: "flags?: {game_camera_post?, depth_of_field?, post_processing?, fog?, ambient_occlusion?, reflections?, screen_space_gi?, baked_gi?: bool}, reset?: bool",
+        doc: "Get or change what the scene view (and render.screenshot with camera \"editor\") renders: the primary game camera's exposure and grading (on) and depth of field (off), and switches that take post-processing, fog, ambient occlusion, screen-space reflections, screen-space GI or the baked GI of irradiance volumes out of the edit view only (all on). `reset` goes back to the game's view first. Saved per project. Returns {flags, differences: [labels of switches that differ from the game's view]}.",
+    },
+    MethodDoc {
+        name: "viewport.local_view",
+        params: "ids?: [int], leave?: bool",
+        doc: "Local view (Shift+H in the scene view): only the given entities and everything under them are drawn and can be picked or box-selected in the scene view and in render.screenshot with camera \"editor\", for lighting or modelling one prop. View state only: the scene is unchanged, nothing is saved or undone. `ids` isolates them (replacing a local view already on), `leave` ends it and puts the editor camera back; neither: the current state. Playing, opening another scene or deleting everything isolated ends it. Returns {on, ids: [isolated], shown: count drawn}.",
     },
     MethodDoc {
         name: "selection.box",
@@ -80,7 +95,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "level.place_prefab",
         params: "path: string, origin: [x,y,z], direction: [x,y,z], snap?: float, yaw_degrees?: float (0), beside?: int",
-        doc: "Placement palette for prefabs: instantiate a linked prefab with its lowest point resting on level.placement_point, turned `yaw_degrees` about +Y from the prefab's own (world-aligned) orientation, uniquely named (`Crate (2)`). With `beside`, it goes where the Place bar puts pieces while that entity is selected: into it when it is a plain group, else right after it among its siblings; otherwise at the end of the root list. One undo step. Returns {id, point}.",
+        doc: "Placement palette for prefabs: instantiate a linked prefab with its lowest point resting on level.placement_point, turned `yaw_degrees` about +Y from the prefab's own (world-aligned) orientation, uniquely named (`Crate (2)`). With `beside`, it goes where the Place bar puts pieces while that entity is selected: into it when it is a plain group, else right after it among its siblings; otherwise into the active folder (`entity.active_folder`) or at the end of the root list. One undo step. Returns {id, point}.",
     },
     MethodDoc {
         name: "level.bounds",
@@ -129,6 +144,24 @@ fn ids_or_selection(core: &EditorCore, p: &Value) -> Result<Vec<EntityId>, RpcEr
     } else {
         Ok(core.selection.ids().to_vec())
     }
+}
+
+/// The `camera.layout` result.
+fn layout_json(core: &EditorCore) -> Value {
+    let panes: Vec<Value> = (0..crate::core::view_panes::PANES)
+        .filter_map(|i| core.pane_camera(i))
+        .map(|c| camera_json(&c))
+        .collect();
+    let panes = if panes.len() == crate::core::view_panes::PANES {
+        panes
+    } else {
+        Vec::new()
+    };
+    json!({
+        "layout": if core.view_panes().quad { "quad" } else { "single" },
+        "active": core.view_panes().active(),
+        "panes": panes,
+    })
 }
 
 /// The editor camera as JSON (`camera.get`).
@@ -238,15 +271,18 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
         "camera.frame" => (|| {
             let ids = ids_or_selection(core, p)?;
             if ids.is_empty() {
-                return Err(RpcError::invalid_params(
-                    "nothing to frame (no ids, empty selection)",
-                ));
+                let (lo, hi) = core
+                    .scene_bounds()
+                    .ok_or_else(|| RpcError::invalid_params("nothing to frame (empty scene)"))?;
+                // The GUI frames for its viewport's shape; headless, a 16:9 view.
+                core.editor_camera.frame_box(lo, hi, 16.0 / 9.0);
+            } else {
+                let (lo, hi) = core
+                    .world_bounds(&ids)
+                    .ok_or_else(|| RpcError::invalid_params("none of the entities exist"))?;
+                let radius = ((hi - lo).length() * 0.5).max(0.25);
+                core.editor_camera.frame((lo + hi) * 0.5, radius);
             }
-            let (lo, hi) = core
-                .world_bounds(&ids)
-                .ok_or_else(|| RpcError::invalid_params("none of the entities exist"))?;
-            let radius = ((hi - lo).length() * 0.5).max(0.25);
-            core.editor_camera.frame((lo + hi) * 0.5, radius);
             Ok(camera_json(&core.editor_camera))
         })(),
         "camera.bookmark_save" => (|| {
@@ -278,6 +314,26 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             debug_assert_eq!(list.len(), BOOKMARK_SLOTS);
             Ok(json!({ "bookmarks": list }))
         }
+        "camera.layout" => (|| {
+            match param(p, "layout").map(|v| v.as_str()) {
+                None => {}
+                Some(Some("single")) => core.set_quad_view(false),
+                Some(Some("quad")) => core.set_quad_view(true),
+                Some(_) => {
+                    return Err(RpcError::invalid_params(
+                        "`layout` must be \"single\" or \"quad\"",
+                    ));
+                }
+            }
+            if let Some(v) = param(p, "pane") {
+                let pane = v
+                    .as_u64()
+                    .ok_or_else(|| RpcError::invalid_params("`pane` must be 0..=3"))?;
+                core.activate_pane(usize::try_from(pane).unwrap_or(usize::MAX))
+                    .map_err(from_editor)?;
+            }
+            Ok(layout_json(core))
+        })(),
         "viewport.grid" => (|| {
             if let Some(h) = finite_param(p, "height")? {
                 core.set_grid_height(h).map_err(from_editor)?;
@@ -285,6 +341,49 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 return Err(RpcError::invalid_params("`height` must be a finite number"));
             }
             Ok(json!({ "height": core.grid_height() }))
+        })(),
+        "viewport.local_view" => (|| {
+            let leave = opt_bool(p, "leave")?.unwrap_or(false);
+            if leave && param(p, "ids").is_some() {
+                return Err(RpcError::invalid_params(
+                    "give `ids` to isolate or `leave`, not both",
+                ));
+            }
+            if leave {
+                core.leave_local_view();
+            } else if param(p, "ids").is_some() {
+                let ids = id_list(p, "ids")?;
+                core.enter_local_view(&ids).map_err(from_editor)?;
+            }
+            Ok(local_view_json(core))
+        })(),
+        "viewport.show_flags" => (|| {
+            use crate::core::show_flags::{SHOW_FLAGS, ShowFlags};
+            let mut flags = if opt_bool(p, "reset")?.unwrap_or(false) {
+                ShowFlags::default()
+            } else {
+                core.show_flags()
+            };
+            if let Some(given) = param(p, "flags") {
+                let Some(given) = given.as_object() else {
+                    return Err(RpcError::invalid_params("`flags` must be an object"));
+                };
+                for (name, v) in given {
+                    let flag = SHOW_FLAGS.iter().find(|f| f.name == name).ok_or_else(|| {
+                        RpcError::invalid_params(format!("unknown show flag `{name}`"))
+                    })?;
+                    let on = v.as_bool().ok_or_else(|| {
+                        RpcError::invalid_params(format!("`{name}` must be true or false"))
+                    })?;
+                    flag.set(&mut flags, on);
+                }
+            }
+            core.set_show_flags(flags);
+            let flags = core.show_flags();
+            Ok(json!({
+                "flags": serde_json::to_value(flags).map_err(|e| RpcError::app(e.to_string()))?,
+                "differences": flags.differences(),
+            }))
         })(),
         "selection.box" => (|| {
             let min = req_vec2(p, "min")?;
@@ -297,6 +396,7 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             }
             let additive = opt_bool(p, "additive")?.unwrap_or(false);
             let cam = core.editor_camera.desc();
+            let only = core.local_view_entities();
             let hits = box_select_targets(
                 core.active_world(),
                 &cam,
@@ -304,6 +404,7 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 min,
                 max,
                 core.selection.ids(),
+                only.as_ref(),
             );
             if !additive {
                 core.selection.clear();
@@ -346,13 +447,22 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                     )));
                 }
                 Some(id) => nest_for(core.active_world(), Some(id)),
-                None => Nest::ROOT,
+                None => core.active_folder().map_or(Nest::ROOT, |f| Nest {
+                    parent: Some(f),
+                    index: None,
+                }),
+            };
+            let align = match param(p, "align") {
+                None | Some(Value::Null) => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| RpcError::invalid_params("`align` must be a bool"))?,
             };
             let hit = core
                 .placement_point(origin, dir, snap, &[])
                 .map_err(from_editor)?;
             let id = core
-                .place_prefab_in(&path, hit.point, hit.normal, yaw.to_radians(), nest)
+                .place_prefab_in(&path, hit.point, hit.normal, yaw.to_radians(), nest, align)
                 .map_err(from_editor)?;
             Ok(json!({ "id": id.0, "point": hit.point.to_array() }))
         })(),
@@ -379,6 +489,19 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
         _ => return None,
     };
     Some(result)
+}
+
+/// `viewport.local_view`'s answer: whether a local view is on, what it isolates and how
+/// many entities the view draws.
+fn local_view_json(core: &EditorCore) -> Value {
+    match core.local_view() {
+        Some(v) => json!({
+            "on": true,
+            "ids": v.roots().iter().map(|id| id.0).collect::<Vec<_>>(),
+            "shown": core.local_view_entities().map_or(0, |s| s.len()),
+        }),
+        None => json!({ "on": false, "ids": [], "shown": 0 }),
+    }
 }
 
 #[cfg(test)]
@@ -444,6 +567,72 @@ mod tests {
     }
 
     #[test]
+    fn local_view_over_rpc() {
+        let (_d, mut core) = project();
+        let off = call(&mut core, "viewport.local_view", json!({})).unwrap();
+        assert_eq!(off, json!({"on": false, "ids": [], "shown": 0}));
+        let table = core.create_entity("Table", None, None).unwrap();
+        core.create_entity("Cup", Some(table), None).unwrap();
+        core.create_entity("Chair", None, None).unwrap();
+        core.dirty = false;
+        let v = call(&mut core, "viewport.local_view", json!({"ids": [table.0]})).unwrap();
+        assert_eq!(v, json!({"on": true, "ids": [table.0], "shown": 2}));
+        assert_eq!(
+            call(&mut core, "viewport.local_view", json!({})).unwrap(),
+            v
+        );
+        for bad in [
+            json!({"ids": []}),
+            json!({"ids": [999_999]}),
+            json!({"ids": "all"}),
+            json!({"ids": [table.0], "leave": true}),
+            json!({"leave": "yes"}),
+        ] {
+            assert!(
+                call(&mut core, "viewport.local_view", bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            call(&mut core, "viewport.local_view", json!({})).unwrap()["on"],
+            true,
+            "a refused call leaves it as it was"
+        );
+        let left = call(&mut core, "viewport.local_view", json!({"leave": true})).unwrap();
+        assert_eq!(left["on"], false);
+        assert!(!core.dirty, "view state only");
+    }
+
+    #[test]
+    fn show_flags_over_rpc() {
+        let (_d, mut core) = project();
+        let f = call(&mut core, "viewport.show_flags", json!({})).unwrap();
+        assert_eq!(f["flags"]["game_camera_post"], true);
+        assert_eq!(f["differences"], json!([]));
+        let f = call(
+            &mut core,
+            "viewport.show_flags",
+            json!({"flags": {"fog": false, "baked_gi": false}}),
+        )
+        .unwrap();
+        assert_eq!(f["flags"]["fog"], false);
+        assert_eq!(f["differences"], json!(["Fog off", "Baked GI off"]));
+        assert!(!core.show_flags().baked_gi);
+        for bad in [
+            json!({"flags": {"sparkles": false}}),
+            json!({"flags": {"fog": 1}}),
+            json!({"flags": []}),
+        ] {
+            assert!(
+                call(&mut core, "viewport.show_flags", bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        let f = call(&mut core, "viewport.show_flags", json!({"reset": true})).unwrap();
+        assert_eq!(f["differences"], json!([]));
+    }
+
+    #[test]
     fn grid_box_selection_placement_and_measuring() {
         let (_d, mut core) = project();
         let g = call(&mut core, "viewport.grid", json!({"height": 1.5})).unwrap();
@@ -490,8 +679,17 @@ mod tests {
         assert!(call(&mut core, "level.bounds", json!({"ids": [999999]})).is_err());
         let f = call(&mut core, "camera.frame", json!({})).unwrap();
         assert!(f["distance"].as_f64().unwrap() > 0.0);
+        // Front view, back to perspective (Alt+H, Alt+G): the view is level,
+        // and framing tilts it down instead of looking along the floor.
+        call(&mut core, "camera.view", json!({"view": "front"})).unwrap();
+        call(&mut core, "camera.view", json!({"view": "perspective"})).unwrap();
+        let f = call(&mut core, "camera.frame", json!({})).unwrap();
+        assert_eq!(f["ortho"], json!(false));
+        assert!(f["pitch_degrees"].as_f64().unwrap() > 20.0, "{f}");
+        // With nothing selected F (and camera.frame) frames the whole scene.
         core.selection.clear();
-        assert!(call(&mut core, "camera.frame", json!({})).is_err());
+        let all = call(&mut core, "camera.frame", json!({})).unwrap();
+        assert!(all["distance"].as_f64().unwrap() > 0.0, "{all}");
         let m = call(
             &mut core,
             "level.measure",

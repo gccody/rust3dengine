@@ -1,5 +1,5 @@
-//! Rendered previews of materials, models and HDRI skies: asset browser thumbnails and the
-//! material inspector's preview sphere.
+//! Rendered previews of materials, models, prefabs and HDRI skies: asset browser thumbnails
+//! and the material inspector's preview sphere.
 //!
 //! Users could not tell assets apart by name alone ("which of these twelve
 //! `.material.ron` files is the rusty one?"), so these assets get a picture drawn by the
@@ -35,6 +35,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
+use ember_runtime::core::Material;
 use ember_runtime::core::assets::{AssetSource, FsAssetSource, resolve_relative};
 use ember_runtime::renderer::GpuContext;
 
@@ -170,6 +171,9 @@ pub struct Previews {
     clock: u64,
     /// A `.gltf`'s external files by model path, with the model's modification time.
     gltf_deps: HashMap<String, (Option<SystemTime>, Vec<String>)>,
+    /// A prefab's dependencies by prefab path ([`crate::asset_preview::prefab_dependencies`]),
+    /// with the state of the prefab files they were found in.
+    prefab_deps: HashMap<String, (Signature, Vec<String>)>,
     worker: Option<Worker>,
     /// Jobs at the worker.
     in_flight: usize,
@@ -180,6 +184,8 @@ pub struct Previews {
     /// Fingerprint of the current lighting of material and model previews (`None` until
     /// the first [`Self::sync_stage`]).
     stage: Option<u64>,
+    /// Unsaved material values by path (see [`Self::set_draft`]).
+    drafts: HashMap<String, Material>,
 }
 
 impl std::fmt::Debug for Previews {
@@ -220,33 +226,36 @@ impl Previews {
     }
 
     /// The files a preview of `path` depends on and their modification times: the asset, a
-    /// material's textures; for a model its import settings, its extracted materials and
+    /// material's parents and textures; for a model its import settings, its extracted materials and
     /// their textures, and a `.gltf`'s external buffers and images.
     pub fn signature(&mut self, core: &EditorCore, path: &str) -> Signature {
         let mut files = vec![path.to_string()];
         let material_files = |files: &mut Vec<String>, material: &str| {
-            files.push(material.to_string());
+            files.extend(core.material_files(material));
             if let Ok(m) = core.cached_material(material) {
-                files.extend(m.texture_paths().map(str::to_string));
+                files.extend(material_dependencies(&m));
             }
         };
         match PreviewKind::of(path) {
             Some(PreviewKind::Material) => {
+                // A material instance's parents too.
+                files.extend(core.material_files(path).into_iter().skip(1));
                 if let Ok(m) = core.cached_material(path) {
-                    files.extend(m.texture_paths().map(str::to_string));
+                    files.extend(material_dependencies(&m));
                 }
             }
-            Some(PreviewKind::Model) => {
-                let settings = format!("{path}{IMPORT_SUFFIX}");
-                if core.assets.exists(&settings)
-                    && let Ok(s) = core.model_import_settings(path)
-                {
-                    for m in s.materials.iter().flatten() {
-                        material_files(&mut files, m);
+            Some(PreviewKind::Model) => self.model_files(core, path, &mut files),
+            Some(PreviewKind::Prefab) => {
+                for dep in self.prefab_dependencies(core, path) {
+                    match PreviewKind::of(&dep) {
+                        Some(PreviewKind::Material) => material_files(&mut files, &dep),
+                        Some(PreviewKind::Model) => {
+                            files.push(dep.clone());
+                            self.model_files(core, &dep, &mut files);
+                        }
+                        _ => files.push(dep),
                     }
                 }
-                files.push(settings);
-                files.extend(self.gltf_dependencies(core.assets.as_ref(), path));
             }
             _ => {}
         }
@@ -258,6 +267,54 @@ impl Previews {
                 (f, t)
             })
             .collect()
+    }
+
+    /// Adds what a model's picture depends on besides the model file: its import settings,
+    /// their extracted materials (with their parents and textures) and a `.gltf`'s
+    /// external files.
+    fn model_files(&mut self, core: &EditorCore, path: &str, files: &mut Vec<String>) {
+        let settings = format!("{path}{IMPORT_SUFFIX}");
+        if core.assets.exists(&settings)
+            && let Ok(s) = core.model_import_settings(path)
+        {
+            for m in s.materials.iter().flatten() {
+                files.extend(core.material_files(m));
+                if let Ok(material) = core.cached_material(m) {
+                    files.extend(material.texture_paths().map(str::to_string));
+                }
+            }
+        }
+        files.push(settings);
+        files.extend(self.gltf_dependencies(core.assets.as_ref(), path));
+    }
+
+    /// The files a prefab's picture depends on (nested prefabs, models, material assets),
+    /// found again only when the prefab or one of its nested prefabs changes.
+    fn prefab_dependencies(&mut self, core: &EditorCore, path: &str) -> Vec<String> {
+        let assets = core.assets.as_ref();
+        if let Some((prefabs, deps)) = self.prefab_deps.get(path)
+            && prefabs.iter().all(|(f, t)| assets.modified(f) == *t)
+        {
+            return deps.clone();
+        }
+        let shared: Arc<dyn AssetSource> = core.assets.clone();
+        let Ok(expanded) = ember_runtime::core::prefab::PrefabCache::new(shared).expand(path)
+        else {
+            // Unreadable: the prefab file alone (its fix renders it again).
+            return Vec::new();
+        };
+        let prefabs: Signature = expanded
+            .dependencies
+            .iter()
+            .map(|f| (f.clone(), assets.modified(f)))
+            .collect();
+        let deps = crate::asset_preview::prefab_dependencies(&expanded);
+        if self.prefab_deps.len() >= MAX_GLTF_DEPS {
+            self.prefab_deps.clear();
+        }
+        self.prefab_deps
+            .insert(path.to_string(), (prefabs, deps.clone()));
+        deps
     }
 
     /// The external files of a `.gltf` model (none for `.glb`), read again only when the
@@ -341,14 +398,28 @@ impl Previews {
             .and_then(|e| e.error.as_deref())
     }
 
+    /// Shows the unsaved values `draft` in the previews of the material `path` (the
+    /// material editor while a colour or slider is dragged; `None` once they are saved or
+    /// dropped). Previews render again when the draft changes.
+    pub fn set_draft(&mut self, path: &str, draft: Option<&Material>) {
+        if self.drafts.get(path) == draft {
+            return;
+        }
+        match draft {
+            Some(m) => self.drafts.insert(path.to_string(), m.clone()),
+            None => self.drafts.remove(path),
+        };
+        self.invalidate(path);
+    }
+
     /// Renders every cached size of `path` again (its file was just written by the editor;
     /// waiting for the periodic check would show the old picture for a moment).
     pub fn invalidate(&mut self, path: &str) {
         let keys: Vec<(String, u32)> = self
             .entries
-            .keys()
-            .filter(|(p, _)| p == path)
-            .cloned()
+            .iter()
+            .filter(|((p, _), e)| p == path || e.signature.iter().any(|(f, _)| f == path))
+            .map(|(k, _)| k.clone())
             .collect();
         for key in keys {
             self.enqueue(key);
@@ -371,9 +442,10 @@ impl Previews {
         while let Some(key) = self.queue.pop_front() {
             self.queued.remove(&key);
             let (path, size) = key;
-            let Ok(job) = PreviewJob::for_asset(core, &path, size) else {
+            let Ok(mut job) = PreviewJob::for_asset(core, &path, size) else {
                 continue;
             };
+            job.draft = self.drafts.get(&path).cloned();
             let signature = self.signature(core, &path);
             let stage = job.stage.fingerprint(core.assets.as_ref());
             return Some(PreviewTask {
@@ -496,6 +568,18 @@ impl Previews {
     }
 }
 
+/// The files a material's look depends on besides its own (and its parents'): its
+/// textures, its custom shader or material graph (not `builtin:` presets) and the
+/// shader's textures. A material that uses a graph renders again when the graph is saved.
+fn material_dependencies(m: &Material) -> Vec<String> {
+    let mut out: Vec<String> = m.texture_paths().map(str::to_string).collect();
+    if let Some(shader) = m.shader.as_deref().filter(|s| !s.starts_with("builtin:")) {
+        out.push(shader.to_string());
+    }
+    out.extend(m.shader_textures.values().cloned());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,6 +674,93 @@ mod tests {
         assert!(p.has_work(), "a write by the editor renders right away");
     }
 
+    /// A material that renders with a material graph shows the graph's latest save: the
+    /// graph is one of its files, and saving the graph re-renders the material's previews.
+    #[test]
+    fn materials_render_again_when_their_graph_changes() {
+        let (dir, mut core) = editor_with_crate();
+        std::fs::write(dir.path().join("g.matgraph"), "()").unwrap();
+        core.create_material(
+            "m.material.ron",
+            Some(serde_json::json!({"shader": "g.matgraph", "shader_textures": {"mask": "t.png"}})),
+            false,
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut p = Previews::default();
+        p.request(&core, "m.material.ron", 16);
+        let job = p.next_job(&core).unwrap();
+        let files: Vec<&str> = job.signature.iter().map(|(f, _)| f.as_str()).collect();
+        assert!(files.contains(&"g.matgraph"), "{files:?}");
+        assert!(files.contains(&"t.png"), "{files:?}");
+        p.finish(&ctx, job, Ok(vec![255; 16 * 16 * 4]));
+        assert!(!p.has_work());
+        // The graph editor saved the graph.
+        p.invalidate("g.matgraph");
+        assert!(p.has_work(), "the material's thumbnail renders again");
+        // A change on disk is noticed at the next check too.
+        let _ = p.next_job(&core);
+        touch(&dir.path().join("g.matgraph"));
+        age(&mut p);
+        p.request(&core, "m.material.ron", 16);
+        assert!(p.has_work());
+    }
+
+    /// While the material editor drags a value, the preview renders the unsaved values.
+    #[test]
+    fn drafts_render_the_unsaved_values() {
+        let (_dir, mut core) = editor_with_crate();
+        core.create_material("m.material.ron", None, false).unwrap();
+        let ctx = egui::Context::default();
+        let mut p = Previews::default();
+        p.request(&core, "m.material.ron", 16);
+        let job = p.next_job(&core).unwrap();
+        assert!(job.job.draft.is_none());
+        p.finish(&ctx, job, Ok(vec![255; 16 * 16 * 4]));
+        let red = Material {
+            base_color: glam::Vec4::new(1.0, 0.0, 0.0, 1.0),
+            ..Material::default()
+        };
+        p.set_draft("m.material.ron", Some(&red));
+        let job = p.next_job(&core).expect("rendered again");
+        assert_eq!(job.job.draft.as_ref(), Some(&red));
+        p.finish(&ctx, job, Ok(vec![255; 16 * 16 * 4]));
+        p.set_draft("m.material.ron", Some(&red));
+        assert!(!p.has_work(), "the same draft renders once");
+        p.set_draft("m.material.ron", None);
+        assert!(
+            p.next_job(&core).unwrap().job.draft.is_none(),
+            "the file again"
+        );
+    }
+
+    /// A material instance looks like its parent, so a change to the parent renders the
+    /// instance's picture again.
+    #[test]
+    fn instance_previews_follow_their_parent() {
+        let (dir, mut core) = editor_with_crate();
+        core.create_material("m.material.ron", None, false).unwrap();
+        let inst = core
+            .create_material_instance("m.material.ron", None)
+            .unwrap();
+        assert_eq!(
+            core.material_files(&inst),
+            vec![inst.clone(), "m.material.ron".to_string()]
+        );
+        let ctx = egui::Context::default();
+        let mut p = Previews::default();
+        p.request(&core, &inst, 16);
+        let job = p.next_job(&core).unwrap();
+        p.finish(&ctx, job, Ok(vec![255; 16 * 16 * 4]));
+        age(&mut p);
+        p.request(&core, &inst, 16);
+        assert!(!p.has_work(), "nothing changed");
+        touch(&dir.path().join("m.material.ron"));
+        age(&mut p);
+        p.request(&core, &inst, 16);
+        assert!(p.has_work(), "the parent changed");
+    }
+
     /// A model's picture depends on its `.gltf` buffers and images and on the materials
     /// extracted for it (and their textures).
     #[test]
@@ -631,6 +802,19 @@ mod tests {
             job.materials,
             vec![Some("mats/wood.material.ron".to_string())]
         );
+
+        // A prefab's picture depends on the models it places and their materials (and
+        // their textures), found again when the prefab changes.
+        let id = core.import_model("models/crate.glb", None, None).unwrap();
+        core.create_prefab(id, "prefabs/crate.prefab.ron").unwrap();
+        let names = files(&p.signature(&core, "prefabs/crate.prefab.ron"));
+        assert_eq!(names[0], "prefabs/crate.prefab.ron");
+        assert!(names.contains(&"models/crate.glb".to_string()), "{names:?}");
+        assert!(
+            names.contains(&"mats/wood.material.ron".to_string()),
+            "{names:?}"
+        );
+        assert!(names.contains(&"tex/w.png".to_string()), "{names:?}");
     }
 
     /// A full cache drops the least recently shown picture, not everything.
@@ -669,6 +853,10 @@ mod tests {
         let (dir, mut core) = editor_with_crate();
         core.create_material("m.material.ron", None, false).unwrap();
         std::fs::write(dir.path().join("sky.hdr"), b"#?RADIANCE").unwrap();
+        // The studio is the default: the scene's lighting does not matter.
+        assert_eq!(core.preview_environment(), &PreviewEnvironment::Studio);
+        core.set_preview_environment(PreviewEnvironment::Scene)
+            .unwrap();
         let ctx = egui::Context::default();
         let mut p = Previews::default();
         assert!(!p.sync_stage(&core), "the first stage is no change");
@@ -703,6 +891,18 @@ mod tests {
         p.finish(&ctx, task, Ok(vec![0; 16 * 16 * 4]));
         core.settings.environment.ibl_intensity = 3.0;
         assert!(!p.sync_stage(&core));
+
+        // A built-in sky lights previews with its own sun and exposure.
+        core.set_preview_environment(PreviewEnvironment::Sky(
+            crate::core::sky_presets::SkyPreset::Sunset,
+        ))
+        .unwrap();
+        assert!(p.sync_stage(&core));
+        p.request(&core, "m.material.ron", 16);
+        let task = p.next_job(&core).unwrap();
+        assert!(task.job.stage.environment.physical_sky.is_some());
+        assert!(!task.job.stage.environment.show_skybox);
+        p.finish(&ctx, task, Ok(vec![0; 16 * 16 * 4]));
 
         // A file changed outside the editor is noticed without waiting for the interval.
         touch(&dir.path().join("m.material.ron"));

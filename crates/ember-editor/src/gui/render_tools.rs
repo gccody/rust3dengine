@@ -13,10 +13,8 @@ use egui::Ui;
 use ember_runtime::core::glam::{Mat4, Vec3, Vec4};
 use ember_runtime::core::lookdev::{TextureFilter, TextureSampling, TextureWrap};
 use ember_runtime::core::render_features::{PostProcessVolume, ReflectionProbe};
-use ember_runtime::core::{EntityId, Material, MeshRenderer, World};
+use ember_runtime::core::{EntityId, Material, World};
 
-use super::field_hints::MATERIAL_EXT;
-use super::reflect::{self, FieldCtx};
 use super::widgets::{self, row_with_tip};
 
 /// Texture filters with their labels, in menu order.
@@ -50,31 +48,6 @@ fn enum_row<T: Copy + PartialEq>(
         *value = *v;
     }
     changed
-}
-
-/// The material asset row of a mesh renderer. Returns true when it changed.
-pub fn material_asset_row(
-    u: &mut Ui,
-    id: EntityId,
-    mr: &mut MeshRenderer,
-    ctx: &mut FieldCtx<'_>,
-) -> bool {
-    row_with_tip(
-        u,
-        "Material asset",
-        Some(
-            "A shared .material.ron file. When set it replaces the values below, except that Base color tints it, Emissive adds to it and a transparent mode fades it.",
-        ),
-        |u| {
-            reflect::asset_field(
-                u,
-                ("material_asset", id.0),
-                &mut mr.material_asset,
-                &[MATERIAL_EXT],
-                ctx,
-            )
-        },
-    )
 }
 
 /// Filter and wrap rows of a material's textures. Returns true when one changed.

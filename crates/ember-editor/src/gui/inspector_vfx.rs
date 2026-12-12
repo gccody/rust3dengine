@@ -14,17 +14,17 @@ use egui::{RichText, Ui};
 use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::lod::{MAX_LOD_FADE_TIME, MAX_LOD_LEVELS, default_screen_size};
 use ember_runtime::core::particles::{
-    CurveKey, GradientKey, MAX_BURST_COUNT, MAX_BURST_CYCLES, MAX_BURSTS, MAX_CURVE_KEYS,
-    MAX_FLIPBOOK_EDGE, MAX_LIFETIME, MAX_PARTICLES, MAX_RATE,
+    BuiltinParticleTexture, CurveKey, GradientKey, MAX_BURST_COUNT, MAX_BURST_CYCLES, MAX_BURSTS,
+    MAX_CURVE_KEYS, MAX_GPU_PARTICLES, MAX_LIFETIME, MAX_PARTICLES,
 };
 use ember_runtime::core::{
     EmitterShape, EntityId, FloatRange, Lod, LodChoice, LodLevel, MeshRenderer, MeshSource,
-    ParticleBlend, ParticleBurst, ParticleCurve, ParticleEmitter, ParticleGradient, Primitive,
-    SimulationSpace,
+    ParticleBurst, ParticleCurve, ParticleEmitter, ParticleGradient, Primitive, SimulationSpace,
 };
 use ember_runtime::particles::ParticleState;
 use serde_json::Value as Json;
 
+use super::curve_graph::KeyAxis;
 use super::icons;
 use super::reflect::{self, FieldCtx};
 use super::theme::PALETTE;
@@ -57,7 +57,7 @@ pub fn lod_drawn_key() -> egui::Id {
 }
 
 /// Shape names in [`shape_index`] order.
-const SHAPES: [&str; 4] = ["Point", "Sphere", "Cone", "Box"];
+pub const SHAPES: [&str; 4] = ["Point", "Sphere", "Cone", "Box"];
 
 /// Index of `shape` in [`SHAPES`].
 pub fn shape_index(shape: &EmitterShape) -> usize {
@@ -163,12 +163,54 @@ pub fn status_text(state: Option<&ParticleState>, max: u32, preview: bool) -> St
     let (count, what) = match state {
         None if preview => (0, "waiting for the preview"),
         None => (0, "not simulated"),
-        Some(s) if s.is_playing() => (s.particles().len(), "playing"),
-        Some(s) if s.is_stopped() => (s.particles().len(), "stopped"),
-        Some(s) if s.particles().is_empty() => (0, "finished"),
-        Some(s) => (s.particles().len(), "finishing"),
+        Some(s) if s.is_playing() => (s.live_count(), "playing"),
+        Some(s) if s.is_stopped() => (s.live_count(), "stopped"),
+        Some(s) if s.live_count() == 0 => (0, "finished"),
+        Some(s) => (s.live_count(), "finishing"),
     };
-    format!("{count} / {max} particles · {what}")
+    let gpu = if state.is_some_and(ParticleState::on_gpu) {
+        " · GPU"
+    } else {
+        ""
+    };
+    format!("{count} / {max} particles · {what}{gpu}")
+}
+
+/// What the "Simulate on GPU" row says under the checkbox: why the CPU simulates an emitter
+/// that asks for the GPU (`allowed`: whether this host draws on a GPU), or `None`.
+pub fn gpu_hint(e: &ParticleEmitter, allowed: bool) -> Option<String> {
+    if !e.gpu {
+        return None;
+    }
+    if let Some(reason) = e.gpu_unsupported_reason() {
+        return Some(format!(
+            "Simulated on the CPU: the GPU path has no {reason}."
+        ));
+    }
+    (!allowed).then(|| "Simulated on the CPU here (no viewport draws it).".to_string())
+}
+
+/// What the emitter section says when the scene's exposure (`exposure_ev` stops, as the
+/// view is drawn: the fixed exposure and what eye adaptation added) brightens these self-lit particles so much
+/// that a bright effect blows out to white, as a torch flame tuned in daylight does at
+/// night: how much brighter they show and the control that tames it, or `None`. Lit
+/// particles (smoke shaded by the scene's lights) follow the exposure like any surface.
+pub fn exposure_hint(e: &ParticleEmitter, exposure_ev: f32) -> Option<String> {
+    let ev = if exposure_ev.is_finite() {
+        exposure_ev
+    } else {
+        0.0
+    };
+    let stops = e.exposure_weight_clamped() * ev;
+    if ev < 2.0 || stops < 2.0 || e.lit >= 0.5 {
+        return None;
+    }
+    Some(format!(
+        "The scene's exposure (+{ev:.1} EV) shows these particles {:.0}× as bright as at \
+         0 EV: bright ones blow out to white. Lower Exposure weight in Start Color (the Fire \
+         preset uses 0.2) to keep a flame reading as fire at night.",
+        stops.exp2()
+    ))
 }
 
 /// A new coarser level for `lod`: the previous level's mesh (or `lod0`) and half its
@@ -200,7 +242,7 @@ pub fn lod_choice_text(choice: Option<LodChoice>) -> String {
 }
 
 /// A `min .. max` row of two drag values.
-fn range_row(
+pub(super) fn range_row(
     u: &mut Ui,
     label: &str,
     tip: &str,
@@ -216,7 +258,6 @@ fn range_row(
     })
 }
 
-/// A section heading inside a card.
 /// A section heading inside a component card.
 pub(super) fn heading(u: &mut Ui, icon: &str, text: &str) {
     u.add_space(4.0);
@@ -234,7 +275,8 @@ fn preview_strip(
     let world = core.active_world();
     let state = world.get::<ParticleState>(id);
     let preview = !core.is_playing() && core.particle_preview_enabled();
-    let status = status_text(state.as_deref(), e.max_particles_clamped(), preview);
+    let max = e.capacity(state.as_deref().is_some_and(ParticleState::on_gpu));
+    let status = status_text(state.as_deref(), max, preview);
     let playing = state.as_deref().is_some_and(ParticleState::is_playing);
     drop(state);
     let mut action = None;
@@ -261,7 +303,10 @@ fn preview_strip(
         {
             action = Some(ParticleAction::Burst(count.min(MAX_BURST_COUNT)));
         }
-        u.add(egui::DragValue::new(&mut count).range(1..=MAX_BURST_COUNT));
+        widgets::number(
+            u,
+            egui::DragValue::new(&mut count).range(1..=MAX_BURST_COUNT),
+        );
         u.data_mut(|d| d.insert_temp(key, count));
         if widgets::icon_button(u, icons::TRASH, "Remove the live particles").clicked() {
             action = Some(ParticleAction::Clear);
@@ -293,12 +338,12 @@ pub(super) fn particle_emitter_ui(
     let action = preview_strip(u, core, id, &e);
     let mut c = false;
 
-    heading(u, icons::TIMER, "Emission");
+    heading(u, icons::TIMER, "Emitter");
     c |= row_with_tip(
         u,
         "Play on start",
         Some("Start emitting when the game starts (otherwise a script calls play_particles)."),
-        |u| u.checkbox(&mut e.play_on_start, "").changed(),
+        |u| widgets::checkbox(u, &mut e.play_on_start).changed(),
     );
     c |= widgets::bool_row(u, "Looping", &mut e.looping);
     c |= row_with_tip(
@@ -312,7 +357,7 @@ pub(super) fn particle_emitter_ui(
             u,
             "Prewarm",
             Some("Start fully developed, as if the effect had already run one cycle."),
-            |u| u.checkbox(&mut e.prewarm, "").changed(),
+            |u| widgets::checkbox(u, &mut e.prewarm).changed(),
         );
     }
     c |= row_with_tip(
@@ -321,208 +366,37 @@ pub(super) fn particle_emitter_ui(
         Some("Seconds before the first particle."),
         |u| widgets::drag_f32(u, &mut e.start_delay, 0.05, 0.0..=MAX_LIFETIME).changed(),
     );
-    c |= row_with_tip(u, "Rate", Some("Particles emitted per second."), |u| {
-        widgets::drag_f32(u, &mut e.rate, 0.5, 0.0..=MAX_RATE).changed()
-    });
     c |= row_with_tip(
         u,
         "Max particles",
-        Some("Hard cap of live particles (memory is reserved for this many)."),
-        |u| {
-            u.add(egui::DragValue::new(&mut e.max_particles).range(1..=MAX_PARTICLES))
-                .changed()
-        },
-    );
-    c |= bursts_editor(u, id, &mut e.bursts);
-
-    heading(u, icons::CIRCLE_HALF, "Shape");
-    let mut si = shape_index(&e.shape);
-    if widgets::combo_row(u, "Shape", ("pe_shape", id.0), &mut si, &SHAPES) {
-        e.shape = shape_from_index(si, &e.shape);
-        c = true;
-    }
-    match &mut e.shape {
-        EmitterShape::Point => {}
-        EmitterShape::Sphere { radius, surface } => {
-            c |= widgets::f32_row(u, "Radius", radius, 0.01, 0.0..=1e4);
-            c |= widgets::bool_row(u, "Surface only", surface);
-        }
-        EmitterShape::Cone { angle, radius } => {
-            c |= row_with_tip(
-                u,
-                "Angle",
-                Some("Half angle around the entity's up (+Y) axis; 0 = straight up."),
-                |u| {
-                    u.add(egui::Slider::new(angle, 0.0..=180.0).suffix("°"))
-                        .changed()
-                },
-            );
-            c |= widgets::f32_row(u, "Radius", radius, 0.01, 0.0..=1e4);
-        }
-        EmitterShape::Box { half_extents } => {
-            c |= widgets::vec3_row(u, "Half size", half_extents, 0.01);
-        }
-    }
-    c |= row_with_tip(
-        u,
-        "Spread",
-        Some("Blend each direction towards a random one (0 = the shape's direction, 1 = any)."),
-        |u| {
-            u.add(egui::Slider::new(&mut e.direction_randomness, 0.0..=1.0))
-                .changed()
-        },
-    );
-
-    heading(u, icons::SPARKLE, "Particles");
-    c |= range_row(
-        u,
-        "Lifetime",
-        "Seconds each particle lives (picked per particle).",
-        &mut e.lifetime,
-        0.01,
-        0.01..=MAX_LIFETIME,
-    );
-    c |= range_row(
-        u,
-        "Speed",
-        "Initial speed in m/s.",
-        &mut e.speed,
-        0.05,
-        -1e4..=1e4,
-    );
-    c |= range_row(
-        u,
-        "Size",
-        "Billboard edge length in metres.",
-        &mut e.size,
-        0.01,
-        0.0..=1e4,
-    );
-    c |= range_row(
-        u,
-        "Rotation",
-        "Initial billboard rotation in degrees.",
-        &mut e.rotation,
-        1.0,
-        -3600.0..=3600.0,
-    );
-    c |= range_row(
-        u,
-        "Spin",
-        "Angular velocity in degrees per second.",
-        &mut e.angular_velocity,
-        1.0,
-        -1e5..=1e5,
-    );
-    egui::CollapsingHeader::new(RichText::new("Size over lifetime").color(PALETTE.text_dim))
-        .id_salt(("pe_size_curve", id.0))
-        .show(u, |u| {
-            c |= super::curve_graph::curve_editor(u, ("size_key", id.0), &mut e.size_over_lifetime);
-        });
-
-    heading(u, icons::PALETTE, "Colour");
-    c |= widgets::color4_row(u, "Color", &mut e.color);
-    let mut two = e.color_alt.is_some();
-    if row_with_tip(
-        u,
-        "Random between",
-        Some("Pick each particle's colour between Color and a second colour."),
-        |u| u.checkbox(&mut two, "").changed(),
-    ) {
-        e.color_alt = two.then_some(e.color);
-        c = true;
-    }
-    if let Some(alt) = &mut e.color_alt {
-        c |= widgets::color4_row(u, "Second color", alt);
-    }
-    c |= row_with_tip(
-        u,
-        "Intensity",
-        Some("HDR brightness multiplier (values above 1 bloom)."),
-        |u| widgets::drag_f32(u, &mut e.intensity, 0.05, 0.0..=1000.0).changed(),
-    );
-    egui::CollapsingHeader::new(RichText::new("Color over lifetime").color(PALETTE.text_dim))
-        .id_salt(("pe_color_grad", id.0))
-        .show(u, |u| {
-            c |= super::gradient_editor::gradient_editor(
-                u,
-                ("color_key", id.0),
-                &mut e.color_over_lifetime,
-            );
-        });
-
-    heading(u, icons::WIND, "Forces");
-    c |= row_with_tip(
-        u,
-        "Gravity",
         Some(
-            "Acceleration in m/s² in world space (e.g. 0, -9.81, 0; positive Y rises like smoke).",
+            "Hard cap of live particles (memory is reserved for this many). Up to 100 000 on the CPU, about a million on the GPU.",
         ),
-        |u| widgets::vec3_fields(u, &mut e.gravity, 0.05),
-    );
-    c |= row_with_tip(
-        u,
-        "Drag",
-        Some("Velocity lost per second (air resistance)."),
-        |u| widgets::drag_f32(u, &mut e.drag, 0.01, 0.0..=100.0).changed(),
-    );
-
-    heading(u, icons::IMAGE, "Rendering");
-    c |= row_with_tip(
-        u,
-        "Texture",
-        Some("Particle image (white = tinted by the colour). Empty: a soft round dot."),
         |u| {
-            reflect::asset_field(
-                u,
-                ("pe_tex", id.0),
-                &mut e.texture,
-                &[".png", ".jpg", ".jpeg"],
-                ctx,
-            )
+            let cap = if e.gpu {
+                MAX_GPU_PARTICLES
+            } else {
+                MAX_PARTICLES
+            };
+            widgets::number(u, egui::DragValue::new(&mut e.max_particles).range(1..=cap)).changed()
         },
     );
-    if e.texture.is_some() {
-        c |= row_with_tip(
-            u,
-            "Flipbook",
-            Some("Columns × rows of animation frames in the texture."),
-            |u| {
-                let a = u
-                    .add(egui::DragValue::new(&mut e.flipbook.columns).range(1..=MAX_FLIPBOOK_EDGE))
-                    .changed();
-                u.label("×");
-                let b = u
-                    .add(egui::DragValue::new(&mut e.flipbook.rows).range(1..=MAX_FLIPBOOK_EDGE))
-                    .changed();
-                a | b
-            },
-        );
-        if e.flipbook.frame_count() > 1 {
-            c |= row_with_tip(
-                u,
-                "Frame rate",
-                Some("Frames per second; 0 plays the sheet once over each particle's life."),
-                |u| widgets::drag_f32(u, &mut e.flipbook.fps, 0.5, 0.0..=240.0).changed(),
-            );
-            c |= widgets::bool_row(u, "Random start frame", &mut e.flipbook.random_start);
-        }
-    }
-    let mut bi = usize::from(e.blend == ParticleBlend::Alpha);
-    if row_with_tip(
-        u,
-        "Blend",
-        Some(
-            "Additive: light adds up (fire, sparks). Alpha: covers what is behind (smoke, dust); sorted back to front.",
-        ),
-        |u| widgets::combo(u, ("pe_blend", id.0), &mut bi, &["Additive", "Alpha"]),
-    ) {
-        e.blend = if bi == 1 {
-            ParticleBlend::Alpha
-        } else {
-            ParticleBlend::Additive
-        };
-        c = true;
+    // Disabled (not hidden) while a CPU-only module is on; still switchable off.
+    let reason = e.gpu_unsupported_reason();
+    let tip = match reason {
+        Some(r) => format!("Not available with {r} (the GPU path has none)."),
+        None => "Simulate the particles in a compute shader: hundreds of thousands per \
+                 emitter. Headless runs still simulate on the CPU."
+            .to_string(),
+    };
+    c |= row_with_tip(u, "Simulate on GPU", Some(&tip), |u| {
+        u.add_enabled_ui(e.gpu || reason.is_none(), |u| {
+            widgets::checkbox(u, &mut e.gpu).changed()
+        })
+        .inner
+    });
+    if let Some(hint) = gpu_hint(&e, core.gpu_particles()) {
+        widgets::hint(u, &hint);
     }
     let mut sp = usize::from(e.space == SimulationSpace::Local);
     if row_with_tip(
@@ -542,41 +416,26 @@ pub(super) fn particle_emitter_ui(
     }
     c |= row_with_tip(
         u,
-        "Soft fade",
-        Some(
-            "Soft particles: fade out over this distance (metres) in front of the surface behind them, hiding hard lines where they cut into geometry. 0 = off.",
-        ),
-        |u| widgets::drag_f32(u, &mut e.soft_distance, 0.01, 0.0..=100.0).changed(),
-    );
-    c |= row_with_tip(
-        u,
-        "Lit",
-        Some(
-            "How much scene light (sky, sun with shadows, lamps) shades the particles: 0 = self-lit (fire, sparks), 1 = fully lit (smoke, dust).",
-        ),
-        |u| {
-            u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-            u.add(egui::Slider::new(&mut e.lit, 0.0..=1.0).max_decimals(2))
-                .changed()
-        },
-    );
-
-    let layers = &core.manifest.simulation.collision_layers;
-    c |= super::inspector_particles::mesh_and_trails_ui(u, id, &mut e, layers, ctx);
-
-    heading(u, icons::GEAR, "Advanced");
-    c |= row_with_tip(
-        u,
         "Seed",
         Some("Random seed; the same seed replays the same effect. 0 derives one from the entity."),
-        |u| u.add(egui::DragValue::new(&mut e.seed)).changed(),
+        |u| widgets::number(u, egui::DragValue::new(&mut e.seed)).changed(),
     );
     c |= row_with_tip(
         u,
         "Ignore pause",
         Some("Simulate on real time while the game is paused (time scale 0), e.g. for menus."),
-        |u| u.checkbox(&mut e.unscaled_time, "").changed(),
+        |u| widgets::checkbox(u, &mut e.unscaled_time).changed(),
     );
+
+    let exposure_ev =
+        super::scene_settings::exposure::applied_exposure_ev(u.ctx(), &core.settings.environment);
+    if let Some(hint) = exposure_hint(&e, exposure_ev) {
+        widgets::hint(u, &hint);
+    }
+
+    heading(u, icons::STACK, "Modules");
+    let layers = &core.manifest.simulation.collision_layers;
+    c |= super::particle_stack_ui::module_stack_ui(u, id, &mut e, layers, ctx);
 
     if c && let Ok(v) = serde_json::to_value(&e) {
         *json = v;
@@ -584,8 +443,92 @@ pub(super) fn particle_emitter_ui(
     (c, action)
 }
 
+/// A collapsible curve editor for a multiplier curve (no keys = 1), with a hint when the
+/// curve is unused.
+pub(super) fn curve_section(
+    u: &mut Ui,
+    title: &str,
+    salt: (&str, u64),
+    curve: &mut ParticleCurve,
+    axis: KeyAxis,
+) -> bool {
+    let mut c = false;
+    let label = if curve.keys.is_empty() {
+        format!("{title}  (off)")
+    } else {
+        title.to_string()
+    };
+    egui::CollapsingHeader::new(RichText::new(label).color(PALETTE.text_dim))
+        .id_salt(salt)
+        .show(u, |u| {
+            c |= super::curve_graph::curve_editor_along(u, salt, curve, axis);
+            if !curve.keys.is_empty()
+                && u.small_button("Turn off")
+                    .on_hover_text("Remove every key (the multiplier is 1 again).")
+                    .clicked()
+            {
+                curve.keys.clear();
+                c = true;
+            }
+        });
+    c
+}
+
+/// Choices of the Built-in texture combo: "None", then every built-in texture.
+pub const BUILTIN_CHOICES: [&str; 1 + BuiltinParticleTexture::ALL.len()] = [
+    "None (a file or the soft dot)",
+    "Soft glow",
+    "Smoke puff",
+    "Flame (flipbook)",
+    "Spark",
+    "Dust speck",
+];
+
+/// The [`BUILTIN_CHOICES`] index of a texture reference (0: not a built-in texture).
+#[must_use]
+pub fn builtin_index(texture: Option<&str>) -> usize {
+    texture
+        .and_then(BuiltinParticleTexture::from_path)
+        .and_then(|b| BuiltinParticleTexture::ALL.iter().position(|x| *x == b))
+        .map_or(0, |i| i + 1)
+}
+
+/// Applies the Built-in combo's choice `index`: the texture reference and its flipbook
+/// layout (an animated flipbook gets a frame rate and random start frames when it had
+/// none). Choosing "None" clears a built-in texture and leaves a file alone. Returns
+/// whether anything changed.
+pub fn apply_builtin(e: &mut ParticleEmitter, index: usize) -> bool {
+    let before = e.clone();
+    let was_builtin = e
+        .texture
+        .as_deref()
+        .and_then(BuiltinParticleTexture::from_path);
+    match index
+        .checked_sub(1)
+        .and_then(|i| BuiltinParticleTexture::ALL.get(i))
+    {
+        Some(b) => {
+            e.texture = Some(b.path());
+            let (columns, rows) = b.grid();
+            e.flipbook.columns = columns;
+            e.flipbook.rows = rows;
+            if columns * rows > 1 && e.flipbook.fps == 0.0 {
+                e.flipbook.fps = 18.0;
+                e.flipbook.random_start = true;
+            }
+        }
+        None => {
+            if was_builtin.is_some() {
+                e.texture = None;
+                e.flipbook = ember_runtime::core::Flipbook::default();
+            }
+        }
+    }
+    *e != before
+}
+
 /// The burst list: time, count, cycles and interval per burst.
-fn bursts_editor(u: &mut Ui, id: EntityId, bursts: &mut Vec<ParticleBurst>) -> bool {
+pub(super) fn bursts_editor(u: &mut Ui, id: EntityId, bursts: &mut Vec<ParticleBurst>) -> bool {
     let mut c = false;
     let mut remove = None;
     for (i, b) in bursts.iter_mut().enumerate() {
@@ -685,10 +628,7 @@ pub(super) fn mesh_source_ui(
                 u,
                 "Node",
                 Some("Index of the glTF node whose mesh this level draws."),
-                |u| {
-                    u.add(egui::DragValue::new(node).range(0..=65_535))
-                        .changed()
-                },
+                |u| widgets::number(u, egui::DragValue::new(node).range(0..=65_535)).changed(),
             );
         }
         #[allow(unreachable_patterns)]
@@ -767,7 +707,8 @@ pub(super) fn lod_ui(
                 "Below size",
                 Some("Used once the object covers less than this fraction of the view height."),
                 |u| {
-                    u.add(
+                    widgets::add_slider(
+                        u,
                         egui::Slider::new(&mut level.screen_size, 0.0..=1.0)
                             .logarithmic(true)
                             .max_decimals(3),
@@ -799,7 +740,8 @@ pub(super) fn lod_ui(
             "Draw nothing once the object covers less than this fraction of the view (0 = never).",
         ),
         |u| {
-            u.add(
+            widgets::add_slider(
+                u,
                 egui::Slider::new(&mut lod.cull_screen_size, 0.0..=0.5)
                     .logarithmic(true)
                     .max_decimals(4),
@@ -819,10 +761,7 @@ pub(super) fn lod_ui(
         Some(
             "How much larger an object must get before a finer level returns; stops flickering at a threshold.",
         ),
-        |u| {
-            u.add(egui::Slider::new(&mut lod.hysteresis, 0.0..=1.0))
-                .changed()
-        },
+        |u| widgets::add_slider(u, egui::Slider::new(&mut lod.hysteresis, 0.0..=1.0)).changed(),
     );
     c |= row_with_tip(
         u,
@@ -857,6 +796,29 @@ mod tests {
     use ember_runtime::core::glam::Vec4;
 
     use super::*;
+
+    /// A night exposure warns about self-lit particles that follow it fully, and only
+    /// those: a low exposure weight, a bright scene or lit particles say nothing.
+    #[test]
+    fn a_night_exposure_says_how_to_keep_a_flame_readable() {
+        let mut e = ParticleEmitter::default();
+        let hint = exposure_hint(&e, 6.0).expect("a +6 EV night blows a lamp-bright effect out");
+        assert!(
+            hint.contains("64×") && hint.contains("Exposure weight"),
+            "{hint}"
+        );
+        assert_eq!(exposure_hint(&e, 1.0), None, "a day exposure is fine");
+        assert_eq!(exposure_hint(&e, f32::NAN), None);
+        e.exposure_weight = 0.2;
+        assert_eq!(exposure_hint(&e, 6.0), None, "already tamed");
+        e.exposure_weight = 1.0;
+        e.lit = 1.0;
+        assert_eq!(
+            exposure_hint(&e, 6.0),
+            None,
+            "lit by the scene like any surface"
+        );
+    }
 
     #[test]
     fn new_keys_fill_the_widest_gap() {
@@ -932,6 +894,31 @@ mod tests {
     }
 
     #[test]
+    fn builtin_texture_choices_set_the_flipbook() {
+        assert_eq!(BUILTIN_CHOICES.len(), BuiltinParticleTexture::ALL.len() + 1);
+        for (i, b) in BuiltinParticleTexture::ALL.iter().enumerate() {
+            assert_eq!(BUILTIN_CHOICES[i + 1], b.label());
+        }
+        let mut e = ParticleEmitter::default();
+        assert_eq!(builtin_index(e.texture.as_deref()), 0);
+        assert!(apply_builtin(&mut e, 3));
+        assert_eq!(e.texture.as_deref(), Some("builtin:flame"));
+        assert_eq!(e.flipbook.grid(), (4, 4));
+        assert!(e.flipbook.fps > 0.0 && e.flipbook.random_start);
+        assert_eq!(builtin_index(e.texture.as_deref()), 3);
+        assert!(!apply_builtin(&mut e, 3), "same choice: no change");
+        // Another built-in drops the flipbook grid but keeps a chosen frame rate.
+        assert!(apply_builtin(&mut e, 2));
+        assert_eq!(e.flipbook.grid(), (1, 1));
+        // None clears a built-in texture, but leaves a project file alone.
+        assert!(apply_builtin(&mut e, 0));
+        assert_eq!(e.texture, None);
+        e.texture = Some("textures/fx.png".into());
+        assert!(!apply_builtin(&mut e, 0));
+        assert_eq!(e.texture.as_deref(), Some("textures/fx.png"));
+    }
+
+    #[test]
     fn status_texts() {
         assert_eq!(
             status_text(None, 100, true),
@@ -946,6 +933,17 @@ mod tests {
         assert!(status_text(Some(&s), 5, false).ends_with("playing"));
         s.stop();
         assert!(status_text(Some(&s), 5, false).ends_with("stopped"));
+    }
+
+    #[test]
+    fn gpu_hints_say_why_the_cpu_simulates() {
+        let mut e = ParticleEmitter::default();
+        assert_eq!(gpu_hint(&e, true), None);
+        e.gpu = true;
+        assert_eq!(gpu_hint(&e, true), None);
+        assert!(gpu_hint(&e, false).unwrap().contains("no viewport"));
+        e.trails.enabled = true;
+        assert!(gpu_hint(&e, true).unwrap().contains("no trails"));
     }
 
     #[test]

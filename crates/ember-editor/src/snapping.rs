@@ -1,5 +1,6 @@
-//! Level-design snapping math: vertex snapping, surface placement, rigid
-//! group moves and snap-step stepping.
+//! Level-design snapping math: vertex snapping, surface placement, snapping
+//! to neighbouring objects' bounds, rigid group moves and snap-step
+//! stepping.
 //!
 //! Kept free of egui and of the editor state so every rule can be unit
 //! tested. [`crate::core`] gathers the geometry (mesh vertices, ray hits)
@@ -149,6 +150,33 @@ pub fn surface_placement(
     (hit + n * lift, rotation)
 }
 
+/// Where a dropped or placed object goes on a surface: with `align` it
+/// tilts with the surface as it stands on level ground (the turn from
+/// world up to `normal` applied to its own rotation, Unreal's "rotate to
+/// surface normal": level ground keeps its rotation, a slope tilts it, a
+/// wall makes it stick out), then it is pushed along the normal until its
+/// lowest point touches `hit`. Without, it keeps `start_rotation` and is
+/// pushed along the normal only. `points` are its vertices relative to the
+/// pivot in world orientation. Returns the pivot position and rotation.
+pub fn drop_placement(
+    hit: Vec3,
+    normal: Vec3,
+    start_rotation: Quat,
+    align: bool,
+    points: &[Vec3],
+) -> (Vec3, Quat) {
+    let n = normal.normalize_or_zero();
+    let n = if n == Vec3::ZERO { Vec3::Y } else { n };
+    if !align {
+        return surface_placement(hit, n, start_rotation, false, points);
+    }
+    let turn = Quat::from_rotation_arc(Vec3::Y, n);
+    let rotation = (turn * start_rotation).normalize();
+    let turned: Vec<Vec3> = points.iter().map(|p| turn * *p).collect();
+    let (pos, _) = surface_placement(hit, n, rotation, false, &turned);
+    (pos, rotation)
+}
+
 /// A rigid move of a group: where a member that started at `position` /
 /// `rotation` ends up when the group's pivot moves from `pivot_start` to
 /// `pivot_end` while turning by `turn`.
@@ -226,6 +254,272 @@ pub fn snap_on_surface(p: Vec3, normal: Vec3, step: f32) -> Vec3 {
     out
 }
 
+/// Screen distance (pixels) within which a moved object's face snaps to a
+/// neighbour's face, edge or centre ([`snap_bounds`]).
+pub const OBJECT_SNAP_PIXELS: f32 = 12.0;
+
+/// An axis-aligned box in world space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aabb {
+    /// Lowest corner.
+    pub min: Vec3,
+    /// Highest corner.
+    pub max: Vec3,
+}
+
+impl Aabb {
+    /// The box around `points` (`None` without any finite point).
+    pub fn from_points(points: impl IntoIterator<Item = Vec3>) -> Option<Aabb> {
+        let mut out: Option<Aabb> = None;
+        for p in points.into_iter().filter(|p| p.is_finite()) {
+            out = Some(match out {
+                Some(b) => Aabb {
+                    min: b.min.min(p),
+                    max: b.max.max(p),
+                },
+                None => Aabb { min: p, max: p },
+            });
+        }
+        out
+    }
+
+    /// The box moved by `d`.
+    pub fn translated(self, d: Vec3) -> Aabb {
+        Aabb {
+            min: self.min + d,
+            max: self.max + d,
+        }
+    }
+
+    /// The centre.
+    pub fn center(self) -> Vec3 {
+        (self.min + self.max) * 0.5
+    }
+
+    /// Do the two boxes overlap on world axis `a`, allowing a gap of `slack`?
+    pub fn overlaps_on(self, other: Aabb, a: usize, slack: f32) -> bool {
+        self.min[a] <= other.max[a] + slack && self.max[a] >= other.min[a] - slack
+    }
+
+    /// The smallest distance between the two boxes (0 when they touch or
+    /// overlap).
+    pub fn distance(self, other: Aabb) -> f32 {
+        let gap = (other.min - self.max)
+            .max(self.min - other.max)
+            .max(Vec3::ZERO);
+        gap.length()
+    }
+}
+
+/// How a moved box met a neighbour on one axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoundsSnapKind {
+    /// Opposite faces meet: the boxes sit against each other (a ramp's top
+    /// end against a platform's side).
+    Touch,
+    /// Same-side faces line up: the boxes are flush (two walls in a row,
+    /// a ramp's top at a platform's height).
+    Flush,
+    /// The centres line up.
+    Centre,
+}
+
+/// One axis a bounds snap locked: on world axis `axis` the moved box's
+/// plane now lies at `value`, against neighbour `neighbour` (an index into
+/// the boxes passed to [`snap_bounds`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoundsSnap {
+    /// World axis (0 = X, 1 = Y, 2 = Z).
+    pub axis: usize,
+    /// The plane both boxes now share on that axis.
+    pub value: f32,
+    /// Which neighbour it snapped to.
+    pub neighbour: usize,
+    /// How they met.
+    pub kind: BoundsSnapKind,
+}
+
+/// Snaps a moved box to its neighbours: on each world axis that `free`
+/// allows, the box's faces (and centre) move onto a neighbour's faces (or
+/// centre) when one lies within `threshold`, so pieces meet end to end,
+/// sit flush or line up without overlapping or leaving slivers. Faces,
+/// edges and corners follow: snapping two axes at once lines up an edge,
+/// three a corner. Only neighbours the box is next to on the other axes
+/// count (within `threshold`), so far-away objects do not pull.
+///
+/// Returns the correction to add to the box's motion and the axes that
+/// snapped (at most one per axis, nearest first; meeting faces win ties
+/// over flush faces, which win over centres).
+pub fn snap_bounds(
+    moving: Aabb,
+    neighbours: &[Aabb],
+    free: [bool; 3],
+    threshold: f32,
+) -> (Vec3, Vec<BoundsSnap>) {
+    let mut correction = Vec3::ZERO;
+    let mut snaps = Vec::new();
+    if !(threshold.is_finite() && threshold > 0.0) || !moving.min.is_finite() {
+        return (correction, snaps);
+    }
+    for a in (0..3).filter(|&a| free[a]) {
+        let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+        // (score, shift, snap): ties prefer meeting faces, then flush.
+        let mut best: Option<(f32, f32, BoundsSnap)> = None;
+        for (i, n) in neighbours.iter().enumerate() {
+            if !(n.min.is_finite() && n.max.is_finite())
+                || !moving.overlaps_on(*n, b, threshold)
+                || !moving.overlaps_on(*n, c, threshold)
+            {
+                continue;
+            }
+            let (mc, nc) = (moving.center()[a], n.center()[a]);
+            let candidates = [
+                (moving.min[a], n.max[a], BoundsSnapKind::Touch, 0.0),
+                (moving.max[a], n.min[a], BoundsSnapKind::Touch, 0.0),
+                (moving.min[a], n.min[a], BoundsSnapKind::Flush, 1e-4),
+                (moving.max[a], n.max[a], BoundsSnapKind::Flush, 1e-4),
+                (mc, nc, BoundsSnapKind::Centre, 2e-4),
+            ];
+            for (from, to, kind, bias) in candidates {
+                let shift = to - from;
+                let score = shift.abs() + bias * threshold;
+                if shift.abs() <= threshold && best.is_none_or(|(s, _, _)| score < s) {
+                    let snap = BoundsSnap {
+                        axis: a,
+                        value: to,
+                        neighbour: i,
+                        kind,
+                    };
+                    best = Some((score, shift, snap));
+                }
+            }
+        }
+        if let Some((_, shift, snap)) = best {
+            correction[a] = shift;
+            snaps.push(snap);
+        }
+    }
+    (correction, snaps)
+}
+
+/// The gap along world axis `a` between `moving` and the nearest
+/// neighbour beside it on that axis (one it overlaps on the other two
+/// axes), with that neighbour's index: what a level designer reads while
+/// sliding a piece towards another. `None` when nothing lies that way or
+/// the boxes already overlap.
+pub fn nearest_gap(moving: Aabb, neighbours: &[Aabb], a: usize) -> Option<(f32, usize)> {
+    let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+    let mut best: Option<(f32, usize)> = None;
+    for (i, n) in neighbours.iter().enumerate() {
+        if !moving.overlaps_on(*n, b, 0.0) || !moving.overlaps_on(*n, c, 0.0) {
+            continue;
+        }
+        let gap = (n.min[a] - moving.max[a]).max(moving.min[a] - n.max[a]);
+        if gap.is_finite() && gap > 1e-5 && best.is_none_or(|(g, _)| gap < g) {
+            best = Some((gap, i));
+        }
+    }
+    best
+}
+
+/// A ledge a blockout size handle snapped to: where along the handle's
+/// line it stopped and which neighbour it met.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LedgeSnap {
+    /// Distance along the handle's axis from where the drag started.
+    pub along: f32,
+    /// Index of the neighbour box.
+    pub neighbour: usize,
+}
+
+/// Snapping a blockout piece's size handle to the ledges and faces of
+/// nearby objects: a ramp's top to a deck's height, its end against the
+/// deck's side, stairs to a platform's edge (ProBuilder's and Hammer's
+/// "snap to geometry" while sizing a brush).
+///
+/// The handle moves along the line `origin + axis * along` (`axis` unit,
+/// world space) and is now at `along`. Neighbours whose box comes within
+/// `slack` of that line offer the planes of their faces across it (the
+/// projections of their corners: a top is a ledge for an upward handle,
+/// a side for a sideways one). The nearest offer within `reach` of
+/// `along` wins. `None` when nothing is that close.
+pub fn ledge_snap(
+    origin: Vec3,
+    axis: Vec3,
+    along: f32,
+    neighbours: &[Aabb],
+    slack: f32,
+    reach: f32,
+) -> Option<LedgeSnap> {
+    if !(axis.is_finite() && along.is_finite() && reach > 0.0) {
+        return None;
+    }
+    let mut best: Option<(f32, LedgeSnap)> = None;
+    for (i, n) in neighbours.iter().enumerate() {
+        let grown = Aabb {
+            min: n.min - Vec3::splat(slack),
+            max: n.max + Vec3::splat(slack),
+        };
+        if !line_meets_box(origin, axis, grown) {
+            continue;
+        }
+        for c in 0..8 {
+            let corner = Vec3::new(
+                if c & 1 == 0 { n.min.x } else { n.max.x },
+                if c & 2 == 0 { n.min.y } else { n.max.y },
+                if c & 4 == 0 { n.min.z } else { n.max.z },
+            );
+            let at = (corner - origin).dot(axis);
+            let d = (at - along).abs();
+            if at.is_finite() && d <= reach && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((
+                    d,
+                    LedgeSnap {
+                        along: at,
+                        neighbour: i,
+                    },
+                ));
+            }
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+/// Does the infinite line `origin + axis * t` pass through `b`?
+fn line_meets_box(origin: Vec3, axis: Vec3, b: Aabb) -> bool {
+    let (mut lo, mut hi) = (f32::NEG_INFINITY, f32::INFINITY);
+    for k in 0..3 {
+        if axis[k].abs() < 1e-6 {
+            if origin[k] < b.min[k] || origin[k] > b.max[k] {
+                return false;
+            }
+            continue;
+        }
+        let (t0, t1) = (
+            (b.min[k] - origin[k]) / axis[k],
+            (b.max[k] - origin[k]) / axis[k],
+        );
+        lo = lo.max(t0.min(t1));
+        hi = hi.min(t0.max(t1));
+    }
+    lo <= hi
+}
+
+/// World units one screen pixel spans at `point` (for turning pixel
+/// thresholds into distances). `None` behind the camera or for a
+/// degenerate viewport.
+pub fn world_per_pixel(cam: &CameraDesc, point: Vec3, viewport: Vec2) -> Option<f32> {
+    if viewport.y.is_nan() || viewport.y <= 0.0 {
+        return None;
+    }
+    if let Some(h) = cam.ortho_half_height {
+        return (h.is_finite() && h > 0.0).then(|| 2.0 * h / viewport.y);
+    }
+    let depth = -cam.view.transform_point3(point).z;
+    let v = 2.0 * depth * (cam.fov_y_radians * 0.5).tan() / viewport.y;
+    (depth > 0.0 && v.is_finite() && v > 0.0).then_some(v)
+}
+
 /// World offsets of the copies an array duplicate makes: `offset`,
 /// `2 × offset`, ..., `count × offset`.
 pub fn array_offsets(count: usize, offset: Vec3) -> Vec<Vec3> {
@@ -235,6 +529,37 @@ pub fn array_offsets(count: usize, offset: Vec3) -> Vec<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_objects_tilt_with_the_surface_only_when_aligned() {
+        // A 1 m cube around its pivot.
+        let cube: Vec<Vec3> = (0..8)
+            .map(|i| {
+                Vec3::new(
+                    if i & 1 == 0 { -0.5 } else { 0.5 },
+                    if i & 2 == 0 { -0.5 } else { 0.5 },
+                    if i & 4 == 0 { -0.5 } else { 0.5 },
+                )
+            })
+            .collect();
+        let hit = Vec3::new(1.0, 2.0, 3.0);
+        let yaw = Quat::from_rotation_y(0.7);
+        // Level ground: aligned or not, the object keeps its rotation.
+        let (pos, rot) = drop_placement(hit, Vec3::Y, yaw, true, &cube);
+        assert!(rot.abs_diff_eq(yaw, 1e-5));
+        assert!(pos.abs_diff_eq(hit + Vec3::Y * 0.5, 1e-4), "{pos}");
+        // A wall facing +X: the object sticks out of it, heading kept as far
+        // as the turn allows; its base touches the wall.
+        let (pos, rot) = drop_placement(hit, Vec3::X, Quat::IDENTITY, true, &cube);
+        assert!((rot * Vec3::Y).abs_diff_eq(Vec3::X, 1e-5));
+        assert!(pos.abs_diff_eq(hit + Vec3::X * 0.5, 1e-4), "{pos}");
+        // Not aligned: rotation kept, pushed out along the normal.
+        let (_, rot) = drop_placement(hit, Vec3::X, yaw, false, &cube);
+        assert_eq!(rot, yaw);
+        // A degenerate normal counts as up.
+        let (pos, _) = drop_placement(hit, Vec3::ZERO, Quat::IDENTITY, true, &cube);
+        assert!(pos.abs_diff_eq(hit + Vec3::Y * 0.5, 1e-4));
+    }
     use ember_runtime::core::glam::Affine3A;
 
     fn camera() -> CameraDesc {
@@ -444,5 +769,145 @@ mod tests {
             Affine3A::from_scale_rotation_translation(Vec3::new(1.0, -1.0, 1.0), r, Vec3::ZERO);
         let expected = Affine3A::from_quat(turn) * mirrored;
         assert!(after.matrix3.abs_diff_eq(expected.matrix3, 1e-5));
+    }
+
+    fn cube(min: [f32; 3], max: [f32; 3]) -> Aabb {
+        Aabb {
+            min: Vec3::from(min),
+            max: Vec3::from(max),
+        }
+    }
+
+    #[test]
+    fn a_ramp_end_snaps_against_a_platform_edge() {
+        // A platform 2 m tall spanning z -10..-4; a ramp 2 m tall whose top
+        // end stops 0.08 m short of it and sits 0.05 m too low.
+        let platform = cube([-2.0, 0.0, -10.0], [2.0, 2.0, -4.0]);
+        let ramp = cube([-1.0, -0.05, -3.92], [1.0, 1.95, 0.08]);
+        let (fix, snaps) = snap_bounds(ramp, &[platform], [true, true, true], 0.1);
+        assert!((fix.z - -0.08).abs() < 1e-5, "{fix}");
+        assert!((fix.y - 0.05).abs() < 1e-5, "{fix}");
+        assert_eq!(fix.x, 0.0, "nothing to line up across");
+        let z = snaps.iter().find(|s| s.axis == 2).unwrap();
+        assert_eq!(z.kind, BoundsSnapKind::Touch);
+        assert_eq!(z.value, -4.0);
+        let y = snaps.iter().find(|s| s.axis == 1).unwrap();
+        assert_eq!(y.kind, BoundsSnapKind::Flush, "tops at one height");
+        let moved = ramp.translated(fix);
+        assert!(moved.distance(platform) < 1e-5);
+        assert!(moved.min.z >= platform.max.z - 1e-5, "no overlap");
+    }
+
+    #[test]
+    fn bounds_snapping_respects_the_free_axes_and_the_threshold() {
+        let wall = cube([0.0, 0.0, 0.0], [4.0, 3.0, 0.2]);
+        let next = cube([4.05, 0.0, 0.0], [8.05, 3.0, 0.2]);
+        // Only along Z: the X gap stays.
+        let (fix, snaps) = snap_bounds(next, &[wall], [false, false, true], 0.1);
+        assert_eq!(fix, Vec3::ZERO, "already flush on Z");
+        assert!(snaps.iter().all(|s| s.axis == 2));
+        let (fix, _) = snap_bounds(next, &[wall], [true, false, false], 0.1);
+        assert!((fix.x - -0.05).abs() < 1e-5, "end to end");
+        // Out of reach.
+        let (fix, snaps) = snap_bounds(next, &[wall], [true, false, false], 0.01);
+        assert_eq!(fix, Vec3::ZERO);
+        assert!(snaps.is_empty());
+        // Far away on another axis: no pull.
+        let far = cube([4.05, 0.0, 30.0], [8.05, 3.0, 30.2]);
+        let (fix, _) = snap_bounds(far, &[wall], [true, false, false], 0.1);
+        assert_eq!(fix, Vec3::ZERO);
+        // Invalid thresholds do nothing.
+        assert!(snap_bounds(next, &[wall], [true; 3], f32::NAN).1.is_empty());
+    }
+
+    #[test]
+    fn meeting_faces_win_ties_over_flush_faces_and_centres() {
+        // Every rule is 0.5 m away: meet (max to min), flush (min to min,
+        // max to max) and centres.
+        let a = cube([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let b = cube([-0.5, 0.0, 0.0], [0.5, 1.0, 1.0]);
+        let (fix, snaps) = snap_bounds(b, &[a], [true, false, false], 0.6);
+        assert_eq!(snaps[0].kind, BoundsSnapKind::Touch);
+        assert_eq!(fix.x, -0.5);
+    }
+
+    #[test]
+    fn the_gap_readout_measures_to_the_nearest_neighbour_beside_the_box() {
+        let a = cube([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+        let b = cube([3.0, 0.0, 0.0], [4.0, 1.0, 1.0]);
+        let off = cube([1.5, 5.0, 0.0], [2.0, 6.0, 1.0]);
+        let moving = cube([1.25, 0.0, 0.0], [2.25, 1.0, 1.0]);
+        assert_eq!(nearest_gap(moving, &[b, a, off], 0), Some((0.25, 1)));
+        assert_eq!(
+            nearest_gap(moving, &[b, off], 1),
+            Some((4.0, 1)),
+            "off is above"
+        );
+        assert_eq!(nearest_gap(moving, &[b], 1), None, "nothing above or below");
+        assert_eq!(nearest_gap(a, &[a], 0), None, "overlapping");
+    }
+
+    #[test]
+    fn pixel_size_grows_with_distance() {
+        let cam = camera();
+        let vp = Vec2::new(800.0, 600.0);
+        let near = world_per_pixel(&cam, Vec3::new(0.0, 0.0, 5.0), vp).unwrap();
+        let far = world_per_pixel(&cam, Vec3::new(0.0, 0.0, -10.0), vp).unwrap();
+        assert!((far / near - 4.0).abs() < 1e-3, "{near} {far}");
+        assert_eq!(world_per_pixel(&cam, Vec3::new(0.0, 0.0, 20.0), vp), None);
+        assert_eq!(world_per_pixel(&cam, Vec3::ZERO, Vec2::ZERO), None);
+    }
+
+    #[test]
+    fn size_handles_snap_to_ledges_and_faces_they_reach() {
+        // A deck 4 m wide on X, 1.5 m high, from z = 4 to z = 8.
+        let deck = Aabb {
+            min: Vec3::new(-2.0, 0.0, 4.0),
+            max: Vec3::new(2.0, 1.5, 8.0),
+        };
+        // A ramp's height handle at its high end, against the deck's side
+        // at z = 4, pulled up to 1.4 m: the deck's top is a ledge 0.1 away.
+        let up = ledge_snap(Vec3::new(0.0, 1.0, 4.0), Vec3::Y, 0.4, &[deck], 0.05, 0.2);
+        assert_eq!(
+            up,
+            Some(LedgeSnap {
+                along: 0.5,
+                neighbour: 0
+            })
+        );
+        // Out of reach: no snap.
+        assert_eq!(
+            ledge_snap(Vec3::new(0.0, 1.0, 4.0), Vec3::Y, 0.1, &[deck], 0.05, 0.2),
+            None
+        );
+        // A length handle along +Z at mid height stops against the side.
+        let end = ledge_snap(Vec3::new(0.0, 0.5, 2.0), Vec3::Z, 1.9, &[deck], 0.05, 0.2)
+            .expect("the deck's side");
+        assert!((end.along - 2.0).abs() < 1e-6);
+        // A handle whose line passes beside the deck does not see it.
+        assert_eq!(
+            ledge_snap(Vec3::new(5.0, 0.5, 2.0), Vec3::Z, 1.9, &[deck], 0.05, 0.2),
+            None
+        );
+        // The nearest offer wins when several neighbours line up.
+        let high = Aabb {
+            min: Vec3::new(-2.0, 0.0, 4.0),
+            max: Vec3::new(2.0, 1.6, 8.0),
+        };
+        let s = ledge_snap(
+            Vec3::new(0.0, 1.0, 4.0),
+            Vec3::Y,
+            0.57,
+            &[deck, high],
+            0.05,
+            0.2,
+        )
+        .unwrap();
+        assert_eq!(s.neighbour, 1);
+        // Garbage in, nothing out.
+        assert_eq!(
+            ledge_snap(Vec3::ZERO, Vec3::NAN, 0.0, &[deck], 0.05, 0.2),
+            None
+        );
     }
 }

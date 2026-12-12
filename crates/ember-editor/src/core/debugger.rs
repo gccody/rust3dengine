@@ -18,13 +18,19 @@
 //! through the editor shift them with their statements. Breakpoints on
 //! lines without code snap to the next line that has some, so every
 //! breakpoint is one the game can actually stop at.
+//!
+//! A breakpoint can carry a [`BreakpointRule`] (a condition, a hit count, a
+//! log message that makes it a logpoint). Rules are saved next to the
+//! breakpoints, keyed by the same lines, and move with them; a rule never
+//! outlives its breakpoint.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use ember_runtime::core::EntityId;
 use ember_runtime::core::assets::{AssetSource, normalize_path};
 use ember_runtime::core::fsutil::atomic_write;
-use ember_runtime::scripts::{DebugPause, DebugScopes, DebugVar, ScriptDiagnostic};
+use ember_runtime::scripts::{BreakpointRule, DebugPause, DebugScopes, DebugVar, ScriptDiagnostic};
 use serde::{Deserialize, Serialize};
 use spark::Resume;
 
@@ -51,6 +57,10 @@ pub struct DebugSettings {
     pub pause_on_error: bool,
     /// Watch expressions, in display order.
     pub watches: Vec<String>,
+    /// Conditions, hit counts and logpoints, per script and breakpoint
+    /// line (only lines that have a breakpoint).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub rules: BTreeMap<String, BTreeMap<u32, BreakpointRule>>,
 }
 
 impl DebugSettings {
@@ -75,6 +85,24 @@ impl DebugSettings {
             }
         }
         self.breakpoints = clean;
+        let rules = std::mem::take(&mut self.rules);
+        for (path, by_line) in rules {
+            let Ok(path) = normalize_path(&path) else {
+                continue;
+            };
+            let kept: BTreeMap<u32, BreakpointRule> = by_line
+                .into_iter()
+                .map(|(l, r)| (l, r.normalized()))
+                .filter(|(l, r)| {
+                    !r.is_plain()
+                        && r.validate().is_ok()
+                        && self.breakpoints.get(&path).is_some_and(|b| b.contains(l))
+                })
+                .collect();
+            if !kept.is_empty() {
+                self.rules.insert(path, kept);
+            }
+        }
         self.watches
             .retain(|w| !w.trim().is_empty() && !spark::debug::watch_too_long(w));
         self.watches.truncate(MAX_WATCHES);
@@ -91,6 +119,11 @@ pub struct WatchResult {
     pub value: Option<DebugVar>,
     /// Why it could not be evaluated.
     pub error: Option<String>,
+    /// It failed only because a name it uses is not in scope at the paused
+    /// line (shown quietly as "not in scope", not as an error).
+    pub out_of_scope: bool,
+    /// Evaluated live, while the game runs (not in a paused frame).
+    pub live: bool,
 }
 
 /// Everything a debugger front end shows.
@@ -104,6 +137,8 @@ pub struct DebugState {
     pub pause: Option<DebugPause>,
     /// Breakpoint lines per script.
     pub breakpoints: BTreeMap<String, Vec<u32>>,
+    /// Breakpoint rules per script and line.
+    pub rules: BTreeMap<String, BTreeMap<u32, BreakpointRule>>,
     /// Pause on runtime errors.
     pub pause_on_error: bool,
     /// Watch expressions.
@@ -143,41 +178,68 @@ pub fn shift_breakpoints(before: &str, after: &str, lines: &BTreeSet<u32>) -> BT
     if before == after || lines.is_empty() {
         return lines.clone();
     }
-    let a: Vec<&str> = before.split('\n').collect();
-    let b: Vec<&str> = after.split('\n').collect();
-    // Common prefix and suffix (in lines).
-    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    let max_suffix = a.len().min(b.len()) - prefix;
-    let suffix = a
-        .iter()
-        .rev()
-        .zip(b.iter().rev())
-        .take(max_suffix)
-        .take_while(|(x, y)| x == y)
-        .count();
-    let old_end = a.len() - suffix; // first unchanged line after the edit (0-based)
-    let delta = b.len() as i64 - a.len() as i64;
-    let new_len = b.len() as i64;
-    lines
-        .iter()
-        .filter_map(|&l| {
-            let i = i64::from(l) - 1; // 0-based
-            let moved = if (i as usize) < prefix {
-                i
-            } else if (i as usize) >= old_end {
-                i + delta
-            } else {
-                // Inside the replaced region: keep it if the line survived in
-                // place, otherwise put it at the start of the edit.
-                i.min(prefix as i64 + (b.len() - suffix - prefix) as i64 - 1)
-                    .max(prefix as i64)
-            };
-            (0..new_len)
-                .contains(&moved)
-                .then(|| u32::try_from(moved + 1).ok())
-                .flatten()
-        })
-        .collect()
+    let shift = LineShift::new(before, after);
+    lines.iter().filter_map(|&l| shift.map(l)).collect()
+}
+
+/// Where the lines of a text go after an edit (see [`shift_breakpoints`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LineShift {
+    /// Unchanged lines at the start.
+    prefix: usize,
+    /// First unchanged line after the edit in the old text (0-based).
+    old_end: usize,
+    /// Lines added (negative: removed).
+    delta: i64,
+    /// Lines of the new text.
+    new_len: usize,
+    /// Unchanged lines at the end.
+    suffix: usize,
+}
+
+impl LineShift {
+    /// The line mapping of the edit from `before` to `after`.
+    #[must_use]
+    pub fn new(before: &str, after: &str) -> Self {
+        let a: Vec<&str> = before.split('\n').collect();
+        let b: Vec<&str> = after.split('\n').collect();
+        let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        let max_suffix = a.len().min(b.len()) - prefix;
+        let suffix = a
+            .iter()
+            .rev()
+            .zip(b.iter().rev())
+            .take(max_suffix)
+            .take_while(|(x, y)| x == y)
+            .count();
+        LineShift {
+            prefix,
+            old_end: a.len() - suffix,
+            delta: b.len() as i64 - a.len() as i64,
+            new_len: b.len(),
+            suffix,
+        }
+    }
+
+    /// The new number of 1-based line `line`, if it still exists.
+    #[must_use]
+    pub fn map(&self, line: u32) -> Option<u32> {
+        let i = i64::from(line) - 1; // 0-based
+        let moved = if (i as usize) < self.prefix {
+            i
+        } else if (i as usize) >= self.old_end {
+            i + self.delta
+        } else {
+            // Inside the replaced region: keep it if the line survived in
+            // place, otherwise put it at the start of the edit.
+            i.min(self.prefix as i64 + (self.new_len - self.suffix - self.prefix) as i64 - 1)
+                .max(self.prefix as i64)
+        };
+        (0..self.new_len as i64)
+            .contains(&moved)
+            .then(|| u32::try_from(moved + 1).ok())
+            .flatten()
+    }
 }
 
 /// The first line with code at or after `line` (or `line` itself when the
@@ -309,9 +371,12 @@ impl EditorCore {
         path: &str,
         source: &str,
     ) -> (Vec<ScriptDiagnostic>, Option<BTreeSet<u32>>) {
-        let (module, mut diags) = self.checker.lint_in(self.assets.as_ref(), path, source);
-        if module.is_some() {
-            diags.extend(self.project_lints(path, source));
+        let no_overrides = std::collections::HashMap::new();
+        let (module, mut diags) =
+            self.checker
+                .lint_tests_with(self.assets.as_ref(), &no_overrides, path, source);
+        if let Some(module) = &module {
+            diags.extend(self.project_lints(path, source, module));
         }
         (diags, module.map(|m| m.breakable_lines(path)))
     }
@@ -358,8 +423,72 @@ impl EditorCore {
         Ok(set.into_iter().collect())
     }
 
+    /// Drops the rules of `path` whose breakpoint is gone.
+    fn prune_rules(&mut self, path: &str) {
+        let lines = self.debug.breakpoints.get(path);
+        if let Some(rules) = self.debug.rules.get_mut(path) {
+            rules.retain(|l, _| lines.is_some_and(|b| b.contains(l)));
+            if rules.is_empty() {
+                self.debug.rules.remove(path);
+            }
+        }
+    }
+
+    /// The rule of the breakpoint at `path:line`, if it has one.
+    pub fn breakpoint_rule(&self, path: &str, line: u32) -> Option<&BreakpointRule> {
+        self.debug.rules.get(path)?.get(&line)
+    }
+
+    /// The rules of one script's breakpoints, by line.
+    pub fn breakpoint_rules_in(&self, path: &str) -> BTreeMap<u32, BreakpointRule> {
+        self.debug.rules.get(path).cloned().unwrap_or_default()
+    }
+
+    /// Gives the breakpoint at `path:line` a condition, hit count or log
+    /// message (adding the breakpoint when there is none; a line without
+    /// code means the next line with code). A plain rule keeps the
+    /// breakpoint and removes its rule. Saved and applied to the running
+    /// game. Returns the breakpoint's line.
+    ///
+    /// # Errors
+    /// Invalid path, line or rule (see [`BreakpointRule::validate`]), or
+    /// too many breakpoints.
+    pub fn set_breakpoint_rule(
+        &mut self,
+        path: &str,
+        line: u32,
+        rule: &BreakpointRule,
+    ) -> EditorResult<u32> {
+        let path = script_path(path)?;
+        let rule = rule.normalized();
+        rule.validate().map_err(invalid)?;
+        if !(1..=MAX_LINE).contains(&line) {
+            return Err(invalid(format!(
+                "breakpoint line {line} is out of range (1..={MAX_LINE})"
+            )));
+        }
+        let line = snap_line(line, self.breakable_lines(&path, None).as_ref());
+        let mut lines = self.breakpoints_in(&path);
+        if lines.insert(line) {
+            let lines: Vec<u32> = lines.into_iter().collect();
+            self.set_breakpoints(&path, &lines)?;
+        }
+        let rules = self.debug.rules.entry(path.clone()).or_default();
+        if rule.is_plain() {
+            rules.remove(&line);
+        } else {
+            rules.insert(line, rule);
+        }
+        if rules.is_empty() {
+            self.debug.rules.remove(&path);
+        }
+        self.breakpoints_changed(&path);
+        Ok(line)
+    }
+
     /// Applies, saves and announces a change of one script's breakpoints.
     fn breakpoints_changed(&mut self, path: &str) {
+        self.prune_rules(path);
         self.breakpoint_generation += 1;
         self.apply_breakpoints(path);
         self.persist_debug_settings();
@@ -420,6 +549,14 @@ impl EditorCore {
         if &moved == lines {
             return;
         }
+        if let Some(rules) = self.debug.rules.remove(path) {
+            let shift = LineShift::new(before, after);
+            let rules: BTreeMap<u32, BreakpointRule> = rules
+                .into_iter()
+                .filter_map(|(l, r)| Some((shift.map(l)?, r)))
+                .collect();
+            self.debug.rules.insert(path.to_string(), rules);
+        }
         if moved.is_empty() {
             self.debug.breakpoints.remove(path);
         } else {
@@ -440,6 +577,7 @@ impl EditorCore {
             None => {
                 let paths: Vec<String> = self.debug.breakpoints.keys().cloned().collect();
                 self.debug.breakpoints.clear();
+                self.debug.rules.clear();
                 self.breakpoint_generation += 1;
                 for p in paths {
                     self.apply_breakpoints(&p);
@@ -495,8 +633,12 @@ impl EditorCore {
     /// Pushes one script's breakpoints into the running game.
     fn apply_breakpoints(&mut self, path: &str) {
         let lines: Vec<u32> = self.breakpoints_in(path).into_iter().collect();
+        let rules = self.breakpoint_rules_in(path);
         if let Some(play) = &mut self.play
-            && let Err(e) = play.sim.set_breakpoints(path, &lines)
+            && let Err(e) = play
+                .sim
+                .set_breakpoints(path, &lines)
+                .and_then(|()| play.sim.set_breakpoint_rules(path, &rules))
         {
             self.log
                 .warn("editor", format!("breakpoints in {path}: {e}"));
@@ -510,6 +652,9 @@ impl EditorCore {
         for (path, lines) in &self.debug.breakpoints {
             let lines: Vec<u32> = lines.iter().copied().collect();
             let _ = sim.set_breakpoints(path, &lines);
+        }
+        for (path, rules) in &self.debug.rules {
+            let _ = sim.set_breakpoint_rules(path, rules);
         }
     }
 
@@ -534,6 +679,7 @@ impl EditorCore {
             return;
         }
         self.debug_pauses += 1;
+        self.last_paused_entity = play.sim.debug_pause().map(|p| EntityId(p.entity));
         // Breakpoints, errors and pause requests are logged; steps are not
         // (they would flood the console).
         if let Some(p) = play.sim.debug_pause().filter(|p| p.reason != "step") {
@@ -543,7 +689,7 @@ impl EditorCore {
                 .map(|f| format!("{}:{}:{}", f.path, f.line, f.col))
                 .unwrap_or_default();
             let msg = match &p.error {
-                Some(e) => format!("paused on error at {at}: {e}"),
+                Some(e) => format!("paused on {} at {at}: {e}", p.reason),
                 None => format!(
                     "paused ({}) at {at} in entity {} ({})",
                     p.reason, p.entity, p.entity_name
@@ -572,6 +718,7 @@ impl EditorCore {
                 .iter()
                 .map(|(p, l)| (p.clone(), l.iter().copied().collect()))
                 .collect(),
+            rules: self.debug.rules.clone(),
             pause_on_error: self.debug.pause_on_error,
             watches: self.debug.watches.clone(),
         }
@@ -640,6 +787,24 @@ impl EditorCore {
         Ok(())
     }
 
+    /// The running game's suspended coroutines (of `entity`'s scripts, or
+    /// every entity's), in entity, script and start order: what each
+    /// waits for and the line it waits at. Works whether or not a script
+    /// is paused.
+    ///
+    /// # Errors
+    /// Not in play mode.
+    pub fn debug_coroutines(
+        &self,
+        entity: Option<u64>,
+    ) -> EditorResult<Vec<ember_runtime::CoroutineEntry>> {
+        let play = self
+            .play
+            .as_ref()
+            .ok_or_else(|| EditorError::State("not in play mode".into()))?;
+        Ok(play.sim.debug_coroutines(entity.map(EntityId)))
+    }
+
     /// Locals and script variables of a frame of the paused script.
     ///
     /// # Errors
@@ -661,29 +826,71 @@ impl EditorCore {
             .map_err(EditorError::Invalid)
     }
 
-    /// Every watch expression evaluated in `frame` (errors per entry; all
-    /// unevaluated when nothing is paused).
+    /// The entity live watches read while the game runs (nothing paused):
+    /// the selected entity when it runs a script, otherwise the entity of
+    /// the last pause while it still runs one. With its name.
+    pub fn live_watch_context(&self) -> Option<(EntityId, String)> {
+        let play = self.play.as_ref()?;
+        if play.sim.is_debug_paused() {
+            return None;
+        }
+        let world = &play.sim.state.world;
+        let scripted = |id: EntityId| {
+            world.contains(id) && world.get::<ember_runtime::core::Script>(id).is_some()
+        };
+        let id = self
+            .selection
+            .primary()
+            .filter(|&id| scripted(id))
+            .or(self.last_paused_entity.filter(|&id| scripted(id)))?;
+        Some((id, world.name(id)))
+    }
+
+    /// Every watch expression evaluated in `frame` of the paused script
+    /// (errors per entry). While the game runs, they are evaluated live
+    /// against the scripts of [`EditorCore::live_watch_context`] (read
+    /// only, every call); outside play mode they stay unevaluated.
     pub fn evaluate_watches(&mut self, frame: usize) -> Vec<WatchResult> {
         let watches = self.debug.watches.clone();
-        let mut sim = self.require_paused_mut().ok();
+        let live = self.live_watch_context().map(|(id, _)| id);
+        let paused = self.is_debug_paused();
+        let playing = self.play.is_some();
+        let mut sim = self.play.as_mut().map(|p| &mut p.sim);
         watches
             .iter()
-            .map(|w| match sim.as_mut().map(|s| s.debug_watch(frame, w)) {
-                Some(Ok(v)) => WatchResult {
-                    expr: w.clone(),
-                    value: Some(v),
-                    error: None,
-                },
-                Some(Err(e)) => WatchResult {
-                    expr: w.clone(),
-                    value: None,
-                    error: Some(e),
-                },
-                None => WatchResult {
-                    expr: w.clone(),
-                    value: None,
-                    error: Some("not paused".into()),
-                },
+            .map(|w| {
+                let r = match (sim.as_mut(), paused, live) {
+                    (Some(s), true, _) => Some(s.debug_watch(frame, w)),
+                    (Some(s), false, Some(id)) => Some(s.live_watch(id, w)),
+                    _ => None,
+                };
+                match r {
+                    Some(Ok(v)) => WatchResult {
+                        expr: w.clone(),
+                        value: Some(v),
+                        error: None,
+                        out_of_scope: false,
+                        live: !paused,
+                    },
+                    Some(Err(e)) => WatchResult {
+                        expr: w.clone(),
+                        value: None,
+                        out_of_scope: spark::watch::is_unknown_name(&e),
+                        error: Some(e),
+                        live: !paused,
+                    },
+                    None => WatchResult {
+                        expr: w.clone(),
+                        value: None,
+                        error: Some(if playing {
+                            "select an entity that runs a script to watch it live".into()
+                        } else {
+                            "the game is not running".into()
+                        }),
+                        out_of_scope: false,
+                        live: false,
+                    },
+                }
             })
             .collect()
     }
@@ -741,9 +948,30 @@ mod tests {
         s.breakpoints.insert("scripts\\b.spk".into(), set(&[0, 2]));
         s.breakpoints.insert("scripts/c.spk".into(), set(&[0]));
         s.watches = vec![" ".into(), "x".into(), "y".repeat(1000)];
+        let rule = |c: &str| BreakpointRule {
+            condition: Some(c.into()),
+            ..BreakpointRule::default()
+        };
+        s.rules.insert(
+            "scripts/b.spk".into(),
+            BTreeMap::from([
+                (2, rule(" hp < 0 ")),
+                (3, rule("no breakpoint here")),
+                (4, rule(" ")),
+            ]),
+        );
+        s.rules
+            .insert("scripts/c.spk".into(), BTreeMap::from([(1, rule("x"))]));
         let s = s.sanitized();
         assert_eq!(s.breakpoints.len(), 1);
         assert_eq!(s.breakpoints["scripts/b.spk"], set(&[2]));
         assert_eq!(s.watches, vec!["x".to_string()]);
+        assert_eq!(
+            s.rules,
+            BTreeMap::from([(
+                "scripts/b.spk".to_string(),
+                BTreeMap::from([(2, rule("hp < 0"))])
+            )])
+        );
     }
 }

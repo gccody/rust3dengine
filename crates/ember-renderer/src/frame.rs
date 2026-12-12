@@ -4,7 +4,7 @@
 //! The renderer is decoupled from the ECS: each frame the runtime extracts cameras, lights and
 //! draw items into a [`FrameDesc`]. Nothing here is retained between frames.
 
-use glam::{Affine3A, Mat3, Mat4, Vec2, Vec3, Vec4};
+use glam::{Affine3A, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::effects::{ReflectionProbeDesc, StylizedShading};
 use crate::settings::{ColorGradingSettings, DepthOfFieldSettings, RenderSettings};
@@ -256,6 +256,8 @@ pub struct MaterialParams {
     pub texture_samplers: [Option<SamplerOptions>; 5],
     /// Toon bands, rim light and outline (plain PBR by default).
     pub stylized: StylizedShading,
+    /// Clearcoat, sheen and specular layers (none by default).
+    pub layers: MaterialLayers,
     /// A custom material shader and its parameters (`None`: the built-in shading). A
     /// destroyed or failed shader falls back to the built-in shading.
     pub custom: Option<crate::custom_shader::CustomShading>,
@@ -284,8 +286,90 @@ impl Default for MaterialParams {
             sampler: SamplerOptions::default(),
             texture_samplers: [None; 5],
             stylized: StylizedShading::default(),
+            layers: MaterialLayers::default(),
             custom: None,
         }
+    }
+}
+
+/// Clearcoat, sheen and specular layers of a material, glTF's `KHR_materials_clearcoat`,
+/// `KHR_materials_sheen`, `KHR_materials_specular` and `KHR_materials_ior` (factors only).
+/// The default is the core glTF material: no coat, no sheen, a dielectric reflecting 4 %
+/// head-on (IOR 1.5). Shaded by the forward pass and the area lights (`mesh.wgsl`,
+/// `area.wgsl`): the coat is a second GGX lobe with a fixed 4 % Fresnel that dims the
+/// layers under it, the sheen a Charlie lobe (Estevez and Kulla) with Neubelt's visibility.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaterialLayers {
+    /// Clearcoat strength in `[0, 1]`.
+    pub clearcoat: f32,
+    /// Perceptual roughness of the clearcoat in `[0, 1]`.
+    pub clearcoat_roughness: f32,
+    /// Linear sheen color (black: no sheen).
+    pub sheen_color: Vec3,
+    /// Perceptual roughness of the sheen in `[0, 1]`.
+    pub sheen_roughness: f32,
+    /// Strength of a dielectric's reflection in `[0, 1]`.
+    pub specular: f32,
+    /// Linear tint of a dielectric's head-on reflection.
+    pub specular_color: Vec3,
+    /// Index of refraction of a dielectric (`[1, 5]`).
+    pub ior: f32,
+}
+
+impl Default for MaterialLayers {
+    fn default() -> Self {
+        Self {
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.0,
+            sheen_color: Vec3::ZERO,
+            sheen_roughness: 0.0,
+            specular: 1.0,
+            specular_color: Vec3::ONE,
+            ior: 1.5,
+        }
+    }
+}
+
+impl MaterialLayers {
+    /// The layers as the shader reads them (`DrawData::coat`, `sheen`, `specular`):
+    /// clearcoat, clearcoat roughness, sheen roughness; the sheen color; the dielectric's
+    /// head-on reflectance `((ior − 1) / (ior + 1))² × specular_color` (at most 1) and the
+    /// specular strength. Non-finite values fall back to the defaults and everything is
+    /// clamped to its range, so the shader never sees NaN.
+    #[must_use]
+    pub fn packed(&self) -> [[f32; 4]; 3] {
+        let unit = |v: f32, fallback: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                fallback
+            }
+        };
+        let color = |c: Vec3, fallback: Vec3, hi: f32| {
+            if c.is_finite() {
+                c.clamp(Vec3::ZERO, Vec3::splat(hi))
+            } else {
+                fallback
+            }
+        };
+        let ior = if self.ior.is_finite() {
+            self.ior.clamp(1.0, 5.0)
+        } else {
+            1.5
+        };
+        let r = (ior - 1.0) / (ior + 1.0);
+        let f0 = (color(self.specular_color, Vec3::ONE, 10.0) * (r * r)).min(Vec3::ONE);
+        let sheen = color(self.sheen_color, Vec3::ZERO, 1.0);
+        [
+            [
+                unit(self.clearcoat, 0.0),
+                unit(self.clearcoat_roughness, 0.0),
+                unit(self.sheen_roughness, 0.0),
+                0.0,
+            ],
+            [sheen.x, sheen.y, sheen.z, 0.0],
+            [f0.x, f0.y, f0.z, unit(self.specular, 1.0)],
+        ]
     }
 }
 
@@ -541,6 +625,8 @@ pub struct DirectionalLightDesc {
     /// Renders cascaded shadow maps for this light (primary sun only, if enabled in the
     /// settings).
     pub cast_shadows: bool,
+    /// A cookie tiled over the world (cloud shadows); primary sun only.
+    pub cookie: Option<SunCookie>,
 }
 
 impl Default for DirectionalLightDesc {
@@ -550,8 +636,28 @@ impl Default for DirectionalLightDesc {
             color: Vec3::ONE,
             intensity: 3.0,
             cast_shadows: true,
+            cookie: None,
         }
     }
+}
+
+/// A light texture (IES profile or cookie): its index in the list last given to
+/// [`crate::Renderer::set_light_textures`]. An index past that list is ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LightTextureId(pub u32);
+
+/// A cookie the primary sun projects along its direction, repeated every `size` metres
+/// (Unity's directional cookie): cloud shadows, a canopy of leaves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SunCookie {
+    /// The cookie texture.
+    pub texture: LightTextureId,
+    /// World size of one repeat of the image, in metres.
+    pub size: f32,
+    /// A point of the light; moving it scrolls the cookie (drifting clouds).
+    pub origin: Vec3,
+    /// The light's rotation: its local X and Y axes are the image's right and up.
+    pub rotation: Quat,
 }
 
 /// Point light with inverse-square falloff and a smooth window reaching zero at `range`.
@@ -570,6 +676,11 @@ pub struct PointLightDesc {
     pub range: f32,
     /// Requests a shadow map (six atlas tiles) within the frame's local shadow budget.
     pub cast_shadows: bool,
+    /// The light's rotation, which orients its IES profile: the profile's nadir (0°
+    /// vertical) points along local −Y and its 0° horizontal angle along local +X.
+    pub rotation: Quat,
+    /// An IES profile shaping the light (see [`crate::ies`]); `intensity` is its peak.
+    pub profile: Option<LightTextureId>,
 }
 
 impl Default for PointLightDesc {
@@ -580,6 +691,8 @@ impl Default for PointLightDesc {
             intensity: 10.0,
             range: 10.0,
             cast_shadows: false,
+            rotation: Quat::IDENTITY,
+            profile: None,
         }
     }
 }
@@ -606,6 +719,15 @@ pub struct SpotLightDesc {
     pub outer_angle: f32,
     /// Requests a shadow map (one atlas tile) within the frame's local shadow budget.
     pub cast_shadows: bool,
+    /// The light's rotation, which turns its cookie and IES profile around the axis:
+    /// local +X is the cookie's right and the profile's 0° horizontal angle (the profile's
+    /// nadir is `direction`).
+    pub rotation: Quat,
+    /// An IES profile shaping the light inside its cone; `intensity` is its peak.
+    pub profile: Option<LightTextureId>,
+    /// An image projected through the cone (a gobo): it fills the cone's square around
+    /// the outer angle.
+    pub cookie: Option<LightTextureId>,
 }
 
 impl Default for SpotLightDesc {
@@ -619,6 +741,9 @@ impl Default for SpotLightDesc {
             inner_angle: 20f32.to_radians(),
             outer_angle: 30f32.to_radians(),
             cast_shadows: true,
+            rotation: Quat::IDENTITY,
+            profile: None,
+            cookie: None,
         }
     }
 }
@@ -655,6 +780,12 @@ pub enum DebugView {
     Unlit,
     /// Full lighting on a neutral grey material (textures and colors ignored).
     LightingOnly,
+    /// Only the indirect diffuse light (baked irradiance volumes, or the sky where none
+    /// covers the surface) on the neutral grey material: where global illumination lands.
+    IndirectLighting,
+    /// Only the reflected surroundings (reflection probes, screen-space reflections, sky)
+    /// as each material picks them up.
+    Reflections,
     /// World-space shading normals mapped to colors (`n × 0.5 + 0.5`).
     Normals,
     /// Perceptual roughness as greyscale.
@@ -669,11 +800,19 @@ pub enum DebugView {
     Overdraw,
     /// How many point and spot lights reach each pixel (heat map: blue 1, green 4, red 8+).
     LightComplexity,
+    /// A checker of lightmap texels on lightmapped surfaces (dark red: no lightmap), to
+    /// judge texel density.
+    LightmapDensity,
+    /// The exposed image in bands of stops from middle grey (a camera's false colour:
+    /// cold under-exposed, green middle grey, warm highlights, red clipping), to judge
+    /// exposure and the brightness of lights.
+    FalseColor,
 }
 
 impl DebugView {
-    /// Every view, in menu order.
-    pub const ALL: [Self; 10] = [
+    /// Every view. New views are appended, so an index into this list (the editor stores
+    /// one per project) keeps naming the same view.
+    pub const ALL: [Self; 14] = [
         Self::Lit,
         Self::Unlit,
         Self::LightingOnly,
@@ -684,6 +823,10 @@ impl DebugView {
         Self::Wireframe,
         Self::Overdraw,
         Self::LightComplexity,
+        Self::IndirectLighting,
+        Self::Reflections,
+        Self::LightmapDensity,
+        Self::FalseColor,
     ];
 
     /// Snake-case name used by RPC and the editor (`"lit"`, `"normals"`, ...).
@@ -693,6 +836,8 @@ impl DebugView {
             Self::Lit => "lit",
             Self::Unlit => "unlit",
             Self::LightingOnly => "lighting_only",
+            Self::IndirectLighting => "indirect_lighting",
+            Self::Reflections => "reflections",
             Self::Normals => "normals",
             Self::Roughness => "roughness",
             Self::Metallic => "metallic",
@@ -700,6 +845,8 @@ impl DebugView {
             Self::Wireframe => "wireframe",
             Self::Overdraw => "overdraw",
             Self::LightComplexity => "light_complexity",
+            Self::LightmapDensity => "lightmap_density",
+            Self::FalseColor => "false_color",
         }
     }
 
@@ -709,9 +856,25 @@ impl DebugView {
         Self::ALL.into_iter().find(|v| v.name() == name)
     }
 
-    /// Shader-side identifier (the index in [`Self::ALL`]).
+    /// Shader-side identifier (the `VIEW_*` constants of `mesh.wgsl` and `tonemap.wgsl`).
+    /// Fixed per view, independent of the menu order of [`Self::ALL`].
     pub(crate) fn shader_id(self) -> u32 {
-        Self::ALL.iter().position(|v| *v == self).unwrap_or(0) as u32
+        match self {
+            Self::Lit => 0,
+            Self::Unlit => 1,
+            Self::LightingOnly => 2,
+            Self::Normals => 3,
+            Self::Roughness => 4,
+            Self::Metallic => 5,
+            Self::AmbientOcclusion => 6,
+            Self::Wireframe => 7,
+            Self::Overdraw => 8,
+            Self::LightComplexity => 9,
+            Self::IndirectLighting => 10,
+            Self::Reflections => 11,
+            Self::LightmapDensity => 12,
+            Self::FalseColor => 13,
+        }
     }
 
     /// Views that show raw data: no lighting, fog or post-processing (values are written
@@ -727,6 +890,7 @@ impl DebugView {
                 | Self::AmbientOcclusion
                 | Self::Overdraw
                 | Self::LightComplexity
+                | Self::LightmapDensity
         )
     }
 }
@@ -869,6 +1033,22 @@ pub struct DrawItem {
     /// Which views draw it: [`DrawLod::ALL`] for ordinary draws; the levels of an object
     /// with levels of detail tell captures at which distances they are drawn.
     pub lod: DrawLod,
+    /// The mesh's baked lightmap ([`crate::Renderer::set_lightmaps`]): its diffuse ambient
+    /// light then comes from the lightmap instead of volumes, probes and sky. `mesh` must be
+    /// the [`crate::LightmapDraw::mesh`] the lightmap was uploaded with. Ignored for
+    /// deformed draws.
+    pub lightmap: Option<DrawLightmap>,
+}
+
+/// Where a draw's lightmap is ([`crate::LightmapDraw::lightmap`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DrawLightmap {
+    /// Index of the mesh's first vertex in the uploaded lightmap UVs.
+    pub first_uv: u32,
+    /// Index of the first texel of its page.
+    pub first_texel: u32,
+    /// Width and height of its page.
+    pub page_size: u32,
 }
 
 /// Which views draw a [`DrawItem`] (see [`DrawItem::lod`]).
@@ -1091,6 +1271,10 @@ pub struct FrameDesc<'a> {
     pub particle_batches: &'a [crate::particles::ParticleBatch],
     /// The particles the batches refer to.
     pub particles: &'a [crate::particles::ParticleInstance],
+    /// Particle emitters simulated on the GPU (see [`crate::gpu_particles`]).
+    pub gpu_particles: &'a [crate::gpu_particles::GpuParticleEmitter],
+    /// The particles born this frame in the GPU emitters' pools.
+    pub gpu_particle_spawns: &'a [crate::gpu_particles::GpuParticleSpawn],
     /// Particle trails and ribbons drawn as camera-facing strips (see [`crate::trails`]).
     pub trail_batches: &'a [crate::trails::TrailBatch],
     /// The strips the trail batches refer to.
@@ -1210,6 +1394,8 @@ impl<'a> FrameDesc<'a> {
             delta_time: 0.0,
             particle_batches: &[],
             particles: &[],
+            gpu_particles: &[],
+            gpu_particle_spawns: &[],
             trail_batches: &[],
             trail_strips: &[],
             trail_points: &[],
@@ -1296,7 +1482,7 @@ mod tests {
     fn joint_matrices_keep_the_affine_part() {
         let m = Mat4::from_scale_rotation_translation(
             Vec3::new(1.0, 2.0, -0.5),
-            glam::Quat::from_euler(glam::EulerRot::XYZ, 0.3, -1.1, 2.0),
+            Quat::from_euler(glam::EulerRot::XYZ, 0.3, -1.1, 2.0),
             Vec3::new(4.0, -5.0, 6.0),
         );
         let j = JointMatrix::from_mat4(&m);
@@ -1512,10 +1698,15 @@ mod tests {
 
     #[test]
     fn debug_view_names_round_trip() {
-        for (i, v) in DebugView::ALL.into_iter().enumerate() {
+        let mut ids = std::collections::BTreeSet::new();
+        for v in DebugView::ALL {
             assert_eq!(DebugView::from_name(v.name()), Some(v));
-            assert_eq!(v.shader_id() as usize, i);
+            assert!(ids.insert(v.shader_id()), "{v:?} has its own shader id");
         }
+        assert_eq!(ids.len(), DebugView::ALL.len());
+        assert!(
+            !DebugView::IndirectLighting.is_data_view() && !DebugView::Reflections.is_data_view()
+        );
         assert_eq!(DebugView::from_name("bogus"), None);
         assert!(!DebugView::Lit.is_data_view() && !DebugView::Wireframe.is_data_view());
         assert!(DebugView::Normals.is_data_view());

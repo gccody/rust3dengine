@@ -1,0 +1,13 @@
+// Counts what the "Cutscene" Sequence Player reports (checked by api_test.spk).
+export var events: int = 0
+export var finished: int = 0
+export var last: str = ""
+
+fn on_sequence_event(name: str) {
+    events += 1
+    last = name
+}
+
+fn on_sequence_finished(sequence: str) {
+    finished += 1
+}

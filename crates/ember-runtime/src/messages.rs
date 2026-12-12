@@ -2,11 +2,12 @@
 //!
 //! Scripts send values with `target.send(value)` and `broadcast(value)`;
 //! a script receives them by defining `fn on_message(msg: T)` (optionally
-//! `fn on_message(msg: T, from: entity)`) for one message type `T`, usually
-//! an enum declared in a module that sender and receiver both import. The
-//! compiler checks both ends against `T`; the engine checks the value's type
-//! once more at delivery, so a message only ever reaches a handler that
-//! accepts exactly its type.
+//! `fn on_message(msg: T, from: entity)`), one handler per message type
+//! `T`, usually enums declared in a module that sender and receiver both
+//! import. The compiler checks both ends against `T`; the engine checks the
+//! value's type once more at delivery, so a message only ever reaches a
+//! handler that accepts exactly its type. Every script of the receiving
+//! entity with such a handler gets it, in list order.
 //!
 //! Why a queue instead of direct calls: a script cannot re-enter the VM
 //! while it is running, and delivering at one well-defined point keeps the
@@ -26,6 +27,14 @@
 //! react to a minute-old "hit" — so a script that needs to reach a pooled
 //! entity reactivates it first (the hierarchy change is applied before
 //! delivery).
+//!
+//! A message to an entity that is *not set* (an `export var target: entity`
+//! nobody assigned in the inspector, a variable never assigned) reaches no
+//! one and is always a mistake, so it is reported once per `send` call and
+//! sending entity, as a warning at the call ([`spark::Message::site`]).
+//! (A target destroyed since is normal gameplay — the enemy died this
+//! frame — and stays silent.) With the debugger's "Pause on errors"
+//! a `send` to an unset entity pauses right after the call.
 
 use serde::Serialize;
 use spark::{Delivery, HostRegistry, Message, MessageTarget};
@@ -72,30 +81,82 @@ pub(crate) fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         .map_err(|e| format!("{MESSAGE_HOOK}: {e}"))
 }
 
-impl ScriptRuntime {
-    /// Moves the messages queued on the VM by the last script call into the
-    /// game's message queue.
-    pub(crate) fn collect_messages(&mut self, state: &mut GameState) {
-        let msgs = self.vm_mut().take_messages();
-        if msgs.is_empty() {
-            return;
-        }
-        state.message_stats.sent += msgs.len() as u64;
-        let room = MAX_QUEUED_MESSAGES.saturating_sub(state.messages.len());
-        let dropped = msgs.len().saturating_sub(room);
-        state.messages.extend(msgs.into_iter().take(room));
-        if dropped > 0 {
-            state.message_stats.dropped_budget += dropped as u64;
-            // Warn once per delivery phase.
-            if !std::mem::replace(&mut state.message_queue_overflowed, true) {
-                state.log.warn(
+/// Most distinct `send` calls warned about in one game (each is listed
+/// once; beyond this they are only counted).
+const MAX_SEND_WARNINGS: usize = 256;
+
+/// Warns (once per `send` call and sending entity) about a message whose
+/// target entity is not set.
+pub(crate) fn warn_unset_target(state: &mut GameState, msg: &Message) {
+    let Some(site) = &msg.site else {
+        return;
+    };
+    if state.send_warned.len() >= MAX_SEND_WARNINGS {
+        return;
+    }
+    let key = (site.path.to_string(), site.line, site.col, msg.sender);
+    if !state.send_warned.insert(key) {
+        return;
+    }
+    let why = spark::UNSET_TARGET_WARNING;
+    let sender = EntityId(msg.sender);
+    let name = state.world.name(sender);
+    state.log.warn(
+        site.path.to_string(),
+        format!(
+            "entity {sender} ({name}): {}:{}:{}: {why}",
+            site.path, site.line, site.col
+        ),
+    );
+}
+
+/// A message value's type as users read it: script types with their
+/// module (`combat.Hit`, two modules may declare types of the same name),
+/// others by kind.
+pub(crate) fn type_name(value: &spark::Value) -> String {
+    let qualified = |module: &str, name: &str| {
+        let file = module.rsplit('/').next().unwrap_or(module);
+        let stem = file.split('.').next().unwrap_or(file);
+        format!("{stem}.{name}")
+    };
+    match value {
+        spark::Value::Struct(s) => qualified(s.ty().module(), s.ty().name()),
+        spark::Value::Enum(e) => qualified(e.ty().module(), e.ty().name()),
+        _ => value.kind_name().to_string(),
+    }
+}
+
+/// Moves messages a script call queued on a VM into the game's message
+/// queue (bounded by [`MAX_QUEUED_MESSAGES`]).
+pub(crate) fn queue_messages(state: &mut GameState, msgs: Vec<Message>) {
+    if msgs.is_empty() {
+        return;
+    }
+
+    state.message_stats.sent += msgs.len() as u64;
+    let room = MAX_QUEUED_MESSAGES.saturating_sub(state.messages.len());
+    let dropped = msgs.len().saturating_sub(room);
+    state.messages.extend(msgs.into_iter().take(room));
+    if dropped > 0 {
+        state.message_stats.dropped_budget += dropped as u64;
+        // Warn once per delivery phase.
+        if !std::mem::replace(&mut state.message_queue_overflowed, true) {
+            state.log.warn(
                     "engine",
                     format!(
                         "message queue full: messages beyond {MAX_QUEUED_MESSAGES} waiting for delivery are dropped"
                     ),
                 );
-            }
         }
+    }
+}
+
+impl ScriptRuntime {
+    /// Moves the messages queued on the VM by the last script call into the
+    /// game's message queue.
+    pub(crate) fn collect_messages(&mut self, state: &mut GameState) {
+        let msgs = self.vm_mut().take_messages();
+        queue_messages(state, msgs);
     }
 
     /// Delivers the queued messages (see the module docs). Returns the
@@ -123,6 +184,9 @@ impl ScriptRuntime {
                     let id = EntityId(raw);
                     if !state.is_alive(id) {
                         state.message_stats.dropped_dead += 1;
+                        if !id.is_valid() {
+                            warn_unset_target(state, &msg);
+                        }
                         continue;
                     }
                     if !state.world.is_active(id) {
@@ -175,19 +239,7 @@ impl ScriptRuntime {
         outcome: Option<Delivery>,
     ) {
         let path = state.script_path(id).unwrap_or("").to_string();
-        let ty = msg.value.kind_name();
-        // Script types are shown with their module (`combat.Hit`): two
-        // modules may declare types of the same name.
-        let qualified = |module: &str, name: &str| {
-            let file = module.rsplit('/').next().unwrap_or(module);
-            let stem = file.split('.').next().unwrap_or(file);
-            format!("{stem}.{name}")
-        };
-        let type_name = match &msg.value {
-            spark::Value::Struct(s) => qualified(s.ty().module(), s.ty().name()),
-            spark::Value::Enum(e) => qualified(e.ty().module(), e.ty().name()),
-            _ => ty.to_string(),
-        };
+        let type_name = type_name(&msg.value);
         if !state
             .message_warned
             .insert((path.clone(), type_name.clone()))
@@ -196,13 +248,27 @@ impl ScriptRuntime {
         }
         let reason = match outcome {
             Some(Delivery::TypeMismatch) => {
-                let accepted = state
+                let accepted: Vec<String> = state
                     .instances
                     .get(&id)
-                    .and_then(|s| s.instance.as_ref())
-                    .and_then(|i| i.message_type().map(ToString::to_string))
-                    .unwrap_or_default();
-                format!("its `{MESSAGE_HOOK}` accepts `{accepted}`")
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s.instance.as_ref())
+                    .flat_map(|i| i.module().message_types().map(|t| format!("`{t}`")))
+                    .fold(Vec::new(), |mut v, t| {
+                        if !v.contains(&t) {
+                            v.push(t);
+                        }
+                        v
+                    });
+                if accepted.len() == 1 {
+                    format!("its `{MESSAGE_HOOK}` accepts {}", accepted[0])
+                } else {
+                    format!(
+                        "its `{MESSAGE_HOOK}` handlers accept {}",
+                        accepted.join(", ")
+                    )
+                }
             }
             Some(Delivery::NoHandler) => format!("its script defines no `{MESSAGE_HOOK}`"),
             _ => "it runs no script".to_string(),
