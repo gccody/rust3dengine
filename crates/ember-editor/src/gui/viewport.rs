@@ -162,12 +162,7 @@ fn forward_game_input(
             }
         }
         if let Some(p) = i.pointer.latest_pos() {
-            // Logical pixels, like `ui.screen_size()` and the HUD.
-            let to_game = i.pixels_per_point / game_scale;
-            let pos = Vec2::new(
-                (p.x - viewport.min.x) * to_game,
-                (p.y - viewport.min.y) * to_game,
-            );
+            let pos = game_pointer(p, viewport, i.pixels_per_point, game_scale);
             if locked {
                 input.set_mouse_position_only(pos);
             } else {
@@ -182,6 +177,40 @@ fn forward_game_input(
     if release {
         release_game_input(core, ui);
     }
+}
+
+/// Is the pointer over one of the running game's interactive UI widgets
+/// (with a free cursor: a locked one never clicks the UI)?
+fn game_widget_under_pointer(
+    ctx: &egui::Context,
+    core: &EditorCore,
+    ui: &UiState,
+    viewport: Rect,
+) -> bool {
+    let Some(play) = &core.play else {
+        return false;
+    };
+    if play.sim.state.cursor_locked {
+        return false;
+    }
+    let Some(p) = ctx.input(|i| i.pointer.latest_pos()) else {
+        return false;
+    };
+    let pos = game_pointer(p, viewport, ctx.pixels_per_point(), ui.game_scale);
+    play.sim
+        .state
+        .ui_system
+        .takes_click_at(&play.sim.state.world, pos)
+}
+
+/// The game's mouse position (logical game pixels, like `ui.screen_size()`
+/// and the HUD) of the pointer at `p` over the view `viewport`.
+fn game_pointer(p: Pos2, viewport: Rect, pixels_per_point: f32, game_scale: f32) -> Vec2 {
+    let to_game = pixels_per_point / game_scale.max(0.25);
+    Vec2::new(
+        (p.x - viewport.min.x) * to_game,
+        (p.y - viewport.min.y) * to_game,
+    )
 }
 
 /// Whether a primary press this frame lands on the game view itself. Hover
@@ -340,8 +369,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         );
     }
     if playing && ui.game_input {
+        // The click that gave the game the input (in the view, or on the
+        // Play button) is not a click elsewhere.
+        let handing_over = ui.capture_click;
         forward_game_input(&ctx, core, ui, rect);
-        if response.clicked_elsewhere() {
+        if response.clicked_elsewhere() && !handing_over {
             release_game_input(core, ui);
         }
         badge(
@@ -360,10 +392,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if play_follow::game_owns_view(core, ui) && press_ok && captures_on_press(&ctx, &response) {
         // The press that hands input over only does that, like clicking
         // into a game window in Unity or Godot: neither the press nor its
-        // release reaches the game (no shot fired, no button pressed) and
-        // nothing is picked in the scene.
+        // release reaches the game (no shot fired) and nothing is picked in
+        // the scene. A press on one of the game's buttons (a title screen's
+        // Play) is the exception: it is meant for the button, so it hands
+        // the input over and presses it in one click.
+        let on_widget = game_widget_under_pointer(&ctx, core, ui, rect);
         capture_game_input(core, ui);
-        ui.capture_click = true;
+        if on_widget {
+            forward_game_input(&ctx, core, ui, rect);
+        } else {
+            ui.capture_click = true;
+        }
         overlays(u, core, ui, rect, bar);
         return;
     }
@@ -1723,9 +1762,16 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                     .response
                     .on_hover_text("View options: shading, overlays, gizmos, camera");
                     let game_ui_tip = "Game UI preview: show the scene's menus and HUD in the \
-                        view (they fade while a 3D object is selected; see View)";
-                    if widgets::icon_toggle(a, ui.view.game_ui, icons::SQUARES_FOUR, game_ui_tip)
-                        .clicked()
+                        view. They are faded until you select a UI canvas or element (in the \
+                        Hierarchy, or by clicking it where nothing 3D is behind it); see View";
+                    if widgets::icon_text_toggle(
+                        a,
+                        ui.view.game_ui,
+                        icons::SQUARES_FOUR,
+                        "UI",
+                        game_ui_tip,
+                    )
+                    .clicked()
                     {
                         commands::run(Command::ToggleGameUi, &ctx, core, ui);
                     }
@@ -2409,6 +2455,8 @@ pub fn overlay_lines_from(
                 }
             }
         }
+        // How far the player jumps, where a jump pad throws it.
+        super::jump_gizmos::jump_lines(&mut lines, core, world, id);
         // Light and camera helpers.
         let g = world.global_transform(id);
         let pos = g.translation();

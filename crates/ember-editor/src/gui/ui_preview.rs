@@ -6,9 +6,11 @@
 //! scores and health), and a full-screen menu covered the level while placing 3D objects.
 //! So the toolbars live in a strip of their own above the image — the image, the game UI
 //! laid out at the image's size and the game view while playing all share one rect, and
-//! nothing is drawn over the UI's edges — and the preview fades while a 3D object is
-//! selected (View → "Fade game UI while editing 3D objects"; the toolbar's Game UI button
-//! hides it altogether).
+//! nothing is drawn over the UI's edges — and the preview is faded unless the UI itself is
+//! being edited (a canvas or UI element selected; View → "Fade game UI unless a UI element
+//! is selected"; the toolbar's **UI** button hides it altogether). Testers found a full-screen
+//! title menu at full strength over the level they were building as soon as nothing was
+//! selected.
 
 use egui::{Rect, Vec2 as EVec2};
 use ember_runtime::core::ui::UiCanvas;
@@ -35,16 +37,20 @@ pub fn split_toolbar(area: Rect, toolbar: bool) -> (Rect, Rect) {
     (bar, image)
 }
 
-/// The opacity of the game-UI preview: faded while the primary selection is a 3D object
-/// (an existing entity that is neither a canvas nor a UI element) and `fade` is on.
+/// The opacity of the game-UI preview: with `fade` on, full only while the UI is being
+/// edited (the primary selection is a canvas or a UI element), faded otherwise — also with
+/// nothing selected, so a full-screen title menu never hides the level being built.
 #[must_use]
 pub fn preview_alpha(world: &World, primary: Option<EntityId>, fade: bool) -> f32 {
-    let editing_3d = primary.is_some_and(|id| {
+    let editing_ui = primary.is_some_and(|id| {
         world.contains(id)
-            && !world.has::<UiCanvas>(id)
-            && !super::ui_tools::is_ui_element(world, id)
+            && (world.has::<UiCanvas>(id) || super::ui_tools::is_ui_element(world, id))
     });
-    if fade && editing_3d { FADED_ALPHA } else { 1.0 }
+    if fade && !editing_ui {
+        FADED_ALPHA
+    } else {
+        1.0
+    }
 }
 
 /// What a click in the scene view selects.
@@ -127,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn the_preview_fades_while_a_3d_object_is_selected() {
+    fn the_preview_is_full_only_while_the_ui_is_edited() {
         let mut w = World::new();
         let cube = w.spawn_named("Cube");
         let canvas = w.spawn_named("Canvas");
@@ -140,7 +146,16 @@ mod tests {
         assert_eq!(preview_alpha(&w, Some(cube), false), 1.0, "option off");
         assert_eq!(preview_alpha(&w, Some(canvas), true), 1.0);
         assert_eq!(preview_alpha(&w, Some(text), true), 1.0);
-        assert_eq!(preview_alpha(&w, None, true), 1.0);
-        assert_eq!(preview_alpha(&w, Some(EntityId(999)), true), 1.0, "deleted");
+        assert_eq!(
+            preview_alpha(&w, None, true),
+            FADED_ALPHA,
+            "nothing selected"
+        );
+        assert_eq!(preview_alpha(&w, None, false), 1.0);
+        assert_eq!(
+            preview_alpha(&w, Some(EntityId(999)), true),
+            FADED_ALPHA,
+            "deleted"
+        );
     }
 }

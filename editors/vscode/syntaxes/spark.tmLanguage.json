@@ -136,7 +136,7 @@
           "name": "support.function.hook.spark"
         },
         {
-          "match": "\\b(world|input|audio|physics|camera|display|env|gamepad|keys|nav|prefs|save|scene|settings|shadows|simulation|tween|ui|debug|time|math|vec2|vec3|quat|str)\\b(?=\\s*\\.)",
+          "match": "\\b(world|input|audio|physics|camera|display|env|gamepad|keys|nav|prefs|save|scene|settings|shadows|simulation|steam|tween|ui|debug|time|math|vec2|vec3|quat|str)\\b(?=\\s*\\.)",
           "name": "support.class.module.spark"
         },
         {

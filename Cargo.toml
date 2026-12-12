@@ -144,6 +144,10 @@ notify = "8.2"
 # reporters; versions of the pair must match (same crash-context).
 crash-handler = "0.8.1"
 minidumper = "0.11.0"
+# Steamworks (achievements, stats, leaderboards, overlay, cloud saves) for
+# players built with ember-runtime's `steam` feature; bundles Valve's SDK
+# headers and redistributable libraries (no SDK download).
+steamworks = "0.13.1"
 # Wavefront OBJ/MTL parsing for model import (converted to GLB at import time).
 # Pure Rust, no unsafe; widely used and maintained.
 tobj = { version = "4.0.5", default-features = false }

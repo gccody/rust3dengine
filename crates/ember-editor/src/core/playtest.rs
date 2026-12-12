@@ -6,8 +6,14 @@
 //! with a character controller. It is moved *before* the scripts'
 //! `on_start` runs, so a game that remembers where the player started
 //! (respawning, checkpoints) treats the chosen spot as the start; the
-//! physics world sees the move as a teleport. The edited scene is never
-//! touched.
+//! physics world sees the move as a teleport. Scripts can tell such a run
+//! from a normal one (`game.play_from_here()`): the Spawn point template
+//! then keeps the player where it stands (and respawns it there), the
+//! Title screen template starts the game at once. A script written before
+//! that (an older Spawn point placing the player on its pad) cannot undo
+//! the placement either: the engine puts the player back on the spot after
+//! the first `on_start` pass ([`ember_runtime::state::PlayFrom`]). The
+//! edited scene is never touched.
 
 use ember_runtime::core::glam::{Affine3A, Quat, Vec3};
 use ember_runtime::core::{
@@ -159,11 +165,18 @@ impl EditorCore {
         }
         let player = find_player(&self.world);
         let pivot = player.map(|p| spot + Vec3::Y * (self.feet_below_origin(p) + CLEARANCE));
-        self.start_play_with(|world| {
+        self.start_play_with(|state| {
             if let (Some(p), Some(pivot)) = (player, pivot)
-                && world.contains(p)
+                && state.world.contains(p)
             {
-                set_world_position(world, p, pivot);
+                set_world_position(&mut state.world, p, pivot);
+                // Scripts see `game.play_from_here()`; the engine keeps the
+                // player on the spot if an `on_start` moves it anyway.
+                state.play_from = Some(ember_runtime::state::PlayFrom {
+                    entity: p,
+                    position: state.world.compute_global_transform(p).translation(),
+                    placed: false,
+                });
             }
         })?;
         Ok(player)

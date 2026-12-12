@@ -241,6 +241,13 @@ pub const MAX_PITCH: f32 = 8.0;
 /// device, so loaders run it off the main thread.
 pub struct DecodedClip(Clip);
 
+impl DecodedClip {
+    /// How long the clip plays.
+    pub fn duration(&self) -> Duration {
+        clip::duration_of(&self.0)
+    }
+}
+
 impl std::fmt::Debug for DecodedClip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DecodedClip")

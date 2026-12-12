@@ -615,6 +615,7 @@ pub fn hover_of(info: &SymbolInfo, path: &str) -> HoverInfo {
     let mut doc = info.doc.clone();
     if kind.is_engine()
         && let Some(item) = super::completion::api_entry(&info.key.name)
+        && super::completion::same_arity(&item.detail, &info.detail)
     {
         if !item.detail.is_empty() && item.detail != "property" {
             detail = format!("{}{}", info.key.name, item.detail);
@@ -871,8 +872,19 @@ pub fn signature_at(
     });
     let (label, doc_line) = match &key {
         Some(k) if k.kind.is_engine() => {
-            let item = super::completion::api_entry(&k.name)?;
-            (format!("{short}{}", item.detail), item.doc)
+            let exact = index
+                .symbol(k)
+                .map(|s| s.detail.clone())
+                .unwrap_or_default();
+            match super::completion::api_entry(&k.name)
+                .filter(|item| super::completion::same_arity(&item.detail, &exact))
+            {
+                Some(item) => (format!("{short}{}", item.detail), item.doc),
+                // The reference describes another function of that name:
+                // the checker's own signature is the right one.
+                None if exact.contains('(') => (signature_label(&exact), String::new()),
+                None => return None,
+            }
         }
         Some(k) => {
             let sym = index.symbol(k)?;

@@ -2,7 +2,8 @@
 
 This page follows a game from **File → Export Game…** to players' machines:
 what the exported files are, how to give the game its icon and publisher,
-how to share it (a zip, itch.io), and what Windows, macOS and Steam expect.
+how to share it (a zip, itch.io), and what Windows, macOS and Steam expect
+(including achievements, stats and leaderboards through Steamworks).
 How exporting itself works (players for each system, native scripts, game
 size) is in [Exporting in detail](editor-reference.md#exporting-in-detail).
 
@@ -70,18 +71,31 @@ no redistributables).
 
 **butler**, itch.io's upload tool, uploads only what changed and keeps
 versions. Install it from [itch.io/docs/butler](https://itch.io/docs/butler/)
-(or let the itch app install it) and run `butler login` once in a terminal;
-butler keeps its own login, Ember never sees or stores it. Then the export
-result page offers **Upload to itch.io**: type your project as
-`your-name/your-game` (remembered per project) and it runs
+(or let the itch app install it). It needs your itch.io login, one of:
+
+* an **API key** pasted on the export result page (itch.io → Settings →
+  API keys → *Generate new API key*; the page's **Get a key** link opens
+  it). **Save key** keeps it in the project, in `.ember/itch_api_key`:
+  readable by you only, listed in `.ember/.gitignore` so it is never
+  committed, never exported with the game and never logged. Butler gets it
+  as `BUTLER_API_KEY`; **Forget key** deletes it.
+* `butler login`, once in a terminal (butler keeps that login; Ember never
+  reads it), or `BUTLER_API_KEY` in the environment.
+
+Then the export result page offers **Upload to itch.io**: type your project
+as `your-name/your-game` (remembered per project) and it runs
 
 ```sh
 butler push <export folder> your-name/your-game:<windows|linux|mac> --userversion <version>
 ```
 
-in the background, showing butler's progress. Without butler, or before
-`butler login`, the page says what to do instead. The editor never uploads
-anything unless you click **Upload**.
+in the background, with a progress bar from butler's output; a failed
+upload shows butler's last line. Each platform goes to its own channel
+(`windows`, `linux`, `mac`), so exporting and uploading each target fills
+the game page's downloads. Without butler, or without a login, the page
+says what to do instead. The editor never uploads anything unless you click
+**Upload**. Agents do the same over RPC: `export.itch_set_key`,
+`export.itch_push` and `export.itch_push_status` ([rpc.md](rpc.md)).
 
 ## Shipping on Windows
 
@@ -134,48 +148,132 @@ automated check `cargo test -p ember-runtime --test windows_export --
 --ignored` exports the starter game for Windows with an icon and publisher,
 reads the resources back and plays it under Wine.
 
+## Shipping on macOS
+
+**What to ship.** The app, `<game>.app` (zip it with **Create .zip**, which
+keeps the executable permission). Inside: `Contents/MacOS/<game>` (the
+player), `Contents/Resources/<game>.pak` and `<game>.icns`, and
+`Contents/Info.plist` with the game's name, version and copyright. Players'
+saves, settings and logs go to `~/Library/Application Support/Ember/<identifier>/`.
+
+**Which Macs.** A player built on an Apple-silicon Mac runs on M1 and
+later. With both Apple Rust targets installed on the building Mac
+(`rustup target add x86_64-apple-darwin aarch64-apple-darwin`),
+`tools/build_dist.py --mac-host` makes a universal player that runs on
+Intel Macs too.
+
+**Exporting from Linux or Windows.** Editor packages built with
+`tools/build_dist.py --mac-host <your Mac>` carry a macOS player, so the
+export dialog offers macOS like any other system. Two things need a Mac
+and are reported on the result page: scripts are not compiled to native
+code (they run in the interpreter and JIT; export on a Mac for native
+scripts), and the app is not signed.
+
+**Signing.** macOS refuses downloaded apps that are not signed.
+
+* Exported on a Mac, the app is signed *ad hoc* (`codesign -s -`)
+  automatically. Players who download it confirm it once: Control-click
+  the app and choose **Open**, or **System Settings → Privacy & Security →
+  Open Anyway**.
+* Exported elsewhere, sign it on any Mac before sharing:
+  `codesign --force --deep -s - my-game.app` (then zip it there, or
+  export the zip again from the signed app). Without that, players have to
+  run `xattr -dr com.apple.quarantine my-game.app` first.
+* To open without any prompt, sign with an Apple Developer ID and notarize:
+  `codesign --force --deep --options runtime --timestamp -s "Developer ID Application: Your Name (TEAMID)" my-game.app`,
+  then `ditto -c -k --keepParent my-game.app my-game.zip`,
+  `xcrun notarytool submit my-game.zip --keychain-profile <profile> --wait`
+  and `xcrun stapler staple my-game.app`.
+
+Games installed through Steam are not quarantined, so Steam players are
+not asked.
+
 ## Steam
 
-Ember does **not** integrate Steamworks: there is no Spark API for
-achievements, stats, the Steam overlay's purchase flow, workshop or lobbies,
-and the player does not load `steam_api64.dll`. A game can still be sold
-and launched through Steam, with the overlay (Steam injects it into Vulkan
-and DirectX games itself):
+Ember talks to Steam through Valve's Steamworks API: achievements, stats,
+leaderboards, rich presence, the overlay, DLC ownership and cloud saves
+are Spark calls (`steam.*`, see [scripting-api.md](scripting-api.md#steam)).
+Lobbies, networking and the Workshop are not available yet.
 
-1. In Steamworks, create the app; it comes with a depot per platform
-   (for example 1234561 for Windows, 1234562 for Linux).
-2. Upload with SteamPipe: install the Steamworks SDK's `steamcmd`, and
-   describe the build in an app build script that maps each export folder
-   to its depot:
+**1. Tell the project.** In **File → Project Settings → Steam** enter the
+App ID from the Steamworks partner site (480, Valve's *Spacewar*, works for
+trying things) and declare the achievements, stats and leaderboards by
+their API names, as on the partner site. Optional:
 
-   ```
-   "AppBuild"
-   {
-       "AppID" "1234560"
-       "Desc" "1.0.0"
-       "ContentRoot" "my_game-build/"
-       "BuildOutput" "steam-output/"
-       "Depots"
-       {
-           "1234561" { "FileMapping" { "LocalPath" "windows/*" "DepotPath" "." "recursive" "1" } }
-           "1234562" { "FileMapping" { "LocalPath" "linux/*" "DepotPath" "." "recursive" "1" } }
-       }
-   }
-   ```
+* *Cloud saves*: every `save.commit` is also written to Steam Cloud, and
+  the newer copy is loaded. Turn on Steam Cloud for the app in Steamworks
+  too (a byte quota and file count of a few MB and ~20 files is plenty).
+* *Start through Steam*: a copy started outside Steam asks Steam to start
+  the game and quits (Steam's DRM-free launch check). Leave it off while
+  you test exports by hand.
 
-   then `steamcmd +login <builder account> +run_app_build app_build.vdf +quit`
-   and set the build live on a branch in the Steamworks site.
-3. In the app's *Installation → General* settings, add a launch option per
-   platform: executable `my-game.exe` (Windows) or `my-game` (Linux).
-4. Ship the whole export folder per depot: the executable, its `.pak` and
-   the scripts library when there is one. Steam keeps the executable
-   permission on Linux.
+**2. Try it in the editor.** Play mode talks to a *simulated Steam*: the
+calls work and the console says what happened (`steam: achievement
+unlocked: Winner`), a name the project does not declare is a warning, and
+the lower half of the Steam tab shows what the game did (unlocked
+achievements, stats, leaderboard scores, rich presence, overlay requests,
+cloud files) for the rest of the editor session. **Reset** forgets it;
+**Pretend Steam is not running** tries the game's non-Steam path
+(`steam.available()` false). Automation: `steam.simulated`,
+`steam.reset`, `steam.set_offline` over RPC.
 
-Features that need the Steamworks API itself (achievements, stats, cloud
-saves beyond Steam Auto-Cloud, which only needs the save folder set in
-Steamworks: `%APPDATA%/Ember/<identifier>/saves` on Windows,
-`~/.local/share/ember/<identifier>/saves` on Linux) are not available from
-Spark today.
+**3. Export.** A game with an App ID is exported with the *Steam player*:
+the player built with Steam support, plus Valve's library next to the
+executable (`steam_api64.dll` on Windows, `libsteam_api.so` on Linux,
+`libsteam_api.dylib` in `Contents/MacOS` of the macOS app). Editors from
+`tools/build_dist.py` carry it in `players/<system>/steam/` and the export
+picks it on its own; the export report says "Steam: App ID …". From a
+source checkout, build it with
+
+```sh
+cargo build --profile dist -p ember-runtime --features steam --bin ember-player
+```
+
+(the export finds Valve's library in cargo's build folder). A game without
+an App ID ships the plain player and no Valve files. No `steam_appid.txt`
+is needed or written: the player passes the App ID itself, so an export
+started by hand talks to the running Steam client as the game; an old
+`steam_appid.txt` in the export folder is removed because it stops *Start
+through Steam* from working.
+
+Outside Steam (no client running, the account does not own the game, a
+player without Steam) the game still runs: `steam.available()` is false,
+every `steam.*` call does nothing, and the log says why
+(`steam: off: …`).
+
+**4. Upload with SteamPipe.** Create a depot per platform in Steamworks
+(for example 1234561 for Windows, 1234562 for Linux, 1234563 for macOS),
+install the Steamworks SDK's `steamcmd`, and describe the build in an app
+build script that maps each export folder to its depot:
+
+```
+"AppBuild"
+{
+    "AppID" "1234560"
+    "Desc" "1.0.0"
+    "ContentRoot" "my_game-build/"
+    "BuildOutput" "steam-output/"
+    "Depots"
+    {
+        "1234561" { "FileMapping" { "LocalPath" "windows/*" "DepotPath" "." "recursive" "1" } }
+        "1234562" { "FileMapping" { "LocalPath" "linux/*" "DepotPath" "." "recursive" "1" } }
+        "1234563" { "FileMapping" { "LocalPath" "macos/*" "DepotPath" "." "recursive" "1" } }
+    }
+}
+```
+
+then `steamcmd +login <builder account> +run_app_build app_build.vdf +quit`
+and set the build live on a branch in the Steamworks site. In the app's
+*Installation → General* settings add a launch option per platform:
+`my-game.exe` (Windows), `my-game` (Linux), `my-game.app` (macOS). Ship the
+whole export folder per depot: the executable, its `.pak`, Valve's library
+and the scripts library when there is one. Steam keeps the executable
+permission on Linux and macOS.
+
+Steam's own *Auto-Cloud* (no API) also works with any player: point it at
+the save folder, `%APPDATA%/Ember/<identifier>/saves` on Windows,
+`~/.local/share/ember/<identifier>/saves` on Linux and
+`~/Library/Application Support/Ember/<identifier>/saves` on macOS.
 
 ## The web (not yet)
 

@@ -97,6 +97,7 @@ pub mod render_features;
 pub mod save;
 pub mod scene;
 pub mod sequence;
+pub mod steam;
 pub mod time;
 pub mod ui;
 pub mod userdata;

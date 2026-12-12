@@ -15,6 +15,7 @@ use ember_runtime::core::project::{
     EscapeMenu, MAX_PUBLISHER_LEN, MAX_SPLASH_SECONDS, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE,
     SplashSettings, WindowMode,
 };
+use ember_runtime::core::steam::SteamSettings;
 use ember_runtime::game_icon::GameIcon;
 use serde_json::{Value, json};
 
@@ -55,6 +56,8 @@ pub struct ProjectSettings {
     pub run_in_background: bool,
     /// The splash screen.
     pub splash: SplashSettings,
+    /// Steam: App ID, achievements, stats, leaderboards, DLC, cloud saves.
+    pub steam: SteamSettings,
 }
 
 /// The scene-file name of an Escape choice (`"Auto"`, `"Always"`, `"Off"`).
@@ -107,6 +110,7 @@ impl ProjectSettings {
                 "made_with_ember": self.splash.made_with_ember,
                 "background": self.splash.background,
             },
+            "steam": serde_json::to_value(&self.steam).unwrap_or(Value::Null),
         })
     }
 }
@@ -145,6 +149,7 @@ impl EditorCore {
             resizable: m.window.resizable,
             run_in_background: m.window.run_in_background,
             splash: m.player.splash.clone(),
+            steam: m.steam.clone(),
         }
     }
 
@@ -214,6 +219,11 @@ impl EditorCore {
             ));
         }
 
+        let steam_problems = settings.steam.problems();
+        if !steam_problems.is_empty() {
+            return Err(invalid(format!("Steam: {}", steam_problems.join("; "))));
+        }
+
         let mut manifest = self.manifest.clone();
         let old_name = manifest.name.trim().to_string();
         let title = manifest.window.title.trim();
@@ -240,6 +250,7 @@ impl EditorCore {
         manifest.window.vsync = settings.vsync;
         manifest.window.resizable = settings.resizable;
         manifest.window.run_in_background = settings.run_in_background;
+        manifest.steam = settings.steam;
         if manifest == self.manifest {
             return Ok(false);
         }
@@ -247,6 +258,8 @@ impl EditorCore {
             .save(&self.project_dir)
             .map_err(|e| EditorError::Io(e.to_string()))?;
         self.manifest = manifest;
+        // The editor's simulated Steam knows the new achievements and stats.
+        self.sync_simulated_steam();
         Ok(true)
     }
 }
@@ -328,6 +341,10 @@ pub fn apply_json(settings: &mut ProjectSettings, p: &Value) -> Result<(), Strin
         if let Some(v) = flag(w, "run_in_background")? {
             settings.run_in_background = v;
         }
+    }
+    if let Some(st) = p.get("steam").filter(|s| !s.is_null()) {
+        settings.steam = serde_json::from_value(st.clone())
+            .map_err(|e| format!("`steam` must be the shape project.settings returns: {e}"))?;
     }
     if let Some(s) = p.get("splash").filter(|s| !s.is_null()) {
         if !s.is_object() {

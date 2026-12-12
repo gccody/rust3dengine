@@ -61,6 +61,7 @@ pub mod inspector_script;
 #[cfg(test)]
 mod inspector_tests;
 pub mod inspector_vfx;
+pub mod jump_gizmos;
 pub mod keymap;
 pub mod keymap_ui;
 #[cfg(test)]
@@ -127,6 +128,7 @@ pub mod simple_mode;
 pub mod sound_status;
 pub mod stable_ids;
 pub mod state;
+pub mod steam_settings_ui;
 pub mod test_panel;
 pub mod texture_ui;
 pub mod theme;

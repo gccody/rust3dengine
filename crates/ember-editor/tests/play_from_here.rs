@@ -136,3 +136,80 @@ fn the_starter_player_character_starts_on_a_stone() {
     // "Stone 1": its top is 0.6 m up.
     plays_from(&mut core, 5.0, -1.5, 0.6);
 }
+
+/// A starter project with a Spawn Point (on the open ground, away from the
+/// chosen spot) and a Title Screen, as Create › Gameplay makes them.
+fn starter_with_spawn_and_title(spawn_script: Option<&str>) -> (tempfile::TempDir, EditorCore) {
+    use ember_editor::core::GameplayPreset;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        EditorCore::open(dir.path(), true).unwrap();
+    }
+    apply_template(dir.path(), ProjectTemplate::Starter).unwrap();
+    let mut core = EditorCore::open(dir.path(), false).unwrap();
+    core.set_audio_enabled(false);
+    if let Some(source) = spawn_script {
+        // A project made before Play From Here told scripts about itself.
+        core.write_script("scripts/spawn_point.spk", source, true)
+            .unwrap();
+    }
+    core.create_gameplay(GameplayPreset::SpawnPoint, Vec3::new(-4.0, 0.0, 4.0), None)
+        .unwrap();
+    core.create_gameplay(GameplayPreset::TitleScreen, Vec3::ZERO, None)
+        .unwrap();
+    (dir, core)
+}
+
+fn title_open(core: &EditorCore) -> bool {
+    let title = core.world.find_by_name("Title Screen").unwrap();
+    core.script_field(title, "open").unwrap() == spark::Value::Bool(true)
+}
+
+#[test]
+fn play_from_here_skips_the_title_screen_and_the_spawn_pad() {
+    let (_dir, mut core) = starter_with_spawn_and_title(None);
+    // A normal Play opens on the title screen.
+    core.start_play().unwrap();
+    assert!(title_open(&core), "Play shows the title screen");
+    core.stop_play();
+    // Play From Here goes straight into the game, on the chosen stone.
+    plays_from_keeping_play(&mut core, 5.0, -1.5, 0.6);
+    assert!(!title_open(&core), "no title screen with Play From Here");
+    let spawn = core.world.find_by_name("Spawn Point").unwrap();
+    let Ok(spark::Value::Vec3(respawn)) = core.script_field(spawn, "respawn_position") else {
+        panic!("the spawn point has a respawn position");
+    };
+    assert!(
+        (respawn.x - 5.0).abs() < 0.3 && (respawn.z + 1.5).abs() < 0.3,
+        "respawns come back to the chosen spot: {respawn}"
+    );
+    core.stop_play();
+}
+
+#[test]
+fn an_older_spawn_script_cannot_undo_play_from_here() {
+    // The Spawn point template before `game.play_from_here()`: it always
+    // moves the player onto its pad in `on_start`.
+    let old = ember_editor::script_templates::source("Spawn point")
+        .replace("game.play_from_here()", "false");
+    assert!(old.contains("place_at_start"));
+    let (_dir, mut core) = starter_with_spawn_and_title(Some(&old));
+    plays_from_keeping_play(&mut core, 5.0, -1.5, 0.6);
+    core.stop_play();
+}
+
+/// [`plays_from`] without stopping play at the end.
+fn plays_from_keeping_play(core: &mut EditorCore, x: f32, z: f32, top: f32) {
+    let p = player(core);
+    call(
+        core,
+        "play.from_here",
+        json!({"origin": [x, 30.0, z], "direction": [0.0, -1.0, 0.0]}),
+    );
+    call(core, "play.step", json!({"frames": 60}));
+    let now = core.active_world().global_transform(p).translation();
+    assert!(
+        (now.x - x).abs() < 0.3 && (now.z - z).abs() < 0.3 && now.y > top && now.y < top + 2.0,
+        "stands on the chosen spot: {now}"
+    );
+}

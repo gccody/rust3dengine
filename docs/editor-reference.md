@@ -470,16 +470,19 @@ Scene view, so after placing or creating an object **↑**/**↓** walk the list
 from it. In the inspector, **Tab** goes through the Transform's fields as
 they read: Position X, Y, Z, then Rotation, then Scale.
 
-While playing, click the Scene view to give the game the keyboard and mouse
-(that click only hands the input over: it does not reach the game or select
-anything); **Shift+Esc**, or a click on any other panel or a script tab,
-gives them back to the editor. The play controls' keys work from
-anywhere, the game included, in every keymap preset: **Shift+F5** stops,
-**Ctrl+P** plays or stops and **Ctrl+Shift+P** pauses whichever panel has
-the keys, and so do the Godot preset's **F8** (stop) and **F7** (pause) and
-**F10** (step a frame). Plain **F5** (Play / Stop) stays the game's while
-it has the keyboard, since games quick-save with it; the status bar shows
-the stop key while the game has the keyboard.
+**Play** gives the game the keyboard and mouse at once (like Unity's Game
+view); **Shift+Esc**, or a click on any other panel or a script tab, gives
+them back to the editor, and a click on the Scene view hands them to the
+game again. That click only hands the input over (it does not reach the
+game or select anything), unless it lands on one of the game's own
+buttons, sliders or fields: then it presses that too, so a title screen's
+Play takes one click. The play controls' keys work from anywhere, the game
+included, in every keymap preset: **Shift+F5** stops, **Ctrl+P** plays or
+stops and **Ctrl+Shift+P** pauses whichever panel has the keys, and so do
+the Godot preset's **F8** (stop) and **F7** (pause) and **F10** (step a
+frame). Plain **F5** (Play / Stop) stays the game's while it has the
+keyboard, since games quick-save with it; the status bar shows the stop key
+while the game has the keyboard.
 
 ## Saving and recovery
 
@@ -527,7 +530,8 @@ sharing, itch.io, signing for Windows, Steam — is in
 Every target needs an `ember-player` built for that system. Editors
 downloaded as a package (built with `tools/build_dist.py`; the Windows
 package is cross-built on Linux with `--os windows`) bring players
-for Linux and Windows in their `players/` folder, and the dialog finds them
+for Linux and Windows (and macOS, when built with `--mac-host`), each
+with a Steam variant, in their `players/` folder, and the dialog finds them
 automatically: choose a target and click **Export** — no Rust toolchain
 needed. The dialog shows the player it will ship, what kind of build it is
 and how big the game will be, or what is missing in plain words; the
@@ -539,7 +543,7 @@ developers**:
 | Any target the editor package includes | Found in `players/<target>/` next to the editor. |
 | The system the editor runs on, from the Ember sources | Found in cargo's target folder (`cargo build --profile dist -p ember-runtime --bin ember-player` builds it). |
 | Windows, from Linux or macOS, from the Ember sources | Cross-compiled: `rustup target add x86_64-pc-windows-gnu`, install MinGW-w64 (`sudo apt install gcc-mingw-w64-x86-64`, `brew install mingw-w64`, …), then `cargo build --profile dist -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu`. The dialog finds the result and can copy the command for you. |
-| macOS, from another system | Needs Apple's SDK, so build `ember-player` on a Mac and choose it in the **Player** field. |
+| macOS, from another system | Needs Apple's SDK, so the player is built on a Mac: `python3 tools/build_dist.py --mac-host <ssh host>` sends the checkout to a Mac over ssh, builds the players there (`--mac-jobs 3` on small Macs) and puts them in the package's `players/macos/`, so Linux and Windows editor packages export macOS apps too; `--extra-players <folder>` takes players built elsewhere. Or build `ember-player` on a Mac yourself and choose it in the **Player** field. Scripts of a macOS game exported elsewhere run in the interpreter and JIT (the report says so); the app is not code-signed until signed on a Mac (see [shipping.md](shipping.md)). |
 | Any target | A prebuilt `ember-player` for that system, chosen in the **Player** field. The editor remembers it per target and refuses a player built for another system. |
 
 **Game size.** A release player (cargo's `dist` profile: whole-program

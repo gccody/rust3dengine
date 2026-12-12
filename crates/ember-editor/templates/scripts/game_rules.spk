@@ -20,6 +20,8 @@
 //   `score_label`, `timer_label` and `message_label`. Create > Gameplay >
 //   Game Rules + HUD connects the texts it makes; pick others in the
 //   inspector. Without them, the rules draw their own texts on the screen.
+//   `show_health` adds the player's health; the end messages (`win_text`,
+//   `lose_text`, ...) are yours to change.
 // * At the end the game stops (`freeze_on_end`). `restart_key` restarts the
 //   level, at the end or at any time.
 export var target_tag: str = "player"
@@ -39,6 +41,18 @@ export var lives: int = 0
 // Without a Spawn point, falling below this height (m) loses the game.
 export var fall_height: float = -10.0
 export var restart_key: str = "R"
+// Show the player's health next to the score ("Health 3"; the Player
+// controller has a `health`). Create > Gameplay > Game Rules + HUD ticks it
+// in a level with an enemy or a hazard.
+export var show_health: bool = false
+// The messages at the end (a new line with "Press R to play again" follows
+// when `show_restart_hint` is ticked).
+export var win_text: str = "You win!"
+export var lose_text: str = "Game over"
+export var time_up_text: str = "Time's up!"
+export var out_of_lives_text: str = "Out of lives!"
+export var fell_off_text: str = "You fell off!"
+export var show_restart_hint: bool = true
 // Stop everything (time.set_scale(0)) when the game is won or lost.
 export var freeze_on_end: bool = true
 // The UI texts to fill in (empty: the rules draw their own texts).
@@ -122,24 +136,24 @@ fn count_coins() {
 // Decides whether the game is won or lost.
 fn check_the_end() {
     if won {
-        finish(true, "You win!")
+        finish(true, win_text)
         return
     }
     if lost {
-        finish(false, "Game over")
+        finish(false, lose_text)
         return
     }
     if win_with_all_coins and total_coins > 0 and coins_left == 0 and not world.find_tagged(GOAL_TAG).valid() {
-        finish(true, "You win!")
+        finish(true, win_text)
         return
     }
     if time_limit > 0.0 and clock <= 0.0 {
-        finish(false, "Time's up!")
+        finish(false, time_up_text)
         return
     }
     if not player.valid() {
         if had_player {
-            finish(false, "Game over")
+            finish(false, lose_text)
         } else {
             // A player that appears later (spawned by a script).
             player = world.find_tagged(target_tag)
@@ -153,13 +167,13 @@ fn check_the_end() {
         if lives > 0 {
             lives_left = math.max(lives - spawn.get_int("respawns"), 0)
             if lives_left == 0 {
-                finish(false, "Out of lives!")
+                finish(false, out_of_lives_text)
             }
         }
     } else if player.world_position.y < fall_height {
-        finish(false, "You fell off!")
+        finish(false, fell_off_text)
     } else if player_health() == 0.0 {
-        finish(false, "Game over")
+        finish(false, lose_text)
     }
 }
 
@@ -168,7 +182,10 @@ fn finish(win: bool, text: str) {
     over = true
     won = win
     lost = not win
-    message = text + "\nPress " + restart_key + " to play again"
+    message = text
+    if show_restart_hint {
+        message = text + "\nPress " + restart_key + " to play again"
+    }
     if win {
         message_color = vec3(1.0, 0.85, 0.3)
     } else {
@@ -206,6 +223,10 @@ fn show_texts() {
     }
     if lives > 0 {
         line = joined(line, f"Lives {lives_left}")
+    }
+    if show_health and player.valid() and player.has_field("health") {
+        let hp = player.get_float("health")
+        line = joined(line, f"Health {int(math.ceil(hp))}")
     }
     let size = ui.screen_size()
     if score_label.valid() {

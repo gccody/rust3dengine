@@ -659,7 +659,7 @@ pub fn override_badge(
     };
     let target = (Some(key.to_string()), Some(kind));
     if u.small_button(RichText::new(icons::ARROW_COUNTER_CLOCKWISE).color(PALETTE.prefab))
-        .on_hover_text("Revert this component to the prefab's values")
+        .on_hover_text("Revert this component to the prefab's values (a script field's grey U-turn arrow resets just that field to the script's default)")
         .clicked()
     {
         actions.push(PrefabAction::Revert {

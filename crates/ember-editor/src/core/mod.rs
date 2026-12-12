@@ -52,7 +52,11 @@ pub mod project_settings;
 pub mod static_movers;
 pub use gameplay_presets::GameplayPreset;
 pub use project_settings::ProjectSettings;
+mod music;
 mod sound_log;
+pub mod starter_gameplay;
+pub mod steam;
+pub use music::{looks_like_music, music_source};
 pub use sound_log::{PlayingSound, SOUND_LOG_SOURCE};
 pub mod folders;
 mod level;
@@ -274,6 +278,12 @@ pub struct EditorCore {
     play_log_seq: u64,
     audio_enabled: bool,
     play_saves: PlaySaves,
+    /// The simulated Steam play mode talks to (kept for the session, see
+    /// `core::steam`).
+    steam_sim: Arc<std::sync::Mutex<ember_runtime::steam::SimulatedSteam>>,
+    /// The itch.io upload running or finished last (the export result page
+    /// and the `export.itch_push` RPC share it; see `core::itch`).
+    pub itch_push: Option<itch::PushJob>,
     /// Animation previews: cached clip libraries and the last preview's undo entry.
     animation_preview: animation::PreviewState,
     /// The sequence shown in the viewport while the timeline scrubs (see `core::sequence`).
@@ -411,6 +421,8 @@ impl EditorCore {
             play_log_seq: 0,
             audio_enabled: true,
             play_saves: PlaySaves::default(),
+            steam_sim: Default::default(),
+            itch_push: None,
             scene_hash: None,
             reload_undone: None,
             disk_probe: Default::default(),
@@ -752,6 +764,24 @@ impl EditorCore {
         let after = Snapshot::capture(&self.world, &self.settings);
         if let Some(change) = Change::diff(label, &before, &after) {
             self.history.merge_since(mark, change);
+        }
+        out
+    }
+
+    /// Runs `f` (which may make several edits) as one undo step, labelled
+    /// like its first edit (see [`crate::history::History::squash_last`]).
+    pub fn as_one_step<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let start = self.history.undo_len();
+        let before = (self.play.is_none()).then(|| Snapshot::capture(&self.world, &self.settings));
+        let out = f(self);
+        let added = self.history.undo_len().saturating_sub(start);
+        if let Some(before) = before
+            && added > 1
+            && self.play.is_none()
+        {
+            let after = Snapshot::capture(&self.world, &self.settings);
+            self.history.squash_last(added, &before, &after);
+            self.dirty = self.history.is_dirty();
         }
         out
     }
@@ -1969,7 +1999,10 @@ impl EditorCore {
     /// [`EditorCore::start_play`], calling `prepare` on the game's copy of
     /// the scene before any script's `on_start` runs (Play From Here moves
     /// the player there). Does nothing when already playing.
-    pub fn start_play_with(&mut self, prepare: impl FnOnce(&mut World)) -> EditorResult<()> {
+    pub fn start_play_with(
+        &mut self,
+        prepare: impl FnOnce(&mut ember_runtime::state::GameState),
+    ) -> EditorResult<()> {
         if self.play.is_some() {
             return Ok(());
         }
@@ -2009,11 +2042,12 @@ impl EditorCore {
         self.cancel_irradiance_bake_for("play mode started");
         self.warn_about_triggers();
         sim.configure_audio(&self.manifest.audio);
-        sim.set_save_backend(self.play_save_backend()?);
+        sim.set_save_backend(self.play_save_backend_with_cloud()?);
+        sim.state.steam = self.simulated_steam();
         // The viewport's renderer simulates GPU emitters, as in the player.
         sim.state.particles.set_gpu(self.gpu_particles());
         self.configure_debugger(&mut sim);
-        prepare(&mut sim.state.world);
+        prepare(&mut sim.state);
         sim.start();
         self.play_log_seq = 0;
         self.sound_watch.reset();
@@ -2372,7 +2406,7 @@ mod anim_graph;
 pub use anim_graph::GraphWrite;
 mod animation;
 mod export_text;
-pub use export_text::{export_summary, identifier_message};
+pub use export_text::{export_summary, export_summary_at, identifier_message};
 mod navigation;
 pub use navigation::{NavBakeReport, default_navmesh_path, default_navmesh_path_for};
 mod import;

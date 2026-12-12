@@ -244,8 +244,23 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "project.set_settings",
-        params: "name?: string, version?: string, escape_menu?: string, icon?: string, company?: string, copyright?: string, window?: {mode?, width?, height?, vsync?, resizable?, run_in_background?}, splash?: {image?, seconds?, made_with_ember?, background?: [r,g,b]}",
-        doc: "Change project settings (omitted ones are kept; the shape of project.settings) and save ember.project.ron. The name must not be empty; names and versions are at most 120 characters, company and copyright 200; icon and splash images must be PNG/JPEG files in the project; the window is 320 to 16384 pixels; the splash shows 0.5 to 10 seconds. The window title follows the name. Returns the settings and {changed}.",
+        params: "name?: string, version?: string, escape_menu?: string, icon?: string, company?: string, copyright?: string, window?: {mode?, width?, height?, vsync?, resizable?, run_in_background?}, splash?: {image?, seconds?, made_with_ember?, background?: [r,g,b]}, steam?: {app_id, achievements: [{id, name, description, hidden}], stats: [{id, kind: Int|Float, default}], leaderboards: [string], dlc: [{app_id, name, owned_in_editor}], cloud_saves, restart_through_steam}",
+        doc: "Change project settings (omitted ones are kept; the shape of project.settings) and save ember.project.ron. The name must not be empty; names and versions are at most 120 characters, company and copyright 200; icon and splash images must be PNG/JPEG files in the project; the window is 320 to 16384 pixels; the splash shows 0.5 to 10 seconds; `steam` replaces the whole Steam section (API names are letters, digits and _, unique; DLC need an App ID). The window title follows the name. Returns the settings and {changed}.",
+    },
+    MethodDoc {
+        name: "steam.simulated",
+        params: "",
+        doc: "The editor's simulated Steam (what steam.* answers in play mode): {app_id, offline, user, achievements: [{id, name, description, unlocked}], unlocked, stats: [{id, kind, value, stored}], stores, rich_presence, overlay, leaderboards: {name: [{rank, name, score}]}, cloud_saves, cloud_slots, owned_dlc}. It lasts the editor session.",
+    },
+    MethodDoc {
+        name: "steam.reset",
+        params: "",
+        doc: "Forgets what games did to the simulated Steam (achievements, stats, leaderboards, rich presence, overlay requests, cloud files); keeps the settings. Returns steam.simulated.",
+    },
+    MethodDoc {
+        name: "steam.set_offline",
+        params: "offline: bool",
+        doc: "Pretends the Steam client is not running (steam.available() is false in play mode, every call a no-op), to test a game outside Steam; false undoes it. Returns steam.simulated.",
     },
     MethodDoc {
         name: "physics.layers",
@@ -775,7 +790,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "asset.preview",
         params: "path: string, size?: int, out?: string",
-        doc: "Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model or an .hdr sky to a PNG (`out`: a `.png` path, absolute or project-relative and not hidden, replaced atomically; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}.",
+        doc: "Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model, a prefab (everything it draws, framed; an error for one that draws nothing) or an .hdr sky to a PNG (`out`: a `.png` path, absolute or project-relative and not hidden, replaced atomically; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}.",
     },
     MethodDoc {
         name: "asset.preview_environment",
@@ -835,7 +850,22 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "export.itch_status",
         params: "target?: string, project?: string, folder?: string",
-        doc: "Whether exports can be uploaded to itch.io from here: {installed, path, version, logged_in, ready, advice} for butler (itch.io's uploader; logged in means `butler login` was run or BUTLER_API_KEY is set; the editor never reads the credentials). With `target`, also `channel` (windows, linux or mac); with `project` (\"user/game\") and `folder` as well, `command`: the butler arguments that upload the export folder.",
+        doc: "Whether exports can be uploaded to itch.io from here: {installed, path, version, logged_in, project_key, ready, advice} for butler (itch.io's uploader; logged in means `butler login` was run, BUTLER_API_KEY is set or the project has a saved API key (`project_key`, see export.itch_set_key); the editor never reads butler's own credentials). With `target`, also `channel` (windows, linux or mac); with `project` (\"user/game\") and `folder` as well, `command`: the butler arguments that upload the export folder.",
+    },
+    MethodDoc {
+        name: "export.itch_set_key",
+        params: "key?: string",
+        doc: "Save an itch.io API key (itch.io → Settings → API keys) for this project's uploads, or forget it (no `key`, or null). It is kept in .ember/itch_api_key (readable by the user only, listed in .ember/.gitignore, never exported or logged) and handed to butler as BUTLER_API_KEY. Returns the export.itch_status fields.",
+    },
+    MethodDoc {
+        name: "export.itch_push",
+        params: "folder: string, project: string, target: string",
+        doc: "Upload the exported game in `folder` (built for `target`: linux, windows or macos) to the itch.io `project` (\"user/game\") with butler, on the target's channel (windows, linux or mac) and versioned with the project's version. Runs in the background, one upload at a time; errors when butler is missing or has no login. Returns the upload's state (see export.itch_push_status).",
+    },
+    MethodDoc {
+        name: "export.itch_push_status",
+        params: "—",
+        doc: "The itch.io upload running or finished last: {destination, folder, running, ok, error, progress (butler's last line), fraction (0-1, from its last percentage)}, or null when there was none.",
     },
     MethodDoc {
         name: "export.targets",
@@ -1478,6 +1508,17 @@ pub fn dispatch(
             let mut out = core.project_settings().to_json();
             out["changed"] = json!(changed);
             Ok(out)
+        }
+        "steam.simulated" => Ok(core.simulated_steam_json()),
+        "steam.reset" => {
+            core.reset_simulated_steam();
+            Ok(core.simulated_steam_json())
+        }
+        "steam.set_offline" => {
+            let offline = opt_bool(p, "offline")?
+                .ok_or_else(|| RpcError::invalid_params("`offline` (bool) is required"))?;
+            core.set_simulated_steam_offline(offline);
+            Ok(core.simulated_steam_json())
         }
         "physics.layers" => Ok(layers_json(core.collision_layers())),
         "physics.set_layers" => {
@@ -2977,9 +3018,34 @@ pub fn dispatch(
             }
             Ok(value)
         }
+        "export.itch_set_key" => {
+            let key = param(p, "key").and_then(Value::as_str);
+            core.set_itch_key(key).map_err(from_editor)?;
+            Ok(core.itch_status().to_json())
+        }
+        "export.itch_push" => {
+            let target = req_str(p, "target")?;
+            let target = ExportTarget::from_name(target).ok_or_else(|| {
+                RpcError::invalid_params(format!("unknown export target `{target}`"))
+            })?;
+            let folder = PathBuf::from(req_str(p, "folder")?);
+            let folder = if folder.is_absolute() {
+                folder
+            } else {
+                core.project_dir.join(folder)
+            };
+            let job = core
+                .start_itch_push(&folder, req_str(p, "project")?, target, None)
+                .map_err(from_editor)?;
+            Ok(job.to_json())
+        }
+        "export.itch_push_status" => Ok(core
+            .itch_push
+            .as_ref()
+            .map_or(Value::Null, crate::core::itch::PushJob::to_json)),
         "export.itch_status" => {
             use crate::core::itch;
-            let mut out = itch::butler_status().to_json();
+            let mut out = core.itch_status().to_json();
             let target = match param(p, "target").and_then(Value::as_str) {
                 Some(t) => Some(ExportTarget::from_name(t).ok_or_else(|| {
                     RpcError::invalid_params(format!("unknown export target `{t}`"))
@@ -3319,6 +3385,41 @@ mod tests {
         assert_eq!(core.settings.environment.exposure_ev, 1.0);
         let r = set(&mut core, json!({"bloom": {"enabled": false}}));
         assert_eq!(r["environment"]["exposure_ev"], json!(1.0), "kept");
+    }
+
+    #[test]
+    fn itch_uploads_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        assert_eq!(
+            rpc(&mut core, "export.itch_push_status", json!({})).unwrap(),
+            Value::Null,
+            "no upload yet"
+        );
+        // A pasted key is saved in the project and counts as butler's login.
+        let r = rpc(&mut core, "export.itch_set_key", json!({"key": "abc123"})).unwrap();
+        assert_eq!(r["project_key"], true);
+        assert_eq!(r["logged_in"], true);
+        assert!(r.get("key").is_none(), "the key is never sent back");
+        assert!(rpc(&mut core, "export.itch_set_key", json!({"key": "a b"})).is_err());
+        let r = rpc(&mut core, "export.itch_set_key", json!({})).unwrap();
+        assert_eq!(r["project_key"], false, "forgotten");
+        // Bad requests fail before butler is looked for.
+        std::fs::create_dir_all(dir.path().join("build/linux")).unwrap();
+        for params in [
+            json!({"folder": "build/linux", "project": "not a project", "target": "linux"}),
+            json!({"folder": "build/nope", "project": "me/game", "target": "linux"}),
+            json!({"folder": "build/linux", "project": "me/game", "target": "amiga"}),
+        ] {
+            assert!(
+                rpc(&mut core, "export.itch_push", params.clone()).is_err(),
+                "{params}"
+            );
+        }
     }
 
     #[test]

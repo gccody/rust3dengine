@@ -1449,6 +1449,69 @@ fn play_from_here_by_its_shortcut_hands_the_keys_to_the_game_at_once() {
     h.burst(vec![key_up(Key::W)]);
 }
 
+/// Where the running game draws entity `name` (its centre), in egui points.
+fn game_widget_centre(h: &Harness, name: &str) -> Option<Pos2> {
+    let play = h.core.play.as_ref()?;
+    let state = &play.sim.state;
+    let e = state.world.find_by_name(name)?;
+    let layout = state.ui_system.layout()?;
+    let c = layout.screen_rect(layout.index_of(e)?).center();
+    let to_points = h.ui.game_scale.max(0.25) / h.ctx.pixels_per_point();
+    let min = h.ui.viewport_rect.min;
+    Some(Pos2::new(min.x + c.x * to_points, min.y + c.y * to_points))
+}
+
+#[test]
+fn play_hands_the_game_the_input_and_one_click_presses_its_buttons() {
+    use crate::core::gameplay_presets::GameplayPreset;
+    use ember_runtime::core::glam::Vec3;
+    let mut h = Harness::new();
+    h.core.set_audio_enabled(false);
+    h.core
+        .create_gameplay(GameplayPreset::GameRules, Vec3::ZERO, None)
+        .unwrap();
+    h.core
+        .create_gameplay(GameplayPreset::TitleScreen, Vec3::ZERO, None)
+        .unwrap();
+    h.idle();
+    // Play (the command behind the button, F5 and the menu): the game has
+    // the keyboard and mouse at once.
+    super::commands::start_play(&mut h.core, &mut h.ui);
+    assert!(h.ui.game_input, "no click into the view needed");
+    assert!(status(&h).contains("Shift+Esc"), "{}", status(&h));
+    h.idle();
+    h.idle();
+    assert!(h.ui.game_input, "the Play click was not a click elsewhere");
+    // Give the input back, then click the title screen's Play button: that
+    // one click both hands the input over and presses the button.
+    h.key(Key::Escape, Modifiers::SHIFT);
+    h.idle();
+    assert!(!h.ui.game_input);
+    // The harness does not run the game by itself: a few frames lay its
+    // menu out.
+    for _ in 0..3 {
+        h.core.tick(1.0 / 60.0);
+    }
+    let menu_shown = |h: &Harness| {
+        let w = &h.core.play.as_ref().unwrap().sim.state.world;
+        let menu = w.find_by_name("Menu").unwrap();
+        w.get::<ember_runtime::core::ui::UiRect>(menu)
+            .unwrap()
+            .visible
+    };
+    assert!(menu_shown(&h));
+    let button = game_widget_centre(&h, "Play Button").expect("the menu is laid out");
+    h.hover(button);
+    h.press_at(button, PointerButton::Primary);
+    assert!(h.ui.game_input, "the press handed the input over");
+    h.core.tick(1.0 / 60.0);
+    h.release_at(button, PointerButton::Primary);
+    h.core.tick(1.0 / 60.0);
+    h.core.tick(1.0 / 60.0);
+    assert!(h.ui.game_input);
+    assert!(!menu_shown(&h), "and pressed Play: the menu closed");
+}
+
 fn play_paused(h: &Harness) -> bool {
     h.core.play.as_ref().is_some_and(|p| p.paused)
 }

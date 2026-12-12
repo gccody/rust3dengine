@@ -45,15 +45,17 @@ impl AttachOutcome {
                     .join(", ")
             ));
         }
-        if let Some((before, after)) = self.body_changed {
-            let before = match before {
-                Some(b) => format!("{} ", body_label(b)),
-                None => "no ".to_string(),
-            };
-            msg.push_str(&format!(
-                " and changed its Rigid Body from {before}to {}, because the script moves it (Undo restores it)",
+        match self.body_changed {
+            Some((Some(before), after)) => msg.push_str(&format!(
+                " and changed its Rigid Body from {} to {}, because the script moves it (Undo restores it)",
+                body_label(before),
                 body_label(after)
-            ));
+            )),
+            Some((None, after)) => msg.push_str(&format!(
+                " and gave it a {} Rigid Body (it had none), because the script moves it (Undo removes it)",
+                body_label(after)
+            )),
+            None => {}
         }
         msg
     }
@@ -376,7 +378,12 @@ mod tests {
         // Dynamic crate becomes kinematic too (a script and the solver would fight).
         let out = core.attach_script(slab, "scripts/mover.spk").unwrap();
         assert_eq!(out.body_changed, Some((None, BodyType::KinematicPosition)));
-        assert!(out.message("p", "Slab").contains("from no to Kinematic"));
+        let msg = out.message("p", "Slab");
+        assert!(
+            msg.contains("gave it a Kinematic Rigid Body (it had none)")
+                && !msg.contains("from no"),
+            "{msg}"
+        );
         let out = core.attach_script(decor, "scripts/mover.spk").unwrap();
         assert_eq!(out.body_changed, None);
         assert!(!core.world.has::<RigidBody>(decor));

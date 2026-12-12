@@ -1,6 +1,6 @@
 // Enemy chaser: runs after the player when it comes within `sight_range`
 // and hurts it on touch, then waits `hit_cooldown` seconds before the next
-// hit. It walks with the character motor (like the player), so walls stop
+// hit. `difficulty` makes it easier or harder to escape in one go. It walks with the character motor (like the player), so walls stop
 // it, it climbs steps and falls off edges. With a navmesh in the scene
 // (Create > Navigation > NavMesh Surface) it finds its way around walls;
 // without one it runs straight at the player.
@@ -9,10 +9,16 @@
 // Character Controller at start.
 // It turns its forward side (-Z) to where it walks: turn a model under it
 // around if it runs backwards.
+// How hard it is to get away: Easy is slower, sees less far, waits longer
+// before the first chase and hits less often; Hard is the other way round.
+// Normal uses the values below as they are; the others scale them.
+enum Difficulty { Easy, Normal, Hard }
+export var difficulty = Difficulty.Normal
 export var target_tag: str = "player"
-export var speed: float = 3.5
+// Walking speed (m/s); the Player controller walks at 6.
+export var speed: float = 2.5
 // How close (m) the player must come before it gives chase.
-export var sight_range: float = 12.0
+export var sight_range: float = 8.0
 // Damage per hit: sent as a number, like the Hazard template does (the
 // Player controller and Health templates take it in on_message).
 export var damage: float = 1.0
@@ -21,12 +27,12 @@ export var hit_range: float = 1.3
 // Seconds between hits.
 export var hit_cooldown: float = 2.0
 // Seconds it stands still after a hit, so the player can get away.
-export var pause_after_hit: float = 0.75
+export var pause_after_hit: float = 1.0
 // Seconds after the game starts before it starts chasing (a moment to look
 // around first).
-export var start_delay: float = 2.0
+export var start_delay: float = 3.0
 // Speed (m/s) the player is thrown away (and up) on a hit; 0: none.
-export var knockback: float = 6.0
+export var knockback: float = 5.0
 // How quickly it turns towards where it walks (0: never turns).
 export var turn_speed: float = 8.0
 // Whether it is chasing right now (other scripts can read it).
@@ -51,6 +57,7 @@ var broken = false
 var hinted = false
 
 fn on_start() {
+    apply_difficulty()
     if self.has_component("mesh_collider") {
         broken = true
         print(self.name + ": an Enemy chaser needs a simple collider (a capsule, box or sphere), not a mesh collider, so it stands still.")
@@ -61,6 +68,23 @@ fn on_start() {
     }
     // Adds the controller (and a kinematic body) when they are missing.
     self.add_character_controller()
+}
+
+// Scales the values above for Easy and Hard (Normal keeps them).
+fn apply_difficulty() {
+    if difficulty == Difficulty.Easy {
+        speed *= 0.7
+        sight_range *= 0.7
+        start_delay += 2.0
+        hit_cooldown *= 1.5
+        pause_after_hit *= 1.5
+    } else if difficulty == Difficulty.Hard {
+        speed *= 1.4
+        sight_range *= 1.5
+        start_delay *= 0.5
+        hit_cooldown *= 0.6
+        pause_after_hit *= 0.6
+    }
 }
 
 // Moved in fixed steps, like the player.

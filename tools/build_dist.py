@@ -12,7 +12,11 @@ looks for them (`ember_runtime::export_targets::player_candidates`):
         ember-editor[.exe]          the editor
         ember-ctl[.exe]             command-line RPC client
         players/linux/ember-player
+        players/linux/steam/ember-player     the Steam player + libsteam_api.so
         players/windows/ember-player.exe
+        players/windows/steam/ember-player.exe + steam_api64.dll
+        players/macos/ember-player           with --mac-host or --extra-players
+        players/macos/steam/ember-player     + libsteam_api.dylib
         docs/                       Help menu pages (getting started, API)
         editors/ember-spark-<v>.vsix  VS Code extension for Spark (docs/editor-setup.md)
         README.txt
@@ -30,6 +34,21 @@ the question when running in a terminal. MinGW must be installed: `sudo apt
 install gcc-mingw-w64-x86-64`. macOS players need Apple's SDK and only
 build on a Mac. A target that cannot be built is skipped with the reason
 (or fails the run with --require).
+
+macOS players from Linux or Windows: `--mac-host <ssh host>` copies the
+checkout (tracked and new files, as they are on disk) to a Mac over ssh,
+builds the players there (`--mac-dir`, default `ember-dist-build` in the
+Mac's home folder, keeps its cargo target folder between runs; `--mac-jobs`
+limits cargo's parallel jobs on small Macs) and copies them back, a
+universal binary when the Mac has both Apple Rust targets. `--extra-players
+<folder>` takes players built elsewhere instead, laid out like `players/`
+(`<folder>/macos/ember-player`, `<folder>/macos/steam/...`); they are checked
+like the players built here.
+
+Every target also gets a Steam player (`players/<target>/steam/`, built with
+the `steam` feature, with Valve's `steam_api` library next to it), which the
+export uses for games with a Steam App ID (`ember_runtime::export_steam`);
+`--no-steam` leaves them out.
 
 Builds go to `target/dist-build` (their own cargo target folder, so they
 never invalidate the development build). The finished folder is assembled
@@ -50,6 +69,9 @@ Usage:
     python3 tools/build_dist.py --require windows   # fail if Windows can't build
     python3 tools/build_dist.py --os windows        # Windows editor package (cross-built)
     python3 tools/build_dist.py --install-targets   # rustup target add as needed
+    python3 tools/build_dist.py --mac-host macbook  # + macOS players built on a Mac
+    python3 tools/build_dist.py --extra-players ~/players  # + players built elsewhere
+    python3 tools/build_dist.py --no-steam          # without the Steam players
     python3 tools/build_dist.py --out /tmp/ember    # another output folder
     python3 tools/build_dist.py --layout            # print the plan as JSON
     python3 tools/build_dist.py --dry-run           # print commands only
@@ -81,6 +103,16 @@ DIST_INFO = "dist-info.json"
 KNOWN_TARGETS = ("linux", "windows", "macos")
 # The cargo target folder of dist builds, below the workspace.
 TARGET_DIR = ("target", "dist-build")
+# The folder next to a player that holds its Steam variant
+# (`export_steam::STEAM_PLAYER_DIR`), and Valve's library per target
+# (`export_steam::steam_library_name`).
+STEAM_DIR = "steam"
+STEAM_LIBS = {"linux": "libsteam_api.so", "windows": "steam_api64.dll", "macos": "libsteam_api.dylib"}
+# Below the target folder: Steam players set aside before the plain build
+# overwrites them, and players fetched from a Mac.
+STEAM_STASH = "steam-players"
+REMOTE_STASH = "remote-players"
+APPLE_TRIPLES = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 
 
 class DistError(Exception):
@@ -116,6 +148,12 @@ def player_path(out: Path, os_name: str) -> Path:
     """Where the editor looks for the player of `os_name` (see
     `export_targets::shipped_player_dir`)."""
     return out / "players" / os_name / f"ember-player{exe_suffix(os_name)}"
+
+
+def steam_player_path(out: Path, os_name: str) -> Path:
+    """Where the export looks for the Steam variant of a player
+    (`export_steam::steam_variant`)."""
+    return player_path(out, os_name).parent / STEAM_DIR / player_path(out, os_name).name
 
 
 def parse_targets(text: str | None) -> list[str] | None:
@@ -159,7 +197,7 @@ def bin_dir(target_dir: Path, os_name: str, machine: str) -> Path:
     return target_dir / WINDOWS_TRIPLE / PROFILE
 
 
-def layout(out: Path, host: str, targets: list[str]) -> dict:
+def layout(out: Path, host: str, targets: list[str], steam: bool = True) -> dict:
     """The folder this script produces, as a JSON-able plan. `host` is the
     system the package runs on."""
     sfx = exe_suffix(host)
@@ -169,6 +207,7 @@ def layout(out: Path, host: str, targets: list[str]) -> dict:
         "editor": str(out / f"ember-editor{sfx}"),
         "ctl": str(out / f"ember-ctl{sfx}"),
         "players": {t: str(player_path(out, t)) for t in targets},
+        "steam_players": {t: str(steam_player_path(out, t)) for t in targets} if steam else {},
         "docs": str(out / "docs"),
         "editors": str(out / "editors"),
     }
@@ -295,6 +334,8 @@ def readme(version: str, host: str, targets: list[str], skipped: dict[str, str])
         "this editor (in players/) and are found automatically:",
     ]
     lines += [f"  - {t}" for t in targets]
+    lines += ["Each also has a Steam player (players/<system>/steam/) that the export uses",
+              "for games with a Steam App ID (File > Project Settings > Steam)."]
     for t, why in skipped.items():
         lines.append(f"  (no {t} player in this build: {why})")
     lines += [
@@ -340,13 +381,61 @@ def check_out(out: Path) -> None:
         raise DistError(f"{out} exists and is not an Ember dist folder; choose another --out")
 
 
+def stash_steam_player(target_dir: Path, os_name: str, machine: str) -> Path:
+    """Sets the Steam player just built for `os_name` aside with Valve's
+    library (cargo's build script copied it into the steamworks-sys build
+    folder), before the plain build replaces the executable. Returns the
+    folder, laid out like `players/<target>/steam/`."""
+    built = bin_dir(target_dir, os_name, machine)
+    dst = target_dir / STEAM_STASH / os_name
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True)
+    name = f"ember-player{exe_suffix(os_name)}"
+    shutil.copy2(built / name, dst / name)
+    lib = STEAM_LIBS[os_name]
+    # Older cargo: build/steamworks-sys-<hash>/out; newer: build/steamworks-sys/<hash>/out.
+    candidates = list((built / "build").glob(f"steamworks-sys-*/out/{lib}"))
+    candidates += list((built / "build").glob(f"steamworks-sys/*/out/{lib}"))
+    found = sorted(candidates, key=lambda p: p.stat().st_mtime)
+    if not found:
+        raise DistError(f"the Steam player for {os_name} was built, but {lib} is not in "
+                        f"{built / 'build'}/steamworks-sys-*/out")
+    shutil.copy2(found[-1], dst / lib)
+    return dst
+
+
+def check_player(src: Path, dst: Path, os_name: str, steam: bool) -> dict:
+    """Copies a player into the package and checks it: an executable for
+    `os_name`, a release build, with (or without) Steam as asked. Returns
+    its build marker."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    found = executable_format(dst)
+    if found != os_name:
+        raise DistError(f"{src} is a {found} executable, not a {os_name} one")
+    marker = build_marker(dst)
+    if not marker or marker.get("assertions") != "false":
+        raise DistError(f"{src} is not a release build (build marker: {marker})")
+    if (marker.get("steam") == "true") != steam:
+        raise DistError(f"{src} was built {'without' if steam else 'with'} Steam, "
+                        f"but belongs in the {'Steam' if steam else 'plain'} player's place")
+    return marker
+
+
 def fill(stage: Path, workspace: Path, target_dir: Path, host: str, targets: list[str],
-         skipped: dict[str, str], version: str, machine: str | None = None) -> dict:
+         skipped: dict[str, str], version: str, machine: str | None = None,
+         steam: list[str] | None = None, extra: dict[str, Path] | None = None) -> dict:
     """Copies the built binaries and docs into the empty folder `stage` and
     checks the editor and every player; writes dist-info.json last and
     returns it. `host` is the system the package is for, `machine` the one
-    that built it (the same by default)."""
+    that built it (the same by default). `steam` lists the targets whose
+    Steam player was built (set aside by `stash_steam_player`); `extra`
+    maps targets to folders of players built elsewhere (`--extra-players`,
+    `--mac-host`), laid out like `players/<target>/`."""
     machine = machine or host
+    steam = steam or []
+    extra = extra or {}
     plan = layout(stage, host, targets)
     sfx = exe_suffix(host)
     for name in ("ember-editor", "ember-ctl"):
@@ -358,18 +447,22 @@ def fill(stage: Path, workspace: Path, target_dir: Path, host: str, targets: lis
     info = {"version": version, "host": host, "built_on": machine, "profile": PROFILE, "players": {},
             "skipped": skipped}
     for t in targets:
-        src = bin_dir(target_dir, t, machine) / f"ember-player{exe_suffix(t)}"
+        name = f"ember-player{exe_suffix(t)}"
+        src = extra[t] / name if t in extra else bin_dir(target_dir, t, machine) / name
         dst = Path(plan["players"][t])
-        dst.parent.mkdir(parents=True)
-        shutil.copy2(src, dst)
-        found = executable_format(dst)
-        if found != t:
-            raise DistError(f"{src} is a {found} executable, not a {t} one")
-        marker = build_marker(dst)
-        if not marker or marker.get("assertions") != "false":
-            raise DistError(f"{src} is not a release build (build marker: {marker})")
+        marker = check_player(src, dst, t, steam=False)
         info["players"][t] = {"path": dst.relative_to(stage).as_posix(), "bytes": dst.stat().st_size,
                               "build": marker}
+        steam_src = extra[t] / STEAM_DIR if t in extra else target_dir / STEAM_STASH / t
+        if t in steam or (t in extra and (steam_src / name).is_file()):
+            sdst = steam_player_path(stage, t)
+            smarker = check_player(steam_src / name, sdst, t, steam=True)
+            lib = steam_src / STEAM_LIBS[t]
+            if not lib.is_file():
+                raise DistError(f"the Steam player {steam_src / name} has no {STEAM_LIBS[t]} next to it")
+            shutil.copy2(lib, sdst.parent / lib.name)
+            info["players"][t]["steam"] = {"path": sdst.relative_to(stage).as_posix(),
+                                           "bytes": sdst.stat().st_size, "build": smarker}
     shutil.copytree(workspace / "docs", stage / "docs",
                     ignore=lambda d, names: [n for n in names if n in INTERNAL_DOCS])
     info["editors"] = [Path(package_vscode_extension(workspace, stage / "editors")).relative_to(stage).as_posix()]
@@ -381,7 +474,8 @@ def fill(stage: Path, workspace: Path, target_dir: Path, host: str, targets: lis
 
 
 def assemble(workspace: Path, target_dir: Path, out: Path, host: str, targets: list[str],
-             skipped: dict[str, str], version: str, machine: str | None = None) -> dict:
+             skipped: dict[str, str], version: str, machine: str | None = None,
+             steam: list[str] | None = None, extra: dict[str, Path] | None = None) -> dict:
     """Builds the dist folder as a temporary sibling of `out` and swaps it
     into place only when it is complete; until then (and if anything
     fails) the previous `out` stays as it was."""
@@ -394,7 +488,7 @@ def assemble(workspace: Path, target_dir: Path, out: Path, host: str, targets: l
             shutil.rmtree(leftover)
     stage.mkdir()
     try:
-        info = fill(stage, workspace, target_dir, host, targets, skipped, version, machine)
+        info = fill(stage, workspace, target_dir, host, targets, skipped, version, machine, steam, extra)
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise
@@ -411,11 +505,146 @@ def assemble(workspace: Path, target_dir: Path, out: Path, host: str, targets: l
     return info
 
 
+def extra_players(folder: Path) -> dict[str, Path]:
+    """The players of an --extra-players folder: `<folder>/<target>/` for
+    every target that has an `ember-player` there."""
+    if not folder.is_dir():
+        raise DistError(f"--extra-players {folder} is not a folder")
+    found = {t: folder / t for t in KNOWN_TARGETS
+             if (folder / t / f"ember-player{exe_suffix(t)}").is_file()}
+    if not found:
+        raise DistError(f"--extra-players {folder} has no <target>/ember-player inside "
+                        f"(targets: {', '.join(KNOWN_TARGETS)})")
+    return found
+
+
+def ssh_run(host: str, command: str, dry_run: bool, stdin: bytes | None = None,
+            capture: bool = False) -> str:
+    """Runs `command` (a shell command line) on `host` over ssh, without a
+    terminal; returns its output when `capture` is set."""
+    print(f"+ ssh {host} {command}", flush=True)
+    if dry_run:
+        return ""
+    try:
+        # Through sh, whatever the login shell is (zsh on macOS would stop
+        # at a glob that matches nothing).
+        done = subprocess.run(["ssh", "-o", "BatchMode=yes", host, "/bin/sh -c " + shlex.quote(command)],
+                              input=stdin, capture_output=capture, check=True)
+    except FileNotFoundError:
+        raise DistError("`ssh` was not found; --mac-host needs an OpenSSH client") from None
+    except subprocess.CalledProcessError as e:
+        raise DistError(f"`{command[:60]}...` failed on {host} (exit code {e.returncode})") from None
+    return done.stdout.decode("utf-8", "replace") if capture else ""
+
+
+def checkout_files(workspace: Path) -> list[str]:
+    """The checkout's files as they are on disk: tracked and new ones,
+    without what git ignores (build folders)."""
+    out = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                         cwd=workspace, capture_output=True, check=True).stdout
+    return [f for f in out.decode("utf-8").split("\0") if f and (workspace / f).is_file()]
+
+
+def checkout_tarball(workspace: Path) -> bytes:
+    """A gzipped tar of `checkout_files`."""
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for f in checkout_files(workspace):
+            tar.add(workspace / f, arcname=f, recursive=False)
+    return buf.getvalue()
+
+
+def mac_commands(remote: str, home: str, triples: list[str], steam: bool, jobs: str | None,
+                 extra: list[str]) -> list[str]:
+    """The shell commands that build the macOS players on the Mac. `remote`
+    is the build folder relative to `home`: sources in `<remote>/src`,
+    cargo's target folder in `<remote>/target` (kept between runs, so later
+    builds are incremental), the finished players in `<remote>/out`, laid
+    out like `players/macos/` (one binary per kind; `lipo` makes it
+    universal when there are two triples)."""
+    root = f"{home}/{remote}"
+    src, target, out = f"{root}/src", f"{root}/target", f"{root}/out"
+    flags = remaps(Path(src), Path(f"{home}/.cargo"), Path(home))
+    base = ["cargo", "build", "--profile", PROFILE, "--target-dir", target,
+            "--config", "build.rustflags=" + json.dumps(flags), "-p", "ember-runtime", "--bin", "ember-player"]
+    if jobs:
+        base += ["-j", jobs]
+    q = shlex.quote
+    env = 'export PATH="$HOME/.cargo/bin:$PATH" EMBER_REMAPPED_BUILD=1; '
+    cmds = [f"rm -rf {q(out)} && mkdir -p {q(out)}" + (f"/{STEAM_DIR}" if steam else "")]
+    for kind in ("plain", "steam") if steam else ("plain",):
+        feats = ["--features", "steam"] if kind == "steam" else []
+        dest = f"{out}/{STEAM_DIR}" if kind == "steam" else out
+        built = []
+        for triple in triples:
+            cmd = base + ["--target", triple] + feats + extra
+            cmds.append(env + f"cd {q(src)} && " + " ".join(q(c) for c in cmd))
+            built.append(f"{target}/{triple}/{PROFILE}/ember-player")
+        # The plain player is copied before the Steam build replaces it.
+        if len(built) > 1:
+            cmds.append(f"lipo -create -output {q(dest + '/ember-player')} " + " ".join(q(b) for b in built))
+        else:
+            cmds.append(f"cp {q(built[0])} {q(dest + '/ember-player')}")
+        if kind == "steam":
+            lib = STEAM_LIBS["macos"]
+            # Valve's library is universal already; any triple's copy does.
+            cmds.append(f"cp \"$(ls -t {q(target)}/{triples[0]}/{PROFILE}/build/steamworks-sys*/out/{lib} "
+                        f"{q(target)}/{triples[0]}/{PROFILE}/build/steamworks-sys/*/out/{lib} 2>/dev/null "
+                        f"| head -n 1)\" {q(dest + '/' + lib)}")
+    return cmds
+
+
+def build_on_mac(workspace: Path, host: str, remote: str, jobs: str | None, steam: bool,
+                 stash: Path, extra: list[str], dry_run: bool) -> Path:
+    """Builds the macOS players on the Mac `host` over ssh (see
+    `mac_commands`) and copies them into `stash/macos/`, laid out like
+    `players/macos/`. A universal binary when the Mac has both Apple Rust
+    targets installed, otherwise for its own CPU."""
+    if not re.fullmatch(r"[A-Za-z0-9._/-]+", remote) or remote.startswith("/") or ".." in remote.split("/"):
+        raise DistError(f"--mac-dir {remote}: give a plain folder name below the Mac's home folder")
+    home = ssh_run(host, 'printf %s "$HOME"', dry_run, capture=True).strip() or "$HOME"
+    installed = ssh_run(host, 'PATH="$HOME/.cargo/bin:$PATH" rustup target list --installed', dry_run,
+                        capture=True).split()
+    triples = [t for t in APPLE_TRIPLES if t in installed] or (["aarch64-apple-darwin"] if dry_run else [])
+    if not triples:
+        raise DistError(f"Rust on {host} has no Apple target installed (rustup target add aarch64-apple-darwin)")
+    if len(triples) == 1:
+        print(f"note: {host} builds {triples[0]} players only (rustup target add "
+              f"{[t for t in APPLE_TRIPLES if t not in triples][0]} on the Mac for universal ones)", flush=True)
+    print(f"Sending the checkout to {host}:{remote}/src", flush=True)
+    tarball = b"" if dry_run else checkout_tarball(workspace)
+    root = shlex.quote(f"{home}/{remote}")
+    ssh_run(host, f"mkdir -p {root} && rm -rf {root}/src && mkdir {root}/src && tar -xzf - -C {root}/src",
+            dry_run, stdin=tarball)
+    for cmd in mac_commands(remote, home, triples, steam, jobs, extra):
+        ssh_run(host, cmd, dry_run)
+    dst = stash / "macos"
+    if dry_run:
+        return dst
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True)
+    import io
+    import tarfile
+    data = subprocess.run(["ssh", "-o", "BatchMode=yes", host, f"tar -czf - -C {root}/out ."],
+                          capture_output=True, check=True).stdout
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        for member in tar.getmembers():
+            name = Path(member.name)
+            if member.issym() or member.islnk() or name.is_absolute() or ".." in name.parts:
+                raise DistError(f"unexpected file {member.name} from {host}")
+        tar.extractall(dst)
+    return dst
+
+
 def main(argv: list[str]) -> int:
-    extra = argv[argv.index("--") + 1:] if "--" in argv else []
+    extra_args = argv[argv.index("--") + 1:] if "--" in argv else []
     args = argv[:argv.index("--")] if "--" in argv else argv
-    flags = {"--dry-run", "--layout", "--install-targets"}
-    valued = {"--out", "--targets", "--require", "--os"}
+    flags = {"--dry-run", "--layout", "--install-targets", "--no-steam"}
+    valued = {"--out", "--targets", "--require", "--os", "--extra-players", "--mac-host", "--mac-dir",
+              "--mac-jobs"}
     i = 0
     while i < len(args):
         if args[i] in valued:
@@ -447,8 +676,18 @@ def main(argv: list[str]) -> int:
     wanted_list = parse_targets(option("--targets"))
     required = parse_targets(option("--require")) or []
     targets = planned_targets(machine, wanted_list)
+    steam = "--no-steam" not in args
+    extra: dict[str, Path] = {}
+    if option("--extra-players"):
+        extra = extra_players(Path(option("--extra-players")).expanduser().resolve())
+    mac_host = option("--mac-host")
+    if mac_host and machine == "macos":
+        raise DistError("--mac-host is for building macOS players from another system; this is a Mac")
+    remote_targets = (["macos"] if mac_host else []) + [t for t in extra if t not in targets]
+    remote_targets = [t for t in remote_targets if wanted_list is None or t in wanted_list]
     if "--layout" in args:
-        print(json.dumps(layout(out, host, targets), indent=2))
+        print(json.dumps(layout(out, host, targets + [t for t in remote_targets if t not in targets], steam),
+                         indent=2))
         return 0
     if host not in targets:
         raise DistError(f"the package's own target ({host}) is always built; it cannot be left out")
@@ -462,10 +701,11 @@ def main(argv: list[str]) -> int:
         if why:
             skipped["windows"] = why
             targets.remove("windows")
-    if machine != "macos":
-        skipped["macos"] = "macOS players can only be built on a Mac (Apple's SDK)"
+    if machine != "macos" and "macos" not in remote_targets:
+        skipped["macos"] = ("macOS players can only be built on a Mac (Apple's SDK): "
+                            "pass --mac-host <ssh host> or --extra-players <folder>")
     for t in required:
-        if t not in targets:
+        if t not in targets + remote_targets:
             raise DistError(f"required target {t} cannot be built here: "
                             f"{skipped.get(t, 'not a target of this machine')}")
 
@@ -481,25 +721,43 @@ def main(argv: list[str]) -> int:
     editor = ["-p", "ember-editor", "--bin", "ember-editor", "--bin", "ember-ctl"]
     player = ["-p", "ember-runtime", "--bin", "ember-player"]
     cross = ["--target", WINDOWS_TRIPLE]
+    # The Steam players first: they share cargo's output file with the
+    # plain ones, so each is set aside before the plain build replaces it.
+    steam_targets = []
+    if steam:
+        for t in targets:
+            run(base + player + ["--features", "steam"] + (cross if t != machine else []) + extra_args,
+                workspace, env, dry_run)
+            if not dry_run:
+                stash_steam_player(target_dir, t, machine)
+            steam_targets.append(t)
     if host == machine:
-        run(base + editor + player + extra, workspace, env, dry_run)
+        run(base + editor + player + extra_args, workspace, env, dry_run)
         if "windows" in targets and machine != "windows":
-            run(base + player + cross + extra, workspace, env, dry_run)
+            run(base + player + cross + extra_args, workspace, env, dry_run)
     else:
         # A Windows package from Linux or macOS: everything for Windows in
         # one build, plus this machine's own player.
-        run(base + editor + player + cross + extra, workspace, env, dry_run)
+        run(base + editor + player + cross + extra_args, workspace, env, dry_run)
         if machine in targets:
-            run(base + player + extra, workspace, env, dry_run)
+            run(base + player + extra_args, workspace, env, dry_run)
+    if mac_host and "macos" in remote_targets:
+        extra["macos"] = build_on_mac(workspace, mac_host, option("--mac-dir") or "ember-dist-build",
+                                      option("--mac-jobs"), steam, target_dir / REMOTE_STASH, extra_args,
+                                      dry_run)
+    all_targets = targets + [t for t in remote_targets if t not in targets]
     if dry_run:
-        print(json.dumps(layout(out, host, targets), indent=2))
+        print(json.dumps(layout(out, host, all_targets, steam), indent=2))
         return 0
-    info = assemble(workspace, target_dir, out, host, targets, skipped, version, machine)
+    info = assemble(workspace, target_dir, out, host, all_targets, skipped, version, machine,
+                    steam_targets, extra)
     built_on = "" if host == machine else f" (built on {machine})"
     print(f"\nEmber {version} editor for {host}{built_on}: {out}")
     print(f"  editor            {mib(info['editor_bytes'])}")
     for t, p in info["players"].items():
         print(f"  players/{t:<9} {mib(p['bytes'])}  ({p['build'].get('profile')} profile, {p['build'].get('target')})")
+        if "steam" in p:
+            print(f"  players/{t}/steam {mib(p['steam']['bytes'])}")
     for t, why in skipped.items():
         print(f"  skipped {t}: {why}")
     return 0

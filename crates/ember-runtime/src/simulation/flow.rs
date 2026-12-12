@@ -534,6 +534,7 @@ impl Simulation {
             }
             Step::StartEnd => {
                 self.state.world.update_global_transforms();
+                self.keep_play_from_spot();
                 self.sync_audio(0.0);
                 Flow::Done
             }

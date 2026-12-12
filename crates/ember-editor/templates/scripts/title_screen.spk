@@ -17,6 +17,7 @@
 //   script that handles Escape (or `on_ui_cancel`) turns that menu off.
 // * Restarting the level (R with Game Rules) goes straight back into the
 //   game; tick `show_on_restart` to show the menu every time.
+// * The editor's Play From Here skips the menu (game.play_from_here()).
 export var pause_game: bool = true
 export var show_on_restart: bool = false
 // A canvas hidden while the menu is open (empty: the one named "HUD").
@@ -43,6 +44,12 @@ const HUD_NAME = "HUD"
 fn on_start() {
     if not hud.valid() {
         hud = world.find(HUD_NAME)
+    }
+    // The editor's Play From Here goes straight into the game, at the spot
+    // you chose.
+    if game.play_from_here() {
+        show_menu(false)
+        return
     }
     if save.get_bool(STARTED_KEY, false) and not show_on_restart {
         show_menu(false)

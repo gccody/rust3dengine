@@ -1384,6 +1384,18 @@ fn run(
     );
     let pause_menu = PauseMenu::new(escape.menu);
     log::info!("{}", escape.note);
+    // Steam first: started outside Steam, a game that must run through it
+    // quits here and Steam starts it again.
+    let steam = match ember_runtime::steam::Steam::start(&manifest.steam) {
+        ember_runtime::steam::SteamStart::RestartThroughSteam => {
+            log::info!("steam: restarting the game through the Steam client");
+            return Ok(());
+        }
+        ember_runtime::steam::SteamStart::Run(steam) => steam,
+    };
+    if manifest.steam.enabled() {
+        log::info!("steam: {}", steam.status());
+    }
     let mut sim = Simulation::from_scene_path(
         &manifest.startup_scene,
         assets,
@@ -1395,14 +1407,28 @@ fn run(
     sim.configure_audio(&manifest.audio);
     match &game_dir {
         Some(dir) => {
-            sim.set_save_backend(Arc::new(FsSaveBackend::new(userdata::saves_root(dir))));
-            log::info!("save data in {}", dir.display());
+            let local: Arc<dyn ember_runtime::core::save::SaveBackend> =
+                Arc::new(FsSaveBackend::new(userdata::saves_root(dir)));
+            // Steam Cloud mirrors the save files when the project asks.
+            match steam.cloud_backend(&manifest.steam) {
+                Some(cloud) => {
+                    sim.set_save_backend(Arc::new(
+                        ember_runtime::core::save::MirroredSaveBackend::new(local, cloud),
+                    ));
+                    log::info!("save data in {}, mirrored to Steam Cloud", dir.display());
+                }
+                None => {
+                    sim.set_save_backend(local);
+                    log::info!("save data in {}", dir.display());
+                }
+            }
         }
         None => log::warn!(
             "no per-user data directory (set {}); saves will not persist",
             userdata::DATA_DIR_ENV
         ),
     }
+    sim.state.steam = steam;
     let w = &manifest.window;
     sim.state
         .window

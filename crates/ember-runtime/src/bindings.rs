@@ -427,6 +427,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::bindings_rebind::register(&mut r)?;
     crate::bindings_players::register(&mut r)?;
     crate::bindings_save::register(&mut r)?;
+    crate::bindings_steam::register(&mut r)?;
     crate::bindings_platform::register(&mut r)?;
     crate::bindings_physics::register(&mut r)?;
     crate::bindings_character::register(&mut r)?;
@@ -1931,6 +1932,13 @@ fn register_misc(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         }
     ));
     reg!(r.function(
+        "game",
+        "play_from_here",
+        &[],
+        Type::Bool,
+        |s: &mut GameState, _a: &[Value]| { Ok(Value::Bool(s.play_from.is_some())) }
+    ));
+    reg!(r.function(
         "debug",
         "line",
         &[Type::Vec3, Type::Vec3, Type::Vec3],
@@ -2032,6 +2040,16 @@ fn register_ui(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let alpha = finite_f32(float(a, 4)?, "alpha")?.clamp(0.0, 1.0);
             ui_text_with_alpha(s, a, TextAlign::Left, alpha)
+        }
+    ));
+    reg!(r.function(
+        "ui",
+        "text_centered_alpha",
+        &[Type::Str, Type::Vec2, Type::Float, Type::Vec3, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let alpha = finite_f32(float(a, 4)?, "alpha")?.clamp(0.0, 1.0);
+            ui_text_with_alpha(s, a, TextAlign::Center, alpha)
         }
     ));
     reg!(r.function(

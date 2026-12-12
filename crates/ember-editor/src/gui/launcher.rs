@@ -97,6 +97,9 @@ pub struct Launcher {
     browse_entries: Vec<DirEntry>,
     browse_path_text: String,
     selected: Option<PathBuf>,
+    /// The folder browser picks the new project's location (Browse… next
+    /// to Location) instead of a project to open.
+    picking_location: bool,
     error: Option<String>,
     /// Where changed preferences are saved (no path: kept in memory, as in
     /// tests).
@@ -118,6 +121,7 @@ impl Launcher {
             browse_entries: Vec::new(),
             browse_path_text: start_dir.display().to_string(),
             selected: None,
+            picking_location: false,
             error: None,
             prefs_file: Default::default(),
             chosen: None,
@@ -272,9 +276,17 @@ impl Launcher {
         widgets::row(u, "Name", |u| {
             u.add(egui::TextEdit::singleline(&mut self.new_name).desired_width(f32::INFINITY));
         });
+        let mut browse = false;
         widgets::row(u, "Location", |u| {
+            browse = u
+                .button(format!("{}  Browse…", icons::FOLDER_OPEN))
+                .on_hover_text("Choose the folder the project goes in")
+                .clicked();
             u.add(egui::TextEdit::singleline(&mut self.new_location).desired_width(f32::INFINITY));
         });
+        if browse {
+            self.browse_for_location();
+        }
         let folder = PathBuf::from(self.new_location.trim()).join(folder_name(&self.new_name));
         widgets::row(u, "Folder", |u| {
             u.label(
@@ -318,12 +330,44 @@ impl Launcher {
         });
     }
 
+    /// Opens the folder browser to pick the new project's location,
+    /// starting at the location typed so far (or its nearest existing
+    /// parent).
+    fn browse_for_location(&mut self) {
+        let typed = PathBuf::from(self.new_location.trim());
+        let start = typed
+            .ancestors()
+            .find(|p| p.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.browse_dir.clone());
+        self.browse(start);
+        self.picking_location = true;
+        self.page = Page::Open;
+        self.error = None;
+    }
+
+    /// Takes the browsed (or selected) folder as the new project's
+    /// location and goes back to the New project page.
+    fn use_location(&mut self, dir: PathBuf) {
+        self.new_location = dir.display().to_string();
+        self.picking_location = false;
+        self.page = Page::New;
+    }
+
     fn open_page(&mut self, u: &mut Ui) {
-        u.label(RichText::new("Open project").heading());
-        widgets::hint(
-            u,
-            "Choose a folder that contains an ember.project.ron file (marked with an icon).",
-        );
+        if self.picking_location {
+            u.label(RichText::new("Choose a location").heading());
+            widgets::hint(
+                u,
+                "The new project gets its own folder inside the folder you choose.",
+            );
+        } else {
+            u.label(RichText::new("Open project").heading());
+            widgets::hint(
+                u,
+                "Choose a folder that contains an ember.project.ron file (marked with an icon).",
+            );
+        }
         u.add_space(6.0);
         u.horizontal(|u| {
             if widgets::icon_button(u, icons::ARROW_UP, "Parent folder").clicked()
@@ -371,7 +415,7 @@ impl Launcher {
             }
         });
         if let Some(p) = go {
-            if is_project(&p) {
+            if is_project(&p) && !self.picking_location {
                 self.chosen = Some(p);
             } else {
                 self.browse(p);
@@ -382,6 +426,21 @@ impl Launcher {
             .selected
             .clone()
             .unwrap_or_else(|| self.browse_dir.clone());
+        if self.picking_location {
+            u.horizontal(|u| {
+                if u.button("Back").clicked() {
+                    self.picking_location = false;
+                    self.page = Page::New;
+                }
+                if widgets::primary_button(u, "Use this folder")
+                    .on_hover_text(target.display().to_string())
+                    .clicked()
+                {
+                    self.use_location(target.clone());
+                }
+            });
+            return;
+        }
         u.horizontal(|u| {
             if u.button("Back").clicked() {
                 self.page = Page::Home;
@@ -609,6 +668,25 @@ mod tests {
         let saved = super::super::load_prefs(Some(&path));
         assert_eq!(saved.recent_projects, vec![b]);
         assert_eq!(saved.ui_scale, 1.75, "the editor's change survived");
+    }
+
+    #[test]
+    fn browse_picks_the_new_projects_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let games = dir.path().join("games");
+        std::fs::create_dir(&games).unwrap();
+        let mut l = Launcher::new(Prefs::default(), dir.path().to_path_buf());
+        l.page = Page::New;
+        // A location that does not exist yet starts the browser at its
+        // nearest existing parent.
+        l.new_location = games.join("not/yet").display().to_string();
+        l.browse_for_location();
+        assert_eq!(l.page, Page::Open);
+        assert_eq!(l.browse_dir, games);
+        l.use_location(games.clone());
+        assert_eq!(l.page, Page::New);
+        assert_eq!(PathBuf::from(&l.new_location), games);
+        assert!(!l.picking_location);
     }
 
     #[test]

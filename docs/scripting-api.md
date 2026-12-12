@@ -1364,6 +1364,7 @@ against them work at every scale.
 | `ui.text(text: str, pos: vec2, size: float, color: vec3)` | Text with its top-left at `pos`; `size` is the font height in pixels. |
 | `ui.text_centered(...)` / `ui.text_right(...)` | Same, anchored at the top-centre / top-right. |
 | `ui.text_alpha(text: str, pos: vec2, size: float, color: vec3, alpha: float)` | Like `ui.text` with opacity (`alpha` clamped to 0..1) — fading messages and damage numbers. |
+| `ui.text_centered_alpha(text: str, pos: vec2, size: float, color: vec3, alpha: float)` | `ui.text_centered` with opacity: a fading message centred on `pos`. |
 | `ui.rect(pos: vec2, size: vec2, color: vec3, alpha: float)` | Filled rectangle. |
 | `ui.line(a: vec2, b: vec2, width: float, color: vec3)` | Line segment. |
 | `ui.circle(center: vec2, radius: float, color: vec3, alpha: float)` | Filled circle. |
@@ -2147,6 +2148,78 @@ fn on_collision(other: entity) {
 }
 ```
 
+## `steam`
+
+Achievements, stats, leaderboards, rich presence, the overlay, DLC and
+cloud saves for games sold on Steam. Declare the game's App ID and its
+achievements, stats and leaderboards in **File → Project Settings →
+Steam**, and export with a Steam player (see
+[shipping.md](shipping.md#steam)).
+
+Every call works everywhere. When the game runs outside Steam (itch.io, the
+Steam client not running, a player built without Steam, no App ID), calls
+do nothing and return `false`, `0` or `""`; `steam.available()` says which
+case it is, for example to hide a leaderboard button. In the editor a
+**simulated Steam** answers instead (Project Settings → Steam shows what it
+received; RPC `steam.simulated`), and an achievement, stat or leaderboard
+the project does not declare is a warning in the console.
+
+| Function | Returns | |
+|---|---|---|
+| `steam.available()` | `bool` | Steam (or the editor's simulated Steam) is there |
+| `steam.is_simulated()` | `bool` | running in the editor's simulated Steam |
+| `steam.status()` | `str` | one line for logs: `"steam"`, `"simulated"`, or `"off: <why>"` |
+| `steam.user_name()` | `str` | the player's Steam name (`""` when off) |
+| `steam.user_id()` | `str` | the player's SteamID64 as text (`""` when off) |
+| `steam.app_id()` | `int` | the App ID Steam runs the game as (0 when off) |
+| `steam.language()` | `str` | the game language chosen in Steam (`"english"`, `"german"`…; `""` when off) |
+| `steam.unlock_achievement(id)` | `bool` | unlocks an achievement (its API name); Steam shows the pop-up |
+| `steam.clear_achievement(id)` | `bool` | locks it again (for testing) |
+| `steam.is_achievement_unlocked(id)` | `bool` | |
+| `steam.set_stat_int(id, value)` / `steam.set_stat_float(id, value)` | `bool` | sets a stat (whole number or decimal, as declared); a non-finite float is an error |
+| `steam.get_stat_int(id)` / `steam.get_stat_float(id)` | `int` / `float` | the stat's value (its default when never set; 0 when off) |
+| `steam.store_stats()` | `bool` | sends changed stats and achievements to Steam (call at checkpoints, not every frame) |
+| `steam.upload_score(board, score)` | `bool` | uploads a score to a leaderboard; Steam keeps the player's best |
+| `steam.request_scores(board, count)` | `bool` | asks for the top `count` (1 to 1000) entries |
+| `steam.scores_ready(board)` | `bool` | the requested entries arrived |
+| `steam.score_names(board)` / `steam.score_values(board)` | `[str]` / `[int]` | the entries, best first |
+| `steam.set_rich_presence(key, value)` | `bool` | what friends see, e.g. `("steam_display", "#Level")`; keys up to 64, values up to 256 characters |
+| `steam.clear_rich_presence()` | | |
+| `steam.open_overlay(page)` | `bool` | `"friends"`, `"community"`, `"players"`, `"settings"`, `"officialgamegroup"`, `"stats"`, `"achievements"` |
+| `steam.open_store(app_id)` | `bool` | the overlay's store page (0: this game), e.g. to sell DLC |
+| `steam.open_url(url)` | `bool` | an `http(s)` page in the overlay's browser |
+| `steam.overlay_active()` | `bool` | the overlay is open (pause the game) |
+| `steam.owns_dlc(app_id)` | `bool` | the player owns and installed this DLC (the editor answers "Owned in editor") |
+| `steam.cloud_enabled()` | `bool` | saves are mirrored to Steam Cloud (Project Settings → Steam → Cloud saves, and the player allows it) |
+
+**Cloud saves** need no calls: with *Cloud saves* on, every `save.commit`
+also writes the slot to Steam Cloud, and `save.load` reads the newer copy.
+
+```spark
+fn on_level_complete(level: int, seconds: float) {
+    steam.unlock_achievement("ACH_FIRST_LEVEL")
+    steam.set_stat_int("LEVELS_DONE", steam.get_stat_int("LEVELS_DONE") + 1)
+    steam.store_stats()
+    steam.upload_score("Fastest Level 1", int(seconds * 1000.0))
+    steam.set_rich_presence("steam_display", "#Playing")
+}
+
+fn show_leaderboard() {
+    if not steam.available() { return }
+    steam.request_scores("Fastest Level 1", 10)
+}
+
+fn on_update(dt: float) {
+    if steam.scores_ready("Fastest Level 1") {
+        let names = steam.score_names("Fastest Level 1")
+        let times = steam.score_values("Fastest Level 1")
+        for i in 0..names.len() {
+            print(names[i] + ": " + str(times[i]))
+        }
+    }
+}
+```
+
 ## `display`
 
 Window settings for settings menus. Requests are validated immediately and
@@ -2272,14 +2345,14 @@ move freely.
 | **Timer** | Counts down, shows m:ss, sets `time_up`. | Any entity. | `seconds`, `label`, `running`, `time_up` |
 | **Character animation** | Plays idle / walk / run / jump clips from how its parent moves. | The model under the player. | the clip names, `run_speed`, `blend`, `turn_speed` |
 | **Rotator** | Spinner: spins around any of its own axes (obstacles, fans, windmills, coins). | Anything; a Kinematic body to push the player. | `degrees_per_second` (a `vec3`: degrees around X, Y, Z) |
-| **Spawn point** | Moves the player onto it at start; respawns it there (without reloading) when it falls below `fall_height`, its `health` drops to 0, or a kill zone asks; gives the health back and keeps it full for `protect_time`. Tags its entity `spawn_point`. | A flat pad. | `target_tag`, `place_at_start`, `spawn_height`, `fall_height`, `respawn_at_zero_health`, `protect_time`, `respawn_position`, `respawn_now`, `respawns` |
+| **Spawn point** | Moves the player onto it at start (not with the editor's Play From Here: the player starts, and respawns, on the chosen spot); respawns it there (without reloading) when it falls below `fall_height`, its `health` drops to 0, or a kill zone asks; gives the health back and keeps it full for `protect_time`. A respawn is seen and heard: the screen flashes `flash_color` for `flash_seconds`, `respawn_message` ("Try again!") fades out and `respawn_sound` plays (**Create → Gameplay → Spawn Point** picks the starter `hurt.wav`); clear them to turn each off. Tags its entity `spawn_point`. | A flat pad. | `target_tag`, `place_at_start`, `spawn_height`, `fall_height`, `respawn_at_zero_health`, `protect_time`, `flash_seconds`, `flash_color`, `respawn_message`, `respawn_sound`, `respawn_position`, `respawn_now`, `respawns` |
 | **Checkpoint** | When the player touches it, the spawn point's `respawn_position` moves above it (the last one touched wins); lights up and says "Checkpoint!" the first time. | A trigger. | `target_tag`, `spawn_height`, `reached_color`, `reached` |
 | **Kill zone** | Sends the player back to the last checkpoint (sets the spawn point's `respawn_now`); without a spawn point, restarts the level. | A trigger (the void under a level) or a solid (a kill brick). | `target_tag` |
-| **Jump pad** | Launches the player up (plus `push_forward` along its forward axis) by setting its `velocity`: a walking character and a dynamic body (a rolling ball) alike; `cooldown` makes one touch one jump. **Create → Gameplay → Jump Pad** makes one. | A trigger reaching a little above the pad. | `target_tag`, `launch_speed`, `push_forward`, `sound`, `cooldown` |
+| **Jump pad** | Launches the player up (plus `push_forward` along its forward axis) by setting its `velocity`: a walking character and a dynamic body (a rolling ball) alike; `target_height` (m, when > 0) replaces `launch_speed` with the speed that reaches that height; `cooldown` makes one touch one jump. A selected pad shows its throw in the Scene view. **Create → Gameplay → Jump Pad** makes one. | A trigger reaching a little above the pad. | `target_tag`, `launch_speed`, `target_height`, `push_forward`, `sound`, `cooldown` |
 | **Goal** | The finish line: touching it wins. With `need_all_coins`, only once no entity tagged `coin_tag` is left ("Collect all the coins first (3 left)"). Tells the Game rules (`won`), or shows "You win!" itself and `restart_key` restarts. Tags its entity `goal`. | A trigger. | `target_tag`, `need_all_coins`, `coin_tag`, `restart_key`, `reached` |
-| **Game rules** | Score (`points_per_coin` per collected coin, plus what scripts add), a timer counting up or a `time_limit` counting down, lives (spawn point respawns), win (all coins, unless the level has a Goal; or `won` set) and lose (time up, out of lives, player destroyed; without a spawn point also falling or 0 health); shows them ("Gems 3 / 7" with `collectible_name`, the score in front with `show_score` or when there is nothing to collect) in the UI texts `score_label`, `timer_label`, `message_label` (entity fields: **Create → Gameplay → Game Rules + HUD** connects the texts it makes, so two of them never share a HUD; empty: draws its own), stops the game at the end and restarts on `restart_key`. Tags its entity `game_rules`. | One empty entity (or the HUD canvas). | `target_tag`, `coin_tag`, `points_per_coin`, `score`, `collectible_name`, `show_score`, `win_with_all_coins`, `time_limit`, `show_timer`, `lives`, `fall_height`, `restart_key`, `freeze_on_end`, `score_label`, `timer_label`, `message_label`, `won`, `lost`, `clock` |
+| **Game rules** | Score (`points_per_coin` per collected coin, plus what scripts add), a timer counting up or a `time_limit` counting down, lives (spawn point respawns), win (all coins, unless the level has a Goal; or `won` set) and lose (time up, out of lives, player destroyed; without a spawn point also falling or 0 health); shows them ("Gems 3 / 7" with `collectible_name`, the score in front with `show_score` or when there is nothing to collect) in the UI texts `score_label`, `timer_label`, `message_label` (entity fields: **Create → Gameplay → Game Rules + HUD** connects the texts it makes, so two of them never share a HUD; empty: draws its own), shows the player's health with `show_health` (ticked by **Create → Gameplay → Game Rules + HUD** in a level with an enemy or a hazard), stops the game at the end with `win_text`, `lose_text`, `time_up_text`, `out_of_lives_text` or `fell_off_text` (plus "Press R to play again" with `show_restart_hint`) and restarts on `restart_key`. Tags its entity `game_rules`. | One empty entity (or the HUD canvas). | `target_tag`, `coin_tag`, `points_per_coin`, `score`, `collectible_name`, `show_score`, `win_with_all_coins`, `time_limit`, `show_timer`, `lives`, `fall_height`, `restart_key`, `show_health`, `win_text`, `lose_text`, `time_up_text`, `out_of_lives_text`, `fell_off_text`, `show_restart_hint`, `freeze_on_end`, `score_label`, `timer_label`, `message_label`, `won`, `lost`, `clock` |
 | **Title screen** | The start menu: shows its `menu` (a full-screen background with the game's title) and pauses the game behind it (`pause_game`: `time.set_scale(0)`), hiding the `hud` canvas (empty: the one named `HUD`); **Play** hides the menu and starts the game; **Options** swaps the buttons for the `options_panel`, whose `volume_slider` sets the master volume (`audio.set_master_volume`, kept with `prefs.save_settings()` on **Back** and restored by `prefs.apply_settings()` at the next start); **Quit** calls `game.quit()`. Focuses Play for keyboard and gamepad players. It leaves Escape alone, so the exported game's built-in pause menu stays on. A restart of the level (`scene.load`) goes straight into the game (it remembers it was started in the working save) unless `show_on_restart`. `open` is true while the menu shows. **Create → Gameplay → Title Screen** builds the menu and connects every part. | A screen canvas holding the menu (UI events reach the canvas's script). | `pause_game`, `show_on_restart`, `hud`, `menu`, `buttons`, `play_button`, `options_button`, `quit_button`, `options_panel`, `volume_slider`, `back_button`, `open` |
-| **Enemy chaser** | Chases the player within `sight_range` with the character motor (around walls along a navmesh path when the scene has one, straight otherwise), faces where it walks, hurts on touch every `hit_cooldown` seconds (2) with a knockback and stands still for `pause_after_hit` so the player can get away; waits `start_delay` seconds (2) after the game starts before chasing. Tags its entity `enemy`. | A capsule; it adds a Character Controller. **Create → Gameplay → Enemy** puts it at least 8 m from the player. | `target_tag`, `speed`, `sight_range`, `damage`, `hit_range`, `hit_cooldown`, `pause_after_hit`, `start_delay`, `knockback`, `turn_speed`, `chasing` |
+| **Enemy chaser** | Chases the player within `sight_range` (8 m) at `speed` (2.5 m/s; the Player controller walks at 6) with the character motor (around walls along a navmesh path when the scene has one, straight otherwise), faces where it walks, hurts on touch every `hit_cooldown` seconds (2) with a knockback and stands still for `pause_after_hit` (1 s) so the player can get away; waits `start_delay` seconds (3) after the game starts before chasing. `difficulty` (**Easy**, **Normal**, **Hard**) scales those in one go: Easy is 30% slower with 30% less sight, waits 2 s longer and hits half as often; Hard is 40% faster, sees 50% further, waits half as long and hits more often; Normal uses the values as set. Tags its entity `enemy`. | A capsule; it adds a Character Controller. **Create → Gameplay → Enemy** puts it at least 11 m from the player, out of sight. | `difficulty`, `target_tag`, `speed`, `sight_range`, `damage`, `hit_range`, `hit_cooldown`, `pause_after_hit`, `start_delay`, `knockback`, `turn_speed`, `chasing` |
 | **Enemy patrol** | A state machine (`enum State { Patrol, Chase, Return }` and `match`): walks the stops of its `route` (the route entity's children, in order; without one, back and forth along its X axis), chases a player within `sight_range`, gives up beyond `lose_range` and goes back. Hurts like the chaser. Tags its entity `enemy`. | A capsule. | `route`, `patrol_distance`, `walk_speed`, `chase_speed`, `wait_time`, `sight_range`, `lose_range`, `target_tag`, `damage`, `hit_range`, `hit_cooldown`, `knockback`, `turn_speed`, `state_name` |
 | **Door** | Opens smoothly (slides up by its height, or swings on its left edge) when the player walks into it once the entity named `key` is gone (picked up), saying "Locked: find the Key" before; or while its `switch` is pressed. Can close again. | A scaled cube with a Kinematic body. | `key`, `switch`, `target_tag`, `swing`, `swing_degrees`, `slide_height`, `open_time`, `stay_open`, `close_after`, `open` |
 | **Switch** | A button or pressure plate: `pressed` while the player stands on it, or flipped on every step with `toggle`; sinks and changes colour. | A flat cube (trigger or solid). | `target_tag`, `toggle`, `pressed`, `sink`, `pressed_color` |
@@ -2322,6 +2395,14 @@ says once in the console what to add.
   (`scene.load(scene.current())`, a restart) loads it as it was when Play
   was pressed, unsaved edits included, not the file on disk.
 * `game.quit()` — request exit (the player closes; the editor stops play).
+* `game.play_from_here() -> bool` — true while the editor runs the game with
+  **Play From Here** (right-click in the Scene view, or Ctrl+Shift+F5): the player was
+  put on a chosen spot before `on_start`. Scripts that place the player at
+  the start or show a title screen or intro skip that when it is true (the
+  Spawn point and Title screen templates do). The engine also puts the
+  player back on the spot when an `on_start` moved it anyway. False in
+  exported games and after the game changes scenes (a restart starts
+  normally).
 * `debug.line(a: vec3, b: vec3, color: vec3)` — draw a line this frame.
 * `debug.warn(message: str)` — log a warning. (`print(...)` logs info.)
 

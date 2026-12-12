@@ -61,7 +61,7 @@ pub fn contents(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.checkbox(&mut ui.view.game_ui, "Game UI (edit and pick in the view)");
             m.checkbox(
                 &mut ui.view.fade_game_ui,
-                "Fade game UI while editing 3D objects",
+                "Fade game UI unless a UI element is selected",
             );
             m.add_enabled(
                 ui.view.game_ui,

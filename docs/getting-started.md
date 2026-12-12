@@ -79,16 +79,20 @@ in the [Editor cheat sheet](editor-reference.md).
 
 ## 3. Make the player
 
-1. Open the **Create** menu and click **Physics → Player Character**. A blue capsule named `Player` appears on the ground in
-   front of the camera. It already has everything a walking character
-   needs: a **Character Controller** (walks up steps and slopes, sticks to
-   the ground going down them, rides moving platforms), a kinematic **Rigid
-   Body** and a capsule **Collider** (it bumps into things).
-2. Look at the inspector header: the capsule is tagged `player`. Tags let
+1. Open the **Create** menu and click **Physics → Player Character**. A
+   character named `Player` appears on the ground in front of the camera:
+   the Starter Content humanoid (copied into `assets/starter/models/`),
+   with idle, walk, run, jump and fall animations that play from how it
+   moves. It already has everything a walking character needs: a
+   **Character Controller** (walks up steps and slopes, sticks to the
+   ground going down them, rides moving platforms), a kinematic **Rigid
+   Body** and a capsule **Collider** (it bumps into things; the humanoid is
+   only its look).
+2. Look at the inspector header: the player is tagged `player`. Tags let
    scripts recognise objects (type into **+ add tag** and press Enter to add
    one).
 3. Press **Play** (or **Ctrl+P** / **F5**, which also work while you type in
-   a script). The capsule stands on the floor; it does not move yet. Press
+   a script). The player stands on the floor, breathing; it does not move yet. Press
    **Play** again (it shows a stop square while playing) or **Shift+F5** to
    stop — everything goes back to how it was.
 
@@ -103,8 +107,8 @@ and the game script find the player by its `player` tag, whatever its name.
 
 **Have your own character model?** Drag a glTF or GLB file from **Assets**
 onto `Player` in the hierarchy (or onto it in the Scene view). The model
-becomes the player's look — standing on the capsule's feet, sized to it —
-the capsule mesh is removed (its collider stays), and if the model has
+replaces the humanoid as the player's look — standing on the capsule
+collider's feet, sized to it — and if the model has
 animations, a **Character animation** script plays its idle, walk, run and
 jump clips from the controller's speed. See
 [Use your own character](#use-your-own-character).
@@ -127,11 +131,12 @@ jump clips from the controller's speed. See
    direction and calls `self.walk(...)`, and **Space** calls `self.jump()`.
    The Character Controller does the rest: gravity, steps, slopes and
    jumps.
-4. Press **Play**, then **click the Scene view** so the game receives the
-   keyboard (that click only hands the input over: it does not reach the
-   game or select anything). Walk with **W A S D** (or the arrow keys),
-   jump with **Space**. Press **Shift+Esc**, or click any other panel or a
-   script tab, to give the mouse and keyboard back to the editor.
+4. Press **Play**: the game gets the keyboard and mouse at once. Walk with
+   **W A S D** (or the arrow keys), jump with **Space**. Press
+   **Shift+Esc**, or click any other panel or a script tab, to give the
+   mouse and keyboard back to the editor; click the Scene view to hand them
+   to the game again (that click only hands the input over, unless it lands
+   on one of the game's buttons, which it presses too).
 
 ![Playing in the editor](images/play-mode.png)
 
@@ -165,7 +170,7 @@ Walk a few steps and the player leaves the screen: the game shows what
 1. Right-click `Main Camera` in the hierarchy → **Attach new script…**. The
    editor suggests the **Follow camera** template for a camera; keep it and
    click **Create**.
-2. Press **Play**, click the view and walk around: the camera follows from
+2. Press **Play** and walk around: the camera follows from
    behind and above, and moves in front of walls that would hide the
    player.
 
@@ -229,9 +234,9 @@ everything it can do.
    to read on any background) and **Size** to `48`. Leave **Text** empty.
 4. `‹Score›` now sits in the top-left corner of the Scene view, where the
    game will show the score. The Scene view previews the game UI: the
-   **Game UI** button in the view's toolbar (the four squares) hides and
-   shows it, and it fades while a 3D object is selected so the level shows
-   through (**View → Fade game UI while editing 3D objects** turns that
+   **UI** button in the view's toolbar hides and shows it, and it is faded
+   unless a UI element is selected, so the level always shows through
+   (**View → Fade game UI unless a UI element is selected** turns that
    off).
 
 **Shortcut:** **Create → Game UI → HUD Text** does steps 1 to 3 in one
@@ -358,7 +363,7 @@ hurts the player: touch it three times and you lose.
    nothing in the scene is tagged `player` (`target_tag`), the inspector
    says so in red, and the console says so (once per hazard) when something
    touches the lava.
-5. Press **Play**, click the view and walk into the lava. The player is
+5. Press **Play** and walk into the lava. The player is
    thrown back and blinks for a moment (it cannot be hurt again while it
    blinks), and the console shows `ouch! health 2.0`: the Player controller
    from step 4 has `health` 3 and loses one point per hit. At 0 it stops
@@ -636,7 +641,7 @@ negative Z goes away from the camera).
     keys, Enter and a gamepad work too. Change the title, the button texts
     and colours by selecting them under `Title Screen` in the Hierarchy.
 
-Press **Play**, click the Scene view and run the course: walk off the pad,
+Press **Play** and run the course: walk off the pad,
 jump up to the checkpoint, ride the moving platform, hop the red stripe and
 touch the flag. Then make it yours: duplicate platforms with **Ctrl+D**,
 spread them further apart, put a **Create → Gameplay → Jump Pad** in front
@@ -646,6 +651,15 @@ platforms colours and models from the [Starter Content](#starter-content).
 The **Place** strip under the Scene view (**B**) puts platforms, ramps and
 stairs where you click, which is quicker than typing positions once you get
 going.
+
+**Try a jump without running the whole course.** Right-click a platform in
+the Scene view and choose **Play From Here** (or point at it and press
+**Ctrl+Shift+F5**): the game starts with the player standing right there, skipping the
+title screen, and falling brings you back to that spot until you touch a
+checkpoint. Press the stop button (or **Ctrl+P**) to go back to editing, move
+the platform, and try again. Select the `Player` or the `Spawn Point` to see
+how far and how high the player can jump (the green arc in the Scene view);
+select a Jump Pad to see where it throws you.
 
 ## Block out a level
 
@@ -716,8 +730,9 @@ like shiny plastic gets a **Make matte** button in its material section.
 
 The **Starter Content** tab (next to **Assets**; **View → Show Starter
 Content** or **Assets → New → From Starter Content…** also open it) holds
-free models, materials, sounds and music that come with the editor: a coin,
-a gem, a heart, a key, a crate, a tree, a rock, spikes and a flag; grid
+free models, materials, sounds and music that come with the editor: a
+character, a coin, a gem, a heart, a key, a crate, a tree, a rock, spikes
+and a flag; grid
 "prototype" materials for blocking out levels, and wood, stone, grass, gold
 and lava; jump, pickup, hurt, checkpoint, win and lose sounds and more; two
 music loops. They are all CC0, so you can use them in any game.
@@ -731,13 +746,21 @@ music loops. They are all CC0, so you can use them in any game.
   button on its tile).
 * **Add to project** only copies the file.
 
+Some models arrive ready to play, as the piece they picture: the **coin**
+and the **gem** as collectibles, the **key** as a pickup named Key, the
+**flag** as the Goal and the **spikes** as a hazard that hurts and knocks
+the player back. Each has its trigger and script, like the pieces of
+**Create → Gameplay**; remove the script in the inspector to keep only the
+look. The **character** is what new Player Characters wear; drop it onto
+another character to dress it.
+
 Whatever you use is copied into your project, under `assets/starter/`, and
 exported with your game; a tile with a check mark is already there. A drag
 you drop on nothing copies nothing.
 
 ## Use your own character
 
-The blue capsule is only the player's stand-in. To give it a real look,
+The Starter Content humanoid is only the player's stand-in. To give it your own look,
 import a glTF or GLB character (drag the file into **Assets**, or **File →
 Import…**), then drag it from **Assets** onto `Player` — its row in the
 hierarchy, or the capsule in the Scene view. In one undo step the editor:

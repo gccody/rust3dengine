@@ -1,6 +1,6 @@
 //! Offscreen pictures of assets: a material on a sphere, a material graph on its chosen
-//! preview mesh (sphere, cube or plane), a model framed by its bounds, an HDRI sky around a
-//! mirror ball.
+//! preview mesh (sphere, cube or plane), a model or a prefab framed by its bounds, an HDRI
+//! sky around a mirror ball.
 //!
 //! The asset browser's thumbnails, the material inspector's preview sphere
 //! ([`crate::gui::previews`]) and the `asset.preview` RPC method all draw through
@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use ember_runtime::asset_import::{self, ModelDetail};
@@ -30,7 +31,9 @@ use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{EulerRot, Quat, Vec3, Vec4};
 use ember_runtime::core::import_settings::TextureUse;
 use ember_runtime::core::lookdev::MATERIAL_EXTENSION;
+use ember_runtime::core::prefab::{ExpandedPrefab, PrefabCache};
 use ember_runtime::core::scene::SceneSettings;
+use ember_runtime::core::world::{EntityRecord, OutsideRefs};
 use ember_runtime::core::{
     DirectionalLight, Material, MeshRenderer, MeshSource, Primitive, Transform, World,
 };
@@ -42,7 +45,7 @@ use ember_runtime::renderer::{
     CameraDesc, EnvironmentFilter, EnvironmentOptions, FilteredEnvironment, GpuContext,
 };
 use ember_runtime::scene_manager::{
-    AssetUploadQueue, DecodedAsset, add_material_textures, material_asset_textures,
+    AssetUploadQueue, DecodedAsset, add_material_textures, material_asset_textures, scene_assets,
 };
 use ember_runtime::texture_cache;
 use serde::Serialize;
@@ -71,6 +74,10 @@ pub enum PreviewKind {
     Model,
     /// An HDRI sky around a mirror ball.
     Hdri,
+    /// A `.prefab.ron`: everything it draws (nested prefabs expanded), framed by its
+    /// bounds. A prefab that draws nothing (a light, an empty with a script) has no
+    /// picture and keeps its icon.
+    Prefab,
 }
 
 impl PreviewKind {
@@ -85,6 +92,8 @@ impl PreviewKind {
             Some(Self::Model)
         } else if p.ends_with(".hdr") {
             Some(Self::Hdri)
+        } else if p.ends_with(".prefab.ron") {
+            Some(Self::Prefab)
         } else {
             None
         }
@@ -116,6 +125,8 @@ pub struct PreviewJob {
     /// For a material: unsaved values to show instead of the file's (the material editor
     /// while a value is dragged).
     pub draft: Option<Material>,
+    /// For a prefab: its expansion (nested prefabs resolved), or why it cannot be read.
+    pub prefab: Option<Result<Arc<ExpandedPrefab>, String>>,
 }
 
 impl PreviewJob {
@@ -125,9 +136,17 @@ impl PreviewJob {
             .map_err(|e| EditorError::Invalid(e.to_string()))?;
         let kind = PreviewKind::of(&path).ok_or_else(|| {
             EditorError::Invalid(format!(
-                "`{path}` has no preview (materials, .glb/.gltf models and .hdr skies do)"
+                "`{path}` has no preview (materials, .glb/.gltf models, prefabs and .hdr skies do)"
             ))
         })?;
+        // Expanding reads only the small prefab files; the models and textures they draw
+        // are decoded by `prepare`, off the UI thread.
+        let prefab = (kind == PreviewKind::Prefab).then(|| {
+            let assets: Arc<dyn AssetSource> = core.assets.clone();
+            PrefabCache::new(assets)
+                .expand(&path)
+                .map_err(|e| e.to_string())
+        });
         let settings = match kind {
             PreviewKind::Model => core.model_import_settings(&path).unwrap_or_default(),
             _ => crate::core::ModelImportSettings::default(),
@@ -147,6 +166,7 @@ impl PreviewJob {
             material_names: settings.material_names,
             stage,
             draft: None,
+            prefab,
         })
     }
 
@@ -294,6 +314,12 @@ fn stage_settings(job: &PreviewJob) -> SceneSettings {
 /// A world with the preview's key light.
 fn stage_world(job: &PreviewJob) -> World {
     let mut world = World::new();
+    add_stage_light(&mut world, job);
+    world
+}
+
+/// Adds the preview's key light to `world`.
+fn add_stage_light(world: &mut World, job: &PreviewJob) {
     if let Some(sun) = job.light() {
         let id = world.spawn_named("Preview light");
         let _ = world.insert(
@@ -305,7 +331,6 @@ fn stage_world(job: &PreviewJob) -> World {
         );
         let _ = world.insert(id, sun.light);
     }
-    world
 }
 
 fn sphere(world: &mut World, renderer: MeshRenderer) {
@@ -340,6 +365,46 @@ pub struct Prepared {
     /// The sky, filtered by a worker ([`PreviewSkies`]); without it the renderer filters
     /// the sky itself when it draws.
     pub environment: Option<FilteredEnvironment>,
+    /// A prefab's entities (prefab previews).
+    pub world: Option<World>,
+}
+
+/// A plain copy of an expanded prefab in a world of its own (no instance links), as
+/// placing it would draw it.
+pub fn prefab_world(prefab: &ExpandedPrefab) -> Result<World, String> {
+    let records: Vec<EntityRecord> = prefab
+        .entities
+        .iter()
+        .map(|e| EntityRecord {
+            prefab_instance: None,
+            ..e.record.clone()
+        })
+        .collect();
+    let mut world = World::new();
+    let ids = world
+        .instantiate_records(&records, OutsideRefs::Clear)
+        .map_err(|e| format!("{}: {e}", prefab.path))?;
+    // At the origin, as a fresh placement shows it (the root keeps the position it was
+    // made at).
+    if let Some(&root) = ids.first()
+        && let Some(mut t) = world.get_mut::<Transform>(root)
+    {
+        t.translation = Vec3::ZERO;
+    }
+    Ok(world)
+}
+
+/// The files a prefab's picture depends on besides the prefab itself: the prefabs nested
+/// in it, the models it draws and their material assets.
+pub fn prefab_dependencies(prefab: &ExpandedPrefab) -> Vec<String> {
+    let mut files: BTreeSet<String> = prefab.dependencies.clone();
+    if let Ok(world) = prefab_world(prefab) {
+        let used = scene_assets(&world);
+        files.extend(used.models);
+        files.extend(used.materials);
+    }
+    files.remove(&prefab.path);
+    files.into_iter().collect()
 }
 
 /// Reads and decodes an HDRI for a preview, scaled down to [`PREVIEW_SKY_WIDTH`].
@@ -616,6 +681,38 @@ pub fn prepare(assets: &dyn AssetSource, job: &PreviewJob) -> Result<Prepared, S
                 files: parsed.files,
             });
         }
+        PreviewKind::Prefab => {
+            let prefab = match &job.prefab {
+                Some(Ok(p)) => p.clone(),
+                Some(Err(e)) => return Err(e.clone()),
+                None => return Err(format!("{} was not expanded", job.path)),
+            };
+            let world = prefab_world(&prefab)?;
+            let used = scene_assets(&world);
+            let mut textures = used.textures;
+            // Materials extracted from the placed models replace theirs (the renderer
+            // reads the import settings): their textures are decoded here too.
+            let mut materials = used.materials.clone();
+            for model in &used.models {
+                let (settings, _) = asset_import::model_settings(assets, model);
+                materials.extend(settings.materials.into_iter().flatten());
+            }
+            textures.extend(material_asset_textures(assets, &materials));
+            out.decoded = decode_textures(assets, textures);
+            for model in &used.models {
+                // A model that cannot be read is left out of the picture (the renderer
+                // reports it when the prefab is placed).
+                match asset_import::parse_model(assets, model, ModelDetail::Full) {
+                    Ok(parsed) => out.decoded.push(DecodedAsset::Model {
+                        path: model.clone(),
+                        scene: Box::new(parsed.scene),
+                        files: parsed.files,
+                    }),
+                    Err(e) => log::debug!("preview of {}: {model}: {e}", job.path),
+                }
+            }
+            out.world = Some(world);
+        }
     }
     Ok(out)
 }
@@ -766,6 +863,17 @@ pub fn render_prepared(
                 .ok_or_else(|| format!("{} has no visible meshes", job.path))?;
             framing_camera(center, radius)
         }
+        PreviewKind::Prefab => {
+            let mut prefab = prepared
+                .world
+                .ok_or_else(|| format!("{} was not prepared", job.path))?;
+            add_stage_light(&mut prefab, job);
+            world = prefab;
+            world.update_global_transforms();
+            let (center, radius) = model_bounds(ctx, renderer, assets, &world)
+                .ok_or_else(|| format!("{} draws nothing", job.path))?;
+            framing_camera(center, radius)
+        }
     };
     let pixels = renderer
         .render_to_rgba(
@@ -797,8 +905,9 @@ fn model_bounds(
     ids.sort();
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let inactive = world.inactive_entities();
     for id in ids {
-        if world.get::<MeshRenderer>(id).is_none() {
+        if !world.get::<MeshRenderer>(id).is_some_and(|mr| mr.visible) || inactive.contains(&id) {
             continue;
         }
         let Some(b) = renderer.local_bounds(ctx, assets, world, id) else {
@@ -851,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn only_materials_models_and_skies_have_previews() {
+    fn materials_models_prefabs_and_skies_have_previews() {
         assert_eq!(
             PreviewKind::of("a/b.material.ron"),
             Some(PreviewKind::Material)
@@ -859,6 +968,10 @@ mod tests {
         assert_eq!(PreviewKind::of("m.GLB"), Some(PreviewKind::Model));
         assert_eq!(PreviewKind::of("m.gltf"), Some(PreviewKind::Model));
         assert_eq!(PreviewKind::of("sky.hdr"), Some(PreviewKind::Hdri));
+        assert_eq!(
+            PreviewKind::of("prefabs/Lamp.PREFAB.ron"),
+            Some(PreviewKind::Prefab)
+        );
         assert_eq!(PreviewKind::of("t.png"), None);
         assert_eq!(PreviewKind::of("main.scene.ron"), None);
         assert_eq!(PreviewKind::of("m.glb.import.ron"), None);
@@ -948,6 +1061,60 @@ mod tests {
             centre[0] > centre[1] * 2 && centre[0] > centre[2] * 2,
             "the crate is red: {centre:?}"
         );
+
+        // A prefab: the model it places (red here), wherever it was made, framed in the
+        // middle; its nested files are what the picture depends on.
+        let placed = core
+            .import_model(
+                "models/crate.glb",
+                None,
+                Some(Transform {
+                    translation: Vec3::new(40.0, 3.0, -7.0),
+                    ..Transform::default()
+                }),
+            )
+            .unwrap();
+        let mut ids = core.world.entities();
+        ids.sort();
+        for id in ids {
+            if let Some(mut mr) = core.world.get_mut::<MeshRenderer>(id) {
+                mr.material_asset = Some("red.material.ron".into());
+            }
+        }
+        core.create_prefab(placed, "prefabs/crate.prefab.ron")
+            .unwrap();
+        let job = PreviewJob::for_asset(&core, "prefabs/crate.prefab.ron", 64).unwrap();
+        let expanded = job.prefab.clone().unwrap().unwrap();
+        let deps = prefab_dependencies(&expanded);
+        assert!(
+            deps.contains(&"models/crate.glb".to_string())
+                && deps.contains(&"red.material.ron".to_string()),
+            "{deps:?}"
+        );
+        let prepared = prepare(core.assets.as_ref(), &job).unwrap();
+        assert!(
+            prepared.decoded.iter().any(
+                |d| matches!(d, DecodedAsset::Model { path, .. } if path == "models/crate.glb")
+            ),
+            "the model is decoded off the UI thread"
+        );
+        let pixels =
+            render_prepared(&gpu, &mut renderer, core.assets.as_ref(), &job, prepared).unwrap();
+        let centre = &pixels[(32 * 64 + 32) * 4..][..4];
+        assert!(
+            centre[0] > 60 && centre[0] > centre[1] * 2 && centre[0] > centre[2] * 2,
+            "the red crate fills the middle: {centre:?}"
+        );
+        // A prefab that draws nothing keeps its icon; a broken one says why.
+        let empty = core.create_entity("Marker", None, None).unwrap();
+        core.create_prefab(empty, "prefabs/marker.prefab.ron")
+            .unwrap();
+        let job = PreviewJob::for_asset(&core, "prefabs/marker.prefab.ron", 64).unwrap();
+        let err = render(&gpu, &mut renderer, core.assets.as_ref(), &job).unwrap_err();
+        assert!(err.contains("draws nothing"), "{err}");
+        std::fs::write(core.project_dir.join("prefabs/broken.prefab.ron"), "(oops").unwrap();
+        let job = PreviewJob::for_asset(&core, "prefabs/broken.prefab.ron", 64).unwrap();
+        assert!(render(&gpu, &mut renderer, core.assets.as_ref(), &job).is_err());
 
         // An HDRI sky: decoded by `prepare`, filtered and drawn by `render_prepared`.
         let hdr = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

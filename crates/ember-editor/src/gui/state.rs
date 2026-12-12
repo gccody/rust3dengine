@@ -724,9 +724,11 @@ pub struct UiState {
     pub game_scale: f32,
     /// Keyboard/mouse go to the running game.
     pub game_input: bool,
-    /// The click that gave the game the input is still held: its release
-    /// is not the game's either (the focus click never fires a weapon or
-    /// presses a game button).
+    /// The click that gave the game the input (a click into the view, or
+    /// the Play button's) is still in flight: its release is not the
+    /// game's either (the focus click never fires a weapon) and it does
+    /// not take the input back as a click elsewhere. A click on one of the
+    /// game's own buttons is passed on instead (see `viewport`).
     pub capture_click: bool,
     /// Keeps keys held for the game out of the editor after it loses them.
     pub input_guard: super::input_guard::InputGuard,
@@ -886,9 +888,6 @@ pub struct UiState {
     /// The exported game being zipped (or the last zip made); outlives the
     /// Export dialog (see `export_dialog`).
     pub export_zip: Option<super::export_dialog::ZipJob>,
-    /// The itch.io upload running or finished last (see
-    /// `crate::core::itch`).
-    pub itch_push: Option<crate::core::itch::PushJob>,
     /// Rendered previews of materials, models and skies (thumbnails, material inspector).
     pub previews: super::previews::Previews,
     /// The system file dialogs (File → Import); unavailable by default (tests), detected
@@ -912,6 +911,10 @@ pub struct ConsoleState {
     pub warn: bool,
     /// Show errors.
     pub error: bool,
+    /// Show the `[audio] Playing …` line of every sound the game starts
+    /// (off by default: a busy game buries everything else in them; the
+    /// toggle shows how many there are).
+    pub sounds: bool,
     /// Text filter.
     pub filter: String,
     /// Collapse identical messages (also from different entities) into
@@ -937,6 +940,7 @@ impl Default for ConsoleState {
             info: true,
             warn: true,
             error: true,
+            sounds: false,
             filter: String::new(),
             collapse: true,
             expanded: Default::default(),
@@ -1106,7 +1110,6 @@ impl Default for UiState {
             doc_viewer: None,
             rename: None,
             export_zip: None,
-            itch_push: None,
             previews: Default::default(),
             native_dialogs: Default::default(),
             material_asset: None,

@@ -2358,10 +2358,19 @@ pub fn start_play(core: &mut EditorCore, ui: &mut UiState) {
     }
     let r = core.start_play();
     if ui
-        .report(r, |_| "Playing — click the view to control the game".into())
+        .report(r, |_| {
+            "Playing · the game has the keyboard and mouse (Shift+Esc or a click on another panel gives them back)".into()
+        })
         .is_some()
     {
         ui.focus_tab(Tab::Scene);
+        // Like Unity's Game view on Play: the game has the keyboard and
+        // mouse at once, with no click into the view first. The click on
+        // the Play button that started it is still in flight (its release
+        // may come this frame or the next): it must neither reach the game
+        // nor count as a click elsewhere that takes the input back.
+        super::viewport::capture_game_input(core, ui);
+        ui.capture_click = true;
     }
 }
 
@@ -3061,8 +3070,34 @@ pub fn create_preset_at(
 
 /// [`create_preset_at`] with an explicit hierarchy spot: with `nest` the
 /// object keeps its world placement there and gets a unique name; else it
-/// goes under `parent` (at its origin unless `at` places it).
+/// goes under `parent` (at its origin unless `at` places it). A Player
+/// Character also wears the Starter Content humanoid
+/// ([`EditorCore::dress_default_character`]); one undo step either way.
 pub fn create_preset_nested(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    preset: &str,
+    parent: Option<EntityId>,
+    at: Option<Placement>,
+    nest: Option<Nest>,
+) -> Option<EntityId> {
+    core.as_one_step(|core| {
+        let id = create_preset_object(core, ui, preset, parent, at, nest)?;
+        if preset == "Player Character" && !core.is_playing() {
+            if let Err(e) = core.dress_default_character(id) {
+                core.log.warn(
+                    "editor",
+                    format!("the new player keeps its capsule look: {e}"),
+                );
+            }
+            core.selection.set(Some(id));
+        }
+        Some(id)
+    })
+}
+
+/// The object of [`create_preset_nested`] (without the player's model).
+fn create_preset_object(
     core: &mut EditorCore,
     ui: &mut UiState,
     preset: &str,
@@ -3672,6 +3707,27 @@ pub fn drop_asset(
             }
             return;
         }
+        // Starter Content coins, flags and spikes arrive as the gameplay
+        // piece they picture (a collectible, the goal, a hazard).
+        if onto.is_none()
+            && !core.is_playing()
+            && crate::core::starter_gameplay::starter_role(path).is_some()
+        {
+            let at = at.unwrap_or_else(|| spawn_point_snapped(core, ui.prefs.snap_translate));
+            let nest = core.placement_nest();
+            let r = core.place_starter_piece(path, at, nest);
+            if let Some(Some(id)) = ui.report(r, |id| {
+                let piece = id.map_or_else(String::new, |id| core.world.name(id).to_string());
+                format!(
+                    "Placed {piece}, ready to play: it has its trigger and script. To use the model \
+                     as scenery, remove the Script in the inspector"
+                )
+            }) {
+                core.selection.set(Some(id));
+                super::hierarchy::reveal(core.active_world(), ui, id);
+            }
+            return;
+        }
         ui.actions.push(Action::ImportModel(
             path.to_string(),
             at.or_else(|| Some(spawn_point_snapped(core, ui.prefs.snap_translate))),
@@ -3707,11 +3763,24 @@ pub fn drop_asset(
     {
         let p = path.to_string();
         let target = onto;
-        let pos =
-            at.unwrap_or_else(|| spawn_point_snapped(core, ui.prefs.snap_translate)) + Vec3::Y;
-        let name = crate::core::unique_instance_name(core.active_world(), &display_title(path));
+        // Music (by its folder or name, or a clip of half a minute or more)
+        // plays for the whole level: looping, not 3D, on the music bus,
+        // from the start. Everything else is a 3D sound where it was dropped.
+        let music = core.sound_is_music(path);
+        let pos = if music && target.is_none() {
+            Vec3::ZERO
+        } else {
+            at.unwrap_or_else(|| spawn_point_snapped(core, ui.prefs.snap_translate)) + Vec3::Y
+        };
+        let title = if music {
+            "Music".to_string()
+        } else {
+            display_title(path)
+        };
+        let name = crate::core::unique_instance_name(core.active_world(), &title);
         let nest = core.placement_nest();
-        let r = core.edit("Add sound", move |w, _| {
+        let label = if music { "Add music" } else { "Add sound" };
+        let r = core.edit(label, move |w, _| {
             let id = match target {
                 Some(t) => t,
                 None => {
@@ -3721,17 +3790,25 @@ pub fn drop_asset(
                     id
                 }
             };
-            w.insert(
-                id,
+            let source = if music {
+                crate::core::music_source(p)
+            } else {
                 AudioSource {
                     path: p,
                     ..AudioSource::default()
-                },
-            )
-            .map_err(|e| EditorError::Invalid(e.to_string()))?;
+                }
+            };
+            w.insert(id, source)
+                .map_err(|e| EditorError::Invalid(e.to_string()))?;
             Ok(id)
         });
-        if let Some(id) = ui.report(r, |_| "Added audio source".into()) {
+        let done = if music {
+            "Added music: it loops for the whole level from the start (not 3D, on the music bus). \
+             For a 3D sound instead, tick Spatial in its Audio Source"
+        } else {
+            "Added audio source"
+        };
+        if let Some(id) = ui.report(r, |_| done.into()) {
             core.selection.set(Some(id));
         }
     } else {
@@ -4596,7 +4673,16 @@ mod tests {
             .into_iter()
             .find(|c| core.world.has::<ember_runtime::core::Animator>(*c))
             .expect("the model is the player's child");
-        assert!(core.world.len() > before);
+        assert_ne!(core.world.len(), before, "the humanoid was swapped");
+        assert_eq!(
+            core.world
+                .children(player)
+                .into_iter()
+                .filter(|c| core.world.has::<ember_runtime::core::Animator>(*c))
+                .count(),
+            1,
+            "one model at a time"
+        );
         assert!(
             !core.world.has::<MeshRenderer>(player),
             "the capsule mesh is removed"
@@ -4739,8 +4825,11 @@ mod tests {
                 create_preset(&mut core, &mut ui, name, None);
                 let expected = match *name {
                     "Stairs" => 9,
-                    // Root and its one generated part; the player and its look.
-                    "Ramp" | "Wall" | "Platform" | "Player Character" => 2,
+                    // Root and its one generated part.
+                    "Ramp" | "Wall" | "Platform" => 2,
+                    // The player and the Starter Content humanoid it wears
+                    // (its root, skeleton and meshes).
+                    "Player Character" => 24,
                     // Root, wall either side, lintel (and a sill).
                     "Wall with Door" => 4,
                     "Wall with Window" => 5,
@@ -4925,10 +5014,10 @@ mod tests {
             crate::core::viewport::pick_target(&core.world, body, &[]),
             id
         );
-        // One undo step per creation.
+        // One undo step per creation, the humanoid included.
         let n = core.world.len();
         core.undo().unwrap();
-        assert_eq!(core.world.len(), n - 2);
+        assert_eq!(core.world.len(), n - 24);
     }
 
     #[test]
