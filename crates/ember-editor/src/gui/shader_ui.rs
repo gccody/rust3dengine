@@ -199,6 +199,7 @@ pub fn shader_section(
             |u| {
                 egui::ComboBox::from_id_salt(("shader_pick", salt))
                     .selected_text(shader_label(current.as_deref()))
+                    .truncate()
                     .width(u.available_width())
                     .show_ui(u, |u| {
                         if u.selectable_label(current.is_none(), NONE_LABEL).clicked() {

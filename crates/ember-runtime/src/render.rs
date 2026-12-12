@@ -4018,6 +4018,18 @@ impl SceneRenderer {
         self.renderer.drawn_trail_vertex_count()
     }
 
+    /// GPU particle pool slots drawn by the last frame (emitters simulated on the GPU; see
+    /// [`crate::particles::ParticleSystem::set_gpu`]).
+    pub fn drawn_gpu_particle_slots(&self) -> usize {
+        self.renderer.drawn_gpu_particle_slots()
+    }
+
+    /// GPU particle pools this renderer holds (one per GPU-simulated emitter it drew
+    /// lately).
+    pub fn gpu_particle_pool_count(&self) -> usize {
+        self.renderer.gpu_particle_pool_count()
+    }
+
     /// Draw calls, triangles and GPU pass timings of the last frame (see
     /// [`ember_renderer::FrameStats`]), with the timed draws named after their meshes
     /// ([`Self::mesh_label`]).
@@ -4225,6 +4237,8 @@ impl SceneRenderer {
             delta_time,
             particle_batches: &self.particles.batches,
             particles: &self.particles.instances,
+            gpu_particles: &self.particles.gpu,
+            gpu_particle_spawns: &self.particles.gpu_spawns,
             trail_batches: &self.trails.batches,
             trail_strips: &self.trails.strips,
             trail_points: &self.trails.points,
@@ -4355,6 +4369,8 @@ impl SceneRenderer {
             delta_time: 0.0,
             particle_batches: &self.particles.batches,
             particles: &self.particles.instances,
+            gpu_particles: &self.particles.gpu,
+            gpu_particle_spawns: &self.particles.gpu_spawns,
             trail_batches: &self.trails.batches,
             trail_strips: &self.trails.strips,
             trail_points: &self.trails.points,
@@ -4958,11 +4974,22 @@ pub fn model_nodes(model: &ImportedModel) -> ModelLayout {
 }
 
 /// Parses a glTF/GLB asset on the CPU (no GPU needed, textures are not
-/// decoded) and returns its node structure and animation names.
+/// decoded) and returns its node structure and animation names (those it borrows
+/// from other models included).
 pub fn load_model_nodes(assets: &dyn AssetSource, path: &str) -> Result<ModelLayout, String> {
     let parsed =
         crate::asset_import::parse_model(assets, path, crate::asset_import::ModelDetail::Layout)?;
-    Ok(scene_layout(&parsed.scene))
+    let mut layout = scene_layout(&parsed.scene);
+    // Animations borrowed from other models count too: the placed model gets an animator.
+    if !crate::asset_import::model_settings(assets, path)
+        .0
+        .animation_sources
+        .is_empty()
+        && let Ok(library) = crate::animation::load_library(assets, path)
+    {
+        layout.animations = library.clip_names();
+    }
+    Ok(layout)
 }
 
 /// Node structure and animation names of a parsed glTF document (CPU only; what

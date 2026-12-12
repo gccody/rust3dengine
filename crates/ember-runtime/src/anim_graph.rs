@@ -147,6 +147,9 @@ pub struct CompiledGraph {
     pub layers: Vec<CompiledLayer>,
     /// The graph's event markers (notifies).
     pub events: Vec<AnimationEvent>,
+    /// The graph's montage slots with their bone masks (`None`: the whole body), resolved
+    /// for the model; slots whose bones it lacks are left out (with a warning).
+    pub slots: Vec<(String, Option<Vec<bool>>)>,
     /// What could not be resolved (reported once when the graph is first used).
     pub warnings: Vec<String>,
 }
@@ -323,10 +326,21 @@ impl CompiledGraph {
                 outgoing,
             });
         }
+        let mut slots = Vec::new();
+        for slot in graph.slots.iter().take(ember_core::anim_graph::MAX_SLOTS) {
+            if slot.name.trim().is_empty() || slots.iter().any(|(n, _)| *n == slot.name) {
+                continue;
+            }
+            match library.subtree_mask(&slot.mask.join(",")) {
+                Ok(mask) => slots.push((slot.name.clone(), mask)),
+                Err(e) => warnings.push(format!("slot \"{}\": {e}", slot.name)),
+            }
+        }
         warnings.dedup();
         Self {
             params,
             layers,
+            slots,
             events: graph
                 .events
                 .iter()
@@ -1134,6 +1148,7 @@ mod tests {
                 ..AnimLayer::default()
             }],
             events: vec![],
+            slots: vec![],
         }
     }
 

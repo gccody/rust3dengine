@@ -13,7 +13,12 @@ use super::state::Tab;
 const GRAPH: &str = "assets/animation/fox.animgraph.ron";
 
 fn fox_graph() -> (Harness, EntityId) {
-    let mut h = Harness::with_screen(vec2(1600.0, 1000.0));
+    fox_graph_on(vec2(1600.0, 1000.0))
+}
+
+/// [`fox_graph`] on a screen of the given size (a tall one shows the whole details column).
+fn fox_graph_on(screen: egui::Vec2) -> (Harness, EntityId) {
+    let mut h = Harness::with_screen(screen);
     let models = h.core.project_dir.join("assets/models");
     std::fs::create_dir_all(&models).unwrap();
     std::fs::copy(
@@ -213,4 +218,68 @@ fn play_mode_shows_the_running_graph_live() {
     h.core.stop_play();
     h.idle();
     assert!(h.ui.anim_graphs[GRAPH].snapshot.is_none());
+}
+
+#[test]
+fn montage_slots_are_added_masked_and_deleted() {
+    let (mut h, _) = fox_graph_on(vec2(1600.0, 2200.0));
+    // With nothing selected the details column edits the layer and the graph's slots.
+    let add = h
+        .find_containing("Add slot")
+        .unwrap_or_else(|| panic!("{:?}", h.texts()));
+    h.click(add.center());
+    h.idle();
+    h.idle();
+    let g = graph(&h);
+    assert_eq!(g.slots.len(), 1, "{:?}", g.slots);
+    assert_eq!(g.slots[0].name, "UpperBody");
+    assert!(g.slots[0].mask.is_empty());
+    assert_eq!(h.core.history.undo_label(), Some("Change montage slots"));
+
+    // The slot's mask picker (the base layer has none) adds a bone.
+    let picker = h
+        .texts()
+        .iter()
+        .filter(|(t, _)| t == "Every bone (add one…)")
+        .map(|(_, r)| *r)
+        .max_by(|a, b| a.top().total_cmp(&b.top()))
+        .unwrap();
+    // The column keeps its width from frame to frame (a too-wide row would grow it).
+    for _ in 0..3 {
+        h.idle();
+        assert_eq!(h.find("Every bone (add one…)"), Some(picker));
+    }
+    h.click(picker.center());
+    h.idle();
+    let spine = h
+        .texts()
+        .iter()
+        .find(|(t, r)| t.contains("Spine") && r.top() > 0.0)
+        .map(|(t, r)| (t.clone(), *r))
+        .unwrap_or_else(|| panic!("{:?}", h.texts()));
+    h.click(spine.1.center());
+    h.idle();
+    h.idle();
+    let g = graph(&h);
+    assert_eq!(g.slots[0].mask, vec![spine.0.clone()]);
+    assert!(g.layers[0].mask.is_empty(), "the layer mask is separate");
+    // The graph still validates and compiles with the slot.
+    assert!(g.validate().is_empty(), "{:?}", g.validate());
+
+    // Undo takes the bone back off; the trash button deletes the slot.
+    h.key(Key::Z, Modifiers::COMMAND);
+    h.idle();
+    h.idle();
+    assert!(graph(&h).slots[0].mask.is_empty());
+    let trash = h
+        .texts()
+        .iter()
+        .filter(|(t, _)| t == super::icons::TRASH)
+        .map(|(_, r)| *r)
+        .max_by(|a, b| a.top().total_cmp(&b.top()))
+        .unwrap();
+    h.click(trash.center());
+    h.idle();
+    h.idle();
+    assert!(graph(&h).slots.is_empty());
 }

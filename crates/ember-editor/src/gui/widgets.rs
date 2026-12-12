@@ -605,6 +605,48 @@ pub fn vec3_fields(ui: &mut Ui, v: &mut Vec3, speed: f64) -> bool {
     c
 }
 
+/// Plain number fields sharing the room left in a row equally (two to four
+/// values without axis badges: a vec2, a rect, a border), compact like
+/// [`vec3_fields`], so a row never runs past the panel's right edge.
+pub fn floats_fields(ui: &mut Ui, values: &mut [f32], speed: f64) -> bool {
+    if values.is_empty() {
+        return false;
+    }
+    ui.spacing_mut().button_padding.x = 3.0;
+    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.style_mut()
+        .text_styles
+        .insert(egui::TextStyle::Button, egui::FontId::proportional(12.5));
+    let n = values.len() as f32;
+    let gap = ui.spacing().item_spacing.x;
+    let w = ((ui.available_width() - (n - 1.0) * gap - 2.0) / n).clamp(16.0, 120.0);
+    // A field is at least this wide; its text is cut to fit it.
+    ui.spacing_mut().interact_size.x = w;
+    let d = decimals(speed);
+    let mut changed = false;
+    for v in values.iter_mut() {
+        let before = *v;
+        let shown = fit_decimals(ui, *v, d, w);
+        let mixed = super::mixed::next_field(ui);
+        let r = add_number(
+            ui,
+            DragValue::new(v)
+                .speed(speed)
+                .clamp_existing_to_range(false)
+                .custom_formatter(move |x, _| fixed(x, shown))
+                .update_while_editing(false)
+                .custom_parser(parse_finite),
+            (mixed != 0).then_some(mixed),
+        );
+        if !v.is_finite() {
+            *v = before;
+        } else if r.changed() {
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Scale fields with a link toggle in front: while linked (or while Ctrl
 /// is held during a drag or as a typed value is committed) changing one
 /// axis scales all three in proportion ([`uniform_scale`]), like the
@@ -745,6 +787,7 @@ pub fn combo(
     };
     egui::ComboBox::from_id_salt(id)
         .selected_text(current)
+        .truncate()
         .width((ui.available_width() - 30.0).clamp(60.0, 240.0))
         .show_ui(ui, |ui| {
             for (i, o) in options.iter().enumerate() {
@@ -949,8 +992,33 @@ pub struct CardResponse {
 /// right to left, left of the options menu): status that must not move the
 /// body, such as a prefab instance's override badge. `body` returns
 /// whether it changed anything.
+///
+/// The card draws in its own id scope (`id`), so the widgets of different
+/// cards never share an id: two sections may both have a "Layers" header
+/// with the same salt (a material's and a collider's) without egui's
+/// "First use of widget ID" warning or one header opening the other.
 #[allow(clippy::too_many_arguments)]
 pub fn component_card(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    icon: &str,
+    title: &str,
+    removable: bool,
+    can_paste: bool,
+    open: &mut bool,
+    header: impl FnOnce(&mut Ui),
+    body: impl FnOnce(&mut Ui) -> bool,
+) -> CardResponse {
+    ui.push_id(&id, |ui| {
+        card_in_scope(
+            ui, &id, icon, title, removable, can_paste, open, header, body,
+        )
+    })
+    .inner
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card_in_scope(
     ui: &mut Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
     icon: &str,

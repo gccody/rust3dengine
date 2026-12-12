@@ -32,7 +32,7 @@ dependencies. Lower layers never know about higher ones.
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders/joints with rapier, events, layered queries, character controller, raycast vehicles, mesh colliders, render interpolation. |
 | `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
 | `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, screen-space reflections, screen-space global illumination, baked irradiance volumes (L1 SH probe grids), rectangle and disc area lights, froxel volumetric fog, toon/rim/outline materials, debug views, GPU skinning and morph targets, custom material shaders (validated WGSL hooks), projected box decals, instanced soft and lit particle billboards and trail strips; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
-| `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
+| `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves, retargeting between skeletons (`retarget.rs`: bone matching, world-space rotation transfer relative to the rest poses, hips motion scaled by leg length). Knows nothing about entities, files or GPUs. |
 | `ember-navigation` | glam | Engine-agnostic navigation: tiled Recast-style navmesh baking, A* with funnel smoothing, partial paths, raycasts, area costs, off-mesh links, carving obstacles, ORCA crowds, validated binary format. Knows nothing about entities, files or physics. See `navigation.md`. |
 | `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), particle simulation, `SceneRenderer` (with LOD selection), gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
 | `ember-editor` | ember-runtime, egui | `ember-editor` (GUI + headless) and `ember-ctl` (RPC client). |
@@ -1221,15 +1221,21 @@ lift/gamma/gain colour wheels from `gui/color_wheels.rs`, LUT, lens) is the
 same code in Scene Settings and on post-process volumes. Every colour field
 is `gui/color_field.rs` (swatch, picker, a hex field that commits a typed
 6-digit value). Lights share `gui/inspector_lights.rs` (colour,
-temperature in Kelvin with presets, intensity in Ember units or lux/cd,
-range, cone angles, elevation/azimuth, shadows); lights turn in local space
+temperature in Kelvin with presets, intensity in Ember units or lux/cd
+(area lights: nits for their size, lumens in the tooltip), range, cone angles, elevation/azimuth, shadows); lights turn in local space
 under the rotate gizmo so the pitch ring changes elevation alone.
 
 **Stable widget ids.** Inspector rows scope their widgets' ids by the row
 label and its occurrence (`gui/stable_ids.rs`), not by position: two cards
 with a "Colour" row (a light and a particle emitter on one entity) once
 shared one hex field's text buffer, and rows appearing above a field moved
-typed text into another field.
+typed text into another field. Each component card also draws in its own id
+scope (`widgets::component_card`), so collapsible sections of different cards
+never clash (a material's and a collider's "Layers" headers once did, and egui
+painted its red "First use of widget ID" warning over the inspector);
+`gui/inspector_tests.rs` opens every section of an entity carrying every
+component and fails on any id clash or on text cut off by a 1366-point
+laptop's inspector column.
 
 ## Editor ↔ AI control
 

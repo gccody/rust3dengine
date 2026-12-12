@@ -537,10 +537,7 @@ pub fn edit_value(
                 } else {
                     widgets::row(ui, &label, |ui| {
                         let mut arr = c.to_array();
-                        let mut ch = false;
-                        for x in arr.iter_mut() {
-                            ch |= widgets::drag_f32(ui, x, 0.01, f32::MIN..=f32::MAX).changed();
-                        }
+                        let ch = widgets::floats_fields(ui, &mut arr, 0.01);
                         c = Vec4::from_array(arr);
                         ch
                     })
@@ -551,10 +548,8 @@ pub fn edit_value(
                 changed
             } else if let Some(xs) = as_f32s::<2>(v) {
                 let mut a = xs;
-                let changed = widgets::row(ui, &label, |ui| {
-                    widgets::drag_f32(ui, &mut a[0], 0.01, f32::MIN..=f32::MAX).changed()
-                        | widgets::drag_f32(ui, &mut a[1], 0.01, f32::MIN..=f32::MAX).changed()
-                });
+                let changed =
+                    widgets::row(ui, &label, |ui| widgets::floats_fields(ui, &mut a, 0.01));
                 if changed {
                     set_f32s(v, &a);
                 }

@@ -390,8 +390,15 @@ pub fn delete(seq: &mut Sequence, items: &[Item]) -> usize {
 }
 
 /// Adds keys at `time` holding the curves' current values: on one channel, or on every
-/// channel of a track row (an empty curve gets `fallback`). Returns the keys added.
-pub fn add_keys(seq: &mut Sequence, row: Row, time: f32, fallback: f32) -> Vec<Item> {
+/// channel of a track row (an empty curve gets `fallback(channel)`: the timeline passes the
+/// scene's current value, so a first key on a scale channel does not shrink the object to
+/// nothing). Returns the keys added.
+pub fn add_keys(
+    seq: &mut Sequence,
+    row: Row,
+    time: f32,
+    fallback: &dyn Fn(usize) -> f32,
+) -> Vec<Item> {
     let time = seq.snap(time);
     let (track, channels): (usize, Vec<usize>) = match row {
         Row::Channel(t, c) => (t, vec![c]),
@@ -405,7 +412,7 @@ pub fn add_keys(seq: &mut Sequence, row: Row, time: f32, fallback: f32) -> Vec<I
         let Some(c) = curve_mut(seq, track, channel) else {
             continue;
         };
-        let value = c.sample(time).unwrap_or(fallback);
+        let value = c.sample(time).unwrap_or_else(|| fallback(channel));
         let interp = c
             .keys
             .iter()
@@ -624,11 +631,11 @@ mod tests {
     fn adding_and_deleting_keys() {
         let mut s = seq();
         // A key on the whole transform track holds the sampled values.
-        let added = add_keys(&mut s, Row::Track(0), 1.0, 0.0);
+        let added = add_keys(&mut s, Row::Track(0), 1.0, &|_| 0.0);
         assert_eq!(added.len(), 9);
         assert_eq!(curve(&s, 0, 0).unwrap().sample(1.0), Some(2.0));
         // Empty channels get the fallback.
-        add_keys(&mut s, Row::Channel(1, 2), 0.5, 0.25);
+        add_keys(&mut s, Row::Channel(1, 2), 0.5, &|c| c as f32 * 0.125);
         assert_eq!(curve(&s, 1, 2).unwrap().keys[0].value, 0.25);
         let n = delete(&mut s, &added);
         assert_eq!(n, 9);

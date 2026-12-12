@@ -357,6 +357,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         particle_batches: &[],
         reflection_probes: &[],
         particles: &[],
+        gpu_particles: &[],
+        gpu_particle_spawns: &[],
         time: 0.0,
         decals: &[],
         trail_batches: &[],

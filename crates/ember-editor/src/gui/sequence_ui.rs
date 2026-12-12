@@ -35,9 +35,10 @@ use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::Vec2 as GVec2;
 use ember_runtime::core::sequence::{
     AnimSection, AnimationTrack, AudioSection, AudioTrack, EventKey, EventTrack, Interp,
-    SCENE_SETTINGS, Sequence, Track, TrackKind, numeric_fields, sequence_path,
+    SCENE_SETTINGS, Sequence, Track, TrackKind, field_values, numeric_fields, resolve_path,
+    sequence_path,
 };
-use ember_runtime::core::{Animator, EntityId};
+use ember_runtime::core::{Animator, ComponentKind, EntityId, Transform};
 
 use super::icons;
 use super::sequence_view::{self as view, Item, ROW_HEIGHT, RULER_HEIGHT, Row, ZOOM_RANGE};
@@ -533,10 +534,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     // The viewport shows the sequence at the playhead.
     ui.sequence_shown = true;
     if doc.preview && !core.is_playing() {
-        if let Some(seq) = doc.seq.clone()
-            && let Err(e) = core.preview_sequence(&doc.path, &seq, doc.time)
-        {
-            doc.error = Some(e.to_string());
+        if let Some(seq) = doc.seq.clone() {
+            match core.preview_sequence(&doc.path, &seq, doc.time) {
+                // Its sounds play along, and in short grains while scrubbing.
+                Ok(()) => core.sequence_audio(&doc.path, &seq, doc.time, doc.playing),
+                Err(e) => doc.error = Some(e.to_string()),
+            }
         }
     } else {
         core.end_sequence_preview();
@@ -1735,6 +1738,35 @@ fn bar(
 }
 
 /// Adds what a row holds at `t`: keys, a cut to the same camera, a section, an event.
+/// The scene's current values of every channel of `track` (a transform's position, rotation
+/// in degrees and scale; a property's numbers), as keying them would record; empty when
+/// its target or field is not there (a transform then falls back to the identity).
+fn scene_values(core: &EditorCore, path: &str, track: &Track) -> Vec<f32> {
+    let world = core.active_world();
+    let target = if track.target.is_empty() {
+        crate::core::player_of(world, path)
+    } else {
+        resolve_path(world, &track.target)
+    };
+    match &track.kind {
+        TrackKind::Transform(_) => {
+            let t = target
+                .and_then(|id| world.get::<Transform>(id).map(|t| *t))
+                .unwrap_or_default();
+            let e = t.euler_degrees();
+            [t.translation.to_array(), e.to_array(), t.scale.to_array()].concat()
+        }
+        TrackKind::Property(p) => target
+            .and_then(|id| {
+                let kind = ComponentKind::from_name(&p.component)?;
+                let json = world.get_component_json(id, kind).ok()?;
+                field_values(&json, &p.field)
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 fn add_at(doc: &mut SequenceDoc, core: &EditorCore, r: Row, t: f32) {
     let Some(seq) = doc.seq.as_mut() else { return };
     let track = match r {
@@ -1745,8 +1777,10 @@ fn add_at(doc: &mut SequenceDoc, core: &EditorCore, r: Row, t: f32) {
     };
     let label = match kind {
         TrackKind::Transform(_) | TrackKind::Property(_) => {
-            let fallback = 0.0;
-            doc.selection = view::add_keys(seq, r, t, fallback);
+            // Empty channels start from what the scene holds now.
+            let now = scene_values(core, &doc.path, &seq.tracks[track]);
+            let fallback = |c: usize| now.get(c).copied().unwrap_or(0.0);
+            doc.selection = view::add_keys(seq, r, t, &fallback);
             "Add key"
         }
         TrackKind::CameraCuts(c) => {
@@ -2432,7 +2466,7 @@ fn track_details(
         let found = if track.target.is_empty() {
             None
         } else {
-            ember_runtime::core::sequence::resolve_path(world, &track.target)
+            resolve_path(world, &track.target)
         };
         if track.target.is_empty() {
             widgets::hint(u, "Empty target: the entity with the Sequence Player.");
@@ -2705,12 +2739,11 @@ fn item_details(
                     }
                     // Clips of the target's model.
                     let world = core.active_world();
-                    let clips: Vec<String> =
-                        ember_runtime::core::sequence::resolve_path(world, &target)
-                            .and_then(|id| world.get::<Animator>(id).map(|a| a.source.clone()))
-                            .and_then(|src| core.preview_library(&src).ok())
-                            .map(|l| l.clip_names())
-                            .unwrap_or_default();
+                    let clips: Vec<String> = resolve_path(world, &target)
+                        .and_then(|id| world.get::<Animator>(id).map(|a| a.source.clone()))
+                        .and_then(|src| core.preview_library(&src).ok())
+                        .map(|l| l.clip_names())
+                        .unwrap_or_default();
                     if clips.is_empty() {
                         if widgets::text_row(u, "Clip", &mut sec.clip) {
                             changed = true;
@@ -2797,7 +2830,7 @@ fn item_details(
                     }
                     widgets::hint(
                         u,
-                        "Sounds play when the game runs the sequence (and in renders' timing); scrubbing in the editor is silent.",
+                        "Sounds play when the game runs the sequence, while the timeline plays, and in short grains while you scrub (movies are silent).",
                     );
                 }
                 _ => {}
@@ -2879,10 +2912,10 @@ pub fn key_target(ui: &UiState) -> Option<f32> {
 /// `out` as `(component, field)` (`None` for the whole transform).
 pub fn card_key_button(
     u: &mut Ui,
-    kind: ember_runtime::core::ComponentKind,
+    kind: ComponentKind,
     json: Option<&serde_json::Value>,
     time: f32,
-    out: &mut Vec<(ember_runtime::core::ComponentKind, Option<String>)>,
+    out: &mut Vec<(ComponentKind, Option<String>)>,
 ) {
     let key_icon = RichText::new(icons::DIAMOND)
         .size(13.0)

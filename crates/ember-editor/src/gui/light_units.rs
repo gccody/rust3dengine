@@ -9,6 +9,13 @@
 //! user type in either (a preference, toggled right on the row), and show exposure in EV
 //! together with the equivalent camera EV100.
 //!
+//! Area lights store a luminous intensity too (straight in front of the panel, so a far
+//! panel and a point light of the same value light a wall alike), but an emitting surface
+//! is measured by its **luminance** in nits (cd/m²: how bright the panel itself looks, the
+//! unit Unreal's rect lights and photometric data sheets use) and its total output in
+//! **lumens**. Their rows show and take nits, with the lumens in the tooltip, computed for
+//! the panel's size as it is in the scene.
+//!
 //! The rows live in the inspector's component bodies, which do not see the preferences; the
 //! current choice is mirrored into egui memory each frame by [`sync_pref`] and a click on a
 //! row's unit button is handed back the same way.
@@ -26,6 +33,8 @@ pub enum LightQuantity {
     Illuminance,
     /// Luminous intensity (point and spot lights), physical unit candela.
     LuminousIntensity,
+    /// Luminance of an emitting surface (area lights), physical unit nit (cd/m²).
+    Luminance,
 }
 
 impl LightQuantity {
@@ -34,6 +43,7 @@ impl LightQuantity {
         match self {
             Self::Illuminance => "lux",
             Self::LuminousIntensity => "cd",
+            Self::Luminance => "nits",
         }
     }
 
@@ -45,6 +55,9 @@ impl LightQuantity {
             }
             Self::LuminousIntensity => {
                 "Luminous intensity: the illuminance at distance d is intensity / d². 1 Ember unit = 39,322 cd. Real lamps (a 100 W bulb is about 140 cd, 0.0036 units) need a higher scene exposure, as a camera indoors would (about +8 EV). Click the unit button to type candela directly."
+            }
+            Self::Luminance => {
+                "Brightness of the panel: stored as the luminous intensity straight in front of it (1 Ember unit = 39,322 cd), shown as the luminance of its surface in nits (cd/m²) for its current size, so resizing the panel keeps its output and changes the nits. An office ceiling panel is about 5,000 nits, a TV 500, an overcast sky 2,000-8,000. Click the unit button to type nits directly."
             }
         }
     }
@@ -71,15 +84,70 @@ fn physical_pref(u: &Ui) -> bool {
 
 /// The text shown next to an intensity: the other unit's reading.
 pub fn other_reading(quantity: LightQuantity, intensity: f32, physical: bool) -> String {
+    other_reading_scaled(quantity, intensity, physical, 1.0)
+}
+
+/// [`other_reading`] with the physical value multiplied by `per_unit` (1 / area for a
+/// luminance).
+fn other_reading_scaled(
+    quantity: LightQuantity,
+    intensity: f32,
+    physical: bool,
+    per_unit: f32,
+) -> String {
     if physical {
         format!("= {} Ember", format_number(intensity))
     } else {
         format!(
             "≈ {} {}",
-            format_number(lookdev::physical_from_intensity(intensity)),
+            format_number(lookdev::physical_from_intensity(intensity) * per_unit),
             quantity.unit()
         )
     }
+}
+
+/// Emitting area (m²) of an area light `width` × `height` (a disc is the ellipse inscribed
+/// in that rectangle), as scaled in the scene by `scale` (the entity's world x/y scale).
+pub fn emitting_area(width: f32, height: f32, disc: bool, scale: (f32, f32)) -> f32 {
+    let a = (width * scale.0).abs() * (height * scale.1).abs();
+    let a = if disc {
+        a * std::f32::consts::FRAC_PI_4
+    } else {
+        a
+    };
+    if a.is_finite() { a.max(1e-6) } else { 1.0 }
+}
+
+/// Luminance in nits of an area light of `intensity` (Ember units) over `area` m².
+pub fn nits_of(intensity: f32, area: f32) -> f32 {
+    lookdev::physical_from_intensity(intensity) / area.max(1e-6)
+}
+
+/// Total luminous flux in lumens of an area light of `intensity` (Ember units): a flat
+/// Lambertian emitter sends π times its normal intensity, from each emitting face.
+pub fn lumens_of(intensity: f32, two_sided: bool) -> f32 {
+    let faces = if two_sided { 2.0 } else { 1.0 };
+    lookdev::physical_from_intensity(intensity) * std::f32::consts::PI * faces
+}
+
+/// The intensity row of an area light (stored in Ember units, shown and typed in nits for
+/// an emitting surface of `area` m²; the tooltip adds the total lumens). Returns true when
+/// the value changed.
+pub fn luminance_row(u: &mut Ui, intensity: &mut f32, area: f32, two_sided: bool) -> bool {
+    let tip = format!(
+        "{}\n\nNow: {} nits over {} m², {} lumens in total.",
+        LightQuantity::Luminance.tip(),
+        format_number(nits_of(*intensity, area)),
+        format_number(area),
+        format_number(lumens_of(*intensity, two_sided)),
+    );
+    physical_row(
+        u,
+        LightQuantity::Luminance,
+        &tip,
+        intensity,
+        1.0 / area.max(1e-6),
+    )
 }
 
 /// A number with a few significant digits and thousands separators ("117,965", "0.0036").
@@ -114,26 +182,43 @@ pub fn format_number(v: f32) -> String {
 /// A light intensity row (stored in Ember units) showing lux/candela as well. Returns true
 /// when the value changed.
 pub fn intensity_row(u: &mut Ui, quantity: LightQuantity, intensity: &mut f32) -> bool {
+    physical_row(u, quantity, quantity.tip(), intensity, 1.0)
+}
+
+/// An intensity row whose physical reading is `physical_from_intensity · per_unit` in
+/// `quantity`'s unit.
+fn physical_row(
+    u: &mut Ui,
+    quantity: LightQuantity,
+    tip: &str,
+    intensity: &mut f32,
+    per_unit: f32,
+) -> bool {
     // The Simple view types Ember units only, without the physical reading.
     let simple = super::simple_mode::is_simple(u.ctx());
     let physical = physical_pref(u) && !simple;
-    row_with_tip(u, "Intensity", Some(quantity.tip()), |u| {
+    let per_unit = if per_unit.is_finite() && per_unit > 0.0 {
+        per_unit
+    } else {
+        1.0
+    };
+    row_with_tip(u, "Intensity", Some(tip), |u| {
         let mut changed = false;
         if physical {
-            let mut shown = lookdev::physical_from_intensity(*intensity);
+            let mut shown = lookdev::physical_from_intensity(*intensity) * per_unit;
             let speed = (shown.abs() * 0.01).max(0.01);
             if widgets::number(
                 u,
                 egui::DragValue::new(&mut shown)
                     .speed(speed)
-                    .range(0.0..=lookdev::physical_from_intensity(1e6))
+                    .range(0.0..=lookdev::physical_from_intensity(1e6) * per_unit)
                     .clamp_existing_to_range(false)
                     .suffix(format!(" {}", quantity.unit())),
             )
             .changed()
                 && shown.is_finite()
             {
-                *intensity = lookdev::intensity_from_physical(shown.max(0.0));
+                *intensity = lookdev::intensity_from_physical(shown.max(0.0) / per_unit);
                 changed = true;
             }
         } else {
@@ -142,17 +227,22 @@ pub fn intensity_row(u: &mut Ui, quantity: LightQuantity, intensity: &mut f32) -
         if simple {
             return changed;
         }
-        u.label(
-            RichText::new(other_reading(quantity, *intensity, physical))
+        u.add(
+            egui::Label::new(
+                RichText::new(other_reading_scaled(
+                    quantity, *intensity, physical, per_unit,
+                ))
                 .small()
                 .color(PALETTE.text_faint),
+            )
+            .truncate(),
         );
         let button = if physical { "Ember" } else { quantity.unit() };
         if u.small_button(button)
             .on_hover_text(if physical {
                 "Type Ember units instead"
             } else {
-                "Type physical units (lux / candela) instead"
+                "Type physical units (lux / candela / nits) instead"
             })
             .clicked()
         {
@@ -194,6 +284,26 @@ mod tests {
             other_reading(LightQuantity::Illuminance, 3.0, true),
             "= 3.00 Ember"
         );
+    }
+
+    #[test]
+    fn area_lights_read_in_nits_and_lumens() {
+        // A 2 × 1 m panel of 0.5 units (19,661 cd): 9,830 nits, π · 19,661 lumens.
+        let area = emitting_area(2.0, 1.0, false, (1.0, 1.0));
+        assert_eq!(area, 2.0);
+        assert!((nits_of(0.5, area) - 9830.4).abs() < 0.5);
+        assert!((lumens_of(0.5, false) - 61_767.0).abs() < 2.0);
+        assert!((lumens_of(0.5, true) - 2.0 * 61_767.0).abs() < 4.0);
+        // A disc is the inscribed ellipse; the entity's scale counts.
+        let disc = emitting_area(2.0, 2.0, true, (2.0, 0.5));
+        assert!((disc - std::f32::consts::PI * 2.0 * 2.0 / 4.0 * 1.0).abs() < 1e-4);
+        assert_eq!(
+            other_reading_scaled(LightQuantity::Luminance, 0.5, false, 1.0 / area),
+            "≈ 9,830 nits"
+        );
+        // Degenerate sizes never divide by zero.
+        assert!(emitting_area(0.0, 1.0, false, (1.0, 1.0)) > 0.0);
+        assert!(nits_of(1.0, emitting_area(f32::NAN, 1.0, false, (1.0, 1.0))).is_finite());
     }
 
     #[test]

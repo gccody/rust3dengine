@@ -1,5 +1,6 @@
 // Animation graph of the rigged arm (checked by scripts/api_test.spk): idle, a 1D blend
-// space by speed, and a one-shot wave entered by a trigger from any state.
+// space by speed, a one-shot wave entered by a trigger from any state, and an "Arm" montage
+// slot.
 (
   model: "assets/models/rigged_arm.glb",
   parameters: [
@@ -30,4 +31,6 @@
     ),
   ],
   events: [(clip: "wave", name: "graph_wave", time: 1.0)],
+  // Montage slot: one-shot clips over the state machine, below Bone1 only.
+  slots: [(name: "Arm", mask: ["Bone1"])],
 )

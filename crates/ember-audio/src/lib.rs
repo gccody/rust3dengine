@@ -201,6 +201,10 @@ pub struct PlayParams {
     pub persistent: bool,
     /// Owner tag shown in state reports (the runtime stores the entity id).
     pub owner: Option<u64>,
+    /// Where in the clip to start, in seconds (clamped to the clip; negative or not finite:
+    /// the beginning). The editor's timeline uses it to join a sequence's sounds part-way
+    /// through and to play short scrub grains from the playhead.
+    pub start: f64,
 }
 
 impl Default for PlayParams {
@@ -221,6 +225,7 @@ impl Default for PlayParams {
             doppler: 0.0,
             persistent: false,
             owner: None,
+            start: 0.0,
         }
     }
 }

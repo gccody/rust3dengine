@@ -23,7 +23,7 @@ use serde_json::Value as Json;
 
 use super::commands::Command;
 use super::icons;
-use super::light_units::{self, LightQuantity};
+use super::light_units;
 use super::reflect::{self, FieldCtx};
 use super::render_tools::HelperBox;
 use super::theme::PALETTE;
@@ -655,7 +655,15 @@ pub fn light_cookie_ui(
     c
 }
 
-pub fn area_light_ui(u: &mut Ui, id: EntityId, json: &mut Json, ctx: &mut FieldCtx<'_>) -> bool {
+/// The area light section. `scale` is the entity's world x/y scale (the panel's size in
+/// the scene, for its luminance).
+pub fn area_light_ui(
+    u: &mut Ui,
+    id: EntityId,
+    json: &mut Json,
+    scale: (f32, f32),
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
     let Ok(mut l) = serde_json::from_value::<AreaLight>(json.clone()) else {
         return reflect::edit_object(u, "area_light", json, ctx);
     };
@@ -684,7 +692,9 @@ pub fn area_light_ui(u: &mut Ui, id: EntityId, json: &mut Json, ctx: &mut FieldC
         |u| widgets::drag_f32(u, &mut l.height, 0.02, 0.001..=10_000.0).changed(),
     );
     c |= widgets::color3_row(u, "Color", &mut l.color);
-    c |= light_units::intensity_row(u, LightQuantity::LuminousIntensity, &mut l.intensity);
+    let area =
+        light_units::emitting_area(l.width, l.height, l.shape == AreaLightShape::Disc, scale);
+    c |= light_units::luminance_row(u, &mut l.intensity, area, l.two_sided);
     c |= row_with_tip(
         u,
         "Range",

@@ -458,10 +458,26 @@ impl Simulation {
             Step::Animation { dt } => {
                 // After `on_update`, before global transforms are refreshed; the
                 // animation events the animators crossed go to `on_animation_event`.
-                let calls = crate::animation::update(&mut self.state, dt)
+                let mut calls: Vec<Call> = crate::animation::update(&mut self.state, dt)
                     .into_iter()
                     .map(|(id, name)| Call::new(id, Hook::AnimationEvent, vec![Value::str(&name)]))
                     .collect();
+                // Montages that ended (after their last notifies).
+                calls.extend(
+                    crate::montage::take_ended(&mut self.state)
+                        .into_iter()
+                        .map(|m| {
+                            Call::new(
+                                m.entity,
+                                Hook::MontageEnded,
+                                vec![
+                                    Value::str(&m.clip),
+                                    Value::str(&m.slot),
+                                    Value::Bool(m.interrupted),
+                                ],
+                            )
+                        }),
+                );
                 // IK adjusts the poses the animators just wrote; `on_late_update` still
                 // has the last word.
                 let state = &mut self.state;

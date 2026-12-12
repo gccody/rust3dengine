@@ -29,6 +29,7 @@ pub mod geometry_cache;
 pub mod glb;
 pub mod gltf_import;
 pub mod gltf_physics;
+pub mod gpu_particles;
 mod gpu_util;
 mod ibl;
 pub mod ies;
@@ -91,6 +92,10 @@ pub use frame::{
     InstanceBatch, JointMatrix, LightTextureId, MaterialLayers, MaterialParams, MeshHandle,
     MeshInstance, PointLightDesc, SamplerOptions, SpotLightDesc, SunCookie, TextureFilter,
     TextureHandle, TextureWrap, UvTransform, sanitized_fade,
+};
+pub use gpu_particles::{
+    GPU_CURVE_SAMPLES, GpuParticleCurves, GpuParticleEmitter, GpuParticleNoise, GpuParticleSpawn,
+    MAX_GPU_POOL,
 };
 pub use lighting::{
     AreaLightDesc, AreaLightShape, BakeProgress, BakeStatus, IrradianceBakeSettings,

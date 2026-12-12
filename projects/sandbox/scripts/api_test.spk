@@ -1338,6 +1338,21 @@ fn animation_checks_update() {
     if at(140) {
         // The 2 s wave left at its exit time, back to Idle (speed is 0).
         check(ga.anim_state(0) == "Idle", "graph exit-time transition")
+        // Montages: one-shot clips on a slot over the graph.
+        ga.add_script("scripts/montage_probe.spk")
+        let length = ga.play_montage("wave", "Arm")
+        check(length > 0.0 and ga.montage_playing("Arm") and ga.montage_clip("Arm") == "wave", "play_montage")
+        check(ga.anim_state(0) == "Idle", "a montage leaves the graph's state alone")
+        ga.define_montage_slot("Hand", "Bone2")
+        check(near(ga.play_montage_blend("bend", "Hand", 0.0, 0.0, 2.0), ga.clip_length("bend") / 2.0), "define_montage_slot / play_montage_blend")
+        check(near(ga.montage_weight("Hand"), 1.0) and near(ga.montage_time("Hand"), 0.0), "montage_weight / montage_time")
+        ga.stop_montage("Hand", 0.0)
+    }
+    if at(142) {
+        check(ga.montage_weight("Arm") > 0.0 and ga.montage_time("Arm") > 0.0, "a montage blends in and plays")
+        check(not ga.montage_playing("Hand") and ga.get_int("interrupted") == 1, "stop_montage / on_montage_ended (interrupted)")
+        check(ga.get_str("last") == "Hand:bend", "on_montage_ended names the clip and slot")
+        check(ga.montage_clip("Default") == "", "montage_clip of an idle slot")
     }
     if at(119) {
         // Seek the crossfaded "bend" clip to its 90° peak; the pose lands this frame.

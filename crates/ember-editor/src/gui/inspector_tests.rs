@@ -4,7 +4,7 @@
 
 use egui::{Key, Modifiers, Pos2, Vec2};
 use ember_runtime::core::glam::Vec3;
-use ember_runtime::core::{EntityId, FieldValue, Script, Transform};
+use ember_runtime::core::{EntityId, FieldValue, MeshRenderer, Script, Transform};
 
 use super::harness::Harness;
 use super::state::Tab;
@@ -517,9 +517,143 @@ fn a_prefab_part_fits_a_laptop_inspector() {
     );
 }
 
+/// An entity carrying every component the inspector can show, selected in a
+/// laptop-wide editor that is tall enough to show the whole inspector, with every
+/// collapsible section of every card opened. With `model` its mesh is a part of an
+/// imported model (material slots, the model's materials), else a primitive with
+/// inline material values.
+fn everything_open(width: f32, model: bool) -> (Harness, EntityId) {
+    let mut h = Harness::with_screen(Vec2::new(width, 14_000.0));
+    h.ui.layout_auto = true;
+    // A rigged, animated model in a deep folder: long asset paths once pushed the
+    // whole inspector wider than its panel.
+    let model_path =
+        "assets/models/characters/heroes/imported_from_dcc/rigged_arm_with_a_long_name.glb";
+    let file = h.core.project_dir.join(model_path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::copy(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../projects/sandbox/assets/models/rigged_arm.glb"
+        ),
+        &file,
+    )
+    .unwrap();
+    let id = h.core.import_model(model_path, None, None).unwrap();
+    let world = h.core.active_world();
+    let mesh: MeshRenderer = world
+        .descendants(id)
+        .into_iter()
+        .find_map(|e| world.get::<MeshRenderer>(e).map(|m| (*m).clone()))
+        .expect("a mesh in the model");
+    h.core
+        .edit("add all", |w, _| {
+            for &kind in ember_runtime::core::ComponentKind::ALL {
+                // A prefab link makes the entity read-only; some kinds exclude
+                // others; whatever can be added is.
+                if kind.name().contains("prefab") {
+                    continue;
+                }
+                let _ = w.add_default_component(id, kind);
+            }
+            if model {
+                let _ = w.insert(id, mesh);
+            }
+            Ok(())
+        })
+        .unwrap();
+    h.core.selection.set(Some(id));
+    h.track_sections();
+    h.idle();
+    // Open every collapsed section (opening one can reveal more inside it).
+    for _ in 0..400 {
+        let inspector = h.panel(&Tab::Inspector);
+        let Some((_, rect)) = h
+            .collapsed_sections()
+            .iter()
+            .find(|(_, r)| inspector.contains(r.center()))
+            .cloned()
+        else {
+            break;
+        };
+        h.click(rect.center());
+        h.idle();
+        h.idle();
+    }
+    (h, id)
+}
+
+/// Two sections sharing an id (a material's and a collider's "Layers" headers
+/// once did) make egui paint a red "First use of widget ID" warning over the
+/// inspector: no section of any component may clash with another.
+#[test]
+fn no_inspector_section_clashes_with_another() {
+    for model in [false, true] {
+        let (h, _) = everything_open(1366.0, model);
+        let clashes = h.texts_containing("use of ");
+        assert!(
+            clashes.is_empty(),
+            "model {model}: egui id clashes: {clashes:?}"
+        );
+        // Every section was opened (or the clash could hide in a closed one).
+        let inspector = h.panel(&Tab::Inspector);
+        let closed: Vec<_> = h
+            .collapsed_sections()
+            .iter()
+            .filter(|(_, r)| inspector.contains(r.center()))
+            .collect();
+        assert!(
+            closed.is_empty(),
+            "model {model}: still collapsed: {closed:?}"
+        );
+        assert!(h.find_containing("Clearcoat, sheen and specular").is_some() || model);
+    }
+}
+
+/// At a laptop's 1366 points the inspector column is about 320 points wide:
+/// every row of every section fits it, none is cut off at the right edge.
+#[test]
+fn every_inspector_section_fits_a_laptop_column() {
+    for model in [true, false] {
+        fits_the_column(model);
+    }
+}
+
+fn fits_the_column(model: bool) {
+    let (h, _) = everything_open(1366.0, model);
+    let inspector = h.panel(&Tab::Inspector);
+    assert!(inspector.width() <= 340.0, "{inspector:?}");
+    // Text a field clips to itself (a long name in a text box) is fine; text the
+    // panel's edge cuts off is not.
+    let cut: Vec<_> = h
+        .texts_with_clip()
+        .filter(|(_, r, clip)| {
+            inspector.contains(r.left_center())
+                // A glyph's ink may reach a point or two past its layout box.
+                && r.max.x > inspector.max.x + 2.5
+                && clip.max.x >= inspector.max.x - 16.0
+        })
+        .map(|(t, r, _)| {
+            let row: Vec<&str> = h
+                .texts()
+                .iter()
+                .filter(|(_, o)| (o.center().y - r.center().y).abs() < 6.0 && o.min.x < r.min.x)
+                .map(|(o, _)| o.as_str())
+                .collect();
+            format!("{row:?} {t:?} ends at {:.0}", r.max.x)
+        })
+        .collect();
+    assert!(
+        cut.is_empty(),
+        "model {model}, inspector {:.0}..{:.0}: {cut:#?}",
+        inspector.min.x,
+        inspector.max.x
+    );
+}
+
 #[test]
 fn the_simple_view_hides_advanced_rows_until_they_are_set() {
-    use ember_runtime::core::{Camera, Material, MeshRenderer, Primitive};
+    use ember_runtime::core::{Camera, Material, Primitive};
     // Tall, so every card of the inspector is on screen.
     let mut h = Harness::with_screen(Vec2::new(1600.0, 2400.0));
     let id = h.core.create_entity("Cube", None, None).unwrap();

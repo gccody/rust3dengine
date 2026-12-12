@@ -26,6 +26,7 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_destroy()` | Before the entity is destroyed (or the script is removed), and once for every script that goes away when the scene changes (not for persistent entities). |
 | `fn on_animation_event(name: str)` | Playback of this entity's animator crossed an event marker (see [Animation](#animation)). Runs after `on_update`, once per crossing. |
 | `fn on_sequence_event(name: str)` | The sequence played by this entity's Sequence Player passed an event key named `name` (see [Sequences](#sequences)). Runs after `on_update`, before `on_late_update`. |
+| `fn on_montage_ended(clip: str, slot: str, interrupted: bool)` | A montage of this entity's animator ended: blended out at its clip's end, or (`interrupted`) stopped with `stop_montage` or replaced by another montage on its slot (see [Montages](#montages)). Runs in the animation step, after the montage's last `on_animation_event`. |
 | `fn on_sequence_finished(sequence: str)` | This entity's sequence reached its end (not when it loops or is stopped); `sequence` is its path. |
 | `fn on_message(msg: T)` / `fn on_message(msg: T, from: entity)` | A message of type `T` arrived (see [Messages](#messages-between-entities)). |
 | `fn on_late_update(dt: float)` | Every rendered frame after the animators posed their models (look-at, aiming, IK, reading this frame's bones, applying manual root motion). |
@@ -1494,6 +1495,50 @@ firing until the incoming one outweighs it, so footsteps are neither lost nor
 doubled, and layers with weight 0 are silent. Unknown clips, layers outside
 0–7 and non-finite numbers are errors that name the problem (unknown clips
 list the available ones).
+
+### Montages
+
+A montage plays one clip once on a named **slot** over whatever the layers or
+the animation graph play, with a blend in and a blend out (Unreal's montages):
+an attack, a hit reaction or a door-opening gesture that interrupts the
+locomotion and hands back to it, without a state for it in every graph. Every
+animator has the full-body slot `"Default"` (also `""`); an animation graph
+adds named slots with bone masks (`slots: [(name: "UpperBody", mask:
+["Spine"])]`, see [animation.md](animation.md#montages)), and scripts can add
+or reshape them with `define_montage_slot`. Slots sit above every layer and
+override them (only below their mask's bones). The weight rises from the
+slot's current weight to 1 over the blend in and falls to 0 over the last
+`blend_out` seconds of the clip (smoothstep curves on the animator's time), so
+the slot lets go exactly when the clip ends. A montage started on a busy slot
+crossfades from the old clip within the slot, and the old one ends
+interrupted. The clip's event markers fire `on_animation_event` as on any
+layer, and `on_montage_ended(clip, slot, interrupted)` follows the end.
+Slots take part in **root motion**: a lunge on the full-body slot moves the
+character by the slot's weight, and the base layer's motion returns as it
+blends out.
+
+```
+fn attack() {
+    self.play_montage("Slash", "UpperBody")    // keeps walking below the spine
+}
+
+fn on_animation_event(name: str) {
+    if name == "hit" { deal_damage() }         // a marker on the "Slash" clip
+}
+
+fn on_montage_ended(clip: str, slot: str, interrupted: bool) {
+    attacking = false
+}
+```
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `play_montage(clip: str, slot: str)` | `float` | Play `clip` once on `slot` with a 0.2 s blend in and out. Returns its length in seconds. Unknown slots are errors listing the animator's slots. |
+| `play_montage_blend(clip: str, slot: str, blend_in: float, blend_out: float, speed: float)` | `float` | The same with explicit blends (0–60 s; 0 cuts) and speed (non-zero, ±100; negative plays backwards from the end). Returns the length at that speed. |
+| `stop_montage(slot: str, blend_out: float)` | | Blend the slot's montage out from its current weight over `blend_out` seconds (0 stops at once); it ends interrupted. Nothing happens on an idle slot. |
+| `montage_playing(slot: str)` / `montage_clip(slot: str)` | `bool` / `str` | Whether the slot plays a montage, and its clip (`""` when idle). |
+| `montage_time(slot: str)` / `montage_weight(slot: str)` | `float` | The montage's clip time and current weight (0 when idle). |
+| `define_montage_slot(name: str, bones: str)` | | Add slot `name` (or change its mask) animating the subtrees of the comma-separated `bones` (`""`: the whole body). At most 8 slots per animator. |
 
 ### Blend spaces
 

@@ -8,6 +8,17 @@
 //! a GPU, and keeps the renderer free of simulation state (it only receives this frame's
 //! billboards, see `ember_renderer::particles`).
 //!
+//! **And the GPU, when asked.** Emitters with [`ParticleEmitter::gpu`] can hand their
+//! motion to a compute shader for effects of hundreds of thousands of particles, when the
+//! host draws the world every frame ([`ParticleSystem::set_gpu`]) and the emitter uses no
+//! CPU-only module (meshes, trails, collisions, sub-emitters, lights). Emission stays here,
+//! so the random stream, bursts and exact live counts do not change: every particle's death
+//! time is known at birth, so `GpuSlots` tracks which pool slots are live without reading
+//! the GPU back. The recent births ([`GPU_BIRTH_WINDOW`]) stay in the state, simulated
+//! here, and every frame lists them with the emitter's clock; renderers write each birth
+//! into their pool once (by its serial) and advance the pool by the clock's progress, so
+//! extraction stays read-only and several views of one world agree.
+//!
 //! **Where the state lives.** Each emitter's live particles, random generator and playback
 //! state are a [`ParticleState`] stored on the emitter's entity as a *runtime-only* ECS
 //! component: it is not one of the serializable components, so scenes, prefabs, undo and
@@ -55,6 +66,10 @@
 //! and each emitter records at most
 //! [`ember_core::particles::MAX_SUB_EMITTER_EVENTS`] sub-emitter events per frame.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
 use ember_core::glam::{Affine3A, Mat3A, Mat4, Quat, Vec3, Vec4};
 use ember_core::particles::{
     EmitterShape, MAX_BURST_COUNT, MAX_COLLISION_QUERIES, MAX_PARTICLE_LIGHTS,
@@ -64,7 +79,8 @@ use ember_core::particles::{
 use ember_core::physics::render_transform;
 use ember_core::{EntityId, GlobalTransform, World, world::Uid};
 use ember_renderer::{
-    ParticleBatch, ParticleBlendMode, ParticleInstance, PointLightDesc, TextureHandle,
+    GpuParticleCurves, GpuParticleEmitter, GpuParticleNoise, GpuParticleSpawn, ParticleBatch,
+    ParticleBlendMode, ParticleInstance, PointLightDesc, TextureHandle,
 };
 
 use crate::particle_collisions::{CollisionSetup, ParticleColliders};
@@ -109,7 +125,12 @@ pub struct Particle {
     /// Birth number in its emitter (wrapping): picks the particles that carry lights
     /// ([`ember_core::ParticleLights::carries`]) without touching the random stream.
     pub serial: u32,
+    /// Slot of the particle in its emitter's GPU pool ([`NO_GPU_SLOT`] on the CPU).
+    pub gpu_slot: u32,
 }
+
+/// [`Particle::gpu_slot`] of a particle simulated on the CPU.
+pub const NO_GPU_SLOT: u32 = u32::MAX;
 
 impl Particle {
     /// Normalized age in `0..=1`.
@@ -279,6 +300,140 @@ pub struct ParticleState {
     noise_time: f32,
     /// Particles born so far (wrapping; the next particle's [`Particle::serial`]).
     born: u32,
+    /// GPU simulation bookkeeping when the GPU simulates the emitter (see
+    /// [`ParticleSystem::set_gpu`]); `particles` then holds only the recent births
+    /// ([`GPU_BIRTH_WINDOW`]), which every renderer copies into its pool once.
+    gpu: Option<Box<GpuSlots>>,
+}
+
+/// Source of [`GpuSlots::pool`] ids: every GPU state (and every copy of one) gets a fresh
+/// pool.
+static NEXT_GPU_POOL: AtomicU64 = AtomicU64::new(1);
+
+/// How long (simulated seconds) a GPU emitter keeps its births on the CPU, simulated and
+/// sent to the renderers every frame: a renderer that skips a few steps (fixed-step
+/// catch-up, a viewport drawn every other frame) still finds every birth it has not
+/// written to its pool. Older births live only on the GPU.
+pub const GPU_BIRTH_WINDOW: f32 = 0.1;
+
+/// The CPU's account of a GPU-simulated emitter's pool: which slots hold live particles
+/// (every particle's death time is known at birth, since the GPU path has no collisions),
+/// so live counts stay exact and new particles get free slots without reading the GPU.
+#[derive(Debug)]
+struct GpuSlots {
+    /// The renderer's pool id.
+    pool: u64,
+    /// Slots in the pool.
+    capacity: u32,
+    /// Simulated seconds (the sum of the steps).
+    clock: f64,
+    /// `(death time bits, slot)` of every occupied slot, the earliest death first (death
+    /// times are non-negative, so their bits order like the values).
+    deaths: BinaryHeap<Reverse<(u64, u32)>>,
+    /// Slots whose particle died, reused before new ones.
+    free: Vec<u32>,
+    /// Slots ever used (`0..active`): the renderer simulates and draws only these.
+    active: u32,
+    /// The latest death time (nothing lives after it).
+    last_death: f64,
+    /// Gravity of the last step, in simulation space.
+    gravity: Vec3,
+    /// Bumped by every clear: renderers empty their pool when it changes.
+    generation: u32,
+    /// Births are kept past [`GPU_BIRTH_WINDOW`] until the clock passes this (a prewarm
+    /// or the move from the CPU made them all at once).
+    keep_until: f64,
+}
+
+impl GpuSlots {
+    fn new(capacity: u32) -> Self {
+        Self {
+            pool: NEXT_GPU_POOL.fetch_add(1, AtomicOrdering::Relaxed),
+            capacity,
+            clock: 0.0,
+            deaths: BinaryHeap::new(),
+            free: Vec::new(),
+            active: 0,
+            last_death: 0.0,
+            gravity: Vec3::ZERO,
+            generation: 0,
+            keep_until: 0.0,
+        }
+    }
+
+    /// Frees the slots whose particle is dead by now.
+    fn reclaim(&mut self) {
+        while let Some(Reverse((death, slot))) = self.deaths.peek().copied() {
+            if f64::from_bits(death) > self.clock {
+                break;
+            }
+            self.deaths.pop();
+            if self.free.len() == self.free.capacity() {
+                // At most every used slot is free: one allocation per pool growth, not
+                // one whenever more particles than ever die in one step.
+                self.free
+                    .reserve_exact((self.active as usize).saturating_sub(self.free.len()));
+            }
+            self.free.push(slot);
+        }
+    }
+
+    /// Whether every slot holds a live particle.
+    fn full(&self) -> bool {
+        self.free.is_empty() && self.active >= self.capacity
+    }
+
+    /// Takes a slot for a particle that lives `remaining` more seconds (the caller checked
+    /// [`Self::full`]).
+    fn take(&mut self, remaining: f32) -> u32 {
+        let slot = self.free.pop().unwrap_or_else(|| {
+            self.active += 1;
+            self.active - 1
+        });
+        let death = self.clock + f64::from(remaining.max(0.0));
+        self.last_death = self.last_death.max(death);
+        self.deaths.push(Reverse((death.to_bits(), slot)));
+        slot
+    }
+
+    /// Keeps every current birth on the CPU for one [`GPU_BIRTH_WINDOW`], so renderers
+    /// receive them all.
+    fn hold_births(&mut self) {
+        self.keep_until = self.clock + f64::from(GPU_BIRTH_WINDOW);
+    }
+
+    /// Live particles.
+    fn live(&self) -> usize {
+        self.deaths.len()
+    }
+
+    /// Empties the pool (the renderer clears it on the next frame).
+    fn empty(&mut self) {
+        self.deaths.clear();
+        self.free.clear();
+        self.active = 0;
+        self.last_death = self.clock;
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+/// A copy draws into a pool of its own (the original keeps drawing into its pool): only its
+/// recent births show until its pool fills up again.
+impl Clone for GpuSlots {
+    fn clone(&self) -> Self {
+        Self {
+            pool: NEXT_GPU_POOL.fetch_add(1, AtomicOrdering::Relaxed),
+            capacity: self.capacity,
+            clock: self.clock,
+            deaths: self.deaths.clone(),
+            free: self.free.clone(),
+            active: self.active,
+            last_death: self.last_death,
+            gravity: self.gravity,
+            generation: self.generation,
+            keep_until: self.keep_until,
+        }
+    }
 }
 
 impl ParticleState {
@@ -304,7 +459,54 @@ impl ParticleState {
             query_cursor: 0,
             noise_time: 0.0,
             born: 0,
+            gpu: None,
         }
+    }
+
+    /// Whether the GPU simulates the emitter (see [`ParticleSystem::set_gpu`]).
+    #[must_use]
+    pub fn on_gpu(&self) -> bool {
+        self.gpu.is_some()
+    }
+
+    /// Live particles (on the GPU: the occupied pool slots, known without reading it back).
+    #[must_use]
+    pub fn live_count(&self) -> usize {
+        match &self.gpu {
+            Some(g) => g.live(),
+            None => self.particles.len(),
+        }
+    }
+
+    /// Moves the emitter's simulation to the GPU (`on`) or back to the CPU. The particles
+    /// the CPU holds go along to the GPU (as many as the pool takes); on the way back only
+    /// the recent births come along (the rest live in the renderer). Emission continues
+    /// either way.
+    fn set_gpu(&mut self, on: bool, emitter: &ParticleEmitter) {
+        if on == self.gpu.is_some() {
+            return;
+        }
+        if on {
+            let mut slots = GpuSlots::new(emitter.capacity(true));
+            self.particles.truncate(slots.capacity as usize);
+            for p in &mut self.particles {
+                p.gpu_slot = slots.take(p.lifetime - p.age);
+                p.trail = NO_TRAIL;
+            }
+            slots.hold_births();
+            self.trails.reset(self.trails.stride());
+            self.gpu = Some(Box::new(slots));
+        } else {
+            self.gpu = None;
+            for p in &mut self.particles {
+                p.gpu_slot = NO_GPU_SLOT;
+            }
+        }
+    }
+
+    /// The most live particles.
+    fn capacity(&self, emitter: &ParticleEmitter) -> u32 {
+        emitter.capacity(self.gpu.is_some())
     }
 
     /// The sub-emitter events recorded since the particle system last applied them.
@@ -334,7 +536,9 @@ impl ParticleState {
     /// Whether anything is left to simulate or draw (emitting or particles alive).
     #[must_use]
     pub fn is_alive(&self) -> bool {
-        self.playing || !self.particles.is_empty()
+        self.playing
+            || !self.particles.is_empty()
+            || self.gpu.as_ref().is_some_and(|g| g.last_death > g.clock)
     }
 
     /// Whether [`Self::stop`] stopped the emitter (and nothing restarted it since).
@@ -362,7 +566,7 @@ impl ParticleState {
         self.stopped = false;
         self.time = 0.0;
         self.accumulator = 0.0;
-        if emitter.prewarm && emitter.looping && self.particles.is_empty() {
+        if emitter.prewarm && emitter.looping && self.live_count() == 0 {
             self.prewarm(emitter, EmitterPose::of(world, id));
         }
     }
@@ -379,6 +583,9 @@ impl ParticleState {
         self.particles.clear();
         let stride = self.trails.stride();
         self.trails.reset(stride);
+        if let Some(g) = &mut self.gpu {
+            g.empty();
+        }
     }
 
     /// Emits `count` particles at once (capped by the free slots and [`MAX_BURST_COUNT`]);
@@ -431,6 +638,9 @@ impl ParticleState {
         }
         // What happened before the effect was shown fires nothing.
         self.events.clear();
+        if let Some(g) = &mut self.gpu {
+            g.hold_births();
+        }
     }
 
     /// Advances the emitter by `dt` seconds at `pose`.
@@ -451,6 +661,18 @@ impl ParticleState {
             return;
         }
         self.triggers = emitter.sub_emitter_triggers();
+        if let Some(g) = &mut self.gpu {
+            // Births older than the window live only in the renderers' pools.
+            if g.clock >= g.keep_until {
+                self.particles.retain(|p| p.age <= GPU_BIRTH_WINDOW);
+            }
+            g.clock += f64::from(dt);
+            g.reclaim();
+            g.gravity = match emitter.space {
+                SimulationSpace::World => emitter.gravity_clamped(),
+                SimulationSpace::Local => pose.to_local * emitter.gravity_clamped(),
+            };
+        }
         self.advance(emitter, pose, dt, colliders);
         // Trails record where the particles ended the step (new ones included).
         particle_trails::update(
@@ -561,7 +783,7 @@ impl ParticleState {
         let end = if emitter.looping { b } else { b.min(duration) };
         // Births before this are dead by the end of the step.
         let horizon = b - f64::from(emitter.max_lifetime());
-        let mut budget = emitter.max_particles_clamped();
+        let mut budget = self.capacity(emitter);
         if end > a {
             // The rate curve is sampled at the middle of the window (in cycle time).
             let mid = ((a + end) * 0.5) % duration;
@@ -680,7 +902,11 @@ impl ParticleState {
         gravity: Vec3,
         emission: Emission,
     ) -> bool {
-        if self.particles.len() >= e.max_particles_clamped() as usize {
+        let full = match &self.gpu {
+            Some(g) => g.full(),
+            None => self.particles.len() >= e.max_particles_clamped() as usize,
+        };
+        if full {
             return false;
         }
         let rng = &mut self.rng;
@@ -746,6 +972,7 @@ impl ParticleState {
             axis,
             trail: NO_TRAIL,
             serial: self.born,
+            gpu_slot: NO_GPU_SLOT,
         };
         self.born = self.born.wrapping_add(1);
         if pre_age > 0.0 {
@@ -761,6 +988,9 @@ impl ParticleState {
             p.rotation += p.spin * pre_age * e.spin_over_lifetime.evaluate(t);
         }
         if p.position.is_finite() && p.velocity.is_finite() {
+            if let Some(g) = &mut self.gpu {
+                p.gpu_slot = g.take(p.lifetime - p.age);
+            }
             let local = (e.space == SimulationSpace::Local).then_some(pose);
             record(
                 &mut self.events,
@@ -915,6 +1145,9 @@ pub struct ParticleSystem {
     events: Vec<SubEmitterEvent>,
     /// The sub-emitters of the emitter whose events are being applied.
     subs: Vec<SubEmitter>,
+    /// A renderer draws this world and may simulate emitters on the GPU
+    /// ([`Self::set_gpu`]).
+    gpu: bool,
 }
 
 impl ParticleSystem {
@@ -931,6 +1164,20 @@ impl ParticleSystem {
             preview: true,
             ..Self::default()
         }
+    }
+
+    /// Lets emitters with [`ParticleEmitter::gpu`] run on the GPU (`on`): set by hosts whose
+    /// renderer draws this world every frame (the player, the editor's viewport), never by
+    /// headless runs, which keep simulating every emitter on the CPU. An emitter using a
+    /// CPU-only module ([`ParticleEmitter::gpu_unsupported_reason`]) stays on the CPU.
+    pub fn set_gpu(&mut self, on: bool) {
+        self.gpu = on;
+    }
+
+    /// Whether GPU simulation is allowed (see [`Self::set_gpu`]).
+    #[must_use]
+    pub fn gpu(&self) -> bool {
+        self.gpu
     }
 
     /// Advances every active emitter of `world` by `dt` seconds (`unscaled_dt` for emitters
@@ -992,19 +1239,30 @@ impl ParticleSystem {
             ) else {
                 continue;
             };
+            // Editing the space, seed or shape starts the preview over: particles would
+            // otherwise jump (world ↔ local) or keep the old pattern.
+            if preview && state.origin != StateOrigin::of(&emitter) {
+                let play = !state.stopped;
+                *state = initial_state(&emitter, world, id, play);
+                state.stopped = !play;
+            }
+            // GPU or CPU: switching keeps emitting (and starts the pool over when its size
+            // changed).
+            let gpu = self.gpu && emitter.gpu && emitter.gpu_unsupported_reason().is_none();
+            if state
+                .gpu
+                .as_ref()
+                .is_some_and(|g| g.capacity != emitter.capacity(true))
+            {
+                state.set_gpu(false, &emitter);
+            }
+            state.set_gpu(gpu, &emitter);
             let step = if emitter.unscaled_time {
                 unscaled_dt
             } else {
                 dt
             };
             if preview {
-                // Editing the space, seed or shape starts the effect over: particles would
-                // otherwise jump (world ↔ local) or keep the old pattern.
-                if state.origin != StateOrigin::of(&emitter) {
-                    let play = !state.stopped;
-                    *state = initial_state(&emitter, world, id, play);
-                    state.stopped = !play;
-                }
                 // Non-looping effects loop so they stay visible while edited (an emitter the
                 // user stopped stays stopped).
                 if !state.is_alive() && !state.stopped {
@@ -1175,7 +1433,7 @@ pub fn burst(world: &mut World, id: EntityId, count: u32) -> Result<u32, String>
 pub fn status(world: &World, id: EntityId) -> (bool, usize) {
     world
         .get::<ParticleState>(id)
-        .map_or((false, 0), |s| (s.is_playing(), s.particles().len()))
+        .map_or((false, 0), |s| (s.is_playing(), s.live_count()))
 }
 
 /// Reusable buffers for [`extract`].
@@ -1186,6 +1444,10 @@ pub struct ParticleExtraction {
     pub batches: Vec<ParticleBatch>,
     /// This frame's particles.
     pub instances: Vec<ParticleInstance>,
+    /// This frame's GPU-simulated emitters.
+    pub gpu: Vec<GpuParticleEmitter>,
+    /// The particles born in their pools since the last frame.
+    pub gpu_spawns: Vec<GpuParticleSpawn>,
 }
 
 /// Collects the billboards of every active emitter of `world` (ascending entity id).
@@ -1199,6 +1461,8 @@ pub fn extract(
 ) {
     out.batches.clear();
     out.instances.clear();
+    out.gpu.clear();
+    out.gpu_spawns.clear();
     out.ids.clear();
     out.ids.extend(
         world
@@ -1207,12 +1471,14 @@ pub fn extract(
             .iter()
             .filter(|(_, e, s)| {
                 // Mesh particles and trails-only emitters draw no billboards.
-                !s.particles.is_empty() && e.mesh.is_none() && e.trails.draws_particles()
+                s.on_gpu()
+                    || (!s.particles.is_empty() && e.mesh.is_none() && e.trails.draws_particles())
             })
             .map(|(u, _, _)| u.0),
     );
     out.ids.sort_unstable();
-    for &id in &out.ids {
+    for i in 0..out.ids.len() {
+        let id = out.ids[i];
         if !world.is_active(id) {
             continue;
         }
@@ -1222,6 +1488,11 @@ pub fn extract(
         ) else {
             continue;
         };
+        if let Some(g) = &state.gpu {
+            let texture = e.texture.as_deref().and_then(&mut *texture);
+            extract_gpu(&e, &state, g, transform_of(id), texture, out);
+            continue;
+        }
         let local = (e.space == SimulationSpace::Local).then(|| transform_of(id));
         let intensity = e.intensity_clamped();
         let first = out.instances.len() as u32;
@@ -1252,6 +1523,80 @@ pub fn extract(
             lit: e.lit_clamped(),
         });
     }
+}
+
+/// Adds GPU-simulated emitter `e` (state `state`, pool `g`, drawn at `world`) to `out`:
+/// its parameters, its clock and its recent births (each renderer writes those its pool
+/// does not hold yet). Reads only: several renderers may draw one world.
+fn extract_gpu(
+    e: &ParticleEmitter,
+    state: &ParticleState,
+    g: &GpuSlots,
+    world: Mat4,
+    texture: Option<TextureHandle>,
+    out: &mut ParticleExtraction,
+) {
+    let first = out.gpu_spawns.len() as u32;
+    out.gpu_spawns
+        .extend(state.particles.iter().map(|p| GpuParticleSpawn {
+            slot: p.gpu_slot,
+            serial: p.serial,
+            position: p.position,
+            velocity: p.velocity,
+            age: p.age,
+            lifetime: p.lifetime,
+            size: p.size,
+            rotation: p.rotation,
+            spin: p.spin,
+            color: p.color,
+            start_frame: p.start_frame,
+        }));
+    let curve = |c: &ember_core::ParticleCurve| {
+        (!c.keys.is_empty()).then(|| ember_renderer::gpu_particles::sample_curve(|t| c.evaluate(t)))
+    };
+    let colored = !e.color_over_lifetime.keys.is_empty() || !e.alpha_over_lifetime.keys.is_empty();
+    let local = e.space == SimulationSpace::Local;
+    out.gpu.push(GpuParticleEmitter {
+        pool: g.pool,
+        capacity: g.capacity,
+        active: g.active,
+        clock: g.clock,
+        generation: g.generation,
+        spawns_first: first,
+        spawns_count: out.gpu_spawns.len() as u32 - first,
+        gravity: g.gravity,
+        drag: e.drag_clamped(),
+        noise: if e.noise.active() {
+            GpuParticleNoise {
+                strength: e.noise.strength,
+                frequency: e.noise.frequency,
+                scroll: e.noise.scroll,
+                octaves: e.noise.octaves,
+                time: state.noise_time,
+            }
+        } else {
+            GpuParticleNoise::default()
+        },
+        curves: GpuParticleCurves {
+            speed: curve(&e.speed_over_lifetime),
+            spin: curve(&e.spin_over_lifetime),
+            size: curve(&e.size_over_lifetime),
+            color: colored
+                .then(|| ember_renderer::gpu_particles::sample_curve(|t| e.lifetime_color(t))),
+        },
+        intensity: e.intensity_clamped(),
+        to_world: if local { world } else { Mat4::IDENTITY },
+        center: world.w_axis.truncate(),
+        texture,
+        blend: match e.blend {
+            ParticleBlend::Additive => ParticleBlendMode::Additive,
+            ParticleBlend::Alpha => ParticleBlendMode::Alpha,
+        },
+        flipbook: e.flipbook.grid(),
+        flipbook_fps: e.flipbook.fps,
+        soft_distance: e.soft_distance_clamped(),
+        lit: e.lit_clamped(),
+    });
 }
 
 /// Reusable buffers for [`extract_lights`].
@@ -2320,3 +2665,7 @@ mod tests {
 #[cfg(test)]
 #[path = "particle_events_tests.rs"]
 mod event_tests;
+
+#[cfg(test)]
+#[path = "particle_gpu_tests.rs"]
+mod gpu_tests;

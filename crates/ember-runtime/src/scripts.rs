@@ -190,6 +190,8 @@ pub enum Hook {
     SequenceEvent,
     /// `on_sequence_finished(sequence)`, when a sequence reaches its end
     SequenceFinished,
+    /// `on_montage_ended(clip, slot, interrupted)`, when an animation montage ends
+    MontageEnded,
 }
 
 impl Hook {
@@ -217,6 +219,7 @@ impl Hook {
             Hook::UiSelectionChanged => "on_ui_selection_changed",
             Hook::SequenceEvent => "on_sequence_event",
             Hook::SequenceFinished => "on_sequence_finished",
+            Hook::MontageEnded => "on_montage_ended",
         }
     }
 }
@@ -374,6 +377,7 @@ pub struct ScriptRuntime {
     ui_hooks: [HookId; 8],
     /// `on_sequence_event`, `on_sequence_finished`.
     sequence_hooks: [HookId; 2],
+    on_montage_ended: HookId,
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
     /// Per entity, the kinds of runtime error it reported (at most
@@ -556,6 +560,7 @@ impl ScriptRuntime {
             .hook_id(crate::bindings_animation::LATE_UPDATE_HOOK)
             .ok_or_else(|| "the on_late_update hook is not registered".to_string())?;
         let on_destination_reached = hook(crate::bindings_nav::DESTINATION_REACHED_HOOK)?;
+        let on_montage_ended = hook(crate::montage::MONTAGE_ENDED_HOOK)?;
         let sequence_hooks = [
             hook(crate::sequencer::SEQUENCE_EVENT_HOOK)?,
             hook(crate::sequencer::SEQUENCE_FINISHED_HOOK)?,
@@ -585,6 +590,7 @@ impl ScriptRuntime {
             on_destination_reached,
             ui_hooks,
             sequence_hooks,
+            on_montage_ended,
             vm,
             modules: HashMap::new(),
             last_errors: HashMap::new(),
@@ -810,6 +816,7 @@ impl ScriptRuntime {
             Hook::UiSelectionChanged => self.ui_hooks[7],
             Hook::SequenceEvent => self.sequence_hooks[0],
             Hook::SequenceFinished => self.sequence_hooks[1],
+            Hook::MontageEnded => self.on_montage_ended,
         }
     }
 

@@ -88,10 +88,20 @@ press K or ◆. The **Sequence Player** card has **Open in Timeline** for its se
 While the timeline is open, the viewport shows the scene **as the sequence poses it at the
 playhead**: keyed transforms and properties, animation poses, scene settings. This preview
 lives in a copy of the scene, so scrubbing never changes the scene file. The gizmos and the
-inspector still edit the scene itself: an object you move shows where you put it until the
-playhead moves again, and keying it records that position. Scrubbing is silent and fires
-no events: sounds play in the game (movies are silent), events in the game and in renders.
-Closing the timeline, or pressing Play, shows the scene again.
+inspector still edit the scene itself: the move gizmo sits on the object where the preview
+shows it, a drag starts from that pose, the object shows where you put it until the playhead
+moves again, and keying it records that position. Closing the timeline, or pressing Play,
+shows the scene again.
+
+**Sound.** While the timeline plays (Space), its audio sections play along: the ones the
+playhead reaches start on time, and starting playback (or clicking the ruler while it
+plays) joins the sections already under the playhead part-way through. Moving the playhead
+while stopped plays short *grains*, about 85 ms of each sound under the playhead from that
+point, at most one burst every 40 ms, so dragging across a line of dialogue sounds like
+scrubbed tape and holding still is silent. Muted tracks stay silent; sounds are not
+positioned in the editor. They play on the editor's own mixer (not the game's), and Play
+stops them. Scrubbing fires no events; events fire in the game and in renders, and movies
+are silent.
 
 ## Playing a sequence in the game
 

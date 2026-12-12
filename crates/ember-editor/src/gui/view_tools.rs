@@ -695,7 +695,8 @@ impl BoundsCache {
 pub fn selection_key(core: &EditorCore) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let world = core.active_world();
+    // The outline follows a previewed sequence's poses.
+    let world = super::viewport::shown_world(core);
     world.generation().hash(&mut h);
     core.history.undo_len().hash(&mut h);
     core.history.redo_len().hash(&mut h);

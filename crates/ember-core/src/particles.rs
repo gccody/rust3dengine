@@ -1003,7 +1003,19 @@ pub struct ParticleEmitter {
     pub noise: ParticleNoise,
     /// Point lights carried by some particles (off by default).
     pub lights: ParticleLights,
+    /// Simulate the particles on the GPU (a compute shader) instead of the CPU, for effects
+    /// with tens or hundreds of thousands of particles. Only when a renderer draws the
+    /// world and the emitter uses no CPU-only module (see
+    /// [`Self::gpu_unsupported_reason`]); otherwise the CPU simulates it as usual. Spawning
+    /// (rate, bursts, shapes, random ranges) stays on the CPU, so the same seed emits the
+    /// same particles either way and live counts stay exact; the GPU moves, ages and draws
+    /// them. Up to [`MAX_GPU_PARTICLES`] particles.
+    pub gpu: bool,
 }
+
+/// Hard cap of live particles of an emitter simulated on the GPU
+/// ([`ParticleEmitter::gpu`]).
+pub const MAX_GPU_PARTICLES: u32 = 1 << 20;
 
 /// Turbulence of a [`ParticleEmitter`]: a smooth, deterministic random acceleration field
 /// (value noise, a few octaves) the particles move through, scrolling over time.
@@ -1352,11 +1364,43 @@ impl Default for ParticleEmitter {
             alpha_over_lifetime: ParticleCurve::default(),
             noise: ParticleNoise::default(),
             lights: ParticleLights::default(),
+            gpu: false,
         }
     }
 }
 
 impl ParticleEmitter {
+    /// Why the GPU cannot simulate this emitter (a module only the CPU runs), or `None`
+    /// when it can. Mesh particles, trails, collisions, sub-emitters and particle lights
+    /// read every particle on the CPU each frame.
+    #[must_use]
+    pub fn gpu_unsupported_reason(&self) -> Option<&'static str> {
+        if self.mesh.is_some() {
+            Some("mesh particles")
+        } else if self.trails.enabled {
+            Some("trails")
+        } else if self.collision.enabled {
+            Some("collisions")
+        } else if self.active_sub_emitters().next().is_some() {
+            Some("sub-emitters")
+        } else if self.lights.enabled {
+            Some("particle lights")
+        } else {
+            None
+        }
+    }
+
+    /// The most live particles: `max_particles` capped at [`MAX_GPU_PARTICLES`] on the
+    /// GPU (`gpu`), at [`MAX_PARTICLES`] on the CPU.
+    #[must_use]
+    pub fn capacity(&self, gpu: bool) -> u32 {
+        if gpu {
+            self.max_particles.min(MAX_GPU_PARTICLES)
+        } else {
+            self.max_particles_clamped()
+        }
+    }
+
     /// `max_particles` capped at [`MAX_PARTICLES`].
     #[must_use]
     pub fn max_particles_clamped(&self) -> u32 {
@@ -2001,5 +2045,24 @@ mod tests {
         e.spin_over_lifetime = ParticleCurve::from_keys(&[(0.0, 1.0), (1.0, 0.2)]);
         let back: ParticleEmitter = ron::from_str(&ron::to_string(&e).unwrap()).unwrap();
         assert_eq!(back, e);
+    }
+
+    #[test]
+    fn gpu_emitters_name_what_keeps_them_on_the_cpu() {
+        let mut e = ParticleEmitter {
+            gpu: true,
+            max_particles: 5_000_000,
+            ..ParticleEmitter::default()
+        };
+        assert_eq!(e.gpu_unsupported_reason(), None);
+        assert_eq!(e.capacity(true), MAX_GPU_PARTICLES);
+        assert_eq!(e.capacity(false), MAX_PARTICLES);
+        e.collision.enabled = true;
+        assert_eq!(e.gpu_unsupported_reason(), Some("collisions"));
+        e.mesh = Some(ParticleMesh::default());
+        assert_eq!(e.gpu_unsupported_reason(), Some("mesh particles"));
+        // Old scenes load with the CPU path.
+        let old: ParticleEmitter = ron::from_str("(rate: 5.0)").unwrap();
+        assert!(!old.gpu);
     }
 }

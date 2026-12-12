@@ -51,6 +51,7 @@ pub fn decal_layers_row(
     row_with_tip(u, label, Some(tip), |u| {
         egui::ComboBox::from_id_salt(id)
             .selected_text(decal_layers_text(*mask))
+            .truncate()
             .width((u.available_width() - 30.0).clamp(60.0, 240.0))
             .show_ui(u, |u| {
                 if u.button("All layers").clicked() {

@@ -562,6 +562,7 @@ fn connection_ui(
         };
         egui::ComboBox::from_id_salt(("signal_fn", id.0, index))
             .selected_text(shown)
+            .truncate()
             .width(u.available_width())
             .show_ui(u, |u| {
                 if choices.is_empty() {

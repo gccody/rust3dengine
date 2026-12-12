@@ -251,3 +251,39 @@ fn lod_info_and_preview() {
     assert!(core.set_lod_preview(plain, Some(0)).is_err());
     assert!(core.lod_info(EntityId(99_999)).is_err());
 }
+
+#[test]
+fn gpu_emitters_move_to_the_gpu_only_where_a_viewport_draws_them() {
+    let (_dir, mut core) = project();
+    let id = emitter(&mut core, true);
+    core.edit("GPU", |w, _| {
+        w.get_mut::<ParticleEmitter>(id).unwrap().gpu = true;
+        Ok(())
+    })
+    .unwrap();
+    // A headless editor simulates every emitter on the CPU.
+    core.set_particle_preview(false);
+    core.step_particle_preview(0.5).unwrap();
+    let info = core.particles_info();
+    assert_eq!(
+        (info["gpu"].clone(), info["emitters"][0]["gpu"].clone()),
+        (false.into(), false.into())
+    );
+    // The GUI allows it: the same count, now kept on the GPU, with the GPU's cap.
+    core.set_gpu_particles(true);
+    core.step_particle_preview(0.5).unwrap();
+    let info = core.particles_info();
+    assert_eq!(info["gpu"], true);
+    assert_eq!(info["emitters"][0]["gpu"], true);
+    assert_eq!(info["emitters"][0]["particles"], 60);
+    assert_eq!(info["total_particles"], 60);
+    // Play mode inherits the setting.
+    core.start_play().unwrap();
+    core.tick(1.0 / 60.0);
+    let info = core.particles_info();
+    assert_eq!(info["emitters"][0]["gpu"], true);
+    core.set_gpu_particles(false);
+    core.tick(1.0 / 60.0);
+    assert_eq!(core.particles_info()["emitters"][0]["gpu"], false);
+    core.stop_play();
+}

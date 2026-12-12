@@ -975,3 +975,186 @@ fn scene_renderer_poses_crowds_of_skins() {
     );
     assert!(renderer.take_errors().is_empty());
 }
+
+const MANNEQUIN: &str = "models/mannequin.glb";
+const HERO: &str = "models/hero.glb";
+
+/// A project with the two sample bipeds; the hero borrows the mannequin's animations with
+/// `bone_map`.
+fn biped_assets(bone_map: &[(&str, &str)]) -> Arc<dyn AssetSource> {
+    use ember_runtime::core::import_settings::{
+        AnimationSource, ModelImportSettings, settings_text,
+    };
+    let settings = ModelImportSettings {
+        animation_sources: vec![AnimationSource {
+            model: MANNEQUIN.into(),
+            clips: Vec::new(),
+            bone_map: bone_map
+                .iter()
+                .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+                .collect(),
+        }],
+        ..ModelImportSettings::default()
+    };
+    let mut w = PakWriter::new();
+    w.add(
+        MANNEQUIN,
+        samples::biped_glb(samples::BipedStyle::Mannequin).unwrap(),
+    )
+    .unwrap();
+    w.add(HERO, samples::biped_glb(samples::BipedStyle::Hero).unwrap())
+        .unwrap();
+    w.add(
+        &format!("{HERO}.import.ron"),
+        settings_text("model import settings", &settings)
+            .unwrap()
+            .into_bytes(),
+    )
+    .unwrap();
+    Arc::new(PakAssetSource::from_bytes(w.to_bytes()).unwrap())
+}
+
+/// A running scene with `model` placed and its animator set up by `configure`.
+fn biped_sim(
+    assets: &Arc<dyn AssetSource>,
+    model: &str,
+    configure: impl FnOnce(&mut Animator),
+) -> (Simulation, EntityId) {
+    let mut w = World::new();
+    let layout = load_model_nodes(assets.as_ref(), model).unwrap();
+    let root = instantiate_model(&mut w, &layout, model, "Biped");
+    let mut animator = (*w
+        .get::<Animator>(root)
+        .expect("a model with borrowed animations gets an animator"))
+    .clone();
+    configure(&mut animator);
+    w.insert(root, animator).unwrap();
+    let scene = SceneFile::from_world(&w, "Bipeds", SceneSettings::default());
+    (sim(&scene, assets.clone()), root)
+}
+
+/// World direction from bone `a` to bone `b` (rows of the biped bone table).
+fn bone_direction(s: &Simulation, root: EntityId, a: usize, b: usize) -> Vec3 {
+    let pos = |i| {
+        s.state
+            .world
+            .global_transform(node(s, root, i))
+            .translation()
+    };
+    (pos(b) - pos(a)).normalize()
+}
+
+#[test]
+fn borrowed_animations_play_retargeted_on_a_differently_built_rig() {
+    let assets = biped_assets(&[]);
+    let library = ember_runtime::animation::load_library(assets.as_ref(), HERO).unwrap();
+    // The hero keeps its own Wave; the mannequin's Walk is added, its Wave is skipped.
+    assert_eq!(library.clip_names(), ["Wave", "Walk"]);
+    assert_eq!(library.clip_origin(0), None);
+    assert_eq!(library.clip_origin(1), Some(MANNEQUIN));
+    assert_eq!(library.source_models(), [MANNEQUIN]);
+    assert!(
+        library
+            .warnings()
+            .iter()
+            .any(|w| w.contains("`Wave` skipped")),
+        "{:?}",
+        library.warnings()
+    );
+
+    // Mid-stride, each leg bone of the hero points where the mannequin's does, although
+    // the hero's bones have other axes, its root is turned and its legs are longer.
+    let (mut hero, hero_root) = biped_sim(&assets, HERO, |a| a.autoplay = "Walk".into());
+    let (mut mannequin, man_root) = biped_sim(&assets, MANNEQUIN, |a| a.autoplay = "Walk".into());
+    for _ in 0..3 {
+        hero.step_frames(10, DT);
+        mannequin.step_frames(10, DT);
+        for (a, b) in [(4, 5), (5, 6), (7, 8), (8, 9)] {
+            let h = bone_direction(&hero, hero_root, a, b);
+            let m = bone_direction(&mannequin, man_root, a, b);
+            assert!(h.dot(m) > 0.999, "bones {a}->{b}: hero {h}, mannequin {m}");
+        }
+    }
+    assert!(errors(&hero).is_empty(), "{:?}", errors(&hero));
+
+    // Root motion covers ground in proportion to the legs: 1.2 units per loop on the
+    // mannequin, 1.5 times that on the hero (whose hips sit under a turned root: the
+    // motion is taken across the world's up, not the hips' parent's Y).
+    let travel = |model: &str| {
+        let (mut s, root) = biped_sim(&assets, model, |a| {
+            a.autoplay = "Walk".into();
+            a.root_motion = true;
+        });
+        let start = s.state.world.get::<Transform>(root).unwrap().translation;
+        s.step_frames(120, DT);
+        s.state.world.get::<Transform>(root).unwrap().translation - start
+    };
+    let man = travel(MANNEQUIN);
+    let hero = travel(HERO);
+    assert!(man.abs_diff_eq(Vec3::new(0.0, 0.0, 2.4), 0.05), "{man}");
+    assert!(hero.abs_diff_eq(Vec3::new(0.0, 0.0, 3.6), 0.08), "{hero}");
+}
+
+#[test]
+fn the_bone_map_overrides_matches_and_reports_bad_names() {
+    use ember_runtime::core::import_settings::AnimationSource;
+    // Unmatching the left thigh: the hero's left leg no longer follows the walk.
+    let assets = biped_assets(&[("thigh_l", ""), ("tail", "mixamorig:Hips")]);
+    let library = ember_runtime::animation::load_library(assets.as_ref(), HERO).unwrap();
+    let walk = &library.clips()[library.clip_index("Walk").unwrap()];
+    use ember_runtime::ember_animation::Property;
+    assert!(walk.channel(4, Property::Rotation).is_none());
+    assert!(walk.channel(7, Property::Rotation).is_some());
+    assert!(
+        library
+            .warnings()
+            .iter()
+            .any(|w| w.contains("no bone `tail`")),
+        "{:?}",
+        library.warnings()
+    );
+    // The editor's report lists every bone with its match, and the source's bones.
+    let report = ember_runtime::animation::retarget_report(
+        assets.as_ref(),
+        HERO,
+        &AnimationSource {
+            model: MANNEQUIN.into(),
+            ..AnimationSource::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.bones.len(), 14);
+    let matched = |bone: &str| {
+        report
+            .bones
+            .iter()
+            .find(|(b, _)| b == bone)
+            .and_then(|(_, s)| s.clone())
+    };
+    assert_eq!(matched("thigh_l").as_deref(), Some("mixamorig:LeftUpLeg"));
+    assert_eq!(matched("upperarm_r").as_deref(), Some("mixamorig:RightArm"));
+    assert_eq!(
+        matched("root"),
+        None,
+        "`root` and `Armature` do not match by name"
+    );
+    assert_eq!(report.source_bones.len(), 14);
+    assert_eq!(report.clips, ["Walk", "Wave"]);
+
+    // A missing source model and borrowing from itself are reported, not fatal.
+    let mut w = PakWriter::new();
+    w.add(HERO, samples::biped_glb(samples::BipedStyle::Hero).unwrap())
+        .unwrap();
+    w.add(
+        &format!("{HERO}.import.ron"),
+        format!("(animation_sources: [(model: \"{HERO}\"), (model: \"models/missing.glb\")])")
+            .into_bytes(),
+    )
+    .unwrap();
+    let assets = PakAssetSource::from_bytes(w.to_bytes()).unwrap();
+    let library = ember_runtime::animation::load_library(&assets, HERO).unwrap();
+    assert_eq!(library.clip_names(), ["Wave"]);
+    let text = library.warnings().join("\n");
+    assert!(text.contains("cannot borrow its own"), "{text}");
+    assert!(text.contains("models/missing.glb"), "{text}");
+}

@@ -15,6 +15,10 @@
 //! and `set_anim_trigger` (one per parameter type, so a typo'd type is a clear error),
 //! read back with `anim_float` and friends; `anim_state(layer)` names the current state.
 //!
+//! Montages (`play_montage(clip, slot)`, see [`crate::montage`]) play one-shot clips on a
+//! named slot over the layers and the graph, with a blend in and out and the
+//! `on_montage_ended(clip, slot, interrupted)` hook.
+//!
 //! IK components (`two_bone_ik`, `look_at_ik`, `foot_ik`) are tuned from scripts with
 //! `set_ik_weight`, `set_ik_target` (a world position), `set_ik_target_entity`,
 //! `clear_ik_target` and `set_ik_pole`, written to the components like the editor would;
@@ -239,7 +243,12 @@ pub fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     let late = reg!(r.hook(LATE_UPDATE_HOOK, &[Type::Float]));
     // Runs every frame: a wait there would start a new coroutine a frame.
     r.forbid_waiting(late);
+    reg!(r.hook(
+        crate::montage::MONTAGE_ENDED_HOOK,
+        &[Type::Str, Type::Str, Type::Bool]
+    ));
     register_playback(r)?;
+    register_montages(r)?;
     register_layers(r)?;
     register_blend_spaces(r)?;
     register_graph(r)?;
@@ -881,6 +890,121 @@ fn register_graph(r: &mut HostRegistry<GameState>) -> Result<(), String> {
                 g.force_state(player, layer, state, fade);
                 Ok(())
             })?;
+            unit()
+        }
+    ));
+    Ok(())
+}
+
+fn register_montages(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    use crate::montage::{self, DEFAULT_BLEND};
+    let e = Type::Entity;
+    reg!(r.method(
+        e.clone(),
+        "play_montage",
+        &[Type::Str, Type::Str],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let clip = string(a, 1)?.to_owned();
+            let slot = string(a, 2)?.to_owned();
+            let length = montage::play(s, id, &clip, &slot, DEFAULT_BLEND, DEFAULT_BLEND, 1.0)?;
+            Ok(Value::Float(f64::from(length)))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "play_montage_blend",
+        &[Type::Str, Type::Str, Type::Float, Type::Float, Type::Float],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let clip = string(a, 1)?.to_owned();
+            let slot = string(a, 2)?.to_owned();
+            let blend_in = float(a, 3, "blend_in")?;
+            let blend_out = float(a, 4, "blend_out")?;
+            let speed = float(a, 5, "speed")?;
+            let length = montage::play(s, id, &clip, &slot, blend_in, blend_out, speed)?;
+            Ok(Value::Float(f64::from(length)))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "stop_montage",
+        &[Type::Str, Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let slot = string(a, 1)?.to_owned();
+            montage::stop(s, id, &slot, float(a, 2, "blend_out")?)?;
+            unit()
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "montage_playing",
+        &[Type::Str],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let slot = string(a, 1)?.to_owned();
+            Ok(Value::Bool(montage::current(s, id, &slot)?.is_some()))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "montage_clip",
+        &[Type::Str],
+        Type::Str,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let slot = string(a, 1)?.to_owned();
+            let clip = montage::current(s, id, &slot)?.map(|(c, _, _)| c);
+            Ok(Value::str(clip.as_deref().unwrap_or("")))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "montage_time",
+        &[Type::Str],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let slot = string(a, 1)?.to_owned();
+            let t = montage::current(s, id, &slot)?.map_or(0.0, |(_, t, _)| t);
+            Ok(Value::Float(f64::from(t)))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "montage_weight",
+        &[Type::Str],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let slot = string(a, 1)?.to_owned();
+            let w = montage::current(s, id, &slot)?.map_or(0.0, |(_, _, w)| w);
+            Ok(Value::Float(f64::from(w)))
+        }
+    ));
+    reg!(r.method(
+        e,
+        "define_montage_slot",
+        &[Type::Str, Type::Str],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let name = string(a, 1)?.to_owned();
+            let bones = string(a, 2)?.to_owned();
+            montage::define_slot(s, id, &name, &bones)?;
             unit()
         }
     ));

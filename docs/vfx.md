@@ -133,11 +133,66 @@ is off until you tick its first checkbox, which then shows its settings:
 * **Floating dust in a sunbeam:** Soft glow or Dust speck, **Rate** 8, **Speed**
   0.02 – 0.1, gravity 0, **Turbulence** 0.15 with **Frequency** 0.3, **Lit** 1.
 
+## GPU simulation
+
+Tick **Simulate on GPU** (Emission card) on an emitter with tens of thousands
+of particles or more: a compute shader then moves them, and **Max particles**
+goes up to 1 048 576 (100 000 on the CPU). Use it for dense dust, snow, rain,
+swarms of sparks and magic clouds; keep small or scripted effects on the CPU,
+where they cost less than the GPU's fixed overhead.
+
+What stays the same: emission (rate, bursts, shapes, random ranges, the seed)
+is still decided on the CPU, so the same seed emits the same particles on
+either path, live counts are exact (`particle_count()`, the inspector's status
+line, `particles.info`) and play, stop, burst and clear work as before. Gravity,
+drag, turbulence, the speed, spin, size, colour and alpha curves, flipbooks,
+textures, both blend modes, soft particles and lighting all run on the GPU.
+
+What needs the CPU: **mesh particles, trails, collisions, sub-emitters and
+lights**. An emitter that uses one stays on the CPU (the checkbox is disabled
+until the module is switched off, and a hint says which module keeps it
+there). Hosts without a window also simulate every emitter on the CPU:
+headless editor sessions (`--headless`, `ember-ctl`) and tests. The player, the editor's viewport (edit-mode preview and
+play mode) and movie recording (`--write-movie`) simulate on the GPU.
+
+Differences to keep in mind:
+
+* Alpha-blended GPU emitters are not sorted per particle (the effect as a
+  whole still sorts against other effects). Additive effects are order
+  independent; for smoke, the CPU path sorts.
+* The particles live in the renderer: a second view of the same world (the
+  quad view) shows the particles born since it opened, and a view that stops
+  drawing for longer than a second (a hidden pane) catches up at most one
+  second of motion when it draws again.
+* `particles.info` and the inspector report `gpu`; scripts cannot read single
+  particles of either path.
+
+Measured on an RTX 3080 with an i9-10900KF (`cargo test --release -p
+ember-runtime --test gpu_particles -- --ignored --nocapture`): one emitter,
+tiny billboards in a 640×360 frame, simulation update on the CPU thread and
+the whole rendered frame (prepare, compute, draw, read back) minus an empty
+frame (0.28 ms):
+
+| Live particles | Path | Update (CPU) | Frame cost |
+|---------------:|------|-------------:|-----------:|
+| 10 000 | CPU | 0.14 ms | 0.44 ms |
+| 10 000 | GPU | 0.02 ms | 0.09 ms |
+| 100 000 | CPU | 1.58 ms | 4.63 ms |
+| 100 000 | GPU | 0.20 ms | 0.28 ms |
+| 1 000 000 | GPU | 0.55 ms | 1.32 ms |
+
+The GPU path's CPU update is the emission itself (each new particle's random
+values and its pool slot) and the last 0.1 s of births, kept on the CPU so
+every view receives them; it grows with the emission rate, not with the live
+count. Large frames are then bound by the billboards' fill: keep huge
+emitters' particles small on screen.
+
 ## Performance
 
-Particles are simulated on the CPU, deterministically, and the update does not
-allocate once an emitter's pool has grown (`tests/particles_alloc.rs` enforces
-it, with every curve and turbulence switched on). Unused curves and turbulence
-cost nothing: the simulation skips them. Turbulence costs a few noise lookups
-per particle and step (about 24 per octave), so keep **Detail** low on
-emitters with thousands of particles.
+Particles are simulated on the CPU by default, deterministically, and the
+update does not allocate once an emitter's pool has grown
+(`tests/particles_alloc.rs` enforces it, with every curve and turbulence
+switched on). Unused curves and turbulence cost nothing: the simulation skips
+them. Turbulence costs a few noise lookups per particle and step (about 24 per
+octave), so keep **Detail** low on emitters with thousands of particles. Past
+about 20 000 particles in one emitter, see [GPU simulation](#gpu-simulation).

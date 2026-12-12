@@ -276,6 +276,8 @@ pub struct EditorCore {
     animation_preview: animation::PreviewState,
     /// The sequence shown in the viewport while the timeline scrubs (see `core::sequence`).
     sequence_preview: Option<SequencePreview>,
+    /// The timeline's sounds while it previews (see `core::sequence_audio`).
+    sequence_audio: sequence_audio::SequenceAudio,
     /// The cached navmesh of the edited scene.
     navigation: navigation::NavEditorState,
     /// Live particle preview of the edited scene.
@@ -430,6 +432,7 @@ impl EditorCore {
             debug_pauses: 0,
             breakpoint_generation: 0,
             sound_preview: preview::SoundPreview::default(),
+            sequence_audio: sequence_audio::SequenceAudio::default(),
             viewport: viewport::ViewportState::default(),
             model_materials: Default::default(),
             probe_bakes: 0,
@@ -1864,6 +1867,7 @@ impl EditorCore {
         }
         self.end_edit();
         self.stop_sound_preview();
+        self.stop_sequence_audio();
         // The game rebuilds linked instances from their prefabs and the
         // overrides, which must therefore be current.
         self.prefabs.sync_all(&mut self.world);
@@ -1893,6 +1897,8 @@ impl EditorCore {
         self.warn_about_triggers();
         sim.configure_audio(&self.manifest.audio);
         sim.set_save_backend(self.play_save_backend()?);
+        // The viewport's renderer simulates GPU emitters, as in the player.
+        sim.state.particles.set_gpu(self.gpu_particles());
         self.configure_debugger(&mut sim);
         prepare(&mut sim.state.world);
         sim.start();
@@ -2051,6 +2057,7 @@ impl EditorCore {
         self.tick_particle_preview(real_dt);
         self.pump_play_log();
         self.update_sound_preview(real_dt);
+        self.update_sequence_audio(real_dt);
         // One editor tick is one profiler frame (see `profiler.start`).
         self.end_profiler_frame();
     }
@@ -2268,6 +2275,7 @@ pub use material_graph::{
 mod materials;
 pub(crate) use materials::lod_level_nodes;
 mod sequence;
+mod sequence_audio;
 pub use materials::{
     EffectiveMaterial, ExtractedMaterials, MATTE_ROUGHNESS, MaterialSource, ModelMaterials,
     looks_like_glossy_plastic, reset_asset_tint,
@@ -2277,6 +2285,7 @@ pub use sequence::{
     add_camera_cut, encode_video, key_property, key_setting, key_transform, player_of, target_path,
     track_title,
 };
+pub use sequence_audio::{GRAIN_INTERVAL, GRAIN_SECONDS, MAX_CLIPS, MAX_GRAINS, SequenceSound};
 mod rendering;
 pub use rendering::{GradingTarget, probe_count, profile_path};
 mod shaders;

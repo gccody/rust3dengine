@@ -947,6 +947,7 @@ fn viewer_ui(
             .collect();
         egui::ComboBox::from_id_salt("doc_outline")
             .selected_text(format!("{}  Sections", icons::LIST))
+            .truncate()
             .height(400.0)
             .show_ui(u, |u| {
                 for (i, level, text) in &headings {

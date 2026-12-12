@@ -254,6 +254,15 @@ fn icon_entities(world: &World) -> Vec<(EntityId, &'static str, Color32)> {
 }
 
 /// Draws the viewport tab. `texture` is the rendered scene.
+/// The scene as the viewport draws it: the sequence preview's copy while a
+/// sequence previews at the playhead, the running game's world in play mode,
+/// the edited scene otherwise. The gizmo, the selection's outline and its
+/// dimensions sit on (and drags start from) the poses in it.
+pub fn shown_world(core: &EditorCore) -> &World {
+    core.sequence_preview()
+        .map_or_else(|| core.active_world(), |p| p.world())
+}
+
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // The toolbars get a strip of their own so they never cover the image or the game UI
     // previewed in it (see `ui_preview`).
@@ -546,7 +555,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         primary_id
             .filter(|id| core.world.contains(*id) && !ui_tools::is_ui_element(&core.world, *id))
             .map(|id| {
-                let g = core.world.global_transform(id).to_transform();
+                // Where the viewport shows it: the sequence preview's pose.
+                let g = shown_world(core).global_transform(id).to_transform();
                 (
                     id,
                     Gizmo::with_space(
@@ -765,17 +775,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
         }
         for id in ids {
-            let local = core
-                .world
-                .get::<Transform>(id)
-                .map(|t| *t)
-                .unwrap_or_default();
-            let parent = core
-                .world
+            // A drag starts from the pose on screen (the previewed one while a
+            // sequence previews), so the object moves on from under the mouse.
+            let shown = shown_world(core);
+            let local = shown.get::<Transform>(id).map(|t| *t).unwrap_or_default();
+            let parent = shown
                 .parent(id)
-                .map(|p| core.world.global_transform(p).0)
+                .map(|p| shown.global_transform(p).0)
                 .unwrap_or(Affine3A::IDENTITY);
-            let world_m = core.world.global_transform(id).0;
+            let world_m = shown.global_transform(id).0;
             if let Some(dr) = GizmoDrag::begin(g, axis, local, world_m, parent, ray, lp) {
                 drags.push((dr.with_snap(snap_cfg).with_screen_axis(&cam, size), id));
             }
@@ -2223,7 +2231,8 @@ pub fn overlay_lines_from(
         color: g.color,
         depth_test: false,
     }));
-    let world = core.active_world();
+    // The helpers sit on the poses the viewport shows (a previewed sequence's).
+    let world = shown_world(core);
     for &id in core.selection.ids() {
         if !world.contains(id) {
             continue;

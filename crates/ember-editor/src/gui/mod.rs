@@ -42,6 +42,7 @@ mod harness;
 pub mod hierarchy;
 pub mod history_panel;
 pub mod icons;
+pub mod import_animations;
 pub mod import_dialog;
 pub mod input_actions_ui;
 pub mod input_guard;
@@ -814,6 +815,8 @@ impl App {
         )));
         // The previews' worker filters skies on this device (never the UI thread).
         self.ui.previews.set_gpu(ctx.clone());
+        // The viewport draws the world every frame: emitters may simulate on the GPU.
+        self.core.set_gpu_particles(true);
         self.gpu = Some(Gpu {
             window,
             ctx,
@@ -847,7 +850,7 @@ impl App {
 
     fn selection_bounds(&mut self, id: EntityId) -> Option<(Vec3, Vec3)> {
         let gpu = self.gpu.as_mut()?;
-        let world = self.core.active_world();
+        let world = viewport::shown_world(&self.core);
         gpu.scene
             .local_bounds(&gpu.ctx, self.core.assets.as_ref(), world, id)
             .map(|b| (b.min, b.max))
@@ -858,16 +861,14 @@ impl App {
     /// none (the same rule as [`EditorCore::world_bounds`], without
     /// touching vertices).
     fn selection_world_bounds(&mut self) -> Option<(Vec3, Vec3)> {
-        let roots = self.core.selection.roots(self.core.active_world());
+        let roots = self.core.selection.roots(viewport::shown_world(&self.core));
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         for root in roots {
             let (a, b) = match self.subtree_bounds(root) {
                 Some(b) => b,
                 None => {
-                    let p = self
-                        .core
-                        .active_world()
+                    let p = viewport::shown_world(&self.core)
                         .global_transform(root)
                         .translation();
                     (p, p)
@@ -882,7 +883,7 @@ impl App {
     /// World-space bounds of an entity subtree (active meshes only).
     fn subtree_bounds(&mut self, root: EntityId) -> Option<(Vec3, Vec3)> {
         let ids: Vec<EntityId> = {
-            let w = self.core.active_world();
+            let w = viewport::shown_world(&self.core);
             std::iter::once(root)
                 .chain(w.descendants(root))
                 .filter(|id| w.is_active(*id))
@@ -894,7 +895,9 @@ impl App {
             let Some((a, b)) = self.selection_bounds(id) else {
                 continue;
             };
-            let m = self.core.active_world().global_transform(id).matrix();
+            let m = viewport::shown_world(&self.core)
+                .global_transform(id)
+                .matrix();
             for i in 0..8 {
                 let c = Vec3::new(
                     if i & 1 == 0 { a.x } else { b.x },
