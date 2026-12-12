@@ -7,6 +7,9 @@
 export var target_tag: str = "player"
 // How fast the player flies up (m/s). 10 is about 5 m high, 14 about 10 m.
 export var launch_speed: float = 14.0
+// How high to throw the player (m above the pad); when set (> 0) it is used
+// instead of Launch Speed. Select the pad to see the throw in the Scene view.
+export var target_height: float = 0.0
 // Extra speed along the pad's forward direction (the blue arrow of the move
 // tool, -Z): a pad that throws the player across a gap. 0: straight up.
 export var push_forward: float = 0.0
@@ -33,10 +36,20 @@ fn on_collision(other: entity) {
     }
     wait = cooldown
     // Up along the pad, plus the push: a tilted pad throws the player sideways.
-    other.velocity = self.up * launch_speed + self.forward * push_forward
+    other.velocity = self.up * speed_up() + self.forward * push_forward
     if sound != "" {
         audio.play(sound)
     }
+}
+
+// The launch speed: enough to reach Target Height under the scene's gravity
+// when that is set, else Launch Speed.
+fn speed_up() -> float {
+    if target_height <= 0.0 {
+        return launch_speed
+    }
+    let g = math.max(-physics.gravity().y, 0.1)
+    return math.sqrt(2.0 * g * target_height)
 }
 
 // Says once why touching the pad does nothing when nothing in the game

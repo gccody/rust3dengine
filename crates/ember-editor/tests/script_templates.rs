@@ -1206,6 +1206,37 @@ fn jump_pads_launch_walking_players_and_rolling_balls() {
     assert_no_errors(&sim);
 }
 
+/// A pad with a Target Height throws the player about that high, whatever
+/// its Launch Speed says.
+#[test]
+fn jump_pads_throw_to_their_target_height() {
+    let mut p = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        p = player(w, Vec3::new(0.0, 0.0, 2.0), &[]);
+        trigger(
+            w,
+            "Jump Pad",
+            Vec3::new(0.0, 0.3, 2.0),
+            Vec3::new(1.0, 0.3, 1.0),
+            "scripts/jump_pad.spk",
+            &[
+                ("launch_speed", FieldValue::Float(30.0)),
+                ("target_height", FieldValue::Float(3.0)),
+            ],
+        );
+    });
+    let start = pos(&sim, p).y;
+    let mut peak: f32 = start;
+    for _ in 0..120 {
+        sim.step_frames(1, DT);
+        peak = peak.max(pos(&sim, p).y);
+    }
+    let rise = peak - start;
+    assert!((2.3..3.6).contains(&rise), "thrown {rise} m up, not 3 m");
+    assert_no_errors(&sim);
+}
+
 #[test]
 fn a_kill_zone_without_a_spawn_point_restarts_the_level() {
     let mut sim = play_level(|w| {

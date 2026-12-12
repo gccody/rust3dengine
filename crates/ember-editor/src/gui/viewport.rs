@@ -2289,6 +2289,8 @@ pub fn overlay_lines_from(
                 }
             }
         }
+        // How far the player jumps, where a jump pad throws it.
+        super::jump_gizmos::jump_lines(&mut lines, core, world, id);
         // Light and camera helpers.
         let g = world.global_transform(id);
         let pos = g.translation();

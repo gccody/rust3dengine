@@ -59,6 +59,7 @@ pub mod inspector_script;
 #[cfg(test)]
 mod inspector_tests;
 pub mod inspector_vfx;
+pub mod jump_gizmos;
 pub mod keymap;
 pub mod keymap_ui;
 #[cfg(test)]
