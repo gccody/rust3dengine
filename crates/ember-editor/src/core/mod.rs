@@ -736,6 +736,24 @@ impl EditorCore {
         result
     }
 
+    /// Runs `f`, whose edits become a single undo step named `label` (an
+    /// asset dropped on several selected objects, each its own edit). Edits
+    /// that also wrote files keep their own steps (see
+    /// [`History::merge_since`]); play mode records nothing anyway.
+    pub fn grouped<T>(&mut self, label: &str, f: impl FnOnce(&mut Self) -> T) -> T {
+        if self.play.is_some() {
+            return f(self);
+        }
+        let mark = self.history.mark();
+        let before = Snapshot::capture(&self.world, &self.settings);
+        let out = f(self);
+        let after = Snapshot::capture(&self.world, &self.settings);
+        if let Some(change) = Change::diff(label, &before, &after) {
+            self.history.merge_since(mark, change);
+        }
+        out
+    }
+
     /// Starts a long edit (e.g. a gizmo drag); [`EditorCore::end_edit`]
     /// records everything that changed in between as a single undo step.
     pub fn begin_edit(&mut self, label: &str) {

@@ -201,7 +201,10 @@ impl TabViewer for Tabs<'_> {
         match tab {
             Tab::Scene => viewport::show(u, self.core, self.ui),
             Tab::Hierarchy => hierarchy::show(u, self.core, self.ui),
-            Tab::Inspector => inspector::show(u, self.core, self.ui),
+            Tab::Inspector => {
+                inspector::show(u, self.core, self.ui);
+                super::inspector_drop::show(u, self.core, self.ui, body);
+            }
             Tab::World => scene_settings::show(u, self.core, self.ui),
             Tab::Assets => assets::show(u, self.core, self.ui, self.thumbs),
             Tab::Console => console::show(u, self.core, self.ui),

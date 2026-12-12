@@ -763,3 +763,65 @@ fn long_names_read_whole_in_the_inspector_header_on_a_laptop() {
         );
     }
 }
+
+/// Lena drags a script from Assets onto the inspector of two selected
+/// crates: the panel lights up and says what the drop does, and both crates
+/// get the script in one undo step.
+#[test]
+fn a_script_dropped_on_the_inspector_goes_onto_every_selected_object() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.core
+        .write_script("scripts/spin.spk", "fn on_update(dt: float) {\n}\n", false)
+        .unwrap();
+    let a = h.core.create_entity("Crate A", None, None).unwrap();
+    let b = h.core.create_entity("Crate B", None, None).unwrap();
+    h.core.selection.set_many([a, b]);
+    h.idle();
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    // Empty space near the bottom of the panel, below the cards.
+    let spot = Pos2::new(inspector.center().x, inspector.max.y - 60.0);
+    let undo_before = h.core.history.undo_len();
+    h.ui.dragging_asset = Some("scripts/spin.spk".into());
+    h.hover(spot);
+    h.idle();
+    assert!(
+        h.find_containing("Add the script spin.spk to 2 objects")
+            .is_some(),
+        "the drop says what it does"
+    );
+    h.release_at(spot, egui::PointerButton::Primary);
+    h.idle();
+    for id in [a, b] {
+        let s = h
+            .core
+            .active_world()
+            .get::<Script>(id)
+            .map(|s| (*s).clone());
+        assert_eq!(
+            s.map(|s| s.path).as_deref(),
+            Some("scripts/spin.spk"),
+            "{id:?}"
+        );
+    }
+    assert_eq!(h.core.history.undo_len(), undo_before + 1, "one undo step");
+    assert_eq!(
+        h.core.selection.ids(),
+        &[a, b],
+        "the selection stays as it was"
+    );
+    h.core.undo().unwrap();
+    for id in [a, b] {
+        assert!(!h.core.active_world().has::<Script>(id), "{id:?}");
+    }
+
+    // Something the panel cannot take (an image) shows nothing and does
+    // nothing.
+    h.ui.dragging_asset = Some("art/grunt.png".into());
+    h.hover(spot);
+    h.idle();
+    assert!(h.find_containing("to 2 objects").is_none());
+    h.release_at(spot, egui::PointerButton::Primary);
+    h.idle();
+    assert!(!h.core.active_world().has::<Script>(a));
+}

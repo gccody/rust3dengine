@@ -615,6 +615,35 @@ impl History {
         }
     }
 
+    /// A marker for [`History::merge_since`]: steps pushed after this call
+    /// come after it.
+    pub fn mark(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Replaces the steps pushed since `mark` (two or more) by `change`,
+    /// one undo step for edits made together (an asset dropped on several
+    /// selected objects). Steps that wrote, moved or trashed files, edited a
+    /// text document or left the saved document alone stay as they are:
+    /// returns false and changes nothing then.
+    pub fn merge_since(&mut self, mark: u64, change: Change) -> bool {
+        let start = self
+            .undo
+            .iter()
+            .position(|c| c.id >= mark)
+            .unwrap_or(self.undo.len());
+        let steps = &self.undo[start..];
+        let plain = |c: &Change| {
+            c.files.is_empty() && c.renamed.is_none() && !c.trash && c.doc.is_none() && c.document
+        };
+        if steps.len() < 2 || !steps.iter().all(plain) || !plain(&change) {
+            return false;
+        }
+        self.undo.truncate(start);
+        self.push(change);
+        true
+    }
+
     /// Undoes the last change. The caller must perform the returned file
     /// writes (each only if the file still holds what it expects) and move.
     pub fn undo(&mut self, world: &mut World, settings: &mut SceneSettings) -> Option<Step> {
@@ -777,6 +806,64 @@ mod tests {
         if let Some(c) = Change::diff(label, &before, &after) {
             history.push(c);
         }
+    }
+
+    #[test]
+    fn steps_made_together_merge_into_one() {
+        let mut w = World::new();
+        let mut s = SceneSettings::default();
+        let mut h = History::new(100);
+        let a = w.spawn_named("A");
+        let b = w.spawn_named("B");
+        edit(&mut w, &mut s, &mut h, "Earlier", |w, _| {
+            w.insert(a, Camera::default()).unwrap();
+        });
+        let mark = h.mark();
+        let before = Snapshot::capture(&w, &s);
+        for id in [a, b] {
+            edit(&mut w, &mut s, &mut h, "Move", |w, _| {
+                w.insert(id, Transform::from_translation(Vec3::X)).unwrap();
+            });
+        }
+        let after = Snapshot::capture(&w, &s);
+        assert!(h.merge_since(mark, Change::diff("Move both", &before, &after).unwrap()));
+        assert_eq!(h.undo_labels(), vec!["Earlier", "Move both"]);
+        assert_eq!(
+            h.undo(&mut w, &mut s).map(|s| s.label).as_deref(),
+            Some("Move both")
+        );
+        for id in [a, b] {
+            assert_ne!(w.get::<Transform>(id).map(|t| t.translation), Some(Vec3::X));
+        }
+        assert!(w.has::<Camera>(a), "the earlier step stays");
+        // A step that wrote a file keeps its own step.
+        let mark = h.mark();
+        edit(&mut w, &mut s, &mut h, "Move", |w, _| {
+            w.insert(a, Transform::from_translation(Vec3::Y)).unwrap();
+        });
+        h.push(
+            Change::files_only(
+                "Write",
+                vec![FileChange {
+                    path: "x.txt".into(),
+                    before: None,
+                    after: Some(b"x".to_vec()),
+                }],
+            )
+            .unwrap(),
+        );
+        let after = Snapshot::capture(&w, &s);
+        assert!(!h.merge_since(mark, Change::diff("Both", &before, &after).unwrap()));
+        assert_eq!(h.undo_len(), 3);
+        // A single step is left as it is.
+        let mark = h.mark();
+        let before = Snapshot::capture(&w, &s);
+        edit(&mut w, &mut s, &mut h, "Move", |w, _| {
+            w.insert(b, Transform::from_translation(Vec3::Z)).unwrap();
+        });
+        let after = Snapshot::capture(&w, &s);
+        assert!(!h.merge_since(mark, Change::diff("One", &before, &after).unwrap()));
+        assert_eq!(h.undo_label(), Some("Move"));
     }
 
     #[test]

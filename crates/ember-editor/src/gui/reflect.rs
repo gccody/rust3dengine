@@ -147,6 +147,9 @@ pub fn asset_field_where(
         .as_deref()
         .is_some_and(|p| ext_ok(p, exts));
     let hovering_drop = drop_ok && ui.rect_contains_pointer(rect);
+    if hovering_drop {
+        super::inspector_drop::field_takes_drop(ui.ctx());
+    }
     let fill = if hovering_drop {
         PALETTE.accent_bg
     } else if resp.hovered() {

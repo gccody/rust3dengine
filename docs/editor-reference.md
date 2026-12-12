@@ -300,7 +300,13 @@ them.
 
 An entity can run several scripts: **Add Script** under the Script section
 adds a project script (or a new one), and dropping a script from Assets on an
-entity that already runs others adds it too. The list offers only scripts
+entity that already runs others adds it too. The Inspector itself is a drop
+target as well: drag a script, material, sound or (onto a character) a model
+from Assets or Starter Content anywhere over it and the panel lights up and
+says what releasing does (add the script, use the material on the mesh, play
+the sound from the object, make the model its look); with several objects
+selected, all of them get it in one undo step. A drop on a field that takes
+the file (a prefab or material field) goes to that field. The list offers only scripts
 that can run on an entity: modules (files of shared functions, constants
 and types, which other scripts `import`) are left out and counted below it.
 Type to filter, **Up**/**Down** to move, **Enter** to add the highlighted
