@@ -232,6 +232,10 @@ let s = f"hp {hp}/{MAX_HP}  speed {speed:.1} m/s  {{literal braces}}"
 * `{{` and `}}` are literal braces. Escapes work as in normal strings.
 * An interpolation must end on the same line; format strings may be nested
   up to 8 levels (`f"{f"{x}"}"`).
+* The expression inside `{ }` is ordinary code, so its string literals use
+  plain quotes, as in Python 3.12: `f"Sword: {items["sword"]}"`. Escaping
+  them (`{items[\"sword\"]}`) is one error that says so; the rest of the
+  script is still checked as if the quotes were plain.
 * A format string whose parts are all constants is folded at compile time;
   otherwise it compiles to one concatenation of all parts.
 

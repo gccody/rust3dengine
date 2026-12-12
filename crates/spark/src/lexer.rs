@@ -699,11 +699,49 @@ impl Lexer<'_> {
                     depth -= 1;
                     self.token(b);
                 }
+                // `{items[\"sword\"]}`: quotes escaped out of habit (C#,
+                // JSON, Python before 3.12). One error saying how to write
+                // it, and the string is read as meant so nothing follows.
+                b'\\' if self.peek_at(1) == Some(b'"') => self.escaped_quote_string(),
                 _ => self.token(b),
             }
         };
         self.pop_bracket(b'(');
         ok
+    }
+
+    /// Reads `\"text\"` inside an interpolation as the string `text`, with
+    /// one error: quotes inside `{ }` are written plainly
+    /// (`f"{items["sword"]}"`), as in Python 3.12 and Spark's grammar.
+    fn escaped_quote_string(&mut self) {
+        let m = self.mark();
+        self.bump(); // \
+        self.bump(); // "
+        let start = self.pos;
+        let mut end = None;
+        while let Some(c) = self.peek() {
+            match c {
+                b'\\' if self.peek_at(1) == Some(b'"') => {
+                    end = Some(self.pos);
+                    self.bump();
+                    self.bump();
+                    break;
+                }
+                b'"' | b'\n' => break,
+                _ => {
+                    self.bump_char();
+                }
+            }
+        }
+        let text = self.src[start..end.unwrap_or(self.pos)].to_string();
+        let span = self.span_from(m);
+        self.error(
+            format!(
+                "quotes inside `{{ }}` of a format string need no backslash: write \"{text}\", not \\\"{text}\\\""
+            ),
+            span,
+        );
+        self.push(TokenKind::Str(text), m);
     }
 
     fn block_comment(&mut self, m: Mark) {
@@ -1279,6 +1317,24 @@ mod tests {
             .find(|t| t.kind == TokenKind::Ident("bc".into()))
             .unwrap();
         assert_eq!((bc.span.start, bc.span.col), (4, 5));
+    }
+
+    #[test]
+    fn escaped_quotes_in_an_interpolation_are_one_clear_error() {
+        // Plain quotes inside `{}` are the way to write it (no error).
+        let (toks, d) = tokenize(r#"f"Sword: {items["sword"]} {m.get("a", 0)}""#);
+        assert!(d.is_empty(), "{d:?}");
+        assert!(toks.iter().any(|t| t.kind == TokenKind::Str("sword".into())));
+        // Backslash-escaped quotes: exactly one error, and the tokens are
+        // what was meant, so nothing cascades.
+        let src = "f\"Sword: {items[\\\"sword\\\"]} left\"\nlet x = 1";
+        let (toks, d) = tokenize(src);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert!(d[0].message.contains("need no backslash"), "{}", d[0].message);
+        assert!(d[0].message.contains(r#"write "sword""#), "{}", d[0].message);
+        let (plain, _) = tokenize("f\"Sword: {items[\"sword\"]} left\"\nlet x = 1");
+        let kinds = |t: &[Token]| t.iter().map(|t| t.kind.clone()).collect::<Vec<_>>();
+        assert_eq!(kinds(&toks), kinds(&plain));
     }
 
     #[test]

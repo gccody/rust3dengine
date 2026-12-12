@@ -660,3 +660,19 @@ fn imported_names_get_their_prefix_as_quick_fix() {
     let mut files = spark::SourceMap::new().with("scripts/util.spk", UTIL);
     assert!(spark::compile_with_imports(&fixed, "scripts/main.spk", &reg, &mut files).is_ok());
 }
+
+#[test]
+fn format_strings_take_plain_quotes_inside_interpolations() {
+    // Python 3.12 style: the quotes inside `{}` are the expression's own.
+    assert_eq!(
+        eval_str(r#"f"Sword: { {"sword": 3}["sword"] } / {"a" + "b"}""#),
+        "Sword: 3 / ab"
+    );
+    // Escaped quotes there (a C#/JSON habit) are exactly one error that
+    // says how to write it, at the backslash, with nothing cascading.
+    let src = "var items: {str: int} = {}\nfn f() -> str {\n    return f\"Sword: {items[\\\"sword\\\"]}\"\n}\nfn g() -> int {\n    return 1\n}";
+    let d = compile_errs(src);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert!(d[0].message.contains("need no backslash"), "{}", d[0].message);
+    assert_eq!((d[0].span.line, d[0].span.col), (3, 28));
+}
