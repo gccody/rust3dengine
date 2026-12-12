@@ -663,7 +663,13 @@ fn run_action(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, a: P
         }
         PanelAction::SkyPreset(preset) => {
             let r = core.apply_sky_preset(preset);
-            ui.report(r, |_| format!("Sky preset: {}", preset.label()));
+            if ui
+                .report(r, |_| format!("Sky preset: {}", preset.label()))
+                .is_some()
+                && let Some(note) = core.bake_lighting_note()
+            {
+                ui.status(format!("Sky preset: {}. {note}", preset.label()));
+            }
         }
         PanelAction::SetVolumeUpdate(id, update) => {
             let r = core.set_volume_update(id, update);

@@ -230,7 +230,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "scene.sky_preset",
         params: "preset: \"day\"|\"sunset\"|\"night\"|\"overcast\"|\"space\"|\"studio\"",
-        doc: "Apply a lighting mood in one undo step: the physical sky (Studio: a neutral grey gradient), the exposure, and the sun's elevation, intensity and colour (a sun is created when the scene has none; it keeps its compass direction). Returns {sun}.",
+        doc: "Apply a lighting mood in one undo step: the physical sky (Studio: a neutral grey gradient), the exposure, and the sun's elevation, intensity and colour (a sun is created when the scene has none; it keeps its compass direction). Returns {sun, rebake}: `rebake` is a note when static irradiance volumes or lightmaps were baked under the previous lighting (null otherwise).",
     },
     MethodDoc {
         name: "scene.time_of_day",
@@ -1403,7 +1403,7 @@ pub fn dispatch(
                 )
             })?;
             let sun = core.apply_sky_preset(preset).map_err(from_editor)?;
-            Ok(json!({"sun": sun.0}))
+            Ok(json!({"sun": sun.0, "rebake": core.bake_lighting_note()}))
         }
         "scene.time_of_day" => {
             if let Some(v) = param(p, "hours").filter(|v| !v.is_null()) {
