@@ -394,6 +394,14 @@ impl SignalPump {
         })
     }
 
+    /// A pump that runs `calls` (sequence event keys), then any signals they emit.
+    pub(crate) fn with_calls(calls: Vec<SignalCall>) -> Box<Self> {
+        Box::new(Self {
+            pending: VecDeque::new(),
+            calls: calls.into(),
+        })
+    }
+
     /// The next connected function to call, or `None` when every signal
     /// of the pump was delivered.
     pub(crate) fn next(&mut self, state: &mut GameState) -> Option<SignalCall> {
@@ -442,6 +450,24 @@ fn target_slot(
         let params = module.function_params(function)?.to_vec();
         Some((slot.serial, slot.path.clone(), params))
     })
+}
+
+/// A call of `pub fn function` on `target` for a sequence event key: the first script
+/// slot that has it, with no arguments or with `argument` when it takes one `str`. `None`
+/// when no script of the target has such a function.
+pub(crate) fn function_call(
+    state: &GameState,
+    target: EntityId,
+    function: &str,
+    argument: &str,
+) -> Option<SignalCall> {
+    let (serial, _, params) = target_slot(state, target, "", function, true)?;
+    let args = match params.as_slice() {
+        [] => Vec::new(),
+        [Type::Str] => vec![Value::str(argument)],
+        _ => return None,
+    };
+    Some((target, serial, function.to_string(), args))
 }
 
 /// Identifies a scene connection for [`warn_once`].

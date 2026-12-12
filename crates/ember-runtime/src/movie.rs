@@ -184,6 +184,9 @@ pub struct MovieSettings {
     pub scene: Option<String>,
     /// Timed input, sorted by frame.
     pub input: Vec<MovieEvent>,
+    /// A sequence to play from the first frame (`--movie-sequence`); recording ends with
+    /// it, so the frame count only caps it.
+    pub sequence: Option<String>,
 }
 
 impl MovieSettings {
@@ -193,7 +196,8 @@ impl MovieSettings {
     /// Options: `--write-movie <dir>`, `--movie-fps <n>` (default 60),
     /// `--movie-frames <n>` (default 600), `--movie-size <W>x<H>` (default:
     /// the manifest's window size), `--movie-scene <path>` and
-    /// `--movie-input <file.ron>`.
+    /// `--movie-input <file.ron>`, `--movie-sequence <path>` (play a sequence and stop
+    /// when it ends; the frame count then defaults to the most allowed).
     ///
     /// # Errors
     /// [`MovieError::Usage`] for missing or out-of-range values,
@@ -230,7 +234,15 @@ impl MovieSettings {
                     }),
             };
         let fps = number("--movie-fps", 60, FPS_RANGE)?;
-        let frames = number("--movie-frames", 600, 1..=MAX_FRAMES)?;
+        let sequence = match value("--movie-sequence")? {
+            None => None,
+            Some(p) => Some(
+                ember_core::sequence::sequence_path(p)
+                    .map_err(|e| MovieError::Usage(format!("--movie-sequence: {e}")))?,
+            ),
+        };
+        let default_frames = if sequence.is_some() { MAX_FRAMES } else { 600 };
+        let frames = number("--movie-frames", default_frames, 1..=MAX_FRAMES)?;
         let size = match value("--movie-size")? {
             None => (
                 manifest.window.width.clamp(1, MAX_SIZE),
@@ -264,6 +276,7 @@ impl MovieSettings {
             size,
             scene: value("--movie-scene")?.cloned(),
             input,
+            sequence,
         }))
     }
 }
@@ -338,6 +351,23 @@ pub fn record(
     manifest: &ProjectManifest,
     settings: &MovieSettings,
 ) -> Result<MovieReport, MovieError> {
+    record_scene(assets, manifest, settings, None, &mut |_| true)
+}
+
+/// [`record`] with the scene given in memory (`None`: the settings' scene or the startup
+/// scene, read from `assets`), as the editor renders the scene being edited, unsaved
+/// changes included. `progress` is told the frames written so far after each frame and
+/// cancels the recording by returning `false` (the frames written stay).
+///
+/// # Errors
+/// See [`MovieError`]; frames written before the error stay on disk.
+pub fn record_scene(
+    assets: Arc<dyn AssetSource>,
+    manifest: &ProjectManifest,
+    settings: &MovieSettings,
+    scene_file: Option<&ember_core::scene::SceneFile>,
+    progress: &mut dyn FnMut(u32) -> bool,
+) -> Result<MovieReport, MovieError> {
     let ctx = GpuContext::new_headless().map_err(|e| MovieError::Render(e.to_string()))?;
     crate::crash::set_gpu(Some(crate::crash::GpuInfo::from_adapter(
         &ctx.adapter.get_info(),
@@ -348,9 +378,20 @@ pub fn record(
         .scene
         .clone()
         .unwrap_or_else(|| manifest.startup_scene.clone());
-    let mut sim =
-        Simulation::from_scene_path(&scene, assets, Audio::silent(), &manifest.simulation)
-            .map_err(MovieError::Scene)?;
+    let mut sim = match scene_file {
+        Some(file) => {
+            let mut sim = Simulation::new(file, assets, Audio::silent(), &manifest.simulation)
+                .map_err(MovieError::Scene)?;
+            sim.set_scene_path(&scene);
+            sim
+        }
+        None => Simulation::from_scene_path(&scene, assets, Audio::silent(), &manifest.simulation)
+            .map_err(MovieError::Scene)?,
+    };
+    let director = match &settings.sequence {
+        Some(path) => Some(attach_sequence(&mut sim, path)?),
+        None => None,
+    };
     std::fs::create_dir_all(&settings.out_dir).map_err(|e| MovieError::Write {
         path: settings.out_dir.clone(),
         reason: e.to_string(),
@@ -446,8 +487,17 @@ pub fn record(
             break;
         }
         written += 1;
+        if !progress(written) {
+            break;
+        }
         if sim.state.quit_requested {
             quit = true;
+            break;
+        }
+        if let Some(id) = director
+            && !crate::sequencer::status(&mut sim.state, id).is_ok_and(|(_, _, playing)| playing)
+        {
+            // The frame showing the sequence's end was written.
             break;
         }
     }
@@ -462,6 +512,41 @@ pub fn record(
         frames: written,
         quit,
     })
+}
+
+/// Makes `sim` play sequence `path` from its first frame: an existing Sequence Player of
+/// that sequence, else a new "Movie Sequence" entity. Returns the player.
+fn attach_sequence(sim: &mut Simulation, path: &str) -> Result<ember_core::EntityId, MovieError> {
+    let state = &mut sim.state;
+    // Read it now so a missing or broken sequence fails before any frame is written.
+    let text = state
+        .assets
+        .read_string(path)
+        .map_err(|e| MovieError::Scene(format!("{path}: {e}")))?;
+    ember_core::sequence::parse_sequence(&text)
+        .map_err(|e| MovieError::Scene(format!("{path}: {e}")))?;
+    let existing = state
+        .world
+        .ecs()
+        .query::<(&ember_core::world::Uid, &ember_core::SequencePlayer)>()
+        .iter()
+        .filter(|(_, p)| p.sequence == path)
+        .map(|(u, _)| u.0)
+        .min();
+    let id = existing.unwrap_or_else(|| state.world.spawn_named("Movie Sequence"));
+    let mut player = state
+        .world
+        .get::<ember_core::SequencePlayer>(id)
+        .map(|p| (*p).clone())
+        .unwrap_or_default();
+    player.sequence = path.to_string();
+    player.play_on_start = true;
+    player.looping = false;
+    state
+        .world
+        .insert(id, player)
+        .map_err(|e| MovieError::Scene(e.to_string()))?;
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -490,6 +575,28 @@ mod tests {
         assert_eq!(s.out_dir, PathBuf::from("out"));
         assert_eq!((s.fps, s.frames), (60, 600));
         assert_eq!(s.size, (m.window.width, m.window.height));
+        assert_eq!(s.sequence, None);
+        // A sequence ends the recording itself: the frame count only caps it.
+        let s = MovieSettings::from_args(
+            &args(&[
+                "--write-movie",
+                "o",
+                "--movie-sequence",
+                "cine/intro.sequence",
+            ]),
+            &m,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(s.sequence.as_deref(), Some("cine/intro.sequence"));
+        assert_eq!(s.frames, MAX_FRAMES);
+        for bad in ["../x.sequence", "cine/intro.ron"] {
+            let e = MovieSettings::from_args(
+                &args(&["--write-movie", "o", "--movie-sequence", bad]),
+                &m,
+            );
+            assert!(matches!(e, Err(MovieError::Usage(_))), "{bad}: {e:?}");
+        }
         let s = MovieSettings::from_args(
             &args(&[
                 "--write-movie",

@@ -95,6 +95,7 @@ pub mod project;
 pub mod render_features;
 pub mod save;
 pub mod scene;
+pub mod sequence;
 pub mod time;
 pub mod ui;
 pub mod userdata;
@@ -133,6 +134,7 @@ pub use physics::{
     JointMotor, MeshCollider, MeshColliderShape,
 };
 pub use prefab::{EntityOverride, PrefabInstance};
+pub use sequence::SequencePlayer;
 pub use ui::{
     UiButton, UiCanvas, UiContentFit, UiDropdown, UiGroup, UiImage, UiLayout, UiLayoutElement,
     UiNavigation, UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,

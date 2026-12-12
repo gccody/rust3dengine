@@ -27,6 +27,7 @@ Audio is silent.
 | `--movie-size <W>x<H>` | the manifest's window size | Frame size in pixels (at most 8192 each). The HUD is laid out at this size. |
 | `--movie-scene <path>` | the startup scene | Start in another scene, e.g. a level or a benchmark scene. |
 | `--movie-input <file.ron>` | none | Timed input events, see below. |
+| `--movie-sequence <path>` | none | Play this sequence ([sequencer.md](sequencer.md)) from the first frame and stop when it ends; `--movie-frames` then only caps the length. The editor's **File → Render Sequence…** does this for the open scene. |
 
 ## Input scripts
 
