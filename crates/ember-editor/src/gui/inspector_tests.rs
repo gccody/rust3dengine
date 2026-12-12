@@ -1070,3 +1070,79 @@ fn plates_wired_to_their_own_gates_show_each_connection() {
     assert!(h.find_containing("connected differently").is_none());
     assert!(connect(&h), "the ordinary editable Events");
 }
+
+#[test]
+fn add_component_search_puts_the_best_match_first_for_every_component() {
+    use super::inspector::{component_info, hidden_kind, ranked_components};
+    use ember_runtime::core::ComponentKind;
+    for &k in ComponentKind::ALL {
+        if hidden_kind(k) {
+            continue;
+        }
+        let title = component_info(k).title;
+        // Its exact title, in any case, and its internal name.
+        for q in [title.clone(), title.to_lowercase(), title.to_uppercase()] {
+            assert_eq!(ranked_components(&q).first(), Some(&k), "query {q:?}");
+        }
+        assert_eq!(
+            ranked_components(k.name()).first(),
+            Some(&k),
+            "query {:?}",
+            k.name()
+        );
+        // A prefix of its title finds a component whose title starts with it.
+        let prefix: String = title.chars().take(4).collect();
+        let first = ranked_components(&prefix)[0];
+        assert!(
+            component_info(first)
+                .title
+                .to_lowercase()
+                .starts_with(&prefix.to_lowercase()),
+            "{prefix:?} → {}",
+            component_info(first).title
+        );
+    }
+    let first = |q: &str| component_info(ranked_components(q)[0]).title;
+    assert_eq!(first("Collider"), "Collider");
+    assert_eq!(first("coll"), "Collider");
+    assert_eq!(first("rigid"), "Rigid Body");
+    assert_eq!(first("rb"), "Rigid Body");
+    assert!(ranked_components("zzzz").is_empty());
+}
+
+#[test]
+fn typing_collider_and_enter_adds_the_collider() {
+    use ember_runtime::core::ComponentKind;
+    let mut h = Harness::with_screen(LAPTOP);
+    let id = h.core.create_entity("Plate", None, None).unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    let add = h
+        .find_containing("Add Component")
+        .expect("the Add Component button");
+    h.click(add.center());
+    h.idle();
+    h.type_text("Collider");
+    h.idle();
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    let world = h.core.active_world();
+    assert!(world.has_component(id, ComponentKind::from_name("collider").unwrap()));
+    assert!(!world.has_component(id, ComponentKind::from_name("foot_ik").unwrap()));
+    // Arrow keys move the highlight: Down + Enter takes the second match.
+    h.idle();
+    let add = h
+        .find_containing("Add Component")
+        .expect("the Add Component button");
+    h.click(add.center());
+    h.idle();
+    h.type_text("light");
+    h.idle();
+    let second = super::inspector::ranked_components("light")[1];
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    h.idle();
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert!(h.core.active_world().has_component(id, second));
+}
