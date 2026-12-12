@@ -84,7 +84,9 @@ there is no unit factor.
    evaluate it (`anim_graph.rs`: transitions, blend parameters), then every
    `Animator` advances by `dt` (entity-id order), crossed event markers call `on_animation_event(name)`, root motion
    moves the animator entity (unless manual) and the blended pose is written
-   into the bound entities' `Transform`s and `MorphWeights`; then
+   into the bound entities' `Transform`s and `MorphWeights`; the IK pass
+   (`ik::update`: Foot IK, then Two Bone IK, then Look At IK, entity-id order,
+   math in `ember_animation::ik`) adjusts those poses; then
    `on_late_update(dt)` runs for every script and a lifecycle pass settles
    entities spawned or destroyed by those hooks.
 6. Global transforms recomputed; particle emitters advance

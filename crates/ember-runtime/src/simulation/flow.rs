@@ -445,6 +445,16 @@ impl Simulation {
                     .into_iter()
                     .map(|(id, name)| Call::new(id, Hook::AnimationEvent, vec![Value::str(&name)]))
                     .collect();
+                // IK adjusts the poses the animators just wrote; `on_late_update` still
+                // has the last word.
+                let state = &mut self.state;
+                crate::ik::update(
+                    &state.world,
+                    Some(&state.physics),
+                    &mut state.ik,
+                    &mut state.log,
+                    dt as f32,
+                );
                 self.push_front([Step::Calls {
                     calls,
                     next: 0,

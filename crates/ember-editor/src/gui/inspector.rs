@@ -221,6 +221,7 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             .or_else(|| super::nav_tools::component_info(other))
             .or_else(|| super::inspector_decal::component_info(other))
             .or_else(|| super::lighting_ui::component_info(other))
+            .or_else(|| super::inspector_ik::component_info(other))
             .unwrap_or(("", icons::PUZZLE_PIECE, "Other", "")),
     };
     ComponentInfo {
@@ -1777,6 +1778,22 @@ fn component_body(
         "area_light" => {
             if let Some(j) = json.get_mut(&kind) {
                 c |= super::lighting_ui::area_light_ui(u, id, j, ctx);
+            }
+        }
+        "two_bone_ik" => {
+            if let Some(j) = json.get_mut(&kind) {
+                c |= super::inspector_ik::two_bone_ik_ui(u, core.active_world(), id, j, ctx);
+            }
+        }
+        "look_at_ik" => {
+            if let Some(j) = json.get_mut(&kind) {
+                c |= super::inspector_ik::look_at_ik_ui(u, core.active_world(), id, j, ctx);
+            }
+        }
+        "foot_ik" => {
+            if let Some(j) = json.get_mut(&kind) {
+                let layers = &core.manifest.simulation.collision_layers;
+                c |= super::inspector_ik::foot_ik_ui(u, core.active_world(), id, j, layers, ctx);
             }
         }
         "light_profile" => {

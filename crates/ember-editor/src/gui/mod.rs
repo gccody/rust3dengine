@@ -45,6 +45,7 @@ pub mod input_guard;
 mod input_tests;
 pub mod inspector;
 pub mod inspector_decal;
+pub mod inspector_ik;
 pub mod inspector_lights;
 pub mod inspector_mesh_collider;
 pub mod inspector_particles;

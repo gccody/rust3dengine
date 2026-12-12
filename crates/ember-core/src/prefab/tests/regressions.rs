@@ -121,6 +121,22 @@ fn remapping_a_record_remaps_override_values() {
                 ),
                 ("joint".into(), fields(&[("target", serde_json::json!(6))])),
                 (
+                    "two_bone_ik".into(),
+                    fields(&[
+                        ("target", serde_json::json!(5)),
+                        ("pole", serde_json::json!(6)),
+                        ("weight", serde_json::json!(6.0)),
+                    ]),
+                ),
+                (
+                    "look_at_ik".into(),
+                    fields(&[("target", serde_json::json!(6))]),
+                ),
+                (
+                    "foot_ik".into(),
+                    fields(&[("pelvis", serde_json::json!(5))]),
+                ),
+                (
                     "particle_emitter".into(),
                     fields(&[(
                         "sub_emitters",
@@ -165,6 +181,11 @@ fn remapping_a_record_remaps_override_values() {
         serde_json::json!([6.0, 6.0, 6.0])
     );
     assert_eq!(set["joint"]["target"], serde_json::json!(60));
+    assert_eq!(set["two_bone_ik"]["target"], serde_json::json!(50));
+    assert_eq!(set["two_bone_ik"]["pole"], serde_json::json!(60));
+    assert_eq!(set["two_bone_ik"]["weight"], serde_json::json!(6.0));
+    assert_eq!(set["look_at_ik"]["target"], serde_json::json!(60));
+    assert_eq!(set["foot_ik"]["pelvis"], serde_json::json!(50));
     assert_eq!(
         set["particle_emitter"]["sub_emitters"],
         serde_json::json!([{"emitter": 50, "count": 6}, {"emitter": 0}]),

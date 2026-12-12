@@ -72,6 +72,7 @@ pub mod fsutil;
 mod global_pass;
 pub mod hierarchy;
 pub mod id;
+pub mod ik;
 pub mod import_settings;
 pub mod input;
 pub mod input_labels;
@@ -109,6 +110,7 @@ pub use decal::Decal;
 pub use editor_flags::EditorFlags;
 pub use hierarchy::SiblingOrder;
 pub use id::{EntityId, IdMap, IdSet};
+pub use ik::{AimAxis, FootIk, LookAtIk, TwoBoneIk};
 pub use lod::{Lod, LodChoice, LodLevel};
 pub use lookdev::{LightCookie, LightProfile, SpotLight};
 pub use navigation::{

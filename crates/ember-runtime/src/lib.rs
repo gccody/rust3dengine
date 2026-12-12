@@ -45,6 +45,7 @@ pub mod export_zip;
 pub mod frame_pacing;
 pub mod gamepad;
 pub mod hud;
+pub mod ik;
 pub mod input_map;
 pub mod light_textures;
 pub mod lod;
