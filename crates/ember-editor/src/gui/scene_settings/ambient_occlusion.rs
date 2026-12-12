@@ -1,23 +1,34 @@
 //! Ambient Occlusion: screen-space contact darkening in creases and
 //! corners.
 
-use egui::{RichText, Ui};
+use egui::Ui;
 
 use super::super::icons;
 use super::super::prop_rows;
 use super::super::theme::PALETTE;
 use super::section::{Section, SectionCtx};
 
+/// The note on top of the card, while Screen-space GI is on.
+pub const REPLACED: &str =
+    "Screen-space GI is on and replaces this: its rays that miss are the occlusion.";
+/// The note while it is off (the same space, so ticking SSGI below moves
+/// nothing).
+pub const REPLACEABLE: &str =
+    "Screen-space GI replaces this while it is on: its rays that miss are the occlusion.";
+
 fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
-    if ctx.settings.environment.ssgi.enabled && ctx.settings.environment.ssao.enabled {
-        u.label(
-            RichText::new(
-                "Screen-space GI is on and replaces this: its rays that miss are the occlusion.",
-            )
-            .small()
-            .color(PALETTE.warning),
-        );
-    }
+    let replaced = ctx.settings.environment.ssgi.enabled && ctx.settings.environment.ssao.enabled;
+    let note = if replaced {
+        (REPLACED, PALETTE.warning)
+    } else {
+        (REPLACEABLE, PALETTE.text_faint)
+    };
+    prop_rows::reserved_note(
+        u,
+        Some(note),
+        &[REPLACED, REPLACEABLE],
+        egui::TextStyle::Small,
+    );
     let d = &ctx.defaults.environment.ssao;
     let a = &mut ctx.settings.environment.ssao;
     let mut c = false;

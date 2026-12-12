@@ -172,10 +172,11 @@ pub fn bake_outcome_status(state: &BakeState) -> (String, bool) {
 /// GI: its bounce light adds to the bake's, and near the camera it can drown it out, so a
 /// bake that seems to change nothing may just be hidden.
 pub fn ssgi_note(view: &BakeView) -> Option<&'static str> {
-    (view.ssgi && view.show.screen_space_gi && view.show.baked_gi).then_some(
-        "Screen-space GI is on: its bounce light adds to the baked light and near the camera can drown it out. Hide it to judge the bake on its own.",
-    )
+    (view.ssgi && view.show.screen_space_gi && view.show.baked_gi).then_some(SSGI_NOTE)
 }
+
+/// What [`ssgi_note`] says.
+pub const SSGI_NOTE: &str = "Screen-space GI is on: its bounce light adds to the baked light and near the camera can drown it out. Hide it to judge the bake on its own.";
 
 /// Why "Bake lighting" cannot run now (`None`: it can). Shared by the command, the
 /// inspector and the Scene Settings section, so they agree.
@@ -405,10 +406,22 @@ pub fn bake_controls(
             }
         }
     });
-    if let Some(note) = ssgi_note(view) {
-        u.label(RichText::new(note).small().color(PALETTE.warning));
+    // The note comes and goes with the toggles right above it: its space
+    // stays while the scene has screen-space GI, so nothing below moves.
+    if view.ssgi {
+        prop_rows_note(u, ssgi_note(view));
     }
     cmd
+}
+
+/// [`ssgi_note`] in its reserved space (see [`super::prop_rows::reserved_note`]).
+fn prop_rows_note(u: &mut Ui, note: Option<&'static str>) {
+    super::prop_rows::reserved_note(
+        u,
+        note.map(|n| (n, PALETTE.warning)),
+        &[SSGI_NOTE],
+        egui::TextStyle::Small,
+    );
 }
 
 /// Picks one of `options` in a combo row; returns true when the value changed.

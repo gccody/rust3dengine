@@ -34,20 +34,14 @@ pub const QUALITIES: [(LightingQuality, &str, &str); 3] = [
 ];
 
 /// The line under the rows: what fills in where the screen shows nothing,
-/// and that SSAO is off while this is on.
-pub fn hint(ssao_enabled: bool) -> String {
-    let mut text = String::from(
-        "Where rays leave the screen, irradiance volumes, reflection probes and the sky light the surface: \
-         bake a volume (Baked Lighting) for light from off screen, or set its Update to Realtime for moving lights.",
-    );
-    if ssao_enabled {
-        text.push_str(" Replaces Ambient Occlusion while on.");
-    }
-    text
-}
+/// and that Ambient Occlusion is off while this is on. The same text
+/// whatever Ambient Occlusion's switch says, so toggling it never moves
+/// the cards below.
+pub const HINT: &str = "Where rays leave the screen, irradiance volumes, reflection probes and the sky light the surface: \
+     bake a volume (Baked Lighting) for light from off screen, or set its Update to Realtime for moving lights. \
+     Replaces Ambient Occlusion while on.";
 
 fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
-    let ssao = ctx.settings.environment.ssao.enabled;
     let d = &ctx.defaults.environment.ssgi;
     let s = &mut ctx.settings.environment.ssgi;
     let mut c = false;
@@ -105,7 +99,7 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
         &mut s.denoise,
         d.denoise,
     );
-    u.label(RichText::new(hint(ssao)).small().color(PALETTE.text_dim));
+    u.label(RichText::new(HINT).small().color(PALETTE.text_dim));
     c
 }
 
@@ -126,9 +120,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_hint_mentions_ssao_only_when_it_is_replaced() {
-        assert!(hint(true).contains("Replaces Ambient Occlusion"));
-        assert!(!hint(false).contains("Ambient Occlusion"));
-        assert!(hint(false).contains("Realtime"));
+    fn the_hint_says_what_fills_in_and_what_it_replaces() {
+        assert!(HINT.contains("Replaces Ambient Occlusion"));
+        assert!(HINT.contains("Realtime"));
     }
 }

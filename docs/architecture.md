@@ -1180,15 +1180,21 @@ one line. To add a section:
    from `gui::prop_rows` (sliders with units and ranges, log sliders,
    dropdowns of valid values, colour swatches, toggles, min/max pairs); every
    row gets a reset arrow and a tooltip. Rows that do not apply are disabled
-   with `u.add_enabled_ui`, never hidden. Bake buttons push
+   with `u.add_enabled_ui`, never hidden; a note that comes and goes with
+   another setting (or changes length) goes through
+   `prop_rows::reserved_note`, which always takes the space of its longest
+   text, so a switch never moves the card under the cursor. Bake buttons push
    `PanelAction::Command(..)`.
 2. Add `pub mod my_feature;` to `scene_settings/mod.rs` and one line to
    `SECTIONS`.
 
 A test fails when an environment setting belongs to no section (it would
 otherwise be edited generically under "Other settings") or two sections own
-the same path. Edits are one undo step per gesture ("Scene settings"); while
-playing they change the running game only. The Sun section edits the
+the same path. Edits are one undo step per gesture, named like the inspector's after
+the card and the row (`prop_rows` records the label of the row that
+changed): "Set Fog › Density", "Turn on Bloom", "Reset Fog", "Paste Fog"
+(`scene_settings::edit_name`); while playing they change the running game
+only. The Sun section edits the
 scene's first shadowed directional light in place with the light
 inspector's rows. Baked Lighting owns the dynamic volumes' budget
 (`environment.dynamic_gi`): it lists the scene's irradiance volumes, each with
