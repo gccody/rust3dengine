@@ -2189,6 +2189,30 @@ fn agent_searches_finds_usages_and_groups() {
                 .unwrap()
                 .is_err()
         );
+        // With a snap step the pivot lands on the grid (3, 0, 1 → 3, 0, 2
+        // with 2 m steps) and the world placement stays.
+        let a2 = id(&call(
+            &mut c,
+            "entity.create",
+            json!({"name": "A2", "components": {"transform": {"translation": [2.0, 0.0, 0.0]}}}),
+        ));
+        let b2 = id(&call(
+            &mut c,
+            "entity.create",
+            json!({"name": "B2", "components": {"transform": {"translation": [4.0, 0.0, 2.0]}}}),
+        ));
+        let g2 = id(&call(
+            &mut c,
+            "entity.group",
+            json!({"ids": [a2, b2], "snap": 2.0}),
+        ));
+        let gv = call(&mut c, "entity.get", json!({"id": g2}));
+        assert_eq!(gv["transform"]["translation"], json!([4.0, 0.0, 2.0]));
+        assert!(
+            c.call("entity.group", json!({"ids": [a2], "snap": -1.0}))
+                .unwrap()
+                .is_err()
+        );
         // A group is picked as one object; flags change in one call.
         let flags = call(
             &mut c,

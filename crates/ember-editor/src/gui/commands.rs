@@ -2427,7 +2427,14 @@ pub fn group_selection(core: &mut EditorCore, ui: &mut UiState) {
     if roots.is_empty() {
         return;
     }
-    let r = core.group_entities(&roots, "Group");
+    // With snapping on, the pivot lands on the move grid (and so do the
+    // positions of pieces placed on it, inside the group).
+    let step = if ui.prefs.snap {
+        ui.prefs.snap_translate
+    } else {
+        0.0
+    };
+    let r = core.group_entities_on_grid(&roots, "Group", step);
     if let Some(g) = ui.report(r, |_| "Grouped".into()) {
         core.selection.set(Some(g));
         super::hierarchy::start_rename(core, ui, g);

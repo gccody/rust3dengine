@@ -719,3 +719,59 @@ fn a_folders_eye_hides_and_shows_everything_inside() {
     h.idle();
     assert_eq!(shown(&h), 3);
 }
+
+/// Ctrl+G with snapping on puts the group's pivot on the move grid.
+#[test]
+fn group_selection_puts_the_pivot_on_the_snap_grid() {
+    use ember_runtime::core::Transform;
+    use ember_runtime::core::glam::Vec3;
+    let mut h = Harness::new();
+    let ids: Vec<_> = [
+        Vec3::ZERO,
+        Vec3::new(0.0, 0.0, 0.5),
+        Vec3::new(1.0, 0.0, 2.5),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, p)| {
+        h.core
+            .create_entity(
+                &format!("Piece {i}"),
+                None,
+                Some(Transform::from_translation(p)),
+            )
+            .unwrap()
+    })
+    .collect();
+    h.core.selection.set_many(ids.clone());
+    h.ui.prefs.snap = true;
+    h.ui.prefs.snap_translate = 0.5;
+    let ctx = h.ctx.clone();
+    super::commands::run(
+        super::commands::Command::Group,
+        &ctx,
+        &mut h.core,
+        &mut h.ui,
+    );
+    let g = h.core.selection.primary().unwrap();
+    let pivot = h
+        .core
+        .active_world()
+        .get::<Transform>(g)
+        .unwrap()
+        .translation;
+    assert_eq!(
+        pivot,
+        Vec3::new(0.5, 0.0, 1.0),
+        "the centre (1/3, 0, 1) on the 0.5 m grid"
+    );
+    for id in ids {
+        let local = h
+            .core
+            .active_world()
+            .get::<Transform>(id)
+            .unwrap()
+            .translation;
+        assert_eq!(local * 2.0, (local * 2.0).round(), "{local}");
+    }
+}

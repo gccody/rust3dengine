@@ -89,7 +89,9 @@ fields next to it are the move, rotate and scale increments (on a narrow view
 only the active tool's; `[` and `]` halve and double it). The caret after
 them (or a right-click on the magnet) opens the snapping popover with every
 tool's increment and presets (0.5 m, 15°, 0.25×, …), so a laptop reaches the
-rotate and scale steps without switching tools. Hold **Ctrl** while dragging to do the opposite for that
+rotate and scale steps without switching tools. With snapping on, **Ctrl+G**
+(Group) puts the new group's pivot on the move grid, so pieces placed on the
+grid keep on-grid positions inside the group. Hold **Ctrl** while dragging to do the opposite for that
 drag. Shift+drag and Alt+drag copies snap the same way.
 
 While you move pieces, **snap to objects** (the box toolbar button, **Tools →

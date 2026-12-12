@@ -76,8 +76,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "entity.group",
-        params: "ids: [int], name?: string (\"Group\")",
-        doc: "Group entities under a new entity placed at the centre of their world positions, under the first entity's parent (one undo step). Returns {id}.",
+        params: "ids: [int], name?: string (\"Group\"), snap?: number (round the pivot to this step, as Ctrl+G does with snapping on)",
+        doc: "Group entities under a new entity placed at the centre of their world positions (rounded to `snap` in the parent's space when given), under the first entity's parent (one undo step). Returns {id}.",
     },
     MethodDoc {
         name: "entity.create_folder",
@@ -341,7 +341,18 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                     .as_str()
                     .ok_or_else(|| RpcError::invalid_params("`name` must be a string"))?,
             };
-            let id = core.group_entities(&list, name).map_err(from_editor)?;
+            let snap = match param(p, "snap") {
+                None => 0.0,
+                Some(v) => v
+                    .as_f64()
+                    .filter(|s| s.is_finite() && (0.0..=1000.0).contains(s))
+                    .ok_or_else(|| {
+                        RpcError::invalid_params("`snap` must be a step from 0 to 1000")
+                    })? as f32,
+            };
+            let id = core
+                .group_entities_on_grid(&list, name, snap)
+                .map_err(from_editor)?;
             core.selection.set(Some(id));
             Ok(json!({"id": id.0}))
         })(),
