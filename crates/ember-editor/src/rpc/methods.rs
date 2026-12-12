@@ -769,8 +769,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "material.extract_gltf",
-        params: "path: string, out_dir?: string, overwrite?: bool, assign?: bool | int[]",
-        doc: "Extract a glTF model's materials to .material.ron files and its textures to PNGs. With `assign` the model's import settings bind them (its material remap: every instance in every scene renders with them unless it sets a slot of its own); a list of entity ids also makes them those instances' per-primitive material slots (one undo step). Existing files are reused unless `overwrite`. Returns {materials, textures, assigned} (the entities given slots).",
+        params: "path: string, out_dir?: string, overwrite?: bool, reuse?: bool, assign?: bool | int[]",
+        doc: "Extract a glTF model's materials to .material.ron files and its textures to PNGs. With `assign` the model's import settings bind them (its material remap: every instance in every scene renders with them unless it sets a slot of its own); a list of entity ids also makes them those instances' per-primitive material slots (one undo step). Existing files are reused unless `overwrite`. With `reuse` (like asset.import's `reuse_materials`; default false here) a model material named like a material asset the project already has (or identical to one, for exporter default names like `Material.001`) uses that asset instead of a new copy. Returns {materials, textures, reused (the project's materials used instead of copies), assigned} (the entities given slots).",
     },
     MethodDoc {
         name: "asset.preview",
@@ -2765,16 +2765,22 @@ pub fn dispatch(
             let overwrite = param(p, "overwrite")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let reuse = match param(p, "reuse") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(RpcError::invalid_params("`reuse` must be a boolean")),
+            };
             let path = req_str(p, "path")?;
             let out_dir = opt_str(p, "out_dir")?;
             let only: Option<Vec<EntityId>> = match param(p, "assign") {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => {
                     let out = core
-                        .extract_gltf_materials(path, out_dir, overwrite)
+                        .extract_gltf_materials_with(path, out_dir, overwrite, reuse)
                         .map_err(from_editor)?;
                     return Ok(json!({
                         "materials": out.materials,
                         "textures": out.textures,
+                        "reused": out.reused,
                         "assigned": [],
                     }));
                 }
@@ -2795,11 +2801,12 @@ pub fn dispatch(
                 }
             };
             let (out, assigned) = core
-                .extract_and_assign_materials(path, out_dir, overwrite, only.as_deref())
+                .extract_and_assign_materials_with(path, out_dir, overwrite, reuse, only.as_deref())
                 .map_err(from_editor)?;
             Ok(json!({
                 "materials": out.materials,
                 "textures": out.textures,
+                "reused": out.reused,
                 "assigned": assigned.iter().map(|e| e.0).collect::<Vec<_>>(),
             }))
         }
@@ -3975,6 +3982,46 @@ mod tests {
         assert_eq!(
             copies["materials"].as_array().unwrap().len(),
             first["materials"].as_array().unwrap().len()
+        );
+        // material.extract_gltf takes the same choice as `reuse`.
+        let model = copies["imported"][0].as_str().unwrap().to_string();
+        let shared = rpc(
+            &mut core,
+            "material.extract_gltf",
+            json!({"path": model, "out_dir": "kit_d", "reuse": true}),
+        )
+        .unwrap();
+        assert_eq!(shared["reused"], shared["materials"]);
+        assert!(!shared["reused"].as_array().unwrap().is_empty());
+        assert!(
+            shared["materials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| !m.as_str().unwrap().starts_with("kit_d/")),
+            "no new copies: {shared}"
+        );
+        let own = rpc(
+            &mut core,
+            "material.extract_gltf",
+            json!({"path": model, "out_dir": "kit_e"}),
+        )
+        .unwrap();
+        assert_eq!(own["reused"], json!([]));
+        assert!(
+            own["materials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m.as_str().unwrap().starts_with("kit_e/"))
+        );
+        assert!(
+            rpc(
+                &mut core,
+                "material.extract_gltf",
+                json!({"path": model, "reuse": "yes"}),
+            )
+            .is_err()
         );
 
         // Place it: the import scale is part of the model, the root keeps a scale of 1.

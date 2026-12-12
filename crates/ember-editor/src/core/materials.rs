@@ -1052,9 +1052,24 @@ impl EditorCore {
         overwrite: bool,
         only: Option<&[EntityId]>,
     ) -> EditorResult<(ExtractedMaterials, Vec<EntityId>)> {
+        self.extract_and_assign_materials_with(model, out_dir, overwrite, false, only)
+    }
+
+    /// [`EditorCore::extract_and_assign_materials`], optionally reusing the project's
+    /// materials instead of new copies (`reuse`, see
+    /// [`EditorCore::extract_gltf_materials_with`]).
+    pub fn extract_and_assign_materials_with(
+        &mut self,
+        model: &str,
+        out_dir: Option<&str>,
+        overwrite: bool,
+        reuse: bool,
+        only: Option<&[EntityId]>,
+    ) -> EditorResult<(ExtractedMaterials, Vec<EntityId>)> {
         let model = normalize_path(model).map_err(|e| invalid(e.to_string()))?;
         let mut settings = self.model_import_settings(&model).unwrap_or_default();
-        let (extracted, fresh) = match self.extract_gltf_materials(&model, out_dir, overwrite) {
+        let extract = self.extract_gltf_materials_with(&model, out_dir, overwrite, reuse);
+        let (extracted, fresh) = match extract {
             Ok(x) => (x, true),
             Err(e) if !overwrite && !settings.materials.is_empty() => {
                 // Already extracted: reuse what the settings remember if it still exists.
