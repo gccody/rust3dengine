@@ -39,8 +39,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "camera.frame",
-        params: "ids?: [int] (default: the selection)",
-        doc: "Frame the objects (the meshes of their whole subtrees, or their origins) like F in the scene view. A level perspective view tilts down to look at them from above, keeping its heading; other views keep their angle. Returns camera.get.",
+        params: "ids?: [int] (default: the selection; with nothing selected, the whole scene)",
+        doc: "Frame the objects (the meshes of their whole subtrees, or their origins) like F in the scene view; with no ids and nothing selected, every active top-level object with visible geometry (like F with nothing selected). A level perspective view tilts down to look at them from above, keeping its heading; other views keep their angle. Fails for an empty scene. Returns camera.get.",
     },
     MethodDoc {
         name: "camera.bookmark_save",
@@ -265,14 +265,13 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
         })(),
         "camera.frame" => (|| {
             let ids = ids_or_selection(core, p)?;
-            if ids.is_empty() {
-                return Err(RpcError::invalid_params(
-                    "nothing to frame (no ids, empty selection)",
-                ));
-            }
-            let (lo, hi) = core
-                .world_bounds(&ids)
-                .ok_or_else(|| RpcError::invalid_params("none of the entities exist"))?;
+            let (lo, hi) = if ids.is_empty() {
+                core.scene_bounds()
+                    .ok_or_else(|| RpcError::invalid_params("nothing to frame (empty scene)"))?
+            } else {
+                core.world_bounds(&ids)
+                    .ok_or_else(|| RpcError::invalid_params("none of the entities exist"))?
+            };
             let radius = ((hi - lo).length() * 0.5).max(0.25);
             core.editor_camera.frame((lo + hi) * 0.5, radius);
             Ok(camera_json(&core.editor_camera))
@@ -611,8 +610,10 @@ mod tests {
         let f = call(&mut core, "camera.frame", json!({})).unwrap();
         assert_eq!(f["ortho"], json!(false));
         assert!(f["pitch_degrees"].as_f64().unwrap() > 20.0, "{f}");
+        // With nothing selected F (and camera.frame) frames the whole scene.
         core.selection.clear();
-        assert!(call(&mut core, "camera.frame", json!({})).is_err());
+        let all = call(&mut core, "camera.frame", json!({})).unwrap();
+        assert!(all["distance"].as_f64().unwrap() > 0.0, "{all}");
         let m = call(
             &mut core,
             "level.measure",

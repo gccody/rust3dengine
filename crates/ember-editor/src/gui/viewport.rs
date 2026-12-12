@@ -1220,14 +1220,19 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     });
 
-    if playing && !ui.game_input && play_follow::game_owns_view(core, ui) {
-        badge(
+    let hint_applies = playing && !ui.game_input && play_follow::game_owns_view(core, ui);
+    let now = ctx.input(|i| i.time);
+    let alpha = control_hint_alpha(&mut ui.control_hint_since, hint_applies, now);
+    if alpha > 0.0 {
+        badge_faded(
             &painter,
             rect,
             ui.view.stats,
             &format!("{}  Click to control the game", icons::CURSOR_CLICK),
             PALETTE.accent,
+            alpha,
         );
+        ctx.request_repaint();
     }
     if let Some(v) = ui_view {
         ui.ui_tools.view = Some(v);
@@ -1275,6 +1280,18 @@ fn badge_rect(rect: Rect, size: egui::Vec2, stats: bool) -> Rect {
 }
 
 fn badge(painter: &egui::Painter, rect: Rect, stats: bool, text: &str, color: Color32) {
+    badge_faded(painter, rect, stats, text, color, 1.0);
+}
+
+/// [`badge`] drawn at opacity `alpha` (0..=1).
+fn badge_faded(
+    painter: &egui::Painter,
+    rect: Rect,
+    stats: bool,
+    text: &str,
+    color: Color32,
+    alpha: f32,
+) {
     let galley =
         painter.layout_no_wrap(text.to_string(), FontId::proportional(12.5), Color32::WHITE);
     let size = galley.size() + egui::vec2(16.0, 8.0);
@@ -1282,11 +1299,38 @@ fn badge(painter: &egui::Painter, rect: Rect, stats: bool, text: &str, color: Co
     painter.rect(
         r,
         CornerRadius::same(12),
-        Color32::from_black_alpha(170),
-        Stroke::new(1.0, color),
+        Color32::from_black_alpha(170).gamma_multiply(alpha),
+        Stroke::new(1.0, color.gamma_multiply(alpha)),
         egui::StrokeKind::Inside,
     );
-    painter.galley(r.min + egui::vec2(8.0, 4.0), galley, Color32::WHITE);
+    painter.galley(
+        r.min + egui::vec2(8.0, 4.0),
+        galley,
+        Color32::WHITE.gamma_multiply(alpha),
+    );
+}
+
+/// How long (seconds) the "Click to control the game" hint shows before it fades.
+pub const CONTROL_HINT_SECONDS: f64 = 4.0;
+/// How long (seconds) it takes to fade out.
+const CONTROL_HINT_FADE: f64 = 0.6;
+
+/// The opacity of the "Click to control the game" hint at `now`: full when it starts to
+/// apply (play starts, or the game lets go of the input), fading out after
+/// [`CONTROL_HINT_SECONDS`], like Unreal's "Click for Mouse Control". `since` remembers
+/// when it started; it resets while the hint does not apply.
+pub fn control_hint_alpha(since: &mut Option<f64>, applies: bool, now: f64) -> f32 {
+    if !applies {
+        *since = None;
+        return 0.0;
+    }
+    let start = *since.get_or_insert(now);
+    let age = now - start;
+    if age <= CONTROL_HINT_SECONDS {
+        1.0
+    } else {
+        (1.0 - (age - CONTROL_HINT_SECONDS) / CONTROL_HINT_FADE).clamp(0.0, 1.0) as f32
+    }
 }
 
 fn draw_gizmo(
@@ -2680,6 +2724,24 @@ fn collider_lines(out: &mut Vec<DebugLine>, m: Mat4, c: &Collider, color: Vec4) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_control_hint_shows_when_play_starts_then_fades_out_of_the_way() {
+        use super::{CONTROL_HINT_SECONDS, control_hint_alpha};
+        let mut since = None;
+        // Not playing (or the game has the input): no hint.
+        assert_eq!(control_hint_alpha(&mut since, false, 10.0), 0.0);
+        // Play starts: full, for a few seconds.
+        assert_eq!(control_hint_alpha(&mut since, true, 20.0), 1.0);
+        assert_eq!(control_hint_alpha(&mut since, true, 22.0), 1.0);
+        // Then it fades and is gone, so captures of the game do not carry it.
+        let fading = control_hint_alpha(&mut since, true, 20.0 + CONTROL_HINT_SECONDS + 0.3);
+        assert!(fading > 0.0 && fading < 1.0, "{fading}");
+        assert_eq!(control_hint_alpha(&mut since, true, 40.0), 0.0);
+        // The game lets go of the input (Esc): it shows again.
+        assert_eq!(control_hint_alpha(&mut since, false, 50.0), 0.0);
+        assert_eq!(control_hint_alpha(&mut since, true, 51.0), 1.0);
+    }
+
     #[test]
     fn the_stats_overlay_lists_details_under_their_group() {
         use ember_runtime::renderer::{FrameStats, GPU_PASS_GROUPS, PassTiming};

@@ -717,6 +717,11 @@ pub struct UiState {
     pub game_scale: f32,
     /// Keyboard/mouse go to the running game.
     pub game_input: bool,
+    /// When (egui seconds) the "Click to control the game" hint last appeared: it shows
+    /// for [`super::viewport::CONTROL_HINT_SECONDS`] after play starts or the game lets go
+    /// of the input, then fades, so it is not baked into every capture of the game (the
+    /// status bar keeps saying it). `None` while the hint does not apply.
+    pub control_hint_since: Option<f64>,
     /// The click that gave the game the input is still held: its release
     /// is not the game's either (the focus click never fires a weapon or
     /// presses a game button).
@@ -1020,6 +1025,7 @@ impl Default for UiState {
             viewport_pixels: (640, 480),
             game_scale: 1.0,
             game_input: false,
+            control_hint_since: None,
             capture_click: false,
             input_guard: Default::default(),
             drag: None,

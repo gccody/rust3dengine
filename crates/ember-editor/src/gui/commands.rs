@@ -681,7 +681,13 @@ impl Command {
             Command::Quit => &["exit", "close editor"],
             Command::Duplicate => &["clone", "instance"],
             Command::Delete => &["remove", "destroy"],
-            Command::Frame => &["focus", "zoom to selection", "look at"],
+            Command::Frame => &[
+                "focus",
+                "zoom to selection",
+                "look at",
+                "frame all",
+                "view all",
+            ],
             Command::Group => &["parent", "empty", "folder"],
             Command::SetActiveFolder | Command::ClearActiveFolder => &[
                 "current folder",
@@ -1205,11 +1211,9 @@ impl Command {
         match self {
             Command::Undo => !playing && core.history.undo_len() > 0,
             Command::Redo => !playing && core.history.redo_len() > 0,
-            Command::Copy
-            | Command::Cut
-            | Command::Duplicate
-            | Command::Delete
-            | Command::Frame => has_sel,
+            Command::Copy | Command::Cut | Command::Duplicate | Command::Delete => has_sel,
+            // With nothing selected it frames the whole scene.
+            Command::Frame => true,
             Command::Group
             | Command::MoveToNewFolder
             | Command::ToggleLock

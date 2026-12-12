@@ -640,6 +640,37 @@ impl EditorCore {
         (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
     }
 
+    /// What F frames with nothing selected: the bounds of every active top-level object
+    /// with something visible in it (a level's geometry; lights, cameras and empty
+    /// helpers without meshes do not stretch it), or of every top-level object's origin
+    /// when nothing has geometry. `None` for an empty scene.
+    pub fn scene_bounds(&mut self) -> Option<(Vec3, Vec3)> {
+        let (shown, all) = {
+            let world = self.active_world();
+            let all: Vec<EntityId> = world
+                .roots()
+                .into_iter()
+                .filter(|r| world.is_active(*r))
+                .collect();
+            let shown: Vec<EntityId> = all
+                .iter()
+                .copied()
+                .filter(|r| {
+                    std::iter::once(*r).chain(world.descendants(*r)).any(|e| {
+                        world.is_active(e)
+                            && world.get::<MeshRenderer>(e).is_some_and(|m| m.visible)
+                    })
+                })
+                .collect();
+            (shown, all)
+        };
+        if shown.is_empty() {
+            self.world_bounds(&all)
+        } else {
+            self.world_bounds(&shown)
+        }
+    }
+
     /// Where something placed along the ray lands: the nearest visible mesh
     /// surface, else the grid plane (at [`EditorCore::grid_height`]) in front
     /// of the camera, else a point 10 m along the ray. With `snap`, the hit
