@@ -346,7 +346,14 @@ pub fn object_and_part_counts(world: &World) -> (usize, usize) {
 /// an entity on the ancestry is selected, the next selection root below it
 /// towards the object, else the object (click again to drill down); once
 /// the object itself is selected, the object.
+///
+/// Parts of a prefab instance whose children are locked (Godot's Editable
+/// Children off) are never picked: a click on one is a click on the
+/// instance.
 pub fn pick_target(world: &World, id: EntityId, selected: &[EntityId]) -> EntityId {
+    if let Some(owner) = ember_runtime::core::prefab::locked_owner(world, id) {
+        return pick_target(world, owner, selected);
+    }
     if selected.contains(&id) {
         return id;
     }
@@ -426,6 +433,12 @@ pub fn box_select_targets(
             .copied()
             .find(|g| *g == id || wholly_inside(*g))
             .unwrap_or(id);
+        // Never a part of an instance whose children are locked.
+        let pick = if ember_runtime::core::prefab::locked_owner(world, pick).is_some() {
+            target
+        } else {
+            pick
+        };
         out.insert(pick);
     }
     out.into_iter().collect()

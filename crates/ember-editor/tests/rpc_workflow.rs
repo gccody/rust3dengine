@@ -1120,6 +1120,31 @@ fn agent_works_with_linked_prefabs() {
         let info_flag = call(&mut c, "prefab.info", json!({"id": flag}));
         assert_eq!(info_flag["root"], json!(tower));
         assert_eq!(info_flag["key"], "2");
+        assert_eq!(info_flag["children_locked"], false);
+        // Editable Children off and on again (through a part), undoable.
+        call(
+            &mut c,
+            "prefab.lock_children",
+            json!({"id": flag, "locked": true}),
+        );
+        assert_eq!(
+            call(&mut c, "prefab.info", json!({"id": tower}))["children_locked"],
+            true
+        );
+        assert_eq!(
+            call(&mut c, "prefab.info", json!({"id": tower}))["overrides"],
+            0,
+            "not an override"
+        );
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "prefab.info", json!({"id": tower}))["children_locked"],
+            false
+        );
+        assert_eq!(
+            err(&mut c, "prefab.lock_children", json!({"id": flag})),
+            codes::INVALID_PARAMS
+        );
         assert_eq!(
             err(
                 &mut c,
@@ -1147,17 +1172,33 @@ fn agent_works_with_linked_prefabs() {
             "component.patch",
             json!({"id": flag, "component": "point_light", "value": {"range": 9.0}}),
         );
+        // The root's name is the instance's own (not an override); a
+        // part's name is one.
         call(
             &mut c,
             "component.patch",
             json!({"id": tower, "component": "name", "value": "Tall Tower"}),
+        );
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": flag, "component": "name", "value": "Banner"}),
         );
         let overrides = call(&mut c, "prefab.overrides", json!({"id": flag}));
         let list = overrides.as_array().unwrap();
         assert!(list.iter().any(|o| o["component"] == "point_light"
             && o["kind"] == "modified"
             && o["fields"] == json!(["range"])));
-        assert!(list.iter().any(|o| o["component"] == "name"));
+        assert!(
+            list.iter()
+                .any(|o| o["component"] == "name" && o["key"] == "2")
+        );
+        assert!(
+            !list
+                .iter()
+                .any(|o| o["component"] == "name" && o["key"] != "2"),
+            "{list:?}"
+        );
 
         // Apply only the point light: the copy follows, the name does not.
         let applied = call(
@@ -1196,12 +1237,17 @@ fn agent_works_with_linked_prefabs() {
         let reverted = call(
             &mut c,
             "prefab.revert",
-            json!({"id": tower, "component": "name"}),
+            json!({"id": tower, "key": "2", "component": "name"}),
         );
         assert_eq!(reverted["reverted"], 1);
         assert_eq!(
+            call(&mut c, "entity.get", json!({"id": flag}))["name"],
+            "Flag"
+        );
+        assert_eq!(
             call(&mut c, "entity.get", json!({"id": tower}))["name"],
-            "Tower"
+            "Tall Tower",
+            "the instance's own name stays"
         );
         assert_eq!(
             err(

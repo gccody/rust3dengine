@@ -365,7 +365,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "prefab.info",
         params: "id: int",
-        doc: "Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities; `overrides` counts what the inspector shows, see prefab.overrides).",
+        doc: "Prefab link of an entity: {linked, root, path, key, is_root, overrides, children_locked} (`linked: false` for plain entities; `overrides` counts what the inspector shows, see prefab.overrides; `children_locked`: see prefab.lock_children).",
+    },
+    MethodDoc {
+        name: "prefab.lock_children",
+        params: "id: int, locked: bool",
+        doc: "Lock (`true`) or unlock the children of the instance the entity belongs to (Godot's Editable Children off/on): a locked instance is one row in the hierarchy and a click on any of its parts selects the root, so its parts cannot be changed or deleted by accident. Selected parts give way to the root. Saved with the scene, never an override. Undoable. Returns {locked}.",
     },
     MethodDoc {
         name: "prefab.overrides",
@@ -1777,6 +1782,10 @@ pub fn dispatch(
                         "key": m.key,
                         "is_root": m.is_root,
                         "overrides": overrides,
+                        "children_locked": core
+                            .active_world()
+                            .get::<ember_runtime::core::PrefabInstance>(m.root)
+                            .is_some_and(|i| i.children_locked),
                     }))
                 }
             }
@@ -1815,6 +1824,13 @@ pub fn dispatch(
                     .map_err(from_editor)?;
                 Ok(json!({"reverted": n}))
             }
+        }
+        "prefab.lock_children" => {
+            let id = req_id(p, "id")?;
+            let locked = req_bool(p, "locked")?;
+            core.set_prefab_children_locked(id, locked)
+                .map_err(from_editor)?;
+            Ok(json!({"locked": locked}))
         }
         "prefab.unpack" => {
             let id = req_id(p, "id")?;

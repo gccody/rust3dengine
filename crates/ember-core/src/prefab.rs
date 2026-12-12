@@ -129,6 +129,13 @@ pub struct PrefabInstance {
     /// references to it while deleted are not overrides.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub removed_entities: BTreeMap<String, EntityId>,
+    /// Editor only: the instance is edited as one piece (Godot's Editable
+    /// Children turned off). The Hierarchy shows no rows inside it and a
+    /// click in the scene view on any of its parts selects the root, so
+    /// its parts cannot be changed or deleted by accident. Not an
+    /// override; the game ignores it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub children_locked: bool,
     /// The expansion the instance's entities were last built from (never
     /// saved). Overrides are computed against it (see the module docs).
     #[serde(skip)]
@@ -2109,6 +2116,81 @@ pub fn membership_of(world: &World, id: EntityId) -> Option<PrefabMembership> {
     })
 }
 
+/// The outermost instance root above `id` (not `id` itself) whose
+/// children are locked ([`PrefabInstance::children_locked`]): what a
+/// click on `id` selects, and why its row is not listed.
+pub fn locked_owner(world: &World, id: EntityId) -> Option<EntityId> {
+    let mut owner = None;
+    let mut cursor = world.parent(id);
+    let mut steps = 0usize;
+    while let Some(p) = cursor {
+        if world
+            .get::<PrefabInstance>(p)
+            .is_some_and(|i| i.children_locked)
+        {
+            owner = Some(p);
+        }
+        steps += 1;
+        if steps > 100_000 {
+            break;
+        }
+        cursor = world.parent(p);
+    }
+    owner
+}
+
+/// A prefab entity an instance deleted, listed under the instance entity
+/// it was a child of (see [`removed_children`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovedChild {
+    /// The instance root.
+    pub root: EntityId,
+    /// The deleted entity's prefab key.
+    pub key: String,
+    /// Its name path below the prefab root (`Gate/Panel`).
+    pub label: String,
+}
+
+/// Prefab entities the instances of `world` deleted, by the instance
+/// entity each one was a child of: the hierarchy marks that row so a
+/// deleted prefab part (an override) stays visible and can be restored.
+/// Only the top of each deleted subtree is listed. Instances not built in
+/// this session (no expansion at hand) list nothing.
+pub fn removed_children(world: &World) -> BTreeMap<EntityId, Vec<RemovedChild>> {
+    let mut out: BTreeMap<EntityId, Vec<RemovedChild>> = BTreeMap::new();
+    for root in instance_roots(world) {
+        let Some(inst) = world.get::<PrefabInstance>(root) else {
+            continue;
+        };
+        if inst.removed.is_empty() {
+            continue;
+        }
+        let Some(exp) = inst.built.get() else {
+            continue;
+        };
+        for key in &inst.removed {
+            let Some(parent_key) = exp.parent_key(key) else {
+                continue;
+            };
+            if inst.removed.contains(parent_key) {
+                continue;
+            }
+            let Some(&parent) = inst.entities.get(parent_key) else {
+                continue;
+            };
+            if !world.contains(parent) {
+                continue;
+            }
+            out.entry(parent).or_default().push(RemovedChild {
+                root,
+                key: key.clone(),
+                label: exp.label(key),
+            });
+        }
+    }
+    out
+}
+
 /// Raises the world's id allocator above every id claimed by an instance
 /// map, so materializing one instance never takes an id another claims.
 fn reserve_instance_ids(world: &mut World, roots: &[EntityId]) {
@@ -2514,6 +2596,7 @@ fn apply_expansion(
             .cloned()
             .collect(),
         removed_entities,
+        children_locked: inst.children_locked,
         built: BuiltFrom(Some(exp.clone())),
     };
     let mut records = Vec::with_capacity(assign.len());
@@ -2906,6 +2989,7 @@ fn nested_instances_in_owner(
                 overrides: BTreeMap::new(),
                 removed,
                 removed_entities: BTreeMap::new(),
+                children_locked: false,
                 built: BuiltFrom::default(),
             },
         ));

@@ -159,6 +159,18 @@ many differ from their prefab ("3 instances · 2 with overrides"); click the
 count for the list (select one, or apply or revert one instance), and
 **Apply all** / **Revert all** cover every selected instance as one undo
 step (the prefab files included).
+In the Hierarchy, the parts of a prefab instance are drawn in the prefab
+colour (hover one: "Part of gate.prefab.ron (owned by the prefab)"), and an
+object you add inside an instance has a small **+** on its icon: it is an
+override, and **Apply** adds it to the prefab. Deleting a prefab part is an
+override too: the status bar says so, and the row it was under gets a
+**− 1** chip that names it on hover and brings it back when clicked.
+**Editable Children** (Godot's name; right-click an instance → **Prefab**,
+the inspector's prefab **⋯** menu, or the command palette) turned off makes
+the instance one piece: its parts leave the Hierarchy (a lock follows its
+name) and a click in the scene view always selects the whole instance, so
+nothing inside can be changed or deleted by accident. It is saved with the
+scene and is not an override.
 
 **Alt+drag** a move, rotate or scale gizmo handle to duplicate the selection
 and drag the copies (Shift+drag does the same with the move tool). Duplicating

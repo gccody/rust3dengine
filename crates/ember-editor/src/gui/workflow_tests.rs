@@ -775,3 +775,104 @@ fn group_selection_puts_the_pivot_on_the_snap_grid() {
         assert_eq!(local * 2.0, (local * 2.0).round(), "{local}");
     }
 }
+
+#[test]
+fn prefab_parts_say_who_owns_them_and_deleted_ones_come_back_from_the_row() {
+    use super::icons;
+    let mut h = Harness::new();
+    let gate = h.core.create_entity("Gate", None, None).unwrap();
+    let panel_id = h.core.create_entity("Panel", Some(gate), None).unwrap();
+    h.core
+        .create_prefab(gate, "prefabs/gate.prefab.ron")
+        .unwrap();
+    super::hierarchy::set_open(&mut h.ui, gate, true);
+    h.idle();
+    let panel = h.panel(&Tab::Hierarchy);
+    assert!(h.find_in("Panel", panel).is_some());
+    // Deleting a prefab part says it is an override and leaves a mark on
+    // the row it was under.
+    h.core.selection.set(Some(panel_id));
+    super::commands::delete_selection(&mut h.core, &mut h.ui);
+    h.idle();
+    let status =
+        h.ui.status
+            .as_ref()
+            .map(|s| s.0.clone())
+            .unwrap_or_default();
+    assert!(
+        status.contains("from this instance of gate.prefab.ron") && status.contains("override"),
+        "{status}"
+    );
+    assert!(h.find_in("Panel", panel).is_none());
+    let gate_row = h.find_in("Gate", panel).expect("gate row");
+    let chip = h
+        .texts()
+        .into_iter()
+        .find(|(t, r)| {
+            *t == format!("{} 1", icons::MINUS) && (r.center().y - gate_row.center().y).abs() < 6.0
+        })
+        .map(|(_, r)| r)
+        .expect("the deleted-part chip on the Gate row");
+    h.click(chip.center());
+    h.idle();
+    assert!(h.core.world.contains(panel_id), "restored under its old id");
+    assert!(h.find_in("Panel", panel).is_some());
+    assert_eq!(
+        h.core.selection.ids(),
+        &[] as &[ember_runtime::core::EntityId],
+        "the chip does not select"
+    );
+    // An object added to the instance carries a "+" on its icon.
+    h.core.create_entity("Extra", Some(gate), None).unwrap();
+    h.idle();
+    let row = h.find_in("Extra", panel).expect("added row");
+    assert!(
+        h.texts()
+            .iter()
+            .any(|(t, r)| t == icons::PLUS && (r.center().y - row.center().y).abs() < 8.0),
+        "the added mark"
+    );
+    let panel_row = h.find_in("Panel", panel).expect("part row");
+    assert!(
+        !h.texts()
+            .iter()
+            .any(|(t, r)| t == icons::PLUS && (r.center().y - panel_row.center().y).abs() < 4.0),
+        "prefab parts have none"
+    );
+    // Editable Children off: one row, a click on a part picks the instance.
+    h.core.selection.set(Some(gate));
+    let ctx = h.ctx.clone();
+    super::commands::run(
+        super::commands::Command::EditableChildren,
+        &ctx,
+        &mut h.core,
+        &mut h.ui,
+    );
+    h.idle();
+    assert!(super::hierarchy::children_locked(&h.core.world, gate));
+    assert!(h.find_in("Panel", panel).is_none());
+    assert!(h.find_in("Extra", panel).is_none());
+    assert!(h.find_in("Gate", panel).is_some());
+    assert_eq!(
+        crate::core::viewport::pick_target(&h.core.world, panel_id, &[gate]),
+        gate
+    );
+    // Search does not list the parts either.
+    h.ui.hierarchy.filter = "Panel".into();
+    h.idle();
+    let listed = h
+        .texts()
+        .iter()
+        .filter(|(t, r)| t == "Panel" && panel.contains(r.center()))
+        .count();
+    assert_eq!(listed, 1, "only the search field says Panel");
+    h.ui.hierarchy.filter.clear();
+    super::commands::run(
+        super::commands::Command::EditableChildren,
+        &ctx,
+        &mut h.core,
+        &mut h.ui,
+    );
+    h.idle();
+    assert!(h.find_in("Panel", panel).is_some());
+}

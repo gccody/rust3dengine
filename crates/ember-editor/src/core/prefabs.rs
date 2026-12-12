@@ -920,6 +920,49 @@ impl EditorCore {
         })
     }
 
+    /// Locks (`true`) or unlocks the children of the instance `id` belongs
+    /// to: Godot's Editable Children turned off or on (see
+    /// [`ember_runtime::core::PrefabInstance::children_locked`]). A locked
+    /// instance is picked and listed as one piece; selected parts of it
+    /// give way to its root. Undoable; never an override.
+    pub fn set_prefab_children_locked(&mut self, id: EntityId, locked: bool) -> EditorResult<()> {
+        let root = self.instance_root(id)?;
+        let Some(mut inst) = self
+            .world
+            .get::<ember_runtime::core::PrefabInstance>(root)
+            .map(|i| (*i).clone())
+        else {
+            return Err(invalid(format!("entity {root} is not an instance root")));
+        };
+        if inst.children_locked == locked {
+            return Ok(());
+        }
+        inst.children_locked = locked;
+        let label = if locked {
+            "Lock Prefab Children"
+        } else {
+            "Editable Children"
+        };
+        self.edit(label, |w, _| {
+            w.insert(root, inst).map_err(|e| invalid(e.to_string()))
+        })?;
+        if locked {
+            let world = &self.world;
+            let ids: Vec<EntityId> = self
+                .selection
+                .ids()
+                .iter()
+                .map(|&e| ember_runtime::core::prefab::locked_owner(world, e).unwrap_or(e))
+                .collect();
+            if ids.as_slice() != self.selection.ids() {
+                let mut seen = BTreeSet::new();
+                let ids: Vec<EntityId> = ids.into_iter().filter(|e| seen.insert(*e)).collect();
+                self.selection.set_many(ids);
+            }
+        }
+        Ok(())
+    }
+
     /// Instance roots in the edited world that use the prefab at `path`,
     /// directly (`true`) or through nested prefabs (`false`).
     pub fn prefab_instances(&mut self, path: &str) -> EditorResult<Vec<(EntityId, bool)>> {

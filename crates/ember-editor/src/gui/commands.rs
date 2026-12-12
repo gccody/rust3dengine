@@ -173,6 +173,9 @@ pub enum Command {
     DuplicateArray,
     /// Save the selected prefab instance as a variant of its prefab.
     CreatePrefabVariant,
+    /// Lock or unlock the children of the selected prefab instance
+    /// (Godot's Editable Children).
+    EditableChildren,
     /// Open the command palette.
     Palette,
     /// Reset the dock layout.
@@ -392,6 +395,7 @@ impl Command {
         Command::ToggleObjectSnap,
         Command::ScatterTool,
         Command::CreatePrefabVariant,
+        Command::EditableChildren,
         Command::CollapseAll,
         Command::CollapseOthers,
         Command::ToggleCompactHierarchy,
@@ -589,6 +593,7 @@ impl Command {
             Command::ToggleObjectSnap => "Toggle Snap to Objects",
             Command::ScatterTool => "Scatter Props",
             Command::CreatePrefabVariant => "Create Prefab Variant…",
+            Command::EditableChildren => "Toggle Editable Children",
             Command::DuplicateArray => "Duplicate Array…",
             Command::Palette => "Command Palette…",
             Command::ResetLayout => "Default Layout",
@@ -733,6 +738,12 @@ impl Command {
                 "place into folder",
             ],
             Command::CreatePrefabVariant => &["inherit", "derived prefab", "child prefab"],
+            Command::EditableChildren => &[
+                "lock prefab children",
+                "lock prefab parts",
+                "unlock prefab children",
+                "prefab contents",
+            ],
             Command::PlayToggle => &["run", "start game", "test game"],
             Command::ToolMove => &["translate", "position"],
             Command::ModalMove => &["grab"],
@@ -951,6 +962,7 @@ impl Command {
             Command::ToggleObjectSnap => icons::BOUNDING_BOX,
             Command::ScatterTool => icons::PAINT_BRUSH,
             Command::CreatePrefabVariant => icons::PACKAGE,
+            Command::EditableChildren => icons::LOCK,
             Command::DuplicateArray => icons::DOTS_THREE,
             Command::Palette => icons::MAGNIFYING_GLASS,
             Command::ResetLayout => icons::SQUARES_FOUR,
@@ -1313,7 +1325,9 @@ impl Command {
             | Command::ModalMove
             | Command::ModalRotate
             | Command::ModalScale => has_sel && !playing,
-            Command::CreatePrefabVariant => !playing && variant_source(core).is_some(),
+            Command::CreatePrefabVariant | Command::EditableChildren => {
+                !playing && variant_source(core).is_some()
+            }
             Command::AlignX
             | Command::AlignY
             | Command::AlignZ
@@ -1411,6 +1425,61 @@ pub fn variant_source(core: &EditorCore) -> Option<(EntityId, String)> {
         .filter_map(|&id| core.prefab_info(id).map(|m| (m.root, m.path)));
     let first = roots.next()?;
     roots.all(|r| r.0 == first.0).then_some(first)
+}
+
+/// Locks or unlocks the children of the selected prefab instance
+/// (Godot's Editable Children; see
+/// [`ember_runtime::core::PrefabInstance::children_locked`]).
+pub fn toggle_children_locked(core: &mut EditorCore, ui: &mut UiState) {
+    match variant_source(core) {
+        Some((root, _)) => {
+            let locked = !super::hierarchy::children_locked(core.active_world(), root);
+            set_children_locked(core, ui, root, locked);
+        }
+        None => ui.status("Select a prefab instance to lock or unlock its children"),
+    }
+}
+
+/// Locks (`true`) or unlocks the children of the instance `root`, as one
+/// undo step, and says what that means.
+pub fn set_children_locked(core: &mut EditorCore, ui: &mut UiState, root: EntityId, locked: bool) {
+    let r = core.set_prefab_children_locked(root, locked);
+    if r.is_ok() {
+        ui.prefab.invalidate();
+    }
+    let name = core.active_world().name(root).to_string();
+    ui.report(r, |_| {
+        if locked {
+            format!(
+                "\"{name}\" is now edited as one piece: its parts are hidden in the Hierarchy and a click selects the whole instance (Prefab › Editable Children unlocks them)"
+            )
+        } else {
+            format!("The parts of \"{name}\" can be selected and edited again (changes are overrides)")
+        }
+    });
+}
+
+/// Restores prefab parts an instance deleted (the hierarchy's deleted-parts
+/// chip): reverts each one's deletion, its deleted children with it.
+pub fn restore_removed_parts(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    parts: &[ember_runtime::core::prefab::RemovedChild],
+) {
+    let mut restored = Vec::new();
+    for part in parts {
+        match core.revert_prefab_overrides(part.root, Some(&part.key), None) {
+            Ok(_) => restored.push(part.label.clone()),
+            Err(e) => {
+                ui.report::<()>(Err(e), |_| String::new());
+                break;
+            }
+        }
+    }
+    if !restored.is_empty() {
+        ui.prefab.invalidate();
+        ui.status(format!("Restored {} from the prefab", restored.join(", ")));
+    }
 }
 
 /// Asks where to save a variant of the selected instance's prefab (the
@@ -1669,6 +1738,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::ScatterTool => super::scatter_tool::toggle(core, ui),
         Command::CreatePrefabVariant => create_prefab_variant(core, ui),
+        Command::EditableChildren => toggle_children_locked(core, ui),
         Command::ToggleObjectSnap => {
             ui.prefs.snap_to_objects = !ui.prefs.snap_to_objects;
             ui.prefs_dirty = true;
@@ -2606,9 +2676,40 @@ pub fn delete_roots(core: &mut EditorCore, ui: &mut UiState, roots: Vec<EntityId
         return;
     }
     let n = roots.len();
+    // Prefab parts deleted from an instance: say it is an override and
+    // where to get them back (Unity records a removed object the same way).
+    let world = core.active_world();
+    let parts: Vec<(String, String)> = roots
+        .iter()
+        .filter_map(|&r| {
+            let m = ember_runtime::core::prefab::membership_of(world, r)?;
+            (!m.is_root).then(|| {
+                (
+                    world.name(r).to_string(),
+                    super::prefab_ui::short_name(&m.path).to_string(),
+                )
+            })
+        })
+        .collect();
     let r = core.delete_entities(&roots);
+    if r.is_ok() {
+        ui.prefab.invalidate();
+    }
     ui.report(r, |removed| {
-        if n == 1 {
+        if let [(name, prefab)] = parts.as_slice()
+            && n == 1
+        {
+            format!(
+                "Deleted \"{name}\" from this instance of {prefab}: an override, marked {} on the row it was under (click there to restore it; Prefab › Apply deletes it from the prefab)",
+                icons::MINUS
+            )
+        } else if !parts.is_empty() {
+            format!(
+                "Deleted {n} object(s), {} of them prefab parts (overrides of their instances, marked {} in the Hierarchy)",
+                parts.len(),
+                icons::MINUS
+            )
+        } else if n == 1 {
             format!(
                 "Deleted {} entit{}",
                 removed.len(),

@@ -84,6 +84,14 @@ pub enum PrefabAction {
     RevertAll(Vec<EntityId>),
     /// Save the instance (its root) as a variant of its prefab.
     CreateVariant(EntityId),
+    /// Lock (`locked`) or unlock the instance's children (Godot's
+    /// Editable Children off/on).
+    LockChildren {
+        /// The instance root.
+        root: EntityId,
+        /// Lock them.
+        locked: bool,
+    },
     /// Break the link (`completely`: nested prefabs too).
     Unpack {
         /// The instance root.
@@ -351,6 +359,14 @@ pub fn inspector_bar(
                         }
                         if !m.is_root && mm.button(format!("{}  Select instance root", icons::ARROW_U_UP_LEFT)).clicked() {
                             actions.push(PrefabAction::SelectRoot(m.root));
+                            mm.close();
+                        }
+                        let mut editable = !super::hierarchy::children_locked(core.active_world(), m.root);
+                        if mm.checkbox(&mut editable, "Editable Children")
+                            .on_hover_text("On: the instance's parts are listed and can be selected and changed (changes are overrides). Off: it is edited as one piece, so its parts cannot be changed or deleted by accident")
+                            .clicked()
+                        {
+                            actions.push(PrefabAction::LockChildren { root: m.root, locked: !editable });
                             mm.close();
                         }
                         mm.separator();
@@ -769,6 +785,9 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PrefabAction) {
             if let Some(m) = core.prefab_info(root) {
                 commands::open_variant_dialog(core, ui, m.root, &m.path);
             }
+        }
+        PrefabAction::LockChildren { root, locked } => {
+            commands::set_children_locked(core, ui, root, locked);
         }
         PrefabAction::Unpack { id, completely } => {
             let r = core.unpack_prefab(id, completely);
