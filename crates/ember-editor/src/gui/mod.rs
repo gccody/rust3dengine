@@ -311,6 +311,25 @@ pub fn click_target(
     }
 }
 
+/// The status bar's note after a click selected the whole `picked` object
+/// instead of the part under the cursor: what a second click selects
+/// (`next`), named as a part of it ("Selected Wall (the whole object) —
+/// click again to select the part Deck inside Wall").
+pub fn part_click_hint(
+    world: &ember_runtime::core::World,
+    picked: EntityId,
+    next: EntityId,
+) -> String {
+    let whole = inspector::entity_label(world, picked);
+    if next == picked {
+        return format!("Selected {whole}");
+    }
+    format!(
+        "Selected {whole} (the whole object) — click again to select the part {} inside {whole}",
+        inspector::entity_label(world, next)
+    )
+}
+
 /// Selects what a viewport click hit and reveals it in the hierarchy: the
 /// part of [`Action::Pick`] after the GPU ray test (`hit`, the nearest
 /// object under the cursor). The model or group root is preferred over one
@@ -340,11 +359,10 @@ pub(crate) fn apply_pick(
         && !add
     {
         let world = core.active_world();
-        ui.status(format!(
-            "Selected {} — click again to select {}",
-            inspector::entity_label(world, picked),
-            inspector::entity_label(world, part)
-        ));
+        // What the next click on the same spot selects (one level down,
+        // which may be a group inside the object rather than the mesh).
+        let next = click_target(world, part, &[picked], ui.prefs.direct_pick);
+        ui.status(part_click_hint(world, picked, next));
     }
     if hit.is_some() {
         ui.entity_clicked();
@@ -2031,6 +2049,19 @@ pub(crate) fn ran_context() -> egui::Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_part_hint_names_what_the_next_click_selects() {
+        let mut w = ember_runtime::core::World::new();
+        let wall = w.spawn_named("Wall");
+        let deck = w.spawn_named("Deck");
+        w.set_parent(deck, Some(wall)).unwrap();
+        assert_eq!(
+            part_click_hint(&w, wall, deck),
+            "Selected Wall (the whole object) — click again to select the part Deck inside Wall"
+        );
+        assert_eq!(part_click_hint(&w, wall, wall), "Selected Wall");
+    }
 
     #[test]
     fn prefs_load_defaults_and_sanitize() {

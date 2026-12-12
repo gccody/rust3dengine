@@ -291,6 +291,55 @@ pub fn is_selection_root(world: &World, id: EntityId) -> bool {
         || is_legacy_model_root(world, id)
 }
 
+/// Is `id` a group the user made (Ctrl+G, "Select as Group" on an empty
+/// parent): picked as one object, but what it holds are the user's own
+/// objects, not parts of a piece.
+fn is_plain_group(world: &World, id: EntityId) -> bool {
+    let flags = world.editor_flags(id);
+    flags.select_as_group
+        && world.record(id).is_ok_and(|r| {
+            r.kinds().iter().all(|k| {
+                matches!(
+                    k.name(),
+                    "name"
+                        | "transform"
+                        | "parent"
+                        | "sibling_order"
+                        | "editor_flags"
+                        | "tags"
+                        | "inactive"
+                )
+            })
+        })
+}
+
+/// The status bar's count, `(objects, parts)`: objects are what the user
+/// placed or created (folders and groups included); parts are the
+/// entities inside pieces built of several (imported models, prefab
+/// instances, blockout pieces with parts, Create → Gameplay pieces,
+/// characters), which are details of one object. One Goal is one object
+/// however many entities it has. Sums to the world's entity count.
+pub fn object_and_part_counts(world: &World) -> (usize, usize) {
+    let ids = world.entities();
+    let mut parts = 0;
+    for &id in &ids {
+        let mut cursor = world.parent(id);
+        let mut steps = 0;
+        while let Some(p) = cursor {
+            if is_selection_root(world, p) && !is_plain_group(world, p) {
+                parts += 1;
+                break;
+            }
+            steps += 1;
+            if steps > ids.len() {
+                break;
+            }
+            cursor = world.parent(p);
+        }
+    }
+    (ids.len() - parts, parts)
+}
+
 /// What a click on `id` selects (Unity's rule). With nothing on its
 /// ancestry selected: the outermost selection root above the object (see
 /// [`is_selection_root`]), or the object itself when there is none. Once

@@ -1791,3 +1791,54 @@ fn create_menu_entries_keep_their_places_with_a_selection() {
         "{lights:?} vs {lights2:?}"
     );
 }
+
+/// Priya could not deselect in a scene with a big floor (a click on the
+/// ground selects the ground, as in Unity). Esc in the Scene view
+/// deselects, the status bar says so, and its "1 selected" is clickable.
+#[test]
+fn esc_and_the_status_bar_deselect() {
+    let mut h = harness_with_entities();
+    assert_eq!(h.core.selection.len(), 1);
+    h.idle();
+    let hint = super::layout::status_hint(&h.ctx, &h.core, &h.ui);
+    assert!(hint.contains("Escape: deselect"), "{hint}");
+    let centre = h.ui.viewport_rect.center();
+    h.hover(centre);
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.core.selection.is_empty(), "Esc deselected");
+    let first = h.core.active_world().entities()[0];
+    h.core.selection.set(Some(first));
+    h.ui.status = None;
+    h.idle();
+    let count = h.find("1 selected").expect("the selection count");
+    h.click(count.center());
+    h.idle();
+    assert!(h.core.selection.is_empty(), "the count deselects");
+}
+
+#[test]
+fn the_status_bar_counts_objects_and_parts() {
+    use crate::core::viewport::object_and_part_counts;
+    let mut h = harness_with_entities();
+    let (objects, parts) = object_and_part_counts(h.core.active_world());
+    // A gameplay piece is one object however many entities it has.
+    let goal = super::commands::create_preset_at(&mut h.core, &mut h.ui, "Goal", None, None)
+        .expect("a goal");
+    let world = h.core.active_world();
+    assert!(!world.children(goal).is_empty(), "the goal has parts");
+    let (o2, p2) = object_and_part_counts(world);
+    assert_eq!(o2, objects + 1);
+    assert_eq!(p2, parts + world.descendants(goal).len());
+    assert_eq!(o2 + p2, world.len());
+    // A Ctrl+G group holds the user's own objects.
+    let ids: Vec<_> = world
+        .entities()
+        .into_iter()
+        .filter(|e| ["Alpha", "Beta"].contains(&world.name(*e).as_str()))
+        .collect();
+    h.core.group_entities_on_grid(&ids, "Group", 0.0).unwrap();
+    let (o3, p3) = object_and_part_counts(h.core.active_world());
+    assert_eq!((o3, p3), (o2 + 1, p2));
+    assert_eq!(super::layout::count_text(1, 0), "1 object");
+    assert_eq!(super::layout::count_text(88, 41), "88 objects · 41 parts");
+}
