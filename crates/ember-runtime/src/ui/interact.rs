@@ -77,6 +77,33 @@ fn pointer_hit(world: &World, layout: &ComputedLayout, p: Vec2) -> PointerHit {
     hit
 }
 
+impl UiSystem {
+    /// Would a click at `p` (the space of [`InputState::mouse_position`]) land on an
+    /// interactive widget the player sees: a button, toggle, slider, field or dropdown
+    /// (its open list included), or an immediate-mode button? The editor's play view
+    /// passes the click that gives the game the mouse on to the game when it does, so a
+    /// title screen's Play button takes one click, not two.
+    pub fn takes_click_at(&self, world: &World, p: Vec2) -> bool {
+        if !p.is_finite() {
+            return false;
+        }
+        if self.immediate.rects_prev.iter().any(|r| r.contains(p)) {
+            return true;
+        }
+        let Some(layout) = &self.layout else {
+            return false;
+        };
+        if let Some(open) = &self.dropdown
+            && dropdown::hit(world, layout, open, p).is_some()
+        {
+            return true;
+        }
+        pointer_hit(world, layout, p)
+            .widget
+            .is_some_and(|w| interactable(world, layout, w))
+    }
+}
+
 /// Is widget `e` interactable (its flag and its groups)?
 fn interactable(world: &World, layout: &ComputedLayout, e: EntityId) -> bool {
     widget_interactable(world, e).unwrap_or(false) && layout.node(e).is_some_and(|n| n.interactable)

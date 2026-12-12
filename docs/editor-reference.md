@@ -373,10 +373,13 @@ Scene view, so after placing or creating an object **↑**/**↓** walk the list
 from it. In the inspector, **Tab** goes through the Transform's fields as
 they read: Position X, Y, Z, then Rotation, then Scale.
 
-While playing, click the Scene view to give the game the keyboard and mouse
-(that click only hands the input over: it does not reach the game or select
-anything); **Shift+Esc**, or a click on any other panel or a script tab,
-gives them back to the editor. The play controls' key chords work from
+**Play** gives the game the keyboard and mouse at once (like Unity's Game
+view); **Shift+Esc**, or a click on any other panel or a script tab, gives
+them back to the editor, and a click on the Scene view hands them to the
+game again. That click only hands the input over (it does not reach the
+game or select anything), unless it lands on one of the game's own
+buttons, sliders or fields: then it presses that too, so a title screen's
+Play takes one click. The play controls' key chords work from
 anywhere, the game included: **Shift+F5** stops and **Ctrl+P** plays or
 stops whichever panel has the keys (plain **F5** stays the game's while it
 has the keyboard).

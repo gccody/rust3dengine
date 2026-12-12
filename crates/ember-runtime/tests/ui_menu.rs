@@ -162,6 +162,21 @@ fn main_menu_with_the_pointer() {
             .any(|c| matches!(c, UiCommand::Mesh(m) if m.texture.is_some()))
     );
 
+    // A host can tell a click on a widget from a click on the game (the editor's play
+    // view passes the click that takes the mouse on to the UI).
+    let start = center(&sim, "Start Button");
+    assert!(sim.state.ui_system.takes_click_at(&sim.state.world, start));
+    assert!(
+        !sim.state
+            .ui_system
+            .takes_click_at(&sim.state.world, Vec2::new(2.0, 2.0))
+    );
+    assert!(
+        !sim.state
+            .ui_system
+            .takes_click_at(&sim.state.world, Vec2::NAN)
+    );
+
     // Hover and click Options: the hooks run, and the click never reaches the game.
     hover_on(&mut sim, "Options Button");
     assert!(int(&sim, "hovers") >= 1);

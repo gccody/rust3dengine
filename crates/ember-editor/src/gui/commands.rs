@@ -2257,10 +2257,19 @@ pub fn start_play(core: &mut EditorCore, ui: &mut UiState) {
     }
     let r = core.start_play();
     if ui
-        .report(r, |_| "Playing — click the view to control the game".into())
+        .report(r, |_| {
+            "Playing · the game has the keyboard and mouse (Shift+Esc or a click on another panel gives them back)".into()
+        })
         .is_some()
     {
         ui.focus_tab(Tab::Scene);
+        // Like Unity's Game view on Play: the game has the keyboard and
+        // mouse at once, with no click into the view first. The click on
+        // the Play button that started it is still in flight (its release
+        // may come this frame or the next): it must neither reach the game
+        // nor count as a click elsewhere that takes the input back.
+        super::viewport::capture_game_input(core, ui);
+        ui.capture_click = true;
     }
 }
 

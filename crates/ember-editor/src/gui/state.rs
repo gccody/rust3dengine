@@ -706,9 +706,11 @@ pub struct UiState {
     pub game_scale: f32,
     /// Keyboard/mouse go to the running game.
     pub game_input: bool,
-    /// The click that gave the game the input is still held: its release
-    /// is not the game's either (the focus click never fires a weapon or
-    /// presses a game button).
+    /// The click that gave the game the input (a click into the view, or
+    /// the Play button's) is still in flight: its release is not the
+    /// game's either (the focus click never fires a weapon) and it does
+    /// not take the input back as a click elsewhere. A click on one of the
+    /// game's own buttons is passed on instead (see `viewport`).
     pub capture_click: bool,
     /// Keeps keys held for the game out of the editor after it loses them.
     pub input_guard: super::input_guard::InputGuard,

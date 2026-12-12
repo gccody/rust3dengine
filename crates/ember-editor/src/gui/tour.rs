@@ -101,9 +101,10 @@ impl Step {
                  Nothing you do while playing is kept: Stop puts everything back."
             }
             Step::TryIt => {
-                "**Click the Scene view** so the game gets the keyboard, then walk with \
-                 **W A S D** and jump with **Space**. **Shift+Esc** gives the mouse back; \
-                 press **Stop** (the red square) when you are done."
+                "The game has the keyboard as soon as it plays: walk with **W A S D** and \
+                 jump with **Space**. **Shift+Esc** gives the mouse back (click the Scene \
+                 view to hand it to the game again); press **Stop** (the red square) when \
+                 you are done."
             }
             Step::AddCoin => {
                 "Open **Create → Gameplay → Coin**: a spinning coin with its pickup script \

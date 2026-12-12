@@ -131,11 +131,12 @@ jump clips from the controller's speed. See
    direction and calls `self.walk(...)`, and **Space** calls `self.jump()`.
    The Character Controller does the rest: gravity, steps, slopes and
    jumps.
-4. Press **Play**, then **click the Scene view** so the game receives the
-   keyboard (that click only hands the input over: it does not reach the
-   game or select anything). Walk with **W A S D** (or the arrow keys),
-   jump with **Space**. Press **Shift+Esc**, or click any other panel or a
-   script tab, to give the mouse and keyboard back to the editor.
+4. Press **Play**: the game gets the keyboard and mouse at once. Walk with
+   **W A S D** (or the arrow keys), jump with **Space**. Press
+   **Shift+Esc**, or click any other panel or a script tab, to give the
+   mouse and keyboard back to the editor; click the Scene view to hand them
+   to the game again (that click only hands the input over, unless it lands
+   on one of the game's buttons, which it presses too).
 
 ![Playing in the editor](images/play-mode.png)
 
@@ -169,7 +170,7 @@ Walk a few steps and the player leaves the screen: the game shows what
 1. Right-click `Main Camera` in the hierarchy → **Attach new script…**. The
    editor suggests the **Follow camera** template for a camera; keep it and
    click **Create**.
-2. Press **Play**, click the view and walk around: the camera follows from
+2. Press **Play** and walk around: the camera follows from
    behind and above, and moves in front of walls that would hide the
    player.
 
@@ -362,7 +363,7 @@ hurts the player: touch it three times and you lose.
    nothing in the scene is tagged `player` (`target_tag`), the inspector
    says so in red, and the console says so (once per hazard) when something
    touches the lava.
-5. Press **Play**, click the view and walk into the lava. The player is
+5. Press **Play** and walk into the lava. The player is
    thrown back and blinks for a moment (it cannot be hurt again while it
    blinks), and the console shows `ouch! health 2.0`: the Player controller
    from step 4 has `health` 3 and loses one point per hit. At 0 it stops
@@ -640,7 +641,7 @@ negative Z goes away from the camera).
     keys, Enter and a gamepad work too. Change the title, the button texts
     and colours by selecting them under `Title Screen` in the Hierarchy.
 
-Press **Play**, click the Scene view and run the course: walk off the pad,
+Press **Play** and run the course: walk off the pad,
 jump up to the checkpoint, ride the moving platform, hop the red stripe and
 touch the flag. Then make it yours: duplicate platforms with **Ctrl+D**,
 spread them further apart, put a **Create → Gameplay → Jump Pad** in front
