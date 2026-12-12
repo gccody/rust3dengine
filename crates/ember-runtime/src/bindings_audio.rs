@@ -109,6 +109,7 @@ pub fn source_params(source: &AudioSource, position: Vec3, forward: Vec3) -> Pla
         doppler: source.doppler,
         persistent: false,
         owner: None,
+        start: 0.0,
     }
 }
 

@@ -673,6 +673,7 @@ impl EditorCore {
     /// Ends the sequence preview: the viewport shows the scene again.
     pub fn end_sequence_preview(&mut self) {
         self.sequence_preview = None;
+        self.stop_sequence_audio();
     }
 
     /// The sequence preview, when one is shown (edit mode only).

@@ -558,6 +558,11 @@ impl Audio {
         } else {
             0.0
         };
+        let start = if params.start.is_finite() && params.start > 0.0 {
+            params.start.min(duration.max(0.0))
+        } else {
+            0.0
+        };
         let priority = params.priority.clamp(PRIORITY_RANGE.0, PRIORITY_RANGE.1);
 
         // One-shot pooling.
@@ -660,7 +665,7 @@ impl Audio {
                 volume: ramp,
                 pitch,
                 rate: pitch,
-                position: 0.0,
+                position: start,
                 duration,
                 stopping: None,
                 streamed,
@@ -688,7 +693,7 @@ impl Audio {
             return Ok(id);
         }
         let started = if self.make_room(priority, audibility, streamed, Some(id), false) {
-            self.start_sound(id, 0.0, fade_in)
+            self.start_sound(id, start, fade_in)
         } else {
             Err(format!(
                 "all {} voices are busy with more important sounds",

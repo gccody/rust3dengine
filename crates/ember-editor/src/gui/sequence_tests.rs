@@ -304,3 +304,127 @@ fn space_plays_in_real_time_and_stops_at_the_end() {
     assert_eq!(playhead(&h), 5.0);
     assert!(!h.ui.sequences[SEQ].playing, "stops at the end");
 }
+
+/// Where the move gizmo's X arrow on an object at `at` is on screen, `px` pixels
+/// from its centre along the arrow.
+fn x_arrow(h: &Harness, at: Vec3, px: f32) -> (Pos2, egui::Vec2) {
+    use ember_runtime::core::glam::Vec2 as GVec2;
+    let rect = h.ui.viewport_rect;
+    let size = GVec2::new(rect.width(), rect.height());
+    let cam = h.core.editor_camera.desc();
+    let c = ember_runtime::render::world_to_screen(&cam, at, size).unwrap();
+    let e = ember_runtime::render::world_to_screen(&cam, at + Vec3::X * 0.05, size).unwrap();
+    let dir = (e - c).normalize();
+    let p = c + dir * px;
+    (
+        pos2(rect.min.x + p.x, rect.min.y + p.y),
+        egui::vec2(dir.x, dir.y),
+    )
+}
+
+#[test]
+fn the_gizmo_sits_on_the_previewed_pose_and_drags_from_it() {
+    let (mut h, id) = open();
+    // Keys at 0 s (x = 0) and 2 s (x = 4); the scene keeps x = 4.
+    let key = h
+        .find(&format!("{}  Key", icons::DIAMOND))
+        .expect("the Key button");
+    h.click(key.center());
+    settle(&mut h);
+    let at2 = ruler_x(&h, 2.0);
+    h.click(at2);
+    h.idle();
+    move_hero(&mut h, id, Vec3::new(4.0, 0.0, 0.0));
+    h.idle();
+    h.key(Key::K, Modifiers::NONE);
+    settle(&mut h);
+    // Scrub to 1 s: the preview shows the hero half-way.
+    let at1 = ruler_x(&h, 1.0);
+    h.click(at1);
+    settle(&mut h);
+    let shown = position(h.core.sequence_preview().unwrap().world(), id);
+    assert!(
+        shown.x > 0.5 && shown.x < 3.5,
+        "previewed half-way: {shown}"
+    );
+
+    // The gizmo is on the hero where the viewport shows it, not where the scene has it.
+    let (on_preview, dir) = x_arrow(&h, shown, 60.0);
+    let (on_scene, _) = x_arrow(&h, Vec3::new(4.0, 0.0, 0.0), 60.0);
+    h.hover(on_scene);
+    h.hover(on_scene);
+    assert_ne!(
+        h.ui.hovered_axis,
+        Some(crate::gizmo::Axis::X),
+        "no gizmo at the scene's position"
+    );
+    h.hover(on_preview);
+    h.hover(on_preview);
+    assert_eq!(
+        h.ui.hovered_axis,
+        Some(crate::gizmo::Axis::X),
+        "the gizmo follows the preview"
+    );
+
+    // Dragging moves the hero on from the previewed pose, and K keys it there.
+    h.drag(on_preview, on_preview + dir * 15.0, 4);
+    settle(&mut h);
+    let moved = position(h.core.active_world(), id).x;
+    assert!(
+        moved > shown.x + 0.01 && moved < shown.x + 1.5,
+        "dragged from {} to {moved}",
+        shown.x
+    );
+    let now = position(h.core.sequence_preview().unwrap().world(), id).x;
+    assert!(
+        (now - moved).abs() < 1e-4,
+        "the preview shows the drag: {now}"
+    );
+}
+
+#[test]
+fn a_key_added_on_a_track_row_starts_empty_channels_from_the_scene() {
+    let (mut h, id) = open();
+    move_hero(&mut h, id, Vec3::new(1.0, 2.0, 3.0));
+    // A transform track that keys only Position X: the other eight channels are empty.
+    let mut seq = sequence(&h);
+    let mut track = TransformTrack::default();
+    track.position[0].set_key(0.0, -4.0, ember_runtime::core::sequence::Interp::Linear);
+    seq.tracks.push(ember_runtime::core::sequence::Track {
+        name: "Hero".into(),
+        target: "Hero".into(),
+        kind: TrackKind::Transform(track),
+        ..Default::default()
+    });
+    h.core.write_sequence(SEQ, &seq, "Add track").unwrap();
+    settle(&mut h);
+    // Double-click the track's row at 2 s.
+    let row = h
+        .find_in("Hero", panel(&h))
+        .expect("the track row in the timeline");
+    let at = pos2(ruler_x(&h, 2.0).x, row.center().y);
+    h.hover(at);
+    let ev = |pressed| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for _ in 0..2 {
+        h.frame(vec![ev(true)]);
+        h.frame(vec![ev(false)]);
+    }
+    settle(&mut h);
+    let tr = transform(&sequence(&h));
+    let first = |c: &ember_runtime::core::sequence::Curve| c.keys.first().map(|k| k.value);
+    assert_eq!(tr.position[0].keys.len(), 2, "the keyed channel got a key");
+    assert_eq!(
+        first(&tr.position[1]),
+        Some(2.0),
+        "Position Y from the scene"
+    );
+    assert_eq!(first(&tr.position[2]), Some(3.0));
+    for s in &tr.scale {
+        assert_eq!(first(s), Some(1.0), "scale starts at the scene's, not zero");
+    }
+}

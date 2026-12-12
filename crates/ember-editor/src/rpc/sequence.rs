@@ -62,8 +62,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "sequence.preview",
-        params: "path: string, time: float",
-        doc: "Show the sequence at `time` in the editor viewport (edit mode; the scene itself is not changed). Returns {time, camera (whether it has a camera cut there), warnings}.",
+        params: "path: string, time: float, playing?: bool (false)",
+        doc: "Show the sequence at `time` in the editor viewport (edit mode; the scene itself is not changed) and play its sounds as the timeline does: with `playing`, the sections the playhead crossed since the last call (all under it after a stop or jump, part-way through); without, a short scrub grain of each section under the playhead when `time` moved. Returns {time, camera (whether it has a camera cut there), warnings, sounds: [{clip, position, grain}]}.",
     },
     MethodDoc {
         name: "sequence.end_preview",
@@ -293,13 +293,22 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             let path = req_str(p, "path")?;
             let time = req_time(p)?;
             let seq = core.read_sequence(path).map_err(from_editor)?;
+            let playing = match param(p, "playing") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(RpcError::invalid_params("`playing` must be a boolean")),
+            };
             core.preview_sequence(path, &seq, time)
                 .map_err(from_editor)?;
+            if let Some(shown) = core.sequence_preview().map(|p| (p.path.clone(), p.time)) {
+                core.sequence_audio(&shown.0, &seq, shown.1, playing);
+            }
             let preview = core.sequence_preview();
             Ok(json!({
                 "time": preview.map(|p| p.time),
                 "camera": preview.is_some_and(|p| p.camera.is_some()),
                 "warnings": preview.map(|p| p.warnings.clone()).unwrap_or_default(),
+                "sounds": core.sequence_sounds(),
             }))
         })(),
         "sequence.end_preview" => {
@@ -492,6 +501,74 @@ mod tests {
         core.undo().unwrap();
         let after = core.read_sequence(path).unwrap();
         assert_eq!(after.tracks.len(), before.tracks.len() - 1);
+    }
+
+    #[test]
+    fn previews_play_the_sequences_sounds() {
+        let (d, mut core) = core();
+        // A 2 s silent 8 kHz WAV said at 1 s.
+        let samples = 16000u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        for v in [16u32, 0x0001_0001, 8000, 16000, 0x0010_0002] {
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(samples * 2).to_le_bytes());
+        wav.resize(wav.len() + samples as usize * 2, 0);
+        std::fs::write(d.path().join("line.wav"), wav).unwrap();
+        let path = "talk.sequence";
+        call(&mut core, "sequence.create", json!({"path": path})).unwrap();
+        let seq = json!({"duration": 4.0, "tracks": [{"name": "Voice", "kind": {"Audio": {
+            "sections": [{"start": 1.0, "clip": "line.wav", "volume": 1.0}]}}}]});
+        call(
+            &mut core,
+            "sequence.set",
+            json!({"path": path, "sequence": seq}),
+        )
+        .unwrap();
+        let preview = |core: &mut EditorCore, time: f32, playing: bool| {
+            call(
+                core,
+                "sequence.preview",
+                json!({"path": path, "time": time, "playing": playing}),
+            )
+            .unwrap()["sounds"]
+                .clone()
+        };
+        // The first look is not a scrub; moving the playhead plays a grain from it.
+        assert_eq!(preview(&mut core, 1.2, false), json!([]));
+        let s = preview(&mut core, 1.5, false);
+        assert_eq!(s[0]["clip"], "line.wav");
+        assert_eq!(s[0]["grain"], true);
+        assert!(
+            (s[0]["position"].as_f64().unwrap() - 0.5).abs() < 1e-3,
+            "{s}"
+        );
+        // Playing joins the line part-way through.
+        core.tick(0.2);
+        let s = preview(&mut core, 1.75, true);
+        let playing: Vec<&Value> = s
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["grain"] == false)
+            .collect();
+        assert_eq!(playing.len(), 1, "{s}");
+        assert!(
+            (playing[0]["position"].as_f64().unwrap() - 0.75).abs() < 1e-3,
+            "{s}"
+        );
+        let bad = call(
+            &mut core,
+            "sequence.preview",
+            json!({"path": path, "time": 1.0, "playing": 1}),
+        );
+        assert!(bad.is_err());
+        call(&mut core, "sequence.end_preview", json!({})).unwrap();
+        assert!(core.sequence_sounds().is_empty());
     }
 
     #[test]
