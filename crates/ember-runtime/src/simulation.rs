@@ -1243,6 +1243,24 @@ impl Simulation {
         changed
     }
 
+    /// A data asset was written by the host (the editor's inspector): the
+    /// game drops its cached copy and, if a script had loaded it, every
+    /// script's `on_data_changed(path)` runs now instead of at the next
+    /// [`Simulation::poll_asset_changes`] (which then does not report it
+    /// again). While the debugger holds a script paused only the cache is
+    /// dropped. Returns whether a script had loaded the file.
+    pub fn data_asset_changed(&mut self, path: &str) -> bool {
+        self.state.asset_watch.forget(path);
+        if !self.state.data.invalidate(path) {
+            return false;
+        }
+        if !self.scripts.is_paused() {
+            self.scripts
+                .call_all(&mut self.state, Hook::DataChanged, &[Value::str(path)]);
+        }
+        true
+    }
+
     /// Re-reads the action map after its file changed (see the module docs).
     fn reload_input_actions(&mut self) {
         let path = self.settings.input_actions.clone();

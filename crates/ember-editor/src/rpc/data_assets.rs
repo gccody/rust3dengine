@@ -266,7 +266,7 @@ mod tests {
         call(
             &mut core,
             "script.write",
-            json!({"path": "scripts/user.spk", "source": "import \"scripts/items.spk\" as items\nexport var seen: str = \"\"\nfn on_start() {\n    let it = data.load<items.Item>(\"items/sword.data.ron\")\n    seen = f\"{it.name} {it.damage} {it.stats.hp} {it.rarity}\"\n}\n"}),
+            json!({"path": "scripts/user.spk", "source": "import \"scripts/items.spk\" as items\nexport var seen: str = \"\"\nfn look() {\n    let it = data.load<items.Item>(\"items/sword.data.ron\")\n    seen = f\"{it.name} {it.damage} {it.stats.hp} {it.rarity}\"\n}\nfn on_start() { look() }\nfn on_data_changed(path: str) { look() }\n"}),
         );
         let id = call(
             &mut core,
@@ -280,6 +280,17 @@ mod tests {
         let vars = call(&mut core, "script.variables", json!({"id": id}));
         assert!(
             vars.to_string().contains("Sword 12 30 Rarity.Rare"),
+            "{vars}"
+        );
+        // Tuned while it runs: the game sees it at once.
+        call(
+            &mut core,
+            "data.set",
+            json!({"path": "items/sword.data.ron", "values": {"damage": 99}}),
+        );
+        let vars = call(&mut core, "script.variables", json!({"id": id}));
+        assert!(
+            vars.to_string().contains("Sword 99 30 Rarity.Rare"),
             "{vars}"
         );
         call(&mut core, "play.stop", json!({}));

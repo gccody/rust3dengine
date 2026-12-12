@@ -323,6 +323,10 @@ impl EditorCore {
             return Ok(asset.values);
         }
         self.write_asset_text(&path, &text)?;
+        // A running game uses the new values at once.
+        if let Some(play) = &mut self.play {
+            play.sim.data_asset_changed(&path);
+        }
         let single = (fields.len() == 1)
             .then(|| fields.keys().next().cloned())
             .flatten();
