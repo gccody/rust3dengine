@@ -71,18 +71,31 @@ no redistributables).
 
 **butler**, itch.io's upload tool, uploads only what changed and keeps
 versions. Install it from [itch.io/docs/butler](https://itch.io/docs/butler/)
-(or let the itch app install it) and run `butler login` once in a terminal;
-butler keeps its own login, Ember never sees or stores it. Then the export
-result page offers **Upload to itch.io**: type your project as
-`your-name/your-game` (remembered per project) and it runs
+(or let the itch app install it). It needs your itch.io login, one of:
+
+* an **API key** pasted on the export result page (itch.io → Settings →
+  API keys → *Generate new API key*; the page's **Get a key** link opens
+  it). **Save key** keeps it in the project, in `.ember/itch_api_key`:
+  readable by you only, listed in `.ember/.gitignore` so it is never
+  committed, never exported with the game and never logged. Butler gets it
+  as `BUTLER_API_KEY`; **Forget key** deletes it.
+* `butler login`, once in a terminal (butler keeps that login; Ember never
+  reads it), or `BUTLER_API_KEY` in the environment.
+
+Then the export result page offers **Upload to itch.io**: type your project
+as `your-name/your-game` (remembered per project) and it runs
 
 ```sh
 butler push <export folder> your-name/your-game:<windows|linux|mac> --userversion <version>
 ```
 
-in the background, showing butler's progress. Without butler, or before
-`butler login`, the page says what to do instead. The editor never uploads
-anything unless you click **Upload**.
+in the background, with a progress bar from butler's output; a failed
+upload shows butler's last line. Each platform goes to its own channel
+(`windows`, `linux`, `mac`), so exporting and uploading each target fills
+the game page's downloads. Without butler, or without a login, the page
+says what to do instead. The editor never uploads anything unless you click
+**Upload**. Agents do the same over RPC: `export.itch_set_key`,
+`export.itch_push` and `export.itch_push_status` ([rpc.md](rpc.md)).
 
 ## Shipping on Windows
 

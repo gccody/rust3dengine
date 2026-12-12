@@ -86,6 +86,18 @@ pub struct ExportOutcome {
     pub butler: Option<crate::core::itch::ButlerStatus>,
     /// The itch.io project typed on the page (`user/game`).
     pub itch_project: String,
+    /// The itch.io API key being pasted (never shown in debug output).
+    pub itch_key: SecretText,
+}
+
+/// Text that must not appear in logs or debug output (a pasted API key).
+#[derive(Clone, Default, PartialEq)]
+pub struct SecretText(pub String);
+
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_empty() { "\"\"" } else { "\"…\"" })
+    }
 }
 
 /// Zips an export on a background thread (a debug player is hundreds of
@@ -250,6 +262,7 @@ impl ExportOutcome {
             zip_path,
             butler: None,
             itch_project: String::new(),
+            itch_key: SecretText::default(),
         }
     }
 }
@@ -543,20 +556,31 @@ enum ResultAction {
     ShowZip,
     /// Upload the export to itch.io with butler.
     UploadItch(String),
+    /// Save the pasted itch.io API key in the project.
+    SaveItchKey(String),
+    /// Forget the project's itch.io API key.
+    ForgetItchKey,
     Close,
+}
+
+/// What the itch.io part of the result page asked for.
+enum ItchAction {
+    Upload(String),
+    SaveKey(String),
+    ForgetKey,
 }
 
 /// Draws the result page; returns whether the dialog stays open.
 fn show_result(
     ctx: &egui::Context,
-    core: &EditorCore,
+    core: &mut EditorCore,
     ui: &mut UiState,
     outcome: &mut ExportOutcome,
 ) -> bool {
     let typing = ctx.memory(|m| m.focused().is_some());
     if outcome.butler.is_none() {
         // Looked for once per result page (one quick local command).
-        outcome.butler = Some(crate::core::itch::butler_status());
+        outcome.butler = Some(core.itch_status());
         let dir = core.project_dir.display().to_string();
         outcome.itch_project = ui
             .prefs
@@ -635,8 +659,13 @@ fn show_result(
                 None => {}
             }
             let mut action = settings.then_some(ResultAction::ProjectSettings);
-            if let Some(project) = itch_section(u, outcome, ui.itch_push.as_ref()) {
-                action = Some(ResultAction::UploadItch(project));
+            match itch_section(u, outcome, core.itch_push.as_ref()) {
+                Some(ItchAction::Upload(project)) => {
+                    action = Some(ResultAction::UploadItch(project));
+                }
+                Some(ItchAction::SaveKey(key)) => action = Some(ResultAction::SaveItchKey(key)),
+                Some(ItchAction::ForgetKey) => action = Some(ResultAction::ForgetItchKey),
+                None => {}
             }
             u.add_space(10.0);
             u.horizontal_wrapped(|u| {
@@ -726,21 +755,38 @@ fn show_result(
             true
         }
         Some(ResultAction::UploadItch(project)) => {
-            let butler = outcome.butler.as_ref().and_then(|b| b.path.clone());
-            if let Some(butler) = butler {
-                let dir = core.project_dir.display().to_string();
-                ui.prefs.itch_projects.insert(dir, project.clone());
-                ui.prefs_dirty = true;
-                let channel = crate::core::itch::channel(outcome.report.target);
-                let job = crate::core::itch::PushJob::start(
-                    &butler,
-                    outcome.folder.clone(),
-                    &project,
-                    channel,
-                    &core.manifest.version,
-                );
-                ui.status(format!("Uploading to itch.io ({})…", job.destination));
-                ui.itch_push = Some(job);
+            let dir = core.project_dir.display().to_string();
+            ui.prefs.itch_projects.insert(dir, project.clone());
+            ui.prefs_dirty = true;
+            let folder = outcome.folder.clone();
+            let status = outcome.butler.clone();
+            match core.start_itch_push(&folder, &project, outcome.report.target, status.as_ref()) {
+                Ok(job) => {
+                    let msg = format!("Uploading to itch.io ({})…", job.destination);
+                    ui.status(msg);
+                }
+                Err(e) => ui.error(format!("Cannot upload to itch.io: {e}")),
+            }
+            true
+        }
+        Some(ResultAction::SaveItchKey(key)) => {
+            match core.set_itch_key(Some(&key)) {
+                Ok(()) => {
+                    outcome.itch_key = SecretText::default();
+                    outcome.butler = Some(core.itch_status());
+                    ui.status("Saved the itch.io API key for this project");
+                }
+                Err(e) => ui.error(format!("Cannot save the API key: {e}")),
+            }
+            true
+        }
+        Some(ResultAction::ForgetItchKey) => {
+            match core.set_itch_key(None) {
+                Ok(()) => {
+                    outcome.butler = Some(core.itch_status());
+                    ui.status("Forgot the project's itch.io API key");
+                }
+                Err(e) => ui.error(format!("Cannot forget the API key: {e}")),
             }
             true
         }
@@ -762,8 +808,8 @@ fn itch_section(
     u: &mut Ui,
     outcome: &mut ExportOutcome,
     job: Option<&crate::core::itch::PushJob>,
-) -> Option<String> {
-    let butler = outcome.butler.as_ref()?;
+) -> Option<ItchAction> {
+    let butler = outcome.butler.clone()?;
     u.add_space(6.0);
     u.horizontal_top(|u| {
         u.label(RichText::new(icons::GLOBE_HEMISPHERE_WEST).color(PALETTE.accent));
@@ -777,7 +823,59 @@ fn itch_section(
             u.label(RichText::new(icons::INFO).color(PALETTE.text_dim));
             rich_line(u, &advice);
         });
-        return None;
+        if butler.path.is_none() {
+            return None;
+        }
+        // Installed, no login: paste an API key here instead of a terminal.
+        let mut save = None;
+        u.horizontal(|u| {
+            u.label("API key");
+            let edit = u.add(
+                egui::TextEdit::singleline(&mut outcome.itch_key.0)
+                    .password(true)
+                    .hint_text("paste your itch.io API key")
+                    .desired_width(220.0),
+            );
+            let checked = crate::core::itch::check_key(&outcome.itch_key.0);
+            let entered = edit.lost_focus() && u.input(|i| i.key_pressed(egui::Key::Enter));
+            let tip = match &checked {
+                Ok(_) => "Kept in this project (.ember/itch_api_key, readable by you only and kept out of version control and exports)".to_string(),
+                Err(e) => e.clone(),
+            };
+            let clicked = u
+                .add_enabled(checked.is_ok(), egui::Button::new("Save key"))
+                .on_hover_text(tip.clone())
+                .on_disabled_hover_text(tip)
+                .clicked();
+            if (clicked || entered)
+                && let Ok(key) = checked
+            {
+                save = Some(ItchAction::SaveKey(key));
+            }
+            u.hyperlink_to("Get a key", "https://itch.io/user/settings/api-keys")
+                .on_hover_text("itch.io → Settings → API keys → Generate new API key");
+        });
+        return save;
+    }
+    let mut forget = false;
+    if butler.project_key {
+        u.horizontal(|u| {
+            u.label(
+                RichText::new(format!(
+                    "{}  Uploads use the API key saved in this project",
+                    icons::KEY
+                ))
+                .color(PALETTE.text_dim)
+                .small(),
+            );
+            forget = u
+                .small_button("Forget key")
+                .on_hover_text("Delete the saved key (.ember/itch_api_key)")
+                .clicked();
+        });
+    }
+    if forget {
+        return Some(ItchAction::ForgetKey);
     }
     let mine = job.filter(|j| same_dir(&j.folder, &outcome.folder));
     let busy = job.is_some_and(|j| j.result().is_none());
@@ -810,28 +908,31 @@ fn itch_section(
             upload = checked.clone().ok();
         }
     });
-    match mine.map(|j| (j.result(), j.progress(), &j.destination)) {
-        Some((None, progress, dest)) => {
+    match mine.map(|j| (j.result(), j.progress(), j.fraction(), &j.destination)) {
+        Some((None, progress, fraction, dest)) => {
             u.horizontal(|u| {
                 u.spinner();
-                u.label(
-                    RichText::new(format!(
-                        "Uploading to {dest}… {}",
-                        progress.unwrap_or_default()
-                    ))
-                    .color(PALETTE.text_dim),
-                );
+                u.label(RichText::new(format!("Uploading to {dest}…")).color(PALETTE.text_dim));
             });
+            if let Some(f) = fraction {
+                u.add(
+                    egui::ProgressBar::new(f)
+                        .show_percentage()
+                        .desired_width(u.available_width().min(360.0)),
+                );
+            } else if let Some(line) = progress {
+                u.label(RichText::new(line).color(PALETTE.text_faint).small());
+            }
             u.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(200));
         }
-        Some((Some(Ok(())), _, dest)) => {
+        Some((Some(Ok(())), _, _, dest)) => {
             u.label(
                 RichText::new(format!("{}  Uploaded to {dest}", icons::CHECK_CIRCLE))
                     .color(PALETTE.success),
             );
         }
-        Some((Some(Err(e)), _, _)) => {
+        Some((Some(Err(e)), _, _, _)) => {
             u.label(
                 RichText::new(format!("{}  Upload failed: {e}", icons::WARNING_CIRCLE))
                     .color(PALETTE.error),
@@ -839,13 +940,13 @@ fn itch_section(
         }
         None => {}
     }
-    upload
+    upload.map(ItchAction::Upload)
 }
 
 /// Tells the console and the status bar when an itch.io upload finished
 /// (once), with the result page open or not.
 pub fn poll_itch(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
-    let Some(job) = &mut ui.itch_push else {
+    let Some(job) = &mut core.itch_push else {
         return;
     };
     let Some(result) = job.result().cloned() else {
@@ -1555,6 +1656,7 @@ mod tests {
         std::fs::set_permissions(&butler, std::fs::Permissions::from_mode(0o755)).unwrap();
         let open = |h: &mut crate::gui::harness::Harness, status: ButlerStatus| {
             let mut d = ExportDialog::with_toolchain("/out".into(), &Prefs::default(), no_tools());
+            d.out_dir = dir.path().display().to_string();
             d.finish(&report(ExportTarget::Windows, dir.path()));
             d.result.as_mut().unwrap().butler = Some(status);
             h.ui.dialog = Some(Dialog::Export(Box::new(d)));
@@ -1568,10 +1670,53 @@ mod tests {
                 path: None,
                 version: None,
                 logged_in: false,
+                project_key: false,
             },
         );
         assert!(h.find_containing("install butler").is_some());
         assert!(h.find_containing("Upload to itch.io").is_none());
+        // Installed without a login: paste an API key on the page.
+        open(
+            &mut h,
+            ButlerStatus {
+                path: Some(butler.clone()),
+                version: Some("v15".into()),
+                logged_in: false,
+                project_key: false,
+            },
+        );
+        assert!(h.find_containing("Upload to itch.io").is_none());
+        let field = h
+            .find_containing("paste your itch.io API key")
+            .unwrap()
+            .center();
+        h.click(field);
+        h.type_text("secret-key-123");
+        h.idle();
+        let save = h.find_containing("Save key").unwrap().center();
+        h.click(save);
+        h.idle();
+        h.idle();
+        assert_eq!(
+            crate::core::itch::saved_key(&h.core.project_dir).as_deref(),
+            Some("secret-key-123")
+        );
+        let Some(Dialog::Export(d)) = &h.ui.dialog else {
+            panic!("the page stays open");
+        };
+        let outcome = d.result.as_ref().unwrap();
+        assert!(outcome.itch_key.0.is_empty(), "the field is cleared");
+        assert!(
+            !format!("{outcome:?}").contains("secret-key"),
+            "never in debug output"
+        );
+        assert!(
+            !h.core
+                .log
+                .entries()
+                .any(|e| e.message.contains("secret-key")),
+            "never logged"
+        );
         // Ready: type the project, upload.
         open(
             &mut h,
@@ -1579,8 +1724,10 @@ mod tests {
                 path: Some(butler.clone()),
                 version: Some("v15".into()),
                 logged_in: true,
+                project_key: true,
             },
         );
+        assert!(h.find_containing("Forget key").is_some());
         let field = h.find_containing("your-name/your-game").unwrap().center();
         h.click(field);
         h.type_text("Slime/Quest");
@@ -1594,14 +1741,14 @@ mod tests {
         h.click(upload);
         h.idle();
         let start = std::time::Instant::now();
-        while h.ui.itch_push.as_ref().unwrap().result().is_none() {
+        while h.core.itch_push.as_ref().unwrap().result().is_none() {
             assert!(start.elapsed().as_secs() < 30);
             std::thread::yield_now();
         }
         h.idle();
         h.idle();
         assert_eq!(
-            h.ui.itch_push.as_ref().unwrap().destination,
+            h.core.itch_push.as_ref().unwrap().destination,
             "slime/quest:windows"
         );
         assert!(

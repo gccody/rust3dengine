@@ -850,7 +850,22 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "export.itch_status",
         params: "target?: string, project?: string, folder?: string",
-        doc: "Whether exports can be uploaded to itch.io from here: {installed, path, version, logged_in, ready, advice} for butler (itch.io's uploader; logged in means `butler login` was run or BUTLER_API_KEY is set; the editor never reads the credentials). With `target`, also `channel` (windows, linux or mac); with `project` (\"user/game\") and `folder` as well, `command`: the butler arguments that upload the export folder.",
+        doc: "Whether exports can be uploaded to itch.io from here: {installed, path, version, logged_in, project_key, ready, advice} for butler (itch.io's uploader; logged in means `butler login` was run, BUTLER_API_KEY is set or the project has a saved API key (`project_key`, see export.itch_set_key); the editor never reads butler's own credentials). With `target`, also `channel` (windows, linux or mac); with `project` (\"user/game\") and `folder` as well, `command`: the butler arguments that upload the export folder.",
+    },
+    MethodDoc {
+        name: "export.itch_set_key",
+        params: "key?: string",
+        doc: "Save an itch.io API key (itch.io → Settings → API keys) for this project's uploads, or forget it (no `key`, or null). It is kept in .ember/itch_api_key (readable by the user only, listed in .ember/.gitignore, never exported or logged) and handed to butler as BUTLER_API_KEY. Returns the export.itch_status fields.",
+    },
+    MethodDoc {
+        name: "export.itch_push",
+        params: "folder: string, project: string, target: string",
+        doc: "Upload the exported game in `folder` (built for `target`: linux, windows or macos) to the itch.io `project` (\"user/game\") with butler, on the target's channel (windows, linux or mac) and versioned with the project's version. Runs in the background, one upload at a time; errors when butler is missing or has no login. Returns the upload's state (see export.itch_push_status).",
+    },
+    MethodDoc {
+        name: "export.itch_push_status",
+        params: "—",
+        doc: "The itch.io upload running or finished last: {destination, folder, running, ok, error, progress (butler's last line), fraction (0-1, from its last percentage)}, or null when there was none.",
     },
     MethodDoc {
         name: "export.targets",
@@ -3003,9 +3018,34 @@ pub fn dispatch(
             }
             Ok(value)
         }
+        "export.itch_set_key" => {
+            let key = param(p, "key").and_then(Value::as_str);
+            core.set_itch_key(key).map_err(from_editor)?;
+            Ok(core.itch_status().to_json())
+        }
+        "export.itch_push" => {
+            let target = req_str(p, "target")?;
+            let target = ExportTarget::from_name(target).ok_or_else(|| {
+                RpcError::invalid_params(format!("unknown export target `{target}`"))
+            })?;
+            let folder = PathBuf::from(req_str(p, "folder")?);
+            let folder = if folder.is_absolute() {
+                folder
+            } else {
+                core.project_dir.join(folder)
+            };
+            let job = core
+                .start_itch_push(&folder, req_str(p, "project")?, target, None)
+                .map_err(from_editor)?;
+            Ok(job.to_json())
+        }
+        "export.itch_push_status" => Ok(core
+            .itch_push
+            .as_ref()
+            .map_or(Value::Null, crate::core::itch::PushJob::to_json)),
         "export.itch_status" => {
             use crate::core::itch;
-            let mut out = itch::butler_status().to_json();
+            let mut out = core.itch_status().to_json();
             let target = match param(p, "target").and_then(Value::as_str) {
                 Some(t) => Some(ExportTarget::from_name(t).ok_or_else(|| {
                     RpcError::invalid_params(format!("unknown export target `{t}`"))
@@ -3330,6 +3370,41 @@ mod tests {
         assert_eq!(core.settings.environment.exposure_ev, 1.0);
         let r = set(&mut core, json!({"bloom": {"enabled": false}}));
         assert_eq!(r["environment"]["exposure_ev"], json!(1.0), "kept");
+    }
+
+    #[test]
+    fn itch_uploads_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        assert_eq!(
+            rpc(&mut core, "export.itch_push_status", json!({})).unwrap(),
+            Value::Null,
+            "no upload yet"
+        );
+        // A pasted key is saved in the project and counts as butler's login.
+        let r = rpc(&mut core, "export.itch_set_key", json!({"key": "abc123"})).unwrap();
+        assert_eq!(r["project_key"], true);
+        assert_eq!(r["logged_in"], true);
+        assert!(r.get("key").is_none(), "the key is never sent back");
+        assert!(rpc(&mut core, "export.itch_set_key", json!({"key": "a b"})).is_err());
+        let r = rpc(&mut core, "export.itch_set_key", json!({})).unwrap();
+        assert_eq!(r["project_key"], false, "forgotten");
+        // Bad requests fail before butler is looked for.
+        std::fs::create_dir_all(dir.path().join("build/linux")).unwrap();
+        for params in [
+            json!({"folder": "build/linux", "project": "not a project", "target": "linux"}),
+            json!({"folder": "build/nope", "project": "me/game", "target": "linux"}),
+            json!({"folder": "build/linux", "project": "me/game", "target": "amiga"}),
+        ] {
+            assert!(
+                rpc(&mut core, "export.itch_push", params.clone()).is_err(),
+                "{params}"
+            );
+        }
     }
 
     #[test]

@@ -864,9 +864,6 @@ pub struct UiState {
     /// The exported game being zipped (or the last zip made); outlives the
     /// Export dialog (see `export_dialog`).
     pub export_zip: Option<super::export_dialog::ZipJob>,
-    /// The itch.io upload running or finished last (see
-    /// `crate::core::itch`).
-    pub itch_push: Option<crate::core::itch::PushJob>,
     /// Rendered previews of materials, models and skies (thumbnails, material inspector).
     pub previews: super::previews::Previews,
     /// The system file dialogs (File → Import); unavailable by default (tests), detected
@@ -1085,7 +1082,6 @@ impl Default for UiState {
             doc_viewer: None,
             rename: None,
             export_zip: None,
-            itch_push: None,
             previews: Default::default(),
             native_dialogs: Default::default(),
             material_asset: None,

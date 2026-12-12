@@ -279,6 +279,9 @@ pub struct EditorCore {
     /// The simulated Steam play mode talks to (kept for the session, see
     /// `core::steam`).
     steam_sim: Arc<std::sync::Mutex<ember_runtime::steam::SimulatedSteam>>,
+    /// The itch.io upload running or finished last (the export result page
+    /// and the `export.itch_push` RPC share it; see `core::itch`).
+    pub itch_push: Option<itch::PushJob>,
     /// Animation previews: cached clip libraries and the last preview's undo entry.
     animation_preview: animation::PreviewState,
     /// The sequence shown in the viewport while the timeline scrubs (see `core::sequence`).
@@ -417,6 +420,7 @@ impl EditorCore {
             audio_enabled: true,
             play_saves: PlaySaves::default(),
             steam_sim: Default::default(),
+            itch_push: None,
             scene_hash: None,
             reload_undone: None,
             disk_probe: Default::default(),
