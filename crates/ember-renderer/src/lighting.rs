@@ -1,5 +1,5 @@
 //! Indirect, area and volumetric lighting: baked irradiance volumes, rectangle and disc area
-//! lights, volumetric fog and screen-space reflections.
+//! lights, volumetric fog, screen-space reflections and screen-space global illumination.
 //!
 //! These answer the parts of real lighting the direct lights and the sky cannot:
 //!
@@ -35,6 +35,11 @@
 //!   [`ScreenSpaceReflectionSettings`] traces reflection rays against the depth buffer and
 //!   reads the hit's colour from the previous frame; where the trace misses, the
 //!   reflection probes or the sky remain the fallback.
+//! * **Screen-space global illumination.** Probes are coarse and only as current as their
+//!   last relight. [`ScreenSpaceGiSettings`] traces short diffuse rays against the depth
+//!   buffer and takes one bounce of what they hit from the previous frame, accumulated over
+//!   frames and denoised; the rays that miss keep the probes' or the sky's light, so the
+//!   two blend per ray instead of one replacing the other.
 //!
 //! Everything expensive is off by default and allocated on first use.
 
@@ -848,6 +853,16 @@ impl LightingQuality {
         u64::from(MAX_FOG_TILES) * u64::from(self.froxels().1) * FOG_BYTES_PER_FROXEL
     }
 
+    /// `(rays per pixel, march steps per ray)` of screen-space global illumination.
+    #[must_use]
+    pub fn gi_rays(self) -> (u32, u32) {
+        match self {
+            Self::Low => (2, 12),
+            Self::Medium => (4, 16),
+            Self::High => (8, 24),
+        }
+    }
+
     /// Ray-march steps of screen-space reflections.
     #[must_use]
     pub fn reflection_steps(self) -> u32 {
@@ -972,9 +987,90 @@ impl Default for ScreenSpaceReflectionSettings {
     }
 }
 
+/// Screen-space global illumination: one bounce of the light on screen.
+///
+/// At half resolution, each pixel traces a few cosine-weighted rays against the depth
+/// buffer; a ray that hits takes the colour of what it hit from the previous frame (so a
+/// sunlit red wall tints the floor next to it, and moving objects bounce light too), a ray
+/// that misses (leaves the screen, or the hemisphere is open within `max_distance`) takes
+/// the irradiance volumes', reflection probes' or sky's diffuse light as before. The noisy
+/// result is accumulated over frames (reprojected, rejected where the surface behind was
+/// not visible last frame) and smoothed by an edge-aware filter, then upsampled guided by
+/// depth. While on, it takes over the role of SSAO for indirect light: the rays' misses
+/// are the visibility. Off by default.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenSpaceGiSettings {
+    /// Enables the effect.
+    pub enabled: bool,
+    /// Rays per pixel and march steps (see [`LightingQuality::gi_rays`]).
+    pub quality: LightingQuality,
+    /// Strength of the traced light over the probe/sky light (0..1).
+    pub intensity: f32,
+    /// Longest ray (world units): bounce light comes from surfaces closer than this.
+    pub max_distance: f32,
+    /// Depth a ray may pass behind a surface and still count as a hit (world units).
+    pub thickness: f32,
+    /// Accumulate over frames (smooth, a little lag on fast changes); off, every frame
+    /// stands alone (noisier).
+    pub temporal: bool,
+    /// The edge-aware smoothing passes (off shows the raw, accumulated rays).
+    pub denoise: bool,
+}
+
+impl Default for ScreenSpaceGiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            quality: LightingQuality::Medium,
+            intensity: 1.0,
+            max_distance: 6.0,
+            thickness: 0.5,
+            temporal: true,
+            denoise: true,
+        }
+    }
+}
+
+impl ScreenSpaceGiSettings {
+    /// Whether the effect has anything to draw.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.enabled
+            && self.intensity.is_finite()
+            && self.intensity > 0.0
+            && self.max_distance.is_finite()
+            && self.max_distance > 0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssgi_defaults_off_and_reads_partial_settings() {
+        let s: ScreenSpaceGiSettings = ron::from_str("(enabled: true, quality: High)").unwrap();
+        assert!(s.enabled && s.is_active());
+        assert_eq!(s.quality, LightingQuality::High);
+        assert_eq!(s.intensity, 1.0);
+        assert!(!ScreenSpaceGiSettings::default().is_active());
+        let nan = ScreenSpaceGiSettings {
+            enabled: true,
+            intensity: f32::NAN,
+            ..ScreenSpaceGiSettings::default()
+        };
+        assert!(!nan.is_active());
+        assert_eq!(
+            [
+                LightingQuality::Low,
+                LightingQuality::Medium,
+                LightingQuality::High
+            ]
+            .map(LightingQuality::gi_rays),
+            [(2, 12), (4, 16), (8, 24)]
+        );
+    }
 
     fn sample_surfaces() -> IrradianceSurfaceData {
         let n = IrradianceSurfaceData::words_per_probe(4);

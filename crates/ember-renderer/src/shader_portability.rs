@@ -326,6 +326,7 @@ mod without_a_gpu {
         settings.depth_of_field.enabled = true;
         settings.volumetric_fog.enabled = true;
         settings.ssr.enabled = true;
+        settings.ssgi.enabled = true;
         settings.fog.enabled = true;
         let camera = CameraDesc::look_at(Vec3::new(0.0, 1.0, 6.0), Vec3::ZERO, 0.9, 0.1, 100.0);
         for samples in [1, 4] {

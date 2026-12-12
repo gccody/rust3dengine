@@ -403,6 +403,7 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
     s.auto_exposure.speed_down = a.speed_down;
     s.volumetric_fog = crate::render_lighting::volumetric_fog(&env.volumetric_fog);
     s.ssr = crate::render_lighting::screen_space_reflections(&env.ssr);
+    s.ssgi = crate::render_lighting::screen_space_gi(&env.ssgi);
     s.max_reflection_probes = env.reflection_probes.max_per_frame_clamped();
     s
 }

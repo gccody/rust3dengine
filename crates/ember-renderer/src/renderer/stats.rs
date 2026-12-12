@@ -67,7 +67,7 @@ use crate::context::GpuContext;
 pub const GPU_PASS_GROUPS: [&str; 7] = [
     "Shadows",
     "Depth prepass",
-    "Ambient occlusion",
+    "Ambient occlusion & GI",
     "Opaque & transparent",
     "Particles",
     "Post (exposure, bloom, DoF)",

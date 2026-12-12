@@ -60,6 +60,11 @@ pub enum PanelAction {
     CreateSun,
     /// Select an entity (and show it in the inspector).
     Select(ember_runtime::core::EntityId),
+    /// Set how an irradiance volume is relit at run time (one undo step).
+    SetVolumeUpdate(
+        ember_runtime::core::EntityId,
+        ember_runtime::core::lighting::GiUpdate,
+    ),
     /// Apply a sky preset (sky, exposure and sun; its own undo step).
     SkyPreset(crate::core::SkyPreset),
 }

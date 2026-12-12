@@ -231,15 +231,18 @@ too. A volume does nothing until it is baked: `lighting.bake` queues the bake,
 `lighting.bake_status` reports its progress (the editor's renderer captures a few
 probes per frame, so poll it), and the result lands in an `.irradiance` file next to
 the scene that the volume's `data` then points to (a dynamic volume's bake also saves
-what its probes see in a `.surfaces` file beside it, so the game relights it at once). Volumetric fog and screen-space
-reflections are scene settings (`environment.volumetric_fog`, `environment.ssr`),
-also reachable with `lighting.environment` / `lighting.set_environment`:
+what its probes see in a `.surfaces` file beside it, so the game relights it at once). Volumetric fog,
+screen-space reflections and screen-space GI are scene settings (`environment.volumetric_fog`,
+`environment.ssr`, `environment.ssgi`), also reachable with `lighting.environment` /
+`lighting.set_environment`:
 
 ```sh
 ember-ctl -p my_game entity.create '{"name": "Room GI", "components": {"irradiance_volume": {"size": [8, 3, 8], "probe_counts": [6, 2, 6]}}}'
 ember-ctl -p my_game lighting.bake
 ember-ctl -p my_game lighting.bake_status      # until "state": "finished"
 ember-ctl -p my_game lighting.set_environment '{"volumetric_fog": {"enabled": true, "density": 0.03}}'
+ember-ctl -p my_game lighting.set_environment '{"ssgi": {"enabled": true, "quality": "Low"}}'
+ember-ctl -p my_game component.patch '{"id": 12, "component": "irradiance_volume", "value": {"update": "Realtime"}}'
 ```
 
 ## Particles and level of detail
@@ -713,8 +716,8 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `lighting.bake` | `id?: int` | Bake the irradiance volume entity `id`, or every active `irradiance_volume` of the scene (in entity order); replaces a bake in progress. The editor's renderer (viewport, or the headless screenshot renderer) captures a few probes per frame; poll `lighting.bake_status`. Each finished volume is written atomically to its `data` path (or `<scene>.<id>.irradiance` next to the scene, which then becomes its `data`: one undo step). Not while playing. Returns `{queued: [ids]}` and the `lighting.bake_status` fields. |
 | `lighting.bake_status` | — | `{state: "idle"\|"queued"\|"running"\|"finished"\|"failed"\|"cancelled", entity?, done?, total?` (probe captures, while running)`, fraction?, path?` (finished)`, message?` (failed)`, waiting: [ids]}` (volumes queued after the current one). |
 | `lighting.cancel_bake` | — | Cancel the running irradiance bake and the queue (files already written stay). Returns `{cancelled}` and the `lighting.bake_status` fields. |
-| `lighting.environment` | — | The scene's (or the running game's) volumetric fog and screen-space reflection settings: `{volumetric_fog, ssr}`. |
-| `lighting.set_environment` | `volumetric_fog?: object, ssr?: object` | Change volumetric fog and/or screen-space reflections: each object's fields replace the current ones (fields not given are kept), values are clamped to their ranges, unknown fields are errors. One undo step. Returns `lighting.environment`. |
+| `lighting.environment` | — | The scene's (or the running game's) volumetric fog, screen-space reflection and screen-space GI settings: `{volumetric_fog, ssr, ssgi}`. |
+| `lighting.set_environment` | `volumetric_fog?: object, ssr?: object, ssgi?: object` | Change volumetric fog, screen-space reflections and/or screen-space GI: each object's fields replace the current ones (fields not given are kept), values are clamped to their ranges, unknown fields are errors. One undo step. Returns `lighting.environment`. |
 | `effects.presets` | — | The ready-made particle effects of **Create → Effects**: `[{name, emitter}]` (`emitter`: the `particle_emitter` component the preset creates). |
 | `effects.create` | `preset: string, position?: [x,y,z] ([0,0,0]), parent?: int` | Create an entity named after a preset (`Sparkles`, `Sparkle Burst`, `Fire`, `Smoke`, `Dust`; case and spaces ignored) with its particle emitter at a world position, under `parent` if given. One undo step. Returns `{id}`. |
 | `gameplay.presets` | — | The ready-to-play pieces of **Create → Gameplay**: `[{name, label, description, template, script}]` (`template`: the script template it carries; `script`: the file it is written to the first time). |

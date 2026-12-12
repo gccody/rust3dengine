@@ -31,7 +31,7 @@ dependencies. Lower layers never know about higher ones.
 | `spark` (`spark-lang`) | glam, cranelift (feature `jit`) | Spark compiler + VM. Engine-agnostic: the host registers bindings. Hot functions are compiled to machine code by a Cranelift JIT tier (`crates/spark/src/jit/`, see `docs/spark/jit.md`); the interpreter remains the reference and the fallback. |
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders/joints with rapier, events, layered queries, character controller, raycast vehicles, mesh colliders, render interpolation. |
 | `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
-| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, screen-space reflections, baked irradiance volumes (L1 SH probe grids), rectangle and disc area lights, froxel volumetric fog, toon/rim/outline materials, debug views, GPU skinning and morph targets, custom material shaders (validated WGSL hooks), projected box decals, instanced soft and lit particle billboards and trail strips; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
+| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, screen-space reflections, screen-space global illumination, baked irradiance volumes (L1 SH probe grids), rectangle and disc area lights, froxel volumetric fog, toon/rim/outline materials, debug views, GPU skinning and morph targets, custom material shaders (validated WGSL hooks), projected box decals, instanced soft and lit particle billboards and trail strips; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
 | `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
 | `ember-navigation` | glam | Engine-agnostic navigation: tiled Recast-style navmesh baking, A* with funnel smoothing, partial paths, raycasts, area costs, off-mesh links, carving obstacles, ORCA crowds, validated binary format. Knows nothing about entities, files or physics. See `navigation.md`. |
 | `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), particle simulation, `SceneRenderer` (with LOD selection), gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
@@ -1164,11 +1164,16 @@ otherwise be edited generically under "Other settings") or two sections own
 the same path. Edits are one undo step per gesture ("Scene settings"); while
 playing they change the running game only. The Sun section edits the
 scene's first shadowed directional light in place with the light
-inspector's rows. Baked Lighting owns no setting: it lists the scene's
-irradiance volumes and pushes the shared `Command::BakeLighting` (through
+inspector's rows. Baked Lighting owns the dynamic volumes' budget
+(`environment.dynamic_gi`): it lists the scene's irradiance volumes, each with
+its Update mode (Static, On Light Change, Realtime; changed through
+`PanelAction::SetVolumeUpdate` and `EditorCore::set_volume_update`, one undo
+step), and pushes the shared `Command::BakeLighting` (through
 `PanelAction::Command`), reading the bake queue from `SectionCtx::bake`, so
 its button, the inspector's and the menus agree on when a bake can start
-(`lighting_ui::bake_blocked_reason`: never while playing).
+(`lighting_ui::bake_blocked_reason`: never while playing). Screen-space GI
+(`environment.ssgi`) has its own section next to Ambient Occlusion, which it
+replaces while on (both sections say so).
 
 **Displaying never edits.** A row writes the scene only when the user changes
 it: sliders and drag values never clamp a stored value just by showing it

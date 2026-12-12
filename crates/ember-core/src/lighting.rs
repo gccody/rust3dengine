@@ -18,7 +18,8 @@
 //!   [`DynamicGiSettings::blend_time`], when a light changes or all the time.
 //! * An [`AreaLight`] entity is a rectangle or disc emitting light from its front face
 //!   (the entity's −Z, like spot lights): window light, panels, screens.
-//! * [`VolumetricFogSettings`] and [`ScreenSpaceReflectionSettings`] are part of the
+//! * [`VolumetricFogSettings`], [`ScreenSpaceReflectionSettings`] and
+//!   [`ScreenSpaceGiSettings`] are part of the
 //!   scene's environment ([`crate::scene::EnvironmentSettings`]); both are expensive and
 //!   off by default.
 
@@ -615,9 +616,87 @@ impl ScreenSpaceReflectionSettings {
     }
 }
 
+/// Screen-space global illumination: one bounce of the light on screen. Short rays from
+/// every pixel take the colour of nearby surfaces (a sunlit red wall tints the floor next
+/// to it, a moving object bounces light too), accumulated over frames and denoised; rays
+/// that find nothing keep the irradiance volumes', probes' or sky's light. While on it
+/// replaces SSAO for indirect light. Off by default.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScreenSpaceGiSettings {
+    /// Enables the effect.
+    pub enabled: bool,
+    /// Rays per pixel and steps per ray.
+    pub quality: LightingQuality,
+    /// Strength of the traced light over the probe/sky light (0..1).
+    pub intensity: f32,
+    /// Longest ray (world units): light bounces from surfaces closer than this.
+    pub max_distance: f32,
+    /// How far a ray may pass behind a surface and still hit it (world units).
+    pub thickness: f32,
+    /// Accumulate over frames (smooth; a little lag when light changes fast).
+    pub temporal: bool,
+    /// Edge-aware smoothing of the result.
+    pub denoise: bool,
+}
+
+impl Default for ScreenSpaceGiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            quality: LightingQuality::Medium,
+            intensity: 1.0,
+            max_distance: 6.0,
+            thickness: 0.5,
+            temporal: true,
+            denoise: true,
+        }
+    }
+}
+
+impl ScreenSpaceGiSettings {
+    /// A copy with every value finite and inside its range.
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            quality: self.quality,
+            intensity: finite_or(self.intensity, 1.0).clamp(0.0, 1.0),
+            max_distance: finite_or(self.max_distance, 6.0).clamp(0.1, 1000.0),
+            thickness: finite_or(self.thickness, 0.5).clamp(0.001, 100.0),
+            temporal: self.temporal,
+            denoise: self.denoise,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssgi_reads_partial_documents_and_sanitizes() {
+        let s: ScreenSpaceGiSettings = ron::from_str("(enabled: true)").unwrap();
+        assert!(s.enabled && s.temporal && s.denoise);
+        assert_eq!(s.quality, LightingQuality::Medium);
+        let bad = ScreenSpaceGiSettings {
+            intensity: f32::NAN,
+            max_distance: -3.0,
+            thickness: f32::INFINITY,
+            ..ScreenSpaceGiSettings::default()
+        }
+        .sanitized();
+        assert_eq!(bad.intensity, 1.0);
+        assert_eq!(bad.max_distance, 0.1);
+        assert_eq!(bad.thickness, 0.5);
+        let env: crate::scene::EnvironmentSettings =
+            ron::from_str("(ssr: (enabled: true))").unwrap();
+        assert_eq!(
+            env.ssgi,
+            ScreenSpaceGiSettings::default(),
+            "older scenes read"
+        );
+    }
 
     #[test]
     fn components_read_partial_documents_with_defaults() {

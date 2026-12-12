@@ -61,6 +61,11 @@ pub(crate) mod src {
     pub const FX_COMMON: &str = include_str!("shaders/fx_common.wgsl");
     pub const SCREEN_FX: &str = include_str!("shaders/screen_fx.wgsl");
     pub const SCREEN_PASSES: &str = include_str!("shaders/screen_passes.wgsl");
+    pub const SSGI_COMMON: &str = include_str!("shaders/ssgi_common.wgsl");
+    pub const SSGI_TRACE: &str = include_str!("shaders/ssgi_trace.wgsl");
+    pub const SSGI_TEMPORAL: &str = include_str!("shaders/ssgi_temporal.wgsl");
+    pub const SSGI_DENOISE: &str = include_str!("shaders/ssgi_denoise.wgsl");
+    pub const SSGI_RESOLVE: &str = include_str!("shaders/ssgi_resolve.wgsl");
     pub const VFOG_COMMON: &str = include_str!("shaders/vfog_common.wgsl");
     pub const VFOG_INJECT: &str = include_str!("shaders/vfog_inject.wgsl");
     pub const VFOG_INTEGRATE: &str = include_str!("shaders/vfog_integrate.wgsl");

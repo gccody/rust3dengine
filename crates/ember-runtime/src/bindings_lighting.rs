@@ -1,6 +1,7 @@
 //! Spark bindings for the indirect, area and volumetric lighting: area light shape and size,
-//! the brightness and update mode of irradiance volumes, the scene's volumetric fog and
-//! screen-space reflections, and the reflection probe and dynamic GI budgets.
+//! the brightness and update mode of irradiance volumes, the scene's volumetric fog,
+//! screen-space reflections and screen-space GI, and the reflection probe and dynamic GI
+//! budgets.
 //!
 //! Gameplay drives these for mood and for graphics options: a power cut dims a room's
 //! bounce light, a door opening onto a dusty hall thickens its fog, an options menu turns
@@ -264,6 +265,36 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |e| Value::Str(e.ssr.quality.name().into()),
         |e, a| {
             e.ssr.quality = quality(string(a, 0)?)?;
+        }
+    );
+    env_pair!(
+        r,
+        "ssgi_enabled",
+        "set_ssgi_enabled",
+        Type::Bool,
+        |e| Value::Bool(e.ssgi.enabled),
+        |e, a| {
+            e.ssgi.enabled = boolean(a, 0)?;
+        }
+    );
+    env_pair!(
+        r,
+        "ssgi_quality",
+        "set_ssgi_quality",
+        Type::Str,
+        |e| Value::Str(e.ssgi.quality.name().into()),
+        |e, a| {
+            e.ssgi.quality = quality(string(a, 0)?)?;
+        }
+    );
+    env_pair!(
+        r,
+        "ssgi_intensity",
+        "set_ssgi_intensity",
+        Type::Float,
+        |e| f(e.ssgi.intensity),
+        |e, a| {
+            e.ssgi.intensity = finite(a, 0, "ssgi_intensity")?.clamp(0.0, 1.0);
         }
     );
     env_pair!(

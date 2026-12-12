@@ -1338,6 +1338,9 @@ any reload cost.
 | `env.volumetric_fog_quality()` / `env.set_volumetric_fog_quality(q: str)` | `str` | `"low"`, `"medium"` or `"high"`: froxel grid resolution. Unknown names are an error. |
 | `env.ssr_enabled()` / `env.set_ssr_enabled(on: bool)` | `bool` | Screen-space reflections on smooth surfaces (reflection probes and the sky fill in what the screen does not show). Off by default. |
 | `env.ssr_quality()` / `env.set_ssr_quality(q: str)` | `str` | `"low"`, `"medium"` or `"high"`: ray-march steps per reflection (16, 32, 64). Unknown names are an error. |
+| `env.ssgi_enabled()` / `env.set_ssgi_enabled(on: bool)` | `bool` | Screen-space global illumination: one bounce of the light on screen (replaces SSAO while on; irradiance volumes, probes and the sky fill in where its rays miss). Off by default. |
+| `env.ssgi_quality()` / `env.set_ssgi_quality(q: str)` | `str` | `"low"`, `"medium"` or `"high"`: rays and steps per half-resolution pixel (2×12, 4×16, 8×24). Unknown names are an error. |
+| `env.ssgi_intensity()` / `env.set_ssgi_intensity(v: float)` | `float` | How much of the traced bounce replaces the probe and sky light, 0 to 1 (clamped; NaN is an error). |
 | `env.reflection_probes_per_frame()` / `env.set_reflection_probes_per_frame(n: int)` | `int` | Reflection probes shaded per frame (1–8, default 4): the most relevant visible ones. Fewer is cheaper; more lets nearby probes blend. |
 | `env.probe_face_budget()` / `env.set_probe_face_budget(n: int)` | `int` | Cube faces the `OnChange` and `Realtime` reflection probes render per frame together (0–24, default 6 = one capture); 0 pauses their refreshes. |
 | `env.gi_probes_per_frame()` / `env.set_gi_probes_per_frame(n: int)` | `int` | Probes the dynamic irradiance volumes light again per frame together (0–65536, default 1024; each costs a few microseconds of GPU time); 0 pauses their relights. |

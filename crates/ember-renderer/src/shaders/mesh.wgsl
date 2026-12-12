@@ -1329,7 +1329,8 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
 
     var ao = s.occlusion;
     var ssao = 1.0;
-    if use_ssao && lights.env_params.z > 0.5 {
+    // (With screen-space GI on, binding 7 holds its irradiance instead.)
+    if use_ssao && lights.env_params.z > 0.5 && screen_fx.ssgi.x < 0.5 {
         ssao = textureLoad(t_ssao, vec2<i32>(in.clip.xy), 0).r;
         ao = min(ao, ssao);
     }
@@ -1441,7 +1442,15 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     if traced.a > 0.0 {
         radiance = mix(radiance, traced.rgb, traced.a);
     }
-    let irradiance = ambient.irradiance;
+    var irradiance = ambient.irradiance;
+    if use_ssao && screen_fx.ssgi.x > 0.5 {
+        // Screen-space GI (`ssgi_*.wgsl`) takes the SSAO slot: rgb is the light its rays
+        // found on screen, a the fraction that missed, which the probes, volumes or sky
+        // light instead.
+        let gi = textureLoad(t_ssao, vec2<i32>(in.clip.xy), 0);
+        let traced = gi.rgb + gi.a * irradiance;
+        irradiance = mix(irradiance, traced, clamp(screen_fx.ssgi.y, 0.0, 1.0));
+    }
     let f_ab = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, perceptual_roughness), 0, 0.0).rg;
     let fr = max(vec3<f32>(1.0 - perceptual_roughness), f0) - f0;
     let k_s = f0 + fr * pow(1.0 - n_dot_v, 5.0);

@@ -15,6 +15,8 @@ struct ScreenFx {
     // xy: 1 / froxel grid size in pixels, z: frame width in pixels (the row length of the
     // linear depth buffer).
     vfog_grid: vec4<f32>,
+    // x: 1 when screen-space GI replaces SSAO (binding 7 holds its irradiance), y: intensity.
+    ssgi: vec4<f32>,
 };
 
 // Row length of the linear depth buffer.

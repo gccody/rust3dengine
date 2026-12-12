@@ -639,6 +639,8 @@ pub struct EnvironmentSettings {
     pub volumetric_fog: crate::lighting::VolumetricFogSettings,
     /// Screen-space reflections (off by default).
     pub ssr: crate::lighting::ScreenSpaceReflectionSettings,
+    /// Screen-space global illumination (off by default).
+    pub ssgi: crate::lighting::ScreenSpaceGiSettings,
     /// Budgets of the reflection probes (probes shaded per frame, faces their dynamic
     /// refreshes render per frame).
     pub reflection_probes: crate::render_features::ReflectionProbeSettings,
@@ -678,6 +680,7 @@ impl Default for EnvironmentSettings {
             fxaa: true,
             volumetric_fog: crate::lighting::VolumetricFogSettings::default(),
             ssr: crate::lighting::ScreenSpaceReflectionSettings::default(),
+            ssgi: crate::lighting::ScreenSpaceGiSettings::default(),
             reflection_probes: crate::render_features::ReflectionProbeSettings::default(),
             dynamic_gi: crate::lighting::DynamicGiSettings::default(),
         }

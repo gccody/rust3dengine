@@ -582,7 +582,8 @@ impl Renderer {
                 .iter()
                 .map(|v| (v.rect.x, v.rect.y, v.rect.size))
                 .collect(),
-            ssao_enabled: settings.ssao.enabled,
+            // Screen-space GI's misses are the occlusion: it replaces SSAO.
+            ssao_enabled: settings.ssao.enabled && fx.ssgi.is_none(),
             bloom_active: post.bloom_active,
             auto_exposure: post.auto_exposure,
             show_skybox: settings.show_skybox,
@@ -1932,10 +1933,12 @@ impl Renderer {
         self.encode_decals(encoder);
         mark(encoder, 1);
         self.encode_ssao(encoder, plan, targets);
+        self.encode_linear_depth(encoder, &plan.fx, targets);
+        self.encode_ssgi(encoder, plan.fx.ssgi, targets);
         mark(encoder, 2);
         // The fog's compute passes count towards the forward group's GPU time.
         if let Some(lighting_group) = &self.lighting_group {
-            self.encode_fx_pre(encoder, &plan.fx, targets, lighting_group);
+            self.encode_fx_pre(encoder, &plan.fx, lighting_group);
         }
         let particles = plan.debug != DebugView::Overdraw && self.has_particle_draws();
         let flood = self.encode_flood_outlines(encoder, plan, scratch);
@@ -2324,7 +2327,8 @@ impl Renderer {
                 clear_white,
                 self.pass_timestamps(),
             );
-        } else {
+        } else if plan.fx.ssgi.is_none() {
+            // (With screen-space GI the target is not bound.)
             fullscreen_pass(
                 encoder,
                 "ssao clear",
@@ -2439,7 +2443,7 @@ impl Renderer {
             plan.clear_color
         };
         let composite = self.fog_composite(&plan.fx, targets, plan.samples);
-        let split = !overdraw && plan.fx.ssr && composite.is_some();
+        let split = !overdraw && plan.fx.history && composite.is_some();
         let keep = |b: bool| {
             if b {
                 wgpu::StoreOp::Store

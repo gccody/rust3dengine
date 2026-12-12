@@ -134,7 +134,19 @@ fn lighting_feature_costs() {
         s.environment.ssr.enabled = true;
         s.environment.ssr.quality = q;
         configs.push((format!("screen-space reflections {}", q.label()), s));
+        // Screen-space GI replaces the sandbox's SSAO.
+        let mut s = base.clone();
+        s.environment.ssgi.enabled = true;
+        s.environment.ssgi.quality = q;
+        configs.push((format!("screen-space GI {}", q.label()), s));
     }
+    let mut s = base.clone();
+    s.environment.ssao.enabled = false;
+    configs.push(("SSAO off".to_string(), s));
+    let mut s = base.clone();
+    s.environment.ssgi.enabled = true;
+    s.environment.ssgi.denoise = false;
+    configs.push(("screen-space GI Medium, no denoiser".to_string(), s));
     // Reflections and fog together split the forward pass (the reflection history is
     // taken before the fog); with MSAA that adds a resolve.
     for msaa in [1, 4] {
@@ -180,8 +192,15 @@ fn lighting_feature_costs() {
     println!("(differences from all features off; the shadows' from the Light Lab's)");
     for (i, (name, _)) in configs.iter().enumerate() {
         let b = baseline(i);
+        // The ambient occlusion and GI group of the last frame (SSAO or SSGI alone).
+        let ao_gi = renderers[i]
+            .frame_stats()
+            .gpu_passes
+            .as_ref()
+            .and_then(|p| p.get(2).map(|t| t.ms))
+            .unwrap_or(f32::NAN);
         println!(
-            "{name}: {:.2} ms ({:+.2} ms), GPU {:.2} ms ({:+.2} ms)",
+            "{name}: {:.2} ms ({:+.2} ms), GPU {:.2} ms ({:+.2} ms), AO & GI group {ao_gi:.3} ms",
             best[i].as_secs_f64() * 1e3,
             (best[i].as_secs_f64() - best[b].as_secs_f64()) * 1e3,
             best_gpu[i],
