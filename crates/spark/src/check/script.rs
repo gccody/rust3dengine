@@ -213,6 +213,22 @@ impl<C> Checker<'_, C> {
             );
             return TExpr::error(span);
         };
+        if let ExprKind::Field { .. } = &arg.kind
+            && let Some(st) = self.qualified_interface(arg)
+        {
+            if !recv.ty.is_entity_like() {
+                self.error(
+                    format!("`script` is a method of entities, not of `{}`", recv.ty),
+                    span,
+                );
+                return TExpr::error(span);
+            }
+            return TExpr {
+                kind: recv.kind,
+                ty: Type::Script(st),
+                span,
+            };
+        }
         let ExprKind::Ident(name) = &arg.kind else {
             self.push_diag(
                 Diagnostic::error(
@@ -257,6 +273,9 @@ impl<C> Checker<'_, C> {
                 span,
             );
             return TExpr::error(span);
+        }
+        if st.is_interface() {
+            self.sym_interface_use(&st, arg.span);
         }
         TExpr {
             kind: recv.kind,
@@ -911,6 +930,11 @@ impl<C> Checker<'_, C> {
             variables,
             functions,
             signals,
+            implements: self
+                .root_implements
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
         }
     }
 }

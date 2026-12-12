@@ -539,6 +539,7 @@ fn never_assigned(
                         | SymbolKind::Method
                         | SymbolKind::Struct
                         | SymbolKind::Enum
+                        | SymbolKind::Interface
                         | SymbolKind::Global
                         | SymbolKind::Constant
                 )
@@ -1073,6 +1074,7 @@ impl ScriptRuntime {
                 instance: None,
                 started: true,
                 failed: true,
+                implements: Vec::new(),
             };
         };
         // Prefabs the entity's fields name (a spawner's `export var prefab`).
@@ -1081,6 +1083,7 @@ impl ScriptRuntime {
             _ => None,
         }));
         state.signal_waits |= module.waits_for_signals();
+        let implements = module.interface().implements.clone();
         let mut instance = spark::Instance::new(module, id.0);
         let previous = state.current_entity.replace(id);
         let init = instance.init_globals(&mut self.vm, state);
@@ -1103,6 +1106,7 @@ impl ScriptRuntime {
             instance: Some(instance),
             started: false,
             failed: false,
+            implements,
         }
     }
 
@@ -1403,6 +1407,7 @@ impl ScriptRuntime {
             };
             self.flush_prints(state, path);
             if let Some(slot) = state.slot_mut(id, serial) {
+                slot.implements = new_instance.module().interface().implements.clone();
                 slot.instance = Some(new_instance);
             }
             self.last_errors.remove(&id);

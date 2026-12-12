@@ -20,6 +20,7 @@
 mod coroutine;
 mod data;
 mod decl;
+mod iface;
 mod lambda;
 mod pattern;
 mod probe;
@@ -326,6 +327,8 @@ struct Checker<'r, C> {
     /// Dispatchers the host calls by name (signals connected to function
     /// values).
     named_dispatchers: Vec<u32>,
+    /// The interfaces the root script implements (interface paths).
+    root_implements: Vec<Rc<str>>,
 }
 
 /// Whether evaluating `t` as a statement does something besides computing
@@ -489,6 +492,7 @@ impl<'r, C> Checker<'r, C> {
             extra_fns: Vec::new(),
             extra_no_wait: Vec::new(),
             named_dispatchers: Vec::new(),
+            root_implements: Vec::new(),
         }
     }
 
@@ -587,6 +591,16 @@ impl<'r, C> Checker<'r, C> {
         if e.ty == Type::Int && *target == Type::Float {
             return int_to_float(e);
         }
+        if let (Type::Script(from), Type::Script(to)) = (&e.ty, target)
+            && self.implements(from, to)
+        {
+            // A handle of a script that implements the interface: the
+            // same entity, seen through the interface.
+            return TExpr {
+                ty: target.clone(),
+                ..e
+            };
+        }
         let (want, found) = Type::distinct_names(target, &e.ty);
         let mut d = Diagnostic::error(
             format!("mismatched types: expected `{want}`, found `{found}`"),
@@ -627,6 +641,7 @@ impl<'r, C> Checker<'r, C> {
             self.declare_imports(&unit.imports);
             self.declare_script_imports(&unit.script_imports);
             self.declare_items(&unit.program);
+            self.declare_interfaces(&unit.program);
 
             let root_globals: Vec<&GlobalDecl> = if self.is_root() {
                 unit.program
@@ -646,6 +661,10 @@ impl<'r, C> Checker<'r, C> {
                 self.declare_global(g);
             }
             let pending = self.declare_functions(&unit.program);
+            let implemented = self.check_implements(&unit.program);
+            if self.is_root() {
+                self.root_implements = implemented;
+            }
             if self.is_root() {
                 self.declare_signals(&unit.program);
                 root_functions = pending
@@ -675,6 +694,18 @@ impl<'r, C> Checker<'r, C> {
                         "`pub` variables"
                     };
                     self.deny_fn_type(&ty, what, g.name.span);
+                    if g.export
+                        && let Type::Script(st) = &ty
+                        && st.is_interface()
+                    {
+                        self.push_diag(
+                            Diagnostic::error(
+                                format!("an interface (`{}`) cannot be the type of an exported variable", st.name),
+                                g.name.span,
+                            )
+                            .with_note(format!("export an `entity` and get the handle in code: `target.script({})`", st.name)),
+                        );
+                    }
                 }
             }
             if self.interface_only {

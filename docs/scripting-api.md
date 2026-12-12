@@ -383,6 +383,32 @@ function called through a handle. A handle can be an `export var`: the
 inspector shows an entity picker and warns when the picked entity does not
 run the script.
 
+**Interfaces.** When several scripts share a role (barrels, crates and
+enemies can all be hurt), declare an `interface` and let each script
+promise it with `implements`; callers then take a handle to whichever
+script an entity runs:
+
+```text
+// shared.spk
+interface Damageable { fn hurt(amount: float) }
+
+// barrel.spk (crate.spk alike)
+import "scripts/shared.spk"
+implements shared.Damageable
+pub fn hurt(amount: float) { hp -= amount }
+
+// sword.spk
+import "scripts/shared.spk"
+fn on_collision(other: entity) {
+    let d = other.script(shared.Damageable)   // first script implementing it
+    if d.valid() { d.hurt(5.0) }
+}
+```
+
+A script missing one of the interface's functions, or with a different
+signature, does not compile. Interfaces list `pub fn`s only; see §5.11 of
+the [language reference](spark/spec.md).
+
 **Signals.** A script declares the events it announces and emits them;
 others listen without the emitter knowing them:
 

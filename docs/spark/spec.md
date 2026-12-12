@@ -179,9 +179,9 @@ true false and or not self struct enum match import const
 Type names (`int`, `float`, `bool`, `str`, `vec2`, `vec3`, `quat`, `entity`,
 `unit`) are not keywords; they are resolved by context. `step` (after a
 range in `for`), `as` (after an import path), `mut` (before `fn` in a type
-body), `pub` (before a top-level `fn`, `var` or `let`), `signal` (at the
-start of a top-level item followed by a name) and `this` (inside methods)
-are *contextual*: they keep their meaning
+body), `pub` (before a top-level `fn`, `var` or `let`), `signal`,
+`interface` and `implements` (at the start of a top-level item followed by
+a name) and `this` (inside methods) are *contextual*: they keep their meaning
 as ordinary names everywhere else.
 
 ### 2.4 Literals
@@ -243,10 +243,14 @@ EBNF. `NL` is a newline token, `term` a statement terminator.
 ```ebnf
 program      = { NL | ";" | item } EOF ;
 item         = [ "pub" ] fn_decl | global_decl | const_decl | import_decl
-             | struct_decl | enum_decl | signal_decl ;
+             | struct_decl | enum_decl | signal_decl
+             | interface_decl | implements_decl ;
 
 global_decl  = [ "export" | "pub" ] ( "var" | "let" ) ident [ ":" type ] [ "=" expr ] term ;
 signal_decl  = "signal" ident "(" [ param { "," param } [ "," ] ] ")" term ;
+interface_decl = "interface" ident "{" { NL | ";" | "," | iface_fn } "}" ;
+iface_fn     = "fn" ident "(" [ param { "," param } [ "," ] ] ")" [ "->" type ] ;
+implements_decl = "implements" ident [ "." ident ] term ;
 const_decl   = "const" ident [ ":" type ] "=" expr term ;
 import_decl  = "import" string [ "as" ident ] term ;
 fn_decl      = "fn" ident "(" [ param { "," param } [ "," ] ] ")"
@@ -257,7 +261,7 @@ field        = ident ":" type [ "=" expr ] ;          (* ends at NL, ";", "," or
 enum_decl    = "enum" ident "{" { NL | ";" | "," | variant | method } "}" ;
 variant      = ident [ "(" [ type { "," type } [ "," ] ] ")" ] ;
 method       = [ "mut" ] fn_decl ;
-type         = ident                    (* built-in, struct, enum or imported script name *)
+type         = ident                    (* built-in, struct, enum, interface or imported script name *)
              | ident "." ident          (* type of an imported module *)
              | "[" type "]"
              | "{" type ":" type "}"    (* map *)
@@ -803,6 +807,57 @@ fn on_start() {
   without capturing. Chains of lambdas capturing lambdas may nest at most
   32 levels (creating a deeper one is a runtime error), which keeps
   copying and freeing them shallow.
+
+### 5.11 Interfaces
+
+A handle (§5.9) names one script. An *interface* names what several
+scripts have in common, so code can talk to any of them — a sword that
+hurts barrels, crates and enemies alike:
+
+```spark
+// scripts/shared.spk
+interface Damageable {
+    fn hurt(amount: float)
+    fn alive() -> bool
+}
+
+// scripts/barrel.spk
+import "scripts/shared.spk"
+implements shared.Damageable
+var hp = 3.0
+pub fn hurt(amount: float) { hp -= amount }
+pub fn alive() -> bool { return hp > 0.0 }
+
+// scripts/sword.spk
+import "scripts/shared.spk"
+fn on_collision(other: entity) {
+    let d = other.script(shared.Damageable)   // any script implementing it
+    if d.valid() and d.alive() { d.hurt(5.0) }
+}
+```
+
+* **Declaring.** `interface Name { fn f(params) -> ret ... }` lists
+  function signatures, without bodies. Interfaces are declared at the top
+  level of any file; other files use them as `module.Name` after
+  importing it (an interface in the script's own file is just `Name`).
+  Interfaces hold functions only — variables and signals are reached
+  through a handle to the concrete script.
+* **Implementing.** `implements Name` (or `implements module.Name`) at
+  the top level makes the script promise every function of the interface
+  as a `pub fn` with exactly the same parameter and result types; a
+  missing, non-`pub` or mismatched function is a compile error naming it
+  and showing the signature to write. A script may implement several
+  interfaces.
+* **Interface handles.** An interface is a type: `e.script(module.Name)`
+  returns a handle to the *first* script on `e` that implements it, in
+  the entity's script order. `valid()` is `true` while the entity exists
+  and runs such a script; calling a function through a handle whose
+  entity has none is a runtime error saying no script there implements
+  the interface. A handle of a script that implements an interface can be
+  used wherever that interface is expected (`let d: shared.Damageable =
+  e.script(barrel)`), not the other way round. Handles compare with `==`
+  and have `.entity`, as script handles do. An interface handle cannot
+  be an `export var` (the editor picks entities for a concrete script).
 
 ---
 

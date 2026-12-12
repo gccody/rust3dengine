@@ -17,6 +17,45 @@ pub struct Program {
     pub types: Vec<TypeDecl>,
     /// `signal` declarations in source order.
     pub signals: Vec<SignalDecl>,
+    /// `interface` declarations in source order.
+    pub interfaces: Vec<InterfaceDecl>,
+    /// `implements` declarations in source order.
+    pub implements: Vec<ImplementsDecl>,
+}
+
+/// `interface Name { fn method(params) -> ret ... }`: functions a script
+/// promises to have as `pub fn`s (see `implements`), so handles of the
+/// interface reach any script that implements it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InterfaceDecl {
+    /// Interface name.
+    pub name: Ident,
+    /// Required functions (bodies are not allowed).
+    pub methods: Vec<InterfaceMethod>,
+    /// Span of the whole declaration.
+    pub span: Span,
+}
+
+/// One function of an [`InterfaceDecl`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct InterfaceMethod {
+    /// Function name.
+    pub name: Ident,
+    /// Parameters.
+    pub params: Vec<Param>,
+    /// Result type (`None`: nothing).
+    pub ret: Option<TypeExpr>,
+    /// Span of the signature.
+    pub span: Span,
+}
+
+/// `implements Name` / `implements module.Name` in a script.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImplementsDecl {
+    /// The interface (one name, or a module alias and a name).
+    pub path: Vec<Ident>,
+    /// Span of the whole declaration.
+    pub span: Span,
 }
 
 impl Program {
@@ -28,6 +67,7 @@ impl Program {
     #[must_use]
     pub fn is_script(&self) -> bool {
         !self.signals.is_empty()
+            || !self.implements.is_empty()
             || self.items.iter().any(|i| match i {
                 Item::Fn(f) => f.public,
                 Item::Global(g) => !g.constant && (g.mutable || g.export || g.public),

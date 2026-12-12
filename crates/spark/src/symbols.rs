@@ -47,6 +47,8 @@ pub enum SymbolKind {
     Struct,
     /// An enum type.
     Enum,
+    /// An interface (`interface Damageable { ... }`).
+    Interface,
     /// A struct field.
     Field,
     /// An enum variant.
@@ -78,6 +80,7 @@ impl SymbolKind {
             SymbolKind::Constant => "constant",
             SymbolKind::Struct => "struct",
             SymbolKind::Enum => "enum",
+            SymbolKind::Interface => "interface",
             SymbolKind::Field => "field",
             SymbolKind::Variant => "variant",
             SymbolKind::Module => "module",

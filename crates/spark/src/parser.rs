@@ -8,9 +8,9 @@
 
 use crate::ast::{
     AssignOp, BinaryOp, Block, EnumDecl, Expr, ExprKind, FieldDecl, FnDecl, ForIter, FormatPart,
-    GlobalDecl, Ident, ImportDecl, Item, Lambda, LambdaBody, LambdaParam, MatchArm, MethodDecl,
-    Param, Pattern, PatternKind, Program, SignalDecl, Stmt, StmtKind, StructDecl, TypeDecl,
-    TypeExpr, TypeExprKind, UnaryOp, VariantDecl,
+    GlobalDecl, Ident, ImplementsDecl, ImportDecl, InterfaceDecl, InterfaceMethod, Item, Lambda,
+    LambdaBody, LambdaParam, MatchArm, MethodDecl, Param, Pattern, PatternKind, Program,
+    SignalDecl, Stmt, StmtKind, StructDecl, TypeDecl, TypeExpr, TypeExprKind, UnaryOp, VariantDecl,
 };
 use crate::diagnostic::Diagnostic;
 use crate::lexer::{Token, TokenKind, tokenize};
@@ -389,6 +389,8 @@ impl Parser<'_> {
         let mut imports = Vec::new();
         let mut types = Vec::new();
         let mut signals = Vec::new();
+        let mut interfaces = Vec::new();
+        let mut implements = Vec::new();
         loop {
             self.skip_terminators();
             match self.peek() {
@@ -401,6 +403,24 @@ impl Parser<'_> {
                     Ok(item) => items.push(item),
                     Err(Abort) => self.sync_item(),
                 },
+                TokenKind::Ident(w)
+                    if w == "interface"
+                        && matches!(self.peek_nth(1), TokenKind::Ident(_))
+                        && matches!(self.peek_nth(2), TokenKind::LBrace) =>
+                {
+                    match self.interface_decl() {
+                        Ok(i) => interfaces.push(i),
+                        Err(Abort) => self.sync_item(),
+                    }
+                }
+                TokenKind::Ident(w)
+                    if w == "implements" && matches!(self.peek_nth(1), TokenKind::Ident(_)) =>
+                {
+                    match self.implements_decl() {
+                        Ok(i) => implements.push(i),
+                        Err(Abort) => self.sync_item(),
+                    }
+                }
                 TokenKind::Ident(w)
                     if w == "signal" && matches!(self.peek_nth(1), TokenKind::Ident(_)) =>
                 {
@@ -434,7 +454,7 @@ impl Parser<'_> {
                     );
                     let span = self.span();
                     self.push_diag(Diagnostic::error(msg, span).with_note(
-                        "other top-level items are `const`, `struct`, `enum`, `import`, `signal` and `pub fn`",
+                        "other top-level items are `const`, `struct`, `enum`, `import`, `signal`, `interface`, `implements` and `pub fn`",
                     ));
                     self.sync_item();
                 }
@@ -445,7 +465,82 @@ impl Parser<'_> {
             imports,
             types,
             signals,
+            interfaces,
+            implements,
         }
+    }
+
+    /// `interface Name { fn f(params) -> ret ... }` (`interface` is
+    /// contextual).
+    fn interface_decl(&mut self) -> PResult<InterfaceDecl> {
+        let start = self.bump();
+        let name = self.expect_ident("interface name")?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut methods = Vec::new();
+        let close = loop {
+            self.skip_member_separators();
+            match self.peek() {
+                TokenKind::RBrace => break self.bump(),
+                TokenKind::Eof => {
+                    self.error("unclosed `{`", start);
+                    return Err(Abort);
+                }
+                TokenKind::Fn => {
+                    let fstart = self.bump();
+                    let mname = self.expect_ident("function name")?;
+                    self.expect(&TokenKind::LParen)?;
+                    let params = self.param_list()?;
+                    let ret = if self.eat(&TokenKind::Arrow) {
+                        Some(self.type_expr()?)
+                    } else {
+                        None
+                    };
+                    if self.at(&TokenKind::LBrace) {
+                        let span = self.span();
+                        self.push_diag(
+                            Diagnostic::error("interface functions have no body", span)
+                                .with_note("an interface lists the `pub fn`s a script must have; write the body in the script that `implements` it"),
+                        );
+                        return Err(Abort);
+                    }
+                    methods.push(InterfaceMethod {
+                        name: mname,
+                        params,
+                        ret,
+                        span: fstart.to(self.prev_span()),
+                    });
+                }
+                other => {
+                    let span = self.span();
+                    let found = other.describe();
+                    self.push_diag(
+                        Diagnostic::error(
+                            format!("expected `fn` or `}}` in an interface, found {found}"),
+                            span,
+                        )
+                        .with_note("example: `interface Damageable { fn hurt(amount: float) }`"),
+                    );
+                    return Err(Abort);
+                }
+            }
+        };
+        Ok(InterfaceDecl {
+            name,
+            methods,
+            span: start.to(close),
+        })
+    }
+
+    /// `implements Name` or `implements module.Name`.
+    fn implements_decl(&mut self) -> PResult<ImplementsDecl> {
+        let start = self.bump();
+        let mut path = vec![self.expect_ident("interface name")?];
+        if self.eat(&TokenKind::Dot) {
+            path.push(self.expect_ident("interface name")?);
+        }
+        let span = start.to(self.prev_span());
+        self.expect_terminator()?;
+        Ok(ImplementsDecl { path, span })
     }
 
     /// `pub fn ...`, `pub var ...` or `pub let ...` (`pub` is contextual).

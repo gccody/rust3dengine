@@ -49,6 +49,17 @@ pub(crate) struct InstanceSlot {
     pub(crate) started: bool,
     /// The script did not load or compile: no instance will appear.
     pub(crate) failed: bool,
+    /// Interfaces the script implements (`module.spk#Name`): handles of
+    /// those interfaces reach this slot.
+    pub(crate) implements: Vec<String>,
+}
+
+impl InstanceSlot {
+    /// Does a handle of the script (or interface) at `path` reach this
+    /// slot?
+    pub(crate) fn answers(&self, path: &str) -> bool {
+        self.path == path || self.implements.iter().any(|i| i == path)
+    }
 }
 
 /// A top-level variable of a running script instance (see

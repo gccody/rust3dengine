@@ -136,12 +136,35 @@ impl ScriptType {
     /// host's import resolver returns it).
     #[must_use]
     pub fn new(path: &str) -> Self {
+        if let Some((_, name)) = path.split_once('#') {
+            return Self {
+                path: Rc::from(path),
+                name: name.to_string(),
+            };
+        }
         let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
         let name = file.split('.').next().unwrap_or(file).to_string();
         Self {
             path: Rc::from(path),
             name,
         }
+    }
+
+    /// The type of handles of the interface `name` declared in the file
+    /// `module`: its path is `module#name` (see `check::iface`).
+    #[must_use]
+    pub fn interface(module: &str, name: &str) -> Self {
+        Self {
+            path: Rc::from(format!("{module}#{name}").as_str()),
+            name: name.to_string(),
+        }
+    }
+
+    /// Is this the type of an interface's handles (rather than one
+    /// script's)?
+    #[must_use]
+    pub fn is_interface(&self) -> bool {
+        self.path.contains('#')
     }
 
     /// The script's path.

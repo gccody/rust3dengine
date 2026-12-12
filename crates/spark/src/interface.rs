@@ -127,6 +127,8 @@ pub struct ScriptInterface {
     pub functions: Vec<PublicFn>,
     /// Signals in declaration order.
     pub signals: Vec<SignalInfo>,
+    /// Paths of the interfaces the script implements (`module.spk#Name`).
+    pub implements: Vec<String>,
 }
 
 impl ScriptInterface {

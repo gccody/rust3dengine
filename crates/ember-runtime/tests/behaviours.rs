@@ -440,6 +440,71 @@ fn on_start() {
 }
 
 #[test]
+fn interface_handles_reach_any_script_that_implements_the_interface() {
+    let shared = "interface Damageable {\n    fn hurt(amount: float)\n}\n";
+    let barrel = "\
+import \"shared.spk\"
+implements shared.Damageable
+pub var hp = 10.0
+pub fn hurt(amount: float) { hp -= amount }
+";
+    let crate_src = "\
+import \"shared.spk\"
+implements shared.Damageable
+pub var dents = 0
+pub fn hurt(amount: float) { dents += 1 }
+";
+    let sword = "\
+import \"shared.spk\"
+export var a: entity
+export var b: entity
+export var c: entity
+pub var results: [str] = []
+fn on_start() {
+    for e in [a, b, c] {
+        let d = e.script(shared.Damageable)
+        if d.valid() {
+            d.hurt(4.0)
+            results.push(\"hit\")
+        } else {
+            results.push(\"skip\")
+        }
+    }
+}
+";
+    let mut w = World::new();
+    let a = w.spawn_named("Barrel");
+    w.insert(a, Script::new("barrel.spk")).unwrap();
+    let b = w.spawn_named("Crate");
+    w.insert(b, Script::new("crate.spk")).unwrap();
+    let c = w.spawn_named("Rock");
+    let s = w.spawn_named("Sword");
+    let mut script = Script::new("sword.spk");
+    script.fields.insert("a".into(), FieldValue::Entity(a));
+    script.fields.insert("b".into(), FieldValue::Entity(b));
+    script.fields.insert("c".into(), FieldValue::Entity(c));
+    w.insert(s, script).unwrap();
+    let mut sim = sim_of(
+        &w,
+        &[
+            ("shared.spk", shared),
+            ("barrel.spk", barrel),
+            ("crate.spk", crate_src),
+            ("sword.spk", sword),
+        ],
+    );
+    sim.start();
+    sim.frame(DT);
+    assert!(errors(&sim).is_empty(), "{:?}", errors(&sim));
+    assert_eq!(
+        sim.state.script_global(s, "results").unwrap().to_string(),
+        r#"["hit", "hit", "skip"]"#
+    );
+    assert_eq!(sim.state.script_global(a, "hp"), Some(Value::Float(6.0)));
+    assert_eq!(sim.state.script_global(b, "dents"), Some(Value::Int(1)));
+}
+
+#[test]
 fn prefab_instances_connect_to_their_own_entities() {
     // A prefab "Door" with a child "Lamp", the door's signal connected to
     // the lamp: every instance's door lights its own lamp.

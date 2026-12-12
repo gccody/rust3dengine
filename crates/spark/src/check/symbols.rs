@@ -504,6 +504,33 @@ impl<C> Checker<'_, C> {
     }
 }
 
+impl<C> Checker<'_, C> {
+    /// Records an interface declaration.
+    pub(super) fn sym_interface_decl(&mut self, name: &Ident, st: &ScriptType) {
+        if !self.recording() {
+            return;
+        }
+        let key = self.key_in(SymbolKind::Interface, self.cur, name.name.clone());
+        let detail = format!("interface {}", st.name);
+        self.put_symbol(key, &name.name, Some(name.span), detail);
+    }
+
+    /// Records a use of an interface.
+    pub(super) fn sym_interface_use(&mut self, st: &ScriptType, span: Span) {
+        if !self.recording() {
+            return;
+        }
+        if let Some((file, name)) = st.path.split_once('#') {
+            let key = SymbolKey {
+                kind: SymbolKind::Interface,
+                file: file.to_string(),
+                name: name.to_string(),
+            };
+            self.sym_use(key, span);
+        }
+    }
+}
+
 fn variant_display(v: &crate::types::VariantDef) -> String {
     if v.fields.is_empty() {
         v.name.to_string()

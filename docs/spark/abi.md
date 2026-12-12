@@ -444,6 +444,16 @@ compiled module reports its own through `Module::interface()` and
 params)` is the rule editors use to offer compatible functions for a
 signal.
 
+**Interfaces.** An interface handle (`interface Damageable` in
+`shared.spk`, language reference §5.11) is a `ScriptType` whose path is
+`"<module path>#<Name>"` (`"scripts/shared.spk#Damageable"`;
+`ScriptType::is_interface()` tells them apart). Operations through it
+arrive with that path as `call.script`; only `Valid` and `Call` occur.
+A script that says `implements shared.Damageable` lists the interface path
+in `ScriptInterface::implements` (its compiled `Module::interface()` too),
+so a host resolves an interface handle to the first instance on the
+entity whose script's `implements` contains `call.script`.
+
 `ScriptOp::ConnectValue { signal, target, function }` connects a
 function value (`args = [source, connecting entity, value]`): when the
 signal is emitted, call the connecting script's `function` (callable by

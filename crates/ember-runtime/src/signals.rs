@@ -94,6 +94,9 @@ pub(crate) fn set_budget(state: &mut GameState, budget: u64) {
 
 /// The display name of a script path (`scripts/health.spk` → `health`).
 fn script_name(path: &str) -> &str {
+    if let Some((_, interface)) = path.split_once('#') {
+        return interface;
+    }
     let file = path.rsplit('/').next().unwrap_or(path);
     file.split('.').next().unwrap_or(file)
 }
@@ -120,13 +123,17 @@ fn find_slot(state: &GameState, id: EntityId, path: &str) -> Result<(u64, bool),
     state
         .instances
         .get(&id)
-        .and_then(|slots| slots.iter().find(|s| s.path == path))
+        .and_then(|slots| slots.iter().find(|s| s.answers(path)))
         .map(|s| (s.serial, s.failed))
         .ok_or_else(|| {
+            let what = if path.contains('#') {
+                format!("a script that implements `{}`", script_name(path))
+            } else {
+                format!("the `{}` script", script_name(path))
+            };
             format!(
-                "entity {id} (\"{}\") does not run the `{}` script (check with `.valid()` first)",
+                "entity {id} (\"{}\") does not run {what} (check with `.valid()` first)",
                 state.world.name(id),
-                script_name(path)
             )
         })
 }
@@ -152,7 +159,7 @@ fn handle_op(
             Ok(Value::Bool(
                 state.is_alive(id)
                     && state.instances.get(&id).is_some_and(|slots| {
-                        slots.iter().any(|s| s.path == call.script && !s.failed)
+                        slots.iter().any(|s| s.answers(call.script) && !s.failed)
                     }),
             ))
         }

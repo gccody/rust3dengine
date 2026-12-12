@@ -48,6 +48,31 @@
           }
         },
         {
+          "match": "^\\s*(pub)(?=\\s+(fn|var|let)\\b)",
+          "captures": { "1": { "name": "storage.modifier.spark" } }
+        },
+        {
+          "match": "^\\s*(signal)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.signal.spark" },
+            "2": { "name": "entity.name.function.signal.spark" }
+          }
+        },
+        {
+          "match": "^\\s*(interface)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.interface.spark" },
+            "2": { "name": "entity.name.type.interface.spark" }
+          }
+        },
+        {
+          "match": "^\\s*(implements)\\s+([A-Za-z_][A-Za-z0-9_.]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.implements.spark" },
+            "2": { "name": "entity.name.type.spark" }
+          }
+        },
+        {
           "match": "\\b(struct|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.type.$1.spark" },

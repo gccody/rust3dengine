@@ -75,6 +75,9 @@ const CURRENT_MATCH_BG: Color32 = Color32::from_rgba_premultiplied(0xc2, 0x6e, 0
 
 /// Builds a syntax-highlighted layout job for Spark source. `marks` are byte
 /// ranges to highlight (find matches); `current` is drawn more strongly.
+/// Words that are keywords only at the start of a top-level item.
+const CONTEXTUAL_KEYWORDS: [&str; 4] = ["pub", "signal", "interface", "implements"];
+
 pub fn highlight(
     source: &str,
     font: FontId,
@@ -152,8 +155,28 @@ pub fn highlight(
                 // elsewhere: a type only after `:` or `->`.
                 let asset_type = matches!(prev_kind, Some(TokenKind::Colon | TokenKind::Arrow))
                     && ember_runtime::bindings::asset_type_extensions(name).is_some();
+                // Contextual keywords (`pub`, `signal`, `interface`,
+                // `implements`) start a top-level item and are followed
+                // by a name or a declaration keyword; anywhere else they
+                // are ordinary names.
+                let at_item_start = matches!(
+                    prev_kind,
+                    None | Some(TokenKind::Newline | TokenKind::Semi | TokenKind::RBrace)
+                ) || (name != "pub"
+                    && matches!(prev_kind, Some(TokenKind::Ident(p)) if p == "pub"));
+                let next_starts_item = tokens.get(i + 1).is_some_and(|n| {
+                    matches!(
+                        n.kind,
+                        TokenKind::Ident(_) | TokenKind::Fn | TokenKind::Var | TokenKind::Let
+                    )
+                });
                 if TYPE_NAMES.contains(&name.as_str()) || asset_type {
                     syntax::TYPE
+                } else if at_item_start
+                    && next_starts_item
+                    && CONTEXTUAL_KEYWORDS.contains(&name.as_str())
+                {
+                    syntax::KEYWORD
                 } else if matches!(prev_kind, Some(TokenKind::Fn)) && is_hook(name) {
                     syntax::HOOK
                 } else if matches!(prev_kind, Some(TokenKind::Fn)) || next_is_call {
@@ -2531,6 +2554,27 @@ mod tests {
         for kw in ["import", "struct", "enum", "const", "match"] {
             assert_eq!(colors(&job, src, kw), syntax::KEYWORD, "{kw}");
         }
+    }
+
+    #[test]
+    fn highlights_contextual_keywords_only_where_they_start_items() {
+        let src = "import \"shared.spk\"\nimplements shared.Damageable\ninterface Usable {\n    fn use(by: entity)\n}\nsignal died()\npub fn hurt(amount: float) {\n    let signal = 1\n    let f = fn(x: int) => x\n}\n";
+        let job = highlight(src, FontId::monospace(13.0), &[], None);
+        // The first occurrence of each word is the item keyword.
+        for kw in ["implements", "interface", "signal", "pub"] {
+            assert_eq!(colors(&job, src, kw), syntax::KEYWORD, "{kw}");
+        }
+        let local = src.find("let signal").unwrap() + 4;
+        let color = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= local && local < s.byte_range.end.0)
+            .map(|s| s.format.color);
+        assert_eq!(
+            color,
+            Some(syntax::TEXT),
+            "a local named `signal` is a name"
+        );
     }
 
     #[test]
