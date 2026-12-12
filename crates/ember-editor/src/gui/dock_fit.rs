@@ -11,7 +11,10 @@
 //!
 //! A tab bar too narrow for its titles shows the inactive tabs as icons (the
 //! name in a tooltip) instead of scrolling titles out of sight, so "Starter
-//! Conte" never appears. Such a crowded bar also gets a tab list button
+//! Conte" never appears. Documents (scripts, graphs, sequences) are the
+//! exception: their icons are all alike, so a row of them told nothing
+//! apart. They keep the start of their name instead ("enemy_sp…"), as
+//! short as the bar needs but never nameless. Such a crowded bar also gets a tab list button
 //! (VS Code's and Unreal's "open editors" drop-down) naming every tab, so
 //! icons that look alike are one click from their names.
 //!
@@ -381,6 +384,104 @@ pub fn compact_tabs(dock: &DockState<Tab>, full_width: impl Fn(&Tab) -> f32) -> 
     out
 }
 
+/// The fewest characters of its name a document tab keeps in a crowded bar.
+pub const MIN_NAME_CHARS: usize = 4;
+/// Room per character of a tab title (the button font is about 7 px wide
+/// per character at the default scale).
+const CHAR_WIDTH: f32 = 7.5;
+/// Room of a tab's icon and the double space after it.
+const ICON_WIDTH: f32 = 24.0;
+
+/// Is `tab` one of many open documents whose icons look alike (scripts,
+/// graphs, sequences)? A crowded bar shortens their names instead of
+/// hiding them.
+pub fn is_document(tab: &Tab) -> bool {
+    matches!(
+        tab,
+        Tab::Script(_) | Tab::AnimGraph(_) | Tab::MaterialGraph(_) | Tab::Sequence(_)
+    )
+}
+
+/// How many characters of its name each compact document tab shows: the
+/// bar's room left after the active tab and the icon-only tabs, shared out
+/// (at least [`MIN_NAME_CHARS`]).
+pub fn document_name_chars(
+    dock: &DockState<Tab>,
+    compact: &[Tab],
+    full_width: impl Fn(&Tab) -> f32,
+) -> Vec<(Tab, usize)> {
+    let mut out = Vec::new();
+    for (_, node) in dock.iter_all_nodes() {
+        let Node::Leaf(leaf) = node else {
+            continue;
+        };
+        let docs: Vec<&Tab> = leaf
+            .tabs
+            .iter()
+            .filter(|t| compact.contains(t) && is_document(t))
+            .collect();
+        if docs.is_empty() {
+            continue;
+        }
+        let fixed: f32 = leaf
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if i == leaf.active.0 {
+                    full_width(t)
+                } else if docs.contains(&t) {
+                    0.0
+                } else {
+                    ICON_TAB_WIDTH
+                }
+            })
+            .sum();
+        let width = leaf.rect.width();
+        let per = if width.is_finite() {
+            (width - 8.0 - fixed) / docs.len() as f32
+        } else {
+            0.0
+        };
+        let chars = ((per - 2.0 * TITLE_PADDING - ICON_WIDTH) / CHAR_WIDTH).floor();
+        let chars = if chars.is_finite() && chars > 0.0 {
+            (chars as usize).max(MIN_NAME_CHARS)
+        } else {
+            MIN_NAME_CHARS
+        };
+        out.extend(docs.into_iter().map(|t| (t.clone(), chars)));
+    }
+    out
+}
+
+/// A document tab's title shortened to `chars` characters of its name: the
+/// icon stays, a file extension goes, a cut name ends in "…" and the
+/// unsaved mark (" ●") stays.
+pub fn short_title(full: &str, chars: usize) -> String {
+    let (icon, rest) = full.split_once("  ").unwrap_or(("", full));
+    let (name, dirty) = match rest.strip_suffix(" ●") {
+        Some(n) => (n, " ●"),
+        None => (rest, ""),
+    };
+    let stem = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.contains(' ') => stem,
+        _ => name,
+    };
+    let chars = chars.max(1);
+    let short: String = if stem.chars().count() > chars {
+        let mut s: String = stem.chars().take(chars).collect();
+        s.push('…');
+        s
+    } else {
+        stem.to_string()
+    };
+    if icon.is_empty() {
+        format!("{short}{dirty}")
+    } else {
+        format!("{icon}  {short}{dirty}")
+    }
+}
+
 /// A tab's title reduced to its icon (the text before the first double space).
 pub fn icon_title(full: &str) -> String {
     match full.split_once("  ") {
@@ -542,6 +643,38 @@ mod tests {
         let compact = compact_tabs(&dock, |_| 140.0);
         assert_eq!(compact, vec![Tab::Assets, Tab::Library]);
         assert!(compact_tabs(&dock, |_| 90.0).is_empty());
+    }
+
+    #[test]
+    fn crowded_document_tabs_keep_the_start_of_their_names() {
+        let scripts: Vec<Tab> = ["a.spk", "enemy_spawner.spk", "player_controller.spk"]
+            .iter()
+            .map(|p| Tab::Script(format!("scripts/{p}")))
+            .collect();
+        let mut tabs = vec![Tab::Scene];
+        tabs.extend(scripts.clone());
+        let mut dock = DockState::new(tabs);
+        if let Node::Leaf(l) = &mut dock.main_surface_mut()[NodeIndex::root()] {
+            l.rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 400.0));
+        }
+        let compact = compact_tabs(&dock, |_| 160.0);
+        assert_eq!(compact, scripts, "the inactive scripts are compact");
+        let chars = document_name_chars(&dock, &compact, |_| 160.0);
+        assert_eq!(chars.len(), 3);
+        let n = chars[0].1;
+        assert!(n >= MIN_NAME_CHARS, "{n}");
+        // 400 px: 160 for the Scene tab, the rest shared by three names.
+        assert!(n < 10, "{n}");
+        // Even a bar with no room keeps a few letters.
+        if let Node::Leaf(l) = &mut dock.main_surface_mut()[NodeIndex::root()] {
+            l.rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(170.0, 400.0));
+        }
+        let chars = document_name_chars(&dock, &compact, |_| 160.0);
+        assert!(chars.iter().all(|(_, n)| *n == MIN_NAME_CHARS));
+        assert_eq!(short_title("X  enemy_spawner.spk ●", 5), "X  enemy… ●");
+        assert_eq!(short_title("X  a.spk", 5), "X  a");
+        assert_eq!(short_title("X  Level.anim", 9), "X  Level");
+        assert!(!is_document(&Tab::Console));
     }
 
     #[test]

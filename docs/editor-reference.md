@@ -35,7 +35,9 @@ The panel under the Scene view (Assets, Starter Content, Console) collapses
 to its tab bar with the chevron at the right end of its tabs or **Ctrl+J**
 (**View → Layout → Collapse / Open Bottom Panel**); click any of its tabs to
 open it again, or drag its splitter. A tab bar too narrow for its titles
-shows the inactive tabs as icons (hover one for its name), and the list
+shows the inactive tabs as icons (hover one for its name); scripts and
+graphs, whose icons look alike, keep the start of their names instead
+(`enemy_pa…`). The list
 button at its right end names every tab of the panel: click a name to open
 it. A tab shows its close button (✕) when it is the panel's open tab or
 under the pointer; middle-click closes any tab, icons included.
@@ -505,7 +507,8 @@ are scene commands like the others and can be changed the same way. The **Help**
 **Interactive Tutorial** (the guided tour; **Don't show again** on its first
 card turns it off, this menu brings it back) and the other guides in a
 **Documentation** panel beside the scene view, so you can read a step and do
-it without one covering the other. **Float** in the panel's toolbar moves
+it without one covering the other (a reading column of at most 480 px; the
+scene keeps the rest). **Float** in the panel's toolbar moves
 the page to a window of its own (**Dock** puts it back); the editor
 remembers which you chose (also **Help → Documentation as a panel**).
 

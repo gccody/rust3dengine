@@ -112,8 +112,12 @@ impl TabViewer for Tabs<'_> {
     fn title(&mut self, tab: &mut Tab) -> WidgetText {
         let full = self.full_title(tab);
         if self.ui.compact_tabs.contains(tab) {
-            // A crowded tab bar: the icon (the name is in the tooltip).
             let text = full.text().to_string();
+            // Documents look alike: they keep the start of their names.
+            if let Some((_, n)) = self.ui.compact_name_chars.iter().find(|(t, _)| t == tab) {
+                return super::dock_fit::short_title(&text, *n).into();
+            }
+            // A crowded tab bar: the icon (the name is in the tooltip).
             return super::dock_fit::icon_title(&text).into();
         }
         // Measured for the room a hidden close button keeps.
@@ -1243,12 +1247,15 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
         dialogs::rename_open_documents(ui, &from, &to);
     }
     super::dock_fit::enforce(ui);
-    ui.compact_tabs = super::dock_fit::compact_tabs(&ui.dock, |t| {
+    let full_width = |t: &Tab| {
         ui.tab_full_widths
             .iter()
             .find(|(x, _)| x == t)
             .map_or(110.0, |(_, w)| *w)
-    });
+    };
+    ui.compact_tabs = super::dock_fit::compact_tabs(&ui.dock, full_width);
+    ui.compact_name_chars =
+        super::dock_fit::document_name_chars(&ui.dock, &ui.compact_tabs, full_width);
     ui.tab_bars.with_close = super::dock_fit::tabs_with_close(
         &ui.dock,
         &ui.compact_tabs,

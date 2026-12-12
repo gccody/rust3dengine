@@ -1030,6 +1030,10 @@ fn documentation_opens_as_a_panel_beside_the_scene_and_can_float() {
         "the scene is not covered"
     );
     assert!(scene.width() > 300.0, "the scene keeps room: {scene:?}");
+    assert!(
+        docs.width() <= 500.0 && docs.width() < scene.width(),
+        "a reading column, narrower than the scene: {docs:?} {scene:?}"
+    );
     // Float: the panel closes and the window shows the same page.
     let float = h
         .find_in(&format!("{}  Float", super::icons::ARROW_SQUARE_OUT), docs)
@@ -1429,5 +1433,56 @@ fn the_scatter_brush_shows_what_it_paints_and_where() {
                 "{text:?} {shown:?} runs under {floor}"
             );
         }
+    }
+}
+
+/// Sam opened the tutorial beside four scripts and the Scene: the scene
+/// kept most of its room, and the script tabs kept (the start of) their
+/// names instead of four identical icons.
+#[test]
+fn documentation_beside_open_scripts_keeps_their_names() {
+    let mut h = Harness::with_screen(Vec2::new(1600.0, 900.0));
+    let names = [
+        "coin_spin",
+        "enemy_patrol",
+        "game_rules",
+        "jump_pad",
+        "moving_platform",
+        "checkpoint_flag",
+        "kill_zone",
+    ];
+    for n in names {
+        let path = format!("scripts/{n}.spk");
+        h.core.write_script(&path, "// x\n", false).unwrap();
+        super::script_editor::open(&mut h.core, &mut h.ui, &path);
+        h.idle();
+    }
+    h.ui.focus_tab(Tab::Scene);
+    h.idle();
+    let before = h.panel(&Tab::Scene).width();
+    super::doc_viewer::open(&mut h.ui, "getting-started.md");
+    for _ in 0..4 {
+        h.idle();
+    }
+    let scene = h.panel(&Tab::Scene);
+    let docs = h.panel(&Tab::Docs);
+    assert!(
+        scene.width() > before * 0.55 && scene.width() > docs.width(),
+        "the scene keeps most of its room: {before} -> {scene:?}, docs {docs:?}"
+    );
+    assert!(
+        h.texts().iter().any(|(t, _)| t.contains('…')),
+        "the crowded bar shortens names: {:?}",
+        h.texts_containing("  ")
+    );
+    for n in names {
+        let start: String = n.chars().take(super::dock_fit::MIN_NAME_CHARS).collect();
+        assert!(
+            h.texts()
+                .iter()
+                .any(|(t, r)| t.contains(&start) && r.max.y < scene.min.y + 40.0),
+            "the {n} tab shows its name: {:?}",
+            h.texts_containing("  ")
+        );
     }
 }

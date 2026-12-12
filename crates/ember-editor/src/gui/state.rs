@@ -350,6 +350,18 @@ impl ScriptDoc {
     }
 }
 
+/// Where the Documentation panel splits the scene view's `width` (the
+/// scene's share): a reading column of about 38% (340 to 480 px), so a
+/// tutorial is read beside the scene without squashing it. Without a
+/// laid-out width yet, 60%.
+pub fn docs_split(width: f32) -> f32 {
+    if !width.is_finite() || width < 200.0 {
+        return 0.6;
+    }
+    let docs = (width * 0.38).clamp(340.0, 480.0).min(width * 0.5);
+    1.0 - docs / width
+}
+
 /// User preferences (persisted per user).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -897,6 +909,9 @@ pub struct UiState {
     pub collapsed_panels: Vec<super::dock_fit::Collapsed>,
     /// Tabs drawn as an icon only this frame (their tab bar is too narrow).
     pub compact_tabs: Vec<Tab>,
+    /// Characters of its name each compact document tab keeps (see
+    /// [`super::dock_fit::document_name_chars`]).
+    pub compact_name_chars: Vec<(Tab, usize)>,
     /// Each tab's button width with its full title (measured when drawn so).
     pub tab_full_widths: Vec<(Tab, f32)>,
     /// Close buttons, names and hover of the dock's tab bars.
@@ -1144,6 +1159,7 @@ impl Default for UiState {
             expand_request: None,
             collapsed_panels: Vec::new(),
             compact_tabs: Vec::new(),
+            compact_name_chars: Vec::new(),
             tab_full_widths: Vec::new(),
             tab_bars: Default::default(),
             maximize_request: None,
@@ -1390,7 +1406,10 @@ impl UiState {
                             Tab::Inspector | Tab::World | Tab::Debug => {
                                 tree.split_right(np.node, 0.75, tabs)
                             }
-                            Tab::Docs => tree.split_right(np.node, 0.55, tabs),
+                            Tab::Docs => {
+                                let width = tree[np.node].rect().map_or(f32::NAN, |r| r.width());
+                                tree.split_right(np.node, docs_split(width), tabs)
+                            }
                             _ => tree.split_below(np.node, 0.7, tabs),
                         };
                         self.focus_tab_now(tab);
@@ -1450,6 +1469,19 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_docs_column_is_a_reading_width() {
+        // A wide scene view: 38%, at most 480 px.
+        let f = docs_split(1600.0);
+        assert!(((1.0 - f) * 1600.0 - 480.0).abs() < 0.5);
+        let f = docs_split(1000.0);
+        assert!(((1.0 - f) * 1000.0 - 380.0).abs() < 0.5);
+        // Narrow: 340 px, but never more than half.
+        let f = docs_split(600.0);
+        assert!((f - 0.5).abs() < 1e-6 || (1.0 - f) * 600.0 <= 340.5);
+        assert_eq!(docs_split(f32::NAN), 0.6);
+    }
 
     #[test]
     fn frame_parts_start_exact_then_smooth() {
