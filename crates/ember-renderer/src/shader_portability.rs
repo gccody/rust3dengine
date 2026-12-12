@@ -259,6 +259,7 @@ mod without_a_gpu {
             deform: None,
             fade: 0.0,
             lod: crate::frame::DrawLod::ALL,
+            lightmap: None,
         }
     }
 

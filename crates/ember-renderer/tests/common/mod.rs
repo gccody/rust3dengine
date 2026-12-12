@@ -190,6 +190,7 @@ pub fn draw(
         deform: None,
         fade: 0.0,
         lod: ember_renderer::DrawLod::ALL,
+        lightmap: None,
     }
 }
 

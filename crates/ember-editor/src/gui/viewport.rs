@@ -240,6 +240,7 @@ pub fn debug_view_label(v: ember_runtime::renderer::DebugView) -> &'static str {
         D::Wireframe => "Wireframe",
         D::Overdraw => "Overdraw",
         D::LightComplexity => "Light complexity",
+        D::LightmapDensity => "Lightmap density",
     }
 }
 

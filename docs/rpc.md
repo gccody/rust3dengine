@@ -211,7 +211,8 @@ with `texture.import_settings` / `texture.set_import_settings`; see
 
 `render.screenshot` accepts `view` to capture a debug view (`unlit`, `normals`,
 `roughness`, `metallic`, `ambient_occlusion`, `lighting_only`,
-`indirect_lighting`, `reflections`, `wireframe`, `overdraw`, `light_complexity`;
+`indirect_lighting`, `reflections`, `wireframe`, `overdraw`, `light_complexity`,
+`lightmap_density`;
 `render.debug_views` lists them), e.g.
 `ember-ctl -p my_game render.screenshot '{"camera": "editor", "view": "normals"}'`.
 Fog, color grading, eye adaptation and MSAA are scene settings

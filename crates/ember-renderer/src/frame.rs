@@ -800,12 +800,15 @@ pub enum DebugView {
     Overdraw,
     /// How many point and spot lights reach each pixel (heat map: blue 1, green 4, red 8+).
     LightComplexity,
+    /// A checker of lightmap texels on lightmapped surfaces (dark red: no lightmap), to
+    /// judge texel density.
+    LightmapDensity,
 }
 
 impl DebugView {
     /// Every view. New views are appended, so an index into this list (the editor stores
     /// one per project) keeps naming the same view.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Lit,
         Self::Unlit,
         Self::LightingOnly,
@@ -818,6 +821,7 @@ impl DebugView {
         Self::LightComplexity,
         Self::IndirectLighting,
         Self::Reflections,
+        Self::LightmapDensity,
     ];
 
     /// Snake-case name used by RPC and the editor (`"lit"`, `"normals"`, ...).
@@ -836,6 +840,7 @@ impl DebugView {
             Self::Wireframe => "wireframe",
             Self::Overdraw => "overdraw",
             Self::LightComplexity => "light_complexity",
+            Self::LightmapDensity => "lightmap_density",
         }
     }
 
@@ -861,6 +866,7 @@ impl DebugView {
             Self::LightComplexity => 9,
             Self::IndirectLighting => 10,
             Self::Reflections => 11,
+            Self::LightmapDensity => 12,
         }
     }
 
@@ -877,6 +883,7 @@ impl DebugView {
                 | Self::AmbientOcclusion
                 | Self::Overdraw
                 | Self::LightComplexity
+                | Self::LightmapDensity
         )
     }
 }
@@ -1019,6 +1026,22 @@ pub struct DrawItem {
     /// Which views draw it: [`DrawLod::ALL`] for ordinary draws; the levels of an object
     /// with levels of detail tell captures at which distances they are drawn.
     pub lod: DrawLod,
+    /// The mesh's baked lightmap ([`crate::Renderer::set_lightmaps`]): its diffuse ambient
+    /// light then comes from the lightmap instead of volumes, probes and sky. `mesh` must be
+    /// the [`crate::LightmapDraw::mesh`] the lightmap was uploaded with. Ignored for
+    /// deformed draws.
+    pub lightmap: Option<DrawLightmap>,
+}
+
+/// Where a draw's lightmap is ([`crate::LightmapDraw::lightmap`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DrawLightmap {
+    /// Index of the mesh's first vertex in the uploaded lightmap UVs.
+    pub first_uv: u32,
+    /// Index of the first texel of its page.
+    pub first_texel: u32,
+    /// Width and height of its page.
+    pub page_size: u32,
 }
 
 /// Which views draw a [`DrawItem`] (see [`DrawItem::lod`]).

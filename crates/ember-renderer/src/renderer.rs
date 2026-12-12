@@ -18,6 +18,9 @@ mod gi_relight;
 mod gi_surface;
 pub(crate) use gi_surface::SURFACE_ATLAS_FORMAT;
 mod instances;
+mod lightmaps;
+pub use lightmaps::LightmapDraw;
+pub(crate) use lightmaps::{LIGHTMAP_BINDING, LightmapResources};
 mod outline_flood;
 pub use instances::MAX_FRAME_MESH_INSTANCES;
 mod gpu_particles;
@@ -537,6 +540,8 @@ struct ViewStorage {
     joint_buffer: GrowBuffer,
     morph_weight_buffer: GrowBuffer,
     view_group: wgpu::BindGroup,
+    /// [`LightmapResources::generation`] `view_group` was made with.
+    view_lightmaps: u64,
     shadow_map: ShadowMap,
     shadow_atlas: ShadowAtlas,
     shadow_cache: crate::shadow_cache::ShadowTileCache,
@@ -546,7 +551,12 @@ struct ViewStorage {
 
 impl ViewStorage {
     /// Empty storage: small buffers that grow on use, a placeholder shadow map and atlas.
-    fn new(device: &wgpu::Device, pipelines: &Pipelines, view_buffer: &wgpu::Buffer) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        pipelines: &Pipelines,
+        view_buffer: &wgpu::Buffer,
+        lightmaps: &LightmapResources,
+    ) -> Self {
         let storage = wgpu::BufferUsages::STORAGE;
         let draw_buffer = GrowBuffer::new(
             device,
@@ -566,6 +576,7 @@ impl ViewStorage {
                 instances: &instance_buffer.buffer,
                 joints: &joint_buffer.buffer,
                 morph_weights: &morph_weight_buffer.buffer,
+                lightmap_uvs: &lightmaps.uvs,
             },
         );
         Self {
@@ -575,6 +586,7 @@ impl ViewStorage {
             joint_buffer,
             morph_weight_buffer,
             view_group,
+            view_lightmaps: lightmaps.generation,
             shadow_map: ShadowMap::new(device, 1024, 1),
             shadow_atlas: ShadowAtlas::new(device, 1),
             shadow_cache: crate::shadow_cache::ShadowTileCache::default(),
@@ -1071,6 +1083,10 @@ pub struct Renderer {
     /// Adapted EV of eye adaptation (persists across frames).
     exposure_state_buffer: wgpu::Buffer,
     view_group: wgpu::BindGroup,
+    /// [`LightmapResources::generation`] `view_group` was made with.
+    view_lightmaps: u64,
+    /// The uploaded lightmaps ([`Self::set_lightmaps`]).
+    lightmaps: LightmapResources,
 
     /// The 3D color LUT (`None`: no LUT, an identity placeholder is bound).
     lut: Option<LutInfo>,
@@ -1298,6 +1314,7 @@ impl Renderer {
         let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
         let view_stride = (size_of::<ViewUniform>() as u64).div_ceil(alignment) * alignment;
         let view_buffer = uniform_buffer(device, "view uniforms", view_stride * VIEW_SLOTS);
+        let lightmaps = LightmapResources::new(device);
         let storage = wgpu::BufferUsages::STORAGE;
         let draw_buffer = GrowBuffer::new(
             device,
@@ -1318,9 +1335,15 @@ impl Renderer {
                 instances: &instance_buffer.buffer,
                 joints: &joint_buffer.buffer,
                 morph_weights: &morph_weight_buffer.buffer,
+                lightmap_uvs: &lightmaps.uvs,
             },
         );
-        let capture_storage = Some(Box::new(ViewStorage::new(device, &pipelines, &view_buffer)));
+        let capture_storage = Some(Box::new(ViewStorage::new(
+            device,
+            &pipelines,
+            &view_buffer,
+            &lightmaps,
+        )));
         let empty_deform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("empty morph deltas"),
             size: 32,
@@ -1395,6 +1418,8 @@ impl Renderer {
             ),
             exposure_state_buffer,
             view_group,
+            view_lightmaps: lightmaps.generation,
+            lightmaps,
             lut: None,
             lut_view,
             tony_lut_view: None,
@@ -1500,6 +1525,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: buffers.morph_weights.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: buffers.lightmap_uvs.as_entire_binding(),
                 },
             ],
         })
@@ -2932,10 +2961,13 @@ impl Renderer {
                     ),
                     self.fx.area.as_entire_binding(),
                 ],
-                &[(
-                    DECAL_BINDING,
-                    wgpu::BindingResource::TextureView(self.decals.view()),
-                )],
+                &[
+                    (
+                        DECAL_BINDING,
+                        wgpu::BindingResource::TextureView(self.decals.view()),
+                    ),
+                    (LIGHTMAP_BINDING, self.lightmaps.texels.as_entire_binding()),
+                ],
             ));
         }
         if self.sky_group.is_none() {
@@ -3135,6 +3167,7 @@ struct ViewBuffers<'a> {
     instances: &'a wgpu::Buffer,
     joints: &'a wgpu::Buffer,
     morph_weights: &'a wgpu::Buffer,
+    lightmap_uvs: &'a wgpu::Buffer,
 }
 
 /// Most textures [`Renderer::set_light_textures`] takes.
@@ -3223,6 +3256,7 @@ mod tests {
                 }),
                 fade: 0.0,
                 lod: crate::frame::DrawLod::ALL,
+                lightmap: None,
             });
         }
         let settings = crate::RenderSettings::default();

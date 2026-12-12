@@ -1146,6 +1146,17 @@ impl Renderer {
             return None;
         };
         let mut gpu_draw = GpuDraw::new(item);
+        // Lightmap UVs are indexed by the vertex index, which counts from the pool page.
+        if gpu_draw.lightmap[0] != crate::uniforms::NO_LIGHTMAP {
+            match &mesh.geometry {
+                Some(Geometry::Pooled(slot)) => gpu_draw.lightmap[1] = slot.base_vertex,
+                Some(Geometry::Own { .. }) => gpu_draw.lightmap[1] = 0,
+                None => gpu_draw.lightmap[0] = crate::uniforms::NO_LIGHTMAP,
+            }
+            if item.deform.is_some() {
+                gpu_draw.lightmap[0] = crate::uniforms::NO_LIGHTMAP;
+            }
+        }
         if self.capturing {
             // Captures draw the level of their own choice whole.
             gpu_draw.toon[3] = 0.0;
@@ -1439,7 +1450,8 @@ impl Renderer {
         let grew_weights = self
             .morph_weight_buffer
             .ensure(device, weight_bytes.len() as u64);
-        if grew_draws || grew_instances || grew_joints || grew_weights {
+        let lightmaps_changed = self.view_lightmaps != self.lightmaps.generation;
+        if grew_draws || grew_instances || grew_joints || grew_weights || lightmaps_changed {
             self.view_group = Self::create_view_group(
                 device,
                 &self.pipelines,
@@ -1449,8 +1461,10 @@ impl Renderer {
                     instances: &self.instance_buffer.buffer,
                     joints: &self.joint_buffer.buffer,
                     morph_weights: &self.morph_weight_buffer.buffer,
+                    lightmap_uvs: &self.lightmaps.uvs,
                 },
             );
+            self.view_lightmaps = self.lightmaps.generation;
         }
         // Reused draws are in the buffer already (the frame prepared last uploaded them,
         // see `plan_draw_preparation`): only the prepared ones are written.

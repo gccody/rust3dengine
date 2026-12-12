@@ -36,6 +36,7 @@ pub mod ies;
 pub mod image_data;
 pub mod lighting;
 mod lighting_uniforms;
+pub mod lightmap;
 mod lights;
 mod ltc;
 pub mod lut;
@@ -70,10 +71,11 @@ pub use image_data::{ProceduralSky, vertical_gradient_equirect};
 pub use lut::{ColorLut, LutInput};
 pub use renderer::{
     CpuTiming, DrawTiming, FrameStats, GPU_DETAILS, GPU_PASS_GROUPS, GPU_TIMING_LEASE_FRAMES,
-    GpuTiming, ImportedModel, ImportedNode, LightTexture, MAX_DECALS, MAX_FRAME_MESH_INSTANCES,
-    MAX_LIGHT_TEXTURES, MAX_RENDER_SCALE, MAX_TIMED_DRAWS, MIN_RENDER_SCALE, PROCEDURAL_SKY_SIZE,
-    PassTiming, PreparedFrame, ProbeRefreshRequest, ProbeRefreshStep, QueueGate, Renderer,
-    ShadowRenderCounts, ShadowTileStats, clamp_render_scale, scaled_size, srgb_to_linear,
+    GpuTiming, ImportedModel, ImportedNode, LightTexture, LightmapDraw, MAX_DECALS,
+    MAX_FRAME_MESH_INSTANCES, MAX_LIGHT_TEXTURES, MAX_RENDER_SCALE, MAX_TIMED_DRAWS,
+    MIN_RENDER_SCALE, PROCEDURAL_SKY_SIZE, PassTiming, PreparedFrame, ProbeRefreshRequest,
+    ProbeRefreshStep, QueueGate, Renderer, ShadowRenderCounts, ShadowTileStats, clamp_render_scale,
+    scaled_size, srgb_to_linear,
 };
 pub use texture_options::TextureOptions;
 pub use uniforms::{MAX_DIRECTIONAL_LIGHTS, MAX_POINT_LIGHTS, MAX_SHADOW_TILES, MAX_SPOT_LIGHTS};
@@ -88,10 +90,10 @@ pub use effects::{ProbeHandle, ReflectionProbeDesc, StylizedShading};
 pub use error::RenderError;
 pub use frame::{
     AlphaMode, CameraDesc, DECAL_LAYER_COUNT, DEFAULT_DECAL_LAYERS, DebugLine, DebugTriangle,
-    DebugView, DecalDesc, Deform, DirectionalLightDesc, DrawChanges, DrawItem, DrawLod, FrameDesc,
-    InstanceBatch, JointMatrix, LightTextureId, MaterialLayers, MaterialParams, MeshHandle,
-    MeshInstance, PointLightDesc, SamplerOptions, SpotLightDesc, SunCookie, TextureFilter,
-    TextureHandle, TextureWrap, UvTransform, sanitized_fade,
+    DebugView, DecalDesc, Deform, DirectionalLightDesc, DrawChanges, DrawItem, DrawLightmap,
+    DrawLod, FrameDesc, InstanceBatch, JointMatrix, LightTextureId, MaterialLayers, MaterialParams,
+    MeshHandle, MeshInstance, PointLightDesc, SamplerOptions, SpotLightDesc, SunCookie,
+    TextureFilter, TextureHandle, TextureWrap, UvTransform, sanitized_fade,
 };
 pub use gpu_particles::{
     GPU_CURVE_SAMPLES, GpuParticleCurves, GpuParticleEmitter, GpuParticleNoise, GpuParticleSpawn,

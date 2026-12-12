@@ -83,6 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             deform: None,
             fade: 0.0,
             lod: ember_renderer::DrawLod::ALL,
+            lightmap: None,
         });
     };
     add(

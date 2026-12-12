@@ -455,8 +455,9 @@ screen-space reflections and the sky, as each material picks them up, clear coat
 `Normals` (world normal × 0.5 + 0.5), `Roughness`, `Metallic`, `AmbientOcclusion` (SSAO combined
 with occlusion textures), `Wireframe` (lit image plus edges; edge lists are built from the index
 buffer the first time a mesh is shown, read back once), `Overdraw` (every opaque and transparent
-surface adds one, no depth test; heat map blue 1 → green 4 → red 8+) and `LightComplexity`
-(point/spot lights reaching each pixel, same heat map). Data views write display values directly
+surface adds one, no depth test; heat map blue 1 → green 4 → red 8+), `LightComplexity`
+(point/spot lights reaching each pixel, same heat map) and `LightmapDensity` (a checker of
+lightmap texels on lightmapped surfaces, dark red elsewhere; see *Baked lightmaps*). Data views write display values directly
 and skip fog, bloom, eye adaptation, grading and FXAA; the sky is black in them.
 
 `Lit`, `LightingOnly`, `Wireframe`, `IndirectLighting` and `Reflections` are radiance and go

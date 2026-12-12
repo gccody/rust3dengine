@@ -1155,6 +1155,7 @@ fn hole() -> DrawItem {
         deform: None,
         fade: 0.0,
         lod: DrawLod::ALL,
+        lightmap: None,
     }
 }
 
@@ -3824,6 +3825,7 @@ impl SceneRenderer {
                     deform: None,
                     fade,
                     lod: DrawLod::ALL,
+                    lightmap: None,
                 });
             }
             MeshSource::Editable(m) => {
@@ -3854,6 +3856,7 @@ impl SceneRenderer {
                         deform: None,
                         fade,
                         lod: DrawLod::ALL,
+                        lightmap: None,
                     });
                 }
             }
@@ -3931,6 +3934,7 @@ impl SceneRenderer {
                         deform,
                         fade,
                         lod: DrawLod::ALL,
+                        lightmap: None,
                     });
                 }
             }
