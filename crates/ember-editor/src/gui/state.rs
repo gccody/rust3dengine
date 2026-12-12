@@ -387,6 +387,10 @@ pub struct Prefs {
     pub snap_to_objects: bool,
     /// Clear the console when entering play mode.
     pub clear_console_on_play: bool,
+    /// A game started with Play From Here starts on that spot again when
+    /// it restarts its scene (R in the templates), as Unreal's PIE from
+    /// here does; off, a restart starts where the scene puts the player.
+    pub play_from_restarts_on_spot: bool,
     /// Orbiting turns around the selection (when it is in view) instead
     /// of the point the camera looks at.
     pub orbit_selection: bool,
@@ -475,6 +479,7 @@ impl Default for Prefs {
             snap_to_objects: true,
             surface_align: false,
             clear_console_on_play: false,
+            play_from_restarts_on_spot: true,
             orbit_selection: true,
             direct_pick: false,
             hierarchy_compact: false,

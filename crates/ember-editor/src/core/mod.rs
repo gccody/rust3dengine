@@ -2421,7 +2421,7 @@ impl EditorCore {
     /// [`EditorCore::zip_export`] writes), if there is one: after a new
     /// export it describes the old files, so every export path brings it
     /// up to date rather than leaving a stale zip to be shared by mistake.
-    pub fn existing_zip(report: &ExportReport, out_dir: &Path) -> Option<std::path::PathBuf> {
+    pub fn existing_zip(report: &ExportReport, out_dir: &Path) -> Option<PathBuf> {
         let path = default_zip_path(report, out_dir);
         path.is_file().then_some(path)
     }

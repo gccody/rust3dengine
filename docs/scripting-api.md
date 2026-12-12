@@ -2654,9 +2654,11 @@ says once in the console what to add.
   put on a chosen spot before `on_start`. Scripts that place the player at
   the start or show a title screen or intro skip that when it is true (the
   Spawn point and Title screen templates do). The engine also puts the
-  player back on the spot when an `on_start` moved it anyway. False in
-  exported games and after the game changes scenes (a restart starts
-  normally).
+  player back on the spot when an `on_start` moved it anyway. A restart
+  (`scene.load(scene.current())`, R in the templates) starts on the spot
+  again and keeps it true, unless **Preferences → Restart at Play From Here
+  spot** is off (then a restart starts normally). False in exported games
+  and after the game loads another scene.
 * `debug.line(a: vec3, b: vec3, color: vec3)` — draw a line this frame.
 * `debug.warn(message: str)` — log a warning. (`print(...)` logs info.)
 

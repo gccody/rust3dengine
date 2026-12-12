@@ -1478,6 +1478,14 @@ pub fn preferences_body(u: &mut Ui, ui: &mut UiState) {
     );
     c |= widgets::row_with_tip(
         u,
+        "Restart at Play From Here spot",
+        Some(
+            "A game started with Play From Here (Ctrl+Shift+F5, or right-click in the scene) starts on that spot again when it restarts its scene (R in the templates). Off: a restart puts the player where the scene does.",
+        ),
+        |u| widgets::checkbox(u, &mut ui.prefs.play_from_restarts_on_spot).changed(),
+    );
+    c |= widgets::row_with_tip(
+        u,
         "Simple inspector",
         Some(
             "The beginner's view of the Inspector and Scene Settings: advanced settings left at their defaults are hidden and some rows have plainer names. Also in the Inspector's header and View ▸ Simple inspector.",

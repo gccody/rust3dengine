@@ -75,8 +75,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "play.from_here",
-        params: "position?: [x,y,z] | origin: [x,y,z], direction: [x,y,z]",
-        doc: "Play From Here: start (or restart) play mode with the player standing on `position`, or on the surface the ray hits (as level.placement_point). The player is the first active entity tagged `player`, else the first with a CharacterController; it is moved before any `on_start` runs, and the edited scene is untouched. Returns {player: int | null, position: [x,y,z] | null} (the player's origin in the game).",
+        params: "position?: [x,y,z] | origin: [x,y,z], direction: [x,y,z], keep_on_restart?: bool (true)",
+        doc: "Play From Here: start (or restart) play mode with the player standing on `position`, or on the surface the ray hits (as level.placement_point). With `keep_on_restart`, the game restarting its scene (`scene.load(scene.current())`) starts the player there again. The player is the first active entity tagged `player`, else the first with a CharacterController; it is moved before any `on_start` runs, and the edited scene is untouched. Returns {player: int | null, position: [x,y,z] | null} (the player's origin in the game).",
     },
     MethodDoc {
         name: "play.characters",
@@ -378,7 +378,8 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                         .point
                 }
             };
-            let player = core.start_play_from(spot).map_err(from_editor)?;
+            let keep = opt_bool(p, "keep_on_restart")?.unwrap_or(true);
+            let player = core.start_play_from(spot, keep).map_err(from_editor)?;
             let position = player.map(|id| {
                 core.active_world()
                     .global_transform(id)

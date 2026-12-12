@@ -3835,7 +3835,7 @@ fn cursor_ground(core: &mut EditorCore, ui: &UiState) -> Option<Vec3> {
 /// Starts (or restarts) the game with the player standing on `spot`
 /// ([`EditorCore::start_play_from`]); the outcome goes to the status bar.
 pub fn play_from_spot(core: &mut EditorCore, ui: &mut UiState, spot: Vec3) {
-    let r = core.start_play_from(spot);
+    let r = core.start_play_from(spot, ui.prefs.play_from_restarts_on_spot);
     match ui.report(r, |_| String::new()) {
         Some(Some(_)) => ui.status(format!(
             "Playing from ({:.1}, {:.1}, {:.1}) · the game has the keyboard and mouse (Shift+Esc releases them)",

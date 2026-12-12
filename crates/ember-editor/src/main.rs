@@ -279,7 +279,7 @@ fn run(a: Args) -> Result<(), String> {
                 println!("note: {note}");
             }
             // A zip an earlier export left is brought up to date too.
-            if a.zip || ember_editor::core::EditorCore::existing_zip(&report, &out).is_some() {
+            if a.zip || EditorCore::existing_zip(&report, &out).is_some() {
                 let z = core.zip_export(&report, &out).map_err(|e| e.to_string())?;
                 println!(
                     "  zip:    {} (send this file to share the game)",
