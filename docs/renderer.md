@@ -1560,6 +1560,9 @@ material); on, the slot gets its own filter and wrap rows.
   meshes and settings.
 * `collision` (a box fitted to each mesh's bounds, its convex hull or its exact triangles, on
   every mesh entity except skinned ones) is added when the model is placed.
+* `animation_sources` (*Animations from other models*): other models whose clips this one
+  plays, retargeted onto its skeleton when its clips load; see
+  [animation.md](animation.md#retargeting).
 
 Geometry settings are applied by the glTF importer on every load
 (`ParseOptions::processing`, `mesh_process`):

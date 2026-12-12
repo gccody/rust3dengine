@@ -4958,11 +4958,22 @@ pub fn model_nodes(model: &ImportedModel) -> ModelLayout {
 }
 
 /// Parses a glTF/GLB asset on the CPU (no GPU needed, textures are not
-/// decoded) and returns its node structure and animation names.
+/// decoded) and returns its node structure and animation names (those it borrows
+/// from other models included).
 pub fn load_model_nodes(assets: &dyn AssetSource, path: &str) -> Result<ModelLayout, String> {
     let parsed =
         crate::asset_import::parse_model(assets, path, crate::asset_import::ModelDetail::Layout)?;
-    Ok(scene_layout(&parsed.scene))
+    let mut layout = scene_layout(&parsed.scene);
+    // Animations borrowed from other models count too: the placed model gets an animator.
+    if !crate::asset_import::model_settings(assets, path)
+        .0
+        .animation_sources
+        .is_empty()
+        && let Ok(library) = crate::animation::load_library(assets, path)
+    {
+        layout.animations = library.clip_names();
+    }
+    Ok(layout)
 }
 
 /// Node structure and animation names of a parsed glTF document (CPU only; what

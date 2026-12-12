@@ -921,6 +921,8 @@ pub struct ImportSettingsDialog {
     pub materials: Option<std::sync::Arc<ModelMaterials>>,
     /// The material asset of each glTF material (the remap being edited), by index.
     pub remap: Vec<Option<String>>,
+    /// How the model's bones match each model it borrows animations from.
+    pub retarget: super::import_animations::Reports,
 }
 
 impl ImportSettingsDialog {
@@ -942,6 +944,7 @@ impl ImportSettingsDialog {
             settings,
             materials,
             remap,
+            retarget: Vec::new(),
         }
     }
 
@@ -1042,6 +1045,12 @@ pub fn show_settings(
     ui: &mut UiState,
     mut d: ImportSettingsDialog,
 ) {
+    super::import_animations::refresh(
+        core,
+        &d.model,
+        &d.settings.animation_sources,
+        &mut d.retarget,
+    );
     let files = ui.assets.files.clone();
     let dragging = &mut ui.dragging_asset;
     let mut split = false;
@@ -1338,6 +1347,20 @@ fn settings_body(
     widgets::hint(
         u,
         "Textures: the images embedded in the model (and images of a .gltf without import settings of their own). Their colour space follows the material slot; BC7 for colour and data, BC5 for normal maps.",
+    );
+    u.add_space(6.0);
+    let mut ctx = FieldCtx {
+        files,
+        dragging_asset: dragging,
+        dragging_entities: &mut None,
+        entities: &[],
+    };
+    super::import_animations::rows(
+        u,
+        &d.model,
+        &mut d.settings.animation_sources,
+        &d.retarget,
+        &mut ctx,
     );
 }
 

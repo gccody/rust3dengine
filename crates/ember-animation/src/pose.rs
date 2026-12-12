@@ -62,7 +62,7 @@ pub struct NodePose {
 pub type Pose = BTreeMap<usize, NodePose>;
 
 /// Evaluation options.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EvalOptions {
     /// Root-motion node: on the base layer and the slot layers, the horizontal (X/Z)
     /// translation of this node is held at each clip's first frame, so that the motion can
@@ -72,6 +72,20 @@ pub struct EvalOptions {
     /// Also hold the root-motion node's rotation about +Y (yaw) at each clip's first frame
     /// (see [`root_motion_yaw_delta`]).
     pub root_motion_yaw: bool,
+    /// The up direction in the root-motion node's parent space (unit length; `None`: +Y).
+    /// A rig exported Z-up has a turned node above its hips: there the vertical axis of the
+    /// hips' translation is not their Y, and only the motion across it is pinned and
+    /// extracted (see [`root_motion_delta_up`]).
+    pub root_motion_up: Option<Vec3>,
+}
+
+/// `v` with its motion away from `start` across `up` removed (only the change along `up`
+/// is kept). Exact for +Y.
+fn pin_across(v: Vec3, start: Vec3, up: Option<Vec3>) -> Vec3 {
+    match up {
+        Some(up) if up != Vec3::Y => start + up * (v - start).dot(up),
+        _ => Vec3::new(start.x, v.y, start.z),
+    }
 }
 
 /// [`NodeSlot::animated`] bit of the translation.
@@ -519,9 +533,7 @@ fn evaluate_nodes(
                         Property::Translation | Property::Scale => {
                             let mut v = channel.vec3_at(key);
                             if pin.is_some() && property == Property::Translation {
-                                let start = channel.sample_vec3(0.0);
-                                v.x = start.x;
-                                v.z = start.z;
+                                v = pin_across(v, channel.sample_vec3(0.0), options.root_motion_up);
                             }
                             if additive {
                                 v = additive_vec3(property, v, channel.sample_vec3(0.0));
@@ -747,6 +759,18 @@ pub fn yaw_displacement(
 /// over it by their weight, as they do the pose.
 #[must_use]
 pub fn root_motion_delta(player: &AnimationPlayer, clips: &[Clip], node: usize) -> Vec3 {
+    root_motion_delta_up(player, clips, node, Vec3::Y)
+}
+
+/// [`root_motion_delta`] for a parent space whose up direction is `up` (unit length; see
+/// [`EvalOptions::root_motion_up`]): the displacement across `up`.
+#[must_use]
+pub fn root_motion_delta_up(
+    player: &AnimationPlayer,
+    clips: &[Clip],
+    node: usize,
+    up: Vec3,
+) -> Vec3 {
     let total = blend_root_layers(player, node, Vec3::ZERO, |layer| {
         let mut sum = Vec3::ZERO;
         for_layer_playbacks(
@@ -762,7 +786,11 @@ pub fn root_motion_delta(player: &AnimationPlayer, clips: &[Clip], node: usize) 
         );
         sum
     });
-    Vec3::new(total.x, 0.0, total.z)
+    if up == Vec3::Y {
+        Vec3::new(total.x, 0.0, total.z)
+    } else {
+        total - up * total.dot(up)
+    }
 }
 
 /// The weighted root-motion yaw change (radians about +Y) of the base layer (and the slot
@@ -1075,6 +1103,7 @@ mod tests {
         let opts = EvalOptions {
             root_motion_node: Some(0),
             root_motion_yaw: false,
+            ..EvalOptions::default()
         };
         let mut travelled = Vec3::ZERO;
         for _ in 0..30 {
@@ -1096,6 +1125,46 @@ mod tests {
         assert!(root_motion_delta(&p, &clips, 0).abs_diff_eq(Vec3::new(0.0, 0.0, 5.0), 1e-4));
         // A node without a translation channel moves nothing.
         assert_eq!(root_motion_delta(&p, &clips, 1), Vec3::ZERO);
+    }
+
+    #[test]
+    fn root_motion_follows_the_up_axis_of_a_turned_parent() {
+        // The same walk under a parent turned −90° about X (a Z-up export): the world's up
+        // is the parent's +Z, the walk's world +Z travel is the parent's −Y.
+        let turn = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let up = turn.inverse() * Vec3::Y;
+        let local = |v: Vec3| turn.inverse() * v;
+        let t = Channel::translation(
+            0,
+            Interpolation::Linear,
+            vec![0.0, 0.5, 1.0],
+            &[
+                local(Vec3::ZERO),
+                local(Vec3::new(0.0, 0.2, 1.0)),
+                local(Vec3::new(0.0, 0.0, 2.0)),
+            ],
+        )
+        .unwrap();
+        let clips = vec![Clip::new("walk", vec![t], 1).unwrap()];
+        let mut p = AnimationPlayer::new();
+        p.layer_mut(0).unwrap().play(0, true, 1.0);
+        let opts = EvalOptions {
+            root_motion_node: Some(0),
+            root_motion_up: Some(up),
+            ..EvalOptions::default()
+        };
+        p.advance(0.5, &clips);
+        let d = turn * root_motion_delta_up(&p, &clips, 0, up);
+        assert!(d.abs_diff_eq(Vec3::new(0.0, 0.0, 1.0), 1e-5), "{d}");
+        let pinned = turn * evaluate(&p, &clips, &rest(), opts)[&0].translation.unwrap();
+        assert!(
+            pinned.abs_diff_eq(Vec3::new(0.0, 0.2, 0.0), 1e-5),
+            "only the bob stays: {pinned}"
+        );
+        // Taking the parent's Y as up instead loses the travel and lifts the character by
+        // the bob.
+        let wrong = turn * root_motion_delta(&p, &clips, 0);
+        assert!(wrong.abs_diff_eq(Vec3::new(0.0, 0.2, 0.0), 1e-5), "{wrong}");
     }
 
     #[test]
@@ -1128,6 +1197,7 @@ mod tests {
         let opts = EvalOptions {
             root_motion_node: Some(0),
             root_motion_yaw: false,
+            ..EvalOptions::default()
         };
         let t = evaluate(&p, &clips, &rest(), opts)[&0].translation.unwrap();
         assert_eq!((t.x, t.z), (0.0, 0.0), "the slot layer is pinned too");
@@ -1237,6 +1307,7 @@ mod tests {
         let opts = EvalOptions {
             root_motion_node: Some(0),
             root_motion_yaw: true,
+            ..EvalOptions::default()
         };
         let pose = evaluate(&p, &clips, &[RestPose::default()], opts);
         assert!(
@@ -1291,6 +1362,7 @@ mod tests {
         let pinned = EvalOptions {
             root_motion_node: Some(0),
             root_motion_yaw: true,
+            ..EvalOptions::default()
         };
         let cases = [
             (&crossfading, rest(), EvalOptions::default()),

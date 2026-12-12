@@ -16,11 +16,12 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use ember_runtime::animation::{
-    ClipLibrary, apply_pose, load_library, rest_pose, sample_clip_pose, seek, snapshot,
+    ClipLibrary, RetargetReport, apply_pose, load_library, rest_pose, retarget_report,
+    sample_clip_pose, seek, snapshot,
 };
 use ember_runtime::core::assets::{AssetSource, normalize_path};
 use ember_runtime::core::glam::Vec3;
-use ember_runtime::core::import_settings::{CollisionImport, settings_path};
+use ember_runtime::core::import_settings::{AnimationSource, CollisionImport, settings_path};
 use ember_runtime::core::{Animator, EntityId, Transform};
 use ember_runtime::render::{ModelLayout, instantiate_model_nodes, load_model_nodes};
 use serde_json::{Value, json};
@@ -35,7 +36,9 @@ type FileStamp = (u64, Option<SystemTime>, Option<SystemTime>);
 /// Editor-side preview state (see the module docs).
 #[derive(Debug, Default)]
 pub(crate) struct PreviewState {
-    libraries: RefCell<HashMap<String, (FileStamp, Arc<ClipLibrary>)>>,
+    /// Libraries by model, with the stamps of the model and of every model it borrows
+    /// animations from.
+    libraries: RefCell<HashMap<String, (Vec<FileStamp>, Arc<ClipLibrary>)>>,
     /// The animator and history label of the last edit-mode preview.
     last: Option<(EntityId, String)>,
 }
@@ -43,16 +46,24 @@ pub(crate) struct PreviewState {
 impl EditorCore {
     /// The clip library of `path`, cached until the file changes.
     pub(crate) fn preview_library(&self, path: &str) -> EditorResult<Arc<ClipLibrary>> {
-        let (size, modified) = self
-            .assets
-            .full_path(path)
-            .ok()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map_or((0, None), |m| (m.len(), m.modified().ok()));
-        let stamp: FileStamp = (size, modified, self.assets.modified(&settings_path(path)));
+        let stamp_of = |path: &str| -> FileStamp {
+            let (size, modified) = self
+                .assets
+                .full_path(path)
+                .ok()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map_or((0, None), |m| (m.len(), m.modified().ok()));
+            (size, modified, self.assets.modified(&settings_path(path)))
+        };
+        let stamps = |library: &ClipLibrary| -> Vec<FileStamp> {
+            std::iter::once(path)
+                .chain(library.source_models().iter().map(String::as_str))
+                .map(stamp_of)
+                .collect()
+        };
         if let Some((cached, library)) = self.animation_preview.libraries.borrow().get(path)
-            && *cached == stamp
-            && stamp.1.is_some()
+            && cached.first().is_some_and(|s| s.1.is_some())
+            && *cached == stamps(library)
         {
             return Ok(library.clone());
         }
@@ -60,7 +71,7 @@ impl EditorCore {
         self.animation_preview
             .libraries
             .borrow_mut()
-            .insert(path.to_owned(), (stamp, library.clone()));
+            .insert(path.to_owned(), (stamps(&library), library.clone()));
         Ok(library)
     }
 
@@ -132,7 +143,8 @@ impl EditorCore {
         let clips: Vec<Value> = library
             .clips()
             .iter()
-            .map(|clip| {
+            .enumerate()
+            .map(|(i, clip)| {
                 let mut events: Vec<(f32, &str)> = animator
                     .events
                     .iter()
@@ -142,6 +154,7 @@ impl EditorCore {
                 events.sort_by(|a, b| a.0.total_cmp(&b.0));
                 json!({
                     "name": clip.name(),
+                    "from": library.clip_origin(i),
                     "duration": clip.duration(),
                     "channels": clip.channels().len(),
                     "events": events
@@ -156,6 +169,22 @@ impl EditorCore {
             "clips": clips,
             "warnings": library.warnings(),
         }))
+    }
+
+    /// How the bones of `model` match those of `source.model` when it borrows that model's
+    /// animations with `source`'s bone map (see
+    /// [`ember_runtime::animation::RetargetReport`]).
+    pub fn retarget_report(
+        &self,
+        model: &str,
+        source: &AnimationSource,
+    ) -> EditorResult<RetargetReport> {
+        let model = normalize_path(model).map_err(|e| invalid(e.to_string()))?;
+        let source = source
+            .clone()
+            .sanitized()
+            .ok_or_else(|| invalid(format!("`{}` is not a glTF model path", source.model)))?;
+        retarget_report(self.assets.as_ref(), &model, &source).map_err(invalid)
     }
 
     /// Shows `clip` at `time` (clamped to the clip). In edit mode the pose is applied to the

@@ -1,4 +1,4 @@
-# Animation graphs and IK
+# Animation graphs, retargeting and IK
 
 An **animation graph** (`.animgraph.ron`) is a state machine that decides what a
 character's animator plays. Scripts only set the graph's *parameters*
@@ -159,6 +159,53 @@ character). The rest of the API (explicit blend times and speed, stopping,
 querying, slots made by scripts) is in
 [scripting-api.md](scripting-api.md#montages).
 
+## Retargeting
+
+A character can play another character's animations: a mannequin's walk cycle
+on a taller hero, a Mixamo clip on a rig exported from Blender with other bone
+names and other bone axes. Open the model's import settings (the Animator's
+**More clips: From other models…** button, or the model's Import Settings in
+the Assets panel) and under **Animations from other models** pick the model
+whose clips to borrow. Its clips then belong to this model like its own: they
+are listed by the Animator (marked with a link, "from <model>" on hover), the
+graph editor's motion pickers, sequences and scripts (`play_animation("Walk")`).
+A clip whose name the model already has keeps the model's own.
+
+How a clip is carried over (once, when the model's clips load; playing a
+borrowed clip costs what playing a native one does):
+
+* **Bones match by name.** Equal names first, then a canonical form that
+  ignores namespaces (`mixamorig:`), exporter prefixes (`DEF-`, `Bip01`),
+  separators, case, the spelling of sides and common synonyms, so
+  `mixamorig:LeftUpLeg`, `thigh_l`, `Thigh.L` and `Bip01 L Thigh` are one
+  bone. The section shows "12 of 14 bones matched"; open **Bone map** to see
+  every bone with the bone driving it and pick a different one (or none) where
+  the names are unusual. Picks are marked •, and **Match automatically again**
+  forgets them.
+* **Rotations transfer relative to the rest poses.** Each bone's change of
+  *world* rotation from its rest pose on the source is applied to the matching
+  bone's world rest rotation, so bones with different axes, a root turned by a
+  Z-up export and extra or missing bones in between all come out right. The
+  two rest poses must show the same posture: both in T-pose, or both in
+  A-pose.
+* **Proportions stay the target's.** Only rotations transfer; bone lengths
+  are the target's own.
+* **The hips' motion scales with the legs.** The source's root-motion bone
+  (the hips) moves by its change from rest times the ratio of the two leg
+  lengths (hip height above the lowest bone under it), so a long-legged
+  character covers ground in proportion and its feet do not slide. Root
+  motion, read from that translation, follows. Root motion is taken across
+  the world's up axis, also for rigs whose hips sit under a turned node.
+* Cubic-spline clips are sampled at 30 keys a second; scale and morph-weight
+  channels are not carried over.
+
+The settings live in the model's `.import.ron` (`animation_sources: [(model:
+"models/mannequin.glb", clips: ["Walk"], bone_map: {"spine_01":
+"mixamorig:Spine"})]`); `model.set_import_settings` and
+`model.retarget_report` (the bone matches) do the same over RPC. Borrowing is
+not transitive (a source's own borrowed clips are not followed), so it can
+never loop.
+
 ## Debugging in play mode
 
 While the game runs, the panel shows the debugged character (pick another in
@@ -241,7 +288,9 @@ what it can and logs each problem once.
   montages (`play_montage`, `stop_montage`, `on_montage_ended`, ...); see
   [scripting-api.md](scripting-api.md#animation-graphs-state-machines).
 * Editor RPC: `animgraph.create`, `get`, `set`, `check`, `clips`, `assign`,
-  `users`, `preview_blend`, `state`, `set_parameter`; see [rpc.md](rpc.md).
+  `users`, `preview_blend`, `state`, `set_parameter`; `model.retarget_report`
+  and the `animation_sources` of `model.set_import_settings` for
+  [retargeting](#retargeting); see [rpc.md](rpc.md).
 
 ## Runtime behaviour
 
@@ -287,6 +336,4 @@ pelvises are entity references that prefabs and copies remap like joint
 targets. The editor's RPC edits them like any component (`component.set`,
 `two_bone_ik`, `look_at_ik`, `foot_ik`).
 
-**Retargeting** (playing one model's clips on another skeleton by bone name or
-a bone map) is not available yet: export the clips with the skeleton that
-plays them.
+Clips made for another skeleton play through [retargeting](#retargeting).

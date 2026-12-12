@@ -808,6 +808,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 | InspectorAction::Grading(_)
                 | InspectorAction::OpenAnimGraph(_)
                 | InspectorAction::NewAnimGraph(_)
+                | InspectorAction::ModelSettings(_)
                 // Previews manage their own (replacing) undo step; wrapping
                 // them in an inspector edit stacked "Inspector edit" steps.
                 | InspectorAction::PreviewAnimation(..)
@@ -1055,6 +1056,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 ui.report(r.map(|_| ()), |_| String::new());
             }
             InspectorAction::OpenAnimGraph(path) => super::anim_graph_ui::open(ui, &path),
+            InspectorAction::ModelSettings(model) => {
+                super::import_dialog::open_settings(core, ui, &model);
+            }
             InspectorAction::NewAnimGraph(model) => {
                 ui.dialog = Some(super::dialogs::new_anim_graph(
                     &super::dialogs::default_anim_graph_dir(&ui.assets.dir),
@@ -1390,6 +1394,8 @@ pub(super) enum InspectorAction {
     OpenAnimGraph(String),
     /// Create an animation graph for the entity's model and assign it.
     NewAnimGraph(String),
+    /// Open a model's import settings (where it borrows other models' animations).
+    ModelSettings(String),
 }
 
 /// The kind of shape "Fit to mesh" gives `id`'s collider: a primitive's own
@@ -2131,8 +2137,18 @@ fn animator_ui(
             }
         });
     }
-    // Clip list from the model.
-    let clips: Vec<(String, f64)> = core
+    if !a.source.is_empty() {
+        row(u, "More clips", |u| {
+            if widgets::icon_text_button(u, icons::PERSON_SIMPLE_RUN, "From other models…")
+                .on_hover_text("Play another model's animations on this one, retargeted onto its skeleton (in the model's import settings)")
+                .clicked()
+            {
+                actions.push(InspectorAction::ModelSettings(a.source.clone()));
+            }
+        });
+    }
+    // Clip list from the model (with the model a borrowed clip comes from).
+    let clips: Vec<(String, f64, Option<String>)> = core
         .animation_clips(id)
         .ok()
         .and_then(|v| v.get("clips").and_then(|c| c.as_array()).cloned())
@@ -2142,14 +2158,20 @@ fn animator_ui(
             Some((
                 c.get("name")?.as_str()?.to_string(),
                 c.get("duration").and_then(|d| d.as_f64()).unwrap_or(0.0),
+                c.get("from")
+                    .and_then(|f| f.as_str())
+                    .map(|f| f.rsplit('/').next().unwrap_or(f).to_string()),
             ))
         })
         .collect();
     let mut names: Vec<String> = vec!["(none)".to_string()];
-    names.extend(clips.iter().map(|(n, d)| format!("{n}  ({d:.2}s)")));
+    names.extend(clips.iter().map(|(n, d, from)| match from {
+        Some(f) => format!("{n}  ({d:.2}s, from {f})"),
+        None => format!("{n}  ({d:.2}s)"),
+    }));
     let mut idx = clips
         .iter()
-        .position(|(n, _)| *n == a.autoplay)
+        .position(|(n, _, _)| *n == a.autoplay)
         .map_or(0, |i| i + 1);
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     if a.graph.is_empty() {
@@ -2239,9 +2261,19 @@ fn animator_ui(
             p.clip = p.clip.min(clips.len() - 1);
             let mut changed = false;
             // Every clip with its length; clicking one previews it.
-            for (i, (name, duration)) in clips.iter().enumerate() {
-                let text = format!("{name}  ·  {duration:.2} s");
-                if u.selectable_label(i == p.clip, text).clicked() && i != p.clip {
+            for (i, (name, duration, from)) in clips.iter().enumerate() {
+                // A borrowed clip is marked with a link; where it comes from is on hover
+                // (a model name could widen the column).
+                let text = match from {
+                    Some(_) => format!("{}  {name}  ·  {duration:.2} s", icons::LINK),
+                    None => format!("{name}  ·  {duration:.2} s"),
+                };
+                let r = u.selectable_label(i == p.clip, text);
+                let r = match from {
+                    Some(f) => r.on_hover_text(format!("Retargeted from {f}")),
+                    None => r,
+                };
+                if r.clicked() && i != p.clip {
                     p.clip = i;
                     p.time = 0.0;
                     changed = true;

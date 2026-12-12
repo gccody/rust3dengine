@@ -45,7 +45,7 @@ use std::sync::Arc;
 use ember_animation::{
     AnimationPlayer, BLEND_SPACE_BASE, BlendMode, Channel, Clip, ClipError, EvalOptions,
     EventMarker, Interpolation, NodeSlot, Pose, PoseBuffer, PoseScratch, Property, RestPose,
-    crossed_ordered, evaluate, evaluate_with, marker_order, root_motion_delta,
+    crossed_ordered, evaluate, evaluate_with, marker_order, root_motion_delta_up,
     root_motion_yaw_delta, wrap_time,
 };
 use ember_core::anim_graph::{AnimGraph, parse_graph};
@@ -80,6 +80,37 @@ pub struct ClipLibrary {
     node_skins: Vec<Option<usize>>,
     root_motion_node: Option<usize>,
     warnings: Vec<String>,
+    /// Per node, the world's up direction in its parent's rest space (+Y unless a node
+    /// above it is turned, as in Z-up exports): the vertical of its root motion.
+    up: Vec<Vec3>,
+    /// Per clip, the model it was retargeted from (`None`: the model's own clip).
+    clip_origins: Vec<Option<String>>,
+    /// The models whose clips were retargeted into the library (see
+    /// [`ember_core::import_settings::AnimationSource`]), for cache invalidation.
+    source_models: Vec<String>,
+}
+
+/// The shallowest node a translation channel of `clips` animates: the default root-motion
+/// node.
+fn default_root_node(clips: &[Clip], parents: &[Option<usize>]) -> Option<usize> {
+    let depth = |mut n: usize| {
+        let mut d = 0usize;
+        while let Some(p) = parents.get(n).copied().flatten() {
+            d += 1;
+            n = p;
+            if d > parents.len() {
+                break;
+            }
+        }
+        d
+    };
+    clips
+        .iter()
+        .flat_map(|c| c.channels())
+        .filter(|c| c.property() == Property::Translation)
+        .map(|c| (depth(c.target()), c.target()))
+        .min()
+        .map(|(_, node)| node)
 }
 
 impl ClipLibrary {
@@ -112,25 +143,34 @@ impl ClipLibrary {
         }
         let node_parents: Vec<Option<usize>> = scene.nodes.iter().map(|n| n.parent).collect();
         // Default root-motion node: the shallowest node with a translation channel.
-        let depth = |mut n: usize| {
-            let mut d = 0usize;
-            while let Some(p) = node_parents.get(n).copied().flatten() {
-                d += 1;
-                n = p;
-                if d > node_parents.len() {
-                    break;
+        let root_motion_node = default_root_node(&clips, &node_parents);
+        let up = (0..rest.len())
+            .map(|n| {
+                // The parent's world rest rotation, from the root down.
+                let mut rotation = Quat::IDENTITY;
+                let mut cursor = node_parents[n];
+                let mut guard = 0usize;
+                while let Some(p) = cursor.filter(|p| *p < rest.len()) {
+                    rotation = rest[p].rotation * rotation;
+                    cursor = node_parents[p];
+                    guard += 1;
+                    if guard > rest.len() {
+                        break;
+                    }
                 }
-            }
-            d
-        };
-        let root_motion_node = clips
-            .iter()
-            .flat_map(|c| c.channels())
-            .filter(|c| c.property() == Property::Translation)
-            .map(|c| (depth(c.target()), c.target()))
-            .min()
-            .map(|(_, node)| node);
+                let up = rotation.inverse() * Vec3::Y;
+                // Snapped to +Y when it is (nearly) +Y, so ordinary rigs keep the exact path.
+                if up.is_finite() && up.y < 1.0 - 1e-6 {
+                    up.normalize()
+                } else {
+                    Vec3::Y
+                }
+            })
+            .collect();
         Self {
+            up,
+            clip_origins: vec![None; clips.len()],
+            source_models: Vec::new(),
             clips,
             rest,
             node_names: scene.nodes.iter().map(|n| n.name.clone()).collect(),
@@ -188,6 +228,114 @@ impl ClipLibrary {
     #[must_use]
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    /// The model clip `clip` was retargeted from (`None` for the model's own clips).
+    #[must_use]
+    pub fn clip_origin(&self, clip: usize) -> Option<&str> {
+        self.clip_origins.get(clip)?.as_deref()
+    }
+
+    /// The models whose clips were retargeted into this library.
+    #[must_use]
+    pub fn source_models(&self) -> &[String] {
+        &self.source_models
+    }
+
+    /// Which nodes are skin joints (all `false` without skins).
+    fn bone_flags(&self) -> Vec<bool> {
+        let mut bones = vec![false; self.node_count()];
+        for &j in self.skins.iter().flatten() {
+            if let Some(b) = bones.get_mut(j) {
+                *b = true;
+            }
+        }
+        bones
+    }
+
+    /// Adds the clips of `source` (another model's library, `model` its path) retargeted
+    /// onto this library's skeleton (see [`ember_animation::retarget`]). Problems (no
+    /// matching bones, a clip name this library has, a clip `source` lacks) are recorded in
+    /// [`Self::warnings`].
+    pub fn add_retargeted(
+        &mut self,
+        source: &ClipLibrary,
+        model: &str,
+        settings: &ember_core::import_settings::AnimationSource,
+    ) {
+        let s_bones = source.bone_flags();
+        let t_bones = self.bone_flags();
+        let src = ember_animation::Skeleton {
+            names: &source.node_names,
+            parents: &source.node_parents,
+            rest: &source.rest,
+            bones: &s_bones,
+        };
+        let tgt = ember_animation::Skeleton {
+            names: &self.node_names,
+            parents: &self.node_parents,
+            rest: &self.rest,
+            bones: &t_bones,
+        };
+        let map = ember_animation::match_bones(&src, &tgt, &settings.bone_map);
+        let mut warnings: Vec<String> = map
+            .warnings
+            .iter()
+            .map(|w| format!("animations from {model}: {w}"))
+            .collect();
+        let mut added = Vec::new();
+        if map.matched() == 0 {
+            warnings.push(format!(
+                "animations from {model}: no bone matches this model's (map them in the import settings)"
+            ));
+        } else {
+            for name in &settings.clips {
+                if source.clip_index(name).is_none() {
+                    warnings.push(format!("animations from {model}: it has no clip `{name}`"));
+                }
+            }
+            for clip in &source.clips {
+                if !settings.clips.is_empty() && !settings.clips.iter().any(|c| c == clip.name()) {
+                    continue;
+                }
+                if self.clip_index(clip.name()).is_some()
+                    || added.iter().any(|c: &Clip| c.name() == clip.name())
+                {
+                    warnings.push(format!(
+                        "animations from {model}: clip `{}` skipped (the model has one of that name)",
+                        clip.name()
+                    ));
+                    continue;
+                }
+                match ember_animation::retarget_clip(
+                    clip,
+                    &src,
+                    &tgt,
+                    &map,
+                    source.root_motion_node,
+                ) {
+                    Ok(Some(c)) => added.push(c),
+                    Ok(None) => warnings.push(format!(
+                        "animations from {model}: clip `{}` moves no matched bone",
+                        clip.name()
+                    )),
+                    Err(e) => warnings.push(format!(
+                        "animations from {model}: clip `{}` skipped: {e}",
+                        clip.name()
+                    )),
+                }
+            }
+        }
+        self.clip_origins
+            .extend(std::iter::repeat_n(Some(model.to_string()), added.len()));
+        self.clips.extend(added);
+        if self.root_motion_node.is_none() {
+            self.root_motion_node = default_root_node(&self.clips, &self.node_parents);
+        }
+        if !self.source_models.iter().any(|m| m == model) {
+            self.source_models.push(model.to_string());
+        }
+        self.warnings.extend(warnings);
     }
 
     /// A bone mask covering the subtrees of the nodes named in `roots` (comma separated;
@@ -282,7 +430,96 @@ pub fn load_library(assets: &dyn AssetSource, path: &str) -> Result<ClipLibrary,
     // the node list, so clip node indices match the instantiated model's.
     let parsed =
         crate::asset_import::parse_model(assets, path, crate::asset_import::ModelDetail::Layout)?;
+    let mut library = ClipLibrary::from_scene(&parsed.scene);
+    let (settings, _) = crate::asset_import::model_settings(assets, path);
+    for source in &settings.animation_sources {
+        match load_animation_source(assets, path, &source.model) {
+            Ok(from) => library.add_retargeted(&from, &source.model, source),
+            Err(e) => library.warnings.push(e),
+        }
+    }
+    Ok(library)
+}
+
+/// The library of the model `model` that `path` borrows animations from: only its own
+/// clips (the sources of a source are not followed, so borrowing can never loop).
+fn load_animation_source(
+    assets: &dyn AssetSource,
+    path: &str,
+    model: &str,
+) -> Result<ClipLibrary, String> {
+    if model == path {
+        return Err(format!(
+            "animations from {model}: a model cannot borrow its own"
+        ));
+    }
+    let parsed =
+        crate::asset_import::parse_model(assets, model, crate::asset_import::ModelDetail::Layout)
+            .map_err(|e| format!("animations from {model}: {e}"))?;
     Ok(ClipLibrary::from_scene(&parsed.scene))
+}
+
+/// How the bones of a model match those of a model it borrows animations from (for the
+/// editor's bone map): per bone of the model, the source bone driving it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct RetargetReport {
+    /// The model's bones (skin joints; every node without skins) with their source bone.
+    pub bones: Vec<(String, Option<String>)>,
+    /// The source model's bones, for picking a match.
+    pub source_bones: Vec<String>,
+    /// The source model's clips.
+    pub clips: Vec<String>,
+    /// Problems with the map.
+    pub warnings: Vec<String>,
+}
+
+/// The bone matching of `source` onto the model `path` (see [`RetargetReport`]).
+///
+/// # Errors
+/// Either model cannot be loaded, or `source` is `path` itself.
+pub fn retarget_report(
+    assets: &dyn AssetSource,
+    path: &str,
+    source: &ember_core::import_settings::AnimationSource,
+) -> Result<RetargetReport, String> {
+    let parsed =
+        crate::asset_import::parse_model(assets, path, crate::asset_import::ModelDetail::Layout)?;
+    let target = ClipLibrary::from_scene(&parsed.scene);
+    let from = load_animation_source(assets, path, &source.model)?;
+    let (s_bones, t_bones) = (from.bone_flags(), target.bone_flags());
+    let map = ember_animation::match_bones(
+        &ember_animation::Skeleton {
+            names: &from.node_names,
+            parents: &from.node_parents,
+            rest: &from.rest,
+            bones: &s_bones,
+        },
+        &ember_animation::Skeleton {
+            names: &target.node_names,
+            parents: &target.node_parents,
+            rest: &target.rest,
+            bones: &t_bones,
+        },
+        &source.bone_map,
+    );
+    let listed = |bones: &[bool], n: usize| bones.iter().all(|b| !b) || bones[n];
+    Ok(RetargetReport {
+        bones: (0..target.node_count())
+            .filter(|&n| listed(&t_bones, n))
+            .map(|n| {
+                (
+                    target.node_names[n].clone(),
+                    map.targets[n].map(|s| from.node_names[s].clone()),
+                )
+            })
+            .collect(),
+        source_bones: (0..from.node_count())
+            .filter(|&n| listed(&s_bones, n))
+            .map(|n| from.node_names[n].clone())
+            .collect(),
+        clips: from.clip_names(),
+        warnings: map.warnings,
+    })
 }
 
 /// The pose of one clip at `time` (clamped to the clip), for previews. Only animated
@@ -1388,8 +1625,9 @@ impl AnimatorRuntime {
             .then(|| settings.root_node.or(library.default_root_motion_node()))
             .flatten()
             .filter(|&n| n < library.node_count());
+        let up = root.and_then(|n| library.up.get(n).copied());
         self.root_local = root.map(|node| {
-            let local = root_motion_delta(&self.player, clips, node);
+            let local = root_motion_delta_up(&self.player, clips, node, up.unwrap_or(Vec3::Y));
             let yaw = if settings.root_yaw {
                 root_motion_yaw_delta(&self.player, clips, node)
             } else {
@@ -1404,6 +1642,7 @@ impl AnimatorRuntime {
             EvalOptions {
                 root_motion_node: root,
                 root_motion_yaw: settings.root_yaw,
+                root_motion_up: up,
             },
             &mut self.pose,
             scratch,

@@ -790,12 +790,17 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "model.import_settings",
         params: "path: string",
-        doc: "A model's import settings: {scale, up_axis, baked, materials, material_names, collision, normals, smoothing_angle, tangents, optimize, lod_count, lod_reduction, texture_max_size, texture_compression}. Scale and up axis are part of the asset (`baked`: false only in settings files written before that, which applied them to placed instances' roots); materials are the model's material remap (by glTF material, every instance uses them unless it sets a slot); collision (\"None\"|\"Box\"|\"ConvexHull\"|\"Mesh\") applies when it is placed in a scene; normals (\"Import\"|\"Smooth\"|\"Flat\"), tangents (\"Import\"|\"Generate\"), optimize, generated levels of detail (`<node>_LOD<n>` nodes) and the embedded images' texture_max_size (int|null) and texture_compression (\"Auto\"|\"Off\") apply every time it loads.",
+        doc: "A model's import settings: {scale, up_axis, baked, materials, material_names, collision, normals, smoothing_angle, tangents, optimize, lod_count, lod_reduction, texture_max_size, texture_compression}. Scale and up axis are part of the asset (`baked`: false only in settings files written before that, which applied them to placed instances' roots); materials are the model's material remap (by glTF material, every instance uses them unless it sets a slot); collision (\"None\"|\"Box\"|\"ConvexHull\"|\"Mesh\") applies when it is placed in a scene; normals (\"Import\"|\"Smooth\"|\"Flat\"), tangents (\"Import\"|\"Generate\"), optimize, generated levels of detail (`<node>_LOD<n>` nodes) and the embedded images' texture_max_size (int|null) and texture_compression (\"Auto\"|\"Off\") apply every time it loads. `animation_sources` (listed when there are any): [{model, clips?, bone_map?}], other models whose clips the model plays, retargeted onto its skeleton when it loads (clips: the ones taken, empty for all; bone_map: {<this model's bone>: <source bone>|\"\"} overriding the automatic matches).",
     },
     MethodDoc {
         name: "model.set_import_settings",
-        params: "path: string, settings: {scale?, up_axis?, materials?, collision?, normals?, smoothing_angle?, tangents?, optimize?, lod_count?, lod_reduction?, texture_max_size?, texture_compression?}",
+        params: "path: string, settings: {scale?, up_axis?, materials?, collision?, normals?, smoothing_angle?, tangents?, optimize?, lod_count?, lod_reduction?, texture_max_size?, texture_compression?, animation_sources?}",
         doc: "Change a model's import settings (missing fields keep their values; values are clamped: smoothing_angle 0-180, lod_count 0-4, lod_reduction 0.1-0.9). Scale, up axis, materials and geometry settings reload the model everywhere; a scale or up-axis change re-bases the root nodes of its placed instances in the open scene (one undo step) and in other scenes and prefabs (on disk), keeping parts moved by hand where they were; collision applies to placements made afterwards; geometry settings rewrite the `lod` of its instances in the open scene (one undo step) and in other scenes and prefabs (on disk). Returns the stored settings.",
+    },
+    MethodDoc {
+        name: "model.retarget_report",
+        params: "path: string, source: string, bone_map?: {<bone>: <source bone>|\"\"}",
+        doc: "How the bones of model `path` match those of model `source` when it borrows its animations (see model.set_import_settings `animation_sources`): {bones: [[bone, source bone|null]], source_bones, clips, warnings}. Bones match by name, then by a canonical form (`mixamorig:LeftUpLeg` = `thigh_l`); `bone_map` overrides.",
     },
     MethodDoc {
         name: "model.dimensions",
@@ -2850,6 +2855,22 @@ pub fn dispatch(
                 .map_err(from_editor)?;
             serde_json::to_value(&stored).map_err(|e| RpcError::app(e.to_string()))
         }
+        "model.retarget_report" => {
+            let path = req_str(p, "path")?;
+            let bone_map = match param(p, "bone_map") {
+                None | Some(Value::Null) => Default::default(),
+                Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+                    RpcError::invalid_params(format!("`bone_map` must map names to names: {e}"))
+                })?,
+            };
+            let source = ember_runtime::core::import_settings::AnimationSource {
+                model: req_str(p, "source")?.to_string(),
+                clips: Vec::new(),
+                bone_map,
+            };
+            let report = core.retarget_report(path, &source).map_err(from_editor)?;
+            serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))
+        }
         "model.dimensions" => {
             let path = req_str(p, "path")?;
             let dims = core.model_dimensions(path).map_err(from_editor)?;
@@ -3412,6 +3433,97 @@ mod tests {
     /// Importing a model that carries glTF physics (`OMI_physics_body` / `OMI_physics_shape`)
     /// gives its nodes their bodies, colliders and triggers, as one undo step; the import
     /// settings' generated colliders do not replace them.
+    /// A model borrows another's animations over RPC: the bone report, the settings, the
+    /// placed model's animator and its clip list (with where each clip comes from).
+    #[test]
+    fn models_borrow_animations_over_rpc() {
+        use ember_runtime::renderer::samples::{BipedStyle, biped_glb};
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        core.write_asset_bytes(
+            "chars/mannequin.glb",
+            &biped_glb(BipedStyle::Mannequin).unwrap(),
+        )
+        .unwrap();
+        core.write_asset_bytes("chars/hero.glb", &biped_glb(BipedStyle::Hero).unwrap())
+            .unwrap();
+        let report = rpc(
+            &mut core,
+            "model.retarget_report",
+            json!({"path": "chars/hero.glb", "source": "chars/mannequin.glb"}),
+        )
+        .unwrap();
+        let bones = report["bones"].as_array().unwrap();
+        assert!(bones.contains(&json!(["thigh_l", "mixamorig:LeftUpLeg"])));
+        assert!(
+            bones.contains(&json!(["spine_01", null])),
+            "spine ≠ spine_01"
+        );
+        assert_eq!(report["clips"], json!(["Walk", "Wave"]));
+        // The map fills the gap.
+        let report = rpc(
+            &mut core,
+            "model.retarget_report",
+            json!({"path": "chars/hero.glb", "source": "chars/mannequin.glb",
+                   "bone_map": {"spine_01": "mixamorig:Spine"}}),
+        )
+        .unwrap();
+        assert!(
+            report["bones"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(["spine_01", "mixamorig:Spine"]))
+        );
+        for bad in [
+            json!({"path": "chars/hero.glb", "source": "chars/missing.glb"}),
+            json!({"path": "chars/hero.glb", "source": "../x.glb"}),
+            json!({"path": "chars/hero.glb", "source": "chars/hero.glb"}),
+            json!({"path": "chars/hero.glb", "source": "chars/mannequin.glb", "bone_map": [1]}),
+        ] {
+            assert!(
+                rpc(&mut core, "model.retarget_report", bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+
+        let s = rpc(
+            &mut core,
+            "model.set_import_settings",
+            json!({"path": "chars/hero.glb", "settings": {"animation_sources": [
+                {"model": "chars/mannequin.glb", "bone_map": {"spine_01": "mixamorig:Spine"}}
+            ]}}),
+        )
+        .unwrap();
+        assert_eq!(
+            s["animation_sources"][0]["model"],
+            json!("chars/mannequin.glb")
+        );
+        let got = rpc(
+            &mut core,
+            "model.import_settings",
+            json!({"path": "chars/hero.glb"}),
+        )
+        .unwrap();
+        assert_eq!(got["animation_sources"], s["animation_sources"]);
+        // Placed, the hero gets an animator whose clips include the borrowed Walk.
+        let root = rpc(&mut core, "model.import", json!({"path": "chars/hero.glb"})).unwrap();
+        let root = EntityId(root["id"].as_u64().unwrap());
+        let clips = core.animation_clips(root).unwrap();
+        let clips = clips["clips"].as_array().unwrap();
+        let from = |name: &str| {
+            clips
+                .iter()
+                .find(|c| c["name"] == json!(name))
+                .map(|c| c["from"].clone())
+        };
+        assert_eq!(from("Walk"), Some(json!("chars/mannequin.glb")));
+        assert_eq!(from("Wave"), Some(Value::Null), "the hero's own Wave stays");
+    }
+
     #[test]
     fn model_import_creates_gltf_physics() {
         use ember_runtime::core::{BodyType, Collider, MeshColliderShape, RigidBody};

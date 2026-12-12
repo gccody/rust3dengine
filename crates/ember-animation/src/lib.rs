@@ -6,7 +6,8 @@
 //! [`BlendSpace`]s, pose
 //! [`evaluate`]-ion with override and additive blending, exactly-once animation
 //! [`events`], root motion, skinning palettes, easing curves for tweening and inverse
-//! kinematics solvers ([`ik`]: two-bone chains, aiming, ground alignment).
+//! kinematics solvers ([`ik`]: two-bone chains, aiming, ground alignment), and
+//! [`retarget`]-ing clips between differently built skeletons.
 //!
 //! The crate depends only on `glam`: it knows nothing about entities, files or GPUs. The
 //! runtime imports clips from glTF, binds node indices to entities, applies [`Pose`]s to the
@@ -20,6 +21,7 @@ pub mod events;
 pub mod ik;
 pub mod player;
 pub mod pose;
+pub mod retarget;
 pub mod skin;
 
 pub use blend::{BlendPoint, BlendSpace, BlendSpaceError, MAX_BLEND_POINTS};
@@ -35,9 +37,10 @@ pub use player::{
 };
 pub use pose::{
     EvalOptions, NodePose, NodeSlot, Pose, PoseBuffer, PoseScratch, RestPose, displacement,
-    evaluate, evaluate_into, evaluate_with, root_motion_delta, root_motion_yaw_delta,
-    yaw_displacement, yaw_of,
+    evaluate, evaluate_into, evaluate_with, root_motion_delta, root_motion_delta_up,
+    root_motion_yaw_delta, yaw_displacement, yaw_of,
 };
+pub use retarget::{BoneMap, Skeleton, canonical_bone_name, match_bones, retarget_clip};
 pub use skin::{
     SkinError, joint_palette, joint_palette_into, validate_inverse_binds, validate_joint_indices,
 };
