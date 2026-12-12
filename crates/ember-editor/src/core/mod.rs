@@ -274,6 +274,10 @@ pub struct EditorCore {
     play_saves: PlaySaves,
     /// Animation previews: cached clip libraries and the last preview's undo entry.
     animation_preview: animation::PreviewState,
+    /// Animation graph previews by graph path (see `core::anim_preview`).
+    anim_previews: BTreeMap<String, anim_preview::AnimPreview>,
+    /// Counts preview uses (the least recently used preview closes first).
+    anim_preview_clock: u64,
     /// The sequence shown in the viewport while the timeline scrubs (see `core::sequence`).
     sequence_preview: Option<SequencePreview>,
     /// The timeline's sounds while it previews (see `core::sequence_audio`).
@@ -416,6 +420,8 @@ impl EditorCore {
             recovery: recovery::RecoveryState::default(),
             prefab_problems: BTreeMap::new(),
             animation_preview: animation::PreviewState::default(),
+            anim_previews: BTreeMap::new(),
+            anim_preview_clock: 0,
             sequence_preview: None,
             navigation: navigation::NavEditorState::default(),
             particle_preview: vfx::ParticlePreview::default(),
@@ -2249,6 +2255,7 @@ impl EditorCore {
 }
 
 mod anim_graph;
+pub mod anim_preview;
 pub use anim_graph::GraphWrite;
 mod animation;
 mod export_text;

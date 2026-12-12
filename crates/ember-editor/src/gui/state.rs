@@ -737,6 +737,8 @@ pub struct UiState {
     pub viewport_texture: Option<egui::TextureId>,
     /// The quad layout's panes as laid out this frame (see `gui::quad_view`).
     pub quad: super::quad_view::QuadPanes,
+    /// The animation graph panel's preview picture (see `gui::anim_preview_ui`).
+    pub anim_preview: super::anim_preview_ui::PreviewFrame,
     /// Box selection in progress.
     pub marquee: Option<Marquee>,
     /// Preferences.
@@ -1022,6 +1024,7 @@ impl Default for UiState {
             hierarchy: HierarchyState::default(),
             viewport_texture: None,
             quad: Default::default(),
+            anim_preview: Default::default(),
             marquee: None,
             prefs: Prefs::default(),
             prefs_dirty: false,

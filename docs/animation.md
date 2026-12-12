@@ -206,6 +206,33 @@ The settings live in the model's `.import.ron` (`animation_sources: [(model:
 not transitive (a source's own borrowed clips are not followed), so it can
 never loop.
 
+## Previewing without playing
+
+**Preview** in the panel's tool bar opens a viewport of its own above the
+parameters (like Unreal's Persona): the graph's model (or the model of the
+first character using it; pick another in the preview's header) stands on a
+floor under a neutral studio light and plays the graph. Nothing in the scene
+changes and the game does not start.
+
+* Drag in the viewport to orbit, right or middle drag to pan, the wheel to
+  zoom; double-click or F frames the model again. The camera follows the
+  model when root motion carries it.
+* The Parameters column shows the preview's live values with sliders (their
+  range is the span of the blend spaces using them); triggers get a **Fire**
+  button. The canvas highlights the playing state, crossfades and the blend
+  position exactly as in play mode, and a selected blend state shows its
+  weights.
+* Play/pause, restart and the playback speed are under the viewport.
+  **Plays** switches between the graph and any single clip of the model; a
+  clip gets a scrub bar (dragging it pauses).
+* **Root motion** moves the model by the animation's root motion (it is put
+  back in the middle after a few metres, so a walk can be watched forever);
+  off, the clips play in place. **Skeleton** draws the bones.
+* Saving an edit to the graph reloads it into the preview, keeping the
+  parameters and states.
+
+`animgraph.preview` does the same over RPC.
+
 ## Debugging in play mode
 
 While the game runs, the panel shows the debugged character (pick another in

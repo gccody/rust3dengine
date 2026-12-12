@@ -134,7 +134,10 @@ playing the running animators reload it) and attached with
 `animgraph.assign` (the animator's `graph` field). In play mode
 `animgraph.state` shows each layer's current state, transition progress and
 blend weights, and `animgraph.set_parameter` drives the parameters like a
-script would.
+script would. Without playing, `animgraph.preview` runs the
+graph (or one clip) on its model in a preview world of its own: set
+parameters, step time, scrub a clip, toggle root motion, and read the
+same state back.
 
 `play.pause` also pauses game audio (sounds on unpausable buses such as `ui`
 keep playing) and `play.stop` silences everything. `audio.state` shows every
@@ -586,6 +589,7 @@ ember-ctl -p my_game plugin.inspector '{"id": 412, "events": [{"plugin": "addons
 | `animgraph.preview_blend` | `id: int, path: string, state: string, layer?: int (0), x: float, y?: float (0), phase?: float (0)` | Edit mode: pose the entity's model as a blend state at a parameter position and cycle phase (0–1). Undoable; consecutive previews share one undo step. Returns `{weights: [{clip, weight}]}`. |
 | `animgraph.state` | `id: int` | Play mode: the animator's running graph: `{path, parameters: [{name, kind, value}], layers: [{index, name, state, normalized_time, transition: {index, from, to, progress}\|null, blend: {position, weights: [[clip, weight]]}\|null, weight}], warnings}`. |
 | `animgraph.set_parameter` | `id: int, name: string, value: number\|bool` | Play mode: set a parameter of the running graph (converted to its type; `true` sets a trigger). Returns `animgraph.state`. |
+| `animgraph.preview` | `path: string, model?: string, close?: bool, motion?: string ("graph" or a clip name), root_motion?: bool, restart?: bool, playing?: bool, speed?: float (0-4), parameters?: {name: number\|bool}, seek?: float, step?: float` | The animation preview, no play mode needed: the graph's model (or `model`) plays the graph, or one clip, in a world of its own (floor, studio light), as the graph panel's Preview shows it. Opens it on first use; the other parameters apply in the order listed; `step` advances time while playing (at most 0.1 s per update, times the speed); `seek` (seconds) scrubs a clip and pauses. Returns `{graph, model, motion: {kind, clip}, playing, speed, root_motion, position, clips, state: animgraph.state\|null, playback: animation.state\|null}`; with `close`: `{closed}`. |
 | `matgraph.create` | `path: string (ends in .matgraph), graph?: object` | Create a material graph (fails if it exists): the given graph, else a starter graph (a base colour and a roughness parameter wired to the Material Output). Undoable. Returns `{path, graph, check}`. |
 | `matgraph.get` | `path: string` | Read a graph: `{path, graph: {description, preview: "Sphere"\|"Cube"\|"Plane", bounds, nodes: [{id, pos, kind, values}], links: [{from, output, to, input}], comments: [{text, pos, size, color}]}, check}`. A node's `kind` is e.g. `"Output"`, `"TexCoord"`, `{"Scalar": 0.5}`, `{"Math": "Multiply"}`, `{"Noise": "Voronoi"}`, `{"ScalarParameter": {name, default, min, max, group}}`, `{"TextureParameter": {name, kind: "Color"\|"Linear"\|"Normal", default, group}}`; `values` holds constants of unconnected inputs by pin. |
 | `matgraph.set` | `path: string, graph: object, label?: string` | Write a whole graph (same JSON as `matgraph.get`; unknown fields are errors). One undo step; materials using it reload. Graphs with errors are saved and the errors returned; only graphs beyond the limits (512 nodes, 2048 links, 128 comments) are refused. Returns `{path, changed, check}`. |

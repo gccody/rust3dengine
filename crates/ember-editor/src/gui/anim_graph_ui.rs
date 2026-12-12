@@ -103,6 +103,9 @@ pub struct GraphDoc {
     menu_at: Option<(GVec2, Option<Node>, Option<usize>)>,
     /// Notify timeline state.
     pub timeline: TimelineState,
+    /// The animation preview's camera and options while it is open (see
+    /// [`super::anim_preview_ui`]).
+    pub preview: Option<super::anim_preview_ui::PreviewView>,
 }
 
 /// A drag on the canvas.
@@ -363,11 +366,29 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     let files = ui.assets.files.clone();
     // The columns leave the canvas at least half of a narrow panel.
     let width = u.available_width();
-    egui::Panel::left(("anim_graph_params", path))
-        .resizable(true)
-        .default_size((width * 0.2).clamp(175.0, 240.0))
-        .size_range(160.0..=360.0)
-        .show(u, |u| parameters_column(u, core, &mut doc));
+    if doc.preview.is_some() {
+        // Persona's layout: the preview viewport above the parameters that drive it.
+        egui::Panel::left(("anim_graph_preview", path))
+            .resizable(true)
+            .default_size((width * 0.27).clamp(240.0, 420.0))
+            .size_range(200.0..=900.0)
+            .show(u, |u| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("anim_graph_preview_scroll", path))
+                    .auto_shrink([false, false])
+                    .show(u, |u| {
+                        super::anim_preview_ui::column(u, core, ui, &mut doc);
+                        u.separator();
+                        parameters_column(u, core, &mut doc);
+                    });
+            });
+    } else {
+        egui::Panel::left(("anim_graph_params", path))
+            .resizable(true)
+            .default_size((width * 0.2).clamp(175.0, 240.0))
+            .size_range(160.0..=360.0)
+            .show(u, |u| parameters_column(u, core, &mut doc));
+    }
     egui::Panel::right(("anim_graph_details", path))
         .resizable(true)
         .default_size((width * 0.28).clamp(240.0, 340.0))
@@ -378,6 +399,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 .auto_shrink([false, false])
                 .show(u, |u| details_column(u, core, &mut doc, &files));
         });
+
     let rect = u.available_rect_before_wrap();
     canvas(u, rect, &mut doc, keyboard);
     let idle =
@@ -402,6 +424,9 @@ fn debug_target(u: &Ui, core: &EditorCore, doc: &mut GraphDoc) {
     doc.snapshot = if core.is_playing() {
         u.ctx().request_repaint();
         doc.debug.and_then(|id| core.anim_graph_state(id).ok())
+    } else if doc.preview.is_some() {
+        // The preview's state, read again when its column draws.
+        core.anim_preview(&doc.path).and_then(|p| p.graph_state())
     } else {
         None
     };
@@ -461,6 +486,15 @@ fn toolbar(u: &mut Ui, core: &mut EditorCore, doc: &mut GraphDoc) {
             }
         }
         u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+            let open = doc.preview.is_some();
+            if u.selectable_label(open, format!("{}  Preview", icons::PLAY_CIRCLE))
+                .on_hover_text(
+                    "Show the model playing this graph in a viewport of its own: drive the parameters, scrub clips, check root motion and the skeleton, without pressing Play",
+                )
+                .clicked()
+            {
+                super::anim_preview_ui::toggle(core, doc);
+            }
             if widgets::icon_button(u, icons::FRAME_CORNERS, "Frame all nodes (F)").clicked() {
                 doc.frame_all();
             }
@@ -576,6 +610,17 @@ fn parameters_column(u: &mut Ui, core: &mut EditorCore, doc: &mut GraphDoc) {
         );
     }
     let live = doc.snapshot.as_ref().map(|s| &s.parameters);
+    // Slider ranges of the live float values (the blend spaces' spans).
+    let ranges: Vec<(f32, f32)> = graph
+        .parameters
+        .iter()
+        .map(|p| {
+            let v = live
+                .and_then(|l| l.iter().find(|s| s.name == p.name))
+                .map_or(p.default, |s| s.value);
+            super::anim_preview_ui::param_range(graph, &p.name, v)
+        })
+        .collect();
     let mut remove = None;
     let mut rename = None;
     let mut retype = None;
@@ -624,6 +669,19 @@ fn parameters_column(u: &mut Ui, core: &mut EditorCore, doc: &mut GraphDoc) {
                     m.close();
                 }
             });
+            if p.kind == ParamKind::Float
+                && let Some(s) = live.and_then(|l| l.iter().find(|s| s.name == p.name))
+            {
+                let (lo, hi) = ranges.get(i).copied().unwrap_or((0.0, 1.0));
+                let mut v = s.value;
+                u.spacing_mut().slider_width = (u.available_width() - 60.0).max(60.0);
+                if u.add(egui::Slider::new(&mut v, lo..=hi).max_decimals(2))
+                    .on_hover_text("Drag to drive the graph live (range: the blend spaces using this parameter)")
+                    .changed()
+                {
+                    set_live = Some((p.name.clone(), v));
+                }
+            }
         });
     }
     if let Some((from, to)) = rename {
@@ -659,13 +717,24 @@ fn parameters_column(u: &mut Ui, core: &mut EditorCore, doc: &mut GraphDoc) {
         graph.parameters.remove(i);
         doc.label = "Delete parameter".into();
     }
-    if let (Some((name, v)), Some(id)) = (set_live, doc.debug)
-        && let Ok(s) = core.set_anim_graph_parameter(id, &name, v)
-    {
-        doc.snapshot = Some(s);
+    if let Some((name, v)) = set_live {
+        if core.is_playing() {
+            if let Some(id) = doc.debug
+                && let Ok(s) = core.set_anim_graph_parameter(id, &name, v)
+            {
+                doc.snapshot = Some(s);
+            }
+        } else if let Some(s) = super::anim_preview_ui::set_param(core, &doc.path, &name, v) {
+            doc.snapshot = Some(s);
+        }
     }
     u.add_space(8.0);
-    if doc.snapshot.is_some() {
+    if doc.snapshot.is_some() && !core.is_playing() {
+        widgets::hint(
+            u,
+            "Live values of the preview: drag them to drive the graph and watch the model.",
+        );
+    } else if doc.snapshot.is_some() {
         widgets::hint(
             u,
             "Live values of the debugged character: change them to test transitions.",
@@ -2563,7 +2632,7 @@ fn blend_space_editor(
         widgets::hint(
             u,
             if live.is_some() {
-                "Live: the point follows the debugged character's parameters."
+                "Live: the point follows the parameters of the preview (or of the debugged character while playing)."
             } else {
                 "Drag a clip's dot to move it; click or drag elsewhere to preview the blend there."
             },

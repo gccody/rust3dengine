@@ -7,6 +7,7 @@
 mod anim_graph_tests;
 pub mod anim_graph_ui;
 pub mod anim_graph_view;
+pub mod anim_preview_ui;
 pub mod asset_tools;
 pub mod assets;
 pub mod blockout_handles;
@@ -194,6 +195,11 @@ struct Gpu {
     pane_scene: Option<SceneRenderer>,
     /// The inactive panes' images, by pane.
     pane_targets: [Option<ViewportTarget>; crate::core::view_panes::PANES],
+    /// Renderer of the animation graph panel's preview (created on first use): its own,
+    /// so the preview's models and eye adaptation never touch the scene view's.
+    anim_preview_scene: Option<SceneRenderer>,
+    /// The animation preview's image.
+    anim_preview_target: Option<ViewportTarget>,
 }
 
 struct GuiCapture<'a> {
@@ -730,6 +736,79 @@ fn render_pane_images(
     }
 }
 
+/// The animation graph panel's preview, when the panel asked for one this frame (see
+/// `anim_preview_ui`); its memory goes when no panel shows it.
+fn render_anim_preview(gpu: &mut Gpu, core: &mut EditorCore, ui: &mut UiState) {
+    let Some(req) = ui.anim_preview.request.take() else {
+        if let Some(t) = gpu.anim_preview_target.take() {
+            gpu.egui_renderer.free_texture(&t.id);
+        }
+        gpu.anim_preview_scene = None;
+        ui.anim_preview.texture = None;
+        return;
+    };
+    let Some(preview) = core.anim_preview(&req.graph) else {
+        return;
+    };
+    if gpu.anim_preview_scene.is_none() {
+        match SceneRenderer::new(&gpu.ctx, VIEWPORT_FORMAT) {
+            Ok(r) => gpu.anim_preview_scene = Some(r),
+            Err(e) => {
+                core.log
+                    .error("animation", format!("animation preview: {e}"));
+                return;
+            }
+        }
+    }
+    if gpu
+        .anim_preview_target
+        .as_ref()
+        .is_none_or(|t| t.size != req.size)
+    {
+        let old = gpu.anim_preview_target.take();
+        gpu.anim_preview_target = Some(new_view_target(gpu, req.size, old));
+    }
+    use ember_runtime::renderer::DebugLine as RDebugLine;
+    let overlay: Vec<RDebugLine> = if req.skeleton {
+        preview
+            .skeleton_lines(anim_preview_ui::SKELETON_COLOR)
+            .into_iter()
+            .map(|l| RDebugLine {
+                a: l.a,
+                b: l.b,
+                color: l.color,
+                depth_test: false,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (Some(scene), Some(target)) = (
+        gpu.anim_preview_scene.as_mut(),
+        gpu.anim_preview_target.as_ref(),
+    ) else {
+        return;
+    };
+    scene.render(
+        &gpu.ctx,
+        preview.world(),
+        preview.settings(),
+        core.assets.as_ref(),
+        req.camera,
+        &[],
+        &overlay,
+        &[],
+        &target.view,
+        req.size.0,
+        req.size.1,
+    );
+    let errors = scene.take_errors();
+    ui.anim_preview.texture = Some((req.graph, target.id));
+    for e in errors {
+        core.log.error("assets", e);
+    }
+}
+
 /// Nearest mesh hit along a ray: (entity, distance).
 fn pick_hit(gpu: &mut Gpu, core: &EditorCore, origin: Vec3, dir: Vec3) -> Option<(EntityId, f32)> {
     let world = core.active_world();
@@ -829,6 +908,8 @@ impl App {
             viewport: None,
             pane_scene: None,
             pane_targets: Default::default(),
+            anim_preview_scene: None,
+            anim_preview_target: None,
         });
         Ok(())
     }
@@ -1553,6 +1634,7 @@ impl App {
         }
 
         render_panes(gpu, &mut self.core, &mut self.ui);
+        render_anim_preview(gpu, &mut self.core, &mut self.ui);
 
         // A few probes of a running irradiance bake per frame (see `lighting_bake`).
         crate::lighting_bake::drive(

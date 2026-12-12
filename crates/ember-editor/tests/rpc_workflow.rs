@@ -253,6 +253,34 @@ fn agent_builds_an_animation_graph_and_drives_it() {
             .unwrap_err();
         assert_eq!(err.code, codes::APP_ERROR, "not playing yet");
 
+        // The preview runs the graph without play mode: fire the trigger and the arm bows.
+        let pv = call(
+            &mut c,
+            "animgraph.preview",
+            json!({"path": "anim/arm.animgraph.ron", "step": 0.1}),
+        );
+        assert_eq!(pv["model"], "models/arm.glb");
+        assert_eq!(pv["state"]["layers"][0]["state"], "wave");
+        let pv = call(
+            &mut c,
+            "animgraph.preview",
+            json!({"path": "anim/arm.animgraph.ron", "parameters": {"bow": true}, "step": 0.5}),
+        );
+        assert_eq!(pv["state"]["layers"][0]["state"], "bend", "{pv}");
+        let pv = call(
+            &mut c,
+            "animgraph.preview",
+            json!({"path": "anim/arm.animgraph.ron", "motion": "bend", "seek": 0.25}),
+        );
+        assert_eq!(pv["playing"], false);
+        assert_eq!(pv["motion"], json!({"kind": "clip", "clip": "bend"}));
+        let closed = call(
+            &mut c,
+            "animgraph.preview",
+            json!({"path": "anim/arm.animgraph.ron", "close": true}),
+        );
+        assert_eq!(closed["closed"], true);
+
         call(&mut c, "play.start", json!({}));
         call(&mut c, "play.step", json!({"frames": 5}));
         let s = call(&mut c, "animgraph.state", json!({"id": root}));

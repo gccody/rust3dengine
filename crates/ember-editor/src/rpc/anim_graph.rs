@@ -65,6 +65,11 @@ pub const METHODS: &[MethodDoc] = &[
         params: "id: int, name: string, value: number|bool",
         doc: "Play mode: set a parameter of an animator's running graph (converted to its type; true sets a trigger). Returns animgraph.state.",
     },
+    MethodDoc {
+        name: "animgraph.preview",
+        params: "path: string, model?: string, close?: bool, motion?: string (\"graph\" or a clip name), root_motion?: bool, restart?: bool, playing?: bool, speed?: float (0-4), parameters?: {name: number|bool}, seek?: float (seconds, clip motion), step?: float (seconds to advance)",
+        doc: "The animation preview (no play mode needed): the graph's model (or `model`) plays the graph, or one clip, in a world of its own with a floor and studio light, as the graph panel's Preview shows it. Opens the preview on first use; the other parameters apply in the order listed; `step` advances time (at most 0.1 s per frame of it, times the speed, while playing). Returns {graph, model, motion: {kind, clip}, playing, speed, root_motion, position, clips: [[name, duration]], state: animgraph.state|null, playback: animation.state|null}; with close: {closed}.",
+    },
 ];
 
 fn param<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
@@ -208,7 +213,79 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 .map_err(from_editor)?;
             Ok(serde_json::to_value(s).unwrap_or(Value::Null))
         })(),
+        "animgraph.preview" => preview(core, p),
         _ => return None,
     };
     Some(result)
+}
+
+/// `animgraph.preview` (see [`METHODS`]).
+fn preview(core: &mut EditorCore, p: &Value) -> Result<Value, RpcError> {
+    use crate::core::anim_preview::{MAX_STEP, PreviewMotion, SPEED_RANGE};
+    let path = req_str(p, "path")?;
+    if param(p, "close").and_then(Value::as_bool) == Some(true) {
+        let graph = ember_runtime::core::anim_graph::graph_path(path)
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+        return Ok(json!({"closed": core.close_anim_preview(&graph)}));
+    }
+    let model = param(p, "model").and_then(Value::as_str);
+    let preview = core.open_anim_preview(path, model).map_err(from_editor)?;
+    if let Some(m) = param(p, "motion") {
+        let m = m
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("`motion` must be \"graph\" or a clip name"))?;
+        let motion = if m == "graph" {
+            PreviewMotion::Graph
+        } else {
+            PreviewMotion::Clip(m.to_string())
+        };
+        preview.set_motion(motion).map_err(from_editor)?;
+    }
+    if let Some(v) = param(p, "root_motion") {
+        let on = v
+            .as_bool()
+            .ok_or_else(|| RpcError::invalid_params("`root_motion` must be a bool"))?;
+        preview.set_root_motion(on).map_err(from_editor)?;
+    }
+    if param(p, "restart").and_then(Value::as_bool) == Some(true) {
+        preview.restart().map_err(from_editor)?;
+    }
+    if let Some(v) = param(p, "playing") {
+        preview.playing = v
+            .as_bool()
+            .ok_or_else(|| RpcError::invalid_params("`playing` must be a bool"))?;
+    }
+    if param(p, "speed").is_some() {
+        preview.speed = number(p, "speed", None)?.clamp(SPEED_RANGE.0, SPEED_RANGE.1);
+    }
+    if let Some(values) = param(p, "parameters") {
+        let values = values
+            .as_object()
+            .ok_or_else(|| RpcError::invalid_params("`parameters` must be an object"))?;
+        for (name, v) in values {
+            let value = match v {
+                Value::Bool(b) => f32::from(u8::from(*b)),
+                other => other.as_f64().map(|f| f as f32).ok_or_else(|| {
+                    RpcError::invalid_params(format!("parameter `{name}` must be a number or bool"))
+                })?,
+            };
+            preview.set_param(name, value).map_err(from_editor)?;
+        }
+    }
+    if param(p, "seek").is_some() {
+        preview
+            .seek(number(p, "seek", None)?)
+            .map_err(from_editor)?;
+    }
+    if param(p, "step").is_some() {
+        let mut left = number(p, "step", None)?.clamp(0.0, 60.0);
+        while left > 0.0 {
+            let dt = left.min(MAX_STEP);
+            preview.step(dt);
+            left -= dt;
+        }
+    } else {
+        preview.step(0.0);
+    }
+    Ok(serde_json::to_value(preview.info()).unwrap_or(Value::Null))
 }
