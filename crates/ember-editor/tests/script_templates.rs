@@ -48,6 +48,7 @@ const FILES: &[(&str, &str)] = &[
     ("scripts/spawn.spk", "Spawn point"),
     ("scripts/checkpoint.spk", "Checkpoint"),
     ("scripts/kill.spk", "Kill zone"),
+    ("scripts/jump_pad.spk", "Jump pad"),
     ("scripts/goal.spk", "Goal"),
     ("scripts/rules.spk", "Game rules"),
     ("scripts/chaser.spk", "Enemy chaser"),
@@ -1151,6 +1152,45 @@ fn kill_zones_respawn_the_player_at_the_last_checkpoint() {
 }
 
 #[test]
+fn jump_pads_launch_walking_players_and_rolling_balls() {
+    let mut p = EntityId::INVALID;
+    let mut b = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        p = player(w, Vec3::new(0.0, 0.0, 2.0), &[]);
+        b = ball(w, Vec3::new(8.0, 0.0, 2.0));
+        // Pads under each, reaching 0.6 m up, so standing on the floor is touching them.
+        for x in [0.0, 8.0] {
+            trigger(
+                w,
+                "Jump Pad",
+                Vec3::new(x, 0.3, 2.0),
+                Vec3::new(1.0, 0.3, 1.0),
+                "scripts/jump_pad.spk",
+                &[("launch_speed", FieldValue::Float(10.0))],
+            );
+        }
+    });
+    let mut player_peak: f32 = 0.0;
+    let mut ball_peak: f32 = 0.0;
+    for _ in 0..90 {
+        sim.step_frames(1, DT);
+        player_peak = player_peak.max(pos(&sim, p).y);
+        ball_peak = ball_peak.max(pos(&sim, b).y);
+    }
+    // 10 m/s up is about 5 m high (less gravity scaling and air friction).
+    assert!(
+        player_peak > 3.5,
+        "the walking player was launched: {player_peak}"
+    );
+    assert!(
+        ball_peak > 3.0,
+        "the rolling ball was launched: {ball_peak}"
+    );
+    assert_no_errors(&sim);
+}
+
+#[test]
 fn a_kill_zone_without_a_spawn_point_restarts_the_level() {
     let mut sim = play_level(|w| {
         floor(w);
@@ -1294,6 +1334,7 @@ fn game_rules_count_the_score_time_out_and_restart() {
         coin(w, "Coin 2", Vec3::new(-6.0, 0.5, -6.0));
         let rules = w.spawn_named("Game Rules");
         w.insert(rules, Tags(vec!["game_rules".into()])).unwrap();
+        let [score, timer, message] = hud(w);
         w.insert(
             rules,
             script(
@@ -1301,19 +1342,31 @@ fn game_rules_count_the_score_time_out_and_restart() {
                 &[
                     ("time_limit", FieldValue::Float(1.0)),
                     ("points_per_coin", FieldValue::Int(5)),
+                    ("show_score", FieldValue::Bool(true)),
+                    ("score_label", FieldValue::Entity(score)),
+                    ("timer_label", FieldValue::Entity(timer)),
+                    ("message_label", FieldValue::Entity(message)),
                 ],
             ),
         )
         .unwrap();
+        // Texts of another HUD with the same names are not the rules' texts.
         hud(w);
     });
     let find = |sim: &Simulation, name: &str| sim.state.world.find_by_name(name).unwrap();
     sim.step_frames(5, DT);
     let rules = find(&sim, "Game Rules");
+    let label = |sim: &Simulation, rules: EntityId, name: &str| match sim
+        .state
+        .script_export(rules, name)
+    {
+        Some(Value::Entity(e)) => EntityId(e),
+        other => panic!("{name}: {other:?}"),
+    };
     let (score, timer, message) = (
-        find(&sim, "Score Text"),
-        find(&sim, "Timer Text"),
-        find(&sim, "Message Text"),
+        label(&sim, rules, "score_label"),
+        label(&sim, rules, "timer_label"),
+        label(&sim, rules, "message_label"),
     );
     assert_eq!(ui_text(&sim, score).0, "Score 0   Coins 0 / 2");
     assert_eq!(ui_text(&sim, timer).0, "0:01");
@@ -1348,7 +1401,40 @@ fn game_rules_count_the_score_time_out_and_restart() {
         "the coins are back"
     );
     assert_eq!(sim.state.time.time_scale, 1.0);
-    assert!(!ui_text(&sim, find(&sim, "Message Text")).1);
+    let rules = find(&sim, "Game Rules");
+    assert!(!ui_text(&sim, label(&sim, rules, "message_label")).1);
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn game_rules_name_the_collectibles_and_show_the_score_only_when_asked() {
+    let mut sim = play_level(|w| {
+        floor(w);
+        player(w, Vec3::ZERO, &[]);
+        coin(w, "Gem", Vec3::new(3.0, 0.5, 0.0));
+        coin(w, "Gem (2)", Vec3::new(-6.0, 0.5, -6.0));
+        let rules = w.spawn_named("Game Rules");
+        let [score, timer, message] = hud(w);
+        w.insert(
+            rules,
+            script(
+                "scripts/rules.spk",
+                &[
+                    ("collectible_name", FieldValue::Str("Gems".into())),
+                    ("show_timer", FieldValue::Bool(false)),
+                    ("score_label", FieldValue::Entity(score)),
+                    ("timer_label", FieldValue::Entity(timer)),
+                    ("message_label", FieldValue::Entity(message)),
+                ],
+            ),
+        )
+        .unwrap();
+    });
+    sim.step_frames(5, DT);
+    let score = sim.state.world.find_by_name("Score Text").unwrap();
+    let timer = sim.state.world.find_by_name("Timer Text").unwrap();
+    assert_eq!(ui_text(&sim, score).0, "Gems 0 / 2", "no score in front");
+    assert!(!ui_text(&sim, timer).1, "the timer text is hidden");
     assert_no_errors(&sim);
 }
 
@@ -1441,7 +1527,10 @@ fn enemy_chaser_runs_at_the_player_and_hurts_with_a_cooldown() {
             w,
             Vec3::new(6.0, 0.0, 0.0),
             "scripts/chaser.spk",
-            &[("knockback", FieldValue::Float(0.0))],
+            &[
+                ("knockback", FieldValue::Float(0.0)),
+                ("start_delay", FieldValue::Float(0.5)),
+            ],
         );
         far = enemy(w, Vec3::new(0.0, 0.0, -25.0), "scripts/chaser.spk", &[]);
     });
@@ -1452,11 +1541,13 @@ fn enemy_chaser_runs_at_the_player_and_hurts_with_a_cooldown() {
     );
     assert_eq!(float(&sim, p, "health"), 9.0);
     assert!(flag(&sim, e, "chasing"));
+    // It waited `start_delay` before chasing: 6 m at 3.5 m/s is under 2 s.
+    assert!(sim.state.time.elapsed >= 0.5, "{}", sim.state.time.elapsed);
     // Faces the player (-X).
     let facing = sim.state.world.global_transform(e).to_transform().rotation * Vec3::NEG_Z;
     assert!(facing.x < -0.9, "faces the player: {facing}");
-    // One hit per second.
-    sim.step_frames(50, DT);
+    // One hit every two seconds.
+    sim.step_frames(110, DT);
     assert_eq!(float(&sim, p, "health"), 9.0, "cooling down");
     sim.step_frames(20, DT);
     assert_eq!(float(&sim, p, "health"), 8.0, "hit again");
@@ -1473,7 +1564,7 @@ fn enemy_chaser_runs_at_the_player_and_hurts_with_a_cooldown() {
         .unwrap();
     let before = float(&sim, p, "health");
     let standing = pos(&sim, p);
-    assert!(step_until(&mut sim, 90, |s| float(s, p, "health") < before));
+    assert!(step_until(&mut sim, 150, |s| float(s, p, "health") < before));
     sim.step_frames(15, DT);
     assert!(
         pos(&sim, p).with_y(0.0).distance(standing.with_y(0.0)) > 0.8,

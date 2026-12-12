@@ -417,8 +417,8 @@ the lava three times and **The lava got you!** appears.
 
 You don't have to write every rule yourself. **Create → Gameplay** makes
 ready-to-play pieces with their script already attached — **Spawn Point**,
-**Checkpoint**, **Kill Zone**, **Goal**, **Coin**, **Moving Platform**,
-**Enemy** and **Game Rules + HUD** (a score, a timer, win and lose messages
+**Checkpoint**, **Kill Zone**, **Jump Pad**, **Goal**, **Coin**, **Moving
+Platform**, **Enemy**, **Game Rules + HUD** (a score, a timer, win and lose messages
 and R to restart) — and **Create → Game UI → HUD Text** is a big outlined
 text already pinned to the top-left corner, like the `Score` you made in
 step 7. [Your first obby](#your-first-obby) builds a whole game from them.
@@ -602,19 +602,20 @@ negative Z goes away from the camera).
 7. **Create → Gameplay → Moving Platform**, **Position** `0`, `0.75`,
    `-17.5`. It slides 4 m towards the second platform and back, and carries
    the player. Its **Travel**, **Speed** and **Pause** are in the inspector.
-8. One more **Create → Blockout → Platform**, **Position** `0`, `0.75`,
-   `-21.5`, where the moving platform turns back.
-9. **Create → Gameplay → Kill Zone**, **Position** `0`, `1.15`, `-20.5` and
-   **Scale** `4`, `0.3`, `1`: a red stripe across the last platform that
-   sends the player back to the checkpoint. Jump over it.
-10. **Create → Gameplay → Goal**, **Position** `0`, `1`, `-23`, at the far
+8. Two more **Create → Blockout → Platform**, at `0`, `0.75`, `-21.5` and
+   at `0`, `0.75`, `-25.5`: one long deck where the moving platform turns
+   back.
+9. **Create → Gameplay → Kill Zone**, **Position** `0`, `1.15`, `-23.5` and
+   **Scale** `4`, `0.3`, `0.6`: a red stripe across the middle of the deck
+   that sends the player back to the checkpoint. Walk up to it and jump over.
+10. **Create → Gameplay → Goal**, **Position** `0`, `1`, `-26.5`, at the far
     end. Touching it wins.
 
 **Coins and rules**
 
 11. **Create → Gameplay → Coin** four times, at `0`, `1`, `-4`, at `1.2`,
     `2`, `-9`, at `0`, `2.5`, `-15` (over the gap: grab it from the moving
-    platform) and at `-1.2`, `2`, `-22.5`.
+    platform) and at `-1.2`, `2`, `-25.5`.
 12. **Create → Gameplay → Game Rules + HUD**. It counts the coins, shows a
     timer, and shows **You win!** at the goal; press **R** to play again.
     Its options (a time limit, a number of lives, the restart key) are in the
@@ -623,7 +624,9 @@ negative Z goes away from the camera).
 Press **Play**, click the Scene view and run the course: walk off the pad,
 jump up to the checkpoint, ride the moving platform, hop the red stripe and
 touch the flag. Then make it yours: duplicate platforms with **Ctrl+D**,
-spread them further apart, add **Create → Gameplay → Enemy**, or give the
+spread them further apart, put a **Create → Gameplay → Jump Pad** in front
+of a high platform (its **Launch Speed** sets how high it throws you), add
+**Create → Gameplay → Enemy**, or give the
 platforms colours and models from the [Starter Content](#starter-content).
 The **Place** strip under the Scene view (**B**) puts platforms, ramps and
 stairs where you click, which is quicker than typing positions once you get

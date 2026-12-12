@@ -3,7 +3,7 @@
 //
 // * Score: every coin collected (an entity tagged `coin_tag` that is gone;
 //   the Collectible template tags its entity "coin") adds `points_per_coin`.
-//   Your scripts can add points too:
+//   Your scripts can add points too (tick Show Score to show them):
 //       let rules = world.find_tagged("game_rules")
 //       rules.set_int("score", rules.get_int("score") + 10)
 // * Win: when every coin is collected (`win_with_all_coins`; a level with a
@@ -14,15 +14,22 @@
 //   (respawns at the Spawn point; 0 = unlimited), when the player is
 //   destroyed, or, in a level without a Spawn point, when it falls below
 //   `fall_height` or its `health` drops to 0. A script can also set `lost`.
-// * Texts: shown in the UI texts named `score_text`, `timer_text` and
-//   `message_text` (Create > Game UI > Text, then rename them). Without
-//   them, the rules draw their own texts on the screen.
+// * Texts: "Coins 3 / 7" (`collectible_name` says what is collected, e.g.
+//   "Gems"), the score in front of it with `show_score` (or when there is
+//   nothing to collect), the clock and the end message, shown in the UI texts
+//   `score_label`, `timer_label` and `message_label`. Create > Gameplay >
+//   Game Rules + HUD connects the texts it makes; pick others in the
+//   inspector. Without them, the rules draw their own texts on the screen.
 // * At the end the game stops (`freeze_on_end`). `restart_key` restarts the
 //   level, at the end or at any time.
 export var target_tag: str = "player"
 export var coin_tag: str = "coin"
 export var points_per_coin: int = 1
 export var score: int = 0
+// What the HUD calls the collectibles: "Coins 3 / 7".
+export var collectible_name: str = "Coins"
+// Show the score too (it is the same as the coins until a script adds points).
+export var show_score: bool = false
 export var win_with_all_coins: bool = true
 // Seconds to finish the level (0: no limit).
 export var time_limit: float = 0.0
@@ -34,10 +41,10 @@ export var fall_height: float = -10.0
 export var restart_key: str = "R"
 // Stop everything (time.set_scale(0)) when the game is won or lost.
 export var freeze_on_end: bool = true
-// Names of the UI texts to fill in ("" or a missing name: drawn instead).
-export var score_text: str = "Score Text"
-export var timer_text: str = "Timer Text"
-export var message_text: str = "Message Text"
+// The UI texts to fill in (empty: the rules draw their own texts).
+export var score_label: entity
+export var timer_label: entity
+export var message_label: entity
 // The result: other scripts can read them, or set them to end the game.
 export var won: bool = false
 export var lost: bool = false
@@ -50,9 +57,6 @@ const GOAL_TAG = "goal"
 
 var player: entity
 var had_player = false
-var score_label: entity
-var timer_label: entity
-var message_label: entity
 // Coins at the start (and spawned since), and how many are still there.
 var total_coins = 0
 var coins_left = 0
@@ -68,11 +72,14 @@ var no_health = false
 var nobody: entity
 
 fn on_start() {
-    score_label = text_named(score_text)
-    timer_label = text_named(timer_text)
-    message_label = text_named(message_text)
+    score_label = ui_text_or_nobody(score_label, "Score Label")
+    timer_label = ui_text_or_nobody(timer_label, "Timer Label")
+    message_label = ui_text_or_nobody(message_label, "Message Label")
     if message_label.valid() {
         ui.set_visible(message_label, false)
+    }
+    if timer_label.valid() {
+        ui.set_visible(timer_label, show_timer)
     }
     total_coins = world.find_all(coin_tag).len()
     coins_left = total_coins
@@ -190,17 +197,20 @@ fn restart() {
 }
 
 fn show_texts() {
-    var line = f"Score {score}"
+    var line = ""
+    if show_score or total_coins == 0 {
+        line = f"Score {score}"
+    }
     if total_coins > 0 {
-        line += f"   Coins {total_coins - coins_left} / {total_coins}"
+        line = joined(line, f"{collectible_name} {total_coins - coins_left} / {total_coins}")
     }
     if lives > 0 {
-        line += f"   Lives {lives_left}"
+        line = joined(line, f"Lives {lives_left}")
     }
     let size = ui.screen_size()
     if score_label.valid() {
         ui.set_text(score_label, line)
-    } else {
+    } else if line != "" {
         ui.text(line, vec2(20, 16), 28.0, vec3(1, 1, 1))
     }
     if show_timer {
@@ -232,15 +242,23 @@ fn minutes(t: float) -> str {
     return f"{whole / 60}:{secs}"
 }
 
-// The UI text called `name`, or no entity.
-fn text_named(name: str) -> entity {
-    if name == "" {
+// `a` and `b` on one line, with a gap between them.
+fn joined(a: str, b: str) -> str {
+    if a == "" {
+        return b
+    }
+    return a + "   " + b
+}
+
+// `e` when it is a UI text; otherwise no entity (and the console says why).
+fn ui_text_or_nobody(e: entity, field: str) -> entity {
+    if not e.valid() {
         return nobody
     }
-    let e = world.find(name)
-    if e.valid() and e.has_component("ui_text") {
+    if e.has_component("ui_text") {
         return e
     }
+    print("Game rules: " + field + " is " + e.name + ", which is not a UI text (Create > Game UI > Text), so the rules draw that text themselves.")
     return nobody
 }
 

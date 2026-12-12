@@ -147,6 +147,13 @@ pub const SCRIPT_TEMPLATES: &[ScriptTemplate] = &[
         body: None,
     },
     ScriptTemplate {
+        name: "Jump pad",
+        description: "Launches the player up (and forward) when it steps on it: a trampoline or launch pad. Works on walking players and rolling balls.",
+        source: include_str!("../templates/scripts/jump_pad.spk"),
+        tags: &[],
+        body: None,
+    },
+    ScriptTemplate {
         name: "Goal",
         description: "The finish line (a trigger): touching it wins, optionally only once every coin is collected. Tells the Game rules, or shows \"You win!\" itself.",
         source: include_str!("../templates/scripts/goal.spk"),
@@ -245,6 +252,21 @@ const WORD_RULES: &[(&str, &[&str])] = &[
             "death",
             "deathzone",
             "deadly",
+        ],
+    ),
+    (
+        "Jump pad",
+        &[
+            "jump",
+            "jumppad",
+            "bounce",
+            "bouncer",
+            "bouncy",
+            "trampoline",
+            "launcher",
+            "launchpad",
+            "booster",
+            "spring",
         ],
     ),
     (

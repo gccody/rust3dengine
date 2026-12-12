@@ -1138,6 +1138,10 @@ fn motor_lab_results() {
     lab_walker.character_velocity = vec3(0, 3, 0)
     check(near(lab_walker.character_velocity.y, 3.0), "character_velocity set")
     lab_walker.character_velocity = vec3(0, 0, 0)
+    // `velocity` on a character controller is its character velocity (a jump pad).
+    lab_walker.velocity = vec3(0, 4, 0)
+    check(near(lab_walker.character_velocity.y, 4.0) and near(lab_walker.velocity.y, 4.0), "velocity on a character controller")
+    lab_walker.velocity = vec3(0, 0, 0)
     check(near(lab_converted.world_position.y, 3.0), "add_character_controller makes a dynamic body kinematic")
     let at = lab_walker.world_position
     check(physics.sphere_cast_from(lab_walker, at, 0.2, vec3(0, -1, 0), 5.0), "physics.sphere_cast_from")

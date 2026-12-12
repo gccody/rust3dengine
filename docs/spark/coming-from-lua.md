@@ -77,7 +77,10 @@ this page is compiled by the test suite
 | `UserInputService:IsKeyDown(Enum.KeyCode.W)` | `input.key_down("W")` |
 | `InputBegan` for a key | `input.key_pressed("Space")` (true for one frame) |
 | `part:ApplyImpulse(v)` | `e.apply_impulse(v)` |
-| `part.AssemblyLinearVelocity` | `e.velocity` |
+| `part.AssemblyLinearVelocity` | `e.velocity` (a physics body, or a player's character: `other.velocity = vec3(0, 14, 0)` is a jump pad) |
+| `Humanoid.WalkSpeed` / `Humanoid.JumpPower` | the Player script's `speed` field / `self.set_jump_height(2.0)` |
+| `Humanoid:Move(dir)` | `self.walk(dir * speed, dt)` in `on_fixed_update` |
+| `Humanoid.Jump = true` | `self.jump()` |
 | `task.wait(2)` | a timer in `on_update` (see below) |
 | `BindableEvent:Fire(data)` | `target.send(value)` / `broadcast(value)`, received by `fn on_message(msg: T)` |
 | `TweenService:Create(...)` | `tween.vec3(a, b, t, "quad_out")` and friends |
