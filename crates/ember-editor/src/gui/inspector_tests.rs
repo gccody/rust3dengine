@@ -1140,3 +1140,63 @@ fn a_stacked_kit_says_so_and_spreads_apart() {
         Some("Spread apart model parts")
     );
 }
+
+/// Review item: a script that does not compile says so on the object using it, with its
+/// first error and a button that opens the script there, and the console lists the error
+/// (and drops it once the script is fixed).
+#[test]
+fn a_script_with_compile_errors_says_so_in_the_inspector_and_the_console() {
+    let mut h = Harness::new();
+    let broken = "export var speed: float = 1.0\nfn on_update(dt: float) {\n    let v: float = sped * dt\n}\n";
+    h.core
+        .write_script("scripts/wander.spk", broken, true)
+        .unwrap();
+    let id = h.core.create_entity("Fox", None, None).unwrap();
+    h.core.add_script(id, "scripts/wander.spk").unwrap();
+    h.core.log.retain(|_| false);
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    assert!(
+        h.find_containing("wander.spk has an error and does not run")
+            .is_some(),
+        "{:?}",
+        h.texts_containing("wander")
+    );
+    assert!(
+        h.find_containing("Line 3:").is_some(),
+        "{:?}",
+        h.texts_containing("Line")
+    );
+    assert!(h.find_containing("Declare `export var").is_none());
+    // The console lists it.
+    h.core.tick(0.0);
+    assert_eq!(
+        h.core.log.error_count(),
+        1,
+        "{:?}",
+        h.core.log.entries().collect::<Vec<_>>()
+    );
+    let entry = h.core.log.entries().last().unwrap().clone();
+    assert_eq!(entry.source, "scripts/wander.spk");
+    assert!(entry.message.contains("sped"), "{}", entry.message);
+    // Open at the error.
+    let open = h.find_containing("Open at line 3").unwrap();
+    h.click(open.center());
+    assert_eq!(
+        h.ui.scripts["scripts/wander.spk"].goto.map(|g| g.0),
+        Some(3),
+        "the editor goes to the error's line"
+    );
+    h.idle();
+    // Fixed: the banner and the console entry go.
+    h.core
+        .write_script("scripts/wander.spk", &broken.replace("sped", "speed"), true)
+        .unwrap();
+    h.ui.open_tab(Tab::Inspector);
+    h.idle();
+    h.idle();
+    h.core.tick(0.0);
+    assert!(h.find_containing("does not run").is_none());
+    assert_eq!(h.core.log.error_count(), 0);
+}

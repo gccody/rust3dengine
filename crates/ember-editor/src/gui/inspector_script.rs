@@ -190,9 +190,67 @@ fn entry_ui(
     if entry.path.is_empty() {
         return c;
     }
+    let errors = core.script_compile_errors(&entry.path);
+    if let Some(first) = errors.first() {
+        compile_error_banner(u, &entry.path, first, errors.len(), actions);
+        if !core.is_playing() {
+            // Its fields are unknown until it compiles: the "declare export
+            // var" hint would only mislead.
+            return c;
+        }
+    }
     c |= fields_ui(u, core, id, index, entry, ctx, live);
     c |= events_ui(u, core, id, index, entry, ctx);
     c
+}
+
+/// A script that does not compile: it does not run, so the card says so in
+/// red with its first error and a button that opens the script there (the
+/// console lists every error too).
+fn compile_error_banner(
+    u: &mut Ui,
+    path: &str,
+    first: &ember_runtime::ScriptDiagnostic,
+    count: usize,
+    actions: &mut Vec<InspectorAction>,
+) {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let head = if count == 1 {
+        format!("{}  {file} has an error and does not run", icons::WARNING)
+    } else {
+        format!(
+            "{}  {file} has {count} errors and does not run",
+            icons::WARNING
+        )
+    };
+    egui::Frame::new()
+        .fill(PALETTE.error.gamma_multiply(0.15))
+        .stroke(egui::Stroke::new(1.0, PALETTE.error.gamma_multiply(0.6)))
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(u, |u| {
+            u.set_width(u.available_width());
+            u.label(RichText::new(head).color(PALETTE.error).strong());
+            u.label(
+                RichText::new(format!("Line {}: {}", first.line, first.message))
+                    .color(PALETTE.text),
+            );
+            if u.button(format!(
+                "{}  Open at line {}",
+                icons::PENCIL_SIMPLE,
+                first.line
+            ))
+            .on_hover_text("Open the script at its first error (the Console lists them all)")
+            .clicked()
+            {
+                actions.push(InspectorAction::OpenScriptAt(
+                    path.to_string(),
+                    first.line as usize,
+                    first.col as usize,
+                ));
+            }
+        });
+    u.add_space(2.0);
 }
 
 /// A script's exported fields (the running values in play mode).

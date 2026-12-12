@@ -5038,11 +5038,12 @@ mod tests {
                 (shape, width, height),
                 "{name}"
             );
-            // Sized to light what it is aimed at with about half the key
-            // light of the scene's exposure (the default sun at 0 EV).
+            // Sized to light what it is aimed at with about a fifth of the
+            // key light of the scene's exposure (the default sun at 0 EV):
+            // a fill, not a second sun (`light_defaults::LOCAL_SHARE`).
             let t = *core.world.get::<Transform>(id).unwrap();
             let lit = l.intensity / t.translation.distance_squared(target);
-            assert!((1.0..=2.0).contains(&lit), "{name}: {lit}");
+            assert!((0.35..=0.9).contains(&lit), "{name}: {lit}");
             assert!(l.cast_shadows, "{name}");
             aimed_at_target(&core, id, name);
         }

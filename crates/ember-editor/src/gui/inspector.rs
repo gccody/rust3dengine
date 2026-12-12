@@ -962,6 +962,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         if matches!(
             a,
             InspectorAction::OpenScript(_)
+                | InspectorAction::OpenScriptAt(..)
                 | InspectorAction::NewScript
                 | InspectorAction::AddScript(_)
                 | InspectorAction::LookThrough
@@ -1199,6 +1200,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         match a {
             InspectorAction::OpenScript(p) => {
                 super::external_editor::open_script(core, ui, &p, None)
+            }
+            InspectorAction::OpenScriptAt(p, line, col) => {
+                super::external_editor::open_script(core, ui, &p, Some((line, col)))
             }
             InspectorAction::NewScript => {
                 ui.dialog = Some(Dialog::NewScript {
@@ -1536,6 +1540,8 @@ pub(super) enum InspectorAction {
     /// Give a body-less collider moved by its script a kinematic body.
     MakeKinematic,
     OpenScript(String),
+    /// Open a script at a 1-based line and column (its first compile error).
+    OpenScriptAt(String, usize, usize),
     NewScript,
     /// Add a project script to the end of the entity's list (its own undo step).
     AddScript(String),

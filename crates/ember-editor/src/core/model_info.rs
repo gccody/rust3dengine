@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use ember_runtime::core::assets::AssetSource;
-use ember_runtime::core::glam::{Mat4, Quat, Vec3};
+use ember_runtime::core::glam::{Mat4, Vec3};
 use ember_runtime::core::{EntityId, MeshRenderer, MeshSource, Transform, World};
 use ember_runtime::renderer::gltf_import::{
     GltfScene, ParseOptions, node_world_matrices, parse_gltf_with_options,
@@ -564,6 +564,7 @@ impl EditorCore {
 mod tests {
     use super::*;
     use crate::core::UpAxis;
+    use ember_runtime::core::glam::Quat;
 
     fn dims(parts: &[(&str, Vec3, Vec3)]) -> ModelDimensions {
         let parts: Vec<ModelPart> = parts

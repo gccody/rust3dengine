@@ -175,6 +175,8 @@ struct CachedExports {
     interface: Option<spark::ScriptInterface>,
     /// Entity exports the script reads somewhere (computed on first ask).
     used_entities: Option<std::collections::BTreeSet<String>>,
+    /// Its compile errors (empty when it compiles).
+    errors: Vec<ScriptDiagnostic>,
 }
 
 /// An asset source that remembers every file read through it, so a
@@ -278,6 +280,12 @@ pub struct EditorCore {
     /// Exports per script path, keyed by a hash of the source text and the
     /// `(path, hash)` of every module it imports.
     export_cache: std::cell::RefCell<std::collections::HashMap<String, CachedExports>>,
+    /// Compile results found by [`EditorCore::script_exports`] since the
+    /// console last heard (see [`EditorCore::pump_script_errors`]): a
+    /// script's errors, or none once it compiles again.
+    script_error_reports: std::cell::RefCell<BTreeMap<String, Vec<ScriptDiagnostic>>>,
+    /// When the attached scripts were last checked for compile errors.
+    last_script_scan: Option<std::time::Instant>,
     /// Which scripts are modules, by path (source hash, module?).
     module_cache: std::cell::RefCell<std::collections::HashMap<String, (u64, bool)>>,
     pending: Option<(String, Snapshot)>,
@@ -430,6 +438,8 @@ impl EditorCore {
             panes: view_panes::ViewPanes::default(),
             checker,
             export_cache: Default::default(),
+            script_error_reports: Default::default(),
+            last_script_scan: None,
             module_cache: Default::default(),
             pending: None,
             play_log_seq: 0,
@@ -1911,10 +1921,23 @@ impl EditorCore {
             inner: self.assets.as_ref(),
             reads: Default::default(),
         };
-        let (exports, interface) = match self.checker.compile_in(&recorder, path, &source) {
-            Ok(m) => (m.exports().to_vec(), Some(m.interface().clone())),
-            Err(_) => (Vec::new(), None),
+        let (exports, interface, errors) = match self.checker.compile_in(&recorder, path, &source) {
+            Ok(m) => (
+                m.exports().to_vec(),
+                Some(m.interface().clone()),
+                Vec::new(),
+            ),
+            Err(diags) => {
+                let errors: Vec<ScriptDiagnostic> = diags
+                    .into_iter()
+                    .filter(ScriptDiagnostic::is_error)
+                    .collect();
+                (Vec::new(), None, errors)
+            }
         };
+        self.script_error_reports
+            .borrow_mut()
+            .insert(path.to_string(), errors.clone());
         let deps = recorder
             .reads
             .into_inner()
@@ -1930,9 +1953,69 @@ impl EditorCore {
                 exports: exports.clone(),
                 interface,
                 used_entities: None,
+                errors,
             },
         );
         exports
+    }
+
+    /// The compile errors of a script as it is on disk (empty when it
+    /// compiles or is missing). Cached with [`EditorCore::script_exports`];
+    /// the inspector shows the first on every object using the script.
+    pub fn script_compile_errors(&self, path: &str) -> Vec<ScriptDiagnostic> {
+        let _ = self.script_exports(path);
+        self.export_cache
+            .borrow()
+            .get(path)
+            .map(|c| c.errors.clone())
+            .unwrap_or_default()
+    }
+
+    /// Puts the compile errors found since the last call into the console
+    /// (each listed once, like a save's; a script that compiles again takes
+    /// its old errors out), after checking the scripts of the edited scene
+    /// at most once a second. A script with errors can then not sit on an
+    /// object with only a quiet inspector hint: the console counts it. Hosts
+    /// call it every frame ([`EditorCore::tick`]).
+    pub fn pump_script_errors(&mut self) {
+        let due = self
+            .last_script_scan
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
+        if due && self.play.is_none() {
+            self.last_script_scan = Some(std::time::Instant::now());
+            let mut paths = std::collections::BTreeSet::new();
+            for script in self
+                .world
+                .ecs()
+                .query::<&ember_runtime::core::Script>()
+                .iter()
+            {
+                for entry in script.entries() {
+                    if !entry.path.is_empty() {
+                        paths.insert(entry.path);
+                    }
+                }
+            }
+            for path in &paths {
+                let _ = self.script_exports(path);
+            }
+        }
+        let reports = std::mem::take(&mut *self.script_error_reports.borrow_mut());
+        for (path, errors) in reports {
+            let current: Vec<&str> = errors.iter().map(|d| d.rendered.as_str()).collect();
+            self.log.retain(|e| {
+                !(is_compile_problem(e, &path) && e.level == LogLevel::Error)
+                    || current.contains(&e.message.as_str())
+            });
+            for message in current {
+                let listed = self.log.entries().any(|e| {
+                    e.level == LogLevel::Error && e.source == path && e.message == message
+                });
+                if !listed {
+                    self.log.push(LogLevel::Error, path.clone(), message);
+                }
+            }
+        }
     }
 
     /// The `export var name: entity` fields of a script that its code uses
@@ -2239,6 +2322,7 @@ impl EditorCore {
         }
         self.note_debug_pause(was);
         self.tick_plugins();
+        self.pump_script_errors();
         self.tick_particle_preview(real_dt);
         self.pump_play_log();
         self.update_sound_preview(real_dt);

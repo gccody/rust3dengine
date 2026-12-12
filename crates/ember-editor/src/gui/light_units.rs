@@ -331,7 +331,26 @@ fn physical_row(
             return changed;
         }
         let text = side_text(primary, secondary, *intensity, ember);
-        let button = unit_switch_label(ember, primary.unit);
+        // A laptop's column with a large value has no room for the unit's name: the
+        // arrow alone (its tooltip names the unit it switches to).
+        let full = unit_switch_label(ember, primary.unit);
+        let needed = u.fonts_mut(|f| {
+            f.layout_no_wrap(
+                full.clone(),
+                egui::TextStyle::Small.resolve(u.style()),
+                PALETTE.text,
+            )
+            .size()
+            .x
+        }) + 2.0 * u.spacing().button_padding.x
+            + u.spacing().item_spacing.x
+            + 6.0;
+        let roomy = u.available_width() >= needed.max(SWITCH_LABEL_MIN_WIDTH);
+        let button = if roomy {
+            full
+        } else {
+            super::icons::ARROWS_LEFT_RIGHT.to_string()
+        };
         let tip = if ember {
             "Switch to physical units: type lux for a sun, lumens for lamps and panels"
         } else {
@@ -347,7 +366,7 @@ fn physical_row(
         // button out of view; with no room left for a few characters (a large value in a
         // laptop's column) they stay in the button's tooltip instead of widening the
         // panel past its edge.
-        if u.available_width() >= READINGS_MIN_WIDTH {
+        if roomy && u.available_width() >= READINGS_MIN_WIDTH {
             u.add(
                 egui::Label::new(RichText::new(&text).small().color(PALETTE.text_faint)).truncate(),
             )
@@ -356,6 +375,10 @@ fn physical_row(
         changed
     })
 }
+
+/// The room an intensity row needs left for its unit button to name the unit it switches
+/// to; with less, the button shows only its arrow.
+const SWITCH_LABEL_MIN_WIDTH: f32 = 64.0;
 
 /// The text of the button that switches an intensity row's unit: an arrow
 /// and the unit it switches *to* (the value shows the current unit), so
