@@ -380,8 +380,10 @@ pub struct Prefs {
     /// `level_tools::drag_override`). On by default, like the level-design
     /// snapping of Unreal and Hammer.
     pub snap_to_objects: bool,
-    /// Clear the console when entering play mode.
-    pub clear_console_on_play: bool,
+    /// Clear the console when entering play mode (on by default, like
+    /// Unity's Clear on Play). The older `clear_console_on_play` key held
+    /// the old default (off) for everyone, so it is deliberately not read.
+    pub console_clear_on_play: bool,
     /// Orbiting turns around the selection (when it is in view) instead
     /// of the point the camera looks at.
     pub orbit_selection: bool,
@@ -469,7 +471,7 @@ impl Default for Prefs {
             surface_snap: false,
             snap_to_objects: true,
             surface_align: false,
-            clear_console_on_play: false,
+            console_clear_on_play: true,
             orbit_selection: true,
             direct_pick: false,
             hierarchy_compact: false,

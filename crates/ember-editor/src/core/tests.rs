@@ -300,6 +300,24 @@ fn play_mode_runs_a_copy_and_supports_hot_reload() {
 }
 
 #[test]
+fn each_play_session_start_is_remembered_for_the_console() {
+    let (_dir, mut core) = project();
+    assert!(core.play_session_starts().is_empty());
+    core.start_play().unwrap();
+    core.stop_play();
+    core.start_play().unwrap();
+    let starts = core.play_session_starts().to_vec();
+    assert_eq!(starts.len(), 2);
+    assert!(starts[0] < starts[1]);
+    let started = core
+        .log
+        .entries()
+        .find(|e| e.seq == starts[1])
+        .map(|e| e.message.clone());
+    assert_eq!(started.as_deref(), Some("play mode started"));
+}
+
+#[test]
 fn edits_during_play_are_not_recorded() {
     let (_dir, mut core) = project();
     core.set_audio_enabled(false);

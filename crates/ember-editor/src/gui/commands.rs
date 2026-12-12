@@ -2419,7 +2419,7 @@ pub fn start_play(core: &mut EditorCore, ui: &mut UiState) {
     super::material_graph_ui::commit_all(core, ui);
     super::sequence_ui::commit_all(core, ui);
     core.end_sequence_preview();
-    if ui.prefs.clear_console_on_play {
+    if ui.prefs.console_clear_on_play {
         core.log.clear();
     }
     let r = core.start_play();

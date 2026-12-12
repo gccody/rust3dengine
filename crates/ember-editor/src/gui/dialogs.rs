@@ -1397,7 +1397,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     c |= widgets::bool_row(
                         u,
                         "Clear console on play",
-                        &mut ui.prefs.clear_console_on_play,
+                        &mut ui.prefs.console_clear_on_play,
                     );
                     c |= widgets::row_with_tip(
                         u,

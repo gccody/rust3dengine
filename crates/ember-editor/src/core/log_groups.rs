@@ -102,11 +102,29 @@ fn normalized(message: &str) -> (Option<EntityId>, String) {
 /// Groups log entries by level, source and normalized message, ordered by
 /// each group's latest entry (`last_seq`).
 pub fn group_entries<'a>(entries: impl IntoIterator<Item = &'a LogEntry>) -> Vec<LogGroup> {
+    group_entries_by_session(entries, &[])
+}
+
+/// [`group_entries`] that never merges entries of different play
+/// sessions: `session_starts` are the log sequence numbers at which each
+/// play session began (ascending), so the same error in two runs is two
+/// lines with their own counts, like Unity's collapsed console after a
+/// new Play.
+pub fn group_entries_by_session<'a>(
+    entries: impl IntoIterator<Item = &'a LogEntry>,
+    session_starts: &[u64],
+) -> Vec<LogGroup> {
     let mut groups: Vec<LogGroup> = Vec::new();
     let mut index: std::collections::HashMap<(LogLevel, String, String), usize> =
         std::collections::HashMap::new();
     for e in entries {
         let (entity, key_text) = group_text(e.level, &e.message);
+        let session = session_starts.partition_point(|&s| s <= e.seq);
+        let key_text = if session == 0 {
+            key_text
+        } else {
+            format!("{session}\u{1f}{key_text}")
+        };
         let key = (e.level, e.source.clone(), key_text);
         let text = || {
             entity_prefix(&e.message)

@@ -101,7 +101,10 @@ pub use level::{
     MAX_ARRAY_COPIES, MAX_ARRAY_ENTITIES, MAX_ARRAY_OFFSET, SurfaceHit, VertexSnap, orientation,
     top_level,
 };
-pub use log_groups::{LogGroup, entity_prefix, group_entries};
+/// Play sessions whose start the console remembers for grouping.
+pub const MAX_PLAY_SESSIONS: usize = 256;
+
+pub use log_groups::{LogGroup, entity_prefix, group_entries, group_entries_by_session};
 pub use organize::{selection_center, unique_instance_name};
 pub use preview::{AUDIO_EXTENSIONS, MAX_PREVIEW_BYTES, PreviewState, is_audio_path};
 pub use replace::{MAX_REPLACE_FILES, ReplaceFile, ReplaceReport, ReplacedFile};
@@ -329,6 +332,9 @@ pub struct EditorCore {
     debug: DebugSettings,
     /// Number of debugger pauses so far (see [`EditorCore::debug_pause_count`]).
     debug_pauses: u64,
+    /// Log sequence numbers at which play sessions began (see
+    /// [`EditorCore::play_session_starts`]).
+    play_session_starts: Vec<u64>,
     /// The entity of the last debugger pause (live watches read its
     /// scripts when nothing is selected).
     last_paused_entity: Option<EntityId>,
@@ -464,6 +470,7 @@ impl EditorCore {
             scene_header: String::new(),
             debug: DebugSettings::default(),
             debug_pauses: 0,
+            play_session_starts: Vec::new(),
             last_paused_entity: None,
             breakpoint_generation: 0,
             sound_preview: preview::SoundPreview::default(),
@@ -2061,7 +2068,12 @@ impl EditorCore {
             sim.set_scene_override(&self.scene_path, scene)
                 .map_err(EditorError::State)?;
         }
-        self.log.info("editor", "play mode started");
+        let start = self.log.info("editor", "play mode started");
+        // The console's Collapse keeps each play session's counts apart.
+        if self.play_session_starts.len() >= MAX_PLAY_SESSIONS {
+            self.play_session_starts.remove(0);
+        }
+        self.play_session_starts.push(start);
         // A bake captures and saves the edited scene; the game's world must not receive it.
         self.cancel_irradiance_bake_for("play mode started");
         self.cancel_lightmap_bake_for("play mode started");
@@ -2090,6 +2102,12 @@ impl EditorCore {
         self.note_debug_pause(false);
         self.pump_play_log();
         Ok(())
+    }
+
+    /// Log sequence numbers at which the latest play sessions began,
+    /// ascending (the console's Collapse groups within one session).
+    pub fn play_session_starts(&self) -> &[u64] {
+        &self.play_session_starts
     }
 
     /// Leaves play mode, discarding the game state. Every sound stops,
