@@ -782,9 +782,10 @@ mod tests {
         assert!(is_packable("scripts/editor/x.spk"));
         assert!(is_editor_only("addons/a/b.spk") && !is_editor_only("editor.spk"));
         assert!(is_packable("ember.project.ron"));
-        // Baked lighting ships with the game: probes and their surface captures.
+        // Baked lighting ships with the game: probes, their surface captures, lightmaps.
         assert!(is_packable("scenes/level.7.irradiance"));
         assert!(is_packable("scenes/level.7.surfaces"));
+        assert!(is_packable("scenes/level.lightmap"));
         assert!(!is_packable("target/debug/x"));
         assert!(!is_packable(".git/HEAD"));
         assert!(!is_packable("assets/.cache/x"));

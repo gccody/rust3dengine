@@ -351,7 +351,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
                 .clicked()
             {
                 ui.dialog = Some(super::dialogs::new_anim_graph(
-                    &super::dialogs::default_anim_graph_dir(&base),
+                    &super::dialogs::default_anim_graph_dir(&base, &ui.assets.dirs),
                     "",
                     None,
                 ));
@@ -912,13 +912,20 @@ pub fn preview_environment_label(env: &PreviewEnvironment) -> String {
     match env {
         PreviewEnvironment::Scene => "Scene lighting".into(),
         PreviewEnvironment::Studio => "Studio".into(),
+        PreviewEnvironment::Sky(p) => format!("{} sky", p.label()),
         PreviewEnvironment::Hdri(path) => file_name(path).to_string(),
     }
 }
 
-/// The lightings previews can use: the scene, the studio, then every sky in `files`.
+/// The lightings previews can use: the studio, the scene, the built-in skies, then every
+/// `.hdr` sky in `files`.
 pub fn preview_environment_choices(files: &[String]) -> Vec<PreviewEnvironment> {
-    let mut out = vec![PreviewEnvironment::Scene, PreviewEnvironment::Studio];
+    let mut out = vec![PreviewEnvironment::Studio, PreviewEnvironment::Scene];
+    out.extend(
+        crate::core::viewport::PREVIEW_SKIES
+            .into_iter()
+            .map(PreviewEnvironment::Sky),
+    );
     out.extend(
         files
             .iter()
@@ -937,22 +944,30 @@ pub fn set_preview_environment(core: &mut EditorCore, ui: &mut UiState, env: Pre
     }
 }
 
-/// The toolbar's preview lighting menu.
-fn preview_lighting_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+/// The preview lighting menu (asset browser toolbar, material inspector and material
+/// graph previews): one choice for every preview.
+pub fn preview_lighting_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     m.label(RichText::new("Light material and model previews with").color(PALETTE.text_dim));
     let current = core.preview_environment().clone();
-    for (i, env) in preview_environment_choices(&ui.assets.files)
-        .into_iter()
-        .enumerate()
-    {
-        if i == 2 {
+    let mut last_group = 0;
+    for env in preview_environment_choices(&ui.assets.files) {
+        let group = match &env {
+            PreviewEnvironment::Studio | PreviewEnvironment::Scene => 0,
+            PreviewEnvironment::Sky(_) => 1,
+            PreviewEnvironment::Hdri(_) => 2,
+        };
+        if group != last_group {
             m.separator();
+            last_group = group;
         }
         let hint = match &env {
             PreviewEnvironment::Scene => {
                 "The open scene's sky, ambient light, exposure and sun: what placing the asset shows"
             }
-            PreviewEnvironment::Studio => "A neutral sky and a fixed key light",
+            PreviewEnvironment::Studio => {
+                "A neutral grey sky and a white key light (the default): materials look the same whatever the scene's mood"
+            }
+            PreviewEnvironment::Sky(_) => "A built-in outdoor sky with its sun and exposure",
             PreviewEnvironment::Hdri(_) => "This sky with the studio key light",
         };
         if m.selectable_label(current == env, preview_environment_label(&env))
@@ -963,6 +978,20 @@ fn preview_lighting_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.close();
         }
     }
+}
+
+/// A compact "lit by" button under a material preview that opens [`preview_lighting_menu`]
+/// (Unreal's material editor and Blender's material preview have the same switch).
+pub fn preview_lighting_button(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let label = preview_environment_label(core.preview_environment());
+    u.menu_button(
+        RichText::new(format!("{}  {label}", icons::SUN)).small(),
+        |m| preview_lighting_menu(m, core, ui),
+    )
+    .response
+    .on_hover_text(
+        "How previews are lit: a neutral studio by default, or the open scene, a built-in sky or one of the project's HDRIs",
+    );
 }
 
 /// Creates a material instance of `parent` next to it and opens it in the inspector.
@@ -999,7 +1028,7 @@ fn model_context_items(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path
         .clicked()
     {
         ui.dialog = Some(super::dialogs::new_anim_graph(
-            &super::dialogs::default_anim_graph_dir(parent_dir(path)),
+            &super::dialogs::default_anim_graph_dir(parent_dir(path), &ui.assets.dirs),
             path,
             None,
         ));
@@ -1295,15 +1324,18 @@ mod tests {
     fn preview_lighting_choices_and_thumbnail_invalidation() {
         let files = ["a.png", "skies/noon.hdr", "m.material.ron"].map(String::from);
         let choices = preview_environment_choices(&files);
+        assert_eq!(choices[0], PreviewEnvironment::Studio, "the default first");
+        assert_eq!(choices[1], PreviewEnvironment::Scene);
         assert_eq!(
-            choices,
-            [
-                PreviewEnvironment::Scene,
-                PreviewEnvironment::Studio,
-                PreviewEnvironment::Hdri("skies/noon.hdr".into())
-            ]
+            choices[2..6],
+            crate::core::viewport::PREVIEW_SKIES.map(PreviewEnvironment::Sky)
         );
-        assert_eq!(preview_environment_label(&choices[2]), "noon.hdr");
+        assert_eq!(
+            choices[6..],
+            [PreviewEnvironment::Hdri("skies/noon.hdr".into())]
+        );
+        assert_eq!(preview_environment_label(&choices[6]), "noon.hdr");
+        assert_eq!(preview_environment_label(&choices[4]), "Sunset sky");
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("sky.hdr"), b"#?RADIANCE").unwrap();

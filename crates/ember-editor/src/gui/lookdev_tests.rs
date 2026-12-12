@@ -30,8 +30,23 @@ fn selected(setup: impl FnOnce(&mut ember_runtime::core::World, EntityId)) -> (H
 /// Scrolls the panel under `over` with the mouse wheel until `text` is
 /// painted fully inside the screen, and returns its rect.
 fn scroll_to(h: &mut Harness, over: Pos2, text: &str) -> Rect {
+    scroll_until(h, over, text, |h| h.find(text))
+}
+
+/// [`scroll_to`] for a text painted as part of a longer one (a card
+/// header's "caret  icon  Title").
+fn scroll_to_containing(h: &mut Harness, over: Pos2, text: &str) -> Rect {
+    scroll_until(h, over, text, |h| h.find_containing(text))
+}
+
+fn scroll_until(
+    h: &mut Harness,
+    over: Pos2,
+    text: &str,
+    find: impl Fn(&Harness) -> Option<Rect>,
+) -> Rect {
     for _ in 0..80 {
-        if let Some(r) = h.find(text)
+        if let Some(r) = find(h)
             && r.max.y < super::harness::SCREEN.y - 20.0
             && r.min.y > 40.0
         {
@@ -39,7 +54,7 @@ fn scroll_to(h: &mut Harness, over: Pos2, text: &str) -> Rect {
             let mut last = r;
             for _ in 0..30 {
                 h.idle();
-                match h.find(text) {
+                match find(h) {
                     Some(now) if now == last => return now,
                     Some(now) => last = now,
                     None => break,
@@ -146,7 +161,11 @@ fn scene_settings_is_a_designed_panel_with_search() {
     h.click(four.center());
     h.idle();
     assert_eq!(h.core.settings.environment.msaa_samples, 4);
-    assert_eq!(h.core.history.undo_label(), Some("Scene settings"));
+    assert_eq!(
+        h.core.history.undo_label(),
+        Some("Set Anti-aliasing \u{203a} MSAA"),
+        "named after the card and row"
+    );
     super::scene_settings::set_search_text(&h.ctx, "");
 }
 
@@ -219,6 +238,101 @@ fn ticking_global_on_a_volume_does_not_move_the_rows_below() {
     h.idle();
     let after = h.find("Temperature").expect("still shown");
     assert_eq!(before, after, "the Temperature row stayed in place");
+}
+
+#[test]
+fn switches_and_choices_never_move_the_cards_below() {
+    // Dmitri ticked Screen-space GI: a note appeared in Ambient Occlusion
+    // above it and pushed the SSGI header from under his cursor. Notes that
+    // come and go with other settings keep their space now.
+    let mut h = scene_settings();
+    for s in [
+        &super::scene_settings::ambient_occlusion::SECTION,
+        &super::scene_settings::screen_space_gi::SECTION,
+        &super::scene_settings::tonemapping::SECTION,
+        &super::scene_settings::grading::SECTION,
+    ] {
+        super::scene_settings::set_open(&h.ctx, s, true);
+    }
+    h.core.settings.environment.ssao.enabled = true;
+    h.core.settings.environment.ssgi.enabled = false;
+    h.idle();
+    let over = h.panel(&Tab::World).center();
+    // Each tone mapper explains itself in text of its own length.
+    use ember_runtime::core::scene::Tonemapping;
+    // (Colour Grading's first row: AgX's text names the card itself.)
+    let grading = scroll_to(&mut h, over, "Temperature");
+    for t in [
+        Tonemapping::AgX,
+        Tonemapping::None,
+        Tonemapping::Aces,
+        Tonemapping::TonyMcMapface,
+    ] {
+        h.core.settings.environment.tonemapping = t;
+        h.idle();
+        h.idle();
+        assert_eq!(
+            h.find("Temperature"),
+            Some(grading),
+            "{t:?} moved the card below"
+        );
+    }
+    let target = "Screen-space Reflections";
+    scroll_to_containing(&mut h, over, target);
+    // Let the smooth scroll's last pixel settle.
+    for _ in 0..60 {
+        h.idle();
+    }
+    let before = h.find_containing(target).unwrap();
+    let ssgi_before = h.find_containing("Screen-space GI").unwrap();
+    let check = |h: &mut Harness, what: &str, change: &dyn Fn(&mut Harness)| {
+        change(h);
+        h.idle();
+        h.idle();
+        let after = h.find_containing(target).expect("still shown");
+        assert_eq!(before.min, after.min, "{what} moved {target}");
+        // (Its text may grow by the "modified" dot; it must not move.)
+        assert_eq!(
+            h.find_containing("Screen-space GI").unwrap().min,
+            ssgi_before.min,
+            "{what} moved the SSGI header"
+        );
+    };
+    check(&mut h, "turning SSGI on", &|h| {
+        h.core.settings.environment.ssgi.enabled = true;
+    });
+    assert!(
+        h.find_containing("Screen-space GI is on and replaces this")
+            .is_some(),
+        "the note says so"
+    );
+    check(&mut h, "turning AO off", &|h| {
+        h.core.settings.environment.ssao.enabled = false;
+    });
+    check(&mut h, "turning both back", &|h| {
+        h.core.settings.environment.ssao.enabled = true;
+        h.core.settings.environment.ssgi.enabled = false;
+    });
+}
+
+#[test]
+fn scene_settings_edits_are_named_in_the_history() {
+    use super::scene_settings::edit_name;
+    assert_eq!(
+        edit_name("Fog", None, false, false, Some("Density")),
+        "Set Fog \u{203a} Density"
+    );
+    assert_eq!(
+        edit_name("Bloom", Some(true), false, false, None),
+        "Turn on Bloom"
+    );
+    assert_eq!(
+        edit_name("Bloom", Some(false), false, false, Some("Intensity")),
+        "Turn off Bloom"
+    );
+    assert_eq!(edit_name("Fog", None, true, false, None), "Reset Fog");
+    assert_eq!(edit_name("Fog", None, false, true, None), "Paste Fog");
+    assert_eq!(edit_name("Sky", None, false, false, None), "Set Sky");
 }
 
 /// Settings no row of the panel would write: inverted pairs, values
@@ -598,4 +712,63 @@ fn the_simple_view_folds_expert_scene_settings_and_flat_ambient() {
     h.idle();
     assert!(h.find_containing("Advanced (").is_none());
     super::scene_settings::set_search_text(&h.ctx, "");
+}
+
+#[test]
+fn material_asset_labels_are_inset_from_the_inspector_edge() {
+    let mut h = Harness::new();
+    let path = h
+        .core
+        .create_material("assets/materials/clay.material.ron", None, false)
+        .unwrap();
+    super::material_ui::open_asset(&mut h.core, &mut h.ui, &path);
+    h.ui.open_tab(Tab::Inspector);
+    for _ in 0..4 {
+        h.idle();
+    }
+    // The dock leaf's rectangle; its content starts 7 points in, and the entity
+    // inspector's cards inset their labels 8 more.
+    let panel = h.panel(&Tab::Inspector);
+    for label in ["Base color", "Metallic", "Roughness"] {
+        let r = h
+            .find(label)
+            .unwrap_or_else(|| panic!("no {label}: {:?}", h.texts()));
+        assert!(
+            r.left() >= panel.left() + 12.0 && r.right() <= panel.right(),
+            "{label} at {r:?} touches the edge of {panel:?}"
+        );
+    }
+}
+
+#[test]
+fn exposed_parameters_show_their_whole_field_name_above_the_name_and_group() {
+    let mut h = Harness::new();
+    let (field, label) = super::material_params::exposable_fields(None)
+        .into_iter()
+        .filter(|(_, l)| l.contains("(stylized)"))
+        .max_by_key(|(_, l)| l.len())
+        .unwrap();
+    let path = h
+        .core
+        .create_material(
+            "assets/materials/toon.material.ron",
+            Some(serde_json::json!({
+                "parameters": [{"field": field, "name": "Edge", "group": "Look"}]
+            })),
+            false,
+        )
+        .unwrap();
+    super::material_ui::open_asset(&mut h.core, &mut h.ui, &path);
+    h.ui.open_tab(Tab::Inspector);
+    for _ in 0..4 {
+        h.idle();
+    }
+    let panel = h.panel(&Tab::Inspector);
+    let over = panel.center();
+    let whole = scroll_to(&mut h, over, &label);
+    let name = h.find("Edge").expect("the name field");
+    assert!(
+        whole.right() <= panel.right() && name.top() >= whole.bottom() - 1.0,
+        "{label} at {whole:?}, name at {name:?}"
+    );
 }

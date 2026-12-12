@@ -767,9 +767,11 @@ impl<'g> Compiler<'g> {
                 let (p, n, scale, sharp) = (p?, n?, scale?, sharp?);
                 g.emit(id, format!("let {v}_w = triplanar_weights({n}, {sharp});"));
                 g.emit(id, format!("let {v}_p = {p} * {scale};"));
-                let sx = tex_ref.sample(g.stage, &format!("{v}_p.zy"));
-                let sy = tex_ref.sample(g.stage, &format!("{v}_p.xz"));
-                let sz = tex_ref.sample(g.stage, &format!("{v}_p.xy"));
+                // Upright on walls, like the built-in triplanar shader: image up is world
+                // +Y on the sides and world +Z seen from above.
+                let sx = tex_ref.sample(g.stage, &format!("vec2<f32>({v}_p.z, -{v}_p.y)"));
+                let sy = tex_ref.sample(g.stage, &format!("vec2<f32>({v}_p.x, -{v}_p.z)"));
+                let sz = tex_ref.sample(g.stage, &format!("vec2<f32>({v}_p.x, -{v}_p.y)"));
                 g.emit(
                     id,
                     format!("let {v} = {sx} * {v}_w.x + {sy} * {v}_w.y + {sz} * {v}_w.z;"),

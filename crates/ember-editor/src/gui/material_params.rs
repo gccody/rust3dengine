@@ -538,29 +538,23 @@ pub fn exposed_editor(
         let fields = exposable_fields(shader);
         let mut remove = None;
         let mut swap = None;
-        // Field, name and group share what the two buttons leave.
+        // Each parameter: the field it exposes on its own line (whole, never cut to an
+        // ellipsis in a narrow inspector), then the name and group instances show and the
+        // two buttons, sharing the width.
         let avail = visible_width(u);
-        let room = (avail - 64.0).max(150.0);
-        let (wf, wn, wg) = (room * 0.36, room * 0.36, room * 0.28 - 8.0);
+        let room = (avail - 64.0).max(120.0);
+        let (wn, wg) = (room * 0.55, room * 0.45 - 8.0);
         for (i, p) in m.parameters.iter_mut().enumerate() {
-            u.horizontal(|u| {
-                let label = fields
-                    .iter()
-                    .find(|(f, _)| *f == p.field)
-                    .map_or_else(|| p.field.clone(), |(_, l)| l.clone());
-                u.allocate_ui_with_layout(
-                    egui::vec2(wf, ROW_HEIGHT),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |u| {
-                        u.set_min_width(wf);
-                        u.add(
-                            egui::Label::new(RichText::new(label).color(PALETTE.text_dim))
-                                .truncate(),
-                        )
-                    },
-                )
-                .inner
+            if i > 0 {
+                u.add_space(4.0);
+            }
+            let label = fields
+                .iter()
+                .find(|(f, _)| *f == p.field)
+                .map_or_else(|| p.field.clone(), |(_, l)| l.clone());
+            u.add(egui::Label::new(RichText::new(label).color(PALETTE.text_dim)).wrap())
                 .on_hover_text(&p.field);
+            u.horizontal(|u| {
                 changed |= u
                     .add(
                         egui::TextEdit::singleline(&mut p.name)

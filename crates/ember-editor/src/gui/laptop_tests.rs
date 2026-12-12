@@ -968,7 +968,7 @@ fn a_clicked_folder_receives_new_objects_until_cleared() {
         &mut h.core,
         &mut h.ui,
         "prefabs/barrel.prefab.ron",
-        Some(Vec3::new(3.0, 0.0, 1.0)),
+        Some((Vec3::new(3.0, 0.0, 1.0), Vec3::Y)),
         None,
     );
     let barrel = h.core.selection.primary().unwrap();

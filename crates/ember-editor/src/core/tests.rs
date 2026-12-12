@@ -1812,3 +1812,60 @@ fn the_history_lists_its_steps_and_jumps_to_any_of_them() {
     );
     assert!(rpc(&mut core, "history.jump", serde_json::json!({"done": -1})).is_err());
 }
+
+#[test]
+fn scene_bounds_cover_the_visible_level_not_lights_or_hidden_objects() {
+    use ember_runtime::core::{Inactive, MeshSource, PointLight, Primitive, Transform};
+    let (_dir, mut core) = project();
+    core.new_scene("scenes/empty.scene.ron", "Empty").unwrap();
+    assert_eq!(
+        core.scene_bounds(),
+        None,
+        "an empty scene has nothing to frame"
+    );
+    // Only a light: its origin.
+    let light = core.create_entity("Lamp", None, None).unwrap();
+    core.edit("setup", |w, _| {
+        w.insert(
+            light,
+            Transform::from_translation(Vec3::new(50.0, 9.0, 0.0)),
+        )
+        .unwrap();
+        w.insert(light, PointLight::default()).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let (lo, hi) = core.scene_bounds().unwrap();
+    assert!((lo - Vec3::new(50.0, 9.0, 0.0)).length() < 1e-3 && lo == hi);
+    // A cube at the origin: the level is the cube, the far light does not stretch it,
+    // and an inactive cube far away is left out.
+    let cube = |core: &mut EditorCore, name: &str, at: Vec3| {
+        let id = core.create_entity(name, None, None).unwrap();
+        core.edit("setup", |w, _| {
+            w.insert(id, Transform::from_translation(at)).unwrap();
+            w.insert(
+                id,
+                MeshRenderer {
+                    mesh: MeshSource::Primitive(Primitive::Cube),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        id
+    };
+    cube(&mut core, "Box", Vec3::ZERO);
+    let hidden = cube(&mut core, "Hidden", Vec3::new(-80.0, 0.0, 0.0));
+    core.edit("hide", |w, _| {
+        w.insert(hidden, Inactive::default()).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let (lo, hi) = core.scene_bounds().unwrap();
+    assert!(
+        lo.cmpge(Vec3::splat(-0.51)).all() && hi.cmple(Vec3::splat(0.51)).all(),
+        "{lo} {hi}"
+    );
+}

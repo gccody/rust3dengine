@@ -111,7 +111,7 @@ impl SkyPreset {
     }
 
     /// Sun elevation (degrees), sun intensity and scene exposure (stops).
-    fn sun_and_exposure(self) -> (f32, f32, f32) {
+    pub fn sun_and_exposure(self) -> (f32, f32, f32) {
         match self {
             SkyPreset::Studio => (45.0, 2.0, 0.0),
             SkyPreset::Overcast => (SkyLook::Overcast.sun_elevation(), 1.2, 1.0),
@@ -288,7 +288,47 @@ fn azimuth_of(rot: Quat) -> Option<f32> {
         .then(|| source.x.atan2(source.z).to_degrees().rem_euclid(360.0))
 }
 
+/// What [`EditorCore::bake_lighting_note`] says: the baked lighting the scene has
+/// (static irradiance volumes with a bake, lightmaps), which a new sky or sun leaves
+/// lit by the old one. `None` without baked lighting.
+#[must_use]
+pub fn baked_lighting_note(baked_volumes: usize, lightmaps: bool) -> Option<String> {
+    let what = match (baked_volumes, lightmaps) {
+        (0, false) => return None,
+        (0, true) => "The lightmaps were".to_string(),
+        (1, false) => "The irradiance volume was".to_string(),
+        (n, false) => format!("The {n} irradiance volumes were"),
+        (1, true) => "The irradiance volume and the lightmaps were".to_string(),
+        (n, true) => format!("The {n} irradiance volumes and the lightmaps were"),
+    };
+    Some(format!(
+        "{what} baked under the previous lighting: bake again (Edit › Rendering) so the bounce light matches the new sky."
+    ))
+}
+
 impl EditorCore {
+    /// The note shown after the sky or sun changed while the scene has baked
+    /// lighting ([`baked_lighting_note`]): static irradiance volumes with a bake and
+    /// the scene's lightmaps keep the old light until baked again (dynamic volumes
+    /// relight themselves).
+    pub fn bake_lighting_note(&self) -> Option<String> {
+        use ember_runtime::core::lighting::{GiUpdate, IrradianceVolume};
+        let w = self.active_world();
+        let volumes = super::lighting::active_volumes(w)
+            .into_iter()
+            .filter(|id| {
+                w.get::<IrradianceVolume>(*id).is_some_and(|v| {
+                    v.update == GiUpdate::Static && v.data.as_deref().is_some_and(|d| !d.is_empty())
+                })
+            })
+            .count();
+        let settings = match &self.play {
+            Some(p) => &p.sim.state.settings,
+            None => &self.settings,
+        };
+        baked_lighting_note(volumes, settings.environment.lightmaps.data.is_some())
+    }
+
     /// Applies a sky preset (see the module docs) as one undo step: the
     /// sky, exposure and the sun's elevation, intensity and colour; a sun
     /// is created when the scene has none. Returns the sun.
@@ -472,6 +512,31 @@ mod tests {
                 Some(p)
             );
         }
+        // Baked lighting from the previous sky is pointed out.
+        assert_eq!(core.bake_lighting_note(), None);
+        let volume = core.world.spawn_named("GI");
+        core.world
+            .insert(
+                volume,
+                ember_runtime::core::lighting::IrradianceVolume {
+                    data: Some("scenes/x.2.irradiance".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let note = core.bake_lighting_note().unwrap();
+        assert!(note.starts_with("The irradiance volume was"), "{note}");
+        assert!(
+            baked_lighting_note(2, true)
+                .unwrap()
+                .starts_with("The 2 irradiance volumes and the lightmaps")
+        );
+        assert!(
+            baked_lighting_note(0, true)
+                .unwrap()
+                .starts_with("The lightmaps were")
+        );
+        assert_eq!(baked_lighting_note(0, false), None);
         // Day and Night share a sky: the sun decides.
         core.apply_sky_preset(SkyPreset::Day).unwrap();
         let env = &core.settings.environment;

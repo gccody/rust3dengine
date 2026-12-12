@@ -293,10 +293,19 @@ impl TabViewer for Tabs<'_> {
         !matches!(tab, Tab::Scene)
     }
 
-    fn context_menu(&mut self, u: &mut Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
+    fn context_menu(&mut self, u: &mut Ui, tab: &mut Tab, path: egui_dock::NodePath) {
         // The tab keeps its close button (and so the menu's Close item)
         // while its menu is open.
         self.ui.tab_bars.menu_now = Some(tab.clone());
+        if !path.surface.is_main() {
+            if u.button(format!("{}  Dock in main window", icons::ARROW_SQUARE_IN))
+                .clicked()
+            {
+                self.ui.dock_window_requests.push(path.surface);
+                u.close();
+            }
+            u.separator();
+        }
         if let Tab::AnimGraph(p) | Tab::MaterialGraph(p) | Tab::Sequence(p) = tab {
             if u.button(format!("{}  Show in Assets", icons::FOLDER_OPEN))
                 .clicked()
@@ -564,6 +573,8 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     Command::BakeReflectionProbes,
                     Command::BakeLighting,
                     Command::CancelLightingBake,
+                    Command::BakeLightmaps,
+                    Command::CancelLightmapBake,
                     Command::ToggleParticlePreview,
                 ] {
                     commands::menu_item(m, c, core, ui);
@@ -595,6 +606,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             for c in [
                 Command::ToggleObjectSnap,
                 Command::ToggleSurfaceSnap,
+                Command::ToggleSurfaceAlign,
                 Command::ToggleSnap,
             ] {
                 commands::menu_item(m, c, core, ui);
@@ -1234,6 +1246,10 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(PALETTE.bg_deep))
         .show(root, |u| {
+            // Floating panels stay inside the work area (below the menu bar, above the
+            // status bar), shrunk to it if needed (see `float_windows`).
+            let bounds = u.max_rect();
+            super::float_windows::keep_on_screen(&ctx, &mut dock, bounds);
             let mut tabs = Tabs {
                 ctx: u.ctx().clone(),
                 core,
@@ -1242,6 +1258,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
             };
             DockArea::new(&mut dock)
                 .style(dock_style(&ctx))
+                .window_bounds(bounds)
                 .show_leaf_collapse_buttons(false)
                 .show_leaf_close_all_buttons(false)
                 .show_inside(u, &mut tabs);
@@ -1262,6 +1279,8 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     ui.dock_active = super::layouts::reveal_active_tabs(&mut dock, &rects, &ui.dock_active);
     ui.dock_tab_rects = rects;
     ui.dock = dock;
+    super::float_windows::dock_buttons(&ctx, ui);
+    super::float_windows::apply_requests(ui);
     if let Some(tab) = ui.expand_request.take() {
         super::dock_fit::expand(ui, &tab);
     }
@@ -1328,6 +1347,9 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
         ui.dragging_asset = None;
     }
     super::input_guard::end_frame(&mut ui.input_guard, ui.game_input);
+    // After every widget: a double-click that opens a number field selects
+    // the whole number.
+    super::number_edit::end_frame(&ctx);
     let _ = Action::Quit;
 }
 

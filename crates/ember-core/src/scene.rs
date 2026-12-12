@@ -646,6 +646,8 @@ pub struct EnvironmentSettings {
     pub reflection_probes: crate::render_features::ReflectionProbeSettings,
     /// Budget of the dynamic irradiance volumes (probes lit again per frame, blend time).
     pub dynamic_gi: crate::lighting::DynamicGiSettings,
+    /// Baked lightmaps (the file and the bake's sampling settings).
+    pub lightmaps: crate::lighting::LightmapSettings,
 }
 
 impl Default for EnvironmentSettings {
@@ -681,6 +683,7 @@ impl Default for EnvironmentSettings {
             volumetric_fog: crate::lighting::VolumetricFogSettings::default(),
             ssr: crate::lighting::ScreenSpaceReflectionSettings::default(),
             ssgi: crate::lighting::ScreenSpaceGiSettings::default(),
+            lightmaps: crate::lighting::LightmapSettings::default(),
             reflection_probes: crate::render_features::ReflectionProbeSettings::default(),
             dynamic_gi: crate::lighting::DynamicGiSettings::default(),
         }

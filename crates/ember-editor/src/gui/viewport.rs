@@ -49,12 +49,10 @@ pub(super) fn map_egui_key(k: egui::Key) -> Option<Key> {
     }
 }
 
-/// Hands keyboard and mouse to the running game. The cursor position is
-/// forgotten first: the pointer has moved while the editor had input, and
-/// counting that jump as motion would kick mouse-look cameras.
 /// The scene view's hint while an asset is dragged over it: a material
-/// goes onto the part under the cursor (Shift: the whole mesh).
-pub fn drop_badge(path: &str, whole: bool) -> String {
+/// goes onto the part under the cursor (Shift: the whole mesh); a model or
+/// prefab says when Align to surface normal (`align`) will tilt it.
+pub fn drop_badge(path: &str, whole: bool, align: bool) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
     let material = path
         .to_lowercase()
@@ -65,10 +63,26 @@ pub fn drop_badge(path: &str, whole: bool) -> String {
             icons::DOWNLOAD_SIMPLE
         ),
         (true, true) => format!("{}  Drop {name} on the whole mesh", icons::DOWNLOAD_SIMPLE),
-        _ => format!("{}  Drop to place {name}", icons::DOWNLOAD_SIMPLE),
+        _ => {
+            let lower = path.to_lowercase();
+            let placed = [".prefab.ron", ".glb", ".gltf"]
+                .iter()
+                .any(|e| lower.ends_with(e));
+            if placed && align {
+                format!(
+                    "{}  Drop to place {name}, tilted with the surface (Align to surface normal)",
+                    icons::DOWNLOAD_SIMPLE
+                )
+            } else {
+                format!("{}  Drop to place {name}", icons::DOWNLOAD_SIMPLE)
+            }
+        }
     }
 }
 
+/// Hands keyboard and mouse to the running game. The cursor position is
+/// forgotten first: the pointer has moved while the editor had input, and
+/// counting that jump as motion would kick mouse-look cameras.
 pub fn capture_game_input(core: &mut EditorCore, ui: &mut UiState) {
     ui.game_input = true;
     if let Some(play) = &mut core.play {
@@ -255,6 +269,7 @@ pub fn debug_view_label(v: ember_runtime::renderer::DebugView) -> &'static str {
         D::Wireframe => "Wireframe",
         D::Overdraw => "Overdraw",
         D::LightComplexity => "Light complexity",
+        D::LightmapDensity => "Lightmap density",
     }
 }
 
@@ -1203,7 +1218,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             &painter,
             rect,
             ui.view.stats,
-            &drop_badge(&path, whole),
+            &drop_badge(&path, whole, ui.prefs.surface_align),
             PALETTE.accent,
         );
         if ctx.input(|i| i.pointer.any_released()) {
@@ -1308,14 +1323,19 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         }
     });
 
-    if playing && !ui.game_input && play_follow::game_owns_view(core, ui) {
-        badge(
+    let hint_applies = playing && !ui.game_input && play_follow::game_owns_view(core, ui);
+    let now = ctx.input(|i| i.time);
+    let alpha = control_hint_alpha(&mut ui.control_hint_since, hint_applies, now);
+    if alpha > 0.0 {
+        badge_faded(
             &painter,
             rect,
             ui.view.stats,
             &format!("{}  Click to control the game", icons::CURSOR_CLICK),
             PALETTE.accent,
+            alpha,
         );
+        ctx.request_repaint();
     }
     if let Some(v) = ui_view {
         ui.ui_tools.view = Some(v);
@@ -1372,6 +1392,18 @@ fn badge_rect(rect: Rect, size: egui::Vec2, stats: bool) -> Rect {
 }
 
 fn badge(painter: &egui::Painter, rect: Rect, stats: bool, text: &str, color: Color32) {
+    badge_faded(painter, rect, stats, text, color, 1.0);
+}
+
+/// [`badge`] drawn at opacity `alpha` (0..=1).
+fn badge_faded(
+    painter: &egui::Painter,
+    rect: Rect,
+    stats: bool,
+    text: &str,
+    color: Color32,
+    alpha: f32,
+) {
     let galley =
         painter.layout_no_wrap(text.to_string(), FontId::proportional(12.5), Color32::WHITE);
     let size = galley.size() + egui::vec2(16.0, 8.0);
@@ -1379,11 +1411,38 @@ fn badge(painter: &egui::Painter, rect: Rect, stats: bool, text: &str, color: Co
     painter.rect(
         r,
         CornerRadius::same(12),
-        Color32::from_black_alpha(170),
-        Stroke::new(1.0, color),
+        Color32::from_black_alpha(170).gamma_multiply(alpha),
+        Stroke::new(1.0, color.gamma_multiply(alpha)),
         egui::StrokeKind::Inside,
     );
-    painter.galley(r.min + egui::vec2(8.0, 4.0), galley, Color32::WHITE);
+    painter.galley(
+        r.min + egui::vec2(8.0, 4.0),
+        galley,
+        Color32::WHITE.gamma_multiply(alpha),
+    );
+}
+
+/// How long (seconds) the "Click to control the game" hint shows before it fades.
+pub const CONTROL_HINT_SECONDS: f64 = 4.0;
+/// How long (seconds) it takes to fade out.
+const CONTROL_HINT_FADE: f64 = 0.6;
+
+/// The opacity of the "Click to control the game" hint at `now`: full when it starts to
+/// apply (play starts, or the game lets go of the input), fading out after
+/// [`CONTROL_HINT_SECONDS`], like Unreal's "Click for Mouse Control". `since` remembers
+/// when it started; it resets while the hint does not apply.
+pub fn control_hint_alpha(since: &mut Option<f64>, applies: bool, now: f64) -> f32 {
+    if !applies {
+        *since = None;
+        return 0.0;
+    }
+    let start = *since.get_or_insert(now);
+    let age = now - start;
+    if age <= CONTROL_HINT_SECONDS {
+        1.0
+    } else {
+        (1.0 - (age - CONTROL_HINT_SECONDS) / CONTROL_HINT_FADE).clamp(0.0, 1.0) as f32
+    }
 }
 
 fn draw_gizmo(
@@ -1806,6 +1865,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
     if let Some(band) = ui.view_tools.place_band {
         place_palette::strip(&ctx, core, ui, band);
     }
+    view_mode_chip(&ctx, core, ui, rect);
     stats_overlay(&ctx, core, ui, rect);
 }
 
@@ -2073,6 +2133,57 @@ fn stats_overlay(ctx: &egui::Context, core: &EditorCore, ui: &UiState, rect: Rec
                 });
             });
     }
+}
+
+/// What the edit view shows differently from the game: the render mode when it is not
+/// the lit image, and the show flags that differ from the game's view ("Lighting only ·
+/// Fog off"). Empty for the game's view.
+pub fn view_mode_text(debug_view: u8, flags: &crate::core::show_flags::ShowFlags) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let view = ember_runtime::renderer::DebugView::ALL
+        .get(usize::from(debug_view))
+        .copied()
+        .unwrap_or_default();
+    if view != ember_runtime::renderer::DebugView::Lit {
+        parts.push(debug_view_label(view).to_owned());
+    }
+    parts.extend(flags.differences());
+    parts.join(" · ")
+}
+
+/// A chip in the view's top-left corner naming the render mode and switched-off features
+/// while the view is not the game's look, with a button back to it, so a view left in
+/// "Lighting only" or without fog is never mistaken for the final image.
+fn view_mode_chip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
+    let text = view_mode_text(ui.view.debug_view, &core.show_flags());
+    if text.is_empty() {
+        return;
+    }
+    egui::Area::new(egui::Id::unique("viewport_view_mode"))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min + egui::vec2(8.0, 8.0))
+        .show(ctx, |a| {
+            overlay_frame().show(a, |a| {
+                a.set_max_width((rect.width() * 0.6).max(160.0));
+                a.horizontal(|a| {
+                    a.label(RichText::new(icons::EYE).color(PALETTE.accent));
+                    a.add(
+                        egui::Label::new(RichText::new(&text).size(12.0).color(PALETTE.text))
+                            .truncate(),
+                    )
+                    .on_hover_text(format!(
+                        "The view is not showing the final image: {text}. Change it in View › Render mode and View › Show."
+                    ));
+                    if a.small_button("Reset")
+                        .on_hover_text("Back to the lit image with everything the game shows")
+                        .clicked()
+                    {
+                        ui.view.debug_view = 0;
+                        core.set_show_flags(crate::core::show_flags::ShowFlags::default());
+                    }
+                });
+            });
+        });
 }
 
 /// The frame of the floating scene-view toolbars.
@@ -2794,6 +2905,24 @@ fn collider_lines(out: &mut Vec<DebugLine>, m: Mat4, c: &Collider, color: Vec4) 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_control_hint_shows_when_play_starts_then_fades_out_of_the_way() {
+        use super::{CONTROL_HINT_SECONDS, control_hint_alpha};
+        let mut since = None;
+        // Not playing (or the game has the input): no hint.
+        assert_eq!(control_hint_alpha(&mut since, false, 10.0), 0.0);
+        // Play starts: full, for a few seconds.
+        assert_eq!(control_hint_alpha(&mut since, true, 20.0), 1.0);
+        assert_eq!(control_hint_alpha(&mut since, true, 22.0), 1.0);
+        // Then it fades and is gone, so captures of the game do not carry it.
+        let fading = control_hint_alpha(&mut since, true, 20.0 + CONTROL_HINT_SECONDS + 0.3);
+        assert!(fading > 0.0 && fading < 1.0, "{fading}");
+        assert_eq!(control_hint_alpha(&mut since, true, 40.0), 0.0);
+        // The game lets go of the input (Esc): it shows again.
+        assert_eq!(control_hint_alpha(&mut since, false, 50.0), 0.0);
+        assert_eq!(control_hint_alpha(&mut since, true, 51.0), 1.0);
+    }
+
+    #[test]
     fn the_stats_overlay_lists_details_under_their_group() {
         use ember_runtime::renderer::{FrameStats, GPU_PASS_GROUPS, PassTiming};
         let passes = GPU_PASS_GROUPS
@@ -2956,6 +3085,30 @@ mod tests {
         capture_game_input(&mut core, &mut ui);
         input(&mut core).set_mouse_position(Vec2::new(5.0, 5.0));
         assert_eq!(input(&mut core).mouse_delta(), Vec2::ZERO);
+    }
+
+    #[test]
+    fn the_view_names_what_differs_from_the_game() {
+        use crate::core::show_flags::ShowFlags;
+        let game = ShowFlags::default();
+        assert_eq!(view_mode_text(0, &game), "");
+        let lighting = ember_runtime::renderer::DebugView::ALL
+            .iter()
+            .position(|v| *v == ember_runtime::renderer::DebugView::LightingOnly)
+            .unwrap() as u8;
+        let no_fog = ShowFlags { fog: false, ..game };
+        assert_eq!(
+            view_mode_text(lighting, &no_fog),
+            format!(
+                "{} · Fog off",
+                debug_view_label(ember_runtime::renderer::DebugView::LightingOnly)
+            )
+        );
+        assert_eq!(
+            view_mode_text(200, &game),
+            "",
+            "unknown modes are the lit image"
+        );
     }
 
     #[test]

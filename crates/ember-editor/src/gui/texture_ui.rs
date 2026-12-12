@@ -576,6 +576,13 @@ pub fn open(core: &mut EditorCore, ui: &mut UiState, path: &str) {
 /// Draws the view. Returns `false` when it was closed (the inspector then shows the
 /// entity selection).
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) -> bool {
+    egui::Frame::NONE
+        .inner_margin(super::material_ui::ASSET_INSPECTOR_MARGIN)
+        .show(u, |u| show_body(u, core, ui))
+        .inner
+}
+
+fn show_body(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) -> bool {
     let Some(mut view) = ui.texture_asset.take() else {
         return false;
     };

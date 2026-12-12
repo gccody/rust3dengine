@@ -243,8 +243,9 @@ pub enum Action {
     },
     /// Frame the selected entities.
     FrameSelection,
-    /// Import a glTF model as an entity hierarchy at a position.
-    ImportModel(String, Option<Vec3>),
+    /// Import a glTF model as an entity hierarchy at a position (and the
+    /// normal of the surface it was dropped on, for Align to surface normal).
+    ImportModel(String, Option<(Vec3, Vec3)>),
     /// An asset was dropped on the viewport at a viewport-local position.
     DropAsset {
         /// Asset path.
@@ -367,8 +368,9 @@ pub struct Prefs {
     /// Dragging the move gizmo's centre handle places the selection on the
     /// surface under the cursor.
     pub surface_snap: bool,
-    /// Surface snapping also turns the selection's up axis to the surface
-    /// normal.
+    /// Surface snapping, and assets dropped into the scene view, turn the
+    /// object's up axis to the surface normal (Unreal's "rotate to surface
+    /// normal"; off: they keep their own rotation and rest on the surface).
     pub surface_align: bool,
     /// Moved objects snap to their neighbours: faces meet, edges and
     /// corners line up when they come within a few pixels (see
@@ -408,8 +410,11 @@ pub struct Prefs {
     /// saving would destroy it, so nothing is saved this session.
     #[serde(skip)]
     pub save_blocked: bool,
-    /// Light intensities are typed in lux / candela instead of Ember units.
-    pub physical_light_units: bool,
+    /// Light intensities are typed in Ember units (what scenes store) instead of
+    /// lux for a sun and lumens for lamps and panels. Off by default; the
+    /// older `physical_light_units` key (Ember units first) is not read, so
+    /// everyone starts in physical units.
+    pub ember_light_units: bool,
     /// The Inspector and Scene Settings show the beginner's Simple view:
     /// advanced settings left at their defaults are hidden and some rows
     /// have plainer names (see [`super::simple_mode`]).
@@ -474,7 +479,7 @@ impl Default for Prefs {
             keymap: Default::default(),
             external_editor: Default::default(),
             save_blocked: false,
-            physical_light_units: false,
+            ember_light_units: false,
             inspector_simple: false,
             place_world_aligned: false,
             place_labels: true,
@@ -705,6 +710,14 @@ pub struct UiState {
     pub sequence_render: Option<super::sequence_render::RenderTask>,
     /// Status message: (text, is_error, when).
     pub status: Option<(String, bool, Instant)>,
+    /// Floating dock windows whose Dock button was clicked (see
+    /// `gui::float_windows`).
+    pub dock_window_requests: Vec<egui_dock::SurfaceIndex>,
+    /// A lighting bake was running last frame (its end replaces the "Baking…"
+    /// status with the outcome).
+    pub lighting_bake_running: bool,
+    /// A lightmap bake was running last frame (its end shows the outcome).
+    pub lightmap_bake_running: bool,
     /// Toasts.
     pub toasts: Vec<Toast>,
     /// The game's runtime error count when the error banner was closed
@@ -724,6 +737,11 @@ pub struct UiState {
     pub game_scale: f32,
     /// Keyboard/mouse go to the running game.
     pub game_input: bool,
+    /// When (egui seconds) the "Click to control the game" hint last appeared: it shows
+    /// for [`super::viewport::CONTROL_HINT_SECONDS`] after play starts or the game lets go
+    /// of the input, then fades, so it is not baked into every capture of the game (the
+    /// status bar keeps saying it). `None` while the hint does not apply.
+    pub control_hint_since: Option<f64>,
     /// The click that gave the game the input (a click into the view, or
     /// the Play button's) is still in flight: its release is not the
     /// game's either (the focus click never fires a weapon) and it does
@@ -757,6 +775,8 @@ pub struct UiState {
     pub viewport_texture: Option<egui::TextureId>,
     /// The quad layout's panes as laid out this frame (see `gui::quad_view`).
     pub quad: super::quad_view::QuadPanes,
+    /// The animation graph panel's preview picture (see `gui::anim_preview_ui`).
+    pub anim_preview: super::anim_preview_ui::PreviewFrame,
     /// Box selection in progress.
     pub marquee: Option<Marquee>,
     /// Preferences.
@@ -1026,6 +1046,9 @@ impl Default for UiState {
             sequence_camera: None,
             sequence_render: None,
             status: None,
+            lighting_bake_running: false,
+            lightmap_bake_running: false,
+            dock_window_requests: Vec::new(),
             toasts: Vec::new(),
             error_banner_dismissed: 0,
             dialog: None,
@@ -1034,6 +1057,7 @@ impl Default for UiState {
             viewport_pixels: (640, 480),
             game_scale: 1.0,
             game_input: false,
+            control_hint_since: None,
             capture_click: false,
             input_guard: Default::default(),
             drag: None,
@@ -1051,6 +1075,7 @@ impl Default for UiState {
             hierarchy: HierarchyState::default(),
             viewport_texture: None,
             quad: Default::default(),
+            anim_preview: Default::default(),
             marquee: None,
             prefs: Prefs::default(),
             prefs_dirty: false,

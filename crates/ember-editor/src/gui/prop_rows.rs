@@ -44,6 +44,55 @@ pub fn reset_button(u: &mut Ui, differs: bool) -> bool {
     .clicked()
 }
 
+/// Where the label of the last row that changed is kept (see
+/// [`take_changed_row`]).
+fn changed_row_id() -> egui::Id {
+    egui::Id::unique("prop_rows_changed_row")
+}
+
+/// The label of the last row that changed (or was reset) since the last
+/// call, taken: the Scene Settings panel names its undo step after it
+/// ("Set Fog › Density" rather than "Scene settings").
+pub fn take_changed_row(ctx: &egui::Context) -> Option<String> {
+    ctx.data_mut(|d| d.remove_temp::<String>(changed_row_id()))
+}
+
+/// A note that keeps its place: the space of the tallest of `all` (laid
+/// out at the available width in `style`) is always taken, and `note`
+/// (text and colour, `None`: nothing) is drawn in it. A note that appears
+/// or changes with another setting then never moves the rows and cards
+/// below it under the cursor.
+pub fn reserved_note(
+    u: &mut Ui,
+    note: Option<(&str, egui::Color32)>,
+    all: &[&str],
+    style: egui::TextStyle,
+) {
+    let width = u.available_width();
+    let font = style.resolve(u.style());
+    let painter = u.painter().clone();
+    let layout = |t: &str, color| painter.layout(t.to_string(), font.clone(), color, width);
+    let height = all
+        .iter()
+        .chain(note.as_ref().map(|(t, _)| t))
+        .map(|t| layout(t, egui::Color32::WHITE).size().y)
+        .fold(0.0, f32::max)
+        .ceil();
+    // An exact rect with the text painted in it: a label's own rounding
+    // would still let the height differ by a pixel between texts.
+    let (rect, _) = u.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    if let Some((text, color)) = note
+        && u.is_rect_visible(rect)
+    {
+        let color = if u.is_enabled() {
+            color
+        } else {
+            color.gamma_multiply(0.5)
+        };
+        painter.galley(rect.min, layout(text, color), color);
+    }
+}
+
 /// A labelled row with the reset arrow at its right end. `add` draws the
 /// value widget in the remaining width and returns whether it changed;
 /// `differs` says whether the arrow shows. Returns `(changed, reset)`:
@@ -56,7 +105,7 @@ pub fn prop(
     add: impl FnOnce(&mut Ui) -> bool,
 ) -> (bool, bool) {
     let tip = (!tip.is_empty()).then_some(tip);
-    row_with_tip(u, label, tip, |u| {
+    let (changed, reset) = row_with_tip(u, label, tip, |u| {
         u.with_layout(Layout::right_to_left(Align::Center), |u| {
             let reset = reset_button(u, differs);
             let changed = u
@@ -65,7 +114,12 @@ pub fn prop(
             (changed, reset)
         })
         .inner
-    })
+    });
+    if changed || reset {
+        u.ctx()
+            .data_mut(|d| d.insert_temp(changed_row_id(), label.to_string()));
+    }
+    (changed, reset)
 }
 
 /// [`prop`] for a value with a default: applies the reset and returns

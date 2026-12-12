@@ -731,11 +731,13 @@ like shiny plastic gets a **Make matte** button in its material section.
 The **Starter Content** tab (next to **Assets**; **View → Show Starter
 Content** or **Assets → New → From Starter Content…** also open it) holds
 free models, materials, sounds and music that come with the editor: a
-character, a coin, a gem, a heart, a key, a crate, a tree, a rock, spikes
-and a flag; grid
-"prototype" materials for blocking out levels, and wood, stone, grass, gold
-and lava; jump, pickup, hurt, checkpoint, win and lose sounds and more; two
-music loops. They are all CC0, so you can use them in any game.
+character, a coin, a gem, a heart, a key, a crate, a tree, a rock, spikes and a flag; grid
+"prototype" materials for blocking out levels, and textured brick, concrete,
+cobblestones, floor tiles, wood planks, grass, brushed steel, gold, fabric and
+glowing lava (full PBR: colour, normal, roughness and occlusion maps); jump, pickup, hurt, checkpoint, win and lose
+sounds and more; two music loops. They are all CC0, so you can use them in any
+game. The materials are projected in world space, so they tile at the same
+size on a stretched floor, a wall or a small box without any UVs to set up.
 
 ![The Starter Content tab](images/starter-content.png)
 

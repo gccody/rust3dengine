@@ -1137,7 +1137,7 @@ fn same_box(a: Mat4, b: Mat4) -> bool {
 }
 
 /// Copies `buffer` to the CPU, waiting for the GPU (tools and tests only), as 4-byte words.
-fn read_buffer(
+pub(super) fn read_buffer(
     ctx: &GpuContext,
     buffer: &wgpu::Buffer,
     label: &str,

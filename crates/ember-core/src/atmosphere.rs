@@ -61,6 +61,9 @@ const TABLE_ROWS: usize = 64;
 const TABLE_COLS: usize = 32;
 /// The sun's elevation (sine) below which night begins to show: stars, the
 /// moon and its light fade in between civil and nautical twilight.
+/// Colour of moonlight (and of the moonlit sky): a cool white, as night
+/// looks to the eye.
+const MOON_COLOR: Vec3 = Vec3::new(0.62, 0.72, 1.0);
 const NIGHT_START: f32 = -0.035;
 const NIGHT_FULL: f32 = -0.17;
 
@@ -205,7 +208,7 @@ impl PhysicalSky {
         if s.moon && night > 0.0 {
             // Moonlight: from the moon opposite the sun, a cool white.
             let moon = -sun;
-            let moon_color = Vec3::new(0.62, 0.72, 1.0);
+            let moon_color = MOON_COLOR;
             let day = (color * t).max(Vec3::ZERO);
             let lit = day * (1.0 - night) + moon_color * night;
             let strength = intensity * (1.0 - night) + intensity * s.moon_intensity * night;
@@ -486,6 +489,38 @@ impl SkyTable {
         };
         let across = Vec3::Y.cross(along).normalize_or_zero();
         let air = Air::new(&sky);
+        let mut cells = Self::scattered(&sky, &air, sun, along, across);
+        // At night the moon lights the air too, as the sun does by day but
+        // dimmer and cooler: a moonlit sky, and the ambient light that keeps
+        // shadows from going pure black. The moon is opposite the sun, so its
+        // table is the sun's mirrored across the vertical plane (`along`
+        // flips, the table is symmetric in `across`).
+        let night = PhysicalSky::night(sun);
+        if sky.moon && night > 0.0 {
+            let moon = Self::scattered(&sky, &air, -sun, -along, across);
+            let k = MOON_COLOR * (sky.moon_intensity * night);
+            for row in 0..TABLE_ROWS {
+                for col in 0..TABLE_COLS {
+                    cells[row * TABLE_COLS + col] +=
+                        moon[row * TABLE_COLS + (TABLE_COLS - 1 - col)] * k;
+                }
+            }
+        }
+        let sun_transmittance = air.transmittance_to_space(Vec3::Y * view_radius(), sun);
+        Self {
+            sky,
+            sun,
+            along,
+            across,
+            cells,
+            sun_transmittance,
+        }
+    }
+
+    /// The radiance table (scattered light and the lit ground) of `sky`
+    /// for a light of illuminance 1 in unit direction `sun`, with `along`
+    /// and `across` spanning its vertical plane.
+    fn scattered(sky: &PhysicalSky, air: &Air, sun: Vec3, along: Vec3, across: Vec3) -> Vec<Vec3> {
         // First the upper hemisphere: its light reaches the ground.
         let mut cells = vec![Vec3::ZERO; TABLE_ROWS * TABLE_COLS];
         let dir_of = |row: usize, col: usize| {
@@ -537,15 +572,7 @@ impl SkyTable {
             let lit = sky.ground_color / std::f32::consts::PI * (sun_light + sky_irradiance);
             cells[i] += t * lit;
         }
-        let sun_transmittance = air.transmittance_to_space(Vec3::Y * view_radius(), sun);
-        Self {
-            sky,
-            sun,
-            along,
-            across,
-            cells,
-            sun_transmittance,
-        }
+        cells
     }
 
     /// The sky's radiance in unit direction `dir` (Y up) for a sun of
@@ -704,15 +731,27 @@ mod tests {
         assert_eq!(PhysicalSky::night(sun_at(20.0)), 0.0);
         assert_eq!(PhysicalSky::night(sun), 1.0);
         let t = SkyTable::new(&sky, sun);
-        // Dark, but not black.
+        // Moonlit: a cool blue, an order of magnitude darker than by day
+        // (the moon is `moon_intensity` of the sun).
         let zenith = t.radiance(Vec3::Y);
-        assert!(zenith.length() < 1e-3 && zenith.length() > 0.0, "{zenith}");
+        let day = SkyTable::new(&sky, sun_at(25.0)).radiance(Vec3::Y);
+        assert!(zenith.z > zenith.x * 2.0, "blue: {zenith}");
+        assert!(
+            zenith.length() < day.length() * 0.2 && zenith.length() > day.length() * 0.02,
+            "{zenith} against {day} by day"
+        );
+        // Without the moon only the air glow is left: dark, but not black.
+        let moonless = SkyTable::new(&PhysicalSky { moon: false, ..sky }, sun).radiance(Vec3::Y);
+        assert!(
+            moonless.length() < 1e-3 && moonless.length() > 0.0,
+            "{moonless}"
+        );
         // Some directions hold stars far brighter than the sky.
         let mut stars = 0;
         for i in 0..2000 {
             let a = i as f32 * 0.0031;
             let d = Vec3::new(a.cos() * 0.5, 0.7, a.sin() * 0.5).normalize();
-            if t.radiance(d).length() > zenith.length() * 3.0 {
+            if t.radiance(d).length() > zenith.length() * 2.0 {
                 stars += 1;
             }
         }

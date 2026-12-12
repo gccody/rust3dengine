@@ -1,5 +1,6 @@
 //! JSON-RPC methods for the lighting features: baking irradiance volumes (queued, run by
-//! the editor's renderer a few probes per frame, polled with `lighting.bake_status`) and
+//! the editor's renderer a few probes per frame, polled with `lighting.bake_status`),
+//! baking lightmaps (worker threads, polled with `lighting.lightmap_status`) and
 //! the scene's volumetric fog, screen-space reflections and screen-space GI. The `irradiance_volume` and
 //! `area_light` components are edited with the generic component methods. Kept separate
 //! from [`super::methods`] so each subsystem owns its table; `rpc.methods` and
@@ -7,7 +8,7 @@
 
 use ember_runtime::core::EntityId;
 use ember_runtime::core::lighting::{
-    ScreenSpaceGiSettings, ScreenSpaceReflectionSettings, VolumetricFogSettings,
+    LightmapSettings, ScreenSpaceGiSettings, ScreenSpaceReflectionSettings, VolumetricFogSettings,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -36,6 +37,36 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Cancel the running irradiance bake and the queue (files already written stay). Returns {cancelled: bool} and the lighting.bake_status fields.",
     },
     MethodDoc {
+        name: "lighting.bake_lightmaps",
+        params: "",
+        doc: "Bake the scene's lightmaps: every active, visible, rigid mesh whose mesh_renderer has `lightmap.enabled` (no skinned or LOD meshes) gets indirect light (sky, bounced sun/point/spot light, glow) path-traced on worker threads with the scene's lightmap settings. The editor's renderer starts it on the next frame; poll lighting.lightmap_status. The result is written atomically to the scene's own `<scene>.lightmap` next to it, which becomes `environment.lightmaps.data` (one undo step). Replaces a bake in progress; not while playing (play mode cancels it). Returns {objects} and the lighting.lightmap_status fields.",
+    },
+    MethodDoc {
+        name: "lighting.lightmap_status",
+        params: "",
+        doc: "The lightmap bake status: {state: \"idle\"|\"queued\"|\"running\"|\"finished\"|\"failed\"|\"cancelled\", meshes?, done?, total? (texel rows, running), fraction?, eta_seconds?, path?, pages?, seconds? (finished), message? (failed)}.",
+    },
+    MethodDoc {
+        name: "lighting.cancel_lightmap_bake",
+        params: "",
+        doc: "Cancel the queued or running lightmap bake (the scene keeps the lightmaps it had). Returns {cancelled: bool} and the lighting.lightmap_status fields.",
+    },
+    MethodDoc {
+        name: "lighting.lightmaps",
+        params: "",
+        doc: "The scene's lightmaps: {settings (environment.lightmaps), bake_path (the file the next bake writes), lightmapped: [ids] (entities a bake covers), path?, error? (file missing or damaged), pages, page_size, meshes, texels, bytes, stale: [ids] (lightmapped entities the file has no up-to-date lightmap for: moved, mesh changed, new)}.",
+    },
+    MethodDoc {
+        name: "lighting.set_lightmap_settings",
+        params: "data?: string|null, texels_per_meter?: number, page_size?: int, samples?: int, bounces?: int, denoise?: bool",
+        doc: "Change the scene's lightmap settings (`environment.lightmaps`): fields given replace the current ones, values are clamped (page size to a power of two), `data` must be a project `.lightmap` file or null (draw without lightmaps). One undo step. Returns lighting.lightmaps.",
+    },
+    MethodDoc {
+        name: "lighting.clear_lightmaps",
+        params: "",
+        doc: "Stop the scene from loading lightmaps (`environment.lightmaps.data` = null, one undo step; the file stays). Returns {cleared: bool} and lighting.lightmaps.",
+    },
+    MethodDoc {
         name: "lighting.environment",
         params: "",
         doc: "The scene's (or the running game's) volumetric fog, screen-space reflection and screen-space GI settings: {volumetric_fog, ssr, ssgi}.",
@@ -44,6 +75,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "lighting.set_environment",
         params: "volumetric_fog?: object, ssr?: object, ssgi?: object",
         doc: "Change volumetric fog, screen-space reflection and/or screen-space GI settings: each object's fields replace the current ones (fields not given are kept); values are clamped to their ranges, unknown fields are errors. One undo step. Returns lighting.environment.",
+    },
+    MethodDoc {
+        name: "lighting.new_light_intensity",
+        params: "kind?: \"directional\"|\"point\"|\"spot\"|\"area\", distance?: number",
+        doc: "The intensity the editor gives a new light (Create menu, Add Component) in the scene (or the running game) at its exposure: a sun the illuminance the exposure renders like the noon sun at 0 EV, a lamp half of that on what it lights `distance` m away (default: the Create menu's 2 m point, 3 m spot, 2.5 m area light), rounded to a readable value. Returns {exposure_ev, lights: [{kind, distance, intensity (Ember units), value, unit (\"lux\" or \"lm\")}]} for `kind` or every kind.",
     },
 ];
 
@@ -70,6 +106,22 @@ fn status(core: &EditorCore) -> Result<Value, RpcError> {
     }
     out["waiting"] = to_json(core.queued_irradiance_bakes())?;
     Ok(out)
+}
+
+fn lightmap_status(core: &EditorCore) -> Result<Value, RpcError> {
+    let state = core.lightmap_bake_state();
+    let mut out = to_json(state)?;
+    if let Some(f) = state.fraction() {
+        out["fraction"] = json!(f);
+    }
+    if let Some(eta) = core.lightmap_bake_eta() {
+        out["eta_seconds"] = json!(eta.as_secs_f64());
+    }
+    Ok(out)
+}
+
+fn lightmaps(core: &EditorCore) -> Result<Value, RpcError> {
+    to_json(core.lightmaps_report())
 }
 
 fn environment(core: &EditorCore) -> Result<Value, RpcError> {
@@ -125,7 +177,87 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 out
             })
         }
+        "lighting.bake_lightmaps" => (|| {
+            let objects = core.bake_lightmaps().map_err(from_editor)?;
+            let mut out = lightmap_status(core)?;
+            out["objects"] = json!(objects);
+            Ok(out)
+        })(),
+        "lighting.lightmap_status" => lightmap_status(core),
+        "lighting.cancel_lightmap_bake" => {
+            let cancelled = core.cancel_lightmap_bake();
+            lightmap_status(core).map(|mut out| {
+                out["cancelled"] = json!(cancelled);
+                out
+            })
+        }
+        "lighting.lightmaps" => lightmaps(core),
+        "lighting.set_lightmap_settings" => (|| {
+            if p.as_object().is_none_or(|o| o.is_empty()) {
+                return Err(RpcError::invalid_params(
+                    "give the lightmap settings to change (texels_per_meter, page_size, samples, bounces, denoise, data)",
+                ));
+            }
+            let current = core.settings.environment.lightmaps.clone();
+            let settings = merged::<LightmapSettings>(&current, p, "params")?;
+            core.set_lightmap_settings(settings).map_err(from_editor)?;
+            lightmaps(core)
+        })(),
+        "lighting.clear_lightmaps" => (|| {
+            let cleared = core.clear_lightmaps().map_err(from_editor)?;
+            let mut out = lightmaps(core)?;
+            out["cleared"] = json!(cleared);
+            Ok(out)
+        })(),
         "lighting.environment" => environment(core),
+        "lighting.new_light_intensity" => (|| {
+            use crate::core::light_defaults::NewLightKind;
+            let kinds = match param(p, "kind") {
+                None => NewLightKind::ALL.to_vec(),
+                Some(v) => {
+                    let kind = v
+                        .as_str()
+                        .and_then(NewLightKind::from_name)
+                        .ok_or_else(|| {
+                            RpcError::invalid_params(
+                                "`kind` must be directional, point, spot or area",
+                            )
+                        })?;
+                    vec![kind]
+                }
+            };
+            let distance = match param(p, "distance") {
+                None => None,
+                Some(v) => Some(
+                    v.as_f64()
+                        .map(|d| d as f32)
+                        .filter(|d| d.is_finite() && *d > 0.0)
+                        .ok_or_else(|| {
+                            RpcError::invalid_params("`distance` must be a positive number")
+                        })?,
+                ),
+            };
+            let lights: Vec<Value> = kinds
+                .into_iter()
+                .map(|kind| {
+                    let d = distance.unwrap_or(kind.default_distance());
+                    let intensity = core.new_light_intensity(kind, d);
+                    let unit = if kind == NewLightKind::Directional {
+                        "lux"
+                    } else {
+                        "lm"
+                    };
+                    json!({
+                        "kind": kind.name(),
+                        "distance": d,
+                        "intensity": intensity,
+                        "value": intensity * kind.display_per_unit(),
+                        "unit": unit,
+                    })
+                })
+                .collect();
+            Ok(json!({"exposure_ev": core.scene_exposure_ev(), "lights": lights}))
+        })(),
         "lighting.set_environment" => (|| {
             let env = core.lighting_environment();
             let edit = LightingEnvironmentEdit {

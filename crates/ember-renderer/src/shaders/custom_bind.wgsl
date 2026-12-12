@@ -65,9 +65,11 @@ fn sample_material_level(slot: u32, uv: vec2<f32>, level: f32) -> vec4<f32> {
 fn sample_triplanar(slot: u32, position: vec3<f32>, normal: vec3<f32>, scale: f32, sharpness: f32) -> vec4<f32> {
     let p = position * scale;
     let w = triplanar_weights(normal, sharpness);
-    let x = sample_material(slot, p.zy);
-    let y = sample_material(slot, p.xz);
-    let z = sample_material(slot, p.xy);
+    // Image up is world +Y on the sides and world +Z seen from above, so textures stand
+    // upright on walls (the built-in triplanar shader projects the same way).
+    let x = sample_material(slot, vec2<f32>(p.z, -p.y));
+    let y = sample_material(slot, vec2<f32>(p.x, -p.z));
+    let z = sample_material(slot, vec2<f32>(p.x, -p.y));
     return x * w.x + y * w.y + z * w.z;
 }
 

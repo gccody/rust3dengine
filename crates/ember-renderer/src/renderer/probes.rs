@@ -574,6 +574,7 @@ impl Renderer {
                 &ctx.device,
                 &self.pipelines,
                 &self.view_buffer,
+                &self.lightmaps,
             )));
         }
         self.swap_view_storage(kind);
@@ -619,6 +620,7 @@ impl Renderer {
             &mut other.morph_weight_buffer,
         );
         std::mem::swap(&mut self.view_group, &mut other.view_group);
+        std::mem::swap(&mut self.view_lightmaps, &mut other.view_lightmaps);
         std::mem::swap(&mut self.shadow_map, &mut other.shadow_map);
         std::mem::swap(&mut self.shadow_atlas, &mut other.shadow_atlas);
         std::mem::swap(&mut self.shadow_cache, &mut other.shadow_cache);

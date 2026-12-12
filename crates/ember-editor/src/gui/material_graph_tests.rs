@@ -208,3 +208,37 @@ fn type_errors_are_shown_on_the_node_and_in_the_toolbar() {
     assert!(graph(&h).links.is_empty(), "{:?}", graph(&h).links);
     assert!(h.find_containing("Compiles").is_some(), "{:?}", h.texts());
 }
+
+#[test]
+fn a_wire_dropped_on_a_node_connects_to_its_first_free_input() {
+    // A UV output and a Multiply node: dropping the wire anywhere on the node (here its
+    // title) wires the first free input, then the next one.
+    let mut g = MaterialGraph::default();
+    let uv = g
+        .add_node(NodeKind::TexCoord, Vec2::new(-150.0, 260.0))
+        .unwrap();
+    let mul = g
+        .add_node(NodeKind::Math(MathOp::Multiply), Vec2::new(150.0, 260.0))
+        .unwrap();
+    let mut h = open(Some(&g));
+    let title = canvas_text(&h, "Multiply").center();
+    h.drag(output_pin(&h, "UV"), title, 10);
+    h.idle();
+    h.idle();
+    let wired = |h: &Harness| -> Vec<String> {
+        graph(h)
+            .links
+            .iter()
+            .filter(|l| l.from == uv && l.to == mul)
+            .map(|l| l.input.clone())
+            .collect()
+    };
+    assert_eq!(wired(&h), ["a"], "{:?}", graph(&h).links);
+    assert_eq!(h.core.history.undo_label(), Some("Connect"));
+    h.drag(output_pin(&h, "UV"), title, 10);
+    h.idle();
+    h.idle();
+    assert_eq!(wired(&h), ["a", "b"], "{:?}", graph(&h).links);
+    // No add menu opened: the drop found its pin.
+    assert!(h.find("Add a node for this wire").is_none());
+}

@@ -7,6 +7,7 @@
 mod anim_graph_tests;
 pub mod anim_graph_ui;
 pub mod anim_graph_view;
+pub mod anim_preview_ui;
 pub mod asset_tools;
 pub mod assets;
 pub mod blockout_handles;
@@ -35,6 +36,7 @@ pub mod export_dialog;
 pub mod external_editor;
 pub mod field_hints;
 pub mod find;
+pub mod float_windows;
 pub mod focus;
 pub mod gradient_editor;
 pub mod grading_ui;
@@ -51,6 +53,7 @@ pub mod input_guard;
 mod input_tests;
 pub mod inspector;
 pub mod inspector_decal;
+pub mod inspector_drivers;
 pub mod inspector_drop;
 pub mod inspector_ik;
 pub mod inspector_lights;
@@ -73,6 +76,7 @@ pub mod level_tools;
 pub mod library;
 pub mod light_units;
 pub mod lighting_ui;
+pub mod lightmap_ui;
 #[cfg(test)]
 mod lookdev_tests;
 pub mod lut_files;
@@ -90,6 +94,7 @@ pub mod mixed;
 pub mod modal_transform;
 pub mod native_dialog;
 pub mod nav_tools;
+pub mod number_edit;
 pub mod palette;
 #[cfg(test)]
 mod particle_input_tests;
@@ -200,6 +205,11 @@ struct Gpu {
     pane_scene: Option<SceneRenderer>,
     /// The inactive panes' images, by pane.
     pane_targets: [Option<ViewportTarget>; crate::core::view_panes::PANES],
+    /// Renderer of the animation graph panel's preview (created on first use): its own,
+    /// so the preview's models and eye adaptation never touch the scene view's.
+    anim_preview_scene: Option<SceneRenderer>,
+    /// The animation preview's image.
+    anim_preview_target: Option<ViewportTarget>,
 }
 
 struct GuiCapture<'a> {
@@ -684,6 +694,9 @@ fn render_pane_images(
         .get(usize::from(ui.view.debug_view))
         .copied()
         .unwrap_or_default();
+    // The panes show the scene as the main view does (see `core::show_flags`).
+    let flags = core.show_flags();
+    let view_settings = flags.apply_settings(settings);
     for pane in 0..crate::core::view_panes::PANES {
         let Some(cam) = core.pane_camera(pane).filter(|_| pane != active) else {
             continue;
@@ -713,6 +726,7 @@ fn render_pane_images(
             continue;
         };
         scene.set_debug_view(view);
+        scene.set_baked_gi(flags.baked_gi);
         scene.set_lod_overrides(core.lod_previews());
         scene.sync_probe_bakes(core.probe_bake_generation());
         scene.set_background_loading(Some(
@@ -721,9 +735,9 @@ fn render_pane_images(
         scene.render(
             &gpu.ctx,
             world,
-            settings,
+            &view_settings,
             core.assets.as_ref(),
-            cam.desc(),
+            flags.apply_camera(cam.desc(), world, settings),
             lines,
             &overlay,
             &[],
@@ -733,6 +747,79 @@ fn render_pane_images(
         );
         errors.extend(scene.take_errors());
         ui.quad.textures[pane] = Some(target.id);
+    }
+}
+
+/// The animation graph panel's preview, when the panel asked for one this frame (see
+/// `anim_preview_ui`); its memory goes when no panel shows it.
+fn render_anim_preview(gpu: &mut Gpu, core: &mut EditorCore, ui: &mut UiState) {
+    let Some(req) = ui.anim_preview.request.take() else {
+        if let Some(t) = gpu.anim_preview_target.take() {
+            gpu.egui_renderer.free_texture(&t.id);
+        }
+        gpu.anim_preview_scene = None;
+        ui.anim_preview.texture = None;
+        return;
+    };
+    let Some(preview) = core.anim_preview(&req.graph) else {
+        return;
+    };
+    if gpu.anim_preview_scene.is_none() {
+        match SceneRenderer::new(&gpu.ctx, VIEWPORT_FORMAT) {
+            Ok(r) => gpu.anim_preview_scene = Some(r),
+            Err(e) => {
+                core.log
+                    .error("animation", format!("animation preview: {e}"));
+                return;
+            }
+        }
+    }
+    if gpu
+        .anim_preview_target
+        .as_ref()
+        .is_none_or(|t| t.size != req.size)
+    {
+        let old = gpu.anim_preview_target.take();
+        gpu.anim_preview_target = Some(new_view_target(gpu, req.size, old));
+    }
+    use ember_runtime::renderer::DebugLine as RDebugLine;
+    let overlay: Vec<RDebugLine> = if req.skeleton {
+        preview
+            .skeleton_lines(anim_preview_ui::SKELETON_COLOR)
+            .into_iter()
+            .map(|l| RDebugLine {
+                a: l.a,
+                b: l.b,
+                color: l.color,
+                depth_test: false,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (Some(scene), Some(target)) = (
+        gpu.anim_preview_scene.as_mut(),
+        gpu.anim_preview_target.as_ref(),
+    ) else {
+        return;
+    };
+    scene.render(
+        &gpu.ctx,
+        preview.world(),
+        preview.settings(),
+        core.assets.as_ref(),
+        req.camera,
+        &[],
+        &overlay,
+        &[],
+        &target.view,
+        req.size.0,
+        req.size.1,
+    );
+    let errors = scene.take_errors();
+    ui.anim_preview.texture = Some((req.graph, target.id));
+    for e in errors {
+        core.log.error("assets", e);
     }
 }
 
@@ -835,6 +922,8 @@ impl App {
             viewport: None,
             pane_scene: None,
             pane_targets: Default::default(),
+            anim_preview_scene: None,
+            anim_preview_target: None,
         });
         Ok(())
     }
@@ -940,6 +1029,20 @@ impl App {
         }
     }
 
+    /// Settles a just-dropped object on the surface it was dropped on:
+    /// resting on it, and with Align to surface normal tilted with it
+    /// ([`EditorCore::settle_dropped`]); level ground keeps the GPU-measured
+    /// rest of [`Self::rest_on`].
+    fn settle(&mut self, root: EntityId, point: Vec3, normal: Vec3) {
+        let align = self.ui.prefs.surface_align && normal.angle_between(Vec3::Y) > 1e-3;
+        if !align {
+            self.rest_on(root, point.y);
+        } else if let Err(e) = self.core.settle_dropped(root, point, normal, true) {
+            log::warn!("could not align the dropped object: {e}");
+            self.rest_on(root, point.y);
+        }
+    }
+
     fn handle_actions(&mut self) {
         for action in std::mem::take(&mut self.ui.actions) {
             match action {
@@ -964,8 +1067,19 @@ impl App {
                 }
                 Action::FrameSelection => {
                     // The whole of each selected subtree (a model instance's root has no
-                    // mesh of its own), the same bounds `camera.frame` uses over RPC.
-                    if let Some((min, max)) = self.selection_world_bounds() {
+                    // mesh of its own), the same bounds `camera.frame` uses over RPC; with
+                    // nothing selected, the whole scene (like Maya's F or Blender's Home).
+                    if self.core.selection.is_empty() {
+                        if let Some((min, max)) = self.core.scene_bounds() {
+                            let r = self.ui.viewport_rect;
+                            let aspect = if r.height() > 1.0 {
+                                r.width() / r.height()
+                            } else {
+                                16.0 / 9.0
+                            };
+                            self.core.editor_camera.frame_box(min, max, aspect);
+                        }
+                    } else if let Some((min, max)) = self.selection_world_bounds() {
                         let center = (min + max) * 0.5;
                         let radius = ((max - min).length() * 0.5).max(0.25);
                         self.core.editor_camera.frame(center, radius);
@@ -986,8 +1100,11 @@ impl App {
                         self.core.active_world(),
                         &commands::display_title(&path),
                     );
-                    let pos = at.unwrap_or_else(|| {
-                        commands::spawn_point_snapped(&self.core, self.ui.prefs.snap_translate)
+                    let (pos, normal) = at.unwrap_or_else(|| {
+                        (
+                            commands::spawn_point_snapped(&self.core, self.ui.prefs.snap_translate),
+                            Vec3::Y,
+                        )
                     });
                     // Into the active (or selected) folder, like Create.
                     let nest = self.core.placement_nest();
@@ -1005,7 +1122,7 @@ impl App {
                     });
                     if let Some(root) = self.ui.report(r, |_| format!("Placed {path}")) {
                         // Merge the lift into the placement's undo step.
-                        self.rest_on(root, pos.y);
+                        self.settle(root, pos, normal);
                         self.core.selection.set(Some(root));
                         hierarchy::reveal(self.core.active_world(), &mut self.ui, root);
                     }
@@ -1027,6 +1144,12 @@ impl App {
                         (None, Some(g)) if (g - o).length() < 500.0 => g,
                         _ => o + d * 10.0,
                     };
+                    // The surface's normal (the exact cast near the picked point;
+                    // the ground and open space face up).
+                    let normal = hit
+                        .and_then(|_| self.core.raycast_surface(o, d, &[], false))
+                        .filter(|h| h.point.distance(point) < 0.05 * (1.0 + point.distance(o)))
+                        .map_or(Vec3::Y, |h| h.normal);
                     let lower = path.to_lowercase();
                     // Models dropped onto a player character (or the model it wears)
                     // become its look; in play mode they are imported as usual.
@@ -1081,12 +1204,18 @@ impl App {
                         continue;
                     }
                     let before = self.core.selection.primary();
-                    commands::drop_asset(&mut self.core, &mut self.ui, &path, Some(point), onto);
+                    commands::drop_asset(
+                        &mut self.core,
+                        &mut self.ui,
+                        &path,
+                        Some((point, normal)),
+                        onto,
+                    );
                     if path.to_lowercase().ends_with(".prefab.ron")
                         && let Some(root) = self.core.selection.primary()
                         && Some(root) != before
                     {
-                        self.rest_on(root, point.y);
+                        self.settle(root, point, normal);
                     }
                 }
             }
@@ -1431,15 +1560,24 @@ impl App {
             let game_view = play_follow::through_game_camera(&self.core, &self.ui);
             // The game's HUD is also drawn over the view that follows the player.
             let hud = play_follow::game_owns_view(&self.core, &self.ui);
-            let camera = if game_view {
-                game_camera(world)
+            // The editor camera shows the scene as its show flags say (the game
+            // camera's look by default, see `core::show_flags`); the game and a
+            // sequence's cameras show the final image.
+            let (camera, settings, baked_gi) = if game_view {
+                (
+                    game_camera(world),
+                    std::borrow::Cow::Borrowed(settings),
+                    true,
+                )
             } else if let Some(shot) = self.ui.sequence_camera.filter(|_| self.core.play.is_none())
             {
                 // Locked to the sequence's camera cuts: its lens, exposure and depth of field.
-                shot
+                (shot, std::borrow::Cow::Borrowed(settings), true)
             } else {
-                self.core.editor_camera.desc()
+                let (camera, settings) = self.core.edit_view(world, settings);
+                (camera, settings, self.core.show_flags().baked_gi)
             };
+            gpu.scene.set_baked_gi(baked_gi);
             // HUD commands are in logical pixels; scale them to the view.
             let ui_cmds: std::borrow::Cow<'_, [ember_runtime::hud::UiCommand]> =
                 match (&self.core.play, hud) {
@@ -1522,7 +1660,7 @@ impl App {
             gpu.scene.render(
                 &gpu.ctx,
                 world,
-                settings,
+                &settings,
                 self.core.assets.as_ref(),
                 camera,
                 lines,
@@ -1554,6 +1692,7 @@ impl App {
         }
 
         render_panes(gpu, &mut self.core, &mut self.ui);
+        render_anim_preview(gpu, &mut self.core, &mut self.ui);
 
         // A few probes of a running irradiance bake per frame (see `lighting_bake`).
         crate::lighting_bake::drive(
@@ -1562,6 +1701,30 @@ impl App {
             &mut self.core,
             crate::lighting_bake::GUI_FRAME_BUDGET,
         );
+        // "Baking N irradiance volume(s)" gives way to the outcome when the queue ends.
+        let baking = self.core.irradiance_bake_state().is_active()
+            || !self.core.queued_irradiance_bakes().is_empty();
+        if self.ui.lighting_bake_running && !baking {
+            let (text, failed) =
+                lighting_ui::bake_outcome_status(self.core.irradiance_bake_state());
+            if failed {
+                self.ui.error(text);
+            } else {
+                self.ui.status(text);
+            }
+        }
+        self.ui.lighting_bake_running = baking;
+        let baking = self.core.lightmap_bake_state().is_active();
+        if self.ui.lightmap_bake_running && !baking {
+            let (text, failed) =
+                lightmap_ui::lightmap_outcome_status(self.core.lightmap_bake_state());
+            if failed {
+                self.ui.error(text);
+            } else {
+                self.ui.status(text);
+            }
+        }
+        self.ui.lightmap_bake_running = baking;
 
         // egui into the window.
         let present_start = Instant::now();

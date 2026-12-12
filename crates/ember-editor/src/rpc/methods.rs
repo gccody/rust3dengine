@@ -230,7 +230,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "scene.sky_preset",
         params: "preset: \"day\"|\"sunset\"|\"night\"|\"overcast\"|\"space\"|\"studio\"",
-        doc: "Apply a lighting mood in one undo step: the physical sky (Studio: a neutral grey gradient), the exposure, and the sun's elevation, intensity and colour (a sun is created when the scene has none; it keeps its compass direction). Returns {sun}.",
+        doc: "Apply a lighting mood in one undo step: the physical sky (Studio: a neutral grey gradient), the exposure, and the sun's elevation, intensity and colour (a sun is created when the scene has none; it keeps its compass direction). Returns {sun, rebake}: `rebake` is a note when static irradiance volumes or lightmaps were baked under the previous lighting (null otherwise).",
     },
     MethodDoc {
         name: "scene.time_of_day",
@@ -784,8 +784,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "material.extract_gltf",
-        params: "path: string, out_dir?: string, overwrite?: bool, assign?: bool | int[]",
-        doc: "Extract a glTF model's materials to .material.ron files and its textures to PNGs. With `assign` the model's import settings bind them (its material remap: every instance in every scene renders with them unless it sets a slot of its own); a list of entity ids also makes them those instances' per-primitive material slots (one undo step). Existing files are reused unless `overwrite`. Returns {materials, textures, assigned} (the entities given slots).",
+        params: "path: string, out_dir?: string, overwrite?: bool, reuse?: bool, assign?: bool | int[]",
+        doc: "Extract a glTF model's materials to .material.ron files and its textures to PNGs. With `assign` the model's import settings bind them (its material remap: every instance in every scene renders with them unless it sets a slot of its own); a list of entity ids also makes them those instances' per-primitive material slots (one undo step). Existing files are reused unless `overwrite`. With `reuse` (like asset.import's `reuse_materials`; default false here) a model material named like a material asset the project already has (or identical to one, for exporter default names like `Material.001`) uses that asset instead of a new copy. Returns {materials, textures, reused (the project's materials used instead of copies), assigned} (the entities given slots).",
     },
     MethodDoc {
         name: "asset.preview",
@@ -795,7 +795,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "asset.preview_environment",
         params: "environment?: string",
-        doc: "Where material and model previews (thumbnails, the material inspector, `asset.preview`) are lit: \"scene\" (default: the open scene's sky, ambient light, exposure, tone mapping and first active directional light), \"studio\" (the built-in sky and a fixed key light) or the path of a project .hdr sky (with the studio key light). With `environment`, changes it (saved per project in .ember/viewport.ron). Returns {environment}.",
+        doc: "Where material and model previews (thumbnails, the material inspector, `asset.preview`) are lit: \"studio\" (default: a neutral grey sky and a fixed white key light), \"scene\" (the open scene's sky, ambient light, exposure, tone mapping and first active directional light), \"sky:day\", \"sky:overcast\", \"sky:sunset\" or \"sky:night\" (a built-in sky preset with its sun and exposure) or the path of a project .hdr sky (with the studio key light). With `environment`, changes it (saved per project in .ember/viewport.ron). Returns {environment}.",
     },
     MethodDoc {
         name: "material.effective",
@@ -804,8 +804,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "asset.import",
-        params: "files: string[], dir?: string, scale?: number, up_axis?: \"Y\"|\"Z\", extract_materials?: bool, per_file?: {<file>: {scale?, up_axis?, extract_materials?}}",
-        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). A folder imports every file below it (hidden files and symbolic links skipped) into a new folder of its name under `dir` (or assets/), keeping its layout. A Wavefront .obj is converted to a .glb with its .mtl materials and textures embedded. Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings; `per_file` gives single files (by the path given in `files`, or below a folder) their own values. Returns {imported, dependencies, materials, textures, warnings, converted}.",
+        params: "files: string[], dir?: string, scale?: number, up_axis?: \"Y\"|\"Z\", extract_materials?: bool, reuse_materials?: bool, per_file?: {<file>: {scale?, up_axis?, extract_materials?}}",
+        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). A folder imports every file below it (hidden files and symbolic links skipped) into a new folder of its name under `dir` (or assets/), keeping its layout. A Wavefront .obj is converted to a .glb with its .mtl materials and textures embedded. Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings; extraction uses the project's material of the same name (or an identical one, for exporter default names like `Material.001`) instead of a new copy unless `reuse_materials` is false. `per_file` gives single files (by the path given in `files`, or below a folder) their own values. Returns {imported, dependencies, materials, reused_materials, textures, warnings, converted}.",
     },
     MethodDoc {
         name: "model.import_settings",
@@ -1433,7 +1433,7 @@ pub fn dispatch(
                 )
             })?;
             let sun = core.apply_sky_preset(preset).map_err(from_editor)?;
-            Ok(json!({"sun": sun.0}))
+            Ok(json!({"sun": sun.0, "rebake": core.bake_lighting_note()}))
         }
         "scene.time_of_day" => {
             if let Some(v) = param(p, "hours").filter(|v| !v.is_null()) {
@@ -2806,16 +2806,22 @@ pub fn dispatch(
             let overwrite = param(p, "overwrite")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let reuse = match param(p, "reuse") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(RpcError::invalid_params("`reuse` must be a boolean")),
+            };
             let path = req_str(p, "path")?;
             let out_dir = opt_str(p, "out_dir")?;
             let only: Option<Vec<EntityId>> = match param(p, "assign") {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => {
                     let out = core
-                        .extract_gltf_materials(path, out_dir, overwrite)
+                        .extract_gltf_materials_with(path, out_dir, overwrite, reuse)
                         .map_err(from_editor)?;
                     return Ok(json!({
                         "materials": out.materials,
                         "textures": out.textures,
+                        "reused": out.reused,
                         "assigned": [],
                     }));
                 }
@@ -2836,11 +2842,12 @@ pub fn dispatch(
                 }
             };
             let (out, assigned) = core
-                .extract_and_assign_materials(path, out_dir, overwrite, only.as_deref())
+                .extract_and_assign_materials_with(path, out_dir, overwrite, reuse, only.as_deref())
                 .map_err(from_editor)?;
             Ok(json!({
                 "materials": out.materials,
                 "textures": out.textures,
+                "reused": out.reused,
                 "assigned": assigned.iter().map(|e| e.0).collect::<Vec<_>>(),
             }))
         }
@@ -2877,6 +2884,9 @@ pub fn dispatch(
                 extract_materials: param(p, "extract_materials")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                reuse_materials: param(p, "reuse_materials")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
                 folders: Vec::new(),
                 per_file,
             };
@@ -4061,6 +4071,75 @@ mod tests {
             .is_err()
         );
 
+        // Extracting the same model's materials again reuses them (by name, or
+        // as identical copies), unless `reuse_materials` is false.
+        let first = rpc(
+            &mut core,
+            "asset.import",
+            json!({"files": [s], "dir": "kit_a", "extract_materials": true}),
+        )
+        .unwrap();
+        assert!(!first["materials"].as_array().unwrap().is_empty());
+        let again = rpc(
+            &mut core,
+            "asset.import",
+            json!({"files": [s], "dir": "kit_b", "extract_materials": true}),
+        )
+        .unwrap();
+        assert_eq!(again["materials"], json!([]));
+        assert_eq!(again["reused_materials"], first["materials"]);
+        let copies = rpc(
+            &mut core,
+            "asset.import",
+            json!({"files": [s], "dir": "kit_c", "extract_materials": true, "reuse_materials": false}),
+        )
+        .unwrap();
+        assert_eq!(copies["reused_materials"], json!([]));
+        assert_eq!(
+            copies["materials"].as_array().unwrap().len(),
+            first["materials"].as_array().unwrap().len()
+        );
+        // material.extract_gltf takes the same choice as `reuse`.
+        let model = copies["imported"][0].as_str().unwrap().to_string();
+        let shared = rpc(
+            &mut core,
+            "material.extract_gltf",
+            json!({"path": model, "out_dir": "kit_d", "reuse": true}),
+        )
+        .unwrap();
+        assert_eq!(shared["reused"], shared["materials"]);
+        assert!(!shared["reused"].as_array().unwrap().is_empty());
+        assert!(
+            shared["materials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| !m.as_str().unwrap().starts_with("kit_d/")),
+            "no new copies: {shared}"
+        );
+        let own = rpc(
+            &mut core,
+            "material.extract_gltf",
+            json!({"path": model, "out_dir": "kit_e"}),
+        )
+        .unwrap();
+        assert_eq!(own["reused"], json!([]));
+        assert!(
+            own["materials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m.as_str().unwrap().starts_with("kit_e/"))
+        );
+        assert!(
+            rpc(
+                &mut core,
+                "material.extract_gltf",
+                json!({"path": model, "reuse": "yes"}),
+            )
+            .is_err()
+        );
+
         // Place it: the import scale is part of the model, the root keeps a scale of 1.
         let root = rpc(
             &mut core,
@@ -4197,7 +4276,8 @@ mod tests {
         assert!(refused(&mut core, &mut fx, ".git/hooks/x.png"));
         assert!(!dir.path().join(".git/hooks/x.png").exists());
 
-        // Where previews are lit: the scene by default, a studio, or a project sky.
+        // Where previews are lit: a studio by default, the scene, a built-in sky or a
+        // project sky.
         assert_eq!(
             dispatch(
                 &mut core,
@@ -4207,19 +4287,21 @@ mod tests {
                 &mut fx
             )
             .unwrap(),
-            json!({"environment": "scene"})
+            json!({"environment": "studio"})
         );
-        assert_eq!(
-            dispatch(
-                &mut core,
-                None,
-                "asset.preview_environment",
-                &json!({"environment": "studio"}),
-                &mut fx
-            )
-            .unwrap()["environment"],
-            json!("studio")
-        );
+        for env in ["scene", "sky:sunset", "studio"] {
+            assert_eq!(
+                dispatch(
+                    &mut core,
+                    None,
+                    "asset.preview_environment",
+                    &json!({"environment": env}),
+                    &mut fx
+                )
+                .unwrap()["environment"],
+                json!(env)
+            );
+        }
         assert!(
             dispatch(
                 &mut core,

@@ -1021,6 +1021,10 @@ before `on_start` runs, so the edited scene never changes;
 `gui::play_follow` moves the editor camera with the player while playing.
 On small screens the first frame picks the compact dock layout
 (`gui::layouts`); the maximized scene view floats `gui::mini_inspector`.
+`gui::float_windows` keeps egui_dock's floating windows inside the work
+area (it reads their drawn rects from egui's area memory, since
+egui_dock 0.22 never records them in `WindowState`) and adds the Dock
+button that moves a window's tabs back beside the Scene tab.
 
 **Import and materials.** `EditorCore::import_files` (File → Import, files
 dropped on the window, `asset.import`) copies outside files into the
@@ -1081,8 +1085,10 @@ with `SceneRenderer::set_filtered_environment`); the UI thread only uploads
 the decoded data and draws, one preview per frame (`gui::previews`). The
 worker is joined when the previews are dropped, so a thread that used the
 GPU never exits while the device is destroyed. Materials and models are lit
-by a `PreviewStage`: the open scene's sky, ambient light, exposure and first
-active sun by default, or a studio or chosen HDRI
+by a `PreviewStage`: a neutral studio by default (as in Unreal's material
+editor, so a scene's mood never tints every thumbnail), or the open scene's
+sky, ambient light, exposure and first active sun, a built-in sky preset or
+a chosen HDRI
 (`core::PreviewEnvironment`, per project in `.ember/viewport.ron`,
 `asset.preview_environment` over RPC). Pictures are cached by the
 modification times of the asset and its dependencies (textures, `.gltf`
@@ -1177,15 +1183,21 @@ one line. To add a section:
    from `gui::prop_rows` (sliders with units and ranges, log sliders,
    dropdowns of valid values, colour swatches, toggles, min/max pairs); every
    row gets a reset arrow and a tooltip. Rows that do not apply are disabled
-   with `u.add_enabled_ui`, never hidden. Bake buttons push
+   with `u.add_enabled_ui`, never hidden; a note that comes and goes with
+   another setting (or changes length) goes through
+   `prop_rows::reserved_note`, which always takes the space of its longest
+   text, so a switch never moves the card under the cursor. Bake buttons push
    `PanelAction::Command(..)`.
 2. Add `pub mod my_feature;` to `scene_settings/mod.rs` and one line to
    `SECTIONS`.
 
 A test fails when an environment setting belongs to no section (it would
 otherwise be edited generically under "Other settings") or two sections own
-the same path. Edits are one undo step per gesture ("Scene settings"); while
-playing they change the running game only. The Sun section edits the
+the same path. Edits are one undo step per gesture, named like the inspector's after
+the card and the row (`prop_rows` records the label of the row that
+changed): "Set Fog › Density", "Turn on Bloom", "Reset Fog", "Paste Fog"
+(`scene_settings::edit_name`); while playing they change the running game
+only. The Sun section edits the
 scene's first shadowed directional light in place with the light
 inspector's rows. Baked Lighting owns the dynamic volumes' budget
 (`environment.dynamic_gi`): it lists the scene's irradiance volumes, each with
@@ -1224,8 +1236,8 @@ lift/gamma/gain colour wheels from `gui/color_wheels.rs`, LUT, lens) is the
 same code in Scene Settings and on post-process volumes. Every colour field
 is `gui/color_field.rs` (swatch, picker, a hex field that commits a typed
 6-digit value). Lights share `gui/inspector_lights.rs` (colour,
-temperature in Kelvin with presets, intensity in Ember units or lux/cd
-(area lights: nits for their size, lumens in the tooltip), range, cone angles, elevation/azimuth, shadows); lights turn in local space
+temperature in Kelvin with presets, intensity in lux for a sun and lumens
+for lamps and panels, with candela or nits and Ember units next to it, range, cone angles, elevation/azimuth, shadows); lights turn in local space
 under the rotate gizmo so the pitch ring changes elevation alone.
 
 **Stable widget ids.** Inspector rows scope their widgets' ids by the row

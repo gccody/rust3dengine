@@ -8,6 +8,7 @@ struct VertexIn {
     @location(3) tangent: vec4<f32>,
     @location(4) color: vec4<f32>,
     @builtin(instance_index) instance: u32,
+    @builtin(vertex_index) vertex: u32,
 };
 
 struct VertexOut {
@@ -20,7 +21,23 @@ struct VertexOut {
     @location(5) color: vec4<f32>,
     // Sign of the determinant of the vertex's object-to-world transform (skinning included).
     @location(6) mirror: f32,
+    // Lightmap texture coordinate on the draw's page (lightmapped draws only).
+    @location(7) lightmap_uv: vec2<f32>,
 };
+
+// Lightmap UVs of every lightmapped mesh (`renderer/lightmaps.rs`), indexed by the draw's
+// `lightmap.x` plus the vertex's index within its mesh.
+@group(0) @binding(5) var<storage, read> lightmap_uvs: array<vec2<f32>>;
+
+// The lightmap UV of a vertex of a rigid draw (zero when the draw has no lightmap).
+// `vertex_index` counts from the mesh pool page's start, hence the base vertex `lightmap.y`.
+fn lightmap_uv(draw_index: u32, vertex: u32) -> vec2<f32> {
+    let lm = draws[draw_index].lightmap;
+    if lm.x == NO_LIGHTMAP {
+        return vec2<f32>(0.0);
+    }
+    return lightmap_uvs[lm.x + vertex - lm.y];
+}
 
 // World position of a vertex: the draw's transform, then the material's custom `vertex`
 // function (custom shaders only; see `custom_shader.rs`). A displacement that is not finite
@@ -60,6 +77,7 @@ fn finish_vertex(draw_index: u32, position: vec3<f32>, normal: vec3<f32>, uv: ve
     out.draw = draw_index;
     out.color = color;
     out.mirror = skin_mirror;
+    out.lightmap_uv = vec2<f32>(0.0);
     return out;
 }
 
@@ -75,7 +93,10 @@ fn facing(in: VertexOut, front: bool) -> bool {
 
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
-    return finish_vertex(instance_indices[in.instance], in.position, in.normal, in.uv, in.tangent, in.color, 1.0);
+    let draw = instance_indices[in.instance];
+    var out = finish_vertex(draw, in.position, in.normal, in.uv, in.tangent, in.color, 1.0);
+    out.lightmap_uv = lightmap_uv(draw, in.vertex);
+    return out;
 }
 
 // Wireframe lines: the regular vertex output pulled 0.2 % towards the camera in depth
@@ -280,6 +301,7 @@ const VIEW_AO: u32 = 6u;
 const VIEW_LIGHT_COMPLEXITY: u32 = 9u;
 const VIEW_INDIRECT: u32 = 10u;
 const VIEW_REFLECTIONS: u32 = 11u;
+const VIEW_LIGHTMAP_DENSITY: u32 = 12u;
 
 struct LocalLight {
     // xyz: position, w: range.
@@ -438,6 +460,53 @@ fn probe_direction(p: Probe, world_pos: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
     return world_pos + r * t - p.capture_mips.xyz;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Baked lightmaps (`lightmap/`, `renderer/lightmaps.rs`).
+
+// Every page's texels: x irradiance / pi (RGB9E5), y mean light direction (RGBA8,
+// xyz * 0.5 + 0.5). A storage buffer, filtered by hand: the fragment stage has no sampled
+// texture left (see the lighting layout).
+@group(2) @binding(25) var<storage, read> lightmap_texels: array<vec2<u32>>;
+
+// The light the shaded fragment's lightmap gives (rgb), w 1 when it has one. Set by `shade`
+// before the ambient light is looked up.
+var<private> lightmap_light: vec4<f32>;
+
+fn decode_rgb9e5(v: u32) -> vec3<f32> {
+    let scale = exp2(f32(v >> 27u) - 24.0);
+    return vec3<f32>(f32(v & 0x1ffu), f32((v >> 9u) & 0x1ffu), f32((v >> 18u) & 0x1ffu)) * scale;
+}
+
+// Irradiance (rgb) and mean light direction of a lightmap at `uv`, bilinearly filtered.
+// `lm`: the draw's first UV, base vertex, first texel of its page and the page size.
+fn sample_lightmap(lm: vec4<u32>, uv: vec2<f32>) -> array<vec3<f32>, 2> {
+    let size = i32(max(lm.w, 1u));
+    let p = uv * f32(size) - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(p));
+    let f = p - floor(p);
+    var light = vec3<f32>(0.0);
+    var dir = vec3<f32>(0.0);
+    for (var k = 0; k < 4; k++) {
+        let o = vec2<i32>(k & 1, k >> 1u);
+        let t = clamp(base + o, vec2<i32>(0), vec2<i32>(size - 1));
+        let w = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
+        let texel = lightmap_texels[lm.z + u32(t.y) * u32(size) + u32(t.x)];
+        light += decode_rgb9e5(texel.x) * w;
+        dir += (unpack4x8unorm(texel.y).xyz * 2.0 - vec3<f32>(1.0)) * w;
+    }
+    return array<vec3<f32>, 2>(light, dir);
+}
+
+// The lightmap's light for shading normal `n`: the baked light, re-weighted towards the
+// direction it came from as `n` turns away from the normal it was baked for (`baked_n`),
+// so normal maps keep their relief under baked light.
+fn lightmap_irradiance(lm: vec4<u32>, uv: vec2<f32>, n: vec3<f32>, baked_n: vec3<f32>) -> vec3<f32> {
+    let s = sample_lightmap(lm, uv);
+    let shaded = max(dot(n, s[1]) + 0.5, 0.0);
+    let baked = max(dot(baked_n, s[1]) + 0.5, 0.1);
+    return s[0] * (shaded / baked);
+}
+
 // Image-based light from the probes covering a point, layered in slot order (highest
 // priority, then smallest volume first: see `select_probes`), with the sky lighting the
 // uncovered remainder.
@@ -462,8 +531,12 @@ fn ambient_light(world_pos: vec3<f32>, n: vec3<f32>, r: vec3<f32>, perceptual_ro
             remaining -= w;
         }
     }
-    // Baked irradiance volumes replace the diffuse light of probes and sky inside them.
-    let gi_light = gi_irradiance(world_pos, n);
+    // Baked irradiance volumes replace the diffuse light of probes and sky inside them, and
+    // a lightmapped surface's lightmap replaces all three.
+    var gi_light = gi_irradiance(world_pos, n);
+    if lightmap_light.w > 0.0 {
+        gi_light = vec4<f32>(lightmap_light.rgb, 1.0);
+    }
     if remaining > 0.0 {
         let lod = perceptual_roughness * lights.env_params.y;
         let sky_irradiance = textureSampleLevel(t_irradiance, s_ibl, env_dir(n), 0.0).rgb * tint;
@@ -1060,6 +1133,8 @@ fn surface_seen_from(in: VertexOut, front: bool, view_dir: vec3<f32>) -> Surface
             in.color,
             d.base_color,
             base_tex,
+            d.params,
+            d.emissive.rgb,
             d.model[3].xyz,
             in.clip.xy,
             view.time.x,
@@ -1180,7 +1255,7 @@ fn fs_surface(s: SurfaceVertexOut, @builtin(front_facing) front: bool) -> @locat
     if any(s.clip.xy < t.rect.xy) || any(s.clip.xy >= t.rect.zw) {
         discard;
     }
-    let in = VertexOut(s.clip, s.world_pos, s.normal, s.uv, s.tangent, s.draw, s.color, s.mirror);
+    let in = VertexOut(s.clip, s.world_pos, s.normal, s.uv, s.tangent, s.draw, s.color, s.mirror, vec2<f32>(0.0));
     let d = draws[in.draw];
     if !lod_fade_keeps(d.toon.w, in.clip.xy) {
         discard;
@@ -1323,6 +1398,20 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     }
     let geo_n = geometric_frame(in, front).normal;
     let n = s.normal;
+    let lm = d.lightmap;
+    if lm.x != NO_LIGHTMAP {
+        let vertex_n = normalize(select(-in.normal, in.normal, front));
+        lightmap_light = vec4<f32>(lightmap_irradiance(lm, in.lightmap_uv, n, vertex_n), 1.0);
+    }
+    if debug_view == VIEW_LIGHTMAP_DENSITY {
+        // A checker per lightmap texel; surfaces without a lightmap are dark red.
+        if lm.x == NO_LIGHTMAP {
+            return vec4<f32>(srgb_decode(vec3<f32>(0.35, 0.08, 0.08)), alpha);
+        }
+        let t = vec2<i32>(floor(in.lightmap_uv * f32(lm.w)));
+        let odd = ((t.x + t.y) & 1) == 1;
+        return vec4<f32>(srgb_decode(select(vec3<f32>(0.75, 0.85, 0.75), vec3<f32>(0.35, 0.5, 0.35), odd)), alpha);
+    }
     if debug_view == VIEW_NORMALS {
         return vec4<f32>(srgb_decode(n * 0.5 + vec3<f32>(0.5)), alpha);
     }

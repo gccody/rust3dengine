@@ -91,6 +91,8 @@ pub struct SectionCtx<'a, 'f> {
     pub playing: bool,
     /// The irradiance bake queue (the Baked Lighting section's progress).
     pub bake: &'a super::super::lighting_ui::BakeView,
+    /// The lightmap bake and the scene's lightmaps (the Lightmaps section).
+    pub lightmaps: &'a super::super::lightmap_ui::LightmapView,
     /// Whether the section's header checkbox is on (rows are disabled when
     /// off).
     pub section_enabled: bool,

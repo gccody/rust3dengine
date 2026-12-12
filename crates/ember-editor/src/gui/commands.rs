@@ -22,6 +22,7 @@ use super::state::{Action, Dialog, PendingAction, Tab, UiState};
 use super::view_tools::ViewCmd;
 use crate::camera::AxisView;
 use crate::core::arrange::Arrange;
+use crate::core::light_defaults::NewLightKind;
 use crate::core::placement::{Nest, apply_nest};
 use crate::core::{EditorCore, EditorError};
 use crate::gizmo::{GizmoMode, GizmoSpace};
@@ -161,6 +162,9 @@ pub enum Command {
     CollapseOthers,
     /// Switch the hierarchy between its normal and compact row height.
     ToggleCompactHierarchy,
+    /// Toggle turning dropped and surface-snapped objects' up axis to the
+    /// surface normal.
+    ToggleSurfaceAlign,
     /// Toggle snapping moved objects to their neighbours' faces and edges.
     ToggleObjectSnap,
     /// Turn the prop scatter brush on or off.
@@ -223,6 +227,10 @@ pub enum Command {
     BakeLighting,
     /// Stop the running lighting bake.
     CancelLightingBake,
+    /// Bake the scene's lightmaps (meshes with Lightmapped on).
+    BakeLightmaps,
+    /// Stop the running lightmap bake.
+    CancelLightmapBake,
     /// Show the scene viewport.
     ShowScene,
     /// Show the hierarchy.
@@ -380,6 +388,7 @@ impl Command {
         Command::SnapStepHalve,
         Command::SnapStepDouble,
         Command::ToggleSurfaceSnap,
+        Command::ToggleSurfaceAlign,
         Command::ToggleObjectSnap,
         Command::ScatterTool,
         Command::CreatePrefabVariant,
@@ -422,6 +431,8 @@ impl Command {
         Command::View(ViewCmd::GridToSelection),
         Command::View(ViewCmd::PlaceRotate),
         Command::View(ViewCmd::QuadView),
+        Command::View(ViewCmd::ShowBakedGi),
+        Command::View(ViewCmd::ShowScreenSpaceGi),
         Command::Mesh(MeshCmd::ALL[0]),
         Command::Mesh(MeshCmd::ALL[1]),
         Command::Mesh(MeshCmd::ALL[2]),
@@ -460,6 +471,8 @@ impl Command {
         Command::BakeReflectionProbes,
         Command::BakeLighting,
         Command::CancelLightingBake,
+        Command::BakeLightmaps,
+        Command::CancelLightmapBake,
         Command::ShowScene,
         Command::ShowHierarchy,
         Command::ShowInspector,
@@ -572,6 +585,7 @@ impl Command {
             Command::CollapseAll => "Collapse All",
             Command::CollapseOthers => "Collapse Others",
             Command::ToggleCompactHierarchy => "Compact Hierarchy Rows",
+            Command::ToggleSurfaceAlign => "Toggle Align to Surface Normal",
             Command::ToggleObjectSnap => "Toggle Snap to Objects",
             Command::ScatterTool => "Scatter Props",
             Command::CreatePrefabVariant => "Create Prefab Variant…",
@@ -602,6 +616,8 @@ impl Command {
             Command::BakeReflectionProbes => "Bake Reflection Probes",
             Command::BakeLighting => "Bake Lighting",
             Command::CancelLightingBake => "Cancel Lighting Bake",
+            Command::BakeLightmaps => "Bake Lightmaps",
+            Command::CancelLightmapBake => "Cancel Lightmap Bake",
             Command::ShowScene => "Show Scene View",
             Command::ShowHierarchy => "Show Hierarchy",
             Command::ShowInspector => "Show Inspector",
@@ -664,6 +680,14 @@ impl Command {
                 "hide advanced",
             ],
             Command::Import => &["add asset", "model", "gltf", "glb", "fbx", "obj"],
+            Command::ToggleSurfaceAlign => &[
+                "drop",
+                "place",
+                "slope",
+                "rotate to surface",
+                "orient",
+                "normal",
+            ],
             Command::NewMaterial => &["create material", "shader"],
             Command::NewMaterialGraph => {
                 &["node material", "shader graph", "material editor", "nodes"]
@@ -694,7 +718,13 @@ impl Command {
             Command::Quit => &["exit", "close editor"],
             Command::Duplicate => &["clone", "instance"],
             Command::Delete => &["remove", "destroy"],
-            Command::Frame => &["focus", "zoom to selection", "look at"],
+            Command::Frame => &[
+                "focus",
+                "zoom to selection",
+                "look at",
+                "frame all",
+                "view all",
+            ],
             Command::Group => &["parent", "empty", "folder"],
             Command::SetActiveFolder | Command::ClearActiveFolder => &[
                 "current folder",
@@ -755,7 +785,14 @@ impl Command {
             Command::NavBake => &["navmesh", "pathfinding", "ai"],
             Command::NavClear => &["navmesh"],
             Command::NavFitBounds => &["navmesh", "bounds", "fit", "volume", "extent"],
-            Command::BakeLighting => &["lightmap", "gi", "global illumination", "irradiance"],
+            Command::BakeLighting => &["gi", "global illumination", "irradiance", "probes"],
+            Command::BakeLightmaps => &[
+                "lightmap",
+                "gi",
+                "global illumination",
+                "static",
+                "lightmass",
+            ],
             Command::BakeReflectionProbes => &["cubemap", "reflections"],
             Command::ShowScene => &["viewport", "3d view"],
             Command::ShowHierarchy => &["outliner", "scene tree", "entities"],
@@ -910,6 +947,7 @@ impl Command {
             Command::CollapseAll => icons::CARET_RIGHT,
             Command::CollapseOthers => icons::TREE_STRUCTURE,
             Command::ToggleCompactHierarchy => icons::LIST,
+            Command::ToggleSurfaceAlign => icons::ARROW_FAT_UP,
             Command::ToggleObjectSnap => icons::BOUNDING_BOX,
             Command::ScatterTool => icons::PAINT_BRUSH,
             Command::CreatePrefabVariant => icons::PACKAGE,
@@ -940,6 +978,8 @@ impl Command {
             Command::BakeReflectionProbes => icons::SPHERE,
             Command::BakeLighting => icons::LIGHTBULB,
             Command::CancelLightingBake => icons::STOP,
+            Command::BakeLightmaps => icons::GRID_FOUR,
+            Command::CancelLightmapBake => icons::STOP,
             Command::ShowScene => icons::CUBE,
             Command::ShowHierarchy => icons::TREE_STRUCTURE,
             Command::ShowInspector => icons::SLIDERS_HORIZONTAL,
@@ -1141,6 +1181,7 @@ impl Command {
             | Command::SnapStepHalve
             | Command::SnapStepDouble
             | Command::ToggleSurfaceSnap
+            | Command::ToggleSurfaceAlign
             | Command::ToggleObjectSnap
             | Command::ScatterTool
             | Command::UiNativeSize
@@ -1258,11 +1299,9 @@ impl Command {
         match self {
             Command::Undo => !playing && core.history.undo_len() > 0,
             Command::Redo => !playing && core.history.redo_len() > 0,
-            Command::Copy
-            | Command::Cut
-            | Command::Duplicate
-            | Command::Delete
-            | Command::Frame => has_sel,
+            Command::Copy | Command::Cut | Command::Duplicate | Command::Delete => has_sel,
+            // With nothing selected it frames the whole scene.
+            Command::Frame => true,
             Command::Group
             | Command::MoveToNewFolder
             | Command::ToggleLock
@@ -1315,6 +1354,10 @@ impl Command {
                 super::lighting_ui::bake_blocked_reason(playing, &core.world).is_none()
             }
             Command::CancelLightingBake => core.irradiance_bake_state().is_active(),
+            Command::BakeLightmaps => {
+                super::lightmap_ui::lightmap_bake_blocked_reason(playing, &core.world).is_none()
+            }
+            Command::CancelLightmapBake => core.lightmap_bake_state().is_active(),
             Command::UiNativeSize => super::ui_tools::can_set_native_size(core),
             Command::UiAnchorPreset(..) => super::ui_tools::can_apply_anchor_preset(core),
             Command::View(v) => v.enabled(core),
@@ -1499,7 +1542,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 None => ("", None),
             };
             ui.dialog = Some(super::dialogs::new_anim_graph(
-                &super::dialogs::default_anim_graph_dir(&ui.assets.dir),
+                &super::dialogs::default_anim_graph_dir(&ui.assets.dir, &ui.assets.dirs),
                 model,
                 attach,
             ));
@@ -1615,6 +1658,15 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             ui.prefs.hierarchy_compact = !ui.prefs.hierarchy_compact;
             ui.prefs_dirty = true;
         }
+        Command::ToggleSurfaceAlign => {
+            ui.prefs.surface_align = !ui.prefs.surface_align;
+            ui.prefs_dirty = true;
+            ui.status(if ui.prefs.surface_align {
+                "Align to surface normal on: dropped and surface-snapped objects stand up from the surface"
+            } else {
+                "Align to surface normal off: dropped and surface-snapped objects keep their rotation"
+            });
+        }
         Command::ScatterTool => super::scatter_tool::toggle(core, ui),
         Command::CreatePrefabVariant => create_prefab_variant(core, ui),
         Command::ToggleObjectSnap => {
@@ -1689,6 +1741,20 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::CancelLightingBake => {
             if core.cancel_irradiance_bake() {
                 ui.status("Lighting bake cancelled");
+            }
+        }
+        Command::BakeLightmaps => {
+            let r = core.bake_lightmaps();
+            ui.report(r, |n| {
+                format!(
+                    "Baking lightmaps of {n} object{}",
+                    if *n == 1 { "" } else { "s" }
+                )
+            });
+        }
+        Command::CancelLightmapBake => {
+            if core.cancel_lightmap_bake() {
+                ui.status("Lightmap bake cancelled");
             }
         }
         Command::ToggleSimpleInspector => {
@@ -3155,7 +3221,14 @@ fn create_preset_object(
     let aimed = (!placed && (preset == "Spot Light" || area_light_preset(preset).is_some()))
         .then(|| aimed_light_pose(core, ui.prefs.snap_translate))
         .flatten();
-    let pos = if let Some((p, _)) = aimed {
+    // New lights are sized for the scene's exposure and how far they are
+    // from what they light (see `core::light_defaults`).
+    let light_kind = new_light_kind(preset);
+    let light_intensity = light_kind.map(|kind| {
+        let distance = aimed.map_or(kind.default_distance(), |(_, _, d)| d);
+        core.new_light_intensity(kind, distance)
+    });
+    let pos = if let Some((p, _, _)) = aimed {
         p
     } else if matches!(preset, "Directional Light") {
         ground + Vec3::new(0.0, 6.0, 0.0)
@@ -3196,7 +3269,7 @@ fn create_preset_object(
             t = Transform::from_translation(pos)
                 .looking_at(ground + Vec3::new(-0.4, 0.0, -0.6), Vec3::Y);
         }
-        if let Some((_, rotation)) = aimed {
+        if let Some((_, rotation, _)) = aimed {
             t.rotation = rotation;
         } else if preset == "Spot Light" || preset == "Decal" || area_light_preset(preset).is_some()
         {
@@ -3294,16 +3367,23 @@ fn create_preset_object(
                 );
             }
             "Point Light" => {
-                let _ = w.insert(id, new_point_light());
+                let mut light = new_point_light();
+                light.intensity = light_intensity.unwrap_or(light.intensity);
+                let _ = w.insert(id, light);
             }
             "Spot Light" => {
-                let _ = w.insert(id, SpotLight::default());
+                let mut light = SpotLight::default();
+                light.intensity = light_intensity.unwrap_or(light.intensity);
+                let _ = w.insert(id, light);
             }
             "Directional Light" => {
-                let _ = w.insert(id, DirectionalLight::default());
+                let mut light = DirectionalLight::default();
+                light.intensity = light_intensity.unwrap_or(light.intensity);
+                let _ = w.insert(id, light);
             }
             p if area_light_preset(p).is_some() => {
-                if let Some(light) = area_light_preset(p) {
+                if let Some(mut light) = area_light_preset(p) {
+                    light.intensity = light_intensity.unwrap_or(light.intensity);
                     let _ = w.insert(id, light);
                 }
             }
@@ -3373,18 +3453,30 @@ pub const PLAYER_RADIUS: f32 = 0.35;
 /// hung [`aimed_light_offset`] from it towards the camera and above it, so
 /// it lights the side the user sees. With snapping on (`step` > 0) it
 /// stands on the snap grid like every new object and is re-aimed from
-/// there. `None` when the view ray is degenerate.
-fn aimed_light_pose(core: &mut EditorCore, step: f32) -> Option<(Vec3, Quat)> {
+/// there. Returns the position, the rotation and the distance to the
+/// target; `None` when the view ray is degenerate.
+fn aimed_light_pose(core: &mut EditorCore, step: f32) -> Option<(Vec3, Quat, f32)> {
     let cam = &core.editor_camera;
     let (eye, fwd) = (cam.eye(), cam.forward());
     let target = core.placement_point(eye, fwd, None, &[]).ok()?.point;
     let (mut pos, rotation) = aimed_light_offset(eye, target)?;
     if !(step > 0.0 && step.is_finite()) {
-        return Some((pos, rotation));
+        return Some((pos, rotation, pos.distance(target)));
     }
     pos.x = (pos.x / step).round() * step;
     pos.z = (pos.z / step).round() * step;
-    Some((pos, aim_rotation(pos, target)?))
+    Some((pos, aim_rotation(pos, target)?, pos.distance(target)))
+}
+
+/// The kind of light a Create preset makes, if it makes one.
+pub fn new_light_kind(preset: &str) -> Option<NewLightKind> {
+    match preset {
+        "Point Light" => Some(NewLightKind::Point),
+        "Spot Light" => Some(NewLightKind::Spot),
+        "Directional Light" => Some(NewLightKind::Directional),
+        p if area_light_preset(p).is_some() => Some(NewLightKind::Area),
+        _ => None,
+    }
 }
 
 /// The light pose of [`aimed_light_pose`] for a camera at `eye` looking at
@@ -3428,12 +3520,6 @@ fn volume_preset_height(preset: &str) -> Option<f32> {
     }
 }
 
-/// The intensity of a new area light: four times a new point light's. A
-/// panel lights only the half-space in front of it, with a cosine falloff,
-/// so this gives it the same total output as the point light (π·I against
-/// 4π·I): bright enough to read in a room, not blown out.
-pub const NEW_AREA_LIGHT_INTENSITY: f32 = 40.0;
-
 /// The point light Create and Add Component make: the data default (what
 /// saved scenes rely on) with shadows on, like Unity, Godot and Unreal; the
 /// scene's local-shadow budget (Scene Settings › Shadows) picks which
@@ -3446,9 +3532,10 @@ pub fn new_point_light() -> PointLight {
 }
 
 /// The area light a Create-menu preset makes: a 2 × 1 m panel, a 1 m disc or a
-/// 2 m strip (a thin panel, like a fluorescent tube or an LED strip), at
-/// [`NEW_AREA_LIGHT_INTENSITY`] with soft shadows on (budgeted like
-/// [`new_point_light`]'s).
+/// 2 m strip (a thin panel, like a fluorescent tube or an LED strip), with
+/// soft shadows on (budgeted like [`new_point_light`]'s). Its intensity is
+/// the data default; Create and Add Component size it for the scene with
+/// [`EditorCore::new_light_intensity`].
 pub fn area_light_preset(preset: &str) -> Option<AreaLight> {
     let (shape, width, height) = match preset {
         "Area Light" => (AreaLightShape::Rectangle, 2.0, 1.0),
@@ -3460,7 +3547,6 @@ pub fn area_light_preset(preset: &str) -> Option<AreaLight> {
         shape,
         width,
         height,
-        intensity: NEW_AREA_LIGHT_INTENSITY,
         cast_shadows: true,
         ..AreaLight::default()
     })
@@ -3656,14 +3742,16 @@ pub fn play_from_spot(core: &mut EditorCore, ui: &mut UiState, spot: Vec3) {
 
 /// Handles an asset dropped onto the scene (viewport, hierarchy) or an
 /// entity: prefabs and models are instantiated, scripts attached, materials
-/// assigned, HDRIs set as the sky, audio clips become sound sources.
+/// assigned, HDRIs set as the sky, audio clips become sound sources. `drop`
+/// is the surface point and normal under the cursor (scene view drops).
 pub fn drop_asset(
     core: &mut EditorCore,
     ui: &mut UiState,
     path: &str,
-    at: Option<Vec3>,
+    drop: Option<(Vec3, Vec3)>,
     onto: Option<EntityId>,
 ) {
+    let at = drop.map(|(p, _)| p);
     let lower = path.to_lowercase();
     if lower.ends_with(".prefab.ron") {
         let pos = if onto.is_some() {
@@ -3730,7 +3818,7 @@ pub fn drop_asset(
         }
         ui.actions.push(Action::ImportModel(
             path.to_string(),
-            at.or_else(|| Some(spawn_point_snapped(core, ui.prefs.snap_translate))),
+            drop.or_else(|| Some((spawn_point_snapped(core, ui.prefs.snap_translate), Vec3::Y))),
         ));
     } else if lower.ends_with(".spk") {
         // Only the entity the asset was dropped on: a drop on empty space
@@ -4091,16 +4179,22 @@ mod tests {
             assert!(!drop_applies_to_hit(p), "{p}");
         }
         // The scene view says where a material goes.
-        let part = super::super::viewport::drop_badge("m/Moss.material.ron", false);
+        let part = super::super::viewport::drop_badge("m/Moss.material.ron", false, false);
         assert!(
             part.contains("part under the cursor") && part.contains("Shift"),
             "{part}"
         );
-        let whole = super::super::viewport::drop_badge("m/Moss.material.ron", true);
+        let whole = super::super::viewport::drop_badge("m/Moss.material.ron", true, true);
         assert!(whole.contains("whole mesh"), "{whole}");
         assert!(
-            super::super::viewport::drop_badge("m/rock.glb", true)
+            super::super::viewport::drop_badge("m/rock.glb", true, false)
                 .contains("Drop to place rock.glb")
+        );
+        let tilted = super::super::viewport::drop_badge("p/crate.prefab.ron", false, true);
+        assert!(tilted.contains("tilted with the surface"), "{tilted}");
+        assert!(
+            !super::super::viewport::drop_badge("s/hit.wav", false, true).contains("tilted"),
+            "sounds are not tilted"
         );
     }
 
@@ -4421,6 +4515,37 @@ mod tests {
     }
 
     #[test]
+    fn lightmap_bakes_start_and_cancel_through_commands() {
+        use ember_runtime::core::components::MeshLightmap;
+        use ember_runtime::core::{Material, MeshRenderer, Primitive};
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        for c in [Command::BakeLightmaps, Command::CancelLightmapBake] {
+            assert!(Command::ALL.contains(&c));
+            assert!(!c.enabled(&core), "{c:?}: nothing to bake yet");
+        }
+        let id = core.world.spawn_named("Floor");
+        let mut floor = MeshRenderer::primitive(Primitive::Plane, Material::default());
+        floor.lightmap = MeshLightmap {
+            enabled: true,
+            scale: 1.0,
+        };
+        core.world.insert(id, floor).unwrap();
+        assert!(Command::BakeLightmaps.enabled(&core));
+        run(Command::BakeLightmaps, &ctx, &mut core, &mut ui);
+        assert_eq!(
+            core.lightmap_bake_state(),
+            &crate::core::LightmapBakeState::Queued
+        );
+        assert!(Command::CancelLightmapBake.enabled(&core));
+        run(Command::CancelLightmapBake, &ctx, &mut core, &mut ui);
+        assert!(!core.lightmap_bake_state().is_active());
+        assert!(!Command::CancelLightmapBake.enabled(&core));
+    }
+
+    #[test]
     fn blockout_stairs_are_walkable_steps() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = EditorCore::open(dir.path(), true).unwrap();
@@ -4658,7 +4783,7 @@ mod tests {
             &mut core,
             &mut ui,
             "assets/models/arm.glb",
-            Some(Vec3::ZERO),
+            Some((Vec3::ZERO, Vec3::Y)),
             Some(player),
         );
         assert!(ui.actions.is_empty(), "not imported as a separate object");
@@ -4907,7 +5032,11 @@ mod tests {
                 (shape, width, height),
                 "{name}"
             );
-            assert_eq!(l.intensity, NEW_AREA_LIGHT_INTENSITY);
+            // Sized to light what it is aimed at with about half the key
+            // light of the scene's exposure (the default sun at 0 EV).
+            let t = *core.world.get::<Transform>(id).unwrap();
+            let lit = l.intensity / t.translation.distance_squared(target);
+            assert!((1.0..=2.0).contains(&lit), "{name}: {lit}");
             assert!(l.cast_shadows, "{name}");
             aimed_at_target(&core, id, name);
         }

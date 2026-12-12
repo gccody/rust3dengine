@@ -47,6 +47,13 @@ struct SurfaceInput {
     tint: vec4<f32>,
     // The base colour texture at `uv` (with the material's texture transform).
     base_texture: vec4<f32>,
+    // The material's metallic, roughness, normal-scale and occlusion-strength factors: what
+    // `s` multiplied the textures at `uv` by, for shaders that sample the textures
+    // themselves (triplanar mapping, for example).
+    factors: vec4<f32>,
+    // The material's emissive colour times its strength (what `s.emissive` multiplied the
+    // emissive texture by).
+    emissive_factor: vec3<f32>,
     origin: vec3<f32>,
     // Pixel coordinates in the render target.
     pixel: vec2<f32>,

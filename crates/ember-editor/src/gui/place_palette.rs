@@ -358,8 +358,14 @@ pub fn place(
             commands::create_preset_nested(core, ui, name, None, Some(at), Some(nest))?
         }
         PaletteItem::Prefab(path) => {
-            let r =
-                core.place_prefab_in(path, hit.point, hit.normal, ui.view_tools.place_yaw, nest);
+            let r = core.place_prefab_in(
+                path,
+                hit.point,
+                hit.normal,
+                ui.view_tools.place_yaw,
+                nest,
+                ui.prefs.surface_align,
+            );
             let id = ui.report(r, |_| format!("Placed {}", commands::file_title(path)))?;
             core.selection.set(Some(id));
             super::hierarchy::reveal(core.active_world(), ui, id);

@@ -175,6 +175,156 @@ fn place_prefab_turns_and_nests_beside_the_given_entity() {
     }
 }
 
+/// A prefab of a 1 m cube at `prefabs/crate.prefab.ron`.
+fn crate_prefab(core: &mut EditorCore) {
+    let src = core.create_entity("Crate", None, None).unwrap();
+    ok(
+        core,
+        "component.set",
+        json!({"id": src.0, "component": "mesh_renderer", "value": {"mesh": {"Primitive": "Cube"}}}),
+    );
+    ok(
+        core,
+        "prefab.create",
+        json!({"id": src.0, "path": "prefabs/crate.prefab.ron"}),
+    );
+    ok(core, "entity.delete", json!({"id": src.0}));
+}
+
+#[test]
+fn placed_and_dropped_objects_tilt_with_the_surface_when_aligned() {
+    let (_d, mut core) = project();
+    crate_prefab(&mut core);
+    // A wide slab tilted 30° about Z, away from the new scene's objects: a
+    // slope whose normal leans towards -X.
+    let tilt = Quat::from_rotation_z(30f32.to_radians());
+    let slope = core
+        .create_entity(
+            "Slope",
+            None,
+            Some(Transform {
+                translation: Vec3::new(40.0, 0.0, 0.0),
+                rotation: tilt,
+                scale: Vec3::new(20.0, 1.0, 20.0),
+            }),
+        )
+        .unwrap();
+    ok(
+        &mut core,
+        "component.set",
+        json!({"id": slope.0, "component": "mesh_renderer", "value": {"mesh": {"Primitive": "Cube"}}}),
+    );
+    let n = tilt * Vec3::Y;
+    let place = |core: &mut EditorCore, align: Option<bool>| {
+        let mut p = json!({
+            "path": "prefabs/crate.prefab.ron",
+            "origin": [40.0, 10.0, 0.0],
+            "direction": [0.0, -1.0, 0.0],
+        });
+        if let Some(a) = align {
+            p["align"] = json!(a);
+        }
+        let r = ok(core, "level.place_prefab", p);
+        let hit = Vec3::from_slice(
+            &r["point"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect::<Vec<_>>(),
+        );
+        (EntityId(r["id"].as_u64().unwrap()), hit)
+    };
+    // Aligned: the crate's up is the slope's normal and its base sits on
+    // the slope (its centre half a metre out along the normal).
+    let (tilted, hit) = place(&mut core, Some(true));
+    let t = core.world.global_transform(tilted).to_transform();
+    assert!(
+        (t.rotation * Vec3::Y).abs_diff_eq(n, 1e-4),
+        "{}",
+        t.rotation
+    );
+    assert!(
+        (t.translation - (hit + n * 0.5)).length() < 1e-3,
+        "{} vs {}",
+        t.translation,
+        hit + n * 0.5
+    );
+    // Not aligned (the default): the prefab's own, level rotation.
+    let (level, _) = place(&mut core, None);
+    let r = core.world.global_transform(level).to_transform().rotation;
+    assert!(r.abs_diff_eq(Quat::IDENTITY, 1e-5), "{r}");
+    assert!(
+        call(
+            &mut core,
+            "level.place_prefab",
+            json!({"path": "prefabs/crate.prefab.ron", "origin": [0, 10, 0], "direction": [0, -1, 0], "align": "yes"})
+        )
+        .is_err()
+    );
+
+    // A drop (the scene view's): under a turned, moved parent, settled on
+    // a point of the slope with and without alignment.
+    let parent = core
+        .create_entity(
+            "Props",
+            None,
+            Some(Transform {
+                translation: Vec3::new(1.0, 2.0, 0.0),
+                rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                scale: Vec3::ONE,
+            }),
+        )
+        .unwrap();
+    let cube = core
+        .create_entity(
+            "Box",
+            Some(parent),
+            Some(Transform::from_translation(Vec3::new(0.0, 3.0, 2.0))),
+        )
+        .unwrap();
+    ok(
+        &mut core,
+        "component.set",
+        json!({"id": cube.0, "component": "mesh_renderer", "value": {"mesh": {"Primitive": "Cube"}}}),
+    );
+    let start = core.world.global_transform(cube).to_transform();
+    let point = Vec3::new(2.0, 0.3, -1.0);
+    core.settle_dropped(cube, point, Vec3::Y, false).unwrap();
+    let g = core.world.global_transform(cube).to_transform();
+    assert!(g.rotation.abs_diff_eq(start.rotation, 1e-5));
+    assert!(
+        g.translation.abs_diff_eq(
+            Vec3::new(start.translation.x, 0.8, start.translation.z),
+            1e-4
+        ),
+        "rests straight down: {}",
+        g.translation
+    );
+    core.settle_dropped(cube, point, n, true).unwrap();
+    let g = core.world.global_transform(cube).to_transform();
+    assert!(
+        (g.rotation * Vec3::Y).abs_diff_eq(n, 1e-4),
+        "{}",
+        g.rotation
+    );
+    assert!(
+        (g.rotation * Vec3::X).y.abs() > 0.1 || (g.rotation * Vec3::Z).y.abs() > 0.1,
+        "tilted, keeping its heading"
+    );
+    assert!(
+        (g.translation - (point + n * 0.5)).length() < 1e-3,
+        "{}",
+        g.translation
+    );
+    assert_eq!(core.world.parent(cube), Some(parent), "still nested");
+    assert!(core.settle_dropped(cube, Vec3::NAN, n, true).is_err());
+    assert!(
+        core.settle_dropped(EntityId(999_999), point, n, true)
+            .is_err()
+    );
+}
+
 #[test]
 fn the_default_doorway_is_on_the_navmesh() {
     // A long wall across the floor with the default door in the middle:

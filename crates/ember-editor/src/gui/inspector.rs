@@ -412,7 +412,7 @@ pub(super) fn primitive_name(p: Primitive) -> &'static str {
 
 /// Draws the inspector for the selection.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
-    super::light_units::sync_pref(u.ctx(), &mut ui.prefs.physical_light_units);
+    super::light_units::sync_pref(u.ctx(), &mut ui.prefs.ember_light_units);
     simple_mode::sync(u.ctx(), ui.prefs.inspector_simple);
     // A connection row's "select the target" button (last frame).
     if let Some(target) = super::inspector_script::take_select_request(u.ctx())
@@ -1135,7 +1135,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
             InspectorAction::NewAnimGraph(model) => {
                 ui.dialog = Some(super::dialogs::new_anim_graph(
-                    &super::dialogs::default_anim_graph_dir(&ui.assets.dir),
+                    &super::dialogs::default_anim_graph_dir(&ui.assets.dir, &ui.assets.dirs),
                     &model,
                     Some(id),
                 ));
@@ -1696,6 +1696,7 @@ fn component_body(
                         &mut mr.decal_layers,
                     );
                 }
+                c |= super::lightmap_ui::mesh_rows(u, core.active_world(), id, &mut mr.lightmap);
                 let mut requests = Vec::new();
                 c |= super::material_ui::mesh_section(u, core, id, mr, ctx, &mut requests);
                 actions.extend(requests.into_iter().map(InspectorAction::Material));
@@ -2353,6 +2354,9 @@ fn animator_ui(
         ),
         |u| widgets::checkbox(u, &mut a.unscaled_time).changed(),
     );
+    if !a.graph.is_empty() || !a.drivers.is_empty() {
+        c |= super::inspector_drivers::drivers_section(u, core, id, a);
+    }
     if !a.events.is_empty() && core.is_playing() {
         widgets::hint(
             u,
@@ -3216,6 +3220,9 @@ pub fn add_component_to(
     } else {
         BTreeMap::new()
     };
+    // A new light is sized for the scene's exposure, as Create sizes it.
+    let light_intensity = crate::core::light_defaults::NewLightKind::from_name(kind.name())
+        .map(|k| core.new_light_intensity(k, k.default_distance()));
     let r = core.edit(&format!("Add {title}"), |w, _| {
         for &t in targets {
             if w.has_component(t, kind) {
@@ -3241,8 +3248,8 @@ pub fn add_component_to(
             if kind.name() == "particle_emitter" {
                 let _ = w.insert(t, ember_runtime::core::ParticleEmitter::starter());
             }
-            // New lights as the Create menu makes them: shadows on, an area
-            // light bright enough to see.
+            // New lights as the Create menu makes them: shadows on, an
+            // intensity that suits the scene's exposure.
             if kind.name() == "point_light" {
                 let _ = w.insert(t, commands::new_point_light());
             }
@@ -3250,6 +3257,34 @@ pub fn add_component_to(
                 && let Some(light) = commands::area_light_preset("Area Light")
             {
                 let _ = w.insert(t, light);
+            }
+            if let Some(intensity) = light_intensity {
+                use ember_runtime::core::lighting::AreaLight;
+                use ember_runtime::core::{DirectionalLight, PointLight, SpotLight};
+                // Only the light just added: the entity may hold others.
+                match kind.name() {
+                    "point_light" => {
+                        if let Some(mut l) = w.get_mut::<PointLight>(t) {
+                            l.intensity = intensity;
+                        }
+                    }
+                    "spot_light" => {
+                        if let Some(mut l) = w.get_mut::<SpotLight>(t) {
+                            l.intensity = intensity;
+                        }
+                    }
+                    "directional_light" => {
+                        if let Some(mut l) = w.get_mut::<DirectionalLight>(t) {
+                            l.intensity = intensity;
+                        }
+                    }
+                    "area_light" => {
+                        if let Some(mut l) = w.get_mut::<AreaLight>(t) {
+                            l.intensity = intensity;
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(())
@@ -3341,7 +3376,39 @@ mod tests {
             .get::<ember_runtime::core::lighting::AreaLight>(id)
             .unwrap();
         assert!(area.cast_shadows);
-        assert_eq!(area.intensity, commands::NEW_AREA_LIGHT_INTENSITY);
+        use crate::core::light_defaults::NewLightKind;
+        assert_eq!(
+            area.intensity,
+            core.new_light_intensity(NewLightKind::Area, 2.5)
+        );
+        // The point light added first kept its own intensity.
+        assert_eq!(
+            core.world
+                .get::<ember_runtime::core::PointLight>(id)
+                .unwrap()
+                .intensity,
+            core.new_light_intensity(NewLightKind::Point, 2.0)
+        );
+        // In a darker scene (exposure +6 EV) a new light is 64 times dimmer,
+        // so it does not blow the frame out.
+        core.settings.environment.exposure_ev = 6.0;
+        let lamp = core
+            .edit("Spawn", |w, _| Ok(w.spawn_named("Night lamp")))
+            .unwrap();
+        add_component_to(
+            &mut core,
+            &mut ui,
+            &[lamp],
+            ComponentKind::from_name("spot_light").unwrap(),
+        );
+        let spot = core
+            .world
+            .get::<ember_runtime::core::SpotLight>(lamp)
+            .unwrap()
+            .intensity;
+        let day = crate::core::light_defaults::new_light_intensity(NewLightKind::Spot, 0.0, 3.0);
+        let ratio = day / spot;
+        assert!((40.0..=100.0).contains(&ratio), "{ratio}");
     }
 
     #[test]

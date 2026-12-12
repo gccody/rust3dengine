@@ -1,7 +1,8 @@
 //! GPU tests of custom material shaders: the hooks change what is drawn (surface colour,
 //! vertex displacement with culling margin, light response), non-finite results fall back to
 //! the material, the five presets render in every pass (shadows, MSAA, outlines,
-//! transparency), and destroyed shaders fall back to the built-in shading. Every test skips
+//! transparency), the triplanar preset projects every texture with the material's factors,
+//! and destroyed shaders fall back to the built-in shading. Every test skips
 //! without a GPU adapter.
 
 mod common;
@@ -867,4 +868,67 @@ fn shader_textures_fall_back_on_devices_without_the_slots() {
     let [r, g, b, _] =
         render(&mut renderer, &small, &frame_of(&draws, &settings), W, H).pixel(centre.0, centre.1);
     assert!(r > 200 && g < 20 && b < 20, "red expected, got {r} {g} {b}");
+}
+
+#[test]
+fn triplanar_projects_the_emissive_texture_with_the_material_factors() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    // Every UV is (0, 0): sampled by UV the texture is one flat colour, so only a
+    // projection by world position can draw the checker.
+    let mut data = MeshData::uv_sphere(1.0, 32, 16);
+    for v in &mut data.vertices {
+        v.uv = [0.0, 0.0];
+    }
+    let mesh = renderer.create_mesh(&ctx, &data);
+    // An 8x8 texture of 4x4 black and white squares.
+    let checker: Vec<u8> = (0..64)
+        .flat_map(|i| {
+            let v = if (i % 8 / 4 + i / 32) % 2 == 0 {
+                0
+            } else {
+                255
+            };
+            [v, v, v, 255]
+        })
+        .collect();
+    let texture = renderer
+        .create_texture_rgba8(&ctx, 8, 8, &checker, true)
+        .unwrap();
+    let preset = custom_shader::preset("triplanar").expect("triplanar preset");
+    let mut custom = shading(&mut renderer, &ctx, preset.source);
+    // Four repeats per metre: several squares across the middle of the sphere.
+    let info = custom_shader::parse_info(preset.source).expect("triplanar header");
+    custom.params = info.pack(|p| (p.name == "scale").then_some(Vec4::splat(4.0)));
+    let settings = dark();
+    let c = project(&camera(), W, H, Vec3::ZERO);
+    let mut spread = |emissive: Vec3, triplanar: bool| {
+        let mut material = gray(0.0, 1.0);
+        material.emissive = emissive;
+        material.emissive_strength = 1.0;
+        material.emissive_texture = Some(texture);
+        if triplanar {
+            material.custom = Some(custom);
+        }
+        let draws = [draw(mesh, material, Mat4::IDENTITY, false)];
+        let img = render(&mut renderer, &ctx, &frame_of(&draws, &settings), W, H);
+        let lumas: Vec<f32> = (0..9)
+            .flat_map(|j| (0..9).map(move |i| (i, j)))
+            .map(|(i, j)| img.luma(c.0 - 8 + i * 2, c.1 - 8 + j * 2))
+            .collect();
+        let max = lumas.iter().copied().fold(0.0, f32::max);
+        let min = lumas.iter().copied().fold(255.0, f32::min);
+        (min, max)
+    };
+    let (min, max) = spread(Vec3::ONE, false);
+    assert!(max - min < 2.0, "by UV the emission is flat: {min}..{max}");
+    let (min, max) = spread(Vec3::ONE, true);
+    assert!(
+        max > 150.0 && min < 40.0,
+        "triplanar draws the checker: {min}..{max}"
+    );
+    // The emissive factor still scales what the projection samples.
+    let (_, max) = spread(Vec3::ZERO, true);
+    assert!(max < 2.0, "no emissive factor, no glow: {max}");
 }

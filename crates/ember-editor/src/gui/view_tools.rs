@@ -286,6 +286,10 @@ pub enum ViewCmd {
     PlaceRotate,
     /// Four panes (perspective, Top, Front, Side) or one.
     QuadView,
+    /// Show or hide the baked GI of irradiance volumes in the edit view.
+    ShowBakedGi,
+    /// Show or hide screen-space GI in the edit view.
+    ShowScreenSpaceGi,
 }
 
 const SAVE_LABELS: [&str; BOOKMARK_SLOTS] = [
@@ -395,6 +399,8 @@ impl ViewCmd {
             ViewCmd::GridToSelection => "Grid to Selection Bottom",
             ViewCmd::PlaceRotate => "Rotate Placement 90°",
             ViewCmd::QuadView => "Quad View (Perspective, Top, Front, Side)",
+            ViewCmd::ShowBakedGi => "Show Baked GI (Irradiance Volumes)",
+            ViewCmd::ShowScreenSpaceGi => "Show Screen-space GI",
         }
     }
 
@@ -417,6 +423,8 @@ impl ViewCmd {
             ViewCmd::GridToSelection => "grid_to_selection".into(),
             ViewCmd::PlaceRotate => "place_rotate".into(),
             ViewCmd::QuadView => "quad_view".into(),
+            ViewCmd::ShowBakedGi => "show_baked_gi".into(),
+            ViewCmd::ShowScreenSpaceGi => "show_screen_space_gi".into(),
         }
     }
 
@@ -435,6 +443,7 @@ impl ViewCmd {
             ViewCmd::GridToSelection => icons::GRID_FOUR,
             ViewCmd::PlaceRotate => icons::ARROWS_CLOCKWISE,
             ViewCmd::QuadView => icons::SQUARES_FOUR,
+            ViewCmd::ShowBakedGi | ViewCmd::ShowScreenSpaceGi => icons::LIGHTBULB,
         }
     }
 
@@ -464,6 +473,8 @@ impl ViewCmd {
             ViewCmd::PlaceRotate => k(Modifiers::NONE, Key::Period),
             ViewCmd::QuadView => k(alt, Key::Q),
             ViewCmd::ToggleOrtho
+            | ViewCmd::ShowBakedGi
+            | ViewCmd::ShowScreenSpaceGi
             | ViewCmd::Palette
             | ViewCmd::Dimensions
             | ViewCmd::GridToSelection => None,
@@ -565,6 +576,26 @@ impl ViewCmd {
                     let r = core.set_grid_height(lo.y);
                     ui.report(r, |_| format!("Grid height {}", fmt_m(lo.y)));
                 }
+            }
+            ViewCmd::ShowBakedGi => {
+                let mut f = core.show_flags();
+                f.baked_gi = !f.baked_gi;
+                core.set_show_flags(f);
+                ui.status(if f.baked_gi {
+                    "Scene view: baked GI shown"
+                } else {
+                    "Scene view: without baked GI (as before the bake)"
+                });
+            }
+            ViewCmd::ShowScreenSpaceGi => {
+                let mut f = core.show_flags();
+                f.screen_space_gi = !f.screen_space_gi;
+                core.set_show_flags(f);
+                ui.status(if f.screen_space_gi {
+                    "Scene view: screen-space GI shown"
+                } else {
+                    "Scene view: without screen-space GI (the baked GI on its own)"
+                });
             }
         }
     }
@@ -1744,6 +1775,8 @@ mod tests {
             ViewCmd::GridToSelection,
             ViewCmd::PlaceRotate,
             ViewCmd::QuadView,
+            ViewCmd::ShowBakedGi,
+            ViewCmd::ShowScreenSpaceGi,
         ];
         all.extend(AxisView::ALL.map(ViewCmd::Axis));
         for n in 1..=9 {

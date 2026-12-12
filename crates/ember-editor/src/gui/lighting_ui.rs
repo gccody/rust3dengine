@@ -114,6 +114,10 @@ pub struct BakeView {
     pub queued: Vec<EntityId>,
     /// Estimated time left of the current volume.
     pub eta: Option<Duration>,
+    /// The scene view's show flags (the comparison buttons under the bake button).
+    pub show: crate::core::show_flags::ShowFlags,
+    /// Screen-space GI is on in the scene.
+    pub ssgi: bool,
 }
 
 impl BakeView {
@@ -146,8 +150,33 @@ pub fn bake_view(core: &EditorCore) -> BakeView {
         state: core.irradiance_bake_state().clone(),
         queued: core.queued_irradiance_bakes(),
         eta: core.irradiance_bake_eta(),
+        show: core.show_flags(),
+        ssgi: core.lighting_environment().ssgi.enabled,
     }
 }
+
+/// The status-bar text when the bake queue has ended, and whether it is an error: the
+/// last volume's outcome replaces "Baking N irradiance volume(s)".
+pub fn bake_outcome_status(state: &BakeState) -> (String, bool) {
+    match state {
+        BakeState::Finished { path, .. } => (format!("Lighting baked ({path})"), false),
+        BakeState::Failed { message, .. } => (format!("Lighting bake failed: {message}"), true),
+        BakeState::Cancelled { .. } => ("Lighting bake cancelled".into(), false),
+        BakeState::Idle | BakeState::Queued { .. } | BakeState::Running { .. } => {
+            ("Lighting bake ended".into(), false)
+        }
+    }
+}
+
+/// The note under the bake controls while screen-space GI is on and shown with the baked
+/// GI: its bounce light adds to the bake's, and near the camera it can drown it out, so a
+/// bake that seems to change nothing may just be hidden.
+pub fn ssgi_note(view: &BakeView) -> Option<&'static str> {
+    (view.ssgi && view.show.screen_space_gi && view.show.baked_gi).then_some(SSGI_NOTE)
+}
+
+/// What [`ssgi_note`] says.
+pub const SSGI_NOTE: &str = "Screen-space GI is on: its bounce light adds to the baked light and near the camera can drown it out. Hide it to judge the bake on its own.";
 
 /// Why "Bake lighting" cannot run now (`None`: it can). Shared by the command, the
 /// inspector and the Scene Settings section, so they agree.
@@ -356,7 +385,43 @@ pub fn bake_controls(
             }
         }
     });
+    // Before and after: the scene view with and without the baked GI, and the bake on its
+    // own without screen-space GI (View › Show has the same switches).
+    u.horizontal_wrapped(|u| {
+        u.label(RichText::new("Compare in the view").small().color(PALETTE.text_dim));
+        let baked = Command::View(super::view_tools::ViewCmd::ShowBakedGi);
+        if u.selectable_label(view.show.baked_gi, "Baked GI")
+            .on_hover_text("Show the scene view with or without the light of irradiance volumes (before and after the bake). Edit view only.")
+            .clicked()
+        {
+            cmd = Some(baked);
+        }
+        if view.ssgi {
+            let ssgi = Command::View(super::view_tools::ViewCmd::ShowScreenSpaceGi);
+            if u.selectable_label(view.show.screen_space_gi, "Screen-space GI")
+                .on_hover_text("Show the scene view with or without screen-space GI: without it the baked GI shows on its own. Edit view only.")
+                .clicked()
+            {
+                cmd = Some(ssgi);
+            }
+        }
+    });
+    // The note comes and goes with the toggles right above it: its space
+    // stays while the scene has screen-space GI, so nothing below moves.
+    if view.ssgi {
+        prop_rows_note(u, ssgi_note(view));
+    }
     cmd
+}
+
+/// [`ssgi_note`] in its reserved space (see [`super::prop_rows::reserved_note`]).
+fn prop_rows_note(u: &mut Ui, note: Option<&'static str>) {
+    super::prop_rows::reserved_note(
+        u,
+        note.map(|n| (n, PALETTE.warning)),
+        &[SSGI_NOTE],
+        egui::TextStyle::Small,
+    );
 }
 
 /// Picks one of `options` in a combo row; returns true when the value changed.
@@ -809,6 +874,7 @@ mod tests {
             },
             queued: vec![b],
             eta: None,
+            ..BakeView::default()
         };
         assert_eq!(
             bake_status_text(&running, a).as_deref(),
@@ -978,6 +1044,8 @@ mod tests {
                 },
                 queued: vec![EntityId(2)],
                 eta: Some(Duration::from_secs(3)),
+                ssgi: true,
+                ..BakeView::default()
             },
         ];
         for view in views {
@@ -989,5 +1057,55 @@ mod tests {
             out.textures_delta.clear();
             assert_eq!(cmds, vec![None, None]);
         }
+    }
+
+    #[test]
+    fn the_end_of_a_bake_replaces_the_baking_status() {
+        let a = EntityId(4);
+        let (t, err) = bake_outcome_status(&BakeState::Finished {
+            entity: a,
+            path: "scenes/a.4.irradiance".into(),
+        });
+        assert_eq!(t, "Lighting baked (scenes/a.4.irradiance)");
+        assert!(!err);
+        let (t, err) = bake_outcome_status(&BakeState::Failed {
+            entity: a,
+            message: "no GPU".into(),
+        });
+        assert!(t.contains("no GPU") && err);
+        assert!(!bake_outcome_status(&BakeState::Cancelled { entity: a }).1);
+        // Every outcome reads differently from the "Baking…" status it replaces.
+        for s in [BakeState::Idle, BakeState::Cancelled { entity: a }] {
+            assert!(!bake_outcome_status(&s).0.starts_with("Baking"));
+        }
+    }
+
+    #[test]
+    fn screen_space_gi_is_pointed_out_while_it_hides_the_bake() {
+        let mut view = BakeView::default();
+        assert_eq!(ssgi_note(&view), None, "no SSGI");
+        view.ssgi = true;
+        assert!(ssgi_note(&view).is_some());
+        // Hiding either one in the view answers the question.
+        view.show.screen_space_gi = false;
+        assert_eq!(ssgi_note(&view), None);
+        view.show.screen_space_gi = true;
+        view.show.baked_gi = false;
+        assert_eq!(ssgi_note(&view), None);
+    }
+
+    #[test]
+    fn the_comparison_buttons_switch_the_views_show_flags() {
+        use super::super::view_tools::ViewCmd;
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = crate::gui::state::UiState::default();
+        ViewCmd::ShowBakedGi.run(&mut core, &mut ui);
+        assert!(!core.show_flags().baked_gi);
+        assert!(!bake_view(&core).show.baked_gi);
+        ViewCmd::ShowScreenSpaceGi.run(&mut core, &mut ui);
+        assert!(!core.show_flags().screen_space_gi);
+        ViewCmd::ShowBakedGi.run(&mut core, &mut ui);
+        assert!(core.show_flags().baked_gi);
     }
 }

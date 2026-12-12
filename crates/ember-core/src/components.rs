@@ -547,6 +547,52 @@ pub struct MeshRenderer {
     /// or inline), keeping its textures. See [`MaterialOverrides`] and
     /// [`crate::lookdev::layer_material`].
     pub material_overrides: MaterialOverrides,
+    /// Whether and how densely the mesh is lightmapped (static meshes only).
+    #[serde(skip_serializing_if = "MeshLightmap::is_default")]
+    pub lightmap: MeshLightmap,
+}
+
+/// A mesh's part in the scene's baked lightmaps (`docs/renderer.md`, "Baked lightmaps").
+///
+/// A lightmapped mesh is static: the bake gives it texels of its own holding the indirect
+/// light that reaches it (sky, bounced light, emissive surfaces) and it blocks and bounces
+/// light for the others. Moving it afterwards (or changing its mesh) makes its lightmap
+/// stale: it then draws with the volumes' and sky's light until the next bake. Skinned and
+/// morphed meshes are never lightmapped.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeshLightmap {
+    /// Takes part in lightmap bakes.
+    pub enabled: bool,
+    /// Multiplies the scene's texel density for this mesh (`0.01..=100`).
+    pub scale: f32,
+}
+
+impl Default for MeshLightmap {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            scale: 1.0,
+        }
+    }
+}
+
+impl MeshLightmap {
+    /// Whether these are the defaults (scenes do not write them then).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The scale clamped to its range (non-finite: 1).
+    #[must_use]
+    pub fn sanitized_scale(&self) -> f32 {
+        if self.scale.is_finite() {
+            self.scale.clamp(0.01, 100.0)
+        } else {
+            1.0
+        }
+    }
 }
 
 impl Default for MeshRenderer {
@@ -562,6 +608,7 @@ impl Default for MeshRenderer {
             material_slots: Vec::new(),
             material_slot_names: Vec::new(),
             material_overrides: MaterialOverrides::default(),
+            lightmap: MeshLightmap::default(),
         }
     }
 }
@@ -1401,6 +1448,27 @@ impl Default for AudioListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_lightmaps_are_off_and_unwritten_by_default() {
+        let mr = MeshRenderer::default();
+        assert!(!mr.lightmap.enabled);
+        let text = ron::to_string(&mr).unwrap();
+        assert!(!text.contains("lightmap"), "{text}");
+        let mut lit = mr.clone();
+        lit.lightmap = MeshLightmap {
+            enabled: true,
+            scale: 2.0,
+        };
+        let back: MeshRenderer = ron::from_str(&ron::to_string(&lit).unwrap()).unwrap();
+        assert_eq!(back.lightmap, lit.lightmap);
+        let wild = MeshLightmap {
+            enabled: true,
+            scale: f32::INFINITY,
+        };
+        assert_eq!(wild.sanitized_scale(), 1.0);
+        assert_eq!(MeshLightmap { scale: 1e9, ..wild }.sanitized_scale(), 100.0);
+    }
 
     #[test]
     fn single_scripts_keep_their_old_format() {

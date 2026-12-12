@@ -628,6 +628,8 @@ impl Pipelines {
                 // Joint palettes and morph weights of deformed draws.
                 storage_entry(3, wgpu::ShaderStages::VERTEX),
                 storage_entry(4, wgpu::ShaderStages::VERTEX),
+                // Lightmap UVs (`renderer/lightmaps.rs`).
+                storage_entry(5, wgpu::ShaderStages::VERTEX),
             ],
         });
         let deform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -707,6 +709,9 @@ impl Pipelines {
                     wgpu::TextureSampleType::Float { filterable: false },
                     wgpu::TextureViewDimension::D2Array,
                 ),
+                // Lightmap texels (`renderer/lightmaps.rs`; a storage buffer, no sampled
+                // texture is left).
+                storage_entry(crate::renderer::LIGHTMAP_BINDING, LIT),
             ],
         });
         let sky_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

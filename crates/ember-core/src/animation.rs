@@ -55,6 +55,133 @@ pub struct Animator {
     /// Named markers in clip time; crossing one calls the script hook
     /// `on_animation_event(name)` on this entity.
     pub events: Vec<AnimationEvent>,
+    /// Graph parameters set every frame from how this entity moves (its speed, turn rate,
+    /// whether it stands on the ground), so a locomotion graph runs without a script, like
+    /// an Unreal animation blueprint reading the character's velocity. Not written when
+    /// empty, so animators without drivers keep their files unchanged.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drivers: Vec<ParamDriver>,
+}
+
+/// What a [`ParamDriver`] measures, from the animated entity's world transform frame to
+/// frame (so it works for anything that moves the entity: a character controller, a rigid
+/// body, a navigation agent, a script or root motion).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DriverSource {
+    /// Speed over the ground (metres per second, horizontal plane).
+    #[default]
+    HorizontalSpeed,
+    /// Speed in any direction (metres per second).
+    Speed,
+    /// Vertical velocity (metres per second, positive up).
+    VerticalSpeed,
+    /// Velocity along the entity's forward axis (−Z; negative when walking backwards).
+    ForwardSpeed,
+    /// Velocity along the entity's right axis (+X), for strafing blend spaces.
+    RightSpeed,
+    /// How fast the entity turns about the vertical axis (degrees per second, positive
+    /// to the left).
+    TurnRate,
+    /// 1 while the entity stands on the ground, else 0: a character controller's own
+    /// ground test; other entities count as grounded while they are not moving up or
+    /// down.
+    Grounded,
+}
+
+impl DriverSource {
+    /// Every source, in menu order.
+    pub const ALL: [DriverSource; 7] = [
+        DriverSource::HorizontalSpeed,
+        DriverSource::Speed,
+        DriverSource::VerticalSpeed,
+        DriverSource::ForwardSpeed,
+        DriverSource::RightSpeed,
+        DriverSource::TurnRate,
+        DriverSource::Grounded,
+    ];
+
+    /// Display label.
+    pub fn label(self) -> &'static str {
+        match self {
+            DriverSource::HorizontalSpeed => "Horizontal speed",
+            DriverSource::Speed => "Speed",
+            DriverSource::VerticalSpeed => "Vertical speed",
+            DriverSource::ForwardSpeed => "Forward speed",
+            DriverSource::RightSpeed => "Sideways speed",
+            DriverSource::TurnRate => "Turn rate",
+            DriverSource::Grounded => "Grounded",
+        }
+    }
+
+    /// The unit of the measured value.
+    pub fn unit(self) -> &'static str {
+        match self {
+            DriverSource::TurnRate => "°/s",
+            DriverSource::Grounded => "",
+            _ => "m/s",
+        }
+    }
+
+    /// The parameter name a new driver of this source suggests.
+    pub fn suggested_parameter(self) -> &'static str {
+        match self {
+            DriverSource::HorizontalSpeed => "speed",
+            DriverSource::Speed => "speed",
+            DriverSource::VerticalSpeed => "vertical_speed",
+            DriverSource::ForwardSpeed => "forward_speed",
+            DriverSource::RightSpeed => "right_speed",
+            DriverSource::TurnRate => "turn_rate",
+            DriverSource::Grounded => "grounded",
+        }
+    }
+}
+
+/// Longest smoothing time of a [`ParamDriver`] (seconds).
+pub const MAX_DRIVER_SMOOTHING: f32 = 5.0;
+/// Most drivers an animator has.
+pub const MAX_DRIVERS: usize = 16;
+
+/// Sets an animation graph parameter every frame from the entity's motion (see
+/// [`Animator::drivers`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParamDriver {
+    /// The graph parameter set (float, int or bool; for a bool, non-zero is true).
+    pub parameter: String,
+    /// What is measured.
+    pub source: DriverSource,
+    /// Multiplies the measured value (e.g. −1 for a model facing +Z, 3.6 for km/h).
+    pub scale: f32,
+    /// Time constant of the exponential smoothing in seconds (0: none): hides the jitter
+    /// of physics-driven movement so blend spaces do not flicker.
+    pub smoothing: f32,
+}
+
+impl Default for ParamDriver {
+    fn default() -> Self {
+        Self {
+            parameter: String::new(),
+            source: DriverSource::HorizontalSpeed,
+            scale: 1.0,
+            smoothing: 0.1,
+        }
+    }
+}
+
+impl ParamDriver {
+    /// A driver of `parameter` from `source` with the default scale and smoothing.
+    pub fn new(parameter: impl Into<String>, source: DriverSource) -> Self {
+        Self {
+            parameter: parameter.into(),
+            source,
+            smoothing: if source == DriverSource::Grounded {
+                0.0
+            } else {
+                0.1
+            },
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Animator {
@@ -72,6 +199,7 @@ impl Default for Animator {
             root_motion_manual: false,
             unscaled_time: false,
             events: Vec::new(),
+            drivers: Vec::new(),
         }
     }
 }
@@ -141,6 +269,15 @@ mod tests {
                 name: "peak".into(),
                 time: 1.0,
             }],
+            drivers: vec![
+                ParamDriver::new("speed", DriverSource::HorizontalSpeed),
+                ParamDriver {
+                    parameter: "turn".into(),
+                    source: DriverSource::TurnRate,
+                    scale: -1.0,
+                    smoothing: 0.3,
+                },
+            ],
         };
         let ron = ron::to_string(&full).unwrap();
         assert_eq!(ron::from_str::<Animator>(&ron).unwrap(), full);
@@ -156,6 +293,17 @@ mod tests {
             serde_json::from_value::<Skin>(serde_json::to_value(&skin).unwrap()).unwrap(),
             skin
         );
+        // Animators without drivers keep their files as they were.
+        let plain = ron::to_string(&Animator::new("a.glb", vec![])).unwrap();
+        assert!(!plain.contains("drivers"), "{plain}");
+        assert_eq!(
+            ParamDriver::new("grounded", DriverSource::Grounded).smoothing,
+            0.0,
+            "a bool is not smoothed"
+        );
+        for s in DriverSource::ALL {
+            assert!(!s.label().is_empty() && !s.suggested_parameter().is_empty());
+        }
         let w = MorphWeights(vec![0.5, 1.0]);
         assert_eq!(serde_json::to_string(&w).unwrap(), "[0.5,1.0]");
     }

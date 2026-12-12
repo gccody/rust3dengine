@@ -315,15 +315,32 @@ pub fn new_anim_graph(dir: &str, model: &str, attach_to: Option<EntityId>) -> Di
     }
 }
 
-/// Where new animation graphs go: the browsed folder when it is an animation folder,
-/// else `assets/animation`.
-pub fn default_anim_graph_dir(browser_dir: &str) -> String {
-    let last = browser_dir.rsplit('/').next().unwrap_or("").to_lowercase();
-    if last.contains("anim") {
-        browser_dir.to_string()
-    } else {
-        "assets/animation".to_string()
+/// Where new animation graphs go: the browsed folder when it is an animation folder, else
+/// the project's existing animation folder (`assets/anim`, `animations`, …: the
+/// shallowest folder whose name starts with "anim", one under `assets/` first), else
+/// `assets/animation`.
+pub fn default_anim_graph_dir(browser_dir: &str, dirs: &[String]) -> String {
+    let is_anim = |d: &str| {
+        d.rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_lowercase()
+            .starts_with("anim")
+    };
+    if is_anim(browser_dir) {
+        return browser_dir.to_string();
     }
+    dirs.iter()
+        .filter(|d| is_anim(d))
+        .min_by_key(|d| {
+            (
+                !d.starts_with("assets/"),
+                d.matches('/').count(),
+                (*d).clone(),
+            )
+        })
+        .cloned()
+        .unwrap_or_else(|| "assets/animation".to_string())
 }
 
 /// The file of a new animation graph named `name` in `dir` (spaces become underscores).
@@ -1021,7 +1038,15 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 if let Some(p) = ui.report(r, |p| format!("Created {p}")) {
                     if let Some(id) = attach_to {
                         let r = core.assign_anim_graph(id, &p);
-                        ui.report(r, |_| format!("Created {p} and assigned it"));
+                        if ui
+                            .report(r, |_| format!("Created {p} and assigned it"))
+                            .is_some()
+                            && core.add_locomotion_driver(id, &p).unwrap_or(false)
+                        {
+                            ui.status(format!(
+                                "Created {p}: its speed follows how the object moves (Animator → Drive parameters)"
+                            ));
+                        }
                     }
                     super::assets::refresh(core, ui, true);
                     super::anim_graph_ui::open(ui, &p);
@@ -1735,6 +1760,33 @@ pub fn palette(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_graphs_land_in_the_projects_animation_folder() {
+        let dirs = |d: &[&str]| d.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The browsed folder wins when it is an animation folder.
+        assert_eq!(
+            default_anim_graph_dir("art/anims", &dirs(&["assets/anim"])),
+            "art/anims"
+        );
+        // Else the project's own (a tester's graph went to a new assets/animation next to
+        // the existing assets/anim).
+        assert_eq!(
+            default_anim_graph_dir(
+                "scripts",
+                &dirs(&["assets", "assets/anim", "assets/models/anim_x", "anim"])
+            ),
+            "assets/anim"
+        );
+        assert_eq!(
+            default_anim_graph_dir("", &dirs(&["Animations", "scripts"])),
+            "Animations"
+        );
+        assert_eq!(
+            default_anim_graph_dir("scripts", &dirs(&["scripts"])),
+            "assets/animation"
+        );
+    }
 
     /// The height of a modal with `lines` rows above the OK / Cancel row,
     /// after a few frames (egui sizes areas from the previous frame).

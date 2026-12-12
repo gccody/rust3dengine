@@ -1273,6 +1273,23 @@ fn shader_info(u: &Ui, core: &EditorCore, m: &Material) -> Option<CustomShaderIn
 /// parameters of the material it comes from, each with an override checkbox and a reset
 /// arrow; a parent material also edits the parameters it exposes to its instances.
 pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    // Inset like the entity inspector's cards, so labels never sit on (and get clipped
+    // by) the panel's edge.
+    egui::Frame::NONE
+        .inner_margin(ASSET_INSPECTOR_MARGIN)
+        .show(u, |u| asset_inspector_body(u, core, ui));
+}
+
+/// The inner margin of the material and texture asset inspectors: the entity inspector's
+/// card inset, so their labels line up with it instead of touching the panel's edge.
+pub const ASSET_INSPECTOR_MARGIN: egui::Margin = egui::Margin {
+    left: 8,
+    right: 6,
+    top: 2,
+    bottom: 0,
+};
+
+fn asset_inspector_body(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let Some(mut edit) = ui.material_asset.take() else {
         return;
     };
@@ -1342,6 +1359,7 @@ pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
         },
     );
+    u.vertical_centered(|u| super::assets::preview_lighting_button(u, core, ui));
     if let Some(e) = &edit.error {
         u.label(RichText::new(format!("{}  {e}", icons::WARNING)).color(PALETTE.error));
     }

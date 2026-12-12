@@ -30,6 +30,7 @@ pub mod bloom;
 pub mod exposure;
 pub mod fog;
 pub mod grading;
+pub mod lightmaps;
 pub mod physics;
 pub mod quick;
 pub mod reflection_probes;
@@ -233,6 +234,31 @@ fn paste_requester(s: &Section) -> String {
 }
 
 /// Draws the card of one section; returns whether a setting changed.
+/// What an edit of the card `title` is called in the undo history, like
+/// the inspector's "Set Floor › Transform › Position": its enable switch
+/// (`toggled`, the new state), its menu's Reset or Paste, or the row whose
+/// label is `row` ("Set Fog › Density"); "Set Fog" when no row says.
+pub fn edit_name(
+    title: &str,
+    toggled: Option<bool>,
+    reset: bool,
+    pasted: bool,
+    row: Option<&str>,
+) -> String {
+    match toggled {
+        Some(true) => format!("Turn on {title}"),
+        Some(false) => format!("Turn off {title}"),
+        None if reset => format!("Reset {title}"),
+        None if pasted => format!("Paste {title}"),
+        None => match row {
+            Some(r) => format!("Set {title} \u{203a} {r}"),
+            None => format!("Set {title}"),
+        },
+    }
+}
+
+/// Draws one card. Returns the undo name of what changed in it (see
+/// [`edit_name`]), `None` when nothing did.
 fn section_card(
     u: &mut Ui,
     s: &Section,
@@ -240,7 +266,7 @@ fn section_card(
     force_open: bool,
     clipboard: &mut Clipboard<'_>,
     errors: &mut Vec<String>,
-) -> bool {
+) -> Option<String> {
     let egui_ctx = u.ctx().clone();
     let was_open = is_open(&egui_ctx, s);
     let modified = section::is_modified(s, ctx.settings, ctx.defaults);
@@ -259,6 +285,7 @@ fn section_card(
         set_open(&egui_ctx, s, open);
     }
     let mut changed = toggled;
+    let mut pasted = false;
     if menu.reset {
         section::reset(s, ctx.settings, ctx.defaults);
         changed = true;
@@ -286,10 +313,15 @@ fn section_card(
         match section::parse_clipboard(text)
             .and_then(|v| section::apply_values(s, ctx.settings, &v))
         {
-            Ok(()) => changed = true,
+            Ok(()) => {
+                changed = true;
+                pasted = true;
+            }
             Err(e) => errors.push(e),
         }
     }
+    // Only this card's rows name its edit.
+    let _ = super::prop_rows::take_changed_row(&egui_ctx);
     if open || force_open {
         let on = s.enabled.is_none_or(|f| *f(ctx.settings));
         ctx.section_enabled = on;
@@ -314,7 +346,17 @@ fn section_card(
         );
     }
     u.add_space(4.0);
-    changed
+    let row = super::prop_rows::take_changed_row(&egui_ctx);
+    let now_on = s.enabled.map(|f| *f(ctx.settings));
+    changed.then(|| {
+        edit_name(
+            s.title,
+            now_on.filter(|_| toggled),
+            menu.reset,
+            pasted,
+            row.as_deref(),
+        )
+    })
 }
 
 /// The "Other settings" card: environment settings no section owns,
@@ -445,6 +487,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let mut sun = sun_before.clone();
     let mut actions: Vec<PanelAction> = Vec::new();
     let bake = super::lighting_ui::bake_view(core);
+    let lightmap_view = super::lightmap_ui::lightmap_view(core);
     let mut errors: Vec<String> = Vec::new();
     let own: Option<String> = egui_ctx.data(|d| d.get_temp(clipboard_id()));
     // The system clipboard's text, when it was read for one of the cards.
@@ -466,6 +509,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let searching = !query.trim().is_empty();
     let unowned = section::unowned_environment_keys(sections::SECTIONS, &current);
     let mut other_edit = None;
+    let mut edit_label: Option<String> = None;
     egui::ScrollArea::vertical()
         .id_salt("scene_settings_scroll")
         .auto_shrink([false, false])
@@ -484,6 +528,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     actions: &mut actions,
                     playing,
                     bake: &bake,
+                    lightmaps: &lightmap_view,
                     section_enabled: true,
                 };
                 let mut clipboard = Clipboard {
@@ -494,7 +539,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         .and_then(|(who, _)| who.strip_prefix("scene_settings:")),
                     wanted: &mut wanted,
                 };
-                section_card(u, s, &mut ctx, searching, &mut clipboard, &mut errors);
+                if let Some(name) =
+                    section_card(u, s, &mut ctx, searching, &mut clipboard, &mut errors)
+                {
+                    edit_label.get_or_insert(name);
+                }
             };
             for s in first {
                 draw(u, s);
@@ -535,6 +584,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         });
     if let Some(edited) = other_edit {
         next.environment = edited.environment;
+        edit_label.get_or_insert_with(|| "Set Other settings".to_string());
     }
     if wanted.is_some() {
         ui.clipboard_wanted = wanted;
@@ -554,7 +604,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     }
     let sun_changed = sun != sun_before;
     if next != current || sun_changed {
-        apply(core, ui, next, sun.filter(|_| sun_changed));
+        let label = edit_label.unwrap_or_else(|| "Scene settings".to_string());
+        apply(core, ui, next, sun.filter(|_| sun_changed), &label);
     }
     for a in actions {
         run_action(&egui_ctx, core, ui, a);
@@ -568,8 +619,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
 }
 
 /// Writes edited settings (and an edited sun) into the scene, as one undo
-/// step per gesture; while playing, into the running game only.
-fn apply(core: &mut EditorCore, ui: &mut UiState, next: SceneSettings, sun: Option<sun::SunEdit>) {
+/// step per gesture named `label`; while playing, into the running game
+/// only.
+fn apply(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    next: SceneSettings,
+    sun: Option<sun::SunEdit>,
+    label: &str,
+) {
     let result = match &mut core.play {
         Some(p) => {
             if next.gravity != p.sim.state.settings.gravity {
@@ -580,7 +638,7 @@ fn apply(core: &mut EditorCore, ui: &mut UiState, next: SceneSettings, sun: Opti
         }
         None => {
             if !ui.inspector_world_editing {
-                core.begin_edit("Scene settings");
+                core.begin_edit(label);
                 ui.inspector_world_editing = true;
             }
             core.settings = next;
@@ -605,7 +663,13 @@ fn run_action(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, a: P
         }
         PanelAction::SkyPreset(preset) => {
             let r = core.apply_sky_preset(preset);
-            ui.report(r, |_| format!("Sky preset: {}", preset.label()));
+            if ui
+                .report(r, |_| format!("Sky preset: {}", preset.label()))
+                .is_some()
+                && let Some(note) = core.bake_lighting_note()
+            {
+                ui.status(format!("Sky preset: {}. {note}", preset.label()));
+            }
         }
         PanelAction::SetVolumeUpdate(id, update) => {
             let r = core.set_volume_update(id, update);

@@ -253,6 +253,34 @@ fn agent_builds_an_animation_graph_and_drives_it() {
             .unwrap_err();
         assert_eq!(err.code, codes::APP_ERROR, "not playing yet");
 
+        // The preview runs the graph without play mode: fire the trigger and the arm bows.
+        let pv = call(
+            &mut c,
+            "animgraph.preview",
+            json!({"path": "anim/arm.animgraph.ron", "step": 0.1}),
+        );
+        assert_eq!(pv["model"], "models/arm.glb");
+        assert_eq!(pv["state"]["layers"][0]["state"], "wave");
+        let pv = call(
+            &mut c,
+            "animgraph.preview",
+            json!({"path": "anim/arm.animgraph.ron", "parameters": {"bow": true}, "step": 0.5}),
+        );
+        assert_eq!(pv["state"]["layers"][0]["state"], "bend", "{pv}");
+        let pv = call(
+            &mut c,
+            "animgraph.preview",
+            json!({"path": "anim/arm.animgraph.ron", "motion": "bend", "seek": 0.25}),
+        );
+        assert_eq!(pv["playing"], false);
+        assert_eq!(pv["motion"], json!({"kind": "clip", "clip": "bend"}));
+        let closed = call(
+            &mut c,
+            "animgraph.preview",
+            json!({"path": "anim/arm.animgraph.ron", "close": true}),
+        );
+        assert_eq!(closed["closed"], true);
+
         call(&mut c, "play.start", json!({}));
         call(&mut c, "play.step", json!({"frames": 5}));
         let s = call(&mut c, "animgraph.state", json!({"id": root}));
@@ -663,6 +691,48 @@ fn agent_builds_and_plays_a_game() {
                 json!({"id": volume, "component": "irradiance_volume"}),
             );
             assert_eq!(component["data"], path.as_str());
+
+            // Lightmaps bake on worker threads the host's renderer starts.
+            let floor = call(
+                &mut c,
+                "entity.create",
+                json!({"name": "Lit floor", "components": {
+                    "transform": {"scale": [4.0, 1.0, 4.0]},
+                    "mesh_renderer": {"mesh": {"Primitive": "Plane"}, "lightmap": {"enabled": true}},
+                }}),
+            )["id"]
+                .as_u64()
+                .unwrap();
+            call(
+                &mut c,
+                "lighting.set_lightmap_settings",
+                json!({"texels_per_meter": 2.0, "page_size": 64, "samples": 16, "bounces": 1}),
+            );
+            let queued = call(&mut c, "lighting.bake_lightmaps", json!({}));
+            assert_eq!(queued["objects"], 1);
+            let mut status = queued;
+            for _ in 0..10_000 {
+                if !matches!(status["state"].as_str(), Some("queued" | "running")) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+                status = call(&mut c, "lighting.lightmap_status", json!({}));
+            }
+            assert_eq!(status["state"], "finished", "{status}");
+            assert_eq!(status["path"], "scenes/main.lightmap");
+            assert!(project.join("scenes/main.lightmap").is_file());
+            let report = call(&mut c, "lighting.lightmaps", json!({}));
+            assert_eq!(report["path"], "scenes/main.lightmap");
+            assert_eq!(report["meshes"], 1);
+            assert_eq!(report["lightmapped"], json!([floor]));
+            assert_eq!(report["stale"], json!([]));
+            call(
+                &mut c,
+                "component.set",
+                json!({"id": floor, "component": "transform", "value": {"translation": [0.0, 1.0, 0.0], "scale": [4.0, 1.0, 4.0]}}),
+            );
+            let report = call(&mut c, "lighting.lightmaps", json!({}));
+            assert_eq!(report["stale"], json!([floor]), "moved since the bake");
         }
         screenshot_ok
     });
@@ -3225,6 +3295,43 @@ fn agent_sets_up_lighting_features() {
             "one undo step"
         );
 
+        // New lights are sized for the scene's exposure: four stops brighter,
+        // a lamp sixteen times dimmer (give or take the rounding).
+        let day = call(&mut c, "lighting.new_light_intensity", json!({}));
+        assert_eq!(day["lights"].as_array().unwrap().len(), 4);
+        assert_eq!(day["lights"][0]["kind"], "directional");
+        assert_eq!(day["lights"][0]["intensity"], 3.0);
+        assert_eq!(day["lights"][0]["unit"], "lux");
+        let lamp = |v: &Value| v["lights"][0]["intensity"].as_f64().unwrap();
+        let point_day = call(
+            &mut c,
+            "lighting.new_light_intensity",
+            json!({"kind": "point", "distance": 2.0}),
+        );
+        assert_eq!(point_day["lights"][0]["unit"], "lm");
+        assert!((point_day["lights"][0]["value"].as_f64().unwrap() - 3.0e6).abs() < 10.0);
+        call(
+            &mut c,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"exposure_ev": 4.0}}}),
+        );
+        let point_night = call(
+            &mut c,
+            "lighting.new_light_intensity",
+            json!({"kind": "point_light"}),
+        );
+        assert_eq!(point_night["exposure_ev"], 4.0);
+        let ratio = lamp(&point_day) / lamp(&point_night);
+        assert!((10.0..=24.0).contains(&ratio), "{ratio}");
+        for bad in [json!({"kind": "lamp"}), json!({"distance": -1.0})] {
+            let e = c
+                .call("lighting.new_light_intensity", bad.clone())
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(e.code, codes::INVALID_PARAMS, "{bad}");
+        }
+        call(&mut c, "history.undo", json!({}));
+
         // Area lights and volumes are components.
         let panel = call(
             &mut c,
@@ -3273,6 +3380,67 @@ fn agent_sets_up_lighting_features() {
         let playing = c.call("lighting.bake", json!({})).unwrap().unwrap_err();
         assert_eq!(playing.code, codes::INVALID_PARAMS);
         call(&mut c, "play.stop", json!({}));
+
+        // Lightmaps need lightmapped meshes.
+        let none = c
+            .call("lighting.bake_lightmaps", json!({}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(none.code, codes::INVALID_PARAMS);
+        assert!(none.message.contains("Lightmapped"), "{}", none.message);
+        let report = call(&mut c, "lighting.lightmaps", json!({}));
+        assert_eq!(report["path"], Value::Null);
+        assert_eq!(report["lightmapped"], json!([]));
+        let floor = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Floor", "components": {"transform": {}, "mesh_renderer": {"lightmap": {"enabled": true}}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let report = call(
+            &mut c,
+            "lighting.set_lightmap_settings",
+            json!({"texels_per_meter": 16.0, "page_size": 500, "data": "scenes/old.lightmap"}),
+        );
+        assert_eq!(report["settings"]["texels_per_meter"], 16.0);
+        assert_eq!(report["settings"]["page_size"], 512, "a power of two");
+        assert_eq!(report["lightmapped"], json!([floor]));
+        assert_eq!(report["stale"], json!([floor]));
+        assert!(report["error"].is_string(), "the file does not exist");
+        for bad in [
+            json!({}),
+            json!({"page": 64}),
+            json!({"samples": -1}),
+            json!({"data": "../x.lightmap"}),
+            json!({"data": "scenes/x.png"}),
+        ] {
+            let e = c
+                .call("lighting.set_lightmap_settings", bad.clone())
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(e.code, codes::INVALID_PARAMS, "{bad}");
+        }
+        // Without a renderer in this host the bake stays queued until cancelled.
+        let queued = call(&mut c, "lighting.bake_lightmaps", json!({}));
+        assert_eq!(
+            (queued["state"].as_str(), queued["objects"].as_u64()),
+            (Some("queued"), Some(1))
+        );
+        let cancelled = call(&mut c, "lighting.cancel_lightmap_bake", json!({}));
+        assert_eq!(cancelled["cancelled"], true);
+        assert_eq!(
+            call(&mut c, "lighting.lightmap_status", json!({}))["state"],
+            "cancelled"
+        );
+        let cleared = call(&mut c, "lighting.clear_lightmaps", json!({}));
+        assert_eq!(cleared["cleared"], true);
+        assert_eq!(cleared["path"], Value::Null);
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "lighting.lightmaps", json!({}))["path"],
+            "scenes/old.lightmap"
+        );
     });
 }
 

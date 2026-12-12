@@ -297,8 +297,24 @@ to it, and `RenderSettings::exposure` receives the linear `2^EV`. Scenes written
 `exposure_ev` stored a linear multiplier (`exposure: 0.8`); loading such a scene folds it into
 `exposure_ev = log2(0.8)` so it looks exactly the same (`EnvironmentSettings::
 migrate_legacy_exposure`, logged once), and saving writes only `exposure_ev`. The editor shows
-light intensities in Ember units or, with the unit toggle next to the field, in lux/cd
-(stored values stay Ember units), and the exposure slider shows the matching EV100.
+and takes light intensities in the units artists light with: a sun in **lux**, a point or spot
+light in **lumens** (4π × candela, as a bare bulb; Unreal's convention, so a spot's cone does
+not change its lumens) with the candela next to it, an area light in **lumens** (π × its
+normal intensity per emitting face) with the luminance of its panel in nits next to it. The
+Ember value is shown too, and the button on the row types Ember units instead (the
+`ember_light_units` preference). Stored values stay Ember units, so scenes are unchanged.
+The field accepts thousands separators and `k`/`M` suffixes (`1.5k`, `3M lm`). The exposure
+slider shows the matching EV100.
+
+New lights made in the editor (Create menu, Add Component) are sized for the scene's exposure
+(`core::light_defaults`, also `lighting.new_light_intensity` over RPC): the camera renders an
+illuminance of `3 × 2^-EV` like the default sun at 0 EV, so a new sun gets that and a new lamp
+half of it on what it lights (`intensity = 0.5 × 3 × 2^-EV × d²` for its distance `d`: the
+2 m of a point light above the ground, the 3 m of a spot light, the 2.5 m of an area light, or
+the distance to what a Create-menu spot or area light is aimed at), rounded to a readable
+value in the inspector's unit. A lamp at the default sun's exposure is 3,000,000 lm; at an
+interior exposure (+10 EV) about 3,000 lm, a household bulb. A fixed default looked right by
+day and blew the frame out in a night or interior scene.
 
 ### IES profiles and cookies
 
@@ -439,15 +455,30 @@ screen-space reflections and the sky, as each material picks them up, clear coat
 `Normals` (world normal × 0.5 + 0.5), `Roughness`, `Metallic`, `AmbientOcclusion` (SSAO combined
 with occlusion textures), `Wireframe` (lit image plus edges; edge lists are built from the index
 buffer the first time a mesh is shown, read back once), `Overdraw` (every opaque and transparent
-surface adds one, no depth test; heat map blue 1 → green 4 → red 8+) and `LightComplexity`
-(point/spot lights reaching each pixel, same heat map). Data views write display values directly
+surface adds one, no depth test; heat map blue 1 → green 4 → red 8+), `LightComplexity`
+(point/spot lights reaching each pixel, same heat map) and `LightmapDensity` (a checker of
+lightmap texels on lightmapped surfaces, dark red elsewhere; see *Baked lightmaps*). Data views write display values directly
 and skip fog, bloom, eye adaptation, grading and FXAA; the sky is black in them.
 
 `Lit`, `LightingOnly`, `Wireframe`, `IndirectLighting` and `Reflections` are radiance and go
 through exposure and tonemapping like the final image (the last two skip fog). `DebugView::ALL`
 only ever grows at the end, because the editor stores an index into it; each view's shader id is
 fixed (`shader_id`), so the menu order is free (the editor's View › Render mode groups the
-lighting views first). The editor's View › *Light probes* overlay (`gui/probe_view.rs`) draws
+lighting views first), and a chip in the view's top-left corner names the render mode and
+any show flag that differs from the game's view, with a **Reset** button, so a view left in
+*Lighting only* is never mistaken for the final image.
+
+The editor's scene view shows the game's look (`core::show_flags`, View › Show,
+`viewport.show_flags` over RPC, saved in `.ember/viewport.ron`): the editor camera takes the
+primary game camera's exposure compensation and, when it overrides the grading, its grading,
+so what an artist grades in the editor is what the game shows; the game camera's depth of
+field is opt-in. The other switches take a feature out of the edit view only (the scene does
+not change): post-processing (grading, LUT, bloom, vignette, grain, chromatic aberration,
+lens dirt; exposure and tone mapping stay, and post-process volumes are ignored), fog
+(distance, height and volumetric), SSAO, SSR, SSGI and the baked GI of irradiance volumes
+(`SceneRenderer::set_baked_gi`; probe captures keep it). Turning SSGI off shows the baked GI
+on its own; turning baked GI off shows the scene before the bake. The quad panes and
+`render.screenshot` with `camera: "editor"` render the same way. The editor's View › *Light probes* overlay (`gui/probe_view.rs`) draws
 every active irradiance volume's probes as small diamonds whose faces show the light baked from
 that direction (red crosses: probes the bake found inside geometry, grey crosses: a volume not
 baked yet) and every reflection probe's capture point and box. The bake's scale is checked
@@ -1069,7 +1100,13 @@ The module docs of `lighting.rs` explain the choices; in short:
   sees the previous one. Back faces of one-sided surfaces mark probes inside geometry as
   invalid. The result is read back with `map_async` and picked up by a later call: nothing
   in a bake waits for the GPU. One probe costs about six renders of the scene at the capture
-  size, so its cost follows the scene's draw and shadow work, not its pixel count.
+  size, so its cost follows the scene's draw and shadow work, not its pixel count. In the
+  editor, the bake controls (the volume's inspector, Scene Settings › Baked Lighting) have
+  **Compare in the view** toggles for the scene view's *Baked GI* and *Screen-space GI*
+  show flags (before/after the bake, and the bake on its own), and a note while SSGI is on
+  and shown with the bake, since its bounce light adds to the baked light and near the
+  camera can drown it out. When the queue ends, the status bar's "Baking N irradiance
+  volume(s)" gives way to the outcome.
 - **Dynamic volumes.** `relight_irradiance_volumes` bakes uploaded volumes again while the
   game runs, spread over frames (`renderer/gi_relight.rs`). A bake's probe costs six renders
   of the scene, most of it the CPU work of culling and recording draws; a relight cannot
@@ -1134,9 +1171,9 @@ The module docs of `lighting.rs` explain the choices; in short:
   *Performance*).
 - **Area lights.** Rectangles and discs (`AreaLightShape`), one- or two-sided, with a
   range. `intensity` is the luminous intensity straight in front of the panel (Ember units,
-  like a point light's); the editor shows and takes it as the panel's luminance in nits
-  (cd/m², for its size in the scene, entity scale included) and lists the total output in
-  lumens (π · intensity per emitting face) in the row's tooltip. Both terms integrate the polygon (a disc is an octagon of the same area) edge by
+  like a point light's); the editor shows and takes it as the panel's total output in lumens
+  (π · intensity per emitting face) with its luminance in nits (cd/m², for its size in the
+  scene, entity scale included) next to it. Both terms integrate the polygon (a disc is an octagon of the same area) edge by
   edge. Diffuse light is its exact form factor. Specular light uses linearly transformed
   cosines (LTC; Heitz, Dupuy, Hill and Neubelt, SIGGRAPH 2016): in the frame of the normal
   and the view direction, the polygon is transformed by the fitted inverse matrix for the
@@ -1286,6 +1323,78 @@ The module docs of `lighting.rs` explain the choices; in short:
   1920 × 1080, on top of the linear depth and the history it shares with reflections,
   about 15 bytes per pixel). Captures (reflection probes, bakes) and the data
   debug views skip these effects.
+
+### Baked lightmaps
+
+Irradiance volumes and screen-space GI cannot hold the sharp contact shading and bounce
+colour of a level's static surfaces: a volume has a probe every metre or so, and SSGI only
+sees the screen. Lightmaps store that light per surface texel. They are *Mixed* lighting:
+the lightmap holds the **indirect diffuse light** (the sky occluded by the level, the
+bounced light of the sun, point and spot lights, and glowing surfaces), and the lights'
+direct light and shadows stay real time, so lights can still be moved and dimmed (only
+their bounce is baked).
+
+- **What is baked.** Every active, visible mesh whose `MeshRenderer::lightmap` is on
+  (`MeshLightmap { enabled, scale }`, off by default; `scale` multiplies the scene's texel
+  density for that mesh). Skinned meshes and meshes with levels of detail are left out
+  (they move or swap; the editor says so under the checkbox). Dynamic objects keep the
+  volumes' and sky's light. The scene's settings are `EnvironmentSettings::lightmaps`
+  (`LightmapSettings { data, texels_per_meter, page_size, samples, bounces, denoise }`,
+  8 texels/m, 1024² pages, 128 samples, 3 bounces, denoised by default).
+- **Lightmap UVs** (`lightmap/uv.rs`). Generated at bake time in world space, so they
+  follow the object's scale and need nothing from the model: triangles are welded by
+  position and grown into charts while their normals stay within 50° of the chart's;
+  each chart is projected onto its average plane, rotated to its smallest bounding
+  rectangle (convex hull, rotating calipers) and sized at the texel density. Charts are
+  packed with a skyline packer with 2-texel padding, one page per object; an object too
+  large for a page shrinks by 0.8 until it fits. Vertices are split at chart seams, so each
+  lightmapped object is drawn from its own *split mesh*, stored in the lightmap file.
+- **Bake** (`lightmap/bake.rs`, `lightmap/trace.rs`). A CPU path tracer on all cores
+  (rayon) over a binned-SAH BVH of every bake mesh. Charts are rasterized conservatively
+  in UV space into a texel position/normal G-buffer. Per texel: cosine-weighted directions
+  (an R2 sequence rotated per texel), next-event estimation of the sun, point and spot
+  lights with the shader's range falloff and cone, emissive hits, the sky, and up to 8
+  bounces with Russian roulette after the first. A texel whose short rays mostly hit back
+  faces is inside geometry and is dropped (no light leaking through walls). An edge-aware
+  à-trous filter (chart, normal and position guided) removes the noise and the charts are
+  dilated into their padding. The sky is read back from the renderer
+  (`Renderer::lightmap_sky`: the prefiltered environment at roughness 0.25 into a 128 × 64
+  map), so a bake lights with the sky the scene view shows. `BakeControl` reports progress
+  and cancels between texel rows; bakes are deterministic.
+- **Storage.** One file per scene, `scenes/<name>.lightmap` next to the scene
+  (`LightmapData::to_bytes`, magic `EMBRLMAP`): the pages as RGB9E5 irradiance plus an
+  RGBA8 dominant direction per texel, and for every baked draw its id
+  (`entity << 16 | draw`), its *key* (FNV-1a of the mesh source and the transform to a
+  millimetre) and its split mesh with lightmap UVs. Files are written with `atomic_write`
+  and ship in exports like every project file.
+- **Drawing.** `SceneRenderer` loads the file the scene names when the path or the file
+  changes and uploads it (`Renderer::set_lightmaps`): texels in a storage buffer (the
+  fragment stage is at its 16-texture limit, so bilinear filtering is done in the shader)
+  and UVs in a view-group buffer read by vertex index. A draw of a lightmapped entity whose
+  key and index count still match its lightmap uses the split mesh and
+  `DrawData::lightmap`; in `ambient_light` the lightmap's irradiance replaces the volumes',
+  probes' and sky's diffuse light, shaped by the dominant direction for normal maps
+  (`irr × max(n·d + 0.5, 0) / max(n_vertex·d + 0.5, 0.1)`). Specular keeps the reflection
+  probes and sky. An entity moved or changed since the bake is *stale*
+  (`SceneRenderer::stale_lightmapped`, `stale_lightmapped_in` without a renderer) and
+  draws with the volumes' and sky's light until the next bake. The Baked GI show flag hides
+  lightmaps with the volumes.
+- **Editor.** Scene Settings › Lightmaps (`gui/scene_settings/lightmaps.rs`): the summary
+  (objects lightmapped, pages, file size, stale objects), **Bake lightmaps** with a progress
+  bar, time left and Cancel, **Clear**, and the quality rows. The Mesh Renderer has
+  **Lightmapped** and **Lightmap scale**. The bake (`core/lightmaps.rs`) is started on the
+  editor's renderer by `lighting_bake::drive` and runs on worker threads while the editor
+  stays usable; the result is saved as one undo step (the file and the setting). Play mode
+  and loading another scene cancel it. Commands *Bake Lightmaps* / *Cancel Lightmap Bake*
+  (Edit › Rendering, the command palette); RPC `lighting.bake_lightmaps`, `lighting.lightmap_status`,
+  `lighting.cancel_lightmap_bake`, `lighting.lightmaps`, `lighting.set_lightmap_settings`,
+  `lighting.clear_lightmaps`. View › Render mode › *Lightmap density* checks the texel
+  density.
+- **Limits.** Only diffuse indirect light is baked (no baked direct light, no specular
+  from lightmaps). IES profiles, light cookies and area lights do not reach the bake (their
+  direct light is still real time). Alpha-tested materials are opaque to the bake. The
+  bake runs on the CPU: a level with a few hundred thousand texels at 128 samples takes
+  seconds to a minute on a desktop CPU.
 
 ### Particles
 
@@ -1579,6 +1688,17 @@ material); on, the slot gets its own filter and wrap rows.
   materials for every instance in every scene. An instance can still override a primitive
   with a slot of its own (`MeshRenderer::material_slots`) or the whole mesh with a material
   asset; precedence: slot, material asset, inline override, remap, the model's own.
+* **Shared materials on import.** With *Extract materials*, *Use existing materials* (on by
+  default; `asset.import`'s `reuse_materials`) works like Unreal's "use existing": a model
+  material named like a material asset the project already has (`Stone` and
+  `Stone.material.ron`, case ignored, one in the model's own `<model>_materials` folder
+  first) uses that asset, the artist's edits included, instead of a new copy, so a kit of
+  wall, floor and door pieces sharing materials imports each once (the import report lists
+  them as reused). Exporter default names (`Material.001`, `lambert1`, `Material #25`, an
+  empty name) say nothing about the material, so those are shared only with an identical
+  material (same values, textures with the same pixels). Textures only reused materials need
+  are not written, and a name taken by a different file gets a free one. Untick it to give
+  every model copies of its own.
 * **Separate parts.** A file holding several separate models at the origin (a vehicle kit)
   can be split into one prefab per top-level part (*Split into separate models* in the import
   settings and the asset's context menu, `model.split`); the prefabs keep using the model's
@@ -1731,7 +1851,10 @@ the sky), `intensity`, `sun_disk`, `sun_size`, `drive_sun`, and the night: `star
 through the same air (`PhysicalSky::sun_light`: transmittance normalised so a clear midday sun
 keeps its colour, so it turns orange at sunset); below the horizon (`sun.y` under −0.035,
 fully night at −0.17) it crossfades into moonlight, a cool light of `moon_intensity` times the
-sun's intensity shining from the moon, while the sky shows airglow, stars and the moon.
+sun's intensity shining from the moon, while the sky shows stars and the moon over a moonlit
+sky: the moon scatters through the same air as the sun, `moon_intensity` times dimmer and
+cool, so a night scene has a dark blue sky and the ambient light that keeps its shadows from
+going pure black (without the moon only a faint airglow is left).
 
 The editor's Scene Settings › Sky & Ambient Light has a **Sky** row (Physical, Sky colour,
 Gradient, HDRI map, Default) and presets (`scene.sky_preset`, `EditorCore::apply_sky_preset`):
@@ -1772,8 +1895,8 @@ of the lights uniform, so they cost nothing per draw.
 - Components: `directional_light`, `point_light` and `spot_light` (angles in degrees) all have
   `use_temperature` + `temperature` (Kelvin) and `cast_shadows`. The component defaults stay
   as scenes stored them, but lights made in the editor (Create menu, Add Component) cast
-  shadows, area lights start at intensity 40 (`commands::NEW_AREA_LIGHT_INTENSITY`, the flux
-  of a 10 cd point light), and spot and area lights made from the Create menu hang between
+  shadows, every new light's intensity suits the scene's exposure (`core::light_defaults`, see
+  "Light units"), and spot and area lights made from the Create menu hang between
   the camera and what the middle of the view shows, aimed at it (`commands::aimed_light_offset`),
   so they light the visible side of a wall instead of its back; the `camera` component has
   `orthographic`, `ortho_size` (half height), `exposure_compensation` and `override_grading` +
@@ -2358,100 +2481,6 @@ driver (580.x), in parallel.
 - `projects/sandbox/assets/models/textured_crate.glb`, `rigged_arm.glb`, `morph_cube.glb` and
   `lod_rock.glb`, and `projects/sandbox/assets/textures/smoke_flipbook.png`: generated by the
   engine (see `LICENSE.txt` next to them).
-
-## Future work
-
-### Baked lightmaps
-
-Not implemented. Indirect light today comes from irradiance volumes (L1 probes, baked or
-relit at run time) and screen-space GI; they cannot hold the sharp contact shading, area
-light shadows and bounce colour of a lightmap on large static surfaces. Lightmaps need
-four pieces that do not exist yet (a second UV set, a ray tracer, a denoiser, a storage
-format), each too large to land polished next to other work, so this is the design to
-build them from.
-
-- **Scope.** Static geometry only: `MeshRenderer::lightmap: LightmapSettings { enabled,
-  scale }` (off by default; `scale` multiplies the scene's texel density for one
-  object). Dynamic objects and particles keep using irradiance volumes, which the same
-  tracer fills (a probe is a texel with a sphere of directions). Lights get a `bake` mode:
-  *Realtime* (default, not in lightmaps), *Mixed* (indirect light baked, direct light and
-  shadows stay real time) and *Baked* (direct and indirect baked, no run-time cost; static
-  receivers only).
-- **Second UV set.** glTF `TEXCOORD_1` is used when a model has one (import setting
-  `lightmap_uv: Auto | FromModel | Generate | Off`). Otherwise `lightmap_uv.rs` generates
-  it at import: charts grown over triangles whose normals stay within 66° of the chart's,
-  split at UV seams of hard edges, each flattened by projection onto its average plane
-  (least-squares conformal maps for charts that fold), then packed with a skyline packer at
-  a fixed texels per metre with 2-texel padding. The result lands in the import cache next
-  to the block-compressed textures (keyed by mesh hash and settings). The vertex stream
-  gets a separate `uv1` buffer slot, bound only for lightmapped draws, so other meshes do
-  not pay 8 bytes per vertex. This also lifts the "only `TEXCOORD_0`" limitation below.
-- **Atlas.** At bake time, every lightmapped object's charts are packed into pages of up
-  to 4096² (default 2048²) by world-space area × texel density (scene default 8 texels per
-  metre). Each object gets a page index and a UV scale and offset.
-- **Bake.** This is a GPU path tracer in compute, so it runs on every backend wgpu supports;
-  hardware ray queries are not portable yet.
-  - *Acceleration structure.* A CPU-built binned SAH BVH (`bvh.rs`) over the static
-    triangles, flattened to 32-byte nodes, with per-triangle albedo and emissive averaged
-    from the material's textures. Alpha-tested materials keep a coverage bit per triangle
-    and a low-resolution mask.
-  - *Texel G-buffer.* Charts are rasterized in UV space, conservatively, 4× supersampled,
-    giving each texel a position, a normal and a coverage value.
-  - *Leaks.* A sample whose short rays hit back faces within a texel's radius moves
-    outside that geometry, which stops leaks through thin walls.
-  - *Tracing.* Per texel and sample: a cosine-weighted direction, next-event estimation
-    against the sun, the point, spot and area lights (ray-traced shadows, the same falloff
-    and IES/cookie functions as the forward shader) and the filtered sky. Bounces 1–4 use
-    Russian roulette after the second.
-  - *Result.* Accumulated as L1 spherical harmonics, like the volumes, so normal maps
-    keep working. On the GPU, an irradiance colour plus a dominant direction and its
-    strength.
-  - *Scheduling.* Work is spread over frames like `step_irradiance_bake`:
-    `start_lightmap_bake` / `step_lightmap_bake(max_rays)` with `map_async` read-backs,
-    nothing waiting on the GPU, deterministic per-texel seeds.
-  - *Estimate.* A million texels at 256 samples and 3 bounces is about 0.8 G rays: a few
-    seconds of BVH traversal in compute on an RTX 3080-class GPU, and about 50 MB of
-    buffers.
-- **Denoise.** An edge-aware à-trous wavelet filter in compute (five passes) guided by
-  normal, position, chart id and per-texel variance; no native dependency. Chart edges are
-  then dilated into the padding so bilinear filtering and mips do not pull in black.
-  Seams between charts get a least-squares blend of the texels on both sides.
-- **Storage.** `lightmaps/<scene>/page<N>.ktx2`:
-  - irradiance as BC6H, through the existing block-compression path, with `Rgba16Float`
-    where BC is unavailable;
-  - direction as BC7 or RGBA8.
-  
-  Next to the pages, `lightmaps/<scene>/index.ron` records for each entity id its page,
-  scale and offset, and the mesh and transform hash the bake saw. All files are written
-  with `atomic_write` and packed into `.pak` exports. An object whose hash no longer
-  matches is *stale*: it falls back to volumes and the editor lists it.
-- **Shading.** Pages are bound as one texture array in the frame's bind group, which keeps
-  the pipeline within four groups. The page index, scale and offset travel with the
-  instance data. A lightmapped fragment takes its diffuse indirect light (and Baked
-  lights' direct light) from the lightmap instead of the volume or sky, and scales the sky's
-  specular light by it as volumes do. Reflection probes stay as they are.
-- **Editor and RPC.**
-  - *Lightmaps section.* A Scene Settings section (`scene_settings/lightmaps.rs`): texel
-    density, page size, samples, bounces, denoise, and a **Bake Lightmaps** command (in
-    `gui::commands`) queued with the volume bakes in `core/lighting.rs`, with progress and
-    cancel.
-  - *Debug views.* *Lightmap density* (a checker per texel) and *Lightmap only*.
-  - *Inspector.* Mesh Renderer rows for **Lightmapped** and **Scale in lightmap**.
-  - *RPC.* `lighting.bake` gains a `lightmaps: true` target, reported by
-    `lighting.bake_status` and cancelled by `lighting.cancel_bake` like volume bakes. `lighting.lightmaps_info` lists the pages, texel
-    counts and stale objects. `lighting.clear_lightmaps` removes them.
-- **Tests.**
-  - *UV generator:* rasterizing every chart finds no overlaps and the padding holds, on
-    the sample models.
-  - *Tracer:* BVH hits match brute force. A white furnace test (a closed sphere of albedo
-    a lit by emission L converges to L/(1−a)) passes.
-  - *Bake:* a lightmapped room agrees with an irradiance-volume bake of the same room at
-    the probes' positions within a few percent, and a thin wall does not leak.
-  - *Pipeline:* bakes are deterministic, moving an object marks it stale, and an export
-    ships the pages.
-- **Order of work.** First UV2 import with the density view, then the tracer with
-  irradiance-only lightmaps and shading, then denoising, directional data and light bake
-  modes, then the editor, RPC and export.
 
 ## Known limitations
 

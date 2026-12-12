@@ -844,6 +844,8 @@ pub struct Animations {
     scratch: Vec<PoseScratch>,
     /// Montages that ended in the updates since [`crate::montage::take_ended`] last ran.
     pub(crate) montage_ended: Vec<crate::montage::MontageEnded>,
+    /// The parameter drivers' measurements (see [`crate::anim_drivers`]).
+    pub(crate) drivers: crate::anim_drivers::Drivers,
 }
 
 impl Animations {
@@ -1217,6 +1219,7 @@ impl Default for Animations {
             pose_targets: PoseTargets::default(),
             scratch: Vec::new(),
             montage_ended: Vec::new(),
+            drivers: Default::default(),
         }
     }
 }
@@ -1311,6 +1314,8 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
     }
     state.animation.animators = animators;
     state.animation.unscheduled = unscheduled;
+    // Driven parameters before the graphs step.
+    crate::anim_drivers::drive(state, scaled, unscaled);
     drop(setup_scope);
 
     let GameState {

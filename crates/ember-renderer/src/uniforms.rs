@@ -133,7 +133,13 @@ pub(crate) struct GpuDraw {
     pub sheen: [f32; 4],
     /// Dielectric head-on reflectance (rgb) and specular strength (w).
     pub specular: [f32; 4],
+    /// Lightmap: first UV ([`NO_LIGHTMAP`]: none), the mesh's base vertex (filled in when
+    /// the draw is prepared), first texel of its page, page size.
+    pub lightmap: [u32; 4],
 }
+
+/// [`GpuDraw::lightmap`] of draws without a lightmap (`NO_LIGHTMAP` in `common.wgsl`).
+pub(crate) const NO_LIGHTMAP: u32 = u32::MAX;
 
 impl GpuDraw {
     /// The model and normal matrices of `model`.
@@ -205,6 +211,12 @@ impl GpuDraw {
             coat: layers[0],
             sheen: layers[1],
             specular: layers[2],
+            lightmap: match item.lightmap {
+                Some(l) if l.page_size > 0 && l.first_uv != NO_LIGHTMAP => {
+                    [l.first_uv, 0, l.first_texel, l.page_size]
+                }
+                _ => [NO_LIGHTMAP, 0, 0, 0],
+            },
         }
     }
 }
@@ -640,6 +652,7 @@ mod tests {
             deform: None,
             fade: 0.0,
             lod: crate::frame::DrawLod::ALL,
+            lightmap: None,
         };
         assert_eq!(GpuDraw::new(&item).coat[0], 0.5);
     }
@@ -647,7 +660,7 @@ mod tests {
     #[test]
     fn layouts_match_wgsl() {
         assert_eq!(size_of::<ViewUniform>(), 368);
-        assert_eq!(size_of::<GpuDraw>(), 368);
+        assert_eq!(size_of::<GpuDraw>(), 384);
         assert_eq!(size_of::<UvTransformUniform>(), 160);
         assert_eq!(size_of::<GpuLocalLight>(), 80);
         assert_eq!(size_of::<GpuDirLight>(), 32);
@@ -691,6 +704,7 @@ mod tests {
             deform: None,
             fade: 0.0,
             lod: crate::frame::DrawLod::ALL,
+            lightmap: None,
         };
         let d = GpuDraw::new(&item);
         let n = Mat4::from_cols_array_2d(&d.normal_matrix);
@@ -728,6 +742,7 @@ mod tests {
             deform: None,
             fade: 0.0,
             lod: crate::frame::DrawLod::ALL,
+            lightmap: None,
         };
         let d = GpuDraw::new(&item);
         assert_eq!(d.params[0], 0.0);
@@ -756,6 +771,7 @@ mod tests {
             deform: None,
             fade: 0.0,
             lod: crate::frame::DrawLod::ALL,
+            lightmap: None,
         };
         let d = GpuDraw::new(&item);
         assert_eq!(d.base_color, [1.0, 1.0, 0.0, 1.0]);
@@ -891,6 +907,7 @@ mod tests {
             deform: None,
             fade: 0.0,
             lod: crate::frame::DrawLod::ALL,
+            lightmap: None,
         };
         assert_eq!(
             GpuDraw::new(&item(AlphaMode::Opaque)).alpha[..2],
@@ -962,6 +979,7 @@ mod tests {
             deform: None,
             fade,
             lod: crate::frame::DrawLod::ALL,
+            lightmap: None,
         };
         assert_eq!(GpuDraw::new(&item(0.0)).toon[3], 0.0);
         assert_eq!(GpuDraw::new(&item(0.5)).toon[3], 0.5);

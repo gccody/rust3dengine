@@ -284,6 +284,50 @@ impl EditorCamera {
             .clamp(MIN_DISTANCE, MAX_DISTANCE);
     }
 
+    /// Frames a box (a whole level) so each of its corners is in view with a margin, from
+    /// the current heading (a level perspective view tilts down as in [`Self::frame`]),
+    /// in a view `aspect` (width / height) wide. Wide, flat levels fill the view instead
+    /// of sitting small inside the much larger sphere around them. Orthographic views
+    /// frame the box's sphere.
+    pub fn frame_box(&mut self, lo: Vec3, hi: Vec3, aspect: f32) {
+        if !lo.is_finite() || !hi.is_finite() {
+            return;
+        }
+        let center = (lo + hi) * 0.5;
+        if self.ortho {
+            self.frame(center, ((hi - lo).length() * 0.5).max(0.25));
+            return;
+        }
+        if self.pitch.abs() < LEVEL_PITCH {
+            self.pitch = FRAME_PITCH;
+        }
+        self.focus = center;
+        let (right, up, forward) = (self.right(), self.up(), self.forward());
+        // 85 % of the half-angle: a margin around the corners.
+        let t = ((self.fov_y_degrees.to_radians() * 0.5).tan() * 0.85).max(1e-3);
+        let aspect = if aspect.is_finite() {
+            aspect.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let mut distance: f32 = 1.0;
+        for i in 0..8 {
+            let corner = Vec3::new(
+                if i & 1 == 0 { lo.x } else { hi.x },
+                if i & 2 == 0 { lo.y } else { hi.y },
+                if i & 4 == 0 { lo.z } else { hi.z },
+            ) - center;
+            let (x, y, z) = (corner.dot(right), corner.dot(up), corner.dot(forward));
+            // The corner's depth is `distance + z`; it must cover |x| and |y| at the
+            // view's slope, and stay in front of the camera.
+            distance = distance
+                .max(x.abs() / (t * aspect) - z)
+                .max(y.abs() / t - z)
+                .max(0.5 - z);
+        }
+        self.distance = distance.clamp(MIN_DISTANCE, MAX_DISTANCE);
+    }
+
     /// Free-look: turns the camera in place (the eye stays put and the focus
     /// moves), like holding the right mouse button in Unity or Godot.
     pub fn look(&mut self, delta: Vec2, sensitivity: f32, invert_y: bool) {
@@ -681,6 +725,50 @@ mod tests {
         c.frame(Vec3::new(5.0, 0.0, 0.0), 2.0);
         assert_eq!(c.focus, Vec3::new(5.0, 0.0, 0.0));
         assert!(c.distance > 2.0);
+    }
+
+    #[test]
+    fn framing_a_box_keeps_every_corner_in_view_and_fills_it() {
+        let mut c = EditorCamera::default();
+        let (lo, hi) = (Vec3::new(-25.0, 0.0, -10.0), Vec3::new(25.0, 3.0, 10.0));
+        c.frame_box(lo, hi, 1.0);
+        let t = (c.fov_y_degrees.to_radians() * 0.5).tan();
+        let (eye, f, r, u) = (c.position(), c.forward(), c.right(), c.up());
+        let mut widest: f32 = 0.0;
+        for i in 0..8 {
+            let p = Vec3::new(
+                if i & 1 == 0 { lo.x } else { hi.x },
+                if i & 2 == 0 { lo.y } else { hi.y },
+                if i & 4 == 0 { lo.z } else { hi.z },
+            ) - eye;
+            let depth = p.dot(f);
+            assert!(depth > 0.0);
+            let (sx, sy) = (p.dot(r) / (depth * t), p.dot(u) / (depth * t));
+            assert!(
+                sx.abs() <= 0.86 && sy.abs() <= 0.86,
+                "corner {i} at {sx} {sy}"
+            );
+            widest = widest.max(sx.abs()).max(sy.abs());
+        }
+        // Fills the view (a corner near the margin), unlike the level's bounding sphere.
+        assert!(widest > 0.8, "{widest}");
+        let mut sphere = EditorCamera::default();
+        sphere.frame((lo + hi) * 0.5, (hi - lo).length() * 0.5);
+        assert!(
+            c.distance < sphere.distance * 0.8,
+            "{} vs {}",
+            c.distance,
+            sphere.distance
+        );
+        // A wide view needs less distance for a wide level.
+        let mut wide = EditorCamera::default();
+        wide.frame_box(lo, hi, 16.0 / 9.0);
+        assert!(
+            wide.distance < c.distance,
+            "{} vs {}",
+            wide.distance,
+            c.distance
+        );
     }
 
     #[test]

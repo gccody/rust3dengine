@@ -72,6 +72,8 @@ pub struct ImportDialog {
     pub up_axis: UpAxis,
     /// Extract the models' materials into material assets.
     pub extract_materials: bool,
+    /// Extracted materials use the project's existing ones of the same name.
+    pub reuse_materials: bool,
     /// Problem with the last added path.
     pub error: Option<String>,
     /// The authored size of each model file added (read when it is added).
@@ -136,6 +138,7 @@ impl ImportDialog {
             scale: 1.0,
             up_axis: UpAxis::Y,
             extract_materials: false,
+            reuse_materials: true,
             error: None,
             dimensions: Vec::new(),
             per_file: BTreeMap::new(),
@@ -328,6 +331,7 @@ impl ImportDialog {
             },
             up_axis: self.up_axis,
             extract_materials: self.extract_materials,
+            reuse_materials: self.reuse_materials,
             folders: self
                 .folders
                 .iter()
@@ -369,6 +373,12 @@ pub fn run_import(
         let mut msg = format!("Imported {} file(s)", rep.imported.len());
         if !rep.materials.is_empty() {
             msg.push_str(&format!(", {} material(s)", rep.materials.len()));
+        }
+        if !rep.reused_materials.is_empty() {
+            msg.push_str(&format!(
+                ", {} existing material(s) reused",
+                rep.reused_materials.len()
+            ));
         }
         msg
     })?;
@@ -666,6 +676,23 @@ fn batch_model_rows(u: &mut Ui, d: &mut ImportDialog) {
             "Write the models' materials as .material.ron assets (textures as PNG files) so they can be edited; placed instances use them.",
         ),
         |u| u.checkbox(&mut d.extract_materials, ""),
+    );
+    let extracting = d.extract_materials
+        || d.per_file
+            .values()
+            .any(|o| o.extract_materials == Some(true));
+    widgets::row_with_tip(
+        u,
+        "Use existing materials",
+        Some(
+            "A model material named like one the project already has (Stone, M_Brick…) uses that material, with your edits, instead of a new copy: a kit of models sharing materials imports them once. Exporter defaults (Material.001, lambert1…) are shared only when identical. Untick to always write new copies.",
+        ),
+        |u| {
+            u.add_enabled(
+                extracting,
+                egui::Checkbox::without_text(&mut d.reuse_materials),
+            )
+        },
     );
     let flagged = d
         .model_sizes()

@@ -36,12 +36,14 @@ mod effects;
 mod find_lint;
 mod gameplay;
 mod input_actions;
+pub mod light_defaults;
 pub mod mesh_edit;
 mod name_check;
 pub mod scatter;
 mod script_attach;
 pub mod script_list;
 mod script_tests;
+pub mod show_flags;
 pub mod sky_presets;
 pub use collider_fit::{FitShape, fit_shape};
 pub use script_attach::{AttachOutcome, body_label, body_name};
@@ -286,6 +288,10 @@ pub struct EditorCore {
     pub itch_push: Option<itch::PushJob>,
     /// Animation previews: cached clip libraries and the last preview's undo entry.
     animation_preview: animation::PreviewState,
+    /// Animation graph previews by graph path (see `core::anim_preview`).
+    anim_previews: BTreeMap<String, anim_preview::AnimPreview>,
+    /// Counts preview uses (the least recently used preview closes first).
+    anim_preview_clock: u64,
     /// The sequence shown in the viewport while the timeline scrubs (see `core::sequence`).
     sequence_preview: Option<SequencePreview>,
     /// The timeline's sounds while it previews (see `core::sequence_audio`).
@@ -331,6 +337,8 @@ pub struct EditorCore {
     probe_bakes: u64,
     /// The irradiance bake queue (see [`lighting`]).
     light_bake: lighting::LightBake,
+    /// The lightmap bake (see [`lightmaps`]).
+    lightmap_bake: lightmaps::LightmapBaker,
     /// Entity names and tags of the project's scenes, prefabs and scripts,
     /// for the script checks and the trigger checks (see [`find_lint`]).
     find_names: find_lint::NameIndex,
@@ -430,6 +438,8 @@ impl EditorCore {
             recovery: recovery::RecoveryState::default(),
             prefab_problems: BTreeMap::new(),
             animation_preview: animation::PreviewState::default(),
+            anim_previews: BTreeMap::new(),
+            anim_preview_clock: 0,
             sequence_preview: None,
             navigation: navigation::NavEditorState::default(),
             particle_preview: vfx::ParticlePreview::default(),
@@ -451,6 +461,7 @@ impl EditorCore {
             model_materials: Default::default(),
             probe_bakes: 0,
             light_bake: lighting::LightBake::default(),
+            lightmap_bake: lightmaps::LightmapBaker::default(),
             find_names: find_lint::NameIndex::default(),
             disk_watcher: None,
             sound_watch: sound_log::SoundWatch::default(),
@@ -2040,6 +2051,7 @@ impl EditorCore {
         self.log.info("editor", "play mode started");
         // A bake captures and saves the edited scene; the game's world must not receive it.
         self.cancel_irradiance_bake_for("play mode started");
+        self.cancel_lightmap_bake_for("play mode started");
         self.warn_about_triggers();
         sim.configure_audio(&self.manifest.audio);
         sim.set_save_backend(self.play_save_backend_with_cloud()?);
@@ -2403,6 +2415,7 @@ impl EditorCore {
 }
 
 mod anim_graph;
+pub mod anim_preview;
 pub use anim_graph::GraphWrite;
 mod animation;
 mod export_text;
@@ -2448,6 +2461,8 @@ pub use shaders::{
 };
 pub mod lighting;
 pub use lighting::{BakeState, BakeStep};
+pub mod lightmaps;
+pub use lightmaps::{LightmapBakeState, LightmapsReport};
 mod vfx;
 pub use vfx::{MAX_PREVIEW_STEP, ParticleAction};
 #[cfg(test)]

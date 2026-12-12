@@ -1,20 +1,24 @@
 //! Light intensity and exposure fields with their units.
 //!
 //! Users asked what a light's "3" means and why exposure was a multiplier in one panel and
-//! stops (EV) in another. Ember's light units are physical units scaled to a fixed exposure
-//! reference ([`lookdev::REFERENCE_EV100`]): a directional light's intensity is an
-//! illuminance and a point or spot light's a luminous intensity, each unit worth
-//! [`lookdev::PHYSICAL_PER_UNIT`] lux or candela, and scene exposure is in stops where 0 is a
-//! camera at EV100 15. These rows show both readings (Ember units and lux/candela), let the
-//! user type in either (a preference, toggled right on the row), and show exposure in EV
-//! together with the equivalent camera EV100.
+//! stops (EV) in another; a technical artist coming from Unreal expected lumens for lamps
+//! and lux for the sun. Ember stores light intensities in Ember units, physical units
+//! scaled to a fixed exposure reference ([`lookdev::REFERENCE_EV100`]): a directional light's
+//! intensity is an illuminance and a point, spot or area light's a luminous intensity, each
+//! unit worth [`lookdev::PHYSICAL_PER_UNIT`] lux or candela. Scenes keep that on disk; the
+//! rows show and take the units artists light with:
 //!
-//! Area lights store a luminous intensity too (straight in front of the panel, so a far
-//! panel and a point light of the same value light a wall alike), but an emitting surface
-//! is measured by its **luminance** in nits (cd/m²: how bright the panel itself looks, the
-//! unit Unreal's rect lights and photometric data sheets use) and its total output in
-//! **lumens**. Their rows show and take nits, with the lumens in the tooltip, computed for
-//! the panel's size as it is in the scene.
+//! * a directional light in **lux**;
+//! * a point or spot light in **lumens** (its total output as a bare bulb, 4π × candela,
+//!   Unreal's convention: narrowing a spot's cone keeps its lumens and so its brightness),
+//!   with the candela next to it;
+//! * an area light in **lumens** too (π × its normal intensity per emitting face, a flat
+//!   Lambertian panel), with the **luminance** of its surface in nits (cd/m², how bright the
+//!   panel itself looks) next to it, computed for the panel's size as it is in the scene.
+//!
+//! The Ember units are always shown as well, and a button on the row (a preference) types
+//! them instead. Scene exposure is in stops where 0 is a camera at EV100 15, shown with the
+//! equivalent camera EV100.
 //!
 //! The rows live in the inspector's component bodies, which do not see the preferences; the
 //! current choice is mirrored into egui memory each frame by [`sync_pref`] and a click on a
@@ -26,24 +30,29 @@ use ember_runtime::core::lookdev;
 use super::theme::PALETTE;
 use super::widgets::{self, row_with_tip};
 
+/// Lumens of a point or spot light per candela: a bare bulb sends its intensity in every
+/// direction (Unreal's convention for spot lights too).
+pub const LUMENS_PER_CANDELA: f32 = 4.0 * std::f32::consts::PI;
+
 /// What kind of quantity a light's intensity is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LightQuantity {
-    /// Illuminance (directional lights), physical unit lux.
+    /// Illuminance (directional lights), shown in lux.
     Illuminance,
-    /// Luminous intensity (point and spot lights), physical unit candela.
+    /// Luminous intensity of a point or spot light, shown as the lumens of the bulb (and in
+    /// candela).
     LuminousIntensity,
-    /// Luminance of an emitting surface (area lights), physical unit nit (cd/m²).
+    /// Normal luminous intensity of an emitting surface (area lights), shown in lumens and
+    /// as the surface's luminance in nits (cd/m²).
     Luminance,
 }
 
 impl LightQuantity {
-    /// The physical unit symbol.
+    /// The unit symbol the row shows and takes.
     pub fn unit(self) -> &'static str {
         match self {
             Self::Illuminance => "lux",
-            Self::LuminousIntensity => "cd",
-            Self::Luminance => "nits",
+            Self::LuminousIntensity | Self::Luminance => "lm",
         }
     }
 
@@ -51,58 +60,113 @@ impl LightQuantity {
     pub fn tip(self) -> &'static str {
         match self {
             Self::Illuminance => {
-                "Illuminance on a surface facing the light. 1 Ember unit = 39,322 lux; the default sun (3) is about 118,000 lux. At exposure 0 EV (camera EV100 15, a sunny day) a sun of 3 looks right. Click the unit button to type lux directly."
+                "Illuminance on a surface facing the light, in lux. The noon sun is about 100,000 lux, an overcast day 10,000, a lit office 500, the full moon 0.25. At exposure 0 EV (camera EV100 15, a sunny day) the default sun (118,000 lux, 3 Ember units) looks right. 1 Ember unit = 39,322 lux. The button types Ember units instead."
             }
             Self::LuminousIntensity => {
-                "Luminous intensity: the illuminance at distance d is intensity / d². 1 Ember unit = 39,322 cd. Real lamps (a 100 W bulb is about 140 cd, 0.0036 units) need a higher scene exposure, as a camera indoors would (about +8 EV). Click the unit button to type candela directly."
+                "Light output in lumens, as for a bare bulb (4π × the candela shown next to it; a spot light's cone does not change it, as in Unreal). The illuminance at distance d is candela / d². A 60 W bulb is about 800 lm, a car headlight 1,500, a stadium floodlight 100,000+: real lamps need a scene exposure for interiors or night (about +8 to +12 EV), as a camera would. 1 Ember unit = 39,322 cd. The button types Ember units instead."
             }
             Self::Luminance => {
-                "Brightness of the panel: stored as the luminous intensity straight in front of it (1 Ember unit = 39,322 cd), shown as the luminance of its surface in nits (cd/m²) for its current size, so resizing the panel keeps its output and changes the nits. An office ceiling panel is about 5,000 nits, a TV 500, an overcast sky 2,000-8,000. Click the unit button to type nits directly."
+                "Light output of the panel in lumens (π × its intensity straight in front, per emitting face), with the luminance of its surface in nits (cd/m²) for its current size: resizing the panel keeps its output and changes the nits. An office ceiling panel is about 3,000 lm and 5,000 nits, a TV 500 nits, an overcast sky 2,000-8,000. 1 Ember unit = 39,322 cd. The button types Ember units instead."
             }
         }
     }
 }
 
-const PREF_ID: &str = "ember_physical_light_units";
-const TOGGLE_ID: &str = "ember_physical_light_units_toggle";
+const PREF_ID: &str = "ember_light_units_in_ember";
+const TOGGLE_ID: &str = "ember_light_units_in_ember_toggle";
 
-/// Mirrors the "show lux/candela" preference into egui memory for this frame's rows and
+/// Mirrors the "type Ember units" preference into egui memory for this frame's rows and
 /// applies a toggle requested by a row last frame. Call once per frame before drawing.
-pub fn sync_pref(ctx: &egui::Context, physical: &mut bool) {
+pub fn sync_pref(ctx: &egui::Context, ember_units: &mut bool) {
     let toggled = ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(TOGGLE_ID)));
     if toggled == Some(true) {
-        *physical = !*physical;
+        *ember_units = !*ember_units;
     }
-    let value = *physical;
+    let value = *ember_units;
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique(PREF_ID), value));
 }
 
-fn physical_pref(u: &Ui) -> bool {
+fn ember_pref(u: &Ui) -> bool {
     u.data(|d| d.get_temp::<bool>(egui::Id::unique(PREF_ID)))
         .unwrap_or(false)
 }
 
-/// The text shown next to an intensity: the other unit's reading.
-pub fn other_reading(quantity: LightQuantity, intensity: f32, physical: bool) -> String {
-    other_reading_scaled(quantity, intensity, physical, 1.0)
+/// One way of reading an intensity: `factor` × its physical value (lux or candela) in `unit`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Reading {
+    unit: &'static str,
+    factor: f32,
 }
 
-/// [`other_reading`] with the physical value multiplied by `per_unit` (1 / area for a
-/// luminance).
-fn other_reading_scaled(
-    quantity: LightQuantity,
+impl Reading {
+    fn of(self, intensity: f32) -> f32 {
+        lookdev::physical_from_intensity(intensity) * self.factor
+    }
+
+    fn text(self, intensity: f32) -> String {
+        format!("{} {}", format_number(self.of(intensity)), self.unit)
+    }
+}
+
+/// The reading a row shows and takes, and the one it shows next to it, for a light of
+/// `quantity` (`area` m² and `two_sided` for an area light).
+fn readings(quantity: LightQuantity, area: f32, two_sided: bool) -> (Reading, Option<Reading>) {
+    match quantity {
+        LightQuantity::Illuminance => (
+            Reading {
+                unit: "lux",
+                factor: 1.0,
+            },
+            None,
+        ),
+        LightQuantity::LuminousIntensity => (
+            Reading {
+                unit: "lm",
+                factor: LUMENS_PER_CANDELA,
+            },
+            Some(Reading {
+                unit: "cd",
+                factor: 1.0,
+            }),
+        ),
+        LightQuantity::Luminance => (
+            Reading {
+                unit: "lm",
+                factor: lumens_of(1.0, two_sided) / lookdev::physical_from_intensity(1.0),
+            },
+            Some(Reading {
+                unit: "nits",
+                factor: 1.0 / area.max(1e-6),
+            }),
+        ),
+    }
+}
+
+/// The text shown next to an intensity typed in Ember units (`ember_units`) or in the
+/// quantity's own unit.
+pub fn other_reading(quantity: LightQuantity, intensity: f32, ember_units: bool) -> String {
+    let (primary, secondary) = readings(quantity, 1.0, false);
+    side_text(primary, secondary, intensity, ember_units)
+}
+
+fn side_text(
+    primary: Reading,
+    secondary: Option<Reading>,
     intensity: f32,
-    physical: bool,
-    per_unit: f32,
+    ember_units: bool,
 ) -> String {
-    if physical {
-        format!("= {} Ember", format_number(intensity))
+    let secondary = secondary.map(|r| r.text(intensity));
+    if ember_units {
+        match secondary {
+            Some(s) => format!("≈ {} · {s}", primary.text(intensity)),
+            None => format!("≈ {}", primary.text(intensity)),
+        }
     } else {
-        format!(
-            "≈ {} {}",
-            format_number(lookdev::physical_from_intensity(intensity) * per_unit),
-            quantity.unit()
-        )
+        let ember = format!("{} Ember", format_number(intensity));
+        match secondary {
+            Some(s) => format!("{s} · {ember}"),
+            None => ember,
+        }
     }
 }
 
@@ -130,24 +194,19 @@ pub fn lumens_of(intensity: f32, two_sided: bool) -> f32 {
     lookdev::physical_from_intensity(intensity) * std::f32::consts::PI * faces
 }
 
-/// The intensity row of an area light (stored in Ember units, shown and typed in nits for
-/// an emitting surface of `area` m²; the tooltip adds the total lumens). Returns true when
-/// the value changed.
+/// The intensity row of an area light (stored in Ember units, shown and typed in lumens,
+/// with the luminance in nits of an emitting surface of `area` m²). Returns true when the
+/// value changed.
 pub fn luminance_row(u: &mut Ui, intensity: &mut f32, area: f32, two_sided: bool) -> bool {
     let tip = format!(
-        "{}\n\nNow: {} nits over {} m², {} lumens in total.",
+        "{}\n\nNow: {} lumens, {} nits over {} m².",
         LightQuantity::Luminance.tip(),
+        format_number(lumens_of(*intensity, two_sided)),
         format_number(nits_of(*intensity, area)),
         format_number(area),
-        format_number(lumens_of(*intensity, two_sided)),
     );
-    physical_row(
-        u,
-        LightQuantity::Luminance,
-        &tip,
-        intensity,
-        1.0 / area.max(1e-6),
-    )
+    let (primary, secondary) = readings(LightQuantity::Luminance, area, two_sided);
+    physical_row(u, &tip, intensity, primary, secondary)
 }
 
 /// A number with a few significant digits and thousands separators ("117,965", "0.0036").
@@ -179,74 +238,103 @@ pub fn format_number(v: f32) -> String {
     }
 }
 
-/// A light intensity row (stored in Ember units) showing lux/candela as well. Returns true
-/// when the value changed.
-pub fn intensity_row(u: &mut Ui, quantity: LightQuantity, intensity: &mut f32) -> bool {
-    physical_row(u, quantity, quantity.tip(), intensity, 1.0)
+/// Parses a number typed into a light field: thousands separators and spaces are ignored
+/// and a `k` or `M` suffix multiplies ("2,500", "1.5k", "3M").
+pub fn parse_number(text: &str) -> Option<f64> {
+    let t: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ',' && *c != '_')
+        .collect();
+    let t = t.trim_end_matches(|c: char| c.is_alphabetic() && c != 'k' && c != 'K' && c != 'M');
+    let (digits, scale) = match t.chars().last() {
+        Some('k' | 'K') => (&t[..t.len() - 1], 1e3),
+        Some('M') => (&t[..t.len() - 1], 1e6),
+        _ => (t, 1.0),
+    };
+    let v = digits.parse::<f64>().ok()? * scale;
+    v.is_finite().then_some(v)
 }
 
-/// An intensity row whose physical reading is `physical_from_intensity · per_unit` in
-/// `quantity`'s unit.
+/// The narrowest room (points) the readings beside an intensity field are drawn in; with
+/// less they are only in the unit button's tooltip.
+const READINGS_MIN_WIDTH: f32 = 36.0;
+
+/// A light intensity row (stored in Ember units) showing and taking lux for a directional
+/// light, lumens for a point or spot light. Returns true when the value changed.
+pub fn intensity_row(u: &mut Ui, quantity: LightQuantity, intensity: &mut f32) -> bool {
+    let (primary, secondary) = readings(quantity, 1.0, false);
+    physical_row(u, quantity.tip(), intensity, primary, secondary)
+}
+
+/// An intensity row taking `primary` (or Ember units, by preference) and showing the other
+/// readings next to it.
 fn physical_row(
     u: &mut Ui,
-    quantity: LightQuantity,
     tip: &str,
     intensity: &mut f32,
-    per_unit: f32,
+    primary: Reading,
+    secondary: Option<Reading>,
 ) -> bool {
-    // The Simple view types Ember units only, without the physical reading.
+    // The Simple view types Ember units only, without the physical readings.
     let simple = super::simple_mode::is_simple(u.ctx());
-    let physical = physical_pref(u) && !simple;
-    let per_unit = if per_unit.is_finite() && per_unit > 0.0 {
-        per_unit
+    let ember = ember_pref(u) || simple;
+    let primary = if primary.factor.is_finite() && primary.factor > 0.0 {
+        primary
     } else {
-        1.0
+        Reading {
+            factor: 1.0,
+            ..primary
+        }
     };
     row_with_tip(u, "Intensity", Some(tip), |u| {
         let mut changed = false;
-        if physical {
-            let mut shown = lookdev::physical_from_intensity(*intensity) * per_unit;
+        if ember {
+            changed |= widgets::drag_f32(u, intensity, 0.05, 0.0..=1e6).changed();
+        } else {
+            let mut shown = primary.of(*intensity);
             let speed = (shown.abs() * 0.01).max(0.01);
+            let unit = primary.unit;
             if widgets::number(
                 u,
                 egui::DragValue::new(&mut shown)
                     .speed(speed)
-                    .range(0.0..=lookdev::physical_from_intensity(1e6) * per_unit)
+                    .range(0.0..=primary.of(1e6))
                     .clamp_existing_to_range(false)
-                    .suffix(format!(" {}", quantity.unit())),
+                    .custom_formatter(move |v, _| format!("{} {unit}", format_number(v as f32)))
+                    .custom_parser(parse_number),
             )
             .changed()
                 && shown.is_finite()
             {
-                *intensity = lookdev::intensity_from_physical(shown.max(0.0) / per_unit);
+                *intensity = lookdev::intensity_from_physical(shown.max(0.0) / primary.factor);
                 changed = true;
             }
-        } else {
-            changed |= widgets::drag_f32(u, intensity, 0.05, 0.0..=1e6).changed();
         }
         if simple {
             return changed;
         }
-        u.add(
-            egui::Label::new(
-                RichText::new(other_reading_scaled(
-                    quantity, *intensity, physical, per_unit,
-                ))
-                .small()
-                .color(PALETTE.text_faint),
-            )
-            .truncate(),
-        );
-        let button = if physical { "Ember" } else { quantity.unit() };
+        let text = side_text(primary, secondary, *intensity, ember);
+        let button = if ember { primary.unit } else { "Ember" };
+        let tip = if ember {
+            "Type physical units (lux for a sun, lumens for lamps and panels) instead"
+        } else {
+            "Type Ember units (what the scene file stores) instead"
+        };
         if u.small_button(button)
-            .on_hover_text(if physical {
-                "Type Ember units instead"
-            } else {
-                "Type physical units (lux / candela / nits) instead"
-            })
+            .on_hover_text(format!("{tip}\n\n{text}"))
             .clicked()
         {
             u.data_mut(|d| d.insert_temp(egui::Id::unique(TOGGLE_ID), true));
+        }
+        // Last, so a narrow panel shortens the readings rather than pushing the unit
+        // button out of view; with no room left for a few characters (a large value in a
+        // laptop's column) they stay in the button's tooltip instead of widening the
+        // panel past its edge.
+        if u.available_width() >= READINGS_MIN_WIDTH {
+            u.add(
+                egui::Label::new(RichText::new(&text).small().color(PALETTE.text_faint)).truncate(),
+            )
+            .on_hover_text(text);
         }
         changed
     })
@@ -271,39 +359,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn readings_show_the_other_unit() {
+    fn readings_show_the_other_units() {
+        // A sun of 3 Ember units: 117,965 lux.
         assert_eq!(
-            other_reading(LightQuantity::Illuminance, 3.0, false),
+            other_reading(LightQuantity::Illuminance, 3.0, true),
             "≈ 117,965 lux"
         );
         assert_eq!(
-            other_reading(LightQuantity::LuminousIntensity, 0.5, false),
-            "≈ 19,661 cd"
+            other_reading(LightQuantity::Illuminance, 3.0, false),
+            "3.00 Ember"
+        );
+        // A lamp of 0.5 units: 19,661 cd, 4π times that in lumens.
+        assert_eq!(
+            other_reading(LightQuantity::LuminousIntensity, 0.5, true),
+            "≈ 247,065 lm · 19,661 cd"
         );
         assert_eq!(
-            other_reading(LightQuantity::Illuminance, 3.0, true),
-            "= 3.00 Ember"
+            other_reading(LightQuantity::LuminousIntensity, 0.5, false),
+            "19,661 cd · 0.50 Ember"
         );
+        let (lm, cd) = readings(LightQuantity::LuminousIntensity, 1.0, false);
+        let cd = cd.unwrap();
+        assert!((lm.of(1.0) / cd.of(1.0) - LUMENS_PER_CANDELA).abs() < 1e-3);
     }
 
     #[test]
-    fn area_lights_read_in_nits_and_lumens() {
+    fn area_lights_read_in_lumens_and_nits() {
         // A 2 × 1 m panel of 0.5 units (19,661 cd): 9,830 nits, π · 19,661 lumens.
         let area = emitting_area(2.0, 1.0, false, (1.0, 1.0));
         assert_eq!(area, 2.0);
         assert!((nits_of(0.5, area) - 9830.4).abs() < 0.5);
         assert!((lumens_of(0.5, false) - 61_767.0).abs() < 2.0);
         assert!((lumens_of(0.5, true) - 2.0 * 61_767.0).abs() < 4.0);
+        // The row takes lumens (twice as many for a two-sided panel) and shows the nits.
+        let (lm, nits) = readings(LightQuantity::Luminance, area, false);
+        assert!((lm.of(0.5) - lumens_of(0.5, false)).abs() < 1.0);
+        assert_eq!(nits.unwrap().text(0.5), "9,830 nits");
+        let (lm2, _) = readings(LightQuantity::Luminance, area, true);
+        assert!((lm2.of(0.5) - lumens_of(0.5, true)).abs() < 1.0);
         // A disc is the inscribed ellipse; the entity's scale counts.
         let disc = emitting_area(2.0, 2.0, true, (2.0, 0.5));
         assert!((disc - std::f32::consts::PI * 2.0 * 2.0 / 4.0 * 1.0).abs() < 1e-4);
-        assert_eq!(
-            other_reading_scaled(LightQuantity::Luminance, 0.5, false, 1.0 / area),
-            "≈ 9,830 nits"
-        );
         // Degenerate sizes never divide by zero.
         assert!(emitting_area(0.0, 1.0, false, (1.0, 1.0)) > 0.0);
         assert!(nits_of(1.0, emitting_area(f32::NAN, 1.0, false, (1.0, 1.0))).is_finite());
+    }
+
+    #[test]
+    fn typed_numbers_take_separators_units_and_suffixes() {
+        assert_eq!(parse_number("2,500"), Some(2500.0));
+        assert_eq!(parse_number("2,964,800 lm"), Some(2_964_800.0));
+        assert_eq!(parse_number("1.5k"), Some(1500.0));
+        assert_eq!(parse_number("3M lm"), Some(3e6));
+        assert_eq!(parse_number(" 800 lux "), Some(800.0));
+        assert_eq!(parse_number("0.25"), Some(0.25));
+        assert_eq!(parse_number("lots"), None);
+        assert_eq!(parse_number(""), None);
+        assert_eq!(parse_number("inf"), None);
+        // What the field shows parses back to (about) the same value.
+        let shown = format!("{} lm", format_number(2_964_812.0));
+        assert_eq!(parse_number(&shown), Some(2_964_812.0));
     }
 
     #[test]
@@ -328,14 +443,14 @@ mod tests {
     #[test]
     fn unit_toggle_round_trips_through_memory() {
         let ctx = egui::Context::default();
-        let mut physical = false;
-        sync_pref(&ctx, &mut physical);
-        assert!(!physical);
+        let mut ember = false;
+        sync_pref(&ctx, &mut ember);
+        assert!(!ember);
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique(TOGGLE_ID), true));
-        sync_pref(&ctx, &mut physical);
-        assert!(physical, "a row's click flips the preference");
-        sync_pref(&ctx, &mut physical);
-        assert!(physical, "only once");
+        sync_pref(&ctx, &mut ember);
+        assert!(ember, "a row's click flips the preference");
+        sync_pref(&ctx, &mut ember);
+        assert!(ember, "only once");
         assert_eq!(
             ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(PREF_ID))),
             Some(true)

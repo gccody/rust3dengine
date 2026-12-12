@@ -124,6 +124,131 @@ const TEXTURES: &[Texture] = &[
         id: "textures/grid_blue.png",
         bytes: file!("textures/grid_blue.png"),
     },
+    // The PBR surfaces: base colour, normal, occlusion-roughness-metallic (and emission).
+    Texture {
+        id: "textures/gold_albedo.png",
+        bytes: file!("textures/gold_albedo.png"),
+    },
+    Texture {
+        id: "textures/gold_normal.png",
+        bytes: file!("textures/gold_normal.png"),
+    },
+    Texture {
+        id: "textures/gold_orm.png",
+        bytes: file!("textures/gold_orm.png"),
+    },
+    Texture {
+        id: "textures/lava_albedo.png",
+        bytes: file!("textures/lava_albedo.png"),
+    },
+    Texture {
+        id: "textures/lava_normal.png",
+        bytes: file!("textures/lava_normal.png"),
+    },
+    Texture {
+        id: "textures/lava_orm.png",
+        bytes: file!("textures/lava_orm.png"),
+    },
+    Texture {
+        id: "textures/lava_emissive.png",
+        bytes: file!("textures/lava_emissive.png"),
+    },
+    Texture {
+        id: "textures/grass_albedo.png",
+        bytes: file!("textures/grass_albedo.png"),
+    },
+    Texture {
+        id: "textures/grass_normal.png",
+        bytes: file!("textures/grass_normal.png"),
+    },
+    Texture {
+        id: "textures/grass_orm.png",
+        bytes: file!("textures/grass_orm.png"),
+    },
+    Texture {
+        id: "textures/stone_albedo.png",
+        bytes: file!("textures/stone_albedo.png"),
+    },
+    Texture {
+        id: "textures/stone_normal.png",
+        bytes: file!("textures/stone_normal.png"),
+    },
+    Texture {
+        id: "textures/stone_orm.png",
+        bytes: file!("textures/stone_orm.png"),
+    },
+    Texture {
+        id: "textures/wood_albedo.png",
+        bytes: file!("textures/wood_albedo.png"),
+    },
+    Texture {
+        id: "textures/wood_normal.png",
+        bytes: file!("textures/wood_normal.png"),
+    },
+    Texture {
+        id: "textures/wood_orm.png",
+        bytes: file!("textures/wood_orm.png"),
+    },
+    Texture {
+        id: "textures/brick_albedo.png",
+        bytes: file!("textures/brick_albedo.png"),
+    },
+    Texture {
+        id: "textures/brick_normal.png",
+        bytes: file!("textures/brick_normal.png"),
+    },
+    Texture {
+        id: "textures/brick_orm.png",
+        bytes: file!("textures/brick_orm.png"),
+    },
+    Texture {
+        id: "textures/concrete_albedo.png",
+        bytes: file!("textures/concrete_albedo.png"),
+    },
+    Texture {
+        id: "textures/concrete_normal.png",
+        bytes: file!("textures/concrete_normal.png"),
+    },
+    Texture {
+        id: "textures/concrete_orm.png",
+        bytes: file!("textures/concrete_orm.png"),
+    },
+    Texture {
+        id: "textures/tiles_albedo.png",
+        bytes: file!("textures/tiles_albedo.png"),
+    },
+    Texture {
+        id: "textures/tiles_normal.png",
+        bytes: file!("textures/tiles_normal.png"),
+    },
+    Texture {
+        id: "textures/tiles_orm.png",
+        bytes: file!("textures/tiles_orm.png"),
+    },
+    Texture {
+        id: "textures/metal_albedo.png",
+        bytes: file!("textures/metal_albedo.png"),
+    },
+    Texture {
+        id: "textures/metal_normal.png",
+        bytes: file!("textures/metal_normal.png"),
+    },
+    Texture {
+        id: "textures/metal_orm.png",
+        bytes: file!("textures/metal_orm.png"),
+    },
+    Texture {
+        id: "textures/fabric_albedo.png",
+        bytes: file!("textures/fabric_albedo.png"),
+    },
+    Texture {
+        id: "textures/fabric_normal.png",
+        bytes: file!("textures/fabric_normal.png"),
+    },
+    Texture {
+        id: "textures/fabric_orm.png",
+        bytes: file!("textures/fabric_orm.png"),
+    },
 ];
 
 /// Every library item, in panel order within each category.
@@ -269,46 +394,132 @@ pub const ITEMS: &[StarterItem] = &[
         id: "materials/gold.material.ron",
         name: "Gold",
         category: Category::Materials,
-        description: "Shiny gold metal.",
+        description: "Polished gold metal, with faint brushing that varies the shine.",
         bytes: file!("materials/gold.material.ron"),
-        needs: &[],
+        needs: &[
+            "textures/gold_albedo.png",
+            "textures/gold_normal.png",
+            "textures/gold_orm.png",
+        ],
         thumbnail: thumb!("gold"),
     },
     StarterItem {
         id: "materials/lava.material.ron",
         name: "Lava",
         category: Category::Materials,
-        description: "Glowing lava (it shines brighter with Bloom on).",
+        description: "Cooling lava: dark crust split by glowing cracks (brighter with Bloom on).",
         bytes: file!("materials/lava.material.ron"),
-        needs: &[],
+        needs: &[
+            "textures/lava_albedo.png",
+            "textures/lava_normal.png",
+            "textures/lava_orm.png",
+            "textures/lava_emissive.png",
+        ],
         thumbnail: thumb!("lava"),
     },
     StarterItem {
         id: "materials/grass.material.ron",
         name: "Grass",
         category: Category::Materials,
-        description: "Soft green grass.",
+        description: "A lawn of grass blades, for ground and hills.",
         bytes: file!("materials/grass.material.ron"),
-        needs: &[],
+        needs: &[
+            "textures/grass_albedo.png",
+            "textures/grass_normal.png",
+            "textures/grass_orm.png",
+        ],
         thumbnail: thumb!("grass"),
     },
     StarterItem {
         id: "materials/stone.material.ron",
         name: "Stone",
         category: Category::Materials,
-        description: "Rough grey stone.",
+        description: "Grey cobblestones in mortar, for paths, floors and walls.",
         bytes: file!("materials/stone.material.ron"),
-        needs: &[],
+        needs: &[
+            "textures/stone_albedo.png",
+            "textures/stone_normal.png",
+            "textures/stone_orm.png",
+        ],
         thumbnail: thumb!("stone"),
     },
     StarterItem {
         id: "materials/wood.material.ron",
         name: "Wood",
         category: Category::Materials,
-        description: "Warm brown wood.",
+        description: "Wooden floor planks, for floors, decks and crates.",
         bytes: file!("materials/wood.material.ron"),
-        needs: &[],
+        needs: &[
+            "textures/wood_albedo.png",
+            "textures/wood_normal.png",
+            "textures/wood_orm.png",
+        ],
         thumbnail: thumb!("wood"),
+    },
+    StarterItem {
+        id: "materials/brick.material.ron",
+        name: "Brick",
+        category: Category::Materials,
+        description: "Red brick walls in running bond, with mortar.",
+        bytes: file!("materials/brick.material.ron"),
+        needs: &[
+            "textures/brick_albedo.png",
+            "textures/brick_normal.png",
+            "textures/brick_orm.png",
+        ],
+        thumbnail: thumb!("brick"),
+    },
+    StarterItem {
+        id: "materials/concrete.material.ron",
+        name: "Concrete",
+        category: Category::Materials,
+        description: "Poured grey concrete with pores, for floors, walls and pillars.",
+        bytes: file!("materials/concrete.material.ron"),
+        needs: &[
+            "textures/concrete_albedo.png",
+            "textures/concrete_normal.png",
+            "textures/concrete_orm.png",
+        ],
+        thumbnail: thumb!("concrete"),
+    },
+    StarterItem {
+        id: "materials/tiles.material.ron",
+        name: "Tiles",
+        category: Category::Materials,
+        description: "Glossy white floor tiles with grout lines.",
+        bytes: file!("materials/tiles.material.ron"),
+        needs: &[
+            "textures/tiles_albedo.png",
+            "textures/tiles_normal.png",
+            "textures/tiles_orm.png",
+        ],
+        thumbnail: thumb!("tiles"),
+    },
+    StarterItem {
+        id: "materials/metal.material.ron",
+        name: "Steel",
+        category: Category::Materials,
+        description: "Brushed steel with fine scratches.",
+        bytes: file!("materials/metal.material.ron"),
+        needs: &[
+            "textures/metal_albedo.png",
+            "textures/metal_normal.png",
+            "textures/metal_orm.png",
+        ],
+        thumbnail: thumb!("metal"),
+    },
+    StarterItem {
+        id: "materials/fabric.material.ron",
+        name: "Fabric",
+        category: Category::Materials,
+        description: "Woven blue cotton with a soft sheen, for cushions, banners and cloth.",
+        bytes: file!("materials/fabric.material.ron"),
+        needs: &[
+            "textures/fabric_albedo.png",
+            "textures/fabric_normal.png",
+            "textures/fabric_orm.png",
+        ],
+        thumbnail: thumb!("fabric"),
     },
     // Sounds.
     StarterItem {
@@ -602,10 +813,32 @@ mod tests {
                 for need in i.needs {
                     assert!(text.contains(&format!("{PROJECT_DIR}/{need}")), "{}", i.id);
                 }
-                ember_runtime::core::lookdev::parse_material(text)
+                let m = ember_runtime::core::lookdev::parse_material(text)
                     .unwrap_or_else(|e| panic!("{}: {e}", i.id));
+                // ...and needs every texture it names, so adding it copies them all.
+                for tex in [
+                    &m.base_color_texture,
+                    &m.metallic_roughness_texture,
+                    &m.normal_texture,
+                    &m.occlusion_texture,
+                    &m.emissive_texture,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let rel = tex.strip_prefix(&format!("{PROJECT_DIR}/")).unwrap_or(tex);
+                    assert!(i.needs.contains(&rel), "{} does not need {tex}", i.id);
+                }
             }
             assert_eq!(item_at(&i.project_path()).map(|x| x.id), Some(i.id));
+        }
+        // Every embedded texture belongs to a material (nothing ships unused).
+        for t in TEXTURES {
+            assert!(
+                ITEMS.iter().any(|i| i.needs.contains(&t.id)),
+                "{} is not used",
+                t.id
+            );
         }
         let coin: Vec<&str> = search("coin", None).iter().map(|i| i.id).collect();
         assert!(

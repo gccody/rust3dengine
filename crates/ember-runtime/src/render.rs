@@ -76,8 +76,15 @@ use ember_renderer::{
 };
 
 mod editable_meshes;
+mod lightmaps;
 mod model_loads;
 mod particle_draws;
+
+pub use lightmaps::{
+    LightmapBake, LightmapInfo, MAX_LIGHTMAPPED_DRAWS, bake_settings as lightmap_bake_settings,
+    lightmap_key, lightmapped_entities, object_id as lightmap_object_id, same_place,
+    stale_lightmapped_in,
+};
 
 pub use editable_meshes::editable_mesh_parts;
 
@@ -1155,6 +1162,7 @@ fn hole() -> DrawItem {
         deform: None,
         fade: 0.0,
         lod: DrawLod::ALL,
+        lightmap: None,
     }
 }
 
@@ -1350,6 +1358,10 @@ pub struct SceneRenderer {
     /// Modification time of the uploaded LUT file.
     lut_files: FileTimes,
     debug_view: DebugView,
+    /// Irradiance volumes light the frames (an editor view switches them off to compare).
+    baked_gi: bool,
+    /// The scene's loaded lightmaps (`render/lightmaps.rs`).
+    lightmap: lightmaps::LightmapState,
     last_render: Option<Instant>,
     errors: Vec<String>,
     draws: Vec<DrawItem>,
@@ -1755,6 +1767,8 @@ impl SceneRenderer {
             lut: None,
             lut_files: Vec::new(),
             debug_view: DebugView::Lit,
+            baked_gi: true,
+            lightmap: lightmaps::LightmapState::default(),
             last_render: None,
             errors: Vec::new(),
             draws: Vec::new(),
@@ -1969,6 +1983,16 @@ impl SceneRenderer {
     /// The current debug view.
     pub fn debug_view(&self) -> DebugView {
         self.debug_view
+    }
+
+    /// Whether irradiance volumes light the following frames (on by default). The editor
+    /// switches them off to show a scene without its baked GI; probe captures keep them.
+    pub fn set_baked_gi(&mut self, on: bool) {
+        if self.baked_gi != on {
+            // Lightmaps are part of the draws.
+            self.draw_epoch += 1;
+        }
+        self.baked_gi = on;
     }
 
     /// Drops every cached material asset whose file changed on disk (or appeared or
@@ -2667,6 +2691,7 @@ impl SceneRenderer {
         let scene = SceneContents::gather_lights(world, &inactive);
         let sky_sun = sky_sun(world, &scene.suns);
         self.sync_environment(ctx, assets, &settings.environment, sky_sun);
+        self.sync_lightmaps(ctx, assets, &settings.environment);
         self.point_lights.clear();
         self.spot_lights.clear();
         self.directional_lights.clear();
@@ -3576,6 +3601,11 @@ impl SceneRenderer {
         if hit
             && let Some(cached) = self.draw_cache.get_mut(&id)
             && cached.epoch == self.draw_epoch
+            // A lightmapped mesh that moved is stale: resolve it again (without).
+            && !cached
+                .items
+                .iter()
+                .any(|i| i.lightmap.is_some() && !same_place(&i.transform, &transform))
         {
             *cached.last_used.get_mut() = self.extract_count;
             if let Some(lod) = &cached.lod {
@@ -3796,6 +3826,24 @@ impl SceneRenderer {
         transform: Mat4,
         fade: f32,
     ) {
+        let first = self.draws.len();
+        self.push_mesh_draws(ctx, world, assets, id, mr, mesh, transform, fade);
+        self.apply_lightmaps(id, mr.lightmap, mesh, &transform, first);
+    }
+
+    /// [`Self::push_mesh`] without lightmaps.
+    #[allow(clippy::too_many_arguments)]
+    fn push_mesh_draws(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        assets: &dyn AssetSource,
+        id: EntityId,
+        mr: &MeshRenderer,
+        mesh: &MeshSource,
+        transform: Mat4,
+        fade: f32,
+    ) {
         match mesh {
             MeshSource::Primitive(p) => {
                 let mesh = self.primitive(ctx, *p);
@@ -3815,6 +3863,7 @@ impl SceneRenderer {
                     deform: None,
                     fade,
                     lod: DrawLod::ALL,
+                    lightmap: None,
                 });
             }
             MeshSource::Editable(m) => {
@@ -3845,6 +3894,7 @@ impl SceneRenderer {
                         deform: None,
                         fade,
                         lod: DrawLod::ALL,
+                        lightmap: None,
                     });
                 }
             }
@@ -3922,6 +3972,7 @@ impl SceneRenderer {
                         deform,
                         fade,
                         lod: DrawLod::ALL,
+                        lightmap: None,
                     });
                 }
             }
@@ -4247,7 +4298,11 @@ impl SceneRenderer {
             reflection_probes: self.probes.descs(),
             time: self.time,
             decals: &self.decals,
-            irradiance_volumes: self.lighting.volume_descs(),
+            irradiance_volumes: if self.baked_gi {
+                self.lighting.volume_descs()
+            } else {
+                &[]
+            },
             area_lights: self.lighting.area_lights(),
         };
         PreparedScene {
@@ -4379,7 +4434,11 @@ impl SceneRenderer {
             reflection_probes: self.probes.descs(),
             time: self.time,
             decals: &self.decals,
-            irradiance_volumes: self.lighting.volume_descs(),
+            irradiance_volumes: if self.baked_gi {
+                self.lighting.volume_descs()
+            } else {
+                &[]
+            },
             area_lights: self.lighting.area_lights(),
         };
         let hud = &mut self.hud;
