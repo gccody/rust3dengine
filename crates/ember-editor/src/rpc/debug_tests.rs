@@ -461,3 +461,105 @@ fn conditional_breakpoints_and_logpoints_move_with_their_lines() {
     let state = call(&mut core, "debug.state", json!({}));
     assert_eq!(state["rules"], json!({}));
 }
+
+#[test]
+fn functions_called_through_script_handles_are_debugged_in_place() {
+    let (_dir, mut core, caller) = game();
+    call(
+        &mut core,
+        "script.write",
+        json!({"path": "scripts/target.spk", "source": "export var hits: int = 0
+pub fn hit(amount: int) -> int {
+    hits += amount
+    let left = 10 - hits
+    return left
+}
+"}),
+    );
+    call(
+        &mut core,
+        "script.write",
+        json!({"path": "scripts/c.spk", "source": "import \"scripts/target.spk\"
+export var got: int = 0
+fn on_update(dt: float) {
+    let t = world.find(\"Target\").script(target)
+    got = t.hit(3)
+    got += 1
+}
+"}),
+    );
+    let target = call(
+        &mut core,
+        "entity.create",
+        json!({"name": "Target", "components": {"script": {"path": "scripts/target.spk"}}}),
+    )["id"]
+        .as_u64()
+        .unwrap();
+    // A breakpoint inside the called function stops there, with the
+    // caller's frame below it.
+    call(
+        &mut core,
+        "debug.set_breakpoints",
+        json!({"path": "scripts/target.spk", "lines": [4]}),
+    );
+    call(&mut core, "play.start", json!({}));
+    call(&mut core, "play.step", json!({}));
+    let state = call(&mut core, "debug.state", json!({}));
+    assert_eq!(state["pause"]["reason"], "breakpoint", "{state}");
+    assert_eq!(state["pause"]["entity"], target);
+    assert_eq!(state["pause"]["script"], "scripts/target.spk");
+    let frames = state["pause"]["frames"].as_array().unwrap();
+    let at: Vec<(&str, &str, u64)> = frames
+        .iter()
+        .map(|f| {
+            (
+                f["function"].as_str().unwrap(),
+                f["path"].as_str().unwrap(),
+                f["line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        at,
+        [
+            ("hit", "scripts/target.spk", 4),
+            ("on_update", "scripts/c.spk", 5)
+        ]
+    );
+    // Locals and watches of both scripts.
+    let v = call(&mut core, "debug.evaluate", json!({"expr": "hits"}));
+    assert_eq!(v["value"], "3");
+    let v = call(
+        &mut core,
+        "debug.evaluate",
+        json!({"expr": "got", "frame": 1}),
+    );
+    assert_eq!(v["value"], "0");
+    let locals = call(&mut core, "debug.locals", json!({"frame": 1}));
+    assert!(locals.to_string().contains("\"t\""), "{locals}");
+    // Step Out returns to the calling line with the result.
+    let state = call(&mut core, "debug.step_out", json!({}));
+    assert_eq!(state["pause"]["entity"], caller);
+    assert_eq!(state["pause"]["frames"][0]["path"], "scripts/c.spk");
+    assert_eq!(state["pause"]["frames"][0]["line"], 6);
+    let v = call(&mut core, "debug.evaluate", json!({"expr": "got"}));
+    assert_eq!(v["value"], "7");
+    // Step Into from the calling line enters the other script.
+    call(&mut core, "debug.clear_breakpoints", json!({}));
+    call(&mut core, "debug.continue", json!({}));
+    call(
+        &mut core,
+        "debug.set_breakpoints",
+        json!({"path": "scripts/c.spk", "lines": [5]}),
+    );
+    call(&mut core, "play.step", json!({}));
+    let state = call(&mut core, "debug.step_into", json!({}));
+    assert_eq!(state["pause"]["frames"][0]["function"], "hit", "{state}");
+    assert_eq!(state["pause"]["frames"][0]["line"], 3);
+    call(&mut core, "debug.clear_breakpoints", json!({}));
+    let state = call(&mut core, "debug.continue", json!({}));
+    assert_eq!(state["paused"], false);
+    let fields = call(&mut core, "script.fields", json!({"id": caller}));
+    assert_eq!(fields["got"], 5);
+    call(&mut core, "play.stop", json!({}));
+}

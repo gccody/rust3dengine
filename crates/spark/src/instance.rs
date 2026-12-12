@@ -827,6 +827,39 @@ impl<C> Instance<C> {
         ctx: &mut C,
         how: Resume,
     ) -> Result<CallOutcome<Value>, RuntimeError> {
+        self.resume_inner(vm, ctx, how, None)
+    }
+
+    /// Continues this instance's paused call that waits for a function it
+    /// called through a script handle ([`Vm::is_awaiting_call`]; see
+    /// [`crate::PAUSED_IN_CALL`]) with that function's `result`: its value,
+    /// or the error message the handle call fails with. `how` is how the
+    /// called function's call was resumed when it finished: a step
+    /// (Step Into, Over or Out ran past its end) stops at the next line of
+    /// this call, [`Resume::Continue`] runs on, [`Resume::Skip`] keeps the
+    /// step this call had when it made the handle call.
+    ///
+    /// # Errors
+    /// Fails if this instance has no paused call waiting for a handle
+    /// call, with `result`'s error (as a runtime error at the call), or
+    /// with the call's runtime error.
+    pub fn resume_with_result(
+        &mut self,
+        vm: &mut Vm,
+        ctx: &mut C,
+        how: Resume,
+        result: Result<Value, String>,
+    ) -> Result<CallOutcome<Value>, RuntimeError> {
+        self.resume_inner(vm, ctx, how, Some(result))
+    }
+
+    fn resume_inner(
+        &mut self,
+        vm: &mut Vm,
+        ctx: &mut C,
+        how: Resume,
+        result: Option<Result<Value, String>>,
+    ) -> Result<CallOutcome<Value>, RuntimeError> {
         let Instance {
             module,
             globals,
@@ -840,7 +873,7 @@ impl<C> Instance<C> {
         } else {
             lend(module, vm, co);
         }
-        let r = vm.resume_paused(module, globals, *self_entity, ctx, *id, how);
+        let r = vm.resume_paused_with(module, globals, *self_entity, ctx, *id, how, result);
         if coroutine {
             std::mem::swap(&mut vm.co, co);
         } else {

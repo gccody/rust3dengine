@@ -17,6 +17,16 @@
 //! that was in progress (stepping over a call whose breakpoint's condition
 //! is false still ends on the next line).
 //!
+//! A function a paused hook called through a script handle runs on its
+//! own VM (see `signals`), so a stop inside it is two paused calls: the
+//! called function's, kept in `GameState::nested_paused` (handle calls
+//! inside handle calls add more), and the hook's, waiting at the handle
+//! call for its result. The stack, locals and watches combine every level
+//! (innermost first); resuming drives the innermost call, and when it
+//! finishes its result goes to the call waiting for it, with the same
+//! step, so Step Out (or stepping past the end) stops at the calling line.
+//! Abandoning the pause abandons every level.
+//!
 //! Only hooks dispatched by the simulation's frame can pause. Global
 //! initializers, hot-reload migrations and calls made while a call is
 //! already paused (an editor action that destroys an entity, say) always
@@ -549,6 +559,10 @@ impl ScriptRuntime {
             d.cancel_step();
         }
         self.record(&path, elapsed);
+        // Functions it called through handles that paused go too.
+        while let Some(n) = state.nested_paused.pop() {
+            let _ = finish_nested(state, n, Err(abandoned(&path)));
+        }
         if let Some((_, _, instance)) = state.parked.take() {
             restore(state, id, serial, &path, instance);
         }
@@ -733,14 +747,17 @@ impl ScriptRuntime {
     /// the hit, writing a logpoint's message). `true` when it must not
     /// stop there.
     fn rule_skips(&mut self, state: &mut GameState) -> bool {
-        if self.rules.by_path.is_empty() || self.vm.pause_reason() != Some(&PauseReason::Breakpoint)
-        {
+        if self.rules.by_path.is_empty() {
             return false;
         }
-        let Some((_, _, instance)) = state.parked.as_ref() else {
+        let levels = self.levels(state);
+        let Some(level) = levels.first() else {
             return false;
         };
-        let Some(top) = instance.paused_stack(&self.vm).into_iter().next() else {
+        if level.vm.pause_reason() != Some(&PauseReason::Breakpoint) {
+            return false;
+        }
+        let Some(top) = level.instance.paused_stack(level.vm).into_iter().next() else {
             return false;
         };
         let Some(rule) = self
@@ -799,8 +816,67 @@ impl ScriptRuntime {
         true
     }
 
-    /// Runs the paused call on once (see [`ScriptRuntime::resume`]).
+    /// Runs the paused call on once (see [`ScriptRuntime::resume`]). When
+    /// functions it called through script handles paused, the innermost
+    /// runs on first; each one that finishes hands its result to its
+    /// caller, which goes on (a step that ran past the end of the called
+    /// function stops at the caller's next line).
     fn resume_once(&mut self, state: &mut GameState, how: Resume) -> Flow {
+        if state.nested_paused.is_empty() {
+            return self.resume_hook(state, how, None);
+        }
+        let mut result = None;
+        while let Some(mut n) = state.nested_paused.pop() {
+            let r = match result.take() {
+                None => {
+                    // Breakpoints may have changed while it was paused;
+                    // the step comes from `how`.
+                    if let Some(d) = self.vm.debugger() {
+                        n.vm.set_debugger(Some(d.for_nested_call()));
+                    }
+                    if nested_waiting(state, &n) {
+                        state.current_entity = Some(n.id);
+                        n.instance.resume(&mut n.vm, state, how)
+                    } else {
+                        Err(spark::RuntimeError::new(
+                            "its entity's script went away while it was paused",
+                            &n.path,
+                        ))
+                    }
+                }
+                Some(r) => {
+                    state.current_entity = Some(n.id);
+                    n.instance.resume_with_result(&mut n.vm, state, how, r)
+                }
+            };
+            if matches!(r, Ok(CallOutcome::Paused)) {
+                for line in n.vm.take_output() {
+                    state.log.info(&n.path, line);
+                }
+                crate::messages::queue_messages(state, n.vm.take_messages());
+                state.nested_paused.push(n);
+                return Flow::Paused;
+            }
+            result = Some(finish_nested(
+                state,
+                n,
+                r.map(|o| match o {
+                    CallOutcome::Done(v) => v,
+                    CallOutcome::Paused => Value::Unit,
+                }),
+            ));
+        }
+        self.resume_hook(state, how, result)
+    }
+
+    /// Runs the paused hook on once; `result` is the result of the handle
+    /// call it waits for, if it waits for one.
+    fn resume_hook(
+        &mut self,
+        state: &mut GameState,
+        how: Resume,
+        result: Option<Result<Value, String>>,
+    ) -> Flow {
         let Some(p) = self.paused.as_ref() else {
             return Flow::Done;
         };
@@ -832,7 +908,10 @@ impl ScriptRuntime {
         };
         let started = Instant::now();
         let previous = state.current_entity.replace(id);
-        let result = instance.resume(&mut self.vm, state, how);
+        let result = match result {
+            Some(r) => instance.resume_with_result(&mut self.vm, state, how, r),
+            None => instance.resume(&mut self.vm, state, how),
+        };
         state.current_entity = previous;
         if !matches!(result, Ok(CallOutcome::Paused)) {
             self.call_origin = None;
@@ -887,9 +966,10 @@ impl ScriptRuntime {
 
     /// The paused call: entity, script, reason and stack.
     pub fn pause_info(&self, state: &GameState) -> Option<DebugPause> {
-        let p = self.paused.as_ref()?;
-        let (_, _, instance) = state.parked.as_ref()?;
-        let (reason, error) = match self.vm.pause_reason() {
+        self.paused.as_ref()?;
+        let levels = self.levels(state);
+        let top = levels.first()?;
+        let (reason, error) = match top.vm.pause_reason() {
             Some(PauseReason::Breakpoint) => ("breakpoint", None),
             Some(PauseReason::Step) => ("step", None),
             Some(PauseReason::Requested) => ("pause", None),
@@ -897,9 +977,11 @@ impl ScriptRuntime {
             Some(PauseReason::Warning(e)) => ("warning", Some(e.message.clone())),
             None => ("pause", None),
         };
-        let frames = instance
-            .paused_stack(&self.vm)
-            .into_iter()
+        // The innermost call's frames, then each caller's (whose top frame
+        // is at the handle call).
+        let frames = levels
+            .iter()
+            .flat_map(|l| l.instance.paused_stack(l.vm))
             .map(|f| DebugFrame {
                 function: f.function,
                 path: f.path,
@@ -908,9 +990,9 @@ impl ScriptRuntime {
             })
             .collect();
         Some(DebugPause {
-            entity: p.id.0,
-            entity_name: state.world.name(p.id),
-            script: p.path.clone(),
+            entity: top.id.0,
+            entity_name: state.world.name(top.id),
+            script: top.path.to_string(),
             reason: reason.to_string(),
             error,
             frames,
@@ -924,14 +1006,20 @@ impl ScriptRuntime {
     /// # Errors
     /// Fails when nothing is paused or the frame does not exist.
     pub fn debug_scopes(&self, state: &GameState, frame: usize) -> Result<DebugScopes, String> {
-        let instance = self.paused_instance(state)?;
-        let locals = instance
-            .paused_locals(&self.vm, frame)
+        self.paused_instance(state)?;
+        let levels = self.levels(state);
+        let (level, local) = frame_level(&levels, frame)
+            .ok_or_else(|| format!("the paused call has no frame {frame}"))?;
+        let l = &levels[level];
+        let locals = l
+            .instance
+            .paused_locals(l.vm, local)
             .ok_or_else(|| format!("the paused call has no frame {frame}"))?;
         Ok(DebugScopes {
             frame,
             locals: locals.iter().map(DebugVar::from).collect(),
-            globals: instance
+            globals: l
+                .instance
                 .debug_globals()
                 .iter()
                 .map(DebugVar::from)
@@ -965,20 +1053,67 @@ impl ScriptRuntime {
         expr: &str,
     ) -> Result<Value, String> {
         self.paused_instance(state)?;
+        let (level, local) = {
+            let levels = self.levels(state);
+            frame_level(&levels, frame)
+                .ok_or_else(|| format!("the paused call has no frame {frame}"))?
+        };
+        let registry = &self.registry;
+        // A frame of a function called through a handle: that call's
+        // instance and VM (set aside meanwhile, always put back).
+        let nested = state.nested_paused.len();
+        if level < nested {
+            let index = nested - 1 - level;
+            let n = state.nested_paused.remove(index);
+            let parked = (n.id, n.serial, &n.instance);
+            let result = n
+                .instance
+                .eval_watch_with(&n.vm, Some(local), expr, &mut |v, name| {
+                    registry
+                        .read_property(state, v, name)
+                        .or_else(|| handle_member(state, parked, v, name))
+                });
+            state.nested_paused.insert(index, n);
+            return result;
+        }
         // The getters take the whole state; the paused instance is set
         // aside meanwhile and always put back.
         let Some((id, serial, instance)) = state.parked.take() else {
             return Err("no script is paused".to_string());
         };
-        let registry = &self.registry;
         let parked = (id, serial, &instance);
-        let result = instance.eval_watch_with(&self.vm, Some(frame), expr, &mut |v, name| {
+        let result = instance.eval_watch_with(&self.vm, Some(local), expr, &mut |v, name| {
             registry
                 .read_property(state, v, name)
                 .or_else(|| handle_member(state, parked, v, name))
         });
         state.parked = Some((id, serial, instance));
         result
+    }
+
+    /// The paused calls, innermost first: functions called through script
+    /// handles that paused (each on its own VM), then the paused hook.
+    fn levels<'a>(&'a self, state: &'a GameState) -> Vec<Level<'a>> {
+        let mut out: Vec<Level<'a>> = state
+            .nested_paused
+            .iter()
+            .rev()
+            .map(|n| Level {
+                id: n.id,
+                path: &n.path,
+                instance: &n.instance,
+                vm: &n.vm,
+            })
+            .collect();
+        if let (Some(p), Some((_, _, instance))) = (&self.paused, &state.parked) {
+            out.push(Level {
+                id: p.id,
+                path: &p.path,
+                instance,
+                vm: &self.vm,
+            });
+        }
+        out
     }
 
     fn paused_instance<'a>(&self, state: &'a GameState) -> Result<&'a Instance<GameState>, String> {
@@ -1035,6 +1170,74 @@ fn handle_member(
                 .join(", ")
         ))),
     }
+}
+
+/// One paused call of the chain (see [`ScriptRuntime::levels`]).
+struct Level<'a> {
+    id: EntityId,
+    path: &'a str,
+    instance: &'a Instance<GameState>,
+    vm: &'a spark::Vm,
+}
+
+/// The level holding frame `frame` of the combined stack (innermost
+/// first), and the frame's index in that level's own stack.
+fn frame_level(levels: &[Level<'_>], frame: usize) -> Option<(usize, usize)> {
+    let mut rest = frame;
+    for (i, l) in levels.iter().enumerate() {
+        let n = l.instance.paused_stack(l.vm).len();
+        if rest < n {
+            return Some((i, rest));
+        }
+        rest -= n;
+    }
+    None
+}
+
+/// Does the slot of a paused handle-called function still wait for its
+/// instance (the entity may be destroyed or have another script now)?
+fn nested_waiting(state: &GameState, n: &crate::state::NestedPause) -> bool {
+    state
+        .instances
+        .get(&n.id)
+        .and_then(|slots| slots.iter().find(|s| s.serial == n.serial))
+        .is_some_and(|s| s.path == n.path && s.instance.is_none())
+}
+
+/// The error of a paused function whose caller's call was abandoned.
+fn abandoned(path: &str) -> spark::RuntimeError {
+    spark::RuntimeError::new("the paused call that called it was abandoned", path)
+}
+
+/// Ends a paused handle-called function (finished, failed or abandoned):
+/// puts its instance and VM back and returns the result its caller gets.
+fn finish_nested(
+    state: &mut GameState,
+    n: crate::state::NestedPause,
+    result: Result<Value, spark::RuntimeError>,
+) -> Result<Value, String> {
+    let crate::state::NestedPause {
+        id,
+        serial,
+        path,
+        function,
+        instance,
+        vm,
+        caller_entity,
+    } = n;
+    crate::signals::finish_handle_call(
+        state,
+        crate::signals::HandleCall {
+            id,
+            serial,
+            path: &path,
+            function: &function,
+            instance,
+            vm,
+            caller_entity,
+        },
+        result,
+    )
 }
 
 /// Puts a finished or abandoned call's instance back into its entity's slot

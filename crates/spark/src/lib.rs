@@ -89,7 +89,8 @@ pub use builtins::{MAX_ARRAY_LEN, MAX_MAP_LEN, MAX_STRING_LEN};
 pub use bytecode::{ExportInfo, GlobalInfo, JitStats, Module, TestInfo};
 pub use coroutine::{CoOutcome, CoroutineInfo, MAX_COROUTINES, Wait};
 pub use debug::{
-    BreakpointError, CallOutcome, Debugger, PauseReason, Resume, StackFrame, VarNode, Variable,
+    BreakpointError, CallOutcome, Debugger, PAUSED_IN_CALL, PauseReason, Resume, StackFrame,
+    VarNode, Variable,
 };
 pub use diagnostic::{Diagnostic, Severity, render_all};
 pub use host::{

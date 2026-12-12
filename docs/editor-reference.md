@@ -247,7 +247,13 @@ Debug panel's buttons are labelled; hover a button, also the glyphs in the
 title bar, for its shortcut and what it does). A step
 past the end of a hook stops at the next line the game runs, and the Debug
 panel says where that is ("Now in camera.spk · on_update of Camera");
-stepping *out* of a hook simply continues. Signals and messages are
+stepping *out* of a hook simply continues. A function another script
+calls through a script handle (`self.script(health).damage(2.0)`) is
+entered like any other: its breakpoints stop the game, **Step Into** on the
+calling line stops at its first line, the call stack shows its frames
+above the caller's (each with its script; click one for its locals) and
+**Step Out** (or stepping past its end) returns to the calling line, with
+the call's result. Signals and messages are
 delivered after the code that emitted or sent them returns, so a function
 connected to a signal, or an `on_message` handler, has no caller on the
 stack: stopped in one, the call stack shows below a link line *where it

@@ -24,7 +24,10 @@
 //!   caller. An instance that is itself running (it called, directly or
 //!   indirectly, the script now calling back) cannot be entered again:
 //!   that is a runtime error pointing at signals or messages for the way
-//!   back. Breakpoints do not stop inside handle calls.
+//!   back. Under the debugger a handle call made from a debuggable hook
+//!   is itself debuggable: when it pauses, the call is kept in
+//!   `GameState::nested_paused` and the caller pauses at the handle call
+//!   until it finishes (see `scripts::debug`).
 //!
 //! Determinism: handle calls run immediately in program order; signals are
 //! delivered in emit order, connections in a fixed order; nothing depends
@@ -224,7 +227,7 @@ fn handle_op(
         }
         ScriptOp::Call(function) => {
             let id = entity_arg(args, 0)?;
-            call_through_handle(state, id, call.script, function, &args[1..])
+            call_through_handle(state, id, call.script, function, &args[1..], call.debugger)
         }
         ScriptOp::Emit(signal) => {
             let id = entity_arg(args, 0)?;
@@ -323,12 +326,20 @@ fn handle_op(
 }
 
 /// Runs `function` of the `path` instance on `id` on a spare VM.
+///
+/// With `debugger` (the calling code runs in a debuggable call, see
+/// [`spark::ScriptCall::debugger`]) the function runs as a debuggable call
+/// too: when it pauses, it is kept in [`GameState::nested_paused`] (its
+/// instance out of its slot, the nesting depth and current entity as they
+/// are inside it) and the calling call pauses at the handle call;
+/// `scripts::debug` continues it and hands its result back.
 fn call_through_handle(
     state: &mut GameState,
     id: EntityId,
     path: &str,
     function: &str,
     args: &[Value],
+    debugger: Option<&spark::Debugger>,
 ) -> Result<Value, String> {
     let (serial, failed) = find_slot(state, id, path)?;
     if failed {
@@ -354,13 +365,94 @@ fn call_through_handle(
     });
     state.nested.depth += 1;
     let previous = state.current_entity.replace(id);
-    let result = instance.call(&mut vm, function, args, state);
-    state.current_entity = previous;
-    state.nested.depth -= 1;
+    let result = match debugger {
+        Some(d) => {
+            vm.set_debugger(Some(d.for_nested_call()));
+            // Calls it makes through handles that pause are kept first:
+            // this call goes before them (outermost first).
+            let outer = state.nested_paused.len();
+            match instance.call_debuggable(&mut vm, function, args, state) {
+                Ok(spark::CallOutcome::Paused) => {
+                    // Output and messages so far go out now, like a paused
+                    // hook's.
+                    flush_nested(state, path, &mut vm);
+                    state.nested_paused.insert(
+                        outer,
+                        crate::state::NestedPause {
+                            id,
+                            serial,
+                            path: path.to_string(),
+                            function: function.to_string(),
+                            instance,
+                            vm,
+                            caller_entity: previous,
+                        },
+                    );
+                    return Err(spark::PAUSED_IN_CALL.to_string());
+                }
+                Ok(spark::CallOutcome::Done(v)) => Ok(v),
+                Err(e) => Err(e),
+            }
+        }
+        None => instance.call(&mut vm, function, args, state),
+    };
+    finish_handle_call(
+        state,
+        HandleCall {
+            id,
+            serial,
+            path,
+            function,
+            instance,
+            vm,
+            caller_entity: previous,
+        },
+        result,
+    )
+}
+
+/// A call through a script handle that is over: what to put back.
+pub(crate) struct HandleCall<'a> {
+    pub(crate) id: EntityId,
+    pub(crate) serial: u64,
+    pub(crate) path: &'a str,
+    pub(crate) function: &'a str,
+    pub(crate) instance: spark::Instance<GameState>,
+    pub(crate) vm: Vm,
+    pub(crate) caller_entity: Option<EntityId>,
+}
+
+/// Delivers the output and messages of a nested call's VM.
+fn flush_nested(state: &mut GameState, path: &str, vm: &mut Vm) {
     for line in vm.take_output() {
         state.log.info(path, line);
     }
     crate::messages::queue_messages(state, vm.take_messages());
+}
+
+/// Ends a call through a script handle (also one that paused in the
+/// debugger and was continued to its end): restores the caller's entity
+/// and nesting depth, returns the VM and the instance, and turns the
+/// result into the handle call's.
+pub(crate) fn finish_handle_call(
+    state: &mut GameState,
+    call: HandleCall<'_>,
+    result: Result<Value, spark::RuntimeError>,
+) -> Result<Value, String> {
+    let HandleCall {
+        id,
+        serial,
+        path,
+        function,
+        instance,
+        mut vm,
+        caller_entity,
+    } = call;
+    state.current_entity = caller_entity;
+    state.nested.depth = state.nested.depth.saturating_sub(1);
+    flush_nested(state, path, &mut vm);
+    vm.set_debugger(None);
+    vm.abandon_paused();
     state.nested.spare.push(vm);
     match state.slot_mut(id, serial) {
         Some(slot) if slot.instance.is_none() => slot.instance = Some(instance),

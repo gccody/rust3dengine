@@ -460,7 +460,10 @@ result type. For `Emit`, `call.site` is the emitting code's call stack
 (innermost first) while the `Vm`'s debugger is armed (breakpoints set or a
 step pending: every call then runs in the interpreter), empty otherwise;
 a host keeps it with the queued signal to show where a connected function
-was called from. The result must have that type, as for any host function;
+was called from. For `Call`, `call.debugger` is the calling `Vm`'s
+debugger when the call can wait at this operation (a `*_debuggable` call
+in the interpreter while the debugger is armed), `None` otherwise (native
+code, plain calls); see §10, "Handle calls". The result must have that type, as for any host function;
 an `Err(message)` becomes a runtime error with exactly that message.
 
 The host function must not re-enter the calling VM (it is borrowed for the
@@ -1007,6 +1010,7 @@ impl Vm {
     pub fn is_paused(&self) -> bool;
     pub fn pause_reason(&self) -> Option<&PauseReason>; // Breakpoint | Step | Requested | Error(RuntimeError)
     pub fn abandon_paused(&mut self) -> bool;           // drop the parked call (e.g. play mode stopped)
+    pub fn is_awaiting_call(&self) -> bool;             // paused at a handle call, waiting for its result
 }
 
 impl Debugger {
@@ -1019,7 +1023,10 @@ impl Debugger {
     pub fn request_pause(&mut self);                    // stop at the next line any call executes
     pub fn cancel_step(&mut self);
     pub fn is_stepping(&self) -> bool;
+    pub fn for_nested_call(&self) -> Debugger;          // for a handle call's own VM
 }
+
+pub const PAUSED_IN_CALL: &str;                         // host error: the handle call paused
 
 impl<C> Module<C> {
     pub fn breakable_lines(&self, path: &str) -> BTreeSet<u32>; // lines of `path` a breakpoint can stop at
@@ -1035,6 +1042,8 @@ impl<C> Instance<C> {
         -> Result<CallOutcome<Delivery>, RuntimeError>;
     pub fn resume(&mut self, vm: &mut Vm, ctx: &mut C, how: Resume)
         -> Result<CallOutcome<Value>, RuntimeError>;
+    pub fn resume_with_result(&mut self, vm: &mut Vm, ctx: &mut C, how: Resume,
+        result: Result<Value, String>) -> Result<CallOutcome<Value>, RuntimeError>;
     pub fn is_paused(&self, vm: &Vm) -> bool;
     pub fn paused_stack(&self, vm: &Vm) -> Vec<StackFrame>;      // innermost first: {function, path, line, col}
     pub fn paused_locals(&self, vm: &Vm, frame: usize) -> Option<Vec<Variable>>; // {name, ty, value}
@@ -1092,6 +1101,28 @@ impl<C> HostRegistry<C> {
   (`INVALID_ENTITY`: an unset `entity` variable), with
   `PauseReason::Warning(err)` (`err.message` is `UNSET_TARGET_WARNING`);
   resuming such a pause continues the call normally.
+* **Handle calls.** A function called through a script handle runs on
+  the host's other `Vm` (§3.7), and the debugger follows it there. In a
+  debuggable call with an armed debugger the host gets `call.debugger`
+  for `ScriptOp::Call`; it runs the target with `call_debuggable` on its
+  own VM, whose debugger is `debugger.for_nested_call()` (the
+  breakpoints, pause-on-error, and a pending Step Into or pause request;
+  Step Over and Out stay with the caller). When that call pauses, the
+  host keeps it (instance, VM and all) and returns
+  `Err(PAUSED_IN_CALL.to_string())`: the calling call then pauses at the
+  handle call (`PauseReason::Step`, `Vm::is_awaiting_call()`) and its
+  stack shows the calling line. The host resumes the innermost call
+  first; once it finishes it continues the caller with
+  `resume_with_result(how, result)`: `Ok(value)` is the handle call's
+  result, `Err(message)` fails the call at the handle call (as a plain
+  call's error would). `how` is how the inner call was resumed: a step
+  (Into, Over or Out) that ran past its end stops at the caller's next
+  line, so Step Out returns to the calling line; `Continue` runs on;
+  `Skip` keeps the caller's own pending step. `resume` refuses a call that
+  waits for a result, and `resume_with_result` one that does not. A host
+  shows the two stacks as one (the inner frames first). Native code and
+  plain calls never get a debugger, so they are unchanged. The Ember
+  runtime nests this for handle calls inside handle calls.
 * **Budgets.** The instruction budget of a top-level call is kept across a
   pause: time spent paused is not charged, and a resumed call continues
   with what it had left.

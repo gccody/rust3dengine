@@ -1160,3 +1160,260 @@ fn on_update(dt: float) {
     assert_eq!(int(&s, r, "hp"), 94);
     assert!(errors(&s).is_empty(), "{:?}", errors(&s));
 }
+
+const HANDLE_TARGET: &str = "export var hits: int = 0
+pub fn hit(amount: int) -> int {
+    hits += amount
+    let left = 10 - hits
+    return left
+}
+";
+
+const HANDLE_CALLER: &str = "import \"target.spk\"
+export var got: int = 0
+export var after: int = 0
+fn on_update(dt: float) {
+    let t = world.find(\"Target\").script(target)
+    got = t.hit(3)
+    after = got + 1
+}
+";
+
+/// A caller entity whose `on_update` calls `hit` of the target's script
+/// through a handle.
+fn handle_game() -> (Simulation, EntityId, EntityId) {
+    let mut w = World::new();
+    let caller = w.spawn_named("Caller");
+    w.insert(caller, Script::new("caller.spk")).unwrap();
+    let target = w.spawn_named("Target");
+    w.insert(target, Script::new("target.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let s = sim(
+        &sc,
+        &[("caller.spk", HANDLE_CALLER), ("target.spk", HANDLE_TARGET)],
+    );
+    (s, caller, target)
+}
+
+fn frames(s: &Simulation) -> Vec<(String, u32)> {
+    s.debug_pause()
+        .unwrap()
+        .frames
+        .iter()
+        .map(|f| (f.path.clone(), f.line))
+        .collect()
+}
+
+#[test]
+fn breakpoints_in_functions_called_through_handles_stop_with_the_whole_stack() {
+    let (mut s, caller, target) = handle_game();
+    s.set_breakpoints("target.spk", &[4]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused(), "{:?}", errors(&s));
+    let p = s.debug_pause().unwrap();
+    assert_eq!(p.reason, "breakpoint");
+    assert_eq!(p.entity, target.0);
+    assert_eq!(p.script, "target.spk");
+    // The called function, then the caller waiting at the handle call.
+    assert_eq!(
+        frames(&s),
+        [("target.spk".to_string(), 4), ("caller.spk".to_string(), 6)]
+    );
+    assert_eq!(p.frames[0].function, "hit");
+    // Locals and watches of both: frame 0 is `hit`, frame 1 `on_update`.
+    let scopes = s.debug_scopes(0).unwrap();
+    assert!(
+        scopes
+            .locals
+            .iter()
+            .any(|v| v.name == "amount" && v.value == "3")
+    );
+    assert!(
+        scopes
+            .globals
+            .iter()
+            .any(|v| v.name == "hits" && v.value == "3")
+    );
+    assert_eq!(s.debug_watch(0, "hits + amount").unwrap().value, "6");
+    let outer = s.debug_scopes(1).unwrap();
+    assert!(outer.locals.iter().any(|v| v.name == "t"), "{outer:?}");
+    assert!(outer.globals.iter().any(|v| v.name == "got"));
+    assert_eq!(s.debug_watch(1, "got").unwrap().value, "0");
+    assert!(s.debug_scopes(2).is_err());
+    // Exports of the paused callee stay readable.
+    assert_eq!(int(&s, target, "hits"), 3);
+
+    // Continue: the result reaches the caller, the frame completes.
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, caller, "got"), 7);
+    assert_eq!(int(&s, caller, "after"), 8);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+    // It stops again next frame, and the game goes on normally after.
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    s.set_breakpoints("target.spk", &[]).unwrap();
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, caller, "got"), 4);
+    s.frame(DT);
+    assert_eq!(int(&s, caller, "got"), 1);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn step_into_enters_a_handle_call_and_step_out_returns_to_the_caller() {
+    let (mut s, caller, _) = handle_game();
+    s.set_breakpoints("caller.spk", &[6]).unwrap();
+    s.frame(DT);
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 6)]);
+    // Step Into: the first line of `hit` on the target.
+    assert!(s.debug_resume(Resume::StepInto));
+    assert_eq!(
+        frames(&s),
+        [("target.spk".to_string(), 3), ("caller.spk".to_string(), 6)]
+    );
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(frames(&s)[0], ("target.spk".to_string(), 4));
+    // Step Out: back in the caller, on the line after the call, with the
+    // result assigned.
+    assert!(s.debug_resume(Resume::StepOut));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 7)]);
+    assert_eq!(int(&s, caller, "got"), 7);
+    assert_eq!(int(&s, caller, "after"), 0);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, caller, "after"), 8);
+
+    // Stepping off the end of the called function also lands on the
+    // caller's next line.
+    s.frame(DT);
+    assert!(s.debug_resume(Resume::StepInto));
+    for _ in 0..3 {
+        assert!(s.debug_resume(Resume::StepOver));
+    }
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 7)]);
+    // Step Over a handle call does not stop inside it.
+    s.set_breakpoints("caller.spk", &[]).unwrap();
+    assert!(!s.debug_resume(Resume::Continue));
+    s.set_breakpoints("caller.spk", &[6]).unwrap();
+    s.frame(DT);
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 7)]);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn an_error_in_a_paused_handle_call_fails_the_caller_at_the_call() {
+    let target = "pub fn hit(amount: int) -> int {
+    let zero = amount - amount
+    return 10 / zero
+}
+";
+    let mut w = World::new();
+    let caller = w.spawn_named("Caller");
+    w.insert(caller, Script::new("caller.spk")).unwrap();
+    let t = w.spawn_named("Target");
+    w.insert(t, Script::new("target.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(
+        &sc,
+        &[("caller.spk", HANDLE_CALLER), ("target.spk", target)],
+    );
+    s.set_breakpoints("target.spk", &[3]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    assert!(!s.debug_resume(Resume::Continue));
+    let errs = errors(&s);
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("in `target.hit`") && e.contains("division by zero")),
+        "{errs:?}"
+    );
+    assert_eq!(int(&s, caller, "after"), 0);
+    // The target's instance is back: the next call works up to the error.
+    s.set_breakpoints("target.spk", &[]).unwrap();
+    s.frame(DT);
+    assert!(!s.is_debug_paused());
+}
+
+#[test]
+fn loading_a_scene_while_a_handle_call_is_paused_abandons_both_calls() {
+    let (mut s, _, _) = handle_game();
+    s.set_breakpoints("target.spk", &[4]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    // The same scene again: fresh instances, nothing of the abandoned
+    // calls leaks into them.
+    let mut w = World::new();
+    let caller = w.spawn_named("Caller");
+    w.insert(caller, Script::new("caller.spk")).unwrap();
+    let target = w.spawn_named("Target");
+    w.insert(target, Script::new("target.spk")).unwrap();
+    s.load_scene(&SceneFile::from_world(&w, "Test", SceneSettings::default()))
+        .unwrap();
+    assert!(!s.is_debug_paused());
+    assert!(s.debug_pause().is_none());
+    s.set_breakpoints("target.spk", &[]).unwrap();
+    s.frame(DT);
+    let caller = s.state.world.find_by_name("Caller").unwrap();
+    let target = s.state.world.find_by_name("Target").unwrap();
+    assert_eq!(int(&s, caller, "got"), 7);
+    assert_eq!(int(&s, target, "hits"), 3);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+#[test]
+fn handle_calls_inside_handle_calls_pause_and_step_out_level_by_level() {
+    let mid = "import \"target.spk\"
+pub fn relay(n: int) -> int {
+    let t = world.find(\"Target\").script(target)
+    let r = t.hit(n)
+    return r * 100
+}
+";
+    let caller = "import \"mid.spk\"
+export var got: int = 0
+fn on_update(dt: float) {
+    let m = world.find(\"Mid\").script(mid)
+    got = m.relay(2)
+    got += 1
+}
+";
+    let mut w = World::new();
+    let c = w.spawn_named("Caller");
+    w.insert(c, Script::new("caller.spk")).unwrap();
+    let m = w.spawn_named("Mid");
+    w.insert(m, Script::new("mid.spk")).unwrap();
+    let t = w.spawn_named("Target");
+    w.insert(t, Script::new("target.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(
+        &sc,
+        &[
+            ("caller.spk", caller),
+            ("mid.spk", mid),
+            ("target.spk", HANDLE_TARGET),
+        ],
+    );
+    s.set_breakpoints("target.spk", &[4]).unwrap();
+    s.frame(DT);
+    assert_eq!(
+        frames(&s),
+        [
+            ("target.spk".to_string(), 4),
+            ("mid.spk".to_string(), 4),
+            ("caller.spk".to_string(), 5)
+        ]
+    );
+    assert_eq!(s.debug_watch(1, "n").unwrap().value, "2");
+    assert!(s.debug_resume(Resume::StepOut));
+    assert_eq!(
+        frames(&s),
+        [("mid.spk".to_string(), 5), ("caller.spk".to_string(), 5)]
+    );
+    assert_eq!(s.debug_watch(0, "r").unwrap().value, "8");
+    assert!(s.debug_resume(Resume::StepOut));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 6)]);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, c, "got"), 801);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}

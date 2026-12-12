@@ -614,3 +614,104 @@ fn duplicate_message_types_are_rejected() {
 fn other_functions_still_cannot_be_redefined() {
     assert_error("fn f() { }\nfn f() { }", "f");
 }
+
+#[test]
+fn a_handle_call_that_pauses_on_the_host_pauses_the_caller_until_its_result() {
+    // A host that "runs the function on its own VM and it paused": the
+    // calling call pauses at the handle call and continues with the result
+    // the host hands back.
+    let mut r: HostRegistry<Host> = HostRegistry::new();
+    let hooks = r.register_standard_hooks().unwrap();
+    r.enable_script_handles(|host: &mut Host, call, _args| {
+        host.log
+            .push(format!("debugger: {}", call.debugger.is_some()));
+        if call.debugger.is_some() {
+            Err(spark::PAUSED_IN_CALL.to_string())
+        } else {
+            Ok(Value::Float(1.0))
+        }
+    });
+    let src = "import \"scripts/health.spk\"
+export var got: float = 0.0
+fn on_update(dt: float) {
+    let h = self.script(health)
+    got = h.damage(2.0)
+    got += 0.5
+}
+";
+    let m = Rc::new(compile_with_imports(src, "scripts/main.spk", &r, &mut files(src)).unwrap());
+    let mut host = Host::default();
+    let mut vm = Vm::new();
+    let mut inst = Instance::new(Rc::clone(&m), 5);
+    inst.init_globals(&mut vm, &mut host).unwrap();
+    // Without a debugger (and in plain calls) the host gets none.
+    inst.call_hook_id(&mut vm, hooks.on_update, &[Value::Float(0.1)], &mut host)
+        .unwrap();
+    assert_eq!(inst.get_export("got").cloned(), Some(Value::Float(1.5)));
+    // An unarmed debugger cannot stop anything: handle calls run plainly.
+    vm.set_debugger(Some(spark::Debugger::new()));
+    let out = inst
+        .call_hook_debuggable(&mut vm, hooks.on_update, &[Value::Float(0.1)], &mut host)
+        .unwrap();
+    assert_eq!(out, spark::CallOutcome::Done(Value::Unit));
+    // Armed (a breakpoint in a file this call never reaches), the host
+    // gets the debugger.
+    let mut armed = spark::Debugger::new();
+    armed.set_breakpoints("scripts/elsewhere.spk", [1]).unwrap();
+    vm.set_debugger(Some(armed));
+    let out = inst
+        .call_hook_debuggable(&mut vm, hooks.on_update, &[Value::Float(0.1)], &mut host)
+        .unwrap();
+    assert_eq!(out, spark::CallOutcome::Paused);
+    assert_eq!(
+        host.log,
+        ["debugger: false", "debugger: false", "debugger: true"]
+    );
+    assert!(vm.is_awaiting_call());
+    assert_eq!(inst.paused_stack(&vm)[0].line, 5);
+    // It needs the result.
+    assert!(
+        inst.resume(&mut vm, &mut host, spark::Resume::Continue)
+            .is_err()
+    );
+    let out = inst
+        .resume_with_result(
+            &mut vm,
+            &mut host,
+            spark::Resume::Continue,
+            Ok(Value::Float(4.0)),
+        )
+        .unwrap();
+    assert_eq!(out, spark::CallOutcome::Done(Value::Unit));
+    assert_eq!(inst.get_export("got").cloned(), Some(Value::Float(4.5)));
+    // An error result fails the call at the handle call.
+    inst.call_hook_debuggable(&mut vm, hooks.on_update, &[Value::Float(0.1)], &mut host)
+        .unwrap();
+    let e = inst
+        .resume_with_result(
+            &mut vm,
+            &mut host,
+            spark::Resume::Continue,
+            Err("in `health.damage`: boom".into()),
+        )
+        .unwrap_err();
+    assert_eq!(e.message, "in `health.damage`: boom");
+    assert_eq!(
+        (e.trace[0].function.as_str(), e.trace[0].line),
+        ("on_update", 5)
+    );
+    assert!(!vm.is_paused());
+    // A call that does not wait cannot take a result.
+    vm.set_debugger(Some({
+        let mut d = spark::Debugger::new();
+        d.set_breakpoints("scripts/main.spk", [4]).unwrap();
+        d
+    }));
+    inst.call_hook_debuggable(&mut vm, hooks.on_update, &[Value::Float(0.1)], &mut host)
+        .unwrap();
+    assert!(!vm.is_awaiting_call());
+    assert!(
+        inst.resume_with_result(&mut vm, &mut host, spark::Resume::Continue, Ok(Value::Unit))
+            .is_err()
+    );
+}

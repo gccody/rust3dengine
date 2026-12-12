@@ -119,6 +119,27 @@ pub(crate) struct CodeConnection {
     pub(crate) value: Option<spark::Value>,
 }
 
+/// A function called through a script handle whose call paused in the
+/// debugger (see `scripts::debug`): the calling call waits for it, paused
+/// at the handle call. Its instance is out of its slot meanwhile, like the
+/// paused hook's in [`GameState::parked`].
+pub(crate) struct NestedPause {
+    /// Entity whose script the function belongs to.
+    pub(crate) id: EntityId,
+    /// Its slot ([`InstanceSlot::serial`]).
+    pub(crate) serial: u64,
+    /// Script path.
+    pub(crate) path: String,
+    /// The called `pub fn`.
+    pub(crate) function: String,
+    /// The script's instance.
+    pub(crate) instance: spark::Instance<GameState>,
+    /// The VM the call is paused on.
+    pub(crate) vm: spark::Vm,
+    /// [`GameState::current_entity`] of the calling code.
+    pub(crate) caller_entity: Option<EntityId>,
+}
+
 /// Spare VMs for calls through script handles (one per nesting level), so
 /// a handle call never re-enters the VM of the call that made it.
 #[derive(Default)]
@@ -217,6 +238,10 @@ pub struct GameState {
     /// its slot's serial; kept here so its exports stay readable while the
     /// game is paused.
     pub(crate) parked: Option<(EntityId, u64, spark::Instance<GameState>)>,
+    /// Functions called through script handles from the paused hook that
+    /// paused themselves, outermost first (the innermost holds the
+    /// debugger's stop).
+    pub(crate) nested_paused: Vec<NestedPause>,
     /// Some script instance was created from a script that waits for
     /// signals (`wait_signal`): emitted signals must wake coroutines.
     /// Never cleared (it only saves a walk over the instances per signal).
@@ -333,6 +358,7 @@ impl GameState {
             instances: BTreeMap::new(),
             next_serial: 1,
             parked: None,
+            nested_paused: Vec::new(),
             signal_waits: false,
             signals: VecDeque::new(),
             code_connections: Vec::new(),
@@ -543,7 +569,13 @@ impl GameState {
                 .parked
                 .as_ref()
                 .filter(|(parked, serial, _)| *parked == id && *serial == slot.serial)
-                .map(|(_, _, inst)| inst),
+                .map(|(_, _, inst)| inst)
+                .or_else(|| {
+                    self.nested_paused
+                        .iter()
+                        .find(|n| n.id == id && n.serial == slot.serial)
+                        .map(|n| &n.instance)
+                }),
         }
     }
 
@@ -735,21 +767,31 @@ impl GameState {
     ) -> Result<&mut spark::Instance<GameState>, String> {
         let slot = self
             .instances
-            .get_mut(&id)
-            .and_then(|slots| slots.iter_mut().find(|s| s.serial == serial))
+            .get(&id)
+            .and_then(|slots| slots.iter().find(|s| s.serial == serial))
             .ok_or_else(|| format!("entity {id} has no running script"))?;
-        match slot.instance.as_mut() {
-            Some(inst) => Ok(inst),
-            None => match self.parked.as_mut() {
-                Some((parked, s, inst)) if *parked == id && *s == serial => Ok(inst),
-                _ if slot.failed => Err(format!(
-                    "entity {id}'s script {} failed to compile",
-                    slot.path
-                )),
-                _ => Err(format!(
-                    "entity {id}'s script is executing; access its fields directly"
-                )),
-            },
+        let (failed, path, running) = (slot.failed, slot.path.clone(), slot.instance.is_none());
+        if !running {
+            return self
+                .slot_mut(id, serial)
+                .and_then(|s| s.instance.as_mut())
+                .ok_or_else(|| format!("entity {id} has no running script"));
+        }
+        // Out of its slot: paused in the debugger (the hook, or a function
+        // called through a handle), or running now.
+        if let Some(n) = self
+            .nested_paused
+            .iter_mut()
+            .find(|n| n.id == id && n.serial == serial)
+        {
+            return Ok(&mut n.instance);
+        }
+        match self.parked.as_mut() {
+            Some((parked, s, inst)) if *parked == id && *s == serial => Ok(inst),
+            _ if failed => Err(format!("entity {id}'s script {path} failed to compile")),
+            _ => Err(format!(
+                "entity {id}'s script is executing; access its fields directly"
+            )),
         }
     }
 

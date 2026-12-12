@@ -1079,7 +1079,7 @@ impl<C> HostImport<C> {
     /// Calls the host function.
     #[inline]
     pub(crate) fn call(&self, ctx: &mut C, args: &[Value]) -> Result<Value, String> {
-        self.call_at(ctx, args, &[])
+        self.call_at(ctx, args, &[], None)
     }
 
     /// Calls the host function; a script-handle operation receives `site`,
@@ -1090,6 +1090,7 @@ impl<C> HostImport<C> {
         ctx: &mut C,
         args: &[Value],
         site: &[crate::vm::TraceFrame],
+        debugger: Option<&crate::Debugger>,
     ) -> Result<Value, String> {
         match &self.func {
             ImportFn::Plain(f) => f(ctx, args),
@@ -1102,10 +1103,17 @@ impl<C> HostImport<C> {
                     params: &op.params,
                     ret: &op.ret,
                     site,
+                    debugger,
                 },
                 args,
             ),
         }
+    }
+
+    /// Is this a call of a `pub fn` through a script handle (which may
+    /// pause in the debugger, see [`ScriptCall::debugger`])?
+    pub(crate) fn is_handle_call(&self) -> bool {
+        matches!(&self.func, ImportFn::Script(_, k) if matches!(k.op, crate::host::ScriptOp::Call(_)))
     }
 
     /// Is this a signal emission (whose host call gets the emitting
