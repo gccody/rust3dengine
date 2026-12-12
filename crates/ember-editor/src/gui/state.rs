@@ -45,6 +45,8 @@ pub enum Tab {
     AnimGraph(String),
     /// The Undo History: every step, click one to go back to it.
     History,
+    /// The documentation viewer, docked (see `gui::doc_viewer`).
+    Docs,
 }
 
 impl Tab {
@@ -378,6 +380,9 @@ pub struct Prefs {
     /// The placement strip names its pieces under their icons when the
     /// scene view is wide enough (off: icons only).
     pub place_labels: bool,
+    /// The documentation viewer is a dock panel beside the scene view
+    /// (off: a floating window over it).
+    pub docs_docked: bool,
     /// Size of the gizmo and blockout handles on screen and of their hit
     /// areas (1 = default; bigger for touchpads and high-DPI laptops).
     pub handle_scale: f32,
@@ -425,6 +430,7 @@ impl Default for Prefs {
             physical_light_units: false,
             place_world_aligned: false,
             place_labels: true,
+            docs_docked: true,
             handle_scale: 1.0,
             layouts: BTreeMap::new(),
             collapsed_components: Default::default(),
@@ -1141,7 +1147,8 @@ impl UiState {
             Tab::Assets | Tab::Console | Tab::Search | Tab::Library | Tab::Profiler => {
                 Some(Tab::Console)
             }
-            Tab::Hierarchy => None,
+            // Beside the scene view, so a tutorial is read while it is done.
+            Tab::Hierarchy | Tab::Docs => None,
         };
         let target = near.and_then(|n| {
             self.dock
@@ -1177,6 +1184,7 @@ impl UiState {
                             Tab::Inspector | Tab::World | Tab::Debug => {
                                 tree.split_right(np.node, 0.75, tabs)
                             }
+                            Tab::Docs => tree.split_right(np.node, 0.55, tabs),
                             _ => tree.split_below(np.node, 0.7, tabs),
                         };
                         self.focus_tab_now(tab);
@@ -1225,6 +1233,11 @@ impl UiState {
     /// Is any tab of this kind open?
     pub fn has_tab(&self, tab: &Tab) -> bool {
         self.dock.iter_all_tabs().any(|(_, t)| t == tab)
+    }
+
+    /// Is `tab` asked to open (or come forward) on the next frame?
+    pub fn tab_requested(&self, tab: &Tab) -> bool {
+        self.tab_requests.contains(tab)
     }
 }
 

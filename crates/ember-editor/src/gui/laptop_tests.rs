@@ -886,3 +886,57 @@ fn a_clicked_folder_receives_new_objects_until_cleared() {
     h.idle();
     assert_eq!(h.core.active_folder(), Some(folder));
 }
+
+#[test]
+fn documentation_opens_as_a_panel_beside_the_scene_and_can_float() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    assert!(h.ui.prefs.docs_docked, "docked by default");
+    super::doc_viewer::open(&mut h.ui, "getting-started.md");
+    h.idle();
+    h.idle();
+    assert!(h.ui.has_tab(&Tab::Docs), "a Documentation panel");
+    let docs = h.panel(&Tab::Docs);
+    let scene = h.panel(&Tab::Scene);
+    assert!(
+        docs.min.x >= scene.max.x - 1.0,
+        "beside the scene: {docs:?} {scene:?}"
+    );
+    assert!(
+        !docs.intersects(scene.shrink(2.0)),
+        "the scene is not covered"
+    );
+    assert!(scene.width() > 300.0, "the scene keeps room: {scene:?}");
+    // Float: the panel closes and the window shows the same page.
+    let float = h
+        .find_in(&format!("{}  Float", super::icons::ARROW_SQUARE_OUT), docs)
+        .expect("the Float button");
+    h.click(float.center());
+    h.idle();
+    h.idle();
+    assert!(!h.ui.prefs.docs_docked, "remembered");
+    assert!(h.ui.prefs_dirty);
+    assert!(!h.ui.has_tab(&Tab::Docs));
+    assert_eq!(
+        h.ui.doc_viewer.as_ref().map(|v| v.page.as_str()),
+        Some("getting-started.md")
+    );
+    assert!(
+        h.find_containing("Documentation").is_some(),
+        "the window is drawn"
+    );
+    // Dock again from the window.
+    let dock = h
+        .find(&format!("{}  Dock", super::icons::SQUARES_FOUR))
+        .expect("the Dock button");
+    h.click(dock.center());
+    h.idle();
+    h.idle();
+    assert!(h.ui.prefs.docs_docked);
+    assert!(h.ui.has_tab(&Tab::Docs));
+    // Closing the panel closes the page.
+    h.ui.tab_close_requests.push(Tab::Docs);
+    h.idle();
+    h.idle();
+    assert!(h.ui.doc_viewer.is_none());
+}

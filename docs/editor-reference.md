@@ -135,7 +135,7 @@ after `{`); if you type your own indentation there (spaces or Tab) it
 replaces that, so code typed from the tutorial keeps its shape, and a `}`
 on such a line moves back a step. Pasted code keeps its indentation, moved
 as a block to where you paste it. **Tab** and **Shift+Tab** indent or
-outdent the selected lines. Code blocks in the documentation window have a
+outdent the selected lines. Code blocks in the documentation have a
 **Copy** button, and Spark examples a **New script** button that puts the
 example in a new script and opens it.
 
@@ -246,7 +246,10 @@ the ruler (M), placing again (B) and the grid height (Page Up / Page Down)
 are scene commands like the others and can be changed the same way. The **Help** menu also opens the tutorial, the
 **Interactive Tutorial** (the guided tour; **Don't show again** on its first
 card turns it off, this menu brings it back) and the other guides in a
-documentation window inside the editor.
+**Documentation** panel beside the scene view, so you can read a step and do
+it without one covering the other. **Float** in the panel's toolbar moves
+the page to a window of its own (**Dock** puts it back); the editor
+remembers which you chose (also **Help → Documentation as a panel**).
 
 ## Which panel gets the keys
 

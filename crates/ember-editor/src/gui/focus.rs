@@ -311,6 +311,7 @@ pub fn scope_name(ui: &UiState) -> &'static str {
         Some(Tab::Library) => "Starter Content",
         Some(Tab::Profiler) => "Profiler",
         Some(Tab::History) => "Undo History",
+        Some(Tab::Docs) => "Documentation",
         Some(Tab::Script(_)) => "script editor",
         Some(Tab::AnimGraph(_)) => "animation graph",
         None => "window",

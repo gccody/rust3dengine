@@ -42,6 +42,7 @@ impl Tabs<'_> {
             Tab::Assets => format!("{}  Assets", icons::FOLDER_OPEN).into(),
             Tab::Search => format!("{}  Search", icons::MAGNIFYING_GLASS).into(),
             Tab::History => format!("{}  Undo History", icons::CLOCK).into(),
+            Tab::Docs => format!("{}  Documentation", icons::BOOK_OPEN).into(),
             Tab::Library => format!("{}  Starter Content", icons::PACKAGE).into(),
             Tab::Profiler => {
                 let t = format!("{}  Profiler", icons::CHART_BAR);
@@ -155,6 +156,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Debug => debugger::show(u, self.core, self.ui),
             Tab::Search => search_panel::show(u, self.core, self.ui),
             Tab::History => super::history_panel::show(u, self.core, self.ui),
+            Tab::Docs => super::doc_viewer::panel(u, self.core, self.ui),
             Tab::Library => super::library::show(u, self.core, self.ui),
             Tab::Profiler => super::profiler_panel::show(u, self.core, self.ui),
             Tab::Script(p) => {
@@ -621,6 +623,17 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     super::doc_viewer::open(ui, page);
                     m.close();
                 }
+            }
+            m.separator();
+            let mut docked = ui.prefs.docs_docked;
+            if m.checkbox(&mut docked, "Documentation as a panel")
+                .on_hover_text(
+                    "On: pages open in a Documentation panel beside the scene view. Off: in a floating window",
+                )
+                .changed()
+            {
+                super::doc_viewer::set_docked(ui, docked);
+                m.close();
             }
             m.separator();
             commands::menu_item(m, Command::Shortcuts, core, ui);
