@@ -920,6 +920,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
             u.add_space(40.0);
         });
+    if let Some(edit) = widgets::take_linked_scale_edit(u.ctx()) {
+        ui.status(edit.message());
+    }
 
     // ---- Apply.
     for (kind, field) in key_actions {
