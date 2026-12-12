@@ -485,3 +485,47 @@ fn enum_fields_are_dropdowns_and_asset_fields_pick_their_kind_of_file() {
         h.texts_containing("Chase")
     );
 }
+
+/// Lena's player at the default layout: long signal signatures cut the
+/// "Connect" buttons and the script headers' buttons off at the
+/// inspector's right edge. Everything stays inside the panel.
+#[test]
+fn long_signal_signatures_never_push_buttons_out_of_the_inspector() {
+    let mut h = Harness::new();
+    h.core
+        .write_script(
+            "scripts/health.spk",
+            "export var health: float = 10.0\nsignal damaged(amount: float)\nsignal died()\n",
+            false,
+        )
+        .unwrap();
+    h.core
+        .write_script(
+            "scripts/inventory.spk",
+            "signal changed(item: str, count: int)\nsignal overflowed(item: str, count: int, limit: int, dropped: bool)\n",
+            false,
+        )
+        .unwrap();
+    let id = with_scripts(
+        &mut h,
+        "Player",
+        &["scripts/health.spk", "scripts/inventory.spk"],
+    );
+    let inspector = show(&mut h, id);
+    let connects: Vec<Rect> = h
+        .texts()
+        .iter()
+        .filter(|(t, _)| t.ends_with("Connect"))
+        .map(|(_, r)| *r)
+        .collect();
+    assert_eq!(connects.len(), 4, "{:?}", h.texts_containing("Connect"));
+    for r in &connects {
+        assert!(
+            r.max.x <= inspector.max.x + 0.5,
+            "a Connect button sticks out: {r:?} past {inspector:?}"
+        );
+    }
+    // The script headers' remove buttons are inside too.
+    let x = icon_on_line(&h, "inventory.spk", icons::X);
+    assert!(x.max.x <= inspector.max.x + 0.5, "{x:?} past {inspector:?}");
+}

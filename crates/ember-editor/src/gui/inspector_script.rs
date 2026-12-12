@@ -447,7 +447,11 @@ fn events_ui(
     for sig in &signals {
         u.push_id(("signal", &sig.name), |u| {
             u.horizontal(|u| {
-                u.label(RichText::new(format!("{}{}", sig.name, sig.signature())).monospace());
+                // The button first (right-aligned), then the signature in
+                // what is left, cut with "…" (the whole on hover): a long
+                // signature never widens the inspector past its edge and
+                // pushes the button out of sight.
+                let signature = format!("{}{}", sig.name, sig.signature());
                 u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
                     let full = entry.connections.len() >= MAX_CONNECTIONS_PER_SCRIPT;
                     if u.add_enabled(
@@ -468,6 +472,10 @@ fn events_ui(
                         });
                         c = true;
                     }
+                    u.with_layout(egui::Layout::left_to_right(egui::Align::Center), |u| {
+                        u.add(egui::Label::new(RichText::new(&signature).monospace()).truncate())
+                            .on_hover_text(&signature);
+                    });
                 });
             });
             let signal_types = sig.param_types();
