@@ -825,3 +825,52 @@ fn a_script_dropped_on_the_inspector_goes_onto_every_selected_object() {
     h.idle();
     assert!(!h.core.active_world().has::<Script>(a));
 }
+
+#[test]
+fn a_scaled_plates_collider_is_sized_in_metres() {
+    use ember_runtime::core::{Collider, ColliderShape};
+    let mut h = Harness::with_screen(LAPTOP);
+    let id = h.core.create_entity("Plate", None, None).unwrap();
+    set_scale(&mut h, id, Vec3::new(1.0, 0.1, 1.0));
+    h.core
+        .edit("collider", |w, _| {
+            w.insert(id, Collider::default())
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    assert!(
+        h.find_in("World size", inspector).is_some(),
+        "the World row"
+    );
+    assert!(h.find_containing("scaled 1 × 0.1 × 1").is_some());
+    // 0.5 m tall in the world: 5 of the plate's own units.
+    h.click(axis_field(&h, "World size", "Y"));
+    h.idle();
+    h.type_text("0.5");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    let ColliderShape::Box { half_extents } =
+        h.core.active_world().get::<Collider>(id).unwrap().shape
+    else {
+        panic!("a box")
+    };
+    assert!(
+        (half_extents * 2.0).abs_diff_eq(Vec3::new(1.0, 5.0, 1.0), 1e-4),
+        "{half_extents}"
+    );
+    // One undo step puts it back.
+    h.core.undo().unwrap();
+    assert_eq!(
+        h.core.active_world().get::<Collider>(id).unwrap().shape,
+        Collider::default().shape
+    );
+    // Unscaled: no World rows.
+    set_scale(&mut h, id, Vec3::ONE);
+    h.idle();
+    h.idle();
+    assert!(h.find_in("World size", h.panel(&Tab::Inspector)).is_none());
+}

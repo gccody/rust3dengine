@@ -1888,10 +1888,14 @@ fn component_body(
         }
         "collider" => {
             if let Some(col) = &mut rec.collider {
-                c |= collider_ui(u, id, col, &core.manifest.simulation.collision_layers);
-                if let Some(size) = super::trigger_note::world_size_note(core.active_world(), id) {
-                    widgets::hint(u, &size);
-                }
+                let scale = super::trigger_note::world_scale(core.active_world(), id);
+                c |= collider_ui(
+                    u,
+                    id,
+                    col,
+                    &core.manifest.simulation.collision_layers,
+                    scale,
+                );
                 if super::trigger_note::show(u, core, id) {
                     actions.push(InspectorAction::TriggerReachUp);
                 }
@@ -2798,7 +2802,17 @@ pub(super) fn layer_mask_row(
     changed
 }
 
-fn collider_ui(u: &mut Ui, id: EntityId, col: &mut Collider, layer_names: &[String]) -> bool {
+/// The collider's rows. `scale` is the entity's world scale when it is
+/// scaled: the sizes are in its own units, so World rows next to them edit
+/// the size in metres (what the physics builds), the way a level designer
+/// thinks about a plate scaled 0.1 tall.
+fn collider_ui(
+    u: &mut Ui,
+    id: EntityId,
+    col: &mut Collider,
+    layer_names: &[String],
+    scale: Option<Vec3>,
+) -> bool {
     let mut c = false;
     let defaults = Collider::default();
     let names = ["Box", "Sphere", "Capsule", "Cylinder"];
@@ -2860,6 +2874,9 @@ fn collider_ui(u: &mut Ui, id: EntityId, col: &mut Collider, layer_names: &[Stri
         }
         #[allow(unreachable_patterns)]
         _ => {}
+    }
+    if let Some(scale) = scale {
+        c |= collider_world_rows(u, col, scale);
     }
     c |= widgets::vec3_row(u, "Center offset", &mut col.offset, 0.01);
     let mut e = {
@@ -2934,6 +2951,61 @@ fn collider_ui(u: &mut Ui, id: EntityId, col: &mut Collider, layer_names: &[Stri
                 c |= layer_mask_row(u, "Collides with", "Layers this collider touches. Two colliders interact only if each one's layers are in the other's mask.", (id.0, "mask"), &mut col.mask, layer_names);
             });
     }
+    c
+}
+
+/// The World rows of a collider on an entity scaled `scale`: its sizes in
+/// metres, editable (converted back to the entity's units), and what the
+/// rows above are in.
+fn collider_world_rows(u: &mut Ui, col: &mut Collider, scale: Vec3) -> bool {
+    use super::trigger_note::scaled_collider;
+    let mut world = scaled_collider(col.shape, scale, true);
+    let mut c = false;
+    match &mut world {
+        ColliderShape::Box { half_extents } => {
+            let mut size = *half_extents * 2.0;
+            if widgets::vec3_row(u, "World size", &mut size, 0.01) {
+                *half_extents = size.max(Vec3::splat(1e-4)) * 0.5;
+                c = true;
+            }
+        }
+        ColliderShape::Sphere { radius } => {
+            c |= widgets::f32_row(u, "World radius", radius, 0.01, 1e-4..=1e5);
+        }
+        ColliderShape::Capsule {
+            half_height,
+            radius,
+        }
+        | ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => {
+            let mut h = *half_height * 2.0;
+            if widgets::f32_row(u, "World height", &mut h, 0.01, 0.0..=2e5) {
+                *half_height = h * 0.5;
+                c = true;
+            }
+            c |= widgets::f32_row(u, "World radius", radius, 0.01, 1e-4..=1e5);
+        }
+        #[allow(unreachable_patterns)]
+        _ => {}
+    }
+    if c {
+        col.shape = scaled_collider(world, scale, false);
+    }
+    let g = |v: f32| {
+        let s = format!("{v:.3}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    };
+    widgets::hint(
+        u,
+        &format!(
+            "The entity is scaled {} × {} × {}: sizes above are in its own units, World ones in metres.",
+            g(scale.x),
+            g(scale.y),
+            g(scale.z)
+        ),
+    );
     c
 }
 

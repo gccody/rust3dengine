@@ -1424,7 +1424,10 @@ fn the_scatter_brush_shows_what_it_paints_and_where() {
     for (text, r, clip) in h.texts_with_clip() {
         let shown = r.intersect(clip);
         if text.starts_with("Drag to paint") && shown.height() > 0.0 {
-            assert!(shown.max.y <= floor + 1.0, "{text:?} {shown:?} runs under {floor}");
+            assert!(
+                shown.max.y <= floor + 1.0,
+                "{text:?} {shown:?} runs under {floor}"
+            );
         }
     }
 }

@@ -102,37 +102,57 @@ pub fn show_static_mover(u: &mut Ui, core: &EditorCore, id: EntityId) -> bool {
     clicked
 }
 
-/// The world-space size of the box collider on `id` when the entity is scaled (its
-/// sizes in the inspector are in the entity's own units), e.g. "In the world: 3.00 ×
-/// 0.26 × 3.00 m (the entity is scaled 3 × 0.01 × 3)". `None` for other shapes, unscaled
-/// entities and non-finite transforms.
-pub fn world_size_note(world: &World, id: EntityId) -> Option<String> {
-    let col = world.get::<Collider>(id).map(|c| *c)?;
-    let ColliderShape::Box { half_extents } = col.shape else {
-        return None;
-    };
+/// The entity's world scale (absolute) when it is scaled at all: what the
+/// physics multiplies its collider's sizes by. `None` for unscaled entities
+/// and non-finite transforms.
+pub fn world_scale(world: &World, id: EntityId) -> Option<Vec3> {
     let (scale, _, _) = world
         .live_global_transform(id)
         .matrix()
         .to_scale_rotation_translation();
-    if !scale.is_finite() || (scale - Vec3::ONE).abs().max_element() < 1e-3 {
-        return None;
+    let scale = scale.abs();
+    (scale.is_finite()
+        && scale.min_element() > 1e-6
+        && (scale - Vec3::ONE).abs().max_element() >= 1e-3)
+        .then_some(scale)
+}
+
+/// A collider shape's sizes in the world for an entity scaled `scale`, or
+/// back (`to_world` false), the way the physics scales primitives: a box
+/// per axis, a sphere's radius by the largest scale, a capsule's or
+/// cylinder's height by Y and radius by the larger horizontal scale.
+pub fn scaled_collider(shape: ColliderShape, scale: Vec3, to_world: bool) -> ColliderShape {
+    let s = scale.abs().max(Vec3::splat(1e-6));
+    let by = |v: f32, k: f32| if to_world { v * k } else { v / k };
+    let radial = s.x.max(s.z);
+    match shape {
+        ColliderShape::Box { half_extents } => ColliderShape::Box {
+            half_extents: if to_world {
+                half_extents * s
+            } else {
+                half_extents / s
+            },
+        },
+        ColliderShape::Sphere { radius } => ColliderShape::Sphere {
+            radius: by(radius, s.max_element()),
+        },
+        ColliderShape::Capsule {
+            half_height,
+            radius,
+        } => ColliderShape::Capsule {
+            half_height: by(half_height, s.y),
+            radius: by(radius, radial),
+        },
+        ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => ColliderShape::Cylinder {
+            half_height: by(half_height, s.y),
+            radius: by(radius, radial),
+        },
+        #[allow(unreachable_patterns)]
+        other => other,
     }
-    let size = half_extents * 2.0 * scale.abs();
-    let g = |v: f32| {
-        let s = format!("{v:.3}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    };
-    Some(format!(
-        "In the world: {:.2} × {:.2} × {:.2} m (sizes above are in the entity's own units; it \
-         is scaled {} × {} × {})",
-        size.x,
-        size.y,
-        size.z,
-        g(scale.x),
-        g(scale.y),
-        g(scale.z)
-    ))
 }
 
 #[cfg(test)]
@@ -179,13 +199,20 @@ mod tests {
         assert!(text.contains("level with the top of `Floor`"), "{text}");
         assert!(core.trigger_reach_up(lava, DEFAULT_REACH).unwrap());
         assert!(note(&core, lava).is_none());
-        // Its height now reads 26 units: the size note gives metres.
-        let size = world_size_note(&core.world, lava).unwrap();
+        // Its height now reads 26 units: the World row gives metres.
+        let scale = world_scale(&core.world, lava).unwrap();
+        let shape = core.world.get::<Collider>(lava).unwrap().shape;
+        let ColliderShape::Box { half_extents } = scaled_collider(shape, scale, true) else {
+            panic!("{shape:?}")
+        };
         assert!(
-            size.starts_with("In the world: 3.00 × 0.26 × 3.00 m"),
-            "{size}"
+            (half_extents * 2.0).abs_diff_eq(Vec3::new(3.0, 0.26, 3.0), 0.005),
+            "{half_extents}"
         );
-        assert!(size.contains("scaled 3 × 0.01 × 3"), "{size}");
+        assert!(
+            scale.abs_diff_eq(Vec3::new(3.0, 0.01, 3.0), 1e-5),
+            "{scale}"
+        );
         // Drawing it does not panic.
         let ctx = egui::Context::default();
         core.undo().unwrap();
@@ -198,15 +225,61 @@ mod tests {
     }
 
     #[test]
-    fn unscaled_or_round_colliders_get_no_size_note() {
+    fn collider_sizes_convert_to_the_world_and_back() {
+        let scale = Vec3::new(2.0, 0.1, 4.0);
+        let b = ColliderShape::Box {
+            half_extents: Vec3::new(0.5, 2.5, 0.5),
+        };
+        let ColliderShape::Box { half_extents } = scaled_collider(b, scale, true) else {
+            panic!()
+        };
+        // 5 local units tall on a plate scaled 0.1 is 0.5 m.
+        assert!(half_extents.abs_diff_eq(Vec3::new(1.0, 0.25, 2.0), 1e-6));
+        let back = scaled_collider(scaled_collider(b, scale, true), scale, false);
+        let ColliderShape::Box { half_extents } = back else {
+            panic!()
+        };
+        assert!(half_extents.abs_diff_eq(Vec3::new(0.5, 2.5, 0.5), 1e-5));
+        let ColliderShape::Sphere { radius } =
+            scaled_collider(ColliderShape::Sphere { radius: 0.5 }, scale, true)
+        else {
+            panic!()
+        };
+        assert!((radius - 2.0).abs() < 1e-6, "the largest scale");
+        let ColliderShape::Capsule {
+            half_height,
+            radius,
+        } = scaled_collider(
+            ColliderShape::Capsule {
+                half_height: 1.0,
+                radius: 0.5,
+            },
+            scale,
+            true,
+        )
+        else {
+            panic!()
+        };
+        assert!((half_height - 0.1).abs() < 1e-6 && (radius - 2.0).abs() < 1e-6);
+        // Unscaled and degenerate transforms have no world scale.
         let mut w = World::new();
-        let id = w.spawn_named("Box");
+        let id = w.spawn();
         w.insert(id, Transform::default()).unwrap();
-        w.insert(id, Collider::default()).unwrap();
-        assert_eq!(world_size_note(&w, id), None);
-        w.get_mut::<Transform>(id).unwrap().scale = Vec3::splat(2.0);
-        assert!(world_size_note(&w, id).is_some());
-        w.get_mut::<Collider>(id).unwrap().shape = ColliderShape::Sphere { radius: 0.5 };
-        assert_eq!(world_size_note(&w, id), None);
+        w.update_global_transforms();
+        assert_eq!(world_scale(&w, id), None);
+        w.insert(
+            id,
+            Transform {
+                scale: Vec3::new(1.0, -0.1, 1.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        w.update_global_transforms();
+        assert!(
+            world_scale(&w, id)
+                .unwrap()
+                .abs_diff_eq(Vec3::new(1.0, 0.1, 1.0), 1e-5)
+        );
     }
 }
