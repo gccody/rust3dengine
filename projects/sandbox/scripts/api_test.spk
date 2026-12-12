@@ -482,6 +482,7 @@ fn on_start() {
     audio_mixer_start()
     gameplay_services_checks()
     nav_checks_start()
+    sequence_checks_start()
     particle_checks_start()
 }
 
@@ -756,6 +757,7 @@ fn on_update(dt: float) {
     audio_mixer_frame()
     nav_checks_update()
     particle_checks_update()
+    sequence_checks_update()
     ui.text("API checks: " + str(checks) + "  failures: " + str(failures), vec2(16, 16), 20.0, vec3(1, 1, 1))
     if frames == 1 {
         check(dt > 0.0, "dt positive")
@@ -1299,6 +1301,40 @@ let nav_west = vec3(-54, 0, -2)
 let nav_east = vec3(-46, 0, -2)
 var probe_goal = vec3(0, 0, 0)
 
+// ---- sequences (the "Cutscene" entity plays assets/sequences/api_test.sequence:
+// a 0.5 s lift of itself with events "a" at 0.1 s and "b" at 0.2 s)
+fn sequence_checks_start() {
+    let c = world.find("Cutscene")
+    check(near(c.sequence_duration(), 0.5), "sequence_duration")
+    check(not c.is_sequence_playing(), "sequence not playing before play_sequence")
+    c.seek_sequence(0.05)
+    check(near(c.sequence_time(), 0.05), "seek_sequence / sequence_time")
+    c.play_sequence()
+    check(c.is_sequence_playing(), "play_sequence")
+}
+
+fn sequence_checks_update() {
+    let c = world.find("Cutscene")
+    if at(3) {
+        c.pause_sequence()
+        check(not c.is_sequence_playing(), "pause_sequence")
+        let t = c.sequence_time()
+        check(t > 0.05 and t < 0.5, "a paused sequence keeps its time")
+        c.play_sequence()
+    }
+    if at(60) {
+        check(c.get_int("events") == 2, "on_sequence_event")
+        check(c.get_str("last") == "b", "on_sequence_event order")
+        check(c.get_int("finished") == 1, "on_sequence_finished")
+        check(near(c.position.y, 1.0), "sequence transform track")
+        check(not c.is_sequence_playing(), "a finished sequence stops")
+        c.stop_sequence()
+        check(near(c.sequence_time(), 0.0), "stop_sequence rewinds")
+        c.set_sequence("assets/sequences/api_test.sequence")
+        check(not c.is_sequence_playing(), "set_sequence")
+    }
+}
+
 fn nav_checks_start() {
     check(nav.has_mesh(), "nav.has_mesh")
     let path = nav.find_path(nav_west, nav_east)
@@ -1707,6 +1743,16 @@ fn lighting_checks() {
     check(env.ssr_quality() == "high", "env.ssr_quality")
     env.set_ssr_quality("medium")
     env.set_ssr_enabled(false)
+    check(not env.ssgi_enabled(), "screen-space GI off by default")
+    env.set_ssgi_enabled(true)
+    check(env.ssgi_enabled(), "env.set_ssgi_enabled")
+    env.set_ssgi_quality("low")
+    check(env.ssgi_quality() == "low", "env.ssgi_quality")
+    env.set_ssgi_intensity(3.0)
+    check(env.ssgi_intensity() == 1.0, "env.set_ssgi_intensity clamps")
+    env.set_ssgi_quality("medium")
+    env.set_ssgi_intensity(1.0)
+    env.set_ssgi_enabled(false)
     check(env.reflection_probes_per_frame() == 4, "env.reflection_probes_per_frame")
     env.set_reflection_probes_per_frame(6)
     check(env.reflection_probes_per_frame() == 6, "env.set_reflection_probes_per_frame")

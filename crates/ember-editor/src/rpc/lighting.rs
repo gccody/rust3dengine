@@ -1,18 +1,21 @@
 //! JSON-RPC methods for the lighting features: baking irradiance volumes (queued, run by
 //! the editor's renderer a few probes per frame, polled with `lighting.bake_status`) and
-//! the scene's volumetric fog and screen-space reflections. The `irradiance_volume` and
+//! the scene's volumetric fog, screen-space reflections and screen-space GI. The `irradiance_volume` and
 //! `area_light` components are edited with the generic component methods. Kept separate
 //! from [`super::methods`] so each subsystem owns its table; `rpc.methods` and
 //! `docs/rpc.md` list every table.
 
 use ember_runtime::core::EntityId;
-use ember_runtime::core::lighting::{ScreenSpaceReflectionSettings, VolumetricFogSettings};
+use ember_runtime::core::lighting::{
+    ScreenSpaceGiSettings, ScreenSpaceReflectionSettings, VolumetricFogSettings,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::methods::MethodDoc;
 use super::server::RpcError;
+use crate::core::lighting::LightingEnvironmentEdit;
 use crate::core::{EditorCore, EditorError};
 
 /// The lighting methods, in documentation order.
@@ -35,12 +38,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "lighting.environment",
         params: "",
-        doc: "The scene's (or the running game's) volumetric fog and screen-space reflection settings: {volumetric_fog, ssr}.",
+        doc: "The scene's (or the running game's) volumetric fog, screen-space reflection and screen-space GI settings: {volumetric_fog, ssr, ssgi}.",
     },
     MethodDoc {
         name: "lighting.set_environment",
-        params: "volumetric_fog?: object, ssr?: object",
-        doc: "Change volumetric fog and/or screen-space reflection settings: each object's fields replace the current ones (fields not given are kept); values are clamped to their ranges, unknown fields are errors. One undo step. Returns lighting.environment.",
+        params: "volumetric_fog?: object, ssr?: object, ssgi?: object",
+        doc: "Change volumetric fog, screen-space reflection and/or screen-space GI settings: each object's fields replace the current ones (fields not given are kept); values are clamped to their ranges, unknown fields are errors. One undo step. Returns lighting.environment.",
     },
 ];
 
@@ -70,8 +73,7 @@ fn status(core: &EditorCore) -> Result<Value, RpcError> {
 }
 
 fn environment(core: &EditorCore) -> Result<Value, RpcError> {
-    let (fog, ssr) = core.lighting_environment();
-    Ok(json!({ "volumetric_fog": to_json(fog)?, "ssr": to_json(ssr)? }))
+    to_json(core.lighting_environment())
 }
 
 /// `current` with the fields of the JSON object `patch` replaced (unknown fields are
@@ -125,20 +127,26 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
         }
         "lighting.environment" => environment(core),
         "lighting.set_environment" => (|| {
-            let (fog, ssr) = core.lighting_environment();
-            let fog = param(p, "volumetric_fog")
-                .map(|v| merged::<VolumetricFogSettings>(&fog, v, "volumetric_fog"))
-                .transpose()?;
-            let ssr = param(p, "ssr")
-                .map(|v| merged::<ScreenSpaceReflectionSettings>(&ssr, v, "ssr"))
-                .transpose()?;
-            if fog.is_none() && ssr.is_none() {
+            let env = core.lighting_environment();
+            let edit = LightingEnvironmentEdit {
+                volumetric_fog: param(p, "volumetric_fog")
+                    .map(|v| {
+                        merged::<VolumetricFogSettings>(&env.volumetric_fog, v, "volumetric_fog")
+                    })
+                    .transpose()?,
+                ssr: param(p, "ssr")
+                    .map(|v| merged::<ScreenSpaceReflectionSettings>(&env.ssr, v, "ssr"))
+                    .transpose()?,
+                ssgi: param(p, "ssgi")
+                    .map(|v| merged::<ScreenSpaceGiSettings>(&env.ssgi, v, "ssgi"))
+                    .transpose()?,
+            };
+            if edit == LightingEnvironmentEdit::default() {
                 return Err(RpcError::invalid_params(
-                    "give `volumetric_fog` and/or `ssr`",
+                    "give `volumetric_fog`, `ssr` and/or `ssgi`",
                 ));
             }
-            core.set_lighting_environment(fog, ssr)
-                .map_err(from_editor)?;
+            core.set_lighting_environment(edit).map_err(from_editor)?;
             environment(core)
         })(),
         _ => return None,

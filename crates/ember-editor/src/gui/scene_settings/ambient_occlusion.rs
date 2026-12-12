@@ -1,13 +1,23 @@
 //! Ambient Occlusion: screen-space contact darkening in creases and
 //! corners.
 
-use egui::Ui;
+use egui::{RichText, Ui};
 
 use super::super::icons;
 use super::super::prop_rows;
+use super::super::theme::PALETTE;
 use super::section::{Section, SectionCtx};
 
 fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
+    if ctx.settings.environment.ssgi.enabled && ctx.settings.environment.ssao.enabled {
+        u.label(
+            RichText::new(
+                "Screen-space GI is on and replaces this: its rays that miss are the occlusion.",
+            )
+            .small()
+            .color(PALETTE.warning),
+        );
+    }
     let d = &ctx.defaults.environment.ssao;
     let a = &mut ctx.settings.environment.ssao;
     let mut c = false;

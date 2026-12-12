@@ -27,6 +27,8 @@ pub use probes::{ProbeRefreshRequest, ProbeRefreshStep};
 mod scale;
 pub use scale::{MAX_RENDER_SCALE, MIN_RENDER_SCALE, clamp_render_scale, scaled_size};
 mod screen_fx;
+mod ssgi;
+pub(crate) use ssgi::SsgiTargets;
 mod stats;
 mod trails;
 mod wire;
@@ -2898,7 +2900,14 @@ impl Renderer {
                             .unwrap_or(&self.ibl.brdf_lut_view),
                     ),
                     wgpu::BindingResource::Sampler(&self.samplers.ibl),
-                    wgpu::BindingResource::TextureView(&targets.ao_view),
+                    // Screen-space GI takes the SSAO slot while it runs.
+                    wgpu::BindingResource::TextureView(
+                        targets
+                            .fx
+                            .as_ref()
+                            .and_then(|f| f.ssgi.as_ref())
+                            .map_or(&targets.ao_view, |g| &g.output),
+                    ),
                     self.fog_buffer.as_entire_binding(),
                     wgpu::BindingResource::TextureView(&self.shadow_atlas.view),
                     self.probes_buffer.as_entire_binding(),

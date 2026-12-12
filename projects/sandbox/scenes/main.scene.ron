@@ -693,5 +693,12 @@
       nav_agent: (agent_type: 1, speed: 5.0, radius: 0.7, base_offset: 1.0),
       script: (path: "scripts/nav_jumper.spk"),
     ),
+    (
+      id: 411,
+      name: "Cutscene",
+      transform: (translation: (6.0, 0.0, 6.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      sequence_player: (sequence: "assets/sequences/api_test.sequence", play_on_start: false),
+      script: (path: "scripts/cutscene_probe.spk"),
+    ),
   ],
 )

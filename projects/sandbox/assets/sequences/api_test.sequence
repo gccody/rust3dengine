@@ -1,0 +1,21 @@
+(
+  description: "Checked by scripts/api_test.spk: lifts the Cutscene entity and fires two events.",
+  duration: 0.5,
+  tracks: [
+    (
+      name: "Lift",
+      kind: Transform((
+        position: ([], [(time: 0.0, value: 0.0, interp: Linear), (time: 0.5, value: 1.0, interp: Linear)], []),
+      )),
+    ),
+    (
+      name: "Cues",
+      kind: Event((
+        keys: [
+          (time: 0.1, name: "a"),
+          (time: 0.2, name: "b"),
+        ],
+      )),
+    ),
+  ],
+)

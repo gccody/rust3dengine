@@ -210,10 +210,12 @@ pub(crate) struct FxTargets {
     pub linear_depth: wgpu::Buffer,
     /// Reads the single-sample depth and writes `linear_depth` (the linear depth pass).
     pub linear_group: wgpu::BindGroup,
-    /// The previous frame's HDR image (reflections only).
+    /// The previous frame's HDR image (reflections and screen-space GI).
     pub history: Option<HistoryChain>,
     /// The fog composite's group and the serial of the fog volume it binds.
     pub composite: Option<(u64, wgpu::BindGroup)>,
+    /// Screen-space GI's buffers (while a frame uses it; they read `history`).
+    pub ssgi: Option<crate::renderer::SsgiTargets>,
 }
 
 /// The reflection history: a mip chain blitted from the HDR target every frame.

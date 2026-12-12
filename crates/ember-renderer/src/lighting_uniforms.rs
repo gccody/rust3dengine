@@ -72,6 +72,9 @@ pub(crate) struct ScreenFxUniform {
     /// xy: reciprocal of the froxel grid's size in pixels, z: frame width in pixels (the row
     /// length of the linear depth buffer).
     pub vfog_grid: [f32; 4],
+    /// x: screen-space GI replaces SSAO (lighting binding 7 holds its irradiance), y:
+    /// intensity.
+    pub ssgi: [f32; 4],
 }
 
 /// Parameters of the volumetric fog compute passes (`Vfog`).
@@ -147,7 +150,7 @@ mod tests {
         assert_eq!(size_of::<GiUniform>(), 16 + MAX_FRAME_VOLUMES * 176);
         assert_eq!(size_of::<GpuAreaLight>(), 4 * 16);
         assert_eq!(size_of::<AreaUniform>(), 16 + MAX_AREA_LIGHTS * 64);
-        assert_eq!(size_of::<ScreenFxUniform>(), 128 + 4 * 16);
+        assert_eq!(size_of::<ScreenFxUniform>(), 128 + 5 * 16);
         assert_eq!(size_of::<VfogUniform>(), 256 + 5 * 16);
         assert_eq!(size_of::<ShProjectUniform>(), 16 + 12 * 16);
         assert_eq!(size_of::<ReshadeUniform>(), 4 * 16 + 12 * 16);

@@ -5,6 +5,10 @@
 //! ([`Material::shader_textures`]) are loaded by the scene renderer as the kind each
 //! `// @texture` declares ([`texture_use`]).
 //!
+//! A material graph (`.matgraph`, [`ember_core::material_graph`]) is a shader too: its
+//! source is the WGSL the graph compiles to ([`graph_shader`]), so graphs get the same
+//! validation, caching and hot reload as `.wgsl` files, and their errors name the node.
+//!
 //! Shader code is untrusted (a scene from the internet can carry one), so every failure is
 //! a reported error, never a panic: a material whose shader cannot be read, compiled or
 //! created on the GPU renders with an unmistakable magenta *error material* and the error
@@ -19,6 +23,7 @@ use ember_core::Material;
 use ember_core::assets::AssetSource;
 use ember_core::glam::{Vec3, Vec4};
 use ember_core::import_settings::TextureUse;
+use ember_core::material_graph::{self, GraphShader, is_graph_path};
 use ember_core::material_shader::{ShaderRef, parse_shader_ref};
 use ember_renderer::custom_shader::{self, CompiledShader, CustomShaderError, MAX_SOURCE_BYTES};
 use ember_renderer::{
@@ -89,6 +94,9 @@ pub fn shader_source(
                     known.join(", ")
                 )
             }),
+        ShaderRef::Asset(path) if is_graph_path(path) => {
+            graph_shader(assets, path).map(|g| Cow::Owned(g.source))
+        }
         ShaderRef::Asset(path) => {
             if assets
                 .size(path)
@@ -116,8 +124,60 @@ pub fn compile_reference(
     reference: &str,
 ) -> Result<CompiledShader, String> {
     let parsed = parse_shader_ref(reference).map_err(|e| e.to_string())?;
+    if let ShaderRef::Asset(path) = &parsed
+        && is_graph_path(path)
+    {
+        let graph = graph_shader(assets, path)?;
+        return custom_shader::compile(&graph.source)
+            .map_err(|e| describe_graph(reference, &graph, &e));
+    }
     let source = shader_source(assets, &parsed)?;
     custom_shader::compile(&source).map_err(|e| describe(reference, &e))
+}
+
+/// Reads the material graph `path` and compiles it to custom-shader WGSL (not validated
+/// yet: [`compile_reference`] does that).
+///
+/// # Errors
+/// A readable message for unreadable or malformed files and for the graph's problems
+/// (the first one, naming its node, and how many more there are).
+pub fn graph_shader(assets: &dyn AssetSource, path: &str) -> Result<GraphShader, String> {
+    if assets
+        .size(path)
+        .is_some_and(|n| n > material_graph::MAX_GRAPH_BYTES as u64)
+    {
+        return Err(format!(
+            "{path}: the material graph is larger than {} bytes",
+            material_graph::MAX_GRAPH_BYTES
+        ));
+    }
+    let bytes = assets.read(path).map_err(|e| format!("{path}: {e}"))?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| format!("{path}: the graph is not UTF-8 text"))?;
+    let graph = material_graph::parse_graph(&text).map_err(|e| format!("{path}: {e}"))?;
+    material_graph::compile(&graph).map_err(|errors| {
+        let more = match errors.len() {
+            0 | 1 => String::new(),
+            n => format!(" (and {} more)", n - 1),
+        };
+        let first = errors.first().map_or_else(
+            || "the graph does not compile".to_string(),
+            ToString::to_string,
+        );
+        format!("{path}: {first}{more}")
+    })
+}
+
+/// A validation error of a graph's generated shader, named after the node whose code the
+/// error is in (the generated line means nothing to the artist).
+pub fn describe_graph(reference: &str, graph: &GraphShader, error: &CustomShaderError) -> String {
+    let message = error
+        .diagnostic()
+        .map_or_else(|| error.to_string(), |d| d.message.clone());
+    match error.line().and_then(|l| graph.node_at_line(l)) {
+        Some(node) => format!("{reference}: node {node}: {message}"),
+        None => format!("{reference}: {message}"),
+    }
 }
 
 /// `"<reference>:<line>: <message>"` (or without the line when the error has none).

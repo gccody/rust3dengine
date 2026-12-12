@@ -28,6 +28,7 @@ pub mod grading;
 pub mod physics;
 pub mod reflection_probes;
 pub mod reflections;
+pub mod screen_space_gi;
 pub mod section;
 pub mod sections;
 pub mod shadows;
@@ -562,6 +563,12 @@ fn run_action(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, a: P
         PanelAction::SkyPreset(preset) => {
             let r = core.apply_sky_preset(preset);
             ui.report(r, |_| format!("Sky preset: {}", preset.label()));
+        }
+        PanelAction::SetVolumeUpdate(id, update) => {
+            let r = core.set_volume_update(id, update);
+            ui.report(r, |_| {
+                format!("Irradiance volume update: {}", update.label())
+            });
         }
         PanelAction::Select(id) => {
             if core.active_world().contains(id) {

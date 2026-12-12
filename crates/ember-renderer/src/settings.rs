@@ -4,7 +4,9 @@
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
-use crate::lighting::{ScreenSpaceReflectionSettings, VolumetricFogSettings};
+use crate::lighting::{
+    ScreenSpaceGiSettings, ScreenSpaceReflectionSettings, VolumetricFogSettings,
+};
 
 /// Tonemapping operator applied when converting the HDR scene to display range.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -515,6 +517,8 @@ pub struct RenderSettings {
     pub volumetric_fog: VolumetricFogSettings,
     /// Screen-space reflections (off by default).
     pub ssr: ScreenSpaceReflectionSettings,
+    /// Screen-space global illumination (off by default).
+    pub ssgi: ScreenSpaceGiSettings,
     /// Reflection probes shaded per frame (clamped to
     /// `1..=`[`crate::effects::MAX_FRAME_PROBES`], default
     /// [`crate::effects::DEFAULT_FRAME_PROBES`]): the most relevant visible probes are kept
@@ -547,6 +551,7 @@ impl Default for RenderSettings {
             depth_of_field: DepthOfFieldSettings::default(),
             volumetric_fog: VolumetricFogSettings::default(),
             ssr: ScreenSpaceReflectionSettings::default(),
+            ssgi: ScreenSpaceGiSettings::default(),
             max_reflection_probes: crate::effects::DEFAULT_FRAME_PROBES as u32,
         }
     }
@@ -704,6 +709,15 @@ mod tests {
                 max_roughness: 0.3,
                 max_distance: 12.0,
                 thickness: 0.2,
+            },
+            ssgi: ScreenSpaceGiSettings {
+                enabled: true,
+                quality: crate::lighting::LightingQuality::High,
+                intensity: 0.75,
+                max_distance: 3.0,
+                thickness: 0.25,
+                temporal: false,
+                denoise: false,
             },
             max_reflection_probes: 6,
         };

@@ -12,6 +12,10 @@ pub const PAUSE: &str = "\u{E39E}";
 pub const STOP: &str = "\u{E46C}";
 /// Phosphor `skip_forward`.
 pub const SKIP_FORWARD: &str = "\u{E5A6}";
+/// Phosphor `skip_back`.
+pub const SKIP_BACK: &str = "\u{E5A4}";
+/// Phosphor `repeat`.
+pub const REPEAT: &str = "\u{E3F6}";
 /// Phosphor `arrows_out_cardinal`.
 pub const ARROWS_OUT_CARDINAL: &str = "\u{E0A4}";
 /// Phosphor `arrows_clockwise`.
@@ -162,6 +166,8 @@ pub const TERMINAL_WINDOW: &str = "\u{EAE8}";
 pub const CARET_DOWN: &str = "\u{E136}";
 /// Phosphor `caret_right`.
 pub const CARET_RIGHT: &str = "\u{E13A}";
+/// Phosphor `caret_left`.
+pub const CARET_LEFT: &str = "\u{E138}";
 /// Phosphor `dots_three`.
 pub const DOTS_THREE: &str = "\u{E1FE}";
 /// Phosphor `dots_three_vertical`.

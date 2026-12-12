@@ -7,10 +7,15 @@ into its own PBR mesh shader. Your code changes the surface; the engine keeps do
 everything else (every light, shadows, fog, SSAO, MSAA, skinning, morph targets, the
 depth prepass and the shadow pass), so a displaced vertex also casts a displaced shadow.
 
+Prefer nodes to code? A **material graph** (`.matgraph`, [materials.md](materials.md))
+builds the same effects by wiring nodes in the editor and compiles to exactly this kind
+of shader; everything below (parameters, textures, limits, safety rules) applies to it.
+
 ## Using a shader
 
 In the inspector, a mesh renderer's material (or a `.material.ron` asset) has a
-**Shader** row. Pick one of the five built-in presets or a `.wgsl` file of the project;
+**Shader** row. Pick one of the built-in presets, a material graph or a `.wgsl` file of
+the project;
 the parameters the shader declares appear below it as sliders and colour pickers.
 **Edit a copy** writes the preset into `shaders/<name>.wgsl` and switches the material
 to it.
@@ -73,8 +78,10 @@ Define any of these (at least one); other helper functions of your own are allow
 The input structs (`VertexInput`, `SurfaceInput`, `Surface`, `LightInput`) are
 documented field by field in `crates/ember-renderer/src/shaders/custom_types.wgsl`. In
 short: world and object positions, normals, tangent, view direction, UVs, vertex colour,
-the entity's origin, the pixel coordinate, `time` (seconds, wraps every 4096 s) and your
-`params`.
+the entity's origin, the pixel coordinate, `time` (seconds, wraps every 4096 s), the
+pixel's `camera_distance` (metres; `SurfaceInput` only) and your `params`. `Surface`
+also carries the clearcoat layer (`clearcoat`, `clearcoat_roughness`) and the `sheen`
+colour, filled from the material, so `surface` can lacquer or velvet just part of it.
 
 Helpers you may call:
 

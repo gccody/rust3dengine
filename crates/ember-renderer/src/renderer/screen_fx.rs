@@ -11,6 +11,9 @@
 //! then a fullscreen composite over the opaque scene and the sky inside the forward pass
 //! (transparents and particles apply it themselves).
 //!
+//! Screen-space GI (`ssgi.rs`) shares the linear depth and the history: its passes run
+//! after the linear depth pass and read the previous frame's image like the reflections.
+//!
 //! Everything is created the first time a frame uses it: a renderer that never enables
 //! these effects compiles no extra pipeline and holds a few hundred bytes of uniforms.
 //! Captures (reflection probes, irradiance bakes) and the data debug views skip both
@@ -52,10 +55,14 @@ const CS: wgpu::ShaderStages = wgpu::ShaderStages::COMPUTE;
 pub(super) struct FxPlan {
     /// The linear depth pass runs.
     pub linear_depth: bool,
-    /// Reflections are traced: the HDR image is kept for the next frame.
+    /// Reflections are traced.
     pub ssr: bool,
+    /// The HDR image is kept for the next frame (reflections or screen-space GI read it).
+    pub history: bool,
     /// Volumetric fog: froxel grid size (columns, rows, slices).
     pub vfog: Option<[u32; 3]>,
+    /// Screen-space GI's passes (it replaces SSAO).
+    pub ssgi: Option<super::ssgi::SsgiPlan>,
 }
 
 /// The regular view's camera of a frame (what the effects reproject from).
@@ -120,6 +127,8 @@ pub(super) struct ScreenFxState {
     pub(super) placeholder_depth: wgpu::Buffer,
     pipelines: Option<FxPipelines>,
     vfog_pipelines: Option<VfogPipelines>,
+    /// Screen-space GI's pipelines and parameters (from its first frame on).
+    pub(super) ssgi_pipelines: Option<super::ssgi::SsgiPipelines>,
     volume: Option<FogVolume>,
     next_serial: u64,
     /// The previous main frame's view and projection, and its number.
@@ -170,6 +179,7 @@ impl ScreenFxState {
             }),
             pipelines: None,
             vfog_pipelines: None,
+            ssgi_pipelines: None,
             volume: None,
             next_serial: 0,
             prev: None,
@@ -564,8 +574,9 @@ fn gpu_area_light(l: &AreaLightDesc) -> Option<GpuAreaLight> {
 }
 
 impl Renderer {
-    /// GPU memory held by the screen effects in bytes: the fog volume, the linear depth
-    /// and the reflection history (0 while neither effect was ever used).
+    /// GPU memory held by the screen effects in bytes: the fog volume, the linear depth,
+    /// the reflection history and screen-space GI's buffers (0 while no effect was ever
+    /// used).
     #[must_use]
     pub fn screen_effects_memory(&self) -> u64 {
         let targets = self
@@ -575,7 +586,9 @@ impl Renderer {
             .map_or(0, |(w, h, f)| {
                 let pixels = u64::from(w) * u64::from(h);
                 // Linear depth (4 bytes), history (8 bytes, plus a third for the mips).
-                pixels * 4 + f.history.as_ref().map_or(0, |_| pixels * 8 * 4 / 3)
+                pixels * 4
+                    + f.history.as_ref().map_or(0, |_| pixels * 8 * 4 / 3)
+                    + f.ssgi.as_ref().map_or(0, |g| g.bytes)
             });
         targets + self.fx.volume_bytes()
     }
@@ -610,7 +623,16 @@ impl Renderer {
             && finite_or(ssr_settings.max_roughness, 0.0) > 0.0;
         let fog_settings = &settings.volumetric_fog;
         let vfog = allowed && fog_settings.is_active();
-        if !ssr && !vfog {
+        let ssgi = super::ssgi::wanted(&settings.ssgi, allowed);
+        if !ssgi
+            && let Some(fx_targets) = self.targets.as_mut().and_then(|t| t.fx.as_mut())
+            && fx_targets.ssgi.take().is_some()
+        {
+            // Binding 7 goes back to the SSAO target.
+            self.lighting_group = None;
+        }
+        let history = ssr || ssgi;
+        if !history && !vfog {
             if self.fx.uniform_active {
                 ctx.queue.write_buffer(
                     &self.fx.uniform,
@@ -657,16 +679,36 @@ impl Renderer {
                 size,
             )
         });
-        if ssr && fx_targets.history.is_none() {
+        if history && fx_targets.history.is_none() {
             fx_targets.history = Some(new_history(
                 device,
                 &self.mipgen,
                 &targets.hdr_view,
                 (targets.width, targets.height),
             ));
-            // A new history holds nothing yet.
+            // A new history holds nothing yet, and the GI buffers read the old one.
+            fx_targets.ssgi = None;
             self.fx.history_frame = None;
             self.lighting_group = None;
+        }
+        if ssgi {
+            let pipelines = self
+                .fx
+                .ssgi_pipelines
+                .get_or_insert_with(|| super::ssgi::SsgiPipelines::new(device, &ctx.queue));
+            if fx_targets.ssgi.is_none()
+                && let Some(buffers) = super::ssgi::SsgiTargets::new(
+                    device,
+                    pipelines,
+                    targets,
+                    &self.samplers.linear_clamp,
+                )
+                && let Some(f) = targets.fx.as_mut()
+            {
+                // Binding 7 of the lighting group is the GI image now.
+                f.ssgi = Some(buffers);
+                self.lighting_group = None;
+            }
         }
 
         // The fog volume follows the view size and quality.
@@ -742,8 +784,10 @@ impl Renderer {
             .and_then(|t| t.fx.as_ref())
             .and_then(|f| f.history.as_ref())
             .map_or(1, |h| h.mips);
-        let ssr_ready =
-            ssr && self.fx.history_frame.is_some_and(|f| f + 1 == frame_number) && prev.is_some();
+        let history_ready = history
+            && self.fx.history_frame.is_some_and(|f| f + 1 == frame_number)
+            && prev.is_some();
+        let ssr_ready = ssr && history_ready;
         let inv_view = camera.view.inverse();
         let mut uniform = ScreenFxUniform {
             reproject: prev
@@ -773,8 +817,29 @@ impl Renderer {
         let mut plan = FxPlan {
             linear_depth: true,
             ssr,
+            history,
             vfog: None,
+            ssgi: None,
         };
+        if ssgi {
+            plan.ssgi = self.prepare_ssgi(
+                ctx,
+                &settings.ssgi,
+                camera,
+                prev,
+                history_ready,
+                history_mips,
+                frame_number,
+            );
+            if plan.ssgi.is_some() {
+                uniform.ssgi = [
+                    1.0,
+                    finite_or(settings.ssgi.intensity, 1.0).clamp(0.0, 1.0),
+                    0.0,
+                    0.0,
+                ];
+            }
+        }
         if let (Some(grid), Some(volume)) = (fog_grid_size, self.fx.volume.as_mut()) {
             let distance = finite_or(fog_settings.distance, 64.0).clamp(1.0, 1e4);
             uniform.vfog = [1.0, distance, grid[2] as f32, 0.0];
@@ -837,7 +902,7 @@ impl Renderer {
         ctx.queue
             .write_buffer(&self.fx.uniform, 0, bytemuck::bytes_of(&uniform));
         self.fx.uniform_active = true;
-        if ssr {
+        if history {
             self.fx.history_frame = Some(frame_number);
         }
         self.fx.prev = Some((camera.view, camera.proj, frame_number));
@@ -845,9 +910,9 @@ impl Renderer {
         plan
     }
 
-    /// Whether rendering `frame` would trace reflections without a previous frame to read
-    /// (the first frame after enabling them, or after a resize or an MSAA change, which
-    /// recreate the targets and the history with them).
+    /// Whether rendering `frame` would trace reflections or screen-space GI without a
+    /// previous frame to read (the first frame after enabling them, or after a resize or an
+    /// MSAA change, which recreate the targets and the history with them).
     pub(super) fn ssr_needs_history(
         &mut self,
         ctx: &GpuContext,
@@ -855,8 +920,8 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> bool {
-        let settings = &frame.settings.ssr;
-        if !settings.enabled || frame.debug_view.is_data_view() {
+        let traced = frame.settings.ssr.enabled || frame.settings.ssgi.is_active();
+        if !traced || frame.debug_view.is_data_view() {
             return false;
         }
         let samples = self.supported_samples(ctx, frame.settings.msaa_sample_count());
@@ -871,26 +936,35 @@ impl Renderer {
                 .is_some_and(|f| f + 1 == self.fx.main_frames))
     }
 
-    /// The linear depth pass and the fog's compute passes (before the forward pass).
-    pub(super) fn encode_fx_pre(
+    /// The linear depth pass (after the prepass; screen-space GI, the fog and the forward
+    /// pass read it).
+    pub(super) fn encode_linear_depth(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         plan: &FxPlan,
         targets: &Targets,
-        lighting_group: &wgpu::BindGroup,
     ) {
-        let (Some(pipelines), Some(fx_targets)) = (&self.fx.pipelines, &targets.fx) else {
+        let (true, Some(pipelines), Some(fx_targets)) =
+            (plan.linear_depth, &self.fx.pipelines, &targets.fx)
+        else {
             return;
         };
-        if plan.linear_depth {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("linear depth"),
-                timestamp_writes: self.compute_timestamps(),
-            });
-            pass.set_pipeline(&pipelines.linear_depth);
-            pass.set_bind_group(0, &fx_targets.linear_group, &[]);
-            pass.dispatch_workgroups(targets.width.div_ceil(8), targets.height.div_ceil(8), 1);
-        }
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("linear depth"),
+            timestamp_writes: self.compute_timestamps(),
+        });
+        pass.set_pipeline(&pipelines.linear_depth);
+        pass.set_bind_group(0, &fx_targets.linear_group, &[]);
+        pass.dispatch_workgroups(targets.width.div_ceil(8), targets.height.div_ceil(8), 1);
+    }
+
+    /// The fog's compute passes (before the forward pass).
+    pub(super) fn encode_fx_pre(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &FxPlan,
+        lighting_group: &wgpu::BindGroup,
+    ) {
         if let (Some(grid), Some(vp), Some(volume)) =
             (plan.vfog, &self.fx.vfog_pipelines, &self.fx.volume)
         {
@@ -936,7 +1010,7 @@ impl Renderer {
         plan: &FxPlan,
         targets: &Targets,
     ) {
-        if !plan.ssr {
+        if !plan.history {
             return;
         }
         let (Some(pipelines), Some(history)) = (
@@ -1027,6 +1101,7 @@ fn new_fx_targets(
         linear_group,
         history: None,
         composite: None,
+        ssgi: None,
     }
 }
 

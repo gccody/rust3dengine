@@ -967,6 +967,8 @@ impl Simulation {
         // Scene-specific state of everything that goes away.
         self.state.messages.clear();
         self.state.navigation.reset();
+        // Sequence players, their cache and camera belong to the old scene.
+        self.state.sequencer.clear();
         // Focus, hover and layout refer to the old scene's ids.
         self.state.ui_system.reset();
         self.state

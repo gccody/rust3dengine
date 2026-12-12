@@ -1,5 +1,6 @@
-//! Offscreen pictures of assets: a material on a sphere, a model framed by its bounds, an
-//! HDRI sky around a mirror ball.
+//! Offscreen pictures of assets: a material on a sphere, a material graph on its chosen
+//! preview mesh (sphere, cube or plane), a model framed by its bounds, an HDRI sky around a
+//! mirror ball.
 //!
 //! The asset browser's thumbnails, the material inspector's preview sphere
 //! ([`crate::gui::previews`]) and the `asset.preview` RPC method all draw through
@@ -64,6 +65,8 @@ pub const SIZE_RANGE: (u32, u32) = (16, 1024);
 pub enum PreviewKind {
     /// A `.material.ron` on a sphere.
     Material,
+    /// A `.matgraph` material graph on its preview mesh.
+    MaterialGraph,
     /// A glTF model framed by its bounds.
     Model,
     /// An HDRI sky around a mirror ball.
@@ -76,6 +79,8 @@ impl PreviewKind {
         let p = path.to_ascii_lowercase();
         if p.ends_with(MATERIAL_EXTENSION) {
             Some(Self::Material)
+        } else if ember_runtime::core::material_graph::is_graph_path(&p) {
+            Some(Self::MaterialGraph)
         } else if p.ends_with(".glb") || p.ends_with(".gltf") {
             Some(Self::Model)
         } else if p.ends_with(".hdr") {
@@ -322,8 +327,10 @@ fn sphere(world: &mut World, renderer: MeshRenderer) {
 pub struct Prepared {
     /// Model, textures and HDRI decoded for upload.
     pub decoded: Vec<DecodedAsset>,
-    /// The previewed material (material previews).
+    /// The previewed material (material and material graph previews).
     pub material: Option<Material>,
+    /// The mesh a material graph previews on.
+    pub shape: ember_runtime::core::material_graph::PreviewShape,
     /// The model's node structure (model previews).
     pub layout: Option<ModelLayout>,
     /// The model's primitive materials and slot keys with the extracted material of each
@@ -458,6 +465,44 @@ pub fn prepare_with_skies(
 }
 
 /// Reads a material asset (bounded) with its parents applied.
+fn read_graph(
+    assets: &dyn AssetSource,
+    path: &str,
+) -> Result<ember_runtime::core::material_graph::MaterialGraph, String> {
+    use ember_runtime::core::material_graph::{MAX_GRAPH_BYTES, parse_graph};
+    if assets
+        .size(path)
+        .is_some_and(|n| n > MAX_GRAPH_BYTES as u64)
+    {
+        return Err(format!("{path} is too large"));
+    }
+    let bytes = assets.read(path).map_err(|e| format!("{path}: {e}"))?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("{path} is not UTF-8 text"))?;
+    parse_graph(&text).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The material a graph preview shows: a neutral material whose shader is the graph, with
+/// the graph's default textures and an alpha mode that lets its opacity show.
+pub fn graph_preview_material(assets: &dyn AssetSource, path: &str) -> Result<Material, String> {
+    let graph = read_graph(assets, path)?;
+    let mut material = Material {
+        base_color: Vec4::new(0.8, 0.8, 0.8, 1.0),
+        roughness: 0.5,
+        shader: Some(path.to_string()),
+        shader_textures: graph.default_textures(),
+        ..Material::default()
+    };
+    if let Ok(shader) = ember_runtime::core::material_graph::compile(&graph) {
+        if shader.uses_opacity {
+            material.alpha_mode = ember_runtime::core::AlphaMode::Blend;
+        }
+        if shader.moves_vertices {
+            material.double_sided = true;
+        }
+    }
+    Ok(material)
+}
+
 fn read_material(assets: &dyn AssetSource, path: &str) -> Result<Material, String> {
     // Instances preview with their parents applied.
     ember_runtime::core::material_instance::load_material(path, &mut |f| {
@@ -507,6 +552,17 @@ pub fn prepare(assets: &dyn AssetSource, job: &PreviewJob) -> Result<Prepared, S
             };
             let mut textures = BTreeSet::new();
             add_material_textures(&material, &mut textures);
+            out.decoded = decode_textures(assets, textures);
+            out.material = Some(material);
+        }
+        PreviewKind::MaterialGraph => {
+            let material = graph_preview_material(assets, &job.path)?;
+            out.shape = read_graph(assets, &job.path)?.preview;
+            let mut textures = BTreeSet::new();
+            add_material_textures(&material, &mut textures);
+            textures.extend(ember_runtime::material_shaders::shader_texture_uses(
+                assets, &material,
+            ));
             out.decoded = decode_textures(assets, textures);
             out.material = Some(material);
         }
@@ -621,6 +677,50 @@ pub fn render_prepared(
             );
             world.update_global_transforms();
             CameraDesc::look_at(Vec3::new(0.0, 0.0, 1.55), Vec3::ZERO, 0.75, 0.05, 20.0)
+        }
+        PreviewKind::MaterialGraph => {
+            use ember_runtime::core::material_graph::PreviewShape;
+            let material = prepared
+                .material
+                .ok_or_else(|| format!("{} was not prepared", job.path))?;
+            let id = world.spawn_named("Preview mesh");
+            let (primitive, transform, eye) = match prepared.shape {
+                PreviewShape::Sphere => (
+                    Primitive::Sphere,
+                    Transform::default(),
+                    Vec3::new(0.0, 0.0, 1.55),
+                ),
+                PreviewShape::Cube => (
+                    Primitive::Cube,
+                    Transform {
+                        scale: Vec3::splat(0.62),
+                        ..Transform::default()
+                    },
+                    Vec3::new(0.85, 0.7, 1.15),
+                ),
+                PreviewShape::Plane => (
+                    Primitive::Plane,
+                    Transform {
+                        // Facing the camera (+Z).
+                        rotation: Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+                        scale: Vec3::splat(0.95),
+                        ..Transform::default()
+                    },
+                    Vec3::new(0.0, 0.0, 1.45),
+                ),
+            };
+            let _ = world.insert(id, transform);
+            let _ = world.insert(
+                id,
+                MeshRenderer {
+                    mesh: MeshSource::Primitive(primitive),
+                    cast_shadows: false,
+                    material,
+                    ..MeshRenderer::default()
+                },
+            );
+            world.update_global_transforms();
+            CameraDesc::look_at(eye, Vec3::ZERO, 0.75, 0.05, 20.0)
         }
         PreviewKind::Hdri => {
             let mut mirror = MeshRenderer::default();

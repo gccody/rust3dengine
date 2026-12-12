@@ -31,7 +31,7 @@ dependencies. Lower layers never know about higher ones.
 | `spark` (`spark-lang`) | glam, cranelift (feature `jit`) | Spark compiler + VM. Engine-agnostic: the host registers bindings. Hot functions are compiled to machine code by a Cranelift JIT tier (`crates/spark/src/jit/`, see `docs/spark/jit.md`); the interpreter remains the reference and the fallback. |
 | `ember-physics` | ember-core, rapier3d | Syncs ECS bodies/colliders/joints with rapier, events, layered queries, character controller, raycast vehicles, mesh colliders, render interpolation. |
 | `ember-audio` | kira | Clip cache (decoded or streamed), mixer buses and effects, voices with priorities and stealing, 3D attenuation/cones/doppler; silent fallback without a device. See `audio.md`. |
-| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, screen-space reflections, baked irradiance volumes (L1 SH probe grids), rectangle and disc area lights, froxel volumetric fog, toon/rim/outline materials, debug views, GPU skinning and morph targets, custom material shaders (validated WGSL hooks), projected box decals, instanced soft and lit particle billboards and trail strips; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
+| `ember-renderer` | wgpu, gltf, image | PBR/IBL renderer: directional, point and spot lights with cascaded and atlas shadows, fog, SSAO, MSAA/FXAA, bloom, eye adaptation, tonemapping and color grading with LUTs, depth of field, box-projected reflection probes, screen-space reflections, screen-space global illumination, baked irradiance volumes (L1 SH probe grids), rectangle and disc area lights, froxel volumetric fog, toon/rim/outline materials, debug views, GPU skinning and morph targets, custom material shaders (validated WGSL hooks), projected box decals, instanced soft and lit particle billboards and trail strips; glTF import (meshes, skins, raw animation keyframes). Knows nothing about the ECS. |
 | `ember-animation` | glam | Engine-agnostic animation: validated clips and sampling, layered players with crossfades, override/additive pose blending, animation events, root motion, joint palettes, easing curves. Knows nothing about entities, files or GPUs. |
 | `ember-navigation` | glam | Engine-agnostic navigation: tiled Recast-style navmesh baking, A* with funnel smoothing, partial paths, raycasts, area costs, off-mesh links, carving obstacles, ORCA crowds, validated binary format. Knows nothing about entities, files or physics. See `navigation.md`. |
 | `ember-runtime` | all of the above, winit, gilrs | `Simulation` (the game loop), Spark bindings, retained game UI (layout, drawing, interaction), particle simulation, `SceneRenderer` (with LOD selection), gamepads, `ember-player` (logs, crash reports, surface recovery), export. |
@@ -86,7 +86,10 @@ there is no unit factor.
    moves the animator entity (unless manual) and the blended pose is written
    into the bound entities' `Transform`s and `MorphWeights`; the IK pass
    (`ik::update`: Foot IK, then Two Bone IK, then Look At IK, entity-id order,
-   math in `ember_animation::ik`) adjusts those poses; then
+   math in `ember_animation::ik`) adjusts those poses; sequence players
+   (`sequencer::update`, entity-id order) then write their keyed transforms,
+   properties, animation sections and camera cuts and call
+   `on_sequence_event` / `on_sequence_finished`; then
    `on_late_update(dt)` runs for every script and a lifecycle pass settles
    entities spawned or destroyed by those hooks.
 6. Global transforms recomputed; particle emitters advance
@@ -504,6 +507,23 @@ editor's graph panel (`gui/anim_graph_ui.rs`, geometry in
 (one undo step per interaction; a running game reloads it). See
 [animation.md](animation.md).
 
+Sequences (`.sequence`, `ember_core::sequence`, [sequencer.md](sequencer.md)) are
+plain data with pure sampling (`sequence::eval`), shared by three consumers so that what
+the timeline shows is what the game plays and what a movie records: the runtime
+(`ember_runtime::sequencer`: one `PlayerState` per Sequence Player in
+`GameState::sequencer`, files cached per path and reloaded when they change, camera cuts
+through one runtime "Sequence Camera"), movie mode (`movie::record_scene` with a
+sequence: the recording ends with it), and the editor. The editor's timeline
+(`gui/sequence_ui.rs`, geometry and pure edits in `gui/sequence_view.rs`) edits a
+`SequenceDoc` copy and writes it through `EditorCore::write_sequence` (one file-change
+undo step per interaction). Its viewport preview (`core/sequence.rs`, `SequencePreview`)
+poses a private copy of the edit world, kept in step through the world's change
+tracking and resampled only when the playhead, the sequence or the scene changes; the
+viewport renders that copy while the timeline is open, so scrubbing never dirties the
+scene and the inspector keeps editing the real values. File → Render Sequence…
+(`gui/sequence_render.rs`) runs `record_scene` on a worker thread with its own GPU device
+and a snapshot of the scene.
+
 Crowds animate in parallel: with 64 or more playing animators, advancing the
 players, finding crossed event markers and sampling the poses runs on rayon's
 thread pool (each animator needs only its own state and its shared clip
@@ -671,6 +691,17 @@ Decals follow the same split: `ember_core::decal` (component and sanitising),
 `ember-runtime/src/decals.rs` (extraction), `ember-renderer/src/renderer/decals.rs`
 (screen-space decal pass) and `gui/inspector_decal.rs`. See
 [custom-shaders.md](custom-shaders.md) and `renderer.md`.
+
+Material graphs (`.matgraph`, [materials.md](materials.md)) sit on top of that
+mechanism rather than beside it: `ember_core::material_graph` holds the node model,
+the catalog and a compiler that type-checks the graph (promotion rules, errors tied
+to a node and pin) and emits ordinary custom-shader WGSL, deterministically. A
+material whose `shader` names a graph goes through the same sandbox, cache and hot
+reload as a `.wgsl` file (`material_shaders.rs` compiles the graph first and maps
+WGSL errors back to nodes), so the graph can never do what hand-written code could
+not. The editor adds the node editor (`gui/material_graph_ui.rs`, geometry in
+`gui/material_graph_view.rs`), previews (`asset_preview.rs`) and the `matgraph.*`
+RPC methods (`core/material_graph.rs`, `rpc/material_graph.rs`).
 
 ## Baked and volumetric lighting
 
@@ -1151,11 +1182,16 @@ otherwise be edited generically under "Other settings") or two sections own
 the same path. Edits are one undo step per gesture ("Scene settings"); while
 playing they change the running game only. The Sun section edits the
 scene's first shadowed directional light in place with the light
-inspector's rows. Baked Lighting owns no setting: it lists the scene's
-irradiance volumes and pushes the shared `Command::BakeLighting` (through
+inspector's rows. Baked Lighting owns the dynamic volumes' budget
+(`environment.dynamic_gi`): it lists the scene's irradiance volumes, each with
+its Update mode (Static, On Light Change, Realtime; changed through
+`PanelAction::SetVolumeUpdate` and `EditorCore::set_volume_update`, one undo
+step), and pushes the shared `Command::BakeLighting` (through
 `PanelAction::Command`), reading the bake queue from `SectionCtx::bake`, so
 its button, the inspector's and the menus agree on when a bake can start
-(`lighting_ui::bake_blocked_reason`: never while playing).
+(`lighting_ui::bake_blocked_reason`: never while playing). Screen-space GI
+(`environment.ssgi`) has its own section next to Ambient Occlusion, which it
+replaces while on (both sections say so).
 
 **Displaying never edits.** A row writes the scene only when the user changes
 it: sliders and drag values never clamp a stored value just by showing it

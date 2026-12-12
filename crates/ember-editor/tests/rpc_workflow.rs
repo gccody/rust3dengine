@@ -3145,6 +3145,17 @@ fn agent_sets_up_lighting_features() {
         assert_eq!(env["volumetric_fog"]["density"], 10.0, "clamped");
         assert_eq!(env["volumetric_fog"]["distance"], 64.0, "kept");
         assert_eq!(env["ssr"]["quality"], "High");
+        assert_eq!(env["ssgi"]["enabled"], false);
+        let env = call(
+            &mut c,
+            "lighting.set_environment",
+            json!({"ssgi": {"enabled": true, "quality": "Low", "intensity": 4.0}}),
+        );
+        assert_eq!(env["ssgi"]["enabled"], true);
+        assert_eq!(env["ssgi"]["quality"], "Low");
+        assert_eq!(env["ssgi"]["intensity"], 1.0, "clamped");
+        assert_eq!(env["ssr"]["quality"], "High", "kept");
+        call(&mut c, "history.undo", json!({}));
         let scene = call(&mut c, "scene.get", json!({}));
         assert_eq!(
             scene["settings"]["environment"]["volumetric_fog"]["enabled"],
@@ -3155,6 +3166,7 @@ fn agent_sets_up_lighting_features() {
             json!({"ssr": {"sharpness": 1.0}}),
             json!({"ssr": {"quality": "Ultra"}}),
             json!({"volumetric_fog": 3}),
+            json!({"ssgi": {"bounces": 2}}),
         ] {
             let e = c
                 .call("lighting.set_environment", bad.clone())

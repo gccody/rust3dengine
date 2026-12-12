@@ -52,6 +52,12 @@ pub enum Command {
     NewMaterial,
     /// New animation graph asset.
     NewAnimGraph,
+    /// New material graph asset (node material).
+    NewMaterialGraph,
+    /// New sequence asset (cinematic timeline).
+    NewSequence,
+    /// Render a sequence to an image sequence or a video.
+    RenderSequence,
     /// Quit.
     Quit,
     /// Undo.
@@ -295,6 +301,9 @@ impl Command {
         Command::NewScript,
         Command::NewMaterial,
         Command::NewAnimGraph,
+        Command::NewMaterialGraph,
+        Command::NewSequence,
+        Command::RenderSequence,
         Command::Import,
         Command::Export,
         Command::Undo,
@@ -480,6 +489,9 @@ impl Command {
             Command::Import => "Import…",
             Command::NewMaterial => "New Material…",
             Command::NewAnimGraph => "New Animation Graph…",
+            Command::NewMaterialGraph => "New Material Graph…",
+            Command::NewSequence => "New Sequence…",
+            Command::RenderSequence => "Render Sequence…",
             Command::Quit => "Quit",
             Command::Undo => "Undo",
             Command::Redo => "Redo",
@@ -607,6 +619,26 @@ impl Command {
             Command::Export => &["build", "package", "publish", "ship", "release"],
             Command::Import => &["add asset", "model", "gltf", "glb", "fbx", "obj"],
             Command::NewMaterial => &["create material", "shader"],
+            Command::NewMaterialGraph => {
+                &["node material", "shader graph", "material editor", "nodes"]
+            }
+            Command::NewSequence => &[
+                "cinematic",
+                "cutscene",
+                "timeline",
+                "sequencer",
+                "keyframe",
+                "animation",
+            ],
+            Command::RenderSequence => &[
+                "movie",
+                "video",
+                "record",
+                "export video",
+                "cinematic",
+                "frames",
+                "movie render queue",
+            ],
             Command::NewAnimGraph => &[
                 "state machine",
                 "animator",
@@ -748,6 +780,9 @@ impl Command {
             Command::Import => icons::DOWNLOAD_SIMPLE,
             Command::NewMaterial => icons::PALETTE,
             Command::NewAnimGraph => icons::GRAPH,
+            Command::NewMaterialGraph => icons::CIRCLE_HALF,
+            Command::NewSequence => icons::FILM_STRIP,
+            Command::RenderSequence => icons::RECORD,
             Command::Quit => icons::X,
             Command::Undo => icons::ARROW_U_UP_LEFT,
             Command::Redo => icons::ARROW_U_UP_RIGHT,
@@ -1152,7 +1187,12 @@ impl Command {
                     })
             }
             Command::ClearActiveFolder => core.active_folder().is_some(),
-            Command::Import | Command::NewMaterial | Command::NewAnimGraph => !playing,
+            Command::Import
+            | Command::NewMaterial
+            | Command::NewAnimGraph
+            | Command::NewMaterialGraph
+            | Command::NewSequence
+            | Command::RenderSequence => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
             Command::Stop => playing,
             Command::DebugContinue
@@ -1319,6 +1359,24 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             ui.dialog = Some(Dialog::NewMaterial {
                 dir: super::dialogs::default_material_dir(&ui.assets.dir),
                 name: "New Material".into(),
+            })
+        }
+        Command::NewSequence => {
+            ui.dialog = Some(Dialog::NewSequence {
+                dir: super::dialogs::default_sequence_dir(&ui.assets.dir),
+                name: "New Sequence".into(),
+            })
+        }
+        Command::RenderSequence => {
+            super::sequence_ui::commit_all(core, ui);
+            ui.dialog = Some(Dialog::RenderSequence(Box::new(
+                super::sequence_render::RenderDialog::new(core, ui),
+            )));
+        }
+        Command::NewMaterialGraph => {
+            ui.dialog = Some(Dialog::NewMaterialGraph {
+                dir: super::dialogs::default_material_dir(&ui.assets.dir),
+                name: "New Material Graph".into(),
             })
         }
         Command::NewAnimGraph => {
@@ -2140,6 +2198,9 @@ pub fn stop_play(core: &mut EditorCore, ui: &mut UiState) {
 pub fn start_play(core: &mut EditorCore, ui: &mut UiState) {
     // The game reads graphs from disk: an edit still being made is written first.
     super::anim_graph_ui::commit_all(core, ui);
+    super::material_graph_ui::commit_all(core, ui);
+    super::sequence_ui::commit_all(core, ui);
+    core.end_sequence_preview();
     if ui.prefs.clear_console_on_play {
         core.log.clear();
     }

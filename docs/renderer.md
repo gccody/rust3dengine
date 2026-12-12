@@ -190,6 +190,7 @@ strip parsing).
 | 3a | SSAO input | `Rgba16Float`, half resolution | Packs the normal and linear view depth of the top-left full-resolution pixel of each 2×2 block into one texel. The occlusion spiral and both blurs read this instead of the full-resolution depth and normal targets: one small fetch per tap from a texture a quarter the size (it stays in cache), and depth is unprojected once per pixel instead of once per tap |
 | 3 | SSAO | `R8Unorm` raw, half resolution | Computed at half resolution from the packed input (a quarter of the full-resolution cost, as in most engines). 4–32 samples (default 16) on a golden-angle spiral inside the screen projection of a view-space sphere of `radius`, rotated per pixel by interleaved gradient noise. Each sample is the visible surface point there; it occludes by the sine of its elevation above the receiver's tangent plane (normal-aware, flat surfaces never self-occlude) with a range falloff. Calibrated so a 90° crease reads ≈ 0.5; `intensity` is an exponent |
 | 3b | SSAO blur | `R8Unorm` half then full resolution | Separable 7-tap bilateral Gaussian (horizontal at half resolution, then vertical writing full resolution) weighted by linear-depth and normal similarity (taps from the packed input, the vertical pass's centre from the full-resolution targets), so noise disappears and the half-resolution term is upsampled without bleeding across silhouettes or creases. A packed texel holds the top-left pixel of its 2×2 block, so a pixel in a block's right column blurs the next block's column when its depth is closer (otherwise a silhouette between them would reject every tap). With SSAO disabled the target is cleared to 1 |
+| 3c | Screen-space GI | Half-resolution storage buffers (RGBA16F packed in two words), then a full-resolution `Rgba16Float` storage texture; allocated on first use | Only when `ssgi` is enabled: trace, temporal accumulation, two à-trous denoise passes and a depth-guided upsample, all compute, after the linear depth pass. Replaces passes 3a-3b: the result takes the SSAO target's binding (see *Indirect, area and volumetric lighting*) |
 | 4 | Forward PBR + fog + sky + transparents | `Rgba16Float` HDR (multisampled with MSAA, resolved at the end), depth loaded from the prepass | Cook-Torrance GGX, height-correlated Smith visibility, Schlick Fresnel, Lambert diffuse. Sun with 16-tap Poisson PCF over blended cascades; up to 4 extra directional lights; up to 64 point + 64 spot lights in one loop (spot cone `saturate(cos θ · scale + offset)²`), atlas shadows with 16-tap PCF clamped to the tile. Both filters stop after five taps (the four outermost and one at the centre) when those agree, so only penumbra fragments pay for all sixteen; the centre tap keeps the shadows of casters narrower than the kernel. Split-sum IBL with multiple-scattering energy compensation (Fdez-Agüera), environment rotated and tinted; inside reflection probe volumes the probes replace the sky (see *Reflection probes*). SSAO and occlusion textures affect ambient and IBL light plus specular occlusion; `direct_lighting_strength` of the SSAO also darkens direct light. Fog is applied per fragment (see *Fog*). Toon and rim shading are part of this shader; outline hulls are drawn right after the opaque batches (see *Stylised materials*). The sky is a fullscreen triangle at depth 0 with the same rotation, tint and (height-integrated) fog. Alpha-blended draws follow in the same pass (see *Transparency*). With screen-space reflections and volumetric fog both on, the pass is split after the sky: the reflection history is taken there, before the fog (see *Indirect, area and volumetric lighting*) |
 | 4a | Particles and trails | `Rgba16Float` HDR (multisampled with MSAA, then resolved), scene depth as a load/store attachment (never written: the pipelines have depth writes off) | A fullscreen pass first copies the scene depth into an `R32Float` image (each pixel's farthest sample with MSAA) for the soft fade, so the particle pass never samples its own depth attachment. Billboards and trail strips then draw in one pass, interleaved back to front. With MSAA they draw into the multisampled colour before its resolve, so silhouettes in front of them stay anti-aliased (see *Particles*). Skipped when there are no particle or trail draws and in the overdraw view |
 | 4b | Eye adaptation | Compute (one 16×16 workgroup) | Only when enabled: see *Eye adaptation* |
@@ -480,6 +481,23 @@ pixel). Baking the sandbox's 4×2×4-probe volume with 2 bounces at 32² per fac
 in 14 steps of the editor's 8 ms budget (median step 6.2 ms, worst 17 ms: the first step
 compiles the capture pipelines). Expect several times these figures on integrated GPUs; both screen effects are
 off by default.
+
+Screen-space GI, same scene, camera and GPU (2026-12-11, `lighting_perf`; the GPU time of
+the "Ambient occlusion & GI" group, which it takes over from SSAO's 0.15 ms):
+
+| Quality | Rays × steps per half-resolution pixel | AO & GI group | Frame (GPU) vs. SSAO |
+|---|---|---|---|
+| Low | 2 × 12 | 0.61 ms | +0.51 ms |
+| Medium (default) | 4 × 16 | 1.08 ms | +0.99 ms |
+| High | 8 × 24 | 2.53 ms | +2.45 ms |
+| Medium without the denoiser | 4 × 16 | 0.93 ms | +0.84 ms |
+
+The two denoise passes cost 0.15 ms; the rest grows with rays × steps, so it is the
+trace, whose rays read the linear depth incoherently. Low with the
+accumulation on is the setting for 60 Hz on mid-range GPUs; High is for stills and
+cinematics (the movie writer renders every frame, so the accumulation converges there
+too). The figures were taken while another test suite used the same GPU (the baseline
+frame was 0.80 ms of GPU time here), so treat them as upper bounds.
 
 Dynamic irradiance volumes relight from surface caches (see *Dynamic volumes*).
 `projects/tps_demo`'s benchmark (`cargo test --release -p ember-runtime --test
@@ -1226,6 +1244,30 @@ The module docs of `lighting.rs` explain the choices; in short:
   of the ray and the roughness cut-off. The steps are offset by a per-pixel noise that
   stays fixed from frame to frame: the reflections are not accumulated over frames, so a
   moving noise would make thin reflected objects flicker in a still image.
+- **Screen-space GI.** One bounce of the light on screen (`RenderSettings::ssgi`, off by
+  default; Unreal's SSGI and Godot's SSIL are the models). There is no albedo G-buffer in
+  a forward renderer, so the effect computes *irradiance* and the forward shader applies it
+  to each surface's diffuse colour like any other indirect diffuse light. Four compute
+  passes run after the linear depth pass (`renderer/ssgi.rs`, `ssgi_*.wgsl`):
+  *trace* (half resolution) marches 2, 4 or 8 cosine-weighted rays of 12, 16 or 24 steps
+  per pixel (`quality`) through the linear depth, up to `max_distance`, with `thickness`
+  for hits, and reads what a ray hits from the previous frame's HDR image (the reflection
+  history, reprojected, from a blurred mip; so light bounces again every frame); *temporal*
+  reprojects the last result and averages exponentially (weight 0.92, about 12 frames),
+  rejecting taps whose depth shows another surface; *denoise* runs an edge-aware 5×5
+  à-trous filter twice (steps 1 and 2, depth and normal weights); *resolve* upsamples to
+  full resolution guided by depth. The result's `rgb` is the hits' light averaged over all
+  rays and `a` the fraction of rays that missed; the forward shader computes
+  `rgb + a × irradiance` where `irradiance` is what it would have used anyway (an
+  irradiance volume, the reflection probes or the sky), mixed in by `intensity`. Screen
+  and probe light thus blend ray by ray: in a baked room the bounce of a moving lamp shows
+  where its light is on screen, and the bake fills in the rest. The misses are also the
+  occlusion, so SSAO does not run while SSGI is on: the forward shader's fragment stage is
+  at its 16-texture limit, and the GI image takes the SSAO target's binding. The noise
+  changes every frame with `temporal` (and stays fixed without it, so a still image is
+  still); the first frame after enabling it, a resize or an MSAA change has no previous
+  image, so `render_to_rgba` renders a warm-up frame, as for reflections. GPU cost: see
+  *Performance*.
 - **Binding budget.** The forward shader's fragment stage may sample 16 textures (the
   WebGPU limit). These features add two (the fog volume and the reflection history, in the
   lighting group at bindings 13–19) and the decal buffer one more (binding 24), for 16 in
@@ -1235,9 +1277,12 @@ The module docs of `lighting.rs` explain the choices; in short:
   shader's declarations, and another checks the particle pipelines, which share the
   lighting group); a new forward texture must replace one, or become a storage buffer or
   an array layer.
-- **Allocation.** The froxel textures, the linear depth buffer and the reflection history
-  exist only while a view enables an effect; their pipelines compile on first use. Captures
-  (reflection probes, bakes) and the data debug views skip both effects.
+- **Allocation.** The froxel textures, the linear depth buffer, the reflection history and
+  the GI buffers exist only while a view enables an effect; their pipelines compile on
+  first use. The GI buffers are dropped when it is turned off (18 bytes per pixel, 37 MB at
+  1920 × 1080, on top of the linear depth and the history it shares with reflections,
+  about 15 bytes per pixel). Captures (reflection probes, bakes) and the data
+  debug views skip these effects.
 
 ### Particles
 
@@ -2307,6 +2352,13 @@ driver (580.x), in parallel.
   10 000 or fewer). Alpha particles are sorted within a
   batch; separate alpha emitters that overlap in depth are ordered per batch. Lit
   particles take one unfiltered tap of local light shadows (see *Particles*).
+- Screen-space GI only bounces what is on screen, by design: light from a wall behind the
+  camera or around a corner comes from the irradiance volumes, probes or sky (bake a
+  volume, or set its Update to Realtime for moving lights), and a lit wall that leaves the
+  screen takes its bounce with it over the accumulation's dozen frames. It reads the
+  previous frame, so its light lags by a frame, and transparents and particles neither
+  receive nor cast it. It is computed at half resolution: thin objects may miss contact
+  light, and fast camera motion shows noise in newly revealed areas until it accumulates.
 - Screen-space reflections only show what is on screen, by design: where a ray leaves the
   screen, passes behind an object or ends without a hit, the reflection is the reflection
   probes' or the sky's (`ambient_light`, the same lookup surfaces without reflections use),

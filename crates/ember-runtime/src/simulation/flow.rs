@@ -102,6 +102,8 @@ pub(super) enum Step {
     Messages(Box<MessagePump>),
     /// Advances the animators and queues `on_animation_event`.
     Animation { dt: f64 },
+    /// Plays the sequences and queues their events and endings.
+    Sequences { dt: f64 },
     /// The end of `start()`: refreshes the cached global transforms (so
     /// whatever `on_start` moved is seen by rendering, picking and queries
     /// before the first frame) and syncs audio.
@@ -138,6 +140,7 @@ impl Step {
             Self::Lifecycle(_) | Self::RemoveInstance { .. } => "sim: lifecycle",
             Self::Messages(_) => "sim: messages",
             Self::Animation { .. } => "sim: animation",
+            Self::Sequences { .. } => "sim: sequences",
             Self::StartEnd => "sim: start end",
             Self::FrameEnd { .. } => "sim: frame end",
             Self::Info(_) => "sim: log",
@@ -413,6 +416,7 @@ impl Simulation {
                     // spawn or destroy entities, which a second pass takes care of.
                     Step::Messages(Box::default()),
                     Step::Animation { dt },
+                    Step::Sequences { dt },
                     Step::CallAll {
                         hook: Hook::LateUpdate,
                         args: vec![Value::Float(dt)],
@@ -460,6 +464,37 @@ impl Simulation {
                     next: 0,
                     check: Check::AliveActive,
                 }]);
+                Flow::Done
+            }
+            Step::Sequences { dt } => {
+                // After the animators (animation sections override their pose), before
+                // `on_late_update`; events run first, then the functions event keys call,
+                // then `on_sequence_finished`.
+                let calls = crate::sequencer::update(&mut self.state, dt);
+                let event = |(id, name): (EntityId, String)| {
+                    Call::new(id, Hook::SequenceEvent, vec![Value::str(&name)])
+                };
+                let events: Vec<Call> = calls.events.into_iter().map(event).collect();
+                let finished: Vec<Call> = calls
+                    .finished
+                    .into_iter()
+                    .map(|(id, path)| {
+                        Call::new(id, Hook::SequenceFinished, vec![Value::str(&path)])
+                    })
+                    .collect();
+                self.push_front([
+                    Step::Calls {
+                        calls: events,
+                        next: 0,
+                        check: Check::AliveActive,
+                    },
+                    Step::Signals(crate::signals::SignalPump::with_calls(calls.functions)),
+                    Step::Calls {
+                        calls: finished,
+                        next: 0,
+                        check: Check::AliveActive,
+                    },
+                ]);
                 Flow::Done
             }
             Step::StartEnd => {

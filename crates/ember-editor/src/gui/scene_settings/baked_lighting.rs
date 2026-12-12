@@ -1,5 +1,8 @@
 //! Baked lighting: the scene's irradiance volumes, the button that bakes
-//! them all, and the budget of the dynamic ones. The volumes themselves are
+//! them all, how each is relit at run time (Static, On Light Change,
+//! Realtime: the same field as the inspector's, listed here so dynamic GI is
+//! found where the other lighting settings are), and the budget of the
+//! dynamic ones. The volumes themselves are
 //! components (their probes, bounces, data and update mode are edited in the
 //! inspector); the section is here because "bake the lighting" is a
 //! scene-wide operation that people look for next to the other lighting
@@ -19,6 +22,7 @@ use super::super::icons;
 use super::super::lighting_ui;
 use super::super::prop_rows;
 use super::super::theme::PALETTE;
+use super::super::widgets;
 use super::section::{PanelAction, Section, SectionCtx};
 
 /// "2 irradiance volumes, 1 baked".
@@ -45,6 +49,50 @@ fn count_dynamic(world: &World) -> usize {
                 .is_some_and(|v| v.update != GiUpdate::Static)
         })
         .count()
+}
+
+/// The line over the volumes' Update rows.
+pub fn dynamic_summary(total: usize, dynamic: usize) -> String {
+    match (total, dynamic) {
+        (0, _) => "Dynamic volumes relight while the game runs, from the scene's lights.".into(),
+        (_, 0) => "No volume is relit at run time: On Light Change relights after a light changes, Realtime all the time (moving lights and geometry).".into(),
+        (_, n) => format!("{n} relit at run time"),
+    }
+}
+
+/// One row per active volume choosing its Update mode (and a button that
+/// selects it).
+fn volume_update_rows(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) {
+    let names: Vec<&str> = GiUpdate::ALL.iter().map(|m| m.label()).collect();
+    for id in crate::core::lighting::active_volumes(ctx.world) {
+        let Some(update) = ctx.world.get::<IrradianceVolume>(id).map(|v| v.update) else {
+            continue;
+        };
+        let mut index = GiUpdate::ALL.iter().position(|m| *m == update).unwrap_or(0);
+        let label = ctx.world.name(id);
+        let mut select = false;
+        let changed = widgets::row_with_tip(
+            u,
+            &label,
+            Some(
+                "How this volume is relit while the game runs (its inspector's Update field). Static: the bake only. On Light Change: baked again over a few frames after a light reaching it changes. Realtime: baked again all the time, so moving lights and geometry show up.",
+            ),
+            |u| {
+                let changed = widgets::combo(u, ("scene_gi_update", id.0), &mut index, &names);
+                select = u
+                    .small_button(icons::CURSOR_CLICK)
+                    .on_hover_text("Select the volume")
+                    .clicked();
+                changed
+            },
+        );
+        if changed && let Some(mode) = GiUpdate::ALL.get(index) {
+            ctx.actions.push(PanelAction::SetVolumeUpdate(id, *mode));
+        }
+        if select {
+            ctx.actions.push(PanelAction::Select(id));
+        }
+    }
 }
 
 /// Active volumes of `world` and how many of them carry baked data.
@@ -75,15 +123,11 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
     prop_rows::subheading(u, "Dynamic volumes");
     let dynamic = count_dynamic(ctx.world);
     u.label(
-        RichText::new(if dynamic == 0 {
-            "No volume is relit at run time (set a volume's Update to On Light Change or Realtime)."
-                .to_owned()
-        } else {
-            format!("{dynamic} relit at run time")
-        })
-        .small()
-        .color(PALETTE.text_dim),
+        RichText::new(dynamic_summary(total, dynamic))
+            .small()
+            .color(PALETTE.text_dim),
     );
+    volume_update_rows(u, ctx);
     let d = &ctx.defaults.environment.dynamic_gi;
     let s = &mut ctx.settings.environment.dynamic_gi;
     let mut c = prop_rows::drag_u32(
@@ -137,6 +181,9 @@ mod tests {
         assert_eq!(volumes_summary(1, 0), "1 irradiance volume, not baked");
         assert_eq!(volumes_summary(1, 1), "1 irradiance volume, baked");
         assert!(volumes_summary(0, 0).starts_with("No irradiance volume"));
+        assert_eq!(dynamic_summary(3, 2), "2 relit at run time");
+        assert!(dynamic_summary(1, 0).contains("Realtime"));
+        assert!(dynamic_summary(0, 0).starts_with("Dynamic volumes"));
 
         let mut world = World::new();
         let a = world.spawn_named("A");

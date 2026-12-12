@@ -798,6 +798,12 @@ fn scene_environment_turns_on_volumetric_fog_and_reflections() {
     let mapped = ember_runtime::render::render_settings(&settings.environment);
     assert!(mapped.ssr.enabled && !mapped.volumetric_fog.enabled);
     shoot(&mut renderer, &ctx, &world, &settings, &assets, camera);
+    // And screen-space GI.
+    settings.environment.ssgi.enabled = true;
+    settings.environment.ssgi.intensity = 0.5;
+    let mapped = ember_runtime::render::render_settings(&settings.environment);
+    assert!(mapped.ssgi.is_active() && mapped.ssgi.intensity == 0.5);
+    shoot(&mut renderer, &ctx, &world, &settings, &assets, camera);
 }
 
 /// Runs one frame of a scene where each `(name, script, area light?)` entity runs its
@@ -866,6 +872,12 @@ fn lighting_bindings_refuse_bad_names_wrong_components_and_nan() {
             "must be finite",
         ),
         ("self.light_temperature = 3000.0", false, "has no light"),
+        (
+            "env.set_ssgi_quality(\"ultra\")",
+            false,
+            "unknown quality `ultra`",
+        ),
+        ("env.set_ssgi_intensity(0.0 / 0.0)", false, "must be finite"),
     ];
     for (src, area, expected) in cases {
         let (_, errors) = run_scripts(&[("E", src, area)]);

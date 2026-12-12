@@ -1103,10 +1103,12 @@ fn open_assets() -> Result<Arc<dyn AssetSource>> {
         println!(
             "usage: ember-player [--project <dir>] [--version]\n       \
              ember-player [--project <dir>] --write-movie <dir> [--movie-fps 60] [--movie-frames 600]\n       \
-             \x20            [--movie-size 1280x720] [--movie-scene <scene>] [--movie-input <events.ron>]\n\n\
+             \x20            [--movie-size 1280x720] [--movie-scene <scene>] [--movie-input <events.ron>]\n       \
+             \x20            [--movie-sequence <path.sequence>]\n\n\
              Without arguments the game bundle next to the executable is loaded.\n\
              --write-movie renders the game offscreen at a fixed frame rate into numbered PNG files\n\
-             (no window; input from the optional event script, audio silent)."
+             (no window; input from the optional event script, audio silent). With --movie-sequence\n\
+             a sequence plays from the first frame and the recording ends with it."
         );
         std::process::exit(0);
     }

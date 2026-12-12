@@ -548,14 +548,16 @@ struct Layers {
     sheen: vec3<f32>,
 }
 
-fn draw_layers(d: DrawData, metallic: f32) -> Layers {
-    let coat_rough = clamp(d.coat.y, 0.03, 1.0);
+// The layers of a draw at a pixel: specular strength and sheen roughness from the draw,
+// clearcoat and sheen colour from the surface (the material's, or a custom `surface`'s).
+fn draw_layers(d: DrawData, s: Surface, metallic: f32) -> Layers {
+    let coat_rough = clamp(s.clearcoat_roughness, 0.03, 1.0);
     return Layers(
         mix(clamp(d.specular.w, 0.0, 1.0), 1.0, metallic),
-        clamp(d.coat.x, 0.0, 1.0),
+        clamp(s.clearcoat, 0.0, 1.0),
         coat_rough * coat_rough,
         clamp(d.coat.z, 0.07, 1.0),
-        clamp(d.sheen.rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
+        clamp(s.sheen, vec3<f32>(0.0), vec3<f32>(1.0)),
     );
 }
 
@@ -1001,6 +1003,15 @@ fn sanitize_surface(s: Surface, fallback: Surface) -> Surface {
     if finite1(s.occlusion) {
         r.occlusion = clamp(s.occlusion, 0.0, 1.0);
     }
+    if finite1(s.clearcoat) {
+        r.clearcoat = clamp(s.clearcoat, 0.0, 1.0);
+    }
+    if finite1(s.clearcoat_roughness) {
+        r.clearcoat_roughness = clamp(s.clearcoat_roughness, 0.0, 1.0);
+    }
+    if finite3(s.sheen) {
+        r.sheen = clamp(s.sheen, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
     return r;
 }
 
@@ -1035,6 +1046,9 @@ fn surface_seen_from(in: VertexOut, front: bool, view_dir: vec3<f32>) -> Surface
         n,
         d.emissive.rgb * emissive_tex,
         1.0 + d.params.w * (occlusion_tex - 1.0),
+        d.coat.x,
+        d.coat.y,
+        d.sheen.rgb,
     );
     if CUSTOM_SURFACE {
         let input = SurfaceInput(
@@ -1050,6 +1064,7 @@ fn surface_seen_from(in: VertexOut, front: bool, view_dir: vec3<f32>) -> Surface
             in.clip.xy,
             view.time.x,
             front,
+            distance(in.world_pos, view.camera_pos.xyz),
             material_params(in.draw),
         );
         s = sanitize_surface(custom_surface(input, s), s);
@@ -1314,7 +1329,8 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
 
     var ao = s.occlusion;
     var ssao = 1.0;
-    if use_ssao && lights.env_params.z > 0.5 {
+    // (With screen-space GI on, binding 7 holds its irradiance instead.)
+    if use_ssao && lights.env_params.z > 0.5 && screen_fx.ssgi.x < 0.5 {
         ssao = textureLoad(t_ssao, vec2<i32>(in.clip.xy), 0).r;
         ao = min(ao, ssao);
     }
@@ -1327,7 +1343,7 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let diffuse_color = base_color * (1.0 - metallic);
     // The dielectric's reflectance comes from its IOR and specular tint (0.04 by default).
     let f0 = mix(d.specular.rgb, base_color, metallic);
-    let ly = draw_layers(d, metallic);
+    let ly = draw_layers(d, s, metallic);
     let view_depth = -(view.view * vec4<f32>(in.world_pos, 1.0)).z;
     let toon = d.toon;
     let is_toon = toon.x > 0.5;
@@ -1426,7 +1442,15 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     if traced.a > 0.0 {
         radiance = mix(radiance, traced.rgb, traced.a);
     }
-    let irradiance = ambient.irradiance;
+    var irradiance = ambient.irradiance;
+    if use_ssao && screen_fx.ssgi.x > 0.5 {
+        // Screen-space GI (`ssgi_*.wgsl`) takes the SSAO slot: rgb is the light its rays
+        // found on screen, a the fraction that missed, which the probes, volumes or sky
+        // light instead.
+        let gi = textureLoad(t_ssao, vec2<i32>(in.clip.xy), 0);
+        let traced = gi.rgb + gi.a * irradiance;
+        irradiance = mix(irradiance, traced, clamp(screen_fx.ssgi.y, 0.0, 1.0));
+    }
     let f_ab = textureSampleLevel(t_brdf_lut, s_ibl, vec2<f32>(n_dot_v, perceptual_roughness), 0, 0.0).rg;
     let fr = max(vec3<f32>(1.0 - perceptual_roughness), f0) - f0;
     let k_s = f0 + fr * pow(1.0 - n_dot_v, 5.0);

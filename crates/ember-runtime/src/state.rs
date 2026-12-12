@@ -235,6 +235,8 @@ pub struct GameState {
     pub particles: crate::particles::ParticleSystem,
     /// State of the IK pass ([`crate::ik`]): smoothed feet and hips.
     pub ik: crate::ik::IkSystem,
+    /// Sequence players ([`crate::sequencer`]).
+    pub sequencer: crate::sequencer::Sequencer,
     /// Messages queued by scripts, delivered after the next `on_update`.
     pub(crate) messages: VecDeque<spark::Message>,
     pub(crate) message_stats: MessageStats,
@@ -327,6 +329,7 @@ impl GameState {
             navigation: crate::navigation::Navigation::default(),
             particles: crate::particles::ParticleSystem::new(),
             ik: crate::ik::IkSystem::default(),
+            sequencer: crate::sequencer::Sequencer::default(),
             messages: VecDeque::new(),
             message_stats: MessageStats::default(),
             message_warned: BTreeSet::new(),

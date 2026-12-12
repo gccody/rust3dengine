@@ -102,6 +102,23 @@ pub fn screen_space_reflections(
     }
 }
 
+/// The renderer's screen-space global illumination for a scene's.
+#[must_use]
+pub fn screen_space_gi(
+    s: &core_lighting::ScreenSpaceGiSettings,
+) -> ember_renderer::ScreenSpaceGiSettings {
+    let s = s.sanitized();
+    ember_renderer::ScreenSpaceGiSettings {
+        enabled: s.enabled,
+        quality: quality(s.quality),
+        intensity: s.intensity,
+        max_distance: s.max_distance,
+        thickness: s.thickness,
+        temporal: s.temporal,
+        denoise: s.denoise,
+    }
+}
+
 /// The renderer's area light for an area light component on an entity with world matrix
 /// `world` (`None` when the matrix is degenerate). The light lies in the entity's XY plane
 /// and faces its −Z; the entity's scale scales its size.
@@ -1174,6 +1191,16 @@ mod tests {
         };
         let r = screen_space_reflections(&ssr);
         assert!(r.enabled && r.max_roughness == 1.0);
+        let gi = core_lighting::ScreenSpaceGiSettings {
+            enabled: true,
+            intensity: 7.0,
+            quality: LightingQuality::Low,
+            temporal: false,
+            ..Default::default()
+        };
+        let r = screen_space_gi(&gi);
+        assert!(r.enabled && r.intensity == 1.0 && !r.temporal && r.denoise);
+        assert_eq!(r.quality, ember_renderer::LightingQuality::Low);
     }
 
     #[test]

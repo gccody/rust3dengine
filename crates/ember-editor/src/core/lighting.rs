@@ -38,8 +38,8 @@ use std::time::{Duration, Instant};
 
 use ember_runtime::core::assets::{AssetSource, normalize_path};
 use ember_runtime::core::lighting::{
-    self, IRRADIANCE_EXTENSION, IrradianceVolume, ScreenSpaceReflectionSettings,
-    VolumetricFogSettings,
+    self, GiUpdate, IRRADIANCE_EXTENSION, IrradianceVolume, ScreenSpaceGiSettings,
+    ScreenSpaceReflectionSettings, VolumetricFogSettings,
 };
 use ember_runtime::core::{EntityId, World};
 use ember_runtime::renderer::{BakeProgress, IrradianceSurfaceData, IrradianceVolumeData};
@@ -419,35 +419,72 @@ impl EditorCore {
         }
     }
 
-    /// The scene's volumetric fog and screen-space reflections.
-    pub fn lighting_environment(&self) -> (VolumetricFogSettings, ScreenSpaceReflectionSettings) {
+    /// The scene's (or the running game's) volumetric fog, screen-space reflections and
+    /// screen-space GI.
+    pub fn lighting_environment(&self) -> LightingEnvironment {
         let settings = match &self.play {
             Some(p) => &p.sim.state.settings,
             None => &self.settings,
         };
-        (
-            settings.environment.volumetric_fog,
-            settings.environment.ssr,
-        )
+        LightingEnvironment {
+            volumetric_fog: settings.environment.volumetric_fog,
+            ssr: settings.environment.ssr,
+            ssgi: settings.environment.ssgi,
+        }
     }
 
-    /// Replaces the scene's volumetric fog and/or screen-space reflections (sanitized; one
-    /// undo step).
-    pub fn set_lighting_environment(
-        &mut self,
-        fog: Option<VolumetricFogSettings>,
-        ssr: Option<ScreenSpaceReflectionSettings>,
-    ) -> EditorResult<()> {
+    /// Replaces the effects of `edit` that are `Some` (sanitized; one undo step).
+    pub fn set_lighting_environment(&mut self, edit: LightingEnvironmentEdit) -> EditorResult<()> {
         self.edit("Lighting settings", move |_, settings| {
-            if let Some(f) = fog {
-                settings.environment.volumetric_fog = f.sanitized();
+            let env = &mut settings.environment;
+            if let Some(f) = edit.volumetric_fog {
+                env.volumetric_fog = f.sanitized();
             }
-            if let Some(s) = ssr {
-                settings.environment.ssr = s.sanitized();
+            if let Some(s) = edit.ssr {
+                env.ssr = s.sanitized();
+            }
+            if let Some(g) = edit.ssgi {
+                env.ssgi = g.sanitized();
             }
             Ok(())
         })
     }
+
+    /// Sets how irradiance volume entity `id` is relit at run time (one undo step; the
+    /// Scene Settings list of volumes, the same as editing the component).
+    pub fn set_volume_update(&mut self, id: EntityId, update: GiUpdate) -> EditorResult<()> {
+        if !self.active_world().has::<IrradianceVolume>(id) {
+            return Err(invalid(format!("entity {id} has no irradiance_volume")));
+        }
+        self.edit("Edit Irradiance Volume", move |world, _| {
+            if let Some(mut v) = world.get_mut::<IrradianceVolume>(id) {
+                v.update = update;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// The screen-space lighting effects of a scene (`lighting.environment`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct LightingEnvironment {
+    /// Volumetric fog.
+    pub volumetric_fog: VolumetricFogSettings,
+    /// Screen-space reflections.
+    pub ssr: ScreenSpaceReflectionSettings,
+    /// Screen-space global illumination.
+    pub ssgi: ScreenSpaceGiSettings,
+}
+
+/// What [`EditorCore::set_lighting_environment`] replaces (`None` keeps the current).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LightingEnvironmentEdit {
+    /// New volumetric fog settings.
+    pub volumetric_fog: Option<VolumetricFogSettings>,
+    /// New screen-space reflection settings.
+    pub ssr: Option<ScreenSpaceReflectionSettings>,
+    /// New screen-space GI settings.
+    pub ssgi: Option<ScreenSpaceGiSettings>,
 }
 
 /// Fails unless `id` is an active irradiance volume of `world`.
@@ -798,11 +835,52 @@ mod tests {
             density: f32::NAN,
             ..VolumetricFogSettings::default()
         };
-        core.set_lighting_environment(Some(fog), None).unwrap();
-        let (f, s) = core.lighting_environment();
-        assert!(f.enabled && f.density == 0.02);
-        assert!(!s.enabled);
+        core.set_lighting_environment(LightingEnvironmentEdit {
+            volumetric_fog: Some(fog),
+            ..LightingEnvironmentEdit::default()
+        })
+        .unwrap();
+        let env = core.lighting_environment();
+        assert!(env.volumetric_fog.enabled && env.volumetric_fog.density == 0.02);
+        assert!(!env.ssr.enabled && !env.ssgi.enabled);
         core.undo().unwrap();
-        assert!(!core.lighting_environment().0.enabled);
+        assert!(!core.lighting_environment().volumetric_fog.enabled);
+
+        let gi = ScreenSpaceGiSettings {
+            enabled: true,
+            intensity: 7.0,
+            ..ScreenSpaceGiSettings::default()
+        };
+        core.set_lighting_environment(LightingEnvironmentEdit {
+            ssgi: Some(gi),
+            ..LightingEnvironmentEdit::default()
+        })
+        .unwrap();
+        let env = core.lighting_environment();
+        assert!(env.ssgi.enabled && env.ssgi.intensity == 1.0, "clamped");
+        assert!(!env.volumetric_fog.enabled, "kept");
+        core.undo().unwrap();
+        assert!(!core.lighting_environment().ssgi.enabled);
+    }
+
+    #[test]
+    fn volume_update_modes_are_set_with_undo() {
+        let (_dir, mut core, a, _) = core_with_volumes();
+        core.set_volume_update(a, GiUpdate::Realtime).unwrap();
+        assert_eq!(
+            core.world.get::<IrradianceVolume>(a).unwrap().update,
+            GiUpdate::Realtime
+        );
+        core.undo().unwrap();
+        assert_eq!(
+            core.world.get::<IrradianceVolume>(a).unwrap().update,
+            GiUpdate::Static
+        );
+        let plain = core.world.spawn_named("Plain");
+        assert!(core.set_volume_update(plain, GiUpdate::Realtime).is_err());
+        assert!(
+            core.set_volume_update(EntityId(9999), GiUpdate::Realtime)
+                .is_err()
+        );
     }
 }

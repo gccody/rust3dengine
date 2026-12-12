@@ -25,6 +25,8 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_joint_break(other: entity)` | This entity's joint exceeded its break force or torque and was removed (`other` is the body it was attached to, invalid for a world anchor). |
 | `fn on_destroy()` | Before the entity is destroyed (or the script is removed), and once for every script that goes away when the scene changes (not for persistent entities). |
 | `fn on_animation_event(name: str)` | Playback of this entity's animator crossed an event marker (see [Animation](#animation)). Runs after `on_update`, once per crossing. |
+| `fn on_sequence_event(name: str)` | The sequence played by this entity's Sequence Player passed an event key named `name` (see [Sequences](#sequences)). Runs after `on_update`, before `on_late_update`. |
+| `fn on_sequence_finished(sequence: str)` | This entity's sequence reached its end (not when it loops or is stopped); `sequence` is its path. |
 | `fn on_message(msg: T)` / `fn on_message(msg: T, from: entity)` | A message of type `T` arrived (see [Messages](#messages-between-entities)). |
 | `fn on_late_update(dt: float)` | Every rendered frame after the animators posed their models (look-at, aiming, IK, reading this frame's bones, applying manual root motion). |
 | `fn on_destination_reached()` | This entity's nav agent reached the end of its path (once per `set_destination`; see [Navigation](#navigation)). Runs in the fixed step, after `on_fixed_update`. |
@@ -1336,6 +1338,9 @@ any reload cost.
 | `env.volumetric_fog_quality()` / `env.set_volumetric_fog_quality(q: str)` | `str` | `"low"`, `"medium"` or `"high"`: froxel grid resolution. Unknown names are an error. |
 | `env.ssr_enabled()` / `env.set_ssr_enabled(on: bool)` | `bool` | Screen-space reflections on smooth surfaces (reflection probes and the sky fill in what the screen does not show). Off by default. |
 | `env.ssr_quality()` / `env.set_ssr_quality(q: str)` | `str` | `"low"`, `"medium"` or `"high"`: ray-march steps per reflection (16, 32, 64). Unknown names are an error. |
+| `env.ssgi_enabled()` / `env.set_ssgi_enabled(on: bool)` | `bool` | Screen-space global illumination: one bounce of the light on screen (replaces SSAO while on; irradiance volumes, probes and the sky fill in where its rays miss). Off by default. |
+| `env.ssgi_quality()` / `env.set_ssgi_quality(q: str)` | `str` | `"low"`, `"medium"` or `"high"`: rays and steps per half-resolution pixel (2×12, 4×16, 8×24). Unknown names are an error. |
+| `env.ssgi_intensity()` / `env.set_ssgi_intensity(v: float)` | `float` | How much of the traced bounce replaces the probe and sky light, 0 to 1 (clamped; NaN is an error). |
 | `env.reflection_probes_per_frame()` / `env.set_reflection_probes_per_frame(n: int)` | `int` | Reflection probes shaded per frame (1–8, default 4): the most relevant visible ones. Fewer is cheaper; more lets nearby probes blend. |
 | `env.probe_face_budget()` / `env.set_probe_face_budget(n: int)` | `int` | Cube faces the `OnChange` and `Realtime` reflection probes render per frame together (0–24, default 6 = one capture); 0 pauses their refreshes. |
 | `env.gi_probes_per_frame()` / `env.set_gi_probes_per_frame(n: int)` | `int` | Probes the dynamic irradiance volumes light again per frame together (0–65536, default 1024; each costs a few microseconds of GPU time); 0 pauses their relights. |
@@ -1475,6 +1480,49 @@ fn on_update(dt: float) {
     } else {
         self.set_ik_weight(0.0)
     }
+}
+```
+
+### Sequences
+
+A **Sequence Player** component plays a `.sequence` cinematic (tracks of transform and
+property keys, camera cuts, animation clips, sounds and events; see
+[sequencer.md](sequencer.md)). These methods are called on the entity that carries it;
+each is an error without one.
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `play_sequence()` | | Start or resume; a finished sequence restarts from its start. |
+| `pause_sequence()` | | Hold the playhead where it is (the values and the camera stay). |
+| `stop_sequence()` | | End playback: its sounds stop, the view goes back to the scene's camera, the next `play_sequence()` starts from the beginning. |
+| `seek_sequence(time: float)` | | Move the playhead to `time` seconds (clamped to the sequence) and apply the values there this frame; the events in between do not fire. |
+| `set_sequence(path: str)` | | Play another `.sequence` asset (stopped; call `play_sequence()`). |
+| `sequence_time()` | `float` | The playhead in seconds. |
+| `sequence_duration()` | `float` | The sequence's length in seconds. |
+| `is_sequence_playing()` | `bool` | Whether it is playing (false when paused, stopped or finished). |
+
+Event keys call `on_sequence_event(name)` on the player's scripts, and when the key names
+a function, that `pub fn` of the track target's scripts runs too.
+
+```spark
+// On the entity with the Sequence Player (play_on_start off): another script calls
+// start_intro() when the player walks in; controls come back when the intro ends.
+var in_cutscene = false
+
+pub fn start_intro() {
+    in_cutscene = true
+    self.seek_sequence(0.0)
+    self.play_sequence()
+}
+
+fn on_sequence_event(name: str) {
+    if name == "door" {
+        print("the door opens")
+    }
+}
+
+fn on_sequence_finished(sequence: str) {
+    in_cutscene = false
 }
 ```
 

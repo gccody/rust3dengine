@@ -30,6 +30,7 @@ use crate::persistent::Persistent;
 use crate::physics::{CharacterController, InterpolatedPose, Joint, MeshCollider};
 use crate::prefab::PrefabInstance;
 use crate::render_features::{PostProcessVolume, ReflectionProbe};
+use crate::sequence::SequencePlayer;
 use crate::ui::{
     UiButton, UiCanvas, UiContentFit, UiDropdown, UiGroup, UiImage, UiLayout, UiLayoutElement,
     UiNavigation, UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
@@ -417,6 +418,7 @@ define_components! {
     TwoBoneIk => two_bone_ik: TwoBoneIk,
     LookAtIk => look_at_ik: LookAtIk,
     FootIk => foot_ik: FootIk,
+    SequencePlayer => sequence_player: SequencePlayer,
     Vehicle => vehicle: Vehicle,
     VehicleWheel => vehicle_wheel: VehicleWheel,
     EditorFlags => editor_flags: EditorFlags,

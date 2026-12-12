@@ -72,6 +72,10 @@ pub mod lighting_ui;
 #[cfg(test)]
 mod lookdev_tests;
 pub mod lut_files;
+#[cfg(test)]
+mod material_graph_tests;
+pub mod material_graph_ui;
+pub mod material_graph_view;
 pub mod material_params;
 pub mod material_ui;
 #[cfg(test)]
@@ -107,6 +111,11 @@ pub mod script_editor;
 #[cfg(test)]
 mod script_typing_tests;
 pub mod search_panel;
+pub mod sequence_render;
+#[cfg(test)]
+mod sequence_tests;
+pub mod sequence_ui;
+pub mod sequence_view;
 pub mod shader_ui;
 pub mod sound_status;
 pub mod stable_ids;
@@ -1402,19 +1411,25 @@ impl App {
             );
         }
         if let Some(vp) = &gpu.viewport {
-            let (world, settings, lines) = match &self.core.play {
-                Some(p) => (
+            let (world, settings, lines) = match (&self.core.play, self.core.sequence_preview()) {
+                (Some(p), _) => (
                     &p.sim.state.world,
                     &p.sim.state.settings,
                     p.sim.debug_lines(),
                 ),
-                None => (&self.core.world, &self.core.settings, &[][..]),
+                // A timeline shows its sequence at the playhead (a posed copy of the scene).
+                (None, Some(preview)) => (preview.world(), preview.settings(), &[][..]),
+                (None, None) => (&self.core.world, &self.core.settings, &[][..]),
             };
             let game_view = play_follow::through_game_camera(&self.core, &self.ui);
             // The game's HUD is also drawn over the view that follows the player.
             let hud = play_follow::game_owns_view(&self.core, &self.ui);
             let camera = if game_view {
                 game_camera(world)
+            } else if let Some(shot) = self.ui.sequence_camera.filter(|_| self.core.play.is_none())
+            {
+                // Locked to the sequence's camera cuts: its lens, exposure and depth of field.
+                shot
             } else {
                 self.core.editor_camera.desc()
             };

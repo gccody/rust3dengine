@@ -140,6 +140,30 @@ script would.
 keep playing) and `play.stop` silences everything. `audio.state` shows every
 voice, bus and cached clip of the running game, so tests can check what is
 audible without a sound card; `audio.set_bus` drives the mixer.
+## Material graphs
+
+Node materials (`.matgraph`, see [materials.md](materials.md)) are created with
+`matgraph.create`, read and written whole with `matgraph.get` / `matgraph.set`, or
+edited node by node with `matgraph.add_node`, `matgraph.set_node`, `matgraph.connect`,
+`matgraph.disconnect` and `matgraph.remove_nodes` (one undo step each).
+`matgraph.nodes` lists every node kind with its pins. Every write returns the graph's
+`check`: its errors on their nodes, its parameters and the generated WGSL.
+`matgraph.create_material` makes a material asset that uses the graph; set its
+parameters with `material.write` (`shader_params`) or make instances with
+`material.create_instance`.
+
+## Sequences
+
+Cinematics (`.sequence`, see [sequencer.md](sequencer.md)) are created with
+`sequence.create` and read or written whole with `sequence.get` / `sequence.set`.
+`sequence.key_transform`, `sequence.key_property`, `sequence.key_setting` and
+`sequence.add_camera_cut` key what the scene holds now at a time, creating the track
+the first time (one undo step each); `sequence.fields` lists what an entity can key.
+`sequence.sample` reads the values at a time, `sequence.preview` shows them in the
+editor viewport without changing the scene, and `sequence.render` renders the
+sequence to frames (and a video with ffmpeg). In play mode `sequence.control` plays,
+pauses, stops and seeks a Sequence Player.
+
 ## Look development
 
 Material assets (`.material.ron`, every field of a mesh renderer's `material`) are
@@ -207,15 +231,18 @@ too. A volume does nothing until it is baked: `lighting.bake` queues the bake,
 `lighting.bake_status` reports its progress (the editor's renderer captures a few
 probes per frame, so poll it), and the result lands in an `.irradiance` file next to
 the scene that the volume's `data` then points to (a dynamic volume's bake also saves
-what its probes see in a `.surfaces` file beside it, so the game relights it at once). Volumetric fog and screen-space
-reflections are scene settings (`environment.volumetric_fog`, `environment.ssr`),
-also reachable with `lighting.environment` / `lighting.set_environment`:
+what its probes see in a `.surfaces` file beside it, so the game relights it at once). Volumetric fog,
+screen-space reflections and screen-space GI are scene settings (`environment.volumetric_fog`,
+`environment.ssr`, `environment.ssgi`), also reachable with `lighting.environment` /
+`lighting.set_environment`:
 
 ```sh
 ember-ctl -p my_game entity.create '{"name": "Room GI", "components": {"irradiance_volume": {"size": [8, 3, 8], "probe_counts": [6, 2, 6]}}}'
 ember-ctl -p my_game lighting.bake
 ember-ctl -p my_game lighting.bake_status      # until "state": "finished"
 ember-ctl -p my_game lighting.set_environment '{"volumetric_fog": {"enabled": true, "density": 0.03}}'
+ember-ctl -p my_game lighting.set_environment '{"ssgi": {"enabled": true, "quality": "Low"}}'
+ember-ctl -p my_game component.patch '{"id": 12, "component": "irradiance_volume", "value": {"update": "Realtime"}}'
 ```
 
 ## Particles and level of detail
@@ -541,6 +568,31 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `animgraph.preview_blend` | `id: int, path: string, state: string, layer?: int (0), x: float, y?: float (0), phase?: float (0)` | Edit mode: pose the entity's model as a blend state at a parameter position and cycle phase (0–1). Undoable; consecutive previews share one undo step. Returns `{weights: [{clip, weight}]}`. |
 | `animgraph.state` | `id: int` | Play mode: the animator's running graph: `{path, parameters: [{name, kind, value}], layers: [{index, name, state, normalized_time, transition: {index, from, to, progress}\|null, blend: {position, weights: [[clip, weight]]}\|null, weight}], warnings}`. |
 | `animgraph.set_parameter` | `id: int, name: string, value: number\|bool` | Play mode: set a parameter of the running graph (converted to its type; `true` sets a trigger). Returns `animgraph.state`. |
+| `matgraph.create` | `path: string (ends in .matgraph), graph?: object` | Create a material graph (fails if it exists): the given graph, else a starter graph (a base colour and a roughness parameter wired to the Material Output). Undoable. Returns `{path, graph, check}`. |
+| `matgraph.get` | `path: string` | Read a graph: `{path, graph: {description, preview: "Sphere"\|"Cube"\|"Plane", bounds, nodes: [{id, pos, kind, values}], links: [{from, output, to, input}], comments: [{text, pos, size, color}]}, check}`. A node's `kind` is e.g. `"Output"`, `"TexCoord"`, `{"Scalar": 0.5}`, `{"Math": "Multiply"}`, `{"Noise": "Voronoi"}`, `{"ScalarParameter": {name, default, min, max, group}}`, `{"TextureParameter": {name, kind: "Color"\|"Linear"\|"Normal", default, group}}`; `values` holds constants of unconnected inputs by pin. |
+| `matgraph.set` | `path: string, graph: object, label?: string` | Write a whole graph (same JSON as `matgraph.get`; unknown fields are errors). One undo step; materials using it reload. Graphs with errors are saved and the errors returned; only graphs beyond the limits (512 nodes, 2048 links, 128 comments) are refused. Returns `{path, changed, check}`. |
+| `matgraph.check` | `path: string` | Compile and validate a graph: `{errors: [{node, title, pin, message}], params: [{name, kind, default, range, group, node}], textures: [{name, kind, default, group, node}], wgsl, notes}` (`wgsl`: the generated custom shader, empty while there are errors). |
+| `matgraph.nodes` | — | The node catalog: `[{category, title, kind, inputs: [{name, label, default}], outputs: [{name, label, type}]}]` (`kind` is the JSON to pass to `matgraph.add_node`). |
+| `matgraph.add_node` | `path: string, kind: object\|string, x?: float, y?: float` | Add a node (parameters get a free name). Undoable. Returns `{id, check}`. |
+| `matgraph.set_node` | `path: string, id: int, kind?: object\|string, values?: {pin: [x, y, z, w]}, x?: float, y?: float` | Change a node's kind (a parameter's name, default, range), the constants of its unconnected inputs or its position. Undoable. Returns `{check}`. |
+| `matgraph.connect` | `path: string, from: int, output: string, to: int, input: string` | Link an output pin to an input pin, replacing the input's link; loops are refused. Undoable. Returns `{check}`. |
+| `matgraph.disconnect` | `path: string, to: int, input: string` | Remove the link into an input pin. Undoable. Returns `{removed, check}`. |
+| `matgraph.remove_nodes` | `path: string, ids: [int]` | Delete nodes and their links (the Material Output stays). Undoable. Returns `{removed, check}`. |
+| `matgraph.create_material` | `graph: string, path?: string` | Make a material asset (default: next to the graph) whose shader is the graph, with the graph's parameters exposed to material instances under their groups, default textures assigned and a fitting alpha mode. Undoable. Returns `{path}`. |
+| `matgraph.users` | `path: string` | Material assets whose shader is the graph: `{materials}`. |
+| `sequence.create` | `path: string (ends in .sequence), sequence?: object` | Create a sequence (fails if it exists): the given sequence, else an empty 5 s one at 30 fps. Undoable. Returns `{path, sequence}`. |
+| `sequence.get` | `path: string` | Read a sequence: `{path, sequence: {description, duration, frame_rate, loop_start, loop_end, tracks: [{name, target, muted, kind}]}}`. A track's `kind` is `{"Transform": {position, rotation, scale}}` (three curves each), `{"Property": {component, field, channels}}`, `{"CameraCuts": {cuts: [{start, camera, blend}]}}`, `{"Animation": {sections: [{start, end, clip, offset, speed, looping}]}}`, `{"Audio": {sections: [{start, clip, volume}]}}` or `{"Event": {keys: [{time, name, function, argument}]}}`; a curve is a list of keys `{time, value, interp: "Constant"\|"Linear"\|"Ease"\|"Bezier", in_tangent, out_tangent}`. Targets are entity paths (`"Car/Body"`; empty: the Sequence Player's entity). |
+| `sequence.set` | `path: string, sequence: object, label?: string` | Write a whole sequence (same JSON as `sequence.get`; unknown fields and non-finite numbers are errors, keys are sorted). One undo step. Returns `{path, changed}`. |
+| `sequence.key_transform` | `path: string, entity: int, time: float` | Key the entity's local position, rotation (Euler degrees, unwrapped to the nearest turn of the curve) and scale at `time` (snapped to a frame), creating its transform track. The entity needs a name its siblings do not share. Undoable. Returns `{track}`. |
+| `sequence.key_property` | `path: string, entity: int, component: string, field: string, time: float` | Key a number or vector field (dot path: `intensity`, `color`, `material.base_color`) of the entity's component with its current value, creating the property track. Undoable. Returns `{track}`. |
+| `sequence.key_setting` | `path: string, field: string, time: float` | Key a numeric scene setting (dot path into `scene.settings`, e.g. `environment.exposure_ev`). Undoable. Returns `{track}`. |
+| `sequence.add_camera_cut` | `path: string, camera: int, time: float, blend?: float (0)` | Cut to a camera entity at `time`, blending from the previous cut over `blend` seconds; creates the Camera Cuts track. Undoable. Returns `{track}`. |
+| `sequence.fields` | `entity: int` | What sequences can key on an entity: `[{component, field, channels, value}]` for every number and vector of 2–4 numbers of its components. |
+| `sequence.sample` | `path: string, time: float` | The values at `time`: `{tracks: [{index, name, target, value}], camera: {from, to, blend}\|null, events: [names firing in the frame ending at time]}`. |
+| `sequence.preview` | `path: string, time: float` | Edit mode: show the sequence at `time` in the viewport (a copy of the scene is posed; the scene itself does not change). Returns `{time, camera, warnings}`. |
+| `sequence.end_preview` | — | Stop previewing: the viewport shows the scene again. |
+| `sequence.render` | `path: string, out: string (folder), width?: int, height?: int, fps?: int, encode?: bool` | Render the sequence in the edited scene (unsaved edits included) to `000001.png`, … in `out` (relative to the project; defaults: the project's window size and the sequence's frame rate); `encode` also writes `movie.mp4` with ffmpeg when installed. Needs a GPU. Returns `{frames, folder, video, encode_error}`. |
+| `sequence.control` | `entity: int, action: "play"\|"pause"\|"stop"\|"seek"\|"status", time?: float` | Play mode: drive the Sequence Player on the entity. Returns `{time, duration, playing}`. |
 | `audio.state` | — | Play mode audio snapshot: device, `game_paused`, voice limit, music voice, listener, `stats` (stolen/dropped/recycled/virtualized/promoted/refused voices, streams, clip cache and resident bytes), `buses` (volume, dB, mute, pausable, paused, output gain, enabled and running effects), `voices` (clip, bus, state `playing`/`paused`/`bus_paused`/`stopping`, virtual, priority, volume, output gain, pitch, rate, position, owner entity, spatial gain, doppler ratio, attenuation) and `clips` (streamed, format, duration, bytes, voices, pinned). |
 | `audio.set_bus` | `bus: string, volume?: float (linear), volume_db?: float, muted?: bool, fade?: float (s, 0)` | Change a mixer bus of the running game; returns its `audio.state` entry. |
 | `input.key` | `key: string, down: bool` | Press/release a key in the running game (e.g. "W", "Space"). |
@@ -704,8 +756,8 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `lighting.bake` | `id?: int` | Bake the irradiance volume entity `id`, or every active `irradiance_volume` of the scene (in entity order); replaces a bake in progress. The editor's renderer (viewport, or the headless screenshot renderer) captures a few probes per frame; poll `lighting.bake_status`. Each finished volume is written atomically to its `data` path (or `<scene>.<id>.irradiance` next to the scene, which then becomes its `data`: one undo step). Not while playing. Returns `{queued: [ids]}` and the `lighting.bake_status` fields. |
 | `lighting.bake_status` | — | `{state: "idle"\|"queued"\|"running"\|"finished"\|"failed"\|"cancelled", entity?, done?, total?` (probe captures, while running)`, fraction?, path?` (finished)`, message?` (failed)`, waiting: [ids]}` (volumes queued after the current one). |
 | `lighting.cancel_bake` | — | Cancel the running irradiance bake and the queue (files already written stay). Returns `{cancelled}` and the `lighting.bake_status` fields. |
-| `lighting.environment` | — | The scene's (or the running game's) volumetric fog and screen-space reflection settings: `{volumetric_fog, ssr}`. |
-| `lighting.set_environment` | `volumetric_fog?: object, ssr?: object` | Change volumetric fog and/or screen-space reflections: each object's fields replace the current ones (fields not given are kept), values are clamped to their ranges, unknown fields are errors. One undo step. Returns `lighting.environment`. |
+| `lighting.environment` | — | The scene's (or the running game's) volumetric fog, screen-space reflection and screen-space GI settings: `{volumetric_fog, ssr, ssgi}`. |
+| `lighting.set_environment` | `volumetric_fog?: object, ssr?: object, ssgi?: object` | Change volumetric fog, screen-space reflections and/or screen-space GI: each object's fields replace the current ones (fields not given are kept), values are clamped to their ranges, unknown fields are errors. One undo step. Returns `lighting.environment`. |
 | `effects.presets` | — | The ready-made particle effects of **Create → Effects**: `[{name, emitter}]` (`emitter`: the `particle_emitter` component the preset creates). |
 | `effects.create` | `preset: string, position?: [x,y,z] ([0,0,0]), parent?: int` | Create an entity named after a preset (`Sparkles`, `Sparkle Burst`, `Fire`, `Smoke`, `Dust`; case and spaces ignored) with its particle emitter at a world position, under `parent` if given. One undo step. Returns `{id}`. |
 | `gameplay.presets` | — | The ready-to-play pieces of **Create → Gameplay**: `[{name, label, description, template, script}]` (`template`: the script template it carries; `script`: the file it is written to the first time). |

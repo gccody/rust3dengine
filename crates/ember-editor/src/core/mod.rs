@@ -263,6 +263,8 @@ pub struct EditorCore {
     play_saves: PlaySaves,
     /// Animation previews: cached clip libraries and the last preview's undo entry.
     animation_preview: animation::PreviewState,
+    /// The sequence shown in the viewport while the timeline scrubs (see `core::sequence`).
+    sequence_preview: Option<SequencePreview>,
     /// The cached navmesh of the edited scene.
     navigation: navigation::NavEditorState,
     /// Live particle preview of the edited scene.
@@ -399,6 +401,7 @@ impl EditorCore {
             recovery: recovery::RecoveryState::default(),
             prefab_problems: BTreeMap::new(),
             animation_preview: animation::PreviewState::default(),
+            sequence_preview: None,
             navigation: navigation::NavEditorState::default(),
             particle_preview: vfx::ParticlePreview::default(),
             ui_resources: Default::default(),
@@ -2219,11 +2222,21 @@ pub use import::{
 pub use model_info::{
     ModelDimensions, ModelPart, ScaleSuggestion, file_dimensions, metres as format_metres,
 };
+mod material_graph;
+pub use material_graph::{
+    GraphCheck, MaterialGraphWrite, check_graph, material_path_for, starter_graph,
+};
 mod materials;
 pub(crate) use materials::lod_level_nodes;
+mod sequence;
 pub use materials::{
     EffectiveMaterial, ExtractedMaterials, MATTE_ROUGHNESS, MaterialSource, ModelMaterials,
     looks_like_glossy_plastic, reset_asset_tint,
+};
+pub use sequence::{
+    SequenceAction, SequencePreview, SequenceRenderJob, SequenceRenderReport, SequenceWrite,
+    add_camera_cut, encode_video, key_property, key_setting, key_transform, player_of, target_path,
+    track_title,
 };
 mod rendering;
 pub use rendering::{GradingTarget, probe_count, profile_path};

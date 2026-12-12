@@ -406,6 +406,7 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
     s.auto_exposure.speed_down = a.speed_down;
     s.volumetric_fog = crate::render_lighting::volumetric_fog(&env.volumetric_fog);
     s.ssr = crate::render_lighting::screen_space_reflections(&env.ssr);
+    s.ssgi = crate::render_lighting::screen_space_gi(&env.ssgi);
     s.max_reflection_probes = env.reflection_probes.max_per_frame_clamped();
     s
 }
@@ -458,9 +459,15 @@ fn has_interpolation(world: &World) -> bool {
 
 fn camera_desc_at(world: &World, id: EntityId, global: GlobalTransform) -> Option<CameraDesc> {
     let cam = *world.get::<Camera>(id)?;
-    let g = global.to_transform();
+    Some(shot_camera_desc(&global.to_transform(), &cam))
+}
+
+/// The view of camera settings `cam` placed at world transform `g` (a camera that is not an
+/// entity: the editor's preview of a sequence's camera cuts and blends).
+#[must_use]
+pub fn shot_camera_desc(g: &Transform, cam: &Camera) -> CameraDesc {
     let view = Mat4::from_rotation_translation(g.rotation, g.translation).inverse();
-    Some(CameraDesc {
+    CameraDesc {
         view,
         position: g.translation,
         fov_y_radians: cam.fov_y_degrees.clamp(1.0, 179.0).to_radians(),
@@ -470,7 +477,7 @@ fn camera_desc_at(world: &World, id: EntityId, global: GlobalTransform) -> Optio
         exposure_compensation: cam.exposure_compensation,
         grading: cam.override_grading.then(|| grading(&cam.grading)),
         depth_of_field: crate::render_effects::depth_of_field(&cam.depth_of_field),
-    })
+    }
 }
 
 /// `camera` with the post-process volumes around it applied: unless the camera overrides

@@ -184,6 +184,10 @@ pub enum Hook {
     UiCancel,
     /// `on_ui_selection_changed(e, index, text)`
     UiSelectionChanged,
+    /// `on_sequence_event(name)`, when a sequence's event key passes
+    SequenceEvent,
+    /// `on_sequence_finished(sequence)`, when a sequence reaches its end
+    SequenceFinished,
 }
 
 impl Hook {
@@ -209,6 +213,8 @@ impl Hook {
             Hook::UiFocus => "on_ui_focus",
             Hook::UiCancel => "on_ui_cancel",
             Hook::UiSelectionChanged => "on_ui_selection_changed",
+            Hook::SequenceEvent => "on_sequence_event",
+            Hook::SequenceFinished => "on_sequence_finished",
         }
     }
 }
@@ -346,6 +352,8 @@ pub struct ScriptRuntime {
     on_destination_reached: HookId,
     /// UI hooks in [`Hook::UiClick`]..=[`Hook::UiSelectionChanged`] order.
     ui_hooks: [HookId; 8],
+    /// `on_sequence_event`, `on_sequence_finished`.
+    sequence_hooks: [HookId; 2],
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
     /// Per entity, the kinds of runtime error it reported (at most
@@ -528,6 +536,10 @@ impl ScriptRuntime {
             .hook_id(crate::bindings_animation::LATE_UPDATE_HOOK)
             .ok_or_else(|| "the on_late_update hook is not registered".to_string())?;
         let on_destination_reached = hook(crate::bindings_nav::DESTINATION_REACHED_HOOK)?;
+        let sequence_hooks = [
+            hook(crate::sequencer::SEQUENCE_EVENT_HOOK)?,
+            hook(crate::sequencer::SEQUENCE_FINISHED_HOOK)?,
+        ];
         use crate::bindings_ui as ui;
         let ui_hooks = [
             hook(ui::CLICK_HOOK)?,
@@ -552,6 +564,7 @@ impl ScriptRuntime {
             on_late_update,
             on_destination_reached,
             ui_hooks,
+            sequence_hooks,
             vm,
             modules: HashMap::new(),
             last_errors: HashMap::new(),
@@ -774,6 +787,8 @@ impl ScriptRuntime {
             Hook::UiFocus => self.ui_hooks[5],
             Hook::UiCancel => self.ui_hooks[6],
             Hook::UiSelectionChanged => self.ui_hooks[7],
+            Hook::SequenceEvent => self.sequence_hooks[0],
+            Hook::SequenceFinished => self.sequence_hooks[1],
         }
     }
 
