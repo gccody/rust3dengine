@@ -21,6 +21,62 @@ viewport right-click on objects, snap step presets, Ctrl+C/Ctrl+X shortcuts,
 script tabs not following moved files, Save as Prefab silently replacing a
 file.
 
+## Persona scores, second campaign (overall, 1–10)
+
+Six fresh testers per round, driving the shipped distribution package
+(editor, Windows and Linux players) on private displays, without the source,
+this file or earlier scores. A seventh fix wave followed round 3; it has not
+been re-tested by personas yet.
+
+| Persona | Round 1 | Round 2 | Round 3 |
+|---------|---------|---------|---------|
+| Maya — indie developer (Unity, ships on Steam) | 6 | 6 | 6 |
+| Sam — 15-year-old beginner (Roblox/Scratch) | 6 | 7 | 7 |
+| Priya — power user (Godot) | 5 | 6 | 7 |
+| Kenji — level designer, 1366×768 laptop | 5 | 6 | 7 |
+| Dmitri — technical artist (Unreal) | 5 | 5 | 6 |
+| Lena — gameplay programmer (C#/GDScript/Luau) | 6 | 7 | 6.5 |
+
+What held the round-3 scores down, and the fix wave that followed it:
+Steamworks and macOS export from Linux (Maya: now built), online play with
+a friend (Sam, Maya: now built), closures/interfaces/generics and a test
+framework (Lena: now built), debugger focus and signal provenance (Priya:
+fixed), Alt+drag and extrude on a laptop window manager (Kenji: fixed),
+scene-lit material previews, no animation preview, light units and no
+lightmaps (Dmitri: now built).
+
+Still open after that wave:
+
+* Ecosystem items no fix wave can close: an asset store or marketplace,
+  community plugins, one-click online publishing beyond itch.io (Sam
+  compares with Roblox's Publish), block-based scripting for beginners.
+* Steam: real Steam P2P networking and lobbies are only tested against the
+  simulated Steam (no Steam client on the build machine); achievements,
+  stats and cloud saves likewise.
+* Multiplayer: no transport encryption and no headless dedicated server
+  (the host always runs the full game); the starter template is not
+  multiplayer-ready (its coins have no Network Sync); pausing play in the
+  editor pauses the host, so client windows drop it after 10 s.
+* macOS exports made on Linux or Windows run their scripts on the JIT: the
+  native scripts library for macOS still has to be compiled on a Mac (the
+  export dialog says so).
+* itch.io API keys are stored in the project's ignored `.ember/itch_api_key`
+  (user-only permissions), not the OS keyring.
+* Debugger: with only "Pause on errors" armed (no breakpoint, no pending
+  step), an error inside a function called through a script handle pauses at
+  the caller's call line rather than inside the function.
+* Spark has no optional/nullable type (`.valid()` covers entities only).
+* VFX: an emitter whose module list differs from the classic one runs on the
+  CPU only (the GPU path runs the classic list); the Fire and Smoke presets
+  now use a Force module, so they stay on the CPU.
+* Lightmaps: skinned meshes are lit dynamically only.
+* Collider world-size editing (World size / radius / height rows) is GUI
+  only; RPC clients set component values in local units.
+* Look-dev items Dmitri listed against UE5 that remain: material functions
+  and layers, texture painting, a Lumen-class dynamic GI with off-screen
+  bounce, Blender-style local view, lighting scenarios, an animation
+  retargeting UI.
+
 ## Look-dev UI (r6)
 
 * GPU timings cover the pass groups, each shadow cascade, the local-light
