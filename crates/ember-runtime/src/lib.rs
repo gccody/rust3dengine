@@ -50,6 +50,7 @@ pub mod gamepad;
 pub mod hud;
 pub mod ik;
 pub mod input_map;
+pub mod library;
 pub mod light_textures;
 pub mod lod;
 pub mod log;

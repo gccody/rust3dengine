@@ -6,7 +6,7 @@ use super::{
     Checker, MethodSym, NamedType, PlaceUse, const_eval, did_you_mean, int_to_float, unify_numeric,
     with_suggestion,
 };
-use crate::ast::{Expr, FormatPart, Ident};
+use crate::ast::{Expr, FormatPart, Ident, TypeExpr};
 use crate::builtins::Builtin;
 use crate::diagnostic::Diagnostic;
 use crate::span::Span;
@@ -133,13 +133,29 @@ impl<'r, C> Checker<'r, C> {
         res: StaticPath,
         receiver: &Expr,
         method: &Ident,
+        type_args: &[TypeExpr],
         args: &[Expr],
         span: Span,
     ) -> TExpr {
+        if !matches!(res, StaticPath::Module(_)) {
+            self.deny_type_args(&method.name, type_args);
+        }
         match res {
             StaticPath::Module(u) => {
                 let module = expr_name(receiver);
                 let qualified = format!("{module}.{}", method.name);
+                if let Some(id) = self.generic_fn_in(u, &method.name, args.len()) {
+                    return self.call_generic_fn(
+                        id,
+                        &qualified,
+                        type_args,
+                        None,
+                        args,
+                        method.span,
+                        span,
+                    );
+                }
+                self.deny_type_args(&qualified, type_args);
                 if let Some(&idx) = self.units[u].funcs.get(&method.name) {
                     self.sym_fn_use(idx, method.span);
                     if self.const_context {
@@ -345,10 +361,31 @@ impl<'r, C> Checker<'r, C> {
     pub(super) fn check_struct_lit(
         &mut self,
         path: &[Ident],
+        type_args: &[TypeExpr],
         fields: &[(Ident, Option<Expr>)],
+        expected: Option<&Type>,
         span: Span,
     ) -> TExpr {
-        let Some(st) = self.resolve_struct_path(path) else {
+        let st = match self.generic_struct_named(path) {
+            Some(id) => {
+                if let [module, _] = path
+                    && let Some(&u) = self.unit().imports.get(&module.name)
+                {
+                    self.sym_module_use(u, module.span);
+                }
+                self.generic_struct_lit_type(id, path, type_args, expected)
+            }
+            None => {
+                if let Some(first) = type_args.first() {
+                    self.error(
+                        "type arguments are only for generic structs (`struct Stack<T>`)",
+                        first.span,
+                    );
+                }
+                self.resolve_struct_path(path)
+            }
+        };
+        let Some(st) = st else {
             for (_, e) in fields {
                 if let Some(e) = e {
                     let _ = self.check_expr(e, None);

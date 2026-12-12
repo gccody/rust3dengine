@@ -68,6 +68,57 @@ fn is_hook(name: &str) -> bool {
     name.starts_with("on_")
 }
 
+/// Type argument and parameter lists (`Stack<int>`, `fn max_of<T>`): a
+/// `<` written right after a name, closed by a matching `>` with only
+/// type syntax in between. Returns, per token, whether it is inside such
+/// a list, and per name before one, whether the list is followed by `(`
+/// (a generic call).
+fn type_arg_lists(tokens: &[spark::lexer::Token]) -> (Vec<bool>, Vec<bool>) {
+    use TokenKind as K;
+    let mut inside = vec![false; tokens.len()];
+    let mut calls = vec![false; tokens.len()];
+    for i in 0..tokens.len() {
+        let (K::Ident(_), Some(lt)) = (&tokens[i].kind, tokens.get(i + 1)) else {
+            continue;
+        };
+        if lt.kind != K::Lt || tokens[i].span.end != lt.span.start {
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut close = None;
+        for (j, t) in tokens.iter().enumerate().skip(i + 1).take(48) {
+            match t.kind {
+                K::Lt => depth += 1,
+                K::Gt => depth -= 1,
+                K::Shr => depth -= 2,
+                K::Ident(_)
+                | K::Comma
+                | K::Dot
+                | K::Colon
+                | K::Arrow
+                | K::Fn
+                | K::LParen
+                | K::RParen
+                | K::LBracket
+                | K::RBracket
+                | K::LBrace
+                | K::RBrace => {}
+                _ => break,
+            }
+            if depth <= 0 {
+                close = (depth == 0 || t.kind == K::Shr).then_some(j);
+                break;
+            }
+        }
+        let Some(close) = close else { continue };
+        for flag in &mut inside[i + 2..close] {
+            *flag = true;
+        }
+        calls[i] = tokens.get(close + 1).is_some_and(|t| t.kind == K::LParen);
+    }
+    (inside, calls)
+}
+
 /// Background of find matches.
 const MATCH_BG: Color32 = Color32::from_rgba_premultiplied(0x55, 0x31, 0x0e, 90);
 /// Background of the current find match.
@@ -85,6 +136,7 @@ pub fn highlight(
     current: Option<(usize, usize)>,
 ) -> LayoutJob {
     let (tokens, _) = tokenize(source);
+    let (in_type_args, generic_call) = type_arg_lists(&tokens);
     let mut job = LayoutJob::default();
     let fmt = |color: Color32| TextFormat::simple(font.clone(), color);
     let mut pos = 0usize;
@@ -144,7 +196,8 @@ pub fn highlight(
         }
         let next_is_call = tokens
             .get(i + 1)
-            .is_some_and(|n| matches!(n.kind, TokenKind::LParen));
+            .is_some_and(|n| matches!(n.kind, TokenKind::LParen))
+            || generic_call[i];
         let color = match &t.kind {
             TokenKind::Int(_) | TokenKind::Float(_) => syntax::NUMBER,
             TokenKind::Str(_) => syntax::STRING,
@@ -174,7 +227,7 @@ pub fn highlight(
                         TokenKind::Ident(_) | TokenKind::Fn | TokenKind::Var | TokenKind::Let
                     )
                 });
-                if TYPE_NAMES.contains(&name.as_str()) || asset_type {
+                if TYPE_NAMES.contains(&name.as_str()) || asset_type || in_type_args[i] {
                     syntax::TYPE
                 } else if at_item_start
                     && next_starts_item
@@ -2691,6 +2744,17 @@ mod tests {
         assert_eq!(colors(&job, src, "\"hi\""), syntax::STRING);
         assert_eq!(colors(&job, src, "2.0"), syntax::NUMBER);
         assert_eq!(colors(&job, src, "self"), syntax::SELF_KW);
+    }
+
+    #[test]
+    fn type_arguments_are_types_and_generic_calls_are_calls() {
+        let src = "struct Stack<Item> { items: [Item] }\nfn pick<T>(a: T) -> T { return a }\nfn f(n: int) {\n    let s = Stack<Score> { items: [] }\n    let x = pick<Hit>(h)\n    let less = n < limit\n}\n";
+        let job = highlight(src, FontId::monospace(13.0), &[], None);
+        for ty in ["Item", "Score", "Hit"] {
+            assert_eq!(colors(&job, src, ty), syntax::TYPE, "{ty}");
+        }
+        assert_eq!(colors(&job, src, "pick<Hit>"), syntax::FUNCTION);
+        assert_eq!(colors(&job, src, "limit"), syntax::TEXT, "a comparison");
     }
 
     #[test]

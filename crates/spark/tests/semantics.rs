@@ -855,7 +855,7 @@ fn main() -> str {
         17,
     );
     assert!(
-        d.notes.iter().any(|n| n.contains("sorted_indices")),
+        d.notes.iter().any(|n| n.contains("sort_by")),
         "{:?}",
         d.notes
     );

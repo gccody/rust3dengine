@@ -19,6 +19,7 @@
 //! with a concrete signature (the VM and JIT never see `T`); the host
 //! function receives the instantiated type so it can build values of it.
 
+use crate::ast::{FnDecl, Item};
 use crate::builtins;
 use crate::lexer::TokenKind;
 use crate::span::Span;
@@ -165,6 +166,9 @@ pub enum RegistryError {
     /// No function or method of this name is registered, or it has no such
     /// `str` argument (see [`HostRegistry::name_arg`]).
     Unknown(String),
+    /// Source given to [`HostRegistry::script_functions`] does not parse,
+    /// or declares something other than plain functions.
+    InvalidSource(String),
 }
 
 impl fmt::Display for RegistryError {
@@ -175,6 +179,7 @@ impl fmt::Display for RegistryError {
             RegistryError::Duplicate(n) => write!(f, "`{n}` is already registered"),
             RegistryError::InvalidType(m) => write!(f, "invalid type: {m}"),
             RegistryError::Unknown(m) => write!(f, "{m}"),
+            RegistryError::InvalidSource(m) => write!(f, "invalid script functions: {m}"),
         }
     }
 }
@@ -328,6 +333,9 @@ pub struct HostRegistry<C> {
     /// action, an asset path), by entry: `(parameter index, kind)` (see
     /// [`HostRegistry::name_arg`]).
     name_args: HashMap<u32, Vec<(usize, Rc<str>)>>,
+    /// Module functions written in Spark (see
+    /// [`HostRegistry::script_functions`]), by module and name.
+    script_fns: HashMap<String, Vec<Rc<FnDecl>>>,
 }
 
 impl<C> Default for HostRegistry<C> {
@@ -410,6 +418,7 @@ impl<C> HostRegistry<C> {
             asset_types: BTreeMap::new(),
             no_wait_hooks: HashSet::new(),
             name_args: HashMap::new(),
+            script_fns: HashMap::new(),
         }
     }
 
@@ -466,6 +475,7 @@ impl<C> HostRegistry<C> {
             .modules
             .get(module)
             .is_some_and(|m| m.contains_key(name))
+            || self.script_fns(module).iter().any(|d| d.name.name == name)
         {
             return Err(RegistryError::Duplicate(qualified));
         }
@@ -475,6 +485,103 @@ impl<C> HostRegistry<C> {
             .or_default()
             .insert(name.to_string(), id.0);
         Ok(id)
+    }
+
+    /// Registers module functions written in Spark: every `fn` of `source`
+    /// becomes callable as `module.name(args)`, next to the module's host
+    /// functions.
+    ///
+    /// This is how a binding takes a callback: a host function cannot call
+    /// back into the script that called it, but a Spark function can take
+    /// a function value (or a lambda) and call it, and can use the
+    /// module's host functions and the coroutine builtins (`start`,
+    /// `wait`). The functions are compiled into each script that calls
+    /// them (so they run identically in the interpreter, the JIT and
+    /// ahead-of-time C, in the calling script's instance and its
+    /// coroutines), may be generic (`fn first<T>(items: [T]) -> T`) and may
+    /// share a name if their parameter counts differ (`run(a, b)` and
+    /// `run(a, b, c)`). The debugger never stops inside them; it steps
+    /// through to the callbacks they call.
+    ///
+    /// ```
+    /// use spark::HostRegistry;
+    /// let mut r: HostRegistry<()> = HostRegistry::new();
+    /// r.script_functions(
+    ///     "timer",
+    ///     "fn after(seconds: float, f: fn()) { start(fn() { wait(seconds); f() }) }",
+    /// )
+    /// .unwrap();
+    /// ```
+    ///
+    /// # Errors
+    /// Fails if `module` is not a valid identifier or is a builtin module,
+    /// if `source` does not parse or declares anything but non-`pub`
+    /// functions (no types, variables, imports, tests), or if a function
+    /// has the name of a host function of the module or the same name and
+    /// parameter count as another script function of it.
+    pub fn script_functions(&mut self, module: &str, source: &str) -> Result<(), RegistryError> {
+        check_name(module)?;
+        if builtins::BUILTIN_MODULES.contains(&module) {
+            return Err(RegistryError::Reserved(module.to_string()));
+        }
+        let (program, diags) = crate::parser::parse(source);
+        if let Some(e) = diags.iter().find(|d| d.is_error()) {
+            return Err(RegistryError::InvalidSource(format!(
+                "{}:{}: {}",
+                e.span.line, e.span.col, e.message
+            )));
+        }
+        if !program.imports.is_empty()
+            || !program.types.is_empty()
+            || !program.signals.is_empty()
+            || !program.interfaces.is_empty()
+            || !program.implements.is_empty()
+        {
+            return Err(RegistryError::InvalidSource(format!(
+                "module `{module}`: only functions may be declared"
+            )));
+        }
+        let mut decls = Vec::new();
+        for item in program.items {
+            let f = match item {
+                Item::Fn(f) if !f.public && !f.test => f,
+                Item::Fn(f) => {
+                    return Err(RegistryError::InvalidSource(format!(
+                        "`{module}.{}`: script functions cannot be `pub fn`s or tests",
+                        f.name.name
+                    )));
+                }
+                Item::Global(g) => {
+                    return Err(RegistryError::InvalidSource(format!(
+                        "module `{module}`: only functions may be declared, found variable `{}`",
+                        g.name.name
+                    )));
+                }
+            };
+            let qualified = format!("{module}.{}", f.name.name);
+            if self.lookup_module_fn(module, &f.name.name).is_some() {
+                return Err(RegistryError::Duplicate(qualified));
+            }
+            let existing = self.script_fns.get(module).into_iter().flatten();
+            if existing.chain(&decls).any(|d: &Rc<FnDecl>| {
+                d.name.name == f.name.name && d.params.len() == f.params.len()
+            }) {
+                return Err(RegistryError::Duplicate(qualified));
+            }
+            decls.push(Rc::new(f));
+        }
+        self.modules.entry(module.to_string()).or_default();
+        self.script_fns
+            .entry(module.to_string())
+            .or_default()
+            .extend(decls);
+        Ok(())
+    }
+
+    /// The Spark functions of `module` (see
+    /// [`script_functions`](Self::script_functions)).
+    pub(crate) fn script_fns(&self, module: &str) -> &[Rc<FnDecl>] {
+        self.script_fns.get(module).map_or(&[], Vec::as_slice)
     }
 
     /// Registers a generic module function callable as `module.name(args)`

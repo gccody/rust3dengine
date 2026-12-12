@@ -143,6 +143,15 @@ the thread that created them (one `Vm` per scripting thread).
   functions reject `FuncType`-containing types at compile time; `pub`,
   `export`, signals and messages too), and [`Instance::migrate`] resets
   globals that hold them, since tags belong to one compilation.
+* **Generic script code** (`fn max_of<T>`, `struct Stack<T>`,
+  `docs/spark/spec.md` §5.13) is likewise invisible to hosts and tiers: the
+  checker monomorphises it, so the module contains one ordinary function
+  per instantiation (named `max_of<int>`, `Stack<str>.push`; that name
+  appears in `TraceFrame::function`, profiles and the debugger) and one
+  ordinary `StructType` per generic struct instantiation, whose `name()`
+  includes its arguments (`Stack<int>`) and whose `module()` is the file
+  declaring the generic. Hosts receive and build such values like any
+  struct. (Generic *host* functions, §3.1.1, are a different mechanism.)
 * `Value::shallow_matches(&Type)` checks the variant (O(1); for structs and
   enums it compares the type descriptor); `Value::matches_type(&Type)` also
   checks array and map elements recursively; `Value::coerce_to(&Type)`
@@ -229,6 +238,31 @@ registry.generic_function(
     |ctx: &mut Ctx, args: &[Value], ty: &Type| ctx.read(args[0].as_str().unwrap_or(""), ty, &args[1]),
 )?;
 ```
+
+#### 3.1.2 Module functions written in Spark
+
+```rust
+fn script_functions(&mut self, module: &str, source: &str) -> Result<(), RegistryError>;
+```
+
+Adds the functions declared in `source` (Spark code: only `fn`
+declarations, which may be generic and may share a name when their
+parameter counts differ) to `module`, next to its host functions. Scripts
+call them as `module.name(args)`; each script that does compiles its own
+copy (instantiated like a generic function, `docs/spark/spec.md` §5.13),
+so they run in every tier, may take function values and lambdas, and may
+start coroutines. Their code can use the module's host functions and the
+host's other bindings. They are checked when first used, never in
+scripts that do not call them; their traces show the path `<builtin>`,
+and the debugger does not stop inside them (it stops in the lambdas they
+call). An error in their code is reported at the script's call, as an
+internal error naming the function. Fails with
+`RegistryError::InvalidSource` when `source` does not parse or declares
+anything but non-`pub` functions, and with `Duplicate` when a name is a
+host function of the module (in either order of registration) or repeats
+a script function with the same parameter count. Ember uses it for `time.after`/`every` and
+`tween.run`; Spark itself implements the array methods taking functions
+(`sort_by`, `map`, `filter`, ...) this way.
 
 ### 3.2 Global functions
 

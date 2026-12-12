@@ -1,0 +1,93 @@
+// Ember library: a code-first finite state machine.
+//
+//     import "ember/state_machine.spk" as fsm
+//     enum Mode { Idle, Chase, Attack }
+//     var brain = fsm.start(Mode.Idle)
+//
+//     fn on_start() {
+//         brain.on_enter = fn(now, before) { print(f"{before} -> {now}") }
+//     }
+//
+//     fn on_update(dt: float) {
+//         brain.update(dt)
+//         match brain.state {
+//             Idle => if sees_player() { brain.go(Mode.Chase) }
+//             Chase => if brain.elapsed > 5.0 { brain.go(Mode.Idle) }
+//             Attack => if brain.elapsed > 0.4 { brain.go(brain.previous) }
+//         }
+//     }
+//
+// The states are any comparable type: usually an enum of the script,
+// or strings. Changes happen only in `go` (no hidden timers), in the order
+// the script calls it, so a machine is as deterministic as its script.
+
+// A state machine over the states `S`.
+struct Machine<S> {
+    // The current state.
+    state: S
+    // The state before the last change (the start state until then).
+    previous: S
+    // Seconds in the current state (advanced by `update`).
+    elapsed: float
+    // `update` calls in the current state.
+    frames: int
+    // State changes so far.
+    changes: int
+    // Called with (new state, old state) after each change.
+    on_enter: fn(S, S)
+    // Called with (old state, new state) before each change.
+    on_exit: fn(S, S)
+
+    // Changes to `to` (exit callback, then the change, then the enter
+    // callback). Going to the current state does nothing unless
+    // `restart` is called. Returns whether the state changed.
+    mut fn go(to: S) -> bool {
+        if to == this.state { return false }
+        this.change(to)
+        return true
+    }
+
+    // Leaves and re-enters the current state (its clock starts again).
+    mut fn restart() {
+        this.change(this.state)
+    }
+
+    mut fn change(to: S) {
+        let from = this.state
+        this.on_exit(from, to)
+        this.previous = from
+        this.state = to
+        this.elapsed = 0.0
+        this.frames = 0
+        this.changes += 1
+        this.on_enter(to, from)
+    }
+
+    // Advances the clock of the current state; call it once a frame.
+    mut fn update(dt: float) {
+        this.elapsed += dt
+        this.frames += 1
+    }
+
+    // Is the machine in state `s`?
+    fn in_state(s: S) -> bool { return this.state == s }
+
+    // Has the machine been in its current state for `seconds`?
+    fn after(seconds: float) -> bool { return this.elapsed >= seconds }
+
+    // True on the first `update` after a change (and before it).
+    fn just_entered() -> bool { return this.frames <= 1 }
+}
+
+// A machine in state `first`, with no callbacks.
+fn start<S>(first: S) -> Machine<S> {
+    return Machine<S> {
+        state: first,
+        previous: first,
+        elapsed: 0.0,
+        frames: 0,
+        changes: 0,
+        on_enter: fn(now, before) { },
+        on_exit: fn(before, next) { },
+    }
+}

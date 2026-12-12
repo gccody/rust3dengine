@@ -254,8 +254,46 @@ fn co_checks_update() {
     }
 }
 
+// ---- callbacks: array methods taking functions, `timer` and `tween.run`.
+struct CbRacer {
+    name: str
+    time: float
+}
+var cb_log = ""
+var cb_ticks = 0
+var cb_every: coroutine
+
+fn callback_checks_start() {
+    let xs = [5, 3, 8, 1]
+    check(str(xs.map(fn(x) => x * 2)) == "[10, 6, 16, 2]", "array.map")
+    check(str(xs.filter(fn(x) => x > 2)) == "[5, 3, 8]", "array.filter")
+    check(xs.find(fn(x) => x > 5) == 2 and xs.find(fn(x) => x > 50) == -1, "array.find")
+    check(xs.any(fn(x) => x == 8) and not xs.all(fn(x) => x > 1), "array.any / all")
+    check(xs.count(fn(x) => x % 2 == 1) == 3, "array.count")
+    check(xs.reduce(0, fn(sum, x) => sum + x) == 17, "array.reduce")
+    var racers = [CbRacer { name: "b", time: 2.5 }, CbRacer { name: "a", time: 1.0 }, CbRacer { name: "c", time: 2.5 }]
+    racers.sort_by(fn(p, q) => p.time < q.time)
+    check(str(racers.map(fn(r) => r.name)) == "[\"a\", \"b\", \"c\"]", "array.sort_by (stable)")
+}
+
+fn callback_checks_update() {
+    if frames == 10 {
+        time.after(0.0, fn() { cb_log += "a" })
+        cb_every = time.every(0.0, fn() { cb_ticks += 1 })
+        tween.run(0.0, "linear", fn(k) { cb_log += f"{k}" }, fn() { cb_log += "!" })
+    }
+    if frames == 13 {
+        check(cb_log.contains("a"), "time.after")
+        check(cb_log.contains("1.0!"), "tween.run with done")
+        check(cb_ticks >= 2 and cb_every.running(), "time.every")
+        cb_every.stop()
+        check(not cb_every.running(), "time.every stops")
+    }
+}
+
 fn on_start() {
     language_features()
+    callback_checks_start()
     co_checks_start()
     scene_checks_start()
     // ---- language & math
@@ -829,6 +867,7 @@ fn on_update(dt: float) {
     particle_checks_update()
     sequence_checks_update()
     co_checks_update()
+    callback_checks_update()
     ui.text("API checks: " + str(checks) + "  failures: " + str(failures), vec2(16, 16), 20.0, vec3(1, 1, 1))
     if frames == 1 {
         check(dt > 0.0, "dt positive")

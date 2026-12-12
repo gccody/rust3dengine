@@ -141,6 +141,45 @@ compared or printed, and cannot wait — `start(fn() { ... })` runs a lambda
 over several frames instead. See "Function values and lambdas" in
 `docs/spark/spec.md`.
 
+## Generic functions and structs
+
+Type parameters in `<...>` make one function or struct work for many
+types; the compiler makes a copy per type used, so generic code is as
+fast as code written for one type.
+
+```spark
+struct Pool<T> {
+    free: [T]
+    mut fn take(fallback: T) -> T {
+        if this.free.len() == 0 { return fallback }
+        return this.free.pop()
+    }
+}
+
+fn pick_best<T>(items: [T], score: fn(T) -> float) -> T {
+    var best = items[0]
+    for x in items { if score(x) > score(best) { best = x } }
+    return best
+}
+
+var bullets = Pool<entity> { free: [] }
+
+fn on_update(dt: float) {
+    let enemies = world.find_all("enemy")
+    if enemies.len() == 0 { return }
+    let nearest = pick_best(enemies, fn(e) => -e.position.distance(self.position))
+    let shot = bullets.take(world.spawn("Bullet"))
+    shot.position = self.position
+    shot.look_at(nearest.position)
+}
+```
+
+Type arguments are inferred from the arguments (write them when nothing
+says what they are: `pick_best<entity>(...)`, `Pool<entity> { ... }`). A
+type that cannot do what the body does (`>` on a struct) is an error in
+the generic's body naming the use. See "Generics" in
+`docs/spark/spec.md`.
+
 ## Coroutines: waiting
 
 A function that calls `wait` runs over several frames as a *coroutine*.
@@ -195,7 +234,29 @@ fn on_collision(other: entity) {  // an event hook that waits
 | `start(f, args...) -> coroutine` | Starts function `f` of this file (or a function value) as a coroutine. |
 | `start(fn() { ... }) -> coroutine` | Starts a lambda as a coroutine; it sees copies of the variables around it. |
 | `h.running() -> bool` / `h.stop()` | Query or stop a coroutine this script started. |
+| `time.after(seconds: float, f: fn()) -> coroutine` | Calls `f` once, `seconds` of game time from now (next frame for `0`). |
+| `time.every(seconds: float, f: fn()) -> coroutine` | Calls `f` every `seconds` of game time until stopped (`h.stop()`). |
+| `tween.run(seconds, curve: str, step: fn(float)) -> coroutine` | Calls `step` once a frame with the eased progress (`tween.ease(curve, t)`), the last time with the curve's end value. |
+| `tween.run(seconds, curve, step, done: fn()) -> coroutine` | The same, then calls `done`. |
 | `stop_coroutines()` | Stops every coroutine of this script. |
+
+`time.after`, `time.every` and `tween.run` are coroutines too (written in Spark with
+`start`): they keep this script's order and determinism, freeze while the
+entity is inactive, pause with the time scale and end with the script.
+The handle they return stops them early.
+
+```spark
+var blink: coroutine
+
+fn on_start() {
+    time.after(3.0, fn() { print("three seconds in") })
+    blink = time.every(0.5, fn() { self.visible = not self.visible })
+    let from = self.position
+    tween.run(0.8, "back_out", fn(k) {
+        self.position = from + vec3(0, 3, 0) * k
+    }, fn() { blink.stop() })
+}
+```
 
 **When they run.** Every frame, right after all `on_update`s, the engine
 resumes the coroutines that are due: entities in ascending id, then
@@ -253,6 +314,85 @@ recompiles every script that imports it; running instances keep their state,
 and struct values whose layout changed keep the fields that still exist
 (new fields take their defaults; the log lists what changed).
 
+### The Ember library: state machines and behaviour trees
+
+Ember ships small Spark modules that any script imports by an `ember/`
+path. They are ordinary modules (read them in
+`crates/ember-runtime/src/library/`); a project file at the same path
+replaces one, so a project can copy a module and change it.
+
+**`ember/state_machine.spk`**: a code-first finite state machine over
+any comparable state type, usually an enum of the script.
+
+* `fsm.start(first) -> Machine<S>`: a machine in state `first`.
+* `m.state` / `m.previous`: the current state and the one before the last
+  change; `m.elapsed` / `m.frames` / `m.changes`: seconds and `update`
+  calls in the current state, changes so far.
+* `m.go(to) -> bool` changes state (`on_exit(old, new)`, the change,
+  `on_enter(new, old)`); going to the current state does nothing. It
+  returns whether the state changed. `m.restart()` leaves and re-enters
+  the current state.
+* `m.update(dt)` advances the state's clock; call it once a frame.
+* `m.in_state(s)`, `m.after(seconds)`, `m.just_entered()` are queries;
+  `m.on_enter` and `m.on_exit` are `fn(S, S)` callbacks (none by
+  default).
+
+```spark
+import "ember/state_machine.spk" as fsm
+
+enum Mode { Patrol, Chase, Stunned }
+var brain = fsm.start(Mode.Patrol)
+
+fn on_start() {
+    brain.on_enter = fn(now, before) { print(f"{before} -> {now}") }
+}
+
+fn on_update(dt: float) {
+    brain.update(dt)
+    let player = world.find("Player")
+    let near = self.position.distance(player.position) < 8.0
+    match brain.state {
+        Patrol => if near { brain.go(Mode.Chase) }
+        Chase => if not near and brain.after(2.0) { brain.go(Mode.Patrol) }
+        Stunned => if brain.after(1.5) { brain.go(brain.previous) }
+    }
+}
+
+fn on_message(hit: int) { brain.go(Mode.Stunned) }
+```
+
+**`ember/behavior_tree.spk`**: a behaviour tree evaluated each frame. A
+node is a function returning `bt.Status` (`Success`, `Failure`,
+`Running`); `bt.sequence(nodes)` runs nodes until one does not succeed,
+`bt.selector(nodes)` until one does not fail, `bt.parallel(needed,
+nodes)` runs all of them, and `bt.check(cond)`, `bt.invert(s)` and
+`bt.succeed(s)` are small leaves and decorators. Because the tree is
+code evaluated every frame, a higher-priority branch interrupts a running
+one; what an action needs across frames lives in script variables.
+
+```spark
+import "ember/behavior_tree.spk" as bt
+
+var target: entity
+
+fn sees_player() -> bool {
+    target = world.find("Player")
+    return self.position.distance(target.position) < 10.0
+}
+fn chase(dt: float) -> bt.Status {
+    self.position += (target.position - self.position).normalized() * 4.0 * dt
+    return bt.Status.Running
+}
+fn idle() -> bt.Status { return bt.Status.Success }
+
+fn on_update(dt: float) {
+    bt.selector([
+        fn() => bt.sequence([fn() => bt.check(sees_player()), fn() => chase(dt)]),
+        fn() => idle(),
+    ])
+}
+```
+
 ## Strings, arrays and maps
 
 The full list of builtin methods is in the
@@ -269,6 +409,13 @@ that game code uses most:
 | `a.sort()` | Sorts an `[int]`, `[float]` or `[str]` in place, ascending (strings by code point). Stable and deterministic; a `NaN` is an error. |
 | `keys.sorted_indices()` | `[int]`: the indices of `keys` in sorted order, leaving `keys` as it is. Orders anything by a key: `for i in times.sorted_indices() { ranking.push(racers[i]) }`. |
 | `a.reverse()` | Reverses any array in place (`a.sort()` then `a.reverse()` sorts descending). |
+| `a.sort_by(less)` | Sorts any array in place with `less(x, y) -> bool` ("`x` goes before `y`"): `enemies.sort_by(fn(a, b) => a.hp < b.hp)`. Stable (equal elements keep their order) and deterministic; `less` is called about `n log n` times. |
+| `a.map(f)` | A new array of `f(x)` for every element: `names = players.map(fn(p) => p.name)`. |
+| `a.filter(keep)` | A new array of the elements for which `keep(x)` is true. |
+| `a.find(pred)` | Index of the first element for which `pred(x)` is true, or `-1` (like `s.find`). |
+| `a.any(pred)`, `a.all(pred)` | Whether some / every element passes (`all` is true for an empty array). |
+| `a.count(pred)` | How many elements pass. |
+| `a.reduce(init, f)` | Folds the elements: `total = scores.reduce(0, fn(sum, s) => sum + s)`. |
 | `a.copy()`, `m.copy()` | A deep copy of an array or map: changing it never changes the original (assignment shares arrays and maps). |
 | `a & b`, `a \| b`, `a ^ b`, `a << n`, `a >> n` | Bitwise operators on `int`s (layer masks, packed flags); `n` must be in `0..=63`. |
 
@@ -287,6 +434,26 @@ for f in fields {
 }
 var inventory = ["sword", "rope"]
 let snapshot = inventory.copy()      // later pushes to `inventory` do not show up here
+```
+
+The methods taking a function (`sort_by`, `map`, `filter`, `find`, `any`,
+`all`, `count`, `reduce`) take a lambda or a function name; a lambda's
+parameter types come from the array, so they can be left out. They call it
+in element order, from the same frame, so they are deterministic and work
+the same in every execution tier; breakpoints and stepping go into the
+lambda. The function must not change the array it is given.
+
+```spark
+struct Racer { name: str, time: float, finished: bool }
+var racers: [Racer] = []
+
+fn podium() -> [str] {
+    let done = racers.filter(fn(r) => r.finished)
+    done.sort_by(fn(a, b) => a.time < b.time)
+    return done.map(fn(r) => r.name)
+}
+
+fn everyone_finished() -> bool { return racers.all(fn(r) => r.finished) }
 ```
 
 ## Messages between entities

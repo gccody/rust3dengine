@@ -87,6 +87,7 @@ pub(super) struct FnState {
     fn_name: String,
     in_method: Option<bool>,
     fn_poisoned: bool,
+    infer_ret: Option<u32>,
     local_decls: Vec<(Span, BindingKind)>,
     local_used: Vec<bool>,
     local_removal: Vec<Option<Span>>,
@@ -121,6 +122,7 @@ impl<C> Checker<'_, C> {
             fn_name: std::mem::take(&mut self.fn_name),
             in_method: self.in_method.take(),
             fn_poisoned: std::mem::take(&mut self.fn_poisoned),
+            infer_ret: self.infer_ret.take(),
             local_decls: std::mem::take(&mut self.local_decls),
             local_used: std::mem::take(&mut self.local_used),
             local_removal: std::mem::take(&mut self.local_removal),
@@ -138,6 +140,7 @@ impl<C> Checker<'_, C> {
         self.fn_name = s.fn_name;
         self.in_method = s.in_method;
         self.fn_poisoned = s.fn_poisoned;
+        self.infer_ret = s.infer_ret;
         self.local_decls = s.local_decls;
         self.local_used = s.local_used;
         self.local_removal = s.local_removal;
@@ -371,11 +374,17 @@ impl<C> Checker<'_, C> {
                 );
                 ok = false;
             }
-            let ty = match (&p.ty, &want) {
-                (Some(t), w) => {
+            // A parameter type still being inferred (a generic call's type
+            // parameter no earlier argument fixed) is not known.
+            let known = want
+                .as_ref()
+                .filter(|w| !self.is_hole(&w.params[i]))
+                .map(|w| w.params[i].clone());
+            let ty = match (&p.ty, &known) {
+                (Some(t), known) => {
                     let ty = self.resolve_value_type(t);
-                    if let (Some(ty), Some(w)) = (&ty, w)
-                        && *ty != w.params[i]
+                    if let (Some(ty), Some(k), Some(w)) = (&ty, known, &want)
+                        && ty != k
                     {
                         self.push_diag(Diagnostic::error(
                             format!(
@@ -389,7 +398,7 @@ impl<C> Checker<'_, C> {
                     }
                     ty
                 }
-                (None, Some(w)) => Some(w.params[i].clone()),
+                (None, Some(k)) => Some(k.clone()),
                 (None, None) => {
                     self.push_diag(
                         Diagnostic::error(
@@ -409,11 +418,15 @@ impl<C> Checker<'_, C> {
                 None => ok = false,
             }
         }
+        let want_ret = want
+            .as_ref()
+            .filter(|w| !self.is_hole(&w.ret))
+            .map(|w| w.ret.clone());
         let declared_ret = match &l.ret {
             Some(t) => {
                 let r = self.resolve_type(t);
-                if let (Some(r), Some(w)) = (&r, &want)
-                    && *r != w.ret
+                if let (Some(r), Some(k), Some(w)) = (&r, &want_ret, &want)
+                    && r != k
                 {
                     self.push_diag(Diagnostic::error(
                         format!(
@@ -432,7 +445,7 @@ impl<C> Checker<'_, C> {
                     }
                 }
             }
-            None => want.as_ref().map(|w| w.ret.clone()),
+            None => want_ret,
         };
         // Captures: the enclosing function's locals the body names.
         let mut free = Vec::new();
@@ -577,7 +590,17 @@ impl<C> Checker<'_, C> {
         self.push_scope();
         match &l.body {
             LambdaBody::Block(b) => {
+                // Where the result type is being inferred, the first
+                // `return` with a value decides it.
+                let infer = !ret_known && want.as_ref().is_some_and(|w| self.is_hole(&w.ret));
+                if infer {
+                    self.infer_ret = Some(func);
+                }
                 let (stmts, d) = self.check_stmts(&b.stmts);
+                if infer {
+                    self.infer_ret = None;
+                    ret = self.ret.clone();
+                }
                 diverges = d;
                 body.extend(stmts);
             }
@@ -1166,7 +1189,7 @@ fn free_names_expr(e: &Expr, scopes: &mut Scopes, out: &mut Vec<String>) {
             free_names_expr(a, scopes, out);
             free_names_expr(b, scopes, out);
         }
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call { callee, args, .. } => {
             note(&callee.name, scopes, out);
             for a in args {
                 free_names_expr(a, scopes, out);

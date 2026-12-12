@@ -255,6 +255,7 @@ pub fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     register_queries(r)?;
     register_settings(r)?;
     register_tween(r)?;
+    register_callback_functions(r)?;
     register_ik(r)?;
     Ok(())
 }
@@ -1362,6 +1363,61 @@ fn register_tween(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             ))
         }
     ));
+    Ok(())
+}
+
+/// `tween.run` and `time.after`/`time.every`: callback APIs written in
+/// Spark itself on top of coroutines (`start` of a lambda that waits), so
+/// they run deterministically in the coroutine pass, in every execution
+/// tier, stop with the script's other coroutines and return a handle
+/// (`.stop()`, `.running()`).
+const CALLBACK_FUNCTIONS: &str = r#"
+fn after(seconds: float, f: fn()) -> coroutine {
+    return start(fn() {
+        if seconds > 0.0 { wait(seconds) } else { wait_frames(1) }
+        f()
+    })
+}
+
+fn every(seconds: float, f: fn()) -> coroutine {
+    return start(fn() {
+        while true {
+            if seconds > 0.0 { wait(seconds) } else { wait_frames(1) }
+            f()
+        }
+    })
+}
+"#;
+
+const TWEEN_FUNCTIONS: &str = r#"
+fn run(seconds: float, curve: str, step: fn(float)) -> coroutine {
+    return run(seconds, curve, step, fn() { })
+}
+
+fn run(seconds: float, curve: str, step: fn(float), done: fn()) -> coroutine {
+    // Checks the curve name now, at the call, rather than in the coroutine.
+    let _first = tween.ease(curve, 0.0)
+    return start(fn() {
+        let begin = time.elapsed()
+        while true {
+            var t = 1.0
+            if seconds > 0.0 { t = (time.elapsed() - begin) / seconds }
+            if t >= 1.0 {
+                step(tween.ease(curve, 1.0))
+                done()
+                return
+            }
+            step(tween.ease(curve, t))
+            wait_frames(1)
+        }
+    })
+}
+"#;
+
+/// Registers the Spark-written callback functions of `tween` and `time`.
+pub(crate) fn register_callback_functions(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.script_functions("time", CALLBACK_FUNCTIONS));
+    reg!(r.script_functions("tween", TWEEN_FUNCTIONS));
     Ok(())
 }
 

@@ -38,10 +38,16 @@ pub(crate) fn index_symbols<C>(
     checker.symbols.map(|r| r.index).unwrap_or_default()
 }
 
-/// The key of a value or type declared by a script, by its type.
+/// The key of a value or type declared by a script, by its type. Every
+/// instantiation of a generic struct (`Stack<int>`) is the symbol of its
+/// declaration (`Stack`); type parameters have none.
 fn type_symbol(ty: &Type) -> Option<(SymbolKind, String, String)> {
     match ty {
-        Type::Struct(s) => Some((SymbolKind::Struct, s.module.clone(), s.name.clone())),
+        Type::Struct(s) if s.module.starts_with(super::generic::OPAQUE_MODULE) => None,
+        Type::Struct(s) => {
+            let base = s.name.split('<').next().unwrap_or(&s.name);
+            Some((SymbolKind::Struct, s.module.clone(), base.to_string()))
+        }
         Type::Enum(e) => Some((SymbolKind::Enum, e.module.clone(), e.name.clone())),
         _ => None,
     }
@@ -493,6 +499,75 @@ impl<C> Checker<'_, C> {
             };
             self.sym_use(key, span);
         }
+    }
+
+    /// Records the declaration of a generic function (by the signature of
+    /// its template instantiation: parameters typed by type parameters).
+    pub(super) fn sym_generic_fn_decl(&mut self, f: &FnDecl, params: &[Option<Type>], ret: &Type) {
+        if !self.recording() {
+            return;
+        }
+        let names: Vec<&Ident> = f.params.iter().map(|p| &p.name).collect();
+        let list = params_display(&names, params);
+        let arrow = if *ret == Type::Unit {
+            String::new()
+        } else {
+            format!(" -> {ret}")
+        };
+        let tps = f
+            .type_params
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let key = self.key_in(SymbolKind::Function, self.cur, f.name.name.clone());
+        let shown = format!("fn {}<{tps}>({list}){arrow}", f.name.name);
+        self.put_symbol(key, &f.name.name, Some(f.name.span), shown);
+    }
+
+    /// Records a call of generic function `name` of unit `unit`.
+    pub(super) fn sym_generic_fn_use(&mut self, unit: usize, name: &str, span: Span) {
+        if !self.recording() {
+            return;
+        }
+        let key = self.key_in(SymbolKind::Function, unit, name);
+        self.sym_use(key, span);
+    }
+
+    /// Records the declaration of a generic struct and its fields (from
+    /// its template instantiation `st`).
+    pub(super) fn sym_generic_struct_decl(
+        &mut self,
+        unit: usize,
+        d: &crate::ast::StructDecl,
+        st: &crate::types::StructType,
+    ) {
+        if !self.recording() {
+            return;
+        }
+        let cur = std::mem::replace(&mut self.cur, unit);
+        let name = &d.name;
+        let fields: Vec<String> = st
+            .fields
+            .iter()
+            .map(|f| format!("{}: {}", f.name, f.ty))
+            .collect();
+        let key = self.key_in(SymbolKind::Struct, unit, name.name.clone());
+        let detail = format!("struct {} {{ {} }}", st.name, fields.join(", "));
+        self.put_symbol(key, &name.name, Some(name.span), detail);
+        for f in &d.fields {
+            let Some(def) = st.fields.iter().find(|x| *x.name == *f.name.name) else {
+                continue;
+            };
+            let key = self.key_in(
+                SymbolKind::Field,
+                unit,
+                format!("{}.{}", name.name, f.name.name),
+            );
+            let detail = format!("field {}.{}: {}", name.name, f.name.name, def.ty);
+            self.put_symbol(key, &f.name.name, Some(f.name.span), detail);
+        }
+        self.cur = cur;
     }
 
     /// Records the module and type names of a static path (`util`,

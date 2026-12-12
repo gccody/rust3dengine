@@ -1443,6 +1443,13 @@ mod tests {
         for k in ["(pub)", "(signal)", "(interface)", "(implements)", "(test)"] {
             assert!(declarations.contains(k), "{k}");
         }
+        // Generics: type parameters in declarations, type arguments in code.
+        assert!(declarations.contains("entity.name.type.parameter.spark"));
+        assert!(
+            patterns
+                .iter()
+                .any(|p| p["name"] == "meta.type.arguments.spark")
+        );
     }
 
     #[test]

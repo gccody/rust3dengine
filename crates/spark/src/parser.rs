@@ -23,6 +23,14 @@ pub const MAX_NESTING: u32 = 128;
 /// Longest test name (`test "name" { }`), in bytes.
 pub const MAX_TEST_NAME: usize = 200;
 
+/// Most type parameters of one generic function or struct, and most type
+/// arguments in one `Name<...>`.
+pub const MAX_TYPE_PARAMS: usize = 8;
+
+/// How many tokens the expression parser looks ahead to decide whether
+/// `name<` starts type arguments (`max<int>(...)`) or a comparison.
+const TYPE_ARGS_LOOKAHEAD: usize = 64;
+
 /// A bitwise operator and its precedence (0 = loosest).
 fn bit_op(t: &TokenKind) -> Option<(BinaryOp, u8)> {
     Some(match t {
@@ -81,6 +89,7 @@ pub fn parse_tokens(tokens: &[Token]) -> (Program, Vec<Diagnostic>) {
         no_struct: false,
         arm_comma: false,
         max_height: 0,
+        split_shr: None,
     };
     let program = parser.program();
     (program, parser.diags)
@@ -108,6 +117,9 @@ struct Parser<'t> {
     /// Height of the tallest expression built since the start of the
     /// innermost lambda body being parsed.
     max_height: u32,
+    /// Position of a `>>` token whose first `>` closed a nested type
+    /// argument list (`Stack<Stack<int>>`); the second closes the outer one.
+    split_shr: Option<usize>,
 }
 
 impl Parser<'_> {
@@ -635,6 +647,7 @@ impl Parser<'_> {
                 name: crate::ast::test_function_name(&text),
                 span: name_span,
             },
+            type_params: Vec::new(),
             params: Vec::new(),
             ret: None,
             body,
@@ -736,6 +749,7 @@ impl Parser<'_> {
     fn struct_decl(&mut self) -> PResult<StructDecl> {
         let start = self.expect(&TokenKind::Struct)?;
         let name = self.expect_ident("struct name")?;
+        let type_params = self.type_params()?;
         self.skip_newlines();
         let open = self.expect(&TokenKind::LBrace)?;
         self.enter()?;
@@ -777,6 +791,7 @@ impl Parser<'_> {
         self.leave();
         Ok(StructDecl {
             name,
+            type_params,
             fields,
             methods,
             span: start.to(close),
@@ -903,6 +918,7 @@ impl Parser<'_> {
     fn fn_decl(&mut self) -> PResult<FnDecl> {
         let start = self.expect(&TokenKind::Fn)?;
         let name = self.expect_ident("function name")?;
+        let type_params = self.type_params()?;
         self.expect(&TokenKind::LParen)?;
         let params = self.param_list()?;
         let ret = if self.eat(&TokenKind::Arrow) {
@@ -917,11 +933,136 @@ impl Parser<'_> {
             public: false,
             test: false,
             name,
+            type_params,
             params,
             ret,
             body,
             span,
         })
+    }
+
+    /// The type parameters of a generic function or struct after its name
+    /// (`<T, U>`), or none.
+    fn type_params(&mut self) -> PResult<Vec<Ident>> {
+        if !self.at(&TokenKind::Lt) {
+            return Ok(Vec::new());
+        }
+        let open = self.bump();
+        let mut params: Vec<Ident> = Vec::new();
+        loop {
+            let p = self.expect_ident("type parameter name")?;
+            if params.iter().any(|q| q.name == p.name) {
+                self.error(format!("duplicate type parameter `{}`", p.name), p.span);
+            } else {
+                params.push(p);
+            }
+            if !self.eat(&TokenKind::Comma) {
+                self.close_angle()?;
+                break;
+            }
+        }
+        if params.len() > MAX_TYPE_PARAMS {
+            self.error(
+                format!("too many type parameters (the limit is {MAX_TYPE_PARAMS})"),
+                open,
+            );
+        }
+        Ok(params)
+    }
+
+    /// Type arguments after a generic type or function name, from `<` up
+    /// to and including the matching `>`.
+    fn type_args(&mut self) -> PResult<Vec<TypeExpr>> {
+        let open = self.expect(&TokenKind::Lt)?;
+        self.enter()?;
+        let args = (|| {
+            let mut args = Vec::new();
+            loop {
+                args.push(self.type_expr()?);
+                if !self.eat(&TokenKind::Comma) {
+                    self.close_angle()?;
+                    return Ok(args);
+                }
+            }
+        })();
+        self.leave();
+        let args = args?;
+        if args.len() > MAX_TYPE_PARAMS {
+            self.error(
+                format!("too many type arguments (the limit is {MAX_TYPE_PARAMS})"),
+                open,
+            );
+        }
+        Ok(args)
+    }
+
+    /// Consumes the `>` closing type parameters or arguments; `>>` closes
+    /// two nested lists (`Stack<Stack<int>>`).
+    fn close_angle(&mut self) -> PResult<Span> {
+        if self.split_shr == Some(self.pos) {
+            self.split_shr = None;
+            return Ok(self.bump());
+        }
+        match self.peek() {
+            TokenKind::Shr => {
+                self.split_shr = Some(self.pos);
+                Ok(self.span())
+            }
+            _ => self.expect(&TokenKind::Gt),
+        }
+    }
+
+    /// Whether the `<` at the current token starts type arguments followed
+    /// by `(` (a generic call) or, where struct literals are allowed, `{`
+    /// (a generic struct literal) rather than being a comparison. As in
+    /// C#, `a < b, c > (d)` is therefore a generic call: write `(c > d)`
+    /// for the comparisons. Only looks ahead; consumes nothing.
+    fn type_args_ahead(&self) -> bool {
+        if !self.at(&TokenKind::Lt) {
+            return false;
+        }
+        let mut stack: Vec<&TokenKind> = Vec::new();
+        for i in 0..TYPE_ARGS_LOOKAHEAD {
+            let k = self.peek_nth(i);
+            match k {
+                TokenKind::Lt | TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                    stack.push(k);
+                }
+                TokenKind::Gt | TokenKind::Shr => {
+                    let n = if *k == TokenKind::Shr { 2 } else { 1 };
+                    for _ in 0..n {
+                        if stack.pop() != Some(&TokenKind::Lt) {
+                            return false;
+                        }
+                    }
+                }
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                    let open = match k {
+                        TokenKind::RParen => TokenKind::LParen,
+                        TokenKind::RBracket => TokenKind::LBracket,
+                        _ => TokenKind::LBrace,
+                    };
+                    if stack.pop() != Some(&open) {
+                        return false;
+                    }
+                }
+                TokenKind::Ident(_)
+                | TokenKind::Dot
+                | TokenKind::Comma
+                | TokenKind::Colon
+                | TokenKind::Arrow
+                | TokenKind::Fn => {}
+                _ => return false,
+            }
+            if i > 0 && stack.is_empty() {
+                return match self.peek_nth(i + 1) {
+                    TokenKind::LParen => true,
+                    TokenKind::LBrace => !self.no_struct,
+                    _ => false,
+                };
+            }
+        }
+        false
     }
 
     /// Parameters after `(` up to and including `)`.
@@ -955,18 +1096,31 @@ impl Parser<'_> {
         match self.peek().clone() {
             TokenKind::Ident(name) => {
                 let span = self.bump();
-                if self.at(&TokenKind::Dot) {
+                let base = if self.at(&TokenKind::Dot) {
                     self.bump();
                     let member = self.expect_ident("type name after `.`")?;
                     let full = span.to(member.span);
-                    return Ok(TypeExpr {
+                    TypeExpr {
                         kind: TypeExprKind::Qualified(Box::new((Ident { name, span }, member))),
                         span: full,
-                    });
+                    }
+                } else {
+                    TypeExpr {
+                        kind: TypeExprKind::Named(name),
+                        span,
+                    }
+                };
+                if !self.at(&TokenKind::Lt) {
+                    return Ok(base);
                 }
+                let args = self.type_args()?;
+                let full = base.span.to(self.prev_span());
                 Ok(TypeExpr {
-                    kind: TypeExprKind::Named(name),
-                    span,
+                    kind: TypeExprKind::Applied {
+                        base: Box::new(base),
+                        args,
+                    },
+                    span: full,
                 })
             }
             TokenKind::LBrace => {
@@ -1722,6 +1876,11 @@ impl Parser<'_> {
                 TokenKind::Dot => {
                     self.bump();
                     let name = self.expect_ident("field or method name after `.`")?;
+                    let type_args = if self.type_args_ahead() {
+                        self.type_args()?
+                    } else {
+                        Vec::new()
+                    };
                     if self.at(&TokenKind::LParen) {
                         let (args, close) = self.call_args()?;
                         let span = e.span.to(close);
@@ -1729,6 +1888,7 @@ impl Parser<'_> {
                             ExprKind::MethodCall {
                                 receiver: Box::new(e),
                                 method: name,
+                                type_args,
                                 args,
                             },
                             span,
@@ -1745,8 +1905,14 @@ impl Parser<'_> {
                             },
                             name,
                         ];
-                        e = self.struct_lit(path, e.span)?;
+                        e = self.struct_lit(path, type_args, e.span)?;
                     } else {
+                        if let Some(first) = type_args.first() {
+                            self.error(
+                                "type arguments must be followed by a call or a struct literal",
+                                first.span,
+                            );
+                        }
                         let span = e.span.to(name.span);
                         e = self.mk(
                             ExprKind::Field {
@@ -1841,12 +2007,24 @@ impl Parser<'_> {
             }
             TokenKind::Ident(name) => {
                 self.bump();
+                let type_args = if self.type_args_ahead() {
+                    self.type_args()?
+                } else {
+                    Vec::new()
+                };
                 if self.at(&TokenKind::LParen) {
                     let (args, close) = self.call_args()?;
                     let callee = Ident { name, span };
-                    self.mk(ExprKind::Call { callee, args }, span.to(close))
+                    self.mk(
+                        ExprKind::Call {
+                            callee,
+                            type_args,
+                            args,
+                        },
+                        span.to(close),
+                    )
                 } else if !self.no_struct && self.at(&TokenKind::LBrace) {
-                    self.struct_lit(vec![Ident { name, span }], span)
+                    self.struct_lit(vec![Ident { name, span }], type_args, span)
                 } else {
                     self.mk(ExprKind::Ident(name), span)
                 }
@@ -1961,7 +2139,12 @@ impl Parser<'_> {
     }
 
     /// Parses `{ field: expr, field, ... }` after a struct name.
-    fn struct_lit(&mut self, path: Vec<Ident>, start: Span) -> PResult<Expr> {
+    fn struct_lit(
+        &mut self,
+        path: Vec<Ident>,
+        type_args: Vec<TypeExpr>,
+        start: Span,
+    ) -> PResult<Expr> {
         self.expect(&TokenKind::LBrace)?;
         self.enter()?;
         let r = self.with_no_struct(false, |p| {
@@ -1985,7 +2168,14 @@ impl Parser<'_> {
                     break p.expect(&TokenKind::RBrace)?;
                 }
             };
-            p.mk(ExprKind::StructLit { path, fields }, start.to(close))
+            p.mk(
+                ExprKind::StructLit {
+                    path,
+                    type_args,
+                    fields,
+                },
+                start.to(close),
+            )
         });
         self.leave();
         r
@@ -2193,7 +2383,7 @@ mod tests {
         let StmtKind::Let { init: Some(e), .. } = &body[2].kind else {
             panic!()
         };
-        let ExprKind::StructLit { path, fields } = &e.kind else {
+        let ExprKind::StructLit { path, fields, .. } = &e.kind else {
             panic!("{e:?}")
         };
         assert_eq!(path[0].name, "P");

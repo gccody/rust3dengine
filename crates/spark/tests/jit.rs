@@ -714,6 +714,103 @@ fn failing() -> int { return self.script(test).hit(1) + 1 }
 }
 
 #[test]
+fn generics_are_the_same_in_every_mode() {
+    // Generic functions and structs are instantiated per type before code
+    // generation: every tier runs ordinary functions.
+    let src = r#"
+struct Stack<T> {
+    items: [T]
+    mut fn push(v: T) { this.items.push(v) }
+    mut fn pop() -> T { return this.items.pop() }
+    fn size() -> int { return this.items.len() }
+}
+struct Pair<A, B> { a: A, b: B }
+fn max_of<T>(xs: [T]) -> T {
+    var best = xs[0]
+    for x in xs { if x > best { best = x } }
+    return best
+}
+fn map<T, U>(xs: [T], f: fn(T) -> U) -> [U] {
+    var out: [U] = []
+    for x in xs { out.push(f(x)) }
+    return out
+}
+fn fold<T, A>(xs: [T], init: A, f: fn(A, T) -> A) -> A {
+    var acc = init
+    for x in xs { acc = f(acc, x) }
+    return acc
+}
+fn zip<A, B>(xs: [A], ys: [B]) -> [Pair<A, B>] {
+    var out: [Pair<A, B>] = []
+    for i in 0..math.min(xs.len(), ys.len()) { out.push(Pair<A, B> { a: xs[i], b: ys[i] }) }
+    return out
+}
+fn generics() -> str {
+    var xs: [int] = []
+    for i in 0..60 { xs.push(i * 7 % 23) }
+    var s = Stack<float> { items: [] }
+    for x in xs { s.push(float(x) * 0.5) }
+    var popped = 0.0
+    for i in 0..10 { popped += s.pop() }
+    let names = map(xs, fn(x) => f"n{x}")
+    let total = fold(names, 0, fn(acc, n) => acc + n.len())
+    let pairs = zip(xs, names)
+    let last = pairs[pairs.len() - 1]
+    return f"{max_of(xs)} {max_of([1.5, -2.0])} {popped} {s.size()} {total} {last.a} {last.b}"
+}
+fn empty() -> int { return max_of<int>([]) }
+"#;
+    let out = same(src, "generics", &[], 3, &unlimited);
+    assert_eq!(
+        out[0].result, r#"ok: Str("22 1.5 56.0 50 154 22 n22")"#,
+        "{}",
+        out[0].result
+    );
+    let out = same(src, "empty", &[], 2, &unlimited);
+    assert!(out[0].result.contains("out of bounds"), "{}", out[0].result);
+}
+
+#[test]
+fn callback_functions_are_the_same_in_every_mode() {
+    // The array methods taking a function and a host's module functions
+    // written in Spark are compiled into the script: every tier runs
+    // them, and calls the callbacks, the same way.
+    let src = r#"
+struct Racer { name: str, time: int }
+fn callbacks() -> str {
+    var xs: [int] = []
+    for i in 0..40 { xs.push(i * 7 % 23) }
+    let evens = xs.filter(fn(x) => x % 2 == 0)
+    let names = evens.map(fn(x) => f"n{x}")
+    let total = xs.reduce(0, fn(acc, x) => acc + x)
+    let at = xs.find(fn(x) => x > 20)
+    var rs: [Racer] = []
+    for i in 0..30 { rs.push(Racer { name: f"r{i}", time: i * 7 % 5 }) }
+    rs.sort_by(fn(a, b) => a.time < b.time)
+    let order = rs.map(fn(r) => r.name)
+    world.log_each([1, 2], fn(x) => f"v{x}")
+    let two = world.twice(3, fn(x) => x * 2)
+    let three = world.twice(3, fn(x) => x + 1, fn(x) => x * 10)
+    return f"{evens.len()} {names[0]} {total} {at} {xs.any(fn(x) => x == 22)} {xs.all(fn(x) => x < 23)} {xs.count(fn(x) => x > 10)} {order[0]} {order[1]} {order[29]} {two} {three}"
+}
+fn failing() -> [int] { return [1, 0].map(fn(x) => 10 / x) }
+"#;
+    let out = same(src, "callbacks", &[], 3, &unlimited);
+    assert_eq!(
+        out[0].result, r#"ok: Str("20 n0 446 3 true true 21 r0 r5 r27 12 50")"#,
+        "{}",
+        out[0].result
+    );
+    assert_eq!(out[0].log, ["v1", "v2"]);
+    let out = same(src, "failing", &[], 2, &unlimited);
+    assert!(
+        out[0].result.contains("division by zero"),
+        "{}",
+        out[0].result
+    );
+}
+
+#[test]
 fn function_values_are_the_same_in_every_mode() {
     let src = r#"
 struct Rule { name: str, score: fn(int) -> float }

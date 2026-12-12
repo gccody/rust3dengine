@@ -274,6 +274,20 @@ pub fn registry() -> (HostRegistry<World>, StandardHooks) {
     });
     r.asset_type("prefab", &[".prefab.ron"]).unwrap();
     r.asset_type("sound", &[".wav", ".ogg"]).unwrap();
+    // Module functions written in Spark: they take callbacks, may be
+    // overloaded on their parameter count and generic, and call the
+    // module's host functions.
+    r.script_functions(
+        "world",
+        r#"
+fn twice(x: int, f: fn(int) -> int) -> int { return f(f(x)) }
+fn twice(x: int, f: fn(int) -> int, then: fn(int) -> int) -> int { return then(twice(x, f)) }
+fn log_each<T>(items: [T], show: fn(T) -> str) {
+    for x in items { world.log(show(x)) }
+}
+"#,
+    )
+    .unwrap();
     let hooks = r.register_standard_hooks().unwrap();
     (r, hooks)
 }
