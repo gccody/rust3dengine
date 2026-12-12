@@ -110,7 +110,7 @@ pub use rng::DEFAULT_SEED;
 pub use span::Span;
 pub use suggest::did_you_mean;
 pub use symbols::{Occurrence, Symbol, SymbolIndex, SymbolKey, SymbolKind, index_symbols};
-pub use types::{EnumType, FieldDef, ScriptType, StructType, Type, VariantDef};
+pub use types::{EnumType, FieldDef, FuncType, ScriptType, StructType, Type, VariantDef};
 pub use value::{
     Array, ArrayKind, ArrayRef, EnumValue, INVALID_ENTITY, MapKey, MapRef, PackedQuat, StructValue,
     Value,

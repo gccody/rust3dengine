@@ -145,6 +145,7 @@ impl<C> Checker<'_, C> {
                     );
                 }
                 let ty = self.resolve_value_type(&p.ty);
+                let ty = ty.filter(|t| self.deny_fn_type(t, "signal parameters", p.ty.span));
                 params.push((p.name.name.clone(), ty));
             }
             self.sym_signal_decl(&decl.name, &params);

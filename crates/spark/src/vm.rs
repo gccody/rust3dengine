@@ -1241,7 +1241,9 @@ impl Vm {
         let pc = u32::try_from(pc).ok()?;
         let mut out = Vec::new();
         for l in &f.locals {
-            if l.start <= pc && pc < l.end {
+            // Names starting with a space are compiler-made (a lambda's
+            // own value): not variables of the script.
+            if l.start <= pc && pc < l.end && !l.name.starts_with(' ') {
                 let value = s
                     .regs
                     .get(base + usize::from(l.reg))

@@ -50,6 +50,8 @@ pub(super) enum NoWait {
     Method,
     /// A `pub fn` returning a value.
     PubFnWithResult,
+    /// A function used as a value (the name, or `lambda`).
+    FnValue(String),
 }
 
 /// A function that must not suspend, found while checking declarations.
@@ -215,10 +217,62 @@ impl<C> Checker<'_, C> {
             );
             return TExpr::error(span);
         };
-        let target = match &first.kind {
-            ExprKind::Ident(name) if self.lookup_local(name).is_none() => {
-                self.unit().funcs.get(name.as_str()).copied()
+        if let ExprKind::Lambda(l) = &first.kind {
+            if let Some(rest) = rest.first() {
+                for a in args.iter().skip(1) {
+                    let _ = self.check_expr(a, None);
+                }
+                self.push_diag(
+                    Diagnostic::error(
+                        "a lambda started as a coroutine takes no arguments",
+                        rest.span,
+                    )
+                    .with_note("it can use the variables around it directly"),
+                );
+                return TExpr::error(span);
             }
+            let Some(co) = self.check_coroutine_lambda(l, first.span) else {
+                return TExpr::error(span);
+            };
+            return TExpr {
+                kind: TExprKind::StartCo(co.func, vec![co.env]),
+                ty: Type::Coroutine,
+                span,
+            };
+        }
+        let names_fn = match &first.kind {
+            ExprKind::Ident(name) => {
+                self.lookup_local(name).is_none()
+                    && !self
+                        .lookup_global(name)
+                        .is_some_and(|(_, g)| matches!(g.ty, Some(Type::Func(_))))
+                    && self.unit().funcs.contains_key(name.as_str())
+            }
+            _ => false,
+        };
+        if !names_fn {
+            // A function value: started through its type's dispatcher.
+            let f = self.check_expr(first, None);
+            if let Type::Func(ft) = &f.ty {
+                let ft = Rc::clone(ft);
+                let Some(call) = self.fn_value_start(f, &ft, rest, span) else {
+                    return TExpr::error(span);
+                };
+                return call;
+            }
+            for a in rest {
+                let _ = self.check_expr(a, None);
+            }
+            if !f.is_error() {
+                self.push_diag(
+                    Diagnostic::error("`start` expects a function", first.span)
+                        .with_note("example: `start(blink, 3)` runs `fn blink(times: int)` as a coroutine; `start(fn() { wait(1.0); open() })` runs a lambda"),
+                );
+            }
+            return TExpr::error(span);
+        }
+        let target = match &first.kind {
+            ExprKind::Ident(name) => self.unit().funcs.get(name.as_str()).copied(),
             _ => None,
         };
         let Some(idx) = target else {
@@ -410,6 +464,16 @@ impl<C> Checker<'_, C> {
                     nw.span,
                 )
                 .with_note("other scripts get its result at once; return nothing (it then runs as a coroutine) or move the waiting part into a function it `start`s"),
+                NoWait::FnValue(name) if name == "lambda" => Diagnostic::error(
+                    format!("a lambda used as a value cannot wait: {why}"),
+                    nw.span,
+                )
+                .with_note("function values are called from anywhere and must finish at once; to run a lambda as a coroutine, start it: `start(fn() { ... })`"),
+                NoWait::FnValue(name) => Diagnostic::error(
+                    format!("`{name}` cannot be used as a value: {why}"),
+                    nw.span,
+                )
+                .with_note(format!("function values are called from anywhere and must finish at once; run it as a coroutine instead: `start({name})`")),
             };
             self.enter_unit(nw.unit);
             self.push_diag(d);

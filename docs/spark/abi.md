@@ -62,6 +62,7 @@ the thread that created them (one `Vm` per scripting thread).
 | `{K: V}` | `Type::Map(K, V)` / `Type::map(K, V)` | `Value::Map` | `Rc<RefCell<SparkMap>>` (`MapRef`; `get`/`insert`/`remove`/`len`, `iter()` in ascending key order) |
 | struct | `Type::Struct(Rc<StructType>)` | `Value::Struct` | `Rc<StructValue>` (one allocation: type + fields inline) |
 | enum | `Type::Enum(Rc<EnumType>)` | `Value::Enum` | `Rc<EnumValue>` (one allocation: type, tag + payload inline) |
+| `fn(A) -> R` | `Type::Func(Rc<FuncType>)` | `Value::Struct` | a function value (see **Function values** below); never passed to hosts |
 
 * `Value` implements `Debug`, `Clone`, `PartialEq`, `Display` and `Default`
   (`Unit`). Accessors return `Option`: `as_bool`, `as_int`, `as_float`
@@ -124,6 +125,24 @@ the thread that created them (one `Vm` per scripting thread).
   variant_index, &payload)`; both return `None` unless every value
   `matches_type` its field. The descriptors come from the `Type` a generic
   function is instantiated at (§3.1.1) or from values the script passed.
+* **Function values** (lambdas and named functions used as values,
+  `docs/spark/spec.md` §5.10) need no support from hosts or execution
+  tiers: the compiler *defunctionalizes* them. A value is a struct whose
+  field 0 (`fn`) is a tag naming the function among those of its function
+  type, field 1 (`nesting`) counts how many function values it holds inside
+  itself (bounded at 32 when a lambda is created), and the other fields are
+  the captured variables; the default value has tag -1. Each function type
+  used in a program gets a synthesized dispatcher function
+  (`fn(f, args...)`, named like the type, e.g. `fn(int) -> int`) that
+  matches on the tag and calls the target, passing a lambda its own value
+  as an extra last argument; calling a value is an ordinary call of the
+  dispatcher. The interpreter, the JIT and ahead-of-time C therefore run
+  function values with no new instructions. Lambdas appear in traces and
+  the debugger as `outer.lambda` with their captured variables as locals.
+  The checker keeps function values away from every boundary (generic host
+  functions reject `FuncType`-containing types at compile time; `pub`,
+  `export`, signals and messages too), and [`Instance::migrate`] resets
+  globals that hold them, since tags belong to one compilation.
 * `Value::shallow_matches(&Type)` checks the variant (O(1); for structs and
   enums it compares the type descriptor); `Value::matches_type(&Type)` also
   checks array and map elements recursively; `Value::coerce_to(&Type)`

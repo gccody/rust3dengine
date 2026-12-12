@@ -8,9 +8,9 @@
 
 use crate::ast::{
     AssignOp, BinaryOp, Block, EnumDecl, Expr, ExprKind, FieldDecl, FnDecl, ForIter, FormatPart,
-    GlobalDecl, Ident, ImportDecl, Item, MatchArm, MethodDecl, Param, Pattern, PatternKind,
-    Program, SignalDecl, Stmt, StmtKind, StructDecl, TypeDecl, TypeExpr, TypeExprKind, UnaryOp,
-    VariantDecl,
+    GlobalDecl, Ident, ImportDecl, Item, Lambda, LambdaBody, LambdaParam, MatchArm, MethodDecl,
+    Param, Pattern, PatternKind, Program, SignalDecl, Stmt, StmtKind, StructDecl, TypeDecl,
+    TypeExpr, TypeExprKind, UnaryOp, VariantDecl,
 };
 use crate::diagnostic::Diagnostic;
 use crate::lexer::{Token, TokenKind, tokenize};
@@ -77,6 +77,7 @@ pub fn parse_tokens(tokens: &[Token]) -> (Program, Vec<Diagnostic>) {
         depth: 0,
         no_struct: false,
         arm_comma: false,
+        max_height: 0,
     };
     let program = parser.program();
     (program, parser.diags)
@@ -101,6 +102,9 @@ struct Parser<'t> {
     /// Set while parsing a single-statement `match` arm, which may end with
     /// `,` instead of a newline.
     arm_comma: bool,
+    /// Height of the tallest expression built since the start of the
+    /// innermost lambda body being parsed.
+    max_height: u32,
 }
 
 impl Parser<'_> {
@@ -304,6 +308,7 @@ impl Parser<'_> {
 
     fn mk(&mut self, kind: ExprKind, span: Span) -> PResult<Expr> {
         let e = Expr::new(kind, span);
+        self.max_height = self.max_height.max(e.height);
         if e.height > MAX_NESTING {
             self.error(
                 format!("expression is too complex (nesting limit of {MAX_NESTING} exceeded)"),
@@ -828,6 +833,36 @@ impl Parser<'_> {
                     span: open.to(close),
                 })
             }
+            TokenKind::Fn => {
+                let open = self.bump();
+                self.expect(&TokenKind::LParen)?;
+                self.enter()?;
+                let parts = (|| {
+                    let mut params = Vec::new();
+                    let close = loop {
+                        if self.at(&TokenKind::RParen) {
+                            break self.bump();
+                        }
+                        params.push(self.type_expr()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break self.expect(&TokenKind::RParen)?;
+                        }
+                    };
+                    let ret = if self.eat(&TokenKind::Arrow) {
+                        Some(Box::new(self.type_expr()?))
+                    } else {
+                        None
+                    };
+                    Ok((params, ret, close))
+                })();
+                self.leave();
+                let (params, ret, close) = parts?;
+                let end = ret.as_ref().map_or(close, |r| r.span);
+                Ok(TypeExpr {
+                    kind: TypeExprKind::Func { params, ret },
+                    span: open.to(end),
+                })
+            }
             TokenKind::LBracket => {
                 let open = self.bump();
                 self.enter()?;
@@ -992,10 +1027,15 @@ impl Parser<'_> {
                 self.error("`export` is only allowed on top-level variables", start);
                 return Err(Abort);
             }
-            TokenKind::Fn => {
-                self.error(
-                    "nested functions are not supported; declare functions at the top level",
-                    start,
+            TokenKind::Fn if !matches!(self.peek_nth(1), TokenKind::LParen) => {
+                self.push_diag(
+                    Diagnostic::error(
+                        "nested functions are not supported; declare functions at the top level",
+                        start,
+                    )
+                    .with_note(
+                        "help: or store a lambda in a variable: `let double = fn(x: int) => x * 2`",
+                    ),
                 );
                 return Err(Abort);
             }
@@ -1578,12 +1618,15 @@ impl Parser<'_> {
                     )?;
                 }
                 TokenKind::LParen => {
-                    let span = self.span();
-                    self.error(
-                        "only named functions can be called (e.g. `f(x)` or `v.method(x)`)",
+                    let (args, close) = self.call_args()?;
+                    let span = e.span.to(close);
+                    e = self.mk(
+                        ExprKind::CallValue {
+                            callee: Box::new(e),
+                            args,
+                        },
                         span,
-                    );
-                    return Err(Abort);
+                    )?;
                 }
                 _ => return Ok(e),
             }
@@ -1679,6 +1722,7 @@ impl Parser<'_> {
             }
             TokenKind::LBrace if !self.no_struct => self.map_lit(),
             TokenKind::FStrStart => self.format_string(),
+            TokenKind::Fn => self.lambda(),
             other => {
                 self.error(
                     format!("expected expression, found {}", other.describe()),
@@ -1687,6 +1731,80 @@ impl Parser<'_> {
                 Err(Abort)
             }
         }
+    }
+
+    /// `fn(params) [-> type] { body }` or `fn(params) [-> type] => expr`.
+    fn lambda(&mut self) -> PResult<Expr> {
+        let fn_span = self.expect(&TokenKind::Fn)?;
+        self.expect(&TokenKind::LParen)?;
+        let mut params = Vec::new();
+        loop {
+            if self.eat(&TokenKind::RParen) {
+                break;
+            }
+            let name = self.expect_ident("parameter name")?;
+            let ty = if self.eat(&TokenKind::Colon) {
+                Some(self.type_expr()?)
+            } else {
+                None
+            };
+            params.push(LambdaParam { name, ty });
+            if !self.eat(&TokenKind::Comma) {
+                self.expect(&TokenKind::RParen)?;
+                break;
+            }
+        }
+        let ret = if self.eat(&TokenKind::Arrow) {
+            Some(self.type_expr()?)
+        } else {
+            None
+        };
+        let saved_height = std::mem::replace(&mut self.max_height, 0);
+        let saved_arm = std::mem::replace(&mut self.arm_comma, false);
+        let body = if self.eat(&TokenKind::FatArrow) {
+            self.skip_newlines();
+            self.with_no_struct(false, Self::expr)
+                .map(|e| LambdaBody::Expr(Box::new(e)))
+        } else {
+            if !self.at(&TokenKind::LBrace) {
+                let span = self.span();
+                let found = self.peek().describe();
+                self.push_diag(
+                    Diagnostic::error(
+                        format!(
+                            "expected `{{` or `=>` after the lambda's parameters, found {found}"
+                        ),
+                        span,
+                    )
+                    .with_note(
+                        "example: `fn(x: int) -> int { return x * 2 }` or `fn(x: int) => x * 2`",
+                    ),
+                );
+                self.arm_comma = saved_arm;
+                self.max_height = saved_height;
+                return Err(Abort);
+            }
+            self.with_no_struct(false, Self::block)
+                .map(LambdaBody::Block)
+        };
+        self.arm_comma = saved_arm;
+        let body_height = self.max_height.saturating_add(1);
+        self.max_height = saved_height;
+        let body = body?;
+        let end = match &body {
+            LambdaBody::Block(b) => b.span,
+            LambdaBody::Expr(e) => e.span,
+        };
+        self.mk(
+            ExprKind::Lambda(Box::new(Lambda {
+                params,
+                ret,
+                body,
+                fn_span,
+                body_height,
+            })),
+            fn_span.to(end),
+        )
     }
 
     /// Parses `{ field: expr, field, ... }` after a struct name.

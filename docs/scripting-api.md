@@ -108,6 +108,39 @@ until it is active again. Inactive entities receive no messages either.
 Module names (`input`, `time`, `save`, `display`, ...) cannot be used as
 variable names.
 
+## Function values and lambdas
+
+Functions are values of a function type such as `fn(entity) -> bool`:
+store them in variables and struct fields, pass them to functions, and
+write anonymous ones as lambdas. A lambda copies the local variables it
+uses when it is created; script variables it reads and writes directly.
+
+```spark
+struct Ability { name: str, cooldown: float, use: fn(entity) }
+
+var abilities: [Ability] = []
+
+fn on_start() {
+    let force = 12.0
+    abilities.push(Ability { name: "Push", cooldown: 1.0, use: fn(target) {
+        target.apply_impulse(vec3(0, 0, -force))
+    } })
+    abilities.push(Ability { name: "Mark", cooldown: 5.0, use: mark })
+}
+
+fn mark(target: entity) { target.add_tag("marked") }
+
+fn use_all(target: entity) {
+    for a in abilities { a.use(target) }
+}
+```
+
+Function values stay inside the script that made them (not in `export`
+or `pub` variables, `pub fn` signatures, signals or messages), cannot be
+compared or printed, and cannot wait — `start(fn() { ... })` runs a lambda
+over several frames instead. See "Function values and lambdas" in
+`docs/spark/spec.md`.
+
 ## Coroutines: waiting
 
 A function that calls `wait` runs over several frames as a *coroutine*.
@@ -159,7 +192,8 @@ fn on_collision(other: entity) {  // an event hook that waits
 | `wait_frames(n: int)` | Suspends for `n` frames (`1`: until the next frame). |
 | `wait_until(cond: bool)` | Checks `cond` now, then once a frame, until it is true. |
 | `wait_signal(sig)` | Until the signal (`opened`, or `h.opened` of a script handle) is emitted. |
-| `start(f, args...) -> coroutine` | Starts function `f` of this file as a coroutine. |
+| `start(f, args...) -> coroutine` | Starts function `f` of this file (or a function value) as a coroutine. |
+| `start(fn() { ... }) -> coroutine` | Starts a lambda as a coroutine; it sees copies of the variables around it. |
 | `h.running() -> bool` / `h.stop()` | Query or stop a coroutine this script started. |
 | `stop_coroutines()` | Stops every coroutine of this script. |
 

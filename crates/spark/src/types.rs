@@ -64,7 +64,64 @@ pub enum Type {
     /// (see `docs/spark/spec.md`, "Coroutines"). Represented at run time
     /// as an [`Value::Int`] id; `0` (the default) is no coroutine.
     Coroutine,
+    /// A function type `fn(int, str) -> bool`: named functions used as
+    /// values and lambdas (`fn(x: int) => x * 2`). Represented at run time
+    /// as a struct value whose first field identifies the function and
+    /// whose other fields hold the captured variables (see
+    /// `docs/spark/abi.md`, "Function values").
+    Func(Rc<FuncType>),
 }
+
+/// Descriptor of a [`Type::Func`]: parameter and result types.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FuncType {
+    pub(crate) params: Vec<Type>,
+    pub(crate) ret: Type,
+}
+
+impl FuncType {
+    /// A function type taking `params` and returning `ret` (`unit` for
+    /// none).
+    #[must_use]
+    pub fn new(params: Vec<Type>, ret: Type) -> Self {
+        Self { params, ret }
+    }
+
+    /// The parameter types.
+    #[must_use]
+    pub fn params(&self) -> &[Type] {
+        &self.params
+    }
+
+    /// The result type (`unit` when the function returns nothing).
+    #[must_use]
+    pub fn ret(&self) -> &Type {
+        &self.ret
+    }
+}
+
+impl fmt::Display for FuncType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("fn(")?;
+        for (i, p) in self.params.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{p}")?;
+        }
+        f.write_str(")")?;
+        if self.ret != Type::Unit {
+            write!(f, " -> {}", self.ret)?;
+        }
+        Ok(())
+    }
+}
+
+/// Name of the field of a function value that identifies the function.
+pub(crate) const FN_TAG_FIELD: &str = "fn";
+/// Name of the field of a function value that counts how deeply it nests
+/// other function values (see `docs/spark/abi.md`, "Function values").
+pub(crate) const FN_DEPTH_FIELD: &str = "nesting";
 
 /// Descriptor of a [`Type::Script`]: the script file a handle refers to.
 /// Two descriptors are the same type when they name the same file.
@@ -157,6 +214,11 @@ pub struct StructType {
     pub(crate) has_container: bool,
     /// `==` is defined for the type.
     pub(crate) comparable: bool,
+    /// Values can hold a function value (see [`Type::contains_func`]).
+    pub(crate) has_func: bool,
+    /// Values can hold a function value inside an array or map (see
+    /// [`Type::func_in_container`]).
+    pub(crate) func_in_container: bool,
 }
 
 impl StructType {
@@ -174,6 +236,8 @@ impl StructType {
         let depth = 1 + fields.iter().map(|f| type_depth(&f.ty)).max().unwrap_or(0);
         let has_container = fields.iter().any(|f| f.ty.has_container());
         let comparable = fields.iter().all(|f| f.ty.is_comparable());
+        let has_func = fields.iter().any(|f| f.ty.contains_func());
+        let func_in_container = fields.iter().any(|f| f.ty.func_in_container());
         Self {
             name,
             module,
@@ -182,6 +246,8 @@ impl StructType {
             depth,
             has_container,
             comparable,
+            has_func,
+            func_in_container,
         }
     }
 
@@ -295,6 +361,11 @@ pub struct EnumType {
     pub(crate) has_container: bool,
     /// `==` is defined for the type.
     pub(crate) comparable: bool,
+    /// Values can hold a function value (see [`Type::contains_func`]).
+    pub(crate) has_func: bool,
+    /// Values can hold a function value inside an array or map (see
+    /// [`Type::func_in_container`]).
+    pub(crate) func_in_container: bool,
 }
 
 impl EnumType {
@@ -323,6 +394,12 @@ impl EnumType {
         let comparable = variants
             .iter()
             .all(|v| v.fields.iter().all(Type::is_comparable));
+        let has_func = variants
+            .iter()
+            .any(|v| v.fields.iter().any(Type::contains_func));
+        let func_in_container = variants
+            .iter()
+            .any(|v| v.fields.iter().any(Type::func_in_container));
         Self {
             name,
             module,
@@ -331,6 +408,8 @@ impl EnumType {
             depth,
             has_container,
             comparable,
+            has_func,
+            func_in_container,
         }
     }
 
@@ -476,6 +555,14 @@ pub(crate) fn type_depth(t: &Type) -> u32 {
         Type::Enum(e) => e.depth,
         Type::Array(e) => type_depth(e).saturating_add(1),
         Type::Map(kv) => type_depth(&kv.0).max(type_depth(&kv.1)).saturating_add(1),
+        Type::Func(f) => f
+            .params
+            .iter()
+            .chain(std::iter::once(&f.ret))
+            .map(type_depth)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1),
         _ => 1,
     }
 }
@@ -493,6 +580,14 @@ fn type_fingerprint(t: &Type) -> u64 {
         Type::Array(e) => {
             h.write_str("[]");
             h.write_u64(type_fingerprint(e));
+        }
+        Type::Func(f) => {
+            h.write_str("fn");
+            for p in &f.params {
+                h.write_u64(type_fingerprint(p));
+            }
+            h.write_str("->");
+            h.write_u64(type_fingerprint(&f.ret));
         }
         Type::Map(kv) => {
             h.write_str("{}");
@@ -561,7 +656,12 @@ impl Type {
     pub fn is_heap(&self) -> bool {
         matches!(
             self,
-            Type::Str | Type::Array(_) | Type::Map(..) | Type::Struct(_) | Type::Enum(_)
+            Type::Str
+                | Type::Array(_)
+                | Type::Map(..)
+                | Type::Struct(_)
+                | Type::Enum(_)
+                | Type::Func(_)
         )
     }
 
@@ -625,7 +725,7 @@ impl Type {
     #[must_use]
     pub fn is_comparable(&self) -> bool {
         match self {
-            Type::Unit | Type::Array(_) | Type::Map(..) => false,
+            Type::Unit | Type::Array(_) | Type::Map(..) | Type::Func(_) => false,
             Type::Struct(s) => s.comparable,
             Type::Enum(e) => e.comparable,
             _ => true,
@@ -691,8 +791,67 @@ impl Type {
             Type::Map(..) => Value::empty_map(),
             Type::Struct(s) => s.default_value(),
             Type::Enum(e) => e.default_value(),
+            Type::Func(_) => unset_fn_value(),
         }
     }
+
+    /// Returns `true` if values of the type contain a function value
+    /// somewhere (directly, in a field, an element or a payload).
+    #[must_use]
+    pub fn contains_func(&self) -> bool {
+        match self {
+            Type::Func(_) => true,
+            Type::Array(e) => e.contains_func(),
+            Type::Map(kv) => kv.1.contains_func(),
+            Type::Struct(s) => s.has_func,
+            Type::Enum(e) => e.has_func,
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if values of the type can hold a function value
+    /// inside an array or map (directly or through fields). Lambdas
+    /// cannot capture such values: a lambda stored in the array it
+    /// captured would be a reference cycle.
+    #[must_use]
+    pub(crate) fn func_in_container(&self) -> bool {
+        match self {
+            Type::Array(e) => e.contains_func(),
+            Type::Map(kv) => kv.1.contains_func(),
+            Type::Struct(s) => s.func_in_container,
+            Type::Enum(e) => e.func_in_container,
+            _ => false,
+        }
+    }
+}
+
+/// The struct type of function values that hold no function: the default
+/// of every function type. Calling one is a runtime error.
+pub(crate) fn unset_fn_type() -> Rc<StructType> {
+    thread_local! {
+        static UNSET: Rc<StructType> = Rc::new(StructType::new(
+            "fn".to_string(),
+            String::new(),
+            vec![
+                FieldDef {
+                    name: Rc::from(FN_TAG_FIELD),
+                    ty: Type::Int,
+                    default: Value::Int(-1),
+                },
+                FieldDef {
+                    name: Rc::from(FN_DEPTH_FIELD),
+                    ty: Type::Int,
+                    default: Value::Int(0),
+                },
+            ],
+        ));
+    }
+    UNSET.with(Rc::clone)
+}
+
+/// A function value that holds no function (see [`unset_fn_type`]).
+fn unset_fn_value() -> Value {
+    unset_fn_type().default_value()
 }
 
 /// `util.Point` for a type declared in `scripts/util.spk`.
@@ -716,6 +875,14 @@ impl Type {
             Type::Struct(s) => qualified_name(&s.module, &s.name),
             Type::Enum(e) => qualified_name(&e.module, &e.name),
             Type::Script(s) => s.path.to_string(),
+            Type::Func(ft) => {
+                let params: Vec<String> = ft.params.iter().map(Type::qualified).collect();
+                if ft.ret == Type::Unit {
+                    format!("fn({})", params.join(", "))
+                } else {
+                    format!("fn({}) -> {}", params.join(", "), ft.ret.qualified())
+                }
+            }
             other => other.to_string(),
         }
     }
@@ -750,6 +917,7 @@ impl fmt::Display for Type {
             Type::Enum(e) => f.write_str(&e.name),
             Type::Script(s) => f.write_str(&s.name),
             Type::Coroutine => f.write_str("coroutine"),
+            Type::Func(ft) => write!(f, "{ft}"),
         }
     }
 }

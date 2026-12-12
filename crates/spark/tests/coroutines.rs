@@ -464,7 +464,15 @@ fn per_frame_hooks_methods_and_initializers_cannot_wait() {
     let e = errors("fn slow() -> int { wait(1.0)\n return 1 }\nvar x = slow()");
     assert!(e.iter().any(|m| m.contains("initializer of `x`")), "{e:?}");
     let e = errors("fn on_start() { start(nothing) }");
-    assert!(e.iter().any(|m| m.contains("name of a function")), "{e:?}");
+    assert!(
+        e.iter().any(|m| m.contains("unknown variable `nothing`")),
+        "{e:?}"
+    );
+    let e = errors("fn on_start() { start(5) }");
+    assert!(
+        e.iter().any(|m| m.contains("`start` expects a function")),
+        "{e:?}"
+    );
     let e = errors("fn f(a: int) { }\nfn on_start() { start(f, \"no\") }");
     assert!(!e.is_empty());
     let e = errors("var h: coroutine\nfn on_start() { h.pause() }");
@@ -640,4 +648,58 @@ fn spam() { for i in 0..5000 { start(idle) } }
     let mut inst = instance(&s, &mut vm, &mut ctx);
     let e = inst.call(&mut vm, "spam", &[], &mut ctx).unwrap_err();
     assert!(e.message.contains("too many coroutines"), "{e}");
+}
+
+#[test]
+fn start_runs_lambdas_and_function_values_as_coroutines() {
+    let src = "\
+var frames = 0
+fn on_start() {
+    let name = \"door\"
+    let delay = 2
+    start(fn() {
+        game.log(f\"{name} closing\")
+        wait_frames(delay)
+        game.log(f\"{name} closed at {frames}\")
+    })
+    let report: fn(str, int) = fn(what, n) => game.log(f\"{what} {n}\")
+    start(report, \"value\", 7)
+}
+fn on_update(dt: float) { frames += 1 }
+";
+    for mut vm in vms() {
+        let s = build(src);
+        let mut ctx = Ctx::default();
+        let mut inst = instance(&s, &mut vm, &mut ctx);
+        inst.call_hook_id(&mut vm, s.start, &[], &mut ctx).unwrap();
+        for _ in 0..4 {
+            frame(&s, &mut inst, &mut vm, &mut ctx, 0.1);
+        }
+        assert_eq!(ctx.log, ["door closing", "value 7", "door closed at 3"]);
+    }
+}
+
+#[test]
+fn function_values_cannot_wait() {
+    let errs = errors(
+        "\
+fn later() { wait(1.0) }
+fn on_start() {
+    let f = fn() { wait(1.0) }
+    let g: fn() = later
+    start(f)
+    start(g)
+}
+",
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("a lambda used as a value cannot wait")),
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("`later` cannot be used as a value")),
+        "{errs:?}"
+    );
 }

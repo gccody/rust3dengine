@@ -182,6 +182,7 @@ impl<C> Checker<'_, C> {
             BindingKind::Let => "let",
             BindingKind::Param => "param",
             BindingKind::LoopVar => "for",
+            BindingKind::Capture => "let",
         };
         let detail = match ty {
             Some(t) => format!("{word} {}: {t}", name.name),

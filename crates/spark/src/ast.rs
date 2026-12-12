@@ -193,6 +193,14 @@ pub enum TypeExprKind {
     Array(Box<TypeExpr>),
     /// A map type `{K: V}`.
     Map(Box<TypeExpr>, Box<TypeExpr>),
+    /// A function type `fn(int, str) -> bool` (`ret` is `None` for
+    /// functions returning nothing).
+    Func {
+        /// Parameter types.
+        params: Vec<TypeExpr>,
+        /// Result type.
+        ret: Option<Box<TypeExpr>>,
+    },
 }
 
 /// A function declaration.
@@ -563,6 +571,8 @@ impl Expr {
             | ExprKind::Bool(_)
             | ExprKind::Ident(_)
             | ExprKind::SelfRef => 0,
+            ExprKind::Lambda(l) => l.body_height,
+            ExprKind::CallValue { callee, args } => callee.height.max(max_height(args)),
             ExprKind::Unary(_, e) => e.height,
             ExprKind::Binary(_, a, b) => a.height.max(b.height),
             ExprKind::Call { args, .. } | ExprKind::Array(args) => max_height(args),
@@ -664,6 +674,54 @@ pub enum ExprKind {
     Map(Vec<(Expr, Expr)>),
     /// `f"text {expr} {x:.2}"`.
     Format(Vec<FormatPart>),
+    /// A lambda: `fn(x: int) -> int { return x * 2 }` or
+    /// `fn(x) => x * 2`.
+    Lambda(Box<Lambda>),
+    /// A call of a function value that is not a plain name:
+    /// `handlers[i](x)`, `make_adder(2)(3)`, `(f)(x)`.
+    CallValue {
+        /// The expression producing the function value.
+        callee: Box<Expr>,
+        /// Arguments.
+        args: Vec<Expr>,
+    },
+}
+
+/// A lambda expression (an anonymous function that captures the variables
+/// it uses by value).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lambda {
+    /// Parameters; a type may be left out where the lambda's function type
+    /// is known from context (`list.sort_by(fn(a, b) => a < b)`).
+    pub params: Vec<LambdaParam>,
+    /// Declared return type (`-> T`).
+    pub ret: Option<TypeExpr>,
+    /// The body.
+    pub body: LambdaBody,
+    /// Span of the `fn` keyword.
+    pub fn_span: Span,
+    /// Height of the deepest expression in the body: the lambda counts as
+    /// that deep, which keeps the nesting bound of the whole expression
+    /// (see [`Expr::height`]) meaningful.
+    pub body_height: u32,
+}
+
+/// A lambda parameter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LambdaParam {
+    /// Parameter name.
+    pub name: Ident,
+    /// Parameter type, if written.
+    pub ty: Option<TypeExpr>,
+}
+
+/// The body of a [`Lambda`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum LambdaBody {
+    /// `{ statements }`.
+    Block(Block),
+    /// `=> expr`: returns the expression's value.
+    Expr(Box<Expr>),
 }
 
 /// A piece of a format string.

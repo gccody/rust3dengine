@@ -260,7 +260,8 @@ method       = [ "mut" ] fn_decl ;
 type         = ident                    (* built-in, struct, enum or imported script name *)
              | ident "." ident          (* type of an imported module *)
              | "[" type "]"
-             | "{" type ":" type "}" ;  (* map *)
+             | "{" type ":" type "}"    (* map *)
+             | "fn" "(" [ type { "," type } [ "," ] ] ")" [ "->" type ] ;  (* function type *)
 
 block        = "{" { NL | ";" | stmt } "}" ;
 stmt         = local_decl | if_stmt | while_stmt | for_stmt | match_stmt | block
@@ -292,9 +293,10 @@ shift_expr   = add_expr { ( "<<" | ">>" ) add_expr } ;
 add_expr     = mul_expr { ( "+" | "-" ) mul_expr } ;
 mul_expr     = unary_expr { ( "*" | "/" | "%" ) unary_expr } ;
 unary_expr   = "-" unary_expr | postfix_expr ;
-postfix_expr = primary { "." ident [ call_args ] | "[" expr "]" } ;
+postfix_expr = primary { "." ident [ call_args ] | "[" expr "]" | call_args } ;
 primary      = int | float | string | fstring | "true" | "false" | "self"
              | ident [ call_args ]
+             | lambda
              | struct_lit
              | "(" expr ")"
              | "[" [ expr { "," expr } [ "," ] ] "]"
@@ -303,6 +305,9 @@ struct_lit   = ident [ "." ident ] "{" [ field_init { "," field_init } [ "," ] ]
 field_init   = ident [ ":" expr ] ;
 fstring      = 'f"' { text | "{" expr [ ":" spec ] "}" } '"' ;
 call_args    = "(" [ expr { "," expr } [ "," ] ] ")" ;
+lambda       = "fn" "(" [ lparam { "," lparam } [ "," ] ] ")" [ "->" type ]
+               ( block | "=>" expr ) ;
+lparam       = ident [ ":" type ] ;
 ```
 
 In the header of `if`, `while`, `for` and `match` (`hexpr`) a `{` starts the
@@ -332,7 +337,8 @@ literals.
 `a < b and b < c`. As in Rust, bitwise operators bind tighter than
 comparisons: `flags & MASK == 0` means `(flags & MASK) == 0`.
 
-Only named functions are callable: `f(x)`, `v.method(x)`, `module.fn(x)`.
+Calls name a function (`f(x)`, `v.method(x)`, `module.fn(x)`) or call a
+function value (`handlers[i](x)`, `make_adder(2)(3)`, §5.10).
 Assignment is a statement, not an expression.
 
 ---
@@ -354,6 +360,7 @@ Assignment is a statement, not an expression.
 | `{K: V}` | reference (mutable) | ordered map (`Rc<RefCell<SparkMap>>`: hashed lookups, ascending-key iteration) | a new empty map |
 | struct | value (copy on write) | `Rc<StructValue>`: one allocation, fields inline | every field at its default |
 | enum | value (copy on write) | `Rc<EnumValue>`: one allocation, payload inline | the first variant (default payload) |
+| `fn(A, B) -> R` | value (immutable) | a function value (§5.10): a struct value naming the function, with the captured variables inline | no function (calling it is a runtime error) |
 | `unit` | — | no value; return type of procedures | — |
 
 * **Value types** are copied on assignment: `var b = a; b.x = 1` does not
@@ -720,6 +727,80 @@ fn on_collision(other: entity) {
   disconnected.
 
 
+### 5.10 Function values and lambdas
+
+Functions are values: a *function type* `fn(int, str) -> bool` (no
+`-> T` for functions that return nothing) is the type of named functions
+used as values and of *lambdas*, anonymous functions written in an
+expression.
+
+```spark
+fn by_score(a: Player, b: Player) -> bool { return a.score > b.score }
+
+struct Button {
+    label: str
+    on_click: fn()                     // a field holding a function
+}
+
+fn make_counter(step: int) -> fn(int) -> int {
+    return fn(x) => x + step           // captures `step`
+}
+
+fn on_start() {
+    let add5 = make_counter(5)
+    print(add5(1))                     // 6
+    let ranked = best(players, by_score)    // a named function as a value
+    let b = Button { label: "Play", on_click: fn() { start_game() } }
+    b.on_click()                       // calls the function in the field
+    let total = fold(scores, 0, fn(acc: int, s: int) => acc + s)
+}
+```
+
+* **Lambdas.** `fn(x: int) -> int { return x * 2 }` has a block body;
+  `fn(x: int) => x * 2` returns the expression (its result type is the
+  expression's). Where the lambda's type is known from context — a
+  typed variable, field or parameter, a `return` of a function returning a
+  function type — parameter types and the result type may be left out:
+  `let f: fn(int) -> int = fn(x) => x * 2`.
+* **Captures are copies.** A lambda may use the local variables and
+  parameters around it; it gets a copy of each one's value when it is
+  created (`var n = 1; let f = fn() => n; n = 2` — `f()` is `1`).
+  Assigning a captured variable inside the lambda is a compile error.
+  Arrays and maps are references, so a captured array is the same array.
+  Script variables (`var` at the top level) are not captured: a lambda
+  reads and writes them directly, like any function of the script.
+* **Calls.** `f(x)` calls a local or script variable `f` of function
+  type (a variable shadows a function of the same name), `s.f(x)` a
+  struct field of function type, and any expression producing a function
+  can be called (`fs[i](x)`, `make_counter(2)(3)`). Calling a function
+  value that holds no function (a `fn(...)` variable never assigned) is a
+  runtime error.
+* **Named functions** of the file are values of their function type:
+  `let f: fn(int) -> int = square`. Methods, host functions, builtins and
+  message handlers with several overloads are not.
+* **Equality and printing.** Function values cannot be compared with `==`,
+  printed, formatted or converted with `str()`, used as map keys, or saved.
+* **They stay in their script.** Function values cannot appear in
+  `export` or `pub` variables, the parameters and results of `pub fn`s,
+  signal parameters, messages, or host functions that take any type:
+  a function value only means something to the code that created it.
+  Hot reload resets variables that hold function values (their
+  initializers run again; the reload report says so).
+* **No waiting.** A function value may be called from anywhere, including
+  hooks that must finish at once, so a lambda or named function used as a
+  value cannot wait (compile error naming the wait). To run code over
+  several frames, start a lambda as a coroutine: `start(fn() { wait(1.0);
+  open() })` — that lambda takes no parameters, may wait and may use the
+  variables around it. `start(f, args...)` with a function value `f`
+  starts it as a coroutine too.
+* **Cycles cannot form.** A lambda cannot capture a variable whose value
+  can hold function values inside an array or map (`[fn()]`, a struct
+  with such a field): a lambda stored in an array it captured would keep
+  itself alive. Keep such lists in script variables, which lambdas use
+  without capturing. Chains of lambdas capturing lambdas may nest at most
+  32 levels (creating a deeper one is a runtime error), which keeps
+  copying and freeing them shallow.
+
 ---
 
 ## 6. Expressions
@@ -767,7 +848,9 @@ except for the right operand of `and`/`or`.
   an error; pass a typed variable), the host may reject the type at
   compile time, and a result of type `T` has the argument's type. Each
   distinct `T` is a separate host import (see `abi.md` §3.1.1).
-* `f(x)` — script function, builtin function or host global function.
+* `f(x)` — script function, builtin function, host global function, or a
+  variable of function type (§5.10); `expr(x)` calls any expression of
+  function type.
 * `a[i]` — array element; `i` must be an `int`; out-of-range indices
   (including negative ones) are runtime errors.
 * `m[k]` — map entry; reading a missing key is a runtime error (use
@@ -981,7 +1064,8 @@ fn on_collision(other: entity) {     // an event hook may wait: it runs as a cor
 | `wait_frames(n)` | suspends for `n` frames (at least 1: `wait_frames(1)` continues next frame) |
 | `wait_until(cond)` | evaluates `cond` now and then once a frame; continues in the frame it is `true` |
 | `wait_signal(sig)` | suspends until the signal `sig` (`opened` of this script, or `h.opened` of another entity's script through a handle) is emitted |
-| `start(f, args...)` | starts the function `f` of this file with `args` as a coroutine; returns a `coroutine` handle |
+| `start(f, args...)` | starts the function `f` of this file (or a function value, §5.10) with `args` as a coroutine; returns a `coroutine` handle |
+| `start(fn() { ... })` | starts a lambda as a coroutine: it may wait and uses the variables around it (captured as copies) |
 | `h.running()` | `bool`: the coroutine has not finished, failed or been stopped |
 | `h.stop()` | stops it (a coroutine that stops itself ends at its next wait) |
 | `stop_coroutines()` | stops every coroutine of this script instance |
@@ -1047,13 +1131,10 @@ debugger lists the suspended coroutines (Debug panel, RPC
 not wait runs on any tier, including the JIT and ahead-of-time code
 (`docs/spark/jit.md`). Scripts without coroutines pay nothing.
 
-**No closures.** `start` and `connect` take the *name* of a function and
-its arguments instead of a lambda. First-class function values
-(`fn(x) => ...` capturing by value) would need a new value kind in the
-interpreter, the JIT's register classes and the AOT C layout, indirect
-calls on every tier and a way to keep captured values migratable across
-hot reloads; passing arguments to `start` covers the coroutine use cases
-without any of that.
+**Lambdas as coroutines.** `start(fn() { ... })` runs a lambda literal as
+a coroutine; it may wait and sees the variables around it as they were
+when it started (captures are copies, §5.10). A lambda used as a value
+(stored, passed, called) cannot wait.
 
 ---
 

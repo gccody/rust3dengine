@@ -714,6 +714,62 @@ fn failing() -> int { return self.script(test).hit(1) + 1 }
 }
 
 #[test]
+fn function_values_are_the_same_in_every_mode() {
+    let src = r#"
+struct Rule { name: str, score: fn(int) -> float }
+var calls = 0
+var unset: fn(int) -> int
+fn square(x: int) -> int { calls += 1
+ return x * x }
+fn make_scale(k: float) -> fn(int) -> float { return fn(x) => float(x) * k }
+fn fold(xs: [int], init: int, f: fn(int, int) -> int) -> int {
+    var acc = init
+    for x in xs { acc = f(acc, x) }
+    return acc
+}
+fn values() -> str {
+    var xs: [int] = []
+    for i in 0..50 { xs.push(i * 7 % 13) }
+    let base = 3
+    let sum = fold(xs, 0, fn(a, b) => a + b + base)
+    let maxed = fold(xs, -1, fn(a: int, b: int) -> int { if b > a { return b }
+ return a })
+    var rules: [Rule] = []
+    for i in 0..4 { rules.push(Rule { name: f"r{i}", score: make_scale(float(i) + 0.5) }) }
+    var total = 0.0
+    for r in rules { for x in xs { total += r.score(x) } }
+    var f: fn(int) -> int = square
+    for i in 0..10 { let g = f
+ f = fn(x: int) => g(x) + i }
+    let v = vec3(1, 2, 3)
+    let shift = fn(p: vec3) => p + v
+    return f"{sum} {maxed} {total:.2} {f(3)} {calls} {shift(v)}"
+}
+fn bad() -> int { return unset(1) + 1 }
+fn deep() -> int {
+    var f = fn(x: int) => x
+    for i in 0..60 { let g = f
+ f = fn(x: int) => g(x) + 1 }
+    return f(0)
+}
+"#;
+    let out = same(src, "values", &[], 3, &unlimited);
+    assert!(out[0].result.starts_with("ok: Str("), "{}", out[0].result);
+    let out = same(src, "bad", &[], 2, &unlimited);
+    assert!(
+        out[0].result.contains("holds no function"),
+        "{}",
+        out[0].result
+    );
+    let out = same(src, "deep", &[], 2, &unlimited);
+    assert!(
+        out[0].result.contains("nest too deeply"),
+        "{}",
+        out[0].result
+    );
+}
+
+#[test]
 fn faults_are_the_same_in_every_mode() {
     let src = program();
     let cases: [(&str, Vec<Value>, &str); 7] = [

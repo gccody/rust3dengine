@@ -806,6 +806,7 @@ impl<'r, C> Checker<'r, C> {
                     }
                 }
             }
+            TypeExprKind::Func { params, ret } => self.resolve_fn_type(params, ret.as_deref()),
             TypeExprKind::Array(inner) => {
                 let elem = self.resolve_type(inner)?;
                 if elem == Type::Unit {

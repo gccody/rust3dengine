@@ -1085,7 +1085,16 @@ impl<C> Instance<C> {
                     // only a host violating its signatures can cause) is
                     // never carried over.
                     let intact = current.shallow_matches(&og.ty);
-                    if g.mutable && og.mutable && og.ty == g.ty && intact {
+                    if g.ty.contains_func() || og.ty.contains_func() {
+                        // Function values name functions of the old code.
+                        report.reset.push(g.name.clone());
+                        if g.mutable {
+                            report.notes.push(format!(
+                                "`{}` was reset: it holds function values, which belong to the code that made them (assign it again, e.g. in `on_start`)",
+                                g.name
+                            ));
+                        }
+                    } else if g.mutable && og.mutable && og.ty == g.ty && intact {
                         inst.globals[i] = current.deep_clone();
                         preserved[i] = true;
                         report.preserved.push(g.name.clone());
