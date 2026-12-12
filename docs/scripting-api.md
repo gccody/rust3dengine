@@ -552,8 +552,10 @@ are errors naming the member). At run time, using a handle whose entity does
 not run the script is an error naming the entity and the script (check
 `valid()`); calls nest at most 32 deep, and a call that would re-enter an
 instance that is running (a calls b which calls a) is an error: use a
-signal or a message for the way back. Breakpoints do not stop inside a
-function called through a handle. A handle can be an `export var`: the
+signal or a message for the way back. The debugger goes into a function
+called through a handle: its breakpoints stop the game, Step Into enters
+it, the call stack shows it above its caller, and Step Out returns to the
+calling line. A handle can be an `export var`: the
 inspector shows an entity picker and warns when the picked entity does not
 run the script.
 

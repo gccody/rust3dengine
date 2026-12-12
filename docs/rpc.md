@@ -320,7 +320,12 @@ and `debug.step_over` / `step_into` / `step_out` run it on; the rest of the
 frame follows unless another breakpoint is hit, and each returns the new
 `debug.state`. Stepping over the end of a hook stops at the next script line
 the game runs (usually in the next hook or frame); stepping *out* of a hook
-continues instead, since no script called it. A function a signal or a
+continues instead, since no script called it. A function another script
+called through a script handle is debugged in place: its breakpoints stop
+the game, `pause.frames` lists its frames above the caller's (each with its
+`path`; `pause.entity` and `pause.script` are the called function's),
+`debug.locals`/`debug.evaluate` take a frame of either, and stepping out of
+it (or past its end) stops at the calling line. A function a signal or a
 message called has no caller on the stack either (both are delivered after
 the sending call returns): `pause.origin` says where it came from
 (`{kind: "signal"|"message", name, source, source_name, script, frames}`,
@@ -753,8 +758,8 @@ ember-ctl -p my_game plugin.inspector '{"id": 412, "events": [{"plugin": "addons
 | `debug.pause_on_error` | `enabled: bool` | Pause the game at a script's runtime error (inspect the stack and locals; continuing reports the error), and right after a `send` to an entity that is not set (reason `warning`; continuing goes on). Saved per project. |
 | `debug.continue` | — | Resume the paused script; the frame finishes unless it hits another breakpoint. Returns debug.state. |
 | `debug.step_over` | — | Run to the next line of the paused function (calls run through). Returns debug.state. |
-| `debug.step_into` | — | Run to the next line executed, entering called functions. Returns debug.state. |
-| `debug.step_out` | — | Run until the paused function returns, stopping at the next line of its caller (a function a signal or message called has none: the game goes on). Returns debug.state. |
+| `debug.step_into` | — | Run to the next line executed, entering called functions (also a function of another script called through a script handle). Returns debug.state. |
+| `debug.step_out` | — | Run until the paused function returns, stopping at the next line of its caller, also a caller in another script that called it through a script handle (a function a signal or message called has none: the game goes on). Returns debug.state. |
 | `debug.pause` | — | Pause at the next script line the running game executes (resumes a play-paused game so it can get there). Fails if a script is already paused. |
 | `debug.stack` | — | The paused call stack: {frames: [{function, path, line, col}], text} (innermost first; text is copyable). |
 | `debug.locals` | `frame?: int (0)` | Variables of a frame of the paused script: {frame, locals: [var], globals: [var]} where var = {name, ty, value, children?}; globals start with `self`. |

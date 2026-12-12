@@ -119,6 +119,18 @@ pub struct ScriptCall<'a> {
     /// is armed (breakpoints set or a step pending); empty otherwise and
     /// for other operations.
     pub site: &'a [crate::vm::TraceFrame],
+    /// For `Call`: set when the calling code runs in a debuggable call of
+    /// the interpreter that can wait at this operation (a debugger is
+    /// attached and armed, see [`Vm::set_debugger`](crate::Vm::set_debugger)). The
+    /// host may then run the function as a debuggable call on its own VM
+    /// with [`Debugger::for_nested_call`](crate::Debugger::for_nested_call)
+    /// of this debugger, so breakpoints inside it stop and Step Into
+    /// enters it. If that call pauses, the host keeps it and returns
+    /// `Err(`[`PAUSED_IN_CALL`](crate::PAUSED_IN_CALL)`)`: the calling call
+    /// pauses at the operation and is continued with the function's result
+    /// by [`Instance::resume_with_result`](crate::Instance::resume_with_result).
+    /// `None` everywhere else (native code, calls that cannot pause).
+    pub debugger: Option<&'a crate::Debugger>,
 }
 
 /// The host side of script handles: receives the host context, the

@@ -581,10 +581,10 @@ pub fn step_tooltip(cmd: Command, ctx: &egui::Context) -> String {
             "Run the current line and stop at the next one, without stopping inside the functions it calls."
         }
         Command::DebugStepInto => {
-            "Run to the first line of the function the current line calls, or to the next line (a function called through a script handle runs to its end)."
+            "Run to the first line of the function the current line calls (also one in another script, called through a script handle), or to the next line."
         }
         Command::DebugStepOut => {
-            "Finish the current function and stop in the code that called it (a function a signal or message called has no caller there: the game goes on)."
+            "Finish the current function and stop in the code that called it, also in another script that called it through a script handle (a function a signal or message called has no caller there: the game goes on)."
         }
         _ => "",
     };
@@ -1448,6 +1448,14 @@ mod tests {
         let tip = step_tooltip(Command::DebugStepOut, &ctx);
         assert!(tip.starts_with("Step Out ("), "{tip}");
         assert!(tip.contains("called it"), "{tip}");
+        assert!(tip.contains("script handle"), "{tip}");
+        let tip = step_tooltip(Command::DebugStepInto, &ctx);
+        assert!(tip.starts_with("Step Into ("), "{tip}");
+        assert!(
+            tip.contains("another script, called through a script handle"),
+            "Step Into enters handle calls: {tip}"
+        );
+        assert!(!tip.contains("runs to its end"), "{tip}");
         // About 7 points per character, like the default button font.
         let measure = |t: &str| t.chars().count() as f32 * 7.0;
         assert_eq!(toolbar_text(700.0, 4.0, measure), ToolbarText::Full);

@@ -107,6 +107,15 @@ pub(crate) enum Step {
     Out(usize),
 }
 
+/// The error a host's script-handle function returns when the function
+/// it ran for a [`ScriptOp::Call`](crate::ScriptOp::Call) paused in the
+/// debugger (only allowed when [`ScriptCall::debugger`](crate::ScriptCall::debugger)
+/// is set). The calling call then pauses too, waiting at the handle call:
+/// [`Instance::resume_with_result`](crate::Instance::resume_with_result)
+/// continues it with the called function's result once the host has
+/// finished that call.
+pub const PAUSED_IN_CALL: &str = "\u{1}spark: the called function paused in the debugger";
+
 /// Why a debuggable call paused.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PauseReason {
@@ -291,6 +300,25 @@ impl Debugger {
     /// by the checking interpreter, so line checks are integer lookups).
     pub(crate) fn lines_in(&self, path: &str) -> Option<&BTreeSet<u32>> {
         self.breakpoints.get(path)
+    }
+
+    /// The debugger for a function a paused-capable call runs through a
+    /// script handle on another VM (see [`ScriptCall::debugger`](crate::ScriptCall::debugger)):
+    /// the same breakpoints and pause-on-error switch, and the pending step
+    /// as it applies inside the called function. Step Into and a pause
+    /// request stop at its first line; a step over or out of the calling
+    /// line does not stop inside it (its breakpoints still do).
+    #[must_use]
+    pub fn for_nested_call(&self) -> Debugger {
+        Debugger {
+            breakpoints: self.breakpoints.clone(),
+            pause_on_error: self.pause_on_error,
+            step: match self.step {
+                Some(Step::Any) => Some(Step::Any),
+                Some(Step::Requested) => Some(Step::Requested),
+                Some(Step::Over(_) | Step::Out(_)) | None => None,
+            },
+        }
     }
 
     /// A debuggable call finished while a step was pending: the step can no

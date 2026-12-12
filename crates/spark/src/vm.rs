@@ -424,7 +424,7 @@ pub(crate) enum CoRun {
     Finished,
     /// It waits again.
     Waiting(Wait, Box<Saved>),
-    /// It paused in the debugger (continue it with `resume_paused`).
+    /// It paused in the debugger (continue it with `resume_paused_with`).
     Paused,
 }
 
@@ -444,6 +444,9 @@ pub(crate) struct PausePoint {
     /// Instruction the innermost frame is at (for display).
     at: usize,
     reason: PauseReason,
+    /// Paused waiting for a script-handle call that paused on another VM
+    /// (see [`crate::PAUSED_IN_CALL`]): the register its result goes to.
+    awaiting: Option<usize>,
 }
 
 /// A debuggable call that paused, with everything needed to continue it.
@@ -462,6 +465,8 @@ struct Suspended {
     step: Option<Step>,
     /// The paused call is a coroutine run (it may wait when continued).
     coroutine: bool,
+    /// Waiting for a script-handle call: the register of its result.
+    awaiting: Option<usize>,
 }
 
 /// The Spark virtual machine: register stack, call frames, RNG, output sink
@@ -494,6 +499,10 @@ pub struct Vm {
     pub(crate) co: CoTable,
     /// The running top-level call is a coroutine run: `wait` suspends it.
     in_coroutine: bool,
+    /// The running call is debuggable (it can pause, so a script-handle
+    /// call may pause inside the called function, see
+    /// [`crate::ScriptCall::debugger`]).
+    pausable: bool,
     /// A paused coroutine run that waited when the debugger continued it
     /// (taken by the instance, see [`Vm::take_yielded`]).
     yielded: Option<(Wait, Box<Saved>)>,
@@ -549,6 +558,7 @@ impl Vm {
             profile: None,
             co: CoTable::default(),
             in_coroutine: false,
+            pausable: false,
             yielded: None,
             frame: 0,
         }
@@ -761,6 +771,8 @@ impl Vm {
     ) -> Result<Value, RuntimeError> {
         let pos = self.enter(module, func, args)?;
         let in_coroutine = std::mem::replace(&mut self.in_coroutine, false);
+        // This call never pauses, so neither do the functions it calls.
+        let pausable = std::mem::replace(&mut self.pausable, false);
         let exit = if self.profile.is_some() {
             // The recording copy, watching no lines: this call never pauses.
             self.interpret::<C, true>(
@@ -788,6 +800,7 @@ impl Vm {
             )
         };
         self.in_coroutine = in_coroutine;
+        self.pausable = pausable;
         match exit? {
             Exit::Done(v) => Ok(v),
             Exit::Pause(_) | Exit::Fault(_) | Exit::Yield(_) => {
@@ -829,8 +842,23 @@ impl Vm {
         )
     }
 
-    /// Continues the paused call of `instance` (see [`Resume`]).
-    pub(crate) fn resume_paused<C>(
+    /// Is the paused call waiting for a function it called through a
+    /// script handle (see [`crate::PAUSED_IN_CALL`])?
+    #[must_use]
+    pub fn is_awaiting_call(&self) -> bool {
+        self.suspended
+            .as_ref()
+            .is_some_and(|s| s.awaiting.is_some())
+    }
+
+    /// Continues the paused call of `instance` (see [`Resume`]); `result` is the result of
+    /// the script-handle call it waits for (`None` if it waits for none).
+    /// A call that waited goes on after the handle call: with `how` a
+    /// step (the called function was stepped out of), it stops at the next
+    /// line of the calling function; with [`Resume::Skip`] it keeps the
+    /// step it had when it called; an `Err` fails it at the call.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resume_paused_with<C>(
         &mut self,
         module: &Module<C>,
         globals: &mut [Value],
@@ -838,6 +866,7 @@ impl Vm {
         ctx: &mut C,
         instance: u64,
         how: Resume,
+        result: Option<Result<Value, String>>,
     ) -> Result<CallOutcome<Value>, RuntimeError> {
         let Some(susp) = self.suspended.take_if(|s| s.instance == instance) else {
             return Err(RuntimeError::new(
@@ -845,8 +874,17 @@ impl Vm {
                 &module.path,
             ));
         };
+        if susp.awaiting.is_some() != result.is_some() {
+            let msg = if susp.awaiting.is_some() {
+                "the paused call waits for the result of a function it called through a script handle"
+            } else {
+                "the paused call does not wait for a script-handle call"
+            };
+            self.suspended = Some(susp);
+            return Err(RuntimeError::new(msg, &module.path));
+        }
         let Suspended {
-            regs,
+            mut regs,
             frames,
             pos,
             deferred,
@@ -856,9 +894,53 @@ impl Vm {
             instance: _,
             at,
             coroutine,
+            awaiting,
         } = *susp;
         // Steps count call depth from the paused frame.
         let depth = frames.len();
+        if let (Some(slot), Some(result)) = (awaiting, result) {
+            match result {
+                Ok(v) => {
+                    if let Some(r) = regs.get_mut(slot) {
+                        put(r, v);
+                    }
+                }
+                Err(message) => {
+                    if let Some(d) = self.debugger.as_deref_mut() {
+                        d.step = None;
+                    }
+                    self.regs.clear();
+                    self.frames.clear();
+                    self.last_instructions = meter.used();
+                    return Err(build_error(module, &frames, pos.cur, at, message));
+                }
+            }
+            let step = match how {
+                Resume::Continue => None,
+                Resume::Skip => pending,
+                Resume::StepInto | Resume::StepOver | Resume::StepOut => Some(Step::Over(depth)),
+            };
+            if step.is_some() || self.debugger.is_some() {
+                self.debugger.get_or_insert_with(Box::default).step = step;
+            }
+            self.regs = regs;
+            self.frames = frames;
+            self.in_coroutine = coroutine;
+            let r = self.run_debuggable(
+                module,
+                globals,
+                self_entity,
+                ctx,
+                meter,
+                pos,
+                deferred,
+                instance,
+            );
+            if self.suspended.is_none() {
+                self.in_coroutine = false;
+            }
+            return r;
+        }
         let step = match how {
             Resume::Continue => None,
             Resume::StepInto => Some(Step::Any),
@@ -878,6 +960,7 @@ impl Vm {
                         reason: again,
                         step: None,
                         coroutine,
+                        awaiting: None,
                     }));
                     return Ok(CallOutcome::Paused);
                 }
@@ -939,6 +1022,7 @@ impl Vm {
             .debugger
             .as_ref()
             .is_some_and(|d| d.arms(&module.source_paths));
+        let pausable = std::mem::replace(&mut self.pausable, true);
         let exit = if armed || self.profile.is_some() {
             self.interpret::<C, true>(
                 module,
@@ -964,6 +1048,7 @@ impl Vm {
                 false,
             )
         };
+        self.pausable = pausable;
         match exit {
             Ok(Exit::Pause(point)) => {
                 let PausePoint {
@@ -971,6 +1056,7 @@ impl Vm {
                     deferred,
                     at,
                     reason,
+                    awaiting,
                 } = *point;
                 // Whatever stopped the call, a pending step is used up
                 // (kept with the call for `Resume::Skip`).
@@ -986,6 +1072,7 @@ impl Vm {
                     reason,
                     step,
                     coroutine: self.in_coroutine,
+                    awaiting,
                 }));
                 Ok(CallOutcome::Paused)
             }
@@ -1309,11 +1396,13 @@ impl Vm {
             profile,
             co,
             in_coroutine,
+            pausable,
             yielded: _,
             frame: _,
         } = self;
         let nested = *nested;
         let in_coroutine = *in_coroutine;
+        let pausable = *pausable && !nested;
         // The limit (for messages), and the frames this run may still push
         // on top of what is below it (for the checks).
         let max_depth = config.max_call_depth.max(1);
@@ -1717,6 +1806,7 @@ impl Vm {
                         deferred: deferred.take(),
                         at: pc,
                         reason,
+                        awaiting: None,
                     })));
                 }
             }
@@ -2283,7 +2373,48 @@ impl Vm {
                                 String::new(),
                             )
                             .trace;
-                            call_host_at(imp, ctx, &regs[..], args, &site)
+                            call_host_at(imp, ctx, &regs[..], args, &site, None)
+                        }
+                        // In a debuggable call while the debugger is armed
+                        // (otherwise nothing can stop the called function,
+                        // and the fast loop and native code run this call
+                        // too) the function a handle calls may pause on
+                        // the host's VM: this call then pauses here,
+                        // waiting for its result.
+                        Some(imp) if pausable && debugging && imp.is_handle_call() => {
+                            let site = build_error(
+                                module,
+                                frames,
+                                cur,
+                                pc.saturating_sub(1),
+                                String::new(),
+                            )
+                            .trace;
+                            let r =
+                                call_host_at(imp, ctx, &regs[..], args, &site, debugger.as_deref());
+                            if matches!(&r, Err(e) if e == crate::debug::PAUSED_IN_CALL) {
+                                meter.fuel = budget;
+                                return Ok(Exit::Pause(Box::new(PausePoint {
+                                    pos: Pos {
+                                        cur,
+                                        pc,
+                                        base,
+                                        critical,
+                                        // The calling line (also when this
+                                        // run did not watch lines): a step
+                                        // after the call stops at the next.
+                                        line: f
+                                            .spans
+                                            .get(pc.saturating_sub(1))
+                                            .map_or(dbg_line, |s| s.line),
+                                    },
+                                    deferred: deferred.take(),
+                                    at: pc.saturating_sub(1),
+                                    reason: PauseReason::Step,
+                                    awaiting: Some(base + usize::from(dst)),
+                                })));
+                            }
+                            r
                         }
                         Some(imp) => call_host(imp, ctx, &regs[..], args),
                         None => Err("internal error: invalid host import".to_string()),
@@ -2646,6 +2777,7 @@ impl Vm {
                             deferred: deferred.take(),
                             at: pc - 1,
                             reason: PauseReason::Warning(err),
+                            awaiting: None,
                         })));
                     }
                 }
@@ -2915,6 +3047,7 @@ pub(crate) fn call_nested<C>(
         profile: None,
         co: std::mem::take(n.co),
         in_coroutine: false,
+        pausable: false,
         yielded: None,
         frame: 0,
     };
@@ -3014,6 +3147,7 @@ fn raise<C>(
             deferred: None,
             at,
             reason: PauseReason::Error(err),
+            awaiting: None,
         })));
     }
     regs.clear();
@@ -3064,10 +3198,11 @@ pub(crate) fn call_host_at<C>(
     regs: &[Value],
     args: Reg,
     site: &[TraceFrame],
+    debugger: Option<&Debugger>,
 ) -> Result<Value, String> {
     let start = usize::from(args);
     let result = match regs.get(start..start + imp.argc) {
-        Some(argv) => imp.call_at(ctx, argv, site),
+        Some(argv) => imp.call_at(ctx, argv, site, debugger),
         None => Err("internal error: argument window out of range".to_string()),
     };
     match result {

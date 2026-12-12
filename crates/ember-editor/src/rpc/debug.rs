@@ -55,12 +55,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "debug.step_into",
         params: "",
-        doc: "Run to the next line executed, entering called functions. Returns debug.state.",
+        doc: "Run to the next line executed, entering called functions (also a function of another script called through a script handle). Returns debug.state.",
     },
     MethodDoc {
         name: "debug.step_out",
         params: "",
-        doc: "Run until the paused function returns, stopping at the next line of its caller (a function a signal or message called has none: the game goes on). Returns debug.state.",
+        doc: "Run until the paused function returns, stopping at the next line of its caller, also a caller in another script that called it through a script handle (a function a signal or message called has none: the game goes on). Returns debug.state.",
     },
     MethodDoc {
         name: "debug.pause",
