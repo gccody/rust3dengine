@@ -209,6 +209,7 @@ fn fields_ui(
     let exports = core.script_exports(&entry.path);
     if exports.is_empty() {
         if core.is_playing() {
+            state_machine_cards(u, core, id, index);
             runtime_variables(u, core, id, index);
             return false;
         }
@@ -258,6 +259,7 @@ fn fields_ui(
             unset_note(u, &e.name, &v);
             handle_note(u, core, &e.ty, &v);
         }
+        state_machine_cards(u, core, id, index);
         runtime_variables(u, core, id, index);
         return false;
     }
@@ -331,6 +333,22 @@ pub fn stale_field_note(f: &FieldValue, ty: &Type) -> String {
             "The scene stores {}, which does not fit a `{ty}`; the default is used until you set the field.",
             field_value(f)
         ),
+    }
+}
+
+/// The script's state machines (`ember/state_machine.spk`) while the game
+/// runs: each one's state, time in it and latest transitions.
+fn state_machine_cards(u: &mut Ui, core: &EditorCore, id: EntityId, index: usize) {
+    let Some(play) = &core.play else {
+        return;
+    };
+    let now = play.sim.state.time.elapsed;
+    for m in core
+        .state_machines(Some(id))
+        .into_iter()
+        .filter(|m| m.index == index)
+    {
+        super::debugger::machine_card(u, m, now);
     }
 }
 

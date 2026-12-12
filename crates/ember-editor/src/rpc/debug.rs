@@ -3,6 +3,7 @@
 //! watch expressions. Kept in its own table like [`super::gameplay`];
 //! `rpc.methods` and `docs/rpc.md` list it with the others.
 
+use ember_runtime::core::EntityId;
 use ember_runtime::scripts::{BreakpointRule, HitCount};
 use serde_json::{Value, json};
 
@@ -86,6 +87,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "debug.coroutines",
         params: "entity?: int",
         doc: "The running game's coroutines (of one entity, or all), paused or not: {coroutines: [{entity, entity_name, script, id, function, at_function, path, line, wait, kind (start|seconds|realtime|frames|signal), running}]} in entity, script and start order; `line` is where it waits (0 before it first ran).",
+    },
+    MethodDoc {
+        name: "debug.state_machines",
+        params: "entity?: int",
+        doc: "The running game's state machines (`ember/state_machine.spk` machines kept in a script variable), of one entity or all: {playing, machines: [{entity, entity_name, index, script, variable, state, elapsed, changes, recent: [{from, to, at, after, count}]}]} in entity, script and declaration order; `recent` holds the last 16 transitions, oldest first (`at`: game time, `after`: seconds spent in `from`, `count` > 1: that many changes in one frame). Empty outside play mode.",
     },
     MethodDoc {
         name: "debug.set_watches",
@@ -269,6 +275,26 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             };
             let list = core.debug_coroutines(entity).map_err(from_editor)?;
             Ok(json!({"coroutines": to_json(&list)?}))
+        })(),
+        "debug.state_machines" => (|| {
+            let entity = match param(p, "entity") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(EntityId(v.as_u64().ok_or_else(|| {
+                    RpcError::invalid_params("`entity` must be an entity id")
+                })?)),
+            };
+            let world = core.active_world();
+            let list: Vec<Value> = core
+                .state_machines(entity)
+                .into_iter()
+                .map(|m| {
+                    let mut v = to_json(m)?;
+                    v["entity"] = json!(m.entity.0);
+                    v["entity_name"] = json!(world.name(m.entity));
+                    Ok(v)
+                })
+                .collect::<Result<_, RpcError>>()?;
+            Ok(json!({"playing": core.is_playing(), "machines": list}))
         })(),
         "debug.set_watches" => (|| {
             let list = param(p, "watches")

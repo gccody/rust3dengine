@@ -396,6 +396,12 @@ any comparable state type, usually an enum of the script.
   `m.on_enter` and `m.on_exit` are `fn(S, S)` callbacks (none by
   default).
 
+While the game runs in the editor, every machine a script holds (in a
+script variable) is shown live: the inspector's script card and the Debug
+panel's **State Machines** list give its state, its time in that state
+and its latest transitions, and `debug.state_machines` returns the same
+over RPC.
+
 ```spark
 import "ember/state_machine.spk" as fsm
 

@@ -415,7 +415,12 @@ watching `health` or `state` change needs no breakpoint (`script.variables`
 over RPC). While the game runs, the Debug panel's **Signals** list shows
 the latest signals delivered (`Switch.turned_on → Door.open_door()`), newest
 first; an entity destroyed since keeps the name it had, marked
-"(destroyed)". Long watch expressions are cut to half the row so their
+"(destroyed)". A script's state machines (`ember/state_machine.spk`)
+are drawn live too: its inspector card and the Debug panel's **State
+Machines** list show each machine's current state and time in it
+(`brain   Chase   2.4 s`) and its latest transitions, newest first
+(`Idle → Chase  after 1.0 s`); click an entity's name in the list to
+select it (`debug.state_machines` over RPC). Long watch expressions are cut to half the row so their
 value stays visible (hover for the whole text), and errors wrap below
 them.
 

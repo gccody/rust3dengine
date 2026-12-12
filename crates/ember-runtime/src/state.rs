@@ -80,6 +80,23 @@ pub struct ScriptVariable {
     pub mutable: bool,
 }
 
+/// A state machine of `ember/state_machine.spk` that a running script
+/// keeps in a top-level variable (`var brain = fsm.start(Mode.Idle)`), as
+/// [`GameState::state_machines`] reports it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StateMachineView {
+    /// The entity running the script.
+    pub entity: EntityId,
+    /// Position of the script in the entity's `Script` list.
+    pub index: usize,
+    /// The script's path.
+    pub script: String,
+    /// The variable holding the machine.
+    pub variable: String,
+    /// The machine's state and clock.
+    pub machine: crate::library::MachineFields,
+}
+
 /// A signal emitted by a script, waiting to be delivered right after the
 /// call that emitted it (see [`crate::signals`]).
 #[derive(Clone, Debug)]
@@ -713,6 +730,36 @@ impl GameState {
                 })
             })
             .collect()
+    }
+
+    /// Every state machine of `ember/state_machine.spk` held in a
+    /// top-level variable of a running script, by entity (ascending), script
+    /// position and declaration order: the editor's live state machine view.
+    pub fn state_machines(&self) -> Vec<StateMachineView> {
+        let mut out = Vec::new();
+        for (&id, slots) in &self.instances {
+            for slot in slots {
+                let Some(inst) = self.slot_instance(id, slot) else {
+                    continue;
+                };
+                for g in inst.module().globals() {
+                    let Some(machine) = inst
+                        .get_global(&g.name)
+                        .and_then(crate::library::machine_fields)
+                    else {
+                        continue;
+                    };
+                    out.push(StateMachineView {
+                        entity: id,
+                        index: slot.source,
+                        script: slot.path.clone(),
+                        variable: g.name.clone(),
+                        machine,
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// Writes an export of the script at `index` of the entity's `Script`

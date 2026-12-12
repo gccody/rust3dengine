@@ -24,6 +24,57 @@ pub const MODULES: &[(&str, &str)] = &[
     ),
 ];
 
+/// The import path of the state machine module.
+pub const STATE_MACHINE: &str = "ember/state_machine.spk";
+
+/// What a running `ember/state_machine.spk` machine holds (see
+/// [`machine_fields`]): the editor shows it live during Play.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MachineFields {
+    /// The current state, as the script would print it (`Chase`).
+    pub state: String,
+    /// The state before the last change.
+    pub previous: String,
+    /// Seconds in the current state.
+    pub elapsed: f64,
+    /// `update` calls in the current state.
+    pub frames: i64,
+    /// State changes so far.
+    pub changes: i64,
+}
+
+/// A state of a machine as text: an enum's variant name (with its payload,
+/// if any), a string as itself, anything else as the script prints it.
+fn state_text(v: &spark::Value) -> String {
+    match v {
+        spark::Value::Str(s) => s.to_string(),
+        spark::Value::Enum(e) if e.payload().is_empty() => e.variant().to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The fields of `value` if it is a machine of `ember/state_machine.spk`
+/// (a `Machine<S>` made by `fsm.start`); `None` for anything else, a
+/// project's own struct of the same name included.
+#[must_use]
+pub fn machine_fields(value: &spark::Value) -> Option<MachineFields> {
+    let spark::Value::Struct(s) = value else {
+        return None;
+    };
+    let ty = s.ty();
+    let name = ty.name();
+    if ty.module() != STATE_MACHINE || !(name == "Machine" || name.starts_with("Machine<")) {
+        return None;
+    }
+    Some(MachineFields {
+        state: state_text(s.field("state")?),
+        previous: state_text(s.field("previous")?),
+        elapsed: s.field("elapsed")?.as_float()?,
+        frames: s.field("frames")?.as_int()?,
+        changes: s.field("changes")?.as_int()?,
+    })
+}
+
 /// The source of library module `path` (a normalized import path).
 #[must_use]
 pub fn source(path: &str) -> Option<&'static str> {

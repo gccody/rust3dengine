@@ -628,6 +628,23 @@ fn the_ember_library_state_machine_and_behavior_tree() {
     );
     assert_eq!(export(&s, brain, "entered"), Value::Int(3));
     assert_eq!(export(&s, brain, "changes"), Value::Int(3));
+    // The editor's live view finds the machine and reads its state.
+    let machines = s.state.state_machines();
+    assert_eq!(machines.len(), 1, "{machines:?}");
+    let m = &machines[0];
+    assert_eq!(
+        (m.entity, m.index, m.variable.as_str()),
+        (brain, 0, "brain")
+    );
+    assert_eq!(m.script, "scripts/brain.spk");
+    assert_eq!(m.machine.changes, 3);
+    assert_eq!(m.machine.state, "Chase");
+    assert_eq!(m.machine.previous, "Rest");
+    assert_eq!(m.machine.frames, 0, "changed this frame: {m:?}");
+    s.step_frames(1, DT);
+    let m = &s.state.state_machines()[0];
+    assert_eq!(m.machine.frames, 1);
+    assert!((m.machine.elapsed - DT).abs() < 1e-9, "{m:?}");
     let tree = export(&s, brain, "tree");
     assert!(
         tree.as_str()
@@ -635,6 +652,25 @@ fn the_ember_library_state_machine_and_behavior_tree() {
             .starts_with("pStatus.Success;cStatus.Running;cStatus.Running;"),
         "{tree:?}"
     );
+}
+
+/// A project's own `Machine` struct is not mistaken for the library's.
+#[test]
+fn only_library_machines_are_listed() {
+    let own = "struct Machine { state: str, previous: str, elapsed: float, frames: int, changes: int }\nvar m = Machine { state: \"a\", previous: \"a\", elapsed: 0.0, frames: 0, changes: 0 }\nimport \"ember/state_machine.spk\" as fsm\nvar words = fsm.start(\"idle\")\nfn on_update(dt: float) { words.update(dt) }";
+    let mut s = sim_with(
+        &scene(&[("Own", "scripts/own.spk")]),
+        assets(&[("scripts/own.spk", own)]),
+    );
+    s.step_frames(2, DT);
+    let machines = s.state.state_machines();
+    let names: Vec<&str> = machines.iter().map(|m| m.variable.as_str()).collect();
+    assert_eq!(names, ["words"], "{machines:?}");
+    assert_eq!(
+        machines[0].machine.state, "idle",
+        "string states as written"
+    );
+    assert_eq!(machines[0].machine.frames, 2);
 }
 
 #[test]

@@ -85,6 +85,7 @@ mod replace;
 mod script_files;
 pub use script_files::ScriptFileNote;
 mod search;
+pub mod state_machines;
 pub mod trash;
 mod usages;
 pub mod view_panes;
@@ -163,6 +164,9 @@ pub struct PlayState {
     /// The clients of Play with N clients (see [`net_play`]), stepped and
     /// stopped with the game.
     pub clients: Vec<net_play::PlayClient>,
+    /// The scripts' state machines and their recent transitions (see
+    /// [`state_machines`]).
+    pub machines: state_machines::MachineMonitor,
 }
 
 /// Cached exports of a script (see [`EditorCore::script_exports`]).
@@ -2108,15 +2112,31 @@ impl EditorCore {
         };
         self.play_log_seq = 0;
         self.sound_watch.reset();
+        let mut machines = state_machines::MachineMonitor::default();
+        machines.sample(sim.state.state_machines(), sim.state.time.elapsed);
         self.play = Some(PlayState {
             sim,
             paused: false,
             clients,
+            machines,
         });
         // `on_start` may already have stopped at a breakpoint.
         self.note_debug_pause(false);
         self.pump_play_log();
         Ok(())
+    }
+
+    /// The running game's state machines (`ember/state_machine.spk`) with
+    /// their current state, time in it and recent transitions, by entity
+    /// (all of them when `entity` is `None`). Empty outside play mode.
+    pub fn state_machines(&self, entity: Option<EntityId>) -> Vec<&state_machines::MachineEntry> {
+        let Some(play) = &self.play else {
+            return Vec::new();
+        };
+        match entity {
+            Some(e) => play.machines.of_entity(e).collect(),
+            None => play.machines.machines().collect(),
+        }
     }
 
     /// Log sequence numbers at which the latest play sessions began,
@@ -2272,6 +2292,8 @@ impl EditorCore {
             } else {
                 play.sim.frame(real_dt);
                 net_play::step_clients(&mut play.clients, real_dt);
+                play.machines
+                    .sample(play.sim.state.state_machines(), play.sim.state.time.elapsed);
             }
         }
         self.note_debug_pause(was);
@@ -2318,6 +2340,8 @@ impl EditorCore {
             if let Some(play) = &mut self.play {
                 play.sim.step_frames(1, dt);
                 net_play::step_clients(&mut play.clients, dt);
+                play.machines
+                    .sample(play.sim.state.state_machines(), play.sim.state.time.elapsed);
             }
             self.end_profiler_frame();
         }

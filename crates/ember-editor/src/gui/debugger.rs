@@ -28,6 +28,7 @@ use super::state::{Dialog, Tab, UiState};
 use super::theme::PALETTE;
 use super::widgets;
 use crate::core::debugger::LineShift;
+use crate::core::state_machines::{MachineEntry, Transition};
 use crate::core::{DebugAction, EditorCore, WatchResult};
 
 /// Breakpoint marker colour.
@@ -411,9 +412,100 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
             watches(u, core, ui);
             breakpoints(u, core, ui);
+            state_machines(u, core);
             coroutines(u, core, ui);
             signals(u, core);
         });
+}
+
+/// Transitions a state machine card lists (newest first).
+pub const SHOWN_TRANSITIONS: usize = 5;
+
+/// A state machine's headline: `brain   Chase   2.4 s`.
+pub fn machine_summary(m: &MachineEntry) -> String {
+    format!("{}   {}   {:.1} s", m.variable, m.state, m.elapsed)
+}
+
+/// One transition as a card lists it: `Idle → Chase  after 1.0 s  (2.3 s
+/// ago)`; several changes in one frame say how many.
+pub fn transition_line(t: &Transition, now: f64) -> String {
+    let arrow = if t.count > 1 {
+        format!(
+            "{} → … → {}  ({} changes in one frame)",
+            t.from, t.to, t.count
+        )
+    } else {
+        format!("{} → {}", t.from, t.to)
+    };
+    format!(
+        "{arrow}  after {:.1} s  ({:.1} s ago)",
+        t.after,
+        (now - t.at).max(0.0)
+    )
+}
+
+/// A state machine's live card: the current state and its clock, then the
+/// latest transitions (newest first).
+pub fn machine_card(u: &mut Ui, m: &MachineEntry, now: f64) {
+    u.label(
+        RichText::new(format!("{}  {}", icons::GRAPH, machine_summary(m)))
+            .monospace()
+            .color(PALETTE.accent),
+    )
+    .on_hover_text(format!(
+        "`{}` in {}: an ember/state_machine.spk machine, in state {} for {:.2} s ({} changes so far)",
+        m.variable, m.script, m.state, m.elapsed, m.changes
+    ));
+    if m.recent.is_empty() {
+        u.label(
+            RichText::new("    no change since Play")
+                .small()
+                .color(PALETTE.text_faint),
+        );
+    }
+    for t in m.recent.iter().rev().take(SHOWN_TRANSITIONS) {
+        u.label(
+            RichText::new(format!("    {}", transition_line(t, now)))
+                .monospace()
+                .small()
+                .color(PALETTE.text_dim),
+        );
+    }
+}
+
+/// Every state machine of the running game, by entity: a click selects
+/// the entity (its inspector shows the same card under its script).
+fn state_machines(u: &mut Ui, core: &mut EditorCore) {
+    let Some(play) = &core.play else {
+        return;
+    };
+    let now = play.sim.state.time.elapsed;
+    let list: Vec<MachineEntry> = core.state_machines(None).into_iter().cloned().collect();
+    if list.is_empty() {
+        return;
+    }
+    let mut select = None;
+    section(
+        u,
+        "debug_state_machines",
+        "State Machines",
+        Some(list.len()),
+        |u| {
+            for m in &list {
+                let name = core.active_world().name(m.entity).to_string();
+                if u.selectable_label(false, RichText::new(&name).strong())
+                    .on_hover_text("Select this entity")
+                    .clicked()
+                {
+                    select = Some(m.entity);
+                }
+                machine_card(u, m, now);
+            }
+        },
+    );
+    if let Some(e) = select {
+        core.selection.set(Some(e));
+    }
 }
 
 /// Longest list of coroutines the Debug panel draws (the rest are
@@ -1516,6 +1608,39 @@ mod tests {
     use ember_runtime::scripts::DebugFrame;
 
     #[test]
+    fn state_machine_lines_read_like_the_game() {
+        let mut m = MachineEntry {
+            entity: EntityId(2),
+            index: 0,
+            script: "scripts/guard.spk".into(),
+            variable: "brain".into(),
+            state: "Chase".into(),
+            elapsed: 2.44,
+            changes: 1,
+            recent: Default::default(),
+        };
+        assert_eq!(machine_summary(&m), "brain   Chase   2.4 s");
+        let t = Transition {
+            from: "Idle".into(),
+            to: "Chase".into(),
+            at: 3.0,
+            after: 1.0,
+            count: 1,
+        };
+        assert_eq!(
+            transition_line(&t, 5.3),
+            "Idle → Chase  after 1.0 s  (2.3 s ago)"
+        );
+        let many = Transition { count: 3, ..t };
+        assert_eq!(
+            transition_line(&many, 3.0),
+            "Idle → … → Chase  (3 changes in one frame)  after 1.0 s  (0.0 s ago)"
+        );
+        m.recent.push_back(many);
+        assert_eq!(m.recent.len(), 1);
+    }
+
+    #[test]
     fn coroutine_lines_name_the_entity_the_wait_and_the_line() {
         let mut c = ember_runtime::CoroutineEntry {
             entity: 4,
@@ -1779,6 +1904,67 @@ mod tests {
         assert!(
             err.max.x <= panel.max.x + 1.0,
             "the error wraps inside the panel: {err:?} / {panel:?}"
+        );
+    }
+
+    #[test]
+    fn state_machines_are_shown_in_the_debug_panel_and_the_inspector() {
+        let mut h = crate::gui::harness::Harness::new();
+        h.core
+            .write_script(
+                "scripts/guard.spk",
+                "import \"ember/state_machine.spk\" as fsm\nenum Mode { Idle, Chase }\nvar brain = fsm.start(Mode.Idle)\nvar ticks = 0\nfn on_update(dt: float) {\n    ticks += 1\n    brain.update(dt)\n    if ticks == 3 { brain.go(Mode.Chase) }\n}\n",
+                false,
+            )
+            .unwrap();
+        let id = h.core.create_entity("Guard", None, None).unwrap();
+        h.core
+            .edit("script", |w, _| {
+                w.insert(id, ember_runtime::core::Script::new("scripts/guard.spk"))
+                    .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+            })
+            .unwrap();
+        h.core.selection.set(None);
+        h.core.start_play().unwrap();
+        h.core.set_paused(true).unwrap();
+        h.core.step(5, 1.0 / 60.0).unwrap();
+        h.ui.focus_tab(Tab::Debug);
+        h.idle();
+        h.idle();
+        let panel = h.panel(&Tab::Debug);
+        assert!(
+            h.find_in("State Machines  (1)", panel).is_some(),
+            "section title: {:?}",
+            h.texts_containing("State")
+        );
+        let card = h
+            .find_containing("brain   Chase")
+            .expect("the machine's state is drawn");
+        assert!(panel.contains(card.center()));
+        assert!(
+            h.find_containing("Idle → Chase  after 0.0 s").is_some(),
+            "the transition is listed: {:?}",
+            h.texts_containing("→")
+        );
+        // The entity's name selects it, and its inspector shows the same card
+        // under the script.
+        let name = h.find_in("Guard", panel).expect("the entity is named");
+        h.click(name.center());
+        h.idle();
+        assert_eq!(h.core.selection.primary(), Some(id));
+        h.ui.focus_tab(Tab::Inspector);
+        h.idle();
+        h.idle();
+        let inspector = h.panel(&Tab::Inspector);
+        let cards: Vec<egui::Rect> = h
+            .texts()
+            .iter()
+            .filter(|(t, _)| t.contains("brain   Chase"))
+            .map(|(_, r)| *r)
+            .collect();
+        assert!(
+            cards.iter().any(|r| inspector.contains(r.center())),
+            "the inspector shows the machine: {cards:?} / {inspector:?}"
         );
     }
 

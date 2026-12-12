@@ -209,6 +209,52 @@ fn coroutines_are_listed_while_playing() {
 }
 
 #[test]
+fn state_machines_show_their_state_and_latest_transitions() {
+    let (_dir, mut core, id) = game();
+    call(
+        &mut core,
+        "script.write",
+        json!({"path": "scripts/c.spk", "source": "import \"ember/state_machine.spk\" as fsm\nenum Mode { Idle, Chase }\nvar brain = fsm.start(Mode.Idle)\nvar ticks = 0\nfn on_update(dt: float) {\n    ticks += 1\n    brain.update(dt)\n    if ticks == 3 { brain.go(Mode.Chase) }\n}\n"}),
+    );
+    let r = call(&mut core, "debug.state_machines", json!({}));
+    assert_eq!(r, json!({"playing": false, "machines": []}));
+    call(&mut core, "play.start", json!({}));
+    let r = call(&mut core, "debug.state_machines", json!({"entity": id}));
+    let m = &r["machines"][0];
+    assert_eq!(m["variable"], "brain", "{r}");
+    assert_eq!(m["state"], "Idle");
+    assert_eq!(m["entity_name"], "Counter");
+    assert_eq!(m["recent"], json!([]));
+    call(&mut core, "play.step", json!({"frames": 5}));
+    let r = call(&mut core, "debug.state_machines", json!({}));
+    let m = &r["machines"][0];
+    assert_eq!(m["state"], "Chase", "{r}");
+    assert_eq!(m["changes"], 1);
+    let t = &m["recent"][0];
+    assert_eq!(
+        (t["from"].as_str(), t["to"].as_str()),
+        (Some("Idle"), Some("Chase"))
+    );
+    let after = t["after"].as_f64().unwrap();
+    assert!(
+        (after - 2.0 / 60.0).abs() < 1e-6,
+        "time in Idle before the change: {r}"
+    );
+    let elapsed = m["elapsed"].as_f64().unwrap();
+    assert!(
+        (elapsed - 2.0 / 60.0).abs() < 1e-6,
+        "time in Chase so far: {r}"
+    );
+    let none = call(
+        &mut core,
+        "debug.state_machines",
+        json!({"entity": id + 1000}),
+    );
+    assert_eq!(none["machines"], json!([]));
+    assert!(try_call(&mut core, "debug.state_machines", json!({"entity": "x"})).is_err());
+}
+
+#[test]
 fn runtime_errors_pause_when_enabled() {
     let (_dir, mut core, _) = game();
     call(
