@@ -38,6 +38,7 @@ fn sun() -> DirectionalLightDesc {
         color: Vec3::ONE,
         intensity: 3.0,
         cast_shadows: true,
+        ..Default::default()
     }
 }
 
@@ -204,6 +205,7 @@ fn light(input: LightInput, s: Surface) -> vec3<f32> {
         color: Vec3::ONE,
         intensity: 1.0,
         cast_shadows: false,
+        ..Default::default()
     }];
     let draws = [draw(
         mesh,

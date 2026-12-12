@@ -233,6 +233,8 @@ pub struct GameState {
     pub navigation: crate::navigation::Navigation,
     /// Simulates the particle emitters ([`crate::particles`]).
     pub particles: crate::particles::ParticleSystem,
+    /// State of the IK pass ([`crate::ik`]): smoothed feet and hips.
+    pub ik: crate::ik::IkSystem,
     /// Messages queued by scripts, delivered after the next `on_update`.
     pub(crate) messages: VecDeque<spark::Message>,
     pub(crate) message_stats: MessageStats,
@@ -324,6 +326,7 @@ impl GameState {
             animation: crate::animation::Animations::default(),
             navigation: crate::navigation::Navigation::default(),
             particles: crate::particles::ParticleSystem::new(),
+            ik: crate::ik::IkSystem::default(),
             messages: VecDeque::new(),
             message_stats: MessageStats::default(),
             message_warned: BTreeSet::new(),

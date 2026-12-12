@@ -307,12 +307,15 @@
       name: "Bone1",
       parent: 202,
       transform: (translation: (0.0, 1.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      look_at_ik: (weight: 0.0),
+      foot_ik: (weight: 0.0),
     ),
     (
       id: 204,
       name: "Bone2",
       parent: 203,
       transform: (translation: (0.0, 1.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      two_bone_ik: (weight: 0.0),
     ),
     (
       id: 205,

@@ -140,6 +140,9 @@ impl PrefabInstance {
                         | ComponentKind::Skin
                         | ComponentKind::Animator
                         | ComponentKind::ParticleEmitter
+                        | ComponentKind::TwoBoneIk
+                        | ComponentKind::LookAtIk
+                        | ComponentKind::FootIk
                 ) {
                     continue;
                 }
@@ -216,6 +219,11 @@ fn is_entity_position(kind: ComponentKind, segments: &[String]) -> bool {
         ComponentKind::ParticleEmitter => {
             segments.len() == 3 && segments[0] == "sub_emitters" && segments[2] == "emitter"
         }
+        ComponentKind::TwoBoneIk => {
+            segments.len() == 1 && (segments[0] == "target" || segments[0] == "pole")
+        }
+        ComponentKind::LookAtIk => segments.len() == 1 && segments[0] == "target",
+        ComponentKind::FootIk => segments.len() == 1 && segments[0] == "pelvis",
         _ => false,
     }
 }

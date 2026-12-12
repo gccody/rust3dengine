@@ -172,6 +172,7 @@ mod tests {
             start_frame: 0,
             axis: Vec3::Y,
             trail: NO_TRAIL,
+            serial: 0,
         }
     }
 

@@ -30,7 +30,7 @@ pub(crate) const IRRADIANCE_SIZE: u32 = 32;
 pub(crate) const BRDF_LUT_SIZE: u32 = 256;
 /// Layers of the BRDF lookup texture: the split-sum table and the two LTC tables of area
 /// lights (`ltc.rs`), which share it to save a texture binding in the forward shader.
-const BRDF_LUT_LAYERS: u32 = 3;
+pub(crate) const BRDF_LUT_LAYERS: u32 = 3;
 /// Maximum edge length of the prefiltered specular cubemap.
 const MAX_PREFILTER_SIZE: u32 = 256;
 /// Maximum number of roughness levels in the prefiltered cubemap.
@@ -227,6 +227,9 @@ pub(crate) struct IblGenerator {
     irradiance_pipeline: wgpu::ComputePipeline,
     prefilter_pipeline: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
+    /// The split-sum and LTC tables (copied into the light texture array by
+    /// `Renderer::set_light_textures`).
+    pub brdf_lut: wgpu::Texture,
     pub brdf_lut_view: wgpu::TextureView,
 }
 
@@ -448,7 +451,8 @@ impl IblGenerator {
             format: HDR_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::COPY_DST,
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         for (i, layer) in crate::ltc::ltc_layers(BRDF_LUT_SIZE).iter().enumerate() {
@@ -528,6 +532,7 @@ impl IblGenerator {
             irradiance_pipeline,
             prefilter_pipeline,
             sampler,
+            brdf_lut: lut,
             brdf_lut_view,
         }
     }

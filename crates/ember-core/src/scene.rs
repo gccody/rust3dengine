@@ -604,6 +604,9 @@ pub struct EnvironmentSettings {
     /// Colours of the procedural sky used without an HDRI (`None` keeps Ember's
     /// default blue gradient). Ignored when `hdri` is set.
     pub sky_gradient: Option<SkyGradient>,
+    /// A physically based sky computed from the scene's sun (see
+    /// [`crate::atmosphere`]); wins over `sky_gradient`, loses to `hdri`.
+    pub physical_sky: Option<crate::atmosphere::PhysicalSky>,
     /// Draw the environment as the background.
     pub show_skybox: bool,
     /// Background color when the skybox is hidden.
@@ -659,6 +662,7 @@ impl Default for EnvironmentSettings {
             flat_ambient_intensity: 0.0,
             hdri_rotation: 0.0,
             sky_gradient: None,
+            physical_sky: None,
             show_skybox: true,
             clear_color: Vec3::new(0.1, 0.1, 0.12),
             bloom: BloomSettings::default(),

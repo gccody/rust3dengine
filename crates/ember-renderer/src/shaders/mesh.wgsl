@@ -288,8 +288,11 @@ struct LocalLight {
     color_shadow: vec4<f32>,
     // xyz: spot axis, w: 0 point, 1 spot.
     direction_kind: vec4<f32>,
-    // x: cone scale, y: cone offset (point lights: 0, 1).
+    // x: cone scale, y: cone offset (point lights: 0, 1), z: IES profile layer, w: cookie
+    // layer (light textures, -1: none).
     cone: vec4<f32>,
+    // xyz: right axis (profile 0° horizontal, cookie +u), w: 1 / tan(outer angle).
+    basis: vec4<f32>,
 };
 
 struct DirLight {
@@ -338,6 +341,10 @@ struct Lights {
     counts: vec4<u32>,
     // x: local PCF radius (atlas texels), y: 1 / atlas size.
     local_shadow: vec4<f32>,
+    // The primary sun's cookie: u = dot(world, xyz) + w, v likewise, x: layer (-1: none).
+    sun_cookie_u: vec4<f32>,
+    sun_cookie_v: vec4<f32>,
+    sun_cookie: vec4<f32>,
     dir_lights: array<DirLight, 4>,
     local_lights: array<LocalLight, 128>,
     shadow_tiles: array<ShadowTile, 64>,
@@ -797,11 +804,59 @@ fn range_attenuation(distance: f32, range: f32) -> f32 {
     return w * w / max(distance * distance, 1e-4);
 }
 
-// Spot cone factor (1 for point lights).
+// Spot cone factor (1 for point lights) times the light's IES profile.
 fn cone_attenuation(light: LocalLight, l: vec3<f32>) -> f32 {
     let cd = dot(light.direction_kind.xyz, -l);
     let t = clamp(cd * light.cone.x + light.cone.y, 0.0, 1.0);
-    return select(1.0, t * t, light.direction_kind.w > 0.5);
+    var f = select(1.0, t * t, light.direction_kind.w > 0.5);
+    if light.cone.z >= 0.0 && f > 0.0 {
+        // Vertical angle from the nadir (the axis) along x, horizontal angle around it
+        // from the right axis along y (`ies.rs`).
+        let right = light.basis.xyz;
+        let up = cross(right, light.direction_kind.xyz);
+        let theta = acos(clamp(cd, -1.0, 1.0)) / PI;
+        let phi = fract(atan2(dot(-l, up), dot(-l, right)) / (2.0 * PI));
+        f *= light_texture(light.cone.z, vec2<f32>(theta, phi)).r;
+    }
+    return f;
+}
+
+// The light texture layers follow the split-sum and LTC tables in `t_brdf_lut`
+// (`Renderer::set_light_textures`).
+const LIGHT_TEXTURE_BASE: i32 = 3;
+
+fn light_texture(layer: f32, uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(t_brdf_lut, s_ibl, uv, LIGHT_TEXTURE_BASE + i32(layer), 0.0);
+}
+
+// The colour a spot light's cookie lets through towards direction -l (1 without one).
+fn light_cookie(light: LocalLight, l: vec3<f32>) -> vec3<f32> {
+    if light.cone.w < 0.0 {
+        return vec3<f32>(1.0);
+    }
+    let axis = light.direction_kind.xyz;
+    let right = light.basis.xyz;
+    // The image's up: +Y of a light looking along its -Z axis.
+    let up = cross(right, axis);
+    let d = -l;
+    let z = dot(d, axis);
+    if z <= 1e-4 {
+        return vec3<f32>(0.0);
+    }
+    let uv = vec2<f32>(dot(d, right), -dot(d, up)) / z * light.basis.w * 0.5 + 0.5;
+    return light_texture(light.cone.w, uv).rgb;
+}
+
+// The colour the primary sun's cookie lets through at world point p (1 without one).
+fn sun_cookie(p: vec3<f32>) -> vec3<f32> {
+    if lights.sun_cookie.x < 0.0 {
+        return vec3<f32>(1.0);
+    }
+    let uv = vec2<f32>(
+        dot(p, lights.sun_cookie_u.xyz) + lights.sun_cookie_u.w,
+        dot(p, lights.sun_cookie_v.xyz) + lights.sun_cookie_v.w,
+    );
+    return light_texture(lights.sun_cookie.x, fract(uv)).rgb;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1287,9 +1342,10 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     hook_surface.base_color = base_color;
     hook_surface.metallic = metallic;
 
-    // Primary sun (cascaded shadows).
+    // Primary sun (cascaded shadows, cookie).
     if lights.sun_direction.w > 0.5 {
         let l = lights.sun_direction.xyz;
+        let sun_color = lights.sun_color.rgb * sun_cookie(in.world_pos);
         let n_dot_l = dot(n, l);
         let geo_n_dot_l = dot(geo_n, l);
         if CUSTOM_LIGHT {
@@ -1297,13 +1353,13 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
             if geo_n_dot_l > -0.2 {
                 shadow = sun_shadow(in.world_pos, geo_n, clamp(geo_n_dot_l, 0.0, 1.0), view_depth);
             }
-            direct += safe_light(custom_light(LightInput(l, lights.sun_color.rgb, shadow, n, v, params), hook_surface));
+            direct += safe_light(custom_light(LightInput(l, sun_color, shadow, n, v, params), hook_surface));
         } else if n_dot_l > 0.0 && geo_n_dot_l > -0.2 {
             let shadow = sun_shadow(in.world_pos, geo_n, clamp(geo_n_dot_l, 0.0, 1.0), view_depth);
             if is_toon {
-                direct += toon_light(n, v, l, diffuse_color, highlight, a, shadow, toon) * lights.sun_color.rgb;
+                direct += toon_light(n, v, l, diffuse_color, highlight, a, shadow, toon) * sun_color;
             } else {
-                direct += brdf_layers(n, v, l, diffuse_color, f0, a, ly) * lights.sun_color.rgb * shadow;
+                direct += brdf_layers(n, v, l, diffuse_color, f0, a, ly) * sun_color * shadow;
             }
         }
     }
@@ -1335,17 +1391,18 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
             let cone = cone_attenuation(ll, l);
             if cone > 0.0 {
                 reaching += 1.0;
+                let color = ll.color_shadow.rgb * light_cookie(ll, l);
                 if CUSTOM_LIGHT {
                     let shadow = local_shadow(ll, in.world_pos, geo_n, l);
                     let falloff = range_attenuation(dist, ll.position_range.w) * cone;
-                    direct += safe_light(custom_light(LightInput(l, ll.color_shadow.rgb * falloff, shadow, n, v, params), hook_surface));
+                    direct += safe_light(custom_light(LightInput(l, color * falloff, shadow, n, v, params), hook_surface));
                 } else if dot(n, l) > 0.0 {
                     let shadow = local_shadow(ll, in.world_pos, geo_n, l);
                     let falloff = range_attenuation(dist, ll.position_range.w) * cone;
                     if is_toon {
-                        direct += toon_light(n, v, l, diffuse_color, highlight, a, shadow, toon) * ll.color_shadow.rgb * falloff;
+                        direct += toon_light(n, v, l, diffuse_color, highlight, a, shadow, toon) * color * falloff;
                     } else {
-                        direct += brdf_layers(n, v, l, diffuse_color, f0, a, ly) * ll.color_shadow.rgb * (falloff * shadow);
+                        direct += brdf_layers(n, v, l, diffuse_color, f0, a, ly) * color * (falloff * shadow);
                     }
                 }
             }

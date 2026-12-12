@@ -1,4 +1,4 @@
-# Animation graphs
+# Animation graphs and IK
 
 An **animation graph** (`.animgraph.ron`) is a state machine that decides what a
 character's animator plays. Scripts only set the graph's *parameters*
@@ -233,3 +233,42 @@ system's worker threads together with the clip sampling: deterministically
 (the same result on any thread count) and without allocating once its states
 were entered, so a crowd of graph-driven characters costs about as much as the
 same crowd playing clips by hand.
+
+## Inverse kinematics
+
+IK adjusts the animated pose so hands reach things, heads look at things and
+feet stand on uneven ground, without code. Like Unity's Animation Rigging
+constraints and Godot's `SkeletonIK3D`, three components sit **on the bone they
+move** (bones of imported models are entities in the Hierarchy); the chain
+above it is the hierarchy, so nothing else has to be named.
+**Add Component → Animation** offers them:
+
+| Component | Put it on | What it does |
+|-----------|-----------|--------------|
+| **Two Bone IK** | a hand or foot | Bends the limb (the bone's parent and grandparent: elbow and shoulder, knee and hip) so the bone reaches **Target**, an entity (or a fixed world **Position**). **Pole**: an entity the elbow or knee points towards (an empty in front of the knee); without one the bend of the animation is kept. **Match rotation** also turns the hand to the target's rotation (hands on a wheel). Bones never stretch: an unreachable target gets the straight limb pointing at it. |
+| **Look At IK** | a head, an eye, a turret | Turns the bone's **Aim axis** (+Z for glTF characters) towards the target, at most **Max angle** away from the animation's direction. **Bones** spreads the turn over the bone and its parents (3 = head, neck and chest a third each), which looks natural for large turns. |
+| **Foot IK** | each foot | Casts a ray down through the animated foot (from **Step height** above to **Reach down** below it, on **Ground layers**, never hitting the character's own colliders) and moves the foot by how much the ground there differs from the character's floor (the entity with the Animator), so a lifted foot stays lifted by the same amount over a step. **Align to slope** tilts it onto the surface (up to **Max slope**). Give both feet the same **Pelvis** (the hip bone) and the hips lower so the lower foot reaches down. **Speed** smooths steps (0 = at once). |
+
+Every component has a **Weight** (0 = the animation, 1 = fully solved). The
+inspector names the chain it found (`Chain: Hips → Knee → Foot`) or warns when
+the component is on a bone without a parent and grandparent. With the bone
+selected, the viewport draws the chain (yellow), the line to the target and its
+marker (cyan), the pole (magenta), the aim direction and the foot's ground ray,
+so a rig can be set up before pressing Play.
+
+**When it runs.** In play mode, every frame after the animators wrote their
+poses and before `on_late_update`: feet first (they may lower the hips the arms
+hang from), then two-bone chains, then look-ats, each in entity order. A
+script's `on_late_update` still has the last word. Bones that no clip animates
+get their own pose back when the IK lets go (weight 0, no target), so a head
+does not stay turned. Scripts drive the components with `set_ik_weight`,
+`set_ik_target`, `set_ik_target_entity`, `clear_ik_target`, `set_ik_pole` and
+`is_foot_grounded` (see
+[scripting-api.md](scripting-api.md#inverse-kinematics)); targets, poles and
+pelvises are entity references that prefabs and copies remap like joint
+targets. The editor's RPC edits them like any component (`component.set`,
+`two_bone_ik`, `look_at_ik`, `foot_ik`).
+
+**Retargeting** (playing one model's clips on another skeleton by bone name or
+a bone map) is not available yet: export the clips with the skeleton that
+plays them.

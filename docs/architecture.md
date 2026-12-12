@@ -84,7 +84,9 @@ there is no unit factor.
    evaluate it (`anim_graph.rs`: transitions, blend parameters), then every
    `Animator` advances by `dt` (entity-id order), crossed event markers call `on_animation_event(name)`, root motion
    moves the animator entity (unless manual) and the blended pose is written
-   into the bound entities' `Transform`s and `MorphWeights`; then
+   into the bound entities' `Transform`s and `MorphWeights`; the IK pass
+   (`ik::update`: Foot IK, then Two Bone IK, then Look At IK, entity-id order,
+   math in `ember_animation::ik`) adjusts those poses; then
    `on_late_update(dt)` runs for every script and a lifecycle pass settles
    entities spawned or destroyed by those hooks.
 6. Global transforms recomputed; particle emitters advance
@@ -1004,7 +1006,19 @@ re-export that reorders primitives and reach LOD levels with materials of
 their own (`ModelMaterials::slots_for`).
 `EditorCore::effective_materials` resolves what each primitive renders with
 by the renderer's rules (`lookdev::layer_material`), so the inspector shows
-effective values instead of inline fields that do not apply. Asset
+effective values instead of inline fields that do not apply. Materials
+dropped or assigned on a blockout piece go onto every generated part, and
+on a model onto every mesh under it (`core::materials::material_targets`).
+A model material that looks like glossy plastic (roughness ≤ 0.02, not
+metal, opaque; common in exports that lost their roughness map) gets a hint
+with a one-click **Make matte** (`EditorCore::make_materials_matte`, RPC
+`material.make_matte`: extracts the model's materials and sets their
+roughness to 0.6). A collider added to a mesh, or fitted with **Fit to
+mesh** (`EditorCore::fit_collider`, RPC `collider.fit`), encloses the
+local-space bounds of the entity's meshes and its children's
+(`core::collider_fit`): primitives get their own shape (sphere, capsule,
+cylinder, box), anything else a box, with the offset at the bounds' centre.
+Asset
 thumbnails and the material preview sphere are rendered by separate
 offscreen `SceneRenderer`s in the GUI (one for materials and models, one for
 HDRIs, so neither evicts the other's environment). A worker thread reads and

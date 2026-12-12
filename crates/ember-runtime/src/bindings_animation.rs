@@ -15,6 +15,11 @@
 //! and `set_anim_trigger` (one per parameter type, so a typo'd type is a clear error),
 //! read back with `anim_float` and friends; `anim_state(layer)` names the current state.
 //!
+//! IK components (`two_bone_ik`, `look_at_ik`, `foot_ik`) are tuned from scripts with
+//! `set_ik_weight`, `set_ik_target` (a world position), `set_ik_target_entity`,
+//! `clear_ik_target` and `set_ik_pole`, written to the components like the editor would;
+//! `is_foot_grounded` reads the IK pass's ground check (see [`crate::ik`]).
+//!
 //! Every argument is validated: entities must be alive, floats finite, layers in range and
 //! clip names known (errors list the available clips).
 
@@ -23,7 +28,10 @@ use ember_animation::{
     wrap_time,
 };
 use ember_core::glam::{Quat, Vec2, Vec3};
-use ember_core::{AnimationEvent, Animator, EntityId, MeshRenderer, MeshSource, MorphWeights};
+use ember_core::{
+    AnimationEvent, Animator, EntityId, FootIk, LookAtIk, MeshRenderer, MeshSource, MorphWeights,
+    TwoBoneIk,
+};
 use ember_renderer::MAX_MORPH_TARGETS;
 use spark::{HostRegistry, Type, Value};
 
@@ -236,6 +244,7 @@ pub fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     register_queries(r)?;
     register_settings(r)?;
     register_tween(r)?;
+    register_ik(r)?;
     Ok(())
 }
 
@@ -1270,6 +1279,156 @@ fn quat(args: &[Value], i: usize) -> Result<Quat, String> {
             "argument {i} must be a finite, non-zero quaternion"
         ))
     }
+}
+
+/// The error for an entity without the IK components a call needs.
+fn no_ik(state: &GameState, id: EntityId, needs: &str) -> String {
+    format!(
+        "{} (entity {id}) has no {needs}: add one in the inspector (Add Component > Animation)",
+        state.world.name(id)
+    )
+}
+
+/// Points the two-bone and look-at IK of `id` at an entity or a position; errors when it
+/// has neither.
+fn set_ik_goal(s: &mut GameState, id: EntityId, target: EntityId, position: Option<Vec3>) -> R {
+    alive(s, id)?;
+    let mut found = false;
+    if let Some(mut ik) = s.world.get_mut::<TwoBoneIk>(id) {
+        ik.target = target;
+        ik.target_position = position;
+        found = true;
+    }
+    if let Some(mut ik) = s.world.get_mut::<LookAtIk>(id) {
+        ik.target = target;
+        ik.target_position = position;
+        found = true;
+    }
+    if found {
+        unit()
+    } else {
+        Err(no_ik(s, id, "Two Bone IK or Look At IK"))
+    }
+}
+
+fn register_ik(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    let e = Type::Entity;
+    reg!(r.method(
+        e.clone(),
+        "set_ik_weight",
+        &[Type::Float],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let w = float(a, 1, "IK weight")?.clamp(0.0, 1.0);
+            let mut found = false;
+            if let Some(mut ik) = s.world.get_mut::<TwoBoneIk>(id) {
+                ik.weight = w;
+                found = true;
+            }
+            if let Some(mut ik) = s.world.get_mut::<LookAtIk>(id) {
+                ik.weight = w;
+                found = true;
+            }
+            if let Some(mut ik) = s.world.get_mut::<FootIk>(id) {
+                ik.weight = w;
+                found = true;
+            }
+            if found {
+                unit()
+            } else {
+                Err(no_ik(s, id, "IK component"))
+            }
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "ik_weight",
+        &[],
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let w = s
+                .world
+                .get::<TwoBoneIk>(id)
+                .map(|ik| ik.weight)
+                .or_else(|| s.world.get::<LookAtIk>(id).map(|ik| ik.weight))
+                .or_else(|| s.world.get::<FootIk>(id).map(|ik| ik.weight))
+                .ok_or_else(|| no_ik(s, id, "IK component"))?;
+            Ok(Value::Float(f64::from(w)))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_ik_target",
+        &[Type::Vec3],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let p = vec3(a, 1)?;
+            set_ik_goal(s, id, EntityId::INVALID, Some(p))
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_ik_target_entity",
+        &[Type::Entity],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            let target = entity(a, 1)?;
+            alive(s, target)?;
+            set_ik_goal(s, id, target, None)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "clear_ik_target",
+        &[],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            set_ik_goal(s, id, EntityId::INVALID, None)
+        }
+    ));
+    reg!(r.method(
+        e.clone(),
+        "set_ik_pole",
+        &[Type::Entity],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            let pole = entity(a, 1)?;
+            if pole.is_valid() {
+                alive(s, pole)?;
+            }
+            match s.world.get_mut::<TwoBoneIk>(id) {
+                Some(mut ik) => {
+                    ik.pole = pole;
+                    unit()
+                }
+                None => Err(no_ik(s, id, "Two Bone IK")),
+            }
+        }
+    ));
+    reg!(r.method(
+        e,
+        "is_foot_grounded",
+        &[],
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| {
+            let id = entity(a, 0)?;
+            alive(s, id)?;
+            if !s.world.has::<FootIk>(id) {
+                return Err(no_ik(s, id, "Foot IK"));
+            }
+            Ok(Value::Bool(s.ik.is_grounded(id)))
+        }
+    ));
+    Ok(())
 }
 
 /// Shortest-path slerp that also extrapolates for `k` outside `[0, 1]`.

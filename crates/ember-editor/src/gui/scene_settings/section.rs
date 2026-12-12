@@ -60,6 +60,8 @@ pub enum PanelAction {
     CreateSun,
     /// Select an entity (and show it in the inspector).
     Select(ember_runtime::core::EntityId),
+    /// Apply a sky preset (sky, exposure and sun; its own undo step).
+    SkyPreset(crate::core::SkyPreset),
 }
 
 /// What a section's rows may read and change.
@@ -70,6 +72,8 @@ pub struct SectionCtx<'a, 'f> {
     pub defaults: &'a SceneSettings,
     /// Asset pickers and drag-and-drop state.
     pub fields: &'a mut FieldCtx<'f>,
+    /// The files a LUT picker offers (`.cube` tables and LUT strips).
+    pub lut_files: &'a [String],
     /// The scene being edited (read only; e.g. the sun's entity).
     pub world: &'a World,
     /// The scene's sun, when it has one, editable in place (see

@@ -30,7 +30,7 @@
 //! other scene and prefab files on disk (instances there would otherwise keep levels that no
 //! longer exist until placed again).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -73,6 +73,10 @@ pub struct ImportOptions {
     /// Folders whose layout is kept: files below one of them import into a new folder of
     /// its name with their sub-folders (folders given as sources are added on their own).
     pub folders: Vec<PathBuf>,
+    /// Per-file exceptions to `scale`, `up_axis` and `extract_materials`, by source path:
+    /// a batch of models from different tools (one in centimetres, one Z-up) imports in
+    /// one go with the right settings for each.
+    pub per_file: BTreeMap<PathBuf, ImportFileOverride>,
 }
 
 impl Default for ImportOptions {
@@ -83,6 +87,55 @@ impl Default for ImportOptions {
             up_axis: UpAxis::Y,
             extract_materials: false,
             folders: Vec::new(),
+            per_file: BTreeMap::new(),
+        }
+    }
+}
+
+/// One file's exceptions to the import's model options (`None`: the import's value).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ImportFileOverride {
+    /// Scale of this model.
+    pub scale: Option<f32>,
+    /// Up axis of this model.
+    pub up_axis: Option<UpAxis>,
+    /// Whether this model's materials are extracted.
+    pub extract_materials: Option<bool>,
+}
+
+impl ImportFileOverride {
+    /// Whether it changes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.scale.is_none() && self.up_axis.is_none() && self.extract_materials.is_none()
+    }
+}
+
+/// The model options one file imports with (the import's, with the file's exceptions).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelImportOptions {
+    /// Import scale (clamped to [`ModelImportSettings::SCALE_RANGE`]).
+    pub scale: f32,
+    /// Up axis.
+    pub up_axis: UpAxis,
+    /// Extract the materials into material assets.
+    pub extract_materials: bool,
+}
+
+impl ImportOptions {
+    /// The model options `src` imports with: its exceptions over the import's values. A
+    /// scale that is not finite or not positive falls back to 1; others are clamped.
+    pub fn for_file(&self, src: &Path) -> ModelImportOptions {
+        let o = self.per_file.get(src).copied().unwrap_or_default();
+        let (lo, hi) = ModelImportSettings::SCALE_RANGE;
+        let scale = o.scale.unwrap_or(self.scale);
+        ModelImportOptions {
+            scale: if scale.is_finite() && scale > 0.0 {
+                scale.clamp(lo, hi)
+            } else {
+                1.0
+            },
+            up_axis: o.up_axis.unwrap_or(self.up_axis),
+            extract_materials: o.extract_materials.unwrap_or(self.extract_materials),
         }
     }
 }
@@ -1029,7 +1082,7 @@ impl EditorCore {
         let lower = name.to_ascii_lowercase();
         if ember_runtime::renderer::obj_import::is_obj_path(&lower) {
             let model_path = self.import_obj(src, &name, &dir, report, taken)?;
-            return self.store_model_settings(&model_path, options, report);
+            return self.store_model_settings(&model_path, &options.for_file(src), report);
         }
         // A .gltf with external files goes into a folder of its own with them.
         let deps = if lower.ends_with(".gltf") {
@@ -1098,7 +1151,7 @@ impl EditorCore {
         taken.insert(model_path.clone());
         report.dependencies.extend(copied_deps);
         report.imported.push(model_path.clone());
-        self.store_model_settings(&model_path, options, report)
+        self.store_model_settings(&model_path, &options.for_file(src), report)
     }
 
     /// Converts an `.obj` (with its materials and textures) to a `.glb` in `dir`; returns
@@ -1148,7 +1201,7 @@ impl EditorCore {
     fn store_model_settings(
         &mut self,
         model_path: &str,
-        options: &ImportOptions,
+        options: &ModelImportOptions,
         report: &mut ImportReport,
     ) -> EditorResult<()> {
         if is_model_path(model_path) {
@@ -1595,6 +1648,42 @@ mod tests {
         // The extracted material keeps the model's textures.
         let m = core.read_material(&r.materials[0]).unwrap();
         assert!(m.base_color_texture.is_some() && m.metallic_roughness_texture.is_some());
+    }
+
+    #[test]
+    fn per_file_overrides_change_only_their_model() {
+        let (d, mut core) = core();
+        // Two copies of the model, the second "in centimetres and Z-up".
+        let src = crate_glb();
+        let other = d.path().join("outside_cm.glb");
+        std::fs::copy(&src, &other).unwrap();
+        let mut options = ImportOptions {
+            scale: 2.0,
+            ..ImportOptions::default()
+        };
+        options.per_file.insert(
+            other.clone(),
+            ImportFileOverride {
+                scale: Some(0.01),
+                up_axis: Some(UpAxis::Z),
+                extract_materials: None,
+            },
+        );
+        // Not finite: the file falls back to 1 instead of a broken model.
+        options.per_file.insert(
+            PathBuf::from("/nowhere.glb"),
+            ImportFileOverride {
+                scale: Some(f32::NAN),
+                ..ImportFileOverride::default()
+            },
+        );
+        assert_eq!(options.for_file(Path::new("/nowhere.glb")).scale, 1.0);
+        let r = core.import_files(&[src, other], &options).unwrap();
+        assert_eq!(r.imported.len(), 2);
+        let a = core.model_import_settings(&r.imported[0]).unwrap();
+        let b = core.model_import_settings(&r.imported[1]).unwrap();
+        assert_eq!((a.scale, a.up_axis), (2.0, UpAxis::Y), "the batch's values");
+        assert_eq!((b.scale, b.up_axis), (0.01, UpAxis::Z), "its own values");
     }
 
     #[test]

@@ -5,7 +5,8 @@
 //! interpolation), an [`AnimationPlayer`] with layers, speed, looping, crossfades and 1D/2D
 //! [`BlendSpace`]s, pose
 //! [`evaluate`]-ion with override and additive blending, exactly-once animation
-//! [`events`], root motion, skinning palettes and easing curves for tweening.
+//! [`events`], root motion, skinning palettes, easing curves for tweening and inverse
+//! kinematics solvers ([`ik`]: two-bone chains, aiming, ground alignment).
 //!
 //! The crate depends only on `glam`: it knows nothing about entities, files or GPUs. The
 //! runtime imports clips from glTF, binds node indices to entities, applies [`Pose`]s to the
@@ -16,6 +17,7 @@ pub mod blend;
 pub mod clip;
 pub mod easing;
 pub mod events;
+pub mod ik;
 pub mod player;
 pub mod pose;
 pub mod skin;
@@ -26,6 +28,7 @@ pub use clip::{
 };
 pub use easing::Easing;
 pub use events::{EventMarker, MAX_EVENTS_PER_STEP, crossed_events, crossed_ordered, marker_order};
+pub use ik::{TwoBoneSolution, aim_rotation, ground_alignment, limit_direction, solve_two_bone};
 pub use player::{
     AnimationPlayer, BLEND_SPACE_BASE, BlendMode, EVENT_WEIGHT_THRESHOLD, Layer, MAX_BLEND_SPACES,
     MAX_LAYERS, MemberSample, Playback,

@@ -1448,6 +1448,36 @@ fn on_update(dt: float) {
 }
 ```
 
+### Inverse kinematics
+
+The IK components (**Two Bone IK**, **Look At IK**, **Foot IK**; see
+[animation.md](animation.md#inverse-kinematics)) sit on a bone and are solved every frame
+after the animation, before `on_late_update`. These methods are called on that bone; they
+write the components like the inspector does.
+
+| Method | Returns | Description |
+|--------|---------|-------------|
+| `set_ik_weight(w: float)` / `ik_weight()` | / `float` | Blend between the animated pose (0) and the solved one (1), clamped to 0–1. Sets every IK component on the entity; `ik_weight()` reads the Two Bone, else Look At, else Foot IK. Error without one. |
+| `set_ik_target(position: vec3)` | | Reach for (Two Bone IK) or look at (Look At IK) a world position; clears the target entity. Error without either component. |
+| `set_ik_target_entity(target: entity)` | | Follow an entity instead (it must exist). |
+| `clear_ik_target()` | | No target: the bone keeps its animated pose. |
+| `set_ik_pole(pole: entity)` | | The entity the elbow or knee points towards (an unset entity keeps the animation's bend). Two Bone IK only. |
+| `is_foot_grounded()` | `bool` | Whether the Foot IK found ground under the foot in the last frame (false before the first). |
+
+```spark
+// On the right hand bone: grab the lever while the player is close.
+export var lever: entity
+
+fn on_update(dt: float) {
+    self.set_ik_target_entity(lever)
+    if self.world_position.distance(lever.world_position) < 1.2 {
+        self.set_ik_weight(1.0)
+    } else {
+        self.set_ik_weight(0.0)
+    }
+}
+```
+
 ### Animation graphs (state machines)
 
 An animator whose `graph` field names an animation graph (`.animgraph.ron`,

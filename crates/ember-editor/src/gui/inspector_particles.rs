@@ -1,5 +1,5 @@
-//! The "Mesh particles", "Trails", "Collision" and "Sub-emitters" parts of the particle
-//! emitter inspector.
+//! The "Mesh particles", "Trails", "Lights", "Collision" and "Sub-emitters" parts of the
+//! particle emitter inspector.
 //!
 //! All are optional, off by default, so each starts with one checkbox (or an empty list)
 //! and only shows its settings once switched on: a beginner's emitter card stays as short
@@ -10,8 +10,9 @@
 
 use egui::{RichText, Ui};
 use ember_runtime::core::particles::{
-    CollisionPlane, MAX_COLLISION_PLANES, MAX_LIFETIME, MAX_SUB_EMITTER_COUNT, MAX_SUB_EMITTERS,
-    MAX_TRAIL_LENGTH, MAX_TRAIL_POINTS, MeshParticleAlign, ParticleCollision, ParticleMesh,
+    CollisionPlane, MAX_COLLISION_PLANES, MAX_LIFETIME, MAX_PARTICLE_LIGHTS,
+    MAX_PARTICLE_LIGHTS_PER_EMITTER, MAX_SUB_EMITTER_COUNT, MAX_SUB_EMITTERS, MAX_TRAIL_LENGTH,
+    MAX_TRAIL_POINTS, MeshParticleAlign, ParticleCollision, ParticleLights, ParticleMesh,
     ParticleTrails, SubEmitter, SubEmitterTrigger, TrailMode, TrailTextureMode,
 };
 use ember_runtime::core::{EntityId, ParticleEmitter};
@@ -224,6 +225,92 @@ fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCt
     c
 }
 
+/// What the "Lights" part says about its budget: how many lights the emitter can carry at
+/// most given its particle count, and the frame-wide cap they share with other emitters.
+#[must_use]
+pub fn lights_budget_note(l: &ParticleLights, max_particles: u32) -> String {
+    let most = l.max_lights_clamped().min(max_particles);
+    format!(
+        "Up to {most} light{} at once. All emitters share {MAX_PARTICLE_LIGHTS} particle lights per frame (the nearest to the camera); placed lights always keep their slot.",
+        if most == 1 { "" } else { "s" }
+    )
+}
+
+/// The particle light settings. Returns true when they changed.
+fn lights_ui(u: &mut Ui, l: &mut ParticleLights, max_particles: u32) -> bool {
+    let mut c = false;
+    heading(u, icons::LIGHTBULB, "Lights");
+    c |= row_with_tip(
+        u,
+        "Lights",
+        Some(
+            "Give some particles a point light that follows them and takes their colour (sparks lighting the floor, embers on a wall). Lights are expensive: keep the count low.",
+        ),
+        |u| u.checkbox(&mut l.enabled, "").changed(),
+    );
+    if !l.enabled {
+        return c;
+    }
+    c |= row_with_tip(
+        u,
+        "Ratio",
+        Some("Share of the particles that carry a light (1 = every particle, up to Max lights)."),
+        |u| {
+            u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
+            u.add(egui::Slider::new(&mut l.ratio, 0.0..=1.0).max_decimals(2))
+                .changed()
+        },
+    );
+    c |= row_with_tip(
+        u,
+        "Max lights",
+        Some("Most lights this emitter carries at once; the oldest lit particles keep theirs."),
+        |u| {
+            u.add(
+                egui::DragValue::new(&mut l.max_lights).range(1..=MAX_PARTICLE_LIGHTS_PER_EMITTER),
+            )
+            .changed()
+        },
+    );
+    c |= row_with_tip(
+        u,
+        "Intensity",
+        Some("Brightness of each light (illuminance at 1 m, like a Point Light's intensity)."),
+        |u| widgets::drag_f32(u, &mut l.intensity, 0.05, 0.0..=100_000.0).changed(),
+    );
+    c |= row_with_tip(
+        u,
+        "Range",
+        Some("Distance in metres at which each light fades to nothing."),
+        |u| widgets::drag_f32(u, &mut l.range, 0.05, 0.01..=1000.0).changed(),
+    );
+    c |= row_with_tip(
+        u,
+        "Range × size",
+        Some("Multiply the range by the particle's current size (bigger flames reach further)."),
+        |u| u.checkbox(&mut l.size_affects_range, "").changed(),
+    );
+    c |= row_with_tip(
+        u,
+        "Particle colour",
+        Some("Tint each light with its particle's colour; off uses the colour below."),
+        |u| u.checkbox(&mut l.use_particle_color, "").changed(),
+    );
+    if !l.use_particle_color {
+        c |= widgets::color3_row(u, "Colour", &mut l.color);
+    }
+    c |= row_with_tip(
+        u,
+        "Fade with alpha",
+        Some(
+            "Dim each light with its particle's opacity, so lights fade out with their particles.",
+        ),
+        |u| u.checkbox(&mut l.alpha_affects_intensity, "").changed(),
+    );
+    u.label(RichText::new(lights_budget_note(l, max_particles)).color(PALETTE.text_dim));
+    c
+}
+
 /// The collision settings. `layers` names the project's physics layers. Returns true when
 /// they changed.
 fn collision_ui(u: &mut Ui, id: EntityId, col: &mut ParticleCollision, layers: &[String]) -> bool {
@@ -428,7 +515,7 @@ fn sub_emitters_ui(
     c
 }
 
-/// The mesh particle, trail, collision and sub-emitter parts of the emitter card. `layers`
+/// The mesh particle, trail, light, collision and sub-emitter parts of the emitter card. `layers`
 /// names the project's physics layers. Returns true when they changed.
 pub(super) fn mesh_and_trails_ui(
     u: &mut Ui,
@@ -439,6 +526,8 @@ pub(super) fn mesh_and_trails_ui(
 ) -> bool {
     let mut c = mesh_ui(u, id, e, ctx);
     c |= trails_ui(u, id, &mut e.trails, ctx);
+    let max_particles = e.max_particles_clamped();
+    c |= lights_ui(u, &mut e.lights, max_particles);
     c |= collision_ui(u, id, &mut e.collision, layers);
     c |= sub_emitters_ui(u, id, &mut e.sub_emitters, ctx);
     c
@@ -452,5 +541,18 @@ mod tests {
     fn only_per_particle_trails_record_history() {
         assert!(records_history(TrailMode::PerParticle));
         assert!(!records_history(TrailMode::Ribbon));
+    }
+
+    #[test]
+    fn the_lights_note_counts_what_the_emitter_can_carry() {
+        let l = ParticleLights {
+            enabled: true,
+            max_lights: 8,
+            ..ParticleLights::default()
+        };
+        let note = lights_budget_note(&l, 1000);
+        assert!(note.starts_with("Up to 8 lights"), "{note}");
+        assert!(note.contains(&MAX_PARTICLE_LIGHTS.to_string()), "{note}");
+        assert!(lights_budget_note(&l, 1).starts_with("Up to 1 light at"));
     }
 }

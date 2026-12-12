@@ -427,6 +427,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .take_if(|(who, _)| who.starts_with("scene_settings:"));
     let mut wanted = None;
     let entities: Vec<(ember_runtime::core::EntityId, String)> = Vec::new();
+    let lut_files = ui
+        .lut_files
+        .candidates(&core.project_dir, &ui.assets.files)
+        .to_vec();
     let mut fields = FieldCtx {
         files: &ui.assets.files,
         dragging_asset: &mut ui.dragging_asset,
@@ -450,6 +454,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     settings: &mut next,
                     defaults: &defaults,
                     fields: &mut fields,
+                    lut_files: &lut_files,
                     world: core.active_world(),
                     sun: sun.as_mut(),
                     actions: &mut actions,
@@ -553,6 +558,10 @@ fn run_action(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, a: P
             } else {
                 super::commands::create_preset(core, ui, "Directional Light", None);
             }
+        }
+        PanelAction::SkyPreset(preset) => {
+            let r = core.apply_sky_preset(preset);
+            ui.report(r, |_| format!("Sky preset: {}", preset.label()));
         }
         PanelAction::Select(id) => {
             if core.active_world().contains(id) {

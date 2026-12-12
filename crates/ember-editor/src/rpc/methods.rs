@@ -228,6 +228,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Merge a partial SceneSettings object (gravity, environment...); unsupported values (MSAA 3, 5 cascades, non-finite numbers) are refused.",
     },
     MethodDoc {
+        name: "scene.sky_preset",
+        params: "preset: \"day\"|\"sunset\"|\"night\"|\"overcast\"|\"space\"|\"studio\"",
+        doc: "Apply a lighting mood in one undo step: the physical sky (Studio: a neutral grey gradient), the exposure, and the sun's elevation, intensity and colour (a sun is created when the scene has none; it keeps its compass direction). Returns {sun}.",
+    },
+    MethodDoc {
         name: "project.settings",
         params: "",
         doc: "The settings of File > Project Settings: {name, version, escape_menu} (escape_menu: \"Auto\" (the built-in pause menu unless the game uses Escape), \"Always\" or \"Off\").",
@@ -306,6 +311,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "component.remove",
         params: "id: int, component: string",
         doc: "Remove a component.",
+    },
+    MethodDoc {
+        name: "collider.fit",
+        params: "id: int, shape?: \"box\"|\"sphere\"|\"capsule\"|\"cylinder\"",
+        doc: "Size and centre the entity's collider on the visible meshes of it and its descendants (adds a collider when it has none; keeps its other settings). Without `shape` it keeps the collider's kind (a new one gets the primitive's shape, else a box). One undo step. Returns {collider}.",
     },
     MethodDoc {
         name: "prefab.create",
@@ -708,6 +718,26 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Make a material instance inherit `field` from its parent again (one undo step). Returns {path, material} (with its parents applied).",
     },
     MethodDoc {
+        name: "material.parameters",
+        params: "path: string",
+        doc: "The parameters a material instance of `path` shows (the list its root material exposes, or the standard PBR fields when it exposes none). Returns {parameters: [{field, name, group, overridden}]}; `field` is a material field or an entry such as `shader_params.tint`.",
+    },
+    MethodDoc {
+        name: "material.set_parameters",
+        params: "path: string, parameters: [{field, name?, group?}]",
+        doc: "Expose parameters of a (non-instance) material to its instances, with the names and groups their inspectors show (like Unreal's material parameters; one undo step). Returns {parameters}.",
+    },
+    MethodDoc {
+        name: "material.instance_for",
+        params: "id: int, primitive?: int",
+        doc: "Give one object its own variation of its material: creates a material instance of the asset `primitive` (default: the first drawn with an asset) renders with, named after the entity, and assigns it there (a model's embedded material is extracted first). Returns {path}.",
+    },
+    MethodDoc {
+        name: "material.make_matte",
+        params: "id: int",
+        doc: "Fix materials that render like glossy plastic by accident (a non-metal, opaque material with roughness about 0, as many exporters write): gives those of the entity's mesh and of its model roughness 0.6, extracting the model's embedded materials first. Returns {changed: [material paths]}.",
+    },
+    MethodDoc {
         name: "material.write",
         params: "path: string, material: object",
         doc: "Patch a material asset with the given fields (running renderers hot-reload it). On a material instance the fields set become overrides unless the patch lists `overrides` itself. Returns {path, material}.",
@@ -754,8 +784,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "asset.import",
-        params: "files: string[], dir?: string, scale?: number, up_axis?: \"Y\"|\"Z\", extract_materials?: bool",
-        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). A folder imports every file below it (hidden files and symbolic links skipped) into a new folder of its name under `dir` (or assets/), keeping its layout. A Wavefront .obj is converted to a .glb with its .mtl materials and textures embedded. Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings. Returns {imported, dependencies, materials, textures, warnings, converted}.",
+        params: "files: string[], dir?: string, scale?: number, up_axis?: \"Y\"|\"Z\", extract_materials?: bool, per_file?: {<file>: {scale?, up_axis?, extract_materials?}}",
+        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). A folder imports every file below it (hidden files and symbolic links skipped) into a new folder of its name under `dir` (or assets/), keeping its layout. A Wavefront .obj is converted to a .glb with its .mtl materials and textures embedded. Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings; `per_file` gives single files (by the path given in `files`, or below a folder) their own values. Returns {imported, dependencies, materials, textures, warnings, converted}.",
     },
     MethodDoc {
         name: "model.import_settings",
@@ -902,6 +932,73 @@ fn profile_path(core: &EditorCore, p: &Value) -> Result<PathBuf, RpcError> {
             .map_err(|e| RpcError::invalid_params(e.to_string()))?,
         None => core.project_dir.join(".ember").join("profile.json"),
     })
+}
+
+/// An up axis given as "Y" or "Z" (either case); `None` when absent.
+fn parse_up_axis(v: Option<&str>) -> Result<Option<crate::core::UpAxis>, RpcError> {
+    match v {
+        None => Ok(None),
+        Some("Y" | "y") => Ok(Some(crate::core::UpAxis::Y)),
+        Some("Z" | "z") => Ok(Some(crate::core::UpAxis::Z)),
+        Some(other) => Err(RpcError::invalid_params(format!(
+            "`up_axis` must be \"Y\" or \"Z\", not `{other}`"
+        ))),
+    }
+}
+
+/// `asset.import`'s `per_file`: `{<file>: {scale?, up_axis?, extract_materials?}}`.
+fn parse_import_overrides(
+    v: Option<&Value>,
+) -> Result<std::collections::BTreeMap<PathBuf, crate::core::ImportFileOverride>, RpcError> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Ok(out);
+    };
+    let map = v
+        .as_object()
+        .ok_or_else(|| RpcError::invalid_params("`per_file` must be an object of files"))?;
+    if map.len() > crate::core::MAX_IMPORT_FILES {
+        return Err(RpcError::invalid_params("`per_file` lists too many files"));
+    }
+    for (file, o) in map {
+        let scale = match o.get("scale") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_f64()
+                    .map(|x| x as f32)
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .ok_or_else(|| {
+                        RpcError::invalid_params(format!(
+                            "`per_file.{file}.scale` must be a positive number"
+                        ))
+                    })?,
+            ),
+        };
+        let up_axis = match o.get("up_axis") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                parse_up_axis(Some(v.as_str().ok_or_else(|| {
+                    RpcError::invalid_params("`up_axis` must be a string")
+                })?))?
+            }
+        };
+        let extract_materials =
+            match o.get("extract_materials") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_bool().ok_or_else(|| {
+                    RpcError::invalid_params("`extract_materials` must be a bool")
+                })?),
+            };
+        out.insert(
+            PathBuf::from(file),
+            crate::core::ImportFileOverride {
+                scale,
+                up_axis,
+                extract_materials,
+            },
+        );
+    }
+    Ok(out)
 }
 
 fn opt_str<'a>(params: &'a Value, name: &str) -> Result<Option<&'a str>, RpcError> {
@@ -1283,6 +1380,16 @@ pub fn dispatch(
                 ))),
             }
         }
+        "scene.sky_preset" => {
+            let name = req_str(p, "preset")?;
+            let preset = crate::core::SkyPreset::from_name(name).ok_or_else(|| {
+                RpcError::invalid_params(
+                    "`preset` must be day, sunset, night, overcast, space or studio",
+                )
+            })?;
+            let sun = core.apply_sky_preset(preset).map_err(from_editor)?;
+            Ok(json!({"sun": sun.0}))
+        }
         "scene.set_settings" => {
             let patch = param(p, "patch")
                 .cloned()
@@ -1533,6 +1640,20 @@ pub fn dispatch(
             })
             .map_err(from_editor)?;
             Ok(json!({"removed": kind.name()}))
+        }
+        "collider.fit" => {
+            let id = req_id(p, "id")?;
+            require_entity(core.active_world(), id)?;
+            let shape = match opt_str(p, "shape")? {
+                None => None,
+                Some(name) => Some(crate::core::FitShape::from_name(name).ok_or_else(|| {
+                    RpcError::invalid_params(
+                        "`shape` must be \"box\", \"sphere\", \"capsule\" or \"cylinder\"",
+                    )
+                })?),
+            };
+            let collider = core.fit_collider(id, shape).map_err(from_editor)?;
+            Ok(json!({"collider": collider}))
         }
         "prefab.create" => {
             let id = req_id(p, "id")?;
@@ -2541,6 +2662,50 @@ pub fn dispatch(
                 .map_err(from_editor)?;
             Ok(json!({"path": path}))
         }
+        "material.parameters" => {
+            let list = core
+                .material_parameters(req_str(p, "path")?)
+                .map_err(from_editor)?;
+            let parameters: Vec<Value> = list
+                .into_iter()
+                .map(|(m, on)| {
+                    json!({"field": m.field, "name": m.label(), "group": m.group_label(), "overridden": on})
+                })
+                .collect();
+            Ok(json!({"parameters": parameters}))
+        }
+        "material.set_parameters" => {
+            let path = req_str(p, "path")?;
+            let list: Vec<ember_runtime::core::material_instance::MaterialParameter> =
+                serde_json::from_value(param(p, "parameters").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| {
+                        RpcError::invalid_params(format!(
+                            "`parameters` must be [{{field, name?, group?}}]: {e}"
+                        ))
+                    })?;
+            let stored = core
+                .set_material_parameters(path, list)
+                .map_err(from_editor)?;
+            Ok(json!({"parameters": stored}))
+        }
+        "material.instance_for" => {
+            let id = req_id(p, "id")?;
+            let primitive = match param(p, "primitive") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64().map(|x| x as usize).ok_or_else(|| {
+                    RpcError::invalid_params("`primitive` must be a non-negative integer")
+                })?),
+            };
+            let path = core
+                .make_material_instance_for(id, primitive)
+                .map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        }
+        "material.make_matte" => {
+            let id = req_id(p, "id")?;
+            let changed = core.make_materials_matte(id).map_err(from_editor)?;
+            Ok(json!({"changed": changed}))
+        }
         "material.reset_override" => {
             let path = req_str(p, "path")?;
             let field = req_str(p, "field")?;
@@ -2644,15 +2809,8 @@ pub fn dispatch(
                     .filter(|x| x.is_finite() && *x > 0.0)
                     .ok_or_else(|| RpcError::invalid_params("`scale` must be a positive number"))?,
             };
-            let up_axis = match opt_str(p, "up_axis")? {
-                None | Some("Y") | Some("y") => crate::core::UpAxis::Y,
-                Some("Z") | Some("z") => crate::core::UpAxis::Z,
-                Some(other) => {
-                    return Err(RpcError::invalid_params(format!(
-                        "`up_axis` must be \"Y\" or \"Z\", not `{other}`"
-                    )));
-                }
-            };
+            let up_axis = parse_up_axis(opt_str(p, "up_axis")?)?.unwrap_or_default();
+            let per_file = parse_import_overrides(param(p, "per_file"))?;
             let options = crate::core::ImportOptions {
                 dest_dir: opt_str(p, "dir")?.map(str::to_string),
                 scale,
@@ -2661,6 +2819,7 @@ pub fn dispatch(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 folders: Vec::new(),
+                per_file,
             };
             let report = core.import_files(&files, &options).map_err(from_editor)?;
             serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))
@@ -3574,6 +3733,36 @@ mod tests {
             .is_err()
         );
         assert!(rpc(&mut core, "asset.import", json!({"files": "x"})).is_err());
+        // A batch with one file's own settings.
+        let s = src.to_str().unwrap();
+        let report = rpc(
+            &mut core,
+            "asset.import",
+            json!({"files": [s], "dir": "batch", "per_file": {s: {"scale": 0.01, "up_axis": "z"}}}),
+        )
+        .unwrap();
+        let settings = rpc(
+            &mut core,
+            "model.import_settings",
+            json!({"path": report["imported"][0]}),
+        )
+        .unwrap();
+        assert_eq!(settings["scale"], json!(0.01f32));
+        assert_eq!(settings["up_axis"], json!("Z"));
+        for bad in [
+            json!([1]),
+            json!({s: {"scale": 0}}),
+            json!({s: {"up_axis": "W"}}),
+        ] {
+            assert!(
+                rpc(
+                    &mut core,
+                    "asset.import",
+                    json!({"files": [s], "per_file": bad})
+                )
+                .is_err()
+            );
+        }
         assert!(
             rpc(
                 &mut core,
@@ -4201,6 +4390,160 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn material_parameters_and_instances_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let paint = "m/paint.material.ron";
+        rpc(&mut core, "material.create", json!({"path": paint})).unwrap();
+        let set = rpc(
+            &mut core,
+            "material.set_parameters",
+            json!({"path": paint, "parameters": [{"field": "base_color", "name": "Paint", "group": "Car"}, {"field": "roughness"}]}),
+        )
+        .unwrap();
+        assert_eq!(set["parameters"][0]["name"], "Paint");
+        assert!(
+            rpc(
+                &mut core,
+                "material.set_parameters",
+                json!({"path": paint, "parameters": [{"field": "nope"}]})
+            )
+            .is_err()
+        );
+        assert!(
+            rpc(
+                &mut core,
+                "material.set_parameters",
+                json!({"path": paint, "parameters": 3})
+            )
+            .is_err()
+        );
+        let inst = rpc(
+            &mut core,
+            "material.create_instance",
+            json!({"parent": paint}),
+        )
+        .unwrap();
+        let inst = inst["path"].as_str().unwrap().to_string();
+        rpc(
+            &mut core,
+            "material.write",
+            json!({"path": inst, "material": {"roughness": 0.1}}),
+        )
+        .unwrap();
+        let params = rpc(&mut core, "material.parameters", json!({"path": inst})).unwrap();
+        assert_eq!(
+            params["parameters"],
+            json!([
+                {"field": "base_color", "name": "Paint", "group": "Car", "overridden": false},
+                {"field": "roughness", "name": "Roughness", "group": "Parameters", "overridden": true}
+            ])
+        );
+        // An object gets its own instance of the material it uses.
+        let id = core.create_entity("Car", None, None).unwrap();
+        core.edit("mesh", |w, _| {
+            w.insert(id, ember_runtime::core::MeshRenderer::default())
+                .map_err(|e| EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+        core.assign_material(id, paint).unwrap();
+        assert_eq!(
+            rpc(&mut core, "material.make_matte", json!({"id": id.0})).unwrap()["changed"],
+            json!([])
+        );
+        assert!(rpc(&mut core, "material.make_matte", json!({"id": 999_999})).is_err());
+        let own = rpc(&mut core, "material.instance_for", json!({"id": id.0})).unwrap();
+        assert_eq!(own["path"], "m/paint_car.material.ron");
+        assert!(
+            rpc(
+                &mut core,
+                "material.instance_for",
+                json!({"id": id.0, "primitive": -1})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sky_presets_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let r = rpc(&mut core, "scene.sky_preset", json!({"preset": "sunset"})).unwrap();
+        assert!(r["sun"].as_u64().is_some());
+        assert!(core.settings.environment.physical_sky.is_some());
+        assert!(rpc(&mut core, "scene.sky_preset", json!({"preset": "dusk"})).is_err());
+        // The physical sky is an ordinary setting too.
+        rpc(
+            &mut core,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"physical_sky": {"haze": 5.0}}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            core.settings.environment.physical_sky.map(|s| s.haze),
+            Some(5.0)
+        );
+    }
+
+    #[test]
+    fn colliders_fit_the_meshes_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.set_audio_enabled(false);
+        let mut fx = Effects::default();
+        let mut rpc = |core: &mut EditorCore, method: &str, params: Value| {
+            dispatch(core, None, method, &params, &mut fx)
+        };
+        let id = core
+            .edit("Spawn", |w, _| {
+                let id = w.spawn_named("tall");
+                w.insert(
+                    id,
+                    ember_runtime::core::MeshRenderer::primitive(
+                        ember_runtime::core::Primitive::Cube,
+                        ember_runtime::core::Material::default(),
+                    ),
+                )
+                .unwrap();
+                Ok(id)
+            })
+            .unwrap();
+        let r = rpc(&mut core, "collider.fit", json!({"id": id.0})).unwrap();
+        assert_eq!(
+            r["collider"]["shape"]["Box"]["half_extents"],
+            json!([0.5, 0.5, 0.5])
+        );
+        let r = rpc(
+            &mut core,
+            "collider.fit",
+            json!({"id": id.0, "shape": "sphere"}),
+        )
+        .unwrap();
+        assert_eq!(r["collider"]["shape"]["Sphere"]["radius"], json!(0.5));
+        assert!(
+            rpc(
+                &mut core,
+                "collider.fit",
+                json!({"id": id.0, "shape": "cone"})
+            )
+            .is_err()
+        );
+        let empty = core.edit("Spawn", |w, _| Ok(w.spawn_named("e"))).unwrap();
+        assert!(rpc(&mut core, "collider.fit", json!({"id": empty.0})).is_err());
+        assert!(rpc(&mut core, "collider.fit", json!({"id": 999_999})).is_err());
     }
 
     #[test]

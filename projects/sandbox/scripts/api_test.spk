@@ -1168,6 +1168,18 @@ fn animation_checks_start() {
     arm.set_root_motion_node("Bone1")
     check(arm.root_motion_node() == "Bone1", "set_root_motion_node / root_motion_node")
     arm.set_root_motion_node("")
+    // IK on the arm's bones (weights 0 in the scene): Two Bone IK on the hand, Look At
+    // and Foot IK on the elbow.
+    let hand = world.find("Bone2")
+    let elbow = world.find("Bone1")
+    check(near(hand.ik_weight(), 0.0) and near(elbow.ik_weight(), 0.0), "ik_weight")
+    hand.set_ik_target_entity(world.find("Bone0"))
+    hand.set_ik_pole(world.find("Rigged Arm"))
+    hand.set_ik_pole(world.find("No Such Entity"))
+    hand.clear_ik_target()
+    elbow.set_ik_target(vec3(0, 5, 0))
+    elbow.set_ik_weight(0.0)
+    check(not elbow.is_foot_grounded(), "is_foot_grounded")
     arm.add_animation_event("bend", "bend_mid", 0.5)
     arm.play_animation_layer(1, "walk", true, 0.0)
     arm.set_animation_layer(1, 0.0, true)
@@ -1229,6 +1241,16 @@ fn animation_checks_start() {
 fn animation_checks_update() {
     let arm = world.find("Rigged Arm")
     let ga = world.find("Graph Arm")
+    let hand = world.find("Bone2")
+    if at(30) {
+        hand.set_ik_target(vec3(-5.2, 1.2, -7))
+        hand.set_ik_weight(1.0)
+        check(near(hand.ik_weight(), 1.0), "set_ik_weight")
+    }
+    if at(31) {
+        check(near3(hand.world_position, vec3(-5.2, 1.2, -7)), "set_ik_target: the hand reaches it")
+        hand.set_ik_weight(0.0)
+    }
     if at(10) {
         // speed 1.5 > 0.5 moved the graph into the blend space.
         check(ga.anim_state(0) == "Move" and ga.animation_clip() == "Move", "graph transition by a float condition")

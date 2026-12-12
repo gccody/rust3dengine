@@ -178,6 +178,7 @@ fn irradiance_volume_bounces_sunlight_into_a_room() {
         color: Vec3::ONE,
         intensity: 6.0,
         cast_shadows: true,
+        ..Default::default()
     };
     let frame = FrameDesc {
         draws: &items,
@@ -268,6 +269,7 @@ fn captures_render_their_shadows_once_for_all_six_faces() {
         color: Vec3::ONE,
         intensity: 6.0,
         cast_shadows: true,
+        ..Default::default()
     };
     let lamp = [PointLightDesc {
         position: Vec3::new(2.0, 3.0, 2.0),
@@ -275,6 +277,7 @@ fn captures_render_their_shadows_once_for_all_six_faces() {
         intensity: 2.0,
         range: 8.0,
         cast_shadows: true,
+        ..Default::default()
     }];
     let frame = FrameDesc {
         draws: &items,
@@ -544,6 +547,7 @@ fn dynamic_volumes_follow_light_changes() {
         color: Vec3::ONE,
         intensity: 6.0,
         cast_shadows: true,
+        ..Default::default()
     };
     let lit = FrameDesc {
         draws: &items,
@@ -627,6 +631,7 @@ fn bakes_save_surfaces_that_dynamic_volumes_relight_from_at_once() {
             color: Vec3::ONE,
             intensity: 6.0,
             cast_shadows: true,
+            ..Default::default()
         }),
         ..FrameDesc::new(room_camera(), &settings)
     };
@@ -853,6 +858,7 @@ fn relights_match_bakes_of_local_lights_sky_fog_and_emissive_surfaces() {
         intensity: 30.0,
         range: 12.0,
         cast_shadows: true,
+        ..Default::default()
     }];
     let spot = [SpotLightDesc {
         position: Vec3::new(-3.0, 3.6, 3.0),
@@ -863,6 +869,7 @@ fn relights_match_bakes_of_local_lights_sky_fog_and_emissive_surfaces() {
         inner_angle: 0.4,
         outer_angle: 0.7,
         cast_shadows: true,
+        ..Default::default()
     }];
     let area = [AreaLightDesc {
         position: Vec3::new(0.0, 3.7, -3.0),
@@ -1079,6 +1086,7 @@ fn bakes_reusing_draws_match_bakes_preparing_every_face() {
         intensity: 20.0,
         range: 12.0,
         cast_shadows: true,
+        ..Default::default()
     }];
     let frame_of = |scene: usize, draw_changes: Option<DrawChanges<'static>>| FrameDesc {
         draws: &scenes[scene],
@@ -1663,6 +1671,7 @@ fn volumetric_fog_shows_shadowed_light_shafts() {
         color: Vec3::ONE,
         intensity: 8.0,
         cast_shadows: true,
+        ..Default::default()
     };
     let camera = CameraDesc::look_at(
         Vec3::new(0.0, 3.0, 12.0),
@@ -1727,6 +1736,7 @@ fn volumetric_fog_scatters_point_lights_and_hides_the_background() {
         intensity: 40.0,
         range: 6.0,
         cast_shadows: false,
+        ..Default::default()
     }];
     let camera = CameraDesc::look_at(
         Vec3::new(0.0, 2.0, 8.0),
@@ -2126,6 +2136,7 @@ fn small_distant_area_lights_match_point_lights() {
         intensity: 60.0,
         range: 50.0,
         cast_shadows: false,
+        ..Default::default()
     }];
     let (x, y) = project(&camera, SIZE, SIZE, Vec3::ZERO);
     let a = render(

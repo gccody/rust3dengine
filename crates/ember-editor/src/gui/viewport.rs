@@ -2226,6 +2226,9 @@ pub fn overlay_lines(
         if let Some(sl) = world.get::<SpotLight>(id).map(|s| *s) {
             spot_lines(&mut lines, pos, fwd, &sl);
         }
+        for (a, b, c) in super::inspector_ik::gizmo_lines(world, id) {
+            lines.push(line(a, b, c));
+        }
         if let Some(al) = world.get::<AreaLight>(id).map(|a| *a) {
             let c = super::lighting_ui::AREA_LIGHT_HELPER_COLOR;
             for (a, b) in super::lighting_ui::area_light_segments(m, &al) {

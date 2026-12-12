@@ -59,6 +59,7 @@ pub mod activation;
 pub mod anim_graph;
 pub mod animation;
 pub mod assets;
+pub mod atmosphere;
 pub mod audio;
 pub mod blockout;
 pub mod changes;
@@ -71,6 +72,7 @@ pub mod fsutil;
 mod global_pass;
 pub mod hierarchy;
 pub mod id;
+pub mod ik;
 pub mod import_settings;
 pub mod input;
 pub mod input_labels;
@@ -108,8 +110,9 @@ pub use decal::Decal;
 pub use editor_flags::EditorFlags;
 pub use hierarchy::SiblingOrder;
 pub use id::{EntityId, IdMap, IdSet};
+pub use ik::{AimAxis, FootIk, LookAtIk, TwoBoneIk};
 pub use lod::{Lod, LodChoice, LodLevel};
-pub use lookdev::SpotLight;
+pub use lookdev::{LightCookie, LightProfile, SpotLight};
 pub use navigation::{
     NavAgent, NavArea, NavAreaShape, NavGeometrySource, NavLink, NavLinkKind, NavMeshSurface,
     NavObstacle, NavObstacleShape,
@@ -120,8 +123,8 @@ pub use particles::{
     BUILTIN_TEXTURE_PREFIX, BuiltinParticleTexture, CollisionPlane, CurveInterpolation,
     EmitterShape, Flipbook, FloatRange, MAX_NOISE_OCTAVES, MeshParticleAlign, ParticleBlend,
     ParticleBurst, ParticleCollision, ParticleCurve, ParticleEmitter, ParticleGradient,
-    ParticleMesh, ParticleNoise, ParticleTrails, SimulationSpace, SubEmitter, SubEmitterTrigger,
-    TrailMode, TrailTextureMode,
+    ParticleLights, ParticleMesh, ParticleNoise, ParticleTrails, SimulationSpace, SubEmitter,
+    SubEmitterTrigger, TrailMode, TrailTextureMode,
 };
 pub use persistent::Persistent;
 pub use physics::{

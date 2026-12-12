@@ -14,6 +14,13 @@
 //! The split is exact and reversible ([`wheel_of`] and [`rgb_of`]), so the
 //! stored numbers stay the ground truth; the exact values are one click away
 //! in the "Values" fold below the wheels.
+//!
+//! Grading moves are small: a lift of 0.05 already tints every shadow. So,
+//! like Resolve's and Unreal's wheels, the response is non-linear: the
+//! strength grows with the square of the puck's distance from the centre
+//! ([`display_of`], [`puck_of_display`]), leaving most of the disc for
+//! subtle tints and the rim for strong ones. Shift drags five times finer,
+//! double-clicking a disc or a luminance bar resets it.
 
 use egui::{Color32, Pos2, RichText, Sense, Stroke, Ui, Vec2};
 use ember_runtime::core::glam::{Vec2 as GVec2, Vec3};
@@ -45,9 +52,9 @@ pub struct WheelSpec {
 /// Lift: shadows offset, neutral 0.
 pub const LIFT: WheelSpec = WheelSpec {
     label: "Lift",
-    tip: "Shadows. The puck tints the darkest tones towards its hue; the slider raises (+) or crushes (−) the blacks. Neutral: 0.",
+    tip: "Shadows. The puck tints the darkest tones towards its hue; the luminance bar raises (+) or crushes (−) the blacks. Neutral: 0.",
     neutral: 0.0,
-    chroma_range: 0.25,
+    chroma_range: 0.1,
     master_range: (-0.5, 0.5),
     channel_min: -1.0,
     channel_max: 1.0,
@@ -56,9 +63,9 @@ pub const LIFT: WheelSpec = WheelSpec {
 /// Gamma: mid-tones power, neutral 1.
 pub const GAMMA: WheelSpec = WheelSpec {
     label: "Gamma",
-    tip: "Mid-tones. The puck tints the middle tones; the slider brightens (+) or darkens (−) them while black and white stay. Neutral: 1.",
+    tip: "Mid-tones. The puck tints the middle tones; the luminance bar brightens (+) or darkens (−) them while black and white stay. Neutral: 1.",
     neutral: 1.0,
-    chroma_range: 0.5,
+    chroma_range: 0.3,
     master_range: (-0.8, 2.0),
     channel_min: 0.05,
     channel_max: 10.0,
@@ -67,9 +74,9 @@ pub const GAMMA: WheelSpec = WheelSpec {
 /// Gain: highlights multiplier, neutral 1.
 pub const GAIN: WheelSpec = WheelSpec {
     label: "Gain",
-    tip: "Highlights. The puck tints the brightest tones; the slider scales the whole image (+ brighter). Neutral: 1.",
+    tip: "Highlights. The puck tints the brightest tones; the luminance bar scales the whole image (+ brighter). Neutral: 1.",
     neutral: 1.0,
-    chroma_range: 0.5,
+    chroma_range: 0.3,
     master_range: (-1.0, 3.0),
     channel_min: 0.0,
     channel_max: 16.0,
@@ -109,6 +116,113 @@ pub fn rgb_of(puck: GVec2, master: f32, spec: &WheelSpec) -> Vec3 {
     let chroma = (e1() * puck.x + e2() * puck.y) * spec.chroma_range;
     let v = Vec3::splat(spec.neutral + master) + chroma;
     v.clamp(Vec3::splat(spec.channel_min), Vec3::splat(spec.channel_max))
+}
+
+/// Where the disc draws a puck: the strength (`puck` length, 1 at the rim)
+/// is the square of the drawn distance from the centre, so the drawn
+/// distance is its square root. Pucks typed beyond the rim draw on it.
+pub fn display_of(puck: GVec2) -> GVec2 {
+    let len = puck.length();
+    if !len.is_finite() || len < 1e-9 {
+        return GVec2::ZERO;
+    }
+    puck / len * len.sqrt().min(1.0)
+}
+
+/// The puck (strength) of a drawn position on the disc: the inverse of
+/// [`display_of`] inside the disc.
+pub fn puck_of_display(shown: GVec2) -> GVec2 {
+    let len = shown.length().min(1.0);
+    if !len.is_finite() || len < 1e-9 {
+        return GVec2::ZERO;
+    }
+    shown.normalize_or_zero() * len * len
+}
+
+/// A luminance (master) value after a horizontal drag of `dx` points on a
+/// bar `width` points wide: three bar widths sweep the whole range (one
+/// fifth as fast with `fine`), clamped to it.
+pub fn drag_master(master: f32, dx: f32, width: f32, spec: &WheelSpec, fine: bool) -> f32 {
+    let (lo, hi) = spec.master_range;
+    let per_point = (hi - lo) / (3.0 * width.max(1.0)) * if fine { 0.2 } else { 1.0 };
+    let m = if master.is_finite() { master } else { 0.0 };
+    (m + dx * per_point).clamp(lo, hi)
+}
+
+/// The luminance bar under a wheel: dark to bright, a marker at the value
+/// (neutral in the middle of the range is marked), the value written on
+/// it. Drag sideways to change it (Shift: fine), double-click to reset it.
+fn luminance_bar(u: &mut Ui, master: &mut f32, spec: &WheelSpec, width: f32) -> bool {
+    let height = super::theme::ROW_HEIGHT - 4.0;
+    let (rect, resp) = u.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+    let painter = u.painter_at(rect);
+    let (lo, hi) = spec.master_range;
+    let frac = |m: f32| ((m - lo) / (hi - lo)).clamp(0.0, 1.0);
+    // Gradient from dark to bright.
+    let mut mesh = egui::Mesh::default();
+    let (dark, bright) = (Color32::from_gray(25), Color32::from_gray(205));
+    for (x, c) in [(rect.left(), dark), (rect.right(), bright)] {
+        mesh.colored_vertex(Pos2::new(x, rect.top()), c);
+        mesh.colored_vertex(Pos2::new(x, rect.bottom()), c);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 3, 2);
+    if u.is_enabled() {
+        painter.add(egui::Shape::mesh(mesh));
+    } else {
+        painter.rect_filled(rect, 3.0, PALETTE.widget);
+    }
+    let x_of = |m: f32| rect.left() + frac(m) * rect.width();
+    // Neutral tick and the value's marker.
+    painter.line_segment(
+        [
+            Pos2::new(x_of(0.0), rect.bottom() - 4.0),
+            Pos2::new(x_of(0.0), rect.bottom()),
+        ],
+        Stroke::new(1.0, Color32::from_black_alpha(160)),
+    );
+    let x = x_of(*master);
+    painter.rect_filled(
+        egui::Rect::from_center_size(Pos2::new(x, rect.center().y), Vec2::new(4.0, height)),
+        1.5,
+        PALETTE.accent,
+    );
+    painter.rect_stroke(
+        rect,
+        3.0,
+        Stroke::new(1.0, PALETTE.border),
+        egui::StrokeKind::Inside,
+    );
+    let text = format!("{:+.2}", *master);
+    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(11.0), Color32::WHITE);
+    let at = rect.center() - galley.size() * 0.5;
+    painter.rect_filled(
+        egui::Rect::from_min_size(at, galley.size()).expand(1.5),
+        2.0,
+        Color32::from_black_alpha(150),
+    );
+    painter.galley(at, galley, Color32::WHITE);
+    let mut changed = false;
+    if resp.dragged() {
+        let fine = u.input(|i| i.modifiers.shift);
+        let next = drag_master(*master, resp.drag_delta().x, width, spec, fine);
+        if next != *master {
+            *master = next;
+            changed = true;
+        }
+    }
+    if resp.double_clicked() && *master != 0.0 {
+        *master = 0.0;
+        changed = true;
+    }
+    if resp.hovered() || resp.dragged() {
+        u.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    resp.on_hover_text(format!(
+        "{} luminance: added to all three channels (0 = neutral).\nDrag sideways (Shift: fine), double-click to reset.",
+        spec.label
+    ));
+    changed
 }
 
 /// The display colour of a puck position: its hue at its strength (white in
@@ -192,11 +306,7 @@ pub fn wheel(u: &mut Ui, v: &mut Vec3, spec: &WheelSpec, width: f32) -> bool {
         } else {
             painter.circle_filled(center, radius, PALETTE.widget);
         }
-        let shown = if puck.length() > 1.0 {
-            puck.normalize_or_zero()
-        } else {
-            puck
-        };
+        let shown = display_of(puck);
         let p = center + Vec2::new(shown.x, -shown.y) * radius;
         painter.circle_filled(p, 5.5, Color32::from_black_alpha(140));
         painter.circle_stroke(p, 5.0, Stroke::new(2.0, Color32::WHITE));
@@ -204,7 +314,7 @@ pub fn wheel(u: &mut Ui, v: &mut Vec3, spec: &WheelSpec, width: f32) -> bool {
             let fine = u.input(|i| i.modifiers.shift);
             let next = drag_puck(shown, resp.drag_delta(), radius, fine);
             if next != shown {
-                puck = next;
+                puck = puck_of_display(next);
                 changed = true;
             }
         }
@@ -213,7 +323,7 @@ pub fn wheel(u: &mut Ui, v: &mut Vec3, spec: &WheelSpec, width: f32) -> bool {
             changed = true;
         }
         resp.on_hover_text(format!(
-            "{}\n\nDrag the puck to tint (Shift: fine), double-click to centre it.\nR {:.3}  G {:.3}  B {:.3}",
+            "{}\n\nDrag the puck to tint: gentle near the centre, strong at the rim (Shift: fine). Double-click to centre it.\nR {:.3}  G {:.3}  B {:.3}",
             spec.tip, v.x, v.y, v.z
         ));
         u.horizontal(|u| {
@@ -233,26 +343,8 @@ pub fn wheel(u: &mut Ui, v: &mut Vec3, spec: &WheelSpec, width: f32) -> bool {
                 changed = true;
             }
         });
-        // The value box needs about 58 points; narrow wheels show the
-        // slider alone (the numbers are under "Values" and in the tooltip),
-        // so the three wheels never grow wider than the panel.
-        let show_value = width >= 100.0;
-        u.spacing_mut().slider_width = if show_value { width - 58.0 } else { width - 4.0 };
-        let (lo, hi) = spec.master_range;
-        if u
-            .add(
-                widgets::slider(&mut master, lo..=hi)
-                    .max_decimals(2)
-                    .show_value(show_value),
-            )
-            .on_hover_text(format!(
-                "{} master: added to all three channels (0 = neutral).",
-                spec.label
-            ))
-            .changed()
-        {
-            changed = true;
-        }
+        // The luminance (master) bar spans the wheel's width.
+        changed |= luminance_bar(u, &mut master, spec, width);
     });
     if changed {
         let next = rgb_of(puck, master, spec);
@@ -398,6 +490,39 @@ mod tests {
         assert!((fine.x - 0.04).abs() < 1e-6, "Shift drags finely");
         let p = drag_puck(GVec2::new(0.9, 0.0), Vec2::new(500.0, 0.0), 50.0, false);
         assert!((p.length() - 1.0).abs() < 1e-6, "clamped to the rim");
+    }
+
+    #[test]
+    fn the_response_is_gentle_near_the_centre() {
+        // Half-way out is a quarter of the strength; the rim is full strength.
+        let half = puck_of_display(GVec2::new(0.5, 0.0));
+        assert!((half - GVec2::new(0.25, 0.0)).length() < 1e-6);
+        let rim = puck_of_display(GVec2::new(0.0, 1.0));
+        assert!((rim - GVec2::new(0.0, 1.0)).length() < 1e-6);
+        // The two mappings are inverse inside the disc; typed values beyond
+        // it draw on the rim.
+        for p in [GVec2::new(0.1, 0.05), GVec2::new(-0.3, 0.6), GVec2::ZERO] {
+            assert!((puck_of_display(display_of(p)) - p).length() < 1e-5, "{p}");
+        }
+        assert!((display_of(GVec2::new(4.0, 0.0)).length() - 1.0).abs() < 1e-6);
+        assert_eq!(display_of(GVec2::new(f32::NAN, 0.0)), GVec2::ZERO);
+        // A lift puck dragged a quarter of the way out tints the shadows by
+        // well under 0.01, not the old 0.06.
+        let shown = drag_puck(GVec2::ZERO, Vec2::new(0.0, 12.5), 50.0, false);
+        let v = rgb_of(puck_of_display(shown), 0.0, &LIFT);
+        assert!(v.abs().max_element() < 0.01, "{v}");
+    }
+
+    #[test]
+    fn the_luminance_bar_drags_slowly_and_finely_with_shift() {
+        // Three bar widths sweep the whole gain range.
+        let m = drag_master(0.0, 100.0, 100.0, &GAIN, false);
+        assert!((m - 4.0 / 3.0).abs() < 1e-5, "{m}");
+        let fine = drag_master(0.0, 100.0, 100.0, &GAIN, true);
+        assert!((fine - 4.0 / 15.0).abs() < 1e-5, "{fine}");
+        // Clamped to the range; bad input stays usable.
+        assert_eq!(drag_master(0.4, 1e6, 100.0, &LIFT, false), 0.5);
+        assert_eq!(drag_master(f32::NAN, 0.0, 0.0, &LIFT, false), 0.0);
     }
 
     #[test]

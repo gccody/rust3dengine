@@ -670,6 +670,8 @@ pub struct UiState {
     pub console: ConsoleState,
     /// Asset browser state.
     pub assets: AssetBrowserState,
+    /// The LUT pickers' candidates among the project files.
+    pub lut_files: super::lut_files::LutFiles,
     /// Hierarchy state.
     pub hierarchy: HierarchyState,
     /// Viewport texture to display.
@@ -935,6 +937,7 @@ impl Default for UiState {
             inspector: InspectorState::default(),
             actions: Vec::new(),
             console: ConsoleState::default(),
+            lut_files: super::lut_files::LutFiles::default(),
             assets: AssetBrowserState {
                 tile: 76.0,
                 ..Default::default()

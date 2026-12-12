@@ -51,6 +51,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use ember_core::assets::AssetSource;
+use ember_core::atmosphere::{PhysicalSky, SkyTable};
 use ember_core::glam::{Mat4, Vec2, Vec3, Vec4};
 use ember_core::import_settings::{TextureUse, settings_path};
 use ember_core::lookdev::{self, TextureFilter, TextureWrap};
@@ -105,25 +106,137 @@ struct EnvironmentKey {
     /// Bits of the ambient light's radiance limit (follows the sun when automatic).
     max_radiance: u32,
     gradient: Option<[u32; 15]>,
+    /// The physical sky's settings and its sun (quantized direction, illuminance).
+    physical: Option<([u32; 13], [i32; 3], [u32; 3])>,
 }
 
-/// What lighting with `env` builds on (see [`EnvironmentKey`]) and its gradient sky, if
-/// it shows one. The gradient only matters without an HDRI; it is compared by bits so a
-/// scene can never make the key unequal to itself (NaN).
+/// The scene's sun as a physical sky sees it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkySun {
+    /// Unit direction towards the sun (Y up).
+    pub towards: Vec3,
+    /// The sun light's colour × intensity above the atmosphere.
+    pub illuminance: Vec3,
+}
+
+impl Default for SkySun {
+    /// The renderer's default sun (when a scene with a physical sky has no
+    /// directional light).
+    fn default() -> Self {
+        let d = DirectionalLightDesc::default();
+        Self {
+            towards: -d.direction.normalize(),
+            illuminance: d.color * d.intensity,
+        }
+    }
+}
+
+/// The sky a scene shows (see [`environment_key`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SkySource {
+    /// The HDRI, or the renderer's default gradient without one.
+    Image,
+    /// A gradient of the scene's colours.
+    Gradient(SkyGradient),
+    /// A physical sky lit by the sun.
+    Physical(PhysicalSky, SkySun),
+}
+
+/// What lighting with `env` builds on (see [`EnvironmentKey`]) and the sky it shows. An
+/// HDRI wins over a physical sky (computed for `sun`, else [`SkySun::default`]), which
+/// wins over a gradient; values are compared by bits so a scene can never make the key
+/// unequal to itself (NaN), and the sun's direction is rounded so a sun that jitters by a
+/// hair does not rebuild the sky.
 fn environment_key(
     env: &EnvironmentSettings,
     has_sun: bool,
-) -> (EnvironmentKey, Option<SkyGradient>) {
+    sun: Option<SkySun>,
+) -> (EnvironmentKey, SkySource) {
+    let physical = env
+        .physical_sky
+        .filter(|_| env.hdri.is_none())
+        .map(|p| (p.sanitized(), sun.unwrap_or_default()));
     let gradient = env
         .sky_gradient
-        .filter(|_| env.hdri.is_none())
+        .filter(|_| env.hdri.is_none() && physical.is_none())
         .map(SkyGradient::sanitized);
     let key = EnvironmentKey {
         hdri: env.hdri.clone(),
         max_radiance: env.ibl_radiance_limit(has_sun).to_bits(),
         gradient: gradient.map(gradient_bits),
+        physical: physical.map(|(p, s)| {
+            let towards = s.towards.normalize_or_zero();
+            (
+                p.bits(),
+                towards.to_array().map(|c| (c * 2000.0).round() as i32),
+                s.illuminance.to_array().map(f32::to_bits),
+            )
+        }),
     };
-    (key, gradient)
+    let source = match (physical, gradient) {
+        (Some((p, s)), _) => SkySource::Physical(p, s),
+        (None, Some(g)) => SkySource::Gradient(g),
+        (None, None) => SkySource::Image,
+    };
+    (key, source)
+}
+
+/// Size of a physical sky's environment image (its sun disk needs more
+/// pixels than a gradient).
+pub const PHYSICAL_SKY_SIZE: (u32, u32) = (512, 256);
+
+/// The equirectangular environment image of a physical sky for `sun` (the
+/// renderer's equirect layout: `u` from `atan2(z, x)`, `v` from the top).
+#[must_use]
+pub fn physical_sky_image(
+    sky: &PhysicalSky,
+    sun: SkySun,
+) -> ember_renderer::image_data::RgbaF32Image {
+    let (w, h) = PHYSICAL_SKY_SIZE;
+    let table = SkyTable::new(sky, sun.towards);
+    let e = if sun.illuminance.is_finite() {
+        sun.illuminance.max(Vec3::ZERO)
+    } else {
+        Vec3::ZERO
+    };
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let theta = (y as f32 + 0.5) / h as f32 * std::f32::consts::PI;
+        for x in 0..w {
+            let phi = ((x as f32 + 0.5) / w as f32 - 0.5) * std::f32::consts::TAU;
+            let d = Vec3::new(
+                phi.cos() * theta.sin(),
+                theta.cos(),
+                phi.sin() * theta.sin(),
+            );
+            let c = table.radiance(d) * e;
+            let c = if c.is_finite() {
+                c.clamp(Vec3::ZERO, Vec3::splat(65_000.0))
+            } else {
+                Vec3::ZERO
+            };
+            pixels.extend_from_slice(&[c.x, c.y, c.z, 1.0]);
+        }
+    }
+    ember_renderer::image_data::RgbaF32Image {
+        width: w,
+        height: h,
+        pixels,
+    }
+}
+
+/// The primary sun of `suns` (see [`primary_sun`]) as a physical sky sees it:
+/// the direction towards it and its colour × intensity before the atmosphere.
+#[must_use]
+pub fn sky_sun(world: &World, suns: &[(EntityId, DirectionalLight)]) -> Option<SkySun> {
+    let primary = primary_sun(suns.iter().map(|(_, l)| l));
+    let (id, l) = suns.get(primary)?;
+    let travel = world.global_transform(*id).to_transform().rotation * Vec3::NEG_Z;
+    let towards = -travel.normalize_or_zero();
+    (towards != Vec3::ZERO && towards.is_finite()).then(|| SkySun {
+        towards,
+        illuminance: light_color(l.color, l.use_temperature, l.temperature) * l.intensity,
+    })
 }
 
 /// How the sky of `env` is filtered for lighting when the scene has a directional light
@@ -252,7 +365,12 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
     s.sky_tint = env.sky_tint;
     s.ibl_tint = env.ibl_tint;
     s.ambient_light = env.flat_ambient_radiance();
-    s.environment_rotation = env.hdri_rotation.to_radians();
+    // The rotation turns an HDRI; a physical sky is computed in world space.
+    s.environment_rotation = if env.hdri.is_none() && env.physical_sky.is_some() {
+        0.0
+    } else {
+        env.hdri_rotation.to_radians()
+    };
     s.fxaa = env.fxaa;
     s.msaa_samples = env.msaa_samples;
     let f = &env.fog;
@@ -1238,6 +1356,8 @@ pub struct SceneRenderer {
     decals: Vec<ember_renderer::DecalDesc>,
     /// This frame's particle billboards.
     particles: crate::particles::ParticleExtraction,
+    /// Reused buffers of the lights particles carry.
+    particle_lights: crate::particles::ParticleLightExtraction,
     /// This frame's mesh particles (drawn through [`Self::draws`]).
     mesh_particles: crate::particle_meshes::MeshExtraction,
     /// This frame's mesh particle batches (over `mesh_particles.instances`).
@@ -1283,6 +1403,8 @@ pub struct SceneRenderer {
     /// Baked irradiance volumes and area lights (see
     /// [`crate::render_lighting::LightingCache`]).
     lighting: crate::render_lighting::LightingCache,
+    /// IES profiles and cookies of the lights.
+    light_textures: crate::light_textures::LightTextureCache,
     /// The irradiance bake in progress (see [`Self::step_irradiance_bake`]).
     baker: crate::render_lighting::IrradianceBaker,
     /// Resolved draws of static mesh renderers by entity (see [`CachedDraws`]).
@@ -1632,6 +1754,7 @@ impl SceneRenderer {
             deform_frame: DeformFrame::default(),
             decals: Vec::new(),
             particles: crate::particles::ParticleExtraction::default(),
+            particle_lights: crate::particles::ParticleLightExtraction::default(),
             mesh_particles: crate::particle_meshes::MeshExtraction::default(),
             instance_batches: Vec::new(),
             trails: crate::particle_trails::TrailExtraction::default(),
@@ -1650,6 +1773,7 @@ impl SceneRenderer {
             shaders: crate::material_shaders::ShaderCache::default(),
             time: 0.0,
             lighting: crate::render_lighting::LightingCache::default(),
+            light_textures: crate::light_textures::LightTextureCache::default(),
             baker: crate::render_lighting::IrradianceBaker::default(),
             draw_cache: IdMap::default(),
             draw_epoch: 0,
@@ -2323,7 +2447,7 @@ impl SceneRenderer {
         has_sun: bool,
         filtered: &FilteredEnvironment,
     ) {
-        let (key, _) = environment_key(env, has_sun);
+        let (key, _) = environment_key(env, has_sun, None);
         self.renderer.set_filtered_environment(filtered);
         self.environment_files = file_times(assets, env.hdri.clone());
         self.environment = Some(key);
@@ -2335,20 +2459,29 @@ impl SceneRenderer {
         ctx: &GpuContext,
         assets: &dyn AssetSource,
         env: &EnvironmentSettings,
-        has_sun: bool,
+        sun: Option<SkySun>,
     ) {
         // With a directional light in the scene the HDRI's own sun is clamped
         // out of the lighting so it is not counted twice, unless the scene sets
         // its own limit (`ibl_max_radiance`).
-        let (key, gradient) = environment_key(env, has_sun);
+        let has_sun = sun.is_some();
+        let (key, source) = environment_key(env, has_sun, sun);
         if self.environment.as_ref() == Some(&key) {
             return;
         }
         self.environment_files = file_times(assets, env.hdri.clone());
         let options = environment_options(env, has_sun);
-        if let Some(sky) = gradient {
-            let (w, h) = ember_renderer::PROCEDURAL_SKY_SIZE;
-            let image = ember_renderer::vertical_gradient_equirect(w, h, |d| sky.radiance(d));
+        let image = match source {
+            SkySource::Gradient(sky) => {
+                let (w, h) = ember_renderer::PROCEDURAL_SKY_SIZE;
+                Some(ember_renderer::vertical_gradient_equirect(w, h, |d| {
+                    sky.radiance(d)
+                }))
+            }
+            SkySource::Physical(sky, sun) => Some(physical_sky_image(&sky, sun)),
+            SkySource::Image => None,
+        };
+        if let Some(image) = image {
             if let Err(e) = self.renderer.set_environment_image(ctx, &image, &options) {
                 self.errors.push(format!("environment: {e}"));
                 let _ = self.renderer.set_environment_hdr(ctx, None);
@@ -2519,7 +2652,8 @@ impl SceneRenderer {
         self.maintain(world, assets);
         let inactive = world.inactive_entities();
         let scene = SceneContents::gather_lights(world, &inactive);
-        self.sync_environment(ctx, assets, &settings.environment, !scene.suns.is_empty());
+        let sky_sun = sky_sun(world, &scene.suns);
+        self.sync_environment(ctx, assets, &settings.environment, sky_sun);
         self.point_lights.clear();
         self.spot_lights.clear();
         self.directional_lights.clear();
@@ -2619,14 +2753,43 @@ impl SceneRenderer {
         };
         let primary = primary_sun(suns.iter().map(|(_, l)| l));
         let mut sun = None;
+        // A physical sky filters the primary sun through its air (orange at
+        // sunset, moonlight at night).
+        let atmosphere = settings
+            .environment
+            .physical_sky
+            .filter(|_| settings.environment.hdri.is_none());
+        let wanted = crate::light_textures::wanted(world, &|id| !inactive.contains(&id));
+        self.light_textures
+            .update(ctx, &mut self.renderer, assets, &wanted);
+        self.errors.extend(self.light_textures.take_errors());
         for (i, (id, l)) in suns.iter().enumerate() {
-            let rot = drawn(*id).to_transform().rotation;
-            let desc = DirectionalLightDesc {
+            let g = drawn(*id).to_transform();
+            let rot = g.rotation;
+            let mut desc = DirectionalLightDesc {
                 direction: rot * Vec3::NEG_Z,
                 color: light_color(l.color, l.use_temperature, l.temperature),
                 intensity: l.intensity,
                 cast_shadows: l.cast_shadows && i == primary,
+                cookie: self
+                    .light_textures
+                    .cookie_of(world, *id)
+                    .map(|(texture, size)| ember_renderer::SunCookie {
+                        texture,
+                        size,
+                        origin: g.translation,
+                        rotation: rot,
+                    }),
             };
+            if i == primary
+                && let Some(sky) = &atmosphere
+            {
+                let (direction, color, intensity) =
+                    sky.sun_light(desc.direction, desc.color, desc.intensity);
+                desc.direction = direction;
+                desc.color = color;
+                desc.intensity = intensity;
+            }
             if i == primary {
                 sun = Some(desc);
             } else {
@@ -2635,12 +2798,15 @@ impl SceneRenderer {
         }
 
         for (id, l) in scene.point_lights {
+            let g = drawn(id).to_transform();
             self.point_lights.push(PointLightDesc {
-                position: drawn(id).translation(),
+                position: g.translation,
                 color: light_color(l.color, l.use_temperature, l.temperature),
                 intensity: l.intensity,
                 range: l.range,
                 cast_shadows: l.cast_shadows,
+                rotation: g.rotation,
+                profile: self.light_textures.profile_of(world, id),
             });
         }
         for (id, l) in scene.spot_lights {
@@ -2654,6 +2820,9 @@ impl SceneRenderer {
                 inner_angle: l.inner_angle.to_radians(),
                 outer_angle: l.outer_angle.to_radians(),
                 cast_shadows: l.cast_shadows,
+                rotation: g.rotation,
+                profile: self.light_textures.profile_of(world, id),
+                cookie: self.light_textures.cookie_of(world, id).map(|(t, _)| t),
             });
         }
         self.lines.extend(extra_lines.iter().map(|l| RDebugLine {
@@ -2676,6 +2845,17 @@ impl SceneRenderer {
             &mut |path| self.particle_texture(ctx, assets, path),
         );
         self.particles = particles;
+        // Lights carried by particles take only the point-light slots the scene's own
+        // lights leave free, so an effect never switches off a placed light.
+        let free = ember_renderer::MAX_POINT_LIGHTS.saturating_sub(self.point_lights.len());
+        crate::particles::extract_lights(
+            world,
+            &mut self.particle_lights,
+            &|id| drawn(id).matrix(),
+            camera.position,
+            free,
+            &mut self.point_lights,
+        );
         for (id, mut decal) in crate::decals::gather(world, &inactive) {
             // A material asset supplies the maps and values (one that does not load leaves
             // the decal's own; the asset cache reports why).
@@ -5074,6 +5254,73 @@ fn record_frame_stats(stats: &ember_renderer::FrameStats) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_physical_sky_wins_over_the_gradient_and_follows_the_sun() {
+        let sun = |towards: Vec3| SkySun {
+            towards: towards.normalize(),
+            illuminance: Vec3::splat(3.0),
+        };
+        let mut env = EnvironmentSettings {
+            sky_gradient: Some(SkyGradient::default()),
+            physical_sky: Some(PhysicalSky::default()),
+            ..Default::default()
+        };
+        let (key, source) = environment_key(&env, true, Some(sun(Vec3::new(0.3, 0.8, 0.1))));
+        assert!(matches!(source, SkySource::Physical(..)));
+        assert!(key.gradient.is_none());
+        // A hair of sun movement keeps the sky; a real move rebuilds it.
+        let (same, _) = environment_key(&env, true, Some(sun(Vec3::new(0.3, 0.8, 0.100_001))));
+        assert_eq!(key, same);
+        let (moved, _) = environment_key(&env, true, Some(sun(Vec3::new(0.3, 0.2, 0.1))));
+        assert_ne!(key, moved);
+        // Without a sun the physical sky uses the renderer's default sun.
+        let (_, source) = environment_key(&env, false, None);
+        assert!(matches!(source, SkySource::Physical(_, s) if s == SkySun::default()));
+        // An HDRI wins over both, and the physical sky is not rotated.
+        assert_eq!(render_settings(&env).environment_rotation, 0.0);
+        env.hdri = Some("sky.hdr".into());
+        env.hdri_rotation = 90.0;
+        let (key, source) = environment_key(&env, true, None);
+        assert_eq!(source, SkySource::Image);
+        assert!(key.physical.is_none() && key.gradient.is_none());
+        assert!(render_settings(&env).environment_rotation > 1.5);
+    }
+
+    #[test]
+    fn the_physical_sky_image_puts_the_sun_where_the_renderer_looks() {
+        let towards = Vec3::new(0.0, 0.5, 0.8).normalize();
+        let sun = SkySun {
+            towards,
+            illuminance: Vec3::splat(3.0),
+        };
+        let image = physical_sky_image(&PhysicalSky::default(), sun);
+        let (w, h) = PHYSICAL_SKY_SIZE;
+        assert_eq!((image.width, image.height), (w, h));
+        assert_eq!(image.pixels.len(), (w * h * 4) as usize);
+        assert!(image.pixels.iter().all(|c| c.is_finite() && *c >= 0.0));
+        // The brightest pixel lies in the sun's direction (equirect: u from
+        // atan2(z, x), v from the top).
+        let brightest = (0..(w * h) as usize)
+            .max_by(|a, b| image.pixels[a * 4 + 1].total_cmp(&image.pixels[b * 4 + 1]))
+            .unwrap();
+        let (x, y) = ((brightest as u32 % w) as f32, (brightest as u32 / w) as f32);
+        let u = towards.z.atan2(towards.x) / std::f32::consts::TAU + 0.5;
+        let v = towards.y.acos() / std::f32::consts::PI;
+        assert!(
+            (x + 0.5 - u * w as f32).abs() < 3.0,
+            "{x} vs {}",
+            u * w as f32
+        );
+        assert!(
+            (y + 0.5 - v * h as f32).abs() < 3.0,
+            "{y} vs {}",
+            v * h as f32
+        );
+        // The zenith is blue.
+        let top = &image.pixels[(w as usize / 2) * 4..(w as usize / 2) * 4 + 3];
+        assert!(top[2] > top[0] * 2.0, "{top:?}");
+    }
 
     #[test]
     fn joint_palettes_match_the_reference_palette() {

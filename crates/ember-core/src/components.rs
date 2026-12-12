@@ -332,6 +332,12 @@ pub struct Material {
     /// the others come from `parent`. Not written when empty.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub overrides: BTreeSet<String>,
+    /// The parameters a parent material exposes to its instances, with display names and
+    /// groups (like Unreal's material parameters): an instance's inspector lists these.
+    /// Instances inherit the list from their parents. Empty: every standard field is a
+    /// parameter. Not written when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<crate::material_instance::MaterialParameter>,
     /// Linear RGBA base color (multiplied with the base color texture).
     pub base_color: Vec4,
     /// Metalness in `[0, 1]`.
@@ -403,6 +409,7 @@ impl Default for Material {
         Self {
             parent: None,
             overrides: BTreeSet::new(),
+            parameters: Vec::new(),
             base_color: Vec4::ONE,
             metallic: 0.0,
             roughness: 0.5,

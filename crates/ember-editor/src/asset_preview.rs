@@ -213,6 +213,7 @@ impl PreviewStage {
                 let env = &mut stage.environment;
                 env.hdri = scene.hdri.clone();
                 env.sky_gradient = scene.sky_gradient;
+                env.physical_sky = scene.physical_sky;
                 env.hdri_rotation = scene.hdri_rotation;
                 env.ibl_intensity = scene.ibl_intensity;
                 env.ibl_tint = scene.ibl_tint;

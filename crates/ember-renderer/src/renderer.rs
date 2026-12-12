@@ -1109,6 +1109,8 @@ pub struct Renderer {
     tonemap_group: Option<wgpu::BindGroup>,
     /// The lens dirt texture of the bloom ([`Renderer::set_lens_dirt`]).
     lens_dirt: Option<TextureHandle>,
+    /// IES profiles and cookies ([`Renderer::set_light_textures`]).
+    light_textures: LightTextures,
     readback: Option<Readback>,
     scratch: Scratch,
     /// The draws and shadows of reflection probe captures, swapped with the main view's
@@ -1409,6 +1411,7 @@ impl Renderer {
             sky_group: None,
             tonemap_group: None,
             lens_dirt: None,
+            light_textures: LightTextures::default(),
             readback: None,
             scratch: Scratch::default(),
             capture_storage,
@@ -2594,6 +2597,106 @@ impl Renderer {
         self.tonemap_dof_group = None;
     }
 
+    /// Sets the textures that shape lights: IES profiles of point and spot lights and
+    /// cookies of spot lights and the primary sun ([`crate::ies`]). Lights refer to them
+    /// by their index in `textures` ([`crate::LightTextureId`]); a light whose index is
+    /// past the list is drawn without it. Replaces the previous set; at most
+    /// [`MAX_LIGHT_TEXTURES`]. They are layers of the texture array that also holds the
+    /// BRDF and area-light tables, so this costs one array allocation and upload (half a
+    /// megabyte per texture), done only when the set changes.
+    pub fn set_light_textures(
+        &mut self,
+        ctx: &GpuContext,
+        textures: &[LightTexture],
+    ) -> Result<(), RenderError> {
+        if textures.len() > MAX_LIGHT_TEXTURES {
+            return Err(RenderError::LimitExceeded(format!(
+                "{} light textures (at most {MAX_LIGHT_TEXTURES})",
+                textures.len()
+            )));
+        }
+        self.lighting_group = None;
+        if textures.is_empty() {
+            self.light_textures = LightTextures::default();
+            return Ok(());
+        }
+        let device = &ctx.device;
+        let base = crate::ibl::BRDF_LUT_LAYERS;
+        let size = crate::ies::LIGHT_TEXTURE_SIZE;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("brdf lut + light textures"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: base + textures.len() as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: gpu_util::HDR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("light textures"),
+        });
+        encoder.copy_texture_to_texture(
+            self.ibl.brdf_lut.as_image_copy(),
+            texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: base,
+            },
+        );
+        ctx.queue.submit([encoder.finish()]);
+        for (i, t) in textures.iter().enumerate() {
+            let texels = match t {
+                LightTexture::Profile(p) => p.texels(),
+                LightTexture::Cookie(image) => crate::ies::cookie_texels(image),
+            };
+            ctx.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: base + i as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&texels),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size * 8),
+                    rows_per_image: Some(size),
+                },
+                wgpu::Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("brdf lut + light textures"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        self.light_textures = LightTextures {
+            count: textures.len() as u32,
+            view: Some(view),
+        };
+        Ok(())
+    }
+
+    /// How many light textures [`Self::set_light_textures`] holds.
+    #[must_use]
+    pub fn light_texture_count(&self) -> u32 {
+        self.light_textures.count
+    }
+
     /// Sets the lens dirt texture of the bloom (a texture made with this renderer, e.g.
     /// [`Self::create_texture_from_bytes`] in sRGB), stretched over the view and multiplying
     /// the glow by `1 + dirt × BloomSettings::dirt_intensity`; `None` removes it.
@@ -2788,7 +2891,12 @@ impl Renderer {
                     wgpu::BindingResource::Sampler(&self.samplers.shadow),
                     wgpu::BindingResource::TextureView(&self.environment.irradiance_view),
                     wgpu::BindingResource::TextureView(&self.environment.prefiltered_view),
-                    wgpu::BindingResource::TextureView(&self.ibl.brdf_lut_view),
+                    wgpu::BindingResource::TextureView(
+                        self.light_textures
+                            .view
+                            .as_ref()
+                            .unwrap_or(&self.ibl.brdf_lut_view),
+                    ),
                     wgpu::BindingResource::Sampler(&self.samplers.ibl),
                     wgpu::BindingResource::TextureView(&targets.ao_view),
                     self.fog_buffer.as_entire_binding(),
@@ -3017,6 +3125,27 @@ struct ViewBuffers<'a> {
     instances: &'a wgpu::Buffer,
     joints: &'a wgpu::Buffer,
     morph_weights: &'a wgpu::Buffer,
+}
+
+/// Most textures [`Renderer::set_light_textures`] takes.
+pub const MAX_LIGHT_TEXTURES: usize = 32;
+
+/// A texture that shapes a light ([`Renderer::set_light_textures`]).
+#[derive(Clone, Debug)]
+pub enum LightTexture {
+    /// An IES photometric profile (point and spot lights).
+    Profile(crate::ies::IesProfile),
+    /// A cookie image (spot lights and the primary sun), sRGB colour times alpha.
+    Cookie(Rgba8Image),
+}
+
+/// The light texture array: the BRDF and LTC tables followed by the light textures.
+#[derive(Debug, Default)]
+struct LightTextures {
+    /// Light textures in the array.
+    count: u32,
+    /// The array; `None` without light textures (the plain BRDF table is bound then).
+    view: Option<wgpu::TextureView>,
 }
 
 /// Converts a linear color to the `Vec4` expected by [`MaterialParams::base_color`] from an

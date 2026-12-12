@@ -27,6 +27,7 @@ pub mod brush;
 mod character_model;
 mod clipboard;
 mod code_nav;
+mod collider_fit;
 pub mod connections;
 pub mod debugger;
 mod disk_sync;
@@ -37,7 +38,10 @@ mod input_actions;
 pub mod scatter;
 mod script_attach;
 pub mod script_list;
+pub mod sky_presets;
+pub use collider_fit::{FitShape, fit_shape};
 pub use script_attach::{AttachOutcome, body_label, body_name};
+pub use sky_presets::SkyPreset;
 pub mod gameplay_presets;
 pub mod project_settings;
 pub mod static_movers;
@@ -2199,11 +2203,11 @@ mod import;
 mod model_info;
 mod model_transform;
 pub use import::{
-    CollisionImport, ColorSpace, IMPORT_SUFFIX, ImportOptions, ImportReport, MAX_IMPORT_FILES,
-    ModelImportSettings, NormalsImport, TEXTURE_SIZES, TangentsImport, TextureCompression,
-    TextureImportSettings, TextureInfo, UpAxis, collect_folder, default_import_dir,
-    gltf_dependencies, has_import_settings, is_import_settings, is_model_path, is_texture_path,
-    settings_path as import_settings_path,
+    CollisionImport, ColorSpace, IMPORT_SUFFIX, ImportFileOverride, ImportOptions, ImportReport,
+    MAX_IMPORT_FILES, ModelImportOptions, ModelImportSettings, NormalsImport, TEXTURE_SIZES,
+    TangentsImport, TextureCompression, TextureImportSettings, TextureInfo, UpAxis, collect_folder,
+    default_import_dir, gltf_dependencies, has_import_settings, is_import_settings, is_model_path,
+    is_texture_path, settings_path as import_settings_path,
 };
 pub use model_info::{
     ModelDimensions, ModelPart, ScaleSuggestion, file_dimensions, metres as format_metres,
@@ -2211,7 +2215,8 @@ pub use model_info::{
 mod materials;
 pub(crate) use materials::lod_level_nodes;
 pub use materials::{
-    EffectiveMaterial, ExtractedMaterials, MaterialSource, ModelMaterials, reset_asset_tint,
+    EffectiveMaterial, ExtractedMaterials, MATTE_ROUGHNESS, MaterialSource, ModelMaterials,
+    looks_like_glossy_plastic, reset_asset_tint,
 };
 mod rendering;
 pub use rendering::{GradingTarget, probe_count, profile_path};

@@ -111,7 +111,7 @@ fn particle_light(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
         let view_depth = -(view.view * vec4<f32>(world_pos, 1.0)).z;
         let shadow = sun_shadow(world_pos, l, 1.0, view_depth);
         let w = clamp((dot(n, l) + wrap) / (1.0 + wrap), 0.0, 1.0);
-        light += lights.sun_color.rgb * (w * shadow / PI);
+        light += lights.sun_color.rgb * sun_cookie(world_pos) * (w * shadow / PI);
     }
     let dir_count = min(lights.counts.y, MAX_DIR_LIGHTS);
     for (var i = 0u; i < dir_count; i++) {
@@ -129,7 +129,7 @@ fn particle_light(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
             let w = clamp((dot(n, l) + wrap) / (1.0 + wrap), 0.0, 1.0);
             let falloff = range_attenuation(dist, ll.position_range.w) * cone_attenuation(ll, l);
             let shadow = local_shadow_taps(ll, world_pos, l, l, 1u);
-            light += ll.color_shadow.rgb * (w * falloff * shadow / PI);
+            light += ll.color_shadow.rgb * light_cookie(ll, l) * (w * falloff * shadow / PI);
         }
     }
     return light;

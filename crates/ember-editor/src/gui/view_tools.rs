@@ -1769,10 +1769,18 @@ mod tests {
         );
         let fwd = core.editor_camera.forward();
         assert!((rot * Vec3::Z).dot(Vec3::new(fwd.x, 0.0, fwd.z)) > 0.0);
-        // A spot light points down onto the spot.
+        // A spot light shines down onto what the middle of the view shows
+        // (the objects made above), from the camera's side.
         let spot = core.selection.primary().unwrap();
-        let down = core.world.global_transform(spot).to_transform().rotation * Vec3::NEG_Z;
-        assert!(down.abs_diff_eq(Vec3::NEG_Y, 1e-4), "{down}");
+        let t = core.world.global_transform(spot).to_transform();
+        let (eye, fwd) = (core.editor_camera.eye(), core.editor_camera.forward());
+        let target = core.placement_point(eye, fwd, None, &[spot]).unwrap().point;
+        let towards = (target - t.translation).normalize();
+        assert!(
+            (t.rotation * Vec3::NEG_Z).abs_diff_eq(towards, 1e-4),
+            "{towards}"
+        );
+        assert!(towards.y < -0.5, "{towards}");
         // New objects stand on a raised grid.
         core.set_grid_height(2.0).unwrap();
         super::super::commands::create_preset(&mut core, &mut ui, "Cube", None);

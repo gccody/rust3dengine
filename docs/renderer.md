@@ -299,6 +299,42 @@ migrate_legacy_exposure`, logged once), and saving writes only `exposure_ev`. Th
 light intensities in Ember units or, with the unit toggle next to the field, in lux/cd
 (stored values stay Ember units), and the exposure slider shows the matching EV100.
 
+### IES profiles and cookies
+
+A point or spot light can be shaped by an **IES profile** (`ember_renderer::ies::IesProfile`,
+IES LM-63 type C files from 1986 to 2019; `TILT=INCLUDE` data is skipped; type A and B
+photometry is rejected), and a spot light or the primary sun by a **cookie** image. Both are
+layers of one texture array: `Renderer::set_light_textures(ctx, &[LightTexture])` (at most
+`MAX_LIGHT_TEXTURES` = 32) appends them, 256 × 256 half-float layers, after the split-sum
+and LTC tables in the array the lighting group already binds, so they cost no extra binding
+(the forward shader is at WebGPU's 16 sampled textures). Lights refer to a layer by its index
+(`LightTextureId`): `PointLightDesc::profile`, `SpotLightDesc::{profile, cookie}`,
+`DirectionalLightDesc::cookie` (`SunCookie`: texture, world `size` of one repeat, `origin`
+and `rotation`, which slide and turn it). An index past the set is dropped at upload, so a
+light never samples a wrong layer.
+
+- **Profiles** are stored as relative intensity over the vertical angle (x, 0–180° from the
+  nadir) and horizontal angle (y, 0–360°), the file's symmetry filled in (0° only: round;
+  0–90°: quadrants; 0–180° and 90–270°: bilateral), normalised to the file's peak. The
+  light's intensity is therefore the peak intensity, and a profile only redistributes it
+  (Unreal's default, without "use IES brightness"). Points aim the nadir along their local
+  −Y, spots along their axis; local +X is the 0° horizontal angle. `cone_attenuation`
+  multiplies the cone by the profile, so mesh lighting, lit particles, volumetric fog and
+  irradiance relighting all follow it.
+- **Spot cookies** are projected through the cone (the image fills the square around the
+  outer angle; the light's +X is the image's right, +Y its top). **Sun cookies** repeat
+  every `size` metres in the plane square to the sun, so a scrolling `origin` drifts cloud
+  shadows. Cookies are sRGB colour times alpha: white passes, black blocks, colours tint.
+  They are sampled without mipmaps (256² bilinear), fine for gobos and soft cloud masks;
+  very fine repeating patterns seen from far away alias.
+
+The runtime gathers the files of active lights (`light_textures::LightTextureCache`):
+components `light_profile` (`ies`: an `.ies` path) on point and spot lights and
+`light_cookie` (`texture`, `size`) on spot and directional lights. It reloads the set when
+it or a file changes on disk; a file that fails is reported once (until it changes) and
+its light renders unshaped. The editor adds them from **Add Component › Rendering** (*IES
+Light Profile*, *Light Cookie*) with file pickers and a note saying which light they shape.
+
 ### Fog
 
 `RenderSettings::fog` (`FogSettings`) applies analytically per fragment and to the sky:
@@ -330,6 +366,13 @@ sRGB-encoded values (`lut_strength` blend; an identity LUT is a no-op within 1/2
 files (sizes 2–65, `DOMAIN_MIN/MAX` honoured, values clamped to 0–1) or PNG/JPEG strips of
 `size² × size` pixels (red along x, green along y, blue selecting the slice) and are stored as a
 `Rgb10a2Unorm` 3D texture. `CameraDesc::grading` replaces the settings' grading for that view.
+
+In the editor the LUT picker (Scene Settings › Colour Grading) offers only `.cube` files and
+images whose size makes them a LUT strip (`size² × size`, read from the image header,
+`gui::lut_files`). The lift/gamma/gain wheels respond gently near their centre (the puck's
+offset is the square of its distance, so small moves make small shifts), Shift drags five
+times finer, and each wheel has a luminance bar below it (drag sideways, Shift for fine,
+double-click resets; double-clicking a wheel resets its colour).
 
 A LUT has one of two inputs (`ColorLut::with_input`, scene setting
 `environment.color_lut_input`):
@@ -1591,6 +1634,38 @@ pipelines of its own on any thread of the same device (`filter_and_wait` also wa
 so a worker can prepare skies the drawing thread then switches to in well under a millisecond
 (the editor's asset previews do, with panoramas scaled down by `RgbaF32Image::downscaled`).
 
+#### Physical sky
+
+`environment.physical_sky` (`ember_core::atmosphere::PhysicalSky`) computes the sky from
+the primary sun like Unreal's Sky Atmosphere or Unity HDRP's Physically Based Sky, so moving
+the sun changes the time of day. The model is Bruneton's: Rayleigh scattering (sea-level
+coefficients 5.8/13.6/33.1 ×10⁻⁶ m⁻¹, 8 km scale height), Mie haze (4 ×10⁻⁶ m⁻¹, 1.2 km
+scale height, Cornette-Shanks phase with `haze_anisotropy`), an ozone layer and a cheap
+multiple-scattering term, single-scattered along 24 view and 8 sun samples per direction.
+`SkyTable` integrates the sky once per sun direction into a 64×32 table whose rows crowd the
+horizon; the runtime (`render::physical_sky_image`) expands it to a 512×256 panorama with the
+sun disk (limb-darkened, `sun_size` degrees), multiplies it by the sun's colour × intensity
+and uploads it like an HDRI, so the IBL, reflections and fog follow the sky. The panorama is
+rebuilt only when a setting or the sun's quantized direction changes.
+
+Settings: `air` (Rayleigh density, 0 = space), `haze` (Mie density; 30 is an overcast
+whiteout), `haze_anisotropy`, `ground_color` (the ground below the horizon, lit by the sun and
+the sky), `intensity`, `sun_disk`, `sun_size`, `drive_sun`, and the night: `stars`,
+`moon`, `moon_intensity`. With `drive_sun` the primary directional light is filtered
+through the same air (`PhysicalSky::sun_light`: transmittance normalised so a clear midday sun
+keeps its colour, so it turns orange at sunset); below the horizon (`sun.y` under −0.035,
+fully night at −0.17) it crossfades into moonlight, a cool light of `moon_intensity` times the
+sun's intensity shining from the moon, while the sky shows airglow, stars and the moon.
+
+The editor's Scene Settings › Sky & Ambient Light has a **Sky** row (Physical, Sky colour,
+Gradient, HDRI map, Default) and presets (`scene.sky_preset`, `EditorCore::apply_sky_preset`):
+Day, Sunset, Night, Overcast and Space set the physical sky, the Sun's elevation and intensity
+(creating a Sun when the scene has none, keeping its compass direction) and the exposure in
+one undo step; Studio sets a neutral grey gradient with a soft key light. *Sky colour* is a
+gradient made from one colour (`SkyGradient::from_sky_color`): the horizon is a paler mix of
+it and the ground a neutral grey of the sky's brightness, so a single pick never gives a
+coloured floor.
+
 Two settings change the ambient light without touching the visible sky:
 `RenderSettings::ibl_tint` multiplies the diffuse and specular IBL (on top of `sky_tint`,
 which tints both), and `RenderSettings::ambient_light` adds a constant radiance to the
@@ -1619,7 +1694,12 @@ of the lights uniform, so they cost nothing per draw.
   console error with the line when it does not compile. Material assets' shaders and
   parameters merge like their other fields (inline parameter values win).
 - Components: `directional_light`, `point_light` and `spot_light` (angles in degrees) all have
-  `use_temperature` + `temperature` (Kelvin) and `cast_shadows`; the `camera` component has
+  `use_temperature` + `temperature` (Kelvin) and `cast_shadows`. The component defaults stay
+  as scenes stored them, but lights made in the editor (Create menu, Add Component) cast
+  shadows, area lights start at intensity 40 (`commands::NEW_AREA_LIGHT_INTENSITY`, the flux
+  of a 10 cd point light), and spot and area lights made from the Create menu hang between
+  the camera and what the middle of the view shows, aimed at it (`commands::aimed_light_offset`),
+  so they light the visible side of a wall instead of its back; the `camera` component has
   `orthographic`, `ortho_size` (half height), `exposure_compensation` and `override_grading` +
   `grading`. Scene `environment` settings mirror the renderer's (`fog`, `grading`,
   `color_lut` and `color_lut_input` (`Display` or `AcesCct`), `auto_exposure`, `msaa_samples`, `fxaa`, `sky_intensity`, `sky_tint`,
@@ -1628,7 +1708,8 @@ of the lights uniform, so they cost nothing per draw.
   a shadow-casting sun, otherwise not at all; set: that limit, sun or not),
   `hdri_rotation` in degrees, `sky_gradient` (the colours and curves of the procedural sky
   used without an HDRI, Godot's `ProceduralSkyMaterial` formula; the runtime renders it
-  with `vertical_gradient_equirect` and uploads it like an HDRI), `ssao.direct_lighting`, `shadows.local_*`).
+  with `vertical_gradient_equirect` and uploads it like an HDRI), `physical_sky` (see
+  *Physical sky*; wins over `sky_gradient`, loses to `hdri`), `ssao.direct_lighting`, `shadows.local_*`).
 - Material assets: a mesh renderer's `material_asset` (`.material.ron`, every `material`
   field optional) replaces its inline material and, for glTF meshes, the model's own
   materials. glTF meshes also have per-primitive `material_slots` (optional material
@@ -1667,10 +1748,24 @@ of the lights uniform, so they cost nothing per draw.
   so tools that ignore `parent` read sensible values, but renderers resolve the chain (up to
   8 parents deep) when loading, so editing the parent updates every instance; the cache
   watches every file of the chain. A missing parent, a cycle or a chain that is too deep
-  is reported once and the instance falls back to its own values. The editor creates
-  instances from the Assets panel ("Create material instance") or `material.create_instance`;
-  a field edited on an instance becomes an override, and the inspector lists the
-  overridden fields with a reset arrow each (`material.reset_override`).
+  is reported once and the instance falls back to its own values. An override names a
+  field (`roughness`) or, for `shader_params`, `shader_textures`, `layers` and `stylized`,
+  one entry (`shader_params.tint`, `layers.clearcoat`), so an instance changing one custom
+  shader parameter keeps inheriting the others.
+  *Parameters* (Unreal's material parameters): a parent material may list the fields it
+  exposes to its instances (`parameters: [(field, name, group)]`), inherited by every
+  instance down the chain; without a list, instances show the standard PBR fields and the
+  custom shader's parameters. The editor creates instances from the Assets panel's context
+  menu, the material inspector's header ("Create material instance"), a material slot's
+  "⋯" menu or a primitive's "Make instance for this object" in the entity inspector
+  (`material.create_instance`, `material.instance_for`). An instance's inspector lists the
+  parameters by group, each with an override checkbox (ticking or editing a value
+  overrides it), its name highlighted while overridden and a reset arrow
+  (`material.reset_override`); "All fields" edits the rest. A parent material edits its
+  list under *Instance parameters* (`material.set_parameters`, `material.parameters`).
+  Shared material assets (a slot, the material asset, or the model's extracted
+  materials) are edited inline in the entity inspector, which says how many objects
+  share the asset; double-clicking the material's header opens it.
 - The color LUT asset is re-uploaded only when `environment.color_lut` or the file changes.
 - Particles: the runtime simulates every `particle_emitter` on the CPU
   (`ember_runtime::particles`: `ParticleSystem` in the game loop, a preview system in the
@@ -1744,6 +1839,20 @@ of the lights uniform, so they cost nothing per draw.
   2²⁰ points, so recording and extraction do not allocate in a steady state either; a
   trail ends with its particle. The emitter's blend mode, soft fade and lit amount apply to
   its trails.
+- Particle lights: `particle_emitter.lights` (off by default; Unity's Lights module):
+  `enabled`, `ratio` (0–1 share of the particles that carry a light), `max_lights` (per
+  emitter, at most `MAX_PARTICLE_LIGHTS_PER_EMITTER` = 64), `range` (m), `size_affects_range`
+  (× the particle's current size), `intensity` (like a point light's), `use_particle_color`
+  (start colour × `color_over_lifetime`; off uses `color`) and `alpha_affects_intensity`
+  (lights fade with their particles). Each selected particle becomes a shadowless
+  `PointLightDesc` at its drawn position (`ember_runtime::particles::extract_lights`).
+  Which particles carry one is a hash of their birth number (`Particle::serial`), so
+  turning lights on does not change the random stream, and the oldest selected particles
+  keep their lights while the emitter is over its `max_lights`, so lights do not jump. Across
+  emitters at most `MAX_PARTICLE_LIGHTS` (32) are kept per frame, the nearest to the camera,
+  and only in the point-light slots the scene's own lights leave free: an effect never
+  turns off a placed light. They light meshes, lit particles and volumetric fog like any
+  point light.
 - Collisions: `particle_emitter.collision` (off by default): `enabled`, `planes` (up to 8
   infinite world-space planes `{point, normal}`; particles stay on the side the normal
   points to, and one spawned behind a plane is pushed out), `colliders` (also hit the

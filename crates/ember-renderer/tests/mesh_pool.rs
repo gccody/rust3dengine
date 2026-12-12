@@ -49,6 +49,7 @@ fn shots(
             color: Vec3::ONE,
             intensity: 3.0,
             cast_shadows: true,
+            ..Default::default()
         }),
         draws: &draws,
         debug_view,
