@@ -184,10 +184,10 @@ fn a_laptop_gets_full_height_hierarchy_and_inspector_columns() {
     for (name, r) in [("hierarchy", hierarchy), ("inspector", inspector)] {
         assert!(r.height() >= LAPTOP.y - 140.0, "{name} {r:?}");
     }
-    assert!(hierarchy.width() >= 200.0, "{hierarchy:?}");
-    assert!(inspector.width() >= 300.0, "{inspector:?}");
-    // The scene view keeps most of the centre.
-    assert!(view.width() >= LAPTOP.x * 0.55, "{view:?}");
+    assert!(hierarchy.width() >= 180.0, "{hierarchy:?}");
+    assert!(inspector.width() >= 295.0, "{inspector:?}");
+    // The scene view keeps most of the centre: about 870 points.
+    assert!(view.width() >= 850.0, "{view:?}");
     assert!(view.height() >= 360.0, "{view:?}");
     for t in [Tab::Console, Tab::World] {
         assert!(h.ui.has_tab(&t), "{t:?}");
@@ -447,13 +447,16 @@ fn place_wall(h: &mut Harness) -> ember_runtime::core::EntityId {
 fn f2_renames_a_piece_right_after_placing_it() {
     let mut h = laptop();
     let id = place_wall(&mut h);
-    assert!(h.ui.view_tools.placing.is_some(), "still placing walls");
+    // One click, one piece (Unreal): the new piece is selected and the
+    // palette disarmed, so the next click or key is about this piece.
+    assert!(h.ui.view_tools.placing.is_none(), "placement ends");
     let status =
         h.ui.status
             .as_ref()
             .map(|s| s.0.clone())
             .unwrap_or_default();
-    assert!(status.ends_with("· F2 renames"), "{status}");
+    assert!(status.contains("· F2 renames"), "{status}");
+    assert!(status.contains("Shift+click places several"), "{status}");
     h.key(egui::Key::F2, Modifiers::NONE);
     h.idle();
     assert_eq!(
@@ -494,4 +497,500 @@ fn in_the_maximized_view_f2_renames_in_the_mini_inspector() {
     h.idle();
     assert_eq!(h.core.world.name(id), "Gate");
     assert!(h.ui.renaming.is_none());
+}
+
+#[test]
+fn shift_click_keeps_placing_and_a_plain_click_places_the_last_one() {
+    let mut h = laptop();
+    super::place_palette::arm(
+        &mut h.ui,
+        Some(super::place_palette::PaletteItem::Preset("Wall")),
+    );
+    let roots = |h: &Harness| {
+        let w = &h.core.world;
+        w.entities()
+            .into_iter()
+            .filter(|e| w.parent(*e).is_none())
+            .count()
+    };
+    let count = roots(&h);
+    let rect = h.ui.viewport_rect;
+    let at = rect.center();
+    let shift_click = |h: &mut Harness, pos: Pos2| {
+        let ev = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::SHIFT,
+        };
+        h.frame(vec![
+            Event::ModifiersChanged(Modifiers::SHIFT),
+            Event::PointerMoved(pos),
+        ]);
+        h.frame(vec![ev(true)]);
+        h.frame(vec![ev(false)]);
+        h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    };
+    shift_click(&mut h, at);
+    assert_eq!(roots(&h), count + 1);
+    assert!(
+        h.ui.view_tools.placing.is_some(),
+        "Shift keeps the piece armed"
+    );
+    h.click(at + egui::vec2(120.0, 0.0));
+    h.idle();
+    assert_eq!(roots(&h), count + 2);
+    assert!(
+        h.ui.view_tools.placing.is_none(),
+        "a plain click places one"
+    );
+}
+
+#[test]
+fn the_chevron_collapses_the_bottom_panel_and_a_tab_opens_it() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    h.idle();
+    let tall = h.panel(&Tab::Assets).height();
+    assert!(tall > 100.0, "{tall}");
+    let bar = super::dock_fit::tab_bar_rect(&h.ui.dock, &Tab::Assets).unwrap();
+    let chevron = egui::pos2(bar.max.x - bar.height() / 2.0, bar.center().y);
+    h.click(chevron);
+    h.idle();
+    h.idle();
+    assert!(super::dock_fit::is_collapsed(&h.ui, &Tab::Assets));
+    let bar = super::dock_fit::tab_bar_rect(&h.ui.dock, &Tab::Assets).unwrap();
+    assert!(bar.max.y > 700.0, "the tab bar sits at the bottom: {bar:?}");
+    let console = h
+        .texts()
+        .iter()
+        .find(|(t, r)| t.contains("Console") && bar.intersects(*r))
+        .map(|(_, r)| *r)
+        .unwrap_or_else(|| {
+            panic!(
+                "the Console tab in {bar:?}: {:?}",
+                h.texts_containing("Console")
+            )
+        });
+    h.click(console.center());
+    h.idle();
+    h.idle();
+    assert!(!super::dock_fit::is_collapsed(&h.ui, &Tab::Assets));
+    assert!(h.panel(&Tab::Console).height() > 100.0);
+}
+
+#[test]
+fn every_bottom_panel_survives_being_dragged_very_short() {
+    for tab in [Tab::Assets, Tab::Library, Tab::Console] {
+        for height in [33.0, 45.0, 60.0, 80.0] {
+            let mut h = Harness::with_screen(LAPTOP);
+            h.ui.focus_tab(tab.clone());
+            h.idle();
+            let (leaf, _) = h.ui.dock.find_main_surface_tab(&tab).unwrap();
+            let parent = leaf.parent().unwrap();
+            if let egui_dock::Node::Vertical(s) = &mut h.ui.dock.main_surface_mut()[parent] {
+                let total = s.rect().height();
+                s.fraction = 1.0 - height / total;
+            }
+            h.idle();
+            h.idle();
+            assert!(h.panel(&tab).height() < height + 1.0, "{tab:?} at {height}");
+        }
+    }
+}
+
+/// Drags the X arrow of the move gizmo on the selection at the origin by
+/// `px` pixels with `modifiers` held.
+fn drag_x_arrow(h: &mut Harness, px: f32, modifiers: Modifiers) {
+    let (p, dir) = x_arrow(h, Vec3::ZERO, 70.0);
+    h.hover(p);
+    h.frame(vec![Event::PointerButton {
+        pos: p,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers,
+    }]);
+    let mut at = p;
+    for _ in 0..6 {
+        at += dir * (px / 6.0);
+        h.frame(vec![
+            Event::ModifiersChanged(modifiers),
+            Event::PointerMoved(at),
+        ]);
+    }
+    h.frame(vec![Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers,
+    }]);
+    h.idle();
+}
+
+#[test]
+fn moves_snap_by_default_ctrl_moves_freely_and_shift_copies_snap_too() {
+    let on_step = |x: f32| ((x / 0.5) - (x / 0.5).round()).abs() < 1e-3;
+    let wall = || {
+        let mut h = Harness::with_screen(LAPTOP);
+        let id = h.core.create_entity("Wall", None, None).unwrap();
+        h.core.selection.set(Some(id));
+        h.idle();
+        h.idle();
+        (h, id)
+    };
+    let (mut h, id) = wall();
+    assert!(h.ui.prefs.snap, "snapping is on by default");
+    drag_x_arrow(&mut h, 77.0, Modifiers::NONE);
+    let x = h.core.world.global_transform(id).translation().x;
+    assert!(x > 0.2 && on_step(x), "snapped to 0.5 m: {x}");
+
+    // Shift+drag duplicates; the copy snaps as well.
+    let (mut h, id) = wall();
+    drag_x_arrow(&mut h, 77.0, Modifiers::SHIFT);
+    let copy = h.core.selection.primary().unwrap();
+    assert_ne!(copy, id, "the copy is selected");
+    let cx = h.core.world.global_transform(copy).translation().x;
+    assert!(cx > 0.2 && on_step(cx), "the copy snapped: {cx}");
+    assert_eq!(h.core.world.global_transform(id).translation().x, 0.0);
+
+    // Ctrl inverts snapping for one drag.
+    let (mut h, id) = wall();
+    drag_x_arrow(&mut h, 77.0, Modifiers::COMMAND);
+    let free = h.core.world.global_transform(id).translation().x;
+    assert!(free > 0.2 && !on_step(free), "moved freely: {free}");
+}
+
+#[test]
+fn the_toolbar_shows_every_snap_increment_when_there_is_room() {
+    let mut h = Harness::with_screen(Vec2::new(1600.0, 900.0));
+    h.idle();
+    h.idle();
+    let bar = h.ui.viewport_rect;
+    let top = egui::Rect::from_min_max(
+        bar.min - egui::vec2(0.0, 40.0),
+        egui::pos2(bar.max.x, bar.min.y + 4.0),
+    );
+    for t in ["0.50", "15.0", "0.10"] {
+        assert!(
+            h.find_in(t, top).is_some(),
+            "{t} in {:?}",
+            h.texts()
+                .iter()
+                .filter(|(_, r)| top.intersects(*r))
+                .map(|(t, _)| t.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    h.idle();
+    assert!(
+        h.find("15.0").is_none(),
+        "the active tool's only on a laptop"
+    );
+    assert!(h.find("0.50").is_some());
+}
+
+#[test]
+fn the_orientation_widget_orbits_pans_and_zooms_with_the_left_button_alone() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    h.idle();
+    let rect = h.ui.viewport_rect;
+    let radius = super::viewport::orientation_radius(rect);
+    let center = egui::pos2(rect.max.x - radius - 22.0, rect.min.y + radius + 22.0);
+    let ids = h.core.world.len();
+    let selected = h.core.selection.ids().to_vec();
+
+    // A drag on the disc (between the axes) orbits.
+    let yaw = h.core.editor_camera.yaw;
+    let from = center + egui::vec2(radius * 0.5, radius * 0.5);
+    h.drag(from, from + egui::vec2(60.0, 0.0), 6);
+    h.idle();
+    assert!((h.core.editor_camera.yaw - yaw).abs() > 0.1, "orbited");
+
+    let [pan, zoom] = super::viewport::nav_handle_centers(center, radius);
+    let focus = h.core.editor_camera.focus;
+    h.drag(pan, pan + egui::vec2(-80.0, 0.0), 6);
+    h.idle();
+    assert!(
+        (h.core.editor_camera.focus - focus).length() > 0.1,
+        "panned"
+    );
+
+    let distance = h.core.editor_camera.distance;
+    h.drag(zoom, zoom + egui::vec2(0.0, -60.0), 6);
+    h.idle();
+    assert!(h.core.editor_camera.distance < distance, "zoomed in");
+
+    // None of it selected, moved or created anything.
+    assert_eq!(h.core.world.len(), ids);
+    assert_eq!(h.core.selection.ids(), &selected[..]);
+    assert!(h.ui.marquee.is_none());
+}
+
+#[test]
+fn after_creating_from_another_panel_the_arrow_keys_walk_the_hierarchy() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    // The Inspector owns the keyboard (the last panel clicked).
+    let inspector = h.panel(&Tab::Inspector);
+    h.click(inspector.center());
+    h.idle();
+    assert_eq!(h.ui.focus.scope, Some(Tab::Inspector));
+    let made = super::commands::create_preset_at(&mut h.core, &mut h.ui, "Cube", None, None)
+        .expect("created");
+    h.idle();
+    assert_eq!(
+        h.ui.focus.scope,
+        Some(Tab::Hierarchy),
+        "the keyboard follows"
+    );
+    // The new cube is the last root: Up selects the one above it.
+    h.key(egui::Key::ArrowUp, Modifiers::NONE);
+    h.idle();
+    let now = h.core.selection.primary().unwrap();
+    assert_ne!(now, made, "the arrow moved the selection");
+
+    // From the scene view (placing pieces) the arrows work too.
+    let view = h.ui.viewport_rect;
+    h.click(egui::pos2(view.min.x + 40.0, view.max.y - 40.0));
+    h.idle();
+    assert_eq!(h.ui.focus.scope, Some(Tab::Scene));
+    h.core.selection.set(Some(made));
+    h.idle();
+    h.key(egui::Key::ArrowUp, Modifiers::NONE);
+    h.idle();
+    assert_ne!(h.core.selection.primary(), Some(made));
+}
+
+#[test]
+fn hierarchy_tooltips_wait_sit_beside_the_row_and_go_on_a_move() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    let panel = h.panel(&Tab::Hierarchy);
+    let row = h.find_in("Main Camera", panel).expect("a row");
+    let tip = |h: &Harness| h.find_containing("double-click to frame");
+    h.hover(row.center());
+    for _ in 0..10 {
+        h.idle();
+    }
+    assert!(tip(&h).is_none(), "not at once");
+    for _ in 0..40 {
+        h.idle();
+    }
+    let at = tip(&h).expect("after a rest");
+    assert!(
+        at.min.x >= panel.max.x - 8.0,
+        "beside the row: {at:?} vs {panel:?}"
+    );
+    assert!(
+        (at.min.y - row.min.y).abs() < 24.0,
+        "level with it: {at:?} vs {row:?}"
+    );
+    // A move hides it.
+    h.hover(row.center() + egui::vec2(6.0, 0.0));
+    assert!(tip(&h).is_none(), "gone on a move");
+    // The lock button's own tooltip shows on the first hover, the row's
+    // stays away from its buttons.
+    let lock = egui::pos2(panel.max.x - 40.0, row.center().y);
+    for _ in 0..3 {
+        h.hover(lock);
+    }
+    for _ in 0..30 {
+        h.idle();
+    }
+    assert!(
+        tip(&h).is_none(),
+        "the row's tooltip stays away from its buttons"
+    );
+    assert!(
+        h.find_containing("stops picking it").is_some(),
+        "the lock's tooltip: {:?}",
+        h.texts_containing("ock")
+    );
+}
+
+#[test]
+fn a_clicked_folder_receives_new_objects_until_cleared() {
+    let mut h = Harness::with_screen(LAPTOP);
+    let folder = h.core.create_scene_folder("Area 1", None, &[]).unwrap();
+    // A prefab to drop, as Starter Content and Assets drops do.
+    let src = h.core.create_entity("Barrel", None, None).unwrap();
+    h.core
+        .create_prefab(src, "prefabs/barrel.prefab.ron")
+        .unwrap();
+    h.core.delete_entity(src).unwrap();
+    h.idle();
+    let panel = h.panel(&Tab::Hierarchy);
+    let row = h.find_in("Area 1", panel).expect("folder row");
+    h.click(row.center());
+    h.idle();
+    assert_eq!(h.core.active_folder(), Some(folder), "a click activates");
+    assert!(
+        h.find_containing(super::hierarchy::ACTIVE_FOLDER_TAG)
+            .is_some(),
+        "the row says so"
+    );
+    let bar = h.find_containing("Adding to").expect("the hierarchy bar");
+    // Selecting something else keeps it: Create and drops go in.
+    let cam = h.find_in("Main Camera", panel).expect("camera row");
+    h.click(cam.center());
+    h.idle();
+    assert_eq!(h.core.active_folder(), Some(folder));
+    let cube = super::commands::create_preset_at(&mut h.core, &mut h.ui, "Cube", None, None)
+        .expect("created");
+    assert_eq!(h.core.active_world().parent(cube), Some(folder));
+    super::commands::drop_asset(
+        &mut h.core,
+        &mut h.ui,
+        "prefabs/barrel.prefab.ron",
+        Some(Vec3::new(3.0, 0.0, 1.0)),
+        None,
+    );
+    let barrel = h.core.selection.primary().unwrap();
+    assert_eq!(h.core.active_world().parent(barrel), Some(folder));
+    let at = h
+        .core
+        .active_world()
+        .live_global_transform(barrel)
+        .translation();
+    assert!(at.abs_diff_eq(Vec3::new(3.0, 0.0, 1.0), 1e-4), "{at}");
+    // The Create menu says where things go.
+    h.idle();
+    let plus = h.find_in(super::icons::PLUS, panel).expect("the + button");
+    h.click(plus.center());
+    h.idle();
+    assert!(
+        h.find_containing("Into Area 1").is_some(),
+        "the Create menu says where"
+    );
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    h.idle();
+    // The bar's ✕ clears it.
+    h.click(egui::pos2(panel.max.x - 16.0, bar.center().y));
+    h.idle();
+    assert_eq!(h.core.active_folder(), None, "cleared");
+    assert!(h.find_containing("Adding to").is_none());
+    let cube2 = super::commands::create_preset_at(&mut h.core, &mut h.ui, "Cube", None, None)
+        .expect("created");
+    assert_eq!(h.core.active_world().parent(cube2), None, "the root again");
+    // Right-click › Set as Active Folder.
+    let row = h.find_in("Area 1", panel).expect("folder row");
+    h.click_with(row.center(), PointerButton::Secondary);
+    h.idle();
+    let item = h
+        .find_containing("Set as Active Folder")
+        .expect("menu item");
+    h.click(item.center());
+    h.idle();
+    assert_eq!(h.core.active_folder(), Some(folder));
+}
+
+#[test]
+fn documentation_opens_as_a_panel_beside_the_scene_and_can_float() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    assert!(h.ui.prefs.docs_docked, "docked by default");
+    super::doc_viewer::open(&mut h.ui, "getting-started.md");
+    h.idle();
+    h.idle();
+    assert!(h.ui.has_tab(&Tab::Docs), "a Documentation panel");
+    let docs = h.panel(&Tab::Docs);
+    let scene = h.panel(&Tab::Scene);
+    assert!(
+        docs.min.x >= scene.max.x - 1.0,
+        "beside the scene: {docs:?} {scene:?}"
+    );
+    assert!(
+        !docs.intersects(scene.shrink(2.0)),
+        "the scene is not covered"
+    );
+    assert!(scene.width() > 300.0, "the scene keeps room: {scene:?}");
+    // Float: the panel closes and the window shows the same page.
+    let float = h
+        .find_in(&format!("{}  Float", super::icons::ARROW_SQUARE_OUT), docs)
+        .expect("the Float button");
+    h.click(float.center());
+    h.idle();
+    h.idle();
+    assert!(!h.ui.prefs.docs_docked, "remembered");
+    assert!(h.ui.prefs_dirty);
+    assert!(!h.ui.has_tab(&Tab::Docs));
+    assert_eq!(
+        h.ui.doc_viewer.as_ref().map(|v| v.page.as_str()),
+        Some("getting-started.md")
+    );
+    assert!(
+        h.find_containing("Documentation").is_some(),
+        "the window is drawn"
+    );
+    // Dock again from the window.
+    let dock = h
+        .find(&format!("{}  Dock", super::icons::SQUARES_FOUR))
+        .expect("the Dock button");
+    h.click(dock.center());
+    h.idle();
+    h.idle();
+    assert!(h.ui.prefs.docs_docked);
+    assert!(h.ui.has_tab(&Tab::Docs));
+    // Closing the panel closes the page.
+    h.ui.tab_close_requests.push(Tab::Docs);
+    h.idle();
+    h.idle();
+    assert!(h.ui.doc_viewer.is_none());
+}
+
+#[test]
+fn play_and_stop_keys_work_from_every_panel() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    let panel = h.panel(&Tab::Hierarchy);
+    let shift_f5 = |h: &mut Harness| h.key(egui::Key::F5, Modifiers::SHIFT);
+    for place in [
+        "hierarchy",
+        "inspector",
+        "game",
+        "game then hierarchy",
+        "assets",
+    ] {
+        h.key(egui::Key::F5, Modifiers::NONE);
+        h.idle();
+        assert!(h.core.is_playing(), "{place}: F5 plays");
+        h.idle();
+        match place {
+            "hierarchy" => {
+                let row = h.find_in("Main Camera", panel).expect("a row");
+                h.click(row.center());
+            }
+            "inspector" => {
+                let row = h.find_in("Main Camera", panel).expect("a row");
+                h.click(row.center());
+                h.idle();
+                let inspector = h.panel(&Tab::Inspector);
+                h.click(inspector.center());
+            }
+            "game" => {
+                let view = h.ui.viewport_rect;
+                h.click(view.center());
+                h.idle();
+                assert!(h.ui.game_input, "the game has the keyboard");
+            }
+            "game then hierarchy" => {
+                let view = h.ui.viewport_rect;
+                h.click(view.center());
+                h.idle();
+                let row = h.find_in("Main Camera", panel).expect("a row");
+                h.click(row.center());
+            }
+            _ => {
+                let assets = h.panel(&Tab::Assets);
+                h.click(assets.center());
+            }
+        }
+        h.idle();
+        shift_f5(&mut h);
+        h.idle();
+        assert!(!h.core.is_playing(), "{place}: the first Shift+F5 stops");
+    }
 }

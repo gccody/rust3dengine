@@ -391,7 +391,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
     u.horizontal_top(|u| {
         // Folder tree.
         u.allocate_ui_with_layout(
-            egui::vec2(tree_w, avail.y - 4.0),
+            egui::vec2(tree_w, (avail.y - 4.0).max(0.0)),
             egui::Layout::top_down(egui::Align::Min),
             |u| {
                 egui::ScrollArea::vertical()

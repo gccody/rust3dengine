@@ -53,6 +53,10 @@ pub struct FocusState {
     surface_layers: Vec<(LayerId, SurfaceIndex)>,
     /// Panels drawn in the current frame, with their layer.
     drawn: Vec<(LayerId, Tab)>,
+    /// The world's next entity id at the end of the last frame: a selected
+    /// entity at or above it was created this frame (see
+    /// [`follow_new_selection`]). `None` before the first frame.
+    seen_next_id: Option<u64>,
 }
 
 impl Default for FocusState {
@@ -65,6 +69,7 @@ impl Default for FocusState {
             next_scene_layers: Vec::new(),
             surface_layers: Vec::new(),
             drawn: Vec::new(),
+            seen_next_id: None,
         }
     }
 }
@@ -94,6 +99,38 @@ pub fn end_dock(ui: &mut UiState) {
         }
     }
     ui.focus.surface_layers = layers;
+}
+
+/// Hands the keyboard to the Hierarchy when this frame selected an entity
+/// it created (a Create menu item, a prefab or model dropped from Assets or
+/// the Starter Content) while another panel owned the keyboard, so the
+/// arrow keys walk the hierarchy from the new object at once (Unity and
+/// Godot focus their hierarchy after creating). A creation in the scene
+/// view keeps the keyboard there; the hierarchy's arrows work from it too.
+/// A copy made with a shortcut (Ctrl+D, Ctrl+V) leaves the keyboard where
+/// the user is typing. Call once per frame, after the panels.
+pub fn follow_new_selection(ctx: &egui::Context, core: &EditorCore, ui: &mut UiState) {
+    let world = core.active_world();
+    let next = world.next_id().0;
+    let seen = ui.focus.seen_next_id.replace(next);
+    let Some(seen) = seen else {
+        return;
+    };
+    let created = core
+        .selection
+        .primary()
+        .is_some_and(|p| p.0 >= seen && world.contains(p));
+    let elsewhere = !matches!(ui.focus.scope, Some(Tab::Scene | Tab::Hierarchy));
+    // Shortcut events are consumed by now; the held modifier remains.
+    let shortcut = ctx.input(|i| i.modifiers.command);
+    if created
+        && elsewhere
+        && !shortcut
+        && ui.dock.find_tab(&Tab::Hierarchy).is_some()
+        && !core.is_playing()
+    {
+        ui.focus.scope = Some(Tab::Hierarchy);
+    }
 }
 
 /// The dock panel shown at `pos` on `surface`.
@@ -274,6 +311,8 @@ pub fn scope_name(ui: &UiState) -> &'static str {
         Some(Tab::Library) => "Starter Content",
         Some(Tab::Profiler) => "Profiler",
         Some(Tab::Connections) => "Connections panel",
+        Some(Tab::History) => "Undo History",
+        Some(Tab::Docs) => "Documentation",
         Some(Tab::Script(_)) => "script editor",
         Some(Tab::AnimGraph(_)) => "animation graph",
         None => "window",

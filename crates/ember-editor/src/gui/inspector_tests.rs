@@ -1,0 +1,518 @@
+//! Whole-editor tests of the inspector's fields (see [`super::harness`]):
+//! multi-object editing with mixed values, click-to-select-all in number
+//! fields, and the scroll position when the selection changes.
+
+use egui::{Key, Modifiers, Pos2, Vec2};
+use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::{EntityId, FieldValue, Script, Transform};
+
+use super::harness::Harness;
+use super::state::Tab;
+
+/// A laptop's screen (the inspector is narrow there).
+const LAPTOP: Vec2 = Vec2::new(1366.0, 768.0);
+
+/// The number field of axis `axis` ("X", "Y" or "Z") in the inspector row labelled `row`.
+fn axis_field(h: &Harness, row: &str, axis: &str) -> Pos2 {
+    let inspector = h.panel(&Tab::Inspector);
+    let label = h.find_in(row, inspector).expect("the row");
+    let badge = h
+        .texts()
+        .iter()
+        .filter(|(t, r)| t == axis && inspector.contains(r.center()))
+        .map(|(_, r)| *r)
+        .find(|r| (r.center().y - label.center().y).abs() < 6.0)
+        .expect("the axis badge");
+    Pos2::new(badge.max.x + 20.0, badge.center().y)
+}
+
+fn transform(h: &Harness, id: EntityId) -> Transform {
+    *h.core.active_world().get::<Transform>(id).unwrap()
+}
+
+fn set_scale(h: &mut Harness, id: EntityId, s: Vec3) {
+    h.core
+        .edit("scale", |w, _| {
+            let mut t = w.get::<Transform>(id).map(|t| *t).unwrap_or_default();
+            t.scale = s;
+            w.insert(id, t)
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_click_selects_the_whole_number_so_typing_replaces_it() {
+    let mut h = Harness::with_screen(LAPTOP);
+    let id = h.core.create_entity("Platform", None, None).unwrap();
+    set_scale(&mut h, id, Vec3::new(4.0, 0.5, 8.0));
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    // No Ctrl+A: the click alone must select all of "4.000".
+    h.click(axis_field(&h, "Scale", "X"));
+    h.idle();
+    h.type_text("8");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(transform(&h, id).scale, Vec3::new(8.0, 0.5, 8.0));
+    // A quick click (press and release in one frame) too.
+    h.quick_click(axis_field(&h, "Position", "Y"));
+    h.idle();
+    h.type_text("2");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(transform(&h, id).translation.y, 2.0);
+}
+
+#[test]
+fn float_noise_below_zero_shows_as_zero() {
+    let mut h = Harness::with_screen(LAPTOP);
+    let id = h
+        .core
+        .create_entity(
+            "Wall",
+            None,
+            Some(Transform::from_translation(Vec3::new(1.0, -0.000_01, -0.0))),
+        )
+        .unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    let negative_zero: Vec<_> = h
+        .texts()
+        .iter()
+        .filter(|(t, r)| inspector.contains(r.center()) && t.starts_with("-0.0"))
+        .collect();
+    assert!(negative_zero.is_empty(), "{negative_zero:?}");
+    assert!(
+        h.texts()
+            .iter()
+            .any(|(t, r)| inspector.contains(r.center()) && t.starts_with("0.0")),
+        "the zero shows"
+    );
+}
+
+#[test]
+fn a_zero_scale_warns() {
+    let mut h = Harness::new();
+    let id = h.core.create_entity("Flat", None, None).unwrap();
+    set_scale(&mut h, id, Vec3::new(1.0, 0.0, 1.0));
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    assert!(
+        h.find_containing("Scale Y is 0").is_some(),
+        "{:?}",
+        h.texts_containing("Scale")
+    );
+}
+
+/// Two doors running the same script, one swinging 110°, the other 90° (the
+/// script's default): selected together.
+fn two_doors() -> (Harness, EntityId, EntityId) {
+    let mut h = Harness::new();
+    h.core
+        .write_script(
+            "scripts/door.spk",
+            "export var swing_degrees: float = 90.0\nexport var speed: float = 2.0\nfn on_update(dt: float) {\n}\n",
+            false,
+        )
+        .unwrap();
+    let a = h.core.create_entity("Door A", None, None).unwrap();
+    let b = h.core.create_entity("Door B", None, None).unwrap();
+    let mut wide = Script {
+        path: "scripts/door.spk".into(),
+        ..Script::default()
+    };
+    wide.fields
+        .insert("swing_degrees".into(), FieldValue::Float(110.0));
+    let plain = Script {
+        path: "scripts/door.spk".into(),
+        ..Script::default()
+    };
+    h.core.world.insert(a, wide).unwrap();
+    h.core.world.insert(b, plain).unwrap();
+    h.core
+        .world
+        .insert(a, Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)))
+        .unwrap();
+    h.core
+        .world
+        .insert(b, Transform::from_translation(Vec3::new(5.0, 2.0, 3.0)))
+        .unwrap();
+    h.core.selection.set_many([a, b]);
+    h.idle();
+    h.idle();
+    (h, a, b)
+}
+
+fn swing(h: &Harness, id: EntityId) -> Option<f64> {
+    let s = h.core.active_world().get::<Script>(id).unwrap().clone();
+    match s.fields.get("swing_degrees") {
+        Some(FieldValue::Float(f)) => Some(*f),
+        None => None,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The value field of the inspector row labelled `row` (its painted text).
+fn value_field(h: &Harness, row: &str) -> Pos2 {
+    let inspector = h.panel(&Tab::Inspector);
+    let label = h.find_in(row, inspector).expect("the row");
+    h.texts()
+        .iter()
+        .filter(|(t, r)| {
+            t != row
+                && inspector.contains(r.center())
+                && r.min.x > label.max.x
+                && (r.center().y - label.center().y).abs() < 6.0
+        })
+        .map(|(_, r)| r.center())
+        .next()
+        .expect("the row's value")
+}
+
+#[test]
+fn mixed_values_show_a_dash_and_only_set_fields_are_written() {
+    let (mut h, a, b) = two_doors();
+    let inspector = h.panel(&Tab::Inspector);
+    let row = h.find_in("Swing degrees", inspector).expect("swing row");
+    let dash = h
+        .texts()
+        .iter()
+        .find(|(t, r)| t == "—" && (r.center().y - row.center().y).abs() < 6.0)
+        .map(|(_, r)| *r);
+    assert!(dash.is_some(), "the differing field shows a dash");
+    // Speed is the same on both: it shows its value.
+    let speed = h.find_in("Speed", inspector).unwrap();
+    assert!(
+        h.texts()
+            .iter()
+            .any(|(t, r)| t.starts_with("2.0") && (r.center().y - speed.center().y).abs() < 6.0)
+    );
+    // Position X differs, Y and Z do not.
+    let px = axis_field(&h, "Position", "X");
+    assert!(
+        h.texts()
+            .iter()
+            .any(|(t, r)| t == "—" && (r.center().y - px.y).abs() < 6.0 && r.min.x < px.x + 40.0)
+    );
+
+    // Editing another field leaves the differing swing alone.
+    h.click(value_field(&h, "Speed"));
+    h.idle();
+    h.type_text("3");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(swing(&h, a), Some(110.0));
+    assert_eq!(swing(&h, b), None, "B still uses the default");
+    for id in [a, b] {
+        let s = h.core.active_world().get::<Script>(id).unwrap().clone();
+        assert_eq!(s.fields.get("speed"), Some(&FieldValue::Float(3.0)));
+    }
+    // A typed 0.6 is stored as 0.6, not as the f32 widget's
+    // 0.6000000238418579 (which would end up in the scene file).
+    h.click(value_field(&h, "Speed"));
+    h.idle();
+    h.type_text("0.6");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    let speed = h
+        .core
+        .active_world()
+        .get::<Script>(a)
+        .unwrap()
+        .fields
+        .get("speed")
+        .cloned();
+    assert_eq!(speed, Some(FieldValue::Float(0.6)));
+
+    // Typing the primary's own value into the dash sets it on both.
+    let primary = h.core.selection.primary().unwrap();
+    assert_eq!(primary, b, "the last selected is the primary");
+    h.click(value_field(&h, "Swing degrees"));
+    h.idle();
+    h.type_text("90");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(swing(&h, a), Some(90.0));
+    assert_eq!(swing(&h, b), Some(90.0));
+    // Now they agree: no dash any more.
+    let row = h.find_in("Swing degrees", inspector).unwrap();
+    assert!(
+        !h.texts()
+            .iter()
+            .any(|(t, r)| t == "—" && (r.center().y - row.center().y).abs() < 6.0)
+    );
+}
+
+#[test]
+fn a_typed_mixed_axis_sets_that_axis_and_keeps_the_others() {
+    let (mut h, a, b) = two_doors();
+    h.click(axis_field(&h, "Position", "X"));
+    h.idle();
+    h.type_text("7");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(transform(&h, a).translation, Vec3::new(7.0, 2.0, 3.0));
+    assert_eq!(transform(&h, b).translation, Vec3::new(7.0, 2.0, 3.0));
+    // Tabbing through a mixed field without typing changes nothing.
+    h.core
+        .world
+        .insert(a, Transform::from_translation(Vec3::new(1.0, 2.0, 3.0)))
+        .unwrap();
+    h.idle();
+    h.click(axis_field(&h, "Position", "X"));
+    h.idle();
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(transform(&h, a).translation.x, 1.0);
+    assert_eq!(transform(&h, b).translation.x, 7.0);
+}
+
+#[test]
+fn a_new_selection_starts_the_inspector_at_the_top() {
+    let mut h = Harness::with_screen(LAPTOP);
+    let a = h.core.create_entity("Long", None, None).unwrap();
+    let b = h.core.create_entity("Other", None, None).unwrap();
+    // Enough components to scroll, on both.
+    for id in [a, b] {
+        for kind in [
+            "rigid_body",
+            "collider",
+            "audio_source",
+            "point_light",
+            "camera",
+        ] {
+            let k = ember_runtime::core::ComponentKind::from_name(kind).unwrap();
+            h.core
+                .world
+                .set_component_json(id, k, ember_runtime::core::World::default_component_json(k))
+                .unwrap();
+        }
+    }
+    h.core.selection.set(Some(a));
+    h.idle();
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    let top = h
+        .find_in("Position", inspector)
+        .expect("Transform at the top");
+    // Scroll down.
+    h.hover(inspector.center());
+    for _ in 0..8 {
+        h.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -200.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    // Let the smooth scrolling finish.
+    for _ in 0..60 {
+        h.idle();
+    }
+    let scrolled = h.find_in("Position", inspector);
+    assert!(
+        scrolled.is_none_or(|r| r.min.y < top.min.y - 50.0),
+        "scrolled down"
+    );
+    h.core.selection.set(Some(b));
+    h.idle();
+    h.idle();
+    let pos = h
+        .find_in("Position", inspector)
+        .expect("B's Transform in view");
+    assert!((pos.min.y - top.min.y).abs() < 2.0, "{pos:?} vs {top:?}");
+    // Back to A: where it was.
+    h.core.selection.set(Some(a));
+    h.idle();
+    h.idle();
+    let back = h.find_in("Position", inspector);
+    assert!(back.is_none_or(|r| r.min.y < top.min.y - 50.0), "{back:?}");
+}
+
+#[test]
+fn an_override_appearing_does_not_move_the_fields_and_its_badge_is_whole() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.core
+        .write_script(
+            "scripts/door.spk",
+            "export var swing_degrees: float = 90.0\nexport var slide_height: float = 0.0\nexport var open_time: float = 1.0\nexport var close_after: float = 3.0\nfn on_update(dt: float) {\n}\n",
+            false,
+        )
+        .unwrap();
+    let door = h.core.create_entity("Door", None, None).unwrap();
+    h.core
+        .world
+        .insert(
+            door,
+            Script {
+                path: "scripts/door.spk".into(),
+                ..Script::default()
+            },
+        )
+        .unwrap();
+    let path = h
+        .core
+        .create_prefab(door, "prefabs/door.prefab.ron")
+        .unwrap();
+    let id = h.core.instantiate_prefab(&path, None, None).unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    let before = h.find_in("Open time", inspector).expect("the row");
+    assert!(h.find_containing("overridden").is_none());
+    // Change three fields (as a drag would, one undo step).
+    h.core.begin_edit("Fields");
+    {
+        let mut s = h.core.world.get_mut::<Script>(id).unwrap();
+        s.fields
+            .insert("swing_degrees".into(), FieldValue::Float(110.0));
+        s.fields
+            .insert("slide_height".into(), FieldValue::Float(1.0));
+        s.fields
+            .insert("close_after".into(), FieldValue::Float(5.0));
+    }
+    h.core.end_edit();
+    h.ui.prefab.invalidate();
+    h.idle();
+    h.idle();
+    let after = h.find_in("Open time", inspector).expect("the row");
+    assert_eq!(before.min.y, after.min.y, "the fields stay where they were");
+    // On a laptop the chip is the prefab icon and the count (its words
+    // would run over the card's title); the tooltip names the fields.
+    let badge = h
+        .texts()
+        .iter()
+        .find(|(t, r)| {
+            t.starts_with(super::icons::PACKAGE)
+                && t.contains('3')
+                && inspector.contains(r.center())
+        })
+        .map(|(_, r)| *r)
+        .expect("the badge says how many");
+    assert!(
+        inspector.contains(badge.max),
+        "never cut off: {badge:?} in {inspector:?}"
+    );
+    let title = h
+        .texts()
+        .iter()
+        .find(|(t, r)| t.ends_with("Script") && (r.center().y - badge.center().y).abs() < 6.0)
+        .map(|(_, r)| *r)
+        .expect("the Script title");
+    assert!(badge.min.x > title.max.x, "{badge:?} over {title:?}");
+    let (_, tip) = super::prefab_ui::override_badge_text(
+        id,
+        ember_runtime::core::ComponentKind::Script,
+        &h.core.prefab_visible_overrides(id).unwrap(),
+    )
+    .unwrap();
+    for name in ["Swing degrees", "Slide height", "Close after"] {
+        assert!(tip.contains(name), "{tip}");
+    }
+}
+
+#[test]
+fn tab_walks_the_transform_fields_in_reading_order() {
+    let mut h = Harness::with_screen(LAPTOP);
+    let id = h.core.create_entity("Crate", None, None).unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    h.click(axis_field(&h, "Position", "X"));
+    h.idle();
+    // Type 1..9 into the nine fields, Tab between them.
+    for n in 1..=9 {
+        h.type_text(&n.to_string());
+        h.key(Key::Tab, Modifiers::NONE);
+        h.idle();
+    }
+    h.idle();
+    let t = transform(&h, id);
+    assert_eq!(t.translation, Vec3::new(1.0, 2.0, 3.0), "position X, Y, Z");
+    let (x, y, z) = t.rotation.to_euler(glam::EulerRot::YXZ);
+    let deg = |r: f32| (r.to_degrees() * 10.0).round() / 10.0;
+    assert_eq!(
+        (deg(y), deg(x), deg(z)),
+        (4.0, 5.0, 6.0),
+        "then rotation X, Y, Z"
+    );
+    assert_eq!(t.scale, Vec3::new(7.0, 8.0, 9.0), "then scale X, Y, Z");
+}
+
+#[test]
+fn a_prefab_part_fits_a_laptop_inspector() {
+    let mut h = Harness::with_screen(LAPTOP);
+    let pair = h
+        .core
+        .create_entity("Crate Pair With A Long Name", None, None)
+        .unwrap();
+    h.core.create_entity("Crate", Some(pair), None).unwrap();
+    let path = h
+        .core
+        .create_prefab(pair, "prefabs/crate_pair_with_a_long_name.prefab.ron")
+        .unwrap();
+    let root = h.core.instantiate_prefab(&path, None, None).unwrap();
+    let part = h.core.world.children_ordered(root)[0];
+    h.core.begin_edit("Scale");
+    h.core.world.get_mut::<Transform>(part).unwrap().scale = Vec3::splat(2.0);
+    h.core.end_edit();
+    h.ui.prefab.invalidate();
+    h.core.selection.set(Some(part));
+    h.idle();
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    // The banner offers the way to the instance root without widening
+    // the inspector: every field stays inside it, nothing scrolls sideways.
+    assert!(
+        h.find_containing("Crate Pair With A Long Name").is_some(),
+        "{:?}",
+        h.texts()
+    );
+    let scale = h.find_in("Scale", inspector).expect("the scale row");
+    let rightmost = h
+        .texts()
+        .iter()
+        .filter(|(t, r)| t.starts_with("2.0") && (r.center().y - scale.center().y).abs() < 6.0)
+        .map(|(_, r)| r.max.x)
+        .fold(f32::MIN, f32::max);
+    assert!(rightmost > inspector.min.x, "the scale values are shown");
+    assert!(
+        rightmost <= inspector.max.x,
+        "scale Z ends at {rightmost}, the inspector at {}",
+        inspector.max.x
+    );
+    for button in ["Apply all", "Revert all"] {
+        let r = h.find_in(button, inspector).expect(button);
+        assert!(
+            r.max.x <= inspector.max.x,
+            "{button} at {r:?} in {inspector:?}"
+        );
+    }
+    // The Transform card's override chip does not run over its title.
+    let title = h
+        .texts()
+        .iter()
+        .find(|(t, r)| t.ends_with("Transform") && inspector.contains(r.center()))
+        .map(|(_, r)| *r)
+        .expect("the Transform title");
+    let chip = h
+        .texts()
+        .iter()
+        .find(|(t, r)| {
+            t.starts_with(super::icons::PACKAGE) && (r.center().y - title.center().y).abs() < 6.0
+        })
+        .map(|(_, r)| *r)
+        .expect("the override chip");
+    assert!(
+        chip.min.x >= title.max.x,
+        "chip {chip:?} overlaps the title {title:?}"
+    );
+}

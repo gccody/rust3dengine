@@ -262,8 +262,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let toolbar = !play_follow::through_game_camera(core, ui);
     let (bar, image) = ui_preview::split_toolbar(area, toolbar);
     // The placement strip has a band of its own below the image.
-    let band_h = place_palette::strip_height(ui.view_tools.palette_open, core.is_playing())
-        .min((image.height() - 16.0).max(0.0));
+    let band_h = place_palette::strip_height(
+        ui.view_tools.palette_open,
+        core.is_playing(),
+        ui.view_tools.strip_fit,
+    )
+    .min((image.height() - 16.0).max(0.0));
     let band = Rect::from_min_max(egui::pos2(image.min.x, image.max.y - band_h), image.max);
     let image = Rect::from_min_max(image.min, egui::pos2(image.max.x, image.max.y - band_h));
     ui.view_tools.place_band = (band_h > 0.0).then_some(band);
@@ -551,7 +555,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .or_else(|| response.interact_pointer_pos());
     // ---- Level-design tools that take the left button over: blockout
     // handles, the ruler, placement from the palette.
-    let tool_snap = (ui.snap || modifiers.command).then_some(ui.prefs.snap_translate);
+    // Snapping is a preference (on by default); Ctrl inverts it while held.
+    let snapping = ui.prefs.snap != modifiers.command;
+    let tool_snap = snapping.then_some(ui.prefs.snap_translate);
     // Held keys (V vertex snap, S surface drop) follow the keyboard scope
     // like the scene shortcuts: not while typing or another panel has it.
     let scene_keys =
@@ -624,7 +630,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 press_origin,
                 modifiers,
                 primary_down: primary,
-                snap: ui.snap || modifiers.command,
+                snap: snapping,
                 press_ok,
             };
             ui_tools::viewport_tools(&painter, core, ui, &v.layout, &ui_map, &input)
@@ -643,7 +649,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ctx.memory_mut(|m| m.surrender_focus(f));
         }
     }
-    let snap = ui.snap || modifiers.command;
+    let snap = snapping;
     let snap_cfg = Snap {
         translate: ui.prefs.snap_translate,
         rotate_degrees: ui.prefs.snap_rotate,
@@ -1046,7 +1052,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         &painter,
         core,
         rect,
-        ui.snap.then_some(ui.prefs.snap_translate),
+        ui.prefs.snap.then_some(ui.prefs.snap_translate),
     );
 
     // ---- Asset drop target.
@@ -1446,12 +1452,15 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                     }
                     let snap_resp = widgets::icon_toggle(
                         a,
-                        ui.snap,
+                        ui.prefs.snap,
                         icons::MAGNET,
-                        "Snap (hold Ctrl to snap temporarily). Right-click for increments.",
+                        &Command::ToggleSnap.tip(
+                            &ctx,
+                            "Snapping: moves, turns and scales go in the increments next to this (hold Ctrl while dragging to do the opposite). Right-click for presets.",
+                        ),
                     );
                     if snap_resp.clicked() {
-                        ui.snap = !ui.snap;
+                        commands::run(Command::ToggleSnap, &ctx, core, ui);
                     }
                     snap_resp.context_menu(|m| {
                         m.label(RichText::new("Snap increments").strong());
@@ -1464,7 +1473,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                                     .clicked()
                                 {
                                     ui.prefs.snap_translate = v;
-                                    ui.snap = true;
+                                    ui.prefs.snap = true;
                                     changed = true;
                                 }
                             }
@@ -1494,7 +1503,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                             ui.prefs_dirty = true;
                         }
                     });
-                    snap_step_field(a, ui);
+                    snap_step_fields(a, ui, bar.width() >= SNAP_FIELDS_WIDTH);
                     a.separator();
                     let surface = widgets::icon_toggle(
                         a,
@@ -1589,8 +1598,13 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
     // small view, and hidden by View › Orientation widget.
     if ui.view.orientation {
         let radius = orientation_radius(rect);
-        let center = egui::pos2(rect.max.x - radius - 22.0, rect.min.y + radius + 22.0);
-        orientation_widget(u, core, ui, center, radius);
+        let hud = if core.is_playing() || !ui.view.game_ui {
+            Vec::new()
+        } else {
+            game_ui_rects(core, ui)
+        };
+        let center = orientation_center(rect, radius, &hud);
+        orientation_widget(u, core, ui, center, radius, rect);
     }
     super::mini_inspector::show(&ctx, core, ui, rect);
     if let Some(band) = ui.view_tools.place_band {
@@ -1599,29 +1613,72 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
     stats_overlay(&ctx, core, ui, rect);
 }
 
-/// The typed snap step of the active tool (`[` / `]` halve and double it).
-fn snap_step_field(a: &mut Ui, ui: &mut UiState) {
-    let (mut v, max, unit) = level_tools::active_step(ui);
-    let tip = format!(
-        "Snap step of the {} tool ({unit}). Click to type; drag to change. [ halves, ] doubles.",
-        match ui.gizmo_mode {
-            GizmoMode::Translate => "move",
-            GizmoMode::Rotate => "rotate",
-            GizmoMode::Scale => "scale",
-            GizmoMode::Resize => "resize",
+/// The scene view width from which the toolbar shows the move, rotate and
+/// scale increments side by side (narrower: the active tool's only).
+pub const SNAP_FIELDS_WIDTH: f32 = 980.0;
+
+/// The snap increments beside the magnet: move, rotate and scale (Unreal's
+/// three grid buttons), the active tool's highlighted. In a narrow view only
+/// the active tool's shows. Each is typed or dragged; `[` / `]` halve and
+/// double the active one.
+fn snap_step_fields(a: &mut Ui, ui: &mut UiState, all: bool) {
+    let active = match ui.gizmo_mode {
+        GizmoMode::Translate | GizmoMode::Resize => 0,
+        GizmoMode::Rotate => 1,
+        GizmoMode::Scale => 2,
+    };
+    let mut changed = false;
+    a.spacing_mut().item_spacing.x = 2.0;
+    for (i, name) in ["move", "rotate", "scale"].into_iter().enumerate() {
+        if !all && i != active {
+            continue;
         }
-    );
-    let resp = a
-        .add(
-            egui::DragValue::new(&mut v)
-                .range(crate::snapping::MIN_SNAP_STEP..=max)
-                .speed(0.01)
-                .max_decimals(3)
-                .suffix(unit),
-        )
-        .on_hover_text(tip);
-    if resp.changed() {
-        level_tools::set_active_step(ui, v);
+        let (value, max, unit, speed) = match i {
+            0 => (
+                &mut ui.prefs.snap_translate,
+                crate::snapping::MAX_SNAP_STEP,
+                "m",
+                0.01,
+            ),
+            1 => (
+                &mut ui.prefs.snap_rotate,
+                crate::snapping::MAX_ROTATE_STEP,
+                "°",
+                0.5,
+            ),
+            _ => (
+                &mut ui.prefs.snap_scale,
+                crate::snapping::MAX_SNAP_STEP,
+                "×",
+                0.01,
+            ),
+        };
+        let tip = format!(
+            "Snap step of the {name} tool ({unit}). Click to type; drag to change.{}",
+            if i == active {
+                " [ halves, ] doubles."
+            } else {
+                ""
+            }
+        );
+        let dim = !ui.prefs.snap || i != active;
+        let resp = a.scope(|a| {
+            if dim {
+                a.visuals_mut().override_text_color = Some(PALETTE.text_dim);
+            }
+            a.add(
+                egui::DragValue::new(value)
+                    .range(crate::snapping::MIN_SNAP_STEP..=max)
+                    .speed(speed)
+                    .max_decimals(3)
+                    .suffix(unit),
+            )
+            .on_hover_text(tip)
+        });
+        changed |= resp.inner.changed();
+    }
+    if changed {
+        ui.prefs_dirty = true;
     }
 }
 
@@ -1783,18 +1840,192 @@ pub fn orientation_radius(rect: Rect) -> f32 {
     }
 }
 
+/// Where the pan and zoom handles under the orientation widget centred at
+/// `center` sit.
+pub fn nav_handle_centers(center: Pos2, radius: f32) -> [Pos2; 2] {
+    let below = center.y + radius + 8.0 + NAV_HANDLE_RADIUS + 6.0;
+    [
+        egui::pos2(center.x - NAV_HANDLE_RADIUS - 3.0, below),
+        egui::pos2(center.x + NAV_HANDLE_RADIUS + 3.0, below),
+    ]
+}
+
+/// Radius of the pan and zoom handles under the orientation widget.
+const NAV_HANDLE_RADIUS: f32 = 11.0;
+
+/// The screen area the orientation widget centred at `center` covers,
+/// with its pan and zoom handles.
+pub fn orientation_footprint(center: Pos2, radius: f32) -> Rect {
+    let handles = nav_handle_centers(center, radius);
+    Rect::from_min_max(
+        egui::pos2(center.x - radius - 4.0, center.y - radius - 4.0),
+        egui::pos2(
+            center.x + radius + 4.0,
+            handles[0].y + NAV_HANDLE_RADIUS + 4.0,
+        ),
+    )
+}
+
+/// Where the orientation widget goes in a view of `view`: the top-right
+/// corner, moved down below the game-UI elements the edit-mode preview
+/// draws there (`hud`, in points: a HUD timer pinned to the corner), so
+/// neither covers the other, as Unity keeps its scene gizmo clear of the
+/// overlays. When there is no room below them it stays in the corner.
+pub fn orientation_center(view: Rect, radius: f32, hud: &[Rect]) -> Pos2 {
+    let corner = egui::pos2(view.max.x - radius - 22.0, view.min.y + radius + 22.0);
+    let mut center = corner;
+    for _ in 0..8 {
+        let area = orientation_footprint(center, radius);
+        if area.max.y > view.max.y {
+            break;
+        }
+        let Some(bottom) = hud
+            .iter()
+            .filter(|r| r.intersects(area))
+            .map(|r| r.max.y)
+            .reduce(f32::max)
+        else {
+            return center;
+        };
+        center.y = bottom + radius + 10.0;
+    }
+    corner
+}
+
+/// Screen rects (points) of the game-UI elements that draw something in
+/// the edit-mode preview: non-empty texts, images and controls (not empty
+/// boxes such as a message text waiting for the game's end). From the
+/// preview's last layout.
+fn game_ui_rects(core: &EditorCore, ui: &UiState) -> Vec<Rect> {
+    use ember_runtime::core::ui::{
+        UiButton, UiDropdown, UiImage, UiSlider, UiText, UiTextField, UiToggle,
+    };
+    let Some(v) = &ui.ui_tools.view else {
+        return Vec::new();
+    };
+    let world = core.active_world();
+    let draws = |id: EntityId| match world.get::<UiText>(id) {
+        Some(t) => !t.text.trim().is_empty(),
+        None => {
+            world.has::<UiImage>(id)
+                || world.has::<UiButton>(id)
+                || world.has::<UiToggle>(id)
+                || world.has::<UiSlider>(id)
+                || world.has::<UiTextField>(id)
+                || world.has::<UiDropdown>(id)
+        }
+    };
+    let l = &v.layout;
+    (0..l.nodes.len())
+        .filter(|&i| world.contains(l.nodes[i].entity) && draws(l.nodes[i].entity))
+        .filter_map(|i| {
+            let f = ui_tools::edit_frame(l, i)?;
+            let q = f.space.quad(f.rect)?;
+            let pts: Vec<Pos2> = q.iter().map(|p| v.map.to_points(*p)).collect();
+            let r = Rect::from_points(&pts);
+            r.is_finite().then_some(r)
+        })
+        .collect()
+}
+
+/// The orientation widget: click an axis to look along it, the hub toggles
+/// orthographic. Dragging it orbits, and the hand and magnifier under it pan
+/// and zoom by dragging (Blender's navigation gizmo): the whole camera with
+/// the left button alone, for laptops without a middle button and desktops
+/// whose window manager takes Alt+drag.
 fn orientation_widget(
     u: &mut Ui,
     core: &mut EditorCore,
     ui: &mut UiState,
     center: Pos2,
     radius: f32,
+    view: Rect,
 ) {
     let rot = core.editor_camera.rotation().inverse();
     // Painted in the view's own layer (like its hit areas), so floating
     // windows such as the documentation viewer cover it.
     let painter = u.painter().clone();
-    painter.circle_filled(center, radius + 8.0, Color32::from_black_alpha(70));
+    // Registered before the axes, so a click on an axis still picks it and
+    // a drag anywhere on the disc orbits.
+    let disc = u
+        .interact(
+            Rect::from_center_size(center, EVec2::splat((radius + 8.0) * 2.0)),
+            u.scope_id().with("orient_disc"),
+            Sense::drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::Grab);
+    let disc_fill = if disc.dragged() {
+        Color32::from_white_alpha(40)
+    } else if disc.hovered() {
+        Color32::from_black_alpha(110)
+    } else {
+        Color32::from_black_alpha(70)
+    };
+    painter.circle_filled(center, radius + 8.0, disc_fill);
+    let size = Vec2::new(view.width(), view.height());
+    if disc.drag_started() {
+        ui.view_tools.widget_pivot = Some(view_tools::orbit_pivot(
+            &core.editor_camera,
+            ui.view_tools.selection_bounds,
+            ui.prefs.orbit_selection,
+            size,
+        ));
+    }
+    if disc.dragged()
+        && let Some(pivot) = ui.view_tools.widget_pivot
+    {
+        let d = disc.drag_delta();
+        core.editor_camera.orbit_around(pivot, Vec2::new(d.x, d.y));
+    }
+    if disc.drag_stopped() {
+        ui.view_tools.widget_pivot = None;
+    }
+    let [pan_at, zoom_at] = nav_handle_centers(center, radius);
+    for (at, icon, tip, pan) in [
+        (pan_at, icons::HAND_GRABBING, "Drag to pan the view", true),
+        (
+            zoom_at,
+            icons::MAGNIFYING_GLASS,
+            "Drag up or down to zoom",
+            false,
+        ),
+    ] {
+        let r = u
+            .interact(
+                Rect::from_center_size(at, EVec2::splat(NAV_HANDLE_RADIUS * 2.0)),
+                u.scope_id().with(("nav_handle", pan)),
+                Sense::drag(),
+            )
+            .on_hover_cursor(if pan {
+                egui::CursorIcon::Move
+            } else {
+                egui::CursorIcon::ResizeVertical
+            })
+            .on_hover_text(tip);
+        let fill = if r.dragged() {
+            Color32::from_white_alpha(60)
+        } else if r.hovered() {
+            Color32::from_black_alpha(130)
+        } else {
+            Color32::from_black_alpha(80)
+        };
+        painter.circle_filled(at, NAV_HANDLE_RADIUS, fill);
+        painter.text(
+            at,
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::proportional(13.0),
+            Color32::from_gray(225),
+        );
+        if r.dragged() {
+            let d = r.drag_delta();
+            if pan {
+                core.editor_camera.pan(Vec2::new(d.x, d.y), view.height());
+            } else {
+                core.editor_camera.zoom(-d.y / 40.0);
+            }
+        }
+    }
     let mut axes: Vec<(Vec3, &str, Color32)> = vec![
         (Vec3::X, "X", PALETTE.axis_x),
         (Vec3::Y, "Y", PALETTE.axis_y),
@@ -1892,7 +2123,7 @@ pub fn overlay_lines(
             &mut lines,
             &core.editor_camera,
             core.grid_height(),
-            ui.snap.then_some(ui.prefs.snap_translate),
+            ui.prefs.snap.then_some(ui.prefs.snap_translate),
         );
     }
     if game_view {
@@ -2356,6 +2587,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_orientation_widget_moves_below_a_hud_in_its_corner() {
+        let view = Rect::from_min_size(egui::pos2(200.0, 100.0), egui::vec2(800.0, 500.0));
+        let r = orientation_radius(view);
+        let corner = orientation_center(view, r, &[]);
+        assert_eq!(corner, egui::pos2(1000.0 - r - 22.0, 100.0 + r + 22.0));
+        // A score at the left does not move it.
+        let score = Rect::from_min_size(egui::pos2(220.0, 110.0), egui::vec2(300.0, 40.0));
+        assert_eq!(orientation_center(view, r, &[score]), corner);
+        // A timer in the corner: the widget goes below it, clear of it.
+        let timer = Rect::from_min_max(egui::pos2(880.0, 110.0), egui::pos2(990.0, 150.0));
+        let c = orientation_center(view, r, &[score, timer]);
+        assert!(c.y > corner.y);
+        assert!(!orientation_footprint(c, r).intersects(timer));
+        assert!(orientation_footprint(c, r).max.y <= view.max.y);
+        // No room below (a full-height panel at the right): stays put.
+        let side = Rect::from_min_max(egui::pos2(900.0, 100.0), egui::pos2(1000.0, 600.0));
+        assert_eq!(orientation_center(view, r, &[side]), corner);
+    }
 
     #[test]
     fn regaining_game_input_does_not_jump_the_camera() {

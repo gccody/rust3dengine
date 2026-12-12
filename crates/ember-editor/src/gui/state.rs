@@ -45,6 +45,10 @@ pub enum Tab {
     Connections,
     /// An animation graph (`.animgraph.ron`) open in the graph editor.
     AnimGraph(String),
+    /// The Undo History: every step, click one to go back to it.
+    History,
+    /// The documentation viewer, docked (see `gui::doc_viewer`).
+    Docs,
 }
 
 impl Tab {
@@ -315,6 +319,10 @@ pub struct Prefs {
     pub look_sensitivity: f32,
     /// Invert vertical mouse-look.
     pub invert_y: bool,
+    /// Gizmo and keyboard transforms snap to the increments below (on by
+    /// default, like Unreal's grid snapping, so blocked-out pieces line up;
+    /// holding Ctrl while dragging inverts it).
+    pub snap: bool,
     /// Translation snap increment (units).
     pub snap_translate: f32,
     /// Rotation snap increment (degrees).
@@ -371,6 +379,12 @@ pub struct Prefs {
     /// `place_facing_camera`, whose saved `false` was the old default rather
     /// than a choice, so it is deliberately not read back.)
     pub place_world_aligned: bool,
+    /// The placement strip names its pieces under their icons when the
+    /// scene view is wide enough (off: icons only).
+    pub place_labels: bool,
+    /// The documentation viewer is a dock panel beside the scene view
+    /// (off: a floating window over it).
+    pub docs_docked: bool,
     /// Size of the gizmo and blockout handles on screen and of their hit
     /// areas (1 = default; bigger for touchpads and high-DPI laptops).
     pub handle_scale: f32,
@@ -397,6 +411,7 @@ impl Default for Prefs {
             camera_speed: 1.0,
             look_sensitivity: 1.0,
             invert_y: false,
+            snap: true,
             snap_translate: 0.5,
             snap_rotate: 15.0,
             snap_scale: 0.1,
@@ -407,7 +422,7 @@ impl Default for Prefs {
             orbit_selection: true,
             direct_pick: false,
             middle_drag: super::view_tools::MiddleDrag::Pan,
-            orbit_modifier: super::view_tools::OrbitModifier::Alt,
+            orbit_modifier: super::view_tools::OrbitModifier::Auto,
             recent_projects: Vec::new(),
             export_target: None,
             export_players: BTreeMap::new(),
@@ -416,6 +431,8 @@ impl Default for Prefs {
             save_blocked: false,
             physical_light_units: false,
             place_world_aligned: false,
+            place_labels: true,
+            docs_docked: true,
             handle_scale: 1.0,
             layouts: BTreeMap::new(),
             collapsed_components: Default::default(),
@@ -604,8 +621,6 @@ pub struct UiState {
     pub gizmo_mode: GizmoMode,
     /// Gizmo orientation.
     pub gizmo_space: GizmoSpace,
-    /// Always snap gizmo edits.
-    pub snap: bool,
     /// Viewport overlays.
     pub view: ViewOptions,
     /// The light probe overlay's cached data and geometry.
@@ -741,6 +756,15 @@ pub struct UiState {
     pub dock_tab_rects: Vec<(Tab, Rect)>,
     /// The tabs that were active in their tab bars last frame.
     pub dock_active: Vec<Tab>,
+    /// The dock tab the user clicked this frame: its panel opens if it was
+    /// collapsed.
+    pub expand_request: Option<Tab>,
+    /// Panels collapsed to their tab bar (see [`super::dock_fit`]).
+    pub collapsed_panels: Vec<super::dock_fit::Collapsed>,
+    /// Tabs drawn as an icon only this frame (their tab bar is too narrow).
+    pub compact_tabs: Vec<Tab>,
+    /// Each tab's button width with its full title (measured when drawn so).
+    pub tab_full_widths: Vec<(Tab, f32)>,
     /// Script debugger panel state.
     pub debug: super::debugger::DebugUi,
     /// Game UI handles in the scene view.
@@ -890,7 +914,6 @@ impl Default for UiState {
             dock: default_layout(),
             gizmo_mode: GizmoMode::Translate,
             gizmo_space: GizmoSpace::World,
-            snap: false,
             view: ViewOptions::default(),
             probe_view: super::probe_view::ProbeView::default(),
             scripts: BTreeMap::new(),
@@ -953,6 +976,10 @@ impl Default for UiState {
             layout_auto_state: Default::default(),
             dock_tab_rects: Vec::new(),
             dock_active: Vec::new(),
+            expand_request: None,
+            collapsed_panels: Vec::new(),
+            compact_tabs: Vec::new(),
+            tab_full_widths: Vec::new(),
             maximize_request: None,
             debug: Default::default(),
             ui_tools: Default::default(),
@@ -1121,14 +1148,15 @@ impl UiState {
         }
         let near = match &tab {
             Tab::Script(_) | Tab::AnimGraph(_) | Tab::Scene => Some(Tab::Scene),
-            Tab::Inspector | Tab::World | Tab::Debug => Some(Tab::Inspector),
+            Tab::Inspector | Tab::World | Tab::Debug | Tab::History => Some(Tab::Inspector),
             Tab::Assets
             | Tab::Console
             | Tab::Search
             | Tab::Library
             | Tab::Profiler
             | Tab::Connections => Some(Tab::Console),
-            Tab::Hierarchy => None,
+            // Beside the scene view, so a tutorial is read while it is done.
+            Tab::Hierarchy | Tab::Docs => None,
         };
         let target = near.and_then(|n| {
             self.dock
@@ -1164,6 +1192,7 @@ impl UiState {
                             Tab::Inspector | Tab::World | Tab::Debug => {
                                 tree.split_right(np.node, 0.75, tabs)
                             }
+                            Tab::Docs => tree.split_right(np.node, 0.55, tabs),
                             _ => tree.split_below(np.node, 0.7, tabs),
                         };
                         self.focus_tab_now(tab);
@@ -1212,6 +1241,11 @@ impl UiState {
     /// Is any tab of this kind open?
     pub fn has_tab(&self, tab: &Tab) -> bool {
         self.dock.iter_all_tabs().any(|(_, t)| t == tab)
+    }
+
+    /// Is `tab` asked to open (or come forward) on the next frame?
+    pub fn tab_requested(&self, tab: &Tab) -> bool {
+        self.tab_requests.contains(tab)
     }
 }
 

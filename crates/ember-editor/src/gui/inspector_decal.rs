@@ -171,7 +171,7 @@ pub fn decal_ui(u: &mut Ui, salt: u64, json: &mut Json, ctx: &mut FieldCtx<'_>) 
         u,
         "Affects colour",
         Some("Off: only the normal map changes the surface (a dent without paint)."),
-        |u| u.checkbox(&mut d.affect_color, "").changed(),
+        |u| widgets::checkbox(u, &mut d.affect_color).changed(),
     );
     c |= row_with_tip(
         u,
@@ -179,7 +179,7 @@ pub fn decal_ui(u: &mut Ui, salt: u64, json: &mut Json, ctx: &mut FieldCtx<'_>) 
         Some(
             "Replace the surface's roughness and metalness (wet puddles on dry asphalt, rust on paint), weighted by the opacity and the texture's alpha.",
         ),
-        |u| u.checkbox(&mut d.affect_surface, "").changed(),
+        |u| widgets::checkbox(u, &mut d.affect_surface).changed(),
     );
     let surface = d.affect_surface;
     c |= row_with_tip(u, "Roughness", None, |u| {
@@ -244,7 +244,8 @@ pub fn decal_ui(u: &mut Ui, salt: u64, json: &mut Json, ctx: &mut FieldCtx<'_>) 
             "Surfaces turned further than this from the projection fade out, so a floor decal does not smear down the sides of steps.",
         ),
         |u| {
-            u.add(
+            widgets::add_slider(
+                u,
                 egui::Slider::new(&mut d.max_angle, 0.0..=90.0)
                     .suffix("°")
                     .fixed_decimals(0),
@@ -262,7 +263,7 @@ pub fn decal_ui(u: &mut Ui, salt: u64, json: &mut Json, ctx: &mut FieldCtx<'_>) 
         u,
         "Sort",
         Some("Where decals overlap, higher values are drawn on top."),
-        |u| u.add(egui::DragValue::new(&mut d.sort)).changed(),
+        |u| widgets::number(u, egui::DragValue::new(&mut d.sort)).changed(),
     );
     c |= decal_layers_row(
         u,

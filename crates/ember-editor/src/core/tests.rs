@@ -1686,3 +1686,57 @@ fn console_lists_each_compile_problem_once_and_drops_it_when_fixed() {
     core.step(2, 1.0 / 60.0).unwrap();
     assert_eq!(errors(&core), 0, "{:?}", core.log.since(0));
 }
+
+#[test]
+fn the_history_lists_its_steps_and_jumps_to_any_of_them() {
+    use crate::rpc::methods::{Effects, dispatch};
+    let (_dir, mut core) = project();
+    let rpc = |core: &mut EditorCore, method: &str, params: serde_json::Value| {
+        dispatch(core, None, method, &params, &mut Effects::default()).map_err(|e| format!("{e:?}"))
+    };
+    let base = core.history_steps().done.len();
+    let a = core.create_entity("Wall", None, None).unwrap();
+    core.create_entity("Pillar", None, None).unwrap();
+    core.create_entity("Ramp", None, None).unwrap();
+    let list = rpc(&mut core, "history.list", serde_json::json!({})).unwrap();
+    let done: Vec<String> = serde_json::from_value(list["done"].clone()).unwrap();
+    assert_eq!(
+        &done[base..],
+        ["Create Wall", "Create Pillar", "Create Ramp"]
+    );
+    // Back to right after the wall: two steps undone at once.
+    let r = rpc(
+        &mut core,
+        "history.jump",
+        serde_json::json!({"done": base + 1}),
+    )
+    .unwrap();
+    assert_eq!(
+        r["steps"],
+        serde_json::json!(["Create Ramp", "Create Pillar"])
+    );
+    assert_eq!(r["undone"], 2);
+    assert!(core.world.contains(a));
+    assert!(core.world.find_by_name("Ramp").is_none());
+    assert_eq!(
+        core.history_steps().undone,
+        ["Create Pillar", "Create Ramp"]
+    );
+    // And forward again.
+    rpc(
+        &mut core,
+        "history.jump",
+        serde_json::json!({"done": base + 3}),
+    )
+    .unwrap();
+    assert!(core.world.find_by_name("Ramp").is_some());
+    assert!(
+        rpc(
+            &mut core,
+            "history.jump",
+            serde_json::json!({"done": base + 4})
+        )
+        .is_err()
+    );
+    assert!(rpc(&mut core, "history.jump", serde_json::json!({"done": -1})).is_err());
+}

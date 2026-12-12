@@ -22,14 +22,9 @@ struct Tabs<'a> {
     thumbs: &'a mut Thumbnails,
 }
 
-impl TabViewer for Tabs<'_> {
-    type Tab = Tab;
-
-    fn id(&mut self, tab: &mut Tab) -> egui::Id {
-        egui::Id::unique(("dock_tab", &*tab))
-    }
-
-    fn title(&mut self, tab: &mut Tab) -> WidgetText {
+impl Tabs<'_> {
+    /// A tab's title with its full name.
+    fn full_title(&mut self, tab: &Tab) -> WidgetText {
         match tab {
             Tab::Scene => {
                 let t = format!("{}  Scene", icons::CUBE);
@@ -46,6 +41,8 @@ impl TabViewer for Tabs<'_> {
             Tab::World => format!("{}  Scene Settings", icons::GLOBE_HEMISPHERE_WEST).into(),
             Tab::Assets => format!("{}  Assets", icons::FOLDER_OPEN).into(),
             Tab::Search => format!("{}  Search", icons::MAGNIFYING_GLASS).into(),
+            Tab::History => format!("{}  Undo History", icons::CLOCK).into(),
+            Tab::Docs => format!("{}  Documentation", icons::BOOK_OPEN).into(),
             Tab::Library => format!("{}  Starter Content", icons::PACKAGE).into(),
             Tab::Connections => format!("{}  Connections", icons::LINK).into(),
             Tab::Profiler => {
@@ -88,6 +85,49 @@ impl TabViewer for Tabs<'_> {
             }
         }
     }
+}
+
+impl TabViewer for Tabs<'_> {
+    type Tab = Tab;
+
+    fn id(&mut self, tab: &mut Tab) -> egui::Id {
+        egui::Id::unique(("dock_tab", &*tab))
+    }
+
+    fn title(&mut self, tab: &mut Tab) -> WidgetText {
+        let full = self.full_title(tab);
+        if self.ui.compact_tabs.contains(tab) {
+            // A crowded tab bar: the icon (the name is in the tooltip).
+            let text = full.text().to_string();
+            return super::dock_fit::icon_title(&text).into();
+        }
+        full
+    }
+
+    fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        self.ui.dock_tab_rects.push((tab.clone(), response.rect));
+        if self.ui.compact_tabs.contains(tab) {
+            let name = self.full_title(tab).text().to_string();
+            let name = name
+                .split_once("  ")
+                .map_or(name.as_str(), |(_, n)| n)
+                .to_string();
+            response.clone().on_hover_text(name);
+        } else {
+            let w = response.rect.width();
+            match self.ui.tab_full_widths.iter_mut().find(|(t, _)| t == tab) {
+                Some((_, old)) => *old = w,
+                None => self.ui.tab_full_widths.push((tab.clone(), w)),
+            }
+        }
+        if response.double_clicked() {
+            self.ui.maximize_request = Some(tab.clone());
+        } else if response.clicked() {
+            // A tab of a collapsed panel opens it (checked once the dock is
+            // back in `UiState`: it is taken out while it is drawn).
+            self.ui.expand_request = Some(tab.clone());
+        }
+    }
 
     fn ui(&mut self, u: &mut Ui, tab: &mut Tab) {
         // Remember where the panel was drawn (an undocked panel is its own
@@ -101,6 +141,11 @@ impl TabViewer for Tabs<'_> {
             u.set_max_width(visible);
         }
         let body = u.max_rect().intersect(u.clip_rect());
+        // A panel collapsed to its tab bar (or squeezed to nothing) draws no
+        // body: panels lay themselves out assuming some room.
+        if u.max_rect().height() < 24.0 {
+            return;
+        }
         let painter = u.painter().clone();
         match tab {
             Tab::Scene => viewport::show(u, self.core, self.ui),
@@ -111,6 +156,8 @@ impl TabViewer for Tabs<'_> {
             Tab::Console => console::show(u, self.core, self.ui),
             Tab::Debug => debugger::show(u, self.core, self.ui),
             Tab::Search => search_panel::show(u, self.core, self.ui),
+            Tab::History => super::history_panel::show(u, self.core, self.ui),
+            Tab::Docs => super::doc_viewer::panel(u, self.core, self.ui),
             Tab::Library => super::library::show(u, self.core, self.ui),
             Tab::Profiler => super::profiler_panel::show(u, self.core, self.ui),
             Tab::Connections => super::connections_panel::show(u, self.core, self.ui),
@@ -168,13 +215,6 @@ impl TabViewer for Tabs<'_> {
         !matches!(tab, Tab::Scene)
     }
 
-    fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
-        self.ui.dock_tab_rects.push((tab.clone(), response.rect));
-        if response.double_clicked() {
-            self.ui.maximize_request = Some(tab.clone());
-        }
-    }
-
     fn context_menu(&mut self, u: &mut Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
         if let Tab::AnimGraph(p) = tab {
             if u.button(format!("{}  Show in Assets", icons::FOLDER_OPEN))
@@ -208,6 +248,10 @@ fn dock_style(ctx: &egui::Context) -> Style {
     s.main_surface_border_stroke = Stroke::NONE;
     s.separator.width = 2.0;
     s.separator.extra_interact_width = 6.0;
+    // The smallest a panel can be dragged to: its tab bar, so a panel under
+    // the scene view can collapse to it (`dock_fit`); the default 175 would
+    // clamp a collapsed panel open again.
+    s.separator.extra = super::dock_fit::COLLAPSED_HEIGHT;
     s.separator.color_idle = p.bg_deep;
     s.separator.color_hovered = p.accent.gamma_multiply(0.7);
     s.separator.color_dragged = p.accent;
@@ -373,6 +417,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     m.close();
                 }
             }
+            commands::menu_item(m, Command::ShowHistory, core, ui);
             m.separator();
             for c in [
                 Command::Cut,
@@ -477,6 +522,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 Command::ShowDebug,
                 Command::ShowProfiler,
                 Command::ShowConnections,
+                Command::ShowHistory,
             ] {
                 commands::menu_item(m, c, core, ui);
             }
@@ -506,6 +552,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             m.menu_button(format!("{}  Layout", icons::SQUARES_FOUR), |m| {
                 commands::menu_item(m, Command::ResetLayout, core, ui);
                 commands::menu_item(m, Command::CompactLayout, core, ui);
+                commands::menu_item(m, Command::ToggleBottomPanel, core, ui);
                 saved_layouts_menu(m, ui);
                 m.separator();
                 commands::menu_item(m, Command::SaveLayoutAs, core, ui);
@@ -585,6 +632,17 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     super::doc_viewer::open(ui, page);
                     m.close();
                 }
+            }
+            m.separator();
+            let mut docked = ui.prefs.docs_docked;
+            if m.checkbox(&mut docked, "Documentation as a panel")
+                .on_hover_text(
+                    "On: pages open in a Documentation panel beside the scene view. Off: in a floating window",
+                )
+                .changed()
+            {
+                super::doc_viewer::set_docked(ui, docked);
+                m.close();
             }
             m.separator();
             commands::menu_item(m, Command::Shortcuts, core, ui);
@@ -753,9 +811,10 @@ pub fn status_hint(ctx: &egui::Context, core: &EditorCore, ui: &UiState) -> Stri
             super::view_tools::MiddleDrag::Pan => "Middle-drag: pan (Shift: orbit)",
             super::view_tools::MiddleDrag::Orbit => "Middle-drag: orbit (Shift: pan)",
         };
+        let orbit = ui.prefs.orbit_modifier.effective().label();
         join(vec![
             Some(format!(
-                "Right-drag: look + WASD fly (wheel: fly speed) · {middle} · Wheel: zoom"
+                "Right-drag: look + WASD fly (wheel: fly speed) · {orbit}+drag: orbit · {middle} · Wheel: zoom"
             )),
             key(Command::Frame).map(|k| format!("{k}: frame")),
             (tools.len() == 3).then(|| format!("{}: move/rotate/scale", tools.join("/"))),
@@ -1008,6 +1067,13 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     for (from, to) in core.take_file_moves() {
         dialogs::rename_open_documents(ui, &from, &to);
     }
+    super::dock_fit::enforce(ui);
+    ui.compact_tabs = super::dock_fit::compact_tabs(&ui.dock, |t| {
+        ui.tab_full_widths
+            .iter()
+            .find(|(x, _)| x == t)
+            .map_or(110.0, |(_, w)| *w)
+    });
     let mut dock = std::mem::replace(&mut ui.dock, DockState::new(Vec::new()));
     ui.dock_tab_rects.clear();
     egui::CentralPanel::default()
@@ -1023,6 +1089,14 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     let rects = std::mem::take(&mut ui.dock_tab_rects);
     ui.dock_active = super::layouts::reveal_active_tabs(&mut dock, &rects, &ui.dock_active);
     ui.dock = dock;
+    if let Some(tab) = ui.expand_request.take() {
+        super::dock_fit::expand(ui, &tab);
+    }
+    if ui.maximized.is_none()
+        && let Some(tab) = super::dock_fit::chevrons(&ctx, ui)
+    {
+        super::dock_fit::toggle(ui, &tab);
+    }
     super::focus::end_dock(ui);
     hierarchy::rename_frame(&ctx, core, ui);
     ui.apply_tab_requests();
@@ -1064,6 +1138,8 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     toasts(&ctx, ui);
     let flying = ctx.input(|i| i.pointer.secondary_down()) && ui.viewport_hover.is_some();
     commands::handle_shortcuts(&ctx, core, ui, flying);
+    // After every way of creating (menus, drops, palette, shortcuts).
+    super::focus::follow_new_selection(&ctx, core, ui);
     // Escape also cancels a box selection or drag.
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         ui.marquee = None;

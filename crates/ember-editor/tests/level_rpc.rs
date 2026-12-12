@@ -155,6 +155,13 @@ fn place_prefab_turns_and_nests_beside_the_given_entity() {
     let undo = core.history.undo_len();
     place(&mut core, 15.0, json!({}));
     assert_eq!(core.history.undo_len(), undo + 1);
+    // With an active folder (and no `beside`): into it.
+    let props = ok(&mut core, "entity.create_folder", json!({"name": "Props"}));
+    let props = EntityId(props["id"].as_u64().unwrap());
+    ok(&mut core, "entity.active_folder", json!({"id": props.0}));
+    let filed = place(&mut core, 18.0, json!({}));
+    assert_eq!(core.world.parent(filed), Some(props));
+    ok(&mut core, "entity.active_folder", json!({"id": null}));
     for bad in [json!({"beside": 999_999}), json!({"yaw_degrees": "east"})] {
         let mut p = json!({
             "path": "prefabs/crate.prefab.ron",

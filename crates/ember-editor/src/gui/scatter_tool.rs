@@ -178,14 +178,10 @@ pub fn input(
         match ScatterStroke::new(&ui.view_tools.scatter.settings, seed) {
             Ok(stroke) => {
                 let erasing = shift;
-                core.begin_edit(&if erasing {
-                    "Erase Scattered Props".to_string()
-                } else {
-                    format!(
-                        "Scatter {}",
-                        crate::core::scatter::folder_name(&stroke.settings)
-                    )
-                });
+                core.begin_edit(&crate::core::scatter::stroke_label(
+                    &stroke.settings,
+                    erasing,
+                ));
                 let s = &mut ui.view_tools.scatter;
                 s.erasing = erasing;
                 s.stroke = Some(stroke);

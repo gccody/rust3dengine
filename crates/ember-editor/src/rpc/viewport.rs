@@ -80,7 +80,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "level.place_prefab",
         params: "path: string, origin: [x,y,z], direction: [x,y,z], snap?: float, yaw_degrees?: float (0), beside?: int",
-        doc: "Placement palette for prefabs: instantiate a linked prefab with its lowest point resting on level.placement_point, turned `yaw_degrees` about +Y from the prefab's own (world-aligned) orientation, uniquely named (`Crate (2)`). With `beside`, it goes where the Place bar puts pieces while that entity is selected: into it when it is a plain group, else right after it among its siblings; otherwise at the end of the root list. One undo step. Returns {id, point}.",
+        doc: "Placement palette for prefabs: instantiate a linked prefab with its lowest point resting on level.placement_point, turned `yaw_degrees` about +Y from the prefab's own (world-aligned) orientation, uniquely named (`Crate (2)`). With `beside`, it goes where the Place bar puts pieces while that entity is selected: into it when it is a plain group, else right after it among its siblings; otherwise into the active folder (`entity.active_folder`) or at the end of the root list. One undo step. Returns {id, point}.",
     },
     MethodDoc {
         name: "level.bounds",
@@ -346,7 +346,10 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                     )));
                 }
                 Some(id) => nest_for(core.active_world(), Some(id)),
-                None => Nest::ROOT,
+                None => core.active_folder().map_or(Nest::ROOT, |f| Nest {
+                    parent: Some(f),
+                    index: None,
+                }),
             };
             let hit = core
                 .placement_point(origin, dir, snap, &[])

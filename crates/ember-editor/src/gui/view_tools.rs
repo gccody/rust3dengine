@@ -43,9 +43,7 @@ impl MiddleDrag {
     /// Display name for menus.
     pub fn label(self) -> &'static str {
         match self {
-            MiddleDrag::Pan => {
-                "Pan (Unity/Godot; Shift+middle, Alt+middle or Alt+left drag orbits)"
-            }
+            MiddleDrag::Pan => "Pan (Unity/Godot; Shift+middle or Alt+middle drag orbits)",
             MiddleDrag::Orbit => "Orbit (Blender; Shift pans, Ctrl zooms)",
         }
     }
@@ -53,12 +51,21 @@ impl MiddleDrag {
 
 /// The modifier that turns a left drag into an orbit and a right drag
 /// into a zoom (Unity, Unreal and Maya use Alt). Many Linux window
-/// managers take Alt+drag for moving windows; Ctrl+Alt or Shift+Alt keeps
-/// the one-handed orbit there. Alt+middle drag orbits whatever this is.
+/// managers take Alt+drag for moving windows; [`OrbitModifier::Auto`] (the
+/// default) then orbits with Ctrl+Alt instead (see [`super::wm_drag`]).
+/// Alt+middle drag orbits whatever this is, and so does dragging the
+/// orientation widget.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrbitModifier {
-    /// Alt (Unity, Unreal, Maya).
+    /// Alt, or Ctrl+Alt where the window manager takes Alt+drag. Written
+    /// `Alt` in preference files, as the old default was: files saved
+    /// before this choice existed mean this, and keep reading back
+    /// unchanged (no "replaced value" warning, no backup copy).
     #[default]
+    #[serde(rename = "Alt", alias = "Auto")]
+    Auto,
+    /// Alt (Unity, Unreal, Maya) even where the window manager takes it.
+    #[serde(rename = "AltAlways")]
     Alt,
     /// Ctrl+Alt.
     CtrlAlt,
@@ -68,7 +75,8 @@ pub enum OrbitModifier {
 
 impl OrbitModifier {
     /// Every choice, in menu order.
-    pub const ALL: [OrbitModifier; 3] = [
+    pub const ALL: [OrbitModifier; 4] = [
+        OrbitModifier::Auto,
         OrbitModifier::Alt,
         OrbitModifier::CtrlAlt,
         OrbitModifier::ShiftAlt,
@@ -77,17 +85,38 @@ impl OrbitModifier {
     /// Display name (`"Ctrl+Alt"`).
     pub fn label(self) -> &'static str {
         match self {
+            OrbitModifier::Auto => "Automatic",
             OrbitModifier::Alt => "Alt",
             OrbitModifier::CtrlAlt => "Ctrl+Alt",
             OrbitModifier::ShiftAlt => "Shift+Alt",
         }
     }
 
-    /// Whether exactly this modifier combination is held.
+    /// The combination in effect: [`OrbitModifier::Auto`] is Alt unless
+    /// the window manager takes Alt+drag (`wm_takes_alt`), then Ctrl+Alt.
+    pub fn resolve(self, wm_takes_alt: bool) -> OrbitModifier {
+        match self {
+            OrbitModifier::Auto if wm_takes_alt => OrbitModifier::CtrlAlt,
+            OrbitModifier::Auto => OrbitModifier::Alt,
+            other => other,
+        }
+    }
+
+    /// The combination in effect on this desktop.
+    pub fn effective(self) -> OrbitModifier {
+        self.resolve(super::wm_drag::takes_alt())
+    }
+
+    /// Whether exactly this modifier combination is held (on this desktop).
     pub fn held(self, m: Modifiers) -> bool {
+        self.effective().held_exactly(m)
+    }
+
+    /// Whether exactly this (resolved) combination is held.
+    pub fn held_exactly(self, m: Modifiers) -> bool {
         m.alt
             && match self {
-                OrbitModifier::Alt => !m.command && !m.shift,
+                OrbitModifier::Auto | OrbitModifier::Alt => !m.command && !m.shift,
                 OrbitModifier::CtrlAlt => m.command && !m.shift,
                 OrbitModifier::ShiftAlt => m.shift && !m.command,
             }
@@ -97,8 +126,8 @@ impl OrbitModifier {
     /// (the window manager may be about to take the drag).
     pub fn hint(self) -> String {
         format!(
-            "{}+drag orbits · if the window moves instead, use Alt+middle or Shift+middle drag, or choose another orbit modifier in Preferences › Scene View",
-            self.label()
+            "{}+drag orbits · if the window moves instead, use Alt+middle drag, drag the orientation widget, or choose another orbit modifier in Preferences › Scene View",
+            self.effective().label()
         )
     }
 }
@@ -694,6 +723,8 @@ pub struct ViewToolsState {
     pub prefab_extent: std::cell::RefCell<Option<(String, (Vec3, Vec3))>>,
     /// The pivot of the orbit in progress.
     pub orbit_pivot: Option<Vec3>,
+    /// The pivot of an orbit by dragging the orientation widget.
+    pub widget_pivot: Option<Vec3>,
     /// The ruler is active (drags measure instead of selecting).
     pub ruler_on: bool,
     /// The last measurement (from, to).
@@ -719,6 +750,8 @@ pub struct ViewToolsState {
     /// The band below the scene image the placement strip is drawn in
     /// (`None` while the strip is hidden).
     pub place_band: Option<Rect>,
+    /// How the placement strip laid out last frame (labels or icons, rows).
+    pub strip_fit: super::place_palette::StripFit,
     /// Quarter turns about +Y of the pieces placed next, in radians (0:
     /// world-aligned; see [`super::place_palette::placement_yaw`]).
     pub place_yaw: f32,
@@ -1474,8 +1507,39 @@ mod tests {
         assert!(OrbitModifier::ShiftAlt.held(m(true, false, true)));
         assert!(!OrbitModifier::ShiftAlt.held(m(false, false, true)));
         for o in OrbitModifier::ALL {
-            assert!(o.hint().starts_with(o.label()), "{o:?}");
+            assert!(o.hint().starts_with(o.effective().label()), "{o:?}");
         }
+    }
+
+    #[test]
+    fn automatic_orbit_avoids_a_window_manager_that_takes_alt() {
+        let auto = OrbitModifier::default();
+        assert_eq!(auto, OrbitModifier::Auto);
+        assert_eq!(auto.resolve(false), OrbitModifier::Alt);
+        assert_eq!(auto.resolve(true), OrbitModifier::CtrlAlt);
+        assert_eq!(OrbitModifier::Alt.resolve(true), OrbitModifier::Alt);
+        assert_eq!(
+            OrbitModifier::ShiftAlt.resolve(true),
+            OrbitModifier::ShiftAlt
+        );
+        // Preferences saved with the old default mean "automatic"; an
+        // explicit Alt keeps its own name.
+        let old: OrbitModifier = serde_json::from_str("\"Alt\"").unwrap();
+        assert_eq!(old, OrbitModifier::Auto);
+        let alt = serde_json::to_string(&OrbitModifier::Alt).unwrap();
+        assert_eq!(
+            serde_json::from_str::<OrbitModifier>(&alt).unwrap(),
+            OrbitModifier::Alt
+        );
+        // An old preferences file reads back without a "replaced" warning.
+        let (prefs, problems) = crate::gui::parse_prefs(r#"{"orbit_modifier":"Alt"}"#);
+        assert_eq!(prefs.orbit_modifier, OrbitModifier::Auto);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            crate::gui::state::Prefs::default().orbit_modifier,
+            OrbitModifier::Auto,
+            "a fresh install avoids the window manager's Alt+drag"
+        );
     }
 
     #[test]

@@ -85,6 +85,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Create a hierarchy folder: an organisational entity with no position or components that moves nothing (one undo step); selects it. Returns {id}.",
     },
     MethodDoc {
+        name: "entity.active_folder",
+        params: "id?: int | null (a shown folder; null clears; omitted: only read)",
+        doc: "Get or set the active folder new objects go into (Create, the Place bar, prefabs and models dropped into the scene view), whatever is selected (Blender's active collection). Returns {id: int | null}.",
+    },
+    MethodDoc {
         name: "entity.set_flags",
         params: "ids: [int], locked?: bool, select_as_group?: bool",
         doc: "Set editor flags (one undo step): `locked` keeps the scene view from picking the entities and everything under them; `select_as_group` makes a click on a part select the entity first. Omitted flags are unchanged. Returns {flags: [{id, folder, locked, select_as_group}]}.",
@@ -362,6 +367,19 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 .map_err(from_editor)?;
             core.selection.set(Some(id));
             Ok(json!({"id": id.0}))
+        })(),
+        "entity.active_folder" => (|| {
+            if let Some(v) = p.get("id") {
+                let id = if v.is_null() {
+                    None
+                } else {
+                    Some(EntityId(v.as_u64().ok_or_else(|| {
+                        RpcError::invalid_params("`id` must be a folder's entity id or null")
+                    })?))
+                };
+                core.set_active_folder(id).map_err(from_editor)?;
+            }
+            Ok(json!({"id": core.active_folder().map(|f| f.0)}))
         })(),
         "entity.set_flags" => (|| {
             let list = ids(p, "ids")?;

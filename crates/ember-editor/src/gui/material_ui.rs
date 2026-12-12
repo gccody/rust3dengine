@@ -148,7 +148,7 @@ pub fn mesh_section(
                 Some(
                     "Off: the model's own materials (textures, colours) are used and the values below tint them. On: the inline values below replace the model's materials (primitives without a slot material).",
                 ),
-                |u| u.checkbox(&mut mr.material.override_asset, "").changed(),
+                |u| widgets::checkbox(u, &mut mr.material.override_asset).changed(),
             );
         }
     }
@@ -560,14 +560,15 @@ fn optional_number(
     row_with_tip(u, label, Some(tip), |u| {
         let mut on = value.is_some();
         let mut changed = false;
-        if u.checkbox(&mut on, "").changed() {
+        if widgets::checkbox(u, &mut on).changed() {
             *value = on.then_some(current);
             changed = true;
         }
         match value {
             Some(v) => {
                 u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-                changed |= u.add(widgets::slider(v, range).max_decimals(2)).changed();
+                changed |=
+                    widgets::add_slider(u, widgets::slider(v, range).max_decimals(2)).changed();
             }
             None => {
                 u.label(RichText::new(format!("{current:.2}")).color(PALETTE.text_faint));
@@ -620,7 +621,7 @@ pub fn overrides_section(
             Some("Replaces the emission colour (multiplies an emissive map)."),
             |u| {
                 let mut on = o.emissive.is_some();
-                let changed = u.checkbox(&mut on, "").changed();
+                let changed = widgets::checkbox(u, &mut on).changed();
                 if changed {
                     o.emissive = on.then_some(base.emissive);
                 }
@@ -660,7 +661,7 @@ pub fn overrides_section(
             Some("Replaces the texture tiling, offset and rotation."),
             |u| {
                 let mut on = o.uv_transform.is_some();
-                let changed = u.checkbox(&mut on, "").changed();
+                let changed = widgets::checkbox(u, &mut on).changed();
                 if changed {
                     o.uv_transform = on.then_some(base.uv_transform);
                 }
@@ -726,8 +727,11 @@ pub fn material_fields(u: &mut Ui, salt: u64, m: &mut Material, ctx: &mut FieldC
         Some("0 = plastic, wood, stone… 1 = bare metal."),
         |u| {
             u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-            u.add(widgets::slider(&mut m.metallic, 0.0..=1.0).max_decimals(2))
-                .changed()
+            widgets::add_slider(
+                u,
+                widgets::slider(&mut m.metallic, 0.0..=1.0).max_decimals(2),
+            )
+            .changed()
         },
     );
     c |= row_with_tip(
@@ -736,8 +740,11 @@ pub fn material_fields(u: &mut Ui, salt: u64, m: &mut Material, ctx: &mut FieldC
         Some("0 = mirror-smooth, 1 = fully matte."),
         |u| {
             u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-            u.add(widgets::slider(&mut m.roughness, 0.0..=1.0).max_decimals(2))
-                .changed()
+            widgets::add_slider(
+                u,
+                widgets::slider(&mut m.roughness, 0.0..=1.0).max_decimals(2),
+            )
+            .changed()
         },
     );
     c |= widgets::color3_row(u, "Emissive", &mut m.emissive);

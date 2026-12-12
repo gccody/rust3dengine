@@ -28,6 +28,7 @@ pub mod debugger;
 pub mod dialogs;
 pub mod doc_images;
 pub mod doc_viewer;
+pub mod dock_fit;
 pub mod export_dialog;
 pub mod external_editor;
 pub mod field_hints;
@@ -38,6 +39,7 @@ pub mod grading_ui;
 #[cfg(test)]
 mod harness;
 pub mod hierarchy;
+pub mod history_panel;
 pub mod icons;
 pub mod import_dialog;
 pub mod input_actions_ui;
@@ -51,6 +53,8 @@ pub mod inspector_mesh_collider;
 pub mod inspector_particles;
 pub mod inspector_render;
 pub mod inspector_script;
+#[cfg(test)]
+mod inspector_tests;
 pub mod inspector_vfx;
 pub mod keymap;
 pub mod keymap_ui;
@@ -67,6 +71,7 @@ pub mod lighting_ui;
 mod lookdev_tests;
 pub mod material_ui;
 pub mod mini_inspector;
+pub mod mixed;
 pub mod modal_transform;
 pub mod native_dialog;
 pub mod nav_tools;
@@ -111,6 +116,7 @@ pub use crate::core::watcher;
 #[cfg(test)]
 mod script_list_tests;
 pub mod widgets;
+pub mod wm_drag;
 #[cfg(test)]
 mod workflow_tests;
 
@@ -832,11 +838,13 @@ impl App {
                     };
                     let name = crate::core::unique_instance_name(
                         self.core.active_world(),
-                        &commands::file_title(&path),
+                        &commands::display_title(&path),
                     );
                     let pos = at.unwrap_or_else(|| {
                         commands::spawn_point_snapped(&self.core, self.ui.prefs.snap_translate)
                     });
+                    // Into the active (or selected) folder, like Create.
+                    let nest = self.core.placement_nest();
                     let r = self.core.edit(&format!("Import {name}"), |w, _| {
                         let (root, _) = plan.instantiate_nodes(
                             w,
@@ -845,6 +853,8 @@ impl App {
                         if let Some(mut n) = w.get_mut::<ember_runtime::core::Name>(root) {
                             n.0.clone_from(&name);
                         }
+                        crate::core::placement::apply_nest(w, root, nest)
+                            .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))?;
                         Ok(root)
                     });
                     if let Some(root) = self.ui.report(r, |_| format!("Placed {path}")) {
@@ -1591,6 +1601,9 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     event_loop.set_control_flow(ControlFlow::Poll);
     let egui_ctx = egui::Context::default();
     theme::install(&egui_ctx);
+    // Which modifier the window manager drags windows with (the automatic
+    // orbit modifier avoids it).
+    wm_drag::start_detection();
     let project_dir = core.project_dir.clone();
     let (prefs, prefs_file) = prefs_file::PrefsFile::load(core.prefs_path.clone());
     let mut ui = UiState {

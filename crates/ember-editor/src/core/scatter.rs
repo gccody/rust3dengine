@@ -171,16 +171,45 @@ impl ScatterStroke {
     }
 }
 
-/// The folder scattered props of `settings` go into.
-pub fn folder_name(settings: &ScatterSettings) -> String {
+/// What a stroke of `settings` scatters, for names and undo labels: the
+/// first prefab's display name, with how many others ("Crate +2").
+pub fn props_label(settings: &ScatterSettings) -> String {
+    props_label_with(settings, crate::gui::commands::display_title)
+}
+
+fn props_label_with(settings: &ScatterSettings, title: fn(&str) -> String) -> String {
     let first = settings
         .prefabs
         .first()
-        .map(|p| crate::gui::commands::file_title(p))
+        .map(|p| title(p))
         .unwrap_or_else(|| "Props".into());
     match settings.prefabs.len() {
-        0 | 1 => format!("Scatter: {first}"),
-        n => format!("Scatter: {first} +{}", n - 1),
+        0 | 1 => first,
+        n => format!("{first} +{}", n - 1),
+    }
+}
+
+/// The folder scattered props of `settings` go into ("Scatter: Crate").
+pub fn folder_name(settings: &ScatterSettings) -> String {
+    format!("Scatter: {}", props_label(settings))
+}
+
+/// The folder name earlier versions gave (the raw file title, "Scatter:
+/// crate"): strokes keep filling those folders.
+fn legacy_folder_name(settings: &ScatterSettings) -> String {
+    format!(
+        "Scatter: {}",
+        props_label_with(settings, crate::gui::commands::file_title)
+    )
+}
+
+/// The undo step of a scatter stroke ("Scatter Crate"; the status bar
+/// then says "Undid Scatter Crate").
+pub fn stroke_label(settings: &ScatterSettings, erase: bool) -> String {
+    if erase {
+        "Erase Scattered Props".to_string()
+    } else {
+        format!("Scatter {}", props_label(settings))
     }
 }
 
@@ -223,12 +252,13 @@ impl EditorCore {
     /// stroke's long edit).
     fn scatter_folder(&mut self, settings: &ScatterSettings) -> EditorResult<EntityId> {
         let name = folder_name(settings);
+        let legacy = legacy_folder_name(settings);
         let world = &mut self.world;
         let existing = world
             .entities()
             .into_iter()
             .filter(|&e| world.parent(e).is_none() && is_scatter_folder(world, e))
-            .filter(|&e| world.name(e) == name)
+            .filter(|&e| world.name(e) == name || world.name(e) == legacy)
             .min();
         if let Some(f) = existing {
             return Ok(f);
@@ -413,11 +443,7 @@ impl EditorCore {
             return Err(invalid("another edit is in progress"));
         }
         let mut stroke = ScatterStroke::new(settings, seed)?;
-        let label = if erase {
-            "Erase Scattered Props".to_string()
-        } else {
-            format!("Scatter {}", folder_name(&stroke.settings))
-        };
+        let label = stroke_label(&stroke.settings, erase);
         self.begin_edit(&label);
         let mut result = Ok(());
         for &(p, n) in dabs {
@@ -498,7 +524,20 @@ mod tests {
         assert!(placed.len() >= s.per_dab(), "{}", placed.len());
         let folder = core.world.parent(placed[0]).unwrap();
         assert!(is_scatter_folder(&core.world, folder));
-        assert_eq!(core.world.name(folder), "Scatter: rock");
+        assert_eq!(core.world.name(folder), "Scatter: Rock");
+        assert_eq!(
+            core.history.undo_label(),
+            Some("Scatter Rock"),
+            "names the props once"
+        );
+        // A folder named by an earlier version keeps receiving strokes.
+        core.rename_entity(folder, "Scatter: rock").unwrap();
+        let (more, _) = core
+            .scatter(&s, &[(Vec3::new(30.0, 0.0, 0.0), Vec3::Y)], 3, false)
+            .unwrap();
+        assert_eq!(core.world.parent(more[0]), Some(folder));
+        core.undo().unwrap();
+        core.undo().unwrap();
         for &p in &placed {
             assert_eq!(core.world.parent(p), Some(folder));
             let t = core.world.global_transform(p).to_transform();

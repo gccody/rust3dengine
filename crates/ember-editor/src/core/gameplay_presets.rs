@@ -233,6 +233,27 @@ impl EditorCore {
         at: Vec3,
         parent: Option<EntityId>,
     ) -> EditorResult<EntityId> {
+        self.create_gameplay_in(
+            preset,
+            at,
+            super::placement::Nest {
+                parent,
+                index: None,
+            },
+        )
+    }
+
+    /// [`EditorCore::create_gameplay`] nested at `nest` (the Create menu's
+    /// target: the active folder). The piece is named uniquely ("Coin",
+    /// "Coin (2)", ...) so pieces of a kind can be told apart in the
+    /// Hierarchy and the command palette. One undo step.
+    pub fn create_gameplay_in(
+        &mut self,
+        preset: GameplayPreset,
+        at: Vec3,
+        nest: super::placement::Nest,
+    ) -> EditorResult<EntityId> {
+        let parent = nest.parent;
         if !at.is_finite() {
             return Err(invalid("the position must be finite"));
         }
@@ -260,7 +281,7 @@ impl EditorCore {
                 GameplayPreset::GameRules => "Game Rules",
                 p => p.label(),
             };
-            let id = w.spawn_named(name);
+            let id = w.spawn_named(super::unique_instance_name(w, name));
             let mut t = Transform::from_translation(at);
             match preset {
                 GameplayPreset::SpawnPoint => {
@@ -423,14 +444,30 @@ impl EditorCore {
                 }
                 GameplayPreset::GameRules => {
                     // The rules live on an empty entity; the texts on a screen canvas.
-                    let canvas = w.spawn_named("HUD");
+                    let canvas = w.spawn_named(super::unique_instance_name(w, "HUD"));
                     w.insert(canvas, ember_runtime::core::ui::UiCanvas::default())
                         .map_err(err)?;
+                    // What the rules script shows at the start, so the
+                    // scene view's preview matches the game: the score,
+                    // and the coins when the level has some already.
+                    let coins = w
+                        .entities()
+                        .into_iter()
+                        .filter(|&e| {
+                            w.get::<Tags>(e)
+                                .is_some_and(|t| t.0.iter().any(|x| x == "coin"))
+                        })
+                        .count();
+                    let score_line = if coins > 0 {
+                        format!("Score 0   Coins 0 / {coins}")
+                    } else {
+                        "Score 0".to_string()
+                    };
                     hud_text(
                         w,
                         canvas,
                         "Score Text",
-                        "Coins: 0",
+                        &score_line,
                         [0.0, 0.0],
                         [32.0, 24.0],
                         [560.0, 72.0],
@@ -466,9 +503,20 @@ impl EditorCore {
             if !tags.is_empty() {
                 w.insert(id, Tags(tags)).map_err(err)?;
             }
-            if let Some(p) = parent {
-                w.set_parent_keep_world(id, Some(p)).map_err(err)?;
+            // A piece built of parts (a coin's disc, a checkpoint's pad,
+            // pole and flag) is one object: picked whole in the scene view
+            // and shown collapsed in the Hierarchy, like a prefab instance.
+            if !w.children_ordered(id).is_empty() {
+                w.insert(
+                    id,
+                    ember_runtime::core::EditorFlags {
+                        select_as_group: true,
+                        ..Default::default()
+                    },
+                )
+                .map_err(err)?;
             }
+            super::placement::apply_nest(w, id, nest).map_err(err)?;
             Ok(id)
         })
     }
@@ -562,5 +610,55 @@ mod tests {
             core.create_gameplay(GameplayPreset::Coin, Vec3::ZERO, Some(EntityId(999_999)))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pieces_are_numbered_picked_whole_and_go_into_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let a = core
+            .create_gameplay(GameplayPreset::Coin, Vec3::ZERO, None)
+            .unwrap();
+        let b = core
+            .create_gameplay(GameplayPreset::Coin, Vec3::X, None)
+            .unwrap();
+        assert_eq!(core.world.name(a), "Coin");
+        assert_eq!(core.world.name(b), "Coin (2)");
+        // A coin is a root with a disc: one object in the scene view and
+        // a collapsed row in the Hierarchy.
+        assert!(!core.world.children_ordered(a).is_empty());
+        assert!(core.world.editor_flags(a).select_as_group);
+        let folder = core.create_scene_folder("Area", None, &[]).unwrap();
+        let nest = super::super::placement::Nest {
+            parent: Some(folder),
+            index: None,
+        };
+        let c = core
+            .create_gameplay_in(GameplayPreset::Checkpoint, Vec3::new(4.0, 0.0, 0.0), nest)
+            .unwrap();
+        assert_eq!(core.world.parent(c), Some(folder));
+        let at = core.world.live_global_transform(c).translation();
+        assert!((at.x - 4.0).abs() < 1e-4, "kept its place: {at}");
+        assert!(core.world.editor_flags(c).select_as_group);
+        // The HUD shows what the rules script will show at the start.
+        core.create_gameplay(GameplayPreset::GameRules, Vec3::ZERO, None)
+            .unwrap();
+        let score = core.world.find_by_name("Score Text").unwrap();
+        let text = core.world.get::<UiText>(score).map(|t| t.text.clone());
+        assert_eq!(text.as_deref(), Some("Score 0   Coins 0 / 2"));
+        // A level that already has a "HUD" gets a numbered canvas.
+        let canvas = core.world.parent(score).unwrap();
+        assert_eq!(core.world.name(canvas), "HUD");
+        core.create_gameplay(GameplayPreset::GameRules, Vec3::ZERO, None)
+            .unwrap();
+        let huds: Vec<String> = core
+            .world
+            .entities()
+            .into_iter()
+            .map(|e| core.world.name(e).to_string())
+            .filter(|n| n.starts_with("HUD"))
+            .collect();
+        assert_eq!(huds.len(), 2, "{huds:?}");
+        assert_ne!(huds[0], huds[1], "{huds:?}");
     }
 }

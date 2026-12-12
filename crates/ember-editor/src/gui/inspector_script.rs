@@ -182,7 +182,7 @@ fn entry_ui(
     });
     c |= row_with_tip(u, "Enabled", Some("Disabled scripts don't run."), |u| {
         let mut en = !entry.disabled;
-        let ch = u.checkbox(&mut en, "").changed();
+        let ch = widgets::checkbox(u, &mut en).changed();
         entry.disabled = !en;
         ch
     });
@@ -281,12 +281,16 @@ fn fields_ui(
                     c = true;
                 }
             });
+            // No taller than the row, so setting a value never moves the
+            // fields below it.
+            let row_h = u.spacing().interact_size.y;
             if overridden
-                && widgets::icon_button(
-                    u,
-                    icons::ARROW_COUNTER_CLOCKWISE,
-                    "Reset to the script's default",
+                && u.add_sized(
+                    [22.0, row_h],
+                    egui::Button::new(RichText::new(icons::ARROW_COUNTER_CLOCKWISE).size(13.0))
+                        .frame(false),
                 )
+                .on_hover_text("Reset to the script's default")
                 .clicked()
             {
                 entry.fields.remove(&e.name);
@@ -800,4 +804,48 @@ fn add_script_button(
             });
     });
     picked
+}
+
+/// A Script component's JSON with every exported field the entity leaves at the
+/// script's default filled in with that default, so that two entities can be
+/// compared by the values their scripts actually get (one storing `90` and one
+/// using the default `90` are the same).
+pub(super) fn effective_json(core: &EditorCore, json: &serde_json::Value) -> serde_json::Value {
+    let mut out = json.clone();
+    let fill = |entry: &mut serde_json::Value| {
+        let Some(path) = entry
+            .get("path")
+            .and_then(|p| p.as_str())
+            .map(str::to_string)
+        else {
+            return;
+        };
+        if path.is_empty() {
+            return;
+        }
+        let Some(obj) = entry.as_object_mut() else {
+            return;
+        };
+        let fields = obj
+            .entry("fields")
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+        let Some(fields) = fields.as_object_mut() else {
+            return;
+        };
+        for e in core.script_exports(&path) {
+            if !fields.contains_key(&e.name)
+                && let Some(f) = value_to_field(&e.default)
+                && let Ok(j) = serde_json::to_value(f)
+            {
+                fields.insert(e.name.clone(), j);
+            }
+        }
+    };
+    fill(&mut out);
+    if let Some(more) = out.get_mut("more").and_then(|m| m.as_array_mut()) {
+        for entry in more {
+            fill(entry);
+        }
+    }
+    out
 }

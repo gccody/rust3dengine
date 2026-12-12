@@ -775,8 +775,14 @@ deterministically: every component without the fields equal to their
 default (`ember_core::compact` captures the serde calls of a value and of
 its `Default`, prunes equal fields and verifies by a RON round trip that the
 result reads back identically, falling back to less pruning when a type
-would not), one line per component, entities in id order, the leading
-comment block kept. Documents carry a format version (up to 2; files are
+would not), one line per component (a linked prefab instance too long for
+120 columns instead puts each field, entity override and overridden field
+path on its own line, keys sorted, so one changed override is one changed
+line), floats in their shortest exact form (`0.6`; override values of
+`f32` fields are narrowed to it, script `Float` fields typed in the
+inspector are stored as typed), entities in id order, the leading
+comment block kept. Older files, with instances on one line and long
+floats, load unchanged. Documents carry a format version (up to 2; files are
 written with the lowest version that represents them, so scenes without
 newer features stay readable by older engines); older
 versions go through migration functions (`SCENE_MIGRATIONS`,
@@ -795,7 +801,10 @@ adding one never hides later prefab changes to the others; arrays of objects
 of equal length are compared per element, vectors and colors whole), and the
 prefab entities the instance deleted. While editing, the entities are the
 truth: `PrefabCache::sync_instance` recomputes the overrides after an edit
-(the editor syncs only the instances the edit touched), `rebuild_instance`
+(the editor syncs only the instances the edit touched; before that,
+`EditorCore::align_instance_scripts` gives script fields set back to the
+prefab's value, the script's default included, the prefab's form, so they
+stop being overrides), `rebuild_instance`
 rebuilds the entities from the prefab plus the overrides when a prefab
 changes (added and removed prefab entities propagate, children the instance
 added are kept). Overrides are always computed against the expansion the

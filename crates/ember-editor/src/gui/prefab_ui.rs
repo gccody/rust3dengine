@@ -188,13 +188,67 @@ pub fn overridden_rows(
             _ => Vec::new(),
         })
         .filter(|f| !f.is_empty())
-        .map(|f| {
-            // The row shows the last named part (a script field, `Range`).
-            let name = field_name(kind.name(), &f);
-            let last = name.rsplit(" › ").next().unwrap_or(&name).to_lowercase();
-            (last, f)
-        })
+        .map(|f| (row_label(kind.name(), &f), f))
         .collect()
+}
+
+/// The inspector row label (lower case) that edits the field at `path` of a
+/// `component`: the last named part of the path (a script field, `Range`), or
+/// the hand-made inspector's own wording where it differs from the field name
+/// (`linear_damping` is edited as "Drag"). Used to mark overridden and mixed rows.
+pub fn row_label(component: &str, path: &str) -> String {
+    let key = path
+        .split('/')
+        .rev()
+        .find(|seg| {
+            !seg.is_empty()
+                && seg.parse::<usize>().is_err()
+                && !seg.chars().next().is_some_and(char::is_uppercase)
+        })
+        .unwrap_or("");
+    let alias = match (component, key) {
+        ("camera", "fov_y_degrees") => Some("Field of view"),
+        ("camera", "near") => Some("Near clip"),
+        ("camera", "far") => Some("Far clip"),
+        ("rigid_body", "body_type") => Some("Type"),
+        ("rigid_body", "additional_mass") => Some("Extra mass"),
+        ("rigid_body", "linear_damping") => Some("Drag"),
+        ("rigid_body", "angular_damping") => Some("Spin drag"),
+        ("rigid_body", "lock_rotations") => Some("Stay upright"),
+        ("rigid_body", "ccd") => Some("Fast-moving"),
+        ("rigid_body", "can_sleep") => Some("Sleep when resting"),
+        ("rigid_body", "lock_translation") => Some("Freeze position"),
+        ("rigid_body", "lock_rotation") => Some("Freeze rotation"),
+        ("collider", "half_extents") => Some("Size"),
+        ("collider", "half_height") => Some("Height"),
+        ("collider", "offset") => Some("Center offset"),
+        ("collider", "is_sensor") => Some("Is trigger"),
+        ("collider", "restitution") => Some("Bounciness"),
+        ("collider", "contact_force_threshold") => Some("Contact threshold"),
+        ("collider", "layers") => Some("Belongs to"),
+        ("collider", "mask") => Some("Collides with"),
+        ("audio_source", "spatial") => Some("Spatial (3D)"),
+        ("audio_source", "rolloff") => Some("Falloff"),
+        ("audio_source", "rolloff_factor") => Some("Falloff factor"),
+        ("audio_source", "cone_inner_angle") => Some("Cone inner"),
+        ("audio_source", "cone_outer_angle") => Some("Cone outer"),
+        ("audio_source", "cone_outer_volume") => Some("Outer volume"),
+        ("animator", "unscaled_time") => Some("Ignore pause"),
+        ("animator", "root_motion_yaw") => Some("Turn with root"),
+        ("animator", "root_motion_manual") => Some("Script applies"),
+        ("script", "disabled") => Some("Enabled"),
+        ("script", "path") => Some("Script"),
+        (_, "looping") => Some("Loop"),
+        (_, "translation") => Some("Position"),
+        _ => None,
+    };
+    match alias {
+        Some(a) => a.to_lowercase(),
+        None => {
+            let name = field_name(component, path);
+            name.rsplit(" › ").next().unwrap_or(&name).to_lowercase()
+        }
+    }
 }
 
 /// Human title of a component name (`rigid_body` → `Rigid Body`).
@@ -231,30 +285,29 @@ pub fn inspector_bar(
         .show(u, |u| {
             u.horizontal(|u| {
                 u.label(RichText::new(icons::PACKAGE).color(PALETTE.prefab));
+                // The file name gives way (shortened with "…") to the menu
+                // button, so a narrow inspector never scrolls sideways.
+                let room = (u.available_width() - 28.0).max(40.0);
                 let link = u
-                    .add(
-                        egui::Label::new(
-                            RichText::new(short_name(&m.path))
-                                .color(PALETTE.prefab)
-                                .strong(),
+                    .scope(|u| {
+                        u.set_max_width(room);
+                        u.add(
+                            egui::Label::new(
+                                RichText::new(short_name(&m.path))
+                                    .color(PALETTE.prefab)
+                                    .strong(),
+                            )
+                            .truncate()
+                            .sense(egui::Sense::click()),
                         )
-                        .sense(egui::Sense::click()),
-                    )
+                    })
+                    .inner
                     .on_hover_text(format!(
                         "{}\nLinked prefab instance: changes to the prefab update this entity, and your edits here are kept as overrides. Click to show the file.",
                         m.path
                     ));
                 if link.clicked() {
                     actions.push(PrefabAction::Reveal(m.path.clone()));
-                }
-                if !m.is_root {
-                    let root_name = core.active_world().name(m.root);
-                    if u.small_button(format!("part of {root_name}"))
-                        .on_hover_text("Select the instance root")
-                        .clicked()
-                    {
-                        actions.push(PrefabAction::SelectRoot(m.root));
-                    }
                 }
                 u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
                     if playing {
@@ -292,6 +345,18 @@ pub fn inspector_bar(
                 return;
             }
             u.horizontal_wrapped(|u| {
+                if !m.is_root {
+                    let root_name = core.active_world().name(m.root);
+                    if u
+                        .button(format!("{}  {root_name}", icons::ARROW_U_UP_LEFT))
+                        .on_hover_text(format!(
+                            "Part of the instance {root_name}: click to select its root"
+                        ))
+                        .clicked()
+                    {
+                        actions.push(PrefabAction::SelectRoot(m.root));
+                    }
+                }
                 // A missing prefab cannot be opened (see the banner above).
                 let usable = core.prefab_problem(m.root).is_none();
                 if u.add_enabled(usable, egui::Button::new(format!("{}  Open", icons::PENCIL_SIMPLE)))
@@ -409,9 +474,58 @@ fn overrides_list(
     });
 }
 
-/// The override strip at the top of a component card, if `kind` of `id` is
-/// overridden. Returns the requested actions.
-pub fn override_strip(
+/// What the override badge of a component card says: the short label and
+/// the whole story for its tooltip. `None` when `kind` of `id` is as in the
+/// prefab.
+pub fn override_badge_text(
+    id: EntityId,
+    kind: ComponentKind,
+    list: &[OverrideInfo],
+) -> Option<(String, String)> {
+    let o = list
+        .iter()
+        .find(|o| o.entity == Some(id) && o.component.as_deref() == Some(kind.name()))?;
+    Some(match &o.kind {
+        OverrideKind::Modified { fields } => {
+            // As the rows are labelled ("Swing degrees").
+            let mut names: Vec<String> = fields
+                .iter()
+                .map(|f| {
+                    let l = row_label(kind.name(), f);
+                    let mut c = l.chars();
+                    c.next()
+                        .map(|first| first.to_uppercase().chain(c).collect())
+                        .unwrap_or(l)
+                })
+                .collect();
+            names.dedup();
+            let short = match names.len() {
+                1 => "Overridden".to_string(),
+                n => format!("{n} overridden"),
+            };
+            (
+                short,
+                format!(
+                    "Overridden in this instance: {}.\nThe fields are marked; right-click one to apply or revert it alone.",
+                    names.join(", ")
+                ),
+            )
+        }
+        OverrideKind::Added => (
+            "Added here".to_string(),
+            "This component was added in this instance (the prefab has none).".to_string(),
+        ),
+        _ => ("Overridden".to_string(), describe(o)),
+    })
+}
+
+/// The override badge in the header of a component card of a prefab
+/// instance, with apply and revert buttons, if `kind` of `id` is
+/// overridden. In the header row (laid out right to left), so it never
+/// moves the card's fields and never needs truncating: the full list is in
+/// its tooltip and on the fields themselves. Returns the requested
+/// actions.
+pub fn override_badge(
     u: &mut Ui,
     id: EntityId,
     key: &str,
@@ -419,61 +533,68 @@ pub fn override_strip(
     list: &[OverrideInfo],
 ) -> Vec<PrefabAction> {
     let mut actions = Vec::new();
-    let Some(o) = list
-        .iter()
-        .find(|o| o.entity == Some(id) && o.component.as_deref() == Some(kind.name()))
-    else {
+    let Some((short, tip)) = override_badge_text(id, kind, list) else {
         return actions;
     };
-    let text = match &o.kind {
-        OverrideKind::Modified { fields } => {
-            let f: Vec<String> = fields.iter().map(|f| field_name(kind.name(), f)).collect();
-            format!(
-                "Overridden: {} (right-click a field to apply or revert it alone)",
-                f.join(", ")
-            )
-        }
-        OverrideKind::Added => "Added in this instance".to_string(),
-        _ => describe(o),
+    let target = (Some(key.to_string()), Some(kind));
+    if u.small_button(RichText::new(icons::ARROW_COUNTER_CLOCKWISE).color(PALETTE.prefab))
+        .on_hover_text("Revert this component to the prefab's values")
+        .clicked()
+    {
+        actions.push(PrefabAction::Revert {
+            id,
+            key: target.0.clone(),
+            component: target.1,
+            field: None,
+        });
+    }
+    if u.small_button(RichText::new(icons::ARROW_FAT_UP).color(PALETTE.prefab))
+        .on_hover_text("Apply this component's values to the prefab (updates all instances)")
+        .clicked()
+    {
+        actions.push(PrefabAction::Apply {
+            id,
+            key: target.0,
+            component: target.1,
+            field: None,
+        });
+    }
+    // In a narrow inspector the words would run over the card's title:
+    // then the chip keeps its icon (and the count), the tooltip says the rest.
+    let full = format!("{}  {short}", icons::PACKAGE);
+    let font = egui::TextStyle::Small.resolve(u.style());
+    let need = u
+        .painter()
+        .layout_no_wrap(full.clone(), font, PALETTE.prefab)
+        .size()
+        .x
+        + 10.0;
+    let text = if u.available_width() >= need {
+        full
+    } else {
+        badge_compact(&short)
     };
     egui::Frame::new()
-        .fill(PALETTE.prefab.gamma_multiply(0.12))
+        .fill(PALETTE.prefab.gamma_multiply(0.15))
         .corner_radius(3)
-        .inner_margin(egui::Margin::symmetric(6, 2))
+        .inner_margin(egui::Margin::symmetric(5, 1))
         .show(u, |u| {
-            u.horizontal(|u| {
-                u.label(RichText::new(icons::PACKAGE).small().color(PALETTE.prefab));
-                u.add(
-                    egui::Label::new(RichText::new(text).small().color(PALETTE.prefab)).truncate(),
-                );
-                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
-                    let revert = u
-                        .small_button(icons::ARROW_COUNTER_CLOCKWISE)
-                        .on_hover_text("Revert this component to the prefab's values");
-                    let apply = u.small_button(icons::ARROW_FAT_UP).on_hover_text(
-                        "Apply this component's values to the prefab (updates all instances)",
-                    );
-                    let target = (Some(key.to_string()), Some(kind));
-                    if revert.clicked() {
-                        actions.push(PrefabAction::Revert {
-                            id,
-                            key: target.0.clone(),
-                            component: target.1,
-                            field: None,
-                        });
-                    }
-                    if apply.clicked() {
-                        actions.push(PrefabAction::Apply {
-                            id,
-                            key: target.0,
-                            component: target.1,
-                            field: None,
-                        });
-                    }
-                });
-            });
-        });
+            u.label(RichText::new(text).small().color(PALETTE.prefab))
+        })
+        .response
+        .on_hover_text(tip);
     actions
+}
+
+/// The override chip without its words: the icon, and the count when
+/// several fields are overridden ("3 overridden" → "⬡ 3").
+fn badge_compact(short: &str) -> String {
+    let count: String = short.chars().take_while(char::is_ascii_digit).collect();
+    if count.is_empty() {
+        icons::PACKAGE.to_string()
+    } else {
+        format!("{} {count}", icons::PACKAGE)
+    }
 }
 
 /// Performs a prefab action and reports the outcome.
@@ -670,6 +791,14 @@ pub fn mode_banner(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_narrow_override_chip_keeps_its_icon_and_count() {
+        let icon = icons::PACKAGE;
+        assert_eq!(badge_compact("Overridden"), icon);
+        assert_eq!(badge_compact("Added here"), icon);
+        assert_eq!(badge_compact("12 overridden"), format!("{icon} 12"));
+    }
+
     use super::*;
 
     use crate::core::EditorCore;

@@ -85,6 +85,10 @@ pub enum Command {
     NewFolder,
     /// Move the selection into a new hierarchy folder.
     MoveToNewFolder,
+    /// Make the selected folder the active folder new objects go into.
+    SetActiveFolder,
+    /// Clear the active folder: new objects go to the scene root again.
+    ClearActiveFolder,
     /// Lock the selection against viewport picking, or unlock it.
     ToggleLock,
     /// Mark the selection as selection roots (a click on a part selects
@@ -158,6 +162,8 @@ pub enum Command {
     ResetLayout,
     /// Switch to the compact (big scene view) layout.
     CompactLayout,
+    /// Collapse the panel under the scene view to its tabs, or open it again.
+    ToggleBottomPanel,
     /// Save the current dock layout under a name.
     SaveLayoutAs,
     /// Preferences window.
@@ -232,6 +238,8 @@ pub enum Command {
     /// Show the Connections panel (every signal connection of the scene
     /// and the prefabs).
     ShowConnections,
+    /// Show the Undo History panel (every step; click one to go back to it).
+    ShowHistory,
     /// Start or stop recording profiler frames.
     ProfilerRecord,
     /// Save the recorded profiler frames as a Chrome/Perfetto trace.
@@ -302,6 +310,8 @@ impl Command {
         Command::Group,
         Command::NewFolder,
         Command::MoveToNewFolder,
+        Command::SetActiveFolder,
+        Command::ClearActiveFolder,
         Command::ToggleLock,
         Command::ToggleSelectAsGroup,
         Command::AlignX,
@@ -398,6 +408,7 @@ impl Command {
         Command::ShowDebug,
         Command::ShowProfiler,
         Command::ShowConnections,
+        Command::ShowHistory,
         Command::ProfilerRecord,
         Command::ProfilerExport,
         Command::Find,
@@ -414,6 +425,7 @@ impl Command {
         Command::CloseTab,
         Command::ResetLayout,
         Command::CompactLayout,
+        Command::ToggleBottomPanel,
         Command::SaveLayoutAs,
         Command::Preferences,
         Command::Shortcuts,
@@ -456,6 +468,8 @@ impl Command {
             Command::Group => "Group Selection",
             Command::NewFolder => "New Folder",
             Command::MoveToNewFolder => "Move to New Folder",
+            Command::SetActiveFolder => "Set as Active Folder",
+            Command::ClearActiveFolder => "Clear Active Folder",
             Command::ToggleLock => "Lock / Unlock Picking",
             Command::ToggleSelectAsGroup => "Select as Group",
             Command::AlignX => "Align X to Active",
@@ -492,6 +506,7 @@ impl Command {
             Command::Palette => "Command Palette…",
             Command::ResetLayout => "Default Layout",
             Command::CompactLayout => "Compact Layout (Big Scene View)",
+            Command::ToggleBottomPanel => "Collapse / Open Bottom Panel",
             Command::SaveLayoutAs => "Save Layout As…",
             Command::Preferences => "Preferences…",
             Command::Shortcuts => "Keyboard Shortcuts…",
@@ -528,6 +543,7 @@ impl Command {
             Command::ShowDebug => "Show Debugger",
             Command::ShowProfiler => "Profiler",
             Command::ShowConnections => "Connections",
+            Command::ShowHistory => "Undo History",
             Command::ProfilerRecord => "Start/Stop Profiler Recording",
             Command::ProfilerExport => "Export Profiler Trace",
             Command::Find => "Find in Script…",
@@ -572,6 +588,12 @@ impl Command {
             Command::Delete => &["remove", "destroy"],
             Command::Frame => &["focus", "zoom to selection", "look at"],
             Command::Group => &["parent", "empty", "folder"],
+            Command::SetActiveFolder | Command::ClearActiveFolder => &[
+                "current folder",
+                "active collection",
+                "new objects go into",
+                "place into folder",
+            ],
             Command::CreatePrefabVariant => &["inherit", "derived prefab", "child prefab"],
             Command::PlayToggle => &["run", "start game", "test game"],
             Command::ToolMove => &["translate", "position"],
@@ -580,6 +602,14 @@ impl Command {
             Command::ToggleMaximize => &["fullscreen", "maximise"],
             Command::ResetLayout => &["reset layout", "windows", "panels"],
             Command::CompactLayout => &["small screen", "laptop"],
+            Command::ToggleBottomPanel => &[
+                "hide assets",
+                "hide console",
+                "drawer",
+                "more room",
+                "small screen",
+                "laptop",
+            ],
             Command::Preferences => &["settings", "options", "config", "editor settings"],
             Command::Shortcuts => &["keymap", "hotkeys", "keybindings", "key bindings"],
             Command::InputActions => &["input map", "controls", "bindings", "gamepad"],
@@ -624,6 +654,14 @@ impl Command {
             ],
             Command::ShowConsole => &["log", "output", "errors", "messages"],
             Command::ShowDebug => &["breakpoints", "watch", "call stack", "variables"],
+            Command::ShowHistory => &[
+                "history",
+                "undo list",
+                "undo steps",
+                "go back",
+                "revert to",
+                "edit history",
+            ],
             Command::ShowProfiler => &[
                 "profiler",
                 "profiling",
@@ -695,6 +733,8 @@ impl Command {
             Command::Group => icons::STACK,
             Command::NewFolder => icons::FOLDER_PLUS,
             Command::MoveToNewFolder => icons::FOLDER_SIMPLE,
+            Command::SetActiveFolder => icons::FOLDER_OPEN,
+            Command::ClearActiveFolder => icons::FOLDER_SIMPLE,
             Command::ToggleLock => icons::LOCK,
             Command::ToggleSelectAsGroup => icons::SELECTION_ALL,
             Command::AlignX | Command::AlignY | Command::AlignZ => icons::ARROWS_LEFT_RIGHT,
@@ -725,6 +765,7 @@ impl Command {
             Command::Palette => icons::MAGNIFYING_GLASS,
             Command::ResetLayout => icons::SQUARES_FOUR,
             Command::CompactLayout => icons::FRAME_CORNERS,
+            Command::ToggleBottomPanel => icons::CARET_DOWN,
             Command::SaveLayoutAs => icons::FLOPPY_DISK,
             Command::Preferences => icons::GEAR,
             Command::Shortcuts => icons::KEYBOARD,
@@ -761,6 +802,7 @@ impl Command {
             Command::ShowDebug => icons::BUG,
             Command::ShowProfiler => icons::CHART_BAR,
             Command::ShowConnections => icons::LINK,
+            Command::ShowHistory => icons::CLOCK,
             Command::ProfilerRecord => icons::RECORD,
             Command::ProfilerExport => icons::EXPORT,
             Command::Find | Command::FindInFiles => icons::MAGNIFYING_GLASS,
@@ -787,6 +829,7 @@ impl Command {
         match self {
             Command::Save => k(c, Key::S),
             Command::SaveAll => k(c | Modifiers::ALT, Key::S),
+            Command::ToggleBottomPanel => k(c, Key::J),
             Command::SaveAs => k(cs, Key::S),
             Command::NewScene => k(c, Key::N),
             Command::Export => k(cs, Key::B),
@@ -1009,6 +1052,14 @@ impl Command {
         )
     }
 
+    /// Play mode controls (Play/Stop, Stop, Pause): their chords (Shift+F5,
+    /// Ctrl+P) reach the editor even while the running game has the
+    /// keyboard, as Ctrl+P does in Unity's game view, so stopping never
+    /// needs a click out of the game first. Plain keys (F5) stay the game's.
+    pub fn controls_play(self) -> bool {
+        matches!(self, Command::PlayToggle | Command::Stop | Command::Pause)
+    }
+
     /// Debugger commands: their function keys also work while a text field
     /// (the script editor) has focus, and they leave their keys to other
     /// commands while disabled (F5 plays and F10 steps a frame unless a
@@ -1060,6 +1111,14 @@ impl Command {
             Command::Pause | Command::Step => playing,
             Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
             Command::NewScene | Command::ReloadFromDisk | Command::NewFolder => !playing,
+            Command::SetActiveFolder => {
+                let world = core.active_world();
+                core.selection.len() == 1
+                    && core.selection.primary().is_some_and(|f| {
+                        world.is_folder(f) && world.is_active(f) && core.active_folder() != Some(f)
+                    })
+            }
+            Command::ClearActiveFolder => core.active_folder().is_some(),
             Command::Import | Command::NewMaterial | Command::NewAnimGraph => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
             Command::Stop => playing,
@@ -1264,6 +1323,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 l.as_ref().map(|l| format!("Redid {l}")).unwrap_or_default()
             });
         }
+        Command::ShowHistory => ui.focus_tab(Tab::History),
         Command::Copy => copy_selection(core, ui, ctx),
         Command::Cut => cut_selection(core, ui, ctx),
         Command::Paste => paste(core, ui, ctx, None),
@@ -1285,6 +1345,12 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::Group => group_selection(core, ui),
         Command::NewFolder => new_folder(core, ui, false),
         Command::MoveToNewFolder => new_folder(core, ui, true),
+        Command::SetActiveFolder => {
+            if let Some(f) = core.selection.primary() {
+                set_active_folder(core, ui, Some(f));
+            }
+        }
+        Command::ClearActiveFolder => set_active_folder(core, ui, None),
         Command::ToggleLock => toggle_flag(core, ui, Flag::Locked),
         Command::ToggleSelectAsGroup => toggle_flag(core, ui, Flag::SelectAsGroup),
         Command::AlignX => align_selection(core, ui, Arrange::Align(0)),
@@ -1325,7 +1391,15 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 GizmoSpace::Local => GizmoSpace::World,
             }
         }
-        Command::ToggleSnap => ui.snap = !ui.snap,
+        Command::ToggleSnap => {
+            ui.prefs.snap = !ui.prefs.snap;
+            ui.prefs_dirty = true;
+            ui.status(if ui.prefs.snap {
+                "Snapping on (hold Ctrl while dragging to move freely)"
+            } else {
+                "Snapping off (hold Ctrl while dragging to snap)"
+            });
+        }
         Command::SnapStepHalve => super::level_tools::step_snap(ui, false),
         Command::SnapStepDouble => super::level_tools::step_snap(ui, true),
         Command::ToggleSurfaceSnap => {
@@ -1350,6 +1424,12 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             ui.view.orientation = true;
         }
         Command::CompactLayout => super::layouts::apply(ui, super::layouts::LayoutPreset::Compact),
+        Command::ToggleBottomPanel => match super::dock_fit::bottom_panel_tab(&ui.dock) {
+            Some(tab) => {
+                super::dock_fit::toggle(ui, &tab);
+            }
+            None => ui.status("This layout has no panel under the scene view"),
+        },
         Command::SaveLayoutAs => {
             ui.dialog = Some(Dialog::SaveLayout {
                 name: String::new(),
@@ -1510,7 +1590,7 @@ pub fn handle_shortcuts(
         return;
     }
     // While the game has the keyboard only the debugger's keys (Break, ...)
-    // reach the editor.
+    // and the play controls' chords (Shift+F5, ...) reach the editor.
     let game = ui.game_input;
     // A rename that has not reached its text field yet (the hierarchy
     // row or the rename window appears next frame) already owns the
@@ -1537,7 +1617,10 @@ pub fn handle_shortcuts(
     let mut refused: Option<(Command, KeyboardShortcut)> = None;
     ctx.input_mut(|i| {
         for (cmd, shortcut, _) in keymap.match_order() {
-            if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug()) {
+            // A chord (Shift+F5, Ctrl+P) stops the game from inside it; a
+            // plain key (F5, F8) stays the game's.
+            let play_chord = cmd.controls_play() && !shortcut.modifiers.is_none();
+            if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug() && !play_chord) {
                 continue;
             }
             // Flying takes the letter keys, with Shift for speed.
@@ -2133,6 +2216,21 @@ pub fn group_selection(core: &mut EditorCore, ui: &mut UiState) {
     }
 }
 
+/// Makes `folder` the active folder new objects go into, or clears it
+/// (Set as Active Folder, a click on a folder row, the ✕ of the
+/// hierarchy's "Adding to" bar), saying so in the status bar.
+pub fn set_active_folder(core: &mut EditorCore, ui: &mut UiState, folder: Option<EntityId>) {
+    if core.active_folder() == folder {
+        return;
+    }
+    let r = core.set_active_folder(folder);
+    let name = folder.map(|f| core.active_world().name(f).to_string());
+    ui.report(r, |_| match name {
+        Some(n) => format!("New objects now go into the folder \"{n}\""),
+        None => "New objects now go to the scene root".into(),
+    });
+}
+
 /// Creates a hierarchy folder (New Folder) or moves the selection into a
 /// new one (Move to New Folder). The folder goes where the selection is
 /// when that is a folder or the scene root, else at the root; it is
@@ -2152,8 +2250,8 @@ pub fn new_folder(core: &mut EditorCore, ui: &mut UiState, with_selection: bool)
             _ => None,
         }
     } else {
-        // Inside the selected folder, else at the root.
-        core.selection.primary().filter(|&p| world.is_folder(p))
+        // Inside the active or selected folder, else at the root.
+        core.placement_nest().parent
     };
     let r = core.create_scene_folder("", parent, &roots);
     if let Some(f) = ui.report(r, |_| String::new()) {
@@ -2491,6 +2589,26 @@ pub fn create_menu_at(
     parent: Option<EntityId>,
     at: Option<Placement>,
 ) {
+    // Where the new object goes, when that is a folder.
+    if parent.is_none()
+        && let Some(f) = core.placement_nest().parent
+    {
+        m.label(
+            egui::RichText::new(format!(
+                "{}  Into {}",
+                icons::FOLDER_OPEN,
+                core.active_world().name(f)
+            ))
+            .color(super::theme::PALETTE.accent)
+            .size(12.0),
+        )
+        .on_hover_text(if core.active_folder() == Some(f) {
+            "The active folder receives new objects (right-click it in the Hierarchy to clear)"
+        } else {
+            "The selected folder receives new objects"
+        });
+        m.separator();
+    }
     for (group, icon, items) in PRESETS {
         if group.is_empty() {
             for (name, icon) in *items {
@@ -2546,7 +2664,7 @@ fn create_menu_organise(
         && m.button(format!("{}  Folder", icons::FOLDER_PLUS))
             .clicked()
     {
-        let parent = parent.or_else(|| core.selection.primary().filter(|&p| world.is_folder(p)));
+        let parent = parent.or_else(|| core.placement_nest().parent);
         let r = core.create_scene_folder("", parent, &[]);
         if let Some(f) = ui.report(r, |_| String::new()) {
             core.selection.set(Some(f));
@@ -2666,7 +2784,11 @@ pub fn create_preset_nested(
     }
     if let Some(piece) = crate::core::GameplayPreset::from_name(preset) {
         let (_, script) = piece.template();
-        let r = core.create_gameplay(piece, at.ground, parent);
+        let nest = nest.unwrap_or(Nest {
+            parent,
+            index: None,
+        });
+        let r = core.create_gameplay_in(piece, at.ground, nest);
         let id = ui.report(r, |_| {
             format!(
                 "Created {} with {script} attached — tune it in the Inspector",
@@ -3135,8 +3257,13 @@ pub fn drop_asset(
         } else {
             Some(at.unwrap_or_else(|| spawn_point_snapped(core, ui.prefs.snap_translate)))
         };
-        // Dropped instances get distinct names ("Crate", "Crate (2)", ...).
-        let r = core.instantiate_prefab_named(path, onto, pos, true);
+        // Dropped instances get distinct names ("Crate", "Crate (2)", ...);
+        // into the active (or selected) folder when dropped on no entity.
+        let nest = core.placement_nest();
+        let r = match pos {
+            Some(p) if nest != Nest::ROOT => core.drop_prefab_in(path, p, nest),
+            _ => core.instantiate_prefab_named(path, onto, pos, true),
+        };
         if let Some(id) = ui.report(r, |_| format!("Instantiated {path}")) {
             core.selection.set(Some(id));
         }
@@ -3203,13 +3330,15 @@ pub fn drop_asset(
         let target = onto;
         let pos =
             at.unwrap_or_else(|| spawn_point_snapped(core, ui.prefs.snap_translate)) + Vec3::Y;
-        let name = crate::core::unique_instance_name(core.active_world(), &file_title(path));
+        let name = crate::core::unique_instance_name(core.active_world(), &display_title(path));
+        let nest = core.placement_nest();
         let r = core.edit("Add sound", move |w, _| {
             let id = match target {
                 Some(t) => t,
                 None => {
                     let id = w.spawn_named(name);
                     let _ = w.insert(id, Transform::from_translation(pos));
+                    apply_nest(w, id, nest).map_err(|e| EditorError::Invalid(e.to_string()))?;
                     id
                 }
             };
@@ -3352,6 +3481,35 @@ pub fn file_title(path: &str) -> String {
         file.to_string()
     } else {
         stem.to_string()
+    }
+}
+
+/// A display name for an object made from the file at `path` (an
+/// imported model, a sound): the file title with underscores and dashes
+/// as spaces and all-lowercase words capitalised (`crate.glb` becomes
+/// "Crate", `wooden_crate.glb` "Wooden Crate"); names the artist cased
+/// (`SM_Barrel`, `GreenTree`) stay as they are, as Unity and Godot keep
+/// file names.
+pub fn display_title(path: &str) -> String {
+    let title = file_title(path);
+    let words: Vec<String> = title
+        .split(['_', '-', ' '])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            if w.chars().any(char::is_uppercase) {
+                return w.to_string();
+            }
+            let mut c = w.chars();
+            match c.next() {
+                Some(f) => f.to_uppercase().chain(c).collect(),
+                None => String::new(),
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        title
+    } else {
+        words.join(" ")
     }
 }
 
@@ -3968,6 +4126,12 @@ mod tests {
         assert_eq!(file_stem("Ünïcode!"), "n_code");
         assert_eq!(file_title("assets/audio/Hit Sound.wav"), "Hit Sound");
         assert_eq!(file_title("x"), "x");
+        assert_eq!(display_title("models/crate.glb"), "Crate");
+        assert_eq!(display_title("models/wooden_crate.glb"), "Wooden Crate");
+        assert_eq!(display_title("audio/coin-pickup.wav"), "Coin Pickup");
+        assert_eq!(display_title("models/SM_Barrel.glb"), "SM Barrel");
+        assert_eq!(display_title("models/GreenTree.glb"), "GreenTree");
+        assert_eq!(display_title("models/__.glb"), "__");
     }
 
     #[test]

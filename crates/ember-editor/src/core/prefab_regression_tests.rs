@@ -540,3 +540,79 @@ fn undo_and_redo_across_apply_revert_and_unpack_restore_every_state() {
         assert_eq!(&state(&mut core), s, "redo to state {i}");
     }
 }
+
+// ------------------------------------------------------- script defaults
+
+#[test]
+fn a_script_field_set_back_to_the_prefab_value_is_no_override() {
+    let (_dir, mut core) = project();
+    core.write_asset(
+        "scripts/door.spk",
+        b"export var swing: bool = true\nexport var degrees: float = 90.0\n\nfn update(dt: float) {\n}\n",
+    )
+    .unwrap();
+    let cube = core.world.find_by_name("Cube").unwrap();
+    core.edit("Script", |w, _| {
+        w.insert(cube, ember_runtime::core::Script::new("scripts/door.spk"))
+            .map_err(|e| invalid(e.to_string()))
+    })
+    .unwrap();
+    let path = core.create_prefab(cube, "prefabs/door.prefab.ron").unwrap();
+    let id = core.instantiate_prefab(&path, None, None).unwrap();
+    let set = |core: &mut EditorCore, name: &str, v: ember_runtime::core::FieldValue| {
+        core.begin_edit(crate::history::DESCRIBED_EDIT);
+        core.world
+            .get_mut::<ember_runtime::core::Script>(id)
+            .unwrap()
+            .fields
+            .insert(name.to_string(), v);
+        core.end_edit();
+    };
+    let script_overrides = |core: &mut EditorCore| {
+        core.prefab_visible_overrides(id)
+            .unwrap()
+            .into_iter()
+            .filter(|o| o.component.as_deref() == Some("script"))
+            .count()
+    };
+    assert_eq!(script_overrides(&mut core), 0);
+    // Off, then on again: the default the prefab relies on.
+    set(
+        &mut core,
+        "swing",
+        ember_runtime::core::FieldValue::Bool(false),
+    );
+    assert_eq!(script_overrides(&mut core), 1, "a real change");
+    set(
+        &mut core,
+        "swing",
+        ember_runtime::core::FieldValue::Bool(true),
+    );
+    assert_eq!(script_overrides(&mut core), 0, "back to the prefab's value");
+    assert!(
+        !core
+            .world
+            .get::<ember_runtime::core::Script>(id)
+            .unwrap()
+            .fields
+            .contains_key("swing"),
+        "takes the prefab's form (left to the default)"
+    );
+    // A typed value equal to the default, never changed before.
+    set(
+        &mut core,
+        "degrees",
+        ember_runtime::core::FieldValue::Float(90.0),
+    );
+    assert_eq!(script_overrides(&mut core), 0);
+    set(
+        &mut core,
+        "degrees",
+        ember_runtime::core::FieldValue::Float(45.0),
+    );
+    assert_eq!(script_overrides(&mut core), 1);
+    // The undo step names the field, not the instance's bookkeeping.
+    let label = core.history.undo_label().unwrap().to_string();
+    assert!(label.ends_with("› Script › Degrees"), "{label}");
+    assert!(!label.contains("objects"), "{label}");
+}

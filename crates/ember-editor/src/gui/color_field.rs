@@ -178,7 +178,16 @@ pub fn hex_field(ui: &mut Ui, salt: &str, c: &mut Vec3, space: ColorSpace) -> bo
     let stored: Option<String> = ui.data(|d| d.get_temp::<String>(id));
     // The colour when editing began (kept while the text is being edited).
     let base: Vec3 = ui.data(|d| d.get_temp::<Vec3>(base_id)).unwrap_or(*c);
-    let mut text = stored.unwrap_or_else(|| shown_hex(*c, space));
+    // A colour that differs between the selected objects shows "—", and any
+    // colour typed in counts (even the primary's own).
+    let mixed = super::mixed::current(ui) != 0;
+    let mut text = stored.unwrap_or_else(|| {
+        if mixed {
+            super::mixed::DASH.to_string()
+        } else {
+            shown_hex(*c, space)
+        }
+    });
     let r = ui.add(
         egui::TextEdit::singleline(&mut text)
             .id(edit_id)
@@ -191,7 +200,8 @@ pub fn hex_field(ui: &mut Ui, salt: &str, c: &mut Vec3, space: ColorSpace) -> bo
     // Escape abandons the typed text; Enter, Tab and clicks elsewhere apply it.
     let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
     let ended = r.lost_focus() && !cancelled;
-    let step = hex_step(*c, base, &text, focused && !cancelled, ended, space);
+    let current = if mixed { Vec3::splat(f32::NAN) } else { *c };
+    let step = hex_step(current, base, &text, focused && !cancelled, ended, space);
     match step.keep {
         Some(t) => ui.data_mut(|d| {
             d.insert_temp(id, t);
@@ -244,7 +254,31 @@ pub fn color3(ui: &mut Ui, salt: &str, c: &mut Vec3, space: ColorSpace) -> bool 
         }
     };
     changed |= hex_field(ui, salt, c, space);
+    mixed_mark(ui, changed);
     changed
+}
+
+/// Marks a colour set on a mixed row (see [`super::mixed`]) and draws the
+/// dash over the swatch of a mixed colour.
+fn mixed_mark(ui: &Ui, changed: bool) {
+    if super::mixed::current(ui) == 0 {
+        return;
+    }
+    if changed {
+        super::mixed::touch(ui, super::mixed::ALL, true);
+    }
+    // The swatch is the first widget of the row.
+    let rect = ui.min_rect();
+    let swatch = egui::Rect::from_min_size(rect.min, ui.spacing().interact_size);
+    ui.painter()
+        .rect_filled(swatch.shrink(2.0), 2.0, PALETTE.bg_deep);
+    ui.painter().text(
+        swatch.center(),
+        egui::Align2::CENTER_CENTER,
+        super::mixed::DASH,
+        egui::FontId::proportional(13.0),
+        PALETTE.text,
+    );
 }
 
 /// The RGBA swatch (straight alpha) followed by the hex field (which keeps
@@ -280,6 +314,7 @@ pub fn color4(ui: &mut Ui, salt: &str, c: &mut Vec4, space: ColorSpace) -> bool 
         *c = rgb.extend(c.w);
         changed = true;
     }
+    mixed_mark(ui, changed);
     changed
 }
 

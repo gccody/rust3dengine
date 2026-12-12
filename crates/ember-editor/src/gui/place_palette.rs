@@ -1,9 +1,11 @@
 //! The placement palette: a strip of blockout pieces, primitives, lights
 //! and the project's prefabs along the bottom of the scene view. Arm a
-//! piece, then every click places one on the surface under the cursor,
+//! piece, then a click places one on the surface under the cursor,
 //! rounded to the move snap grid, with a footprint preview before the
-//! click; B places the armed (or last placed) piece under the cursor
-//! without touching the strip.
+//! click, and selects it (Unreal's model: one click, one piece, ready for
+//! its gizmo, the inspector and F2); Shift+click keeps the piece armed to
+//! stamp several; B places the armed (or last placed) piece under the
+//! cursor without touching the strip.
 //!
 //! Greyboxing is mostly "put a wall there, a ramp here": going through a
 //! menu and then dragging every new piece from the middle of the view into
@@ -84,14 +86,99 @@ pub enum PaletteItem {
 /// buttons and its frame).
 pub const STRIP_HEIGHT: f32 = 34.0;
 
-/// Height the scene tab gives the strip below the image: [`STRIP_HEIGHT`]
-/// while it is shown (open, not playing), else nothing.
-pub fn strip_height(palette_open: bool, playing: bool) -> f32 {
-    if palette_open && !playing {
-        STRIP_HEIGHT
-    } else {
-        0.0
+/// Height of the strip when its pieces show their names under the icons.
+pub const LABELLED_STRIP_HEIGHT: f32 = 46.0;
+
+/// How the strip laid itself out (measured on the frame before).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StripFit {
+    /// The pieces show their names under their icons.
+    pub labels: bool,
+    /// Rows the strip wrapped into (0 before it was first drawn).
+    pub rows: u8,
+    /// Width the labelled strip needed when it last showed (it shows labels
+    /// again once the view is that wide).
+    pub labelled_width: f32,
+}
+
+/// Height the scene tab gives the strip below the image: one row (taller
+/// with labels) per row it wraps into while it is shown (open, not playing),
+/// else nothing.
+pub fn strip_height(palette_open: bool, playing: bool, fit: StripFit) -> f32 {
+    if !palette_open || playing {
+        return 0.0;
     }
+    let row = if fit.labels {
+        LABELLED_STRIP_HEIGHT
+    } else {
+        STRIP_HEIGHT
+    };
+    row * f32::from(fit.rows.clamp(1, 3))
+}
+
+/// The short name a piece shows under its icon on the strip.
+pub fn short_label(name: &str) -> &str {
+    match name {
+        "Wall with Door" => "Door",
+        "Wall with Window" => "Window",
+        "Point Light" => "Light",
+        "Spot Light" => "Spot",
+        other => other,
+    }
+}
+
+/// Whether the strip shows labels in a band `width` points wide: when the
+/// preference allows and the labelled strip fitted last time it was
+/// measured (or has not been measured yet).
+pub fn wants_labels(pref: bool, fit: StripFit, width: f32) -> bool {
+    pref && (fit.labelled_width <= 0.0 || fit.labelled_width <= width)
+}
+
+/// A piece button: the icon with its short name under it (`labels`), or the
+/// icon alone.
+fn piece_button(
+    a: &mut egui::Ui,
+    on: bool,
+    icon: &str,
+    name: &str,
+    labels: bool,
+) -> egui::Response {
+    if !labels {
+        return widgets::icon_toggle(a, on, icon, "");
+    }
+    let label = short_label(name);
+    let font = FontId::proportional(10.5);
+    let text_w = a
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
+        .size()
+        .x;
+    let size = egui::vec2((text_w + 10.0).max(34.0), LABELLED_STRIP_HEIGHT - 6.0);
+    let (rect, r) = a.allocate_exact_size(size, egui::Sense::click());
+    let fill = if on {
+        PALETTE.accent_bg
+    } else if r.hovered() {
+        PALETTE.bg_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    a.painter().rect_filled(rect, 4.0, fill);
+    let color = if on { PALETTE.accent } else { PALETTE.text };
+    a.painter().text(
+        egui::pos2(rect.center().x, rect.min.y + 13.0),
+        Align2::CENTER_CENTER,
+        icon,
+        FontId::proportional(16.0),
+        color,
+    );
+    a.painter().text(
+        egui::pos2(rect.center().x, rect.max.y - 9.0),
+        Align2::CENTER_CENTER,
+        label,
+        font,
+        if on { PALETTE.accent } else { PALETTE.text_dim },
+    );
+    r
 }
 
 /// How far above the bottom of the image other bottom-anchored overlays
@@ -392,10 +479,34 @@ pub fn input(
     {
         let snap = placement_snap(ui);
         if let Some(hit) = placement_at(core, cam, viewport, to_local(p), snap) {
-            place(core, ui, &item, &hit);
+            let keep = response.ctx.input(|i| i.modifiers.shift);
+            if place(core, ui, &item, &hit).is_some() {
+                finish_click(ui, keep);
+            }
         }
     }
     response.hovered() || response.clicked()
+}
+
+/// After a click placed a piece: one click places one piece (Unreal), so the
+/// new piece is selected for its gizmo, F2 and the inspector; with Shift held
+/// the piece stays armed for stamping more. The status line says both.
+pub fn finish_click(ui: &mut UiState, shift: bool) {
+    if shift {
+        return;
+    }
+    ui.view_tools.placing = None;
+    let again = super::keymap::Keymap::new(&ui.prefs.keymap)
+        .primary(commands::Command::View(
+            super::view_tools::ViewCmd::PlaceActive,
+        ))
+        .map(|k| super::keymap::format_binding(&k));
+    if let Some((msg, false, _)) = &mut ui.status {
+        msg.push_str(" · Shift+click places several");
+        if let Some(k) = again {
+            msg.push_str(&format!(" · {k} places another"));
+        }
+    }
 }
 
 /// Draws the armed piece's footprint on the surface under the cursor.
@@ -531,114 +642,163 @@ pub fn strip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, band:
     if !ctx.memory(|m| m.areas().visible_last_frame(&layer)) {
         ctx.request_repaint();
     }
+    let fit = ui.view_tools.strip_fit;
+    let labels = wants_labels(ui.prefs.place_labels, fit, band.width());
+    let row_h = if labels {
+        LABELLED_STRIP_HEIGHT
+    } else {
+        STRIP_HEIGHT
+    };
+    let mut toggle_labels = false;
     let area = egui::Area::new(id)
         .order(egui::Order::Middle)
         .fixed_pos(band.min)
         .constrain_to(band)
         .show(ctx, |a| {
             a.set_clip_rect(band);
-            a.set_max_size(band.size());
-            egui::ScrollArea::horizontal()
-                .max_width(band.width())
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(a, |a| {
-                    a.set_min_height(band.height());
-                    a.horizontal_centered(|a| {
-                        a.add_space(6.0);
-                        a.label(RichText::new("Place").small().color(PALETTE.text_dim));
-                        for (name, icon, _) in PIECES {
-                            let item = PaletteItem::Preset(name);
-                            let on = ui.view_tools.placing.as_ref() == Some(&item);
-                            let tip = place_tip(a.ctx(), name);
-                            if widgets::icon_toggle(a, on, icon, &tip).clicked() {
-                                arm(ui, if on { None } else { Some(item) });
-                            }
-                        }
-                        a.separator();
-                        let armed_prefab = match &ui.view_tools.placing {
-                            Some(PaletteItem::Prefab(p)) => Some(commands::file_title(p)),
-                            _ => None,
-                        };
-                        let title = match &armed_prefab {
-                            Some(t) => format!("{}  {t}", icons::PACKAGE),
-                            None => format!("{}  Prefabs", icons::PACKAGE),
-                        };
-                        a.menu_button(title, |m| {
-                            if prefabs.is_empty() {
-                                m.label(
-                                    RichText::new(
-                                        "No prefabs yet: right-click an object → Create Prefab",
-                                    )
-                                    .color(PALETTE.text_dim),
-                                );
-                            }
-                            for path in &prefabs {
-                                let item = PaletteItem::Prefab(path.clone());
-                                let on = ui.view_tools.placing.as_ref() == Some(&item);
-                                if m.add(egui::Button::new(commands::file_title(path)).selected(on))
-                                    .on_hover_text(path)
-                                    .clicked()
-                                {
-                                    arm(ui, Some(item));
-                                    m.close();
-                                }
-                            }
-                        });
-                        let brush = widgets::icon_toggle(
-                            a,
-                            ui.view_tools.scatter.on,
-                            icons::PAINT_BRUSH,
-                            &commands::Command::ScatterTool.tip(
-                                a.ctx(),
-                                "Scatter brush: paint prefabs onto surfaces (Shift erases)",
-                            ),
-                        );
-                        if brush.clicked() {
-                            super::scatter_tool::toggle(core, ui);
-                        }
-                        a.separator();
-                        let mut snapped = !ui.view_tools.palette_free;
-                        if a.checkbox(&mut snapped, "Grid")
-                            .on_hover_text(format!(
-                                "Round placements to the move snap step ({} m)",
-                                ui.prefs.snap_translate
-                            ))
-                            .changed()
-                        {
-                            ui.view_tools.palette_free = !snapped;
-                        }
-                        a.separator();
-                        let turn = ui.view_tools.place_yaw.to_degrees().rem_euclid(360.0);
-                        let rotate_tip =
-                            commands::Command::View(super::view_tools::ViewCmd::PlaceRotate)
-                                .tip(a.ctx(), "Turn the pieces placed next a quarter turn");
-                        if a.add(egui::Button::new(format!(
-                            "{}  {turn:.0}°",
-                            icons::ARROWS_CLOCKWISE
-                        )))
-                        .on_hover_text(rotate_tip)
-                        .clicked()
-                        {
-                            rotate_placement(ui);
-                        }
-                        let mut facing = !ui.prefs.place_world_aligned;
-                        if a.checkbox(&mut facing, "Face camera")
-                        .on_hover_text(
-                            "Off: pieces arrive world-aligned (stairs and ramps rise along +Z). \
-                             On: they rise away from the camera.",
-                        )
-                        .changed()
-                    {
-                        ui.prefs.place_world_aligned = !facing;
-                        ui.prefs_dirty = true;
+            a.set_max_width(band.width());
+            a.set_min_width(band.width());
+            // Never clipped: what does not fit wraps onto another row (the
+            // band grows to hold it), and with labels that do not fit the
+            // pieces show icons only.
+            a.spacing_mut().item_spacing.y = 0.0;
+            a.horizontal_wrapped(|a| {
+                a.set_row_height(row_h);
+                a.add_space(6.0);
+                a.add(
+                    egui::Label::new(RichText::new("Place").small().color(PALETTE.text_dim))
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_text("Right-click to show or hide the names under the icons")
+                .context_menu(|m| {
+                    let mut on = ui.prefs.place_labels;
+                    if m.checkbox(&mut on, "Show names under the icons").changed() {
+                        toggle_labels = true;
+                        m.close();
                     }
-                        if widgets::icon_toggle(a, false, icons::X, "Close the palette").clicked() {
-                            ui.view_tools.palette_open = false;
-                            ui.view_tools.placing = None;
-                        }
-                    });
                 });
+                for (name, icon, _) in PIECES {
+                    let item = PaletteItem::Preset(name);
+                    let on = ui.view_tools.placing.as_ref() == Some(&item);
+                    let tip = place_tip(a.ctx(), name);
+                    if piece_button(a, on, icon, name, labels)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        arm(ui, if on { None } else { Some(item) });
+                    }
+                }
+                a.separator();
+                let armed_prefab = match &ui.view_tools.placing {
+                    Some(PaletteItem::Prefab(p)) => Some(commands::file_title(p)),
+                    _ => None,
+                };
+                let title = match &armed_prefab {
+                    Some(t) => format!("{}  {t}", icons::PACKAGE),
+                    None => format!("{}  Prefabs", icons::PACKAGE),
+                };
+                a.menu_button(title, |m| {
+                    if prefabs.is_empty() {
+                        m.label(
+                            RichText::new("No prefabs yet: right-click an object → Create Prefab")
+                                .color(PALETTE.text_dim),
+                        );
+                    }
+                    for path in &prefabs {
+                        let item = PaletteItem::Prefab(path.clone());
+                        let on = ui.view_tools.placing.as_ref() == Some(&item);
+                        if m.add(egui::Button::new(commands::file_title(path)).selected(on))
+                            .on_hover_text(path)
+                            .clicked()
+                        {
+                            arm(ui, Some(item));
+                            m.close();
+                        }
+                    }
+                });
+                let brush = widgets::icon_toggle(
+                    a,
+                    ui.view_tools.scatter.on,
+                    icons::PAINT_BRUSH,
+                    &commands::Command::ScatterTool.tip(
+                        a.ctx(),
+                        "Scatter brush: paint prefabs onto surfaces (Shift erases)",
+                    ),
+                );
+                if brush.clicked() {
+                    super::scatter_tool::toggle(core, ui);
+                }
+                a.separator();
+                let snapped = !ui.view_tools.palette_free;
+                if widgets::icon_toggle(
+                    a,
+                    snapped,
+                    icons::GRID_FOUR,
+                    &format!(
+                        "Snap placements to the grid ({} m steps)",
+                        ui.prefs.snap_translate
+                    ),
+                )
+                .clicked()
+                {
+                    ui.view_tools.palette_free = snapped;
+                }
+                let turn = ui.view_tools.place_yaw.to_degrees().rem_euclid(360.0);
+                let rotate_tip = commands::Command::View(super::view_tools::ViewCmd::PlaceRotate)
+                    .tip(a.ctx(), "Turn the pieces placed next a quarter turn");
+                if a.add(egui::Button::new(format!(
+                    "{} {turn:.0}°",
+                    icons::ARROWS_CLOCKWISE
+                )))
+                .on_hover_text(rotate_tip)
+                .clicked()
+                {
+                    rotate_placement(ui);
+                }
+                let facing = !ui.prefs.place_world_aligned;
+                if widgets::icon_toggle(
+                    a,
+                    facing,
+                    icons::VIDEO_CAMERA,
+                    "Face camera: on, pieces rise away from the camera (stairs climb away from you); \
+                     off, they arrive world-aligned (rising along +Z).",
+                )
+                .clicked()
+                {
+                    ui.prefs.place_world_aligned = facing;
+                    ui.prefs_dirty = true;
+                }
+                if widgets::icon_toggle(a, false, icons::X, "Close the palette").clicked() {
+                    ui.view_tools.palette_open = false;
+                    ui.view_tools.placing = None;
+                }
+            });
         });
+    if toggle_labels {
+        ui.prefs.place_labels = !ui.prefs.place_labels;
+        ui.prefs_dirty = true;
+        ui.view_tools.strip_fit.labelled_width = 0.0;
+    }
+    // Measure for the next frame: the rows the content wrapped into, and
+    // whether the labelled strip fitted in one row (if not, icons only).
+    let used = area.response.rect;
+    // A row is `row_h` tall give or take spacing: count whole extra rows.
+    let rows = ((used.height() - 8.0) / row_h).ceil().clamp(1.0, 3.0) as u8;
+    let mut next = StripFit {
+        labels,
+        rows,
+        labelled_width: fit.labelled_width,
+    };
+    if labels && rows > 1 {
+        // Did not fit: remember how wide it must be to show labels.
+        next.labelled_width = band.width() + 1.0 + (rows as f32 - 1.0) * band.width() * 0.5;
+        next.labels = false;
+        next.rows = 1;
+    }
+    if next != fit {
+        ui.view_tools.strip_fit = next;
+        ctx.request_repaint();
+    }
     super::focus::record_scene_overlay(ui, area.response.layer_id);
 }
 
@@ -649,7 +809,7 @@ pub fn arm(ui: &mut UiState, item: Option<PaletteItem>) {
         ui.view_tools.ruler_on = false;
         ui.view_tools.ruler = None;
         ui.status(format!(
-            "Placing {}: click in the scene view (Esc or right-click to stop)",
+            "Placing {}: click in the scene view to place one, Shift+click to place several (Esc or right-click stops)",
             it.label()
         ));
     }
@@ -699,9 +859,21 @@ mod tests {
         // Bottom overlays need no room for the strip: it sits below the image.
         assert_eq!(bottom_clearance(false), 8.0);
         assert_eq!(bottom_clearance(true), 8.0);
-        assert_eq!(strip_height(true, false), STRIP_HEIGHT);
-        assert_eq!(strip_height(false, false), 0.0);
-        assert_eq!(strip_height(true, true), 0.0, "hidden while playing");
+        let one = StripFit {
+            labels: false,
+            rows: 1,
+            labelled_width: 0.0,
+        };
+        assert_eq!(strip_height(true, false, one), STRIP_HEIGHT);
+        assert_eq!(strip_height(false, false, one), 0.0);
+        assert_eq!(strip_height(true, true, one), 0.0, "hidden while playing");
+        let two = StripFit { rows: 2, ..one };
+        assert_eq!(strip_height(true, false, two), 2.0 * STRIP_HEIGHT);
+        let labelled = StripFit {
+            labels: true,
+            ..one
+        };
+        assert_eq!(strip_height(true, false, labelled), LABELLED_STRIP_HEIGHT);
     }
 
     #[test]

@@ -10,14 +10,15 @@ Shortcuts** changes them.
 
 | Panel | What it is for |
 |-------|----------------|
-| **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another (hold the drag near the top or bottom edge to scroll). **Create → Folder** and **Entity → Move to New Folder** organise objects in folders that never move them; the lock icon on a row (shown on hover) stops the scene view picking that object and everything under it, handy for floors and walls you build around. Imported models and prefab instances start collapsed. |
-| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag (or Alt+left-drag, or Alt+middle-drag where the desktop takes Alt+left-drag; **File → Preferences → Orbit modifier** can make it Ctrl+Alt or Shift+Alt instead) orbits, the wheel zooms, **F** frames the selection. A click on part of an imported model, a prefab instance, a blockout piece or a **Ctrl+G** group selects the whole first; click again to select the part (the status bar says so; **File → Preferences → Click selects: Object** selects the part at once, as in Godot). Parts of plain parents and of hierarchy folders are picked directly, and locked objects (the lock icon on a hierarchy row) are never picked. The hierarchy scrolls to what you pick. |
+| **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another (hold the drag near the top or bottom edge to scroll). **Create → Folder** and **Entity → Move to New Folder** organise objects in folders that never move them, and a click on a folder makes it the active folder new objects go into (see *The active folder* below); the lock icon on a row (shown on hover) stops the scene view picking that object and everything under it, handy for floors and walls you build around. Imported models, prefab instances and the Create → Gameplay pieces built of parts (Coin, Checkpoint, Goal…) start collapsed, and a new object whose name is taken gets a number ("Coin (2)"). |
+| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag or Alt+left-drag orbits, the wheel zooms, **F** frames the selection. Where the window manager moves windows on Alt+drag (Xfce, Cinnamon, MATE, KDE Plasma 5, Openbox…) the editor notices and orbits with **Ctrl+Alt**+left-drag instead (the status bar names the binding in use; **File → Preferences → Orbit modifier** picks one yourself, and Alt+middle-drag always orbits). Without a middle button, drag the orientation widget in the top-right corner to orbit, and the hand and magnifier under it to pan and zoom. A click on part of an imported model, a prefab instance, a blockout piece, a Create → Gameplay piece or a **Ctrl+G** group selects the whole first; click again to select the part (the status bar says so; **File → Preferences → Click selects: Object** selects the part at once, as in Godot). Parts of plain parents and of hierarchy folders are picked directly, and locked objects (the lock icon on a hierarchy row) are never picked. The hierarchy scrolls to what you pick. |
 | **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. Click a number to type a new value. The link icon in front of **Scale** keeps the proportions (changing one axis scales all three; holding **Ctrl** does the same once). A card you fold stays folded on every object of that kind; rarely used options sit under **Advanced**. |
 | **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. |
 | **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. **Delete** moves a file into the project's trash (`.ember/trash`, emptied after a week): **Undo** puts it back. |
 | **Starter Content** (bottom, next to Assets) | Free models, materials, sounds and music that come with the editor (all CC0). Search or pick a category; sounds play from their tile. Drag a tile into the scene, onto an object or onto an inspector field, or double-click it: a model is placed in front of the camera, a material goes onto the selected objects, a sound plays. What you use is copied into your project (`assets/starter/…`) and exported with your game; **Add to project** only copies. A drag dropped on nothing copies nothing. |
 | **Console** (bottom) | Messages from the engine and your scripts (`print`). Click an error to jump to the line and see the whole message in the details pane below the list (hovering shows it too; **Wrap** shows every line in full). **Collapse** shows an error reported by many entities, or the same error at one script line with other values (`index 178`, `index 179`), once with a count; expand it to see (and select) the entities. A script that keeps failing the same way reports it at most every two seconds. |
 | **Animation graph** (next to Scene, opens on demand) | The state machine of an `.animgraph.ron` file (double-click it in Assets, or **Open graph editor** in an Animator). Parameters left, states and transitions in the middle (Shift+drag from a state to another draws a transition, right-click creates states, the wheel zooms, F frames), the selection's details right: blend spaces with a preview point, conditions, crossfades, layers and notifies. While the game runs it shows the character's current state and live parameters. See [animation.md](animation.md). |
+| **Undo History** (right, opens on demand) | **Edit → Undo History**: every undo step by name ("Set Door › Script › Swing degrees"), oldest first, the current state in bold and the steps you can redo in italics below it. Click a step to undo or redo everything up to it at once; **Opened** goes back to before the oldest step remembered. Scripted as `history.list` / `history.jump`. |
 | **Search** (bottom, opens on demand) | **Ctrl+Shift+F** searches every script; usages of an asset are listed here too. Click a result to jump to it. **Ctrl+Shift+H** (or the ⇄ button) replaces: the results preview every change, untick a file to leave it out, and the whole replacement is one **Undo**. |
 
 ## Window layout
@@ -26,9 +27,14 @@ The editor window opens maximized with the Hierarchy and the Inspector in
 full-height columns, sized for your screen (a 1366×768 laptop included).
 Drag any splitter or tab to rearrange the panels: the layout is kept per
 project. **View → Layout** switches to the **compact layout** (a bigger
-Scene view with every other panel in a column on the right) or back to the
-default, and **Save Layout As…** keeps your own arrangement under a name,
+Scene view: the Hierarchy above the Inspector on the right, the bottom panel
+collapsed) or back to the default, and **Save Layout As…** keeps your own arrangement under a name,
 listed in that menu in every project (**Delete Layout** removes one).
+The panel under the Scene view (Assets, Starter Content, Console) collapses
+to its tab bar with the chevron at the right end of its tabs or **Ctrl+J**
+(**View → Layout → Collapse / Open Bottom Panel**); click any of its tabs to
+open it again, or drag its splitter. A tab bar too narrow for its titles
+shows the inactive tabs as icons (hover one for its name).
 Double-click any panel's tab, or press **Shift+Space** over
 the Scene view, to maximize it; a maximized Scene view floats a small
 inspector with the selection's position, rotation, scale and blockout
@@ -38,16 +44,32 @@ slows down close to what you look at.
 ## Building a level
 
 The **Place** strip under the Scene view (toolbar
-button, **B** places again) puts walls, walls with a door or window,
-platforms, ramps, stairs and lights where you click. Pieces face away from
+button) puts walls, walls with a door or window,
+platforms, ramps, stairs and lights where you click: pick a piece, click once
+to place one (**Shift+click** keeps placing, **Esc** or a right-click stops),
+and **B** arms the last piece again. The strip shows each piece's name under
+its icon when the view is wide enough (right-click **Place** to turn the names
+off); on a narrow view it shows icons and wraps rather than cutting buttons
+off. Pieces face away from
 you, so stairs and ramps climb away from the camera; **.** (period) turns the
 next ones a quarter turn, and turning off **Face camera** on the strip makes
 them arrive world-aligned. A new piece goes to the end of the scene (or into
-the selected hierarchy folder, where the next pieces you stamp follow it)
-with a numbered name (`Wall (2)`), selected, and the Hierarchy scrolls to it;
+the active folder, below) with a numbered name (`Wall (2)`), selected, and the Hierarchy scrolls to it;
 **F2** names it at once (in the maximized Scene view, right in the floating
 inspector). The Hierarchy's right-click **Create child** menu creates under
 an object.
+
+**The active folder.** Click a hierarchy folder and it becomes the *active
+folder* (Blender's active collection): everything new (the Create menus,
+the Place strip, prefabs, models, sounds and Starter Content dropped into
+the scene view, new folders) goes into it, whatever you select afterwards,
+until you click another folder. The folder's row is tinted and says *adding
+here*, a bar under the Hierarchy's search line says **Adding to
+…**, and the Create menu starts with **Into …**. The bar's ✕, or
+right-click → **Clear Active Folder**, sends new objects back to the scene
+root (**Set as Active Folder** is there too, and in the command palette).
+Build a level one area at a time: make an "Area 1" folder,
+click it, and fill it.
 
 Ramps and stairs are set by their **Height** (the rise) and **Length** (the
 run), with the pivot on the low edge, so a 1 m ramp placed on a 1 m platform's
@@ -56,6 +78,13 @@ so it walks through them and up the default ramps and stairs. Blockout pieces
 and plain walls are parametric (sizes in the inspector, not scale) and use a
 world-space grid material whose 1 m squares stay square however a piece is
 stretched; drag a piece's arrow handles to lengthen it from either end.
+
+Moves, turns and scales **snap** by default (like Unreal): the magnet in the
+Scene view's toolbar turns it off (**Tools → Toggle Snapping**), and the
+fields next to it are the move, rotate and scale increments (on a narrow view
+only the active tool's; `[` and `]` halve and double it, right-click the
+magnet for presets). Hold **Ctrl** while dragging to do the opposite for that
+drag. Shift+drag and Alt+drag copies snap the same way.
 
 While you move pieces, **snap to objects** (the box toolbar button, **Tools →
 Toggle Snap to Objects**) pulls the moving piece's faces, edges and centre
@@ -81,7 +110,7 @@ and drag the copies (Shift+drag does the same with the move tool). For exact mov
 **G** (grab), **Shift+E** (rotate) or **Shift+R** (scale) over the Scene
 view, then **X**, **Y** or **Z** to lock an axis (twice for the object's own
 axis), type a number such as `2` or `-90`, and **Enter** (or a click) to
-confirm; **Escape** or a right-click cancels. Hold **Ctrl** to toggle
+confirm; **Escape** or a right-click cancels. Hold **Ctrl** to invert
 snapping. Scaling never goes below 0.01, and a world-axis lock scales the
 object along that world axis even when it is turned. In a text field these
 Shift keys just type capitals. These keys can be changed like every other. **Edit → Arrange**
@@ -106,7 +135,7 @@ after `{`); if you type your own indentation there (spaces or Tab) it
 replaces that, so code typed from the tutorial keeps its shape, and a `}`
 on such a line moves back a step. Pasted code keeps its indentation, moved
 as a block to where you paste it. **Tab** and **Shift+Tab** indent or
-outdent the selected lines. Code blocks in the documentation window have a
+outdent the selected lines. Code blocks in the documentation have a
 **Copy** button, and Spark examples a **New script** button that puts the
 example in a new script and opens it.
 
@@ -234,7 +263,9 @@ Unity), **Ctrl+Shift+P** or **F1** (Godot) and **Ctrl+P** or **Ctrl+K**
 guide's the documentation window lists yours above each page. It knows
 the names other engines use: "profiler" finds the Profiler, "fps" the
 statistics overlay, "outliner" the hierarchy, "build" the export, "toolbox" the Starter
-Content.
+Content. You can also ask it: "coin" or "how do I make a coin" lists
+**Create › Gameplay › Coin** (Enter creates one) and the documentation
+sections about coins (Enter opens the page at that section).
 **Help → Keyboard Shortcuts** lists all shortcuts and lets you change them:
 click a key to record a new one, **+** adds a second key, and a key that
 another command already uses asks before it moves. Presets make the editor
@@ -252,7 +283,10 @@ the ruler (M), placing again (B) and the grid height (Page Up / Page Down)
 are scene commands like the others and can be changed the same way. The **Help** menu also opens the tutorial, the
 **Interactive Tutorial** (the guided tour; **Don't show again** on its first
 card turns it off, this menu brings it back) and the other guides in a
-documentation window inside the editor.
+**Documentation** panel beside the scene view, so you can read a step and do
+it without one covering the other. **Float** in the panel's toolbar moves
+the page to a window of its own (**Dock** puts it back); the editor
+remembers which you chose (also **Help → Documentation as a panel**).
 
 ## Which panel gets the keys
 
@@ -263,12 +297,20 @@ has it (or the mouse is over them), so a stray Ctrl+A after clicking next
 to an inspector field, or inside a window floating over the scene, cannot
 select the whole scene. When
 Select All did select everything, the inspector says so in a yellow banner,
-because an edit then changes every entity.
+because an edit then changes every entity. Creating something from another
+panel (a Create menu item, a prefab or model dropped from Assets) hands the
+keyboard to the Hierarchy, and the hierarchy's arrow keys also work from the
+Scene view, so after placing or creating an object **↑**/**↓** walk the list
+from it. In the inspector, **Tab** goes through the Transform's fields as
+they read: Position X, Y, Z, then Rotation, then Scale.
 
 While playing, click the Scene view to give the game the keyboard and mouse
 (that click only hands the input over: it does not reach the game or select
 anything); **Shift+Esc**, or a click on any other panel or a script tab,
-gives them back to the editor.
+gives them back to the editor. The play controls' key chords work from
+anywhere, the game included: **Shift+F5** stops and **Ctrl+P** plays or
+stops whichever panel has the keys (plain **F5** stays the game's while it
+has the keyboard).
 
 ## Saving and recovery
 
@@ -337,8 +379,10 @@ same sources as the editor wins, and a stale one (say, an old
 
 When the export is done the dialog shows where the game is, its size and
 anything left to do, with **Open Folder** and, for the system the editor
-runs on, **Play**. **Create .zip** packs the game and its `.pak` (or the
-macOS app) into `<game>-<system>.zip` next to the system's folder (for
+runs on, **Play**, and **Done** (or Enter) to close it. **Create .zip**
+packs the game, its `.pak` and, when scripts were compiled to native code,
+its scripts library (`<game>_scripts.so`/`.dll`; or the whole macOS app)
+into `<game>-<system>.zip` next to the system's folder (for
 example `my_game-build/my-game-windows.zip`; inside the folder when you
 typed another one), with the executable permission Linux and macOS need
 recorded inside, whichever system you export on. The zip is made in the

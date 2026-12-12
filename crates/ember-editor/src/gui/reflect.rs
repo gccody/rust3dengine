@@ -171,7 +171,13 @@ pub fn asset_field_where(
     let missing = value
         .as_deref()
         .is_some_and(|p| !p.is_empty() && is_missing(p, ctx.files));
+    let mixed = super::mixed::current(ui) != 0;
     let (icon, text, color) = match value.as_deref() {
+        _ if mixed => (
+            icons::CIRCLE,
+            super::mixed::DASH.to_string(),
+            PALETTE.text_dim,
+        ),
         Some(p) if !p.is_empty() && missing => (
             icons::WARNING,
             format!("{} (missing)", p.rsplit('/').next().unwrap_or(p)),
@@ -293,6 +299,9 @@ pub fn asset_field_where(
                 }
             });
         });
+    if mixed && changed {
+        super::mixed::touch(ui, super::mixed::ALL, false);
+    }
     changed
 }
 
@@ -337,7 +346,9 @@ pub fn entity_field(
             .find(|(x, _)| *x == e)
             .map(|(_, l)| l.clone())
     });
+    let mixed = super::mixed::current(ui) != 0;
     let (text, color) = match (*value, label) {
+        _ if mixed => (super::mixed::DASH.to_string(), PALETTE.text_dim),
         (Some(e), Some(l)) => (format!("{}  {l}  #{}", icons::CROSSHAIR, e.0), PALETTE.text),
         (Some(e), None) => (
             format!("{}  missing #{}", icons::WARNING, e.0),
@@ -396,6 +407,9 @@ pub fn entity_field(
                 }
             });
         });
+    if mixed && changed {
+        super::mixed::touch(ui, super::mixed::ALL, false);
+    }
     changed
 }
 
@@ -436,7 +450,9 @@ pub fn edit_value(
             if n.is_i64() || n.is_u64() {
                 let mut i = n.as_i64().unwrap_or(0);
                 let changed = widgets::row(ui, &label, |ui| {
-                    ui.add(egui::DragValue::new(&mut i)).changed()
+                    let m = super::mixed::current(ui);
+                    widgets::add_number(ui, egui::DragValue::new(&mut i), (m != 0).then_some(m))
+                        .changed()
                 });
                 if changed {
                     *v = Value::from(i);
@@ -716,22 +732,45 @@ pub fn commit_multiline(ui: &mut Ui, id: &str, value: &mut String) -> bool {
 /// [`commit_multiline`] showing `hint` while empty.
 pub fn commit_multiline_with(ui: &mut Ui, id: &str, value: &mut String, hint: &str) -> bool {
     let buf_id = ui.make_persistent_id(("commit_ml", id));
+    let mixed = super::mixed::current(ui) != 0;
     let mut buf: String = ui
         .data_mut(|d| d.get_temp::<String>(buf_id))
-        .unwrap_or_else(|| value.clone());
+        .unwrap_or_else(|| if mixed { String::new() } else { value.clone() });
     let r = ui.add(
         egui::TextEdit::multiline(&mut buf)
             .desired_rows(2)
             .desired_width(f32::INFINITY)
-            .hint_text(hint),
+            .hint_text(if mixed { super::mixed::DASH } else { hint }),
     );
+    commit_buffer(ui, &r, buf_id, buf, value, mixed)
+}
+
+/// Keeps the text being typed in `buf_id` while `r` has the focus and applies it
+/// when the focus leaves (not on Escape). A mixed field (shown empty) applies
+/// whatever was typed, even the primary's own text, and nothing when left empty.
+fn commit_buffer(
+    ui: &Ui,
+    r: &egui::Response,
+    buf_id: egui::Id,
+    buf: String,
+    value: &mut String,
+    mixed: bool,
+) -> bool {
     let mut changed = false;
     if r.has_focus() {
-        ui.data_mut(|d| d.insert_temp(buf_id, buf.clone()));
+        ui.data_mut(|d| d.insert_temp(buf_id, buf));
     } else {
-        if r.lost_focus() && buf != *value && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let typed = if mixed {
+            !buf.is_empty()
+        } else {
+            buf != *value
+        };
+        if r.lost_focus() && typed && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             *value = buf;
             changed = true;
+            if mixed {
+                super::mixed::touch(ui, super::mixed::ALL, true);
+            }
         }
         ui.data_mut(|d| d.remove::<String>(buf_id));
     }
@@ -782,21 +821,16 @@ pub fn edit_object(ui: &mut Ui, path: &str, v: &mut Value, ctx: &mut FieldCtx<'_
 /// A single-line text edit that applies on Enter or when it loses focus.
 pub fn commit_text(ui: &mut Ui, id: &str, value: &mut String) -> bool {
     let buf_id = ui.make_persistent_id(("commit", id));
+    let mixed = super::mixed::current(ui) != 0;
     let mut buf: String = ui
         .data_mut(|d| d.get_temp::<String>(buf_id))
-        .unwrap_or_else(|| value.clone());
-    let r = ui.add(egui::TextEdit::singleline(&mut buf).desired_width(f32::INFINITY));
-    let mut changed = false;
-    if r.has_focus() {
-        ui.data_mut(|d| d.insert_temp(buf_id, buf.clone()));
-    } else {
-        if r.lost_focus() && buf != *value && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            *value = buf;
-            changed = true;
-        }
-        ui.data_mut(|d| d.remove::<String>(buf_id));
+        .unwrap_or_else(|| if mixed { String::new() } else { value.clone() });
+    let mut edit = egui::TextEdit::singleline(&mut buf).desired_width(f32::INFINITY);
+    if mixed {
+        edit = edit.hint_text(super::mixed::DASH);
     }
-    changed
+    let r = ui.add(edit);
+    commit_buffer(ui, &r, buf_id, buf, value, mixed)
 }
 
 /// Minimal JSON patch from `before` to `after`: only changed object keys

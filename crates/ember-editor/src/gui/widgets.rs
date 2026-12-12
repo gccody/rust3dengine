@@ -75,6 +75,7 @@ pub fn row_with_tip<R>(
 ) -> R {
     let lw = label_width(ui.available_width());
     let overridden = overridden_path(ui.ctx(), label);
+    let mixed_mask = super::mixed::row_mask(ui.ctx(), label);
     // Widgets in the row get ids from the row's label, not from their
     // position, so rows appearing above never hand focus or typed text to
     // another field (see `stable_ids`).
@@ -98,6 +99,8 @@ pub fn row_with_tip<R>(
                 PALETTE.prefab,
             );
             PALETTE.prefab
+        } else if mixed_mask != 0 {
+            super::reflect::MIXED
         } else {
             PALETTE.text_dim
         };
@@ -151,6 +154,11 @@ pub fn row_with_tip<R>(
         } else {
             resp
         };
+        let resp = if mixed_mask != 0 {
+            resp.on_hover_text(super::mixed::TIP)
+        } else {
+            resp
+        };
         match (tip, truncated) {
             (Some(t), _) => {
                 resp.on_hover_text(format!("{label}\n\n{t}"));
@@ -160,13 +168,17 @@ pub fn row_with_tip<R>(
             }
             _ => {}
         }
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .scope_id(scope)
-                .layout(Layout::left_to_right(Align::Center)),
-            add,
-        )
-        .inner
+        let guard = super::mixed::begin_row(ui.ctx(), label, mixed_mask);
+        let inner = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .scope_id(scope)
+                    .layout(Layout::left_to_right(Align::Center)),
+                add,
+            )
+            .inner;
+        super::mixed::end_row(ui.ctx(), guard);
+        inner
     });
     r.inner
 }
@@ -256,6 +268,24 @@ pub fn fit_decimals(ui: &Ui, v: f32, wanted: usize, width: f32) -> usize {
     d
 }
 
+/// `x` with `decimals` decimals, never "-0.00": a value that rounds to
+/// zero shows without a sign (a wall rotated back by float noise is at 0,
+/// not at minus 0; Unity and Godot show 0 too).
+pub fn fixed(x: f64, decimals: usize) -> String {
+    let text = format!("{x:.decimals$}");
+    match text.strip_prefix('-') {
+        Some(rest) if rest.chars().all(|c| c == '0' || c == '.') => rest.to_string(),
+        _ => text,
+    }
+}
+
+/// The `f64` written as the shortest decimal that reads back as `x`: an
+/// edit made with an `f32` widget stores `0.6`, not `0.6000000238418579`,
+/// in an `f64` value (script fields), so scene files stay readable.
+pub fn short_f64(x: f32) -> f64 {
+    format!("{x}").parse().unwrap_or(f64::from(x))
+}
+
 /// A float drag value with consistent formatting. The range limits what the user enters;
 /// a stored value outside it is shown as it is and never rewritten just by being displayed
 /// (egui would clamp it and report a change, saving an edit nobody made).
@@ -266,15 +296,95 @@ pub fn drag_f32(
     range: std::ops::RangeInclusive<f32>,
 ) -> Response {
     let d = decimals(speed);
-    ui.add(
+    let mixed = super::mixed::next_field(ui);
+    add_number(
+        ui,
         DragValue::new(v)
             .speed(speed)
             .range(range)
             .clamp_existing_to_range(false)
             .fixed_decimals(d)
+            .custom_formatter(move |x, _| fixed(x, d))
             .update_while_editing(false)
             .custom_parser(parse_finite),
+        (mixed != 0).then_some(mixed),
     )
+}
+
+/// Adds a number field in a property row, showing a mixed value as "—" (see
+/// [`add_number`]; the row's fields are counted as vector axes).
+pub fn number(ui: &mut Ui, dv: DragValue<'_>) -> Response {
+    let m = super::mixed::next_field(ui);
+    add_number(ui, dv, (m != 0).then_some(m))
+}
+
+/// Adds a number field. When `mixed` names the axes of a field whose value differs
+/// between the selected objects it shows [`super::mixed::DASH`] instead of the
+/// primary's number, and a value typed or dragged into it is reported
+/// ([`super::mixed::touch`]): typing the primary's own value still sets it on all.
+pub fn add_number(ui: &mut Ui, dv: DragValue<'_>, mixed: Option<u8>) -> Response {
+    let Some(mask) = mixed else {
+        return ui.add(dv);
+    };
+    let typed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = typed.clone();
+    let mut r = ui.add(
+        dv.custom_formatter(|_, _| super::mixed::DASH.to_string())
+            .custom_parser(move |t| {
+                let v = parse_finite(t);
+                if v.is_some() {
+                    seen.set(true);
+                }
+                v
+            }),
+    );
+    if typed.get() {
+        super::mixed::touch(ui, mask, true);
+        r.mark_changed();
+    } else if r.changed() {
+        super::mixed::touch(ui, mask, false);
+    }
+    r
+}
+
+/// Adds a slider; a mixed value shows [`super::mixed::DASH`] in its number field
+/// (see [`add_number`]).
+pub fn add_slider(ui: &mut Ui, s: egui::Slider<'_>) -> Response {
+    if super::mixed::current(ui) != super::mixed::ALL {
+        return ui.add(s);
+    }
+    let typed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = typed.clone();
+    let mut r = ui.add(
+        s.custom_formatter(|_, _| super::mixed::DASH.to_string())
+            .custom_parser(move |t| {
+                let v = parse_finite(t);
+                if v.is_some() {
+                    seen.set(true);
+                }
+                v
+            }),
+    );
+    if typed.get() {
+        super::mixed::touch(ui, super::mixed::ALL, true);
+        r.mark_changed();
+    } else if r.changed() {
+        super::mixed::touch(ui, super::mixed::ALL, false);
+    }
+    r
+}
+
+/// A checkbox without text that shows a mixed value as indeterminate; clicking a
+/// mixed box turns it on for every selected object.
+pub fn checkbox(ui: &mut Ui, v: &mut bool) -> Response {
+    let mixed = super::mixed::current(ui) == super::mixed::ALL;
+    let mut r = ui.add(egui::Checkbox::without_text(v).indeterminate(mixed));
+    if mixed && r.changed() {
+        *v = true;
+        super::mixed::touch(ui, super::mixed::ALL, false);
+        r.mark_changed();
+    }
+    r
 }
 
 /// Parses a typed number like egui does (whitespace ignored, `−` read as `-`), refusing
@@ -315,21 +425,42 @@ pub fn slider_row(
 ) -> bool {
     row(ui, label, |ui| {
         ui.spacing_mut().slider_width = (ui.available_width() - 72.0).max(40.0);
-        ui.add(slider(v, range).max_decimals(3)).changed()
+        add_slider(ui, slider(v, range).max_decimals(3)).changed()
     })
 }
 
 /// A checkbox row (label on the left like every other property).
 pub fn bool_row(ui: &mut Ui, label: &str, v: &mut bool) -> bool {
-    row(ui, label, |ui| ui.checkbox(v, "").changed())
+    row(ui, label, |ui| checkbox(ui, v).changed())
 }
 
 /// A single-line text row.
 pub fn text_row(ui: &mut Ui, label: &str, v: &mut String) -> bool {
-    row(ui, label, |ui| {
-        ui.add(egui::TextEdit::singleline(v).desired_width(f32::INFINITY))
-            .changed()
-    })
+    row(ui, label, |ui| text_field(ui, v))
+}
+
+/// A single-line text field; a mixed value shows empty with a "—" hint and is only
+/// written when the user types in it.
+pub fn text_field(ui: &mut Ui, v: &mut String) -> bool {
+    if super::mixed::current(ui) != super::mixed::ALL {
+        return ui
+            .add(egui::TextEdit::singleline(v).desired_width(f32::INFINITY))
+            .changed();
+    }
+    let buf_id = ui.scope_id().with("ember_mixed_text");
+    let mut buf: String = ui.data(|d| d.get_temp(buf_id)).unwrap_or_default();
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut buf)
+            .hint_text(super::mixed::DASH)
+            .desired_width(f32::INFINITY),
+    );
+    ui.data_mut(|d| d.insert_temp(buf_id, buf.clone()));
+    if r.changed() {
+        *v = buf;
+        super::mixed::touch(ui, super::mixed::ALL, true);
+        return true;
+    }
+    false
 }
 
 /// One axis component of a vector editor: a coloured axis letter followed
@@ -337,12 +468,14 @@ pub fn text_row(ui: &mut Ui, label: &str, v: &mut String) -> bool {
 /// Unity.
 fn axis_field(
     ui: &mut Ui,
-    axis: &str,
+    (axis, index): (&str, u8),
     color: Color32,
     v: &mut f32,
     speed: f64,
     width: f32,
 ) -> bool {
+    let mask = super::mixed::current(ui);
+    let mixed = super::mixed::axis_mixed(mask, index);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(14.0, ROW_HEIGHT - 2.0), Sense::DRAG);
     ui.painter()
         .rect_filled(rect, CornerRadius::same(3), color.gamma_multiply(0.85));
@@ -359,12 +492,15 @@ fn axis_field(
         if dx != 0.0 {
             *v += dx * speed as f32;
             changed = true;
+            if mixed {
+                super::mixed::touch(ui, 1 << index, false);
+            }
         }
     }
     let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     let _ = resp;
     ui.add_space(-4.0);
-    changed |= narrow_drag_value(ui, v, speed, width);
+    changed |= narrow_drag_value(ui, v, speed, width, mixed.then_some(1 << index));
     changed
 }
 
@@ -373,28 +509,74 @@ fn axis_field(
 /// but the value keeps its precision: while the field is typed in or
 /// dragged it uses the full decimals (egui writes the field's text back
 /// when it loses focus, and rounds drags to the decimals it uses).
-fn narrow_drag_value(ui: &mut Ui, v: &mut f32, speed: f64, width: f32) -> bool {
+///
+/// Clicking the field selects its whole text, so typing replaces the value (egui
+/// selects the text it showed on the click, which in a narrow field had fewer
+/// decimals than the text it then edits: typing `8` into `4.00` gave `80`).
+fn narrow_drag_value(ui: &mut Ui, v: &mut f32, speed: f64, width: f32, mixed: Option<u8>) -> bool {
     let full = decimals(speed);
     let layout = Layout::centered_and_justified(ui.layout().main_dir());
     ui.allocate_ui_with_layout(egui::vec2(width, ROW_HEIGHT - 2.0), layout, |u| {
         // The id the drag value will take, to see whether it is in use.
         let id = u.next_auto_id();
-        let in_use = u.memory(|m| m.has_focus(id)) || u.ctx().is_being_dragged(id);
+        let focused = u.memory(|m| m.has_focus(id));
+        let in_use = focused || u.ctx().is_being_dragged(id);
         let shown = if in_use {
             full
         } else {
             fit_decimals(u, *v, full, width)
         };
-        u.add(
+        let r = add_number(
+            u,
             DragValue::new(v)
                 .speed(speed)
                 .fixed_decimals(full)
-                .custom_formatter(move |x, _| format!("{x:.shown$}"))
+                .custom_formatter(move |x, _| fixed(x, shown))
+                .custom_parser(parse_finite)
                 .update_while_editing(false),
-        )
+            mixed,
+        );
+        let text = match mixed {
+            Some(_) => super::mixed::DASH.to_string(),
+            None => fixed(f64::from(*v), full),
+        };
+        select_all_after_click(u, id, focused, &r, text.chars().count());
+        r
     })
     .inner
     .changed()
+}
+
+/// After a click gave the number field `id` the keyboard focus, selects all of the
+/// text it edits on the next frame (whatever decimals the edited text shows).
+pub fn select_all_after_click(
+    ui: &Ui,
+    id: egui::Id,
+    was_focused: bool,
+    r: &Response,
+    text_len: usize,
+) {
+    let pending = id.with("ember_select_all");
+    let focused = ui.memory(|m| m.has_focus(id));
+    if focused && !was_focused {
+        ui.data_mut(|d| d.insert_temp(pending, true));
+    } else if focused
+        && ui
+            .data_mut(|d| d.remove_temp::<bool>(pending))
+            .unwrap_or(false)
+    {
+        if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), r.id) {
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(text_len),
+                )));
+            state.store(ui.ctx(), r.id);
+        }
+    } else if !focused {
+        ui.data_mut(|d| d.remove::<bool>(pending));
+    }
 }
 
 /// An XYZ vector editor (without a label).
@@ -414,9 +596,9 @@ pub fn vec3_fields(ui: &mut Ui, v: &mut Vec3, speed: f64) -> bool {
     // panel's right edge.
     let w = ((ui.available_width() - 3.0 * 10.0 - 5.0 * gap - 2.0) / 3.0).clamp(16.0, 120.0);
     let mut c = false;
-    c |= axis_field(ui, "X", PALETTE.axis_x, &mut v.x, speed, w);
-    c |= axis_field(ui, "Y", PALETTE.axis_y, &mut v.y, speed, w);
-    c |= axis_field(ui, "Z", PALETTE.axis_z, &mut v.z, speed, w);
+    c |= axis_field(ui, ("X", 0), PALETTE.axis_x, &mut v.x, speed, w);
+    c |= axis_field(ui, ("Y", 1), PALETTE.axis_y, &mut v.y, speed, w);
+    c |= axis_field(ui, ("Z", 2), PALETTE.axis_z, &mut v.z, speed, w);
     c
 }
 
@@ -436,16 +618,25 @@ pub fn scale_fields(ui: &mut Ui, s: &mut Vec3, linked: &mut bool) -> bool {
     } else {
         "Link the axes: changing one scales all three in proportion (or hold Ctrl while dragging or typing)."
     };
-    let r = ui
-        .add(
-            egui::Button::new(RichText::new(icon).size(13.0).color(if *linked {
-                PALETTE.accent
-            } else {
-                PALETTE.text_faint
-            }))
-            .frame(false)
-            .min_size(egui::vec2(16.0, 16.0)),
-        )
+    // Clickable but not focusable: Tab goes from Rotation Z straight to
+    // Scale X, as the fields read.
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::CLICK);
+    let color = if r.hovered() {
+        PALETTE.text
+    } else if *linked {
+        PALETTE.accent
+    } else {
+        PALETTE.text_faint
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(13.0),
+        color,
+    );
+    let r = r
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(tip);
     if r.clicked() {
         *linked = !*linked;
@@ -543,18 +734,28 @@ pub fn combo(
     options: &[&str],
 ) -> bool {
     let mut changed = false;
-    let current = options.get(*selected).copied().unwrap_or("—");
+    let mixed = super::mixed::current(ui) == super::mixed::ALL;
+    let current = if mixed {
+        super::mixed::DASH
+    } else {
+        options.get(*selected).copied().unwrap_or("—")
+    };
     egui::ComboBox::from_id_salt(id)
         .selected_text(current)
         .width((ui.available_width() - 30.0).clamp(60.0, 240.0))
         .show_ui(ui, |ui| {
             for (i, o) in options.iter().enumerate() {
-                if ui.selectable_label(*selected == i, *o).clicked() && *selected != i {
+                if ui.selectable_label(!mixed && *selected == i, *o).clicked()
+                    && (mixed || *selected != i)
+                {
                     *selected = i;
                     changed = true;
                 }
             }
         });
+    if mixed && changed {
+        super::mixed::touch(ui, super::mixed::ALL, false);
+    }
     changed
 }
 
@@ -566,6 +767,37 @@ pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> Response {
             .min_size(egui::vec2(24.0, 24.0)),
     )
     .on_hover_text(tip)
+}
+
+/// How long the pointer rests on a list row before its tooltip shows
+/// (longer than a button's: a row's tooltip is extra information, and a
+/// list is crossed on the way to something else).
+pub const ROW_TOOLTIP_DELAY: f32 = 0.7;
+
+/// A list row's tooltip, the way desktop lists show them: beside the row
+/// (right of it, top-aligned, so it never covers the rows above or below)
+/// after the pointer has rested for [`ROW_TOOLTIP_DELAY`], and gone as soon
+/// as the pointer moves. `inside` is the part of the row the pointer must
+/// be on: icon buttons on the row show their own tooltips instead.
+pub fn row_tooltip(resp: &Response, inside: egui::Rect, text: &str) {
+    let ctx = &resp.ctx;
+    let (pos, still_for) =
+        ctx.input(|i| (i.pointer.hover_pos(), i.pointer.time_since_last_movement()));
+    let on_row = pos.is_some_and(|p| inside.contains(p));
+    let resting = still_for >= ROW_TOOLTIP_DELAY;
+    if on_row && !resting && resp.hovered() {
+        ctx.request_repaint_after_secs(ROW_TOOLTIP_DELAY - still_for);
+    }
+    let open = on_row && resting && egui::Tooltip::should_show_tooltip(resp, false);
+    let mut tip = egui::Tooltip::for_widget(resp);
+    tip.popup = tip
+        .popup
+        .open(open)
+        .align(egui::RectAlign::RIGHT_START)
+        .align_alternatives(&[egui::RectAlign::BOTTOM_START, egui::RectAlign::TOP_START]);
+    tip.show(|u| {
+        u.label(text);
+    });
 }
 
 /// A toggle button showing an icon, highlighted when on.
@@ -708,7 +940,10 @@ pub struct CardResponse {
 }
 
 /// Draws a component card, open while `open` (a click on the title
-/// toggles it). `body` returns whether it changed anything.
+/// toggles it). `header` adds to the right end of the header row (laid out
+/// right to left, left of the options menu): status that must not move the
+/// body, such as a prefab instance's override badge. `body` returns
+/// whether it changed anything.
 #[allow(clippy::too_many_arguments)]
 pub fn component_card(
     ui: &mut Ui,
@@ -718,6 +953,7 @@ pub fn component_card(
     removable: bool,
     can_paste: bool,
     open: &mut bool,
+    header: impl FnOnce(&mut Ui),
     body: impl FnOnce(&mut Ui) -> bool,
 ) -> CardResponse {
     let mut out = CardResponse {
@@ -800,6 +1036,7 @@ pub fn component_card(
                 )
                 .response
                 .on_hover_text("Component options");
+                header(ui);
             });
         });
     });
@@ -987,7 +1224,7 @@ mod tests {
             let mut out = ctx.run_ui(input, |root| {
                 egui::CentralPanel::default().show(root, |u| {
                     field = u
-                        .horizontal(|u| narrow_drag_value(u, v, 0.01, 40.0))
+                        .horizontal(|u| narrow_drag_value(u, v, 0.01, 40.0, None))
                         .response
                         .rect;
                 });
@@ -1037,6 +1274,17 @@ mod tests {
             (v - 98765.43).abs() < 1e-2,
             "the value kept its decimals: {v}"
         );
+    }
+
+    #[test]
+    fn numbers_that_round_to_zero_have_no_sign() {
+        assert_eq!(fixed(-0.0001, 2), "0.00");
+        assert_eq!(fixed(-0.0, 3), "0.000");
+        assert_eq!(fixed(-0.004, 2), "0.00");
+        assert_eq!(fixed(-0.005_1, 2), "-0.01");
+        assert_eq!(fixed(-3.0, 0), "-3");
+        assert_eq!(fixed(-0.4, 0), "0");
+        assert_eq!(fixed(1.25, 1), "1.2");
     }
 
     #[test]

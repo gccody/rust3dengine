@@ -202,7 +202,8 @@ pub fn temperature_row(u: &mut Ui, use_temperature: &mut bool, kelvin: &mut f32)
                         let room = u.available_width() - 84.0;
                         let r = if room >= 40.0 {
                             u.spacing_mut().slider_width = room;
-                            u.add(
+                            super::widgets::add_slider(
+                                u,
                                 egui::Slider::new(kelvin, MIN_KELVIN..=20000.0)
                                     .logarithmic(true)
                                     .clamping(egui::SliderClamping::Never)
@@ -210,7 +211,8 @@ pub fn temperature_row(u: &mut Ui, use_temperature: &mut bool, kelvin: &mut f32)
                                     .fixed_decimals(0),
                             )
                         } else {
-                            u.add(
+                            super::widgets::number(
+                                u,
                                 egui::DragValue::new(kelvin)
                                     .range(MIN_KELVIN..=MAX_KELVIN)
                                     .clamp_existing_to_range(false)

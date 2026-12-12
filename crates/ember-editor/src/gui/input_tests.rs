@@ -545,6 +545,8 @@ fn select_all_count(h: &Harness) -> usize {
 fn a_window_over_the_scene_does_not_take_the_scene_keys() {
     let mut h = harness_with_entities();
     let before = entity_count(&h);
+    // The floating documentation window (docked is the default).
+    h.ui.prefs.docs_docked = false;
     super::doc_viewer::open(&mut h.ui, "getting-started.md");
     h.idle();
     h.idle();

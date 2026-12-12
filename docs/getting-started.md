@@ -194,8 +194,9 @@ catches up.
    it.
 6. Click the **Scene** tab, select the coin and press **Ctrl+D** a few
    times; move each copy with the move gizmo (drag the arrows, or the
-   squares to move on a plane; hold **Ctrl** to snap to the step shown in
-   the viewport toolbar, which `[` and `]` halve and double). Copies keep
+   squares to move on a plane; moves snap to the step shown in the
+   viewport toolbar, which `[` and `]` halve and double, and holding
+   **Ctrl** moves freely). Copies keep
    the tag, the trigger and the script. **Edit → Duplicate Array…**
    (Ctrl+Shift+D) makes several evenly spaced copies in one go.
 7. Press **Play** and collect them all. Each pickup prints a message in the

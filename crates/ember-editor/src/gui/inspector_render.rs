@@ -121,7 +121,7 @@ fn slider(
 ) -> bool {
     row_with_tip(u, label, Some(tip), |u| {
         u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-        u.add(widgets::slider(v, range).max_decimals(2)).changed()
+        widgets::add_slider(u, widgets::slider(v, range).max_decimals(2)).changed()
     })
 }
 
@@ -140,7 +140,7 @@ pub fn stylized_ui(u: &mut Ui, salt: u64, s: &mut StylizedShading) -> bool {
             "Toon bands",
             Some("Cel shading: the light falls into this many flat bands. 0 = realistic shading."),
             |u| {
-                u.add(egui::DragValue::new(&mut s.toon_bands).range(0..=MAX_TOON_BANDS))
+                widgets::number(u, egui::DragValue::new(&mut s.toon_bands).range(0..=MAX_TOON_BANDS))
                     .changed()
             },
         );
@@ -257,7 +257,7 @@ pub fn depth_of_field_ui(u: &mut Ui, id: EntityId, d: &mut DepthOfField) -> bool
         u,
         "Enabled",
         Some("Blur what is nearer or farther than the focus distance, like a real lens."),
-        |u| u.checkbox(&mut d.enabled, "").changed(),
+        |u| widgets::checkbox(u, &mut d.enabled).changed(),
     );
     // Off: the rows stay (disabled) so the camera card does not reflow.
     u.add_enabled_ui(d.enabled, |u| c |= dof_rows(u, id, d));
@@ -278,7 +278,8 @@ fn dof_rows(u: &mut Ui, id: EntityId, d: &mut DepthOfField) -> bool {
         Some("f-number: small values (1.4) blur strongly, large values (16) keep more in focus."),
         |u| {
             u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-            u.add(
+            widgets::add_slider(
+                u,
                 widgets::slider(&mut d.f_stop, 0.7..=64.0)
                     .logarithmic(true)
                     .prefix("f/")
@@ -335,7 +336,7 @@ pub fn reflection_probe_ui(
         Some(
             "Parallax-correct reflections against the box: right for rooms whose walls match it. Off for open areas.",
         ),
-        |u| u.checkbox(&mut p.box_projection, "").changed(),
+        |u| widgets::checkbox(u, &mut p.box_projection).changed(),
     );
     c |= row_with_tip(
         u,
@@ -366,7 +367,7 @@ pub fn reflection_probe_ui(
         u,
         "Priority",
         Some("Where probes overlap, the higher priority wins (then the smaller box)."),
-        |u| u.add(egui::DragValue::new(&mut p.priority)).changed(),
+        |u| widgets::number(u, egui::DragValue::new(&mut p.priority)).changed(),
     );
     let mut ui_index = update_index(p.update);
     let labels = ProbeUpdate::ALL.map(ProbeUpdate::label);
@@ -442,7 +443,7 @@ pub fn post_process_volume_ui(
         u,
         "Global",
         Some("Affect the camera everywhere instead of only inside the box."),
-        |u| u.checkbox(&mut v.global, "").changed(),
+        |u| widgets::checkbox(u, &mut v.global).changed(),
     );
     // A global volume has no extent: its box rows stay in place, disabled,
     // so ticking Global never moves the rows below under the cursor.
@@ -464,7 +465,7 @@ pub fn post_process_volume_ui(
         u,
         "Priority",
         Some("Volumes blend from low to high priority, so higher ones win where they overlap."),
-        |u| u.add(egui::DragValue::new(&mut v.priority)).changed(),
+        |u| widgets::number(u, egui::DragValue::new(&mut v.priority)).changed(),
     );
     c |= slider(
         u,
@@ -575,7 +576,7 @@ fn override_rows(u: &mut Ui, overrides: &mut GradingOverrides) -> bool {
     for field in GradingField::ALL {
         let mut on = overrides.get(field);
         if row_with_tip(u, field.label(), None, |u| {
-            u.checkbox(&mut on, "").changed()
+            widgets::checkbox(u, &mut on).changed()
         }) {
             overrides.set(field, on);
             c = true;
