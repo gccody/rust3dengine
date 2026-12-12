@@ -24,6 +24,7 @@ use crate::selection::Selection;
 pub mod arrange;
 pub mod blockout;
 pub mod brush;
+pub mod character_debug;
 mod character_model;
 mod clipboard;
 mod code_nav;

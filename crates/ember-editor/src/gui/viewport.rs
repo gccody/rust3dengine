@@ -2179,6 +2179,9 @@ pub fn overlay_lines(
             ui.prefs.snap.then_some(ui.prefs.snap_translate),
         );
     }
+    if ui.view.character_collision {
+        character_lines(&mut lines, core);
+    }
     if game_view {
         return lines;
     }
@@ -2452,6 +2455,41 @@ fn frustum_lines(
     let top = (f[2] + f[3]) * 0.5;
     out.push(line(f[2], top + up * 0.4, color));
     out.push(line(f[3], top + up * 0.4, color));
+}
+
+/// The running game's characters as View › Character collision shows
+/// them: the collision shape green on walkable ground, orange while
+/// sliding, red in the air (grey before the first move), a cross on the
+/// ground contact with its normal, and the normal of a wall it touches.
+pub fn character_lines(out: &mut Vec<DebugLine>, core: &EditorCore) {
+    let Some(play) = &core.play else {
+        return;
+    };
+    let world = &play.sim.state.world;
+    for c in core.character_probes() {
+        let color = if !c.moved {
+            Vec4::new(0.7, 0.7, 0.7, 0.9)
+        } else if c.sliding {
+            Vec4::new(1.0, 0.6, 0.1, 1.0)
+        } else if c.grounded {
+            Vec4::new(0.2, 1.0, 0.35, 1.0)
+        } else {
+            Vec4::new(1.0, 0.25, 0.2, 1.0)
+        };
+        let m = world.global_transform(c.id).matrix();
+        collider_lines(out, m, &c.collider, color);
+        if let (Some(p), Some(n)) = (c.ground_point, c.ground_normal) {
+            let yellow = Vec4::new(1.0, 0.9, 0.2, 1.0);
+            let s = 0.12;
+            out.push(line(p - Vec3::X * s, p + Vec3::X * s, yellow));
+            out.push(line(p - Vec3::Z * s, p + Vec3::Z * s, yellow));
+            out.push(line(p, p + n * 0.5, yellow));
+        }
+        if let Some(n) = c.wall_normal {
+            let centre = m.transform_point3(c.collider.offset);
+            connection_arrow(out, centre, centre + n * 0.8, Vec4::new(1.0, 0.3, 0.9, 1.0));
+        }
+    }
 }
 
 fn collider_lines(out: &mut Vec<DebugLine>, m: Mat4, c: &Collider, color: Vec4) {

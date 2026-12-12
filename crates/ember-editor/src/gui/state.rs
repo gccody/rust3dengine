@@ -554,6 +554,10 @@ pub struct ViewOptions {
     /// Draw every irradiance volume's probes (coloured by their baked light) and every
     /// reflection probe's capture point and box (see `gui::probe_view`).
     pub probes: bool,
+    /// While playing, draw every character's collision shape, coloured by
+    /// its ground state, with the ground contact and the wall it touches
+    /// (see `core::character_debug`).
+    pub character_collision: bool,
 }
 
 impl Default for ViewOptions {
@@ -574,6 +578,7 @@ impl Default for ViewOptions {
             follow_player: false,
             orientation: true,
             probes: false,
+            character_collision: false,
         }
     }
 }

@@ -85,6 +85,29 @@ pub(crate) struct CharacterState {
     /// the next move means something else moved the character (a teleport,
     /// a respawn), and nothing remembered about its ground holds any more.
     pub(crate) local: Vec3,
+    /// The surface under the character after the move (point, normal),
+    /// within the ground probe's reach.
+    pub(crate) ground: Option<(Vec3, Vec3)>,
+    /// The normal of the last wall the move touched.
+    pub(crate) wall_normal: Option<Vec3>,
+}
+
+/// What a character's last move found, for the editor's collision debug
+/// view: the ground under it and the walls it touched.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharacterDebug {
+    /// Standing on walkable ground.
+    pub grounded: bool,
+    /// On ground steeper than the slide angle.
+    pub sliding: bool,
+    /// Touched a wall.
+    pub on_wall: bool,
+    /// Touched a ceiling.
+    pub on_ceiling: bool,
+    /// The surface under the character (point, normal), walkable or not.
+    pub ground: Option<(Vec3, Vec3)>,
+    /// The normal of the last wall the move touched.
+    pub wall_normal: Option<Vec3>,
 }
 
 /// Checks a controller's settings and converts them to rapier's.
@@ -575,6 +598,8 @@ impl Physics {
             local: world
                 .get::<Transform>(id)
                 .map_or(Vec3::ZERO, |t| t.translation),
+            ground: None,
+            wall_normal: None,
         };
         // What the move touched, for collision events (see
         // `character_touch`): the sweeps' hits and the ground underneath.
@@ -587,6 +612,7 @@ impl Physics {
         if let Some(hit) =
             self.cast_shared_shape(&shape, &pose(end, shape_rotation), -up, probe, filter)
         {
+            state.ground = Some((hit.point, hit.normal));
             let slope = hit.normal.angle_between(up).to_degrees();
             state.sliding = slope > settings.min_slide_degrees.clamp(0.0, 90.0) && slope < 89.0;
             if movement.grounded {
@@ -615,6 +641,7 @@ impl Physics {
                 state.on_ceiling = true;
             } else if along_up < wall_cos - 1e-3 {
                 state.on_wall = true;
+                state.wall_normal = Some(from_rp(c.hit.normal1).normalize_or_zero());
                 let pushed = pushes
                     && self
                         .world
@@ -711,6 +738,19 @@ impl Physics {
     /// `false` for entities that never moved as a character.
     pub fn is_grounded(&self, id: EntityId) -> bool {
         self.characters.get(&id).is_some_and(|s| s.grounded)
+    }
+
+    /// What the character's last move found (ground, walls), for debug
+    /// drawing; `None` for entities that never moved as a character.
+    pub fn character_debug(&self, id: EntityId) -> Option<CharacterDebug> {
+        self.characters.get(&id).map(|s| CharacterDebug {
+            grounded: s.grounded,
+            sliding: s.sliding,
+            on_wall: s.on_wall,
+            on_ceiling: s.on_ceiling,
+            ground: s.ground,
+            wall_normal: s.wall_normal,
+        })
     }
 
     /// The body the character stood on after its last move, if it is a

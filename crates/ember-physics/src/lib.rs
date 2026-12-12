@@ -78,7 +78,7 @@ mod shapes;
 mod vehicle_model;
 mod vehicles;
 
-pub use character::{CharacterMove, MAX_CHARACTER_DT, MAX_CHARACTER_MOTION};
+pub use character::{CharacterDebug, CharacterMove, MAX_CHARACTER_DT, MAX_CHARACTER_MOTION};
 pub use character_motor::MAX_JUMP_HEIGHT;
 pub use character_touch::TOUCH_GRACE;
 pub use error::PhysicsError;

@@ -266,3 +266,77 @@ fn mesh_create_makes_a_solid_editable_box_and_cylinder() {
         assert!(e.contains(needle), "{e}");
     }
 }
+
+#[test]
+fn play_characters_reports_the_ground_and_walls_a_character_touches() {
+    let (dir, mut core) = project();
+    std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    std::fs::write(
+        dir.path().join("scripts/runner.spk"),
+        "fn on_fixed_update(dt: float) {\n    self.walk(vec3(3, 0, 0), dt)\n}\n",
+    )
+    .unwrap();
+    ok(
+        &mut core,
+        "entity.create",
+        json!({"name": "Ground", "components": {
+            "transform": {"translation": [0.0, -0.5, 0.0], "scale": [20.0, 1.0, 20.0]},
+            "rigid_body": {"body_type": "Fixed"},
+            "collider": {}}}),
+    );
+    ok(
+        &mut core,
+        "mesh.create",
+        json!({"shape": "box", "size": [1.0, 3.0, 4.0], "position": [3.0, 1.5, 0.0], "name": "Wall"}),
+    );
+    let hero = ok(
+        &mut core,
+        "entity.create",
+        json!({"name": "Hero", "components": {
+            "transform": {"translation": [0.0, 1.0, 0.0]},
+            "rigid_body": {"body_type": "KinematicPosition"},
+            "collider": {},
+            "character_controller": {},
+            "script": {"path": "scripts/runner.spk"}}}),
+    );
+    let hero = hero["id"].as_u64().unwrap();
+    // A shape is replaced whole (a partial object would merge into the box).
+    ok(
+        &mut core,
+        "component.set",
+        json!({"id": hero, "component": "collider",
+               "value": {"shape": {"Capsule": {"half_height": 0.5, "radius": 0.5}}}}),
+    );
+    // Not playing: nothing to report.
+    let none = ok(&mut core, "play.characters", json!({}));
+    assert_eq!(none["characters"], json!([]));
+
+    ok(&mut core, "play.start", json!({}));
+    ok(&mut core, "play.step", json!({"frames": 120}));
+    let got = ok(&mut core, "play.characters", json!({}));
+    let list = got["characters"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{got}");
+    let c = &list[0];
+    assert_eq!(c["id"], json!(hero));
+    assert_eq!(c["name"], json!("Hero"));
+    assert_eq!(c["moved"], json!(true));
+    assert_eq!(c["grounded"], json!(true), "{c}");
+    assert_eq!(c["on_wall"], json!(true), "ran into the wall: {c}");
+    let x = c["position"][0].as_f64().unwrap();
+    assert!((x - 2.0).abs() < 0.05, "stopped against the wall: {c}");
+    assert!(c["ground_point"][1].as_f64().unwrap().abs() < 0.05, "{c}");
+    assert!(c["ground_normal"][1].as_f64().unwrap() > 0.99, "{c}");
+    assert!(
+        c["wall_normal"][0].as_f64().unwrap() < -0.99,
+        "the wall faces back at it: {c}"
+    );
+
+    // The scene view's collision overlay draws it (green: grounded).
+    let mut lines = Vec::new();
+    ember_editor::gui::viewport::character_lines(&mut lines, &core);
+    assert!(lines.len() > 20, "{} lines", lines.len());
+    ok(&mut core, "play.stop", json!({}));
+    let mut lines = Vec::new();
+    ember_editor::gui::viewport::character_lines(&mut lines, &core);
+    assert!(lines.is_empty());
+}

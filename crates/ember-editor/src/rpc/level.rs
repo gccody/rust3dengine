@@ -61,7 +61,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "level.scatter",
         params: "prefabs: [string], points: [[x,y,z]] (brush centres on surfaces), normal?: [x,y,z] ([0,1,0]), radius?: float (3), density?: float (0.5 per m²), random_rotation?: bool (true), scale_min?: float (0.8), scale_max?: float (1.2), align_to_normal?: bool (false), seed?: int (0), erase?: bool (false)",
-        doc: "The scatter brush as one stroke (one undo step): at each point, place prefab instances at random spots of the disc, each resting on the surface under it, at least the density's spacing apart (also from props already there), turned and sized at random; they go into a scene-root folder tagged `scatter` (\"Scatter: <prefab>\"). With `erase`, remove instead the scattered instances of those prefabs (of any when `prefabs` is empty) within the disc. The same seed gives the same result. Returns {placed: [int], erased: int}.",
+        doc: "The scatter brush as one stroke (one undo step): at each point, place prefab instances at random spots of the disc, each resting on the surface under it, at least the density's spacing apart (also from props already there), turned and sized at random; they go into a folder tagged `scatter` (\"Scatter: <prefab>\") in the active folder, or at the scene root without one. With `erase`, remove instead the scattered instances of those prefabs (of any when `prefabs` is empty) within the disc. The same seed gives the same result. Returns {placed: [int], erased: int}.",
     },
     MethodDoc {
         name: "level.arrange",
@@ -72,6 +72,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "play.from_here",
         params: "position?: [x,y,z] | origin: [x,y,z], direction: [x,y,z]",
         doc: "Play From Here: start (or restart) play mode with the player standing on `position`, or on the surface the ray hits (as level.placement_point). The player is the first active entity tagged `player`, else the first with a CharacterController; it is moved before any `on_start` runs, and the edited scene is untouched. Returns {player: int | null, position: [x,y,z] | null} (the player's origin in the game).",
+    },
+    MethodDoc {
+        name: "play.characters",
+        params: "(none)",
+        doc: "While playing: every active character (character controller and collider) with what its last move found, what View › Character collision draws: [{id, name, position, collider, moved, grounded, sliding, on_wall, on_ceiling, ground_point, ground_normal, wall_normal}] (`moved` false until it moved as a character). Empty when not playing.",
     },
     MethodDoc {
         name: "entity.duplicate_array",
@@ -151,6 +156,9 @@ fn piece_json(core: &EditorCore, id: EntityId) -> Value {
 /// Handles a level-design method; `None` when `method` is not one.
 pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result<Value, RpcError>> {
     let result = match method {
+        "play.characters" => serde_json::to_value(core.character_probes())
+            .map(|v| json!({"characters": v}))
+            .map_err(|e| RpcError::app(e.to_string())),
         "level.raycast" => (|| {
             let origin = req_vec3(p, "origin")?;
             let dir = req_vec3(p, "direction")?;
