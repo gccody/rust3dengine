@@ -100,6 +100,14 @@ onto its neighbours' within a few pixels: a cyan outline shows the contact
 ("X touching"), and a yellow line measures the gap to the nearest piece
 ("0.50 m to Platform"). Hold **V** and drag to move a piece by the corner
 under the cursor onto another piece's corner (blockout pieces included).
+A prefab or model dragged from Assets (or placed from the Place strip)
+rests on the surface under the cursor. **Tools → Toggle Align to Surface
+Normal** (also in the surface-snapping button's right-click menu) makes it
+tilt with that surface as it stands on level ground, like Unreal's *rotate
+to surface normal*: a crate dropped on a slope leans with it, a lamp
+dropped on a wall sticks out of it; level ground changes nothing. The same
+setting turns objects dragged with surface snapping. The drop hint in the
+Scene view says when it is on.
 With the **Resize** tool (**T**), drag a face to move just that side, or
 **Shift+drag** a face to extrude a new block from it; after either, type an
 exact size in the field at the bottom left and press **Enter**.

@@ -156,6 +156,9 @@ pub enum Command {
     SnapStepDouble,
     /// Toggle surface snapping of the move gizmo's centre handle.
     ToggleSurfaceSnap,
+    /// Toggle turning dropped and surface-snapped objects' up axis to the
+    /// surface normal.
+    ToggleSurfaceAlign,
     /// Toggle snapping moved objects to their neighbours' faces and edges.
     ToggleObjectSnap,
     /// Turn the prop scatter brush on or off.
@@ -366,6 +369,7 @@ impl Command {
         Command::SnapStepHalve,
         Command::SnapStepDouble,
         Command::ToggleSurfaceSnap,
+        Command::ToggleSurfaceAlign,
         Command::ToggleObjectSnap,
         Command::ScatterTool,
         Command::CreatePrefabVariant,
@@ -550,6 +554,7 @@ impl Command {
             Command::SnapStepHalve => "Halve Snap Step",
             Command::SnapStepDouble => "Double Snap Step",
             Command::ToggleSurfaceSnap => "Toggle Surface Snapping",
+            Command::ToggleSurfaceAlign => "Toggle Align to Surface Normal",
             Command::ToggleObjectSnap => "Toggle Snap to Objects",
             Command::ScatterTool => "Scatter Props",
             Command::CreatePrefabVariant => "Create Prefab Variant…",
@@ -638,6 +643,14 @@ impl Command {
                 "hide advanced",
             ],
             Command::Import => &["add asset", "model", "gltf", "glb", "fbx", "obj"],
+            Command::ToggleSurfaceAlign => &[
+                "drop",
+                "place",
+                "slope",
+                "rotate to surface",
+                "orient",
+                "normal",
+            ],
             Command::NewMaterial => &["create material", "shader"],
             Command::NewMaterialGraph => {
                 &["node material", "shader graph", "material editor", "nodes"]
@@ -860,6 +873,7 @@ impl Command {
             Command::ToggleSpace => icons::GLOBE,
             Command::ToggleSnap | Command::SnapStepHalve | Command::SnapStepDouble => icons::MAGNET,
             Command::ToggleSurfaceSnap => icons::STACK_SIMPLE,
+            Command::ToggleSurfaceAlign => icons::ARROW_FAT_UP,
             Command::ToggleObjectSnap => icons::BOUNDING_BOX,
             Command::ScatterTool => icons::PAINT_BRUSH,
             Command::CreatePrefabVariant => icons::PACKAGE,
@@ -1088,6 +1102,7 @@ impl Command {
             | Command::SnapStepHalve
             | Command::SnapStepDouble
             | Command::ToggleSurfaceSnap
+            | Command::ToggleSurfaceAlign
             | Command::ToggleObjectSnap
             | Command::ScatterTool
             | Command::UiNativeSize
@@ -1537,6 +1552,15 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::ToggleSurfaceSnap => {
             ui.prefs.surface_snap = !ui.prefs.surface_snap;
             ui.prefs_dirty = true;
+        }
+        Command::ToggleSurfaceAlign => {
+            ui.prefs.surface_align = !ui.prefs.surface_align;
+            ui.prefs_dirty = true;
+            ui.status(if ui.prefs.surface_align {
+                "Align to surface normal on: dropped and surface-snapped objects stand up from the surface"
+            } else {
+                "Align to surface normal off: dropped and surface-snapped objects keep their rotation"
+            });
         }
         Command::ScatterTool => super::scatter_tool::toggle(core, ui),
         Command::CreatePrefabVariant => create_prefab_variant(core, ui),
@@ -3501,14 +3525,16 @@ pub fn play_from_spot(core: &mut EditorCore, ui: &mut UiState, spot: Vec3) {
 
 /// Handles an asset dropped onto the scene (viewport, hierarchy) or an
 /// entity: prefabs and models are instantiated, scripts attached, materials
-/// assigned, HDRIs set as the sky, audio clips become sound sources.
+/// assigned, HDRIs set as the sky, audio clips become sound sources. `drop`
+/// is the surface point and normal under the cursor (scene view drops).
 pub fn drop_asset(
     core: &mut EditorCore,
     ui: &mut UiState,
     path: &str,
-    at: Option<Vec3>,
+    drop: Option<(Vec3, Vec3)>,
     onto: Option<EntityId>,
 ) {
+    let at = drop.map(|(p, _)| p);
     let lower = path.to_lowercase();
     if lower.ends_with(".prefab.ron") {
         let pos = if onto.is_some() {
@@ -3554,7 +3580,7 @@ pub fn drop_asset(
         }
         ui.actions.push(Action::ImportModel(
             path.to_string(),
-            at.or_else(|| Some(spawn_point_snapped(core, ui.prefs.snap_translate))),
+            drop.or_else(|| Some((spawn_point_snapped(core, ui.prefs.snap_translate), Vec3::Y))),
         ));
     } else if lower.ends_with(".spk") {
         // Only the entity the asset was dropped on: a drop on empty space
@@ -3894,16 +3920,22 @@ mod tests {
             assert!(!drop_applies_to_hit(p), "{p}");
         }
         // The scene view says where a material goes.
-        let part = super::super::viewport::drop_badge("m/Moss.material.ron", false);
+        let part = super::super::viewport::drop_badge("m/Moss.material.ron", false, false);
         assert!(
             part.contains("part under the cursor") && part.contains("Shift"),
             "{part}"
         );
-        let whole = super::super::viewport::drop_badge("m/Moss.material.ron", true);
+        let whole = super::super::viewport::drop_badge("m/Moss.material.ron", true, true);
         assert!(whole.contains("whole mesh"), "{whole}");
         assert!(
-            super::super::viewport::drop_badge("m/rock.glb", true)
+            super::super::viewport::drop_badge("m/rock.glb", true, false)
                 .contains("Drop to place rock.glb")
+        );
+        let tilted = super::super::viewport::drop_badge("p/crate.prefab.ron", false, true);
+        assert!(tilted.contains("tilted with the surface"), "{tilted}");
+        assert!(
+            !super::super::viewport::drop_badge("s/hit.wav", false, true).contains("tilted"),
+            "sounds are not tilted"
         );
     }
 
@@ -4461,7 +4493,7 @@ mod tests {
             &mut core,
             &mut ui,
             "assets/models/arm.glb",
-            Some(Vec3::ZERO),
+            Some((Vec3::ZERO, Vec3::Y)),
             Some(player),
         );
         assert!(ui.actions.is_empty(), "not imported as a separate object");

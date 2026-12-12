@@ -25,7 +25,7 @@ use ember_runtime::core::prefab::membership_of;
 use ember_runtime::core::{BlockoutShape, ComponentKind, EntityId, Transform, World, WorldError};
 
 use super::{EditorCore, EditorResult, invalid};
-use crate::snapping::surface_placement;
+use crate::snapping::{drop_placement, turned_local_rotation};
 
 /// Where a new object goes in the hierarchy: under `parent` (the root list
 /// when `None`), at sibling position `index` (the end when `None`). The
@@ -222,7 +222,8 @@ impl EditorCore {
     /// Places a linked instance of the prefab at `path` resting on the
     /// surface at `point` (normal `normal`), turned by `yaw` radians about
     /// +Y from the prefab's own orientation, nested at `nest` and named
-    /// uniquely (`Crate (2)`). One undo step. Returns the instance root.
+    /// uniquely (`Crate (2)`); with `align` it tilts with the surface
+    /// ([`drop_placement`]). One undo step. Returns the instance root.
     pub fn place_prefab_in(
         &mut self,
         path: &str,
@@ -230,6 +231,7 @@ impl EditorCore {
         normal: Vec3,
         yaw: f32,
         nest: Nest,
+        align: bool,
     ) -> EditorResult<EntityId> {
         if !point.is_finite() || !normal.is_finite() || !yaw.is_finite() {
             return Err(invalid(
@@ -241,11 +243,67 @@ impl EditorCore {
         let turn = Quat::from_rotation_y(yaw);
         let rotation = (turn * start.rotation).normalize();
         let points: Vec<Vec3> = points.iter().map(|p| turn * *p).collect();
-        let (pos, _) = surface_placement(point, normal, rotation, false, &points);
+        let (pos, rotation) = drop_placement(point, normal, rotation, align, &points);
         let mut t = start;
         t.translation = pos;
         t.rotation = rotation;
         self.instantiate_prefab_placed(&path, t, nest)
+    }
+
+    /// Settles an object just dropped into the scene view onto the surface
+    /// at `point` with normal `normal`: with `align` it tilts with the
+    /// surface and rests on it along the normal ([`drop_placement`]);
+    /// without, it keeps its rotation and moves straight up or down until
+    /// its lowest point is at the point's height. Written into the drop's
+    /// own undo step (the world is changed directly, like the drop's
+    /// lift), so call it right after the drop. Objects without geometry
+    /// rest their origin on the point.
+    pub fn settle_dropped(
+        &mut self,
+        root: EntityId,
+        point: Vec3,
+        normal: Vec3,
+        align: bool,
+    ) -> EditorResult<()> {
+        if !point.is_finite() || !normal.is_finite() {
+            return Err(invalid("the drop point and normal must be finite"));
+        }
+        if !self.active_world().contains(root) {
+            return Err(invalid(format!("entity {root} does not exist")));
+        }
+        let world = self.active_world();
+        let parent = world.parent(root);
+        let parent_world = parent
+            .map(|p| world.compute_global_transform(p).0)
+            .unwrap_or_default();
+        let pivot = Vec3::from(world.compute_global_transform(root).0.translation);
+        let start = world.get::<Transform>(root).map(|t| *t).unwrap_or_default();
+        let parent_rot = super::level::orientation(world, parent);
+        let start_rot = (parent_rot * start.rotation).normalize();
+        let points: Vec<Vec3> = self
+            .subtree_vertices(&[root])
+            .into_iter()
+            .map(|p| p - pivot)
+            .collect();
+        let (pos, rot) = if align {
+            drop_placement(point, normal, start_rot, true, &points)
+        } else {
+            let lowest = points.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+            let lowest = if lowest.is_finite() { lowest } else { 0.0 };
+            (Vec3::new(pivot.x, point.y - lowest, pivot.z), start_rot)
+        };
+        let turn = (rot * start_rot.inverse()).normalize();
+        let local = Transform {
+            translation: parent_world.inverse().transform_point3(pos),
+            rotation: turned_local_rotation(start.rotation, parent_rot, turn),
+            scale: start.scale,
+        };
+        let world = self.active_world_mut();
+        world
+            .insert(root, local)
+            .map_err(|e| invalid(e.to_string()))?;
+        world.update_global_transforms();
+        Ok(())
     }
 
     /// Creates a parametric blockout piece at the world placement

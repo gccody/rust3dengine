@@ -1022,6 +1022,20 @@ impl App {
         }
     }
 
+    /// Settles a just-dropped object on the surface it was dropped on:
+    /// resting on it, and with Align to surface normal tilted with it
+    /// ([`EditorCore::settle_dropped`]); level ground keeps the GPU-measured
+    /// rest of [`Self::rest_on`].
+    fn settle(&mut self, root: EntityId, point: Vec3, normal: Vec3) {
+        let align = self.ui.prefs.surface_align && normal.angle_between(Vec3::Y) > 1e-3;
+        if !align {
+            self.rest_on(root, point.y);
+        } else if let Err(e) = self.core.settle_dropped(root, point, normal, true) {
+            log::warn!("could not align the dropped object: {e}");
+            self.rest_on(root, point.y);
+        }
+    }
+
     fn handle_actions(&mut self) {
         for action in std::mem::take(&mut self.ui.actions) {
             match action {
@@ -1073,8 +1087,11 @@ impl App {
                         self.core.active_world(),
                         &commands::display_title(&path),
                     );
-                    let pos = at.unwrap_or_else(|| {
-                        commands::spawn_point_snapped(&self.core, self.ui.prefs.snap_translate)
+                    let (pos, normal) = at.unwrap_or_else(|| {
+                        (
+                            commands::spawn_point_snapped(&self.core, self.ui.prefs.snap_translate),
+                            Vec3::Y,
+                        )
                     });
                     // Into the active (or selected) folder, like Create.
                     let nest = self.core.placement_nest();
@@ -1092,7 +1109,7 @@ impl App {
                     });
                     if let Some(root) = self.ui.report(r, |_| format!("Placed {path}")) {
                         // Merge the lift into the placement's undo step.
-                        self.rest_on(root, pos.y);
+                        self.settle(root, pos, normal);
                         self.core.selection.set(Some(root));
                         hierarchy::reveal(self.core.active_world(), &mut self.ui, root);
                     }
@@ -1114,6 +1131,12 @@ impl App {
                         (None, Some(g)) if (g - o).length() < 500.0 => g,
                         _ => o + d * 10.0,
                     };
+                    // The surface's normal (the exact cast near the picked point;
+                    // the ground and open space face up).
+                    let normal = hit
+                        .and_then(|_| self.core.raycast_surface(o, d, &[], false))
+                        .filter(|h| h.point.distance(point) < 0.05 * (1.0 + point.distance(o)))
+                        .map_or(Vec3::Y, |h| h.normal);
                     let lower = path.to_lowercase();
                     // Models dropped onto a player character (or the model it wears)
                     // become its look; in play mode they are imported as usual.
@@ -1168,12 +1191,18 @@ impl App {
                         continue;
                     }
                     let before = self.core.selection.primary();
-                    commands::drop_asset(&mut self.core, &mut self.ui, &path, Some(point), onto);
+                    commands::drop_asset(
+                        &mut self.core,
+                        &mut self.ui,
+                        &path,
+                        Some((point, normal)),
+                        onto,
+                    );
                     if path.to_lowercase().ends_with(".prefab.ron")
                         && let Some(root) = self.core.selection.primary()
                         && Some(root) != before
                     {
-                        self.rest_on(root, point.y);
+                        self.settle(root, point, normal);
                     }
                 }
             }

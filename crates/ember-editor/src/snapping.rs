@@ -150,6 +150,33 @@ pub fn surface_placement(
     (hit + n * lift, rotation)
 }
 
+/// Where a dropped or placed object goes on a surface: with `align` it
+/// tilts with the surface as it stands on level ground (the turn from
+/// world up to `normal` applied to its own rotation, Unreal's "rotate to
+/// surface normal": level ground keeps its rotation, a slope tilts it, a
+/// wall makes it stick out), then it is pushed along the normal until its
+/// lowest point touches `hit`. Without, it keeps `start_rotation` and is
+/// pushed along the normal only. `points` are its vertices relative to the
+/// pivot in world orientation. Returns the pivot position and rotation.
+pub fn drop_placement(
+    hit: Vec3,
+    normal: Vec3,
+    start_rotation: Quat,
+    align: bool,
+    points: &[Vec3],
+) -> (Vec3, Quat) {
+    let n = normal.normalize_or_zero();
+    let n = if n == Vec3::ZERO { Vec3::Y } else { n };
+    if !align {
+        return surface_placement(hit, n, start_rotation, false, points);
+    }
+    let turn = Quat::from_rotation_arc(Vec3::Y, n);
+    let rotation = (turn * start_rotation).normalize();
+    let turned: Vec<Vec3> = points.iter().map(|p| turn * *p).collect();
+    let (pos, _) = surface_placement(hit, n, rotation, false, &turned);
+    (pos, rotation)
+}
+
 /// A rigid move of a group: where a member that started at `position` /
 /// `rotation` ends up when the group's pivot moves from `pivot_start` to
 /// `pivot_end` while turning by `turn`.
@@ -419,6 +446,37 @@ pub fn array_offsets(count: usize, offset: Vec3) -> Vec<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_objects_tilt_with_the_surface_only_when_aligned() {
+        // A 1 m cube around its pivot.
+        let cube: Vec<Vec3> = (0..8)
+            .map(|i| {
+                Vec3::new(
+                    if i & 1 == 0 { -0.5 } else { 0.5 },
+                    if i & 2 == 0 { -0.5 } else { 0.5 },
+                    if i & 4 == 0 { -0.5 } else { 0.5 },
+                )
+            })
+            .collect();
+        let hit = Vec3::new(1.0, 2.0, 3.0);
+        let yaw = Quat::from_rotation_y(0.7);
+        // Level ground: aligned or not, the object keeps its rotation.
+        let (pos, rot) = drop_placement(hit, Vec3::Y, yaw, true, &cube);
+        assert!(rot.abs_diff_eq(yaw, 1e-5));
+        assert!(pos.abs_diff_eq(hit + Vec3::Y * 0.5, 1e-4), "{pos}");
+        // A wall facing +X: the object sticks out of it, heading kept as far
+        // as the turn allows; its base touches the wall.
+        let (pos, rot) = drop_placement(hit, Vec3::X, Quat::IDENTITY, true, &cube);
+        assert!((rot * Vec3::Y).abs_diff_eq(Vec3::X, 1e-5));
+        assert!(pos.abs_diff_eq(hit + Vec3::X * 0.5, 1e-4), "{pos}");
+        // Not aligned: rotation kept, pushed out along the normal.
+        let (_, rot) = drop_placement(hit, Vec3::X, yaw, false, &cube);
+        assert_eq!(rot, yaw);
+        // A degenerate normal counts as up.
+        let (pos, _) = drop_placement(hit, Vec3::ZERO, Quat::IDENTITY, true, &cube);
+        assert!(pos.abs_diff_eq(hit + Vec3::Y * 0.5, 1e-4));
+    }
     use ember_runtime::core::glam::Affine3A;
 
     fn camera() -> CameraDesc {

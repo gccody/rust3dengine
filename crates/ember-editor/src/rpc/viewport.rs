@@ -427,11 +427,17 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                     index: None,
                 }),
             };
+            let align = match param(p, "align") {
+                None | Some(Value::Null) => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| RpcError::invalid_params("`align` must be a bool"))?,
+            };
             let hit = core
                 .placement_point(origin, dir, snap, &[])
                 .map_err(from_editor)?;
             let id = core
-                .place_prefab_in(&path, hit.point, hit.normal, yaw.to_radians(), nest)
+                .place_prefab_in(&path, hit.point, hit.normal, yaw.to_radians(), nest, align)
                 .map_err(from_editor)?;
             Ok(json!({ "id": id.0, "point": hit.point.to_array() }))
         })(),

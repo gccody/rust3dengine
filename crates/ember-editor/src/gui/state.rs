@@ -238,8 +238,9 @@ pub enum Action {
     },
     /// Frame the selected entities.
     FrameSelection,
-    /// Import a glTF model as an entity hierarchy at a position.
-    ImportModel(String, Option<Vec3>),
+    /// Import a glTF model as an entity hierarchy at a position (and the
+    /// normal of the surface it was dropped on, for Align to surface normal).
+    ImportModel(String, Option<(Vec3, Vec3)>),
     /// An asset was dropped on the viewport at a viewport-local position.
     DropAsset {
         /// Asset path.
@@ -355,8 +356,9 @@ pub struct Prefs {
     /// Dragging the move gizmo's centre handle places the selection on the
     /// surface under the cursor.
     pub surface_snap: bool,
-    /// Surface snapping also turns the selection's up axis to the surface
-    /// normal.
+    /// Surface snapping, and assets dropped into the scene view, turn the
+    /// object's up axis to the surface normal (Unreal's "rotate to surface
+    /// normal"; off: they keep their own rotation and rest on the surface).
     pub surface_align: bool,
     /// Moved objects snap to their neighbours: faces meet, edges and
     /// corners line up when they come within a few pixels (see

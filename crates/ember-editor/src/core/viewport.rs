@@ -709,7 +709,14 @@ impl EditorCore {
         point: Vec3,
         normal: Vec3,
     ) -> EditorResult<EntityId> {
-        self.place_prefab_in(path, point, normal, 0.0, super::placement::Nest::ROOT)
+        self.place_prefab_in(
+            path,
+            point,
+            normal,
+            0.0,
+            super::placement::Nest::ROOT,
+            false,
+        )
     }
 
     /// The bounding box of a prefab's geometry around its root pivot (in

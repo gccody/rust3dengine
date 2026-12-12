@@ -49,12 +49,10 @@ pub(super) fn map_egui_key(k: egui::Key) -> Option<Key> {
     }
 }
 
-/// Hands keyboard and mouse to the running game. The cursor position is
-/// forgotten first: the pointer has moved while the editor had input, and
-/// counting that jump as motion would kick mouse-look cameras.
 /// The scene view's hint while an asset is dragged over it: a material
-/// goes onto the part under the cursor (Shift: the whole mesh).
-pub fn drop_badge(path: &str, whole: bool) -> String {
+/// goes onto the part under the cursor (Shift: the whole mesh); a model or
+/// prefab says when Align to surface normal (`align`) will tilt it.
+pub fn drop_badge(path: &str, whole: bool, align: bool) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
     let material = path
         .to_lowercase()
@@ -65,10 +63,26 @@ pub fn drop_badge(path: &str, whole: bool) -> String {
             icons::DOWNLOAD_SIMPLE
         ),
         (true, true) => format!("{}  Drop {name} on the whole mesh", icons::DOWNLOAD_SIMPLE),
-        _ => format!("{}  Drop to place {name}", icons::DOWNLOAD_SIMPLE),
+        _ => {
+            let lower = path.to_lowercase();
+            let placed = [".prefab.ron", ".glb", ".gltf"]
+                .iter()
+                .any(|e| lower.ends_with(e));
+            if placed && align {
+                format!(
+                    "{}  Drop to place {name}, tilted with the surface (Align to surface normal)",
+                    icons::DOWNLOAD_SIMPLE
+                )
+            } else {
+                format!("{}  Drop to place {name}", icons::DOWNLOAD_SIMPLE)
+            }
+        }
     }
 }
 
+/// Hands keyboard and mouse to the running game. The cursor position is
+/// forgotten first: the pointer has moved while the editor had input, and
+/// counting that jump as motion would kick mouse-look cameras.
 pub fn capture_game_input(core: &mut EditorCore, ui: &mut UiState) {
     ui.game_input = true;
     if let Some(play) = &mut core.play {
@@ -1134,7 +1148,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             &painter,
             rect,
             ui.view.stats,
-            &drop_badge(&path, whole),
+            &drop_badge(&path, whole, ui.prefs.surface_align),
             PALETTE.accent,
         );
         if ctx.input(|i| i.pointer.any_released()) {
