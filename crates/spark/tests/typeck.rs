@@ -690,6 +690,21 @@ fn warnings_do_not_fail_compilation() {
     assert!(m.warnings()[0].notes[0].contains("did you mean"));
 }
 
+/// Calls whose result is optional to use (a coroutine handle, `wait`, a
+/// popped element, a script function's result) are valid statements, as
+/// in C# and GDScript; only value-only expressions are flagged.
+#[test]
+fn calls_used_as_statements_are_not_unused_results() {
+    let src = "fn die_slowly() {\n    wait(0.05)\n    wait_frames(1)\n    wait_until(true)\n}\nfn score() -> int {\n    return 1\n}\nfn f() {\n    start(die_slowly)\n    let c = start(die_slowly)\n    c.stop()\n    c.running()\n    score()\n    var a = [1, 2]\n    a.pop()\n    let m: {str: int} = {}\n    m.remove(\"x\")\n    a.len() > 0 and m.remove(\"y\")\n}";
+    let m = compile_ok(src);
+    assert!(m.warnings().is_empty(), "{:#?}", m.warnings());
+    // Value-only expressions are still mistakes.
+    let m = compile_ok("fn f(a: int) {\n    a + 1\n    a > 0 and a < 3\n}");
+    let w = m.warnings();
+    assert_eq!(w.len(), 2, "{w:#?}");
+    assert!(w.iter().all(|d| d.message == "unused expression result"));
+}
+
 #[test]
 fn unused_variables_are_warned_with_a_quick_fix() {
     let src = "fn f(unused_param: int) {\n    let a = 1\n    var b = 2\n    b += 1\n    let _c = 3\n    for i in 0..3 {\n        print(a)\n    }\n}";

@@ -25,7 +25,7 @@ fn on_update(dt: float) {            // hooks: on_start, on_update(dt), on_fixed
                                      //        on_animation_event(name), on_montage_ended(clip, slot, interrupted)
     if input.key_down("W") { dir.z -= 1.0 } else if input.key_down("S") { dir.z += 1.0 }
     if dir.length() > 0.0 { self.position += dir.normalized() * speed * dt }
-    for i in 0..MAX { }              // int range, end exclusive; also `for x in array`
+    for _i in 0..MAX { }             // int range, end exclusive; also `for x in array`
     while hits > 100 { break }
     let q = quat.from_euler(0.0, dt, 0.0)   // radians, YXZ
     self.rotation = self.rotation * q
@@ -81,7 +81,7 @@ fn on_update(dt: float) {
     }
     loot["gold"] = loot.get("gold", 0) + 1
     for k, v in loot { ui.text(f"{k}: {v}", vec2(10, 10), 18.0, vec3(1, 1, 1)) }
-    for i in 0..10 step 2 { }
+    for _i in 0..10 step 2 { }           // `_` prefix: deliberately unused
 }
 ```
 
@@ -166,7 +166,7 @@ fn on_start() {
 }
 
 fn flash(times: int) {
-    for i in 0..times {
+    for _i in 0..times {
         self.visible = false
         wait(0.2)                        // game time; wait_realtime ignores time scale
         self.visible = true

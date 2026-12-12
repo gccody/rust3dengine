@@ -312,6 +312,29 @@ struct Checker<'r, C> {
     unused: Vec<Diagnostic>,
 }
 
+/// Whether evaluating `t` as a statement does something besides computing
+/// its value: a call, a coroutine operation, a message, `print`. `a and f()`
+/// counts when its right operand does (Lua's `ok and run()` idiom).
+fn has_effect(t: &TExpr) -> bool {
+    match &t.kind {
+        TExprKind::Call(..)
+        | TExprKind::CallHost(..)
+        | TExprKind::CallBuiltin(..)
+        | TExprKind::CallMut { .. }
+        | TExprKind::Send(..)
+        | TExprKind::Broadcast(..)
+        | TExprKind::Print(..)
+        | TExprKind::Wait(..)
+        | TExprKind::WaitUntil(..)
+        | TExprKind::WaitSignal(..)
+        | TExprKind::StartCo(..)
+        | TExprKind::CoOp(..)
+        | TExprKind::Error => true,
+        TExprKind::And(_, b) | TExprKind::Or(_, b) => has_effect(b),
+        _ => false,
+    }
+}
+
 /// Does evaluating `t` only compute a value (no calls of script or host
 /// functions, no messages, no output, no mutation)? Deleting a `let` whose
 /// initializer is pure changes nothing but the variable. Conservative: an
@@ -1495,18 +1518,12 @@ impl<'r, C> Checker<'r, C> {
                     }
                     _ => None,
                 };
-                let has_effect = pure_call.is_none()
-                    && matches!(
-                        t.kind,
-                        TExprKind::Call(..)
-                            | TExprKind::CallHost(..)
-                            | TExprKind::CallBuiltin(..)
-                            | TExprKind::CallMut { .. }
-                            | TExprKind::Send(..)
-                            | TExprKind::Broadcast(..)
-                            | TExprKind::Print(..)
-                            | TExprKind::Error
-                    );
+                // Like C# and GDScript, any call is a valid statement even
+                // when it returns something (a coroutine handle from
+                // `start`, a `bool` from a "try" style API, a popped
+                // element): only expressions that compute a value and do
+                // nothing else are flagged.
+                let has_effect = pure_call.is_none() && (t.ty == Type::Unit || has_effect(&t));
                 if let Some(name) = pure_call {
                     self.push_diag(
                         Diagnostic::warning(
