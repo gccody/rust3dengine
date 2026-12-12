@@ -237,7 +237,16 @@ impl TabViewer for Tabs<'_> {
         !matches!(tab, Tab::Scene)
     }
 
-    fn context_menu(&mut self, u: &mut Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
+    fn context_menu(&mut self, u: &mut Ui, tab: &mut Tab, path: egui_dock::NodePath) {
+        if !path.surface.is_main() {
+            if u.button(format!("{}  Dock in main window", icons::ARROW_SQUARE_IN))
+                .clicked()
+            {
+                self.ui.dock_window_requests.push(path.surface);
+                u.close();
+            }
+            u.separator();
+        }
         if let Tab::AnimGraph(p) | Tab::MaterialGraph(p) | Tab::Sequence(p) = tab {
             if u.button(format!("{}  Show in Assets", icons::FOLDER_OPEN))
                 .clicked()
@@ -1130,9 +1139,14 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(PALETTE.bg_deep))
         .show(root, |u| {
+            // Floating panels stay inside the work area (below the menu bar, above the
+            // status bar), shrunk to it if needed (see `float_windows`).
+            let bounds = u.max_rect();
+            super::float_windows::keep_on_screen(&ctx, &mut dock, bounds);
             let mut tabs = Tabs { core, ui, thumbs };
             DockArea::new(&mut dock)
                 .style(dock_style(&ctx))
+                .window_bounds(bounds)
                 .show_leaf_collapse_buttons(false)
                 .show_leaf_close_all_buttons(false)
                 .show_inside(u, &mut tabs);
@@ -1140,6 +1154,8 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     let rects = std::mem::take(&mut ui.dock_tab_rects);
     ui.dock_active = super::layouts::reveal_active_tabs(&mut dock, &rects, &ui.dock_active);
     ui.dock = dock;
+    super::float_windows::dock_buttons(&ctx, ui);
+    super::float_windows::apply_requests(ui);
     if let Some(tab) = ui.expand_request.take() {
         super::dock_fit::expand(ui, &tab);
     }

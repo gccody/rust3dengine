@@ -1021,6 +1021,10 @@ before `on_start` runs, so the edited scene never changes;
 `gui::play_follow` moves the editor camera with the player while playing.
 On small screens the first frame picks the compact dock layout
 (`gui::layouts`); the maximized scene view floats `gui::mini_inspector`.
+`gui::float_windows` keeps egui_dock's floating windows inside the work
+area (it reads their drawn rects from egui's area memory, since
+egui_dock 0.22 never records them in `WindowState`) and adds the Dock
+button that moves a window's tabs back beside the Scene tab.
 
 **Import and materials.** `EditorCore::import_files` (File → Import, files
 dropped on the window, `asset.import`) copies outside files into the

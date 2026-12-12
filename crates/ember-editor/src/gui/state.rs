@@ -693,6 +693,9 @@ pub struct UiState {
     pub sequence_render: Option<super::sequence_render::RenderTask>,
     /// Status message: (text, is_error, when).
     pub status: Option<(String, bool, Instant)>,
+    /// Floating dock windows whose Dock button was clicked (see
+    /// `gui::float_windows`).
+    pub dock_window_requests: Vec<egui_dock::SurfaceIndex>,
     /// A lighting bake was running last frame (its end replaces the "Baking…"
     /// status with the outcome).
     pub lighting_bake_running: bool,
@@ -1007,6 +1010,7 @@ impl Default for UiState {
             sequence_render: None,
             status: None,
             lighting_bake_running: false,
+            dock_window_requests: Vec::new(),
             toasts: Vec::new(),
             dialog: None,
             pending_dialog: None,

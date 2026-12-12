@@ -35,6 +35,7 @@ pub mod export_dialog;
 pub mod external_editor;
 pub mod field_hints;
 pub mod find;
+pub mod float_windows;
 pub mod focus;
 pub mod gradient_editor;
 pub mod grading_ui;

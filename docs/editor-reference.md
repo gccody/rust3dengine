@@ -36,6 +36,13 @@ to its tab bar with the chevron at the right end of its tabs or **Ctrl+J**
 (**View → Layout → Collapse / Open Bottom Panel**); click any of its tabs to
 open it again, or drag its splitter. A tab bar too narrow for its titles
 shows the inactive tabs as icons (hover one for its name).
+Drag a tab out of its panel and drop it away from a dock target to float it
+in its own window (handy for a material or animation graph next to the
+Scene view). A floating window always stays inside the editor window, even
+after the editor is resized or reopened on a smaller screen. **Dock** at
+its top-right corner (or **Dock in main window** in its tab's right-click
+menu) puts its tabs back next to the Scene view; dragging the tab onto a
+panel's drop targets docks it there.
 Double-click any panel's tab, or press **Shift+Space** over
 the Scene view, to maximize it; a maximized Scene view floats a small
 inspector with the selection's position, rotation, scale and blockout
