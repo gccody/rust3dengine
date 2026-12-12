@@ -31,6 +31,9 @@ export var leave_button: entity
 export var address_field: entity
 export var status_label: entity
 
+// This computer's address on the local network, shown while hosting.
+var lan = ""
+
 fn on_start() {
     net.set_max_players(max_players)
     if net.status() != "offline" {
@@ -130,7 +133,14 @@ fn on_update(dt: float) {
     var line = ""
     let state = net.status()
     if state == "hosting" {
-        line = f"Hosting at {net.lan_address()}:{net.port()} - {others + 1} playing"
+        // The address friends on this network join (looked up once).
+        if lan == "" {
+            lan = net.lan_address()
+            if lan == "" {
+                lan = "127.0.0.1"
+            }
+        }
+        line = f"Hosting at {lan}:{net.port()} - {others + 1} playing"
     } else if state == "connected" {
         line = f"Player {net.id()} - {others + 1} playing - ping {int(net.ping(1))} ms"
     } else if state == "connecting" {

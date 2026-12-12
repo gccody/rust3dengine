@@ -384,6 +384,12 @@ anywhere, the game included: **Shift+F5** stops and **Ctrl+P** plays or
 stops whichever panel has the keys (plain **F5** stays the game's while it
 has the keyboard).
 
+The globe button after Step (**Play with clients**) tries an online game:
+with 1–3 clients chosen, Play hosts the game on a free port and that many
+clients join it, headless inside the editor or (**Client windows**) as
+player windows, optionally on a **Bad network**. See
+[multiplayer.md](multiplayer.md#play-with-clients).
+
 ## Saving and recovery
 
 * **Ctrl+S** saves the active document: the script in a script tab,

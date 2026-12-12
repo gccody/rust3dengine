@@ -192,8 +192,10 @@ not asked.
 
 Ember talks to Steam through Valve's Steamworks API: achievements, stats,
 leaderboards, rich presence, the overlay, DLC ownership and cloud saves
-are Spark calls (`steam.*`, see [scripting-api.md](scripting-api.md#steam)).
-Lobbies, networking and the Workshop are not available yet.
+are Spark calls (`steam.*`, see [scripting-api.md](scripting-api.md#steam)),
+and online games can meet in Steam lobbies and play over Steam's relays
+(`net.host_steam`, see [Online games](#online-games)). The Workshop is not
+available yet.
 
 **1. Tell the project.** In **File → Project Settings → Steam** enter the
 App ID from the Steamworks partner site (480, Valve's *Spacewar*, works for
@@ -274,6 +276,53 @@ Steam's own *Auto-Cloud* (no API) also works with any player: point it at
 the save folder, `%APPDATA%/Ember/<identifier>/saves` on Windows,
 `~/.local/share/ember/<identifier>/saves` on Linux and
 `~/Library/Application Support/Ember/<identifier>/saves` on macOS.
+
+## Online games
+
+An exported game plays online with nothing extra to ship: the networking
+([multiplayer.md](multiplayer.md)) is part of the player. What players need
+depends on how they meet.
+
+**On the same network (LAN).** The host picks Host; the others join the
+host's LAN address, which the Multiplayer piece's status line shows
+(`net.lan_address()`, for example `192.168.1.20:7777`). The first time a
+game hosts, Windows asks whether to let it through the firewall: allow it
+on *private* networks. macOS asks the same ("accept incoming network
+connections"). Linux desktops usually have no firewall in the way; with
+`ufw`, `sudo ufw allow 7777/udp`.
+
+**Over the internet.** The host's router must pass the game's port to the
+host's computer:
+
+* The port is **UDP** (default **7777**, the Multiplayer script's `port`;
+  `net.host(port)` in your own scripts). TCP forwarding is not enough.
+* In the router's *port forwarding* (or *virtual server*) page, forward UDP
+  7777 to the host computer's LAN address. Friends join the router's
+  public address (search "what is my IP"), `203.0.113.7:7777`.
+* Some connections cannot be reached at all (carrier-grade NAT on many
+  mobile and some home connections). A rented server running the game with
+  `--host` or a VPN such as Tailscale or ZeroTier (join the host's VPN
+  address) works around it; so does Steam (below).
+* Different versions of the game cannot play together: the host refuses
+  players whose game has another identifier or **Project Settings →
+  Version**. Raise the version with every update that changes scenes,
+  prefabs or the messages scripts send.
+
+Players who host should know that the others see their public IP address.
+
+**Through Steam.** With `net.host_steam` / `net.join_steam` players never
+deal with addresses, ports or firewalls: Steam's relays carry the traffic
+(Steam Datagram Relay, also hiding IP addresses) and friends join from
+their friends list or an invite. It needs the Steam export described above
+(App ID, Steam player and Valve's library) and nothing more: no ports to
+open, no Steamworks networking settings to change. Lobbies are
+friends-only: friends join from their friends list (*Join Game*) or an
+invite (`net.invite_friends()`), or with the id from `net.lobby()`.
+
+**Command line.** `my-game --host 7777` (`--host 0`: any free port) starts
+a game hosting, `my-game --join 203.0.113.7:7777` starts it joined, before
+the first frame. Useful for shortcuts, LAN parties and testing several
+copies on one computer.
 
 ## The web (not yet)
 
