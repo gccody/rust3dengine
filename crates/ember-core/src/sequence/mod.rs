@@ -53,7 +53,7 @@ pub const VALUE_LIMIT: f32 = 1.0e7;
 /// Most channels of a property track (a vec4 or RGBA colour).
 pub const MAX_CHANNELS: usize = 4;
 /// Component name of property tracks that animate the scene settings
-/// (`environment.exposure`, ...), which belong to no entity.
+/// (`environment.exposure_ev`, ...), which belong to no entity.
 pub const SCENE_SETTINGS: &str = "scene";
 
 /// A sequence: tracks over `duration` seconds.

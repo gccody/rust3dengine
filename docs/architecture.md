@@ -86,7 +86,10 @@ there is no unit factor.
    moves the animator entity (unless manual) and the blended pose is written
    into the bound entities' `Transform`s and `MorphWeights`; the IK pass
    (`ik::update`: Foot IK, then Two Bone IK, then Look At IK, entity-id order,
-   math in `ember_animation::ik`) adjusts those poses; then
+   math in `ember_animation::ik`) adjusts those poses; sequence players
+   (`sequencer::update`, entity-id order) then write their keyed transforms,
+   properties, animation sections and camera cuts and call
+   `on_sequence_event` / `on_sequence_finished`; then
    `on_late_update(dt)` runs for every script and a lifecycle pass settles
    entities spawned or destroyed by those hooks.
 6. Global transforms recomputed; particle emitters advance
@@ -503,6 +506,23 @@ editor's graph panel (`gui/anim_graph_ui.rs`, geometry in
 `gui/anim_graph_view.rs`) edits the file through `EditorCore::write_anim_graph`
 (one undo step per interaction; a running game reloads it). See
 [animation.md](animation.md).
+
+Sequences (`.sequence`, `ember_core::sequence`, [sequencer.md](sequencer.md)) are
+plain data with pure sampling (`sequence::eval`), shared by three consumers so that what
+the timeline shows is what the game plays and what a movie records: the runtime
+(`ember_runtime::sequencer`: one `PlayerState` per Sequence Player in
+`GameState::sequencer`, files cached per path and reloaded when they change, camera cuts
+through one runtime "Sequence Camera"), movie mode (`movie::record_scene` with a
+sequence: the recording ends with it), and the editor. The editor's timeline
+(`gui/sequence_ui.rs`, geometry and pure edits in `gui/sequence_view.rs`) edits a
+`SequenceDoc` copy and writes it through `EditorCore::write_sequence` (one file-change
+undo step per interaction). Its viewport preview (`core/sequence.rs`, `SequencePreview`)
+poses a private copy of the edit world, kept in step through the world's change
+tracking and resampled only when the playhead, the sequence or the scene changes; the
+viewport renders that copy while the timeline is open, so scrubbing never dirties the
+scene and the inspector keeps editing the real values. File → Render Sequence…
+(`gui/sequence_render.rs`) runs `record_scene` on a worker thread with its own GPU device
+and a snapshot of the scene.
 
 Crowds animate in parallel: with 64 or more playing animators, advancing the
 players, finding crossed event markers and sampling the poses runs on rayon's

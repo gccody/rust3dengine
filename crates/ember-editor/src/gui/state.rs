@@ -47,6 +47,8 @@ pub enum Tab {
     AnimGraph(String),
     /// A material graph (`.matgraph`) open in the node material editor.
     MaterialGraph(String),
+    /// A sequence (`.sequence`) open in the timeline.
+    Sequence(String),
     /// The Undo History: every step, click one to go back to it.
     History,
     /// The documentation viewer, docked (see `gui::doc_viewer`).
@@ -64,7 +66,7 @@ impl Tab {
     pub fn is_document(&self) -> bool {
         matches!(
             self,
-            Tab::Script(_) | Tab::AnimGraph(_) | Tab::MaterialGraph(_)
+            Tab::Script(_) | Tab::AnimGraph(_) | Tab::MaterialGraph(_) | Tab::Sequence(_)
         )
     }
 }
@@ -120,6 +122,15 @@ pub enum Dialog {
         /// Graph name (the file name is derived from it).
         name: String,
     },
+    /// Create a sequence (cinematic).
+    NewSequence {
+        /// Folder (project-relative, "" for the root).
+        dir: String,
+        /// Sequence name (the file name is derived from it).
+        name: String,
+    },
+    /// Render a sequence to frames or a video (File → Render Sequence…).
+    RenderSequence(Box<super::sequence_render::RenderDialog>),
     /// Create an animation graph.
     NewAnimGraph {
         /// Folder (project-relative, "" for the root).
@@ -643,6 +654,17 @@ pub struct UiState {
     pub anim_graphs: BTreeMap<String, super::anim_graph_ui::GraphDoc>,
     /// Open material graphs by path (see `gui::material_graph_ui`).
     pub material_graphs: BTreeMap<String, super::material_graph_ui::GraphDoc>,
+    /// Open sequences by path (see `gui::sequence_ui`).
+    pub sequences: BTreeMap<String, super::sequence_ui::SequenceDoc>,
+    /// The timeline shown last: the inspector's key buttons key into it.
+    pub active_sequence: Option<String>,
+    /// A timeline was drawn this frame (else the sequence preview ends).
+    pub sequence_shown: bool,
+    /// The view through the previewed sequence's camera cuts, when its timeline locks the
+    /// viewport to them.
+    pub sequence_camera: Option<ember_runtime::renderer::CameraDesc>,
+    /// A sequence render running in the background (File → Render Sequence…).
+    pub sequence_render: Option<super::sequence_render::RenderTask>,
     /// Status message: (text, is_error, when).
     pub status: Option<(String, bool, Instant)>,
     /// Toasts.
@@ -935,6 +957,11 @@ impl Default for UiState {
             scripts: BTreeMap::new(),
             anim_graphs: BTreeMap::new(),
             material_graphs: BTreeMap::new(),
+            sequences: BTreeMap::new(),
+            active_sequence: None,
+            sequence_shown: false,
+            sequence_camera: None,
+            sequence_render: None,
             status: None,
             toasts: Vec::new(),
             dialog: None,
@@ -1127,6 +1154,9 @@ impl UiState {
             if let Tab::MaterialGraph(p) = &t {
                 self.material_graphs.remove(p);
             }
+            if let Tab::Sequence(p) = &t {
+                self.sequences.remove(p);
+            }
             self.tab_requests.retain(|r| *r != t);
             let path = self
                 .dock
@@ -1177,6 +1207,7 @@ impl UiState {
             | Tab::Search
             | Tab::Library
             | Tab::Profiler
+            | Tab::Sequence(_)
             | Tab::Connections => Some(Tab::Console),
             // Beside the scene view, so a tutorial is read while it is done.
             Tab::Hierarchy | Tab::Docs => None,

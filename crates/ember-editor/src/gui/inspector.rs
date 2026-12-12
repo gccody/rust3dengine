@@ -211,6 +211,12 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Rendering",
             "Color grading that blends in as the camera enters its box (or everywhere when global).",
         ),
+        "sequence_player" => (
+            "Sequence Player",
+            icons::FILM_STRIP,
+            "Animation",
+            "Plays a sequence (a cinematic made in the timeline): moves, lights, camera cuts, animations, sounds and events.",
+        ),
         "blockout" => (
             "Blockout",
             icons::STACK,
@@ -478,6 +484,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let mut copy: Option<(ComponentKind, Json)> = None;
     let mut actions: Vec<InspectorAction> = Vec::new();
     let mut prefab_actions: Vec<super::prefab_ui::PrefabAction> = Vec::new();
+    // Key buttons on the cards while a timeline is open (edit mode): the playhead's time.
+    let key_time = (!core.is_playing())
+        .then(|| super::sequence_ui::key_target(ui))
+        .flatten();
+    let mut key_actions: Vec<(ComponentKind, Option<String>)> = Vec::new();
     let membership = super::prefab_ui::membership(core, id);
     let prefab_overrides = match &membership {
         Some(m) => {
@@ -619,6 +630,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     can_paste,
                     &mut open,
                     |u| {
+                        if let Some(t) = key_time {
+                            super::sequence_ui::card_key_button(
+                                u,
+                                kind,
+                                json_before.get(&kind),
+                                t,
+                                &mut key_actions,
+                            );
+                        }
                         // In the header, so an override appearing while a
                         // field is dragged never moves the fields.
                         if let Some(m) = &membership {
@@ -733,6 +753,19 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         });
 
     // ---- Apply.
+    for (kind, field) in key_actions {
+        let r = match &field {
+            None => super::sequence_ui::key_from_inspector(core, ui, id),
+            Some(f) => {
+                super::sequence_ui::key_property_from_inspector(core, ui, id, kind.name(), f)
+            }
+        };
+        match r {
+            Some(Ok(msg)) => ui.status(msg),
+            Some(Err(e)) => ui.error(e),
+            None => {}
+        }
+    }
     if let Some(a) = prefab_actions.into_iter().next() {
         super::prefab_ui::perform(core, ui, a);
         end_if_idle(u, core, ui);
@@ -1940,6 +1973,11 @@ fn component_body(
         "look_at_ik" => {
             if let Some(j) = json.get_mut(&kind) {
                 c |= super::inspector_ik::look_at_ik_ui(u, core.active_world(), id, j, ctx);
+            }
+        }
+        "sequence_player" => {
+            if let Some(j) = json.get_mut(&kind) {
+                c |= super::sequence_ui::player_ui(u, id, j, ctx);
             }
         }
         "foot_ik" => {

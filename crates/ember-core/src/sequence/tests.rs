@@ -334,3 +334,18 @@ fn camera_blends_interpolate_pose_and_lens() {
     let nocam = w.spawn_named("C");
     assert!(blended_camera(&w, Some(a), nocam, 0.5).is_none());
 }
+
+/// The file format example of `docs/sequencer.md` is a valid sequence.
+#[test]
+fn the_documented_example_parses() {
+    let doc = include_str!("../../../../docs/sequencer.md");
+    let start = doc.find("```ron\n").expect("a RON example") + "```ron\n".len();
+    let end = start + doc[start..].find("```").expect("its end");
+    let seq = parse_sequence(&doc[start..end]).unwrap();
+    assert_eq!(seq.tracks.len(), 2);
+    assert_eq!(seq.tracks[0].target, "Crate");
+    let TrackKind::Event(events) = &seq.tracks[1].kind else {
+        panic!("{:?}", seq.tracks[1].kind);
+    };
+    assert_eq!(events.keys[1].function, "open");
+}

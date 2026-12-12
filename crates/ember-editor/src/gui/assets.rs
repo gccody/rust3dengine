@@ -64,6 +64,8 @@ pub enum AssetKind {
     AnimGraph,
     /// Material graph (`.matgraph`).
     MaterialGraph,
+    /// Sequence (`.sequence` cinematic).
+    Sequence,
     /// PNG/JPEG image.
     Image,
     /// HDR environment.
@@ -91,6 +93,8 @@ pub fn kind_of(path: &str) -> AssetKind {
         AssetKind::AnimGraph
     } else if ember_runtime::core::material_graph::is_graph_path(&p) {
         AssetKind::MaterialGraph
+    } else if ember_runtime::core::sequence::is_sequence_path(&p) {
+        AssetKind::Sequence
     } else if p.ends_with(".glb") || p.ends_with(".gltf") {
         AssetKind::Model
     } else if p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") {
@@ -147,6 +151,11 @@ pub fn kind_style(k: AssetKind) -> (&'static str, Color32, &'static str) {
             Color32::from_rgb(0xf0, 0x9a, 0x6e),
             "Material graph",
         ),
+        AssetKind::Sequence => (
+            icons::FILM_STRIP,
+            Color32::from_rgb(0xe8, 0xba, 0x52),
+            "Sequence",
+        ),
         AssetKind::Image => (icons::IMAGE, Color32::from_rgb(0xe8, 0xb4, 0x6a), "Texture"),
         AssetKind::Hdri => (
             icons::SUN_HORIZON,
@@ -184,6 +193,9 @@ fn open_hint(k: AssetKind) -> &'static str {
         AssetKind::AnimGraph => "Double-click to edit · drag onto an Animator's Graph field",
         AssetKind::MaterialGraph => {
             "Double-click to edit the nodes · right-click → Create Material to use it"
+        }
+        AssetKind::Sequence => {
+            "Double-click to open in the timeline · drag onto a Sequence Player's Sequence field"
         }
         AssetKind::Other => "",
     }
@@ -236,6 +248,7 @@ pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
         AssetKind::Material => open_material(core, ui, path),
         AssetKind::AnimGraph => super::anim_graph_ui::open(ui, path),
         AssetKind::MaterialGraph => super::material_graph_ui::open(ui, path),
+        AssetKind::Sequence => super::sequence_ui::open(ui, path),
         AssetKind::Image | AssetKind::Lut => open_image(core, ui, path),
         AssetKind::Other => ui.status(format!("{path}: drag it onto a field that uses it")),
     }
@@ -322,6 +335,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
                 ui.dialog = Some(Dialog::NewMaterialGraph {
                     dir: super::dialogs::default_material_dir(&base),
                     name: "New Material Graph".into(),
+                });
+                m.close();
+            }
+            if m.button(format!("{}  Sequence…", icons::FILM_STRIP))
+                .clicked()
+            {
+                ui.dialog = Some(Dialog::NewSequence {
+                    dir: super::dialogs::default_sequence_dir(&base),
+                    name: "New Sequence".into(),
                 });
                 m.close();
             }
@@ -718,6 +740,15 @@ fn new_in_folder_menu(m: &mut Ui, ui: &mut UiState, dir: &str) {
             ui.dialog = Some(Dialog::NewMaterialGraph {
                 dir: dir.to_string(),
                 name: "New Material Graph".into(),
+            });
+            m.close();
+        }
+        if m.button(format!("{}  Sequence…", icons::FILM_STRIP))
+            .clicked()
+        {
+            ui.dialog = Some(Dialog::NewSequence {
+                dir: dir.to_string(),
+                name: "New Sequence".into(),
             });
             m.close();
         }

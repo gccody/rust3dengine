@@ -63,6 +63,7 @@ pub fn primary_fields(path: &str) -> &'static [&'static str] {
             "text", "size", "color", "font", "align", "valign", "wrap", "overflow",
         ],
         "ui_text_field" => &["text", "placeholder", "max_length"],
+        "sequence_player" => &["sequence", "play_on_start", "looping", "speed"],
         _ => &[],
     }
 }
@@ -143,6 +144,7 @@ pub fn hint(path: &str, key: &str) -> Option<FieldHint> {
         ("ui_navigation", "up" | "down" | "left" | "right") => Entity,
         ("nav_mesh_surface", "geometry") => Enum(&["Colliders", "Meshes", "Both"]),
         ("nav_mesh_surface", "baked_path") => Asset(&[".navmesh"]),
+        ("sequence_player", "sequence") => Asset(&[".sequence"]),
         ("nav_obstacle", "shape") => {
             Tagged(&[("Box", obstacle_box), ("Cylinder", obstacle_cylinder)])
         }

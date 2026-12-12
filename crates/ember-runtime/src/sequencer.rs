@@ -296,18 +296,18 @@ pub(crate) fn update(state: &mut GameState, dt: f64) -> SequenceCalls {
         }
         let mut finished = false;
         if p.playing {
-            // From the very start, keys at 0 fire too.
-            let prev = if std::mem::take(&mut p.fresh) {
-                -1.0e-6
-            } else {
-                p.time
-            };
+            // From the very start, keys at 0 fire too, and the first frame shows the
+            // sequence at 0 (a movie's first image is its first frame, as in Unreal's
+            // Movie Render Queue); time runs from the next frame on.
+            let fresh = std::mem::take(&mut p.fresh);
+            let prev = if fresh { -1.0e-6 } else { p.time };
             let speed = if cfg.speed.is_finite() {
                 cfg.speed.clamp(0.0, 100.0)
             } else {
                 1.0
             };
-            let mut now = p.time + (dt as f32) * speed;
+            let step = if fresh { 0.0 } else { (dt as f32) * speed };
+            let mut now = p.time + step;
             let end = if cfg.looping {
                 seq.loop_end_time()
             } else {

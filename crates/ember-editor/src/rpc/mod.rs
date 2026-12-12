@@ -12,6 +12,7 @@ pub mod material_graph;
 pub mod methods;
 pub mod prefs;
 pub mod rendering;
+pub mod sequence;
 pub mod server;
 pub mod vfx;
 pub mod viewport;

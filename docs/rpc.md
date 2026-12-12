@@ -152,6 +152,18 @@ edited node by node with `matgraph.add_node`, `matgraph.set_node`, `matgraph.con
 parameters with `material.write` (`shader_params`) or make instances with
 `material.create_instance`.
 
+## Sequences
+
+Cinematics (`.sequence`, see [sequencer.md](sequencer.md)) are created with
+`sequence.create` and read or written whole with `sequence.get` / `sequence.set`.
+`sequence.key_transform`, `sequence.key_property`, `sequence.key_setting` and
+`sequence.add_camera_cut` key what the scene holds now at a time, creating the track
+the first time (one undo step each); `sequence.fields` lists what an entity can key.
+`sequence.sample` reads the values at a time, `sequence.preview` shows them in the
+editor viewport without changing the scene, and `sequence.render` renders the
+sequence to frames (and a video with ffmpeg). In play mode `sequence.control` plays,
+pauses, stops and seeks a Sequence Player.
+
 ## Look development
 
 Material assets (`.material.ron`, every field of a mesh renderer's `material`) are
@@ -545,6 +557,19 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `matgraph.remove_nodes` | `path: string, ids: [int]` | Delete nodes and their links (the Material Output stays). Undoable. Returns `{removed, check}`. |
 | `matgraph.create_material` | `graph: string, path?: string` | Make a material asset (default: next to the graph) whose shader is the graph, with the graph's parameters exposed to material instances under their groups, default textures assigned and a fitting alpha mode. Undoable. Returns `{path}`. |
 | `matgraph.users` | `path: string` | Material assets whose shader is the graph: `{materials}`. |
+| `sequence.create` | `path: string (ends in .sequence), sequence?: object` | Create a sequence (fails if it exists): the given sequence, else an empty 5 s one at 30 fps. Undoable. Returns `{path, sequence}`. |
+| `sequence.get` | `path: string` | Read a sequence: `{path, sequence: {description, duration, frame_rate, loop_start, loop_end, tracks: [{name, target, muted, kind}]}}`. A track's `kind` is `{"Transform": {position, rotation, scale}}` (three curves each), `{"Property": {component, field, channels}}`, `{"CameraCuts": {cuts: [{start, camera, blend}]}}`, `{"Animation": {sections: [{start, end, clip, offset, speed, looping}]}}`, `{"Audio": {sections: [{start, clip, volume}]}}` or `{"Event": {keys: [{time, name, function, argument}]}}`; a curve is a list of keys `{time, value, interp: "Constant"\|"Linear"\|"Ease"\|"Bezier", in_tangent, out_tangent}`. Targets are entity paths (`"Car/Body"`; empty: the Sequence Player's entity). |
+| `sequence.set` | `path: string, sequence: object, label?: string` | Write a whole sequence (same JSON as `sequence.get`; unknown fields and non-finite numbers are errors, keys are sorted). One undo step. Returns `{path, changed}`. |
+| `sequence.key_transform` | `path: string, entity: int, time: float` | Key the entity's local position, rotation (Euler degrees, unwrapped to the nearest turn of the curve) and scale at `time` (snapped to a frame), creating its transform track. The entity needs a name its siblings do not share. Undoable. Returns `{track}`. |
+| `sequence.key_property` | `path: string, entity: int, component: string, field: string, time: float` | Key a number or vector field (dot path: `intensity`, `color`, `material.base_color`) of the entity's component with its current value, creating the property track. Undoable. Returns `{track}`. |
+| `sequence.key_setting` | `path: string, field: string, time: float` | Key a numeric scene setting (dot path into `scene.settings`, e.g. `environment.exposure_ev`). Undoable. Returns `{track}`. |
+| `sequence.add_camera_cut` | `path: string, camera: int, time: float, blend?: float (0)` | Cut to a camera entity at `time`, blending from the previous cut over `blend` seconds; creates the Camera Cuts track. Undoable. Returns `{track}`. |
+| `sequence.fields` | `entity: int` | What sequences can key on an entity: `[{component, field, channels, value}]` for every number and vector of 2–4 numbers of its components. |
+| `sequence.sample` | `path: string, time: float` | The values at `time`: `{tracks: [{index, name, target, value}], camera: {from, to, blend}\|null, events: [names firing in the frame ending at time]}`. |
+| `sequence.preview` | `path: string, time: float` | Edit mode: show the sequence at `time` in the viewport (a copy of the scene is posed; the scene itself does not change). Returns `{time, camera, warnings}`. |
+| `sequence.end_preview` | — | Stop previewing: the viewport shows the scene again. |
+| `sequence.render` | `path: string, out: string (folder), width?: int, height?: int, fps?: int, encode?: bool` | Render the sequence in the edited scene (unsaved edits included) to `000001.png`, … in `out` (relative to the project; defaults: the project's window size and the sequence's frame rate); `encode` also writes `movie.mp4` with ffmpeg when installed. Needs a GPU. Returns `{frames, folder, video, encode_error}`. |
+| `sequence.control` | `entity: int, action: "play"\|"pause"\|"stop"\|"seek"\|"status", time?: float` | Play mode: drive the Sequence Player on the entity. Returns `{time, duration, playing}`. |
 | `audio.state` | — | Play mode audio snapshot: device, `game_paused`, voice limit, music voice, listener, `stats` (stolen/dropped/recycled/virtualized/promoted/refused voices, streams, clip cache and resident bytes), `buses` (volume, dB, mute, pausable, paused, output gain, enabled and running effects), `voices` (clip, bus, state `playing`/`paused`/`bus_paused`/`stopping`, virtual, priority, volume, output gain, pitch, rate, position, owner entity, spatial gain, doppler ratio, attenuation) and `clips` (streamed, format, duration, bytes, voices, pinned). |
 | `audio.set_bus` | `bus: string, volume?: float (linear), volume_db?: float, muted?: bool, fade?: float (s, 0)` | Change a mixer bus of the running game; returns its `audio.state` entry. |
 | `input.key` | `key: string, down: bool` | Press/release a key in the running game (e.g. "W", "Space"). |

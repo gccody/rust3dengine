@@ -181,6 +181,10 @@ fn a_sequence_drives_properties_and_fires_events_then_finishes() {
         ..SequencePlayer::default()
     });
     let mut s = sim(&sc.world, assets(&intro(), &scripts()));
+    // The first frame shows the sequence at 0 (keys at 0 fire); time runs from the next.
+    s.step_frames(1, DT);
+    assert_eq!(sequencer::status(&mut s.state, sc.player).unwrap().0, 0.0);
+    assert_eq!(export(&s, sc.player, "events"), Value::str("start;"));
     s.step_frames(30, DT);
     let x = translation(&s, sc.boxy).x;
     assert!((x - 1.0).abs() < 0.05, "half way: {x}");

@@ -316,6 +316,7 @@ pub fn scope_name(ui: &UiState) -> &'static str {
         Some(Tab::Script(_)) => "script editor",
         Some(Tab::AnimGraph(_)) => "animation graph",
         Some(Tab::MaterialGraph(_)) => "material graph",
+        Some(Tab::Sequence(_)) => "timeline",
         None => "window",
     }
 }
