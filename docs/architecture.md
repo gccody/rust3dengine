@@ -934,6 +934,19 @@ rotation (`snapping::turned_local_rotation`) instead of rebuilding it from
 a decomposed world matrix, so mirrored objects and children of
 non-uniformly scaled parents keep their orientation.
 
+**Editable meshes.** A mesh edited face by face is stored in the scene as
+`MeshSource::Editable` (`ember_core::editable_mesh`: polygons with a
+material slot and UV transform each, triangulated for rendering and for a
+`TriMesh` collider that follows every edit). The operations (extrude,
+inset, bevel, loop cut, merge, weld in `core::mesh_edit::ops`; booleans by
+BSP-tree CSG in `core::mesh_edit::csg`) are pure functions on the mesh;
+`EditorCore`'s mesh methods (`core::mesh_edit`) wrap each in one undo step and convert blockout pieces
+and built-in shapes first, and the `mesh.*` RPC methods call them.
+`gui::mesh_edit_ui` is the edit mode (element picking against the
+mesh's own faces, a gizmo on the sub-selection, toolbar and keys) and
+`gui::draw_tool` the draw-to-create tool; both keep their geometry in
+plain tested functions.
+
 **Scene view.** The editor camera (`ember_editor::camera`) is perspective
 or orthographic; orthographic axis views keep the eye at the orbit
 position (shadow distance, LOD selection, fog and light importance all
@@ -952,6 +965,11 @@ all its parts are inside), grid-snapped
 placement points and prefab placement resting on a surface, selection
 bounds and measurements; the `camera.*`, `viewport.grid`, `selection.box`
 and `level.place*`/`bounds`/`measure` RPC methods call these functions.
+The quad layout (`core::view_panes`, `camera.layout`) keeps a camera per
+pane; the active pane's is `EditorCore::editor_camera`, so everything
+above acts on the pane being worked in, and `gui::quad_view` draws the
+other panes with a second scene renderer (their eye adaptation and
+screen-space history stay apart from the active view's).
 The GUI-only parts are `gui::view_tools` (axis/saved-view commands, mouse
 schemes and the orbit pivot, ortho-aware grid, ruler, dimension labels,
 selection sync with the hierarchy and inspector), `gui::place_palette`

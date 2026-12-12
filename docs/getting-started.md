@@ -629,6 +629,53 @@ The **Place** strip under the Scene view (**B**) puts platforms, ramps and
 stairs where you click, which is quicker than typing positions once you get
 going.
 
+## Block out a level
+
+Blocking out means building a level from plain shapes first, to try its
+sizes and paths before anything is modelled. Ember draws those shapes
+straight into the scene, edits them like ProBuilder, and cuts doors with
+booleans. Start from any project with a player (step 3, or the **Starter**
+template) and a floor.
+
+1. **Draw a room's floor.** Press **Shift+D** over the Scene view (or click
+   the pencil in its toolbar; right-click the pencil and pick **Platform**).
+   Drag a rectangle on the floor about 8 m by 6 m (the panel at the bottom
+   left shows the sizes, snapped to the grid), let go, move the mouse up a
+   little and click. Or, while dragging, type `8`, **Tab**, `6`, **Tab**,
+   `0.5` and press **Enter** for exact sizes.
+2. **Draw the walls.** Right-click the pencil and pick **Wall**, then drag
+   along one edge of the platform, let go, pull the height to 3 m and click.
+   Draw the other three walls the same way. **Esc** stops drawing.
+3. **Cut a doorway.** Pick **Box** in the pencil's menu and draw a box 1.2 m
+   wide and 2.3 m high pushed through the middle of a wall. Click the wall,
+   **Shift**+click the box (the box is now the active object), and choose
+   **Tools → Mesh → Boolean: Subtract Active from First**. The box is gone
+   and the wall has a door. **Ctrl+Z** would bring both back.
+4. **Add a balcony.** Draw a box 2 m wide, 1 m deep and 3 m high against
+   the back wall, select it and press **Ctrl+E** to edit its mesh. Press
+   **3** for faces, click the face pointing into the room, then hold
+   **Shift** and drag the gizmo arrow that points into the room: the face
+   extrudes into a ledge. Click **Done** (or press **Esc**).
+5. **Stairs up.** Pick **Stairs** in the pencil's menu and drag from the
+   floor towards the balcony: the stairs climb along the drag. Pull their
+   height to the ledge's top and click.
+6. **Check it from every side.** Press **Alt+Q**: the Scene view shows
+   perspective, top, front and side views at once. Click in the top view
+   and drag the stairs until they meet the ledge; press **Alt+Q** again to
+   go back to one view.
+7. **Paint a face.** Edit the floor (**Ctrl+E**, **3**) and drag a material
+   from Assets onto one face: only that face changes. The **Mesh editing**
+   card in the inspector moves and turns its texture.
+8. **Walk it.** Turn on **View → Character collision (playing)** and press
+   **Play**. Walk through the door and up the stairs. The player's capsule
+   is drawn green while it stands on ground; if it ever gets stuck, the
+   view shows on what.
+
+Every drawn shape is solid in the game right away (its collider follows
+every edit), and all of it is saved with the scene. The full list of mesh
+operations, shortcuts and options is in the
+[editor reference](editor-reference.md#level-geometry).
+
 ## Set the mood
 
 Open **Scene Settings** (the tab next to the Inspector) and pick a preset in

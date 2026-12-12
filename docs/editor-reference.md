@@ -122,6 +122,70 @@ here** (or press **Ctrl+Shift+F5** with the mouse over it): the player
 starts there. **Play → Editor camera follows the player** keeps the Scene
 view on the player while you play.
 
+## Level geometry
+
+**Draw shapes.** The pencil button in the Scene view's toolbar (**Shift+D**,
+or **Tools → Mesh → Draw …**; right-click the pencil to pick the shape) draws
+boxes, walls, platforms, ramps, stairs and cylinders the way ProBuilder's
+shape tool and SketchUp do: drag the footprint on the floor or on any
+surface, let go, move the mouse up to pull the height, and click. Sizes snap
+to the grid (Ctrl inverts it). While drawing, the panel at the bottom left
+shows the sizes: type them instead (**Tab** goes from width to depth to
+height) and press **Enter**. **Esc** cancels the shape, a second **Esc**
+turns the tool off. Walls, ramps and stairs run along the drag, so a wall is
+drawn as a line. Walls, platforms, ramps and stairs become parametric
+blockout pieces; boxes and cylinders become editable meshes. Each shape is
+one **Undo**.
+
+**Edit a mesh.** Select a blockout piece, a built-in shape or a drawn box and
+press **Ctrl+E** (the polygon button in the Scene view's toolbar, **Edit
+Mesh** in the object's Hierarchy right-click menu, or the inspector's **Edit
+mesh** button): it becomes an
+editable mesh, keeping its look, and the Scene view edits its vertices
+(**1**), edges (**2**) or faces (**3**), like ProBuilder or Blender's edit
+mode. Click to select, **Shift**+click to add, drag a box to select what is
+visible inside it, **Ctrl+A** selects everything. The gizmo moves, turns and
+scales the selection; **Shift+drag** with the move gizmo extrudes the
+selected faces (or open edges) first, as in ProBuilder. The toolbar in the
+view's top left (and right-click in the view) has **Extrude**, **Inset**,
+**Bevel**, **Subdivide**, **Loop cut**, **Merge**, **Weld**, **Delete**
+(also **Delete**/**Backspace**) and **Flip**, each with its amount next to
+it; every operation is one **Undo**. **Done** or **Esc** leaves the mode.
+While editing, the inspector's **Mesh editing** card gives the selected
+faces a material and moves, scales and turns their texture (UV offset, tiling,
+rotation); dropping a material from Assets onto a face paints just that face
+(**Shift** while dropping paints the whole object). The mesh is saved in the
+scene, its collider follows every edit, and it exports with the game.
+
+**Booleans.** Select the object to keep, then the one that cuts or joins it
+(the *active* one, selected last) and choose **Tools → Mesh → Boolean:
+Subtract / Union / Intersect** (also right-click in the hierarchy): a box
+pushed into a wall and subtracted cuts a doorway. The result replaces the
+first object as an editable mesh, the cutter goes, and both come back with
+one **Undo**.
+
+**Quad view.** **Alt+Q** (the frame button left of the view name in the
+toolbar, or the view name's menu) splits the Scene view into four panes:
+perspective, **Top**, **Front** and **Right**, the three side views
+orthographic. Each pane has its own camera. Click or scroll in a pane to work
+in it (its name turns orange); the same click already selects. Everything
+that moves the camera, from navigation and **F** to **Alt+J/H/K** axis views
+and the saved views (**Ctrl+1..9** saves, **1..9** restores), acts on that
+pane, so a pane can be set to any view and given its own bookmarks. In an
+orthographic pane the wheel zooms and the right or middle button pans.
+**Alt+Q** again shows the active pane alone at full size, like Unreal's
+maximised viewport, and the next **Alt+Q** brings the other three back where
+they were. The panes come back after a restart.
+
+**Character collision.** **View → Character collision (playing)** draws, while
+the game runs, every character controller's capsule: green when it stands on
+walkable ground, orange when it slides down a slope too steep, red in the
+air, with a yellow cross where the ground under it is (and that ground's
+normal) and a magenta arrow for the wall it touches. When a player seems
+stuck, this shows whether it hangs on an edge, stands on something you
+cannot see, or is pressed into a wall; `play.characters` returns the same
+over RPC.
+
 ## The script editor
 
 In a script, **Ctrl+F** finds, **Ctrl+H** replaces and **Ctrl+W** closes the
