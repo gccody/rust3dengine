@@ -1177,10 +1177,13 @@ pub struct ExportInfo {
     pub ty: Type,
     /// The value of the (constant) initializer, or the type default.
     pub default: Value,
-    /// The host asset type the variable was declared with
+    /// The host asset or value type the variable was declared with
     /// (`export var enemy: prefab` gives `Some("prefab")`; see
     /// [`HostRegistry::asset_type`](crate::HostRegistry::asset_type)). The
-    /// value is a `str` path; editors offer files of that kind.
+    /// value of an asset type is a `str` path; editors offer files of that
+    /// kind. A value type (`export var tint: color`, see
+    /// [`HostRegistry::value_type`](crate::HostRegistry::value_type)) has
+    /// the type it stands for; editors pick its widget by the name.
     pub asset: Option<String>,
 }
 

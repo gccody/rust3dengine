@@ -28,7 +28,7 @@ export var protect_time: float = 1.5
 // (empty: none) and `respawn_sound` plays (Create > Gameplay > Spawn Point
 // picks the starter "hurt" sound; empty: silent).
 export var flash_seconds: float = 0.6
-export var flash_color: vec3 = vec3(0.9, 0.1, 0.1)
+export var flash_color: color = vec3(0.9, 0.1, 0.1)
 export var respawn_message: str = "Try again!"
 export var respawn_sound: sound
 // Where the player comes back: above the pad at start, then where the last

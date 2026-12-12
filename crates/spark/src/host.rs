@@ -339,6 +339,9 @@ pub struct HostRegistry<C> {
     /// scripts and tell editors which files an `export var` refers to,
     /// with the file extensions they accept.
     asset_types: BTreeMap<String, Vec<String>>,
+    /// Value types (`color`): names that mean a built-in type in scripts
+    /// and tell editors how to edit an `export var` of it.
+    value_types: BTreeMap<String, Type>,
     /// Hooks that must not wait (see [`HostRegistry::forbid_waiting`]).
     no_wait_hooks: HashSet<u32>,
     /// `str` arguments that name something the host knows (an input
@@ -431,6 +434,7 @@ impl<C> HostRegistry<C> {
             message_hook: None,
             script_host: None,
             asset_types: BTreeMap::new(),
+            value_types: BTreeMap::new(),
             no_wait_hooks: HashSet::new(),
             name_args: HashMap::new(),
             callbacks: BTreeSet::new(),
@@ -983,6 +987,50 @@ impl<C> HostRegistry<C> {
         Ok(())
     }
 
+    /// Declares a value type: a name scripts write wherever a type goes that
+    /// means the built-in type `base` (Ember: `color`, a `vec3` of red,
+    /// green and blue). Like an asset type it changes nothing for the
+    /// program; an exported variable declared with it reports the name in
+    /// [`ExportInfo::asset`](crate::ExportInfo::asset), so an editor offers
+    /// the right widget (a colour picker instead of three numbers). A
+    /// script type, struct or enum of the same name wins over it.
+    ///
+    /// # Errors
+    /// Fails if the name is invalid, a built-in type name, already an asset
+    /// or value type, or `base` is not an exportable built-in value type
+    /// (`bool`, `int`, `float`, `str`, `vec2`, `vec3`, `quat`).
+    pub fn value_type(&mut self, name: &str, base: Type) -> Result<(), RegistryError> {
+        check_name(name)?;
+        if Type::from_name(name).is_some() {
+            return Err(RegistryError::Reserved(name.to_string()));
+        }
+        if self.asset_types.contains_key(name) || self.value_types.contains_key(name) {
+            return Err(RegistryError::Duplicate(name.to_string()));
+        }
+        if !matches!(
+            base,
+            Type::Bool | Type::Int | Type::Float | Type::Str | Type::Vec2 | Type::Vec3 | Type::Quat
+        ) {
+            return Err(RegistryError::Unknown(format!(
+                "value type `{name}` must stand for a built-in value type, not `{base}`"
+            )));
+        }
+        self.value_types.insert(name.to_string(), base);
+        Ok(())
+    }
+
+    /// The built-in type value type `name` stands for, or `None` if it is
+    /// not one (see [`HostRegistry::value_type`]).
+    #[must_use]
+    pub fn value_type_base(&self, name: &str) -> Option<&Type> {
+        self.value_types.get(name)
+    }
+
+    /// Every value type and the type it stands for, sorted by name.
+    pub fn value_types(&self) -> impl Iterator<Item = (&str, &Type)> {
+        self.value_types.iter().map(|(n, t)| (n.as_str(), t))
+    }
+
     /// Declares that argument `arg` (0-based, as scripts write the call;
     /// a method's receiver is not counted) of the registered function or
     /// method `qualified` (`input.action_pressed`, `entity.play_anim_state`)
@@ -1374,6 +1422,27 @@ mod tests {
         ));
         assert!(r.global_names().any(|n| n == "counts"));
         assert!(r.hook_names().any(|n| n == "on_update"));
+    }
+
+    #[test]
+    fn value_types_are_validated_and_listed() {
+        let mut r: HostRegistry<()> = HostRegistry::new();
+        r.value_type("color", Type::Vec3).unwrap();
+        assert_eq!(r.value_type_base("color"), Some(&Type::Vec3));
+        assert_eq!(r.value_type_base("vec3"), None);
+        assert_eq!(
+            r.value_type("color", Type::Vec3),
+            Err(RegistryError::Duplicate("color".into()))
+        );
+        assert_eq!(
+            r.value_type("vec3", Type::Vec3),
+            Err(RegistryError::Reserved("vec3".into()))
+        );
+        assert!(r.value_type("list", Type::Unit).is_err());
+        r.asset_type("prefab", &[]).unwrap();
+        assert!(r.value_type("prefab", Type::Str).is_err());
+        let names: Vec<&str> = r.value_types().map(|(n, _)| n).collect();
+        assert_eq!(names, ["color"]);
     }
 
     #[test]

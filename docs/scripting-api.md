@@ -74,7 +74,7 @@ fn on_update(dt: float) {
 ```
 
 The inspector picks the right control from the type: a checkbox, number,
-vector or entity picker, and two kinds that need a declaration:
+vector or entity picker, and three kinds that need a declaration:
 
 * **Choices.** An enum whose variants carry no values is a dropdown of its
   variants. The scene stores the variant's name, so reordering or adding
@@ -86,12 +86,16 @@ vector or entity picker, and two kinds that need a declaration:
   search, Enter to pick, drag and drop from **Assets**, and a warning when
   the file has been moved or deleted. A default of the wrong kind
   (`export var enemy: prefab = "art/grunt.png"`) is a compile warning.
+* **Colours.** `color` is a `vec3` of red, green and blue (0 to 1) in code;
+  an exported one is a colour swatch with a picker and a `#RRGGBB` field
+  instead of three numbers.
 
 ```spark
 enum Mode { Idle, Patrol, Chase }
 export var mode = Mode.Patrol                         // dropdown
 export var enemy: prefab = "prefabs/grunt.prefab.ron"  // prefab picker
 export var alarm: sound                               // "" until chosen
+export var glow: color = vec3(1.0, 0.6, 0.1)          // colour picker
 
 fn on_start() {
     if mode == Mode.Chase and alarm != "" { audio.play(alarm) }
@@ -2652,7 +2656,7 @@ move freely.
 | **Health** | Takes damage messages, flashes, is destroyed at 0. | Enemies, crates, targets. | `health`, `max_health`, `destroy_at_zero` |
 | **Timer** | Counts down, shows m:ss, sets `time_up`. | Any entity. | `seconds`, `label`, `running`, `time_up` |
 | **Character animation** | Plays idle / walk / run / jump clips from how its parent moves. | The model under the player. | the clip names, `run_speed`, `blend`, `turn_speed` |
-| **Rotator** | Spinner: spins around any of its own axes (obstacles, fans, windmills, coins). | Anything; a Kinematic body to push the player. | `degrees_per_second` (a `vec3`: degrees around X, Y, Z) |
+| **Rotator** | Spinner: spins around any of its own axes (obstacles, fans, windmills, coins). | Anything; a Kinematic body to push the player. | `axis` (Up, Forward or Side: a dropdown), `speed` (degrees per second), `reverse` |
 | **Spawn point** | Moves the player onto it at start (not with the editor's Play From Here: the player starts, and respawns, on the chosen spot); respawns it there (without reloading) when it falls below `fall_height`, its `health` drops to 0, or a kill zone asks; gives the health back and keeps it full for `protect_time`. A respawn is seen and heard: the screen flashes `flash_color` for `flash_seconds`, `respawn_message` ("Try again!") fades out and `respawn_sound` plays (**Create → Gameplay → Spawn Point** picks the starter `hurt.wav`); clear them to turn each off. Tags its entity `spawn_point`. | A flat pad. | `target_tag`, `place_at_start`, `spawn_height`, `fall_height`, `respawn_at_zero_health`, `protect_time`, `flash_seconds`, `flash_color`, `respawn_message`, `respawn_sound`, `respawn_position`, `respawn_now`, `respawns` |
 | **Checkpoint** | When the player touches it, the spawn point's `respawn_position` moves above it (the last one touched wins); lights up and says "Checkpoint!" the first time. | A trigger. | `target_tag`, `spawn_height`, `reached_color`, `reached` |
 | **Kill zone** | Sends the player back to the last checkpoint (sets the spawn point's `respawn_now`); without a spawn point, restarts the level. | A trigger (the void under a level) or a solid (a kill brick). | `target_tag` |

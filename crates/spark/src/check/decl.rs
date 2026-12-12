@@ -769,9 +769,9 @@ impl<'r, C> Checker<'r, C> {
     // Type resolution
     // ------------------------------------------------------------------
 
-    /// The host asset type `t` names (`prefab`), if it resolves to one
-    /// (a script type, struct or enum of the same name wins, as in
-    /// [`Self::resolve_type`]).
+    /// The host asset or value type `t` names (`prefab`, `color`), if it
+    /// resolves to one (a script type, struct or enum of the same name
+    /// wins, as in [`Self::resolve_type`]).
     pub(super) fn asset_type_of(&self, t: &TypeExpr) -> Option<String> {
         let TypeExprKind::Named(name) = &t.kind else {
             return None;
@@ -780,7 +780,10 @@ impl<'r, C> Checker<'r, C> {
             || self.unit().types.contains_key(name)
             || self.pending_types.contains_key(name)
             || self.script_named(name).is_some();
-        (!shadowed && self.reg.asset_type_extensions(name).is_some()).then(|| name.clone())
+        (!shadowed
+            && (self.reg.asset_type_extensions(name).is_some()
+                || self.reg.value_type_base(name).is_some()))
+        .then(|| name.clone())
     }
 
     pub(super) fn resolve_type(&mut self, t: &TypeExpr) -> Option<Type> {
@@ -816,6 +819,10 @@ impl<'r, C> Checker<'r, C> {
                 // Host asset types (`prefab`, `sound`) are paths: `str`.
                 if self.reg.asset_type_extensions(name).is_some() {
                     return Some(Type::Str);
+                }
+                // Host value types (`color`) are the type they stand for.
+                if let Some(base) = self.reg.value_type_base(name) {
+                    return Some(base.clone());
                 }
                 self.unknown_type(name, None, t.span);
                 None
@@ -919,6 +926,7 @@ impl<'r, C> Checker<'r, C> {
                 c.extend(self.unit().types.keys().cloned());
                 c.extend(self.pending_types.keys().cloned());
                 c.extend(self.reg.asset_types().map(|(n, _)| n.to_string()));
+                c.extend(self.reg.value_types().map(|(n, _)| n.to_string()));
                 (format!("unknown type `{name}`"), c)
             }
         };

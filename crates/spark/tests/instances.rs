@@ -387,6 +387,34 @@ fn asset_typed_exports_name_their_kind_and_are_strings() {
 }
 
 #[test]
+fn value_typed_exports_name_their_kind_and_keep_their_type() {
+    let src = "export var tint: color = vec3(1, 0.5, 0)\nexport var plain = vec3(0, 0, 0)\nfn red(c: color) -> float { return c.x }\nfn g() -> float { let c: vec3 = tint\n return c.y }";
+    let mut h = Harness::new(src);
+    let m = h.inst.module().clone();
+    let kinds: Vec<(&str, Option<&str>, &Type)> = m
+        .exports()
+        .iter()
+        .map(|e| (e.name.as_str(), e.asset.as_deref(), &e.ty))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("tint", Some("color"), &Type::Vec3),
+            ("plain", None, &Type::Vec3)
+        ]
+    );
+    assert_eq!(h.call_ok("g", &[]), Value::Float(0.5));
+    assert!(m.warnings().is_empty(), "{:?}", m.warnings());
+    // A colour is a vec3: a number is not one.
+    let d = compile_errs("export var tint: color = 3.0");
+    assert!(!d.is_empty());
+    // A struct named like the value type is that struct.
+    let m = compile_ok("struct color { r: float }\nexport var c: color");
+    assert_eq!(m.exports()[0].name, "c.r");
+    assert_eq!(m.exports()[0].asset, None);
+}
+
+#[test]
 fn asset_typed_defaults_of_another_kind_are_warned() {
     let m = compile_ok(
         "export var enemy: prefab = \"art/grunt.png\"\nexport var ok: prefab = \"a/B.PREFAB.RON\"",

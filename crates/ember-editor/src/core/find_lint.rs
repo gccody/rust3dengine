@@ -715,6 +715,12 @@ fn field_type_of(declared: &str) -> Option<FieldType> {
         .find(|f| **f == declared)
         .copied()
         .or_else(|| ember_runtime::bindings::asset_type_extensions(declared).map(|_| "str"))
+        .or_else(|| {
+            ember_runtime::bindings::VALUE_TYPES
+                .iter()
+                .find(|(n, _)| *n == declared)
+                .and_then(|(_, t)| FIELD_TYPES.iter().find(|f| **f == t.to_string()).copied())
+        })
 }
 
 /// The type of an export declared without one, from its initializer's

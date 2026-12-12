@@ -3056,6 +3056,17 @@ pub(super) fn value_edit(
         }
         return changed;
     }
+    // `export var tint: color`: a colour picker and hex field (linear, like
+    // the material colours scripts usually feed it into).
+    if let (Some(kind), Value::Vec3(v)) = (asset, &mut *value)
+        && ember_runtime::bindings::is_value_type(kind)
+        && kind == "color"
+    {
+        let salt = format!("cfield.{}.{name}", id.0);
+        return row(u, &label, |u| {
+            super::color_field::color3(u, &salt, v, super::color_field::ColorSpace::Linear)
+        });
+    }
     if let (Type::Enum(en), Value::Enum(cur)) = (ty, &*value)
         && en.is_fieldless()
     {

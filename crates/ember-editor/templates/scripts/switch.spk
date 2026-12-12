@@ -15,7 +15,7 @@ export var toggle: bool = false
 export var pressed: bool = false
 // How far it sinks when pressed (m).
 export var sink: float = 0.05
-export var pressed_color: vec3 = vec3(0.3, 1.0, 0.4)
+export var pressed_color: color = vec3(0.3, 1.0, 0.4)
 
 var base_position = vec3(0, 0, 0)
 var base_color = vec3(1, 1, 1)

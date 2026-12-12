@@ -2012,10 +2012,10 @@ fn spinners_turn_around_any_axis() {
             Vec3::new(3.0, 0.2, 0.2),
             false,
             "scripts/spinner.spk",
-            &[(
-                "degrees_per_second",
-                FieldValue::Vec3(Vec3::new(0.0, 0.0, 90.0)),
-            )],
+            &[
+                ("axis", FieldValue::Str("Forward".into())),
+                ("speed", FieldValue::Float(90.0)),
+            ],
         );
     });
     sim.step_frames(60, DT);
@@ -2027,9 +2027,34 @@ fn spinners_turn_around_any_axis() {
         .rotation;
     let arm = r * Vec3::X;
     assert!(
-        arm.y.abs() > 0.99,
-        "a quarter turn around Z in a second: {arm}"
+        arm.y > 0.99,
+        "a quarter turn around Forward (Z) in a second: {arm}"
     );
+    assert_no_errors(&sim);
+    // Reverse turns the other way; Up (the default) turns around Y.
+    let mut sim = play(|w| {
+        fan = kinematic_cube(
+            w,
+            "Fan",
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(3.0, 0.2, 0.2),
+            false,
+            "scripts/spinner.spk",
+            &[
+                ("speed", FieldValue::Float(90.0)),
+                ("reverse", FieldValue::Bool(true)),
+            ],
+        );
+    });
+    sim.step_frames(60, DT);
+    let r = sim
+        .state
+        .world
+        .global_transform(fan)
+        .to_transform()
+        .rotation;
+    let arm = r * Vec3::X;
+    assert!(arm.z > 0.99, "a quarter turn back around Y: {arm}");
     assert_no_errors(&sim);
 }
 

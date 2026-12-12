@@ -485,3 +485,44 @@ fn enum_fields_are_dropdowns_and_asset_fields_pick_their_kind_of_file() {
         h.texts_containing("Chase")
     );
 }
+
+/// `export var tint: color` is a colour field (swatch and hex), not three
+/// numbers; a typed hex value is stored as the vec3 the script reads.
+#[test]
+fn color_fields_are_colour_pickers() {
+    let mut h = Harness::new();
+    h.core
+        .write_script(
+            "scripts/lamp.spk",
+            "export var tint: color = vec3(1.0, 0.0, 0.0)\n\
+             export var offset = vec3(1.0, 2.0, 3.0)\n\
+             fn on_start() {\n}\n",
+            false,
+        )
+        .unwrap();
+    let id = with_scripts(&mut h, "Lamp", &["scripts/lamp.spk"]);
+    show(&mut h, id);
+    let hex = h.find_containing("#FF0000").expect("the tint's hex field");
+    assert!(h.find("Tint").is_some());
+    // The plain vec3 keeps its three numbers.
+    let hexes = h
+        .texts()
+        .iter()
+        .filter(|(t, _)| {
+            t.len() == 7 && t.starts_with('#') && t[1..].chars().all(|c| c.is_ascii_hexdigit())
+        })
+        .count();
+    assert_eq!(hexes, 1, "only the colour has a hex field");
+    h.click(hex.center());
+    h.idle();
+    h.key(egui::Key::A, egui::Modifiers::COMMAND);
+    h.type_text("#00FF00");
+    h.key(egui::Key::Enter, egui::Modifiers::NONE);
+    h.idle();
+    h.idle();
+    let fields = h.core.world.get::<Script>(id).unwrap().fields.clone();
+    assert_eq!(
+        fields.get("tint"),
+        Some(&FieldValue::Vec3(glam::Vec3::new(0.0, 1.0, 0.0)))
+    );
+}

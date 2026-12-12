@@ -61,6 +61,8 @@ enum Stance { Guard, Roam, Flee }
 export var stance = Stance.Roam
 export var crate_prefab: prefab = "prefabs/crate.prefab.ron"
 export var no_sound: sound
+// A `color` is a vec3 the inspector edits with a colour picker.
+export var probe_tint: color = vec3(1.0, 0.5, 0.25)
 
 fn on_message(msg: types.Probe, from: entity) {
     match msg {
@@ -80,6 +82,8 @@ fn language_features() {
     check(stance == Stance.Roam and stance != Stance.Flee, "export: enum default")
     check(crate_prefab.ends_with(".prefab.ron") and takes_path(crate_prefab) > 0, "export: prefab-typed path is a str")
     check(no_sound == "", "export: unset asset path is empty")
+    let tint_v: vec3 = probe_tint
+    check(tint_v.y == 0.5 and probe_tint.z == 0.25, "export: a color is a vec3")
     // Imported constants, functions, structs and methods.
     check(types.MAX_HP == 100 and types.clamp_hp(250) == 100, "import: constants and functions")
     // assert_eq / assert_ne raise an error (failing this run) when wrong.

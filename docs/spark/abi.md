@@ -539,6 +539,22 @@ name), `Duplicate`. A script's own struct, enum or imported script of the
 same name takes precedence. Ember registers `prefab`, `scene`, `material`,
 `sound`, `texture` and `model` (`ember_runtime::bindings::ASSET_TYPES`).
 
+**Value types.**
+
+```rust
+fn value_type(&mut self, name: &str, base: Type) -> Result<(), RegistryError>
+fn value_type_base(&self, name: &str) -> Option<&Type>
+fn value_types(&self) -> impl Iterator<Item = (&str, &Type)>
+```
+
+`value_type("color", Type::Vec3)` makes `color` a type name that means
+`vec3` in scripts (values cross as `Value::Vec3`). Like an asset type it is
+for tools: `export var tint: color` reports `Some("color")` in
+`ExportInfo::asset` (with `ty` `Vec3`), which an editor turns into a colour
+picker. `base` must be one of `bool`, `int`, `float`, `str`, `vec2`, `vec3`,
+`quat` (`Unknown` otherwise); errors are as for asset types, and a name
+cannot be both. Ember registers `color` (`ember_runtime::bindings::VALUE_TYPES`).
+
 ### 3.9 Named arguments
 
 ```rust
@@ -668,7 +684,7 @@ pub struct ResolvedImport { pub path: String, pub source: String }
 | Method | Purpose |
 |---|---|
 | `path()` | the path given to `compile` |
-| `exports() -> &[ExportInfo]` | `ExportInfo { name: String, ty: Type, default: Value, asset: Option<String> }` for every `export var`, in declaration order; `asset` is the asset type (§3.8) a path export was declared with |
+| `exports() -> &[ExportInfo]` | `ExportInfo { name: String, ty: Type, default: Value, asset: Option<String> }` for every `export var`, in declaration order; `asset` is the asset type (§3.8) a path export was declared with, or the value type (`color`) |
 | `globals() -> &[GlobalInfo]` | `GlobalInfo { name, ty, mutable, exported }` for every global |
 | `warnings() -> &[Diagnostic]` | compile warnings |
 | `function_names()`, `has_function(name)` | the script's own top-level functions (not imported functions or methods) |

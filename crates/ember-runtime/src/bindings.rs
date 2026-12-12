@@ -398,6 +398,17 @@ pub fn asset_type_extensions(name: &str) -> Option<&'static [&'static str]> {
         .map(|(_, exts)| *exts)
 }
 
+/// The value types scripts can declare exports with (see
+/// [`spark::HostRegistry::value_type`]): `color` is a `vec3` of red, green
+/// and blue (0 to 1) that the editor edits with a colour picker.
+pub const VALUE_TYPES: &[(&str, Type)] = &[("color", Type::Vec3)];
+
+/// Is `name` one of the [`VALUE_TYPES`]?
+#[must_use]
+pub fn is_value_type(name: &str) -> bool {
+    VALUE_TYPES.iter().any(|(n, _)| *n == name)
+}
+
 /// Builds the registry with the full engine API and the standard hooks.
 ///
 /// # Errors
@@ -408,6 +419,9 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     let hooks = reg!(r.register_standard_hooks());
     for (name, exts) in ASSET_TYPES {
         reg!(r.asset_type(name, exts));
+    }
+    for (name, base) in VALUE_TYPES {
+        reg!(r.value_type(name, base.clone()));
     }
     register_entity(&mut r)?;
     register_world(&mut r)?;

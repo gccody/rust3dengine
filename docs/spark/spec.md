@@ -499,12 +499,18 @@ let GRAVITY = 9.81               // immutable
   struct, enum or imported script of the same name takes precedence over
   an asset type; inside an exported struct a field of an asset type is a
   plain `str`.
+* **Value types.** A host may also declare value type names that stand for
+  a built-in type (Ember: `color`, a `vec3` of red, green and blue). They
+  mean that type everywhere (`let c: vec3 = tint` works); an exported one
+  tells the editor which widget to show (a colour picker). Shadowing works
+  as for asset types.
 
   ```spark
   enum Mode { Idle, Patrol, Chase }
   export var mode = Mode.Patrol                        // a dropdown
   export var enemy: prefab = "prefabs/grunt.prefab.ron" // a prefab picker
   export var hit: sound                                // "" until chosen
+  export var tint: color = vec3(1.0, 0.5, 0.0)         // a colour picker
   ```
 
 ### 5.1.1 Constants

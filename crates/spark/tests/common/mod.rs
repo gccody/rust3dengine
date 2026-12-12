@@ -274,6 +274,7 @@ pub fn registry() -> (HostRegistry<World>, StandardHooks) {
     });
     r.asset_type("prefab", &[".prefab.ron"]).unwrap();
     r.asset_type("sound", &[".wav", ".ogg"]).unwrap();
+    r.value_type("color", Type::Vec3).unwrap();
     // Module functions written in Spark: they take callbacks, may be
     // overloaded on their parameter count and generic, and call the
     // module's host functions.

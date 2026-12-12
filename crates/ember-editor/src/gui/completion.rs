@@ -592,6 +592,16 @@ pub fn complete(text: &str, cursor: usize, forced: bool) -> Vec<Item> {
                     ),
                 });
             }
+            for (t, base) in ember_runtime::bindings::VALUE_TYPES {
+                items.push(Item {
+                    label: t.to_string(),
+                    insert: t.to_string(),
+                    detail: format!("value type (a {base})"),
+                    doc: format!(
+                        "A {base} the inspector edits with a colour picker. Declare `export var x: {t} = vec3(1.0, 0.5, 0.0)`."
+                    ),
+                });
+            }
             for (m, _) in &cat.modules {
                 items.push(Item {
                     label: m.clone(),

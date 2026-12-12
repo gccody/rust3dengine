@@ -218,10 +218,11 @@ pub fn highlight(
             TokenKind::SelfKw => syntax::SELF_KW,
             TokenKind::True | TokenKind::False => syntax::NUMBER,
             TokenKind::Ident(name) => {
-                // Asset types (`prefab`, `sound`) are ordinary words
-                // elsewhere: a type only after `:` or `->`.
+                // Asset and value types (`prefab`, `sound`, `color`) are
+                // ordinary words elsewhere: a type only after `:` or `->`.
                 let asset_type = matches!(prev_kind, Some(TokenKind::Colon | TokenKind::Arrow))
-                    && ember_runtime::bindings::asset_type_extensions(name).is_some();
+                    && (ember_runtime::bindings::asset_type_extensions(name).is_some()
+                        || ember_runtime::bindings::is_value_type(name));
                 // Contextual keywords (`pub`, `signal`, `interface`,
                 // `implements`) start a top-level item and are followed
                 // by a name or a declaration keyword; anywhere else they
