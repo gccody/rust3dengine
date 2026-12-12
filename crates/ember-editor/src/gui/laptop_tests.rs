@@ -1290,3 +1290,79 @@ fn the_scene_toolbars_fit_side_by_side_on_a_laptop() {
         );
     }
 }
+
+/// Kenji's long level: compact rows fit more objects, and Collapse All /
+/// Collapse Others in the hierarchy's ⋮ menu fold the tree.
+#[test]
+fn the_hierarchy_folds_and_packs_its_rows() {
+    let mut h = laptop();
+    let mut parents = Vec::new();
+    for i in 0..6 {
+        let p = h
+            .core
+            .create_entity(&format!("Room {i}"), None, None)
+            .unwrap();
+        for j in 0..4 {
+            h.core
+                .create_entity(&format!("Prop {i}.{j}"), Some(p), None)
+                .unwrap();
+        }
+        parents.push(p);
+    }
+    h.idle();
+    h.idle();
+    let panel = h.panel(&Tab::Hierarchy);
+    let visible = |h: &Harness| {
+        h.texts()
+            .iter()
+            .filter(|(t, r)| t.starts_with("Prop ") && panel.contains(r.center()))
+            .count()
+    };
+    let open = visible(&h);
+    assert!(open > 0);
+    let row = |h: &Harness, name: &str| h.find_in(name, panel).map(|r| r.center().y);
+    let pitch = row(&h, "Prop 0.1").unwrap() - row(&h, "Prop 0.0").unwrap();
+
+    // The ⋮ menu: compact rows.
+    let menu = h
+        .find_in(super::icons::DOTS_THREE_VERTICAL, panel)
+        .expect("the hierarchy's options menu");
+    h.click(menu.center());
+    h.idle();
+    h.click(h.find("Compact rows").expect("compact toggle").center());
+    h.idle();
+    h.idle();
+    assert!(h.ui.prefs.hierarchy_compact);
+    let compact = row(&h, "Prop 0.1").unwrap() - row(&h, "Prop 0.0").unwrap();
+    assert!(compact < pitch - 2.0, "{compact} vs {pitch}");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+
+    // Collapse Others keeps the way to the selection open.
+    let target = h
+        .core
+        .active_world()
+        .children(parents[3])
+        .first()
+        .copied()
+        .unwrap();
+    h.core.selection.set(Some(target));
+    let ctx = h.ctx.clone();
+    super::commands::run(
+        super::commands::Command::CollapseOthers,
+        &ctx,
+        &mut h.core,
+        &mut h.ui,
+    );
+    h.idle();
+    h.idle();
+    assert!(h.find_in("Prop 3.0", panel).is_some());
+    assert!(h.find_in("Prop 0.0", panel).is_none());
+    // Collapse All closes it too.
+    let menu = h.find_in(super::icons::DOTS_THREE_VERTICAL, panel).unwrap();
+    h.click(menu.center());
+    h.idle();
+    h.click(h.find_containing("Collapse All").unwrap().center());
+    h.idle();
+    h.idle();
+    assert_eq!(visible(&h), 0);
+}

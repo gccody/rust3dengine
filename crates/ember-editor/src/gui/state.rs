@@ -377,6 +377,8 @@ pub struct Prefs {
     /// part of first (Unity; click again to drill down: see
     /// `crate::core::viewport::pick_target`).
     pub direct_pick: bool,
+    /// Hierarchy rows at their compact height (more objects in view).
+    pub hierarchy_compact: bool,
     /// What a middle-button drag does in the scene view.
     pub middle_drag: super::view_tools::MiddleDrag,
     /// The modifier for orbiting with a left drag (zooming with a right
@@ -454,6 +456,7 @@ impl Default for Prefs {
             clear_console_on_play: false,
             orbit_selection: true,
             direct_pick: false,
+            hierarchy_compact: false,
             middle_drag: super::view_tools::MiddleDrag::Pan,
             orbit_modifier: super::view_tools::OrbitModifier::Auto,
             recent_projects: Vec::new(),

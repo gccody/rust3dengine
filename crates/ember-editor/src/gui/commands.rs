@@ -7,7 +7,7 @@ use ember_runtime::core::glam::{Quat, Vec2, Vec3};
 use ember_runtime::core::{
     AudioSource, BlockoutShape, BodyType, Camera, CharacterController, Collider, ColliderShape,
     DirectionalLight, EntityId, Material, MeshRenderer, PointLight, Primitive, RigidBody, Script,
-    SpotLight, Tags, Transform,
+    SpotLight, Tags, Transform, World,
 };
 
 use ember_runtime::core::assets::AssetSource;
@@ -155,6 +155,12 @@ pub enum Command {
     SnapStepDouble,
     /// Toggle surface snapping of the move gizmo's centre handle.
     ToggleSurfaceSnap,
+    /// Close every open row of the hierarchy.
+    CollapseAll,
+    /// Close every hierarchy row but the ones leading to the selection.
+    CollapseOthers,
+    /// Switch the hierarchy between its normal and compact row height.
+    ToggleCompactHierarchy,
     /// Toggle snapping moved objects to their neighbours' faces and edges.
     ToggleObjectSnap,
     /// Turn the prop scatter brush on or off.
@@ -368,6 +374,9 @@ impl Command {
         Command::ToggleObjectSnap,
         Command::ScatterTool,
         Command::CreatePrefabVariant,
+        Command::CollapseAll,
+        Command::CollapseOthers,
+        Command::ToggleCompactHierarchy,
         Command::ToggleGrid,
         Command::View(ViewCmd::Axis(AxisView::Top)),
         Command::View(ViewCmd::Axis(AxisView::Front)),
@@ -547,6 +556,9 @@ impl Command {
             Command::SnapStepHalve => "Halve Snap Step",
             Command::SnapStepDouble => "Double Snap Step",
             Command::ToggleSurfaceSnap => "Toggle Surface Snapping",
+            Command::CollapseAll => "Collapse All",
+            Command::CollapseOthers => "Collapse Others",
+            Command::ToggleCompactHierarchy => "Compact Hierarchy Rows",
             Command::ToggleObjectSnap => "Toggle Snap to Objects",
             Command::ScatterTool => "Scatter Props",
             Command::CreatePrefabVariant => "Create Prefab Variant…",
@@ -857,6 +869,9 @@ impl Command {
             Command::ToggleSpace => icons::GLOBE,
             Command::ToggleSnap | Command::SnapStepHalve | Command::SnapStepDouble => icons::MAGNET,
             Command::ToggleSurfaceSnap => icons::STACK_SIMPLE,
+            Command::CollapseAll => icons::CARET_RIGHT,
+            Command::CollapseOthers => icons::TREE_STRUCTURE,
+            Command::ToggleCompactHierarchy => icons::LIST,
             Command::ToggleObjectSnap => icons::BOUNDING_BOX,
             Command::ScatterTool => icons::PAINT_BRUSH,
             Command::CreatePrefabVariant => icons::PACKAGE,
@@ -1548,6 +1563,15 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::SnapStepDouble => super::level_tools::step_snap(ui, true),
         Command::ToggleSurfaceSnap => {
             ui.prefs.surface_snap = !ui.prefs.surface_snap;
+            ui.prefs_dirty = true;
+        }
+        Command::CollapseAll => super::hierarchy::collapse_all(core.active_world(), ui),
+        Command::CollapseOthers => {
+            let keep = core.selection.ids().to_vec();
+            super::hierarchy::collapse_others(core.active_world(), ui, &keep);
+        }
+        Command::ToggleCompactHierarchy => {
+            ui.prefs.hierarchy_compact = !ui.prefs.hierarchy_compact;
             ui.prefs_dirty = true;
         }
         Command::ScatterTool => super::scatter_tool::toggle(core, ui),
@@ -2466,7 +2490,7 @@ pub enum Flag {
 
 impl Flag {
     /// Is the flag set on `id`?
-    pub fn get(self, world: &ember_runtime::core::World, id: EntityId) -> bool {
+    pub fn get(self, world: &World, id: EntityId) -> bool {
         let f = world.editor_flags(id);
         match self {
             Flag::Locked => f.locked,
@@ -2514,17 +2538,46 @@ pub fn toggle_flag(core: &mut EditorCore, ui: &mut UiState, flag: Flag) {
 /// Hides the selection's meshes when the primary entity's mesh is shown,
 /// shows them otherwise (the Hide / Show Selection command, H).
 pub fn toggle_visibility(core: &mut EditorCore, ui: &mut UiState) {
-    let Some(primary) = core.selection.primary() else {
+    let roots = core.selection.roots(core.active_world());
+    let world = core.active_world();
+    let meshes: Vec<EntityId> = roots
+        .iter()
+        .flat_map(|&r| subtree_meshes(world, r))
+        .collect();
+    if meshes.is_empty() {
+        ui.status("Nothing to hide: the selection has no meshes");
         return;
-    };
-    let vis = core
-        .active_world()
-        .get::<MeshRenderer>(primary)
-        .map(|m| m.visible);
-    if let Some(v) = vis {
-        let ids = core.selection.ids().to_vec();
-        set_visible(core, ui, &ids, !v);
     }
+    // Anything showing: hide it all; all hidden: show it all.
+    let any_visible = meshes
+        .iter()
+        .any(|&id| world.get::<MeshRenderer>(id).is_some_and(|m| m.visible));
+    set_visible(core, ui, &meshes, !any_visible);
+}
+
+/// The meshes of `id` and everything under it, in id order: what its eye
+/// in the hierarchy shows and hides (a folder's, a group's or a model's
+/// whole content, as hiding a parent does in Godot).
+pub fn subtree_meshes(world: &World, id: EntityId) -> Vec<EntityId> {
+    let mut ids = vec![id];
+    ids.extend(world.descendants(id));
+    ids.sort();
+    ids.retain(|&e| world.has::<MeshRenderer>(e));
+    ids
+}
+
+/// How many meshes of `id`'s subtree show and how many are hidden (`None`:
+/// no meshes).
+pub fn subtree_visibility(world: &World, id: EntityId) -> Option<(usize, usize)> {
+    let meshes = subtree_meshes(world, id);
+    if meshes.is_empty() {
+        return None;
+    }
+    let shown = meshes
+        .iter()
+        .filter(|&&e| world.get::<MeshRenderer>(e).is_some_and(|m| m.visible))
+        .count();
+    Some((shown, meshes.len() - shown))
 }
 
 /// Shows or hides meshes (one undo step).
@@ -3363,7 +3416,7 @@ pub fn create_blockout(
     // Ramps and stairs rise along local +Z: away from the camera.
     let facing = Quat::from_rotation_y(at.yaw);
     let grey = crate::core::blockout::grid_material;
-    let solid = |w: &mut ember_runtime::core::World, id: EntityId| {
+    let solid = |w: &mut World, id: EntityId| {
         let _ = w.insert(
             id,
             RigidBody {

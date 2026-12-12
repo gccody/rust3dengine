@@ -632,3 +632,90 @@ fn an_unset_entity_field_the_script_uses_says_so_in_the_inspector() {
     h.idle();
     assert!(h.find_containing("`target` is not set").is_none());
 }
+
+/// Kenji hides a whole folder of props from its row's eye: everything in it
+/// goes (one undo step), the eye says when part of it is hidden, and H on
+/// the selected folder does the same.
+#[test]
+fn a_folders_eye_hides_and_shows_everything_inside() {
+    use ember_runtime::core::{Material, MeshRenderer, Primitive};
+    let mut h = Harness::new();
+    let mut props = Vec::new();
+    for i in 0..3 {
+        let id = h
+            .core
+            .create_entity(&format!("Prop {i}"), None, None)
+            .unwrap();
+        h.core
+            .edit("mesh", |w, _| {
+                w.insert(
+                    id,
+                    MeshRenderer::primitive(Primitive::Cube, Material::default()),
+                )
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+            })
+            .unwrap();
+        props.push(id);
+    }
+    let folder = h.core.create_scene_folder("Props", None, &props).unwrap();
+    h.core.selection.clear();
+    h.idle();
+    h.idle();
+    let shown = |h: &Harness| {
+        props
+            .iter()
+            .filter(|&&p| {
+                h.core
+                    .active_world()
+                    .get::<MeshRenderer>(p)
+                    .unwrap()
+                    .visible
+            })
+            .count()
+    };
+    let panel = h.panel(&Tab::Hierarchy);
+    let row = h.find_in("Props", panel).expect("folder row");
+    // The eye appears on hover at the row's right end.
+    h.hover(row.center());
+    h.idle();
+    let eye_at = |h: &Harness, icon: &str| {
+        h.texts()
+            .iter()
+            .find(|(t, r)| {
+                t == icon
+                    && (r.center().y - row.center().y).abs() < 6.0
+                    && panel.contains(r.center())
+            })
+            .map(|(_, r)| *r)
+    };
+    let eye = eye_at(&h, super::icons::EYE).expect("the folder's eye");
+    let steps = h.core.history.undo_len();
+    h.click(eye.center());
+    h.idle();
+    assert_eq!(shown(&h), 0, "everything inside is hidden");
+    assert_eq!(h.core.history.undo_len(), steps + 1);
+    assert!(
+        h.core.selection.is_empty(),
+        "the eye does not select the row"
+    );
+    // Hidden, the slashed eye stays without hovering.
+    h.hover(panel.center() + egui::vec2(0.0, 200.0));
+    h.idle();
+    assert!(eye_at(&h, super::icons::EYE_SLASH).is_some());
+    // One prop shown again: the folder is partly hidden; a click hides all.
+    super::commands::set_visible(&mut h.core, &mut h.ui, &props[..1], true);
+    assert_eq!(
+        super::commands::subtree_visibility(h.core.active_world(), folder),
+        Some((1, 2))
+    );
+    // H on the selected folder shows it all, then hides it all.
+    h.core.selection.set(Some(folder));
+    h.ui.focus.scope = Some(Tab::Hierarchy);
+    h.idle();
+    h.key(Key::H, Modifiers::NONE);
+    h.idle();
+    assert_eq!(shown(&h), 0, "partly hidden: H hides the rest");
+    h.key(Key::H, Modifiers::NONE);
+    h.idle();
+    assert_eq!(shown(&h), 3);
+}

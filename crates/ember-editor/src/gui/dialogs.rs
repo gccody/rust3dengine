@@ -1454,6 +1454,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                         },
                     );
                     c |= widgets::bool_row(u, "Orbit around selection", &mut ui.prefs.orbit_selection);
+                    c |= widgets::bool_row(u, "Compact hierarchy rows", &mut ui.prefs.hierarchy_compact);
                     c |= widgets::row_with_tip(
                         u,
                         "Click selects",

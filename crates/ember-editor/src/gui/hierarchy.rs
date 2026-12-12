@@ -29,7 +29,18 @@ use super::theme::PALETTE;
 use super::widgets;
 use crate::core::EditorCore;
 
-const ROW_H: f32 = 22.0;
+/// Row height, and the compact one (Preferences or the ⋮ menu).
+const ROW_H_NORMAL: f32 = 22.0;
+const ROW_H_COMPACT: f32 = 18.0;
+
+/// The height of the hierarchy's rows with the user's density.
+pub fn row_height(ui: &UiState) -> f32 {
+    if ui.prefs.hierarchy_compact {
+        ROW_H_COMPACT
+    } else {
+        ROW_H_NORMAL
+    }
+}
 const INDENT: f32 = 14.0;
 /// Hierarchy folders' icon colour.
 const FOLDER_COLOR: Color32 = Color32::from_rgb(0xd9, 0xb8, 0x6c);
@@ -175,6 +186,48 @@ fn select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
         CCursor::new(text.chars().count()),
     )));
     egui::TextEdit::store_state(ctx, id, st);
+}
+
+/// The hierarchy's ⋮ menu: folding the tree and the row density.
+fn options_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    commands::menu_item(m, Command::CollapseAll, core, ui);
+    commands::menu_item(m, Command::CollapseOthers, core, ui);
+    m.label(
+        RichText::new("Alt+click an arrow to open or close a whole branch")
+            .small()
+            .color(PALETTE.text_faint),
+    );
+    m.separator();
+    let mut compact = ui.prefs.hierarchy_compact;
+    if m.checkbox(&mut compact, "Compact rows").changed() {
+        let ctx = m.ctx().clone();
+        commands::run(Command::ToggleCompactHierarchy, &ctx, core, ui);
+    }
+}
+
+/// Closes every row with children (Collapse All).
+pub fn collapse_all(world: &World, ui: &mut UiState) {
+    for id in world.entities() {
+        if !world.children(id).is_empty() {
+            set_open(ui, id, false);
+        }
+    }
+}
+
+/// Closes every row but the ones leading to `keep` (Collapse Others: the
+/// selection stays in view, everything around it folds away).
+pub fn collapse_others(world: &World, ui: &mut UiState, keep: &[EntityId]) {
+    collapse_all(world, ui);
+    for &id in keep {
+        let mut p = world.parent(id);
+        while let Some(a) = p {
+            set_open(ui, a, true);
+            p = world.parent(a);
+        }
+    }
+    if !keep.is_empty() {
+        ui.hierarchy.reveal = true;
+    }
 }
 
 /// Opens or closes `id`'s row.
@@ -460,7 +513,14 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         })
         .response
         .on_hover_text("Create an entity");
-        widgets::search_field(u, &mut ui.hierarchy.filter, "Search");
+        u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+            u.menu_button(RichText::new(icons::DOTS_THREE_VERTICAL).size(14.0), |m| {
+                options_menu(m, core, ui);
+            })
+            .response
+            .on_hover_text("Hierarchy options: collapse all, collapse others, compact rows");
+            widgets::search_field(u, &mut ui.hierarchy.filter, "Search");
+        });
     });
     if core.is_playing() {
         egui::Frame::new()
@@ -518,7 +578,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .id_salt("hierarchy_scroll");
     let total = rows.len();
     let drag_active = dragging.is_some() || ui.dragging_asset.is_some();
-    scroll.show_rows(u, ROW_H, total.max(1), |u, range| {
+    let row_h = row_height(ui);
+    scroll.show_rows(u, row_h, total.max(1), |u, range| {
         // A drag near the top or bottom edge scrolls the list, so far
         // rows can be reached without dropping first.
         if drag_active && let Some(p) = u.ctx().pointer_latest_pos() {
@@ -538,7 +599,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         {
             // Scroll so the revealed row is visible next frame. The rows
             // ui starts at the first visible row, not at the content top.
-            let pitch = ROW_H + u.spacing().item_spacing.y;
+            let pitch = row_h + u.spacing().item_spacing.y;
             let top = u.min_rect().top() - range.start as f32 * pitch;
             let y = i as f32 * pitch;
             // At once: the row is drawn (and can be clicked) where it will
@@ -546,7 +607,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             u.scroll_to_rect_animation(
                 Rect::from_min_size(
                     Pos2::new(u.min_rect().left(), top + y),
-                    egui::vec2(1.0, ROW_H),
+                    egui::vec2(1.0, row_h),
                 ),
                 Some(egui::Align::Center),
                 egui::style::ScrollAnimation::none(),
@@ -666,6 +727,7 @@ fn draw_row(
     dragging: Option<&[EntityId]>,
 ) -> RowResult {
     let mut out = RowResult { drop: None };
+    let row_h = row_height(ui);
     let id = row.id;
     // The row's interaction id belongs to its entity, not to its slot in
     // the visible range: with the slot's automatic id, a list that moved
@@ -673,7 +735,7 @@ fn draw_row(
     // revealed, the scroll reset) reported the click on whatever entity
     // then sat in that slot, so Ctrl+D right after a click duplicated an
     // entity the user never clicked.
-    let (rect, _) = u.allocate_exact_size(egui::vec2(u.available_width(), ROW_H), Sense::hover());
+    let (rect, _) = u.allocate_exact_size(egui::vec2(u.available_width(), row_h), Sense::hover());
     let resp = u.interact(
         rect,
         u.scope_id().with(("hierarchy_row", id.0)),
@@ -682,7 +744,10 @@ fn draw_row(
     let world = core.active_world();
     let selected = core.selection.contains(id);
     let primary = core.selection.primary() == Some(id);
-    let hovered = resp.hovered();
+    // Over the row, its eye and lock buttons included: `hovered()` is false
+    // over those buttons (they are on top), which made them vanish under
+    // the pointer as it reached them.
+    let hovered = resp.contains_pointer();
     let painter = u.painter_at(rect.expand(1.0));
 
     // Background.
@@ -716,7 +781,7 @@ fn draw_row(
     // Expand caret.
     let caret_rect = Rect::from_center_size(
         Pos2::new(x0 + 6.0, rect.center().y),
-        egui::vec2(14.0, ROW_H),
+        egui::vec2(14.0, row_h),
     );
     let mut caret_clicked = false;
     if row.has_children {
@@ -792,8 +857,12 @@ fn draw_row(
     // Name (or inline rename field).
     let name_x = icon_x + 22.0;
     let runtime_only = core.is_playing() && !edit_ids.contains(&id);
-    let visible = world.get::<MeshRenderer>(id).map(|m| m.visible);
-    let hidden = visible == Some(false);
+    // Its eye covers its whole subtree's meshes (a folder, a group, a
+    // model): `(showing, hidden)`.
+    let meshes = commands::subtree_visibility(world, id);
+    let hidden = meshes.is_some_and(|(shown, _)| shown == 0);
+    let partly_hidden = meshes.is_some_and(|(shown, hid)| shown > 0 && hid > 0);
+    let own_mesh = world.has::<MeshRenderer>(id);
     let mut text_color = if selected {
         Color32::WHITE
     } else {
@@ -885,37 +954,56 @@ fn draw_row(
             );
         }
     }
-    // Visibility toggle (meshes): shown on hover or when hidden.
+    // Visibility toggle (meshes, and every row with meshes under it):
+    // shown on hover, on the selection and while anything is hidden.
     let mut eye_clicked = false;
-    if let Some(vis) = visible
-        && (hovered || hidden || selected)
+    if let Some((shown, hid)) = meshes
+        && (hovered || hidden || partly_hidden || selected)
     {
         let eye_rect = Rect::from_center_size(
             Pos2::new(rect.max.x - 14.0, rect.center().y),
-            egui::vec2(20.0, ROW_H),
+            egui::vec2(20.0, row_h),
         );
+        let whole = shown + hid > 1 || !own_mesh;
+        let tip = match (hidden, partly_hidden, whole) {
+            (true, _, false) => "Show (H)".to_string(),
+            (true, _, true) => format!("Show everything inside ({} meshes, H)", shown + hid),
+            (_, true, _) => format!(
+                "{hid} of {} meshes inside are hidden: click to hide them all (H)",
+                shown + hid
+            ),
+            (_, _, false) => "Hide (H)".to_string(),
+            _ => format!("Hide everything inside ({} meshes, H)", shown + hid),
+        };
         let e_resp = u
             .interact(eye_rect, u.scope_id().with(("eye", id.0)), Sense::click())
-            .on_hover_text(if vis { "Hide (H)" } else { "Show (H)" });
+            .on_hover_text(tip);
+        let color = if e_resp.hovered() {
+            PALETTE.text
+        } else if partly_hidden {
+            PALETTE.text_faint.gamma_multiply(0.6)
+        } else {
+            PALETTE.text_faint
+        };
         painter.text(
             eye_rect.center(),
             Align2::CENTER_CENTER,
-            if vis { icons::EYE } else { icons::EYE_SLASH },
-            FontId::proportional(13.0),
-            if e_resp.hovered() {
-                PALETTE.text
+            if hidden || partly_hidden {
+                icons::EYE_SLASH
             } else {
-                PALETTE.text_faint
+                icons::EYE
             },
+            FontId::proportional(13.0),
+            color,
         );
         if e_resp.clicked() {
             eye_clicked = true;
-            let targets = if selected {
-                core.selection.ids().to_vec()
+            if selected {
+                commands::toggle_visibility(core, ui);
             } else {
-                vec![id]
-            };
-            commands::set_visible(core, ui, &targets, !vis);
+                let targets = commands::subtree_meshes(core.active_world(), id);
+                commands::set_visible(core, ui, &targets, shown == 0);
+            }
         }
     }
 
@@ -926,7 +1014,7 @@ fn draw_row(
     if !core.is_playing() && (hovered || selected || own_lock || inherited_lock) {
         let lock_rect = Rect::from_center_size(
             Pos2::new(rect.max.x - 34.0, rect.center().y),
-            egui::vec2(20.0, ROW_H),
+            egui::vec2(20.0, row_h),
         );
         let tip = if own_lock {
             "Locked: the scene view does not pick it. Click to unlock"
