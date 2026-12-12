@@ -1497,7 +1497,7 @@ fn live_watches_read_a_running_entitys_scripts() {
     // Names no script of the entity has are "not in scope", like a
     // paused frame's.
     let e = s.live_watch(caller, "hits").unwrap_err();
-    assert!(ember_runtime::spark::watch::is_unknown_name(&e), "{e}");
+    assert!(spark::watch::is_unknown_name(&e), "{e}");
     // Only reading: no call, and the game is unchanged.
     assert!(s.live_watch(caller, "got = 3").is_err());
     assert!(s.live_watch(caller, "print(1)").is_err());
