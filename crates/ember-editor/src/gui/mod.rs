@@ -954,13 +954,8 @@ impl App {
                     let size = Vec2::new(rect.width(), rect.height());
                     let cam = self.core.editor_camera.desc();
                     let (o, d) = screen_ray(&cam, pos, size);
-                    let hit = pick_hit(gpu, &self.core, o, d)
+                    self.ui.view_tools.menu_hit = pick_hit(gpu, &self.core, o, d)
                         .map(|(id, _)| self.prefab_root_for_pick(id));
-                    match hit {
-                        Some(id) if self.core.selection.contains(id) => {}
-                        Some(id) => self.core.selection.set(Some(id)),
-                        None => self.core.selection.clear(),
-                    }
                 }
                 Action::FrameSelection => {
                     // The whole of each selected subtree (a model instance's root has no

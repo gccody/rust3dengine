@@ -380,8 +380,8 @@ impl Harness {
     /// Runs the pick requests the scene view queued, as the app loop does
     /// with the GPU picker, but with a CPU ray cast against the meshes: a
     /// click selects what it hits (toggles with `add`) and clears the
-    /// selection on a miss; a menu pick keeps a selection containing the
-    /// hit. Returns how many requests ran.
+    /// selection on a miss; a menu pick only notes the hit for the menu.
+    /// Returns how many requests ran.
     pub fn run_picks(&mut self) -> usize {
         use super::state::Action;
         let rect = self.ui.viewport_rect;
@@ -403,8 +403,11 @@ impl Harness {
                 .core
                 .raycast_surface(o, d, &[], false)
                 .and_then(|h| h.entity);
+            if menu {
+                self.ui.view_tools.menu_hit = hit;
+                continue;
+            }
             match (hit, add, menu) {
-                (Some(id), _, true) if self.core.selection.contains(id) => {}
                 (Some(id), true, false) => self.core.selection.toggle(id),
                 (Some(id), _, _) => self.core.selection.set(Some(id)),
                 (None, false, _) => self.core.selection.clear(),

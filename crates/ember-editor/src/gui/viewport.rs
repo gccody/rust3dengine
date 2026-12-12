@@ -1171,12 +1171,14 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         ui.view_tools.menu_point = (!tool_busy)
             .then(|| place_palette::placement_under(core, ui, &cam, size, to_local(p)))
             .flatten();
+        // The selection stays as it is (Unity, Godot): the menu acts on
+        // it and offers to select what was right-clicked instead.
+        ui.view_tools.menu_hit = None;
         match hovered_icon {
             _ if tool_busy && ui.mesh.session.is_none() => {}
             // Editing a mesh: the menu lists its operations.
             _ if ui.mesh.session.is_some() => {}
-            Some(id) if !core.selection.contains(id) => core.selection.set(Some(id)),
-            Some(_) => {}
+            Some(id) => ui.view_tools.menu_hit = Some(id),
             None => ui.actions.push(Action::PickForMenu { pos: to_local(p) }),
         }
     }
@@ -1216,9 +1218,40 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             commands::play_from_spot(core, ui, at.ground);
             m.close();
         }
+        // Also always listed: what was right-clicked, to select it (the
+        // entries below act on the selection).
+        let hit = ui
+            .view_tools
+            .menu_hit
+            .filter(|id| core.active_world().contains(*id));
+        let (label, can_select) = match hit {
+            Some(id) if core.selection.contains(id) => (
+                format!("{} is selected", core.active_world().name(id)),
+                false,
+            ),
+            Some(id) => (format!("Select {}", core.active_world().name(id)), true),
+            None => ("Select (nothing under the cursor)".to_string(), false),
+        };
+        if m.add_enabled(
+            can_select,
+            egui::Button::new(format!("{}  {label}", icons::CURSOR_CLICK)),
+        )
+        .on_hover_text(
+            "Select the object you right-clicked; the entries below act on the selection",
+        )
+        .clicked()
+            && let Some(id) = hit
+        {
+            core.selection.set(Some(id));
+        }
+        m.separator();
         if let Some(id) = core.selection.primary() {
-            m.separator();
             super::hierarchy::context_menu(m, core, ui, id);
+        } else {
+            m.add_enabled(
+                false,
+                egui::Button::new("Nothing selected: select an object for its actions"),
+            );
         }
     });
 

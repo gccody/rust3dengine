@@ -1132,6 +1132,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     let keymap = ui.keymap.get(&ui.prefs.keymap);
     super::keymap::install(&ctx, keymap);
     watch_alt_drag(&ctx, ui);
+    commands::note_open_menus(&ctx);
     // Hand the keyboard to the panel pressed in (before panels draw).
     super::focus::begin_frame(&ctx, ui);
     if ui.game_input && core.is_playing() && !super::focus::game_keeps_input(&ctx, ui) {

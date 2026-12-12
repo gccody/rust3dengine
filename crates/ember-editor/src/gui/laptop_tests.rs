@@ -350,9 +350,7 @@ fn the_scene_context_menu_keeps_its_labels_on_one_line() {
     h.hover(spot);
     h.click_with(spot, PointerButton::Secondary);
     h.idle();
-    // Keep the selection (the harness has no GPU picker to run).
-    h.ui.actions.clear();
-    h.core.selection.set(Some(id));
+    h.run_picks();
     h.idle();
     let paste = h
         .find_containing("Paste as child")
@@ -362,6 +360,84 @@ fn the_scene_context_menu_keeps_its_labels_on_one_line() {
         paste.height() <= line.height() + 1.0,
         "Paste as Child wraps: {paste:?} vs {line:?}"
     );
+}
+
+/// Kenji right-clicks one block while another is selected: the selection
+/// stays, the menu keeps its order (Create here, Play from here, Select …)
+/// and offers to select the block under the cursor.
+#[test]
+fn a_scene_right_click_keeps_the_selection_and_offers_what_is_under_it() {
+    use ember_runtime::core::{Material, MeshRenderer, Primitive, Transform};
+    let mut h = laptop();
+    let cube = |h: &mut Harness, name: &str, at: Vec3| {
+        let id = h
+            .core
+            .create_entity(name, None, Some(Transform::from_translation(at)))
+            .unwrap();
+        h.core
+            .edit("mesh", |w, _| {
+                w.insert(
+                    id,
+                    MeshRenderer::primitive(Primitive::Cube, Material::default()),
+                )
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+            })
+            .unwrap();
+        id
+    };
+    let kept = cube(&mut h, "Kept Block", Vec3::new(30.0, 0.5, 30.0));
+    let at = Vec3::new(-40.0, 0.5, -40.0);
+    let block = cube(&mut h, "Clicked Block", at);
+    h.core.selection.set(Some(kept));
+    h.core.editor_camera.frame(at, 2.0);
+    h.idle();
+    h.idle();
+    let rect = h.ui.viewport_rect;
+    let cam = h.core.editor_camera.desc();
+    let size = GVec2::new(rect.width(), rect.height());
+    let c = world_to_screen(&cam, at, size).unwrap();
+    let spot = Pos2::new(rect.min.x + c.x, rect.min.y + c.y);
+    h.hover(spot);
+    h.click_with(spot, PointerButton::Secondary);
+    h.run_picks();
+    h.idle();
+    assert_eq!(h.core.selection.ids(), &[kept], "the selection stays");
+    let create = h.find_containing("Create here").expect("Create here");
+    let play = h.find_containing("Play from here").expect("Play from here");
+    let select = h
+        .find_containing("Select Clicked Block")
+        .expect("the menu offers the block under the cursor");
+    assert!(create.min.y < play.min.y && play.min.y < select.min.y);
+    // The object entries act on the selection.
+    assert!(h.find_containing("Frame").is_some());
+    h.click(select.center());
+    h.idle();
+    assert_eq!(h.core.selection.ids(), &[block]);
+    // Right-clicked again, the menu says so.
+    h.hover(spot);
+    h.click_with(spot, PointerButton::Secondary);
+    h.run_picks();
+    h.idle();
+    assert!(h.find_containing("Clicked Block is selected").is_some());
+    // Esc closes the menu and only that.
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    h.idle();
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert_eq!(h.core.selection.ids(), &[block], "Esc kept the selection");
+
+    // On empty ground the selection stays too, and the entries keep
+    // their places.
+    let ground = rect.center() + egui::vec2(-250.0, 150.0);
+    h.hover(ground);
+    h.click_with(ground, PointerButton::Secondary);
+    h.run_picks();
+    h.idle();
+    assert_eq!(h.core.selection.ids(), &[block]);
+    let select2 = h
+        .find_containing("Select (nothing under the cursor)")
+        .expect("the Select entry keeps its place");
+    let play2 = h.find_containing("Play from here").unwrap();
+    assert!((select2.min.y - play2.min.y - (select.min.y - play.min.y)).abs() < 1.0);
 }
 
 /// An Alt-held primary drag from `from` to `to` (Alt down first, like a hand).

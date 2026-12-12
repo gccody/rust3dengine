@@ -805,6 +805,9 @@ pub struct ViewToolsState {
     /// Where the scene view's context menu creates objects (the surface
     /// point that was right-clicked).
     pub menu_point: Option<super::place_palette::Placement>,
+    /// The object under the right-clicked spot (the menu offers to select
+    /// it; a right click never changes the selection itself).
+    pub menu_hit: Option<EntityId>,
     /// "Editor camera follows the player" between frames.
     pub follow: super::play_follow::FollowState,
     /// Where the left button last went down over the scene view (a drag

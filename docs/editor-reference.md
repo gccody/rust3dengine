@@ -137,7 +137,10 @@ size** makes the gizmo and the blockout handles bigger. To try a jump you
 just built, right-click the spot in the Scene view and choose **Play from
 here** (or press **Ctrl+Shift+F5** with the mouse over it): the player
 starts there. **Play → Editor camera follows the player** keeps the Scene
-view on the player while you play.
+view on the player while you play. A right-click in the Scene view never
+changes the selection: its menu always lists **Create here ▸**, **Play from
+here** and **Select** *the object under the cursor* in that order, then the
+selection's own entries (Cut, Copy, Duplicate, …); **Esc** closes it.
 
 ## Level geometry
 

@@ -229,9 +229,9 @@ pub enum Action {
         /// Select this (a game-UI element under the pointer) when no 3D object is hit.
         fallback: Option<EntityId>,
     },
-    /// Right-click in the viewport: select what is under the cursor for
-    /// the context menu (keeping a multi-selection that contains it;
-    /// nothing under the cursor clears the selection).
+    /// Right-click in the viewport: find the object under the cursor for
+    /// the context menu's "Select …" entry (`ViewToolsState::menu_hit`).
+    /// The selection stays as it is.
     PickForMenu {
         /// Cursor position relative to the viewport.
         pos: Vec2,

@@ -1731,6 +1731,17 @@ pub fn menu_item(m: &mut Ui, cmd: Command, core: &mut EditorCore, ui: &mut UiSta
     }
 }
 
+/// Remembers whether a menu or popup was open as the frame started: the
+/// Esc that closes it (egui does, while drawing it) must not also deselect.
+pub fn note_open_menus(ctx: &egui::Context) {
+    let open = egui::Popup::is_any_open(ctx);
+    ctx.data_mut(|d| d.insert_temp(menu_open_id(), open));
+}
+
+fn menu_open_id() -> egui::Id {
+    egui::Id::unique("menu_open_at_frame_start")
+}
+
 /// Handles the keyboard shortcuts of every command, with the effective
 /// keymap (see [`super::keymap`]):
 ///
@@ -1783,8 +1794,13 @@ pub fn handle_shortcuts(
         .collect();
     let mut fire = Vec::new();
     let mut refused: Option<(Command, KeyboardShortcut)> = None;
+    let menu_open = ctx.data(|d| d.get_temp::<bool>(menu_open_id())) == Some(true);
     ctx.input_mut(|i| {
         for (cmd, shortcut, _) in keymap.match_order() {
+            // Esc closing a menu (a right-click menu, say) does only that.
+            if menu_open && shortcut.logical_key == Key::Escape && shortcut.modifiers.is_none() {
+                continue;
+            }
             // The play controls' keys stop, pause and step the game from
             // inside it in every preset (Godot's F8, Unity's Ctrl+P,
             // Unreal's Alt+P); see `Command::takes_key_from_game`.
