@@ -106,7 +106,7 @@ impl<C> Checker<'_, C> {
             [name] => (self.cur, name),
             [module, name] => {
                 let Some(&u) = self.unit().imports.get(&module.name) else {
-                    self.error(format!("unknown module `{}`", module.name), module.span);
+                    self.unknown_module(module);
                     return None;
                 };
                 (u, name)

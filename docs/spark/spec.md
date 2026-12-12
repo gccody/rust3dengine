@@ -661,7 +661,10 @@ fn on_message(h: combat.Hit) { ... }
   importing it does not link its functions but makes its name a *script
   type* for handles (§5.9). A module only declares functions, constants
   (`const`, or `let` with a constant initializer) and types. Hooks in an
-  imported module are ordinary functions.
+  imported module are ordinary functions. Naming a script's types from
+  outside (`hits.Hit`) is an error ("`hits` is a script; put shared types
+  in a module"): types shared between scripts belong in a module both
+  import.
 * Errors inside an imported module are reported at the `import` that brought
   it in, with the module's own locations in the notes.
 * Imported functions are compiled into the importing script (static

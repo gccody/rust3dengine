@@ -788,12 +788,7 @@ impl<'r, C> Checker<'r, C> {
             TypeExprKind::Qualified(path) => {
                 let (module, name) = &**path;
                 let Some(&u) = self.unit().imports.get(&module.name) else {
-                    let suggestion =
-                        did_you_mean(&module.name, self.unit().imports.keys().map(String::as_str));
-                    self.push_diag(with_suggestion(
-                        Diagnostic::error(format!("unknown module `{}`", module.name), module.span),
-                        suggestion,
-                    ));
+                    self.unknown_module(module);
                     return None;
                 };
                 self.sym_module_use(u, module.span);

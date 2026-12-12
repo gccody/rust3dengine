@@ -228,6 +228,36 @@ fn files_with_variables_are_scripts_not_modules() {
 }
 
 #[test]
+fn types_from_an_imported_script_point_to_modules() {
+    // A struct declared in a script is not shareable: every type position
+    // (annotations, struct literals, interfaces) says why and what to do.
+    let mut files = SourceMap::new().with(
+        "lib/hits.spk",
+        "export var hp = 10\nstruct Hit { amount: int }\ninterface Hurtable { fn hurt(n: int) }",
+    );
+    for src in [
+        "import \"lib/hits.spk\"\nvar h: hits.Hit",
+        "import \"lib/hits.spk\"\nfn f() { let h = hits.Hit { amount: 1 } }",
+        "import \"lib/hits.spk\"\nfn f(e: entity) { let h = e.script(hits.Hurtable) }",
+    ] {
+        let d = build_err(src, &mut files);
+        assert!(
+            d[0].message == "`hits` is a script; put shared types in a module",
+            "{src}: {d:?}"
+        );
+        assert!(
+            d[0].notes
+                .iter()
+                .any(|n| n.starts_with("help:") && n.contains("hits_types.spk")),
+            "{d:?}"
+        );
+    }
+    // A plain typo still gets the ordinary message with a suggestion.
+    let d = build_err("import \"lib/hits.spk\"\nvar h: hitz.Hit", &mut files);
+    assert!(d[0].message.contains("unknown module `hitz`"), "{d:?}");
+}
+
+#[test]
 fn imported_module_constants_must_be_plain_values() {
     let mut files = SourceMap::new().with("lib/consts.spk", "let ok = 3\nlet bad = [1]");
     let d = build_err("import \"lib/consts.spk\"", &mut files);
