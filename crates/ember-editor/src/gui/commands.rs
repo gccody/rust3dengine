@@ -2918,6 +2918,7 @@ pub const PRESETS: &[(&str, &str, &[(&str, &str)])] = &[
             ("Fire", icons::FIRE),
             ("Smoke", icons::CLOUD),
             ("Dust", icons::WIND),
+            ("Magic Swirl", icons::ARROWS_CLOCKWISE),
             ("Decal", icons::PAINT_BRUSH),
         ],
     ),
@@ -3564,7 +3565,7 @@ fn create_effect(
 ) -> Option<EntityId> {
     use ember_runtime::core::EffectPreset as E;
     let lift = match effect {
-        E::Sparkles | E::SparkleBurst => 1.0,
+        E::Sparkles | E::SparkleBurst | E::MagicSwirl => 1.0,
         E::Fire | E::Smoke | E::Dust => 0.05,
     };
     let result = core.create_effect(effect, at.ground + at.up() * lift, parent);
@@ -4922,8 +4923,8 @@ mod tests {
         }
         // One undo step each.
         core.undo().unwrap();
-        assert!(core.world.find_by_name("Dust").is_none());
-        assert!(core.world.find_by_name("Smoke").is_some());
+        assert!(core.world.find_by_name("Magic Swirl").is_none());
+        assert!(core.world.find_by_name("Dust").is_some());
     }
 
     #[test]

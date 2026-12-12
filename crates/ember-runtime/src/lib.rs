@@ -68,6 +68,7 @@ pub mod navigation;
 pub mod net;
 pub mod particle_collisions;
 pub mod particle_meshes;
+mod particle_stack;
 pub mod particle_textures;
 pub mod particle_trails;
 pub mod particles;

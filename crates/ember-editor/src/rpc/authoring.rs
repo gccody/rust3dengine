@@ -23,7 +23,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "effects.create",
         params: "preset: string, position?: [x, y, z] ([0, 0, 0]), parent?: int",
-        doc: "Create an entity named after a preset (Sparkles, Sparkle Burst, Fire, Smoke, Dust; case and spaces ignored) with its particle emitter at a world position, under `parent` if given. Undoable. Returns {id}.",
+        doc: "Create an entity named after a preset (Sparkles, Sparkle Burst, Fire, Smoke, Dust, Magic Swirl; case and spaces ignored) with its particle emitter at a world position, under `parent` if given. Undoable. Returns {id}.",
     },
     MethodDoc {
         name: "gameplay.presets",

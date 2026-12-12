@@ -87,6 +87,7 @@ pub mod navigation;
 pub mod network;
 pub mod pak;
 pub mod par_write;
+pub mod particle_modules;
 pub mod particle_presets;
 pub mod particles;
 pub mod persistent;

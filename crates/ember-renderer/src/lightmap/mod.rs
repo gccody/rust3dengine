@@ -7,6 +7,8 @@
 //!
 //! * [`uv`]: second UV set (charts) and atlas packing;
 //! * [`trace`]: ray casts against the static triangles;
+//! * [`sources`]: lights (profiles, cookies, area lights), cut-outs and levels of detail
+//!   as the bake reads them;
 //! * [`bake`]: the CPU path tracer, denoiser and dilation;
 //! * [`LightmapData`]: the result and its file format (`.lightmap`).
 //!
@@ -16,6 +18,7 @@
 //! and sky (`ember-runtime`'s `lightmaps` module) and store the file.
 
 pub mod bake;
+pub mod sources;
 pub mod trace;
 pub mod uv;
 
@@ -23,8 +26,11 @@ use glam::Vec3;
 use thiserror::Error;
 
 pub use bake::{
-    BakeControl, BakeLight, BakeMesh, LightmapBakeInput, LightmapBakeSettings, SkyMap,
-    bake_lightmaps,
+    BakeControl, BakeMesh, LightmapBakeInput, LightmapBakeSettings, SkyMap, bake_lightmaps,
+};
+pub use sources::{
+    AlphaMask, BakeAreaLight, BakeLight, BakeLod, BakeProfile, CookieImage, SpotCookie,
+    SunCookieMap,
 };
 
 use crate::MeshData;

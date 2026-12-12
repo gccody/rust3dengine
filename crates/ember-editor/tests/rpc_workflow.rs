@@ -2677,6 +2677,148 @@ fn agent_previews_particles_and_levels_of_detail() {
         assert!(info["total_particles"].as_u64().unwrap() > 0);
         call(&mut c, "entity.delete", json!({"id": sparks}));
 
+        // The module stack: an old-style emitter has the canonical stack; modules are
+        // added by search, reordered, switched off and tuned, each one undo step.
+        let swirl = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Swirl", "components": {
+                "transform": {},
+                "particle_emitter": {"rate": 30.0, "seed": 2, "gravity": [0.0, -2.0, 0.0]},
+            }}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let stack = call(&mut c, "particles.modules", json!({"id": swirl}));
+        assert_eq!(stack["plain"], true);
+        assert!(stack["gpu_unsupported"].is_null());
+        let ids = |v: &Value| -> Vec<String> {
+            v["modules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(ids(&stack)[0], "spawn_rate");
+        assert!(ids(&stack).contains(&"gravity".to_string()));
+        let found = call(
+            &mut c,
+            "particles.module_catalog",
+            json!({"query": "tornado", "id": swirl}),
+        );
+        assert_eq!(found["modules"][0]["id"], "vortex");
+        assert_eq!(found["modules"][0]["stage"], "update");
+        assert_eq!(found["modules"][0]["settings"]["strength"], 3.0);
+        let update = call(
+            &mut c,
+            "particles.module_catalog",
+            json!({"stage": "update", "id": swirl}),
+        );
+        assert!(
+            !ids(&update).contains(&"gravity".to_string()),
+            "built-ins it has are not offered again"
+        );
+        call(
+            &mut c,
+            "particles.add_module",
+            json!({"id": swirl, "module": "vortex", "settings": {"strength": 6.0}}),
+        );
+        let stack = call(
+            &mut c,
+            "particles.add_module",
+            json!({"id": swirl, "module": "speed_limit"}),
+        );
+        assert_eq!(stack["plain"], false);
+        assert!(
+            stack["gpu_unsupported"]
+                .as_str()
+                .unwrap()
+                .contains("module stack")
+        );
+        let names = ids(&stack);
+        let gravity = names.iter().position(|m| m == "gravity").unwrap();
+        let limit = names.iter().position(|m| m == "speed_limit").unwrap();
+        assert_eq!(names[gravity + 1], "vortex");
+        let stack = call(
+            &mut c,
+            "particles.move_module",
+            json!({"id": swirl, "from": limit, "to": gravity}),
+        );
+        assert_eq!(ids(&stack)[gravity], "speed_limit");
+        let stack = call(
+            &mut c,
+            "particles.set_module",
+            json!({"id": swirl, "index": gravity, "settings": {"max_speed": 1.5}}),
+        );
+        assert_eq!(stack["modules"][gravity]["settings"]["max_speed"], 1.5);
+        let stack = call(
+            &mut c,
+            "particles.enable_module",
+            json!({"id": swirl, "index": gravity + 1, "enabled": false}),
+        );
+        assert_eq!(stack["modules"][gravity + 1]["id"], "gravity");
+        assert_eq!(stack["modules"][gravity + 1]["enabled"], false);
+        let saved = call(
+            &mut c,
+            "component.get",
+            json!({"id": swirl, "component": "particle_emitter"}),
+        );
+        assert_eq!(
+            saved["modules"].as_array().unwrap().len(),
+            ids(&stack).len()
+        );
+        let info = call(&mut c, "particles.preview", json!({"step": 0.5}));
+        assert!(info["total_particles"].as_u64().unwrap() > 0);
+        for (method, params) in [
+            ("particles.remove_module", json!({"id": swirl, "index": 2})),
+            (
+                "particles.enable_module",
+                json!({"id": swirl, "index": 2, "enabled": false}),
+            ),
+            (
+                "particles.add_module",
+                json!({"id": swirl, "module": "gravity"}),
+            ),
+            (
+                "particles.add_module",
+                json!({"id": swirl, "module": "warp_drive"}),
+            ),
+            (
+                "particles.move_module",
+                json!({"id": swirl, "from": 0, "to": gravity}),
+            ),
+            (
+                "particles.set_module",
+                json!({"id": swirl, "index": gravity, "settings": {"speed": 1}}),
+            ),
+            (
+                "particles.set_module",
+                json!({"id": swirl, "index": 0, "settings": {}}),
+            ),
+            ("particles.module_catalog", json!({"stage": "afterwards"})),
+            ("particles.modules", json!({"id": fire + 1000})),
+        ] {
+            let err = c.call(method, params.clone()).unwrap().unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS, "{method} {params}");
+        }
+        for _ in 0..5 {
+            call(&mut c, "history.undo", json!({}));
+        }
+        let back = call(&mut c, "particles.modules", json!({"id": swirl}));
+        assert_eq!(back["plain"], true);
+        let saved = call(
+            &mut c,
+            "component.get",
+            json!({"id": swirl, "component": "particle_emitter"}),
+        );
+        assert_eq!(
+            saved["modules"],
+            json!([]),
+            "undo restores the old file form"
+        );
+        call(&mut c, "entity.delete", json!({"id": swirl}));
+
         // Level of detail: a sphere that turns into a cube when small, culled far away.
         let rock = call(
             &mut c,
@@ -3713,7 +3855,14 @@ fn agent_adds_effects_dresses_the_player_and_fixes_a_trigger_nobody_touches() {
             .collect();
         assert_eq!(
             names,
-            ["Sparkles", "Sparkle Burst", "Fire", "Smoke", "Dust"]
+            [
+                "Sparkles",
+                "Sparkle Burst",
+                "Fire",
+                "Smoke",
+                "Dust",
+                "Magic Swirl"
+            ]
         );
         assert!(presets[2]["emitter"]["rate"].as_f64().unwrap() > 0.0);
         let fire = call(

@@ -2,9 +2,11 @@
 //!
 //! * **Baking.** [`SceneRenderer::lightmap_bake_input`] gathers what a bake reads from a
 //!   world: every active, visible, rigid mesh whose [`MeshLightmap`] is on (one bake mesh
-//!   per draw it makes, in draw order, with its material's diffuse colour and glow), the
-//!   scene's directional, point and spot lights, and the sky as the renderer lights with
-//!   it. [`SceneRenderer::start_lightmap_bake`] runs the bake
+//!   per draw it makes, in draw order, with its material's diffuse colour, glow and
+//!   alpha-tested cut-out; every level of detail of an entity with a [`Lod`]), the
+//!   scene's directional, point, spot and area lights with their IES profiles and
+//!   cookies, and the sky as the renderer lights with it. Skinned meshes are left out:
+//!   they move, so they keep the volumes' and the sky's light. [`SceneRenderer::start_lightmap_bake`] runs the bake
 //!   ([`ember_renderer::lightmap::bake_lightmaps`]) on a worker thread; the returned
 //!   [`LightmapBake`] reports progress, cancels, and hands back the result.
 //! * **Drawing.** The scene's lightmap file (`EnvironmentSettings::lightmaps.data`) is
@@ -16,6 +18,8 @@
 //!
 //! A bake mesh's id is the entity id shifted left 16 bits plus the index of the draw
 //! ([`object_id`]), so a glTF node with several primitives maps each to its own lightmap.
+//! An entity with levels of detail splits those 16 bits into 4 of level and 12 of draw
+//! ([`lightmap_slot`]); level 0 keeps the ids of an entity without levels.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -26,15 +30,19 @@ use std::time::Instant;
 use ember_core::assets::AssetSource;
 use ember_core::components::MeshLightmap;
 use ember_core::glam::{Mat4, Vec3, Vec4};
+use ember_core::lookdev::{LightCookie, LightProfile};
 use ember_core::scene::SceneSettings;
 use ember_core::{EntityId, Lod, Material, MeshRenderer, MeshSource, Skin, World};
 use ember_renderer::lightmap::{
-    BakeControl, BakeLight, BakeMesh, LightmapBakeInput, LightmapBakeSettings, LightmapData,
-    LightmapError, bake_lightmaps,
+    AlphaMask, BakeControl, BakeLight, BakeLod, BakeMesh, LightmapBakeInput, LightmapBakeSettings,
+    LightmapData, LightmapError, bake_lightmaps,
 };
 use ember_renderer::{
-    CameraDesc, FrameDesc, GpuContext, LightmapDraw, MeshData, PointLightDesc, SpotLightDesc,
+    AreaLightDesc, CameraDesc, FrameDesc, GpuContext, LightTexture, LightTextureId, LightmapDraw,
+    MeshData, PointLightDesc, SpotLightDesc,
 };
+
+use crate::light_textures::{LightTextureKey, LightTextureKind};
 
 use super::{
     ASSET_POLL_INTERVAL, FileTimes, SceneContents, SceneRenderer, file_times, files_changed,
@@ -43,11 +51,34 @@ use super::{
 
 /// Most draws of one entity that can have lightmaps (the low 16 bits of [`object_id`]).
 pub const MAX_LIGHTMAPPED_DRAWS: usize = 1 << 16;
+/// Most draws of one level of detail that can have lightmaps (an entity with a [`Lod`]
+/// splits the 16 bits of [`object_id`] into 4 bits of level and 12 of draw).
+pub const MAX_LIGHTMAPPED_LOD_DRAWS: usize = 1 << 12;
+/// Levels of detail that can have lightmaps (0 to 15; coarser ones draw unbaked).
+pub const MAX_LIGHTMAPPED_LEVELS: usize = 16;
 
 /// The bake mesh id of draw `draw` of entity `entity`.
 #[must_use]
 pub fn object_id(entity: EntityId, draw: usize) -> u64 {
     (entity.0 << 16) | (draw as u64 & 0xffff)
+}
+
+/// The draw slot of [`object_id`] for draw `draw` of level `level` of an entity with
+/// levels of detail (`level` `None`: the entity has none), when it can have a lightmap.
+#[must_use]
+pub fn lightmap_slot(level: Option<usize>, draw: usize) -> Option<usize> {
+    match level {
+        None => (draw < MAX_LIGHTMAPPED_DRAWS).then_some(draw),
+        Some(level) => (level < MAX_LIGHTMAPPED_LEVELS && draw < MAX_LIGHTMAPPED_LOD_DRAWS)
+            .then_some((level << 12) | draw),
+    }
+}
+
+/// The level of `lod` that draws `mesh`: the finest level whose mesh it is (levels that
+/// repeat a mesh share its lightmap). `None` when no level draws it.
+#[must_use]
+pub fn lod_level_of(lod: &Lod, lod0: &MeshSource, mesh: &MeshSource) -> Option<usize> {
+    (0..=lod.level_count()).find(|&l| lod.mesh(l, lod0) == Some(mesh))
 }
 
 /// FNV-1a, stable across runs and Rust versions (keys are stored in files).
@@ -222,14 +253,10 @@ pub fn bake_settings(settings: &ember_core::lighting::LightmapSettings) -> Light
     }
 }
 
-/// Whether `id`'s mesh renderer can be lightmapped: on, visible, active, rigid and without
-/// levels of detail.
+/// Whether `id`'s mesh renderer can be lightmapped: on, visible, active and rigid
+/// (skinned meshes move, so they stay lit by volumes and the sky).
 fn lightmappable(world: &World, id: EntityId, mr: &MeshRenderer) -> bool {
-    mr.lightmap.enabled
-        && mr.visible
-        && world.is_active(id)
-        && !world.has::<Skin>(id)
-        && !world.has::<Lod>(id)
+    mr.lightmap.enabled && mr.visible && world.is_active(id) && !world.has::<Skin>(id)
 }
 
 /// Linear mean colour of an RGBA8 image (`srgb`: decode first), sampled on a grid of at
@@ -263,12 +290,13 @@ fn mean_color(image: &ember_renderer::image_data::Rgba8Image, srgb: bool) -> Vec
     sum / n
 }
 
-/// Diffuse colour, glow and sidedness a bake gives a surface.
-#[derive(Clone, Copy, Debug)]
+/// Diffuse colour, glow, sidedness and cut-outs a bake gives a surface.
+#[derive(Clone, Debug)]
 struct Surface {
     albedo: Vec3,
     emissive: Vec3,
     double_sided: bool,
+    mask: Option<Arc<AlphaMask>>,
 }
 
 impl Surface {
@@ -289,7 +317,88 @@ impl Surface {
             albedo: base.truncate() * texture * (1.0 - metallic),
             emissive: emissive * glow,
             double_sided,
+            mask: None,
         }
+    }
+}
+
+/// The bake's cut-out of a surface drawn with `mode`: alpha-tested ones keep the texels
+/// the shader keeps (base colour texture `image` alpha × `factor`, read through
+/// `transforms`), blended ones let light through like they cast no shadow.
+fn alpha_mask(
+    mode: ember_renderer::AlphaMode,
+    image: Option<&ember_renderer::image_data::Rgba8Image>,
+    factor: f32,
+    transforms: &[ember_renderer::UvTransform],
+) -> Option<Arc<AlphaMask>> {
+    match mode {
+        ember_renderer::AlphaMode::Opaque => None,
+        ember_renderer::AlphaMode::Blend => Some(Arc::new(AlphaMask::clear())),
+        ember_renderer::AlphaMode::Mask(cutoff) => {
+            Some(Arc::new(AlphaMask::new(image, factor, cutoff, transforms)))
+        }
+    }
+}
+
+/// Textures a bake gather reads: mean colours, and the decoded images of alpha-tested
+/// materials (each file read once per gather).
+#[derive(Default)]
+struct BakeTextures {
+    means: HashMap<String, Vec3>,
+    images: HashMap<String, Option<Arc<ember_renderer::image_data::Rgba8Image>>>,
+}
+
+impl BakeTextures {
+    fn image(
+        &mut self,
+        assets: &dyn AssetSource,
+        path: &str,
+    ) -> Option<Arc<ember_renderer::image_data::Rgba8Image>> {
+        self.images
+            .entry(path.to_string())
+            .or_insert_with(|| {
+                assets
+                    .read(path)
+                    .ok()
+                    .and_then(|bytes| ember_renderer::image_data::decode_rgba8(&bytes).ok())
+                    .map(Arc::new)
+            })
+            .clone()
+    }
+}
+
+/// The light textures (IES profiles, cookies) a bake gather loaded, by
+/// [`LightTextureId`] (indices into `textures`, as the renderer's list).
+#[derive(Default)]
+struct BakeLightTextures {
+    textures: Vec<LightTexture>,
+    ids: HashMap<LightTextureKey, Option<LightTextureId>>,
+}
+
+impl BakeLightTextures {
+    /// The id of `file` loaded as `kind` (`None` when it does not load; logged once).
+    fn get(
+        &mut self,
+        assets: &dyn AssetSource,
+        kind: LightTextureKind,
+        file: Option<String>,
+    ) -> Option<LightTextureId> {
+        let key = (kind, file?);
+        if let Some(id) = self.ids.get(&key) {
+            return *id;
+        }
+        let id = match crate::light_textures::load(assets, &key) {
+            Ok(t) => {
+                self.textures.push(t);
+                Some(LightTextureId(self.textures.len() as u32 - 1))
+            }
+            Err(e) => {
+                log::warn!("lightmap bake: {e}");
+                None
+            }
+        };
+        self.ids.insert(key, id);
+        id
     }
 }
 
@@ -298,27 +407,32 @@ impl SceneRenderer {
     /// one gather in `cache`.
     fn texture_mean(
         assets: &dyn AssetSource,
-        cache: &mut HashMap<String, Vec3>,
+        cache: &mut BakeTextures,
         path: Option<&str>,
     ) -> Vec3 {
         let Some(path) = path.filter(|p| !p.is_empty()) else {
             return Vec3::ONE;
         };
-        if let Some(c) = cache.get(path) {
+        if let Some(c) = cache.means.get(path) {
             return *c;
         }
-        let c = assets
-            .read(path)
-            .ok()
-            .and_then(|bytes| ember_renderer::image_data::decode_rgba8(&bytes).ok())
-            .map_or(Vec3::ONE, |image| mean_color(&image, true));
-        cache.insert(path.to_string(), c);
+        let image = if cache.images.contains_key(path) {
+            cache.image(assets, path)
+        } else {
+            assets
+                .read(path)
+                .ok()
+                .and_then(|bytes| ember_renderer::image_data::decode_rgba8(&bytes).ok())
+                .map(Arc::new)
+        };
+        let c = image.map_or(Vec3::ONE, |image| mean_color(&image, true));
+        cache.means.insert(path.to_string(), c);
         c
     }
 
     fn material_surface(
         assets: &dyn AssetSource,
-        cache: &mut HashMap<String, Vec3>,
+        cache: &mut BakeTextures,
         m: &Material,
     ) -> Surface {
         let base = Self::texture_mean(assets, cache, m.base_color_texture.as_deref());
@@ -332,18 +446,34 @@ impl SceneRenderer {
         } else {
             0.0
         };
-        Surface::new(
-            m.base_color,
-            base,
-            m.metallic,
-            m.emissive * strength,
-            glow,
-            m.double_sided,
-        )
+        let mode = super::alpha_mode(m.alpha_mode);
+        let image = match mode {
+            ember_renderer::AlphaMode::Mask(_) => m
+                .base_color_texture
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .and_then(|p| cache.image(assets, p)),
+            _ => None,
+        };
+        let transforms = [
+            super::uv_transform(&m.texture_transforms.base_color),
+            super::uv_transform(&m.uv_transform),
+        ];
+        Surface {
+            mask: alpha_mask(mode, image.as_deref(), m.base_color.w, &transforms),
+            ..Surface::new(
+                m.base_color,
+                base,
+                m.metallic,
+                m.emissive * strength,
+                glow,
+                m.double_sided,
+            )
+        }
     }
 
-    /// The bake meshes of a lightmapped entity, in the order its draws are made (see
-    /// `push_mesh`).
+    /// The bake meshes of a lightmapped entity drawing `mesh` (its own, or level `lod`'s),
+    /// in the order its draws are made (see `push_mesh`).
     #[allow(clippy::too_many_arguments)]
     fn bake_meshes_of(
         &mut self,
@@ -351,14 +481,16 @@ impl SceneRenderer {
         assets: &dyn AssetSource,
         id: EntityId,
         mr: &MeshRenderer,
+        mesh: &MeshSource,
+        lod: Option<BakeLod>,
         transform: Mat4,
-        textures: &mut HashMap<String, Vec3>,
+        textures: &mut BakeTextures,
         models: &mut HashMap<String, Option<ember_renderer::gltf_import::GltfScene>>,
         out: &mut Vec<BakeMesh>,
     ) {
-        let key = lightmap_key(&mr.mesh, &transform);
+        let key = lightmap_key(mesh, &transform);
         let scale = mr.lightmap.sanitized_scale();
-        let own = |s: &mut Self, textures: &mut HashMap<String, Vec3>| {
+        let own = |s: &mut Self, textures: &mut BakeTextures| {
             let m = s.asset_material(assets, mr).unwrap_or_else(|| {
                 let mut m = mr.material.clone();
                 mr.material_overrides.apply(&mut m);
@@ -366,10 +498,11 @@ impl SceneRenderer {
             });
             Self::material_surface(assets, textures, &m)
         };
+        let level = lod.map(|l| l.level as usize);
         let mut push = |draw: usize, mesh: MeshData, surface: Surface| {
-            if draw < MAX_LIGHTMAPPED_DRAWS {
+            if let Some(slot) = lightmap_slot(level, draw) {
                 out.push(BakeMesh {
-                    id: object_id(id, draw),
+                    id: object_id(id, slot),
                     key,
                     mesh,
                     transform,
@@ -378,10 +511,12 @@ impl SceneRenderer {
                     double_sided: surface.double_sided,
                     lightmapped: true,
                     scale,
+                    lod,
+                    alpha_mask: surface.mask,
                 });
             }
         };
-        match &mr.mesh {
+        match mesh {
             MeshSource::Primitive(p) => {
                 let surface = own(self, textures);
                 push(0, primitive_mesh(*p), surface);
@@ -396,7 +531,10 @@ impl SceneRenderer {
                         .filter(|p| !p.is_empty())
                         .map(str::to_string)
                         .and_then(|p| self.slot_material(assets, mr, &p))
-                        .map_or(main, |m| Self::material_surface(assets, textures, &m));
+                        .map_or_else(
+                            || main.clone(),
+                            |m| Self::material_surface(assets, textures, &m),
+                        );
                     push(draw, data, surface);
                 }
             }
@@ -450,18 +588,36 @@ impl SceneRenderer {
                                     .map_or(Vec3::ONE, |t| mean_color(&t.image, t.srgb))
                             };
                             let tint = mr.material.base_color;
-                            Surface::new(
-                                g.base_color * tint,
-                                mean(g.base_color_texture),
-                                g.metallic,
-                                g.emissive * g.emissive_strength.max(0.0),
-                                if g.emissive_texture.is_some() {
-                                    mean(g.emissive_texture)
-                                } else {
-                                    Vec3::ONE
-                                },
-                                g.double_sided,
-                            )
+                            // A non-opaque entity mode overrides the asset's (as drawn).
+                            let mode = if mr.material.alpha_mode == ember_core::AlphaMode::Opaque {
+                                g.alpha_mode
+                            } else {
+                                super::alpha_mode(mr.material.alpha_mode)
+                            };
+                            let image = g
+                                .base_color_texture
+                                .and_then(|i| scene.textures.get(i))
+                                .map(|t| &t.image);
+                            Surface {
+                                mask: alpha_mask(
+                                    mode,
+                                    image,
+                                    g.base_color.w * tint.w,
+                                    &g.uv_transforms[..1],
+                                ),
+                                ..Surface::new(
+                                    g.base_color * tint,
+                                    mean(g.base_color_texture),
+                                    g.metallic,
+                                    g.emissive * g.emissive_strength.max(0.0),
+                                    if g.emissive_texture.is_some() {
+                                        mean(g.emissive_texture)
+                                    } else {
+                                        Vec3::ONE
+                                    },
+                                    g.double_sided,
+                                )
+                            }
                         }
                     };
                     let mut mesh = primitive.mesh.clone();
@@ -487,22 +643,45 @@ impl SceneRenderer {
     ) -> Result<LightmapBakeInput, String> {
         let contents = SceneContents::gather(world);
         let mut meshes = Vec::new();
-        let mut textures = HashMap::new();
+        let mut textures = BakeTextures::default();
         let mut models = HashMap::new();
         for (id, mr, transform) in &contents.meshes {
             if !lightmappable(world, *id, mr) || !transform.is_finite() {
                 continue;
             }
-            self.bake_meshes_of(
-                ctx,
-                assets,
-                *id,
-                mr,
-                *transform,
-                &mut textures,
-                &mut models,
-                &mut meshes,
-            );
+            // Each level of detail is baked (see `ember_renderer::lightmap::sources`);
+            // levels that repeat a mesh share the finest one's lightmap.
+            let levels: Vec<(MeshSource, Option<BakeLod>)> = match world.get::<Lod>(*id) {
+                Some(lod) => (0..=lod.level_count().min(MAX_LIGHTMAPPED_LEVELS - 1))
+                    .filter_map(|level| {
+                        let mesh = lod.mesh(level, &mr.mesh)?;
+                        (lod_level_of(&lod, &mr.mesh, mesh) == Some(level)).then(|| {
+                            (
+                                mesh.clone(),
+                                Some(BakeLod {
+                                    group: id.0,
+                                    level: level as u32,
+                                }),
+                            )
+                        })
+                    })
+                    .collect(),
+                None => vec![(mr.mesh.clone(), None)],
+            };
+            for (mesh, lod) in &levels {
+                self.bake_meshes_of(
+                    ctx,
+                    assets,
+                    *id,
+                    mr,
+                    mesh,
+                    *lod,
+                    *transform,
+                    &mut textures,
+                    &mut models,
+                    &mut meshes,
+                );
+            }
         }
         if meshes.is_empty() {
             return Err(
@@ -510,18 +689,39 @@ impl SceneRenderer {
                     .into(),
             );
         }
-        // Lights as the forward shader receives them.
+        // Lights as the forward shader receives them, with their profiles and cookies.
+        let mut light_textures = BakeLightTextures::default();
+        let profile_file = |id: EntityId| world.get::<LightProfile>(id).and_then(|p| p.file());
+        let cookie_of = |id: EntityId| {
+            world
+                .get::<LightCookie>(id)
+                .and_then(|c| Some((c.file()?, c.size_clamped())))
+        };
         let primary = primary_sun(contents.suns.iter().map(|(_, l)| l));
         let mut sun = None;
         let mut directional = Vec::new();
         for (i, (id, l)) in contents.suns.iter().enumerate() {
             let g = world.global_transform(*id).to_transform();
+            let cookie = if i == primary {
+                cookie_of(*id).and_then(|(file, size)| {
+                    let texture =
+                        light_textures.get(assets, LightTextureKind::Cookie, Some(file))?;
+                    Some(ember_renderer::SunCookie {
+                        texture,
+                        size,
+                        origin: g.translation,
+                        rotation: g.rotation,
+                    })
+                })
+            } else {
+                None
+            };
             let mut desc = ember_renderer::DirectionalLightDesc {
                 direction: g.rotation * Vec3::NEG_Z,
                 color: light_color(l.color, l.use_temperature, l.temperature),
                 intensity: l.intensity,
                 cast_shadows: false,
-                cookie: None,
+                cookie,
             };
             if i == primary {
                 if let Some(sky) = settings
@@ -540,40 +740,44 @@ impl SceneRenderer {
                 directional.push(desc);
             }
         }
-        let points: Vec<PointLightDesc> = contents
-            .point_lights
-            .iter()
-            .map(|(id, l)| {
-                let g = world.global_transform(*id).to_transform();
-                PointLightDesc {
-                    position: g.translation,
-                    color: light_color(l.color, l.use_temperature, l.temperature),
-                    intensity: l.intensity,
-                    range: l.range,
-                    cast_shadows: false,
-                    rotation: g.rotation,
-                    profile: None,
-                }
-            })
-            .collect();
-        let spots: Vec<SpotLightDesc> = contents
-            .spot_lights
-            .iter()
-            .map(|(id, l)| {
-                let g = world.global_transform(*id).to_transform();
-                SpotLightDesc {
-                    position: g.translation,
-                    direction: g.rotation * Vec3::NEG_Z,
-                    color: light_color(l.color, l.use_temperature, l.temperature),
-                    intensity: l.intensity,
-                    range: l.range,
-                    inner_angle: l.inner_angle.to_radians(),
-                    outer_angle: l.outer_angle.to_radians(),
-                    cast_shadows: false,
-                    rotation: g.rotation,
-                    profile: None,
-                    cookie: None,
-                }
+        let mut points: Vec<PointLightDesc> = Vec::new();
+        for (id, l) in &contents.point_lights {
+            let g = world.global_transform(*id).to_transform();
+            points.push(PointLightDesc {
+                position: g.translation,
+                color: light_color(l.color, l.use_temperature, l.temperature),
+                intensity: l.intensity,
+                range: l.range,
+                cast_shadows: false,
+                rotation: g.rotation,
+                profile: light_textures.get(assets, LightTextureKind::Profile, profile_file(*id)),
+            });
+        }
+        let mut spots: Vec<SpotLightDesc> = Vec::new();
+        for (id, l) in &contents.spot_lights {
+            let g = world.global_transform(*id).to_transform();
+            spots.push(SpotLightDesc {
+                position: g.translation,
+                direction: g.rotation * Vec3::NEG_Z,
+                color: light_color(l.color, l.use_temperature, l.temperature),
+                intensity: l.intensity,
+                range: l.range,
+                inner_angle: l.inner_angle.to_radians(),
+                outer_angle: l.outer_angle.to_radians(),
+                cast_shadows: false,
+                rotation: g.rotation,
+                profile: light_textures.get(assets, LightTextureKind::Profile, profile_file(*id)),
+                cookie: light_textures.get(
+                    assets,
+                    LightTextureKind::Cookie,
+                    cookie_of(*id).map(|(f, _)| f),
+                ),
+            });
+        }
+        let areas: Vec<AreaLightDesc> = crate::render_lighting::gather_area_lights(world)
+            .into_iter()
+            .filter_map(|(id, l)| {
+                crate::render_lighting::area_light_desc(&l, world.global_transform(id).matrix())
             })
             .collect();
         let render_settings = render_settings(&settings.environment);
@@ -583,9 +787,10 @@ impl SceneRenderer {
             directional_lights: &directional,
             point_lights: &points,
             spot_lights: &spots,
+            area_lights: &areas,
             ..FrameDesc::new(camera, &render_settings)
         };
-        let lights: Vec<BakeLight> = BakeLight::from_frame(&frame);
+        let lights = BakeLight::from_frame_with_textures(&frame, &light_textures.textures);
         // The sky the forward shader would light with.
         let sky_sun = super::sky_sun(world, &contents.suns);
         self.sync_environment(ctx, assets, &settings.environment, sky_sun);
@@ -747,13 +952,16 @@ impl SceneRenderer {
         mesh: &MeshSource,
         transform: &Mat4,
         first: usize,
+        level: Option<usize>,
     ) {
         if !lightmap.enabled || !self.baked_gi || self.lightmap.objects.is_empty() {
             return;
         }
         let key = self.cached_lightmap_key(mesh, transform);
         for draw in first..self.draws.len() {
-            let Some(object) = self.lightmap.objects.get(&object_id(id, draw - first)) else {
+            let Some(object) = lightmap_slot(level, draw - first)
+                .and_then(|slot| self.lightmap.objects.get(&object_id(id, slot)))
+            else {
                 continue;
             };
             let item = &mut self.draws[draw];
@@ -796,8 +1004,7 @@ fn lightmapped_meshes(world: &World) -> Vec<(EntityId, MeshSource, Mat4)> {
     out
 }
 
-/// Entities of `world` a lightmap bake covers (on, visible, active, rigid, without levels
-/// of detail), ascending.
+/// Entities of `world` a lightmap bake covers (on, visible, active, rigid), ascending.
 #[must_use]
 pub fn lightmapped_entities(world: &World) -> Vec<EntityId> {
     lightmapped_meshes(world)
@@ -819,4 +1026,93 @@ pub fn stale_lightmapped_in(world: &World, data: &LightmapData) -> Vec<EntityId>
         })
         .map(|(id, ..)| id)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ember_core::glam::Vec2;
+    use ember_core::{LodLevel, Primitive};
+
+    #[test]
+    fn levels_of_detail_get_their_own_lightmap_slots() {
+        // Without levels: 16 bits of draw.
+        assert_eq!(lightmap_slot(None, 0), Some(0));
+        assert_eq!(lightmap_slot(None, 5000), Some(5000));
+        assert_eq!(lightmap_slot(None, MAX_LIGHTMAPPED_DRAWS), None);
+        // With levels: level 0 keeps the plain ids, others go above 4096 per level.
+        assert_eq!(lightmap_slot(Some(0), 3), Some(3));
+        assert_eq!(lightmap_slot(Some(1), 3), Some(4096 + 3));
+        assert_eq!(lightmap_slot(Some(15), 0), Some(15 << 12));
+        assert_eq!(lightmap_slot(Some(16), 0), None);
+        assert_eq!(lightmap_slot(Some(0), MAX_LIGHTMAPPED_LOD_DRAWS), None);
+        assert_eq!(lightmap_slot(Some(usize::MAX), 0), None);
+        let ids: std::collections::BTreeSet<u64> = (0..16)
+            .flat_map(|l| {
+                [0, 1, 4095].map(|d| object_id(EntityId(7), lightmap_slot(Some(l), d).unwrap()))
+            })
+            .collect();
+        assert_eq!(ids.len(), 48, "no two levels share an id");
+    }
+
+    #[test]
+    fn a_mesh_maps_to_the_finest_level_drawing_it() {
+        let cube = MeshSource::Primitive(Primitive::Cube);
+        let sphere = MeshSource::Primitive(Primitive::Sphere);
+        let lod = Lod {
+            levels: vec![
+                LodLevel {
+                    mesh: sphere.clone(),
+                    ..LodLevel::default()
+                },
+                LodLevel {
+                    mesh: sphere.clone(),
+                    ..LodLevel::default()
+                },
+            ],
+            ..Lod::default()
+        };
+        assert_eq!(lod_level_of(&lod, &cube, &cube), Some(0));
+        assert_eq!(lod_level_of(&lod, &cube, &sphere), Some(1));
+        assert_eq!(
+            lod_level_of(&lod, &cube, &MeshSource::Primitive(Primitive::Capsule)),
+            None
+        );
+    }
+
+    #[test]
+    fn skinned_meshes_stay_dynamic_and_lod_meshes_are_lightmapped() {
+        let mut world = World::new();
+        let mr = MeshRenderer {
+            lightmap: MeshLightmap {
+                enabled: true,
+                scale: 1.0,
+            },
+            ..MeshRenderer::primitive(Primitive::Cube, Material::default())
+        };
+        let lod = world.spawn_named("Lod");
+        world.insert(lod, mr.clone()).unwrap();
+        world.insert(lod, Lod::default()).unwrap();
+        let skinned = world.spawn_named("Skinned");
+        world.insert(skinned, mr.clone()).unwrap();
+        world.insert(skinned, Skin::default()).unwrap();
+        assert!(lightmappable(&world, lod, &mr));
+        assert!(!lightmappable(&world, skinned, &mr));
+    }
+
+    #[test]
+    fn alpha_modes_become_bake_cut_outs() {
+        use ember_renderer::AlphaMode;
+        assert!(alpha_mask(AlphaMode::Opaque, None, 1.0, &[]).is_none());
+        let blend = alpha_mask(AlphaMode::Blend, None, 1.0, &[]).unwrap();
+        assert!(!blend.covered(Vec2::ZERO));
+        let image = ember_renderer::image_data::Rgba8Image {
+            width: 2,
+            height: 1,
+            pixels: vec![255, 255, 255, 0, 255, 255, 255, 255],
+        };
+        let mask = alpha_mask(AlphaMode::Mask(0.5), Some(&image), 1.0, &[]).unwrap();
+        assert!(!mask.covered(Vec2::new(0.25, 0.5)));
+        assert!(mask.covered(Vec2::new(0.75, 0.5)));
+    }
 }

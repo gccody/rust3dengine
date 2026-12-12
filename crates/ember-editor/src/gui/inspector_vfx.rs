@@ -15,13 +15,11 @@ use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::lod::{MAX_LOD_FADE_TIME, MAX_LOD_LEVELS, default_screen_size};
 use ember_runtime::core::particles::{
     BuiltinParticleTexture, CurveKey, GradientKey, MAX_BURST_COUNT, MAX_BURST_CYCLES, MAX_BURSTS,
-    MAX_CURVE_KEYS, MAX_FLIPBOOK_EDGE, MAX_GPU_PARTICLES, MAX_LIFETIME, MAX_NOISE_OCTAVES,
-    MAX_PARTICLES, MAX_RATE,
+    MAX_CURVE_KEYS, MAX_GPU_PARTICLES, MAX_LIFETIME, MAX_PARTICLES,
 };
 use ember_runtime::core::{
     EmitterShape, EntityId, FloatRange, Lod, LodChoice, LodLevel, MeshRenderer, MeshSource,
-    ParticleBlend, ParticleBurst, ParticleCurve, ParticleEmitter, ParticleGradient, Primitive,
-    SimulationSpace,
+    ParticleBurst, ParticleCurve, ParticleEmitter, ParticleGradient, Primitive, SimulationSpace,
 };
 use ember_runtime::particles::ParticleState;
 use serde_json::Value as Json;
@@ -59,7 +57,7 @@ pub fn lod_drawn_key() -> egui::Id {
 }
 
 /// Shape names in [`shape_index`] order.
-const SHAPES: [&str; 4] = ["Point", "Sphere", "Cone", "Box"];
+pub const SHAPES: [&str; 4] = ["Point", "Sphere", "Cone", "Box"];
 
 /// Index of `shape` in [`SHAPES`].
 pub fn shape_index(shape: &EmitterShape) -> usize {
@@ -221,7 +219,7 @@ pub fn lod_choice_text(choice: Option<LodChoice>) -> String {
 }
 
 /// A `min .. max` row of two drag values.
-fn range_row(
+pub(super) fn range_row(
     u: &mut Ui,
     label: &str,
     tip: &str,
@@ -237,7 +235,6 @@ fn range_row(
     })
 }
 
-/// A section heading inside a card.
 /// A section heading inside a component card.
 pub(super) fn heading(u: &mut Ui, icon: &str, text: &str) {
     u.add_space(4.0);
@@ -318,7 +315,7 @@ pub(super) fn particle_emitter_ui(
     let action = preview_strip(u, core, id, &e);
     let mut c = false;
 
-    heading(u, icons::TIMER, "Emission");
+    heading(u, icons::TIMER, "Emitter");
     c |= row_with_tip(
         u,
         "Play on start",
@@ -345,16 +342,6 @@ pub(super) fn particle_emitter_ui(
         "Start delay",
         Some("Seconds before the first particle."),
         |u| widgets::drag_f32(u, &mut e.start_delay, 0.05, 0.0..=MAX_LIFETIME).changed(),
-    );
-    c |= row_with_tip(u, "Rate", Some("Particles emitted per second."), |u| {
-        widgets::drag_f32(u, &mut e.rate, 0.5, 0.0..=MAX_RATE).changed()
-    });
-    c |= curve_section(
-        u,
-        "Rate over time",
-        ("pe_rate_curve", id.0),
-        &mut e.rate_over_time,
-        KeyAxis::Cycle,
     );
     c |= row_with_tip(
         u,
@@ -388,263 +375,6 @@ pub(super) fn particle_emitter_ui(
     if let Some(hint) = gpu_hint(&e, core.gpu_particles()) {
         widgets::hint(u, &hint);
     }
-    c |= bursts_editor(u, id, &mut e.bursts);
-
-    heading(u, icons::CIRCLE_HALF, "Shape");
-    let mut si = shape_index(&e.shape);
-    if widgets::combo_row(u, "Shape", ("pe_shape", id.0), &mut si, &SHAPES) {
-        e.shape = shape_from_index(si, &e.shape);
-        c = true;
-    }
-    match &mut e.shape {
-        EmitterShape::Point => {}
-        EmitterShape::Sphere { radius, surface } => {
-            c |= widgets::f32_row(u, "Radius", radius, 0.01, 0.0..=1e4);
-            c |= widgets::bool_row(u, "Surface only", surface);
-        }
-        EmitterShape::Cone { angle, radius } => {
-            c |= row_with_tip(
-                u,
-                "Angle",
-                Some("Half angle around the entity's up (+Y) axis; 0 = straight up."),
-                |u| {
-                    widgets::add_slider(u, egui::Slider::new(angle, 0.0..=180.0).suffix("°"))
-                        .changed()
-                },
-            );
-            c |= widgets::f32_row(u, "Radius", radius, 0.01, 0.0..=1e4);
-        }
-        EmitterShape::Box { half_extents } => {
-            c |= widgets::vec3_row(u, "Half size", half_extents, 0.01);
-        }
-    }
-    c |= row_with_tip(
-        u,
-        "Spread",
-        Some("Blend each direction towards a random one (0 = the shape's direction, 1 = any)."),
-        |u| {
-            widgets::add_slider(u, egui::Slider::new(&mut e.direction_randomness, 0.0..=1.0))
-                .changed()
-        },
-    );
-
-    heading(u, icons::SPARKLE, "Particles");
-    c |= range_row(
-        u,
-        "Lifetime",
-        "Seconds each particle lives (picked per particle).",
-        &mut e.lifetime,
-        0.01,
-        0.01..=MAX_LIFETIME,
-    );
-    c |= range_row(
-        u,
-        "Speed",
-        "Initial speed in m/s.",
-        &mut e.speed,
-        0.05,
-        -1e4..=1e4,
-    );
-    c |= range_row(
-        u,
-        "Size",
-        "Billboard edge length in metres.",
-        &mut e.size,
-        0.01,
-        0.0..=1e4,
-    );
-    c |= range_row(
-        u,
-        "Rotation",
-        "Initial billboard rotation in degrees.",
-        &mut e.rotation,
-        1.0,
-        -3600.0..=3600.0,
-    );
-    c |= range_row(
-        u,
-        "Spin",
-        "Angular velocity in degrees per second.",
-        &mut e.angular_velocity,
-        1.0,
-        -1e5..=1e5,
-    );
-    egui::CollapsingHeader::new(RichText::new("Size over lifetime").color(PALETTE.text_dim))
-        .id_salt(("pe_size_curve", id.0))
-        .show(u, |u| {
-            c |= super::curve_graph::curve_editor(u, ("size_key", id.0), &mut e.size_over_lifetime);
-        });
-    c |= curve_section(
-        u,
-        "Speed over lifetime",
-        ("pe_speed_curve", id.0),
-        &mut e.speed_over_lifetime,
-        KeyAxis::Age,
-    );
-    c |= curve_section(
-        u,
-        "Spin over lifetime",
-        ("pe_spin_curve", id.0),
-        &mut e.spin_over_lifetime,
-        KeyAxis::Age,
-    );
-
-    heading(u, icons::PALETTE, "Colour");
-    c |= widgets::color4_row(u, "Color", &mut e.color);
-    let mut two = e.color_alt.is_some();
-    if row_with_tip(
-        u,
-        "Random between",
-        Some("Pick each particle's colour between Color and a second colour."),
-        |u| widgets::checkbox(u, &mut two).changed(),
-    ) {
-        e.color_alt = two.then_some(e.color);
-        c = true;
-    }
-    if let Some(alt) = &mut e.color_alt {
-        c |= widgets::color4_row(u, "Second color", alt);
-    }
-    c |= row_with_tip(
-        u,
-        "Intensity",
-        Some("HDR brightness multiplier (values above 1 bloom)."),
-        |u| widgets::drag_f32(u, &mut e.intensity, 0.05, 0.0..=1000.0).changed(),
-    );
-    egui::CollapsingHeader::new(RichText::new("Color over lifetime").color(PALETTE.text_dim))
-        .id_salt(("pe_color_grad", id.0))
-        .show(u, |u| {
-            c |= super::gradient_editor::gradient_editor(
-                u,
-                ("color_key", id.0),
-                &mut e.color_over_lifetime,
-            );
-        });
-    c |= curve_section(
-        u,
-        "Opacity over lifetime",
-        ("pe_alpha_curve", id.0),
-        &mut e.alpha_over_lifetime,
-        KeyAxis::Age,
-    );
-
-    heading(u, icons::WIND, "Forces");
-    c |= row_with_tip(
-        u,
-        "Gravity",
-        Some(
-            "Acceleration in m/s² in world space (e.g. 0, -9.81, 0; positive Y rises like smoke).",
-        ),
-        |u| widgets::vec3_fields(u, &mut e.gravity, 0.05),
-    );
-    c |= row_with_tip(
-        u,
-        "Drag",
-        Some("Velocity lost per second (air resistance)."),
-        |u| widgets::drag_f32(u, &mut e.drag, 0.01, 0.0..=100.0).changed(),
-    );
-    c |= row_with_tip(
-        u,
-        "Turbulence",
-        Some(
-            "Strength (m/s²) of a smooth random force field that makes smoke curl and dust swirl. 0 = off.",
-        ),
-        |u| widgets::drag_f32(u, &mut e.noise.strength, 0.05, 0.0..=1000.0).changed(),
-    );
-    if e.noise.active() {
-        c |= row_with_tip(
-            u,
-            "Frequency",
-            Some("Swirls per metre: low = broad, slow curls; high = fine jitter."),
-            |u| widgets::drag_f32(u, &mut e.noise.frequency, 0.02, 0.0..=100.0).changed(),
-        );
-        c |= row_with_tip(
-            u,
-            "Change speed",
-            Some("How fast the field itself changes over time."),
-            |u| widgets::drag_f32(u, &mut e.noise.scroll, 0.02, 0.0..=100.0).changed(),
-        );
-        c |= row_with_tip(
-            u,
-            "Detail",
-            Some("Layers of finer swirls on top of the broad ones."),
-            |u| {
-                widgets::add_slider(
-                    u,
-                    egui::Slider::new(&mut e.noise.octaves, 1..=MAX_NOISE_OCTAVES),
-                )
-                .changed()
-            },
-        );
-    }
-
-    heading(u, icons::IMAGE, "Rendering");
-    c |= row_with_tip(
-        u,
-        "Texture",
-        Some("Particle image (white = tinted by the colour). Empty: a soft round dot."),
-        |u| {
-            reflect::asset_field(
-                u,
-                ("pe_tex", id.0),
-                &mut e.texture,
-                &[".png", ".jpg", ".jpeg"],
-                ctx,
-            )
-        },
-    );
-    let mut bi = builtin_index(e.texture.as_deref());
-    if row_with_tip(
-        u,
-        "Built-in",
-        Some(
-            "Textures the engine generates (no file needed): soft glow, smoke, an animated flame flipbook, spark, dust.",
-        ),
-        |u| widgets::combo(u, ("pe_builtin", id.0), &mut bi, &BUILTIN_CHOICES),
-    ) {
-        c |= apply_builtin(&mut e, bi);
-    }
-    if e.texture.is_some() {
-        c |= row_with_tip(
-            u,
-            "Flipbook",
-            Some("Columns × rows of animation frames in the texture."),
-            |u| {
-                let a = u
-                    .add(egui::DragValue::new(&mut e.flipbook.columns).range(1..=MAX_FLIPBOOK_EDGE))
-                    .changed();
-                u.label("×");
-                let b = u
-                    .add(egui::DragValue::new(&mut e.flipbook.rows).range(1..=MAX_FLIPBOOK_EDGE))
-                    .changed();
-                a | b
-            },
-        );
-        if e.flipbook.frame_count() > 1 {
-            c |= row_with_tip(
-                u,
-                "Frame rate",
-                Some("Frames per second; 0 plays the sheet once over each particle's life."),
-                |u| widgets::drag_f32(u, &mut e.flipbook.fps, 0.5, 0.0..=240.0).changed(),
-            );
-            c |= widgets::bool_row(u, "Random start frame", &mut e.flipbook.random_start);
-        }
-    }
-    let mut bi = usize::from(e.blend == ParticleBlend::Alpha);
-    if row_with_tip(
-        u,
-        "Blend",
-        Some(
-            "Additive: light adds up (fire, sparks). Alpha: covers what is behind (smoke, dust); sorted back to front.",
-        ),
-        |u| widgets::combo(u, ("pe_blend", id.0), &mut bi, &["Additive", "Alpha"]),
-    ) {
-        e.blend = if bi == 1 {
-            ParticleBlend::Alpha
-        } else {
-            ParticleBlend::Additive
-        };
-        c = true;
-    }
     let mut sp = usize::from(e.space == SimulationSpace::Local);
     if row_with_tip(
         u,
@@ -663,31 +393,6 @@ pub(super) fn particle_emitter_ui(
     }
     c |= row_with_tip(
         u,
-        "Soft fade",
-        Some(
-            "Soft particles: fade out over this distance (metres) in front of the surface behind them, hiding hard lines where they cut into geometry. 0 = off.",
-        ),
-        |u| widgets::drag_f32(u, &mut e.soft_distance, 0.01, 0.0..=100.0).changed(),
-    );
-    c |= row_with_tip(
-        u,
-        "Lit",
-        Some(
-            "How much scene light (sky, sun with shadows, lamps) shades the particles: 0 = self-lit (fire, sparks), 1 = fully lit (smoke, dust).",
-        ),
-        |u| {
-            u.spacing_mut().slider_width = (u.available_width() - 72.0).max(40.0);
-            widgets::add_slider(u, egui::Slider::new(&mut e.lit, 0.0..=1.0).max_decimals(2))
-                .changed()
-        },
-    );
-
-    let layers = &core.manifest.simulation.collision_layers;
-    c |= super::inspector_particles::mesh_and_trails_ui(u, id, &mut e, layers, ctx);
-
-    heading(u, icons::GEAR, "Advanced");
-    c |= row_with_tip(
-        u,
         "Seed",
         Some("Random seed; the same seed replays the same effect. 0 derives one from the entity."),
         |u| widgets::number(u, egui::DragValue::new(&mut e.seed)).changed(),
@@ -699,6 +404,10 @@ pub(super) fn particle_emitter_ui(
         |u| widgets::checkbox(u, &mut e.unscaled_time).changed(),
     );
 
+    heading(u, icons::STACK, "Modules");
+    let layers = &core.manifest.simulation.collision_layers;
+    c |= super::particle_stack_ui::module_stack_ui(u, id, &mut e, layers, ctx);
+
     if c && let Ok(v) = serde_json::to_value(&e) {
         *json = v;
     }
@@ -707,7 +416,7 @@ pub(super) fn particle_emitter_ui(
 
 /// A collapsible curve editor for a multiplier curve (no keys = 1), with a hint when the
 /// curve is unused.
-fn curve_section(
+pub(super) fn curve_section(
     u: &mut Ui,
     title: &str,
     salt: (&str, u64),
@@ -790,7 +499,7 @@ pub fn apply_builtin(e: &mut ParticleEmitter, index: usize) -> bool {
 }
 
 /// The burst list: time, count, cycles and interval per burst.
-fn bursts_editor(u: &mut Ui, id: EntityId, bursts: &mut Vec<ParticleBurst>) -> bool {
+pub(super) fn bursts_editor(u: &mut Ui, id: EntityId, bursts: &mut Vec<ParticleBurst>) -> bool {
     let mut c = false;
     let mut remove = None;
     for (i, b) in bursts.iter_mut().enumerate() {

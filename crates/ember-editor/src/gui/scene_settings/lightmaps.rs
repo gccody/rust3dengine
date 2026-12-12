@@ -38,6 +38,12 @@ const PAGE_SIZES: &[(u32, &str, &str)] = &[
     ),
 ];
 
+/// What a bake covers, under the bake controls.
+const WHAT_IS_BAKED: &str = "Bakes every lightmapped static mesh, each level of detail on its own, \
+under all lights (IES profiles, cookies and area lights included); alpha-tested cut-outs let \
+light through their holes. Skinned meshes move, so they stay dynamic: the volumes and the sky \
+light them.";
+
 fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
     let blocked = lightmap_ui::lightmap_bake_blocked_reason(ctx.playing, ctx.world);
     let (cmd, clear) = lightmap_ui::bake_controls(u, ctx.lightmaps, blocked);
@@ -49,6 +55,7 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
         ctx.settings.environment.lightmaps.data = None;
         c = true;
     }
+    super::super::widgets::hint(u, WHAT_IS_BAKED);
     prop_rows::subheading(u, "Quality");
     let d = &ctx.defaults.environment.lightmaps;
     let s = &mut ctx.settings.environment.lightmaps;

@@ -161,7 +161,10 @@ impl LightTextureCache {
 }
 
 /// Reads and decodes one light texture file.
-fn load(assets: &dyn AssetSource, (kind, file): &LightTextureKey) -> Result<LightTexture, String> {
+pub(crate) fn load(
+    assets: &dyn AssetSource,
+    (kind, file): &LightTextureKey,
+) -> Result<LightTexture, String> {
     if assets.size(file).is_some_and(|s| s > 64 << 20) {
         return Err(format!("{file}: larger than 64 MiB"));
     }

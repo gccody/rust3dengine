@@ -81,8 +81,9 @@ mod model_loads;
 mod particle_draws;
 
 pub use lightmaps::{
-    LightmapBake, LightmapInfo, MAX_LIGHTMAPPED_DRAWS, bake_settings as lightmap_bake_settings,
-    lightmap_key, lightmapped_entities, object_id as lightmap_object_id, same_place,
+    LightmapBake, LightmapInfo, MAX_LIGHTMAPPED_DRAWS, MAX_LIGHTMAPPED_LEVELS,
+    MAX_LIGHTMAPPED_LOD_DRAWS, bake_settings as lightmap_bake_settings, lightmap_key,
+    lightmap_slot, lightmapped_entities, lod_level_of, object_id as lightmap_object_id, same_place,
     stale_lightmapped_in,
 };
 
@@ -3828,7 +3829,14 @@ impl SceneRenderer {
     ) {
         let first = self.draws.len();
         self.push_mesh_draws(ctx, world, assets, id, mr, mesh, transform, fade);
-        self.apply_lightmaps(id, mr.lightmap, mesh, &transform, first);
+        if mr.lightmap.enabled {
+            // Levels of detail have a lightmap per level (`lightmaps::lightmap_slot`); a
+            // mesh no level draws gets none.
+            let level = world
+                .get::<Lod>(id)
+                .map(|lod| lod_level_of(&lod, &mr.mesh, mesh).unwrap_or(usize::MAX));
+            self.apply_lightmaps(id, mr.lightmap, mesh, &transform, first, level);
+        }
     }
 
     /// [`Self::push_mesh`] without lightmaps.

@@ -1,5 +1,6 @@
 //! Allocation-free steady state of the per-frame particle update (collisions with planes
-//! and colliders, sub-emitters and GPU-simulated emitters included) and extraction
+//! and colliders, sub-emitters, customised module stacks and GPU-simulated emitters
+//! included) and extraction
 //! (billboards, trails and ribbons, mesh particles, GPU emitters), and of the per-view reflection probe and
 //! post-process volume gathering of scenes without either.
 //!
@@ -12,6 +13,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ember_runtime::core::glam::{Mat4, Quat, Vec3};
+use ember_runtime::core::particle_modules::ParticleModule;
 use ember_runtime::core::{
     CollisionPlane, EmitterShape, EntityId, FloatRange, ParticleBurst, ParticleCollision,
     ParticleCurve, ParticleEmitter, ParticleMesh, ParticleNoise, ParticleTrails, SimulationSpace,
@@ -71,8 +73,9 @@ impl ParticleColliders for Wall {
 
 /// Allocations made by `frames` particle updates plus extractions of a world with `n` looping
 /// emitters (continuous rate, repeating bursts, every shape, both spaces, per-particle trails,
-/// ribbons, mesh particles, collisions and sub-emitters firing the next emitter) moving each
-/// frame, after a warm-up long enough for every buffer to reach its final size.
+/// ribbons, mesh particles, collisions, sub-emitters firing the next emitter, and customised
+/// module stacks with every stackable module) moving each frame, after a warm-up long enough
+/// for every buffer to reach its final size.
 fn allocations(n: usize, frames: usize) -> usize {
     let mut world = World::new();
     let shapes = [
@@ -174,6 +177,25 @@ fn allocations(n: usize, frames: usize) -> usize {
             inherit_velocity: 0.5,
             inherit_color: true,
         }];
+    }
+    // Customised module stacks on every third emitter (those no sub-emitter links, so the
+    // chains keep the population the warm-up reaches): every stackable module, a reordered
+    // update stage and a module switched off.
+    for &id in ids.iter().skip(2).step_by(3) {
+        let mut e = world.get_mut::<ParticleEmitter>(id).unwrap();
+        for m in ParticleModule::catalog()
+            .into_iter()
+            .filter(ParticleModule::is_stackable)
+        {
+            e.add_module(m).unwrap();
+        }
+        let stack = e.module_stack();
+        let update = |id: &str| stack.iter().position(|s| s.module.info().id == id).unwrap();
+        e.move_module(update("speed_limit"), update("gravity"))
+            .unwrap();
+        e.set_module_enabled(update("color_over_life"), false)
+            .unwrap();
+        assert!(!e.has_plain_stack());
     }
     // A GPU-simulated emitter per four (slot bookkeeping and the GPU extraction).
     for i in 0..n.div_ceil(4) {

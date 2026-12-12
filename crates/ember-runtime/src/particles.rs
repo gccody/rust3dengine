@@ -84,6 +84,7 @@ use ember_renderer::{
 };
 
 use crate::particle_collisions::{CollisionSetup, ParticleColliders};
+use crate::particle_stack::{SimSpace, SpawnOp, SpawnProgram, UpdateProgram};
 use crate::particle_trails::{self, NO_TRAIL, TrailPool};
 
 /// Largest number of whole emitter cycles one update walks through for bursts.
@@ -248,6 +249,11 @@ impl EmitterPose {
             rotation,
             to_local,
         }
+    }
+
+    /// The space particles of an emitter in `space` live in, at this pose.
+    fn sim_space(&self, space: SimulationSpace) -> SimSpace {
+        SimSpace::new(space, self.affine, self.rotation, self.to_local)
     }
 }
 
@@ -598,26 +604,17 @@ impl ParticleState {
         count: u32,
     ) -> u32 {
         let pose = EmitterPose::of(world, id);
-        let gravity = self.gravity(emitter, &pose);
+        let programs = Programs::new(emitter, &pose, 0.0);
         self.triggers = emitter.sub_emitter_triggers();
         let n = count.min(MAX_BURST_COUNT);
         let mut emitted = 0;
         for _ in 0..n {
-            if !self.spawn(emitter, &pose, 0.0, gravity, Emission::NATIVE) {
+            if !self.spawn(emitter, &pose, 0.0, &programs, Emission::NATIVE) {
                 break;
             }
             emitted += 1;
         }
         emitted
-    }
-
-    /// Gravity in the space particles are stored in.
-    fn gravity(&self, emitter: &ParticleEmitter, pose: &EmitterPose) -> Vec3 {
-        let g = emitter.gravity_clamped();
-        match emitter.space {
-            SimulationSpace::World => g,
-            SimulationSpace::Local => pose.to_local * g,
-        }
     }
 
     /// Simulates the longest particle lifetime so a looping effect starts fully developed
@@ -679,6 +676,7 @@ impl ParticleState {
             &mut self.trails,
             &mut self.particles,
             &emitter.trails,
+            emitter.trails_active(),
             emitter.max_particles_clamped(),
         );
     }
@@ -691,11 +689,15 @@ impl ParticleState {
         dt: f32,
         colliders: Option<&dyn ParticleColliders>,
     ) {
-        let gravity = self.gravity(emitter, pose);
+        // The stack's spawn and update modules, compiled for this step.
+        let programs = Programs::new(emitter, pose, dt);
         // Age and move the live particles first: particles born this step are integrated
         // for their own part of the step when they spawn.
-        let damping = (-emitter.drag_clamped() * dt).exp();
-        let collision = CollisionSetup::new(&emitter.collision);
+        let collision = if emitter.collision_active() {
+            CollisionSetup::new(&emitter.collision)
+        } else {
+            None
+        };
         // Collider queries go to `budget` particles in turn, starting at the cursor.
         let count = self.particles.len();
         let budget = (MAX_COLLISION_QUERIES as usize).min(count);
@@ -708,12 +710,6 @@ impl ParticleState {
         let triggers = self.triggers;
         let trails = &mut self.trails;
         let events = &mut self.events;
-        // Lifetime curves and turbulence (skipped entirely when unused).
-        let speed_curve =
-            (!emitter.speed_over_lifetime.keys.is_empty()).then_some(&emitter.speed_over_lifetime);
-        let spin_curve =
-            (!emitter.spin_over_lifetime.keys.is_empty()).then_some(&emitter.spin_over_lifetime);
-        let noise = emitter.noise.active().then_some(&emitter.noise);
         self.noise_time = (self.noise_time + dt) % NOISE_TIME_WRAP;
         let noise_time = self.noise_time;
         let mut index = 0;
@@ -724,14 +720,13 @@ impl ParticleState {
             p.age += dt;
             let mut alive = p.age < p.lifetime && {
                 let t = p.t();
-                let mut accel = gravity;
-                if let Some(n) = noise {
-                    accel += n.acceleration(p.position, noise_time);
-                }
-                p.velocity = (p.velocity + accel * dt) * damping;
-                let speed = speed_curve.map_or(1.0, |c| c.evaluate(t));
+                // The update modules in stack order, then the move.
+                let (velocity, speed, spin) =
+                    programs
+                        .update
+                        .velocity(p.position, p.velocity, t, dt, Some(noise_time));
+                p.velocity = velocity;
                 p.position += p.velocity * (speed * dt);
-                let spin = spin_curve.map_or(1.0, |c| c.evaluate(t));
                 p.rotation = (p.rotation + p.spin * spin * dt) % std::f32::consts::TAU;
                 p.position.is_finite() && p.velocity.is_finite()
             };
@@ -807,14 +802,14 @@ impl ParticleState {
                 let birth = a + span * (k + 0.5) / continuous;
                 k += 1.0;
                 let pre_age = (b - birth).max(0.0) as f32;
-                if budget == 0 || !self.spawn(emitter, pose, pre_age, gravity, Emission::NATIVE) {
+                if budget == 0 || !self.spawn(emitter, pose, pre_age, &programs, Emission::NATIVE) {
                     self.accumulator = 0.0;
                     break;
                 }
                 budget -= 1;
             }
         }
-        self.fire_bursts(emitter, pose, (a, b), horizon, gravity, &mut budget);
+        self.fire_bursts(emitter, pose, (a, b), horizon, &programs, &mut budget);
         if emitter.looping {
             let into = self.time - delay;
             if into >= duration {
@@ -835,7 +830,7 @@ impl ParticleState {
         pose: &EmitterPose,
         (a, b): (f64, f64),
         horizon: f64,
-        gravity: Vec3,
+        programs: &Programs<'_>,
         budget: &mut u32,
     ) {
         let bursts = emitter.active_bursts();
@@ -883,7 +878,7 @@ impl ParticleState {
                         }
                         *budget -= 1;
                         let pre_age = (b - at).max(0.0) as f32;
-                        if !self.spawn(emitter, pose, pre_age, gravity, Emission::NATIVE) {
+                        if !self.spawn(emitter, pose, pre_age, programs, Emission::NATIVE) {
                             return;
                         }
                     }
@@ -899,7 +894,7 @@ impl ParticleState {
         e: &ParticleEmitter,
         pose: &EmitterPose,
         pre_age: f32,
-        gravity: Vec3,
+        programs: &Programs<'_>,
         emission: Emission,
     ) -> bool {
         let full = match &self.gpu {
@@ -910,20 +905,55 @@ impl ParticleState {
             return false;
         }
         let rng = &mut self.rng;
-        let (position, direction) = shape_sample(&e.shape, rng);
-        let randomness = if e.direction_randomness.is_finite() {
-            e.direction_randomness.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let random_dir = rng.unit_vector();
-        let direction = direction
-            .lerp(random_dir, randomness)
-            .try_normalize()
-            .unwrap_or(random_dir);
-        let speed = e.speed.sample(rng.next_f32());
-        // The shape is stretched by the entity's scale; the speed is in world units.
-        let world_velocity = pose.rotation * (direction * speed) + emission.velocity;
+        // The spawn modules in stack order (the canonical order draws random numbers as
+        // the emitter always did: shape, speed, lifetime, size, rotation, colour).
+        let mut position = Vec3::ZERO;
+        let mut direction = Vec3::Y;
+        let mut world_velocity = Vec3::ZERO;
+        let mut lifetime = e.lifetime_at(0.5);
+        let mut size = e.size.sample(0.5).max(0.0);
+        let (mut rotation, mut spin) = (0.0, 0.0);
+        let mut base_color = e.color;
+        for op in programs.spawn.ops() {
+            match *op {
+                SpawnOp::Nop => {}
+                SpawnOp::Shape => {
+                    let (at, dir) = shape_sample(&e.shape, rng);
+                    let randomness = if e.direction_randomness.is_finite() {
+                        e.direction_randomness.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let random_dir = rng.unit_vector();
+                    position = at;
+                    direction = dir
+                        .lerp(random_dir, randomness)
+                        .try_normalize()
+                        .unwrap_or(random_dir);
+                }
+                SpawnOp::Velocity => {
+                    // The shape is stretched by the entity's scale; the speed is in world
+                    // units.
+                    let speed = e.speed.sample(rng.next_f32());
+                    world_velocity += pose.rotation * (direction * speed);
+                }
+                SpawnOp::Lifetime => lifetime = e.lifetime_at(rng.next_f32()),
+                SpawnOp::Size => size = e.size.sample(rng.next_f32()).max(0.0),
+                SpawnOp::Rotation => {
+                    rotation = e.rotation.sample(rng.next_f32()).to_radians();
+                    spin = e.angular_velocity.sample(rng.next_f32()).to_radians();
+                }
+                SpawnOp::Color => {
+                    let mix = rng.next_f32();
+                    base_color = match e.color_alt {
+                        Some(alt) if alt.is_finite() => e.color.lerp(alt, mix),
+                        _ => e.color,
+                    };
+                }
+                SpawnOp::AddVelocity(v) => world_velocity += v,
+            }
+        }
+        let world_velocity = world_velocity + emission.velocity;
         let (position, velocity) = match (e.space, emission.origin) {
             (SimulationSpace::World, None) => {
                 (pose.affine.transform_point3(position), world_velocity)
@@ -938,15 +968,7 @@ impl ParticleState {
                 pose.to_local * world_velocity,
             ),
         };
-        let lifetime = e.lifetime_at(rng.next_f32());
-        let size = e.size.sample(rng.next_f32()).max(0.0);
-        let rotation = e.rotation.sample(rng.next_f32()).to_radians();
-        let spin = e.angular_velocity.sample(rng.next_f32()).to_radians();
-        let mix = rng.next_f32();
-        let color = match e.color_alt {
-            Some(alt) if alt.is_finite() => e.color.lerp(alt, mix),
-            _ => e.color,
-        } * emission.color;
+        let color = base_color * emission.color;
         let frames = e.flipbook.frame_count();
         let start_frame = if e.flipbook.random_start && frames > 1 {
             (rng.next_u64() % u64::from(frames)) as u32
@@ -981,11 +1003,15 @@ impl ParticleState {
                 return true;
             }
             p.age = pre_age;
-            p.velocity = (p.velocity + gravity * pre_age) * (-e.drag_clamped() * pre_age).exp();
-            // Lifetime curves at the particle's age now (good enough for a part of a step).
+            // The update modules over the part of the step it lived, without turbulence,
+            // with the curves at its age now (good enough for a part of a step).
             let t = p.t();
-            p.position += p.velocity * (pre_age * e.speed_over_lifetime.evaluate(t));
-            p.rotation += p.spin * pre_age * e.spin_over_lifetime.evaluate(t);
+            let (velocity, speed, spin) = programs
+                .update
+                .velocity(p.position, p.velocity, t, pre_age, None);
+            p.velocity = velocity;
+            p.position += p.velocity * (pre_age * speed);
+            p.rotation += p.spin * pre_age * spin;
         }
         if p.position.is_finite() && p.velocity.is_finite() {
             if let Some(g) = &mut self.gpu {
@@ -1004,6 +1030,23 @@ impl ParticleState {
             self.particles.push(p);
         }
         true
+    }
+}
+
+/// An emitter's spawn and update modules compiled for one step (see
+/// [`crate::particle_stack`]).
+struct Programs<'a> {
+    spawn: SpawnProgram,
+    update: UpdateProgram<'a>,
+}
+
+impl<'a> Programs<'a> {
+    /// The programs of `e` at `pose` for a step of `dt` seconds.
+    fn new(e: &'a ParticleEmitter, pose: &EmitterPose, dt: f32) -> Self {
+        Self {
+            spawn: SpawnProgram::new(e, pose.rotation),
+            update: UpdateProgram::new(e, &pose.sim_space(e.space), dt),
+        }
     }
 }
 
@@ -1341,7 +1384,7 @@ fn spawn_sub_emission(world: &World, sub: &SubEmitter, event: &SubEmitterEvent) 
         return;
     };
     let pose = EmitterPose::of(world, target);
-    let gravity = state.gravity(&e, &pose);
+    let programs = Programs::new(&e, &pose, 0.0);
     state.triggers = e.sub_emitter_triggers();
     let emission = Emission {
         origin: Some(event.position),
@@ -1353,7 +1396,7 @@ fn spawn_sub_emission(world: &World, sub: &SubEmitter, event: &SubEmitterEvent) 
         },
     };
     for _ in 0..sub.count_clamped() {
-        if !state.spawn(&e, &pose, 0.0, gravity, emission) {
+        if !state.spawn(&e, &pose, 0.0, &programs, emission) {
             break;
         }
     }
@@ -1470,9 +1513,9 @@ pub fn extract(
             .query::<(&Uid, &ParticleEmitter, &ParticleState)>()
             .iter()
             .filter(|(_, e, s)| {
-                // Mesh particles and trails-only emitters draw no billboards.
-                s.on_gpu()
-                    || (!s.particles.is_empty() && e.mesh.is_none() && e.trails.draws_particles())
+                // Mesh particles, trails-only emitters and a switched-off Sprite Renderer
+                // draw no billboards.
+                s.on_gpu() || (!s.particles.is_empty() && e.draws_billboards())
             })
             .map(|(u, _, _)| u.0),
     );
@@ -1495,16 +1538,15 @@ pub fn extract(
         }
         let local = (e.space == SimulationSpace::Local).then(|| transform_of(id));
         let intensity = e.intensity_clamped();
+        let life = e.life_view();
         let first = out.instances.len() as u32;
         out.instances.extend(state.particles.iter().map(|p| {
             let t = p.t();
             let position = local.map_or(p.position, |m| m.transform_point3(p.position));
             ParticleInstance {
                 position,
-                size: p.size * e.size_over_lifetime.evaluate(t).max(0.0),
-                color: p.color
-                    * e.lifetime_color(t)
-                    * Vec4::new(intensity, intensity, intensity, 1.0),
+                size: p.size * life.size(t),
+                color: p.color * life.color(t) * Vec4::new(intensity, intensity, intensity, 1.0),
                 rotation: p.rotation,
                 frame: e.flipbook.frame(t, p.age, p.start_frame),
             }
@@ -1635,7 +1677,7 @@ pub fn extract_lights(
             .ecs()
             .query::<(&Uid, &ParticleEmitter, &ParticleState)>()
             .iter()
-            .filter(|(_, e, s)| e.lights.active() && !s.particles.is_empty())
+            .filter(|(_, e, s)| e.lights_active() && !s.particles.is_empty())
             .map(|(u, _, _)| u.0),
     );
     scratch.ids.sort_unstable();
@@ -1650,6 +1692,7 @@ pub fn extract_lights(
             continue;
         };
         let l = &e.lights;
+        let life = e.life_view();
         let local = (e.space == SimulationSpace::Local).then(|| transform_of(id));
         let fixed = if l.color.is_finite() {
             l.color.max(Vec3::ZERO)
@@ -1666,7 +1709,7 @@ pub fn extract_lights(
             }
             left -= 1;
             let t = p.t();
-            let tint = p.color * e.lifetime_color(t);
+            let tint = p.color * life.color(t);
             let color = if l.use_particle_color {
                 tint.truncate().max(Vec3::ZERO)
             } else {
@@ -1678,7 +1721,7 @@ pub fn extract_lights(
             }
             let mut range = l.range_clamped();
             if l.size_affects_range {
-                range *= (p.size * e.size_over_lifetime.evaluate(t)).max(0.0);
+                range *= (p.size * life.size(t)).max(0.0);
             }
             let position = local.map_or(p.position, |m| m.transform_point3(p.position));
             if !(intensity > 0.0 && range > 0.0 && color.max_element() > 0.0)
@@ -2114,6 +2157,127 @@ mod tests {
     fn positions(w: &World, id: EntityId) -> Vec<Vec3> {
         let state = w.get::<ParticleState>(id).unwrap();
         state.particles().iter().map(|p| p.position).collect()
+    }
+
+    #[test]
+    fn module_stacks_replay_old_effects_and_change_what_they_say() {
+        use ember_core::particle_modules::{AddVelocityModule, ForceModule, ParticleModule};
+        let base = ParticleEmitter {
+            rate: 40.0,
+            gravity: Vec3::new(0.0, -3.0, 0.0),
+            drag: 0.5,
+            noise: ember_core::particles::ParticleNoise {
+                strength: 2.0,
+                ..Default::default()
+            },
+            speed_over_lifetime: ParticleCurve::from_keys(&[(0.0, 1.0), (1.0, 0.3)]),
+            seed: 7,
+            ..ParticleEmitter::default()
+        };
+        let simulate = |e: ParticleEmitter| {
+            let (mut w, id) = world_with(e);
+            let mut sys = ParticleSystem::new();
+            run(&mut sys, &mut w, 60, 1.0 / 60.0);
+            (positions(&w, id), w, id)
+        };
+        // An effect saved before stacks and the same effect with its stack written out
+        // replay the same particles.
+        let (old, ..) = simulate(base.clone());
+        let mut written = base.clone();
+        written.materialize_modules();
+        assert!(!written.modules.is_empty() && written.has_plain_stack());
+        let (new, ..) = simulate(written.clone());
+        assert!(!old.is_empty());
+        assert_eq!(old, new);
+        // Gravity switched off moves like no gravity at all.
+        let gravity = written
+            .module_stack()
+            .iter()
+            .position(|s| matches!(s.module, ParticleModule::Gravity))
+            .unwrap();
+        let mut off = written.clone();
+        off.set_module_enabled(gravity, false).unwrap();
+        let none = ParticleEmitter {
+            gravity: Vec3::ZERO,
+            ..base.clone()
+        };
+        assert_eq!(simulate(off).0, simulate(none).0);
+        // A force in the stack pushes the particles; an added start velocity too.
+        let mut pushed = written.clone();
+        pushed
+            .add_module(ParticleModule::Force(ForceModule {
+                acceleration: Vec3::new(30.0, 0.0, 0.0),
+                local: false,
+            }))
+            .unwrap();
+        let mean_x = |p: &[Vec3]| p.iter().map(|p| p.x).sum::<f32>() / p.len() as f32;
+        assert!(mean_x(&simulate(pushed).0) > mean_x(&old) + 1.0);
+        let mut launched = written.clone();
+        launched
+            .add_module(ParticleModule::AddVelocity(AddVelocityModule {
+                velocity: Vec3::new(0.0, 0.0, -5.0),
+                local: false,
+            }))
+            .unwrap();
+        let mean_z = |p: &[Vec3]| p.iter().map(|p| p.z).sum::<f32>() / p.len() as f32;
+        assert!(mean_z(&simulate(launched).0) < mean_z(&old) - 1.0);
+        // Rate off: nothing is born; Sprite Renderer off: nothing is drawn.
+        let mut silent = written.clone();
+        silent.set_module_enabled(0, false).unwrap();
+        assert!(simulate(silent).0.is_empty());
+        let mut hidden = written;
+        let sprite = hidden
+            .module_stack()
+            .iter()
+            .position(|s| matches!(s.module, ParticleModule::Sprite))
+            .unwrap();
+        assert_eq!(
+            hidden.set_module_enabled(sprite, false),
+            Err(ember_core::particle_modules::ModuleError::Required(
+                "Sprite Renderer"
+            )),
+            "the Sprite Renderer stays on"
+        );
+        hidden.add_module(ParticleModule::Mesh).unwrap();
+        let (_, w, _) = simulate(hidden);
+        let mut out = ParticleExtraction::default();
+        extract(&w, &mut out, &|_| Mat4::IDENTITY, &mut |_| None);
+        assert!(
+            out.instances.is_empty(),
+            "mesh particles draw no billboards"
+        );
+    }
+
+    /// The Magic Swirl preset is what its stack says: the vortex's pull and the speed
+    /// limit hold the motes on a ring about 0.6 m round the emitter while the force lifts
+    /// them; without the speed limit the vortex flings them out.
+    #[test]
+    fn the_magic_swirl_preset_holds_a_rising_ring() {
+        use ember_core::particle_modules::ParticleModule;
+        let swirl = ember_core::EffectPreset::MagicSwirl.emitter();
+        let simulate = |e: ParticleEmitter| {
+            let (mut w, id) = world_with(e);
+            let mut sys = ParticleSystem::new();
+            run(&mut sys, &mut w, 150, 1.0 / 60.0);
+            positions(&w, id)
+        };
+        let radius =
+            |p: &[Vec3]| p.iter().map(|p| p.with_y(0.0).length()).sum::<f32>() / p.len() as f32;
+        let ring = simulate(swirl.clone());
+        assert!(ring.len() > 50);
+        let r = radius(&ring);
+        assert!((0.35..1.0).contains(&r), "a ring round the emitter: {r}");
+        let high = ring.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+        assert!(high > 0.6, "the motes rise: {high}");
+        let mut unlimited = swirl;
+        let limit = unlimited
+            .module_stack()
+            .iter()
+            .position(|s| matches!(s.module, ParticleModule::SpeedLimit(_)))
+            .unwrap();
+        unlimited.remove_module(limit).unwrap();
+        let flung = radius(&simulate(unlimited));
+        assert!(flung > 1.5 * r, "the limit keeps the ring: {flung} vs {r}");
     }
 
     #[test]
