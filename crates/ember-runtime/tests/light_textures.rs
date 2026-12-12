@@ -1,15 +1,18 @@
 //! Light cookies and IES profiles from scene data to pixels: a spot light's cookie masks
 //! the floor, a missing file is reported once and leaves the light unshaped, and an IES
-//! profile darkens a point light where the file says it does not shine. Skips without a
-//! GPU adapter.
+//! profile darkens a point light where the file says it does not shine. Particles with
+//! lights light the floor around them through the same path. Skips without a GPU adapter.
 
 use ember_runtime::core::assets::{AssetSource, FsAssetSource};
+use ember_runtime::core::glam::Vec4;
 use ember_runtime::core::glam::{Quat, Vec3};
+use ember_runtime::core::particles::FloatRange;
 use ember_runtime::core::scene::{SceneSettings, Tonemapping};
 use ember_runtime::core::{
-    LightCookie, LightProfile, Material, MeshRenderer, PointLight, Primitive, SpotLight, Transform,
-    World,
+    LightCookie, LightProfile, Material, MeshRenderer, ParticleEmitter, ParticleGradient,
+    ParticleLights, PointLight, Primitive, SpotLight, Transform, World,
 };
+use ember_runtime::particles::ParticleSystem;
 use ember_runtime::render::SceneRenderer;
 use ember_runtime::renderer::{CameraDesc, GpuContext, glb::encode_png, wgpu};
 
@@ -194,4 +197,44 @@ fn cookies_and_profiles_shape_scene_lights() {
     assert!(red(&bare, c, c).abs_diff(red(&shaped, c, c)) < 6);
     assert!(red(&bare, off, c) > 20, "{}", red(&bare, off, c));
     assert!(red(&shaped, off, c) < 3, "{}", red(&shaped, off, c));
+
+    // Red sparks 0.5 m above the floor carrying lights: the floor around them turns red.
+    let sparks = |lights: bool| {
+        let mut world = scene(|w, id| {
+            w.insert(
+                id,
+                ParticleEmitter {
+                    rate: 0.0,
+                    speed: FloatRange::constant(0.0),
+                    lifetime: FloatRange::constant(5.0),
+                    size: FloatRange::constant(0.02),
+                    color: Vec4::new(1.0, 0.0, 0.0, 1.0),
+                    color_over_lifetime: ParticleGradient::from_keys(&[(0.0, Vec4::ONE)]),
+                    lights: ParticleLights {
+                        enabled: lights,
+                        intensity: 6.0,
+                        range: 4.0,
+                        ..ParticleLights::default()
+                    },
+                    ..ParticleEmitter::default()
+                },
+            )
+            .unwrap();
+            w.insert(id, Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)))
+                .unwrap();
+        });
+        world.update_global_transforms();
+        let id = world.find_by_name("Light").unwrap();
+        let mut system = ParticleSystem::new();
+        system.update(&mut world, 0.0, 0.0);
+        ember_runtime::particles::burst(&mut world, id, 3).unwrap();
+        world
+    };
+    let dark = shoot(&mut renderer, &ctx, &sparks(false), &assets);
+    let lit = shoot(&mut renderer, &ctx, &sparks(true), &assets);
+    assert!(renderer.take_errors().is_empty());
+    assert!(red(&dark, c + 6, c) < 3, "{}", red(&dark, c + 6, c));
+    assert!(red(&lit, c + 6, c) > 30, "{}", red(&lit, c + 6, c));
+    let green = lit[((c * SIZE + c + 6) * 4 + 1) as usize];
+    assert!(green < 3, "the light takes the particle's colour: {green}");
 }

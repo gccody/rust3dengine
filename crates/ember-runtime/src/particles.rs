@@ -57,12 +57,15 @@
 
 use ember_core::glam::{Affine3A, Mat3A, Mat4, Quat, Vec3, Vec4};
 use ember_core::particles::{
-    EmitterShape, MAX_BURST_COUNT, MAX_COLLISION_QUERIES, MAX_SUB_EMITTER_EVENTS, MIN_IMPACT_SPEED,
-    ParticleBlend, ParticleEmitter, SimulationSpace, SubEmitter, SubEmitterTrigger,
+    EmitterShape, MAX_BURST_COUNT, MAX_COLLISION_QUERIES, MAX_PARTICLE_LIGHTS,
+    MAX_SUB_EMITTER_EVENTS, MIN_IMPACT_SPEED, ParticleBlend, ParticleEmitter, SimulationSpace,
+    SubEmitter, SubEmitterTrigger,
 };
 use ember_core::physics::render_transform;
 use ember_core::{EntityId, GlobalTransform, World, world::Uid};
-use ember_renderer::{ParticleBatch, ParticleBlendMode, ParticleInstance, TextureHandle};
+use ember_renderer::{
+    ParticleBatch, ParticleBlendMode, ParticleInstance, PointLightDesc, TextureHandle,
+};
 
 use crate::particle_collisions::{CollisionSetup, ParticleColliders};
 use crate::particle_trails::{self, NO_TRAIL, TrailPool};
@@ -103,6 +106,9 @@ pub struct Particle {
     /// Slot of the particle's trail in its emitter's trail pool
     /// ([`crate::particle_trails::NO_TRAIL`] without one).
     pub trail: u32,
+    /// Birth number in its emitter (wrapping): picks the particles that carry lights
+    /// ([`ember_core::ParticleLights::carries`]) without touching the random stream.
+    pub serial: u32,
 }
 
 impl Particle {
@@ -271,6 +277,8 @@ pub struct ParticleState {
     query_cursor: usize,
     /// Time of the turbulence field (s; wraps every [`NOISE_TIME_WRAP`] seconds).
     noise_time: f32,
+    /// Particles born so far (wrapping; the next particle's [`Particle::serial`]).
+    born: u32,
 }
 
 impl ParticleState {
@@ -295,6 +303,7 @@ impl ParticleState {
             triggers: 0,
             query_cursor: 0,
             noise_time: 0.0,
+            born: 0,
         }
     }
 
@@ -736,7 +745,9 @@ impl ParticleState {
             start_frame,
             axis,
             trail: NO_TRAIL,
+            serial: self.born,
         };
+        self.born = self.born.wrapping_add(1);
         if pre_age > 0.0 {
             if pre_age >= lifetime {
                 // Born and dead within this step: it still counted as emitted.
@@ -1240,6 +1251,123 @@ pub fn extract(
             soft_distance: e.soft_distance_clamped(),
             lit: e.lit_clamped(),
         });
+    }
+}
+
+/// Reusable buffers for [`extract_lights`].
+#[derive(Debug, Default)]
+pub struct ParticleLightExtraction {
+    ids: Vec<EntityId>,
+    /// This frame's candidate lights with their squared distance to the camera.
+    candidates: Vec<(f32, PointLightDesc)>,
+    /// Distance and index of each candidate, for picking the nearest.
+    order: Vec<(f32, usize)>,
+}
+
+/// Appends the point lights carried by the particles of every active emitter with
+/// [`ember_core::ParticleLights`] to `out`. Each emitter lights its oldest selected
+/// particles, up to its `max_lights`; across emitters the `budget` lights nearest to
+/// `camera` are kept (at most [`MAX_PARTICLE_LIGHTS`]; the caller passes what the scene's
+/// own lights leave free, so particles never push a placed light out). Lights keep ascending
+/// emitter id and particle order. `transform_of` gives an entity's drawn world matrix
+/// (local-space particles follow it).
+pub fn extract_lights(
+    world: &World,
+    scratch: &mut ParticleLightExtraction,
+    transform_of: &dyn Fn(EntityId) -> Mat4,
+    camera: Vec3,
+    budget: usize,
+    out: &mut Vec<PointLightDesc>,
+) {
+    scratch.candidates.clear();
+    scratch.ids.clear();
+    let budget = budget.min(MAX_PARTICLE_LIGHTS as usize);
+    if budget == 0 {
+        return;
+    }
+    scratch.ids.extend(
+        world
+            .ecs()
+            .query::<(&Uid, &ParticleEmitter, &ParticleState)>()
+            .iter()
+            .filter(|(_, e, s)| e.lights.active() && !s.particles.is_empty())
+            .map(|(u, _, _)| u.0),
+    );
+    scratch.ids.sort_unstable();
+    for &id in &scratch.ids {
+        if !world.is_active(id) {
+            continue;
+        }
+        let (Some(e), Some(state)) = (
+            world.get::<ParticleEmitter>(id),
+            world.get::<ParticleState>(id),
+        ) else {
+            continue;
+        };
+        let l = &e.lights;
+        let local = (e.space == SimulationSpace::Local).then(|| transform_of(id));
+        let fixed = if l.color.is_finite() {
+            l.color.max(Vec3::ZERO)
+        } else {
+            Vec3::ONE
+        };
+        let mut left = l.max_lights_clamped();
+        for p in &state.particles {
+            if left == 0 {
+                break;
+            }
+            if !l.carries(p.serial) {
+                continue;
+            }
+            left -= 1;
+            let t = p.t();
+            let tint = p.color * e.lifetime_color(t);
+            let color = if l.use_particle_color {
+                tint.truncate().max(Vec3::ZERO)
+            } else {
+                fixed
+            };
+            let mut intensity = l.intensity_clamped();
+            if l.alpha_affects_intensity {
+                intensity *= tint.w.clamp(0.0, 1.0);
+            }
+            let mut range = l.range_clamped();
+            if l.size_affects_range {
+                range *= (p.size * e.size_over_lifetime.evaluate(t)).max(0.0);
+            }
+            let position = local.map_or(p.position, |m| m.transform_point3(p.position));
+            if !(intensity > 0.0 && range > 0.0 && color.max_element() > 0.0)
+                || !position.is_finite()
+                || !color.is_finite()
+                || !range.is_finite()
+            {
+                continue;
+            }
+            scratch.candidates.push((
+                position.distance_squared(camera),
+                PointLightDesc {
+                    position,
+                    color,
+                    intensity,
+                    range: range.min(1000.0),
+                    ..PointLightDesc::default()
+                },
+            ));
+        }
+    }
+    let candidates = &scratch.candidates;
+    if candidates.len() > budget {
+        // Keep the nearest (ties broken by order, so the choice is deterministic), then
+        // restore emitter and particle order.
+        let order = &mut scratch.order;
+        order.clear();
+        order.extend(candidates.iter().enumerate().map(|(i, (d, _))| (*d, i)));
+        order.select_nth_unstable_by(budget - 1, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let kept = &mut order[..budget];
+        kept.sort_unstable_by_key(|&(_, i)| i);
+        out.extend(kept.iter().map(|&(_, i)| candidates[i].1));
+    } else {
+        out.extend(candidates.iter().map(|(_, light)| *light));
     }
 }
 
@@ -1777,6 +1905,124 @@ mod tests {
         extract(&w, &mut out, &|_| Mat4::IDENTITY, &mut |_| None);
         let a = out.instances[0].color.w;
         assert!((a - 0.5).abs() < 1e-3, "half way through: alpha {a}");
+    }
+
+    #[test]
+    fn particles_carry_budgeted_lights_that_follow_and_fade_with_them() {
+        use ember_core::ParticleLights;
+        let lit = |lights: ParticleLights| ParticleEmitter {
+            rate: 0.0,
+            lifetime: FloatRange::constant(1.0),
+            speed: FloatRange::constant(0.0),
+            color: Vec4::new(1.0, 0.5, 0.25, 1.0),
+            color_over_lifetime: ember_core::ParticleGradient::from_keys(&[(0.0, Vec4::ONE)]),
+            alpha_over_lifetime: ParticleCurve::from_keys(&[(0.0, 1.0), (1.0, 0.0)]),
+            lights,
+            ..ParticleEmitter::default()
+        };
+        let on = ParticleLights {
+            enabled: true,
+            max_lights: 3,
+            intensity: 4.0,
+            range: 1.5,
+            ..ParticleLights::default()
+        };
+        let (mut w, id) = world_with(lit(on));
+        let mut sys = ParticleSystem::new();
+        sys.update(&mut w, 0.0, 0.0);
+        burst(&mut w, id, 10).unwrap();
+        run(&mut sys, &mut w, 5, 0.1);
+        let mut scratch = ParticleLightExtraction::default();
+        let mut out = Vec::new();
+        let ident = |_| Mat4::IDENTITY;
+        extract_lights(&w, &mut scratch, &ident, Vec3::ZERO, 64, &mut out);
+        assert_eq!(out.len(), 3, "the emitter's budget");
+        let first = w.get::<ParticleState>(id).unwrap().particles()[0];
+        assert_eq!(
+            out[0].position, first.position,
+            "the oldest particles keep lights"
+        );
+        assert_eq!(
+            out[0].color,
+            Vec3::new(1.0, 0.5, 0.25),
+            "the particle's colour"
+        );
+        assert!(
+            (out[0].intensity - 2.0).abs() < 1e-3,
+            "faded with alpha: {}",
+            out[0].intensity
+        );
+        assert_eq!(out[0].range, 1.5);
+        // The frame budget keeps the nearest lights, in particle order.
+        out.clear();
+        extract_lights(&w, &mut scratch, &ident, first.position, 1, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].position, first.position);
+        out.clear();
+        extract_lights(&w, &mut scratch, &ident, Vec3::ZERO, 0, &mut out);
+        assert!(out.is_empty(), "no free slots, no particle lights");
+        // Local-space particles light from where the emitter is drawn.
+        let moved = |_| Mat4::from_translation(Vec3::new(0.0, 0.0, 100.0));
+        let (mut wl, idl) = world_with(ParticleEmitter {
+            space: SimulationSpace::Local,
+            ..lit(on)
+        });
+        sys.update(&mut wl, 0.0, 0.0);
+        burst(&mut wl, idl, 1).unwrap();
+        extract_lights(&wl, &mut scratch, &moved, Vec3::ZERO, 64, &mut out);
+        assert!(out[0].position.z > 99.0, "{:?}", out[0].position);
+        out.clear();
+        // Fixed colour, size-scaled range, no fade.
+        w.insert(
+            id,
+            lit(ParticleLights {
+                use_particle_color: false,
+                color: Vec3::new(0.0, 1.0, 0.0),
+                size_affects_range: true,
+                alpha_affects_intensity: false,
+                ..on
+            }),
+        )
+        .unwrap();
+        extract_lights(&w, &mut scratch, &ident, Vec3::ZERO, 64, &mut out);
+        assert_eq!(out[0].color, Vec3::Y);
+        assert_eq!(out[0].intensity, 4.0);
+        assert!((out[0].range - 1.5 * first.size).abs() < 1e-4);
+        out.clear();
+        // Off, inactive or without a share of particles: nothing.
+        w.insert(id, lit(ParticleLights { ratio: 0.0, ..on }))
+            .unwrap();
+        extract_lights(&w, &mut scratch, &ident, Vec3::ZERO, 64, &mut out);
+        assert!(out.is_empty());
+        w.insert(id, lit(on)).unwrap();
+        w.insert(id, Inactive {}).unwrap();
+        extract_lights(&w, &mut scratch, &ident, Vec3::ZERO, 64, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn lights_do_not_change_the_effect_itself() {
+        let base = ParticleEmitter {
+            rate: 50.0,
+            ..ParticleEmitter::default()
+        };
+        let (mut a, ia) = world_with(base.clone());
+        let (mut b, ib) = world_with(ParticleEmitter {
+            lights: ember_core::ParticleLights {
+                enabled: true,
+                ratio: 0.3,
+                ..ember_core::ParticleLights::default()
+            },
+            ..base
+        });
+        let mut sa = ParticleSystem::new();
+        let mut sb = ParticleSystem::new();
+        run(&mut sa, &mut a, 20, 0.05);
+        run(&mut sb, &mut b, 20, 0.05);
+        assert_eq!(
+            a.get::<ParticleState>(ia).unwrap().particles(),
+            b.get::<ParticleState>(ib).unwrap().particles()
+        );
     }
 
     #[test]

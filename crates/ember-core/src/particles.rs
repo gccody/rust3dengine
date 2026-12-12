@@ -1001,6 +1001,8 @@ pub struct ParticleEmitter {
     /// Turbulence: a smooth random force field that makes smoke curl and dust swirl (off
     /// by default).
     pub noise: ParticleNoise,
+    /// Point lights carried by some particles (off by default).
+    pub lights: ParticleLights,
 }
 
 /// Turbulence of a [`ParticleEmitter`]: a smooth, deterministic random acceleration field
@@ -1020,6 +1022,116 @@ pub struct ParticleNoise {
 
 /// Most octaves of [`ParticleNoise`].
 pub const MAX_NOISE_OCTAVES: u32 = 4;
+
+/// Most lights one emitter's [`ParticleLights`] may carry at once.
+pub const MAX_PARTICLE_LIGHTS_PER_EMITTER: u32 = 64;
+
+/// Most particle lights drawn in one frame, across every emitter (the nearest to the
+/// camera win, and scene lights keep priority over them).
+pub const MAX_PARTICLE_LIGHTS: u32 = 32;
+
+/// Point lights carried by some of a [`ParticleEmitter`]'s particles: sparks that light
+/// the floor they bounce on, embers that glow on a wall. Each light follows its particle,
+/// takes its colour and fades with its alpha.
+///
+/// Lights cost far more than particles, so they are budgeted twice: `max_lights` per
+/// emitter (the oldest selected particles keep theirs, so lights do not jump between
+/// particles) and [`MAX_PARTICLE_LIGHTS`] per frame (the nearest to the camera). Which
+/// particles carry one is decided from their birth order, not the random stream, so turning
+/// lights on does not change the effect itself.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ParticleLights {
+    /// Give particles lights.
+    pub enabled: bool,
+    /// Fraction of the particles that carry a light (0..=1).
+    pub ratio: f32,
+    /// Most lights of this emitter at once (`1..=MAX_PARTICLE_LIGHTS_PER_EMITTER`).
+    pub max_lights: u32,
+    /// Distance at which a light fades to zero (m).
+    pub range: f32,
+    /// Multiply the range by the particle's current size.
+    pub size_affects_range: bool,
+    /// Luminous intensity of each light (the illuminance at 1 m, like a point light's).
+    pub intensity: f32,
+    /// Tint each light with its particle's colour (start colour times colour over
+    /// lifetime); off uses `color`.
+    pub use_particle_color: bool,
+    /// Linear RGB colour when `use_particle_color` is off.
+    pub color: Vec3,
+    /// Multiply the intensity by the particle's alpha, so lights fade with their particles.
+    pub alpha_affects_intensity: bool,
+}
+
+impl Default for ParticleLights {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ratio: 1.0,
+            max_lights: 4,
+            range: 2.0,
+            size_affects_range: false,
+            intensity: 2.0,
+            use_particle_color: true,
+            color: Vec3::ONE,
+            alpha_affects_intensity: true,
+        }
+    }
+}
+
+impl ParticleLights {
+    /// Whether any particle gets a light (enabled, a positive ratio, budget and intensity).
+    #[must_use]
+    pub fn active(&self) -> bool {
+        self.enabled
+            && self.ratio_clamped() > 0.0
+            && self.max_lights > 0
+            && self.intensity_clamped() > 0.0
+    }
+
+    /// `ratio` in `0..=1`.
+    #[must_use]
+    pub fn ratio_clamped(&self) -> f32 {
+        finite_or(self.ratio, 0.0).clamp(0.0, 1.0)
+    }
+
+    /// `max_lights` capped at [`MAX_PARTICLE_LIGHTS_PER_EMITTER`].
+    #[must_use]
+    pub fn max_lights_clamped(&self) -> u32 {
+        self.max_lights.min(MAX_PARTICLE_LIGHTS_PER_EMITTER)
+    }
+
+    /// Range in `0.01..=1000` metres.
+    #[must_use]
+    pub fn range_clamped(&self) -> f32 {
+        finite_or(self.range, 2.0).clamp(0.01, 1000.0)
+    }
+
+    /// Intensity in `0..=100000`.
+    #[must_use]
+    pub fn intensity_clamped(&self) -> f32 {
+        finite_or(self.intensity, 0.0).clamp(0.0, 100_000.0)
+    }
+
+    /// Whether the particle born `serial`-th carries a light: a fixed hash of the birth
+    /// number against `ratio`, so the same particles light up on every run and ratio 1
+    /// selects all of them.
+    #[must_use]
+    pub fn carries(&self, serial: u32) -> bool {
+        let ratio = self.ratio_clamped();
+        if ratio >= 1.0 {
+            return true;
+        }
+        // splitmix32-style finalizer: neighbouring serials land far apart.
+        let mut h = serial.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x7FEB_352D);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x846C_A68B);
+        h ^= h >> 16;
+        ((h >> 8) as f32 / (1u32 << 24) as f32) < ratio
+    }
+}
 
 impl Default for ParticleNoise {
     fn default() -> Self {
@@ -1239,6 +1351,7 @@ impl Default for ParticleEmitter {
             spin_over_lifetime: ParticleCurve::default(),
             alpha_over_lifetime: ParticleCurve::default(),
             noise: ParticleNoise::default(),
+            lights: ParticleLights::default(),
         }
     }
 }
@@ -1772,6 +1885,49 @@ mod tests {
             MAX_RATE,
             "the multiplied rate stays bounded"
         );
+    }
+
+    #[test]
+    fn particle_lights_are_off_by_default_bounded_and_pick_a_stable_share() {
+        let e = ParticleEmitter::default();
+        assert!(!e.lights.active(), "existing effects gain no lights");
+        // A scene written before particle lights loads with them off.
+        let old: ParticleEmitter = ron::from_str("(rate: 5.0)").unwrap();
+        assert_eq!(old.lights, ParticleLights::default());
+        let on = ParticleLights {
+            enabled: true,
+            ..ParticleLights::default()
+        };
+        assert!(on.active());
+        assert!(
+            (0..100).all(|s| on.carries(s)),
+            "ratio 1 lights every particle"
+        );
+        let garbage = ParticleLights {
+            enabled: true,
+            ratio: f32::NAN,
+            range: f32::INFINITY,
+            intensity: -3.0,
+            max_lights: u32::MAX,
+            ..ParticleLights::default()
+        };
+        assert!(!garbage.active());
+        assert_eq!(garbage.ratio_clamped(), 0.0);
+        assert_eq!(garbage.range_clamped(), 2.0);
+        assert_eq!(
+            garbage.max_lights_clamped(),
+            MAX_PARTICLE_LIGHTS_PER_EMITTER
+        );
+        // A quarter of the particles, the same ones every time.
+        let quarter = ParticleLights { ratio: 0.25, ..on };
+        let picked: Vec<u32> = (0..4000).filter(|&s| quarter.carries(s)).collect();
+        assert!((900..1100).contains(&picked.len()), "{}", picked.len());
+        let again: Vec<u32> = (0..4000).filter(|&s| quarter.carries(s)).collect();
+        assert_eq!(picked, again);
+        // Not every fourth: neighbouring births are independent.
+        assert!(picked.windows(2).any(|w| w[1] - w[0] == 1));
+        let back: ParticleLights = ron::from_str(&ron::to_string(&quarter).unwrap()).unwrap();
+        assert_eq!(back, quarter);
     }
 
     #[test]

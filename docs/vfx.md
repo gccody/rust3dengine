@@ -93,6 +93,32 @@ offers Fire, Smoke, Sparks, Magic, Rainbow and more.
   swirls are added. The field is deterministic: the same seed and the same
   steps give the same motion, in the editor and in the game.
 
+## Meshes, trails and lights
+
+Three optional cards after **Rendering** change what each particle draws. Each
+is off until you tick its first checkbox, which then shows its settings:
+
+* **Mesh particles → Draw as meshes**: a mesh per particle instead of a
+  billboard (debris, leaves, shards), lit and shadowed. Pick a primitive or a
+  node of an imported model, optionally a material; **Orientation** tumbles
+  each one about a random axis or points it along its motion. Meshes cost far
+  more than billboards: the card warns above 10 000 particles.
+* **Trails → Trails**: a strip behind each particle (**Per particle**: sparks,
+  tracers, magic) or one **Ribbon** through all live particles, newest to
+  oldest (a sword swing, a comet tail). Width and colour can change along the
+  trail, take the particle's size and colour, and use a texture stretched or
+  tiled along it. Untick **Show particles** to draw only the trails.
+* **Lights → Lights**: some particles carry a point light that follows them,
+  takes their colour and fades with them (sparks that light the floor they
+  bounce on, embers glowing on a wall, a magic orb). **Ratio** is the share of
+  particles with a light, **Max lights** the most this emitter carries at once
+  (the oldest lit particles keep theirs, so lights do not jump), **Range ×
+  size** lets bigger particles reach further. Lights are the expensive part of
+  an effect, so they are budgeted: every emitter together gets at most 32
+  particle lights per frame, the nearest to the camera, and only in slots the
+  scene's own lights leave free (a placed lamp never goes dark because of an
+  effect). The card shows how many lights the emitter can carry.
+
 ## Recipes
 
 * **Campfire:** Fire preset on a log mesh, plus a Smoke preset as a child 0.6 m
@@ -100,7 +126,8 @@ offers Fire, Smoke, Sparks, Magic, Rainbow and more.
 * **Torch flicker on a wall:** Fire preset, **Size** 0.25 – 0.4, **Rate** 25,
   **Space** Local so it follows the torch.
 * **Impact sparks:** Sparkle Burst, **Looping** off, **Play on start** off;
-  call `burst_particles(30)` from the script on the hit.
+  call `burst_particles(30)` from the script on the hit. Tick **Lights** with
+  **Ratio** 0.2 and **Max lights** 4 so the hit flashes on nearby walls.
 * **Chimney that puffs:** Smoke preset, **Rate over time** preset *Pulse* with a
   short **Duration** (1.5 s).
 * **Floating dust in a sunbeam:** Soft glow or Dust speck, **Rate** 8, **Speed**

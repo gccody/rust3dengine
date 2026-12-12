@@ -1356,6 +1356,8 @@ pub struct SceneRenderer {
     decals: Vec<ember_renderer::DecalDesc>,
     /// This frame's particle billboards.
     particles: crate::particles::ParticleExtraction,
+    /// Reused buffers of the lights particles carry.
+    particle_lights: crate::particles::ParticleLightExtraction,
     /// This frame's mesh particles (drawn through [`Self::draws`]).
     mesh_particles: crate::particle_meshes::MeshExtraction,
     /// This frame's mesh particle batches (over `mesh_particles.instances`).
@@ -1752,6 +1754,7 @@ impl SceneRenderer {
             deform_frame: DeformFrame::default(),
             decals: Vec::new(),
             particles: crate::particles::ParticleExtraction::default(),
+            particle_lights: crate::particles::ParticleLightExtraction::default(),
             mesh_particles: crate::particle_meshes::MeshExtraction::default(),
             instance_batches: Vec::new(),
             trails: crate::particle_trails::TrailExtraction::default(),
@@ -2842,6 +2845,17 @@ impl SceneRenderer {
             &mut |path| self.particle_texture(ctx, assets, path),
         );
         self.particles = particles;
+        // Lights carried by particles take only the point-light slots the scene's own
+        // lights leave free, so an effect never switches off a placed light.
+        let free = ember_renderer::MAX_POINT_LIGHTS.saturating_sub(self.point_lights.len());
+        crate::particles::extract_lights(
+            world,
+            &mut self.particle_lights,
+            &|id| drawn(id).matrix(),
+            camera.position,
+            free,
+            &mut self.point_lights,
+        );
         for (id, mut decal) in crate::decals::gather(world, &inactive) {
             // A material asset supplies the maps and values (one that does not load leaves
             // the decal's own; the asset cache reports why).

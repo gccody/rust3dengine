@@ -1839,6 +1839,20 @@ of the lights uniform, so they cost nothing per draw.
   2²⁰ points, so recording and extraction do not allocate in a steady state either; a
   trail ends with its particle. The emitter's blend mode, soft fade and lit amount apply to
   its trails.
+- Particle lights: `particle_emitter.lights` (off by default; Unity's Lights module):
+  `enabled`, `ratio` (0–1 share of the particles that carry a light), `max_lights` (per
+  emitter, at most `MAX_PARTICLE_LIGHTS_PER_EMITTER` = 64), `range` (m), `size_affects_range`
+  (× the particle's current size), `intensity` (like a point light's), `use_particle_color`
+  (start colour × `color_over_lifetime`; off uses `color`) and `alpha_affects_intensity`
+  (lights fade with their particles). Each selected particle becomes a shadowless
+  `PointLightDesc` at its drawn position (`ember_runtime::particles::extract_lights`).
+  Which particles carry one is a hash of their birth number (`Particle::serial`), so
+  turning lights on does not change the random stream, and the oldest selected particles
+  keep their lights while the emitter is over its `max_lights`, so lights do not jump. Across
+  emitters at most `MAX_PARTICLE_LIGHTS` (32) are kept per frame, the nearest to the camera,
+  and only in the point-light slots the scene's own lights leave free: an effect never
+  turns off a placed light. They light meshes, lit particles and volumetric fog like any
+  point light.
 - Collisions: `particle_emitter.collision` (off by default): `enabled`, `planes` (up to 8
   infinite world-space planes `{point, normal}`; particles stay on the side the normal
   points to, and one spawned behind a plane is pushed out), `colliders` (also hit the
