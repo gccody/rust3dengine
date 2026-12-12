@@ -17,6 +17,7 @@ use super::{
 use crate::core::EditorCore;
 
 struct Tabs<'a> {
+    ctx: egui::Context,
     core: &'a mut EditorCore,
     ui: &'a mut UiState,
     thumbs: &'a mut Thumbnails,
@@ -89,6 +90,16 @@ impl Tabs<'_> {
     }
 }
 
+impl Tabs<'_> {
+    /// Closes `tab` the way its close button would (asking first about
+    /// unsaved changes).
+    fn close_from_bar(&mut self, tab: &mut Tab) {
+        if matches!(self.on_close(tab), OnCloseResponse::Close) {
+            self.ui.tab_close_requests.push(tab.clone());
+        }
+    }
+}
+
 impl TabViewer for Tabs<'_> {
     type Tab = Tab;
 
@@ -103,17 +114,55 @@ impl TabViewer for Tabs<'_> {
             let text = full.text().to_string();
             return super::dock_fit::icon_title(&text).into();
         }
+        // Measured for the room a hidden close button keeps.
+        let font = egui::TextStyle::Button.resolve(&self.ctx.global_style());
+        let width = self
+            .ctx
+            .fonts_mut(|f| f.layout_no_wrap(full.text().to_string(), font, Color32::WHITE))
+            .size()
+            .x;
+        let widths = &mut self.ui.tab_bars.text_widths;
+        match widths.iter_mut().find(|(t, _)| t == tab) {
+            Some((_, w)) => *w = width,
+            None => widths.push((tab.clone(), width)),
+        }
         full
+    }
+
+    fn tab_style_override(
+        &self,
+        tab: &Tab,
+        global: &egui_dock::TabStyle,
+    ) -> Option<egui_dock::TabStyle> {
+        // An icon-only tab is as narrow as its icon: a crowded bar fits
+        // more of them before any scroll out of sight.
+        if self.ui.compact_tabs.contains(tab) && !self.is_closeable(tab) {
+            return Some(egui_dock::TabStyle {
+                minimum_width: Some(super::dock_fit::ICON_TAB_WIDTH),
+                ..global.clone()
+            });
+        }
+        let reserved = self
+            .ui
+            .tab_bars
+            .reserved_width(&self.ui.compact_tabs, tab)?;
+        Some(egui_dock::TabStyle {
+            minimum_width: Some(global.minimum_width.unwrap_or(0.0).max(reserved)),
+            ..global.clone()
+        })
     }
 
     fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
         self.ui.dock_tab_rects.push((tab.clone(), response.rect));
+        let full = self.full_title(tab).text().to_string();
+        self.ui.tab_bars.names.push((tab.clone(), full.clone()));
+        // A tab without its close button (an icon in a crowded bar) still
+        // closes with a middle click.
+        if response.middle_clicked() && !tab.is_permanent() && !self.is_closeable(tab) {
+            self.close_from_bar(tab);
+        }
         if self.ui.compact_tabs.contains(tab) {
-            let name = self.full_title(tab).text().to_string();
-            let name = name
-                .split_once("  ")
-                .map_or(name.as_str(), |(_, n)| n)
-                .to_string();
+            let name = full.split_once("  ").map_or(full.as_str(), |(_, n)| n);
             response.clone().on_hover_text(name);
         } else {
             let w = response.rect.width();
@@ -194,7 +243,7 @@ impl TabViewer for Tabs<'_> {
     }
 
     fn is_closeable(&self, tab: &Tab) -> bool {
-        !tab.is_permanent()
+        !tab.is_permanent() && self.ui.tab_bars.with_close.contains(tab)
     }
 
     fn on_close(&mut self, tab: &mut Tab) -> OnCloseResponse {
@@ -238,6 +287,9 @@ impl TabViewer for Tabs<'_> {
     }
 
     fn context_menu(&mut self, u: &mut Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
+        // The tab keeps its close button (and so the menu's Close item)
+        // while its menu is open.
+        self.ui.tab_bars.menu_now = Some(tab.clone());
         if let Tab::AnimGraph(p) | Tab::MaterialGraph(p) | Tab::Sequence(p) = tab {
             if u.button(format!("{}  Show in Assets", icons::FOLDER_OPEN))
                 .clicked()
@@ -1155,12 +1207,24 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
             .find(|(x, _)| x == t)
             .map_or(110.0, |(_, w)| *w)
     });
+    ui.tab_bars.with_close = super::dock_fit::tabs_with_close(
+        &ui.dock,
+        &ui.compact_tabs,
+        ui.tab_bars.hovered.as_ref(),
+        ui.tab_bars.menu_for.as_ref(),
+    );
     let mut dock = std::mem::replace(&mut ui.dock, DockState::new(Vec::new()));
     ui.dock_tab_rects.clear();
+    ui.tab_bars.names.clear();
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(PALETTE.bg_deep))
         .show(root, |u| {
-            let mut tabs = Tabs { core, ui, thumbs };
+            let mut tabs = Tabs {
+                ctx: u.ctx().clone(),
+                core,
+                ui,
+                thumbs,
+            };
             DockArea::new(&mut dock)
                 .style(dock_style(&ctx))
                 .show_leaf_collapse_buttons(false)
@@ -1168,7 +1232,20 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
                 .show_inside(u, &mut tabs);
         });
     let rects = std::mem::take(&mut ui.dock_tab_rects);
+    // The tab under the pointer and the one with an open context menu show
+    // their close button next frame.
+    let hovered = ctx
+        .pointer_hover_pos()
+        .and_then(|p| rects.iter().find(|(_, r)| r.contains(p)))
+        .map(|(t, _)| t.clone());
+    let menu_for = ui.tab_bars.menu_now.take();
+    if hovered != ui.tab_bars.hovered || menu_for != ui.tab_bars.menu_for {
+        ctx.request_repaint();
+    }
+    ui.tab_bars.hovered = hovered;
+    ui.tab_bars.menu_for = menu_for;
     ui.dock_active = super::layouts::reveal_active_tabs(&mut dock, &rects, &ui.dock_active);
+    ui.dock_tab_rects = rects;
     ui.dock = dock;
     if let Some(tab) = ui.expand_request.take() {
         super::dock_fit::expand(ui, &tab);
@@ -1177,6 +1254,11 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
         && let Some(tab) = super::dock_fit::chevrons(&ctx, ui)
     {
         super::dock_fit::toggle(ui, &tab);
+    }
+    if ui.maximized.is_none()
+        && let Some(tab) = super::dock_fit::tab_lists(&ctx, ui)
+    {
+        ui.tab_requests.push(tab);
     }
     super::focus::end_dock(ui);
     super::sequence_ui::end_frame(core, ui);

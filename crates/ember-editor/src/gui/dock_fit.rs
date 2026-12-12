@@ -11,12 +11,141 @@
 //!
 //! A tab bar too narrow for its titles shows the inactive tabs as icons (the
 //! name in a tooltip) instead of scrolling titles out of sight, so "Starter
-//! Conte" never appears.
+//! Conte" never appears. Such a crowded bar also gets a tab list button
+//! (VS Code's and Unreal's "open editors" drop-down) naming every tab, so
+//! icons that look alike are one click from their names.
+//!
+//! Close buttons show on the active tab and the tab under the pointer only
+//! (as in VS Code and Rider): a row of ✕s is easy to hit when picking a tab.
+//! An inactive tab keeps the room of its hidden ✕, so tabs never shift as the
+//! pointer moves over them; an icon-only tab has no ✕ until it is opened
+//! (middle-click and its context menu still close it).
 
 use egui::{Rect, Vec2};
 use egui_dock::{DockState, Node, NodeIndex};
 
 use super::state::{Tab, UiState};
+
+/// The width of an icon-only tab (no close button).
+pub const ICON_TAB_WIDTH: f32 = 34.0;
+/// Room egui_dock gives a tab's close button.
+pub const CLOSE_BUTTON_WIDTH: f32 = 24.0;
+/// egui_dock's padding on each side of a tab title.
+pub const TITLE_PADDING: f32 = 8.0;
+
+/// What the tab bars remember from one frame to the next.
+#[derive(Debug, Default)]
+pub struct TabBars {
+    /// The tab under the pointer last frame.
+    pub hovered: Option<Tab>,
+    /// Every tab's full title as drawn last frame (for the tab list).
+    pub names: Vec<(Tab, String)>,
+    /// The width of each tab's full title text (measured when drawn).
+    pub text_widths: Vec<(Tab, f32)>,
+    /// The tab whose context menu was open last frame (its Close item needs
+    /// the close button).
+    pub menu_for: Option<Tab>,
+    /// The tab whose context menu is drawn this frame.
+    pub menu_now: Option<Tab>,
+    /// The tabs that show their close button this frame.
+    pub with_close: Vec<Tab>,
+}
+
+impl TabBars {
+    /// The minimum width of `tab`'s button when its close button is hidden:
+    /// the room the button takes when shown, so the tab keeps its width.
+    pub fn reserved_width(&self, compact: &[Tab], tab: &Tab) -> Option<f32> {
+        if tab.is_permanent() || self.with_close.contains(tab) || compact.contains(tab) {
+            return None;
+        }
+        let text = self.text_widths.iter().find(|(t, _)| t == tab)?.1;
+        Some(text + 2.0 * TITLE_PADDING + CLOSE_BUTTON_WIDTH)
+    }
+}
+
+/// The tabs that show their close button: the active tab of every leaf, the
+/// hovered one (unless it is drawn as an icon) and the one whose context
+/// menu is open.
+pub fn tabs_with_close(
+    dock: &DockState<Tab>,
+    compact: &[Tab],
+    hovered: Option<&Tab>,
+    menu_for: Option<&Tab>,
+) -> Vec<Tab> {
+    let mut out: Vec<Tab> = dock
+        .iter_all_nodes()
+        .filter_map(|(_, n)| match n {
+            Node::Leaf(l) => l.tabs.get(l.active.0).cloned(),
+            _ => None,
+        })
+        .collect();
+    if let Some(t) = hovered
+        && !compact.contains(t)
+        && !out.contains(t)
+    {
+        out.push(t.clone());
+    }
+    if let Some(t) = menu_for
+        && !out.contains(t)
+    {
+        out.push(t.clone());
+    }
+    out.retain(|t| !t.is_permanent());
+    out
+}
+
+/// The tab buttons drawn as icons in crowded tab bars of the main surface,
+/// grouped by tab bar: `(every tab of the bar, its active tab)`.
+pub fn crowded_bars(dock: &DockState<Tab>, compact: &[Tab]) -> Vec<(Vec<Tab>, Tab)> {
+    dock.iter_all_nodes()
+        .filter_map(|(_, n)| match n {
+            Node::Leaf(l) if l.tabs.iter().any(|t| compact.contains(t)) => {
+                Some((l.tabs.clone(), l.tabs.get(l.active.0)?.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The tab list buttons of crowded tab bars (left of the collapse chevron):
+/// a menu naming every tab of the bar. Returns the tab picked.
+pub fn tab_lists(ctx: &egui::Context, ui: &UiState) -> Option<Tab> {
+    let mut picked = None;
+    for (tabs, active) in crowded_bars(&ui.dock, &ui.compact_tabs) {
+        let Some(bar) = tab_bar_rect(&ui.dock, &active) else {
+            continue;
+        };
+        let size = Vec2::splat(bar.height() - 8.0);
+        let chevron = if can_collapse(&ui.dock, &tabs[0]) {
+            size.x + 4.0
+        } else {
+            0.0
+        };
+        let pos = egui::pos2(bar.max.x - chevron - size.x - 4.0, bar.min.y + 4.0);
+        egui::Area::new(egui::Id::unique(("dock_tab_list", &tabs[0])))
+            .order(egui::Order::Middle)
+            .fixed_pos(pos)
+            .show(ctx, |a| {
+                a.set_min_size(size);
+                let r = a.menu_button(egui::RichText::new(super::icons::LIST).size(13.0), |m| {
+                    for t in &tabs {
+                        let full = ui
+                            .tab_bars
+                            .names
+                            .iter()
+                            .find(|(x, _)| x == t)
+                            .map_or_else(|| format!("{t:?}"), |(_, n)| n.clone());
+                        if m.selectable_label(*t == active, full).clicked() {
+                            picked = Some(t.clone());
+                            m.close();
+                        }
+                    }
+                });
+                r.response.on_hover_text("All tabs of this panel, by name");
+            });
+    }
+    picked
+}
 
 /// Height a collapsed panel keeps: its tab bar and the separator.
 pub const COLLAPSED_HEIGHT: f32 = 32.0;
@@ -413,5 +542,46 @@ mod tests {
         let compact = compact_tabs(&dock, |_| 140.0);
         assert_eq!(compact, vec![Tab::Assets, Tab::Library]);
         assert!(compact_tabs(&dock, |_| 90.0).is_empty());
+    }
+
+    #[test]
+    fn close_buttons_show_on_active_hovered_and_menu_tabs_only() {
+        let dock = DockState::new(vec![
+            Tab::Hierarchy,
+            Tab::Assets,
+            Tab::Library,
+            Tab::Console,
+        ]);
+        let with = tabs_with_close(&dock, &[], None, None);
+        assert_eq!(with, vec![Tab::Hierarchy]);
+        let with = tabs_with_close(&dock, &[], Some(&Tab::Assets), None);
+        assert_eq!(with, vec![Tab::Hierarchy, Tab::Assets]);
+        // An icon-only tab gets no close button from hovering...
+        let compact = [Tab::Assets, Tab::Library];
+        let with = tabs_with_close(&dock, &compact, Some(&Tab::Assets), None);
+        assert_eq!(with, vec![Tab::Hierarchy]);
+        // ...but does while its context menu (with Close) is open.
+        let with = tabs_with_close(&dock, &compact, None, Some(&Tab::Library));
+        assert_eq!(with, vec![Tab::Hierarchy, Tab::Library]);
+        // The scene view never closes.
+        let dock = DockState::new(vec![Tab::Scene]);
+        assert!(tabs_with_close(&dock, &[], Some(&Tab::Scene), None).is_empty());
+    }
+
+    #[test]
+    fn a_hidden_close_button_keeps_its_room() {
+        let bars = TabBars {
+            text_widths: vec![(Tab::Assets, 50.0), (Tab::Console, 60.0)],
+            with_close: vec![Tab::Console],
+            ..Default::default()
+        };
+        assert_eq!(
+            bars.reserved_width(&[], &Tab::Assets),
+            Some(50.0 + 2.0 * TITLE_PADDING + CLOSE_BUTTON_WIDTH)
+        );
+        // Shown (egui_dock sizes it), icon-only or never measured: no override.
+        assert_eq!(bars.reserved_width(&[], &Tab::Console), None);
+        assert_eq!(bars.reserved_width(&[Tab::Assets], &Tab::Assets), None);
+        assert_eq!(bars.reserved_width(&[], &Tab::Library), None);
     }
 }

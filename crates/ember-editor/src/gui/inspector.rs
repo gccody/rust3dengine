@@ -555,12 +555,18 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 // Platform" read whole at 1366 px.
                 let compact = header_width < COMPACT_HEADER_WIDTH;
                 let spacing = u.spacing().item_spacing.x;
+                // `desired_width` is the text's: the field's margin comes on top.
+                let margin = egui::Margin::symmetric(4, 2);
                 let r = u.add(
                     egui::TextEdit::singleline(&mut name)
                         .font(egui::TextStyle::Heading)
                         .hint_text("Unnamed entity")
+                        .margin(margin)
                         .desired_width(
-                            (u.available_width() - simple_toggle_width(compact) - spacing)
+                            (u.available_width()
+                                - margin.sum().x
+                                - simple_toggle_width(compact)
+                                - spacing)
                                 .max(40.0),
                         ),
                 );

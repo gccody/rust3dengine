@@ -501,8 +501,10 @@ mod tests {
 
     #[test]
     fn switching_layouts_keeps_the_tabs_in_front() {
-        let mut ui = UiState::default();
-        ui.screen = Vec2::new(1366.0, 768.0);
+        let mut ui = UiState {
+            screen: Vec2::new(1366.0, 768.0),
+            ..Default::default()
+        };
         ui.open_tab_now(Tab::Script("scripts/a.spk".into()));
         ui.open_tab_now(Tab::Script("scripts/b.spk".into()));
         ui.focus_tab_now_for_tests(Tab::Scene);

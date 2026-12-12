@@ -35,7 +35,10 @@ The panel under the Scene view (Assets, Starter Content, Console) collapses
 to its tab bar with the chevron at the right end of its tabs or **Ctrl+J**
 (**View → Layout → Collapse / Open Bottom Panel**); click any of its tabs to
 open it again, or drag its splitter. A tab bar too narrow for its titles
-shows the inactive tabs as icons (hover one for its name).
+shows the inactive tabs as icons (hover one for its name), and the list
+button at its right end names every tab of the panel: click a name to open
+it. A tab shows its close button (✕) when it is the panel's open tab or
+under the pointer; middle-click closes any tab, icons included.
 Double-click any panel's tab, or press **Shift+Space** over
 the Scene view, to maximize it; a maximized Scene view floats a small
 inspector with the selection's position, rotation, scale and blockout

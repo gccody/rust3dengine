@@ -1060,3 +1060,90 @@ fn a_selected_folder_shows_no_gizmo_and_does_not_move() {
     h.hover(p);
     assert_eq!(h.ui.hovered_axis, Some(crate::gizmo::Axis::X));
 }
+
+fn tab_rect(h: &Harness, tab: &Tab) -> egui::Rect {
+    h.ui.dock_tab_rects
+        .iter()
+        .find(|(t, _)| t == tab)
+        .map(|(_, r)| *r)
+        .unwrap_or_else(|| panic!("no tab button for {tab:?}"))
+}
+
+/// Kenji's crowded inspector column: icon tabs are one click from their
+/// names in the tab list, show no ✕ to hit by mistake, and tabs keep their
+/// width when the pointer reveals a close button.
+#[test]
+fn a_crowded_tab_bar_lists_its_tabs_by_name_and_hides_stray_close_buttons() {
+    let mut h = laptop();
+    let (leaf, _) = h.ui.dock.find_main_surface_tab(&Tab::Inspector).unwrap();
+    for t in [Tab::History, Tab::Connections, Tab::Search, Tab::Profiler] {
+        if !h.ui.has_tab(&t)
+            && let egui_dock::Node::Leaf(l) = &mut h.ui.dock.main_surface_mut()[leaf]
+        {
+            l.tabs.push(t);
+        }
+    }
+    for _ in 0..4 {
+        h.idle();
+    }
+    assert!(
+        h.ui.compact_tabs.contains(&Tab::History),
+        "{:?}",
+        h.ui.compact_tabs
+    );
+    // Icon-only tabs have no close button; the active one does.
+    assert!(h.ui.tab_bars.with_close.contains(&Tab::Inspector));
+    for t in &h.ui.compact_tabs {
+        assert!(!h.ui.tab_bars.with_close.contains(t), "{t:?}");
+    }
+
+    // The list button at the end of the bar names every tab.
+    let bar = super::dock_fit::tab_bar_rect(&h.ui.dock, &Tab::Inspector).unwrap();
+    let list = h.find_in(super::icons::LIST, bar).expect("tab list button");
+    h.click(list.center());
+    h.idle();
+    let item = h
+        .find_containing("Undo History")
+        .expect("the list names the History tab");
+    h.click(item.center());
+    h.idle();
+    h.idle();
+    let egui_dock::Node::Leaf(l) = &h.ui.dock.main_surface()[leaf] else {
+        panic!("leaf");
+    };
+    assert_eq!(l.tabs[l.active.0], Tab::History);
+
+    // A middle click closes an icon-only tab.
+    let compact =
+        h.ui.compact_tabs
+            .iter()
+            .find(|t| **t == Tab::Connections || **t == Tab::Profiler)
+            .cloned()
+            .expect("an icon tab");
+    h.click_with(tab_rect(&h, &compact).center(), PointerButton::Middle);
+    h.idle();
+    assert!(!h.ui.has_tab(&compact), "{compact:?} still open");
+
+    // An inactive full-title tab shows its ✕ only under the pointer, and
+    // keeps its width either way.
+    let (leaf, _) = h.ui.dock.find_main_surface_tab(&Tab::Console).unwrap();
+    if let egui_dock::Node::Leaf(l) = &mut h.ui.dock.main_surface_mut()[leaf] {
+        let other = l.tabs.iter().position(|t| *t != Tab::Console).unwrap();
+        l.active = egui_dock::TabIndex(other);
+    }
+    h.hover(Pos2::new(LAPTOP.x / 2.0, LAPTOP.y / 2.0));
+    h.idle();
+    h.idle();
+    assert!(!h.ui.compact_tabs.contains(&Tab::Console));
+    assert!(!h.ui.tab_bars.with_close.contains(&Tab::Console));
+    let before = tab_rect(&h, &Tab::Console);
+    h.hover(before.center());
+    h.idle();
+    h.idle();
+    assert!(h.ui.tab_bars.with_close.contains(&Tab::Console));
+    let after = tab_rect(&h, &Tab::Console);
+    assert!(
+        (after.width() - before.width()).abs() < 0.5 && (after.min.x - before.min.x).abs() < 0.5,
+        "{before:?} -> {after:?}"
+    );
+}

@@ -832,6 +832,8 @@ pub struct UiState {
     pub compact_tabs: Vec<Tab>,
     /// Each tab's button width with its full title (measured when drawn so).
     pub tab_full_widths: Vec<(Tab, f32)>,
+    /// Close buttons, names and hover of the dock's tab bars.
+    pub tab_bars: super::dock_fit::TabBars,
     /// Script debugger panel state.
     pub debug: super::debugger::DebugUi,
     /// Game UI handles in the scene view.
@@ -1065,6 +1067,7 @@ impl Default for UiState {
             collapsed_panels: Vec::new(),
             compact_tabs: Vec::new(),
             tab_full_widths: Vec::new(),
+            tab_bars: Default::default(),
             maximize_request: None,
             debug: Default::default(),
             ui_tools: Default::default(),

@@ -745,5 +745,21 @@ fn long_names_read_whole_in_the_inspector_header_on_a_laptop() {
             clip.contains_rect(text),
             "{name} is cut off: text {text:?}, field {clip:?}"
         );
+        // The header fits the panel: it never widens the inspector (which
+        // would push every field right of where the panel shows it). The
+        // toggle's icon ends inside the panel's margin (6), the header's
+        // (8), the button's padding and the row's spacing.
+        let (_, toggle) = h
+            .texts()
+            .iter()
+            .find(|(t, r)| {
+                t == super::icons::SLIDERS_HORIZONTAL
+                    && (r.center().y - text.center().y).abs() < 12.0
+            })
+            .expect("the Simple toggle beside the name");
+        assert!(
+            toggle.max.x <= inspector.max.x - 26.0,
+            "the header overflows: toggle {toggle:?} in {inspector:?}"
+        );
     }
 }
