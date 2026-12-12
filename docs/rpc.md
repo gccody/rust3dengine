@@ -608,6 +608,7 @@ ember-ctl -p my_game plugin.inspector '{"id": 412, "events": [{"plugin": "addons
 | `script.stats` | `reset?: bool` | Play-mode profiling: per script `{calls, instructions, time_us}` since play started or the last reset (`reset` clears after reading). |
 | `play.start` | — | Enter play mode. |
 | `play.stop` | — | Leave play mode (game state discarded). |
+| `play.resolution` | `resolution?: string (free, W:H or WxH; omitted: only read)` | Get or set the game view's size while playing (Unity's Game view resolution menu): `free` (the whole scene view), an aspect such as `16:9` (letterboxed) or a resolution such as `1920x1080` (scaled down to fit, never up). The game sees it: `ui.screen_size()`, HUD layout, mouse positions and the camera's aspect follow it, from `on_start` on. Remembered per project by the GUI. Returns {resolution, label, presets: [{resolution, label}], screen: [w, h] (the running game's, or null)}. |
 | `play.pause` | `paused: bool` | Pause or resume real-time play. |
 | `play.step` | `frames?: int (1), dt?: float (1/60)` | Advance play mode deterministically (works while paused). |
 | `play.state` | — | {playing, paused, frame, elapsed, entities, debug_paused, errors, latest_error} (debug_paused: a script is stopped in the debugger, see debug.state; errors: runtime errors the scripts raised so far, every occurrence; latest_error: {entity, path, line, col, message, hook, frame} or null, hook being the function the error cut short). |

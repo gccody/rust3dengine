@@ -1842,3 +1842,74 @@ fn the_status_bar_counts_objects_and_parts() {
     assert_eq!(super::layout::count_text(1, 0), "1 object");
     assert_eq!(super::layout::count_text(88, 41), "88 objects · 41 parts");
 }
+
+/// Maya's game view sizes: a 4:3 game in a wide scene view is letterboxed,
+/// the game sees the image's size, and the mouse maps into it; a fixed
+/// 1920×1080 is what the game sees even shown smaller.
+#[test]
+fn the_game_view_letterboxes_to_its_size_and_the_game_sees_it() {
+    use crate::core::game_resolution::GameResolution;
+    let mut h = Harness::new();
+    h.idle();
+    let area = h.ui.viewport_rect;
+    super::viewport::set_game_size(
+        &mut h.core,
+        &mut h.ui,
+        GameResolution::Aspect { w: 4, h: 3 },
+    );
+    h.idle();
+    h.core.start_play().unwrap();
+    h.idle();
+    h.idle();
+    let view = h.ui.viewport_rect;
+    assert!(
+        (view.width() / view.height() - 4.0 / 3.0).abs() < 0.01,
+        "{view:?} is 4:3"
+    );
+    assert!(view.width() < area.width(), "bars at the sides of {area:?}");
+    assert!((view.center().x - area.center().x).abs() < 1.0, "centred");
+    let screen = h.core.play.as_ref().unwrap().sim.state.screen_size;
+    assert!(
+        (screen.x / screen.y - 4.0 / 3.0).abs() < 0.01,
+        "the game sees 4:3 from on_start: {screen:?}"
+    );
+    // The size menu is in the game view's own strip.
+    assert!(h.find_containing("4:3").is_some());
+    // A click in the middle of the image is the middle of the game.
+    let centre = view.center();
+    h.hover(centre);
+    h.press_at(centre, PointerButton::Primary);
+    h.release_at(centre, PointerButton::Primary);
+    h.hover(centre);
+    let play = h.core.play.as_ref().unwrap();
+    let pos = play.sim.state.input.mouse_position();
+    let screen = play.sim.state.screen_size;
+    assert!(
+        (pos.x - screen.x * 0.5).abs() < 2.0 && (pos.y - screen.y * 0.5).abs() < 2.0,
+        "{pos:?} in {screen:?}"
+    );
+    h.core.stop_play();
+
+    // A fixed resolution: shown scaled to fit, the game sees all of it.
+    super::viewport::set_game_size(
+        &mut h.core,
+        &mut h.ui,
+        GameResolution::Fixed { w: 1920, h: 1080 },
+    );
+    h.idle();
+    h.core.start_play().unwrap();
+    h.idle();
+    h.idle();
+    let play = h.core.play.as_ref().unwrap();
+    assert_eq!(play.sim.state.screen_size, glam::Vec2::new(1920.0, 1080.0));
+    let view = h.ui.viewport_rect;
+    assert!(
+        (view.width() / view.height() - 16.0 / 9.0).abs() < 0.01,
+        "{view:?}"
+    );
+    h.core.stop_play();
+    // Free again: the whole view.
+    super::viewport::set_game_size(&mut h.core, &mut h.ui, GameResolution::Free);
+    h.idle();
+    assert_eq!(h.ui.viewport_rect, area);
+}

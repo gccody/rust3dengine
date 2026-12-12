@@ -706,6 +706,9 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ] {
                 commands::menu_item(m, c, core, ui);
             }
+            m.menu_button(format!("{}  Game View Size", icons::FRAME_CORNERS), |m| {
+                viewport::game_size_items(m, core, ui);
+            });
             m.checkbox(&mut ui.view.follow_player, "Editor camera follows the player")
                 .on_hover_text(
                     "While playing, show the editor's camera riding along with the player \

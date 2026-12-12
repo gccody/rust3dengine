@@ -5177,7 +5177,7 @@ mod tests {
                 let expected = match *name {
                     "Stairs" => 9,
                     // Root and its one generated part.
-                    "Ramp" | "Wall" | "Platform" => 2,
+                    "Ramp" | "Wall" | "Platform" | "Pillar" | "Round Pillar" => 2,
                     // The player and the Starter Content humanoid it wears
                     // (its root, skeleton and meshes).
                     "Player Character" => 24,

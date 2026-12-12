@@ -206,7 +206,15 @@ size** makes the gizmo and the blockout handles bigger. To try a jump you
 just built, right-click the spot in the Scene view and choose **Play from
 here** (or press **Ctrl+Shift+F5** with the mouse over it): the player
 starts there. **Play → Editor camera follows the player** keeps the Scene
-view on the player while you play. A right-click in the Scene view never
+view on the player while you play. **Play → Game View Size** (also the
+**Game** strip above the image while playing) shows the game at an aspect
+ratio (16:9, 16:10, 4:3, 21:9, 9:16 portrait), letterboxed with black bars,
+or at a fixed resolution (1280×720, 1366×768, 1920×1080, 2560×1440, 4K, a
+1080×1920 phone, or a custom size), scaled down to fit but never up. The
+game sees that size from its first frame: `ui.screen_size()`, the HUD's
+layout, mouse positions and the camera's aspect all follow it, as in an
+exported game in a window of that size. The choice is kept per project
+(`play.resolution` over RPC). A right-click in the Scene view never
 changes the selection: its menu always lists **Create here ▸**, **Play from
 here** and **Select** *the object under the cursor* in that order, then the
 selection's own entries (Cut, Copy, Duplicate, …); **Esc** closes it.

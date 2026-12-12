@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use ember_runtime::audio::Audio;
 use ember_runtime::core::assets::{AssetSource, FsAssetSource, normalize_path};
+use ember_runtime::core::glam::Vec2;
 use ember_runtime::core::prefab::PrefabCache;
 use ember_runtime::core::project::{PROJECT_FILE, ProjectManifest, create_project};
 use ember_runtime::core::scene::{Prefab, SceneFile, SceneSettings};
@@ -48,6 +49,7 @@ pub mod sky_presets;
 pub use collider_fit::{FitShape, fit_shape};
 pub use script_attach::{AttachOutcome, body_label, body_name};
 pub use sky_presets::SkyPreset;
+pub mod game_resolution;
 pub mod gameplay_presets;
 pub mod itch;
 pub mod project_settings;
@@ -313,6 +315,12 @@ pub struct EditorCore {
     /// to the window's scale factor; headless and RPC use 1. (The running game reads its
     /// own `GameState::scale_factor`, which the host sets.)
     pub ui_dpi_scale: f32,
+    /// The game view's size rule while playing (see [`game_resolution`]).
+    pub game_resolution: game_resolution::GameResolution,
+    /// The screen size and scale factor the game view gives the game, as
+    /// the GUI last laid it out (`None` headless): what a game starting
+    /// now sees in its `on_start`.
+    pub game_screen: Option<(Vec2, f32)>,
     /// Prefab documents and expansions (linked instances).
     prefabs: PrefabCache,
     /// The prefab open for editing (the scene waits inside).
@@ -452,6 +460,8 @@ impl EditorCore {
             particle_preview: vfx::ParticlePreview::default(),
             ui_resources: Default::default(),
             ui_dpi_scale: 1.0,
+            game_resolution: game_resolution::GameResolution::Free,
+            game_screen: None,
             manifest,
             level: level::LevelGeometry::new(shared.clone()),
             prefabs: PrefabCache::new(shared),
@@ -2009,6 +2019,24 @@ impl EditorCore {
 
     // ------------------------------------------------------------ play mode
 
+    /// Chooses the game view's size (see [`game_resolution`]). Without a
+    /// GUI to lay the view out, a running game gets the size at once.
+    pub fn set_game_resolution(
+        &mut self,
+        resolution: game_resolution::GameResolution,
+    ) -> EditorResult<()> {
+        let resolution = resolution.validate().map_err(invalid)?;
+        self.game_resolution = resolution;
+        if self.game_screen.is_none()
+            && let Some(play) = &mut self.play
+            && let Some((screen, scale)) = resolution.headless_screen()
+        {
+            play.sim.state.screen_size = screen;
+            play.sim.state.scale_factor = scale;
+        }
+        Ok(())
+    }
+
     /// Enters play mode with a copy of the edited scene.
     pub fn start_play(&mut self) -> EditorResult<()> {
         self.start_play_with(|_| {})
@@ -2069,6 +2097,15 @@ impl EditorCore {
         sim.state.particles.set_gpu(self.gpu_particles());
         self.configure_debugger(&mut sim);
         let port = self.prepare_play_host(&mut sim);
+        // The game starts at the game view's size (the GUI's layout, or
+        // the chosen size headless).
+        if let Some((screen, scale)) = self
+            .game_screen
+            .or_else(|| self.game_resolution.headless_screen())
+        {
+            sim.state.screen_size = screen;
+            sim.state.scale_factor = scale;
+        }
         prepare(&mut sim.state);
         sim.start();
         let clients = match (port, &client_scene) {

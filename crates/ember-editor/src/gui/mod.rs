@@ -599,6 +599,7 @@ fn session_text(core: &EditorCore, ui: &UiState) -> Option<String> {
         asset_dir: ui.assets.dir.clone(),
         docs_page: ui.doc_viewer.as_ref().map(|v| v.page.clone()),
         panes: core.pane_session(),
+        game_resolution: core.game_resolution,
     };
     ron::to_string(&s).ok()
 }
@@ -1340,11 +1341,17 @@ impl App {
         // Game UI previews and layout queries use the window's scale factor (not egui's
         // pixels per point, which includes the editor's own zoom).
         self.core.ui_dpi_scale = self.ui.game_scale;
+        let game_screen = self.core.game_screen;
         if let Some(play) = &mut self.core.play {
-            let (w, h) = self.ui.viewport_pixels;
-            let scale = self.ui.game_scale;
+            // The game view's size (its letterboxed image, or a fixed
+            // resolution; see `core::game_resolution`).
+            let (screen, scale) = game_screen.unwrap_or_else(|| {
+                let (w, h) = self.ui.viewport_pixels;
+                let scale = self.ui.game_scale;
+                (Vec2::new(w as f32, h as f32) / scale, scale)
+            });
             play.sim.state.scale_factor = scale;
-            play.sim.state.screen_size = Vec2::new(w as f32, h as f32) / scale;
+            play.sim.state.screen_size = screen;
             // Real gamepads reach the running game like in the player.
             let pads = self
                 .gamepads
@@ -1992,6 +1999,7 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         core.restore_panes(panes);
     }
     ui.view = session.view;
+    core.game_resolution = session.game_resolution.validate().unwrap_or_default();
     ui.assets.dir = session.asset_dir;
     doc_viewer::restore(&mut ui, session.docs_page.as_deref());
     assets::refresh(&core, &mut ui, true);

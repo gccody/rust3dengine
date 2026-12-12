@@ -4710,3 +4710,38 @@ fn itch_status_reports_butler_and_the_upload_command() {
         assert!(dispatch(&mut core, "export.itch_status", bad).is_err());
     }
 }
+
+#[test]
+fn the_game_view_size_reaches_the_game_over_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let r = call(&mut c, "play.resolution", json!({}));
+        assert_eq!(r["resolution"], "free");
+        assert!(r["presets"].as_array().unwrap().len() >= 6);
+        assert_eq!(r["screen"], Value::Null, "not playing");
+        let r = call(&mut c, "play.resolution", json!({"resolution": "4:3"}));
+        assert_eq!(r["label"], "4:3");
+        // The game sees it from its first frame.
+        call(&mut c, "play.start", json!({}));
+        let r = call(&mut c, "play.resolution", json!({}));
+        assert_eq!(r["screen"], json!([960.0, 720.0]));
+        // Changed while playing.
+        let r = call(
+            &mut c,
+            "play.resolution",
+            json!({"resolution": "1920x1080"}),
+        );
+        assert_eq!(r["screen"], json!([1920.0, 1080.0]));
+        assert_eq!(r["label"], "1920×1080 (Full HD)");
+        let err = c
+            .call("play.resolution", json!({"resolution": "0:3"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        call(&mut c, "play.stop", json!({}));
+    });
+}

@@ -582,6 +582,8 @@ pub struct ProjectSession {
     pub docs_page: Option<String>,
     /// The scene view's quad layout and its panes' cameras.
     pub panes: Option<crate::core::view_panes::PaneSession>,
+    /// The game view's size while playing.
+    pub game_resolution: crate::core::game_resolution::GameResolution,
 }
 
 /// Viewport display options.
@@ -872,6 +874,8 @@ pub struct UiState {
     /// it again from the View menu puts it back there (see
     /// `gui::layouts::remember_homes`).
     pub panel_homes: Vec<(Tab, super::layouts::PanelHome)>,
+    /// The custom size typed in the game view size menu.
+    pub custom_game_size: (u32, u32),
     /// A dock tab title was double-clicked: maximize that panel (or restore)
     /// once the dock is drawn.
     pub maximize_request: Option<Tab>,
@@ -1139,6 +1143,7 @@ impl Default for UiState {
             tab_close_requests: Vec::new(),
             maximized: None,
             panel_homes: Vec::new(),
+            custom_game_size: (1920, 1080),
             layout_auto: false,
             layout_auto_state: Default::default(),
             dock_tab_rects: Vec::new(),
@@ -1631,6 +1636,7 @@ mod tests {
                 active: 2,
                 cameras: [crate::camera::EditorCamera::default().bookmark(); 4],
             }),
+            game_resolution: crate::core::game_resolution::GameResolution::Aspect { w: 4, h: 3 },
         };
         let text = ron::to_string(&s).unwrap();
         let back: ProjectSession = ron::from_str(&text).unwrap();
@@ -1639,8 +1645,14 @@ mod tests {
         assert_eq!(back.panes.map(|p| (p.quad, p.active)), Some((true, 2)));
         assert!(back.layout.is_some());
         assert!(back.camera_ortho);
+        assert_eq!(
+            back.game_resolution,
+            crate::core::game_resolution::GameResolution::Aspect { w: 4, h: 3 },
+            "the game view's size is kept per project"
+        );
         // Sessions saved before orthographic views existed still load.
         let old: ProjectSession = ron::from_str("(asset_dir: \"a\")").unwrap();
         assert!(!old.camera_ortho && old.view.dimensions);
+        assert_eq!(old.game_resolution, Default::default());
     }
 }

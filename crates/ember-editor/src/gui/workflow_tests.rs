@@ -892,7 +892,7 @@ fn create_pillar_makes_a_parametric_column_sized_in_the_inspector() {
         );
         assert_eq!(
             w.get::<Transform>(id).unwrap().scale,
-            ember_runtime::core::glam::Vec3::ONE,
+            glam::Vec3::ONE,
             "sized by parameters, not scale (the grid stays 1 m)"
         );
     }

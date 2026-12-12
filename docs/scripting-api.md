@@ -1538,7 +1538,7 @@ against them work at every scale.
 
 | Function | Description |
 |----------|-------------|
-| `ui.screen_size() -> vec2` | Size of the game view in (logical) pixels. |
+| `ui.screen_size() -> vec2` | Size of the game view in (logical) pixels (in the editor: the Play → Game View Size the game is shown at). |
 | `ui.scale_factor() -> float` | Physical pixels per HUD pixel (1 on standard displays, 2 on typical HiDPI ones). |
 | `ui.text(text: str, pos: vec2, size: float, color: vec3)` | Text with its top-left at `pos`; `size` is the font height in pixels. |
 | `ui.text_centered(...)` / `ui.text_right(...)` | Same, anchored at the top-centre / top-right. |

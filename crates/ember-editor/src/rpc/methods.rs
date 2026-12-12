@@ -473,6 +473,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Leave play mode (game state discarded).",
     },
     MethodDoc {
+        name: "play.resolution",
+        params: "resolution?: string (free, W:H or WxH; omitted: only read)",
+        doc: "Get or set the game view's size while playing (Unity's Game view resolution menu): `free` (the whole scene view), an aspect such as `16:9` (letterboxed) or a resolution such as `1920x1080` (scaled down to fit, never up). The game sees it: `ui.screen_size()`, HUD layout, mouse positions and the camera's aspect follow it, from `on_start` on. Remembered per project by the GUI. Returns {resolution, label, presets: [{resolution, label}], screen: [w, h] (the running game's, or null)}.",
+    },
+    MethodDoc {
         name: "play.pause",
         params: "paused: bool",
         doc: "Pause or resume real-time play.",
@@ -2059,6 +2064,26 @@ pub fn dispatch(
         "play.stop" => {
             core.stop_play();
             Ok(play_state(core))
+        }
+        "play.resolution" => {
+            use crate::core::game_resolution::{GameResolution, PRESETS};
+            if let Some(text) = opt_str(p, "resolution")? {
+                let r = GameResolution::parse(text).map_err(RpcError::invalid_params)?;
+                core.set_game_resolution(r).map_err(from_editor)?;
+            }
+            let r = core.game_resolution;
+            Ok(json!({
+                "resolution": r.spec(),
+                "label": r.label(),
+                "presets": PRESETS
+                    .iter()
+                    .map(|(label, r)| json!({"resolution": r.spec(), "label": label}))
+                    .collect::<Vec<_>>(),
+                "screen": core
+                    .play
+                    .as_ref()
+                    .map(|p| json!([p.sim.state.screen_size.x, p.sim.state.screen_size.y])),
+            }))
         }
         "play.pause" => {
             core.set_paused(req_bool(p, "paused")?)
