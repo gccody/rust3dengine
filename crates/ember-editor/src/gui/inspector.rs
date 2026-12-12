@@ -219,6 +219,12 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             "Animation",
             "Plays a sequence (a cinematic made in the timeline): moves, lights, camera cuts, animations, sounds and events.",
         ),
+        "network_sync" => (
+            "Network Sync",
+            icons::GLOBE,
+            "Multiplayer",
+            "Sends this entity to the other players of an online game: its transform, velocity and the listed script variables, shown smoothly (interpolated). Its owner's game is the one that sends.",
+        ),
         "blockout" => (
             "Blockout",
             icons::STACK,

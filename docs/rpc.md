@@ -102,6 +102,19 @@ hot-reloads it). `input.rebind` / `input.reset_bindings` change the running
 game's bindings the way its controls menu would, leaving the file alone.
 The editor's **File > Input Actions…** dialog makes the same edits.
 
+### Online games in play mode
+
+`play.set_clients {count: 2}` makes the next `play.start` host the game on a
+free UDP port of this machine and join two headless clients to it, each a
+complete game inside the editor stepped with the host (`play.step` steps
+them too). `play.clients` shows who is connected, `play.client_entities`
+what a client sees (every networked entity, its owner and whether it is the
+client's own) and `play.client_call` runs a script function in a client, so
+a test can drive a two- or three-player game deterministically. With
+`windows: true` the clients are `ember-player` windows instead (for people
+to play; they cannot be inspected). `loss`, `latency_ms`, `jitter_ms`,
+`duplicate` and `reorder` simulate a bad network. See `docs/multiplayer.md`.
+
 ### Save games in play mode
 
 Play mode never touches the shipped game's save files by default: saves and
@@ -575,6 +588,10 @@ ember-ctl -p my_game plugin.inspector '{"id": 412, "events": [{"plugin": "addons
 | `play.pause` | `paused: bool` | Pause or resume real-time play. |
 | `play.step` | `frames?: int (1), dt?: float (1/60)` | Advance play mode deterministically (works while paused). |
 | `play.state` | — | {playing, paused, frame, elapsed, entities, debug_paused} (debug_paused: a script is stopped in the debugger, see debug.state). |
+| `play.set_clients` | `count: int (0-7), windows?: bool (false), loss?: float, latency_ms?: float, jitter_ms?: float, duplicate?: float, reorder?: float` | Play with N clients (online games, see `docs/multiplayer.md`): from the next `play.start` the game hosts on a free UDP port before any script starts and `count` clients join over loopback, headless inside the editor (stepped with the game) or, with `windows`, as `ember-player` windows that load the saved project. The optional bad network (fractions 0..1, delays up to 2000 ms) applies to every session. 0: a normal Play. Returns the settings. |
+| `play.clients` | — | {settings: {count, windows, conditions?}, host: {status, port, peers}, clients: [{index, kind: "headless", id, status, peers, networked, errors} \| {index, kind: "window", pid, running}]} (host and clients only while playing). |
+| `play.client_call` | `client: int, entity: string, function: string, args?: [bool\|int\|float\|string]` | Call a script function on the entity named `entity` in headless client `client`. Returns {value}. |
+| `play.client_entities` | `client: int` | The networked entities headless client `client` sees: [{id, name, net_id, owner, mine, position}] (owner 1 is the host). |
 | `model.import` | `path: string, parent?: int, position?: [x,y,z]` | Instantiate a glTF/GLB model's node hierarchy into the active world: one entity per node, a `skin` on skinned meshes and an `animator` on the root of animated models. Returns `{id}` of the root. |
 | `animation.clips` | `id: int` | Clips of an entity's animator: `{source, clips: [{name, duration, channels, events}], warnings}` (works in edit and play mode). |
 | `animation.preview` | `id: int, clip?: string, time?: float (0)` | Show a clip at a time (clamped to the clip). Edit mode: applies the pose to the edited scene as an undoable change (no `clip`: the model's rest pose); consecutive previews of the same animator replace each other in the history, so scrubbing leaves one undo step that restores the pose from before the first preview, and the clip library is cached until the asset file changes. Play mode: the running animator plays `clip` from `time` (no events fire for the skipped time). |

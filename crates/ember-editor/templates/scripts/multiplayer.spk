@@ -1,0 +1,142 @@
+// Multiplayer: host or join an online game, with a character for every
+// player. Create > Gameplay > Multiplayer builds this on a screen canvas
+// with its menu (Host, an address field, Join, Leave) and writes the
+// character prefab it spawns.
+//
+// * Host starts a game on `port` (UDP). The host plays too. Friends on the
+//   same network join the LAN address the status line shows; over the
+//   internet the host forwards `port` in their router (docs/multiplayer.md).
+// * Join connects to the address typed in the field ("host" or
+//   "host:port").
+// * The host spawns `player_prefab` for every player, owned by that player:
+//   their own game moves it and everyone else sees it move (the prefab's
+//   Network Sync component says what is sent). When a player leaves, their
+//   character goes with them.
+// * Leave (or losing the host) ends the online game and shows the menu.
+// * The editor's Play with N clients starts the game already hosting, with
+//   N clients joined: the menu is skipped.
+export var port: int = 7777
+// The most players in a game, the host included.
+export var max_players: int = 8
+export var player_prefab: str = "prefabs/network_player.prefab.ron"
+// Characters appear around this entity (empty: around this script's
+// entity), `spacing` metres apart.
+export var spawn_point: entity
+export var spacing: float = 2.0
+// The menu's parts.
+export var menu: entity
+export var host_button: entity
+export var join_button: entity
+export var leave_button: entity
+export var address_field: entity
+export var status_label: entity
+
+fn on_start() {
+    net.set_max_players(max_players)
+    if net.status() != "offline" {
+        // Started online: Play with N clients, or --host / --join.
+        show_menu(false)
+        if net.is_server() {
+            spawn_player(net.id())
+        }
+    } else {
+        show_menu(true)
+    }
+}
+
+fn on_ui_click(e: entity) {
+    if e == host_button {
+        host()
+    } else if e == join_button {
+        join()
+    } else if e == leave_button {
+        net.leave()
+        show_menu(true)
+    }
+}
+
+// Enter in the address field joins too.
+fn on_ui_submit(e: entity, text: str) {
+    if e == address_field {
+        join()
+    }
+}
+
+fn host() {
+    if net.host(port) {
+        show_menu(false)
+        // The host is a player: it gets a character like everyone else.
+        spawn_player(net.id())
+    }
+}
+
+fn join() {
+    var address = ""
+    if address_field.valid() {
+        address = ui.get_text(address_field).replace(" ", "")
+    }
+    if address == "" {
+        address = "127.0.0.1"
+    }
+    if not address.contains(":") {
+        address = f"{address}:{port}"
+    }
+    if net.join(address) {
+        show_menu(false)
+    }
+}
+
+// Only the host runs this: everyone who joins gets a character.
+fn on_peer_joined(id: int) {
+    if net.is_server() {
+        spawn_player(id)
+    }
+}
+
+// The host left or could not be reached: back to the menu, saying why.
+fn on_disconnected(reason: str) {
+    show_menu(true)
+}
+
+fn spawn_player(owner: int) {
+    var at = self.position
+    if spawn_point.valid() {
+        at = spawn_point.position
+    }
+    // Side by side: player 1 in the middle, the others to its left and right.
+    let slot = owner - 1
+    var side = float((slot + 1) / 2) * spacing
+    if slot % 2 == 1 {
+        side = -side
+    }
+    // A metre up: the character stands up and settles on the ground.
+    net.spawn(player_prefab, at + vec3(side, 1.0, 0.0), owner)
+}
+
+fn show_menu(on: bool) {
+    if menu.valid() {
+        ui.set_visible(menu, on)
+    }
+    if leave_button.valid() {
+        ui.set_visible(leave_button, not on)
+    }
+}
+
+fn on_update(dt: float) {
+    if not status_label.valid() {
+        return
+    }
+    let others = net.peers().len()
+    var line = ""
+    let state = net.status()
+    if state == "hosting" {
+        line = f"Hosting at {net.lan_address()}:{net.port()} - {others + 1} playing"
+    } else if state == "connected" {
+        line = f"Player {net.id()} - {others + 1} playing - ping {int(net.ping(1))} ms"
+    } else if state == "connecting" {
+        line = "Connecting..."
+    } else if net.error() != "" {
+        line = net.error()
+    }
+    ui.set_text(status_label, line)
+}

@@ -2684,6 +2684,7 @@ pub const PRESETS: &[(&str, &str, &[(&str, &str)])] = &[
             ("Enemy", icons::GHOST),
             ("Game Rules + HUD", icons::TROPHY),
             ("Title Screen", icons::GAME_CONTROLLER),
+            ("Multiplayer", icons::GLOBE),
         ],
     ),
     (
@@ -4703,6 +4704,10 @@ mod tests {
                     // label, slider (track, fill, handle and their areas) and
                     // Back button.
                     "Title Screen" => 21,
+                    // Canvas, panel, title, Host, the address field, Join
+                    // (each with its text), hint, status text and Leave
+                    // (with its label).
+                    "Multiplayer" => 13,
                     _ => 1,
                 };
                 assert_eq!(core.world.len(), before + expected, "{name}");

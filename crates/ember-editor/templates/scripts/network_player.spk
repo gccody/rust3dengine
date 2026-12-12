@@ -1,0 +1,44 @@
+// Network player: a character every player of an online game has. The
+// Multiplayer piece's host spawns one for each player (net.spawn), owned by
+// that player. Every game runs this script on every character, so it asks
+// `self.is_network_owner` before reading the keyboard: only your own
+// character listens to you, and the others move as their owners' games
+// say (the Network Sync component sends the position and `health`, and
+// shows the others smoothly).
+//
+// Your own character gets the `player` tag, so the follow camera, game
+// rules and enemies find you, not somebody else. Offline it plays like a
+// normal single-player character.
+export var speed: float = 6.0
+export var health: float = 3.0
+
+fn on_start() {
+    // Adds the controller (and a kinematic body) when they are missing.
+    self.add_character_controller()
+    if self.is_network_owner {
+        self.add_tag("player")
+    }
+}
+
+fn on_fixed_update(dt: float) {
+    if not self.is_network_owner {
+        return
+    }
+    var dir = vec3(0, 0, 0)
+    if health > 0.0 {
+        let x = input.axis("A", "D") + input.axis("Left", "Right")
+        let z = input.axis("W", "S") + input.axis("Up", "Down")
+        dir = vec3(x, 0, z).normalized()
+        if input.key_pressed("Space") {
+            self.jump()
+        }
+    }
+    self.walk(dir * speed, dt)
+}
+
+// Hazards and enemies send damage (a number) to the player.
+fn on_message(damage: float) {
+    if self.is_network_owner and health > 0.0 {
+        health = math.max(health - damage, 0.0)
+    }
+}
