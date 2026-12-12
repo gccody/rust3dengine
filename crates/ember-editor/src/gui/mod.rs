@@ -1067,12 +1067,17 @@ impl App {
                     // The whole of each selected subtree (a model instance's root has no
                     // mesh of its own), the same bounds `camera.frame` uses over RPC; with
                     // nothing selected, the whole scene (like Maya's F or Blender's Home).
-                    let bounds = if self.core.selection.is_empty() {
-                        self.core.scene_bounds()
-                    } else {
-                        self.selection_world_bounds()
-                    };
-                    if let Some((min, max)) = bounds {
+                    if self.core.selection.is_empty() {
+                        if let Some((min, max)) = self.core.scene_bounds() {
+                            let r = self.ui.viewport_rect;
+                            let aspect = if r.height() > 1.0 {
+                                r.width() / r.height()
+                            } else {
+                                16.0 / 9.0
+                            };
+                            self.core.editor_camera.frame_box(min, max, aspect);
+                        }
+                    } else if let Some((min, max)) = self.selection_world_bounds() {
                         let center = (min + max) * 0.5;
                         let radius = ((max - min).length() * 0.5).max(0.25);
                         self.core.editor_camera.frame(center, radius);

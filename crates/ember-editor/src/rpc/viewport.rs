@@ -265,15 +265,19 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
         })(),
         "camera.frame" => (|| {
             let ids = ids_or_selection(core, p)?;
-            let (lo, hi) = if ids.is_empty() {
-                core.scene_bounds()
-                    .ok_or_else(|| RpcError::invalid_params("nothing to frame (empty scene)"))?
+            if ids.is_empty() {
+                let (lo, hi) = core
+                    .scene_bounds()
+                    .ok_or_else(|| RpcError::invalid_params("nothing to frame (empty scene)"))?;
+                // The GUI frames for its viewport's shape; headless, a 16:9 view.
+                core.editor_camera.frame_box(lo, hi, 16.0 / 9.0);
             } else {
-                core.world_bounds(&ids)
-                    .ok_or_else(|| RpcError::invalid_params("none of the entities exist"))?
-            };
-            let radius = ((hi - lo).length() * 0.5).max(0.25);
-            core.editor_camera.frame((lo + hi) * 0.5, radius);
+                let (lo, hi) = core
+                    .world_bounds(&ids)
+                    .ok_or_else(|| RpcError::invalid_params("none of the entities exist"))?;
+                let radius = ((hi - lo).length() * 0.5).max(0.25);
+                core.editor_camera.frame((lo + hi) * 0.5, radius);
+            }
             Ok(camera_json(&core.editor_camera))
         })(),
         "camera.bookmark_save" => (|| {
