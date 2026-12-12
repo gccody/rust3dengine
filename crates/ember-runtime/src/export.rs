@@ -220,6 +220,29 @@ pub fn shipping_notes(
     notes
 }
 
+/// What the report says when scripts could not be compiled to native code:
+/// the game still works (interpreter and JIT), and how to get native
+/// scripts next time. macOS games exported from another system say that a
+/// Mac (or osxcross) compiles them, rather than asking for a compiler that
+/// does not exist for Linux or Windows.
+pub fn native_scripts_note(target: ExportTarget, error: &str) -> String {
+    let fix = if target == ExportTarget::MacOs && ExportTarget::host() != Some(ExportTarget::MacOs)
+    {
+        "Native macOS scripts are compiled on a Mac: export there, or install osxcross \
+         (see docs/spark/aot.md)"
+            .to_string()
+    } else {
+        format!(
+            "Install a C compiler for {} (see docs/spark/aot.md) and export again",
+            target.label()
+        )
+    };
+    format!(
+        "scripts were not compiled to native code ({error}); the game works, with its scripts \
+         in the interpreter and JIT, which is slower. {fix}"
+    )
+}
+
 /// Signs a macOS app ad hoc with `codesign` (only on a Mac, where the tool
 /// exists); a failure is logged and leaves the app unsigned.
 fn sign_app(app: &Path) -> bool {
@@ -461,15 +484,7 @@ pub fn export_game(
     let (native_scripts, script_note) = if options.native_scripts {
         match crate::export_scripts::build(&source, &player_binary, &library) {
             Ok(n) => (n, None),
-            Err(e) => (
-                None,
-                Some(format!(
-                    "scripts were not compiled to native code ({e}); they run in the interpreter \
-                     and JIT, which is slower. Install a C compiler for {} (see docs/spark/aot.md) \
-                     and export again",
-                    target.label()
-                )),
-            ),
+            Err(e) => (None, Some(native_scripts_note(target, &e.to_string()))),
         }
     } else {
         if library.exists() {
@@ -1457,6 +1472,20 @@ mod tests {
             assert_eq!(mode & 0o111, 0o111, "the macOS player is executable");
         }
         assert!(PakAssetSource::open(&report.bundle).is_ok());
+    }
+
+    #[test]
+    fn native_script_notes_say_the_game_still_works_and_what_to_do() {
+        let mac = native_scripts_note(ExportTarget::MacOs, "no C compiler");
+        assert!(
+            mac.contains("the game works") && mac.contains("no C compiler"),
+            "{mac}"
+        );
+        if ExportTarget::host() != Some(ExportTarget::MacOs) {
+            assert!(mac.contains("compiled on a Mac"), "{mac}");
+        }
+        let win = native_scripts_note(ExportTarget::Windows, "x");
+        assert!(win.contains("Install a C compiler for Windows"), "{win}");
     }
 
     #[test]

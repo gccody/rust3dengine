@@ -135,6 +135,46 @@ automated check `cargo test -p ember-runtime --test windows_export --
 --ignored` exports the starter game for Windows with an icon and publisher,
 reads the resources back and plays it under Wine.
 
+## Shipping on macOS
+
+**What to ship.** The app, `<game>.app` (zip it with **Create .zip**, which
+keeps the executable permission). Inside: `Contents/MacOS/<game>` (the
+player), `Contents/Resources/<game>.pak` and `<game>.icns`, and
+`Contents/Info.plist` with the game's name, version and copyright. Players'
+saves, settings and logs go to `~/Library/Application Support/Ember/<identifier>/`.
+
+**Which Macs.** A player built on an Apple-silicon Mac runs on M1 and
+later. With both Apple Rust targets installed on the building Mac
+(`rustup target add x86_64-apple-darwin aarch64-apple-darwin`),
+`tools/build_dist.py --mac-host` makes a universal player that runs on
+Intel Macs too.
+
+**Exporting from Linux or Windows.** Editor packages built with
+`tools/build_dist.py --mac-host <your Mac>` carry a macOS player, so the
+export dialog offers macOS like any other system. Two things need a Mac
+and are reported on the result page: scripts are not compiled to native
+code (they run in the interpreter and JIT; export on a Mac for native
+scripts), and the app is not signed.
+
+**Signing.** macOS refuses downloaded apps that are not signed.
+
+* Exported on a Mac, the app is signed *ad hoc* (`codesign -s -`)
+  automatically. Players who download it confirm it once: Control-click
+  the app and choose **Open**, or **System Settings → Privacy & Security →
+  Open Anyway**.
+* Exported elsewhere, sign it on any Mac before sharing:
+  `codesign --force --deep -s - my-game.app` (then zip it there, or
+  export the zip again from the signed app). Without that, players have to
+  run `xattr -dr com.apple.quarantine my-game.app` first.
+* To open without any prompt, sign with an Apple Developer ID and notarize:
+  `codesign --force --deep --options runtime --timestamp -s "Developer ID Application: Your Name (TEAMID)" my-game.app`,
+  then `ditto -c -k --keepParent my-game.app my-game.zip`,
+  `xcrun notarytool submit my-game.zip --keychain-profile <profile> --wait`
+  and `xcrun stapler staple my-game.app`.
+
+Games installed through Steam are not quarantined, so Steam players are
+not asked.
+
 ## Steam
 
 Ember talks to Steam through Valve's Steamworks API: achievements, stats,

@@ -340,6 +340,9 @@ impl Steam {
                     "off: the project has no Steam App ID (Project Settings > Steam)".into()
                 }
             }
+            (_, SteamMode::Off) if self.reason.is_empty() => {
+                "off: Steam is not started here (a recording, a test or a tool)".into()
+            }
             (_, SteamMode::Off) => format!("off: {}", self.reason),
             (_, m) => m.name().into(),
         }
@@ -838,6 +841,11 @@ mod tests {
         assert_eq!(s.mode(), SteamMode::Off);
         assert!(!s.available());
         assert!(s.status().contains("no Steam here"));
+        assert!(
+            Steam::default()
+                .status()
+                .starts_with("off: Steam is not started")
+        );
         assert!(!s.unlock_achievement("ACH_WIN"));
         assert!(!s.set_stat("Wins", 1.0));
         assert_eq!(s.stat("Wins"), 0.0);

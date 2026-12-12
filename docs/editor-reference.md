@@ -427,7 +427,8 @@ sharing, itch.io, signing for Windows, Steam — is in
 Every target needs an `ember-player` built for that system. Editors
 downloaded as a package (built with `tools/build_dist.py`; the Windows
 package is cross-built on Linux with `--os windows`) bring players
-for Linux and Windows in their `players/` folder, and the dialog finds them
+for Linux and Windows (and macOS, when built with `--mac-host`), each
+with a Steam variant, in their `players/` folder, and the dialog finds them
 automatically: choose a target and click **Export** — no Rust toolchain
 needed. The dialog shows the player it will ship, what kind of build it is
 and how big the game will be, or what is missing in plain words; the
@@ -439,7 +440,7 @@ developers**:
 | Any target the editor package includes | Found in `players/<target>/` next to the editor. |
 | The system the editor runs on, from the Ember sources | Found in cargo's target folder (`cargo build --profile dist -p ember-runtime --bin ember-player` builds it). |
 | Windows, from Linux or macOS, from the Ember sources | Cross-compiled: `rustup target add x86_64-pc-windows-gnu`, install MinGW-w64 (`sudo apt install gcc-mingw-w64-x86-64`, `brew install mingw-w64`, …), then `cargo build --profile dist -p ember-runtime --bin ember-player --target x86_64-pc-windows-gnu`. The dialog finds the result and can copy the command for you. |
-| macOS, from another system | Needs Apple's SDK, so build `ember-player` on a Mac and choose it in the **Player** field. |
+| macOS, from another system | Needs Apple's SDK, so the player is built on a Mac: `python3 tools/build_dist.py --mac-host <ssh host>` sends the checkout to a Mac over ssh, builds the players there (`--mac-jobs 3` on small Macs) and puts them in the package's `players/macos/`, so Linux and Windows editor packages export macOS apps too; `--extra-players <folder>` takes players built elsewhere. Or build `ember-player` on a Mac yourself and choose it in the **Player** field. Scripts of a macOS game exported elsewhere run in the interpreter and JIT (the report says so); the app is not code-signed until signed on a Mac (see [shipping.md](shipping.md)). |
 | Any target | A prebuilt `ember-player` for that system, chosen in the **Player** field. The editor remembers it per target and refuses a player built for another system. |
 
 **Game size.** A release player (cargo's `dist` profile: whole-program
