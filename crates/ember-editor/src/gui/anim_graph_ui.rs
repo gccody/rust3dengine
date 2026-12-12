@@ -1054,7 +1054,7 @@ fn canvas(u: &mut Ui, rect: Rect, doc: &mut GraphDoc, keyboard: bool) {
                     sr.center(),
                     Align2::CENTER_CENTER,
                     text,
-                    FontId::proportional(13.0 * v.zoom),
+                    FontId::proportional((13.0 * v.zoom).max(10.0)),
                     Color32::WHITE,
                 );
                 special_rects.push((node, sr));
@@ -1093,7 +1093,8 @@ fn canvas(u: &mut Ui, rect: Rect, doc: &mut GraphDoc, keyboard: bool) {
                     pos2(sr.center().x, sr.top() + sr.height() * 0.34),
                     Align2::CENTER_CENTER,
                     name,
-                    FontId::proportional(14.0 * v.zoom),
+                    // Readable when zoomed out, like the material graph's titles.
+                    FontId::proportional((14.0 * v.zoom).max(10.0)),
                     if warn { PALETTE.warning } else { PALETTE.text },
                 );
                 if v.zoom > 0.45 {

@@ -29,6 +29,13 @@ pub const COMMENT_HEADER: f32 = 24.0;
 /// Size of a comment box's resize corner.
 pub const COMMENT_CORNER: f32 = 14.0;
 
+/// The font size (points) of node titles at `zoom`: scaled with the graph, but never
+/// smaller than 10 points, so titles stay readable zoomed out.
+#[must_use]
+pub fn title_size(zoom: f32) -> f32 {
+    (13.0 * zoom).max(10.0)
+}
+
 /// One pin of a node.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PinRef {
@@ -265,6 +272,56 @@ pub fn wire_points(a: Pos2, b: Pos2, segments: usize) -> Vec<Pos2> {
         .collect()
 }
 
+/// Points of the drawn wire of a link from output position `a` on node rectangle `from`
+/// to input position `b` on node rectangle `to` (screen space, `zoom` scales the bends).
+/// A forward link is the usual curve ([`wire_points`]); a link that runs backwards (its
+/// input left of its output) loops out of the output, under both nodes and into the
+/// input, instead of cutting straight back behind the two nodes it connects.
+#[must_use]
+pub fn link_points(
+    a: Pos2,
+    from: Rect,
+    b: Pos2,
+    to: Rect,
+    zoom: f32,
+    segments: usize,
+) -> Vec<Pos2> {
+    let bend = 40.0 * zoom;
+    if b.x >= a.x + bend * 0.5 {
+        return wire_points(a, b, segments);
+    }
+    let below = from.bottom().max(to.bottom()) + 24.0 * zoom;
+    let curve = |p0: Pos2, c1: Pos2, c2: Pos2, p3: Pos2| {
+        (0..=segments).map(move |i| {
+            let t = i as f32 / segments.max(1) as f32;
+            let u = 1.0 - t;
+            (p0.to_vec2() * (u * u * u)
+                + c1.to_vec2() * (3.0 * u * u * t)
+                + c2.to_vec2() * (3.0 * u * t * t)
+                + p3.to_vec2() * (t * t * t))
+                .to_pos2()
+        })
+    };
+    // Out of the output to the right, round and back left under the nodes...
+    let out_end = pos2(a.x, below);
+    let mut pts: Vec<Pos2> = curve(
+        a,
+        a + vec2(bend * 1.5, 0.0),
+        pos2(a.x + bend * 1.5, below),
+        out_end,
+    )
+    .collect();
+    // ...then round again and into the input from the left.
+    let in_start = pos2(b.x, below);
+    pts.extend(curve(
+        in_start,
+        pos2(b.x - bend * 1.5, below),
+        b - vec2(bend * 1.5, 0.0),
+        b,
+    ));
+    pts
+}
+
 /// Whether a value of type `ty` (`None`: a generic output, anything numeric) may go into
 /// an input of class `class` (the promotion rules, see
 /// [`ValueType::convert`]).
@@ -309,6 +366,67 @@ pub fn first_output(kind: &NodeKind, class: PinClass) -> Option<&'static str> {
         .iter()
         .find(|o| accepts(class, o.ty))
         .map(|o| o.name)
+}
+
+/// Where a wire from `from` dropped on node `node` at graph point `g` (not on a pin)
+/// connects, like Unreal's and Blender's node editors: the pin on the row under the
+/// pointer when it fits, else the first free pin that fits, else the first that fits
+/// (replacing its link). `ty` is the type the dragged output delivers (`None` when
+/// unknown or dragging from an input); `None` when nothing on the node fits.
+#[must_use]
+pub fn drop_target(
+    graph: &MaterialGraph,
+    from: &PinRef,
+    ty: Option<ValueType>,
+    node: u32,
+    g: GVec2,
+) -> Option<PinRef> {
+    let n = graph.node(node)?;
+    if node == from.node {
+        return None;
+    }
+    let row = ((g.y - n.pos.y - HEADER) / ROW).floor();
+    let row = (row >= 0.0).then_some(row as usize);
+    let pin = |name: &str, input: bool| PinRef {
+        node,
+        pin: name.to_string(),
+        input,
+    };
+    if from.input {
+        // An input dragged onto a node takes one of its outputs.
+        let class = graph
+            .node(from.node)
+            .and_then(|f| {
+                node_inputs(&f.kind)
+                    .into_iter()
+                    .find(|p| p.name == from.pin)
+            })?
+            .class;
+        let outs = node_outputs(&n.kind);
+        let fits = |o: &OutputSpec| accepts(class, o.ty);
+        let chosen = row
+            .and_then(|r| outs.get(r))
+            .filter(|o| fits(o))
+            .or_else(|| outs.iter().find(|o| fits(o)))?;
+        return Some(pin(chosen.name, false));
+    }
+    let ins = node_inputs(&n.kind);
+    let fits = |p: &PinSpec| accepts(p.class, ty);
+    let exact = |p: &PinSpec| matches!((p.class, ty), (PinClass::Fixed(a), Some(b)) if a == b);
+    let free = |p: &PinSpec| {
+        !graph
+            .links
+            .iter()
+            .any(|l| l.to == node && l.input == p.name)
+    };
+    let chosen = row
+        .and_then(|r| ins.get(r))
+        .filter(|p| fits(p))
+        .or_else(|| ins.iter().find(|p| free(p) && exact(p)))
+        .or_else(|| ins.iter().find(|p| free(p) && fits(p)))
+        .or_else(|| ins.iter().find(|p| exact(p)))
+        .or_else(|| ins.iter().find(|p| fits(p)))?;
+    Some(pin(chosen.name, true))
 }
 
 /// The add-node menu's entries for `query` (case-insensitive; titles starting with the
@@ -444,6 +562,65 @@ mod tests {
         assert!(pts[16].distance(pos2(200.0, 100.0)) < 1e-3);
         // Leaves horizontally.
         assert!((pts[1].y - pts[0].y).abs() < (pts[1].x - pts[0].x));
+    }
+
+    #[test]
+    fn wires_dropped_on_a_node_take_the_row_under_the_pointer_or_the_first_free_input() {
+        let (mut g, a, t) = graph();
+        let time = PinRef {
+            node: t,
+            pin: "time".into(),
+            input: false,
+        };
+        let float = Some(ValueType::Float);
+        let input = |name: &str| PinRef {
+            node: a,
+            pin: name.into(),
+            input: true,
+        };
+        // On the second pin row (but not on the pin itself): that input.
+        let row1 = GVec2::new(90.0, HEADER + 1.5 * ROW);
+        assert_eq!(drop_target(&g, &time, float, a, row1), Some(input("b")));
+        // On the title: the first free input that takes it...
+        let title = GVec2::new(90.0, HEADER * 0.5);
+        assert_eq!(drop_target(&g, &time, float, a, title), Some(input("a")));
+        // ...which is the next one once the first is wired.
+        g.connect(t, "time", a, "a").unwrap();
+        assert_eq!(drop_target(&g, &time, float, a, title), Some(input("b")));
+        // An input dragged onto a node takes its output; never onto its own node.
+        assert_eq!(
+            drop_target(&g, &input("b"), None, t, GVec2::new(-250.0, 10.0)),
+            Some(time.clone())
+        );
+        assert_eq!(drop_target(&g, &time, float, t, title), None);
+        // Nothing on the node takes a texture.
+        assert_eq!(
+            drop_target(&g, &time, Some(ValueType::Texture), a, row1),
+            None
+        );
+    }
+
+    #[test]
+    fn backward_links_loop_under_both_nodes_instead_of_behind_them() {
+        let from = Rect::from_min_size(pos2(300.0, 0.0), vec2(184.0, 120.0));
+        let to = Rect::from_min_size(pos2(0.0, 40.0), vec2(184.0, 120.0));
+        let a = pos2(from.right(), 40.0);
+        let b = pos2(to.left(), 80.0);
+        let pts = link_points(a, from, b, to, 1.0, 16);
+        assert!(pts[0].distance(a) < 1e-3 && pts.last().unwrap().distance(b) < 1e-3);
+        for p in &pts {
+            for r in [from, to] {
+                assert!(!r.shrink(1.0).contains(*p), "{p:?} is behind {r:?}");
+            }
+        }
+        let lowest = pts.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+        assert!(lowest > from.bottom().max(to.bottom()));
+        // A forward link is the plain curve.
+        let forward = link_points(b, to, a, from, 1.0, 16);
+        assert_eq!(forward, wire_points(b, a, 16));
+        // Titles keep a readable size zoomed out and scale zoomed in.
+        assert_eq!(title_size(0.25), 10.0);
+        assert_eq!(title_size(2.0), 26.0);
     }
 
     #[test]

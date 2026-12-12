@@ -41,7 +41,7 @@ problems (click one to select the node), the materials using it and the generate
 | Do | How |
 |----|-----|
 | Add a node | Right-click empty canvas, press **Space**, or **Add node** in the toolbar; type to search (several words narrow the list: "tex coord"), arrows and Enter pick |
-| Connect | Drag from an output pin to an input pin (or the other way). An input takes one wire; a new wire replaces the old |
+| Connect | Drag from an output pin to an input pin (or the other way). An input takes one wire; a new wire replaces the old. Dropping the wire anywhere on a node works too: it connects to the pin on the row under the pointer if that fits, else to the node's first free pin that fits |
 | Add a node for a wire | Drag a wire into empty space: the menu lists only nodes that accept it, and connects the one you pick |
 | Move a wire | Drag a connected input pin: the wire comes off and follows the pointer |
 | Disconnect | **Alt+click** a pin, or the node's right-click menu |
@@ -58,7 +58,8 @@ moment, in the viewport and in a running game alike; the file can also be edited
 hand or over RPC and the open editor reloads it.
 
 Wires are coloured by type (float grey, vec2 green, vec3 yellow, vec4 pink, texture
-orange). A node with a problem is outlined in red with the message under it, the
+orange); a wire that runs backwards (into a node left of its source) loops under the two
+nodes rather than cutting behind them. A node with a problem is outlined in red with the message under it, the
 toolbar counts the errors, and the materials using the graph render magenta until it
 compiles again, exactly like a broken WGSL shader.
 

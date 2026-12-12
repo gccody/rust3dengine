@@ -5,7 +5,10 @@
 //!   wired with curves coloured by the value's type. The wheel zooms around the pointer,
 //!   dragging with the right or middle button pans, F frames everything. Drag from a pin
 //!   to another to connect (dragging from a connected input picks its wire up, Alt+click
-//!   on an input disconnects it); drop a wire on empty space to add a node that takes it.
+//!   on an input disconnects it); drop a wire on a node to connect it to the fitting pin
+//!   on the row under the pointer (else the node's first free fitting pin), or on empty
+//!   space to add a node that takes it. Links that run backwards loop under the two nodes
+//!   instead of cutting behind them, and node titles keep a readable size zoomed out.
 //!   Right-click (or Space) opens the searchable add-node menu at the pointer. Dragging
 //!   empty space draws a selection box; selected nodes move together, Delete removes them,
 //!   Ctrl+C / Ctrl+V / Ctrl+D copy, paste and duplicate them, C wraps them in a comment box
@@ -985,25 +988,32 @@ fn start_drag(doc: &mut GraphDoc, g: GVec2, screen: Pos2, shift: bool) -> Option
     }
 }
 
-/// A wire dropped at graph point `g`: connects to the pin there, or opens the add menu
-/// for a node that takes it.
+/// A wire dropped at graph point `g`: connects to the pin there; dropped on a node's body,
+/// to the fitting pin on the row under the pointer or the node's first fitting pin
+/// ([`view::drop_target`]); in empty space, opens the add menu for a node that takes it.
 fn finish_wire(doc: &mut GraphDoc, from: &PinRef, g: GVec2, screen: Pos2) {
+    let ty = match doc.graph.as_ref() {
+        Some(graph) if !from.input => pin_type(graph, from, &doc.check),
+        _ => None,
+    };
     let Some(graph) = doc.graph.as_mut() else {
         return;
     };
-    match view::pin_at(graph, g) {
-        Some(to) if to.input != from.input && to.node != from.node => {
-            let (out, inp) = if from.input { (&to, from) } else { (from, &to) };
-            match graph.connect(out.node, &out.pin, inp.node, &inp.pin) {
-                Ok(()) => doc.edited("Connect"),
-                Err(e) => doc.error = Some(e.to_string()),
-            }
-        }
-        Some(_) => {}
-        None => {
-            if view::node_at(graph, g).is_none() {
+    let to = match view::pin_at(graph, g) {
+        Some(to) => Some(to),
+        None => match view::node_at(graph, g) {
+            Some(node) => view::drop_target(graph, from, ty, node, g),
+            None => {
                 doc.menu = Some(AddMenu::new(screen, g, Some(from.clone())));
+                return;
             }
+        },
+    };
+    if let Some(to) = to.filter(|to| to.input != from.input && to.node != from.node) {
+        let (out, inp) = if from.input { (&to, from) } else { (from, &to) };
+        match graph.connect(out.node, &out.pin, inp.node, &inp.pin) {
+            Ok(()) => doc.edited("Connect"),
+            Err(e) => doc.error = Some(e.to_string()),
         }
     }
 }
@@ -1268,7 +1278,19 @@ fn draw(
             e.node == Some(l.to) && e.pin.as_deref() == pin_label(graph, l.to, &l.input).as_deref()
         });
         let color = if bad { PALETTE.error } else { type_color(ty) };
-        let pts = view::wire_points(scr(a), scr(b), 24);
+        let screen_rect = |id: u32| {
+            view::node_rect(graph, id)
+                .map(|r| Rect::from_min_max(scr(r.min), scr(r.max)))
+                .unwrap_or(Rect::NOTHING)
+        };
+        let pts = view::link_points(
+            scr(a),
+            screen_rect(l.from),
+            scr(b),
+            screen_rect(l.to),
+            z,
+            24,
+        );
         painter.add(Shape::line(pts, Stroke::new((2.0 * z).max(1.0), color)));
     }
     // Nodes.
@@ -1300,11 +1322,13 @@ fn draw(
             Stroke::new(1.0, PALETTE.border)
         };
         painter.rect_stroke(r, CornerRadius::same(5), outline, StrokeKind::Outside);
-        if labels {
-            // Long parameter names end in an ellipsis at the header's edge.
+        // The title stays readable when zoomed out (a minimum size, unlike the pin
+        // labels, which hide), so a zoomed-out graph still says what each node is. Long
+        // titles end in an ellipsis at the header's edge.
+        if header.width() >= 24.0 {
             let mut job = egui::text::LayoutJob::single_section(
                 node_title(&n.kind),
-                egui::TextFormat::simple(font(13.0), Color32::WHITE),
+                egui::TextFormat::simple(FontId::proportional(view::title_size(z)), Color32::WHITE),
             );
             job.wrap = egui::text::TextWrapping {
                 max_width: (header.width() - 14.0 * z).max(8.0),
