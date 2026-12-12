@@ -4195,6 +4195,62 @@ impl SceneRenderer {
         self.renderer.request_draw_timing();
     }
 
+    /// Gets the renderer ready to draw `settings`' scenes without stalling: compiles the
+    /// mesh, shadow and sky pipelines for its anti-aliasing and renders one small frame
+    /// of a lit cube offscreen (the frame passes create theirs). Call it where a pause
+    /// is acceptable, e.g. on a worker thread while a window opens; afterwards the first
+    /// real frames only upload the scene.
+    pub fn warm_up(&mut self, ctx: &GpuContext, settings: &SceneSettings) {
+        let msaa = render_settings(&settings.environment).msaa_sample_count();
+        self.renderer.warm_up_pipelines(ctx, msaa);
+        let (width, height) = (64, 48);
+        let texture = ctx
+            .device
+            .create_texture(&ember_renderer::wgpu::TextureDescriptor {
+                label: Some("warm-up target"),
+                size: ember_renderer::wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: ember_renderer::wgpu::TextureDimension::D2,
+                format: self.renderer.output_format(),
+                usage: ember_renderer::wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+        let view = texture.create_view(&Default::default());
+        let mut world = World::new();
+        let cube = world.spawn_named("warm-up cube");
+        let _ = world.insert(cube, Transform::default());
+        let _ = world.insert(
+            cube,
+            MeshRenderer::primitive(Primitive::Cube, Material::default()),
+        );
+        world.update_global_transforms();
+        let camera = CameraDesc::look_at(
+            Vec3::new(2.0, 1.5, 3.0),
+            Vec3::ZERO,
+            std::f32::consts::FRAC_PI_3,
+            0.1,
+            100.0,
+        );
+        self.render(
+            ctx,
+            &world,
+            settings,
+            &NoAssets,
+            camera,
+            &[],
+            &[],
+            &[],
+            &view,
+            width,
+            height,
+        );
+    }
+
     /// Renders `world` from `camera` into `target` (a `width`×`height` view
     /// of the renderer's output format). `overlay` lines are drawn without
     /// depth testing (editor gizmos, selection outlines).
@@ -5469,6 +5525,22 @@ impl ExposureReading {
     }
 }
 
+/// An asset source without files: what [`SceneRenderer::warm_up`] draws needs none.
+#[derive(Debug)]
+struct NoAssets;
+
+impl AssetSource for NoAssets {
+    fn read(&self, path: &str) -> Result<Vec<u8>, ember_core::assets::AssetError> {
+        Err(ember_core::assets::AssetError::NotFound(path.to_string()))
+    }
+    fn exists(&self, _path: &str) -> bool {
+        false
+    }
+    fn list(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5645,6 +5717,57 @@ mod tests {
         assert_ne!(after.joint_offset, lod0.joint_offset, "sharing ended");
         assert_eq!(frame.skin_jobs.len(), 4);
         assert_eq!(frame.joint_len, 12);
+    }
+
+    /// The editor builds its scene renderer on a worker thread while the window opens.
+    #[test]
+    fn the_scene_renderer_can_start_on_a_worker_thread() {
+        fn send<T: Send>() {}
+        send::<SceneRenderer>();
+    }
+
+    /// Warming up compiles the common pipelines and draws offscreen without errors; a
+    /// real frame follows normally.
+    #[test]
+    fn warming_up_draws_offscreen_and_leaves_the_renderer_ready() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            eprintln!("skipping GPU test: no adapter");
+            return;
+        };
+        let format = ember_renderer::wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = SceneRenderer::new(&ctx, format).unwrap();
+        let settings = SceneSettings::default();
+        renderer.warm_up(&ctx, &settings);
+        assert!(renderer.take_errors().is_empty());
+        let mut world = World::new();
+        let cube = world.spawn_named("cube");
+        world
+            .insert(
+                cube,
+                MeshRenderer::primitive(Primitive::Sphere, Material::default()),
+            )
+            .unwrap();
+        world.update_global_transforms();
+        let pixels = renderer
+            .render_to_rgba(
+                &ctx,
+                &world,
+                &settings,
+                &NoAssets,
+                CameraDesc::look_at(
+                    Vec3::new(0.0, 0.0, 3.0),
+                    Vec3::ZERO,
+                    std::f32::consts::FRAC_PI_3,
+                    0.1,
+                    50.0,
+                ),
+                &[],
+                &[],
+                32,
+                32,
+            )
+            .unwrap();
+        assert_eq!(pixels.len(), 32 * 32 * 4);
     }
 
     /// `builtin:` particle textures are generated without any file, uploaded once and

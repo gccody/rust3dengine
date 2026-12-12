@@ -187,13 +187,81 @@ struct ViewportTarget {
     size: (u32, u32),
 }
 
+/// Takes the scene renderer once its worker finished (see [`start_scene_renderer`]); a
+/// worker that failed is reported and the renderer is built in place instead.
+fn poll_scene_start(gpu: &mut Gpu, core: &mut EditorCore) {
+    if !gpu
+        .scene_start
+        .as_ref()
+        .is_some_and(|s| s.thread.is_finished())
+    {
+        return;
+    }
+    let Some(start) = gpu.scene_start.take() else {
+        return;
+    };
+    let built = match start.thread.join() {
+        Ok(r) => r,
+        Err(_) => Err("the renderer's start-up thread stopped".into()),
+    };
+    gpu.scene = match built {
+        Ok(scene) => Some(scene),
+        Err(e) => {
+            core.log
+                .warn("viewport", format!("{e}; starting the renderer again"));
+            match SceneRenderer::new(&gpu.ctx, VIEWPORT_FORMAT) {
+                Ok(scene) => Some(scene),
+                Err(e) => {
+                    core.log
+                        .error("viewport", format!("the scene renderer cannot start: {e}"));
+                    None
+                }
+            }
+        }
+    };
+}
+
+/// A scene renderer starting on a worker thread (see [`Gpu::scene_start`]).
+struct SceneStart {
+    thread: std::thread::JoinHandle<Result<SceneRenderer, String>>,
+}
+
+/// Starts building the scene renderer on a worker thread: created, its common pipelines
+/// compiled and one frame drawn offscreen ([`SceneRenderer::warm_up`]) for `settings`,
+/// then `wake` repaints the window to pick it up. `None` when the thread cannot start
+/// (the caller builds it in place).
+fn start_scene_renderer(
+    ctx: &GpuContext,
+    settings: &ember_runtime::core::scene::SceneSettings,
+    wake: egui::Context,
+) -> Option<SceneStart> {
+    let ctx = ctx.clone();
+    let settings = settings.clone();
+    std::thread::Builder::new()
+        .name("renderer-start".into())
+        .spawn(move || {
+            let mut scene = SceneRenderer::new(&ctx, VIEWPORT_FORMAT).map_err(|e| e.to_string())?;
+            scene.warm_up(&ctx, &settings);
+            wake.request_repaint();
+            Ok(scene)
+        })
+        .map_err(|e| log::warn!("the scene renderer starts on the UI thread: {e}"))
+        .ok()
+        .map(|thread| SceneStart { thread })
+}
+
 struct Gpu {
     window: Arc<Window>,
     ctx: GpuContext,
     surface: WindowSurface,
     egui_renderer: egui_wgpu::Renderer,
     egui_state: egui_winit::State,
-    scene: SceneRenderer,
+    /// The scene view's renderer, `None` while [`SceneStart`] builds it.
+    scene: Option<SceneRenderer>,
+    /// The scene renderer being built and warmed up on a worker thread at start-up, so
+    /// the window and panels show at once and the viewport says the renderer is starting
+    /// instead of staying black while its shaders compile.
+    scene_start: Option<SceneStart>,
     viewport: Option<ViewportTarget>,
     /// Offscreen renderer of material and model previews (created on first use, see
     /// `previews`).
@@ -719,8 +787,11 @@ fn render_pane_images(
             let old = gpu.pane_targets[pane].take();
             gpu.pane_targets[pane] = Some(new_view_target(gpu, size, old));
         }
+        let Some(main_scene) = gpu.scene.as_mut() else {
+            return;
+        };
         let overlay = {
-            let scene = std::cell::RefCell::new(&mut gpu.scene);
+            let scene = std::cell::RefCell::new(main_scene);
             let ctx = &gpu.ctx;
             let bounds = |id: EntityId| {
                 scene
@@ -851,6 +922,7 @@ fn pick_hit(gpu: &mut Gpu, core: &EditorCore, origin: Vec3, dir: Vec3) -> Option
     for id in ids {
         let Some(b) = gpu
             .scene
+            .as_mut()?
             .local_bounds(&gpu.ctx, core.assets.as_ref(), world, id)
         else {
             continue;
@@ -911,7 +983,13 @@ impl App {
             None,
             Some(max_side),
         );
-        let scene = SceneRenderer::new(&ctx, VIEWPORT_FORMAT).map_err(|e| e.to_string())?;
+        // The scene renderer compiles its shaders on a worker thread while the window
+        // shows the editor; in place only when no thread can start.
+        let scene_start = start_scene_renderer(&ctx, &self.core.settings, self.egui_ctx.clone());
+        let scene = match scene_start {
+            Some(_) => None,
+            None => Some(SceneRenderer::new(&ctx, VIEWPORT_FORMAT).map_err(|e| e.to_string())?),
+        };
         // Crash reports name the GPU and driver.
         ember_runtime::crash::set_gpu(Some(ember_runtime::crash::GpuInfo::from_adapter(
             &ctx.adapter.get_info(),
@@ -927,6 +1005,7 @@ impl App {
             egui_renderer,
             egui_state,
             scene,
+            scene_start,
             previews: None,
             hdri_previews: None,
             viewport: None,
@@ -957,6 +1036,7 @@ impl App {
         let gpu = self.gpu.as_mut()?;
         let world = viewport::shown_world(&self.core);
         gpu.scene
+            .as_mut()?
             .local_bounds(&gpu.ctx, self.core.assets.as_ref(), world, id)
             .map(|b| (b.min, b.max))
     }
@@ -1354,10 +1434,12 @@ impl App {
             self.ui.status("The game requested quit; play mode stopped");
         }
         let effects = {
-            let mut capture = self.gpu.as_mut().map(|g| GuiCapture {
-                ctx: &g.ctx,
-                scene: &mut g.scene,
-                previews: &mut g.previews,
+            let mut capture = self.gpu.as_mut().and_then(|g| {
+                Some(GuiCapture {
+                    ctx: &g.ctx,
+                    scene: g.scene.as_mut()?,
+                    previews: &mut g.previews,
+                })
             });
             pump_requests(
                 &mut self.core,
@@ -1505,11 +1587,12 @@ impl App {
         let mut overlay = {
             let gpu = self.gpu.as_mut().expect("gpu initialized");
             let core = &self.core;
-            let scene = std::cell::RefCell::new(&mut gpu.scene);
+            let scene = std::cell::RefCell::new(gpu.scene.as_mut());
             let ctx = &gpu.ctx;
             let bounds = |id: EntityId| {
                 scene
                     .borrow_mut()
+                    .as_mut()?
                     .local_bounds(ctx, core.assets.as_ref(), core.active_world(), id)
                     .map(|b| (b.min, b.max))
             };
@@ -1529,34 +1612,36 @@ impl App {
             self.ui.probe_view.clear();
         }
         let gpu = self.gpu.as_mut().expect("gpu initialized");
-        // The navmesh fill and the probe diamonds are depth-tested by the renderer like
-        // the lines.
-        let nav_fill = nav_tools::overlay_triangles(&self.core, &self.ui);
-        if probes_shown && !self.ui.probe_view.triangles().is_empty() {
-            let mut fill = nav_fill.to_vec();
-            fill.extend_from_slice(self.ui.probe_view.triangles());
-            gpu.scene.set_overlay_triangles(&fill);
-        } else {
-            gpu.scene.set_overlay_triangles(nav_fill);
-        }
-
+        // The scene renderer started on a worker thread joins when it is ready.
+        poll_scene_start(gpu, &mut self.core);
+        self.ui.renderer_starting = gpu.scene_start.is_some();
         // Scene into the viewport texture (only when the Scene tab is visible).
         let wanted = self.ui.viewport_pixels;
         if gpu.viewport.as_ref().is_none_or(|v| v.size != wanted) {
             create_viewport(gpu, wanted);
         }
-        // Assets decoded by an asynchronous scene load of the running game
-        // reach the GPU within a per-frame budget.
-        if let Some(play) = &mut self.core.play {
-            let state = &mut play.sim.state;
-            gpu.scene.upload_pending(
-                &gpu.ctx,
-                state.assets.as_ref(),
-                &mut state.asset_uploads,
-                ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET,
-            );
-        }
-        if let Some(vp) = &gpu.viewport {
+        if let (Some(vp), Some(scene)) = (&gpu.viewport, gpu.scene.as_mut()) {
+            // The navmesh fill and the probe diamonds are depth-tested by the renderer
+            // like the lines.
+            let nav_fill = nav_tools::overlay_triangles(&self.core, &self.ui);
+            if probes_shown && !self.ui.probe_view.triangles().is_empty() {
+                let mut fill = nav_fill.to_vec();
+                fill.extend_from_slice(self.ui.probe_view.triangles());
+                scene.set_overlay_triangles(&fill);
+            } else {
+                scene.set_overlay_triangles(nav_fill);
+            }
+            // Assets decoded by an asynchronous scene load of the running game
+            // reach the GPU within a per-frame budget.
+            if let Some(play) = &mut self.core.play {
+                let state = &mut play.sim.state;
+                scene.upload_pending(
+                    &gpu.ctx,
+                    state.assets.as_ref(),
+                    &mut state.asset_uploads,
+                    ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET,
+                );
+            }
             let (world, settings, lines) = match (&self.core.play, self.core.sequence_preview()) {
                 (Some(p), _) => (
                     &p.sim.state.world,
@@ -1587,7 +1672,7 @@ impl App {
                 let (camera, settings) = self.core.edit_view(world, settings);
                 (camera, settings, self.core.show_flags().baked_gi)
             };
-            gpu.scene.set_baked_gi(baked_gi);
+            scene.set_baked_gi(baked_gi);
             // HUD commands are in logical pixels; scale them to the view.
             let ui_cmds: std::borrow::Cow<'_, [ember_runtime::hud::UiCommand]> =
                 match (&self.core.play, hud) {
@@ -1642,10 +1727,10 @@ impl App {
                     .copied()
                     .unwrap_or_default()
             };
-            gpu.scene.set_debug_view(view);
+            scene.set_debug_view(view);
             // The exposure meter runs while the Exposure card or the false
             // colour view shows it.
-            gpu.scene.set_exposure_metering(
+            scene.set_exposure_metering(
                 !game_view
                     && (scene_settings::exposure::metering_wanted(&self.egui_ctx)
                         || view == ember_runtime::renderer::DebugView::FalseColor),
@@ -1653,11 +1738,9 @@ impl App {
             // GPU timing costs queries and readbacks every frame: only
             // while the statistics overlay shows it (render.stats asks for
             // a while on its own).
-            gpu.scene
-                .set_gpu_timing(viewport::stats_timing(self.ui.view.stats));
-            gpu.scene
-                .set_draw_timing(self.ui.view.stats && self.ui.view.draw_timing);
-            gpu.scene.set_lod_overrides(self.core.lod_previews());
+            scene.set_gpu_timing(viewport::stats_timing(self.ui.view.stats));
+            scene.set_draw_timing(self.ui.view.stats && self.ui.view.draw_timing);
+            scene.set_lod_overrides(self.core.lod_previews());
             // A material asset being dragged in the inspector shows before it is saved.
             let mut drafts: Vec<(String, ember_runtime::core::Material)> = self
                 .ui
@@ -1667,14 +1750,13 @@ impl App {
                 .into_iter()
                 .collect();
             drafts.extend(material_ui::inline_drafts(&self.egui_ctx));
-            gpu.scene.set_material_drafts(&drafts.into_iter().collect());
-            gpu.scene
-                .sync_probe_bakes(self.core.probe_bake_generation());
+            scene.set_material_drafts(&drafts.into_iter().collect());
+            scene.sync_probe_bakes(self.core.probe_bake_generation());
             // Models load on worker threads: a big import never freezes the editor.
-            gpu.scene.set_background_loading(Some(
+            scene.set_background_loading(Some(
                 self.core.assets.clone() as Arc<dyn ember_runtime::core::assets::AssetSource>
             ));
-            gpu.scene.render(
+            scene.render(
                 &gpu.ctx,
                 world,
                 &settings,
@@ -1687,26 +1769,26 @@ impl App {
                 vp.size.0,
                 vp.size.1,
             );
-            for e in gpu.scene.take_errors() {
+            for e in scene.take_errors() {
                 self.core.log.error("assets", e);
             }
-            self.ui.model_loads = gpu.scene.model_loads();
+            self.ui.model_loads = scene.model_loads();
             if !self.ui.model_loads.is_empty() {
                 // Finished loads are picked up by the next frame, even while idle.
                 self.egui_ctx
                     .request_repaint_after(Duration::from_millis(100));
             }
             if self.ui.view.stats {
-                self.ui.render_stats = Some(gpu.scene.frame_stats());
+                self.ui.render_stats = Some(scene.frame_stats());
             }
-            if let Some(reading) = gpu.scene.exposure_reading() {
+            if let Some(reading) = scene.exposure_reading() {
                 self.egui_ctx.data_mut(|d| {
                     d.insert_temp(scene_settings::exposure::reading_id(), reading);
                 });
             }
             // The inspector's LOD section shows what the viewport drew.
             if let Some(sel) = self.core.selection.primary() {
-                let drawn = gpu.scene.lod_choice(sel);
+                let drawn = scene.lod_choice(sel);
                 self.egui_ctx.data_mut(|d| {
                     d.insert_temp(inspector_vfx::lod_drawn_key(), (sel, drawn));
                 });
@@ -1717,12 +1799,14 @@ impl App {
         render_anim_preview(gpu, &mut self.core, &mut self.ui);
 
         // A few probes of a running irradiance bake per frame (see `lighting_bake`).
-        crate::lighting_bake::drive(
-            &gpu.ctx,
-            &mut gpu.scene,
-            &mut self.core,
-            crate::lighting_bake::GUI_FRAME_BUDGET,
-        );
+        if let Some(scene) = gpu.scene.as_mut() {
+            crate::lighting_bake::drive(
+                &gpu.ctx,
+                scene,
+                &mut self.core,
+                crate::lighting_bake::GUI_FRAME_BUDGET,
+            );
+        }
         // "Baking N irradiance volume(s)" gives way to the outcome when the queue ends.
         let baking = self.core.irradiance_bake_state().is_active()
             || !self.core.queued_irradiance_bakes().is_empty();

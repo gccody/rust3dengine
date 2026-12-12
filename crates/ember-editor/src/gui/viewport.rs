@@ -338,7 +338,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         super::quad_view::show(u, core, ui, image)
     } else {
         ui.quad.shown = false;
-        match ui.viewport_texture {
+        match ui.viewport_texture.filter(|_| !ui.renderer_starting) {
             Some(tex) => u.put(
                 image,
                 egui::Image::new((tex, image.size())).sense(Sense::click_and_drag()),
@@ -364,6 +364,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     {
         false_colour_legend(&painter, rect);
     }
+    loading_overlay(u, &painter, rect, ui.renderer_starting, &ui.model_loads);
     ui.viewport_hover = response.hover_pos();
     // A press that began on a popup or closed one is not the scene's.
     let press_ok = !press_swallowed(&ctx, &response);
@@ -1396,6 +1397,66 @@ fn badge_rect(rect: Rect, size: egui::Vec2, stats: bool) -> Rect {
     }
     r
 }
+
+/// What the scene view is waiting for, over the view: while the renderer starts (its
+/// shaders compile on a worker thread at launch) a spinner and a line saying so in the
+/// middle of an otherwise empty view, and while models load in the background a small
+/// note at the top (they appear as they arrive). Never a black view without a word.
+fn loading_overlay(
+    u: &Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    starting: bool,
+    loads: &[ember_runtime::render::ModelLoad],
+) {
+    if starting {
+        painter.rect_filled(rect, CornerRadius::ZERO, PALETTE.bg_panel);
+        let center = rect.center();
+        let t = u.input(|i| i.time) as f32;
+        let start = t * 4.0;
+        let points: Vec<Pos2> = (0..=24)
+            .map(|i| {
+                let a = start + i as f32 / 24.0 * std::f32::consts::PI * 1.5;
+                center + EVec2::new(a.cos(), a.sin()) * 12.0 - EVec2::new(0.0, 18.0)
+            })
+            .collect();
+        painter.add(egui::Shape::line(points, Stroke::new(2.5, PALETTE.accent)));
+        painter.text(
+            center + EVec2::new(0.0, 12.0),
+            Align2::CENTER_TOP,
+            STARTING_TEXT,
+            FontId::proportional(14.0),
+            PALETTE.text,
+        );
+        painter.text(
+            center + EVec2::new(0.0, 32.0),
+            Align2::CENTER_TOP,
+            "The panels work already; the scene appears in a moment.",
+            FontId::proportional(12.0),
+            PALETTE.text_dim,
+        );
+        u.ctx().request_repaint();
+        return;
+    }
+    let Some(text) = super::layout::model_loads_text(loads) else {
+        return;
+    };
+    let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), PALETTE.text);
+    let size = galley.size() + EVec2::new(20.0, 8.0);
+    let pill = Rect::from_center_size(
+        Pos2::new(rect.center().x, rect.top() + 44.0 + size.y * 0.5),
+        size,
+    );
+    painter.rect_filled(
+        pill,
+        CornerRadius::same(10),
+        PALETTE.bg_panel.gamma_multiply(0.92),
+    );
+    painter.galley(pill.center() - galley.size() * 0.5, galley, PALETTE.text);
+}
+
+/// The line the scene view shows while its renderer starts.
+pub const STARTING_TEXT: &str = "Starting the renderer: compiling shaders…";
 
 /// The bands of the False colour view (`tonemap.wgsl`'s `false_color`): the
 /// stops from middle grey each starts at, the sRGB colour and the label.

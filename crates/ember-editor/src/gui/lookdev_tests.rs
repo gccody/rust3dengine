@@ -1040,3 +1040,33 @@ fn auto_exposure_in_a_night_scene_stays_night_and_the_meter_reads_the_view() {
     assert_eq!(h.ui.view.debug_view, 0);
     super::scene_settings::set_search_text(&h.ctx, "");
 }
+
+/// Review item: the scene view is never a black rectangle at launch. While the renderer
+/// starts it says so in the middle of the view (the panels already work), and models
+/// loading in the background are named at the top of the view.
+#[test]
+fn the_scene_view_says_what_it_is_waiting_for() {
+    let mut h = Harness::new();
+    h.ui.renderer_starting = true;
+    h.idle();
+    let view = h.panel(&Tab::Scene);
+    let text = h
+        .find_containing("Starting the renderer")
+        .expect("the starting line");
+    assert!(view.contains(text.center()), "{text:?} in {view:?}");
+    h.ui.renderer_starting = false;
+    h.ui.model_loads = vec![ember_runtime::render::ModelLoad {
+        path: "assets/models/vehicles.glb".into(),
+        progress: 0.4,
+        seconds: 1.0,
+        texture: false,
+    }];
+    h.idle();
+    assert!(h.find_containing("Starting the renderer").is_none());
+    let pill = h
+        .texts()
+        .iter()
+        .find(|(t, r)| t.contains("vehicles.glb (40%)") && view.contains(r.center()))
+        .map(|(_, r)| *r);
+    assert!(pill.is_some(), "{:?}", h.texts_containing("vehicles"));
+}

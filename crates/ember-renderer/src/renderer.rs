@@ -2860,6 +2860,18 @@ impl Renderer {
 
     /// Largest MSAA sample count `<= requested` that the device supports for every
     /// multisampled target format (1 when none is).
+    /// Compiles the pipelines nearly every lit frame needs (static and skinned meshes,
+    /// their shadows, the sky) for `msaa` samples ahead of time: creating them costs the
+    /// first frame that draws such meshes a second or more on some drivers, so a host
+    /// warms them up while it shows something else (the editor does it on a worker
+    /// thread while its window opens).
+    pub fn warm_up_pipelines(&mut self, ctx: &GpuContext, msaa: u32) {
+        let samples = self.supported_samples(ctx, msaa);
+        for deformed in [false, true] {
+            self.pipelines.ensure_mesh(&ctx.device, deformed, samples);
+        }
+    }
+
     fn supported_samples(&mut self, ctx: &GpuContext, requested: u32) -> u32 {
         if requested <= 1 {
             return 1;
