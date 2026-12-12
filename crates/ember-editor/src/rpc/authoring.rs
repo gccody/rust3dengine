@@ -33,7 +33,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "gameplay.create",
         params: "preset: string, position?: [x, y, z] ([0, 0, 0]), parent?: int",
-        doc: "Create a gameplay piece (spawn_point, checkpoint, kill_zone, jump_pad, goal, coin, moving_platform, enemy, game_rules; or its label) standing at a world position, with its physics and its script template attached (written to its script file when that file does not exist yet; game_rules also makes a HUD canvas with Score Text, Timer Text and Message Text, connected to the rules' score_label, timer_label and message_label; an enemy stands at least 8 m from the player). One undo step. Returns {id, script}.",
+        doc: "Create a gameplay piece (spawn_point, checkpoint, kill_zone, jump_pad, goal, coin, moving_platform, enemy, game_rules, title_screen, multiplayer; or its label) standing at a world position, with its physics and its script template attached (written to its script file when that file does not exist yet; game_rules also makes a HUD canvas with Score Text, Timer Text and Message Text, connected to the rules' score_label, timer_label and message_label; multiplayer makes the host/join menu on a screen canvas and writes the networked character prefab prefabs/network_player.prefab.ron; an enemy stands at least 8 m from the player). One undo step. Returns {id, script}.",
     },
     MethodDoc {
         name: "starter.list",
