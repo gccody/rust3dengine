@@ -10,12 +10,13 @@
 use super::section::Section;
 use super::{
     ambient_occlusion, anti_aliasing, baked_lighting, bloom, exposure, fog, grading, physics,
-    reflection_probes, reflections, screen_space_gi, shadows, sky, sun, tonemapping,
+    quick, reflection_probes, reflections, screen_space_gi, shadows, sky, sun, tonemapping,
     volumetric_fog,
 };
 
 /// Every section, top to bottom.
 pub const SECTIONS: &[Section] = &[
+    quick::SECTION,
     sky::SECTION,
     sun::SECTION,
     fog::SECTION,
@@ -95,6 +96,30 @@ mod tests {
         section::reset(&shadows::SECTION, &mut s, &SceneSettings::default());
         assert_eq!(s.environment.shadows.cascades, 4);
         assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn the_simple_view_folds_the_expert_sections_until_a_search() {
+        use super::super::{SIMPLE_SECTIONS, simple_split};
+        let (first, folded) = simple_split(SECTIONS, "", false);
+        assert_eq!((first.len(), folded.len()), (SECTIONS.len(), 0));
+        let (first, folded) = simple_split(SECTIONS, "", true);
+        let ids: Vec<&str> = first.iter().map(|s| s.id).collect();
+        assert_eq!(
+            ids, SIMPLE_SECTIONS,
+            "the everyday sections, in panel order"
+        );
+        assert_eq!(first.len() + folded.len(), SECTIONS.len());
+        assert_eq!(SECTIONS[0].id, "quick", "Quick setup comes first");
+        // A search shows every match unfolded.
+        let (first, folded) = simple_split(SECTIONS, "msaa", true);
+        assert!(folded.is_empty());
+        assert_eq!(
+            first.iter().map(|s| s.id).collect::<Vec<_>>(),
+            ["anti_aliasing"]
+        );
+        let (first, _) = simple_split(SECTIONS, "time of day", true);
+        assert!(first.iter().any(|s| s.id == "quick"));
     }
 
     #[test]

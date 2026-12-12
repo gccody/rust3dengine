@@ -360,6 +360,18 @@ fn agent_builds_and_plays_a_game() {
         assert_eq!(hook["ok"], true);
         assert_eq!(hook["diagnostics"][0]["severity"], "warning");
         assert_eq!(hook["diagnostics"][0]["suggestion"], "on_update");
+        // A misspelt field of another script, read by name: a warning with
+        // the field the project's scripts do export.
+        let field = call(
+            &mut c,
+            "script.check",
+            json!({"source": "fn speed_of(other: entity) -> float {\n    return other.get_float(\"sped\")\n}\n"}),
+        );
+        assert_eq!(field["ok"], true);
+        let d = &field["diagnostics"][0];
+        assert_eq!(d["severity"], "warning", "{field}");
+        assert_eq!(d["line"], 2);
+        assert_eq!(d["suggestion"], "\"speed\"");
         let listed = call(&mut c, "entity.list", json!({"tag": "paddle"}));
         assert_eq!(listed.as_array().unwrap().len(), 1);
         assert_eq!(
@@ -2322,7 +2334,11 @@ fn agent_exports_for_windows_and_macos() {
         // What ships: no build marker in a fake player, its size, and no
         // warning for a small player outside cargo's debug folder.
         assert!(w["details"]["build"].is_null(), "{w}");
-        assert_eq!(w["details"]["size_bytes"], 128);
+        assert_eq!(
+            w["details"]["size_bytes"],
+            fake_player("pe").len(),
+            "the player's size"
+        );
         assert_eq!(w["details"]["warnings"], json!([]));
         let m = by("macos");
         assert!(m["player"].is_null());
@@ -2358,7 +2374,6 @@ fn agent_exports_for_windows_and_macos() {
             r["zip"]["bytes"].as_u64(),
             Some(std::fs::metadata(&zip).unwrap().len())
         );
-        assert_eq!(r["executable_bytes"], 128);
         assert!(r["identifier_assigned"].is_string(), "first export: {r}");
         assert!(
             r["escape"].as_str().unwrap().starts_with("Escape "),
@@ -2366,6 +2381,11 @@ fn agent_exports_for_windows_and_macos() {
         );
         let exe = std::path::PathBuf::from(r["executable"].as_str().unwrap());
         assert!(exe.is_file());
+        // The player branded with the game's icon and version: bigger than
+        // the player it came from, and reported as it is on disk.
+        let exe_bytes = std::fs::metadata(&exe).unwrap().len();
+        assert_eq!(r["executable_bytes"].as_u64(), Some(exe_bytes));
+        assert!(exe_bytes > fake_player("pe").len() as u64, "{r}");
         assert!(exe.to_string_lossy().ends_with(".exe"), "{}", exe.display());
         assert!(std::path::Path::new(r["bundle"].as_str().unwrap()).is_file());
         // A zip that cannot be written (a folder is in its place) does not
@@ -4205,4 +4225,90 @@ fn agent_runs_several_scripts_and_wires_signals() {
             2
         );
     });
+}
+
+#[test]
+fn project_settings_cover_icon_publisher_window_and_splash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(256, 256, image::Rgba([250, 120, 20, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+    std::fs::write(dir.path().join("assets/icon.png"), &png).unwrap();
+    let before = dispatch(&mut core, "project.settings", json!({})).unwrap();
+    assert_eq!(before["window"]["mode"], "Windowed");
+    assert_eq!(before["splash"]["made_with_ember"], false);
+    let r = dispatch(
+        &mut core,
+        "project.set_settings",
+        json!({
+            "name": "Slime Quest",
+            "icon": "assets/icon.png",
+            "company": "Slime Studio",
+            "copyright": "© 2026 Slime Studio",
+            "window": {"mode": "Borderless", "width": 1920, "height": 1080, "run_in_background": false},
+            "splash": {"made_with_ember": true, "seconds": 2.5},
+        }),
+    )
+    .unwrap();
+    assert_eq!(r["changed"], true);
+    assert_eq!(r["icon"], "assets/icon.png");
+    assert_eq!(r["window"]["mode"], "Borderless");
+    assert_eq!(r["window"]["run_in_background"], false);
+    assert_eq!(r["splash"]["seconds"], 2.5);
+    let m = ember_runtime::core::project::ProjectManifest::load(dir.path()).unwrap();
+    assert_eq!(m.player.company, "Slime Studio");
+    assert_eq!(m.window.title, "Slime Quest");
+    // Bad values are refused with the reason, and nothing changes.
+    for (params, want) in [
+        (json!({"icon": "assets/none.png"}), "icon"),
+        (json!({"window": {"width": 10}}), "width"),
+        (json!({"window": {"mode": "huge"}}), "window.mode"),
+        (json!({"splash": {"seconds": 99}}), "seconds"),
+    ] {
+        let e = dispatch(&mut core, "project.set_settings", params.clone()).unwrap_err();
+        assert!(e.contains(want), "{params}: {e}");
+    }
+    let again = dispatch(&mut core, "project.settings", json!({})).unwrap();
+    r.as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| *k != "changed")
+        .for_each(|(k, v)| assert_eq!(&again[k], v, "{k}"));
+}
+
+#[test]
+fn itch_status_reports_butler_and_the_upload_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    let s = dispatch(&mut core, "export.itch_status", json!({})).unwrap();
+    // Whether butler is installed depends on the machine; the shape does not.
+    assert!(s["installed"].is_boolean() && s["logged_in"].is_boolean());
+    assert_eq!(
+        s["ready"],
+        s["installed"].as_bool().unwrap() && s["logged_in"].as_bool().unwrap()
+    );
+    let s = dispatch(
+        &mut core,
+        "export.itch_status",
+        json!({"target": "linux", "project": "Me/My-Game", "folder": "/out/linux"}),
+    )
+    .unwrap();
+    assert_eq!(s["channel"], "linux");
+    let cmd: Vec<&str> = s["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(&cmd[..3], ["push", "/out/linux", "me/my-game:linux"]);
+    assert_eq!(cmd[3], "--userversion");
+    for bad in [
+        json!({"target": "amiga"}),
+        json!({"target": "linux", "project": "nope", "folder": "/x"}),
+    ] {
+        assert!(dispatch(&mut core, "export.itch_status", bad).is_err());
+    }
 }

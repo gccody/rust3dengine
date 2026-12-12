@@ -208,6 +208,9 @@ pub enum Command {
     UiAnchorPreset(ember_runtime::ui::layout::AnchorPreset, bool, bool),
     /// Toggle the live particle preview of the edited scene.
     ToggleParticlePreview,
+    /// Switch the Inspector and Scene Settings between the beginner's
+    /// Simple view and the full one (see [`super::simple_mode`]).
+    ToggleSimpleInspector,
     /// Recapture every reflection probe (after their surroundings changed).
     BakeReflectionProbes,
     /// Bake every active irradiance volume of the scene.
@@ -435,6 +438,7 @@ impl Command {
         Command::NavFitBounds,
         Command::UiNativeSize,
         Command::ToggleParticlePreview,
+        Command::ToggleSimpleInspector,
         Command::BakeReflectionProbes,
         Command::BakeLighting,
         Command::CancelLightingBake,
@@ -569,6 +573,7 @@ impl Command {
             Command::UiNativeSize => "Set UI Image to Native Size",
             Command::UiAnchorPreset(..) => "Apply Anchor Preset",
             Command::ToggleParticlePreview => "Toggle Particle Preview",
+            Command::ToggleSimpleInspector => "Toggle Simple Inspector",
             Command::BakeReflectionProbes => "Bake Reflection Probes",
             Command::BakeLighting => "Bake Lighting",
             Command::CancelLightingBake => "Cancel Lighting Bake",
@@ -621,6 +626,14 @@ impl Command {
             Command::NewScene => &["level", "map", "create scene"],
             Command::NewScript => &["create script", "code", "add script"],
             Command::Export => &["build", "package", "publish", "ship", "release"],
+            Command::ToggleSimpleInspector => &[
+                "simple mode",
+                "beginner",
+                "basic",
+                "advanced settings",
+                "show advanced",
+                "hide advanced",
+            ],
             Command::Import => &["add asset", "model", "gltf", "glb", "fbx", "obj"],
             Command::NewMaterial => &["create material", "shader"],
             Command::NewMaterialGraph => {
@@ -686,6 +699,17 @@ impl Command {
                 "pause menu",
                 "manifest",
                 "plugins",
+                "icon",
+                "splash",
+                "company",
+                "publisher",
+                "copyright",
+                "window mode",
+                "fullscreen",
+                "resolution",
+                "vsync",
+                "run in background",
+                "player settings",
             ],
             Command::ReloadPlugins => &["plugins", "addons", "editor scripts", "tool scripts"],
             Command::ToggleStats => &[
@@ -859,6 +883,7 @@ impl Command {
             Command::UiNativeSize => icons::FRAME_CORNERS,
             Command::UiAnchorPreset(..) => icons::ANCHOR,
             Command::ToggleParticlePreview => icons::FIRE,
+            Command::ToggleSimpleInspector => icons::SLIDERS_HORIZONTAL,
             Command::BakeReflectionProbes => icons::SPHERE,
             Command::BakeLighting => icons::LIGHTBULB,
             Command::CancelLightingBake => icons::STOP,
@@ -1546,7 +1571,9 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             ui.dialog = Some(Dialog::InputActions);
         }
         Command::ProjectSettings => {
-            ui.dialog = Some(Dialog::ProjectSettings(Box::new(core.project_settings())));
+            ui.dialog = Some(Dialog::ProjectSettings(Box::new(
+                super::project_settings_ui::ProjectSettingsDraft::new(core.project_settings()),
+            )));
         }
         Command::ReloadPlugins => {
             let n = core.reload_all_plugins();
@@ -1583,6 +1610,15 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             if core.cancel_irradiance_bake() {
                 ui.status("Lighting bake cancelled");
             }
+        }
+        Command::ToggleSimpleInspector => {
+            ui.prefs.inspector_simple = !ui.prefs.inspector_simple;
+            ui.prefs_dirty = true;
+            ui.status(if ui.prefs.inspector_simple {
+                "Simple inspector: advanced settings at their defaults are hidden"
+            } else {
+                "Full inspector: every setting is shown"
+            });
         }
         Command::ToggleParticlePreview => {
             let on = !core.particle_preview_enabled();
@@ -2632,11 +2668,13 @@ pub const PRESETS: &[(&str, &str, &[(&str, &str)])] = &[
             ("Spawn Point", icons::MAP_PIN),
             ("Checkpoint", icons::FLAG),
             ("Kill Zone", icons::SKULL),
+            ("Jump Pad", icons::ARROW_FAT_UP),
             ("Goal", icons::FLAG_CHECKERED),
             ("Coin", icons::COINS),
             ("Moving Platform", icons::ARROWS_HORIZONTAL),
             ("Enemy", icons::GHOST),
             ("Game Rules + HUD", icons::TROPHY),
+            ("Title Screen", icons::GAME_CONTROLLER),
         ],
     ),
     (
@@ -4092,6 +4130,21 @@ mod tests {
     }
 
     #[test]
+    fn simple_inspector_toggles_through_the_command_and_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        assert!(!ui.prefs.inspector_simple, "the full view by default");
+        assert!(Command::ALL.contains(&Command::ToggleSimpleInspector));
+        run(Command::ToggleSimpleInspector, &ctx, &mut core, &mut ui);
+        assert!(ui.prefs.inspector_simple);
+        assert!(ui.prefs_dirty, "the choice is saved with the preferences");
+        run(Command::ToggleSimpleInspector, &ctx, &mut core, &mut ui);
+        assert!(!ui.prefs.inspector_simple);
+    }
+
+    #[test]
     fn particle_preview_toggles_through_the_command() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = EditorCore::open(dir.path(), true).unwrap();
@@ -4519,6 +4572,20 @@ mod tests {
     }
 
     #[test]
+    fn the_gameplay_menu_lists_every_gameplay_piece() {
+        let (_, _, pieces) = PRESETS
+            .iter()
+            .find(|(g, _, _)| *g == GAMEPLAY_GROUP)
+            .unwrap();
+        let labels: Vec<&str> = pieces.iter().map(|(n, _)| *n).collect();
+        let expected: Vec<&str> = crate::core::GameplayPreset::ALL
+            .iter()
+            .map(|p| p.label())
+            .collect();
+        assert_eq!(labels, expected, "every piece is in the menu, in order");
+    }
+
+    #[test]
     fn presets_create_entities_at_spawn_point() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = EditorCore::open(dir.path(), true).unwrap();
@@ -4538,8 +4605,15 @@ mod tests {
                     "Checkpoint" | "Goal" => 4,
                     // Trigger root with the coin's disc.
                     "Coin" => 2,
+                    // Trigger root with its disc and arrow.
+                    "Jump Pad" => 3,
                     // Rules, canvas and its three texts.
                     "Game Rules + HUD" => 5,
+                    // Canvas, background, title, the column of three buttons
+                    // with their labels, the Options panel with its title,
+                    // label, slider (track, fill, handle and their areas) and
+                    // Back button.
+                    "Title Screen" => 21,
                     _ => 1,
                 };
                 assert_eq!(core.world.len(), before + expected, "{name}");
@@ -4560,12 +4634,13 @@ mod tests {
             let kinds = core.world.component_kinds(id).unwrap();
             assert!(kinds.iter().any(|k| k.name() == kind), "{name}");
         }
-        // Every group but Empty is a submenu, each short.
+        // Every group but Empty is a submenu, each short enough to fit a
+        // 768-pixel-high screen.
         assert!(
             PRESETS
                 .iter()
                 .skip(1)
-                .all(|(g, icon, items)| { !g.is_empty() && !icon.is_empty() && items.len() <= 8 })
+                .all(|(g, icon, items)| { !g.is_empty() && !icon.is_empty() && items.len() <= 12 })
         );
         // Area and spot lights from the menu hang in front of the camera,
         // above what the view looks at, and shine onto it; area lights are

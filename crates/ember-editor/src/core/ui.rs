@@ -487,6 +487,134 @@ fn build(w: &mut World, preset: UiPreset, parent: EntityId) -> EditorResult<Enti
     Ok(root)
 }
 
+/// The parts of a title screen menu (see [`build_title_menu`]), by the Title screen
+/// template's field names.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TitleMenu {
+    /// `(script field, entity)` for every part the template talks to.
+    pub fields: [(&'static str, EntityId); 8],
+}
+
+/// Builds a title screen's menu under the screen canvas `canvas` (laid out for its
+/// 1920×1080 reference): a full-screen dimmed background holding the game's `title`, a
+/// column of Play / Options / Quit buttons and a hidden Options panel with a Volume slider
+/// and Back. The Title screen template shows, hides and answers them.
+pub(super) fn build_title_menu(
+    w: &mut World,
+    canvas: EntityId,
+    title: &str,
+) -> EditorResult<TitleMenu> {
+    let menu = spawn(w, "Menu", canvas, UiRect::stretch())?;
+    // Dims the level behind it and catches the clicks meant for the menu.
+    put(w, menu, solid(Vec4::new(0.03, 0.04, 0.07, 0.82), 0.0))?;
+    let heading = spawn(
+        w,
+        "Title",
+        menu,
+        UiRect::centered(Vec2::new(0.0, -230.0), Vec2::new(1600.0, 200.0)),
+    )?;
+    put(
+        w,
+        heading,
+        readable(label_text(title, 120.0, UiHAlign::Center), 5.0),
+    )?;
+    let column = spawn(
+        w,
+        "Buttons",
+        menu,
+        UiRect::centered(Vec2::new(0.0, 130.0), Vec2::new(400.0, 300.0)),
+    )?;
+    let button = |w: &mut World,
+                  parent: EntityId,
+                  name: &str,
+                  text: &str,
+                  y: f32,
+                  color: Vec4|
+     -> EditorResult<EntityId> {
+        let b = build(w, UiPreset::Button, parent)?;
+        w.insert(b, ember_runtime::core::Name(name.into()))
+            .map_err(err)?;
+        put(
+            w,
+            b,
+            UiRect::centered(Vec2::new(0.0, y), Vec2::new(400.0, 84.0)),
+        )?;
+        put(w, b, solid(color, 10.0))?;
+        for label in w.children_ordered(b) {
+            put(w, label, label_text(text, 38.0, UiHAlign::Center))?;
+        }
+        Ok(b)
+    };
+    let play = button(w, column, "Play Button", "Play", -106.0, ACCENT)?;
+    let options = button(w, column, "Options Button", "Options", 0.0, CONTROL)?;
+    let quit = button(w, column, "Quit Button", "Quit", 106.0, CONTROL)?;
+    // The Options panel replaces the buttons while it is open.
+    let panel = spawn(
+        w,
+        "Options",
+        menu,
+        UiRect {
+            visible: false,
+            ..UiRect::centered(Vec2::new(0.0, 110.0), Vec2::new(760.0, 420.0))
+        },
+    )?;
+    put(w, panel, solid(Vec4::new(0.08, 0.09, 0.12, 0.95), 14.0))?;
+    let panel_title = spawn(
+        w,
+        "Options Title",
+        panel,
+        UiRect::centered(Vec2::new(0.0, -140.0), Vec2::new(600.0, 80.0)),
+    )?;
+    put(
+        w,
+        panel_title,
+        label_text("Options", 56.0, UiHAlign::Center),
+    )?;
+    let volume_label = spawn(
+        w,
+        "Volume Label",
+        panel,
+        UiRect::centered(Vec2::new(-240.0, -20.0), Vec2::new(200.0, 60.0)),
+    )?;
+    put(w, volume_label, label_text("Volume", 34.0, UiHAlign::Left))?;
+    let slider = build(w, UiPreset::Slider, panel)?;
+    w.insert(slider, ember_runtime::core::Name("Volume Slider".into()))
+        .map_err(err)?;
+    put(
+        w,
+        slider,
+        UiRect::centered(Vec2::new(90.0, -20.0), Vec2::new(440.0, 40.0)),
+    )?;
+    let fill_handle = w
+        .get::<UiSlider>(slider)
+        .map(|s| (s.fill, s.handle))
+        .ok_or_else(|| invalid("the slider preset has no slider"))?;
+    put(
+        w,
+        slider,
+        UiSlider {
+            value: 1.0,
+            step: 0.05,
+            fill: fill_handle.0,
+            handle: fill_handle.1,
+            ..UiSlider::default()
+        },
+    )?;
+    let back = button(w, panel, "Back Button", "Back", 130.0, CONTROL)?;
+    Ok(TitleMenu {
+        fields: [
+            ("menu", menu),
+            ("buttons", column),
+            ("play_button", play),
+            ("options_button", options),
+            ("quit_button", quit),
+            ("options_panel", panel),
+            ("volume_slider", slider),
+            ("back_button", back),
+        ],
+    })
+}
+
 fn unreachable_preset(preset: UiPreset) -> EditorResult<EntityId> {
     Err(invalid(format!(
         "{} is created without a parent",

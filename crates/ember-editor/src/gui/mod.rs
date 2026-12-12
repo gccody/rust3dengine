@@ -97,6 +97,7 @@ pub mod prefs_file;
 pub mod previews;
 pub mod probe_view;
 pub mod profiler_panel;
+pub mod project_settings_ui;
 pub mod prop_rows;
 pub mod quad_view;
 #[cfg(test)]
@@ -118,6 +119,7 @@ mod sequence_tests;
 pub mod sequence_ui;
 pub mod sequence_view;
 pub mod shader_ui;
+pub mod simple_mode;
 pub mod sound_status;
 pub mod stable_ids;
 pub mod state;

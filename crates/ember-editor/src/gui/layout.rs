@@ -580,6 +580,15 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let ctx = m.ctx().clone();
                 commands::run(Command::ToggleParticlePreview, &ctx, core, ui);
             }
+            let mut simple = ui.prefs.inspector_simple;
+            if m
+                .checkbox(&mut simple, "Simple inspector")
+                .on_hover_text("Hide advanced settings left at their defaults in the Inspector and Scene Settings, and use plainer names")
+                .changed()
+            {
+                let ctx = m.ctx().clone();
+                commands::run(Command::ToggleSimpleInspector, &ctx, core, ui);
+            }
             m.separator();
             commands::menu_item(m, Command::ToggleMaximize, core, ui);
             m.menu_button(format!("{}  Layout", icons::SQUARES_FOUR), |m| {
@@ -1172,6 +1181,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
         super::doc_viewer::new_script(core, ui, &code);
     }
     super::export_dialog::poll_zip(&ctx, core, ui);
+    super::export_dialog::poll_itch(&ctx, core, ui);
     super::code_nav::rename_window(&ctx, core, ui);
     if let Some(path) = super::code_nav::take_pending_toggle_comment(&ctx) {
         script_editor::toggle_comment_in(&ctx, ui, &path);

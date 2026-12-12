@@ -245,6 +245,11 @@ The editor creates elements from presets — UI Canvas, World Space Canvas,
 Panel, Text, Image, Button, Toggle, Slider, Text Field, Dropdown, Scroll View and
 Vertical/Horizontal/Grid Layout — each with working defaults and a canvas
 created when the scene has none (`EditorCore::create_ui`, RPC `ui.create`).
+**Create → Gameplay → Title Screen** builds a whole start menu instead: a
+canvas drawn over the HUD with the game's title, Play / Options / Quit
+buttons and an Options panel with a volume slider, run by the *Title screen*
+script template (see [Script templates](scripting-api.md#script-templates));
+it is a good starting point to restyle or extend.
 `ui.layout` returns every element's screen rect, corners, anchors and pivot
 for any resolution and DPI; `ui.hit`, `ui.set_rect`, `ui.anchor_preset` and
 `ui.native_size` support in-viewport editing; every change is undoable. In

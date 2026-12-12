@@ -53,7 +53,7 @@ starter game, as in the launcher).
 |-------|----------------|
 | **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag one onto another to put it inside. |
 | **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** to fly; the wheel zooms, **F** frames the selection. |
-| **Inspector** (right) | What the selected object is made of: position, mesh, physics, script… Hover any label for an explanation; click a number to type a new value. |
+| **Inspector** (right) | What the selected object is made of: position, mesh, physics, script… Hover any label for an explanation; click a number to type a new value. New to all this? Click **Simple** in its header: advanced settings you have not touched are hidden and some rows get plainer names. |
 | **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. |
 | **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. |
 | **Starter Content** (bottom) | Free models, materials and sounds to drag into your game (see [Starter Content](#starter-content)). |
@@ -417,9 +417,10 @@ the lava three times and **The lava got you!** appears.
 
 You don't have to write every rule yourself. **Create → Gameplay** makes
 ready-to-play pieces with their script already attached — **Spawn Point**,
-**Checkpoint**, **Kill Zone**, **Goal**, **Coin**, **Moving Platform**,
-**Enemy** and **Game Rules + HUD** (a score, a timer, win and lose messages
-and R to restart) — and **Create → Game UI → HUD Text** is a big outlined
+**Checkpoint**, **Kill Zone**, **Jump Pad**, **Goal**, **Coin**, **Moving
+Platform**, **Enemy**, **Game Rules + HUD** (a score, a timer, win and lose messages
+and R to restart), **Title Screen** (the menu the game opens on: Play,
+Options with a volume slider, Quit) — and **Create → Game UI → HUD Text** is a big outlined
 text already pinned to the top-left corner, like the `Score` you made in
 step 7. [Your first obby](#your-first-obby) builds a whole game from them.
 
@@ -537,7 +538,16 @@ next.
   unzip it and start the game.
 * **File → Project Settings** sets the game's name and version, and whether
   Escape opens a small pause menu (Resume / Quit) in the exported game. By
-  default it does, unless your scripts use Escape themselves.
+  default it does, unless your scripts use Escape themselves. Its other
+  tabs give the game its own **Icon** (a square PNG; you see it at every
+  size), a **Splash Screen** (your logo and/or "Made with Ember") and how
+  the **Window** opens: windowed or fullscreen, its size, and whether the
+  game keeps running in the background.
+* To put the game online, upload the zips to a page on
+  [itch.io](https://itch.io/game/new), or let the result page upload it
+  with itch.io's butler tool. [Shipping a game](shipping.md) walks through
+  it, with what Windows shows players for an unsigned game and how to sell
+  on Steam.
 
 Where the players for each system come from, how big a game is, native
 scripts and the details of Escape are in
@@ -602,28 +612,36 @@ negative Z goes away from the camera).
 7. **Create → Gameplay → Moving Platform**, **Position** `0`, `0.75`,
    `-17.5`. It slides 4 m towards the second platform and back, and carries
    the player. Its **Travel**, **Speed** and **Pause** are in the inspector.
-8. One more **Create → Blockout → Platform**, **Position** `0`, `0.75`,
-   `-21.5`, where the moving platform turns back.
-9. **Create → Gameplay → Kill Zone**, **Position** `0`, `1.15`, `-20.5` and
-   **Scale** `4`, `0.3`, `1`: a red stripe across the last platform that
-   sends the player back to the checkpoint. Jump over it.
-10. **Create → Gameplay → Goal**, **Position** `0`, `1`, `-23`, at the far
+8. Two more **Create → Blockout → Platform**, at `0`, `0.75`, `-21.5` and
+   at `0`, `0.75`, `-25.5`: one long deck where the moving platform turns
+   back.
+9. **Create → Gameplay → Kill Zone**, **Position** `0`, `1.15`, `-23.5` and
+   **Scale** `4`, `0.3`, `0.6`: a red stripe across the middle of the deck
+   that sends the player back to the checkpoint. Walk up to it and jump over.
+10. **Create → Gameplay → Goal**, **Position** `0`, `1`, `-26.5`, at the far
     end. Touching it wins.
 
 **Coins and rules**
 
 11. **Create → Gameplay → Coin** four times, at `0`, `1`, `-4`, at `1.2`,
     `2`, `-9`, at `0`, `2.5`, `-15` (over the gap: grab it from the moving
-    platform) and at `-1.2`, `2`, `-22.5`.
+    platform) and at `-1.2`, `2`, `-25.5`.
 12. **Create → Gameplay → Game Rules + HUD**. It counts the coins, shows a
     timer, and shows **You win!** at the goal; press **R** to play again.
     Its options (a time limit, a number of lives, the restart key) are in the
     inspector when you select `Game Rules`.
+13. **Create → Gameplay → Title Screen**. The game now opens on a menu with
+    the project's name, **Play**, **Options** (a volume slider) and
+    **Quit**; the level waits behind it until you press Play, and the arrow
+    keys, Enter and a gamepad work too. Change the title, the button texts
+    and colours by selecting them under `Title Screen` in the Hierarchy.
 
 Press **Play**, click the Scene view and run the course: walk off the pad,
 jump up to the checkpoint, ride the moving platform, hop the red stripe and
 touch the flag. Then make it yours: duplicate platforms with **Ctrl+D**,
-spread them further apart, add **Create → Gameplay → Enemy**, or give the
+spread them further apart, put a **Create → Gameplay → Jump Pad** in front
+of a high platform (its **Launch Speed** sets how high it throws you), add
+**Create → Gameplay → Enemy**, or give the
 platforms colours and models from the [Starter Content](#starter-content).
 The **Place** strip under the Scene view (**B**) puts platforms, ramps and
 stairs where you click, which is quicker than typing positions once you get
@@ -678,10 +696,13 @@ operations, shortcuts and options is in the
 
 ## Set the mood
 
-Open **Scene Settings** (the tab next to the Inspector) and pick a preset in
-**Sky & Ambient Light**: **Day**, **Sunset**, **Night**, **Overcast**,
-**Space** or **Studio**. Each one sets the sky, the sun and the exposure in
-one step (Ctrl+Z undoes it). With the *Physical* sky, the sun's
+Open **Scene Settings** (the tab next to the Inspector). **Quick setup** at
+the top has what you need most: pick a **Sky** (**Day**, **Sunset**,
+**Night**, **Overcast**, **Space** or **Studio**; each sets the sky, the sun
+and the exposure in one step, and Ctrl+Z undoes it), drag **Time of day** to
+move the sun from sunrise through noon to night, switch **Fog** on, and make
+the picture lighter or darker with **Brightness**. The same presets are
+buttons in **Sky & Ambient Light**. With the *Physical* sky, the sun's
 **Elevation** in the **Sun** section is the time of day: lower it and the sky
 turns red and the light orange; below the horizon the stars and the moon come
 out and the sun becomes moonlight. **Sky → Sky colour** is the quick

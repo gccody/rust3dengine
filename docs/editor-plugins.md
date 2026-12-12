@@ -239,7 +239,7 @@ module it imports reloads it too. New files start, deleted ones stop.
 Errors show in the Console and next to the plugin in Project Settings, and
 the script editor checks plugin files against the editor API.
 
-**Project Settings > Editor plugins** lists every plugin with its state
+**Project Settings > Plugins** lists every plugin with its state
 (running, disabled, does not compile, stopped) and lets you turn each on or
 off (remembered for this project in `.ember/plugins.json`) or restart it.
 Tools > Reload Editor Plugins restarts them all.

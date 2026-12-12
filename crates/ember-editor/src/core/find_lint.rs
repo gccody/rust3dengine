@@ -2,7 +2,18 @@
 //! (`world.find("Player")`) or tag (`has_tag("player")`,
 //! `world.find_tagged("player")`, `world.find_all("coin")`, an
 //! `export var target_tag: str = "player"` default) that nothing in the
-//! project has.
+//! project has, and a literal script field (`rules.get_int("scroe")`,
+//! `door.set_bool("open", true)`, `has_field("won")`) that no script of the
+//! project exports, or exports with a type the accessor cannot read.
+//!
+//! Fields are looked up by a string at run time too: `get_float("hp")` on
+//! an entity whose script calls the field `health` fails only when that
+//! line runs (often in a collision, minutes into a play test), and
+//! `has_field("won")` is quietly false forever. The checker knows every
+//! `export var` of the project's scripts (and the field values scenes and
+//! prefabs store), so it warns with the closest exported name as a quick
+//! fix, and names the right accessor when the type is wrong (`get_bool` of
+//! a `float` field).
 //!
 //! `world.find` looks an entity up by name at run time and returns an
 //! invalid entity when nothing matches, and a tag nobody carries makes
@@ -133,6 +144,11 @@ pub(crate) struct ProjectNames {
     pub(crate) prefab_tags: BTreeSet<String>,
     /// Tags the project's scripts add (`add_tag("…")`).
     pub(crate) script_tags: BTreeSet<String>,
+    /// The fields the project's scripts export, with every type they are
+    /// declared with (`None`: a type no accessor reads, or not known).
+    pub(crate) script_fields: BTreeMap<String, BTreeSet<Option<FieldType>>>,
+    /// Script fields scene and prefab files store values for.
+    pub(crate) stored_fields: BTreeSet<String>,
 }
 
 impl ProjectNames {
@@ -159,6 +175,9 @@ struct FileFacts {
     tags: BTreeSet<String>,
     /// Models a script spawns by a literal path.
     models: BTreeSet<String>,
+    /// A script's `export var`s and their types, or the script fields a
+    /// scene or prefab stores values for (type unknown).
+    fields: BTreeMap<String, Option<FieldType>>,
 }
 
 /// A file's facts with the stamp they were read at.
@@ -397,7 +416,14 @@ impl NameIndex {
                 out.given.extend(facts.names.iter().cloned());
                 out.script_tags.extend(facts.tags.iter().cloned());
                 models.extend(facts.models.iter().cloned());
+                for (field, ty) in &facts.fields {
+                    out.script_fields
+                        .entry(field.clone())
+                        .or_default()
+                        .insert(*ty);
+                }
             } else {
+                out.stored_fields.extend(facts.fields.keys().cloned());
                 out.entities.extend(facts.names.iter().cloned());
                 if path.ends_with(".prefab.ron") {
                     out.prefab_tags.extend(facts.tags.iter().cloned());
@@ -472,6 +498,7 @@ fn read_facts(assets: &dyn AssetSource, path: &str, size: Option<u64>) -> FileFa
             names: s.given_names,
             tags: s.added_tags,
             models: s.models,
+            fields: s.exports,
         };
     }
     let records: Option<Vec<EntityRecord>> = if lower.ends_with(".prefab.ron") {
@@ -490,6 +517,13 @@ fn read_facts(assets: &dyn AssetSource, path: &str, size: Option<u64>) -> FileFa
         }
         if let Some(Tags(t)) = r.tags {
             facts.tags.extend(t);
+        }
+        if let Some(script) = &r.script {
+            for slot in script.slots() {
+                for field in slot.fields.keys() {
+                    facts.fields.entry(field.clone()).or_insert(None);
+                }
+            }
         }
     }
     facts
@@ -550,6 +584,116 @@ pub(crate) struct Scan {
     pub(crate) added_tags: BTreeSet<String>,
     /// Models the script spawns by a literal path.
     pub(crate) models: BTreeSet<String>,
+    /// Script fields read or written by a literal name.
+    pub(crate) fields: Vec<FieldUse>,
+    /// The script's own `export var`s and their declared types.
+    pub(crate) exports: BTreeMap<String, Option<FieldType>>,
+}
+
+/// The value types the field accessors read and write (`get_float`,
+/// `set_vec3`, …), as Spark spells them.
+pub(crate) const FIELD_TYPES: [&str; 8] = [
+    "float", "int", "bool", "str", "vec2", "vec3", "quat", "entity",
+];
+
+/// A field type the accessors know (one of [`FIELD_TYPES`]).
+pub(crate) type FieldType = &'static str;
+
+/// Host modules with typed functions named like the field accessors
+/// (`save.set_int("score", 3)` stores a save-game key, not a field).
+const ACCESSOR_LOOKALIKE_MODULES: [&str; 2] = ["save", "prefs"];
+
+/// How a script uses a field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FieldVerb {
+    /// `x.get_float("hp")`.
+    Get,
+    /// `x.set_float("hp", v)`.
+    Set,
+    /// `x.has_field("hp")`.
+    Has,
+}
+
+/// A script field read or written by a literal name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FieldUse {
+    /// The field's name.
+    pub(crate) text: String,
+    /// Where the string literal is.
+    pub(crate) span: Span,
+    /// What the script does with it.
+    pub(crate) verb: FieldVerb,
+    /// The accessor's type (`None` for `has_field`).
+    pub(crate) ty: Option<FieldType>,
+}
+
+impl FieldUse {
+    /// The accessor as written (`get_float`).
+    fn accessor(&self) -> String {
+        match (self.verb, self.ty) {
+            (FieldVerb::Get, Some(t)) => format!("get_{t}"),
+            (FieldVerb::Set, Some(t)) => format!("set_{t}"),
+            _ => "has_field".into(),
+        }
+    }
+
+    /// Whether the accessor works on a field declared as `declared`: the
+    /// same type, an `int` field read as a float, or a float field given an
+    /// int (the engine converts ints to floats, never back).
+    fn accepts(&self, declared: FieldType) -> bool {
+        match (self.verb, self.ty) {
+            (FieldVerb::Has, _) | (_, None) => true,
+            (FieldVerb::Get, Some(t)) => t == declared || (t == "float" && declared == "int"),
+            (FieldVerb::Set, Some(t)) => t == declared || (t == "int" && declared == "float"),
+        }
+    }
+}
+
+/// The type of an accessor name: `Some((verb, type))` for `get_float`,
+/// `set_vec3`, `has_field`.
+fn field_accessor(name: &str) -> Option<(FieldVerb, Option<FieldType>)> {
+    if name == "has_field" {
+        return Some((FieldVerb::Has, None));
+    }
+    let (verb, ty) = if let Some(t) = name.strip_prefix("get_") {
+        (FieldVerb::Get, t)
+    } else {
+        (FieldVerb::Set, name.strip_prefix("set_")?)
+    };
+    FIELD_TYPES
+        .iter()
+        .find(|f| **f == ty)
+        .map(|f| (verb, Some(*f)))
+}
+
+/// The accessor type of a declared export type (`float`; an asset type such
+/// as `prefab` is a `str` path); `None` for types no accessor reads (enums,
+/// structs, arrays).
+fn field_type_of(declared: &str) -> Option<FieldType> {
+    FIELD_TYPES
+        .iter()
+        .find(|f| **f == declared)
+        .copied()
+        .or_else(|| ember_runtime::bindings::asset_type_extensions(declared).map(|_| "str"))
+}
+
+/// The type of an export declared without one, from its initializer's
+/// first tokens (`= 10.0`, `= -3`, `= vec3(…)`, `= "x"`).
+fn inferred_type(tokens: &[Token]) -> Option<FieldType> {
+    let first = match tokens.first().map(|t| &t.kind) {
+        Some(TokenKind::Minus) => tokens.get(1).map(|t| &t.kind),
+        k => k,
+    };
+    match first? {
+        TokenKind::Float(_) => Some("float"),
+        TokenKind::Int(_) => Some("int"),
+        TokenKind::True | TokenKind::False => Some("bool"),
+        TokenKind::Str(_) => Some("str"),
+        TokenKind::Ident(f) if tokens.get(1).is_some_and(|t| t.kind == TokenKind::LParen) => {
+            ["vec2", "vec3", "quat"].into_iter().find(|t| t == f)
+        }
+        _ => None,
+    }
 }
 
 /// `ns . f ( "text"` starting at token `i`: the string token.
@@ -653,6 +797,42 @@ pub(crate) fn scan(source: &str) -> Scan {
         {
             given.insert(text.to_string());
         }
+        // `x.get_float("hp")`, `x.set_int("score", …)`, `x.has_field("won")`
+        if let Some(t) = tokens.get(i..i + 6)
+            && t[1].kind == TokenKind::Dot
+            && let TokenKind::Ident(f) = &t[2].kind
+            && t[3].kind == TokenKind::LParen
+            && let TokenKind::Str(field) = &t[4].kind
+            && !field.is_empty()
+            && !matches!(&t[0].kind, TokenKind::Ident(m) if ACCESSOR_LOOKALIKE_MODULES.contains(&m.as_str()))
+            && let Some((verb, ty)) = field_accessor(f)
+            && t[5].kind
+                == if verb == FieldVerb::Set {
+                    TokenKind::Comma
+                } else {
+                    TokenKind::RParen
+                }
+        {
+            out.fields.push(FieldUse {
+                text: field.clone(),
+                span: t[4].span,
+                verb,
+                ty,
+            });
+        }
+        // `export var hp: float = 10.0`, `export var hp = 10.0`
+        if let Some(t) = tokens.get(i..i + 4)
+            && t[0].kind == TokenKind::Export
+            && t[1].kind == TokenKind::Var
+            && let TokenKind::Ident(field) = &t[2].kind
+        {
+            let ty = match (&t[3].kind, tokens.get(i + 4).map(|t| &t.kind)) {
+                (TokenKind::Colon, Some(TokenKind::Ident(declared))) => field_type_of(declared),
+                (TokenKind::Assign, _) => inferred_type(&tokens[i + 4..]),
+                _ => None,
+            };
+            out.exports.insert(field.clone(), ty);
+        }
         // `export var target_tag: str = "player"`
         if let Some(t) = tokens.get(i..i + 7)
             && t[0].kind == TokenKind::Export
@@ -753,7 +933,19 @@ pub(crate) fn find_warnings(
         }
     };
     let missing: Vec<&Lookup> = scan.lookups.iter().filter(|l| !world_has(l)).collect();
-    if missing.is_empty() {
+    // A field this script exports itself, with a type the accessor reads,
+    // needs no look at the project.
+    let fields: Vec<&FieldUse> = scan
+        .fields
+        .iter()
+        .filter(|f| {
+            !scan
+                .exports
+                .get(&f.text)
+                .is_some_and(|t| t.is_none_or(|t| f.accepts(t)))
+        })
+        .collect();
+    if missing.is_empty() && fields.is_empty() {
         return Vec::new();
     }
     let project = index.project(assets);
@@ -772,7 +964,7 @@ pub(crate) fn find_warnings(
     let mut tags: BTreeSet<&str> = project.tags().map(String::as_str).collect();
     let here = tags_here.unwrap_or_default();
     tags.extend(here.iter().map(String::as_str));
-    let diags: Vec<spark::Diagnostic> = missing
+    let mut diags: Vec<spark::Diagnostic> = missing
         .into_iter()
         .filter(|l| {
             if l.by.is_tag() {
@@ -820,7 +1012,129 @@ pub(crate) fn find_warnings(
             })
         })
         .collect();
+    diags.extend(field_warnings(&fields, &project, &scan));
     script_diagnostics(path, source, &diags)
+}
+
+/// The fields the built-in script templates export (see [`field_warnings`]).
+fn template_fields() -> &'static BTreeSet<String> {
+    static FIELDS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    FIELDS.get_or_init(|| {
+        crate::script_templates::SCRIPT_TEMPLATES
+            .iter()
+            .flat_map(|t| scan(t.source).exports.into_keys())
+            .collect()
+    })
+}
+
+/// Warnings for field accesses by a literal name (see the module docs): a
+/// field no script of the project exports and no scene stores, or one every
+/// script declares with a type the accessor cannot read. `scan` is the
+/// script being checked (its unsaved text): its own exports count, and a
+/// field it guards with `has_field("…")` is optional by design (a Door
+/// template whose Switch is not in the project yet), so a missing one is
+/// reported only when another exported name is close enough to be the
+/// one meant. The fields of the built-in script templates count as known
+/// (a Checkpoint sets the Spawn point's `respawn_position` before the
+/// level has a Spawn point, behind a check that one exists), but only for
+/// whether a field exists: their types are not this project's.
+fn field_warnings(
+    uses: &[&FieldUse],
+    project: &ProjectNames,
+    scan: &Scan,
+) -> Vec<spark::Diagnostic> {
+    let own = &scan.exports;
+    let guarded: BTreeSet<&str> = scan
+        .fields
+        .iter()
+        .filter(|f| f.verb == FieldVerb::Has)
+        .map(|f| f.text.as_str())
+        .collect();
+    let mut out = Vec::new();
+    for f in uses {
+        let mut types: BTreeSet<Option<FieldType>> = project
+            .script_fields
+            .get(&f.text)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(t) = own.get(&f.text) {
+            types.insert(*t);
+        }
+        let accessor = f.accessor();
+        if types.is_empty()
+            && !project.stored_fields.contains(&f.text)
+            && !template_fields().contains(&f.text)
+        {
+            let consequence = match f.verb {
+                FieldVerb::Has => "`has_field` will always be false".to_string(),
+                _ => format!("`{accessor}` will fail when it runs"),
+            };
+            let known = project
+                .script_fields
+                .keys()
+                .chain(&project.stored_fields)
+                .chain(own.keys())
+                .chain(template_fields())
+                .map(String::as_str);
+            let close = spark::did_you_mean(&f.text, known);
+            if close.is_none() && guarded.contains(f.text.as_str()) {
+                continue;
+            }
+            let mut d = spark::Diagnostic::warning(
+                format!(
+                    "no script in this project exports a field \"{}\"; {consequence}",
+                    f.text
+                ),
+                f.span,
+            );
+            if let Some(close) = close {
+                d = d
+                    .with_note(format!("help: did you mean \"{close}\"?"))
+                    .with_replacement(format!("{close:?}"));
+            }
+            out.push(d.with_note(format!(
+                "help: fields are the other script's `export var`s, e.g. `export var {}: {} = …`",
+                f.text,
+                f.ty.unwrap_or("float")
+            )));
+            continue;
+        }
+        // Every script that exports it declares a type the accessor cannot
+        // read or write (types no accessor knows, enums or structs, are
+        // left alone).
+        let declared: BTreeSet<FieldType> = types.iter().flatten().copied().collect();
+        if declared.is_empty() || types.contains(&None) || declared.iter().any(|t| f.accepts(t)) {
+            continue;
+        }
+        let list: Vec<&str> = declared.iter().copied().collect();
+        let first = list[0];
+        let right = match f.verb {
+            FieldVerb::Set => format!("set_{first}"),
+            _ => format!("get_{first}"),
+        };
+        out.push(
+            spark::Diagnostic::warning(
+                format!(
+                    "the field \"{}\" is {} {} in this project's scripts; `{accessor}` will fail when it runs",
+                    f.text,
+                    article(first),
+                    list.join(" or ")
+                ),
+                f.span,
+            )
+            .with_note(format!("help: use `{right}(\"{}\")`", f.text)),
+        );
+    }
+    out
+}
+
+/// "an" before `int`, "a" before the other type names.
+fn article(ty: &str) -> &'static str {
+    if ty.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
 }
 
 #[cfg(test)]
@@ -1283,5 +1597,158 @@ mod tests {
         );
         assert!(d.is_empty());
         assert_eq!(assets.lists.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn scan_finds_field_accesses_and_typed_exports() {
+        let src = "export var hp: float = 3.0\nexport var lives = 3\nexport var name = \"Bob\"\nexport var spot = vec3(0, 1, 0)\nexport var drop = -2.5\nexport var enemy: prefab = \"prefabs/a.prefab.ron\"\nexport var mode = Mode.Idle\nfn hit(other: entity) {\n    let a = other.get_float(\"hp\")\n    other.set_int(\"lives\", 2)\n    let b = other.has_field(\"won\")\n    save.set_int(\"best\", 3)\n    let c = prefs.get_float(\"volume\", 1.0)\n    let d = other.get_float(name)\n    let e = other.get_thing(\"x\")\n}\n";
+        let s = scan(src);
+        let uses: Vec<(&str, FieldVerb, Option<&str>)> = s
+            .fields
+            .iter()
+            .map(|f| (f.text.as_str(), f.verb, f.ty))
+            .collect();
+        assert_eq!(
+            uses,
+            [
+                ("hp", FieldVerb::Get, Some("float")),
+                ("lives", FieldVerb::Set, Some("int")),
+                ("won", FieldVerb::Has, None),
+            ],
+            "save/prefs keys, computed names and other methods are not fields"
+        );
+        assert_eq!((s.fields[0].span.line, s.fields[0].span.col), (9, 29));
+        let types: Vec<(&str, Option<&str>)> =
+            s.exports.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        assert_eq!(
+            types,
+            [
+                ("drop", Some("float")),
+                ("enemy", Some("str")),
+                ("hp", Some("float")),
+                ("lives", Some("int")),
+                ("mode", None),
+                ("name", Some("str")),
+                ("spot", Some("vec3")),
+            ]
+        );
+    }
+
+    #[test]
+    fn warns_for_fields_no_script_exports_or_reads_with_the_wrong_type() {
+        static GENERATION: AtomicU64 = AtomicU64::new(0);
+        let dir = tempfile::tempdir().unwrap();
+        let assets = FsAssetSource::new(dir.path());
+        write(
+            dir.path(),
+            "scripts/health.spk",
+            "export var health: float = 3.0\nexport var won = false\n",
+        );
+        // A scene stores a value for a field of a script not in the project.
+        let mut w = World::new();
+        let e = w.spawn_named("Keeper");
+        let mut script = ember_runtime::core::Script::new("scripts/gone.spk");
+        script
+            .slot_mut(0)
+            .unwrap()
+            .fields
+            .insert("lives".into(), ember_runtime::core::FieldValue::Int(3));
+        w.insert(e, script).unwrap();
+        let scene = SceneFile::from_world(&w, "Main", Default::default());
+        write(
+            dir.path(),
+            "scenes/main.scene.ron",
+            &scene.to_ron().unwrap(),
+        );
+        let index = NameIndex::with_generation(&GENERATION);
+        let src = "export var count = 3\nfn hit(other: entity) {\n    let a = other.get_float(\"health\")\n    let b = other.get_float(\"helth\")\n    let c = other.get_bool(\"health\")\n    let d = other.get_int(\"lives\")\n    let e = other.has_field(\"trophy\") and other.get_bool(\"trophy\")\n    save.set_int(\"helth\", 3)\n    other.set_int(\"health\", 3)\n    other.set_float(\"count\", 1.0)\n    let g = other.get_float(\"count\")\n    let h = other.get_bool(\"won\")\n    let k = other.has_field(\"helht\")\n}\n";
+        let d = find_warnings(&index, &assets, &[], "scripts/game.spk", src);
+        let lines: Vec<u32> = d.iter().map(|d| d.line).collect();
+        // Line 7 guards an optional field with `has_field` (no warning);
+        // line 13 guards a misspelt one (a warning).
+        assert_eq!(lines, [4, 5, 10, 13], "{d:#?}");
+        let msg = |i: usize| d[i].message.as_str();
+        assert!(msg(0).contains("no script in this project exports a field \"helth\""));
+        assert!(msg(0).contains("`get_float` will fail"), "{}", msg(0));
+        assert_eq!(d[0].suggestion.as_deref(), Some("\"health\""));
+        assert!(
+            msg(1).contains("\"health\" is a float") && msg(1).contains("`get_bool`"),
+            "{}",
+            msg(1)
+        );
+        assert!(
+            d[1].help
+                .iter()
+                .any(|h| h.contains("get_float(\"health\")"))
+        );
+        assert!(msg(2).contains("\"count\" is an int"), "{}", msg(2));
+        assert!(d[2].help.iter().any(|h| h.contains("set_int(\"count\")")));
+        assert!(
+            msg(3).contains("`has_field` will always be false"),
+            "{}",
+            msg(3)
+        );
+        assert_eq!(d[3].suggestion.as_deref(), Some("\"health\""));
+        // Exporting the field fixes it.
+        write(
+            dir.path(),
+            "scripts/trophy.spk",
+            "export var trophy = true\nexport var helth = 1.0\n",
+        );
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+        let d = find_warnings(&index, &assets, &[], "scripts/game.spk", src);
+        let lines: Vec<u32> = d.iter().map(|d| d.line).collect();
+        assert_eq!(lines, [5, 10, 13], "{d:#?}");
+    }
+
+    #[test]
+    fn the_example_projects_use_only_fields_their_scripts_export() {
+        // No false alarms on real games: every field the example projects
+        // and templates read or write by name is exported with a type the
+        // accessor reads.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../projects");
+        let mut checked = 0;
+        for project in std::fs::read_dir(&root).unwrap().flatten() {
+            let dir = project.path();
+            if !dir.join("ember.project.ron").is_file() {
+                continue;
+            }
+            let assets = FsAssetSource::new(&dir);
+            let index = NameIndex::default();
+            for path in assets.list().into_iter().filter(|p| p.ends_with(".spk")) {
+                let source = assets.read_string(&path).unwrap();
+                let s = scan(&source);
+                checked += s.fields.len();
+                let project_names = index.project(&assets);
+                let uses: Vec<&FieldUse> = s.fields.iter().collect();
+                let d = field_warnings(&uses, &project_names, &s);
+                assert!(
+                    d.is_empty(),
+                    "{}/{path}: {:#?}",
+                    dir.display(),
+                    d.iter().map(|d| &d.message).collect::<Vec<_>>()
+                );
+            }
+        }
+        assert!(checked > 0, "the examples read fields by name");
+        // The script templates, all in one project (they talk to each
+        // other through fields).
+        let all = tempfile::tempdir().unwrap();
+        for (i, t) in crate::script_templates::SCRIPT_TEMPLATES.iter().enumerate() {
+            write(all.path(), &format!("scripts/t{i}.spk"), t.source);
+        }
+        let assets = FsAssetSource::new(all.path());
+        let project = NameIndex::default().project(&assets);
+        for t in crate::script_templates::SCRIPT_TEMPLATES {
+            let s = scan(t.source);
+            let uses: Vec<&FieldUse> = s.fields.iter().collect();
+            let d = field_warnings(&uses, &project, &s);
+            assert!(
+                d.is_empty(),
+                "{}: {:#?}",
+                t.name,
+                d.iter().map(|d| &d.message).collect::<Vec<_>>()
+            );
+        }
     }
 }

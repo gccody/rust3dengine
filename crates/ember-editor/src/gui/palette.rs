@@ -423,7 +423,7 @@ mod tests {
         let mut ui = UiState::default();
         ui.assets.files = vec![
             "scripts/player.spk".into(),
-            "audio/jump.wav".into(),
+            "audio/whoosh.wav".into(),
             "textures/brick.png".into(),
         ];
         (dir, core, ui)
@@ -433,10 +433,12 @@ mod tests {
     fn finds_every_kind_of_asset() {
         let (_d, core, ui) = setup();
         let ctx = crate::gui::ran_context();
-        let e = entries(&ctx, &core, &ui, "jump");
+        // (A name the Create menu also has, "jump", lists Create › Gameplay
+        // › Jump Pad first: see `questions_find_create_items_and_documentation`.)
+        let e = entries(&ctx, &core, &ui, "whoosh");
         assert_eq!(
             e.first().map(|e| &e.action),
-            Some(&PaletteAction::RevealAsset("audio/jump.wav".into()))
+            Some(&PaletteAction::RevealAsset("audio/whoosh.wav".into()))
         );
         let e = entries(&ctx, &core, &ui, "player");
         assert!(

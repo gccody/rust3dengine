@@ -90,6 +90,8 @@ pub struct Simulation {
     started: bool,
     audio_started: BTreeSet<EntityId>,
     scene_name: String,
+    /// Scenes switched to so far (see [`Simulation::scene_switches`]).
+    scene_switches: u64,
     /// Paused by the host (the editor's pause button).
     host_paused: bool,
     /// The rest of the current frame (non-empty only while a hook is paused
@@ -157,6 +159,7 @@ impl Simulation {
             started: false,
             audio_started: BTreeSet::new(),
             scene_name: scene.name.clone(),
+            scene_switches: 0,
             host_paused: false,
             steps: VecDeque::new(),
             pending_reloads: Vec::new(),
@@ -291,6 +294,15 @@ impl Simulation {
     /// Has [`Simulation::start`] run?
     pub fn is_started(&self) -> bool {
         self.started
+    }
+
+    /// How many times the running scene was replaced (by
+    /// [`Simulation::load_scene`] or a script's scene change). A host that
+    /// sees it change during a frame knows the frame included loading, and
+    /// starts the next frame's clock after it so loading time does not
+    /// count as game time.
+    pub fn scene_switches(&self) -> u64 {
+        self.scene_switches
     }
 
     /// Scene display name.
@@ -882,6 +894,7 @@ impl Simulation {
         // It runs before persistent entities are copied, so whatever it
         // changes on them (results saved to a game manager on level exit)
         // is carried over.
+        self.scene_switches += 1;
         let had_job = self.state.is_loading_scene();
         let doomed: Vec<EntityId> = self
             .state

@@ -78,7 +78,10 @@ this page is compiled by the test suite
 | `UserInputService:IsKeyDown(Enum.KeyCode.W)` | `input.key_down("W")` |
 | `InputBegan` for a key | `input.key_pressed("Space")` (true for one frame) |
 | `part:ApplyImpulse(v)` | `e.apply_impulse(v)` |
-| `part.AssemblyLinearVelocity` | `e.velocity` |
+| `part.AssemblyLinearVelocity` | `e.velocity` (a physics body, or a player's character: `other.velocity = vec3(0, 14, 0)` is a jump pad) |
+| `Humanoid.WalkSpeed` / `Humanoid.JumpPower` | the Player script's `speed` field / `self.set_jump_height(2.0)` |
+| `Humanoid:Move(dir)` | `self.walk(dir * speed, dt)` in `on_fixed_update` |
+| `Humanoid.Jump = true` | `self.jump()` |
 | `task.wait(2)` | `wait(2.0)` in a coroutine (see below) |
 | `task.spawn(f, a)` / `task.defer(f, a)` | `start(f, a)` (runs in this frame's coroutine pass, like `task.defer`) |
 | `task.cancel(thread)` | `h.stop()` where `h = start(...)` |

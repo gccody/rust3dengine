@@ -13,10 +13,11 @@ use std::collections::BTreeMap;
 
 use egui::{RichText, Ui};
 use ember_runtime::core::glam::{EulerRot, Quat, Vec3};
+use ember_runtime::core::render_features::DepthOfField;
 use ember_runtime::core::scene::EntityRecord;
 use ember_runtime::core::{
-    AlphaMode, BodyType, Camera, Collider, ColliderShape, CombineRule, ComponentKind, EntityId,
-    Joint, MeshSource, Name, Primitive, RigidBody, Tags, Transform, World,
+    AlphaMode, AudioSource, BodyType, Camera, Collider, ColliderShape, CombineRule, ComponentKind,
+    EntityId, Joint, MeshRenderer, MeshSource, Name, Primitive, RigidBody, Tags, Transform, World,
 };
 use serde_json::Value as Json;
 use spark::{Type, Value};
@@ -24,6 +25,7 @@ use spark::{Type, Value};
 use super::commands;
 use super::icons;
 use super::reflect::{self, FieldCtx};
+use super::simple_mode;
 use super::state::{Dialog, UiState};
 use super::theme::PALETTE;
 use super::widgets::{self, component_card, row, row_with_tip};
@@ -291,6 +293,22 @@ pub fn card_rank(kind: &str) -> u8 {
     }
 }
 
+/// Room the header's Simple toggle takes beside the name field.
+const SIMPLE_TOGGLE_WIDTH: f32 = 66.0;
+
+/// The header's Simple / full view switch (see [`super::simple_mode`]).
+/// Returns true when clicked.
+fn simple_toggle(u: &mut Ui, simple: bool) -> bool {
+    let text = RichText::new(format!("{}  Simple", icons::SLIDERS_HORIZONTAL)).small();
+    u.add(egui::Button::selectable(simple, text))
+        .on_hover_text(if simple {
+            "Simple view: advanced settings left at their defaults are hidden and some rows have plainer names. Click for every setting."
+        } else {
+            "Switch to the Simple view: hide advanced settings left at their defaults (decal layers, clearcoat, shadow details, …) and use plainer names."
+        })
+        .clicked()
+}
+
 /// The blockout piece whose generated part `id` is, if it is one.
 pub fn blockout_owner(world: &World, id: EntityId) -> Option<EntityId> {
     let parent = world.parent(id)?;
@@ -384,6 +402,7 @@ pub(super) fn primitive_name(p: Primitive) -> &'static str {
 /// Draws the inspector for the selection.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     super::light_units::sync_pref(u.ctx(), &mut ui.prefs.physical_light_units);
+    simple_mode::sync(u.ctx(), ui.prefs.inspector_simple);
     // A connection row's "select the target" button (last frame).
     if let Some(target) = super::inspector_script::take_select_request(u.ctx())
         && core.active_world().contains(target)
@@ -522,7 +541,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     egui::TextEdit::singleline(&mut name)
                         .font(egui::TextStyle::Heading)
                         .hint_text("Unnamed entity")
-                        .desired_width(u.available_width() - 64.0),
+                        .desired_width(u.available_width() - 64.0 - SIMPLE_TOGGLE_WIDTH),
                 );
                 if ui.inspector.focus_name.take_if(|e| *e == id).is_some() {
                     let len = name.chars().count();
@@ -533,6 +552,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 }
                 u.label(RichText::new(format!("#{}", id.0)).color(PALETTE.text_faint).monospace())
                     .on_hover_text("Entity id (stable; scripts and the API refer to entities by id)");
+                if simple_toggle(u, ui.prefs.inspector_simple) {
+                    actions.push(InspectorAction::Command(commands::Command::ToggleSimpleInspector));
+                }
             });
             if !others.is_empty() {
                 super::focus::multi_edit_banner(u, core, ui);
@@ -760,6 +782,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             u.add_space(6.0);
             if !folder {
                 add = add_component_button(u, &rec, &mut ui.inspector.add_filter);
+            }
+            if simple_mode::hidden_note(u) {
+                actions.push(InspectorAction::Command(
+                    commands::Command::ToggleSimpleInspector,
+                ));
             }
             u.add_space(40.0);
         });
@@ -1170,7 +1197,7 @@ pub fn run_material_request(
         MaterialRequest::CopyShader { id, preset } => {
             let result = super::shader_ui::apply_copy(core, &preset).and_then(|path| {
                 core.edit("Use shader copy", |w, _| {
-                    if let Some(mut mr) = w.get_mut::<ember_runtime::core::MeshRenderer>(id) {
+                    if let Some(mut mr) = w.get_mut::<MeshRenderer>(id) {
                         mr.material.shader = Some(path.clone());
                     }
                     Ok(())
@@ -1406,7 +1433,7 @@ fn fit_kind(
     collider: Option<&Collider>,
 ) -> Option<crate::core::FitShape> {
     let primitive = world
-        .get::<ember_runtime::core::MeshRenderer>(id)
+        .get::<MeshRenderer>(id)
         .is_some_and(|m| matches!(m.mesh, MeshSource::Primitive(_)));
     if primitive {
         return None;
@@ -1419,7 +1446,7 @@ fn fit_kind(
 fn has_mesh(world: &World, id: EntityId) -> bool {
     std::iter::once(id)
         .chain(world.descendants(id))
-        .any(|e| world.has::<ember_runtime::core::MeshRenderer>(e))
+        .any(|e| world.has::<MeshRenderer>(e))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1503,7 +1530,9 @@ fn component_body(
                     Some("The primary camera renders the game when playing."),
                     |u| widgets::checkbox(u, &mut cam.primary).changed(),
                 );
-                c |= super::inspector_render::depth_of_field_ui(u, id, &mut cam.depth_of_field);
+                if simple_mode::show_advanced(u, cam.depth_of_field == DepthOfField::default()) {
+                    c |= super::inspector_render::depth_of_field_ui(u, id, &mut cam.depth_of_field);
+                }
                 camera_buttons(u, core, actions);
             }
         }
@@ -1583,24 +1612,35 @@ fn component_body(
                     },
                 );
                 let casts = mr.cast_shadows && !blended;
-                c |= row_with_tip(
+                let defaults = MeshRenderer::default();
+                if simple_mode::show_advanced(
                     u,
-                    "Double-sided shadows",
-                    Some(
-                        "On: both faces cast shadows. Off: faces turned away from the light cast none (unless the material is double sided), so an open-topped mesh such as a roof tile lets light through its open side, like Godot's default. Closed meshes look the same either way.",
-                    ),
-                    |u| {
-                        u.add_enabled(casts, egui::Checkbox::new(&mut mr.double_sided_shadows, ""))
+                    mr.double_sided_shadows == defaults.double_sided_shadows,
+                ) {
+                    c |= row_with_tip(
+                        u,
+                        "Double-sided shadows",
+                        Some(
+                            "On: both faces cast shadows. Off: faces turned away from the light cast none (unless the material is double sided), so an open-topped mesh such as a roof tile lets light through its open side, like Godot's default. Closed meshes look the same either way.",
+                        ),
+                        |u| {
+                            u.add_enabled(
+                                casts,
+                                egui::Checkbox::new(&mut mr.double_sided_shadows, ""),
+                            )
                             .changed()
-                    },
-                );
-                c |= super::inspector_decal::decal_layers_row(
-                    u,
-                    "Decal layers",
-                    "Decal layers this mesh is on: a decal paints it only when the decal's cull mask shares one. None keeps every decal off it.",
-                    (id.0, "decal_layers"),
-                    &mut mr.decal_layers,
-                );
+                        },
+                    );
+                }
+                if simple_mode::show_advanced(u, mr.decal_layers == defaults.decal_layers) {
+                    c |= super::inspector_decal::decal_layers_row(
+                        u,
+                        "Decal layers",
+                        "Decal layers this mesh is on: a decal paints it only when the decal's cull mask shares one. None keeps every decal off it.",
+                        (id.0, "decal_layers"),
+                        &mut mr.decal_layers,
+                    );
+                }
                 let mut requests = Vec::new();
                 c |= super::material_ui::mesh_section(u, core, id, mr, ctx, &mut requests);
                 actions.extend(requests.into_iter().map(InspectorAction::Material));
@@ -1662,6 +1702,7 @@ fn component_body(
                 }
                 // Forces only move dynamic bodies: the rest is disabled, not hidden.
                 let dynamic = rb.body_type == BodyType::Dynamic;
+                let rb_defaults = RigidBody::default();
                 u.add_enabled_ui(dynamic, |u| {
                     c |= row_with_tip(
                         u,
@@ -1693,74 +1734,85 @@ fn component_body(
                         Some("Never tips over or spins (lock rotation): typical for characters."),
                         |u| widgets::checkbox(u, &mut rb.lock_rotations).changed(),
                     );
-                    c |= row_with_tip(
-                        u,
-                        "Fast-moving",
-                        Some("Continuous collision: stops fast objects (bullets) from passing through thin walls. Costs more."),
-                        |u| widgets::checkbox(u, &mut rb.ccd).changed(),
-                    );
-                    c |= row_with_tip(
-                        u,
-                        "Sleep when resting",
-                        Some("Resting bodies stop simulating until something touches them (saves time)."),
-                        |u| widgets::checkbox(u, &mut rb.can_sleep).changed(),
-                    );
-                });
-                egui::CollapsingHeader::new(
-                    RichText::new(format!("{}  Constraints & mass", icons::LOCK))
-                        .color(PALETTE.text_dim),
-                )
-                .id_salt(("rb_more", id.0))
-                .show(u, |u| {
-                    for (label, tip, axes) in [
-                        (
-                            "Freeze position",
-                            "Stops movement along these world axes.",
-                            &mut rb.lock_translation,
-                        ),
-                        (
-                            "Freeze rotation",
-                            "Stops rotation around these axes.",
-                            &mut rb.lock_rotation,
-                        ),
-                    ] {
-                        c |= row_with_tip(u, label, Some(tip), |u| {
-                            let mut ch = false;
-                            for (i, a) in ["X", "Y", "Z"].iter().enumerate() {
-                                ch |= u.checkbox(&mut axes[i], *a).changed();
-                            }
-                            ch
-                        });
+                    if simple_mode::show_advanced(u, rb.ccd == rb_defaults.ccd) {
+                        c |= row_with_tip(
+                            u,
+                            "Fast-moving",
+                            Some("Continuous collision: stops fast objects (bullets) from passing through thin walls. Costs more."),
+                            |u| widgets::checkbox(u, &mut rb.ccd).changed(),
+                        );
                     }
-                    c |= row_with_tip(
-                        u,
-                        "Mass",
-                        Some("Explicit mass in kg. 0 = computed from the colliders' density."),
-                        |u| widgets::drag_f32(u, &mut rb.mass, 0.05, 0.0..=1e7).changed(),
-                    );
-                    let mut has_com = rb.center_of_mass.is_some();
-                    c |= row_with_tip(
-                        u,
-                        "Custom center of mass",
-                        Some("Off: computed from the colliders."),
-                        |u| {
-                            let ch = widgets::checkbox(u, &mut has_com).changed();
-                            if ch {
-                                rb.center_of_mass = has_com.then_some(Vec3::ZERO);
-                            }
-                            ch
-                        },
-                    );
-                    if let Some(com) = &mut rb.center_of_mass {
-                        c |= widgets::vec3_row(u, "Center of mass", com, 0.01);
+                    if simple_mode::show_advanced(u, rb.can_sleep == rb_defaults.can_sleep) {
+                        c |= row_with_tip(
+                            u,
+                            "Sleep when resting",
+                            Some("Resting bodies stop simulating until something touches them (saves time)."),
+                            |u| widgets::checkbox(u, &mut rb.can_sleep).changed(),
+                        );
                     }
-                    c |= row_with_tip(
-                        u,
-                        "Interpolate",
-                        Some("Smooths motion between physics steps on high-refresh displays."),
-                        |u| widgets::checkbox(u, &mut rb.interpolate).changed(),
-                    );
                 });
+                let constraints_default = rb.lock_translation == rb_defaults.lock_translation
+                    && rb.lock_rotation == rb_defaults.lock_rotation
+                    && rb.mass == rb_defaults.mass
+                    && rb.center_of_mass == rb_defaults.center_of_mass
+                    && rb.interpolate == rb_defaults.interpolate;
+                if simple_mode::show_advanced(u, constraints_default) {
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("{}  Constraints & mass", icons::LOCK))
+                            .color(PALETTE.text_dim),
+                    )
+                    .id_salt(("rb_more", id.0))
+                    .show(u, |u| {
+                        for (label, tip, axes) in [
+                            (
+                                "Freeze position",
+                                "Stops movement along these world axes.",
+                                &mut rb.lock_translation,
+                            ),
+                            (
+                                "Freeze rotation",
+                                "Stops rotation around these axes.",
+                                &mut rb.lock_rotation,
+                            ),
+                        ] {
+                            c |= row_with_tip(u, label, Some(tip), |u| {
+                                let mut ch = false;
+                                for (i, a) in ["X", "Y", "Z"].iter().enumerate() {
+                                    ch |= u.checkbox(&mut axes[i], *a).changed();
+                                }
+                                ch
+                            });
+                        }
+                        c |= row_with_tip(
+                            u,
+                            "Mass",
+                            Some("Explicit mass in kg. 0 = computed from the colliders' density."),
+                            |u| widgets::drag_f32(u, &mut rb.mass, 0.05, 0.0..=1e7).changed(),
+                        );
+                        let mut has_com = rb.center_of_mass.is_some();
+                        c |= row_with_tip(
+                            u,
+                            "Custom center of mass",
+                            Some("Off: computed from the colliders."),
+                            |u| {
+                                let ch = widgets::checkbox(u, &mut has_com).changed();
+                                if ch {
+                                    rb.center_of_mass = has_com.then_some(Vec3::ZERO);
+                                }
+                                ch
+                            },
+                        );
+                        if let Some(com) = &mut rb.center_of_mass {
+                            c |= widgets::vec3_row(u, "Center of mass", com, 0.01);
+                        }
+                        c |= row_with_tip(
+                            u,
+                            "Interpolate",
+                            Some("Smooths motion between physics steps on high-refresh displays."),
+                            |u| widgets::checkbox(u, &mut rb.interpolate).changed(),
+                        );
+                    });
+                }
                 if rec.collider.is_none() && !has_child_collider(core.active_world(), id) {
                     u.add_space(2.0);
                     egui::Frame::new()
@@ -1870,16 +1922,25 @@ fn component_body(
                 }
                 let mut idx = buses.iter().position(|b| *b == current).unwrap_or(0);
                 let refs: Vec<&str> = buses.iter().map(String::as_str).collect();
-                if row_with_tip(
-                    u,
-                    "Bus",
-                    Some("Mixer bus this sound plays on (volume, effects, pausing)."),
-                    |u| widgets::combo(u, ("bus", id.0), &mut idx, &refs),
-                ) {
+                let ad = AudioSource::default();
+                if simple_mode::show_advanced(u, current == "sfx")
+                    && row_with_tip(
+                        u,
+                        "Bus",
+                        Some("Mixer bus this sound plays on (volume, effects, pausing)."),
+                        |u| widgets::combo(u, ("bus", id.0), &mut idx, &refs),
+                    )
+                {
                     a.bus = buses[idx].clone();
                     c = true;
                 }
-                egui::CollapsingHeader::new(RichText::new(format!("{}  Playback", icons::SLIDERS)).color(PALETTE.text_dim))
+                let playback_default = a.stream == ad.stream
+                    && a.priority == ad.priority
+                    && a.max_instances == ad.max_instances
+                    && a.refuse_over_limit == ad.refuse_over_limit
+                    && a.fade_in == ad.fade_in;
+                if simple_mode::show_advanced(u, playback_default) {
+                    egui::CollapsingHeader::new(RichText::new(format!("{}  Playback", icons::SLIDERS)).color(PALETTE.text_dim))
                     .id_salt(("audio_more", id.0))
                     .show(u, |u| {
                         c |= row_with_tip(u, "Stream", Some("Stream from disk instead of decoding into memory (long music/ambience). Long clips stream automatically."), |u| widgets::checkbox(u, &mut a.stream).changed());
@@ -1901,7 +1962,15 @@ fn component_body(
                             widgets::drag_f32(u, &mut a.fade_in, 0.01, 0.0..=60.0).changed()
                         });
                     });
-                if a.spatial {
+                }
+                let spatial_default = a.rolloff == ad.rolloff
+                    && a.rolloff_factor == ad.rolloff_factor
+                    && a.min_distance == ad.min_distance
+                    && a.doppler == ad.doppler
+                    && a.cone_inner_angle == ad.cone_inner_angle
+                    && a.cone_outer_angle == ad.cone_outer_angle
+                    && a.cone_outer_volume == ad.cone_outer_volume;
+                if a.spatial && simple_mode::show_advanced(u, spatial_default) {
                     egui::CollapsingHeader::new(RichText::new(format!("{}  3D sound", icons::EAR)).color(PALETTE.text_dim))
                         .id_salt(("audio_3d", id.0))
                         .show(u, |u| {
@@ -2653,6 +2722,7 @@ pub(super) fn layer_mask_row(
 
 fn collider_ui(u: &mut Ui, id: EntityId, col: &mut Collider, layer_names: &[String]) -> bool {
     let mut c = false;
+    let defaults = Collider::default();
     let names = ["Box", "Sphere", "Capsule", "Cylinder"];
     let kind = match col.shape {
         ColliderShape::Box { .. } => 0,
@@ -2744,16 +2814,18 @@ fn collider_ui(u: &mut Ui, id: EntityId, col: &mut Collider, layer_names: &[Stri
         c |= row_with_tip(u, "Friction", Some("0 = ice, 1 = rubber."), |u| {
             widgets::drag_f32(u, &mut col.friction, 0.01, 0.0..=10.0).changed()
         });
-        let rules = CombineRule::ALL;
-        let rnames: Vec<String> = rules.iter().map(|r| format!("{r:?}")).collect();
-        let rrefs: Vec<&str> = rnames.iter().map(String::as_str).collect();
-        let mut idx = rules
-            .iter()
-            .position(|r| *r == col.friction_combine)
-            .unwrap_or(0);
-        if widgets::combo_row(u, "Friction combine", ("fc", id.0), &mut idx, &rrefs) {
-            col.friction_combine = rules[idx];
-            c = true;
+        if simple_mode::show_advanced(u, col.friction_combine == defaults.friction_combine) {
+            let rules = CombineRule::ALL;
+            let rnames: Vec<String> = rules.iter().map(|r| format!("{r:?}")).collect();
+            let rrefs: Vec<&str> = rnames.iter().map(String::as_str).collect();
+            let mut idx = rules
+                .iter()
+                .position(|r| *r == col.friction_combine)
+                .unwrap_or(0);
+            if widgets::combo_row(u, "Friction combine", ("fc", id.0), &mut idx, &rrefs) {
+                col.friction_combine = rules[idx];
+                c = true;
+            }
         }
         c |= row_with_tip(
             u,
@@ -2767,16 +2839,23 @@ fn collider_ui(u: &mut Ui, id: EntityId, col: &mut Collider, layer_names: &[Stri
             Some("Mass per cubic metre; with the size, determines the body's mass."),
             |u| widgets::drag_f32(u, &mut col.density, 0.01, 0.0..=1e5).changed(),
         );
-        c |= row_with_tip(u, "Contact threshold", Some("on_contact fires when the contact force rises above this (N). 0 reports every new impact."), |u| {
-            widgets::drag_f32(u, &mut col.contact_force_threshold, 0.1, 0.0..=1e9).changed()
-        });
+        if simple_mode::show_advanced(u, col.contact_force_threshold == defaults.contact_force_threshold) {
+            c |= row_with_tip(u, "Contact threshold", Some("on_contact fires when the contact force rises above this (N). 0 reports every new impact."), |u| {
+                widgets::drag_f32(u, &mut col.contact_force_threshold, 0.1, 0.0..=1e9).changed()
+            });
+        }
     });
-    egui::CollapsingHeader::new(RichText::new(format!("{}  Layers", icons::STACK)).color(PALETTE.text_dim))
-        .id_salt(("layers", id.0))
-        .show(u, |u| {
-            c |= layer_mask_row(u, "Belongs to", "Layers this collider is on.", (id.0, "layers"), &mut col.layers, layer_names);
-            c |= layer_mask_row(u, "Collides with", "Layers this collider touches. Two colliders interact only if each one's layers are in the other's mask.", (id.0, "mask"), &mut col.mask, layer_names);
-        });
+    if simple_mode::show_advanced(
+        u,
+        col.layers == defaults.layers && col.mask == defaults.mask,
+    ) {
+        egui::CollapsingHeader::new(RichText::new(format!("{}  Layers", icons::STACK)).color(PALETTE.text_dim))
+            .id_salt(("collision_layers", id.0))
+            .show(u, |u| {
+                c |= layer_mask_row(u, "Belongs to", "Layers this collider is on.", (id.0, "layers"), &mut col.layers, layer_names);
+                c |= layer_mask_row(u, "Collides with", "Layers this collider touches. Two colliders interact only if each one's layers are in the other's mask.", (id.0, "mask"), &mut col.mask, layer_names);
+            });
+    }
     c
 }
 
@@ -3222,10 +3301,7 @@ mod tests {
         let ball = w.spawn_named("s");
         w.insert(
             ball,
-            ember_runtime::core::MeshRenderer::primitive(
-                Primitive::Sphere,
-                ember_runtime::core::Material::default(),
-            ),
+            MeshRenderer::primitive(Primitive::Sphere, ember_runtime::core::Material::default()),
         )
         .unwrap();
         let capsule = Collider {
@@ -3242,10 +3318,7 @@ mod tests {
         assert!(!has_mesh(&w, model));
         w.insert(
             part,
-            ember_runtime::core::MeshRenderer::primitive(
-                Primitive::Cube,
-                ember_runtime::core::Material::default(),
-            ),
+            MeshRenderer::primitive(Primitive::Cube, ember_runtime::core::Material::default()),
         )
         .unwrap();
         assert!(has_mesh(&w, model));
@@ -3297,7 +3370,7 @@ mod tests {
                 .unwrap();
                 w.insert(
                     part,
-                    ember_runtime::core::MeshRenderer::primitive(
+                    MeshRenderer::primitive(
                         Primitive::Cube,
                         ember_runtime::core::Material::default(),
                     ),

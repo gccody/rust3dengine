@@ -225,12 +225,14 @@ pub fn mesh_section(
     // Overrides start from the unlayered source values (emission not yet multiplied by its
     // strength), so switching one on keeps the look.
     let base = effective.first().map(|e| e.base.clone());
-    c |= overrides_section(
-        u,
-        id.0,
-        &mut mr.material_overrides,
-        base.as_ref().unwrap_or(&mr.material),
-    );
+    if super::simple_mode::show_advanced(u, mr.material_overrides.count() == 0) {
+        c |= overrides_section(
+            u,
+            id.0,
+            &mut mr.material_overrides,
+            base.as_ref().unwrap_or(&mr.material),
+        );
+    }
     if any_inline {
         if !layered.is_empty() {
             widgets::hint(
@@ -244,7 +246,10 @@ pub fn mesh_section(
     // assets without a shader of their own (see `lookdev::layer_material`), so it stays
     // visible (and removable) whenever it is set.
     let has_asset = mr.material_asset.as_deref().is_some_and(|p| !p.is_empty());
-    if shader_row_visible(has_asset, mr.material.shader.as_deref()) {
+    let shader_set = mr.material.shader.as_deref().is_some_and(|s| !s.is_empty());
+    if shader_row_visible(has_asset, mr.material.shader.as_deref())
+        && super::simple_mode::show_advanced(u, !shader_set)
+    {
         if has_asset && let Some(hint) = inline_shader_hint(&effective) {
             widgets::hint(u, hint);
         }
@@ -1025,8 +1030,14 @@ pub fn material_fields(u: &mut Ui, salt: u64, m: &mut Material, ctx: &mut FieldC
             "Lower the alpha of Base color to make the surface see-through.",
         );
     }
-    c |= super::inspector_render::layers_ui(u, salt, &mut m.layers);
-    c |= super::inspector_render::stylized_ui(u, salt, &mut m.stylized);
+    // Clearcoat, sheen and toon shading are for look-development; the
+    // Simple view leaves them out until one is used.
+    if super::simple_mode::show_advanced(u, m.layers == Default::default()) {
+        c |= super::inspector_render::layers_ui(u, salt, &mut m.layers);
+    }
+    if super::simple_mode::show_advanced(u, m.stylized == Default::default()) {
+        c |= super::inspector_render::stylized_ui(u, salt, &mut m.stylized);
+    }
     c
 }
 

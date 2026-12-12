@@ -178,8 +178,8 @@ pub enum Dialog {
     Shortcuts,
     /// The project's input actions and bindings.
     InputActions,
-    /// The project's settings (name, version, Escape menu), being edited.
-    ProjectSettings(Box<crate::core::ProjectSettings>),
+    /// File → Project Settings: the settings being edited and the open tab.
+    ProjectSettings(Box<super::project_settings_ui::ProjectSettingsDraft>),
     /// About Ember.
     About,
     /// Starting play mode with script errors.
@@ -384,6 +384,8 @@ pub struct Prefs {
     pub export_target: Option<String>,
     /// Player executables chosen in the export dialog, by target name.
     pub export_players: BTreeMap<String, PathBuf>,
+    /// The itch.io project (`user/game`) uploads went to, by project folder.
+    pub itch_projects: BTreeMap<String, String>,
     /// Keyboard shortcuts: preset and the user's remapped commands.
     pub keymap: super::keymap::KeymapPrefs,
     /// Opening scripts in an external code editor.
@@ -394,6 +396,10 @@ pub struct Prefs {
     pub save_blocked: bool,
     /// Light intensities are typed in lux / candela instead of Ember units.
     pub physical_light_units: bool,
+    /// The Inspector and Scene Settings show the beginner's Simple view:
+    /// advanced settings left at their defaults are hidden and some rows
+    /// have plainer names (see [`super::simple_mode`]).
+    pub inspector_simple: bool,
     /// Placed pieces arrive world-aligned (stairs and ramps rise along +Z)
     /// instead of rising away from the camera (their low end towards the
     /// viewer, turned in quarter turns; see `place_palette::placement_yaw`).
@@ -449,10 +455,12 @@ impl Default for Prefs {
             recent_projects: Vec::new(),
             export_target: None,
             export_players: BTreeMap::new(),
+            itch_projects: BTreeMap::new(),
             keymap: Default::default(),
             external_editor: Default::default(),
             save_blocked: false,
             physical_light_units: false,
+            inspector_simple: false,
             place_world_aligned: false,
             place_labels: true,
             docs_docked: true,
@@ -486,6 +494,11 @@ impl Prefs {
         }
         self.export_players
             .retain(|name, path| known(name) && !path.as_os_str().is_empty());
+        self.itch_projects
+            .retain(|_, p| crate::core::itch::check_project(p).is_ok());
+        while self.itch_projects.len() > 64 {
+            self.itch_projects.pop_first();
+        }
         self.keymap.sanitize();
         self.external_editor.sanitize();
         super::layouts::sanitize_saved(&mut self.layouts);
@@ -849,6 +862,9 @@ pub struct UiState {
     /// The exported game being zipped (or the last zip made); outlives the
     /// Export dialog (see `export_dialog`).
     pub export_zip: Option<super::export_dialog::ZipJob>,
+    /// The itch.io upload running or finished last (see
+    /// `crate::core::itch`).
+    pub itch_push: Option<crate::core::itch::PushJob>,
     /// Rendered previews of materials, models and skies (thumbnails, material inspector).
     pub previews: super::previews::Previews,
     /// The system file dialogs (File → Import); unavailable by default (tests), detected
@@ -1062,6 +1078,7 @@ impl Default for UiState {
             doc_viewer: None,
             rename: None,
             export_zip: None,
+            itch_push: None,
             previews: Default::default(),
             native_dialogs: Default::default(),
             material_asset: None,

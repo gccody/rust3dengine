@@ -82,6 +82,7 @@ const EMBEDDED: &[(&str, &str)] = &[
         "editor-plugins.md",
         include_str!("../../../../docs/editor-plugins.md"),
     ),
+    ("shipping.md", include_str!("../../../../docs/shipping.md")),
 ];
 
 /// Where the online copy of the documentation lives.
@@ -99,6 +100,7 @@ pub const HELP_PAGES: &[(&str, &str)] = &[
     ("Spark language reference", "spark/spec.md"),
     ("Game UI guide", "ui.md"),
     ("Sequencer & cinematics", "sequencer.md"),
+    ("Shipping your game", "shipping.md"),
     ("Editor plugins & tool scripts", "editor-plugins.md"),
     ("Editor automation (JSON-RPC)", "rpc.md"),
 ];

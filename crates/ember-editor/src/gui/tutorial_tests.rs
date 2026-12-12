@@ -658,21 +658,26 @@ fn the_first_obby_is_built_from_gameplay_pieces_and_plays() {
         [0.0, 0.75, -17.5],
     );
     obby_piece(&mut core, &mut ui, doc, "Platform", [0.0, 0.75, -21.5]);
-    let kill = obby_piece(&mut core, &mut ui, doc, "Kill Zone", [0.0, 1.15, -20.5]);
-    assert!(doc.contains("**Scale** `4`, `0.3`, `1`"));
+    obby_piece(&mut core, &mut ui, doc, "Platform", [0.0, 0.75, -25.5]);
+    let kill = obby_piece(&mut core, &mut ui, doc, "Kill Zone", [0.0, 1.15, -23.5]);
+    assert!(doc.contains("**Scale** `4`, `0.3`, `0.6`"));
     core.edit("Scale", |w, _| {
-        w.get_mut::<Transform>(kill).unwrap().scale = Vec3::new(4.0, 0.3, 1.0);
+        w.get_mut::<Transform>(kill).unwrap().scale = Vec3::new(4.0, 0.3, 0.6);
         Ok(())
     })
     .unwrap();
-    obby_piece(&mut core, &mut ui, doc, "Goal", [0.0, 1.0, -23.0]);
+    // Room to land after the moving platform and to run up to the stripe: the stripe
+    // starts at least 3 m into the deck (its near edge is at z = -19.5).
+    let near_edge = -23.5 + 0.3;
+    assert!(-19.5 - near_edge >= 3.0);
+    obby_piece(&mut core, &mut ui, doc, "Goal", [0.0, 1.0, -26.5]);
 
     // Coins and rules.
     let coins = [
         [0.0, 1.0, -4.0],
         [1.2, 2.0, -9.0],
         [0.0, 2.5, -15.0],
-        [-1.2, 2.0, -22.5],
+        [-1.2, 2.0, -25.5],
     ];
     for at in coins {
         obby_piece(&mut core, &mut ui, doc, "Coin", at);
@@ -722,7 +727,7 @@ fn the_first_obby_is_built_from_gameplay_pieces_and_plays() {
     let at = position(&mut core, player);
     assert!((at.z + 9.0).abs() < 0.5, "back at {at}");
     // …and so does the kill zone.
-    teleport(&mut core, player, Vec3::new(0.0, 1.8, -20.5));
+    teleport(&mut core, player, Vec3::new(0.0, 1.8, -23.5));
     until_respawns(&mut core, 3);
     let at = position(&mut core, player);
     assert!((at.z + 9.0).abs() < 0.5, "back at {at}");
@@ -736,7 +741,7 @@ fn the_first_obby_is_built_from_gameplay_pieces_and_plays() {
     let score = text(&mut core, "Score Text").0;
     assert!(score.contains("Coins 4 / 4"), "{score}");
     assert_eq!(export_of(&core, "Game Rules", "won"), Value::Bool(false));
-    teleport(&mut core, player, Vec3::new(0.0, 2.0, -23.0));
+    teleport(&mut core, player, Vec3::new(0.0, 2.0, -26.5));
     core.step(20, DT).unwrap();
     assert_eq!(export_of(&core, "Game Rules", "won"), Value::Bool(true));
     let (message, shown) = text(&mut core, "Message Text");

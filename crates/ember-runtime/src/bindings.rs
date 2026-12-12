@@ -12,9 +12,9 @@ use ember_core::glam::{Quat, Vec2, Vec3, Vec4};
 use ember_core::input::{Key, MouseButton};
 use ember_core::lighting::AreaLight;
 use ember_core::{
-    AlphaMode, BodyType, Collider, ColliderShape, ComponentKind, DirectionalLight, EntityId,
-    FieldValue, MeshRenderer, MeshSource, Name, PointLight, Primitive, RigidBody, Script,
-    SpotLight, Tags, Transform, Velocity,
+    AlphaMode, BodyType, CharacterController, Collider, ColliderShape, ComponentKind,
+    DirectionalLight, EntityId, FieldValue, MeshRenderer, MeshSource, Name, PointLight, Primitive,
+    RigidBody, Script, SpotLight, Tags, Transform, Velocity,
 };
 use spark::{HostRegistry, StandardHooks, Type, Value};
 
@@ -672,6 +672,11 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let id = entity(a, 0)?;
             alive(s, id)?;
+            // A walking character's velocity is its motor's (`character_velocity`):
+            // its kinematic body reports none.
+            if let Some(up) = s.world.get::<CharacterController>(id).map(|c| c.up) {
+                return Ok(Value::Vec3(s.physics.character_velocity(id, up)));
+            }
             let v = s
                 .physics
                 .linear_velocity(id)
@@ -683,6 +688,14 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let id = entity(a, 0)?;
             alive(s, id)?;
             let v = finite3(vec3(a, 1)?, "velocity")?;
+            // On a character controller, setting the body's velocity would do nothing
+            // (the motor moves it): `velocity` means the character's velocity, so a jump
+            // pad written `other.velocity = vec3(0, 14, 0)` launches it, as in Roblox
+            // and Unity.
+            if let Some(up) = s.world.get::<CharacterController>(id).map(|c| c.up) {
+                crate::bindings_character::set_character_velocity(s, id, up, v)?;
+                return unit();
+            }
             s.physics.set_velocity(&mut s.world, id, Some(v), None);
             unit()
         }

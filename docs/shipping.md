@@ -1,0 +1,198 @@
+# Shipping a game
+
+This page follows a game from **File → Export Game…** to players' machines:
+what the exported files are, how to give the game its icon and publisher,
+how to share it (a zip, itch.io), and what Windows, macOS and Steam expect.
+How exporting itself works (players for each system, native scripts, game
+size) is in [Exporting in detail](editor-reference.md#exporting-in-detail).
+
+## Before you export: Project Settings
+
+**File → Project Settings…** holds everything about the game that is not a
+scene or a script. It has four tabs, also reachable over RPC
+(`project.settings` / `project.set_settings`, see [rpc.md](rpc.md)):
+
+| Tab | Settings |
+|-----|----------|
+| **General** | Game name (the window title and the executable's name), version, **Company** and **Copyright** (shown in the Windows executable's *Properties → Details* and the macOS app's *Get Info*), and what Escape does. |
+| **Window** | How the game starts: **Windowed**, **Fullscreen (borderless)** (covers the screen at the desktop resolution; what most games call fullscreen) or **Exclusive fullscreen** (switches the monitor to the chosen resolution, borderless where the system does not allow it). The window size or resolution with common presets, **Resizable**, **Vsync**, and **Run in background** (off: the game and its sounds pause while another window has the focus). Scripts can still change the mode, size and vsync at run time (`display.*`). |
+| **Icon** | A square PNG (256×256 or larger is best). The preview shows it at 16, 32, 64 and 256 pixels, as the system will. Without one the game uses Ember's flame. |
+| **Splash Screen** | An optional image and/or **Made with Ember**, its duration (0.5 to 10 seconds) and background colour, with a preview laid out exactly as the game draws it. |
+
+The icon is used everywhere the system shows the game:
+
+* **Windows**: written into the `.exe` itself (Explorer, the taskbar,
+  Alt+Tab, shortcuts), together with the version details. Ember does this
+  in pure Rust, so exporting for Windows from Linux or macOS brands the
+  executable too.
+* **macOS**: `<game>.app/Contents/Resources/<game>.icns`, named by the
+  app's `Info.plist` (Finder, the Dock).
+* **Linux**: `<game>.png` and `<game>.desktop` next to the executable.
+  The running window also carries the icon and is named after the
+  executable, which the `.desktop` entry matches (`StartupWMClass`), so
+  docks show the right icon once the entry is installed: copy
+  `<game>.desktop` to `~/.local/share/applications/` and `<game>.png` to
+  `~/.local/share/icons/` (or keep the `.desktop` file next to the game
+  and double-click it; it starts the executable beside it).
+
+**When the game's clock starts.** The exported game does not count the time
+its window takes to open and its first frame takes to draw: scripts get
+`on_start` and a first frame with no time passing, and `time` starts at zero
+with the first frame on screen. With a splash screen, the game starts when
+the splash ends (a key or click skips it after a moment) while the splash
+fades out over it. A frame in which the game switched scenes does not count
+either, so loading a level does not eat into a countdown.
+
+**A start menu.** Players expect a game to open on a title screen rather than
+drop them straight into the level. **Create → Gameplay → Title Screen**
+adds one: the game's name, **Play**, **Options** (a volume slider kept for
+the next time the game runs) and **Quit**, usable with the mouse, the
+keyboard and a gamepad, with the level paused behind it until Play.
+
+## Sharing the game
+
+**A zip.** On the export result page, **Create .zip** packs exactly the
+exported game (executable, `.pak`, the native scripts library if any; or
+the whole macOS app) into `<game>-<system>.zip`, with the executable
+permission recorded so it starts after unzipping on any system.
+`ember-editor export … --zip` does the same from the command line. Players
+unzip it and start the game; nothing else needs installing (no runtimes,
+no redistributables).
+
+**itch.io** is the easiest place to put a first game online:
+
+1. Create an account and **Upload new project** on
+   [itch.io](https://itch.io/game/new). Set *Kind of project* to
+   *Downloadable*.
+2. Under *Uploads*, upload each zip and tick its platform (Windows, macOS,
+   Linux). itch.io shows players the right one.
+3. Set the price (or *No payments*), visibility to *Public*, and save.
+
+**butler**, itch.io's upload tool, uploads only what changed and keeps
+versions. Install it from [itch.io/docs/butler](https://itch.io/docs/butler/)
+(or let the itch app install it) and run `butler login` once in a terminal;
+butler keeps its own login, Ember never sees or stores it. Then the export
+result page offers **Upload to itch.io**: type your project as
+`your-name/your-game` (remembered per project) and it runs
+
+```sh
+butler push <export folder> your-name/your-game:<windows|linux|mac> --userversion <version>
+```
+
+in the background, showing butler's progress. Without butler, or before
+`butler login`, the page says what to do instead. The editor never uploads
+anything unless you click **Upload**.
+
+## Shipping on Windows
+
+**What to ship.** The export folder: `<game>.exe`, `<game>.pak`, and
+`<game>_scripts.dll` when scripts were compiled to native code. The player
+only uses DLLs that come with Windows 10 and 11 (and the GPU driver), so
+there is nothing else to install. Release players use the GUI subsystem: no
+console window opens behind the game. Players' saves, settings, logs and
+crash reports go to `%APPDATA%\Ember\<identifier>\`.
+
+**SmartScreen.** A browser marks downloaded files (and the files unzipped
+from a downloaded zip) as coming from the internet. Starting an unsigned
+`.exe` marked like that shows *"Windows protected your PC"*; players click
+**More info → Run anyway**. Tell them so on your download page, or sign the
+executable:
+
+* A code-signing certificate from a certificate authority, or Microsoft's
+  Azure Artifact Signing (formerly Trusted Signing) service, signs the
+  game as you. SmartScreen still learns a new certificate's reputation
+  from downloads over time; signing removes the *"Unknown publisher"* and
+  lets that reputation build.
+* Sign **after** exporting: Ember writes the icon and version details into
+  the executable, which would break an existing signature, so it refuses to
+  re-brand a signed player. Export, then sign the exported `.exe` (and the
+  scripts `.dll` if there is one).
+* On Windows, with the Windows SDK's `signtool`:
+
+  ```bat
+  signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f cert.pfx /p <password> my-game.exe
+  ```
+
+* On Linux or macOS, with `osslsigncode` (`apt install osslsigncode`,
+  `brew install osslsigncode`):
+
+  ```sh
+  osslsigncode sign -pkcs12 cert.pfx -pass <password> -n "My Game" \
+      -t http://timestamp.digicert.com -h sha256 \
+      -in my-game.exe -out my-game-signed.exe
+  ```
+
+  Check it with `osslsigncode verify my-game-signed.exe`, then rename it
+  back to `my-game.exe` (the `.pak` is found by the executable's name).
+
+Games installed through Steam or the itch app are not marked as downloaded,
+so SmartScreen does not stop them.
+
+**Trying a Windows export without Windows.** Wine runs exported games on
+Linux (`wine my-game.exe`), with Vulkan through the GPU's driver. The
+automated check `cargo test -p ember-runtime --test windows_export --
+--ignored` exports the starter game for Windows with an icon and publisher,
+reads the resources back and plays it under Wine.
+
+## Steam
+
+Ember does **not** integrate Steamworks: there is no Spark API for
+achievements, stats, the Steam overlay's purchase flow, workshop or lobbies,
+and the player does not load `steam_api64.dll`. A game can still be sold
+and launched through Steam, with the overlay (Steam injects it into Vulkan
+and DirectX games itself):
+
+1. In Steamworks, create the app; it comes with a depot per platform
+   (for example 1234561 for Windows, 1234562 for Linux).
+2. Upload with SteamPipe: install the Steamworks SDK's `steamcmd`, and
+   describe the build in an app build script that maps each export folder
+   to its depot:
+
+   ```
+   "AppBuild"
+   {
+       "AppID" "1234560"
+       "Desc" "1.0.0"
+       "ContentRoot" "my_game-build/"
+       "BuildOutput" "steam-output/"
+       "Depots"
+       {
+           "1234561" { "FileMapping" { "LocalPath" "windows/*" "DepotPath" "." "recursive" "1" } }
+           "1234562" { "FileMapping" { "LocalPath" "linux/*" "DepotPath" "." "recursive" "1" } }
+       }
+   }
+   ```
+
+   then `steamcmd +login <builder account> +run_app_build app_build.vdf +quit`
+   and set the build live on a branch in the Steamworks site.
+3. In the app's *Installation → General* settings, add a launch option per
+   platform: executable `my-game.exe` (Windows) or `my-game` (Linux).
+4. Ship the whole export folder per depot: the executable, its `.pak` and
+   the scripts library when there is one. Steam keeps the executable
+   permission on Linux.
+
+Features that need the Steamworks API itself (achievements, stats, cloud
+saves beyond Steam Auto-Cloud, which only needs the save folder set in
+Steamworks: `%APPDATA%/Ember/<identifier>/saves` on Windows,
+`~/.local/share/ember/<identifier>/saves` on Linux) are not available from
+Spark today.
+
+## The web (not yet)
+
+Ember does not export for the web. What a WebAssembly export would take, for
+whoever picks it up:
+
+* **Rendering**: wgpu runs on WebGPU (and WebGL2 with fewer features); the
+  renderer's compute passes (GPU skinning, particles, SSAO) need WebGPU.
+  winit has a web backend for the window and input.
+* **Threads**: the player renders on a second thread and decodes assets in
+  the background; browsers only allow threads with cross-origin isolation
+  (special server headers) and `SharedArrayBuffer`, so a single-threaded
+  frame loop is the realistic start.
+* **Scripts**: the Cranelift JIT cannot generate code inside WebAssembly; the
+  interpreter works, or the ahead-of-time C could be compiled to WebAssembly
+  with the game (`spark/aot.md`).
+* **Audio** (kira on cpal's Web Audio backend, started on the first click),
+  **assets** (the `.pak` fetched over HTTP instead of read from disk),
+  **saves** (browser storage instead of files), and no crash handler or
+  minidumps. Physics (rapier) and navigation already build for WebAssembly.

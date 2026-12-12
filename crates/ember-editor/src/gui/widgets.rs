@@ -131,8 +131,11 @@ pub fn row_with_tip<R>(
                 }
             });
         }
+        // The Simple view's plainer name, drawn only: ids, overrides and
+        // mixed marks above still key on the real label.
+        let shown = super::simple_mode::display_label(ui.ctx(), label);
         let galley = ui.painter().layout(
-            label.to_string(),
+            shown.to_string(),
             egui::FontId::proportional(theme::BODY_SIZE - 0.5),
             label_color,
             lw - 6.0,
@@ -141,7 +144,7 @@ pub fn row_with_tip<R>(
         let text_pos = egui::pos2(rect.min.x, rect.center().y - galley.rows[0].height() / 2.0);
         if truncated {
             let one = ui.painter().layout_no_wrap(
-                ellipsize(label, lw - 6.0, ui),
+                ellipsize(&shown, lw - 6.0, ui),
                 egui::FontId::proportional(theme::BODY_SIZE - 0.5),
                 label_color,
             );
@@ -161,10 +164,10 @@ pub fn row_with_tip<R>(
         };
         match (tip, truncated) {
             (Some(t), _) => {
-                resp.on_hover_text(format!("{label}\n\n{t}"));
+                resp.on_hover_text(format!("{shown}\n\n{t}"));
             }
             (None, true) => {
-                resp.on_hover_text(label);
+                resp.on_hover_text(shown.as_ref());
             }
             _ => {}
         }
@@ -864,7 +867,9 @@ pub fn picker_keys(ui: &Ui, id: egui::Id, query: &str, len: usize) -> (Option<us
         (
             i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
             i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-            i.key_pressed(egui::Key::Enter),
+            // Enter belongs to the open picker: it must not also press the
+            // default button of the dialog the picker is in.
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
         )
     });
     if len == 0 {

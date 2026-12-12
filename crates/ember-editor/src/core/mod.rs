@@ -45,6 +45,7 @@ pub use collider_fit::{FitShape, fit_shape};
 pub use script_attach::{AttachOutcome, body_label, body_name};
 pub use sky_presets::SkyPreset;
 pub mod gameplay_presets;
+pub mod itch;
 pub mod project_settings;
 pub mod static_movers;
 pub use gameplay_presets::GameplayPreset;
@@ -1773,7 +1774,9 @@ impl EditorCore {
     /// The `export var name: entity` fields of a script that its code uses
     /// (reads or calls methods on anywhere besides the declaration). The
     /// inspector marks such a field "not set" while no entity is assigned:
-    /// `target.send(...)` on it would reach no one. Cached with
+    /// `target.send(...)` on it would reach no one. A field the code checks
+    /// with `name.valid()` is optional by design (a title screen's `hud`,
+    /// hidden only when there is one) and left out. Cached with
     /// [`EditorCore::script_exports`].
     pub fn script_used_entity_exports(&self, path: &str) -> std::collections::BTreeSet<String> {
         let exports = self.script_exports(path);
@@ -1807,6 +1810,7 @@ impl EditorCore {
                         && o.key.file == path
                 })
             })
+            .filter(|name| !checks_valid(&source, name))
             .map(str::to_string)
             .collect();
         if let Some(c) = self.export_cache.borrow_mut().get_mut(path) {
@@ -2482,4 +2486,16 @@ fn remap_strings(v: &mut serde_json::Value, f: &dyn Fn(&str) -> Option<String>) 
             .fold(false, |acc, x| remap_strings(x, f) | acc),
         _ => false,
     }
+}
+
+/// Whether `source` calls `name.valid()` (the variable `name`, not a longer
+/// one ending in it): the script handles the entity being missing.
+fn checks_valid(source: &str, name: &str) -> bool {
+    let needle = format!("{name}.valid()");
+    source.match_indices(&needle).any(|(at, _)| {
+        !source[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+    })
 }

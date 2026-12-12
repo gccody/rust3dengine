@@ -495,3 +495,107 @@ fn paste_settings_reads_text_copied_in_another_editor() {
     }
     super::scene_settings::set_search_text(&h.ctx, "");
 }
+
+#[test]
+fn quick_setup_sets_the_sky_time_of_day_fog_and_brightness() {
+    use crate::core::SkyPreset;
+    use crate::core::sky_presets::{find_sun, matching_preset, sun_direction, time_of_day_of};
+    let mut h = scene_settings();
+    assert!(h.find_containing("Quick setup").is_some());
+    for label in ["Sky", "Time of day", "Fog", "Brightness"] {
+        assert!(h.find(label).is_some(), "{label}");
+    }
+    // The sky menu applies a preset (sky, exposure and sun).
+    let menu = h
+        .texts()
+        .iter()
+        .find(|(t, r)| {
+            (t == "Custom" || SkyPreset::ALL.iter().any(|p| p.label() == t))
+                && (r.center().y - h.find("Sky").unwrap().center().y).abs() < 8.0
+        })
+        .map(|(_, r)| *r)
+        .expect("the sky menu");
+    h.click(menu.center());
+    h.idle();
+    let sunset = h
+        .texts()
+        .iter()
+        .filter(|(t, _)| t == "Sunset")
+        .map(|(_, r)| *r)
+        .find(|r| r.min.y > menu.max.y)
+        .expect("Sunset in the open menu");
+    h.click(sunset.center());
+    h.idle();
+    h.idle();
+    assert_eq!(
+        matching_preset(&h.core.settings.environment, None),
+        Some(SkyPreset::Sunset)
+    );
+    assert_eq!(h.core.settings.environment.exposure_ev, 2.0);
+    // Fog on: one click on its switch (somewhere right of the label; the
+    // rest of the row is empty, so the clicks that miss do nothing).
+    assert!(!h.core.settings.environment.fog.enabled);
+    let fog = h.find("Fog").unwrap();
+    let mut x = fog.max.x + 4.0;
+    while !h.core.settings.environment.fog.enabled && x < fog.min.x + 320.0 {
+        h.click(egui::pos2(x, fog.center().y));
+        h.idle();
+        x += 6.0;
+    }
+    assert!(h.core.settings.environment.fog.enabled, "fog switched on");
+    assert_eq!(
+        matching_preset(&h.core.settings.environment, None),
+        Some(SkyPreset::Sunset),
+        "only the fog changed"
+    );
+    // The time of day follows the sun: noon puts it high in the south.
+    let sun = find_sun(&h.core.world).unwrap();
+    let world = |h: &Harness| h.core.world.global_transform(sun).to_transform().rotation;
+    let (e, a) = sun_direction(world(&h));
+    let before = time_of_day_of(e, a);
+    // The preset kept the sun's compass direction: sunrise or sunset.
+    assert!(
+        (before - 18.0).abs() < 0.5 || (before - 6.0).abs() < 0.5,
+        "the sun is on the horizon: {before}"
+    );
+    h.core.set_time_of_day(12.0).unwrap();
+    h.idle();
+    let (e, a) = sun_direction(world(&h));
+    assert!((time_of_day_of(e, a) - 12.0).abs() < 0.01);
+    assert!(h.find("12:00").is_some(), "the slider shows the clock time");
+}
+
+#[test]
+fn the_simple_view_folds_expert_scene_settings_and_flat_ambient() {
+    // Tall, so every card is on screen.
+    let mut h = Harness::with_screen(egui::vec2(1600.0, 3200.0));
+    h.ui.focus_tab(Tab::World);
+    h.idle();
+    h.idle();
+    assert!(h.find("Flat ambient colour").is_some());
+    assert!(h.find_containing("Anti-aliasing").is_some());
+    h.ui.prefs.inspector_simple = true;
+    h.idle();
+    h.idle();
+    assert!(
+        h.find("Flat ambient colour").is_none(),
+        "left at its default"
+    );
+    assert!(h.find_containing("Anti-aliasing").is_none(), "folded away");
+    let fold = h.find_containing("Advanced (").expect("the Advanced fold");
+    h.click(fold.center());
+    // Let the fold's opening animation finish.
+    for _ in 0..20 {
+        h.idle();
+    }
+    assert!(
+        h.find_containing("Volumetric Fog").is_some(),
+        "unfolded: {:?}",
+        h.texts_containing("  ")
+    );
+    // A search finds every section without the fold.
+    super::scene_settings::set_search_text(&h.ctx, "flat ambient");
+    h.idle();
+    assert!(h.find_containing("Advanced (").is_none());
+    super::scene_settings::set_search_text(&h.ctx, "");
+}
