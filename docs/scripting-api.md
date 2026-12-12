@@ -617,6 +617,14 @@ A frame makes at most 16384 signal calls (the rest are dropped with a
 warning, so a signal loop cannot hang the game); at most 4096 signals wait
 for delivery. Connections made in code end when either entity is destroyed.
 
+A script that emits and then destroys its entity (`died.emit()` followed
+by `world.destroy(self)`, as the Health template does) still reaches every
+connected function: `world.destroy` only schedules the destruction for the
+end of the frame, so handlers on other entities **and on the dying entity
+itself** (a sibling script that connected `self.script(health).died`) run
+first, in the same frame. Their handles to the dying entity already report
+`valid() == false`.
+
 ## Entities
 
 `entity` values are handles. `world.find` returns an invalid entity when

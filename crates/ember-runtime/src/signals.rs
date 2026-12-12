@@ -15,7 +15,11 @@
 //!   first), each as an ordinary top-level call of its instance, so the
 //!   debugger stops in them and a listener may emit signals of its own
 //!   (delivered depth-first, at most [`MAX_SIGNAL_CALLS_PER_FRAME`] calls a
-//!   frame so a feedback loop cannot hang the game).
+//!   frame so a feedback loop cannot hang the game). `world.destroy` only
+//!   schedules the destruction for the end of the frame, so an emitter that
+//!   destroys itself right after `died.emit()` (the Health template) still
+//!   reaches every connected function, including ones on the dying entity
+//!   itself; its handles already report `valid() == false`.
 //! * **Handles** (`other.script(health).damage(5.0)`): synchronous reads,
 //!   writes and calls of another instance's public members. The compiler
 //!   checks them against the other script's interface; at run time a call

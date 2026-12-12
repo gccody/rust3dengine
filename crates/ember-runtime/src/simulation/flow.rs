@@ -1188,7 +1188,12 @@ impl Simulation {
         };
         pump.ran = true;
         self.steps.push_front(Step::Signals(pump));
-        if !self.state.is_alive(id) || !self.state.world.is_active(id) {
+        // An entity `world.destroy` scheduled this frame still exists until
+        // the frame's destroy pass, so its connected functions run: a
+        // `died` handler on the dying entity itself (or on another one
+        // destroyed this frame) sees the signal emitted before the destroy,
+        // like Godot's `queue_free` and Unity's `Destroy`.
+        if !self.state.world.contains(id) || !self.state.world.is_active(id) {
             return Flow::Done;
         }
         // The debugger shows where the signal came from while the

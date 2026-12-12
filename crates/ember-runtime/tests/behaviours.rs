@@ -656,3 +656,78 @@ pub fn bounce() {
         warnings(&sim)
     );
 }
+
+const DYING_HEALTH: &str = "\
+signal died()
+export var health = 1.0
+pub fn hurt(damage: float) {
+    health -= damage
+    if health <= 0.0 {
+        died.emit()
+        world.destroy(self)
+    }
+}
+fn on_update(dt: float) { hurt(1.0) }
+";
+
+#[test]
+fn a_self_destroying_emitter_reaches_handlers_on_itself_and_others() {
+    // The Health template's pattern: `died.emit()` then `world.destroy(self)`.
+    // The destroy waits for the end of the frame, so every connected
+    // function runs: one on the dying entity (connected in code by a
+    // sibling script, Lena's enemy brain), one on another entity
+    // connected in code, and one connected in the editor.
+    let brain = "\
+import \"health.spk\"
+fn on_start() { self.script(health).died.connect(on_died) }
+fn on_died() { print(f\"{self.name} brain heard died\") }
+";
+    let score = "\
+import \"health.spk\"
+export var enemy: entity
+pub var kills = 0
+fn on_start() { enemy.script(health).died.connect(on_kill) }
+fn on_kill() { kills += 1 }
+pub fn editor_kill() { print(\"editor connection ran\") }
+";
+    let mut w = World::new();
+    let enemy = w.spawn_named("Enemy");
+    let board = w.spawn_named("Score");
+    let mut s = scripts(&["health.spk", "brain.spk"]);
+    if let Some(slot) = s.slot_mut(0) {
+        slot.connections.push(SignalConnection {
+            signal: "died".into(),
+            target: board,
+            function: "editor_kill".into(),
+            ..SignalConnection::default()
+        });
+    }
+    w.insert(enemy, s).unwrap();
+    let mut sc = Script::new("score.spk");
+    sc.fields.insert("enemy".into(), FieldValue::Entity(enemy));
+    w.insert(board, sc).unwrap();
+    let mut sim = sim_of(
+        &w,
+        &[
+            ("health.spk", DYING_HEALTH),
+            ("brain.spk", brain),
+            ("score.spk", score),
+        ],
+    );
+    sim.start();
+    sim.frame(DT);
+    let log = log(&sim);
+    assert!(errors(&sim).is_empty(), "{:?}", errors(&sim));
+    assert!(
+        log.iter().any(|l| l == "Enemy brain heard died"),
+        "same-entity handler: {log:?}"
+    );
+    assert!(
+        log.iter().any(|l| l == "editor connection ran"),
+        "editor connection: {log:?}"
+    );
+    assert_eq!(sim.state.script_global(board, "kills"), Some(Value::Int(1)));
+    // The emitter is gone at the end of the frame, with its connections.
+    assert!(!sim.state.world.contains(enemy));
+    assert!(sim.state.code_connections().is_empty());
+}
