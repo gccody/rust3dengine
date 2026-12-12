@@ -540,12 +540,7 @@ fn reserved_names() {
     );
     // A function named without a call is a function value (§5.10);
     // using it as a number says what it is.
-    assert_error(
-        "fn g() { }\nfn f() {\n    let m = g + 1\n}",
-        "fn()",
-        3,
-        13,
-    );
+    assert_error("fn g() { }\nfn f() {\n    let m = g + 1\n}", "fn()", 3, 13);
     assert_error(
         "fn f() {\n    let p = math.pi\n}",
         "`math` is a module; module members must be called, e.g. `math.pi()`",
