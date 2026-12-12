@@ -532,6 +532,13 @@ impl EntityRecord {
                 }
                 None => false,
             });
+            instance.removed_entities.retain(|_, id| match f(*id) {
+                Some(n) => {
+                    *id = n;
+                    true
+                }
+                None => false,
+            });
             instance.remap_override_refs(f);
         }
     }
@@ -2077,6 +2084,9 @@ impl World {
                     }
                     None => false,
                 });
+                // Deleted members have no record to copy: a restored one
+                // gets a fresh id in the copy.
+                instance.removed_entities.clear();
                 r.prefab_instance = Some(instance);
             }
             let e = self.ecs.spawn((Uid(id),));

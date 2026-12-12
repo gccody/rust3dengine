@@ -149,8 +149,18 @@ pub fn describe(o: &OverrideInfo) -> String {
         }
         OverrideKind::Added => format!("{what} added"),
         OverrideKind::Removed => format!("{what} removed"),
-        OverrideKind::EntityRemoved => "entity deleted".to_string(),
-        OverrideKind::EntityAdded => "entity added".to_string(),
+        OverrideKind::EntityRemoved => format!("{} deleted", entity_label(o)),
+        OverrideKind::EntityAdded => format!("{} added", entity_label(o)),
+    }
+}
+
+/// The prefab entity an override is about, by its prefab name path
+/// (`Gate/Panel`), never a bare key.
+fn entity_label(o: &OverrideInfo) -> String {
+    if o.label.is_empty() {
+        "Entity".to_string()
+    } else {
+        o.label.clone()
     }
 }
 
@@ -539,7 +549,8 @@ fn overrides_list(
                 .entity
                 .filter(|e| core.active_world().contains(*e))
                 .map(|e| core.active_world().name(e))
-                .unwrap_or_else(|| format!("prefab entity {}", o.key));
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| entity_label(o));
             let component = o.component.as_deref().and_then(ComponentKind::from_name);
             // A modified component lists each field with its own Apply and
             // Revert; anything else is one entry.
@@ -1202,6 +1213,7 @@ mod tests {
             key: "1".into(),
             entity: None,
             component: component.map(str::to_string),
+            label: "Gate/Panel".into(),
             kind,
         };
         assert_eq!(
@@ -1223,11 +1235,11 @@ mod tests {
         );
         assert_eq!(
             describe(&o(None, OverrideKind::EntityRemoved)),
-            "entity deleted"
+            "Gate/Panel deleted"
         );
         assert_eq!(
             describe(&o(None, OverrideKind::EntityAdded)),
-            "entity added"
+            "Gate/Panel added"
         );
     }
 }
