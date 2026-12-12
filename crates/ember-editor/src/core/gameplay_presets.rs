@@ -119,7 +119,9 @@ impl GameplayPreset {
             GameplayPreset::MovingPlatform => {
                 "Moves back and forth and carries the player (a Kinematic body)."
             }
-            GameplayPreset::Enemy => "Chases the player when it comes near and hurts on touch.",
+            GameplayPreset::Enemy => {
+                "Chases the player when it comes near and hurts on touch. Pick Easy, Normal or Hard (Difficulty) in the inspector."
+            }
             GameplayPreset::GameRules => {
                 "Score, timer, win and lose messages and R to restart, with the HUD texts they fill."
             }
@@ -267,7 +269,7 @@ fn rules_hud(w: &World) -> Option<EntityId> {
 }
 
 /// Nearest an enemy made by Create → Gameplay stands to the player (m, horizontally).
-pub const ENEMY_DISTANCE: f32 = 8.0;
+pub const ENEMY_DISTANCE: f32 = 11.0;
 
 /// `at`, moved out horizontally to [`ENEMY_DISTANCE`] from the player (the first entity
 /// tagged `player`) when it is closer: along the line from the player through `at`, or
@@ -403,6 +405,29 @@ impl EditorCore {
         let has_entity_field = |fields: &[(String, bool)], name: &str| {
             fields.iter().any(|(n, entity)| n == name && *entity)
         };
+        // A respawn is heard: the Spawn point plays the starter "hurt" sound,
+        // copied into the project the first time.
+        let respawn_sound = if preset == GameplayPreset::SpawnPoint
+            && fields.iter().any(|(n, _)| n == "respawn_sound")
+        {
+            Some(self.add_starter_content("sounds/hurt.wav")?.path)
+        } else {
+            None
+        };
+        // The rules show the player's health when something in the level can
+        // hurt it (an enemy, a hazard).
+        let hurts = {
+            let w = self.active_world();
+            w.entities().into_iter().any(|e| {
+                w.get::<Tags>(e)
+                    .is_some_and(|t| t.0.iter().any(|x| x == "enemy"))
+                    || w.get::<Script>(e)
+                        .is_some_and(|s| s.slots().any(|slot| slot.path.ends_with("hazard.spk")))
+            })
+        };
+        let show_health = preset == GameplayPreset::GameRules
+            && hurts
+            && fields.iter().any(|(n, _)| n == "show_health");
         // The title screen shows the game's name.
         let game_title = match self.manifest.name.trim() {
             "" => "My Game".to_string(),
@@ -416,6 +441,18 @@ impl EditorCore {
                 p => p.label(),
             };
             let id = w.spawn_named(super::unique_instance_name(w, name));
+            if let Some(path) = respawn_sound {
+                script.fields.insert(
+                    "respawn_sound".into(),
+                    ember_runtime::core::FieldValue::Str(path),
+                );
+            }
+            if show_health {
+                script.fields.insert(
+                    "show_health".into(),
+                    ember_runtime::core::FieldValue::Bool(true),
+                );
+            }
             let mut t = Transform::from_translation(at);
             match preset {
                 GameplayPreset::SpawnPoint => {
@@ -747,7 +784,7 @@ mod tests {
         core.world
             .insert(player, Tags(vec!["player".into()]))
             .unwrap();
-        // 1.5 m from the player: moved out to 8 m, on the same side.
+        // 1.5 m from the player: moved out of its sight, on the same side.
         let e = core
             .create_gameplay(GameplayPreset::Enemy, Vec3::new(1.5, 0.0, 0.0), None)
             .unwrap();
@@ -762,6 +799,39 @@ mod tests {
         // Far enough already: kept.
         let far = Vec3::new(0.0, 2.0, 20.0);
         assert_eq!(away_from_player(&core.world, far), far);
+    }
+
+    #[test]
+    fn spawn_points_are_heard_and_rules_show_health_where_it_matters() {
+        use ember_runtime::core::FieldValue;
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let field = |core: &EditorCore, id: EntityId, name: &str| {
+            core.world
+                .get::<Script>(id)
+                .and_then(|s| s.fields.get(name).cloned())
+        };
+        let spawn = core
+            .create_gameplay(GameplayPreset::SpawnPoint, Vec3::ZERO, None)
+            .unwrap();
+        let Some(FieldValue::Str(sound)) = field(&core, spawn, "respawn_sound") else {
+            panic!("the spawn point has a respawn sound");
+        };
+        assert!(core.assets.exists(&sound), "{sound} was copied in");
+        // No enemy: no health on the HUD.
+        let calm = core
+            .create_gameplay(GameplayPreset::GameRules, Vec3::ZERO, None)
+            .unwrap();
+        assert_eq!(field(&core, calm, "show_health"), None);
+        core.create_gameplay(GameplayPreset::Enemy, Vec3::new(20.0, 0.0, 0.0), None)
+            .unwrap();
+        let rules = core
+            .create_gameplay(GameplayPreset::GameRules, Vec3::ZERO, None)
+            .unwrap();
+        assert_eq!(
+            field(&core, rules, "show_health"),
+            Some(FieldValue::Bool(true))
+        );
     }
 
     #[test]

@@ -815,6 +815,45 @@ impl Simulation {
         }
     }
 
+    /// Play From Here: once the first `on_start` pass has run, puts the player back on
+    /// the chosen spot when a script moved it away (see [`crate::state::PlayFrom`]).
+    pub(crate) fn keep_play_from_spot(&mut self) {
+        let Some(from) = self.state.play_from.as_mut() else {
+            return;
+        };
+        if from.placed {
+            return;
+        }
+        from.placed = true;
+        let (id, spot) = (from.entity, from.position);
+        let world = &mut self.state.world;
+        if !world.contains(id) || !spot.is_finite() {
+            return;
+        }
+        let now = world.compute_global_transform(id).translation();
+        if now.distance(spot) <= 0.01 {
+            return;
+        }
+        let parent = world
+            .parent(id)
+            .map(|p| world.compute_global_transform(p).0);
+        if let Some(mut t) = world.get::<ember_core::Transform>(id).map(|t| *t) {
+            t.translation = match parent {
+                Some(p) => p.inverse().transform_point3(spot),
+                None => spot,
+            };
+            let _ = world.insert(id, t);
+            world.update_global_transforms();
+            self.state.log.info(
+                "engine",
+                format!(
+                    "Play From Here: {} was moved by a script at the start; put back on the chosen spot",
+                    world.name(id)
+                ),
+            );
+        }
+    }
+
     fn switch_scene(&mut self, path: &str) {
         let prepared = match self.state.scenes.override_for(path).cloned() {
             Some(scene) => {
@@ -871,6 +910,8 @@ impl Simulation {
             decoded: _,
             clips,
         } = prepared;
+        // Play From Here places the player in the scene it was chosen in only.
+        self.state.play_from = None;
         let survivors = persistent_entities(&self.state.world);
         // Persistent entities need fresh ids for the incoming scene above
         // everything used so far; refuse before anything runs if they would

@@ -262,11 +262,13 @@ In the GUI editor:
 * **Preview.** The scene view draws the game UI in edit mode: screen
   canvases at the view's resolution, world-space canvases through the
   editor camera. The view's toolbars sit in a strip above the image, so
-  nothing covers the UI's edges where HUDs usually go. The **Game UI**
+  nothing covers the UI's edges where HUDs usually go. The **UI**
   button in that toolbar (or View › Game UI) hides and shows the preview,
-  and it fades to 30% while a 3D object is selected so the level shows
-  through a full-screen menu (View › Fade game UI while editing 3D
-  objects).
+  and it is faded to 30% unless a canvas or UI element is selected, so the
+  level shows through a full-screen menu while you build it (View › Fade
+  game UI unless a UI element is selected). Select the canvas in the
+  Hierarchy (a canvas and its elements start collapsed there) to edit the
+  UI at full strength.
 * **Empty texts.** A new Text element starts empty, since scores and
   messages are usually set by a script (`ui.set_text`). In the editor, an
   empty text (other than the text a Text Field shows) displays its entity

@@ -150,9 +150,15 @@ fn matches(world: &World, id: EntityId, filter: &str) -> bool {
 
 /// Does `id` start collapsed? Selection roots (imported models, prefab
 /// instances, animated characters, groups picked as one object): their
-/// parts are details until the user opens them.
+/// parts are details until the user opens them. So are UI canvases and
+/// UI elements holding others: a title screen is one row (its ~20 panels,
+/// buttons and labels show when it is opened or one of them is selected),
+/// as a Unity prefab or a Godot scene instance would be.
 pub fn starts_collapsed(world: &World, id: EntityId) -> bool {
+    use ember_runtime::core::ui::{UiCanvas, UiRect};
     crate::core::viewport::is_selection_root(world, id)
+        || ((world.has::<UiCanvas>(id) || world.has::<UiRect>(id))
+            && !world.editor_flags(id).folder)
 }
 
 /// Is `id`'s row open (its children shown)?

@@ -229,9 +229,9 @@ everything it can do.
    to read on any background) and **Size** to `48`. Leave **Text** empty.
 4. `‹Score›` now sits in the top-left corner of the Scene view, where the
    game will show the score. The Scene view previews the game UI: the
-   **Game UI** button in the view's toolbar (the four squares) hides and
-   shows it, and it fades while a 3D object is selected so the level shows
-   through (**View → Fade game UI while editing 3D objects** turns that
+   **UI** button in the view's toolbar hides and shows it, and it is faded
+   unless a UI element is selected, so the level always shows through
+   (**View → Fade game UI unless a UI element is selected** turns that
    off).
 
 **Shortcut:** **Create → Game UI → HUD Text** does steps 1 to 3 in one
@@ -646,6 +646,15 @@ platforms colours and models from the [Starter Content](#starter-content).
 The **Place** strip under the Scene view (**B**) puts platforms, ramps and
 stairs where you click, which is quicker than typing positions once you get
 going.
+
+**Try a jump without running the whole course.** Right-click a platform in
+the Scene view and choose **Play From Here** (or point at it and press
+**Ctrl+Shift+F5**): the game starts with the player standing right there, skipping the
+title screen, and falling brings you back to that spot until you touch a
+checkpoint. Press the stop button (or **Ctrl+P**) to go back to editing, move
+the platform, and try again. Select the `Player` or the `Spawn Point` to see
+how far and how high the player can jump (the green arc in the Scene view);
+select a Jump Pad to see where it throws you.
 
 ## Block out a level
 

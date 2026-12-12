@@ -858,6 +858,19 @@ pub fn icon_toggle(ui: &mut Ui, on: bool, icon: &str, tip: &str) -> Response {
     ui.add(b).on_hover_text(tip)
 }
 
+/// [`icon_toggle`] with a short word after the icon, for a toolbar toggle
+/// whose icon alone does not say what it shows (the scene view's "UI").
+pub fn icon_text_toggle(ui: &mut Ui, on: bool, icon: &str, text: &str, tip: &str) -> Response {
+    let text = RichText::new(format!("{icon} {text}"))
+        .size(13.0)
+        .color(if on { PALETTE.accent } else { PALETTE.text });
+    let b = egui::Button::new(text)
+        .selected(on)
+        .min_size(egui::vec2(26.0, 24.0))
+        .frame_when_inactive(on);
+    ui.add(b).on_hover_text(tip)
+}
+
 /// A button with an icon and text.
 pub fn icon_text_button(ui: &mut Ui, icon: &str, text: &str) -> Response {
     ui.add(egui::Button::new(format!("{icon}  {text}")).min_size(egui::vec2(0.0, 24.0)))

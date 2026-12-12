@@ -170,6 +170,9 @@ pub struct GameState {
     pub requested_scene: Option<String>,
     /// Set by `game.quit()`.
     pub quit_requested: bool,
+    /// The editor's **Play From Here**: the player and the spot it starts
+    /// on, kept until the first scene change (see [`PlayFrom`]).
+    pub play_from: Option<PlayFrom>,
     /// Prefab documents and expansions (`world.instantiate`, scene loads).
     pub prefabs: PrefabCache,
     /// Decoded assets of an asynchronous scene load waiting for the GPU
@@ -257,6 +260,23 @@ pub struct GameState {
     pub(crate) shader_infos: crate::material_shaders::InfoCache,
 }
 
+/// A run started with the editor's **Play From Here**: `entity` (the player) starts with
+/// its origin at `position` (world space). The editor moves it there before `on_start`;
+/// when a script moved it away again while the game started (an older Spawn point
+/// template placing the player on its pad), the engine puts it back once every
+/// `on_start` has run, so the chosen spot always wins. Scripts ask
+/// `game.play_from_here()` to skip their own start placement, title screens and intros.
+/// Cleared when the game changes scenes (a restart starts normally).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayFrom {
+    /// The player.
+    pub entity: EntityId,
+    /// Where its origin starts (world space).
+    pub position: Vec3,
+    /// The start placement was checked (after the first `on_start` pass).
+    pub placed: bool,
+}
+
 impl std::fmt::Debug for GameState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GameState")
@@ -304,6 +324,7 @@ impl GameState {
             save_error: String::new(),
             requested_scene: None,
             quit_requested: false,
+            play_from: None,
             prefabs,
             asset_uploads: AssetUploadQueue::default(),
             scenes: SceneState::default(),

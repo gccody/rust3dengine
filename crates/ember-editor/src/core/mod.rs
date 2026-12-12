@@ -50,7 +50,9 @@ pub mod project_settings;
 pub mod static_movers;
 pub use gameplay_presets::GameplayPreset;
 pub use project_settings::ProjectSettings;
+mod music;
 mod sound_log;
+pub use music::{looks_like_music, music_source};
 pub use sound_log::{PlayingSound, SOUND_LOG_SOURCE};
 pub mod folders;
 mod level;
@@ -1856,7 +1858,10 @@ impl EditorCore {
     /// [`EditorCore::start_play`], calling `prepare` on the game's copy of
     /// the scene before any script's `on_start` runs (Play From Here moves
     /// the player there). Does nothing when already playing.
-    pub fn start_play_with(&mut self, prepare: impl FnOnce(&mut World)) -> EditorResult<()> {
+    pub fn start_play_with(
+        &mut self,
+        prepare: impl FnOnce(&mut ember_runtime::state::GameState),
+    ) -> EditorResult<()> {
         if self.play.is_some() {
             return Ok(());
         }
@@ -1900,7 +1905,7 @@ impl EditorCore {
         // The viewport's renderer simulates GPU emitters, as in the player.
         sim.state.particles.set_gpu(self.gpu_particles());
         self.configure_debugger(&mut sim);
-        prepare(&mut sim.state.world);
+        prepare(&mut sim.state);
         sim.start();
         self.play_log_seq = 0;
         self.sound_watch.reset();

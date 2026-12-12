@@ -11,7 +11,8 @@
 //   do the same: world.find_tagged("spawn_point").set_bool("respawn_now", true)
 // * Game rules read `respawns` to count lives.
 export var target_tag: str = "player"
-// Move the player onto the pad when the game starts.
+// Move the player onto the pad when the game starts (not with the editor's
+// Play From Here, which starts it on the spot you chose).
 export var place_at_start: bool = true
 // How high above the pad the player appears (it then drops onto it).
 export var spawn_height: float = 1.2
@@ -22,6 +23,14 @@ export var fall_height: float = -10.0
 export var respawn_at_zero_health: bool = true
 // Seconds after a respawn during which the player's health stays full.
 export var protect_time: float = 1.5
+// What the player sees and hears when it comes back: the screen flashes
+// (`flash_color`; 0 seconds: no flash), `respawn_message` shows for a moment
+// (empty: none) and `respawn_sound` plays (Create > Gameplay > Spawn Point
+// picks the starter "hurt" sound; empty: silent).
+export var flash_seconds: float = 0.6
+export var flash_color: vec3 = vec3(0.9, 0.1, 0.1)
+export var respawn_message: str = "Try again!"
+export var respawn_sound: sound
 // Where the player comes back: above the pad at start, then where the last
 // checkpoint says.
 export var respawn_position: vec3 = vec3(0, 0, 0)
@@ -43,16 +52,25 @@ var protect_for = 0.0
 var no_health = false
 // Set once the console was told about a missing player (see `hint`).
 var hinted = false
+// Seconds of the respawn flash and message left.
+var feedback_for = 0.0
 
 fn on_start() {
     respawn_position = self.world_position + vec3(0, spawn_height, 0)
     player = world.find_tagged(target_tag)
+    if player.valid() and game.play_from_here() {
+        // The editor's Play From Here put the player on a chosen spot: it
+        // starts there, and comes back there until a checkpoint is reached.
+        respawn_position = player.world_position
+        return
+    }
     if player.valid() and place_at_start {
         move_player()
     }
 }
 
 fn on_update(dt: float) {
+    show_feedback(dt)
     if not player.valid() {
         // No player yet (or it was destroyed): look again a few times a
         // second instead of every frame.
@@ -101,6 +119,28 @@ fn respawn(reason: str) {
         protect_for = protect_time
     }
     print(f"{player.name} {reason}: back to the spawn point (respawns: {respawns})")
+    feedback_for = math.max(flash_seconds, 1.2)
+    if respawn_sound != "" {
+        audio.play(respawn_sound)
+    }
+}
+
+// The flash fading out over the screen and the message over the player.
+fn show_feedback(dt: float) {
+    if feedback_for <= 0.0 {
+        return
+    }
+    // Real time: a paused or slowed game still fades the flash out.
+    feedback_for -= time.unscaled_delta()
+    let size = ui.screen_size()
+    if flash_seconds > 0.0 and feedback_for > 0.0 {
+        let left = math.max(feedback_for - (math.max(flash_seconds, 1.2) - flash_seconds), 0.0)
+        ui.rect(vec2(0, 0), size, flash_color, 0.55 * left / flash_seconds)
+    }
+    if respawn_message != "" and feedback_for > 0.0 {
+        let alpha = math.min(feedback_for / 0.4, 1.0)
+        ui.text_centered_alpha(respawn_message, vec2(size.x * 0.5, size.y * 0.32), 48.0, vec3(1, 1, 1), alpha)
+    }
 }
 
 // Puts the player at the respawn position, standing still.

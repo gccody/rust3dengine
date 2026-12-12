@@ -1658,9 +1658,16 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                         super::view_menu::contents(m, core, ui);
                     });
                     let game_ui_tip = "Game UI preview: show the scene's menus and HUD in the \
-                        view (they fade while a 3D object is selected; see View)";
-                    if widgets::icon_toggle(a, ui.view.game_ui, icons::SQUARES_FOUR, game_ui_tip)
-                        .clicked()
+                        view. They are faded until you select a UI canvas or element (in the \
+                        Hierarchy, or by clicking it where nothing 3D is behind it); see View";
+                    if widgets::icon_text_toggle(
+                        a,
+                        ui.view.game_ui,
+                        icons::SQUARES_FOUR,
+                        "UI",
+                        game_ui_tip,
+                    )
+                    .clicked()
                     {
                         commands::run(Command::ToggleGameUi, &ctx, core, ui);
                     }

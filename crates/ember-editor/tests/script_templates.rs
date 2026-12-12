@@ -1013,8 +1013,23 @@ fn spawn_point_places_the_player_and_respawns_it() {
         "respawned after falling: {}",
         pos(&sim, p)
     );
+    // The player sees it: a red flash over the screen and "Try again!".
+    sim.step_frames(1, DT);
+    let shows = |sim: &Simulation| {
+        let flash = sim.state.ui.iter().any(|c| {
+            matches!(c, ember_runtime::hud::UiCommand::Rect { size, color, .. }
+                if size.x >= 1000.0 && color.x > 0.5 && color.w > 0.1)
+        });
+        let message = sim.state.ui.iter().any(|c| {
+            matches!(c, ember_runtime::hud::UiCommand::Text { text, .. } if text == "Try again!")
+        });
+        (flash, message)
+    };
+    assert_eq!(shows(&sim), (true, true));
     sim.step_frames(30, DT);
     assert!(on_pad(&sim), "back on the pad: {}", pos(&sim, p));
+    sim.step_frames(60, DT);
+    assert_eq!(shows(&sim), (false, false), "gone after a moment");
     assert!(logged(&sim, "fell off: back to the spawn point"));
     // Past the protection after a respawn.
     sim.step_frames(90, DT);
@@ -1542,7 +1557,7 @@ fn enemy_chaser_runs_at_the_player_and_hurts_with_a_cooldown() {
     );
     assert_eq!(float(&sim, p, "health"), 9.0);
     assert!(flag(&sim, e, "chasing"));
-    // It waited `start_delay` before chasing: 6 m at 3.5 m/s is under 2 s.
+    // It waited `start_delay` before chasing: 6 m at 2.5 m/s is under 3 s.
     assert!(sim.state.time.elapsed >= 0.5, "{}", sim.state.time.elapsed);
     // Faces the player (-X).
     let facing = sim.state.world.global_transform(e).to_transform().rotation * Vec3::NEG_Z;
@@ -1571,6 +1586,107 @@ fn enemy_chaser_runs_at_the_player_and_hurts_with_a_cooldown() {
         pos(&sim, p).with_y(0.0).distance(standing.with_y(0.0)) > 0.8,
         "knocked back: from {standing} to {}",
         pos(&sim, p)
+    );
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn game_rules_show_health_and_say_what_you_wrote() {
+    let mut p = EntityId::INVALID;
+    let mut rules = EntityId::INVALID;
+    let mut label = EntityId::INVALID;
+    let mut message = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        p = player(w, Vec3::ZERO, &[]);
+        let canvas = w.spawn_named("HUD");
+        w.insert(canvas, ember_runtime::core::ui::UiCanvas::default())
+            .unwrap();
+        for (name, slot) in [("Score", &mut label), ("Message", &mut message)] {
+            let e = w.spawn_named(name);
+            w.set_parent(e, Some(canvas)).unwrap();
+            w.insert(e, ember_runtime::core::ui::UiRect::default())
+                .unwrap();
+            w.insert(e, ember_runtime::core::ui::UiText::default())
+                .unwrap();
+            *slot = e;
+        }
+        rules = w.spawn_named("Game Rules");
+        w.insert(
+            rules,
+            script(
+                "scripts/rules.spk",
+                &[
+                    ("show_health", FieldValue::Bool(true)),
+                    ("win_text", FieldValue::Str("Crystal secured!".into())),
+                    ("show_restart_hint", FieldValue::Bool(false)),
+                    ("score_label", FieldValue::Entity(label)),
+                    ("message_label", FieldValue::Entity(message)),
+                ],
+            ),
+        )
+        .unwrap();
+    });
+    sim.step_frames(5, DT);
+    let shown = |sim: &Simulation, e: EntityId| {
+        sim.state
+            .world
+            .get::<ember_runtime::core::ui::UiText>(e)
+            .map(|t| t.text.clone())
+            .unwrap_or_default()
+    };
+    assert!(
+        shown(&sim, label).contains("Health 3"),
+        "{}",
+        shown(&sim, label)
+    );
+    sim.state
+        .set_script_export(p, "health", Value::Float(1.5))
+        .unwrap();
+    sim.step_frames(2, DT);
+    assert!(
+        shown(&sim, label).contains("Health 2"),
+        "rounded up: {}",
+        shown(&sim, label)
+    );
+    sim.state
+        .set_script_export(rules, "won", Value::Bool(true))
+        .unwrap();
+    sim.step_frames(2, DT);
+    assert_eq!(shown(&sim, message), "Crystal secured!", "no restart hint");
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn enemy_difficulty_scales_its_speed_sight_and_patience() {
+    let mut ids = Vec::new();
+    let sim = play(|w| {
+        floor(w);
+        for (i, level) in ["Easy", "Normal", "Hard"].into_iter().enumerate() {
+            ids.push(enemy(
+                w,
+                Vec3::new(i as f32 * 5.0, 0.0, -30.0),
+                "scripts/chaser.spk",
+                &[("difficulty", FieldValue::Str(level.into()))],
+            ));
+        }
+    });
+    let speeds: Vec<f64> = ids.iter().map(|&e| float(&sim, e, "speed")).collect();
+    let sights: Vec<f64> = ids.iter().map(|&e| float(&sim, e, "sight_range")).collect();
+    let delays: Vec<f64> = ids.iter().map(|&e| float(&sim, e, "start_delay")).collect();
+    // Normal is fair by default: slower than the player (6 m/s), a short
+    // look, a moment before the first chase.
+    assert!(
+        (speeds[1] - 2.5).abs() < 1e-6 && (sights[1] - 8.0).abs() < 1e-6,
+        "{speeds:?} {sights:?}"
+    );
+    assert!(delays[1] >= 3.0, "{delays:?}");
+    assert!(speeds[0] < speeds[1] && speeds[1] < speeds[2], "{speeds:?}");
+    assert!(sights[0] < sights[1] && sights[1] < sights[2], "{sights:?}");
+    assert!(delays[0] > delays[1] && delays[1] > delays[2], "{delays:?}");
+    assert!(
+        speeds[2] < 6.0,
+        "even Hard is slower than the player: {speeds:?}"
     );
     assert_no_errors(&sim);
 }

@@ -3564,11 +3564,24 @@ pub fn drop_asset(
     {
         let p = path.to_string();
         let target = onto;
-        let pos =
-            at.unwrap_or_else(|| spawn_point_snapped(core, ui.prefs.snap_translate)) + Vec3::Y;
-        let name = crate::core::unique_instance_name(core.active_world(), &display_title(path));
+        // Music (by its folder or name, or a clip of half a minute or more)
+        // plays for the whole level: looping, not 3D, on the music bus,
+        // from the start. Everything else is a 3D sound where it was dropped.
+        let music = core.sound_is_music(path);
+        let pos = if music && target.is_none() {
+            Vec3::ZERO
+        } else {
+            at.unwrap_or_else(|| spawn_point_snapped(core, ui.prefs.snap_translate)) + Vec3::Y
+        };
+        let title = if music {
+            "Music".to_string()
+        } else {
+            display_title(path)
+        };
+        let name = crate::core::unique_instance_name(core.active_world(), &title);
         let nest = core.placement_nest();
-        let r = core.edit("Add sound", move |w, _| {
+        let label = if music { "Add music" } else { "Add sound" };
+        let r = core.edit(label, move |w, _| {
             let id = match target {
                 Some(t) => t,
                 None => {
@@ -3578,17 +3591,25 @@ pub fn drop_asset(
                     id
                 }
             };
-            w.insert(
-                id,
+            let source = if music {
+                crate::core::music_source(p)
+            } else {
                 AudioSource {
                     path: p,
                     ..AudioSource::default()
-                },
-            )
-            .map_err(|e| EditorError::Invalid(e.to_string()))?;
+                }
+            };
+            w.insert(id, source)
+                .map_err(|e| EditorError::Invalid(e.to_string()))?;
             Ok(id)
         });
-        if let Some(id) = ui.report(r, |_| "Added audio source".into()) {
+        let done = if music {
+            "Added music: it loops for the whole level from the start (not 3D, on the music bus). \
+             For a 3D sound instead, tick Spatial in its Audio Source"
+        } else {
+            "Added audio source"
+        };
+        if let Some(id) = ui.report(r, |_| done.into()) {
             core.selection.set(Some(id));
         }
     } else {
