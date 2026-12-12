@@ -365,6 +365,20 @@ fn message_hook(&self) -> Option<&str>;
   function named `on_message` is an ordinary function. `send` on `entity`
   and the function name `broadcast` are reserved either way.
 
+```rust
+fn callback_function(&mut self, name: &str) -> Result<(), RegistryError>;
+fn callback_functions(&self) -> impl Iterator<Item = &str>;
+```
+
+`callback_function(name)` declares a function the host looks up by name and
+calls itself, checking its parameters when it does (Ember's
+`on_net_message(from: int, msg: T)`, whose message type is each script's
+own). It is not a hook: nothing is checked at compile time, but the checker
+knows the name, so it never reports the function as a misspelt hook and
+suggests it for near misses (`on_net_mesage`). Declaring a name twice, or
+the name of a hook or of the message handler, fails with
+`RegistryError::Duplicate`.
+
 Delivery is the host's job, so it can pick a deterministic point in its
 frame:
 

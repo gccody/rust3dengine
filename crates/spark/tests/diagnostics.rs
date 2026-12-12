@@ -219,6 +219,35 @@ fn hook_typos_are_warned() {
 }
 
 #[test]
+fn callback_functions_are_not_hook_typos() {
+    let (mut reg, _) = registry();
+    reg.callback_function("on_net_message").unwrap();
+    assert!(
+        reg.callback_function("on_net_message").is_err(),
+        "declared twice"
+    );
+    assert!(
+        reg.callback_function("on_update").is_err(),
+        "a hook already"
+    );
+    let warnings = |src: &str| -> Vec<String> {
+        let m = spark::compile(src, "test.spark", &reg).unwrap();
+        m.warnings()
+            .iter()
+            .filter(|w| w.severity == Severity::Warning)
+            .map(|w| w.message.clone())
+            .collect()
+    };
+    assert!(warnings("fn on_net_message(from: int, msg: str) { }").is_empty());
+    let typo = warnings("fn on_net_mesage(from: int, msg: str) { }");
+    assert_eq!(typo.len(), 1, "{typo:?}");
+    assert!(
+        typo[0].contains("did you mean `on_net_message`?"),
+        "{typo:?}"
+    );
+}
+
+#[test]
 fn locals_shadowing_script_variables_are_warned() {
     let src = "var dead: bool = false\nlet LIMIT: int = 3\n\
                fn on_hit() {\n    var dead = true\n    print(dead)\n}\n\

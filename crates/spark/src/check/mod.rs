@@ -1099,11 +1099,13 @@ impl<'r, C> Checker<'r, C> {
         if !name.starts_with("on_") || self.reg.hook_decl(name).is_some() {
             return;
         }
-        if self.reg.message_hook() == Some(name) {
+        if self.reg.message_hook() == Some(name) || self.reg.callback_functions().any(|c| c == name)
+        {
             return;
         }
         let mut hooks: Vec<&str> = self.reg.hook_names().collect();
         hooks.extend(self.reg.message_hook());
+        hooks.extend(self.reg.callback_functions());
         if let Some(s) = did_you_mean(name, hooks) {
             self.push_diag(
                 Diagnostic::warning(

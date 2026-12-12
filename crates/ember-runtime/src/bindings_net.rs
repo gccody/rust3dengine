@@ -39,6 +39,8 @@ pub(crate) fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     reg!(r.hook(net::PEER_LEFT_HOOK, &[Type::Int]));
     reg!(r.hook(net::CONNECTED_HOOK, &[]));
     reg!(r.hook(net::DISCONNECTED_HOOK, &[Type::Str]));
+    // Its message type is each script's own: checked when a message arrives.
+    reg!(r.callback_function(net::MESSAGE_FUNCTION));
 
     reg!(r.function(
         "net",

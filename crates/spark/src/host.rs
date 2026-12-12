@@ -24,7 +24,7 @@ use crate::lexer::TokenKind;
 use crate::span::Span;
 use crate::types::Type;
 use crate::value::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -328,6 +328,9 @@ pub struct HostRegistry<C> {
     /// action, an asset path), by entry: `(parameter index, kind)` (see
     /// [`HostRegistry::name_arg`]).
     name_args: HashMap<u32, Vec<(usize, Rc<str>)>>,
+    /// Functions the host calls by name and checks itself (see
+    /// [`HostRegistry::callback_function`]).
+    callbacks: BTreeSet<String>,
 }
 
 impl<C> Default for HostRegistry<C> {
@@ -410,6 +413,7 @@ impl<C> HostRegistry<C> {
             asset_types: BTreeMap::new(),
             no_wait_hooks: HashSet::new(),
             name_args: HashMap::new(),
+            callbacks: BTreeSet::new(),
         }
     }
 
@@ -934,6 +938,31 @@ impl<C> HostRegistry<C> {
     #[must_use]
     pub(crate) fn script_host(&self) -> Option<&ScriptHostFn<C>> {
         self.script_host.as_ref()
+    }
+
+    /// Declares a script function the host looks up by name and calls
+    /// itself, checking its parameters when it does (a network message
+    /// handler such as `on_net_message(from: int, msg: T)`, whose message
+    /// type varies by script). It is not a hook: nothing is type-checked
+    /// up front, but the checker knows the name, so it never warns that
+    /// the function is a misspelt hook and suggests it for near misses.
+    ///
+    /// # Errors
+    /// Fails if the name is invalid or already a hook or callback.
+    pub fn callback_function(&mut self, name: &str) -> Result<(), RegistryError> {
+        check_name(name)?;
+        if self.hook_map.contains_key(name)
+            || self.message_hook.as_deref() == Some(name)
+            || !self.callbacks.insert(name.to_string())
+        {
+            return Err(RegistryError::Duplicate(name.to_string()));
+        }
+        Ok(())
+    }
+
+    /// The names declared with [`HostRegistry::callback_function`], sorted.
+    pub fn callback_functions(&self) -> impl Iterator<Item = &str> {
+        self.callbacks.iter().map(String::as_str)
     }
 
     /// The message handler name, if messages are enabled.
