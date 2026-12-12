@@ -76,6 +76,8 @@ pub enum PanelAction {
         /// Whether it applies everywhere instead of in its box.
         global: bool,
     },
+    /// A Lighting Scenarios operation (one undo step).
+    Scenario(super::scenarios::ScenarioAction),
 }
 
 /// What a section's rows may read and change.

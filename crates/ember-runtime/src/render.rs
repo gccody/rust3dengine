@@ -1445,6 +1445,9 @@ pub struct SceneRenderer {
     /// The world's change cursor at the last live extraction: a new one means the scene
     /// was edited, which restarts the renderer's settling ([`Self::settling`]).
     settle_cursor: Option<ember_core::ChangeCursor>,
+    /// The lighting scenario of the last live extraction (`Some(None)`: none active): when
+    /// another one takes over, every reflection probe recaptures, the static ones too.
+    scenario: Option<Option<String>>,
     /// IES profiles and cookies of the lights.
     light_textures: crate::light_textures::LightTextureCache,
     /// The irradiance bake in progress (see [`Self::step_irradiance_bake`]).
@@ -1819,6 +1822,7 @@ impl SceneRenderer {
             time: 0.0,
             lighting: crate::render_lighting::LightingCache::default(),
             settle_cursor: None,
+            scenario: None,
             isolation: None,
             light_textures: crate::light_textures::LightTextureCache::default(),
             baker: crate::render_lighting::IrradianceBaker::default(),
@@ -4424,6 +4428,7 @@ impl SceneRenderer {
             self.settle_cursor = Some(cursor);
             self.renderer.restart_settling();
         }
+        self.note_scenario(settings);
         let sun = self.extract(ctx, world, settings, assets, &camera, lines, LodView::Live);
         self.sync_lut(
             ctx,
@@ -4598,6 +4603,7 @@ impl SceneRenderer {
         );
         self.sync_lens_dirt(ctx, assets, settings.environment.bloom_lens_dirt.as_deref());
         let render_settings = render_settings(&settings.environment);
+        self.note_scenario(settings);
         // Screenshots capture every due probe now: never a stale or missing reflection.
         let mode = crate::render_effects::CaptureMode::Immediate;
         self.update_probes(ctx, world, &render_settings, camera, sun, (mode, u32::MAX));
@@ -4650,6 +4656,26 @@ impl SceneRenderer {
     }
 
     /// Captures due reflection probes from this frame's extracted draws and lights.
+    /// Another lighting scenario took over since the last frame: every reflection probe
+    /// shows the old lighting, so all of them recapture (the static ones too).
+    fn note_scenario(&mut self, settings: &SceneSettings) {
+        let scenario = settings.lighting_scenarios.active_name();
+        if self
+            .scenario
+            .as_ref()
+            .is_some_and(|s| s.as_deref() != scenario)
+        {
+            self.probes.request_bake();
+        }
+        if self
+            .scenario
+            .as_ref()
+            .is_none_or(|s| s.as_deref() != scenario)
+        {
+            self.scenario = Some(scenario.map(str::to_owned));
+        }
+    }
+
     fn update_probes(
         &mut self,
         ctx: &GpuContext,

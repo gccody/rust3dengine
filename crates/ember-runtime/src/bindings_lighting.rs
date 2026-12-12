@@ -33,6 +33,63 @@ macro_rules! reg {
     };
 }
 
+/// The scene's lighting scenarios (`ember_core::lighting_scenarios`): which is active, all
+/// their names, and switching (the sky, exposure, post, lights and baked bounce light of
+/// the scenario take over at once; the running game only).
+fn register_scenarios(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    reg!(r.function(
+        "env",
+        "lighting_scenario",
+        &[],
+        Type::Str,
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::str(
+                s.settings.lighting_scenarios.active_name().unwrap_or(""),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "lighting_scenarios",
+        &[],
+        Type::array(Type::Str),
+        |s: &mut GameState, _a: &[Value]| {
+            Ok(Value::array(
+                s.settings
+                    .lighting_scenarios
+                    .names()
+                    .map(Value::str)
+                    .collect(),
+            ))
+        }
+    ));
+    reg!(r.function(
+        "env",
+        "set_lighting_scenario",
+        &[Type::Str],
+        Type::Unit,
+        |s: &mut GameState, a: &[Value]| {
+            let name = string(a, 0)?;
+            let GameState {
+                settings, world, ..
+            } = s;
+            settings
+                .lighting_scenarios
+                .switch(name, world, &mut settings.environment)
+                .map_err(|e| {
+                    let known: Vec<&str> = settings.lighting_scenarios.names().collect();
+                    if known.is_empty() {
+                        format!("{e}: this scene has no lighting scenarios")
+                    } else {
+                        format!("{e} (the scene has: {})", known.join(", "))
+                    }
+                })?;
+            unit()
+        }
+    ));
+    Ok(())
+}
+
 /// Registers the lighting bindings.
 pub(crate) fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     register_entities(r)?;
@@ -206,6 +263,7 @@ macro_rules! env_pair {
 }
 
 fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
+    register_scenarios(r)?;
     env_pair!(
         r,
         "volumetric_fog_enabled",

@@ -10,13 +10,14 @@
 use super::section::Section;
 use super::{
     ambient_occlusion, anti_aliasing, baked_lighting, bloom, exposure, fog, grading, lightmaps,
-    physics, post_volumes, quick, reflection_probes, reflections, screen_space_gi, shadows, sky,
-    sun, tonemapping, volumetric_fog,
+    physics, post_volumes, quick, reflection_probes, reflections, scenarios, screen_space_gi,
+    shadows, sky, sun, tonemapping, volumetric_fog,
 };
 
 /// Every section, top to bottom.
 pub const SECTIONS: &[Section] = &[
     quick::SECTION,
+    scenarios::SECTION,
     sky::SECTION,
     sun::SECTION,
     fog::SECTION,

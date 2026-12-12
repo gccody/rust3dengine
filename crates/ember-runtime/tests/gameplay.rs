@@ -841,3 +841,59 @@ fn display_settings_are_validated_and_recorded() {
         "rejected requests change nothing"
     );
 }
+
+/// Scripts list the scene's lighting scenarios and switch between them: the scenario's
+/// environment and lights take over in the running game; an unknown name is an error
+/// that names the ones there are.
+#[test]
+fn scripts_switch_lighting_scenarios() {
+    use ember_runtime::core::DirectionalLight;
+    let src = r#"
+        export var before: str = ""
+        export var count: int = 0
+        export var after: str = ""
+        fn on_start() {
+            before = env.lighting_scenario()
+            count = env.lighting_scenarios().len()
+            env.set_lighting_scenario("Day")
+            after = env.lighting_scenario()
+        }
+        fn on_update(dt: float) {
+            env.set_lighting_scenario("Noon")
+        }
+    "#;
+    let mut w = World::new();
+    let id = scripted(&mut w, "Director", "director.spk");
+    let sun = w.spawn_named("Sun");
+    w.insert(sun, DirectionalLight::default()).unwrap();
+    let mut settings = SceneSettings::default();
+    let env = settings.environment.clone();
+    settings.lighting_scenarios.add("Day", &w, &env).unwrap();
+    settings.lighting_scenarios.add("Night", &w, &env).unwrap();
+    // The night (active): dim sun, higher exposure; the scene is saved showing it.
+    w.get_mut::<DirectionalLight>(sun).unwrap().intensity = 0.05;
+    settings.environment.exposure_ev = 3.0;
+    let scene = SceneFile::from_world(&w, "Test", settings);
+    let mut s = sim(&scene, &[("director.spk", src)]);
+    s.step_frames(2, DT);
+    assert_eq!(export(&s, id, "before"), Value::str("Night"));
+    assert_eq!(int(&s, id, "count"), 2);
+    assert_eq!(export(&s, id, "after"), Value::str("Day"));
+    assert_eq!(
+        s.state
+            .world
+            .get::<DirectionalLight>(sun)
+            .unwrap()
+            .intensity,
+        3.0
+    );
+    assert_eq!(
+        s.state.settings.environment.exposure_ev,
+        SceneSettings::default().environment.exposure_ev
+    );
+    let errs = errors(&s).join("\n");
+    assert!(
+        errs.contains("no lighting scenario named `Noon` (the scene has: Day, Night)"),
+        "{errs}"
+    );
+}

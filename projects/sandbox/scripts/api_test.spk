@@ -1851,6 +1851,8 @@ fn lighting_checks() {
     check(volume.irradiance_update == "on_light_change", "irradiance_update set")
     volume.irradiance_update = "static"
 
+    check(env.lighting_scenario() == "", "env.lighting_scenario (the sandbox has none)")
+    check(env.lighting_scenarios().len() == 0, "env.lighting_scenarios")
     check(not env.volumetric_fog_enabled(), "volumetric fog off by default")
     env.set_volumetric_fog_enabled(true)
     check(env.volumetric_fog_enabled(), "env.set_volumetric_fog_enabled")

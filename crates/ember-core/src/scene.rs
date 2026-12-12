@@ -837,6 +837,10 @@ pub struct SceneSettings {
     pub gravity: Vec3,
     /// Rendering environment.
     pub environment: EnvironmentSettings,
+    /// Named lighting setups of the scene ([`crate::lighting_scenarios`]); not written
+    /// while the scene has none.
+    #[serde(skip_serializing_if = "crate::lighting_scenarios::LightingScenarios::is_empty")]
+    pub lighting_scenarios: crate::lighting_scenarios::LightingScenarios,
 }
 
 impl SceneSettings {
@@ -1186,6 +1190,7 @@ impl Default for SceneSettings {
         Self {
             gravity: Vec3::new(0.0, -9.81, 0.0),
             environment: EnvironmentSettings::default(),
+            lighting_scenarios: crate::lighting_scenarios::LightingScenarios::default(),
         }
     }
 }

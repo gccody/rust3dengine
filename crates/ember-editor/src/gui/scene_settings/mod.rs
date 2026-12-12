@@ -36,6 +36,7 @@ pub mod post_volumes;
 pub mod quick;
 pub mod reflection_probes;
 pub mod reflections;
+pub mod scenarios;
 pub mod screen_space_gi;
 pub mod section;
 pub mod sections;
@@ -780,6 +781,46 @@ fn run_action(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, a: P
             if core.active_world().contains(id) {
                 core.selection.set(Some(id));
             }
+        }
+        PanelAction::Scenario(a) => run_scenario_action(core, ui, a),
+    }
+}
+
+/// Runs a Lighting Scenarios card operation (one undo step each).
+fn run_scenario_action(core: &mut EditorCore, ui: &mut UiState, a: scenarios::ScenarioAction) {
+    use scenarios::ScenarioAction;
+    match a {
+        ScenarioAction::Add(name) => {
+            let first = core.lighting_scenarios().list.is_empty();
+            let r = core.add_lighting_scenario(&name);
+            ui.report(r, |_| {
+                let name = name.trim();
+                if first {
+                    format!("Lighting scenario {name}: add another to light the scene differently")
+                } else {
+                    format!("Lighting scenario {name} (a copy of the lighting so far): its changes stay in it")
+                }
+            });
+        }
+        ScenarioAction::Switch(name) => {
+            let r = core.switch_lighting_scenario(&name);
+            if ui
+                .report(r, |_| format!("Lighting scenario: {name}"))
+                .is_some()
+                && let Some(note) = core.scenario_bake_note()
+            {
+                ui.status(format!("Lighting scenario: {name}. {note}"));
+            }
+        }
+        ScenarioAction::Rename(from, to) => {
+            let r = core.rename_lighting_scenario(&from, &to);
+            ui.report(r, |_| {
+                format!("Renamed lighting scenario {from} to {}", to.trim())
+            });
+        }
+        ScenarioAction::Remove(name) => {
+            let r = core.remove_lighting_scenario(&name);
+            ui.report(r, |_| format!("Removed lighting scenario {name}"));
         }
     }
 }

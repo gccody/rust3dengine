@@ -4674,3 +4674,110 @@ fn itch_status_reports_butler_and_the_upload_command() {
         assert!(dispatch(&mut core, "export.itch_status", bad).is_err());
     }
 }
+
+/// An agent lights one level for day and night with lighting scenarios: the scenarios
+/// keep their own sun and exposure, switching is one undo step, bad names are refused
+/// and switching while playing changes only the game.
+#[test]
+fn agent_lights_a_scene_for_day_and_night() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let none = call(&mut c, "lighting.scenarios", json!({}));
+        assert_eq!(none["active"], Value::Null);
+        assert_eq!(none["scenarios"], json!([]));
+        let sun = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Sun", "components": {"transform": {}, "directional_light": {}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let intensity = |c: &mut RpcClient| {
+            call(
+                c,
+                "component.get",
+                json!({"id": sun, "component": "directional_light"}),
+            )["intensity"]
+                .as_f64()
+                .unwrap()
+        };
+        let exposure = |c: &mut RpcClient| {
+            call(c, "scene.get", json!({}))["settings"]["environment"]["exposure_ev"]
+                .as_f64()
+                .unwrap()
+        };
+        call(&mut c, "lighting.scenario_add", json!({"name": "Day"}));
+        let s = call(&mut c, "lighting.scenario_add", json!({"name": "Night"}));
+        assert_eq!(s["active"], "Night");
+        assert_eq!(s["scenarios"][0]["name"], "Day");
+        assert!(s["scenarios"][0]["lights"].as_u64().unwrap() >= 1, "{s}");
+        // Make the night.
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": sun, "component": "directional_light", "value": {"intensity": 0.05}}),
+        );
+        call(
+            &mut c,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"exposure_ev": 3.0}}}),
+        );
+        let day = call(&mut c, "lighting.scenario_switch", json!({"name": "Day"}));
+        assert_eq!(day["active"], "Day");
+        assert_eq!(intensity(&mut c), 3.0);
+        assert_ne!(exposure(&mut c), 3.0);
+        call(&mut c, "lighting.scenario_switch", json!({"name": "Night"}));
+        assert!((intensity(&mut c) - 0.05).abs() < 1e-6);
+        assert_eq!(exposure(&mut c), 3.0);
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "lighting.scenarios", json!({}))["active"],
+            "Day",
+            "a switch is one undo step"
+        );
+        assert_eq!(intensity(&mut c), 3.0);
+        for (method, bad) in [
+            ("lighting.scenario_switch", json!({"name": "Noon"})),
+            ("lighting.scenario_switch", json!({})),
+            ("lighting.scenario_add", json!({"name": ""})),
+            ("lighting.scenario_add", json!({"name": "night"})),
+            ("lighting.scenario_add", json!({"name": "a/b"})),
+            ("lighting.scenario_remove", json!({"name": "Day"})),
+            (
+                "lighting.scenario_rename",
+                json!({"name": "Day", "new_name": "Night"}),
+            ),
+        ] {
+            let e = c.call(method, bad.clone()).unwrap().unwrap_err();
+            assert_eq!(e.code, codes::INVALID_PARAMS, "{method} {bad}");
+        }
+        let renamed = call(
+            &mut c,
+            "lighting.scenario_rename",
+            json!({"name": "Day", "new_name": "Noon"}),
+        );
+        assert_eq!(renamed["active"], "Noon");
+
+        // While playing, switching lights the game only.
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "lighting.scenario_switch", json!({"name": "Night"}));
+        assert_eq!(
+            call(&mut c, "lighting.scenarios", json!({}))["active"],
+            "Night"
+        );
+        call(&mut c, "play.stop", json!({}));
+        assert_eq!(
+            call(&mut c, "lighting.scenarios", json!({}))["active"],
+            "Noon"
+        );
+        assert_eq!(intensity(&mut c), 3.0);
+        call(&mut c, "lighting.scenario_remove", json!({"name": "Night"}));
+        let last = call(&mut c, "lighting.scenario_remove", json!({"name": "Noon"}));
+        assert_eq!(last["scenarios"], json!([]));
+        assert_eq!(intensity(&mut c), 3.0, "the scene keeps its lighting");
+    });
+}

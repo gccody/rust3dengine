@@ -1445,6 +1445,36 @@ their bounce is baked).
   CPU: a level with a few hundred thousand texels at 128 samples takes
   seconds to a minute on a desktop CPU.
 
+### Lighting scenarios
+
+A scene can keep several named lightings ("Day", "Night", "Power cut") over one layout
+(`ember_core::lighting_scenarios`, saved in the scene's settings; Unreal's lighting
+scenarios and Unity's baking sets serve the same purpose). A scenario records:
+
+- the **environment** (sky, sun disc and time of day, ambient light, exposure and eye
+  adaptation, fog, grading and the other post effects, SSAO/SSR/SSGI, the dynamic GI budget,
+  and the lightmap file); anti-aliasing (MSAA, FXAA) stays shared, being a quality choice;
+- every **light**: its components (colour, intensity, range, cones, shadows…), whether the
+  light entity is switched on, and for directional lights the rotation (where the sun or
+  moon stands). Where lights stand is layout and shared, like everything else in the scene;
+- every irradiance volume's **baked file**.
+
+The scene always shows the active scenario: editing the lighting edits it. Switching
+(Scene Settings › Lighting Scenarios, `lighting.scenario_switch` over RPC,
+`env.set_lighting_scenario` in scripts) first records the lighting into the scenario being
+left, then applies the other one. **New** duplicates the current lighting under a new
+name and makes it active, so the usual workflow is: set up the day, add "Day", add
+"Night", make the night, switch back and forth. Bakes made while a scenario is active go
+to files named after it (`scenes/level.night.7.irradiance`, `scenes/level.night.lightmap`),
+so baking the night never overwrites the day's bounce light; the scenario remembers its
+files. Every reflection probe recaptures when the scenario changes (static ones too), so
+reflections follow. A light added after a scenario was recorded keeps its state when that
+scenario is applied, until the scenario is left once (which records it).
+
+Switching costs what loading the other scenario's baked files costs (each volume's file is
+read and uploaded once and then cached by path; a lightmap file is reloaded) plus one
+recapture of every probe; nothing else is rebaked.
+
 ### Particles
 
 The renderer draws particles; it does not simulate them (the runtime does, see *Scene

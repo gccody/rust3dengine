@@ -11,7 +11,8 @@
 //! follows it every frame without the GPU.
 //!
 //! **Where a bake goes.** The file is the scene's own, next to it
-//! (`scenes/level.lightmap`, [`lighting::default_lightmap_path`]), never the path the
+//! (`scenes/level.lightmap`, [`lighting::default_lightmap_path`]; with a lighting scenario
+//! active, `scenes/level.<scenario>.lightmap`), never the path the
 //! scene's settings carry: a scene saved under another name keeps pointing at the file of
 //! the scene it came from, and baking it must not overwrite that scene's lightmaps. The
 //! write and the setting that points at it are one undo step that records the file's
@@ -340,8 +341,11 @@ impl EditorCore {
 
     /// The scene's own lightmap file (see the module docs).
     fn lightmap_bake_path(&self) -> EditorResult<String> {
-        let path = normalize_path(&lighting::default_lightmap_path(Some(&self.scene_path)))
-            .map_err(|e| invalid(e.to_string()))?;
+        let path = normalize_path(&lighting::scenario_lightmap_path(
+            Some(&self.scene_path),
+            self.settings.lighting_scenarios.active_name(),
+        ))
+        .map_err(|e| invalid(e.to_string()))?;
         debug_assert!(path.ends_with(LIGHTMAP_EXTENSION));
         Ok(path)
     }

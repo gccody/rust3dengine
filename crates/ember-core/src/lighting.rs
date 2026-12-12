@@ -315,16 +315,22 @@ impl IrradianceVolume {
 /// `scenes/level.<entity>.irradiance`), or under `lighting/` for an unsaved scene.
 #[must_use]
 pub fn default_irradiance_path(scene_path: Option<&str>, entity: u64) -> String {
-    let stem = scene_path
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            p.strip_suffix(".scene.ron")
-                .or_else(|| p.strip_suffix(".ron"))
-                .unwrap_or(p)
-                .to_string()
-        })
-        .unwrap_or_else(|| "lighting/untitled".to_string());
-    format!("{stem}.{entity}{IRRADIANCE_EXTENSION}")
+    scenario_irradiance_path(scene_path, None, entity)
+}
+
+/// [`default_irradiance_path`] for a bake made while lighting scenario `scenario` is
+/// active: each scenario's bounce light has files of its own
+/// (`scenes/level.night.7.irradiance`, see [`crate::lighting_scenarios::scenario_slug`]).
+#[must_use]
+pub fn scenario_irradiance_path(
+    scene_path: Option<&str>,
+    scenario: Option<&str>,
+    entity: u64,
+) -> String {
+    format!(
+        "{}.{entity}{IRRADIANCE_EXTENSION}",
+        bake_stem(scene_path, scenario)
+    )
 }
 
 /// Where a scene's lightmap bake is saved: next to the scene, with
@@ -332,7 +338,20 @@ pub fn default_irradiance_path(scene_path: Option<&str>, entity: u64) -> String 
 /// scene bakes to `lighting/untitled.lightmap`).
 #[must_use]
 pub fn default_lightmap_path(scene_path: Option<&str>) -> String {
-    let stem = scene_path
+    scenario_lightmap_path(scene_path, None)
+}
+
+/// [`default_lightmap_path`] for a bake made while lighting scenario `scenario` is active
+/// (`scenes/level.night.lightmap`).
+#[must_use]
+pub fn scenario_lightmap_path(scene_path: Option<&str>, scenario: Option<&str>) -> String {
+    format!("{}{LIGHTMAP_EXTENSION}", bake_stem(scene_path, scenario))
+}
+
+/// The scene path without its extension (`lighting/untitled` for an unsaved scene), with
+/// the scenario's slug appended.
+fn bake_stem(scene_path: Option<&str>, scenario: Option<&str>) -> String {
+    let mut stem = scene_path
         .filter(|p| !p.is_empty())
         .map(|p| {
             p.strip_suffix(".scene.ron")
@@ -341,7 +360,14 @@ pub fn default_lightmap_path(scene_path: Option<&str>) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| "lighting/untitled".to_string());
-    format!("{stem}{LIGHTMAP_EXTENSION}")
+    if let Some(slug) = scenario
+        .map(crate::lighting_scenarios::scenario_slug)
+        .filter(|s| !s.is_empty())
+    {
+        stem.push('.');
+        stem.push_str(&slug);
+    }
+    stem
 }
 
 /// A scene's baked lightmaps (`EnvironmentSettings::lightmaps`): where the bake is and how
@@ -944,6 +970,19 @@ mod tests {
         assert_eq!(
             default_irradiance_path(Some(""), 3),
             "lighting/untitled.3.irradiance"
+        );
+        // Each lighting scenario bakes files of its own.
+        assert_eq!(
+            scenario_irradiance_path(Some("scenes/level.scene.ron"), Some("Power Cut"), 7),
+            "scenes/level.power-cut.7.irradiance"
+        );
+        assert_eq!(
+            scenario_lightmap_path(Some("scenes/level.scene.ron"), Some("Night")),
+            "scenes/level.night.lightmap"
+        );
+        assert_eq!(
+            scenario_lightmap_path(Some("scenes/level.scene.ron"), None),
+            "scenes/level.lightmap"
         );
         assert_eq!(
             irradiance_surfaces_path("scenes/level.7.irradiance"),
