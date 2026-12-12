@@ -2395,7 +2395,7 @@ fn a_disappearing_platform_flashes_drops_the_player_and_comes_back() {
     let color = |sim: &Simulation| {
         sim.state
             .world
-            .get::<ember_runtime::core::MeshRenderer>(platform)
+            .get::<MeshRenderer>(platform)
             .unwrap()
             .material
             .base_color

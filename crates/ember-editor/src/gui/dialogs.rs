@@ -1741,7 +1741,9 @@ pub fn preferences_body(u: &mut Ui, ui: &mut UiState) {
     c |= widgets::row_with_tip(
         u,
         "Pause when the editor loses focus",
-        Some("Pause the game while the editor window is in the background and resume it when you come back. Off by default (like Unity): the game keeps running. Also in the Play menu."),
+        Some(
+            "Pause the game while the editor window is in the background and resume it when you come back. Off by default (like Unity): the game keeps running. Also in the Play menu.",
+        ),
         |u| widgets::checkbox(u, &mut ui.prefs.pause_on_focus_loss).changed(),
     );
     c |= widgets::row_with_tip(
@@ -1897,13 +1899,17 @@ pub fn preferences_body(u: &mut Ui, ui: &mut UiState) {
     c |= widgets::row_with_tip(
         u,
         "Soft wrap long lines",
-        Some("Wrap long lines at the editor's edge instead of scrolling sideways (Alt+Z, also in the editor's ⋮ menu)."),
+        Some(
+            "Wrap long lines at the editor's edge instead of scrolling sideways (Alt+Z, also in the editor's ⋮ menu).",
+        ),
         |u| widgets::checkbox(u, &mut ui.prefs.code_soft_wrap).changed(),
     );
     c |= widgets::row_with_tip(
         u,
         "Font ligatures",
-        Some("Draw -> != >= … as joined symbols in code. Never inside strings or comments. Off by default: every character shows as typed."),
+        Some(
+            "Draw -> != >= … as joined symbols in code. Never inside strings or comments. Off by default: every character shows as typed.",
+        ),
         |u| widgets::checkbox(u, &mut ui.prefs.code_ligatures).changed(),
     );
     u.add_space(6.0);
