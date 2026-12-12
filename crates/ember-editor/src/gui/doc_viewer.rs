@@ -83,6 +83,10 @@ const EMBEDDED: &[(&str, &str)] = &[
         include_str!("../../../../docs/editor-plugins.md"),
     ),
     ("shipping.md", include_str!("../../../../docs/shipping.md")),
+    (
+        "multiplayer.md",
+        include_str!("../../../../docs/multiplayer.md"),
+    ),
 ];
 
 /// Where the online copy of the documentation lives.
@@ -101,6 +105,7 @@ pub const HELP_PAGES: &[(&str, &str)] = &[
     ("Game UI guide", "ui.md"),
     ("Sequencer & cinematics", "sequencer.md"),
     ("Shipping your game", "shipping.md"),
+    ("Online multiplayer", "multiplayer.md"),
     ("Editor plugins & tool scripts", "editor-plugins.md"),
     ("Editor automation (JSON-RPC)", "rpc.md"),
 ];

@@ -94,6 +94,7 @@ pub mod mixed;
 pub mod modal_transform;
 pub mod native_dialog;
 pub mod nav_tools;
+pub mod net_play_ui;
 pub mod number_edit;
 pub mod palette;
 #[cfg(test)]

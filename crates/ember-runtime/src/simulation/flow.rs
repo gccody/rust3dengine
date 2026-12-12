@@ -334,6 +334,22 @@ impl Simulation {
                 crate::ui::begin_frame(&mut self.state);
                 let unscaled = self.state.time.unscaled_delta;
                 self.update_actions(unscaled);
+                // Online play: remote state is applied before anything runs, and the
+                // network hooks and messages run after the UI's (so a Host button
+                // clicked this frame sees its peers next frame, as everyone does).
+                let net = crate::net::begin_frame(&mut self.state, real_dt);
+                if !net.hooks.is_empty() || !net.functions.is_empty() {
+                    let mut steps: Vec<Step> = net
+                        .hooks
+                        .into_iter()
+                        .map(|(hook, args)| Step::CallAll { hook, args })
+                        .collect();
+                    steps.push(Step::Signals(crate::signals::SignalPump::with_calls(
+                        net.functions,
+                    )));
+                    steps.push(Step::Lifecycle(Lifecycle::new()));
+                    self.push_front(steps);
+                }
                 if !self.state.ui_system.events().is_empty() {
                     let events = self.state.ui_system.events().to_vec();
                     self.push_front([

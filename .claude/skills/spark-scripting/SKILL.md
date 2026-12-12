@@ -154,6 +154,10 @@ on_ui_selection_changed(e, index: int, text: str)   ui.get_selected(e) set_selec
 ui.set_text(e, s) set_value(e, v) set_on(e, b) set_fill(e, f) set_visible(e, b) focus(e) pointer_over_ui()
 scene.load_async(path)  scene.progress()  scene.is_loading()  self.persistent = true
 scene.load_additive(path) -> int  scene.unload(handle)  scene.is_loaded(handle)
+net.host(7777) / net.join("ip:7777") / net.leave()  net.is_server() is_online() status() id() peers()  (docs/multiplayer.md)
+net.spawn(prefab, pos, owner_id) (host only)  self.is_network_owner  e.network_owner = id  (NetworkSync component)
+net.send(id, v) broadcast(v) (+_unreliable) -> fn on_net_message(from: int, msg: T)  net.rpc(e, "pub_fn", v)
+fn on_peer_joined(id: int)  on_peer_left(id: int)  on_connected()  on_disconnected(reason: str)
 ```
 
 ## Coroutines (waiting)

@@ -20,6 +20,7 @@ ember-physics.workspace = true
 ember-audio.workspace = true
 ember-animation.workspace = true
 ember-navigation.workspace = true
+ember-net.workspace = true
 spark.workspace = true
 glam.workspace = true
 winit.workspace = true

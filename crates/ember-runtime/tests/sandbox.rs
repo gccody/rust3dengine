@@ -265,6 +265,7 @@ fn documentation_examples_compile() {
         "docs/scripting-api.md",
         "docs/sound.md",
         "docs/animation.md",
+        "docs/multiplayer.md",
         ".claude/skills/spark-scripting/SKILL.md",
     ] {
         checked += compile_doc_snippets(&runtime, doc);

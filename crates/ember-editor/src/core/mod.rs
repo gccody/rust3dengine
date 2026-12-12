@@ -63,6 +63,7 @@ pub use sound_log::{PlayingSound, SOUND_LOG_SOURCE};
 pub mod folders;
 mod level;
 mod log_groups;
+pub mod net_play;
 pub(crate) mod organize;
 pub mod placement;
 pub mod playtest;
@@ -154,6 +155,9 @@ pub struct PlayState {
     pub sim: Simulation,
     /// Paused games do not advance in real time (but can be stepped).
     pub paused: bool,
+    /// The clients of Play with N clients (see [`net_play`]), stepped and
+    /// stopped with the game.
+    pub clients: Vec<net_play::PlayClient>,
 }
 
 /// Cached exports of a script (see [`EditorCore::script_exports`]).
@@ -283,6 +287,8 @@ pub struct EditorCore {
     /// The simulated Steam play mode talks to (kept for the session, see
     /// `core::steam`).
     steam_sim: Arc<std::sync::Mutex<ember_runtime::steam::SimulatedSteam>>,
+    /// How Play starts clients of an online game (see [`net_play`]).
+    play_clients: net_play::PlayClientSettings,
     /// The itch.io upload running or finished last (the export result page
     /// and the `export.itch_push` RPC share it; see `core::itch`).
     pub itch_push: Option<itch::PushJob>,
@@ -430,6 +436,7 @@ impl EditorCore {
             audio_enabled: true,
             play_saves: PlaySaves::default(),
             steam_sim: Default::default(),
+            play_clients: Default::default(),
             itch_push: None,
             scene_hash: None,
             reload_undone: None,
@@ -2040,6 +2047,8 @@ impl EditorCore {
         let scene = self.scene_file();
         let mut sim = Simulation::new(&scene, assets, audio, &self.manifest.simulation)
             .map_err(EditorError::State)?;
+        // Headless clients play the same scene, unsaved edits included.
+        let client_scene = (self.play_clients.count > 0).then(|| scene.clone());
         // `scene.current()` names the edited scene's file, as in the player,
         // and loading it (a restart) loads the scene being played, with its
         // unsaved edits, not the file on disk.
@@ -2059,11 +2068,20 @@ impl EditorCore {
         // The viewport's renderer simulates GPU emitters, as in the player.
         sim.state.particles.set_gpu(self.gpu_particles());
         self.configure_debugger(&mut sim);
+        let port = self.prepare_play_host(&mut sim);
         prepare(&mut sim.state);
         sim.start();
+        let clients = match (port, &client_scene) {
+            (Some(port), Some(scene)) => self.start_play_clients(port, scene),
+            _ => Vec::new(),
+        };
         self.play_log_seq = 0;
         self.sound_watch.reset();
-        self.play = Some(PlayState { sim, paused: false });
+        self.play = Some(PlayState {
+            sim,
+            paused: false,
+            clients,
+        });
         // `on_start` may already have stopped at a breakpoint.
         self.note_debug_pause(false);
         self.pump_play_log();
@@ -2216,6 +2234,7 @@ impl EditorCore {
                 play.sim.idle_audio(real_dt);
             } else {
                 play.sim.frame(real_dt);
+                net_play::step_clients(&mut play.clients, real_dt);
             }
         }
         self.note_debug_pause(was);
@@ -2261,6 +2280,7 @@ impl EditorCore {
         for _ in 0..frames {
             if let Some(play) = &mut self.play {
                 play.sim.step_frames(1, dt);
+                net_play::step_clients(&mut play.clients, dt);
             }
             self.end_profiler_frame();
         }

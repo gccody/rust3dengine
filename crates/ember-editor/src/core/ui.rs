@@ -615,6 +615,136 @@ pub(super) fn build_title_menu(
     })
 }
 
+/// Builds the Multiplayer piece's menu under the screen canvas `canvas`: a centred
+/// panel with a title, Host, an address field and Join; a status line at the top of
+/// the screen and a Leave button in the top-right corner (hidden until the game is
+/// online). Returns `(Multiplayer template field, entity)` for every part.
+pub(super) fn build_multiplayer_menu(
+    w: &mut World,
+    canvas: EntityId,
+) -> EditorResult<[(&'static str, EntityId); 6]> {
+    let menu = spawn(
+        w,
+        "Menu",
+        canvas,
+        UiRect::centered(Vec2::ZERO, Vec2::new(760.0, 520.0)),
+    )?;
+    put(w, menu, solid(Vec4::new(0.05, 0.06, 0.09, 0.92), 16.0))?;
+    let title = spawn(
+        w,
+        "Title",
+        menu,
+        UiRect::centered(Vec2::new(0.0, -190.0), Vec2::new(680.0, 90.0)),
+    )?;
+    put(
+        w,
+        title,
+        readable(label_text("Multiplayer", 64.0, UiHAlign::Center), 3.0),
+    )?;
+    let button = |w: &mut World,
+                  parent: EntityId,
+                  name: &str,
+                  text: &str,
+                  rect: UiRect,
+                  color: Vec4|
+     -> EditorResult<EntityId> {
+        let b = build(w, UiPreset::Button, parent)?;
+        w.insert(b, ember_runtime::core::Name(name.into()))
+            .map_err(err)?;
+        put(w, b, rect)?;
+        put(w, b, solid(color, 10.0))?;
+        for label in w.children_ordered(b) {
+            put(w, label, label_text(text, 36.0, UiHAlign::Center))?;
+        }
+        Ok(b)
+    };
+    let host = button(
+        w,
+        menu,
+        "Host Button",
+        "Host",
+        UiRect::centered(Vec2::new(0.0, -70.0), Vec2::new(560.0, 84.0)),
+        ACCENT,
+    )?;
+    let field = build(w, UiPreset::TextField, menu)?;
+    w.insert(field, ember_runtime::core::Name("Address Field".into()))
+        .map_err(err)?;
+    put(
+        w,
+        field,
+        UiRect::centered(Vec2::new(-90.0, 60.0), Vec2::new(380.0, 72.0)),
+    )?;
+    if let Some(mut f) = w.get_mut::<UiTextField>(field) {
+        f.placeholder = "127.0.0.1:7777".into();
+        f.max_length = 64;
+    }
+    let join = button(
+        w,
+        menu,
+        "Join Button",
+        "Join",
+        UiRect::centered(Vec2::new(200.0, 60.0), Vec2::new(160.0, 72.0)),
+        CONTROL,
+    )?;
+    let hint = spawn(
+        w,
+        "Hint",
+        menu,
+        UiRect::centered(Vec2::new(0.0, 170.0), Vec2::new(680.0, 60.0)),
+    )?;
+    put(
+        w,
+        hint,
+        label_text(
+            "Join: the host's address (host:port)",
+            26.0,
+            UiHAlign::Center,
+        ),
+    )?;
+    let status = spawn(
+        w,
+        "Status Text",
+        canvas,
+        UiRect {
+            anchor_min: Vec2::new(0.5, 0.0),
+            anchor_max: Vec2::new(0.5, 0.0),
+            pivot: Vec2::new(0.5, 0.0),
+            position: Vec2::new(0.0, 20.0),
+            size: Vec2::new(1200.0, 50.0),
+            ..UiRect::default()
+        },
+    )?;
+    put(
+        w,
+        status,
+        readable(label_text("", 30.0, UiHAlign::Center), 2.5),
+    )?;
+    let leave = button(
+        w,
+        canvas,
+        "Leave Button",
+        "Leave",
+        UiRect {
+            anchor_min: Vec2::new(1.0, 0.0),
+            anchor_max: Vec2::new(1.0, 0.0),
+            pivot: Vec2::new(1.0, 0.0),
+            position: Vec2::new(-24.0, 24.0),
+            size: Vec2::new(180.0, 64.0),
+            visible: false,
+            ..UiRect::default()
+        },
+        CONTROL,
+    )?;
+    Ok([
+        ("menu", menu),
+        ("host_button", host),
+        ("join_button", join),
+        ("leave_button", leave),
+        ("address_field", field),
+        ("status_label", status),
+    ])
+}
+
 fn unreachable_preset(preset: UiPreset) -> EditorResult<EntityId> {
     Err(invalid(format!(
         "{} is created without a parent",

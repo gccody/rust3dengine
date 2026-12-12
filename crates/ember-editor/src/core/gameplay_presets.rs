@@ -45,11 +45,14 @@ pub enum GameplayPreset {
     GameRules,
     /// The start menu (Play, Options with a volume slider, Quit) on its own canvas.
     TitleScreen,
+    /// Host / join an online game on its own canvas, and a networked character for
+    /// every player (written to [`NETWORK_PLAYER_PREFAB`]).
+    Multiplayer,
 }
 
 impl GameplayPreset {
     /// Every preset, in menu order.
-    pub const ALL: [GameplayPreset; 10] = [
+    pub const ALL: [GameplayPreset; 11] = [
         GameplayPreset::SpawnPoint,
         GameplayPreset::Checkpoint,
         GameplayPreset::KillZone,
@@ -60,6 +63,7 @@ impl GameplayPreset {
         GameplayPreset::Enemy,
         GameplayPreset::GameRules,
         GameplayPreset::TitleScreen,
+        GameplayPreset::Multiplayer,
     ];
 
     /// Menu label (also the new entity's name, except for the rules).
@@ -75,6 +79,7 @@ impl GameplayPreset {
             GameplayPreset::Enemy => "Enemy",
             GameplayPreset::GameRules => "Game Rules + HUD",
             GameplayPreset::TitleScreen => "Title Screen",
+            GameplayPreset::Multiplayer => "Multiplayer",
         }
     }
 
@@ -91,6 +96,7 @@ impl GameplayPreset {
             GameplayPreset::Enemy => "enemy",
             GameplayPreset::GameRules => "game_rules",
             GameplayPreset::TitleScreen => "title_screen",
+            GameplayPreset::Multiplayer => "multiplayer",
         }
     }
 
@@ -128,6 +134,9 @@ impl GameplayPreset {
             GameplayPreset::TitleScreen => {
                 "The menu the game opens on: Play, Options (volume) and Quit. The game waits behind it."
             }
+            GameplayPreset::Multiplayer => {
+                "Online play: a menu to host or join a game by address, and a character for every player who joins (Play with N clients tries it in the editor)."
+            }
         }
     }
 
@@ -144,6 +153,7 @@ impl GameplayPreset {
             GameplayPreset::Enemy => ("Enemy chaser", "scripts/enemy.spk"),
             GameplayPreset::GameRules => ("Game rules", "scripts/game_rules.spk"),
             GameplayPreset::TitleScreen => ("Title screen", "scripts/title_screen.spk"),
+            GameplayPreset::Multiplayer => ("Multiplayer", "scripts/multiplayer.spk"),
         }
     }
 }
@@ -331,6 +341,80 @@ pub fn collectible_noun<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> St
     }
 }
 
+/// The character the Multiplayer piece spawns for every player.
+pub const NETWORK_PLAYER_PREFAB: &str = "prefabs/network_player.prefab.ron";
+/// The script of [`NETWORK_PLAYER_PREFAB`].
+pub const NETWORK_PLAYER_SCRIPT: &str = "scripts/network_player.spk";
+
+/// The networked character prefab: the Player Character's kinematic capsule with a
+/// character controller, the Network player script and a [`NetworkSync`] sending its
+/// transform and health to the other players.
+fn network_player_prefab() -> EditorResult<String> {
+    use crate::gui::commands::{PLAYER_HEIGHT, PLAYER_RADIUS};
+    use ember_runtime::core::NetworkSync;
+    use ember_runtime::core::scene::Prefab;
+    let mut w = World::new();
+    let id = w.spawn_named("Network Player");
+    w.insert(id, Transform::default()).map_err(err)?;
+    w.insert(
+        id,
+        RigidBody {
+            body_type: BodyType::KinematicPosition,
+            ..RigidBody::default()
+        },
+    )
+    .map_err(err)?;
+    w.insert(
+        id,
+        Collider {
+            shape: ColliderShape::Capsule {
+                half_height: PLAYER_HEIGHT * 0.5 - PLAYER_RADIUS,
+                radius: PLAYER_RADIUS,
+            },
+            ..Collider::default()
+        },
+    )
+    .map_err(err)?;
+    w.insert(id, CharacterController::default()).map_err(err)?;
+    w.insert(id, Script::new(NETWORK_PLAYER_SCRIPT))
+        .map_err(err)?;
+    w.insert(id, Tags(vec!["network_player".into()]))
+        .map_err(err)?;
+    w.insert(
+        id,
+        NetworkSync {
+            fields: vec!["health".into()],
+            ..NetworkSync::default()
+        },
+    )
+    .map_err(err)?;
+    // The unit capsule (2 m x 1 m) scaled to the collider, on a child so the
+    // body stays unscaled.
+    visual(
+        &mut w,
+        id,
+        "Body",
+        Transform::default().with_scale(Vec3::new(
+            PLAYER_RADIUS * 2.0,
+            PLAYER_HEIGHT * 0.5,
+            PLAYER_RADIUS * 2.0,
+        )),
+        mesh(Primitive::Capsule, Vec3::new(0.25, 0.6, 0.95), Vec3::ZERO),
+    )?;
+    // A nose shows which way it faces.
+    visual(
+        &mut w,
+        id,
+        "Visor",
+        Transform::from_translation(Vec3::new(0.0, 0.55, -0.3))
+            .with_scale(Vec3::new(0.4, 0.15, 0.12)),
+        mesh(Primitive::Cube, Vec3::splat(0.08), Vec3::new(0.2, 0.6, 1.0)),
+    )?;
+    Prefab::from_world(&w, id)
+        .and_then(|p| p.to_ron())
+        .map_err(err)
+}
+
 impl EditorCore {
     /// Creates a Create → Gameplay object standing at `at` (under `parent` when given,
     /// keeping its world placement), writing its script template to its file first when
@@ -389,6 +473,19 @@ impl EditorCore {
             .ok_or_else(|| invalid(format!("no script template called {template_name}")))?;
         if !self.assets.exists(path) {
             self.write_script(path, template.source, true)?;
+        }
+        // The character every player gets, with its script.
+        if preset == GameplayPreset::Multiplayer {
+            if !self.assets.exists(NETWORK_PLAYER_SCRIPT) {
+                self.write_script(
+                    NETWORK_PLAYER_SCRIPT,
+                    script_templates::source("Network player"),
+                    true,
+                )?;
+            }
+            if !self.assets.exists(NETWORK_PLAYER_PREFAB) {
+                self.write_asset_text(NETWORK_PLAYER_PREFAB, &network_player_prefab()?)?;
+            }
         }
         let tags: Vec<String> = template.tags.iter().map(|t| (*t).to_string()).collect();
         let script = Script {
@@ -740,6 +837,38 @@ impl EditorCore {
                         }
                     }
                 }
+                GameplayPreset::Multiplayer => {
+                    // A screen canvas over the HUD holds the menu and its script.
+                    t = Transform::default();
+                    w.insert(
+                        id,
+                        UiCanvas {
+                            sort_order: TITLE_SORT_ORDER + 1,
+                            ..UiCanvas::default()
+                        },
+                    )
+                    .map_err(err)?;
+                    for (field, e) in super::ui::build_multiplayer_menu(w, id)? {
+                        if has_entity_field(&fields, field) {
+                            script
+                                .fields
+                                .insert(field.into(), ember_runtime::core::FieldValue::Entity(e));
+                        }
+                    }
+                    // Characters appear on the level's spawn point when it has one.
+                    let spawn = w.entities().into_iter().find(|&e| {
+                        w.get::<Tags>(e)
+                            .is_some_and(|t| t.0.iter().any(|x| x == "spawn_point"))
+                    });
+                    if let Some(spawn) = spawn
+                        && has_entity_field(&fields, "spawn_point")
+                    {
+                        script.fields.insert(
+                            "spawn_point".into(),
+                            ember_runtime::core::FieldValue::Entity(spawn),
+                        );
+                    }
+                }
             }
             w.insert(id, t).map_err(err)?;
             w.insert(id, script).map_err(err)?;
@@ -750,7 +879,11 @@ impl EditorCore {
             // pole and flag) is one object: picked whole in the scene view
             // and shown collapsed in the Hierarchy, like a prefab instance.
             // A menu is not: its buttons and texts are edited one by one.
-            if preset != GameplayPreset::TitleScreen && !w.children_ordered(id).is_empty() {
+            if !matches!(
+                preset,
+                GameplayPreset::TitleScreen | GameplayPreset::Multiplayer
+            ) && !w.children_ordered(id).is_empty()
+            {
                 w.insert(
                     id,
                     ember_runtime::core::EditorFlags {

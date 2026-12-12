@@ -232,6 +232,8 @@ pub struct Steam {
     log: Vec<(bool, String)>,
     /// Leaderboards downloaded with [`Steam::request_scores`].
     downloads: Arc<Mutex<BTreeMap<String, Option<Vec<BoardEntry>>>>>,
+    /// Lobby requests and their answers.
+    lobby: Arc<Mutex<LobbyState>>,
 }
 
 #[derive(Default)]
@@ -798,6 +800,175 @@ impl Steam {
             _ => self.with_sim(|s| s.cloud.clone() as Arc<dyn SaveBackend>),
         }
     }
+
+    // ----------------------------------------------------- lobbies and P2P
+
+    /// A link that reaches other Steam users over Steam's relays (the
+    /// simulated Steam: a link inside this process). `None` when off.
+    pub fn p2p_link(&self) -> Option<Box<dyn ember_net::Link>> {
+        match &self.backend {
+            #[cfg(feature = "steam")]
+            Backend::Real(r) => Some(r.p2p_link()),
+            _ => self
+                .with_sim(|_| Box::new(lock_lobbies().hub.open(None)) as Box<dyn ember_net::Link>),
+        }
+    }
+
+    /// Opens a lobby for a game hosted at `host` (the simulated Steam
+    /// registers it right away; Steam answers later, see
+    /// [`Steam::created_lobby`]).
+    pub fn create_lobby(&mut self, max_members: usize, host: Option<ember_net::LinkAddr>) {
+        let lobby = self.lobby.clone();
+        lock(&lobby).created = None;
+        match &self.backend {
+            #[cfg(feature = "steam")]
+            Backend::Real(r) => r.create_lobby(max_members, lobby),
+            _ => {
+                if let Some(ember_net::LinkAddr::Memory(addr)) = host
+                    && self.available()
+                {
+                    let mut reg = lock_lobbies();
+                    reg.next += 1;
+                    let id = SIM_LOBBY_BASE + reg.next;
+                    reg.lobbies.insert(id, addr);
+                    lock(&lobby).created = Some(id);
+                }
+                let _ = max_members;
+            }
+        }
+    }
+
+    /// The lobby [`Steam::create_lobby`] opened, once it exists.
+    pub fn created_lobby(&self) -> Option<u64> {
+        lock(&self.lobby).created
+    }
+
+    /// Enters a lobby; [`Steam::joined_lobby`] gives its host's address.
+    pub fn join_lobby(&mut self, lobby: u64) {
+        let state = self.lobby.clone();
+        lock(&state).joined = None;
+        match &self.backend {
+            #[cfg(feature = "steam")]
+            Backend::Real(r) => r.join_lobby(lobby, state),
+            _ => {
+                let found = if self.available() {
+                    let reg = lock_lobbies();
+                    reg.lobbies
+                        .get(&lobby)
+                        .copied()
+                        .filter(|a| reg.hub.is_open(*a))
+                } else {
+                    None
+                };
+                lock(&state).joined = Some(match found {
+                    Some(a) => Ok(ember_net::LinkAddr::Memory(a)),
+                    None => Err(format!(
+                        "there is no lobby {lobby} (it closed, or the id is wrong)"
+                    )),
+                });
+            }
+        }
+    }
+
+    /// The answer to [`Steam::join_lobby`] (taken), once there is one.
+    pub fn joined_lobby(&mut self) -> Option<Result<ember_net::LinkAddr, String>> {
+        lock(&self.lobby).joined.take()
+    }
+
+    /// Leaves (or closes) a lobby.
+    pub fn leave_lobby(&mut self, lobby: u64) {
+        match &self.backend {
+            #[cfg(feature = "steam")]
+            Backend::Real(r) => r.leave_lobby(lobby),
+            _ => {
+                lock_lobbies().lobbies.remove(&lobby);
+            }
+        }
+    }
+
+    /// Asks for the open lobbies of this game ([`Steam::lobbies`] has them
+    /// when Steam answers; the simulated Steam answers at once).
+    pub fn request_lobbies(&mut self) {
+        let state = self.lobby.clone();
+        match &self.backend {
+            #[cfg(feature = "steam")]
+            Backend::Real(r) => r.request_lobbies(state),
+            _ => {
+                let list = if self.available() {
+                    let mut reg = lock_lobbies();
+                    let hub = reg.hub.clone();
+                    reg.lobbies.retain(|_, a| hub.is_open(*a));
+                    reg.lobbies.keys().copied().collect()
+                } else {
+                    Vec::new()
+                };
+                lock(&state).list = list;
+            }
+        }
+    }
+
+    /// The lobbies found by the last [`Steam::request_lobbies`].
+    pub fn lobbies(&self) -> Vec<u64> {
+        lock(&self.lobby).list.clone()
+    }
+
+    /// Opens the overlay's invite dialog for `lobby`.
+    pub fn invite_friends(&mut self, lobby: u64) -> bool {
+        match &self.backend {
+            #[cfg(feature = "steam")]
+            Backend::Real(r) => r.invite_friends(lobby),
+            _ => self
+                .with_sim(|s| s.remember_overlay(format!("invite friends to lobby {lobby}")))
+                .is_some(),
+        }
+    }
+
+    /// A lobby a friend invited this player to (Steam's "Join Game", or a
+    /// game started with `+connect_lobby <id>`), taken.
+    pub fn take_invite(&mut self) -> Option<u64> {
+        lock(&self.lobby).invite.take()
+    }
+
+    /// The simulated Steam: pretends a friend invited this player to
+    /// `lobby` (the editor's way to test invites).
+    pub fn simulate_invite(&mut self, lobby: u64) {
+        if self.mode() == SteamMode::Simulated {
+            lock(&self.lobby).invite = Some(lobby);
+        }
+    }
+}
+
+/// Lobby ids of the simulated Steam start here (real lobby ids are Steam
+/// IDs of this size too).
+const SIM_LOBBY_BASE: u64 = 109_775_240_000_000_000;
+
+/// Where lobby requests stand (shared with Steam's callbacks).
+#[derive(Debug, Default)]
+pub(crate) struct LobbyState {
+    pub(crate) created: Option<u64>,
+    pub(crate) joined: Option<Result<ember_net::LinkAddr, String>>,
+    pub(crate) list: Vec<u64>,
+    pub(crate) invite: Option<u64>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The simulated Steam's lobbies: every game in this process (the editor's
+/// play session and its headless clients) sees the same ones, and their
+/// P2P links meet in one hub.
+#[derive(Debug, Default)]
+struct SimLobbies {
+    hub: ember_net::MemoryHub,
+    /// Lobby id to the host's link address.
+    lobbies: BTreeMap<u64, u64>,
+    next: u64,
+}
+
+fn lock_lobbies() -> std::sync::MutexGuard<'static, SimLobbies> {
+    static LOBBIES: std::sync::OnceLock<Mutex<SimLobbies>> = std::sync::OnceLock::new();
+    lock(LOBBIES.get_or_init(Mutex::default))
 }
 
 #[cfg(test)]

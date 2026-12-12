@@ -545,9 +545,11 @@ pub fn route_input(menu: &mut PauseMenu, sim: &mut Simulation, input: MenuInput)
 /// Runs one host frame of `real_dt` seconds: a normal [`Simulation::frame`],
 /// or, while the menu keeps the game paused, only absorbs the input given to
 /// it ([`Simulation::absorb_paused_input`]) and keeps unpausable audio
-/// going ([`Simulation::idle_audio`]).
+/// going ([`Simulation::idle_audio`]). An online game never pauses (the
+/// others play on, and a peer that stops answering is dropped): the menu
+/// opens over the running game, as in every online game.
 pub fn advance(sim: &mut Simulation, real_dt: f64) {
-    if sim.is_paused() {
+    if sim.is_paused() && !sim.state.net.is_active() {
         sim.absorb_paused_input();
         sim.idle_audio(real_dt);
     } else {

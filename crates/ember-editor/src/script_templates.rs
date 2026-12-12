@@ -175,6 +175,20 @@ pub const SCRIPT_TEMPLATES: &[ScriptTemplate] = &[
         body: None,
     },
     ScriptTemplate {
+        name: "Multiplayer",
+        description: "Host or join an online game (an address field, Host, Join, Leave and a status line) and a character for every player, spawned by the host and owned by its player. Put it on a screen canvas (Create > Gameplay > Multiplayer builds the menu and the character prefab).",
+        source: include_str!("../templates/scripts/multiplayer.spk"),
+        tags: &[],
+        body: None,
+    },
+    ScriptTemplate {
+        name: "Network player",
+        description: "A character in an online game: only its owner's keyboard moves it, everyone else sees it move (with a Network Sync component). The local player's character gets the player tag. Spawned by the Multiplayer script.",
+        source: include_str!("../templates/scripts/network_player.spk"),
+        tags: &["network_player"],
+        body: None,
+    },
+    ScriptTemplate {
         name: "Enemy chaser",
         description: "Chases the player when it comes near (around walls with a navmesh) and hurts it on touch. Walks with a Character Controller.",
         source: include_str!("../templates/scripts/enemy_chaser.spk"),

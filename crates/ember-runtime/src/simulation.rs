@@ -132,6 +132,7 @@ impl Simulation {
         for w in prepared.warnings {
             state.log.warn("engine", w);
         }
+        crate::net::scene_loaded(&mut state, &BTreeSet::new());
         state.actions = ActionSet::new(actions);
         if !settings.input_actions.is_empty() {
             state.watch_asset(&settings.input_actions);
@@ -438,6 +439,8 @@ impl Simulation {
         self.state.release_orphaned_text_input();
         self.state.input.end_frame();
         self.report_saves();
+        // Despawns, this peer's networked state and what scripts sent leave now.
+        crate::net::end_frame(&mut self.state);
         // Steam's callbacks (leaderboard answers, the overlay opening) and
         // what it has to say.
         self.state.steam.update();
@@ -1076,6 +1079,7 @@ impl Simulation {
         self.scene_name = name;
         let loaded = path.clone();
         self.state.scenes.current = path;
+        crate::net::scene_loaded(&mut self.state, &persistent);
         for w in warnings {
             self.state.log.warn("engine", w);
         }

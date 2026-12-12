@@ -102,6 +102,19 @@ hot-reloads it). `input.rebind` / `input.reset_bindings` change the running
 game's bindings the way its controls menu would, leaving the file alone.
 The editor's **File > Input Actions…** dialog makes the same edits.
 
+### Online games in play mode
+
+`play.set_clients {count: 2}` makes the next `play.start` host the game on a
+free UDP port of this machine and join two headless clients to it, each a
+complete game inside the editor stepped with the host (`play.step` steps
+them too). `play.clients` shows who is connected, `play.client_entities`
+what a client sees (every networked entity, its owner and whether it is the
+client's own) and `play.client_call` runs a script function in a client, so
+a test can drive a two- or three-player game deterministically. With
+`windows: true` the clients are `ember-player` windows instead (for people
+to play; they cannot be inspected). `loss`, `latency_ms`, `jitter_ms`,
+`duplicate` and `reorder` simulate a bad network. See `docs/multiplayer.md`.
+
 ### Save games in play mode
 
 Play mode never touches the shipped game's save files by default: saves and
@@ -587,6 +600,10 @@ ember-ctl -p my_game plugin.inspector '{"id": 412, "events": [{"plugin": "addons
 | `play.pause` | `paused: bool` | Pause or resume real-time play. |
 | `play.step` | `frames?: int (1), dt?: float (1/60)` | Advance play mode deterministically (works while paused). |
 | `play.state` | — | {playing, paused, frame, elapsed, entities, debug_paused, errors, latest_error} (debug_paused: a script is stopped in the debugger, see debug.state; errors: runtime errors the scripts raised so far, every occurrence; latest_error: {entity, path, line, col, message, hook, frame} or null, hook being the function the error cut short). |
+| `play.set_clients` | `count: int (0-7), windows?: bool (false), loss?: float, latency_ms?: float, jitter_ms?: float, duplicate?: float, reorder?: float` | Play with N clients (online games, see `docs/multiplayer.md`): from the next `play.start` the game hosts on a free UDP port before any script starts and `count` clients join over loopback, headless inside the editor (stepped with the game) or, with `windows`, as `ember-player` windows that load the saved project. The optional bad network (fractions 0..1, delays up to 2000 ms) applies to every session. 0: a normal Play. Returns the settings. |
+| `play.clients` | — | {settings: {count, windows, conditions?}, host: {status, port, peers}, clients: [{index, kind: "headless", id, status, peers, networked, errors} \| {index, kind: "window", pid, running}]} (host and clients only while playing). |
+| `play.client_call` | `client: int, entity: string, function: string, args?: [bool\|int\|float\|string]` | Call a script function on the entity named `entity` in headless client `client`. Returns {value}. |
+| `play.client_entities` | `client: int` | The networked entities headless client `client` sees: [{id, name, net_id, owner, mine, position}] (owner 1 is the host). |
 | `model.import` | `path: string, parent?: int, position?: [x,y,z]` | Instantiate a glTF/GLB model's node hierarchy into the active world: one entity per node, a `skin` on skinned meshes and an `animator` on the root of animated models. Returns `{id}` of the root. |
 | `animation.clips` | `id: int` | Clips of an entity's animator: `{source, clips: [{name, duration, channels, events}], warnings}` (works in edit and play mode). |
 | `animation.preview` | `id: int, clip?: string, time?: float (0)` | Show a clip at a time (clamped to the clip). Edit mode: applies the pose to the edited scene as an undoable change (no `clip`: the model's rest pose); consecutive previews of the same animator replace each other in the history, so scrubbing leaves one undo step that restores the pose from before the first preview, and the clip library is cached until the asset file changes. Play mode: the running animator plays `clip` from `time` (no events fire for the skipped time). |
@@ -813,7 +830,7 @@ ember-ctl -p my_game plugin.inspector '{"id": 412, "events": [{"plugin": "addons
 | `effects.presets` | — | The ready-made particle effects of **Create → Effects**: `[{name, emitter}]` (`emitter`: the `particle_emitter` component the preset creates). |
 | `effects.create` | `preset: string, position?: [x,y,z] ([0,0,0]), parent?: int` | Create an entity named after a preset (`Sparkles`, `Sparkle Burst`, `Fire`, `Smoke`, `Dust`; case and spaces ignored) with its particle emitter at a world position, under `parent` if given. One undo step. Returns `{id}`. |
 | `gameplay.presets` | — | The ready-to-play pieces of **Create → Gameplay**: `[{name, label, description, template, script}]` (`template`: the script template it carries; `script`: the file it is written to the first time). |
-| `gameplay.create` | `preset: string, position?: [x, y, z] ([0, 0, 0]), parent?: int` | Create a gameplay piece (`spawn_point`, `checkpoint`, `kill_zone`, `jump_pad`, `goal`, `coin`, `moving_platform`, `enemy`, `game_rules`, `title_screen`; or its label) standing at a world position, with its physics and its script template attached (written to its script file when that file does not exist yet; `game_rules` also makes a `HUD` canvas with `Score Text`, `Timer Text` and `Message Text`, connected to the rules' `score_label`, `timer_label` and `message_label`; `title_screen` is a screen canvas drawn over the HUD with the start menu (Play, Options with a volume slider, Quit) and the Title screen template, its parts and the Game Rules' HUD connected to its fields; an `enemy` stands at least 8 m from the player). One undo step. Returns `{id, script}`. |
+| `gameplay.create` | `preset: string, position?: [x, y, z] ([0, 0, 0]), parent?: int` | Create a gameplay piece (`spawn_point`, `checkpoint`, `kill_zone`, `jump_pad`, `goal`, `coin`, `moving_platform`, `enemy`, `game_rules`, `title_screen`, `multiplayer`; or its label) standing at a world position, with its physics and its script template attached (written to its script file when that file does not exist yet; `game_rules` also makes a `HUD` canvas with `Score Text`, `Timer Text` and `Message Text`, connected to the rules' `score_label`, `timer_label` and `message_label`; `title_screen` is a screen canvas drawn over the HUD with the start menu (Play, Options with a volume slider, Quit) and the Title screen template, its parts and the Game Rules' HUD connected to its fields; `multiplayer` is a screen canvas with the host/join menu, a status line and a Leave button run by the Multiplayer template, and writes the networked character `prefabs/network_player.prefab.ron` with `scripts/network_player.spk` when they do not exist yet; an `enemy` stands at least 8 m from the player). One undo step. Returns `{id, script}`. |
 | `starter.list` | `filter?: string, category?: string` | The built-in **Starter Content** library (CC0 models, materials, sounds and music that work offline): `[{id, name, category (models, materials, sounds, music), description, path (where adding puts it in the project), added}]`. `filter` matches names and descriptions. |
 | `starter.add` | `id: string` | Copy a Starter Content item (and the textures a material needs) into the project at `assets/starter/<id>`, keeping files that are already there. Returns `{path, written: [paths]}`. |
 | `starter.preview_sound` | `id: string` | Play a Starter Content sound or music loop in the editor without adding it (stop it with `asset.stop_preview`). Returns `{duration}` in seconds. |

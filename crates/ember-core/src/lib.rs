@@ -84,6 +84,7 @@ pub mod material_graph;
 pub mod material_instance;
 pub mod material_shader;
 pub mod navigation;
+pub mod network;
 pub mod pak;
 pub mod par_write;
 pub mod particle_presets;
@@ -122,6 +123,7 @@ pub use navigation::{
     NavAgent, NavArea, NavAreaShape, NavGeometrySource, NavLink, NavLinkKind, NavMeshSurface,
     NavObstacle, NavObstacleShape,
 };
+pub use network::NetworkSync;
 pub use par_write::WriteTargets;
 pub use particle_presets::EffectPreset;
 pub use particles::{

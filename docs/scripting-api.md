@@ -39,6 +39,13 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_ui_focus(e: entity, focused: bool)` | UI element `e` gained or lost keyboard focus. |
 | `fn on_ui_cancel(e: entity)` | Escape was pressed while `e` had focus (a text field also stops editing). |
 | `fn on_ui_selection_changed(e: entity, index: int, text: str)` | The player picked option `index` (its text `text`) in dropdown `e`. |
+| `fn on_peer_joined(id: int)` | A player joined the online game (on the host and every client). See [`net`](#net-online-multiplayer). |
+| `fn on_peer_left(id: int)` | A player left, timed out or was kicked. |
+| `fn on_connected()` | This client joined the game (`net.id()` is its player id now). |
+| `fn on_disconnected(reason: str)` | This client could not join, was kicked or timed out, or the host ended the game. |
+| `fn on_net_message(from: int, msg: T)` | A network message of type `T` arrived from player `from` (`net.send`, `net.broadcast`). One handler per type; several kinds of message share an enum. |
+
+Network hooks run at the start of the frame too, after the UI hooks.
 
 UI hooks run at the start of the frame, before `on_fixed_update` and
 `on_update`, on the script of the element itself or, if it has none that
@@ -500,6 +507,9 @@ nothing matches; check with `e.valid()`.
 | `touching_wall` / `touching_ceiling` | `bool` | Read-only: the last `move_and_slide` touched a wall (steeper than the climbable slope) / a ceiling. |
 | `persistent` | `bool` | The entity (with its children) survives scene changes: it keeps its id, components, script state and playing sounds, and neither `on_destroy` nor `on_start` runs for it. Stored as the `persistent` component, so it can also be set in the scene file. |
 | `render_position` / `render_rotation` | `vec3` / `quat` | Read-only pose the entity is *drawn* at this frame: physics bodies (and their children) are drawn interpolated between the last two physics steps. Follow cameras that track a body should aim at `render_position` to stay perfectly smooth. Equals the world transform for everything else. |
+| `network_owner` | `int` | The player that owns this networked entity (1 the host, 2 and up clients; 0 offline or not networked). Only the host sets it, handing the entity to a player (whose game then sends its state). See [`net`](#net-online-multiplayer). |
+| `is_network_owner` | `bool` | Read-only: this game is the entity's authority: it owns the networked entity (scene entities belong to the host unless given away). True offline and for entities without Network Sync (each game has its own). Ask it before moving an entity or reading input for it. |
+| `network_id` | `int` | Read-only: the id that names this entity on every peer (0 when not networked); `net.entity(id)` finds it. |
 
 ### Methods
 
@@ -2220,6 +2230,79 @@ fn on_update(dt: float) {
 }
 ```
 
+## `net` (online multiplayer)
+
+Online games: one player hosts (server and player, id 1), the others join
+(ids 2, 3, …). Entities with a **Network Sync** component are shared;
+their owner's game simulates them and the others see them, interpolated.
+The guide, with the editor's Play with clients and the rules the host
+enforces, is [multiplayer.md](multiplayer.md).
+
+Offline every call is safe: `net.is_server()` is true, `net.id()` is 0,
+`net.spawn` makes a normal instance, the send functions return `false`, so
+one set of scripts runs both single-player and online.
+
+| Function | Returns | |
+|---|---|---|
+| `net.host(port: int)` | `bool` | Hosts on a UDP port (0: any free port; the usual one is 7777). False when the port is taken or already online; `net.error()` says why. |
+| `net.join(address: str)` | `bool` | Joins `"host:port"` (the port defaults to 7777). True when connecting started; `on_connected` or `on_disconnected` follows. False for a malformed or unknown address. |
+| `net.leave()` | | Leaves the game; the host leaving ends it for everyone. |
+| `net.is_server()` | `bool` | Hosting, or offline (single-player is its own server). |
+| `net.is_client()` | `bool` | Joined (or joining) someone else's game. |
+| `net.is_online()` | `bool` | Hosting or connected. |
+| `net.status()` | `str` | `"offline"`, `"connecting"`, `"connected"` or `"hosting"`. |
+| `net.error()` | `str` | Why the last host, join or session failed (`""` when it did not). |
+| `net.id()` | `int` | This player's id: 1 hosting, 2 and up as a client, 0 offline or still connecting. |
+| `net.peers()` | `[int]` | The other players' ids, ascending (a client's include the host). |
+| `net.port()` | `int` | The UDP port being hosted on (0 when not hosting). |
+| `net.lan_address()` | `str` | This computer's address on the local network (`"192.168.1.20"`) for others to join; `""` when there is none. |
+| `net.ping(player: int)` | `float` | Round-trip time to a player in milliseconds (clients: to the host, `net.ping(1)`). |
+| `net.set_max_players(n: int)` | | Most players in a hosted game, the host included (2–64, default 8); more are refused. |
+| `net.kick(player: int, reason: str)` | `bool` | Host only: disconnects a player (`on_disconnected(reason)` on their side). False when not hosting or no such player. |
+| `net.send(player: int, value)` | `bool` | Sends any savable value to one player, reliably (in order, never lost). Received by `fn on_net_message(from: int, msg: T)` for its type. |
+| `net.send_unreliable(player: int, value)` | `bool` | The same without retransmission: may be lost, never delayed by a lost one. |
+| `net.broadcast(value)` / `net.broadcast_unreliable(value)` | `bool` | To every other player. |
+| `net.rpc(e: entity, function: str, value)` | `bool` | Calls `pub fn function(value: T)` (or `(value: T, from: int)`) of networked entity `e`'s script on every other peer, reliably. |
+| `net.rpc_to(player: int, e: entity, function: str, value)` | `bool` | The same on one player's game (`1`: the host). |
+| `net.spawn(prefab: str, position: vec3, owner: int)` | `entity` | Host only: an instance of a prefab on every peer (players joining later too), owned by `owner` (1: the host). The prefab's root should have Network Sync. Offline: a normal instance. Error on a client. |
+| `net.entity(network_id: int)` | `entity` | The local copy of the networked entity with that `e.network_id` (invalid when there is none). |
+| `net.host_steam(players: int)` | `bool` | Hosts over Steam P2P and opens a friends-only lobby for `players` (2–64). False without Steam. |
+| `net.join_steam(lobby: str)` | `bool` | Enters a Steam lobby and connects to its owner (`on_connected` or `on_disconnected` follows). |
+| `net.lobby()` | `str` | The Steam lobby of this game (`""` when not in one). |
+| `net.find_lobbies()` | `[str]` | Lobbies Steam reported (asks again every 2 s; the first call starts the search). |
+| `net.invite_friends()` | `bool` | Opens Steam's invite dialog for the hosted lobby. |
+| `net.pending_invite()` | `str` | A lobby a friend invited this player to (the game was started from an invite or "Join Game"), `""` when none. |
+
+Entities: `e.network_owner` (read/write by the host), `e.is_network_owner`,
+`e.network_id` (see [Properties](#properties-readwrite-unless-noted)).
+Hooks: `on_peer_joined`, `on_peer_left`, `on_connected`,
+`on_disconnected`, `on_net_message` (see [Lifecycle hooks](#lifecycle-hooks)).
+
+```spark
+// A lobby menu's script.
+export var host_button: entity
+export var join_button: entity
+export var address_field: entity
+
+fn on_ui_click(e: entity) {
+    if e == host_button and net.host(7777) {
+        net.spawn("prefabs/player.prefab.ron", vec3(0, 1, 0), net.id())
+    } else if e == join_button {
+        net.join(ui.get_text(address_field))
+    }
+}
+
+fn on_peer_joined(id: int) {
+    if net.is_server() {
+        net.spawn("prefabs/player.prefab.ron", vec3(float(id) * 2.0, 1, 0), id)
+    }
+}
+
+fn on_disconnected(reason: str) {
+    print(f"left the game: {reason}")
+}
+```
+
 ## `display`
 
 Window settings for settings menus. Requests are validated immediately and
@@ -2353,6 +2436,8 @@ move freely.
 | **Game rules** | Score (`points_per_coin` per collected coin, plus what scripts add), a timer counting up or a `time_limit` counting down, lives (spawn point respawns), win (all coins, unless the level has a Goal; or `won` set) and lose (time up, out of lives, player destroyed; without a spawn point also falling or 0 health); shows them ("Gems 3 / 7" with `collectible_name`, the score in front with `show_score` or when there is nothing to collect) in the UI texts `score_label`, `timer_label`, `message_label` (entity fields: **Create → Gameplay → Game Rules + HUD** connects the texts it makes, so two of them never share a HUD; empty: draws its own), shows the player's health with `show_health` (ticked by **Create → Gameplay → Game Rules + HUD** in a level with an enemy or a hazard), stops the game at the end with `win_text`, `lose_text`, `time_up_text`, `out_of_lives_text` or `fell_off_text` (plus "Press R to play again" with `show_restart_hint`) and restarts on `restart_key`. Tags its entity `game_rules`. | One empty entity (or the HUD canvas). | `target_tag`, `coin_tag`, `points_per_coin`, `score`, `collectible_name`, `show_score`, `win_with_all_coins`, `time_limit`, `show_timer`, `lives`, `fall_height`, `restart_key`, `show_health`, `win_text`, `lose_text`, `time_up_text`, `out_of_lives_text`, `fell_off_text`, `show_restart_hint`, `freeze_on_end`, `score_label`, `timer_label`, `message_label`, `won`, `lost`, `clock` |
 | **Title screen** | The start menu: shows its `menu` (a full-screen background with the game's title) and pauses the game behind it (`pause_game`: `time.set_scale(0)`), hiding the `hud` canvas (empty: the one named `HUD`); **Play** hides the menu and starts the game; **Options** swaps the buttons for the `options_panel`, whose `volume_slider` sets the master volume (`audio.set_master_volume`, kept with `prefs.save_settings()` on **Back** and restored by `prefs.apply_settings()` at the next start); **Quit** calls `game.quit()`. Focuses Play for keyboard and gamepad players. It leaves Escape alone, so the exported game's built-in pause menu stays on. A restart of the level (`scene.load`) goes straight into the game (it remembers it was started in the working save) unless `show_on_restart`. `open` is true while the menu shows. **Create → Gameplay → Title Screen** builds the menu and connects every part. | A screen canvas holding the menu (UI events reach the canvas's script). | `pause_game`, `show_on_restart`, `hud`, `menu`, `buttons`, `play_button`, `options_button`, `quit_button`, `options_panel`, `volume_slider`, `back_button`, `open` |
 | **Enemy chaser** | Chases the player within `sight_range` (8 m) at `speed` (2.5 m/s; the Player controller walks at 6) with the character motor (around walls along a navmesh path when the scene has one, straight otherwise), faces where it walks, hurts on touch every `hit_cooldown` seconds (2) with a knockback and stands still for `pause_after_hit` (1 s) so the player can get away; waits `start_delay` seconds (3) after the game starts before chasing. `difficulty` (**Easy**, **Normal**, **Hard**) scales those in one go: Easy is 30% slower with 30% less sight, waits 2 s longer and hits half as often; Hard is 40% faster, sees 50% further, waits half as long and hits more often; Normal uses the values as set. Tags its entity `enemy`. | A capsule; it adds a Character Controller. **Create → Gameplay → Enemy** puts it at least 11 m from the player, out of sight. | `difficulty`, `target_tag`, `speed`, `sight_range`, `damage`, `hit_range`, `hit_cooldown`, `pause_after_hit`, `start_delay`, `knockback`, `turn_speed`, `chasing` |
+| **Multiplayer** | Hosts or joins an online game: **Host** hosts on `port` and gives the host a character; **Join** (or Enter in the address field) joins the address typed (`host` or `host:port`, default `127.0.0.1`); the host spawns `player_prefab` for every player who joins, owned by them, around `spawn_point` (empty: its own entity), `spacing` apart; **Leave** and losing the host show the menu again; the status line shows the LAN address and the number of players (hosting) or the ping (client). Started online (the editor's Play with clients, `--host`, `--join`) it skips the menu. **Create → Gameplay → Multiplayer** builds the menu, writes the character prefab and connects every part. | A screen canvas holding the menu. | `port`, `max_players`, `player_prefab`, `spawn_point`, `spacing`, `menu`, `host_button`, `join_button`, `leave_button`, `address_field`, `status_label` |
+| **Network player** | A character in an online game: only its owner's keyboard moves it (WASD / arrows, Space jumps), the others move as their owners' games say; takes damage like the Player controller. Tags its own player's character `player` at start, so cameras and rules find the local player. Tags its entity `network_player`. | The root of the networked character prefab (a Character Controller capsule with Network Sync). | `speed`, `health` |
 | **Enemy patrol** | A state machine (`enum State { Patrol, Chase, Return }` and `match`): walks the stops of its `route` (the route entity's children, in order; without one, back and forth along its X axis), chases a player within `sight_range`, gives up beyond `lose_range` and goes back. Hurts like the chaser. Tags its entity `enemy`. | A capsule. | `route`, `patrol_distance`, `walk_speed`, `chase_speed`, `wait_time`, `sight_range`, `lose_range`, `target_tag`, `damage`, `hit_range`, `hit_cooldown`, `knockback`, `turn_speed`, `state_name` |
 | **Door** | Opens smoothly (slides up by its height, or swings on its left edge) when the player walks into it once the entity named `key` is gone (picked up), saying "Locked: find the Key" before; or while its `switch` is pressed. Can close again. | A scaled cube with a Kinematic body. | `key`, `switch`, `target_tag`, `swing`, `swing_degrees`, `slide_height`, `open_time`, `stay_open`, `close_after`, `open` |
 | **Switch** | A button or pressure plate: `pressed` while the player stands on it, or flipped on every step with `toggle`; sinks and changes colour. | A flat cube (trigger or solid). | `target_tag`, `toggle`, `pressed`, `sink`, `pressed_color` |

@@ -500,6 +500,12 @@ frame). Plain **F5** (Play / Stop) stays the game's while it has the
 keyboard, since games quick-save with it; the status bar shows the stop key
 while the game has the keyboard.
 
+The globe button after Step (**Play with clients**) tries an online game:
+with 1–3 clients chosen, Play hosts the game on a free port and that many
+clients join it, headless inside the editor or (**Client windows**) as
+player windows, optionally on a **Bad network**. See
+[multiplayer.md](multiplayer.md#play-with-clients).
+
 ## Saving and recovery
 
 * **Ctrl+S** saves the active document: the script in a script tab,

@@ -902,6 +902,7 @@ fn play_controls(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 {
                     commands::run(Command::Step, &ctx, core, ui);
                 }
+                super::net_play_ui::show(m, core);
                 debugger::play_controls(m, core, ui);
             });
         });
