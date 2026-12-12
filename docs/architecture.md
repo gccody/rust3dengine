@@ -1081,8 +1081,10 @@ with `SceneRenderer::set_filtered_environment`); the UI thread only uploads
 the decoded data and draws, one preview per frame (`gui::previews`). The
 worker is joined when the previews are dropped, so a thread that used the
 GPU never exits while the device is destroyed. Materials and models are lit
-by a `PreviewStage`: the open scene's sky, ambient light, exposure and first
-active sun by default, or a studio or chosen HDRI
+by a `PreviewStage`: a neutral studio by default (as in Unreal's material
+editor, so a scene's mood never tints every thumbnail), or the open scene's
+sky, ambient light, exposure and first active sun, a built-in sky preset or
+a chosen HDRI
 (`core::PreviewEnvironment`, per project in `.ember/viewport.ron`,
 `asset.preview_environment` over RPC). Pictures are cached by the
 modification times of the asset and its dependencies (textures, `.gltf`

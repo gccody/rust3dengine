@@ -780,7 +780,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "asset.preview_environment",
         params: "environment?: string",
-        doc: "Where material and model previews (thumbnails, the material inspector, `asset.preview`) are lit: \"scene\" (default: the open scene's sky, ambient light, exposure, tone mapping and first active directional light), \"studio\" (the built-in sky and a fixed key light) or the path of a project .hdr sky (with the studio key light). With `environment`, changes it (saved per project in .ember/viewport.ron). Returns {environment}.",
+        doc: "Where material and model previews (thumbnails, the material inspector, `asset.preview`) are lit: \"studio\" (default: a neutral grey sky and a fixed white key light), \"scene\" (the open scene's sky, ambient light, exposure, tone mapping and first active directional light), \"sky:day\", \"sky:overcast\", \"sky:sunset\" or \"sky:night\" (a built-in sky preset with its sun and exposure) or the path of a project .hdr sky (with the studio key light). With `environment`, changes it (saved per project in .ember/viewport.ron). Returns {environment}.",
     },
     MethodDoc {
         name: "material.effective",
@@ -4081,7 +4081,8 @@ mod tests {
         assert!(refused(&mut core, &mut fx, ".git/hooks/x.png"));
         assert!(!dir.path().join(".git/hooks/x.png").exists());
 
-        // Where previews are lit: the scene by default, a studio, or a project sky.
+        // Where previews are lit: a studio by default, the scene, a built-in sky or a
+        // project sky.
         assert_eq!(
             dispatch(
                 &mut core,
@@ -4091,19 +4092,21 @@ mod tests {
                 &mut fx
             )
             .unwrap(),
-            json!({"environment": "scene"})
+            json!({"environment": "studio"})
         );
-        assert_eq!(
-            dispatch(
-                &mut core,
-                None,
-                "asset.preview_environment",
-                &json!({"environment": "studio"}),
-                &mut fx
-            )
-            .unwrap()["environment"],
-            json!("studio")
-        );
+        for env in ["scene", "sky:sunset", "studio"] {
+            assert_eq!(
+                dispatch(
+                    &mut core,
+                    None,
+                    "asset.preview_environment",
+                    &json!({"environment": env}),
+                    &mut fx
+                )
+                .unwrap()["environment"],
+                json!(env)
+            );
+        }
         assert!(
             dispatch(
                 &mut core,

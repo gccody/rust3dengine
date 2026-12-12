@@ -1342,6 +1342,7 @@ pub fn asset_inspector(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
         },
     );
+    u.vertical_centered(|u| super::assets::preview_lighting_button(u, core, ui));
     if let Some(e) = &edit.error {
         u.label(RichText::new(format!("{}  {e}", icons::WARNING)).color(PALETTE.error));
     }

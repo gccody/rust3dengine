@@ -1536,6 +1536,7 @@ fn details(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, doc: &mut GraphD
         }
         u.checkbox(&mut doc.animate, "Animate")
             .on_hover_text("Keep re-rendering the preview (for graphs that use Time)");
+        super::assets::preview_lighting_button(u, core, ui);
     });
     if let Some(e) = doc.error.clone() {
         u.label(RichText::new(format!("{}  {e}", icons::WARNING)).color(PALETTE.error));

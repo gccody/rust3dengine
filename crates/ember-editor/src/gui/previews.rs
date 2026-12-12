@@ -230,7 +230,7 @@ impl Previews {
         let material_files = |files: &mut Vec<String>, material: &str| {
             files.extend(core.material_files(material));
             if let Ok(m) = core.cached_material(material) {
-                files.extend(m.texture_paths().map(str::to_string));
+                files.extend(material_dependencies(&m));
             }
         };
         match PreviewKind::of(path) {
@@ -238,7 +238,7 @@ impl Previews {
                 // A material instance's parents too.
                 files.extend(core.material_files(path).into_iter().skip(1));
                 if let Ok(m) = core.cached_material(path) {
-                    files.extend(m.texture_paths().map(str::to_string));
+                    files.extend(material_dependencies(&m));
                 }
             }
             Some(PreviewKind::Model) => {
@@ -365,9 +365,9 @@ impl Previews {
     pub fn invalidate(&mut self, path: &str) {
         let keys: Vec<(String, u32)> = self
             .entries
-            .keys()
-            .filter(|(p, _)| p == path)
-            .cloned()
+            .iter()
+            .filter(|((p, _), e)| p == path || e.signature.iter().any(|(f, _)| f == path))
+            .map(|(k, _)| k.clone())
             .collect();
         for key in keys {
             self.enqueue(key);
@@ -516,6 +516,18 @@ impl Previews {
     }
 }
 
+/// The files a material's look depends on besides its own (and its parents'): its
+/// textures, its custom shader or material graph (not `builtin:` presets) and the
+/// shader's textures. A material that uses a graph renders again when the graph is saved.
+fn material_dependencies(m: &Material) -> Vec<String> {
+    let mut out: Vec<String> = m.texture_paths().map(str::to_string).collect();
+    if let Some(shader) = m.shader.as_deref().filter(|s| !s.starts_with("builtin:")) {
+        out.push(shader.to_string());
+    }
+    out.extend(m.shader_textures.values().cloned());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,6 +620,38 @@ mod tests {
         assert!(!p.has_work());
         p.invalidate("m.material.ron");
         assert!(p.has_work(), "a write by the editor renders right away");
+    }
+
+    /// A material that renders with a material graph shows the graph's latest save: the
+    /// graph is one of its files, and saving the graph re-renders the material's previews.
+    #[test]
+    fn materials_render_again_when_their_graph_changes() {
+        let (dir, mut core) = editor_with_crate();
+        std::fs::write(dir.path().join("g.matgraph"), "()").unwrap();
+        core.create_material(
+            "m.material.ron",
+            Some(serde_json::json!({"shader": "g.matgraph", "shader_textures": {"mask": "t.png"}})),
+            false,
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut p = Previews::default();
+        p.request(&core, "m.material.ron", 16);
+        let job = p.next_job(&core).unwrap();
+        let files: Vec<&str> = job.signature.iter().map(|(f, _)| f.as_str()).collect();
+        assert!(files.contains(&"g.matgraph"), "{files:?}");
+        assert!(files.contains(&"t.png"), "{files:?}");
+        p.finish(&ctx, job, Ok(vec![255; 16 * 16 * 4]));
+        assert!(!p.has_work());
+        // The graph editor saved the graph.
+        p.invalidate("g.matgraph");
+        assert!(p.has_work(), "the material's thumbnail renders again");
+        // A change on disk is noticed at the next check too.
+        let _ = p.next_job(&core);
+        touch(&dir.path().join("g.matgraph"));
+        age(&mut p);
+        p.request(&core, "m.material.ron", 16);
+        assert!(p.has_work());
     }
 
     /// While the material editor drags a value, the preview renders the unsaved values.
@@ -744,6 +788,10 @@ mod tests {
         let (dir, mut core) = editor_with_crate();
         core.create_material("m.material.ron", None, false).unwrap();
         std::fs::write(dir.path().join("sky.hdr"), b"#?RADIANCE").unwrap();
+        // The studio is the default: the scene's lighting does not matter.
+        assert_eq!(core.preview_environment(), &PreviewEnvironment::Studio);
+        core.set_preview_environment(PreviewEnvironment::Scene)
+            .unwrap();
         let ctx = egui::Context::default();
         let mut p = Previews::default();
         assert!(!p.sync_stage(&core), "the first stage is no change");
@@ -778,6 +826,18 @@ mod tests {
         p.finish(&ctx, task, Ok(vec![0; 16 * 16 * 4]));
         core.settings.environment.ibl_intensity = 3.0;
         assert!(!p.sync_stage(&core));
+
+        // A built-in sky lights previews with its own sun and exposure.
+        core.set_preview_environment(PreviewEnvironment::Sky(
+            crate::core::sky_presets::SkyPreset::Sunset,
+        ))
+        .unwrap();
+        assert!(p.sync_stage(&core));
+        p.request(&core, "m.material.ron", 16);
+        let task = p.next_job(&core).unwrap();
+        assert!(task.job.stage.environment.physical_sky.is_some());
+        assert!(!task.job.stage.environment.show_skybox);
+        p.finish(&ctx, task, Ok(vec![0; 16 * 16 * 4]));
 
         // A file changed outside the editor is noticed without waiting for the interval.
         touch(&dir.path().join("m.material.ron"));

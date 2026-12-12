@@ -191,6 +191,8 @@ impl PreviewStage {
     /// The neutral studio: the built-in sky and a fixed key light from the upper left.
     pub fn studio() -> Self {
         let mut environment = SceneSettings::default().environment;
+        // A neutral grey sky: the default procedural sky is blue and tinted every material.
+        environment.sky_gradient = Some(crate::core::sky_presets::studio_gradient());
         environment.show_skybox = false;
         environment.clear_color = Vec3::new(0.035, 0.037, 0.045);
         environment.fog.enabled = false;
@@ -213,6 +215,15 @@ impl PreviewStage {
         match choice {
             PreviewEnvironment::Studio => {}
             PreviewEnvironment::Hdri(path) => stage.environment.hdri = Some(path.clone()),
+            PreviewEnvironment::Sky(preset) => {
+                preset.apply_environment(&mut stage.environment);
+                stage.environment.show_skybox = false;
+                let (elevation, intensity, _) = preset.sun_and_exposure();
+                if let Some(sun) = stage.sun.as_mut() {
+                    sun.rotation = crate::core::sky_presets::sun_rotation(elevation, 200.0);
+                    sun.light.intensity = intensity;
+                }
+            }
             PreviewEnvironment::Scene => {
                 let scene = &core.settings.environment;
                 let env = &mut stage.environment;

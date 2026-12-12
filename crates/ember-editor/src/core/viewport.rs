@@ -22,6 +22,7 @@ use ember_runtime::renderer::CameraDesc;
 use serde::{Deserialize, Serialize};
 
 use super::level::subtree_corners;
+use super::sky_presets::SkyPreset;
 use super::{EditorCore, EditorError, EditorResult, SurfaceHit, invalid};
 use crate::camera::{AxisView, CameraBookmark, world_to_screen};
 use crate::snapping::snap_on_surface;
@@ -36,40 +37,64 @@ const MAX_STATE_BYTES: u64 = 64 * 1024;
 /// grid plane in front of the camera.
 const MAX_PLACE_DISTANCE: f32 = 10_000.0;
 
-/// Where asset previews (material spheres, model thumbnails) are lit.
+/// Where asset previews are lit (material spheres, model thumbnails, the material graph
+/// preview).
 ///
-/// A material that looks right under a neutral studio sky can look wrong in
-/// the game's own light, so previews follow the open scene by default; a
-/// fixed choice keeps thumbnails stable while the scene's lighting is
-/// being worked on. HDRI previews always show their own sky. Stored as its
-/// RPC form ([`PreviewEnvironment::as_str`]).
+/// Like Unreal's material editor and Blender's material preview, previews use a neutral
+/// studio by default, so a material looks the same whatever mood the open scene is in (a
+/// tester previewing under the Sunset preset saw every material orange). The other choices
+/// are the open scene's lighting (to judge an asset in the game's own light), a built-in
+/// outdoor sky ([`SkyPreset`]) or one of the project's `.hdr` skies. HDRI previews always
+/// show their own sky. Stored as its RPC form ([`PreviewEnvironment::as_str`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub enum PreviewEnvironment {
+    /// A neutral studio: a grey sky and a fixed white key light.
+    #[default]
+    Studio,
     /// The open scene's sky (HDRI or gradient), ambient light, exposure,
     /// tone mapping and first active directional light.
-    #[default]
     Scene,
-    /// A neutral studio: the built-in sky and a fixed key light.
-    Studio,
+    /// A built-in sky preset's sky, sun and exposure (one of [`PREVIEW_SKIES`]).
+    Sky(SkyPreset),
     /// A chosen `.hdr` sky of the project (path) with the studio key light.
     Hdri(String),
 }
 
+/// The built-in skies previews can be lit by, in menu order.
+pub const PREVIEW_SKIES: [SkyPreset; 4] = [
+    SkyPreset::Day,
+    SkyPreset::Overcast,
+    SkyPreset::Sunset,
+    SkyPreset::Night,
+];
+
 impl PreviewEnvironment {
-    /// Parses the form the RPC methods use: `"scene"`, `"studio"` or the
-    /// project path of an `.hdr` file (normalized, not checked for
-    /// existence).
+    /// Parses the form the RPC methods use: `"studio"`, `"scene"`, `"sky:<preset>"`
+    /// (`day`, `overcast`, `sunset`, `night`) or the project path of an `.hdr` file
+    /// (normalized, not checked for existence).
     pub fn parse(text: &str) -> EditorResult<Self> {
         match text.trim() {
             "scene" => Ok(Self::Scene),
             "studio" => Ok(Self::Studio),
+            t if t.starts_with("sky:") => {
+                let name = &t["sky:".len()..];
+                PREVIEW_SKIES
+                    .into_iter()
+                    .find(|p| p.name() == name)
+                    .map(Self::Sky)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "unknown preview sky `{name}`: use day, overcast, sunset or night"
+                        ))
+                    })
+            }
             path => {
                 let path = ember_runtime::core::assets::normalize_path(path)
                     .map_err(|e| invalid(e.to_string()))?;
                 if !path.to_ascii_lowercase().ends_with(".hdr") {
                     return Err(invalid(format!(
-                        "preview environment must be \"scene\", \"studio\" or an .hdr path, not `{path}`"
+                        "preview environment must be \"studio\", \"scene\", \"sky:<day|overcast|sunset|night>\" or an .hdr path, not `{path}`"
                     )));
                 }
                 Ok(Self::Hdri(path))
@@ -78,18 +103,19 @@ impl PreviewEnvironment {
     }
 
     /// The RPC form ([`Self::parse`] reads it back).
-    pub fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> String {
         match self {
-            Self::Scene => "scene",
-            Self::Studio => "studio",
-            Self::Hdri(path) => path,
+            Self::Scene => "scene".into(),
+            Self::Studio => "studio".into(),
+            Self::Sky(p) => format!("sky:{}", p.name()),
+            Self::Hdri(path) => path.clone(),
         }
     }
 }
 
 impl From<PreviewEnvironment> for String {
     fn from(env: PreviewEnvironment) -> Self {
-        env.as_str().to_string()
+        env.as_str()
     }
 }
 
@@ -111,7 +137,11 @@ pub struct ViewportState {
     pub grid_height: f32,
     /// Saved camera views, slot 1 first.
     pub bookmarks: [Option<CameraBookmark>; BOOKMARK_SLOTS],
-    /// Where asset previews are lit.
+    /// Where asset previews are lit. Stored as `preview_lighting`: files
+    /// written before the studio became the default kept the old default
+    /// (`preview_environment: "scene"`) without anyone choosing it, so that key
+    /// is read only for an explicit other choice.
+    #[serde(rename = "preview_lighting")]
     pub preview_environment: PreviewEnvironment,
     /// Changed since the last save (a grid-height drag saves on release).
     #[serde(skip)]
@@ -148,8 +178,15 @@ fn parse_viewport_state(text: &str) -> Result<(ViewportState, usize), String> {
         Some(_) => dropped += 1,
         None => {}
     }
-    if let Some(v) = field("preview_environment") {
+    if let Some(v) = field("preview_lighting") {
         match v.into_rust::<PreviewEnvironment>() {
+            Ok(e) => state.preview_environment = e,
+            Err(_) => dropped += 1,
+        }
+    } else if let Some(v) = field("preview_environment") {
+        // The key of older editors, whose default was the scene (see the field).
+        match v.into_rust::<PreviewEnvironment>() {
+            Ok(PreviewEnvironment::Scene) => {}
             Ok(e) => state.preview_environment = e,
             Err(_) => dropped += 1,
         }
@@ -172,7 +209,7 @@ impl ViewportState {
         if let PreviewEnvironment::Hdri(path) = &self.preview_environment
             && PreviewEnvironment::parse(path).is_err()
         {
-            self.preview_environment = PreviewEnvironment::Scene;
+            self.preview_environment = PreviewEnvironment::Studio;
         }
         self
     }
@@ -785,11 +822,21 @@ mod tests {
     #[test]
     fn the_preview_environment_is_validated_and_persists() {
         let (dir, mut core) = project();
-        assert_eq!(core.preview_environment(), &PreviewEnvironment::Scene);
+        assert_eq!(core.preview_environment(), &PreviewEnvironment::Studio);
         assert_eq!(
-            PreviewEnvironment::parse("studio").unwrap(),
-            PreviewEnvironment::Studio
+            PreviewEnvironment::parse("scene").unwrap(),
+            PreviewEnvironment::Scene
         );
+        assert_eq!(
+            PreviewEnvironment::parse("sky:sunset").unwrap(),
+            PreviewEnvironment::Sky(SkyPreset::Sunset)
+        );
+        for sky in PREVIEW_SKIES {
+            let env = PreviewEnvironment::Sky(sky);
+            assert_eq!(PreviewEnvironment::parse(&env.as_str()).unwrap(), env);
+        }
+        assert!(PreviewEnvironment::parse("sky:studio").is_err());
+        assert!(PreviewEnvironment::parse("sky:dusk").is_err());
         assert_eq!(
             PreviewEnvironment::parse("./skies//noon.HDR").unwrap(),
             PreviewEnvironment::Hdri("skies/noon.HDR".into())
@@ -804,17 +851,43 @@ mod tests {
         );
         std::fs::write(dir.path().join("sky.hdr"), b"#?RADIANCE").unwrap();
         core.set_preview_environment(sky.clone()).unwrap();
-        assert_eq!(PreviewEnvironment::parse(sky.as_str()).unwrap(), sky);
+        assert_eq!(PreviewEnvironment::parse(&sky.as_str()).unwrap(), sky);
         drop(core);
         let core = EditorCore::open(dir.path(), false).unwrap();
         assert_eq!(core.preview_environment(), &sky);
-        // A bad path in the (user-editable) file falls back to the scene.
+        // A bad path in the (user-editable) file falls back to the studio.
         let s = ViewportState {
             preview_environment: PreviewEnvironment::Hdri("../x.hdr".into()),
             ..Default::default()
         }
         .sanitized();
-        assert_eq!(s.preview_environment, PreviewEnvironment::Scene);
+        assert_eq!(s.preview_environment, PreviewEnvironment::Studio);
+    }
+
+    #[test]
+    fn old_viewport_files_move_from_the_old_scene_default_to_the_studio() {
+        // Written by an editor whose default was the scene: nobody chose it.
+        let (state, dropped) =
+            parse_viewport_state(r#"(grid_height: 1.0, preview_environment: "scene")"#).unwrap();
+        assert_eq!(dropped, 0);
+        assert_eq!(state.preview_environment, PreviewEnvironment::Studio);
+        assert_eq!(state.grid_height, 1.0);
+        // An explicit other choice survives.
+        let (state, _) =
+            parse_viewport_state(r#"(preview_environment: "skies/noon.hdr")"#).unwrap();
+        assert_eq!(
+            state.preview_environment,
+            PreviewEnvironment::Hdri("skies/noon.hdr".into())
+        );
+        // The new key keeps the scene when chosen, and round-trips.
+        let state = ViewportState {
+            preview_environment: PreviewEnvironment::Scene,
+            ..Default::default()
+        };
+        let text = ron::to_string(&state).unwrap();
+        assert!(text.contains("preview_lighting"), "{text}");
+        let (back, _) = parse_viewport_state(&text).unwrap();
+        assert_eq!(back.preview_environment, PreviewEnvironment::Scene);
     }
 
     #[test]

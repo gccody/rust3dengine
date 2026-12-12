@@ -111,7 +111,7 @@ impl SkyPreset {
     }
 
     /// Sun elevation (degrees), sun intensity and scene exposure (stops).
-    fn sun_and_exposure(self) -> (f32, f32, f32) {
+    pub fn sun_and_exposure(self) -> (f32, f32, f32) {
         match self {
             SkyPreset::Studio => (45.0, 2.0, 0.0),
             SkyPreset::Overcast => (SkyLook::Overcast.sun_elevation(), 1.2, 1.0),
