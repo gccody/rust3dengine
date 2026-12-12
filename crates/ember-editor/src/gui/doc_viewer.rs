@@ -541,7 +541,8 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
             && end > i + 2
         {
             flush(&mut plain, &mut out);
-            out.push(Span::Bold(chars[i + 2..end].iter().collect()));
+            let inner: String = chars[i + 2..end].iter().collect();
+            out.extend(styled(&inner, true));
             i = end + 2;
             continue;
         }
@@ -551,7 +552,8 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
             && end > i + 1
         {
             flush(&mut plain, &mut out);
-            out.push(Span::Italic(chars[i + 1..end].iter().collect()));
+            let inner: String = chars[i + 1..end].iter().collect();
+            out.extend(styled(&inner, false));
             i = end + 1;
             continue;
         }
@@ -573,8 +575,10 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
             && let Some(end) = at(&paren, close + 2)
         {
             flush(&mut plain, &mut out);
+            // `[**Create**](…)` shows "Create", not the stars.
+            let text: String = chars[i + 1..close].iter().collect();
             out.push(Span::Link {
-                text: chars[i + 1..close].iter().collect(),
+                text: plain_text(&parse_inline(&text)),
                 target: chars[close + 2..end].iter().collect(),
             });
             i = end + 1;
@@ -585,6 +589,20 @@ pub fn parse_inline(text: &str) -> Vec<Span> {
     }
     flush(&mut plain, &mut out);
     out
+}
+
+/// The spans of bold (`bold`) or italic text: its links and code keep
+/// their own look (a bold `**[Your first obby](#your-first-obby)**` is a
+/// link, not the raw Markdown), the rest takes the emphasis.
+fn styled(inner: &str, bold: bool) -> Vec<Span> {
+    parse_inline(inner)
+        .into_iter()
+        .map(|s| match s {
+            Span::Text(t) | Span::Bold(t) | Span::Italic(t) if bold => Span::Bold(t),
+            Span::Text(t) | Span::Bold(t) | Span::Italic(t) => Span::Italic(t),
+            other => other,
+        })
+        .collect()
 }
 
 fn list_marker(line: &str) -> Option<(usize, Option<String>, &str)> {
@@ -1204,6 +1222,7 @@ fn block_ui(
                 3 => 16.0,
                 _ => 14.0,
             };
+            let text = plain_text(&parse_inline(text));
             let r = u.label(RichText::new(text).size(size).strong().color(PALETTE.text));
             if scroll_here {
                 r.scroll_to_me(Some(egui::Align::TOP));
@@ -1281,6 +1300,7 @@ fn block_ui(
         Block::Table(rows) => {
             let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
             let width = u.available_width();
+            let mut followed = None;
             egui::Grid::new(u.next_auto_id())
                 .striped(true)
                 .num_columns(cols)
@@ -1290,7 +1310,22 @@ fn block_ui(
                     for (r, row) in rows.iter().enumerate() {
                         let marked = marked_row == Some(r);
                         for (c, cell) in row.iter().enumerate() {
-                            let text = plain_text(&parse_inline(cell));
+                            let spans = parse_inline(cell);
+                            // Cells with links draw them as links.
+                            if r > 0
+                                && !marked
+                                && spans.iter().any(|s| matches!(s, Span::Link { .. }))
+                            {
+                                let cell_w = (width / cols.max(1) as f32).max(80.0);
+                                u.scope(|u| {
+                                    u.set_max_width(cell_w);
+                                    if let Some(t) = spans_ui(u, &spans, pics) {
+                                        followed = Some(t);
+                                    }
+                                });
+                                continue;
+                            }
+                            let text = plain_text(&spans);
                             let t = if r == 0 {
                                 RichText::new(text).strong()
                             } else if marked {
@@ -1307,7 +1342,7 @@ fn block_ui(
                     }
                 });
             u.add_space(6.0);
-            None
+            followed.map(PageAction::Follow)
         }
         Block::Rule => {
             u.separator();
@@ -1597,6 +1632,117 @@ mod tests {
                         "{page}: {link} names a section that does not exist"
                     );
                 }
+            }
+        }
+    }
+
+    /// Text a page shows as plain words (code and code blocks excluded).
+    fn shown_words(blocks: &[Block]) -> Vec<String> {
+        let words = |spans: Vec<Span>| -> Vec<String> {
+            spans
+                .into_iter()
+                .filter_map(|s| match s {
+                    Span::Text(t) | Span::Bold(t) | Span::Italic(t) => Some(t),
+                    Span::Link { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut out = Vec::new();
+        for b in blocks {
+            match b {
+                Block::Paragraph(spans) | Block::Item(_, _, spans) | Block::Quote(spans) => {
+                    out.extend(words(spans.clone()));
+                }
+                Block::Heading(_, text) => out.extend(words(parse_inline(text))),
+                Block::Table(rows) => {
+                    for cell in rows.iter().flatten() {
+                        out.extend(words(parse_inline(cell)));
+                    }
+                }
+                Block::Code { .. } | Block::Rule => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn links_inside_bold_and_italic_are_links() {
+        assert_eq!(
+            parse_inline("**[Your first obby](#your-first-obby)** (15 minutes)"),
+            vec![
+                Span::Link {
+                    text: "Your first obby".into(),
+                    target: "#your-first-obby".into()
+                },
+                Span::Text(" (15 minutes)".into()),
+            ]
+        );
+        assert_eq!(
+            parse_inline("*see [the API](scripting-api.md) and `x`*"),
+            vec![
+                Span::Italic("see ".into()),
+                Span::Link {
+                    text: "the API".into(),
+                    target: "scripting-api.md".into()
+                },
+                Span::Italic(" and ".into()),
+                Span::Code("x".into()),
+            ]
+        );
+        assert_eq!(
+            parse_inline("[**Create**](a.md)"),
+            vec![Span::Link {
+                text: "Create".into(),
+                target: "a.md".into()
+            }]
+        );
+    }
+
+    /// No page of the built-in documentation shows raw Markdown link
+    /// syntax: every `[text](target)` becomes a link wherever it is (bold,
+    /// italics, tables, headings).
+    #[test]
+    fn no_embedded_page_shows_raw_link_markdown() {
+        for (page, md) in EMBEDDED {
+            for word in shown_words(&parse(md)) {
+                assert!(
+                    !word.contains("]("),
+                    "{page} shows raw link Markdown: {word:?}"
+                );
+            }
+        }
+    }
+
+    /// Anchor links in the built-in pages lead to sections that exist.
+    #[test]
+    fn every_embedded_anchor_link_finds_its_section() {
+        for (page, md) in EMBEDDED {
+            let mut links = Vec::new();
+            for b in parse(md) {
+                let spans = match b {
+                    Block::Paragraph(s) | Block::Item(_, _, s) | Block::Quote(s) => s,
+                    Block::Table(rows) => rows
+                        .iter()
+                        .flatten()
+                        .flat_map(|c| parse_inline(c))
+                        .collect(),
+                    _ => continue,
+                };
+                for s in spans {
+                    if let Span::Link { target, .. } = s
+                        && let Some(anchor) = target.strip_prefix('#')
+                    {
+                        links.push(anchor.to_string());
+                    }
+                }
+            }
+            let v = DocViewer::open(page).unwrap();
+            for a in links {
+                assert!(
+                    v.find_anchor(&a).is_some(),
+                    "{page}: #{a} names a section that does not exist"
+                );
             }
         }
     }
