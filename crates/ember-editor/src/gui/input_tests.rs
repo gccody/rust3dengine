@@ -263,7 +263,9 @@ fn open_view_menu(h: &mut Harness) {
 /// Opens the View menu's Render mode submenu.
 fn open_render_modes(h: &mut Harness) {
     open_view_menu(h);
-    if h.find("Normals").is_none() {
+    // The viewport's view-mode chip names the current mode, so one name alone does not
+    // show the submenu is open.
+    if h.find("Normals").is_none() || h.find("Wireframe").is_none() {
         let sub = h
             .find_containing("Render mode")
             .expect("Render mode submenu");

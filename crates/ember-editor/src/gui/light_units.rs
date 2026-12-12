@@ -255,6 +255,10 @@ pub fn parse_number(text: &str) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
+/// The narrowest room (points) the readings beside an intensity field are drawn in; with
+/// less they are only in the unit button's tooltip.
+const READINGS_MIN_WIDTH: f32 = 36.0;
+
 /// A light intensity row (stored in Ember units) showing and taking lux for a directional
 /// light, lumens for a point or spot light. Returns true when the value changed.
 pub fn intensity_row(u: &mut Ui, quantity: LightQuantity, intensity: &mut f32) -> bool {
@@ -309,22 +313,29 @@ fn physical_row(
         if simple {
             return changed;
         }
+        let text = side_text(primary, secondary, *intensity, ember);
         let button = if ember { primary.unit } else { "Ember" };
+        let tip = if ember {
+            "Type physical units (lux for a sun, lumens for lamps and panels) instead"
+        } else {
+            "Type Ember units (what the scene file stores) instead"
+        };
         if u.small_button(button)
-            .on_hover_text(if ember {
-                "Type physical units (lux for a sun, lumens for lamps and panels) instead"
-            } else {
-                "Type Ember units (what the scene file stores) instead"
-            })
+            .on_hover_text(format!("{tip}\n\n{text}"))
             .clicked()
         {
             u.data_mut(|d| d.insert_temp(egui::Id::unique(TOGGLE_ID), true));
         }
-        // Last, so a narrow panel shortens the readings rather than pushing
-        // the unit button out of view.
-        let text = side_text(primary, secondary, *intensity, ember);
-        u.add(egui::Label::new(RichText::new(&text).small().color(PALETTE.text_faint)).truncate())
+        // Last, so a narrow panel shortens the readings rather than pushing the unit
+        // button out of view; with no room left for a few characters (a large value in a
+        // laptop's column) they stay in the button's tooltip instead of widening the
+        // panel past its edge.
+        if u.available_width() >= READINGS_MIN_WIDTH {
+            u.add(
+                egui::Label::new(RichText::new(&text).small().color(PALETTE.text_faint)).truncate(),
+            )
             .on_hover_text(text);
+        }
         changed
     })
 }
