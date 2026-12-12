@@ -7,7 +7,8 @@
 //! hazards, moving platforms, spinners, health and a countdown; and the parts
 //! of every beginner game: a spawn point with checkpoints and kill zones, a
 //! goal, game rules (score, timer, lives, win/lose, restart), chasing and
-//! patrolling enemies, doors and switches. Their comments teach Spark to
+//! patrolling enemies, a timed attack (wind-up, strike, cooldown: the
+//! coroutine-with-`wait` example), doors and switches. Their comments teach Spark to
 //! someone who knows Roblox Lua or Scratch.
 //!
 //! They cooperate without shared code. Damage is a plain `float` message, so a
@@ -203,6 +204,13 @@ pub const SCRIPT_TEMPLATES: &[ScriptTemplate] = &[
         body: Some(BodyType::KinematicPosition),
     },
     ScriptTemplate {
+        name: "Timed attack",
+        description: "Winds up (a glowing warning), strikes the player in reach, then rests for a cooldown: a crusher, a slam trap or an enemy's swing. The attack is one coroutine written with wait, the way to script timed gameplay.",
+        source: include_str!("../templates/scripts/timed_attack.spk"),
+        tags: &[],
+        body: None,
+    },
+    ScriptTemplate {
         name: "Door",
         description: "Opens (slides up or swings) when the player walks into it after collecting the key, or while a Switch is pressed. Needs a Kinematic body.",
         source: include_str!("../templates/scripts/door.spk"),
@@ -310,6 +318,12 @@ const WORD_RULES: &[(&str, &[&str])] = &[
         &[
             "enemy", "monster", "zombie", "ghost", "chaser", "robot", "mob", "goblin", "slime",
             "orc", "creature",
+        ],
+    ),
+    (
+        "Timed attack",
+        &[
+            "crusher", "smasher", "slammer", "stomper", "thwomp", "attacker", "turret",
         ],
     ),
     (

@@ -9,6 +9,12 @@ All calls are statically type-checked at compile time. Runtime failures
 current hook with an error in the log that names the script, line and
 column; the game keeps running.
 
+Timed gameplay (a warning before an attack, a cooldown after it) is a
+coroutine with `wait`: see [Coroutines: waiting](#coroutines-waiting) and
+its [attack-and-cooldown example](#a-gameplay-example-attack-and-cooldown).
+Finished behaviours to start from (player, enemies, pickups, a timed
+attack, …) are listed under [Script templates](#script-templates).
+
 ## Lifecycle hooks
 
 Define any of these functions in a script; the engine calls them for each
@@ -264,6 +270,48 @@ fn on_start() {
     }, fn() { blink.stop() })
 }
 ```
+
+### A gameplay example: attack and cooldown
+
+Timed gameplay — a warning before an attack, a cooldown after it, a
+combo — reads best as a coroutine: the steps come in the order they
+happen, and each `wait` holds only that function while the game runs on.
+Without coroutines the same attack needs a state variable and a timer
+counted down in `on_update`. This is the heart of the **Timed attack**
+script template (**New Script → Timed attack**):
+
+```spark
+export var reach: float = 2.5
+export var wind_up: float = 0.6
+export var cooldown: float = 1.5
+var attacking = false
+var target: entity
+
+fn on_update(dt: float) {
+    if attacking { return }
+    if not target.valid() { target = world.find_tagged("player") }
+    if target.valid() and target.world_position.distance(self.world_position) <= reach {
+        attacking = true          // set here, so the next frame starts no second attack
+        start(attack)
+    }
+}
+
+fn attack() {
+    self.emissive = vec3(3, 0.6, 0.1)   // 1. wind up: the warning
+    wait(wind_up)
+    self.emissive = vec3(0, 0, 0)       // 2. strike, if the player stayed close
+    if target.valid() and target.world_position.distance(self.world_position) <= reach {
+        target.send(1.0)                // damage, as the Hazard template sends it
+    }
+    wait(cooldown)                      // 3. rest
+    attacking = false
+}
+```
+
+A player-side version works the same way: start the attack coroutine
+from `on_update` when the attack key is pressed and `attacking` is false,
+`wait` through the swing, and the cooldown is the last `wait` before
+`attacking = false`.
 
 **When they run.** Every frame, right after all `on_update`s, the engine
 resumes the coroutines that are due: entities in ascending id, then
@@ -2616,6 +2664,7 @@ move freely.
 | **Multiplayer** | Hosts or joins an online game: **Host** hosts on `port` and gives the host a character; **Join** (or Enter in the address field) joins the address typed (`host` or `host:port`, default `127.0.0.1`); the host spawns `player_prefab` for every player who joins, owned by them, around `spawn_point` (empty: its own entity), `spacing` apart; **Leave** and losing the host show the menu again; the status line shows the LAN address and the number of players (hosting) or the ping (client). Started online (the editor's Play with clients, `--host`, `--join`) it skips the menu. **Create → Gameplay → Multiplayer** builds the menu, writes the character prefab and connects every part. | A screen canvas holding the menu. | `port`, `max_players`, `player_prefab`, `spawn_point`, `spacing`, `menu`, `host_button`, `join_button`, `leave_button`, `address_field`, `status_label` |
 | **Network player** | A character in an online game: only its owner's keyboard moves it (WASD / arrows, Space jumps), the others move as their owners' games say; takes damage like the Player controller. Tags its own player's character `player` at start, so cameras and rules find the local player. Tags its entity `network_player`. | The root of the networked character prefab (a Character Controller capsule with Network Sync). | `speed`, `health` |
 | **Enemy patrol** | A state machine (`enum State { Patrol, Chase, Return }` and `match`): walks the stops of its `route` (the route entity's children, in order; without one, back and forth along its X axis), chases a player within `sight_range`, gives up beyond `lose_range` and goes back. Hurts like the chaser. Tags its entity `enemy`. | A capsule. | `route`, `patrol_distance`, `walk_speed`, `chase_speed`, `wait_time`, `sight_range`, `lose_range`, `target_tag`, `damage`, `hit_range`, `hit_cooldown`, `knockback`, `turn_speed`, `state_name` |
+| **Timed attack** | An attack on a rhythm, written as one coroutine with `wait` (see [A gameplay example: attack and cooldown](#a-gameplay-example-attack-and-cooldown)): when the player comes within `reach` it winds up for `wind_up` seconds (glows `warning_glow` and swells: the warning), strikes once (damage and knockback, only if the player is still in reach, so it can be dodged) and rests for `cooldown` seconds. A crusher, a slam trap, an enemy's swing. | Anything; with a mesh it glows. | `target_tag`, `reach`, `wind_up`, `damage`, `knockback`, `cooldown`, `warning_glow`, `attacking`, `strikes`, `hits` |
 | **Door** | Opens smoothly (slides up by its height, or swings on its left edge) when the player walks into it once the entity named `key` is gone (picked up), saying "Locked: find the Key" before; or while its `switch` is pressed. Can close again. | A scaled cube with a Kinematic body. | `key`, `switch`, `target_tag`, `swing`, `swing_degrees`, `slide_height`, `open_time`, `stay_open`, `close_after`, `open` |
 | **Switch** | A button or pressure plate: `pressed` while the player stands on it, or flipped on every step with `toggle`; sinks and changes colour. | A flat cube (trigger or solid). | `target_tag`, `toggle`, `pressed`, `sink`, `pressed_color` |
 

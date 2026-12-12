@@ -434,8 +434,11 @@ step 7. [Your first obby](#your-first-obby) builds a whole game from them.
 The **Attach new script…** dialog has more templates: **Moving platform**
 (the player rides it), **Rotator**, **Door** and **Switch**, **Enemy
 patrol** and **Enemy chaser**, **Timer** (a countdown that sets `time_up` at
-zero), **Health** (health for enemies and props, destroyed at 0) and more,
-each described in [Script templates](scripting-api.md#script-templates).
+zero), **Health** (health for enemies and props, destroyed at 0), **Timed
+attack** (winds up, strikes, cools down: the example to copy for anything
+timed, written with `wait`; see
+[attack and cooldown](scripting-api.md#a-gameplay-example-attack-and-cooldown))
+and more, each described in [Script templates](scripting-api.md#script-templates).
 The dialog suggests the one that fits the object's name and components. A
 script that moves its own object needs a **Kinematic** Rigid Body: attaching
 a template that does (Moving platform, Rotator, Door…) sets that for you,

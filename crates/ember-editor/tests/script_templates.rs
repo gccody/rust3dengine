@@ -29,7 +29,7 @@ use ember_runtime::core::project::SimulationSettings;
 use ember_runtime::core::scene::{SceneFile, SceneSettings};
 use ember_runtime::core::{
     BodyType, Camera, CharacterController, Collider, ColliderShape, EntityId, FieldValue,
-    RigidBody, Script, Tags, Transform, World,
+    MeshRenderer, RigidBody, Script, Tags, Transform, World,
 };
 use ember_runtime::spark::Value;
 use ember_runtime::{LogLevel, Simulation};
@@ -57,6 +57,7 @@ const FILES: &[(&str, &str)] = &[
     ("scripts/door.spk", "Door"),
     ("scripts/switch.spk", "Switch"),
     ("scripts/spinner.spk", "Rotator"),
+    ("scripts/attack.spk", "Timed attack"),
 ];
 
 /// A player script of the user's own, without `health`.
@@ -2298,5 +2299,70 @@ fn the_title_screen_quits_and_can_show_on_every_restart() {
     assert!(flag(&sim, title, "open"));
     assert!(shown(&sim, "Play Button"));
     assert_eq!(sim.state.time.time_scale, 0.0);
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn a_timed_attack_winds_up_strikes_and_cools_down() {
+    let mut p = EntityId::INVALID;
+    let mut trap = EntityId::INVALID;
+    let mut sim = play(|w| {
+        floor(w);
+        p = player(w, Vec3::ZERO, &[]);
+        trap = w.spawn_named("Crusher");
+        w.insert(trap, Transform::from_translation(Vec3::new(0.0, 0.5, -1.5)))
+            .unwrap();
+        w.insert(trap, MeshRenderer::default()).unwrap();
+        w.insert(
+            trap,
+            script(
+                "scripts/attack.spk",
+                &[
+                    ("wind_up", FieldValue::Float(0.5)),
+                    ("cooldown", FieldValue::Float(1.0)),
+                ],
+            ),
+        )
+        .unwrap();
+    });
+    let health = float(&sim, p, "health");
+    sim.step_frames(6, DT);
+    assert!(flag(&sim, trap, "attacking"), "the player is in reach");
+    assert_eq!(
+        int(&sim, trap, "strikes"),
+        0,
+        "still winding up: a warning first"
+    );
+    let glow = sim
+        .state
+        .world
+        .get::<MeshRenderer>(trap)
+        .unwrap()
+        .material
+        .emissive;
+    assert!(glow.x > 1.0, "the warning glows: {glow:?}");
+    sim.step_frames(30, DT);
+    assert_eq!(int(&sim, trap, "strikes"), 1);
+    assert_eq!(int(&sim, trap, "hits"), 1);
+    assert!(float(&sim, p, "health") < health, "the strike hurt");
+
+    // The cooldown: no new attack for a second, even in reach.
+    teleport(&mut sim, p, Vec3::new(0.0, 1.0, 0.0));
+    sim.step_frames(50, DT);
+    assert_eq!(int(&sim, trap, "strikes"), 1, "resting");
+    // Out of reach it stays quiet once the cooldown is over.
+    teleport(&mut sim, p, Vec3::new(10.0, 1.0, 10.0));
+    sim.step_frames(60, DT);
+    assert!(!flag(&sim, trap, "attacking"));
+    assert_eq!(int(&sim, trap, "strikes"), 1);
+
+    // Back in reach, then away during the wind-up: the strike misses.
+    teleport(&mut sim, p, Vec3::new(0.0, 1.0, 0.0));
+    sim.step_frames(10, DT);
+    assert!(flag(&sim, trap, "attacking"));
+    teleport(&mut sim, p, Vec3::new(10.0, 1.0, 10.0));
+    sim.step_frames(40, DT);
+    assert_eq!(int(&sim, trap, "strikes"), 2);
+    assert_eq!(int(&sim, trap, "hits"), 1, "dodged");
     assert_no_errors(&sim);
 }

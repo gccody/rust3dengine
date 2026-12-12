@@ -1,0 +1,112 @@
+// Timed attack: a trap or enemy that attacks on a rhythm. When something
+// tagged `target_tag` comes within `reach` it winds up for `wind_up`
+// seconds (it glows and swells: the warning), strikes once (damage and a
+// knockback, only if the target is still in reach, so it can dodge), then
+// rests for `cooldown` seconds before it can attack again.
+// The whole attack is one function, `attack`, written top to bottom with
+// `wait`: Spark runs it as a coroutine over many frames, so there are no
+// countdown timers to keep by hand. Read it like a recipe. See
+// "Coroutines: waiting" in the scripting API docs (Help > Scripting API).
+// Damage is sent as a number, like the Hazard template does (the Player
+// controller and Health templates take it in on_message).
+export var target_tag: str = "player"
+// How close (m, centre to centre) the target must be to start an attack.
+export var reach: float = 2.5
+// Seconds of warning before the strike.
+export var wind_up: float = 0.6
+export var damage: float = 1.0
+// Speed (m/s) the target is thrown away (and up) on a hit; 0: none.
+export var knockback: float = 5.0
+// Seconds after a strike before the next attack can start.
+export var cooldown: float = 1.5
+// Colour it glows while winding up (values over 1 bloom).
+export var warning_glow: vec3 = vec3(3.0, 0.6, 0.1)
+// Read-only: attacking right now (winding up, striking or cooling down).
+export var attacking: bool = false
+// Read-only: strikes so far, and how many of them hit.
+export var strikes: int = 0
+export var hits: int = 0
+
+var target: entity
+var rest_scale = vec3(1, 1, 1)
+var rest_glow = vec3(0, 0, 0)
+// Only an entity with a mesh can glow (an empty one still attacks).
+var has_mesh = false
+
+fn on_start() {
+    rest_scale = self.scale
+    has_mesh = self.has_component("mesh_renderer")
+    if has_mesh {
+        rest_glow = self.emissive
+    }
+}
+
+fn on_update(dt: float) {
+    if attacking {
+        return
+    }
+    if not target.valid() {
+        target = world.find_tagged(target_tag)
+        if not target.valid() {
+            return
+        }
+    }
+    if in_reach() {
+        // `attacking` is set here, not inside `attack`, so the next frame
+        // never starts a second attack while this one runs.
+        attacking = true
+        start(attack)
+    }
+}
+
+// One attack, from warning to rest. Each `wait` pauses only this function;
+// the game (and on_update) keeps running meanwhile.
+fn attack() {
+    // 1. Wind up: the warning the player has to react to.
+    glow(warning_glow)
+    self.scale = rest_scale * 1.15
+    wait(wind_up)
+
+    // 2. Strike: a quick squash, and a hit if the target stayed close.
+    glow(rest_glow)
+    self.scale = rest_scale * vec3(1.25, 0.8, 1.25)
+    strikes += 1
+    if target.valid() and in_reach() {
+        hit(target)
+    }
+    wait(0.15)
+    self.scale = rest_scale
+
+    // 3. Cool down: nothing happens for a while, then it may attack again.
+    wait(cooldown)
+    attacking = false
+}
+
+fn glow(color: vec3) {
+    if has_mesh {
+        self.emissive = color
+    }
+}
+
+fn in_reach() -> bool {
+    return target.world_position.distance(self.world_position) <= reach
+}
+
+fn hit(other: entity) {
+    hits += 1
+    other.send(damage)
+    if knockback <= 0.0 {
+        return
+    }
+    var away = other.world_position - self.world_position
+    away.y = 0.0
+    if away.length() < 0.01 {
+        away = vec3(0, 0, 1)
+    }
+    let throw = away.normalized() * knockback + vec3(0, knockback * 0.6, 0)
+    if other.has_component("character_controller") {
+        other.character_velocity = throw
+    } else if other.has_component("rigid_body") {
+        other.apply_impulse((throw - other.velocity) * other.mass)
+    }
+}
