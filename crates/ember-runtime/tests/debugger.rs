@@ -1417,3 +1417,49 @@ fn on_update(dt: float) {
     assert_eq!(int(&s, c, "got"), 801);
     assert!(errors(&s).is_empty(), "{:?}", errors(&s));
 }
+
+#[test]
+fn a_coroutine_waits_at_a_paused_handle_call_and_steps_back_into_it() {
+    let caller_src = "import \"target.spk\"
+export var got: int = 0
+fn on_start() { start(drive) }
+fn drive() {
+    wait_frames(1)
+    let t = world.find(\"Target\").script(target)
+    got = t.hit(2)
+    got += 100
+}
+";
+    let mut w = World::new();
+    let caller = w.spawn_named("Caller");
+    w.insert(caller, Script::new("caller.spk")).unwrap();
+    let target = w.spawn_named("Target");
+    w.insert(target, Script::new("target.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(
+        &sc,
+        &[("caller.spk", caller_src), ("target.spk", HANDLE_TARGET)],
+    );
+    s.set_breakpoints("target.spk", &[4]).unwrap();
+    for _ in 0..3 {
+        if s.is_debug_paused() {
+            break;
+        }
+        s.frame(DT);
+    }
+    assert!(s.is_debug_paused(), "{:?}", errors(&s));
+    assert_eq!(
+        frames(&s),
+        [("target.spk".to_string(), 4), ("caller.spk".to_string(), 7)]
+    );
+    assert_eq!(s.debug_pause().unwrap().frames[1].function, "drive");
+    // Stepping past the end of `hit` lands on the coroutine's next line.
+    assert!(s.debug_resume(Resume::StepOver));
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 8)]);
+    assert_eq!(int(&s, caller, "got"), 8);
+    assert!(!s.debug_resume(Resume::Continue));
+    assert_eq!(int(&s, caller, "got"), 108);
+    assert_eq!(int(&s, target, "hits"), 2);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
