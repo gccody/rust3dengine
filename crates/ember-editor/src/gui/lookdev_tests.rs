@@ -713,3 +713,62 @@ fn the_simple_view_folds_expert_scene_settings_and_flat_ambient() {
     assert!(h.find_containing("Advanced (").is_none());
     super::scene_settings::set_search_text(&h.ctx, "");
 }
+
+#[test]
+fn material_asset_labels_are_inset_from_the_inspector_edge() {
+    let mut h = Harness::new();
+    let path = h
+        .core
+        .create_material("assets/materials/clay.material.ron", None, false)
+        .unwrap();
+    super::material_ui::open_asset(&mut h.core, &mut h.ui, &path);
+    h.ui.open_tab(Tab::Inspector);
+    for _ in 0..4 {
+        h.idle();
+    }
+    // The dock leaf's rectangle; its content starts 7 points in, and the entity
+    // inspector's cards inset their labels 8 more.
+    let panel = h.panel(&Tab::Inspector);
+    for label in ["Base color", "Metallic", "Roughness"] {
+        let r = h
+            .find(label)
+            .unwrap_or_else(|| panic!("no {label}: {:?}", h.texts()));
+        assert!(
+            r.left() >= panel.left() + 12.0 && r.right() <= panel.right(),
+            "{label} at {r:?} touches the edge of {panel:?}"
+        );
+    }
+}
+
+#[test]
+fn exposed_parameters_show_their_whole_field_name_above_the_name_and_group() {
+    let mut h = Harness::new();
+    let (field, label) = super::material_params::exposable_fields(None)
+        .into_iter()
+        .filter(|(_, l)| l.contains("(stylized)"))
+        .max_by_key(|(_, l)| l.len())
+        .unwrap();
+    let path = h
+        .core
+        .create_material(
+            "assets/materials/toon.material.ron",
+            Some(serde_json::json!({
+                "parameters": [{"field": field, "name": "Edge", "group": "Look"}]
+            })),
+            false,
+        )
+        .unwrap();
+    super::material_ui::open_asset(&mut h.core, &mut h.ui, &path);
+    h.ui.open_tab(Tab::Inspector);
+    for _ in 0..4 {
+        h.idle();
+    }
+    let panel = h.panel(&Tab::Inspector);
+    let over = panel.center();
+    let whole = scroll_to(&mut h, over, &label);
+    let name = h.find("Edge").expect("the name field");
+    assert!(
+        whole.right() <= panel.right() && name.top() >= whole.bottom() - 1.0,
+        "{label} at {whole:?}, name at {name:?}"
+    );
+}
