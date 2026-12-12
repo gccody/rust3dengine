@@ -624,6 +624,25 @@ impl ParticleModule {
             .all(|w| hay.contains(&w.to_lowercase()))
     }
 
+    /// Whether every number in the module's own settings is finite (built-ins have none).
+    /// Editors refuse non-finite settings; the simulation also guards against them.
+    #[must_use]
+    pub fn settings_finite(&self) -> bool {
+        match self {
+            Self::AddVelocity(m) => m.velocity.is_finite(),
+            Self::Force(m) => m.acceleration.is_finite(),
+            Self::Attractor(m) => {
+                m.offset.is_finite() && m.strength.is_finite() && m.radius.is_finite()
+            }
+            Self::Vortex(m) => m.axis.is_finite() && m.strength.is_finite() && m.pull.is_finite(),
+            Self::TurbulenceLayer(n) => {
+                n.strength.is_finite() && n.frequency.is_finite() && n.scroll.is_finite()
+            }
+            Self::SpeedLimit(m) => m.max_speed.is_finite(),
+            _ => true,
+        }
+    }
+
     /// Index of a built-in in [`BUILTIN_MODULES`] (`None` for stackable kinds).
     fn builtin_index(&self) -> Option<usize> {
         BUILTIN_MODULES.iter().position(|b| b.same_kind(self))
@@ -1200,5 +1219,22 @@ mod tests {
         assert_eq!(hits, ["force"]);
         assert!(ParticleModule::Vortex(VortexModule::default()).matches("tornado update"));
         assert!(!ParticleModule::Vortex(VortexModule::default()).matches("tornado render"));
+    }
+
+    #[test]
+    fn non_finite_settings_are_spotted() {
+        for m in ParticleModule::catalog() {
+            assert!(m.settings_finite(), "{}", m.info().id);
+        }
+        let bad = ParticleModule::Attractor(AttractorModule {
+            strength: f32::INFINITY,
+            ..AttractorModule::default()
+        });
+        assert!(!bad.settings_finite());
+        let bad = ParticleModule::TurbulenceLayer(ParticleNoise {
+            frequency: f32::NAN,
+            ..ParticleNoise::default()
+        });
+        assert!(!bad.settings_finite());
     }
 }

@@ -2083,6 +2083,18 @@ of the lights uniform, so they cost nothing per draw.
   left it; the editor's preview, script prewarms and other updates without a physics world
   (`ParticleSystem::update`) collide with the planes only. A depth-buffer collision tier
   was not chosen: it would depend on the camera and the GPU, and miss what is off screen.
+- Module stack: `particle_emitter.modules` (up to 32 `{module, enabled}` entries;
+  `ember_core::particle_modules`) orders and switches the emitter's modules within their
+  stages (Emitter, Spawn, Update, Events, Render). Built-in modules (`SpawnRate`, `Shape`,
+  `Gravity`, `SizeOverLife`, `Sprite`, ...) are unit variants whose settings are the fields
+  above; stackable ones carry theirs (`{"Force": {"acceleration": [0, 2, 0], "local":
+  false}}`, `AddVelocity`, `Attractor`, `Vortex`, `TurbulenceLayer` (a `noise`),
+  `SpeedLimit`). An empty list is the classic stack (required modules plus every built-in
+  in use, in the historical order), so older scenes play unchanged; a built-in in use but
+  missing from a saved list runs at the end of its stage. The simulation compiles the stack
+  into fixed spawn and update programs each step (`ember_runtime::particle_stack`), so
+  custom stacks stay allocation-free; only the classic stack runs on the GPU
+  (`ParticleEmitter::has_plain_stack`). Guide: [vfx.md](vfx.md#the-module-stack).
 - Sub-emitters: `particle_emitter.sub_emitters` (up to 8): `trigger` (`Birth`, `Death` of
   age or by a hit, `Collision` impacts), `emitter` (the entity whose `particle_emitter`
   spawns, usually a child with `play_on_start` off; the edit-mode preview does not auto-play

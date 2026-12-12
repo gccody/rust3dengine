@@ -1,12 +1,12 @@
-//! The "Mesh particles", "Trails", "Lights", "Collision" and "Sub-emitters" parts of the
-//! particle emitter inspector.
+//! The settings of the Mesh Renderer, Trails, Lights, Collision and Sub-emitters modules
+//! of the particle emitter's module stack.
 //!
-//! All are optional, off by default, so each starts with one checkbox (or an empty list)
-//! and only shows its settings once switched on: a beginner's emitter card stays as short
-//! as before. They live apart from [`super::inspector_vfx`] (which lays out the
-//! rest of the card and calls [`mesh_and_trails_ui`]) to keep that file about emission.
-//! Choices that are not plain widgets (which rows a mode shows) are small functions with
-//! unit tests.
+//! All are optional modules: a beginner's stack does not have them, and adding one from
+//! the stack ([`super::particle_stack_ui`]) switches it on, so these bodies show the
+//! settings of a module that is there (with a "Turn on" button when its data says off,
+//! which only an old or hand-edited file has). They live apart from the stack to keep that
+//! file about order and presence. Choices that are not plain widgets (which rows a mode
+//! shows) are small functions with unit tests.
 
 use egui::{RichText, Ui};
 use ember_runtime::core::particles::{
@@ -18,7 +18,7 @@ use ember_runtime::core::particles::{
 use ember_runtime::core::{EntityId, ParticleEmitter};
 
 use super::icons;
-use super::inspector_vfx::{heading, mesh_source_ui};
+use super::inspector_vfx::mesh_source_ui;
 use super::reflect::{self, FieldCtx};
 use super::theme::PALETTE;
 use super::widgets::{self, row, row_with_tip};
@@ -30,21 +30,35 @@ pub fn records_history(mode: TrailMode) -> bool {
     mode == TrailMode::PerParticle
 }
 
-/// The mesh particle settings. Returns true when they changed.
-fn mesh_ui(u: &mut Ui, id: EntityId, e: &mut ParticleEmitter, ctx: &mut FieldCtx<'_>) -> bool {
+/// A module whose settings say "off" (an old or hand-edited file): a note and a button
+/// that switches the settings on. Returns true when clicked.
+fn turned_off(u: &mut Ui, what: &str) -> bool {
+    let mut on = false;
+    u.horizontal_wrapped(|u| {
+        u.label(
+            RichText::new(format!("{what} are switched off in the settings."))
+                .color(PALETTE.text_dim),
+        );
+        on = u.button("Turn on").clicked();
+    });
+    on
+}
+
+/// The Mesh Renderer module: draws a mesh per particle instead of a billboard. Returns
+/// true when the settings changed.
+pub(super) fn mesh_body(
+    u: &mut Ui,
+    id: EntityId,
+    e: &mut ParticleEmitter,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
     let mut c = false;
-    heading(u, icons::CUBE, "Mesh particles");
-    let mut on = e.mesh.is_some();
-    if row_with_tip(
-        u,
-        "Draw as meshes",
-        Some(
-            "Draw a mesh per particle instead of a billboard (debris, leaves, shards): lit, shadowed and turning in 3D. Size scales the mesh.",
-        ),
-        |u| widgets::checkbox(u, &mut on).changed(),
-    ) {
-        e.mesh = on.then(ParticleMesh::default);
-        c = true;
+    if e.mesh.is_none() {
+        if turned_off(u, "Mesh particles") {
+            e.mesh = Some(ParticleMesh::default());
+            return true;
+        }
+        return false;
     }
     if let Some(warning) = e.mesh_particle_warning() {
         u.label(RichText::new(format!("{}  {warning}", icons::WARNING)).color(PALETTE.warning));
@@ -89,18 +103,18 @@ fn mesh_ui(u: &mut Ui, id: EntityId, e: &mut ParticleEmitter, ctx: &mut FieldCtx
     c
 }
 
-/// The trail settings. Returns true when they changed.
-fn trails_ui(u: &mut Ui, id: EntityId, t: &mut ParticleTrails, ctx: &mut FieldCtx<'_>) -> bool {
+/// The Trails module: a strip behind the particles (sparks, magic, tracers, ribbons).
+/// Returns true when the settings changed.
+pub(super) fn trails_body(
+    u: &mut Ui,
+    id: EntityId,
+    t: &mut ParticleTrails,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
     let mut c = false;
-    heading(u, icons::PATH, "Trails");
-    c |= row_with_tip(
-        u,
-        "Trails",
-        Some("Draw a strip behind the particles (sparks, magic, tracers, ribbons)."),
-        |u| widgets::checkbox(u, &mut t.enabled).changed(),
-    );
     if !t.enabled {
-        return c;
+        t.enabled = turned_off(u, "Trails");
+        return t.enabled;
     }
     let mut mode = TrailMode::ALL
         .iter()
@@ -236,20 +250,14 @@ pub fn lights_budget_note(l: &ParticleLights, max_particles: u32) -> String {
     )
 }
 
-/// The particle light settings. Returns true when they changed.
-fn lights_ui(u: &mut Ui, l: &mut ParticleLights, max_particles: u32) -> bool {
+/// The Lights module: some particles carry a point light that follows them and takes
+/// their colour (sparks lighting the floor, embers on a wall; lights are expensive, so keep
+/// the count low). Returns true when the settings changed.
+pub(super) fn lights_body(u: &mut Ui, l: &mut ParticleLights, max_particles: u32) -> bool {
     let mut c = false;
-    heading(u, icons::LIGHTBULB, "Lights");
-    c |= row_with_tip(
-        u,
-        "Lights",
-        Some(
-            "Give some particles a point light that follows them and takes their colour (sparks lighting the floor, embers on a wall). Lights are expensive: keep the count low.",
-        ),
-        |u| u.checkbox(&mut l.enabled, "").changed(),
-    );
     if !l.enabled {
-        return c;
+        l.enabled = turned_off(u, "Particle lights");
+        return l.enabled;
     }
     c |= row_with_tip(
         u,
@@ -311,21 +319,19 @@ fn lights_ui(u: &mut Ui, l: &mut ParticleLights, max_particles: u32) -> bool {
     c
 }
 
-/// The collision settings. `layers` names the project's physics layers. Returns true when
-/// they changed.
-fn collision_ui(u: &mut Ui, id: EntityId, col: &mut ParticleCollision, layers: &[String]) -> bool {
+/// The Collision module: particles bounce off planes and, during play, the physics
+/// colliders (rain on the ground, sparks off walls). `layers` names the project's physics
+/// layers. Returns true when the settings changed.
+pub(super) fn collision_body(
+    u: &mut Ui,
+    id: EntityId,
+    col: &mut ParticleCollision,
+    layers: &[String],
+) -> bool {
     let mut c = false;
-    heading(u, icons::MAGNET, "Collision");
-    c |= row_with_tip(
-        u,
-        "Collide",
-        Some(
-            "Particles bounce off planes and, during play, the physics colliders (rain on the ground, sparks off walls).",
-        ),
-        |u| widgets::checkbox(u, &mut col.enabled).changed(),
-    );
     if !col.enabled {
-        return c;
+        col.enabled = turned_off(u, "Collisions");
+        return col.enabled;
     }
     c |= row_with_tip(
         u,
@@ -424,15 +430,15 @@ fn collision_ui(u: &mut Ui, id: EntityId, col: &mut ParticleCollision, layers: &
     c
 }
 
-/// The sub-emitter list. Returns true when it changed.
-fn sub_emitters_ui(
+/// The Sub-emitters module: the list of emitters fired by births, deaths and hits.
+/// Returns true when it changed.
+pub(super) fn sub_emitters_body(
     u: &mut Ui,
     id: EntityId,
     subs: &mut Vec<SubEmitter>,
     ctx: &mut FieldCtx<'_>,
 ) -> bool {
     let mut c = false;
-    heading(u, icons::TREE_STRUCTURE, "Sub-emitters");
     let labels = SubEmitterTrigger::ALL.map(SubEmitterTrigger::label);
     let mut remove = None;
     for (i, sub) in subs.iter_mut().enumerate() {
@@ -512,24 +518,6 @@ fn sub_emitters_ui(
         subs.push(SubEmitter::default());
         c = true;
     }
-    c
-}
-
-/// The mesh particle, trail, light, collision and sub-emitter parts of the emitter card. `layers`
-/// names the project's physics layers. Returns true when they changed.
-pub(super) fn mesh_and_trails_ui(
-    u: &mut Ui,
-    id: EntityId,
-    e: &mut ParticleEmitter,
-    layers: &[String],
-    ctx: &mut FieldCtx<'_>,
-) -> bool {
-    let mut c = mesh_ui(u, id, e, ctx);
-    c |= trails_ui(u, id, &mut e.trails, ctx);
-    let max_particles = e.max_particles_clamped();
-    c |= lights_ui(u, &mut e.lights, max_particles);
-    c |= collision_ui(u, id, &mut e.collision, layers);
-    c |= sub_emitters_ui(u, id, &mut e.sub_emitters, ctx);
     c
 }
 

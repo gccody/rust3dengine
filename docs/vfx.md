@@ -8,9 +8,11 @@ the editor. Every field is listed in
 [scripting-api.md](scripting-api.md#particles).
 
 If you come from Unreal (Niagara/Cascade) or Unity (Shuriken): an emitter is
-one Shuriken-style module stack. The modules are the cards of the inspector's
-**Particle Emitter** section, the curves are "over lifetime" modules, and
-sub-emitters are separate entities that the emitter fires.
+one Niagara-style **module stack** (see [The module stack](#the-module-stack)):
+the inspector's **Particle Emitter** section lists its modules in stages
+(Emitter, Particle Spawn, Particle Update, Events, Render) in the order they
+run, the curves are "over life" modules, and sub-emitters are separate
+entities that the emitter fires.
 
 ## Start from a preset
 
@@ -20,18 +22,74 @@ sub-emitters are separate entities that the emitter fires.
 |--------|------------|------------|
 | Sparkles | A steady fountain of warm glints (also what **Add Component → Particle Emitter** gives you) | `builtin:spark`, speed over lifetime (shoots out, then floats) |
 | Sparkle Burst | A burst of sparks every 1.5 s (pickups, hits) | `builtin:spark`, gravity, drag |
-| Fire | A flickering flame (torches, campfires) | `builtin:flame` flipbook at 18 fps from random frames, buoyancy, fine turbulence, a hot-to-red gradient |
-| Smoke | Light grey puffs that rise, grow and curl | `builtin:smoke`, broad turbulence, spin slowing over the life |
-| Dust | A ring of dust kicked up from the ground (landings) every 2 s | `builtin:smoke`, speed over lifetime (thrown out, then hanging), turbulence |
+| Fire | A flickering flame (torches, campfires) | `builtin:flame` flipbook at 18 fps from random frames, a buoyancy **Force**, fine turbulence, a hot-to-red gradient |
+| Smoke | Light grey puffs that rise, grow and curl | `builtin:smoke`, a gentle buoyancy **Force**, broad turbulence, spin slowing over the life |
+| Dust | A ring of dust kicked up from the ground (landings) every 2 s | `builtin:smoke`, speed over life (thrown out, then hanging), turbulence |
+| Magic Swirl | Glowing motes spiralling up around the entity (portals, spells, pickups) | `builtin:spark`, a **Vortex** whose pull keeps the ring together, an upward **Force**, a **Speed Limit** after them |
 
 The presets need no image files: they draw the engine's **built-in
 textures** (below), so they look right in a brand-new project. Change
-anything afterwards; a preset is only a starting point. Over RPC,
+anything afterwards; a preset is only a starting point. Each preset is a
+module stack, so its cards show exactly what it is made of. Over RPC,
 `effects.presets` lists them and `effects.create` places one.
+
+## The module stack
+
+Under the emitter's own settings (play on start, looping, duration, max
+particles, GPU, space, seed) the **Modules** list shows what the effect does,
+as small cards grouped by stage, top to bottom in the order they run:
+
+| Stage | Runs | Modules |
+|-------|------|---------|
+| Emitter | Once per frame for the emitter | Spawn Rate, Spawn Bursts |
+| Particle Spawn | Once for each new particle, top to bottom | Shape, Start Speed, Lifetime, Start Size, Start Rotation, Start Color, Add Velocity |
+| Particle Update | On every particle every frame, top to bottom; then it moves | Gravity, Turbulence, Drag, Force, Point Attractor, Vortex, Turbulence Layer, Speed Limit, Speed over Life, Spin over Life |
+| Events | After the particles moved | Collision, Sub-emitters |
+| Render | How particles look and are drawn | Size over Life, Color over Life, Opacity over Life, Sprite Renderer, Mesh Renderer, Trails, Lights |
+
+Each card is one row: a switch, the module's name and its key value (the
+rate, the shape, the gravity vector, how many keys a curve has). Click the
+name (or the arrow) to open its settings. The arrows move a module up or down
+within its stage and the bin removes it; switching a module off keeps its
+settings but stops it running (it greys out). Every change is one undo step,
+and the live preview plays it at once.
+
+* **Add a module** with **+** on a stage, or **Add module** under the list:
+  type a few words (*wind*, *swirl*, *fade*, *bounce*) and press Enter or click
+  one. A new module starts with settings that show an effect (Gravity falls at
+  9.81 m/s², Color over Life fades in and out, a Force pushes sideways) and its
+  card opens.
+* **Order matters in a stage.** A Speed Limit holds back only the forces above
+  it; Drag before a Force slows the particle before the push, after it slows
+  the push too.
+* **Required modules** (Shape, Start Speed, Lifetime, Start Size, Start
+  Rotation, Start Color, Sprite Renderer) are always there and always on: every
+  particle needs them. The Sprite Renderer still steps aside when a Mesh
+  Renderer draws the particles.
+* **Built-in modules** appear once (their settings are the emitter's own
+  fields, which scripts and `component.patch` change). **Stackable** modules
+  carry their own settings and can be added as often as you like (two Forces,
+  an Attractor and a Vortex, layered turbulence): Add Velocity, Force, Point
+  Attractor, Vortex, Turbulence Layer, Speed Limit. A stack holds at most 32
+  modules.
+
+**Older effects keep working.** A scene saved before stacks existed (no
+`modules` in its `particle_emitter`) gets the classic stack: the required
+modules plus every module whose settings are in use, in the order the
+simulation always ran them, so it plays exactly as before. The list is only
+written to the file once you change the stack. A module that is in use but
+missing from a saved list (a script turned gravity on, say) still runs, at the
+end of its stage, and removing a built-in resets its settings so it does
+nothing.
+
+Over RPC, `particles.modules` lists a stack, `particles.module_catalog`
+searches what can be added, and `particles.add_module`, `remove_module`,
+`move_module`, `enable_module` and `set_module` edit it (see
+[rpc.md](rpc.md#particles-and-level-of-detail)).
 
 ## Built-in textures
 
-The **Rendering → Built-in** combo puts a texture the engine generates on the
+The **Sprite Renderer → Built-in** combo puts a texture the engine generates on the
 emitter (no file in your project; it is stored as `builtin:<id>` in the
 `texture` field):
 
@@ -52,10 +110,11 @@ particle colour; alpha is the shape).
 
 ## Curves over lifetime
 
-Each curve is a multiplier, 1 = unchanged. A section reading **(off)** has no
-keys and changes nothing. Open it and pick a shape from **Presets** (Constant,
-Grow, Shrink, Fade in, Fade out, Pulse, Ease in, Ease out), or **Add a key**
-and drag:
+Each curve is a multiplier, 1 = unchanged, and lives in its own module (add
+*Speed over Life*, *Opacity over Life*, ... from the stack; the Spawn Rate
+module's **Rate over time** reads **(off)** while it has no keys). Open its
+card and pick a shape from **Presets** (Constant, Grow, Shrink, Fade in, Fade
+out, Pulse, Ease in, Ease out), or **Add a key** and drag:
 
 * drag a key to move it (age sideways, value up and down), or drag the line
   between keys to bend it there;
@@ -64,16 +123,17 @@ and drag:
 * the selected key's exact age and value are in the row below the graph;
 * **Linear/Smooth** switches between straight segments and smooth easing that
   never overshoots;
-* **Turn off** removes every key.
+* **Turn off** (Rate over time) removes every key; remove a curve module with
+  its bin.
 
-| Curve | Section | What it scales | Typical use |
-|-------|---------|----------------|-------------|
-| Rate over time | Emission | Particles per second, over each emission cycle (0 = start, 1 = end of **Duration**) | A fire that flares up, a fountain that sputters out, a chimney that puffs |
-| Size over lifetime | Particles | Size | Smoke that grows, sparks that shrink |
-| Speed over lifetime | Particles | How fast particles move along their velocity | Sparks that shoot out and stall, dust that hangs in the air |
-| Spin over lifetime | Particles | Spin (degrees per second) | Smoke that turns slower as it spreads |
-| Color over lifetime | Colour | Colour and alpha (a gradient) | Fire that cools from yellow to red |
-| Opacity over lifetime | Colour | Alpha, on top of the gradient | Fade in and out without touching the colours |
+| Curve | Module | What it scales | Typical use |
+|-------|--------|----------------|-------------|
+| Rate over time | Spawn Rate | Particles per second, over each emission cycle (0 = start, 1 = end of **Duration**) | A fire that flares up, a fountain that sputters out, a chimney that puffs |
+| Size over life | Size over Life | Size | Smoke that grows, sparks that shrink |
+| Speed over life | Speed over Life | How fast particles move along their velocity | Sparks that shoot out and stall, dust that hangs in the air |
+| Spin over life | Spin over Life | Spin (degrees per second) | Smoke that turns slower as it spreads |
+| Color over life | Color over Life | Colour and alpha (a gradient) | Fire that cools from yellow to red |
+| Opacity over life | Opacity over Life | Alpha, on top of the gradient | Fade in and out without touching the colours |
 
 The colour gradient is edited on a bar: drag the markers under it sideways,
 click one to edit its colour, double-click the bar to add one; **Presets**
@@ -81,34 +141,49 @@ offers Fire, Smoke, Sparks, Magic, Rainbow and more.
 
 ## Forces
 
+The Particle Update modules, run top to bottom on every particle:
+
 * **Gravity**: a world-space acceleration in m/s². Negative Y falls (sparks),
-  positive Y rises (flames, smoke).
+  positive Y rises.
 * **Drag**: velocity lost per second (air resistance). High drag makes a
   burst stop quickly and drift.
 * **Turbulence**: a smooth random force field the particles move through, so
-  smoke curls and dust swirls instead of moving in straight lines. **Turbulence**
-  is the strength (m/s², 0 = off); once it is on, **Frequency** sets the size of
-  the swirls (swirls per metre: low = broad, high = jitter), **Change speed**
-  how fast the field itself changes, and **Detail** how many layers of finer
-  swirls are added. The field is deterministic: the same seed and the same
-  steps give the same motion, in the editor and in the game.
+  smoke curls and dust swirls instead of moving in straight lines. **Strength**
+  is in m/s², **Frequency** sets the size of the swirls (swirls per metre: low =
+  broad, high = jitter), **Evolution** how fast the field itself changes, and
+  **Detail** how many layers of finer swirls are added. The field is
+  deterministic: the same seed and the same steps give the same motion, in the
+  editor and in the game.
+* **Turbulence Layer** (stackable): another turbulence field with its own
+  strength and scale, e.g. broad curls plus fine flicker.
+* **Force** (stackable): a constant acceleration in world or emitter axes:
+  wind, buoyancy (the Fire and Smoke presets rise on one), a push.
+* **Point Attractor** (stackable): pulls particles towards a point near the
+  emitter (negative strength pushes them away), fading out at **Radius** when
+  one is set.
+* **Vortex** (stackable): swirls particles around an axis through the emitter;
+  **Pull in** keeps the swirl together.
+* **Speed Limit** (stackable): caps the speed. It holds back what is above it
+  in the stack, so put it under the forces it should tame.
+* **Add Velocity** (Particle Spawn, stackable): a fixed velocity added to every
+  new particle, in world or emitter axes (a fountain blown sideways).
 
 ## Meshes, trails and lights
 
-Three optional cards after **Rendering** change what each particle draws. Each
-is off until you tick its first checkbox, which then shows its settings:
+Three optional Render modules change what each particle draws; add them from
+the Render stage's **+**:
 
-* **Mesh particles → Draw as meshes**: a mesh per particle instead of a
+* **Mesh Renderer**: a mesh per particle instead of a
   billboard (debris, leaves, shards), lit and shadowed. Pick a primitive or a
   node of an imported model, optionally a material; **Orientation** tumbles
   each one about a random axis or points it along its motion. Meshes cost far
   more than billboards: the card warns above 10 000 particles.
-* **Trails → Trails**: a strip behind each particle (**Per particle**: sparks,
+* **Trails**: a strip behind each particle (**Per particle**: sparks,
   tracers, magic) or one **Ribbon** through all live particles, newest to
   oldest (a sword swing, a comet tail). Width and colour can change along the
   trail, take the particle's size and colour, and use a texture stretched or
   tiled along it. Untick **Show particles** to draw only the trails.
-* **Lights → Lights**: some particles carry a point light that follows them,
+* **Lights**: some particles carry a point light that follows them,
   takes their colour and fades with them (sparks that light the floor they
   bounce on, embers glowing on a wall, a magic orb). **Ratio** is the share of
   particles with a light, **Max lights** the most this emitter carries at once
@@ -126,16 +201,22 @@ is off until you tick its first checkbox, which then shows its settings:
 * **Torch flicker on a wall:** Fire preset, **Size** 0.25 – 0.4, **Rate** 25,
   **Space** Local so it follows the torch.
 * **Impact sparks:** Sparkle Burst, **Looping** off, **Play on start** off;
-  call `burst_particles(30)` from the script on the hit. Tick **Lights** with
+  call `burst_particles(30)` from the script on the hit. Add **Lights** with
   **Ratio** 0.2 and **Max lights** 4 so the hit flashes on nearby walls.
 * **Chimney that puffs:** Smoke preset, **Rate over time** preset *Pulse* with a
   short **Duration** (1.5 s).
 * **Floating dust in a sunbeam:** Soft glow or Dust speck, **Rate** 8, **Speed**
-  0.02 – 0.1, gravity 0, **Turbulence** 0.15 with **Frequency** 0.3, **Lit** 1.
+  0.02 – 0.1, no Gravity module, **Turbulence** 0.15 with **Frequency** 0.3,
+  **Lit** 1.
+* **Leaves caught in a gust:** Dust preset with a mesh leaf (Mesh Renderer),
+  a **Force** of 3 m/s² along X under the Gravity, and a **Speed Limit** of 2
+  after both so the gust never flings them.
+* **Portal:** Magic Swirl with a **Point Attractor** at the centre (offset 0)
+  under the Vortex, so the motes spiral inwards as they rise.
 
 ## GPU simulation
 
-Tick **Simulate on GPU** (Emission card) on an emitter with tens of thousands
+Tick **Simulate on GPU** (the emitter's settings above the module list) on an emitter with tens of thousands
 of particles or more: a compute shader then moves them, and **Max particles**
 goes up to 1 048 576 (100 000 on the CPU). Use it for dense dust, snow, rain,
 swarms of sparks and magic clouds; keep small or scripted effects on the CPU,
@@ -149,9 +230,12 @@ drag, turbulence, the speed, spin, size, colour and alpha curves, flipbooks,
 textures, both blend modes, soft particles and lighting all run on the GPU.
 
 What needs the CPU: **mesh particles, trails, collisions, sub-emitters and
-lights**. An emitter that uses one stays on the CPU (the checkbox is disabled
-until the module is switched off, and a hint says which module keeps it
-there). Hosts without a window also simulate every emitter on the CPU:
+lights**, and a **customised module stack** (a stackable module, a module
+switched off, or built-ins moved out of their classic order): the GPU runs the
+classic stack only. An emitter that uses one stays on the CPU (the checkbox is
+disabled until the module is removed, and a hint says what keeps it there).
+The Magic Swirl, Fire and Smoke presets use stackable modules; the other
+presets keep the classic stack. Hosts without a window also simulate every emitter on the CPU:
 headless editor sessions (`--headless`, `ember-ctl`) and tests. The player, the editor's viewport (edit-mode preview and
 play mode) and movie recording (`--write-movie`) simulate on the GPU.
 
@@ -192,7 +276,8 @@ emitters' particles small on screen.
 Particles are simulated on the CPU by default, deterministically, and the
 update does not allocate once an emitter's pool has grown
 (`tests/particles_alloc.rs` enforces it, with every curve and turbulence
-switched on). Unused curves and turbulence cost nothing: the simulation skips
+switched on, and reordered stacks with every stackable module on some
+emitters: the stack is compiled into a fixed list of steps each frame). Unused curves and turbulence cost nothing: the simulation skips
 them. Turbulence costs a few noise lookups per particle and step (about 24 per
 octave), so keep **Detail** low on emitters with thousands of particles. Past
 about 20 000 particles in one emitter, see [GPU simulation](#gpu-simulation).

@@ -2310,6 +2310,7 @@ pub use lighting::{BakeState, BakeStep};
 pub mod lightmaps;
 pub use lightmaps::{LightmapBakeState, LightmapsReport};
 mod vfx;
+pub mod vfx_modules;
 pub use vfx::{MAX_PREVIEW_STEP, ParticleAction};
 #[cfg(test)]
 mod data_safety_review_tests;

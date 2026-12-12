@@ -95,6 +95,7 @@ pub mod number_edit;
 pub mod palette;
 #[cfg(test)]
 mod particle_input_tests;
+pub mod particle_stack_ui;
 pub mod place_palette;
 pub mod play_follow;
 pub mod plugins_ui;

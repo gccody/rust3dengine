@@ -108,6 +108,13 @@ fn typed_hex_commits_on_the_particle_colour() {
     let shown = hex_in(before.truncate(), ColorSpace::Linear);
     let light = hex_in(Vec3::ONE, ColorSpace::Linear);
     assert_ne!(shown, light, "the test needs two different fields");
+    // The colour is in the emitter's Start Color module card: open it.
+    let over = h.panel(&Tab::Inspector).center();
+    let card = scroll_to(&mut h, over, "Start Color");
+    h.click(card.center());
+    for _ in 0..10 {
+        h.idle();
+    }
     type_hex(&mut h, &shown, "#FF8020");
     let after = h
         .core
