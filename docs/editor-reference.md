@@ -199,7 +199,11 @@ turns the tool off. A wall follows the drag as a line from where you pressed
 to where you let go, at any angle (diagonal walls included; with snapping
 both ends sit on grid points so walls meet end to end), 0.2 m thick unless
 you type a **Thick**ness. Ramps and stairs run along the longer side of the
-drag. Walls, platforms, ramps and stairs become parametric
+drag. Each shape remembers the sizes the drag does not decide: a wall's
+typed thickness and height, a ramp's or stairs' width, and every shape's
+height are filled in for the next one ("Sizes kept from the last wall";
+empty a field to draw it again), and **Enter** on a bare footprint gives it
+the last height. Walls, platforms, ramps and stairs become parametric
 blockout pieces; boxes and cylinders become editable meshes. Each shape is
 one **Undo**.
 
