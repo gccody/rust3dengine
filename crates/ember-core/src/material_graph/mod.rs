@@ -23,6 +23,7 @@
 //! malformed graphs are errors, never panics.
 
 mod compile;
+mod functions;
 mod nodes;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,9 +34,14 @@ use serde::{Deserialize, Serialize};
 pub use compile::{
     GraphDiagnostic, GraphParamInfo, GraphShader, GraphTextureInfo, compile, param_capacity,
 };
+pub use functions::{
+    FunctionCall, FunctionDefault, FunctionPin, FunctionSignature, MATERIAL_FUNCTION_EXTENSION,
+    MAX_FUNCTION_DEPTH, MAX_FUNCTION_PINS, compile_with_functions, expand_functions, function_path,
+    function_preview, is_function_path, new_function, refresh_calls, signature,
+};
 pub use nodes::{
-    CatalogEntry, MaterialSlot, MathOp, NoiseKind, OutputSpec, PinClass, PinDefault, PinSpec,
-    TextureKind, catalog,
+    ATTRIBUTE_PINS, CatalogEntry, MaterialSlot, MathOp, NoiseKind, OutputSpec, PinClass,
+    PinDefault, PinSpec, TextureKind, catalog,
 };
 
 /// File extension of material graph assets.
@@ -295,6 +301,32 @@ pub enum NodeKind {
     Panner,
     /// Rotates UVs around a centre over time.
     Rotator,
+    /// An input of a material function (`.matfunc`): what a call passes in, or its
+    /// preview value inside the function.
+    FunctionInput {
+        /// Name the call node shows.
+        name: String,
+        /// Its type.
+        ty: ValueType,
+        /// What it reads when the call leaves it unconnected.
+        #[serde(default)]
+        default: FunctionDefault,
+    },
+    /// An output of a material function.
+    FunctionOutput {
+        /// Name the call node shows.
+        name: String,
+        /// Its type.
+        ty: ValueType,
+    },
+    /// A call of a material function: its nodes, inlined where the call is.
+    Function(FunctionCall),
+    /// Builds a set of material attributes (a layer) from separate values.
+    MakeAttributes,
+    /// Splits material attributes into their values.
+    BreakAttributes,
+    /// Blends two sets of material attributes (layers) by a mask.
+    BlendAttributes,
 }
 
 impl NodeKind {
@@ -463,6 +495,27 @@ impl MaterialGraph {
                     "node {} has a parameter name that is too long",
                     n.id
                 ));
+            }
+            if let NodeKind::FunctionInput { name, .. } | NodeKind::FunctionOutput { name, .. } =
+                &n.kind
+                && name.chars().count() > 32
+            {
+                return bad(format!(
+                    "node {} has a name longer than 32 characters",
+                    n.id
+                ));
+            }
+            if let NodeKind::Function(call) = &n.kind
+                && (crate::assets::normalize_path(&call.path).is_err()
+                    || call.inputs.len() > MAX_FUNCTION_PINS
+                    || call.outputs.len() > MAX_FUNCTION_PINS
+                    || call
+                        .inputs
+                        .iter()
+                        .chain(&call.outputs)
+                        .any(|p| p.name.chars().count() > 32))
+            {
+                return bad(format!("node {} calls an invalid material function", n.id));
             }
             if let NodeKind::TextureParameter { default, .. } = &n.kind
                 && !default.is_empty()
@@ -790,6 +843,9 @@ pub enum ValueType {
     Vec4,
     /// A texture (only Texture Sample and Triplanar take one).
     Texture,
+    /// Material attributes: base colour, metallic, roughness, normal, emissive and
+    /// ambient occlusion travelling together (a material layer).
+    Attributes,
 }
 
 impl ValueType {
@@ -801,7 +857,7 @@ impl ValueType {
             Self::Vec2 => 2,
             Self::Vec3 => 3,
             Self::Vec4 => 4,
-            Self::Texture => 0,
+            Self::Texture | Self::Attributes => 0,
         }
     }
 
@@ -825,6 +881,7 @@ impl ValueType {
             Self::Vec3 => "vec3",
             Self::Vec4 => "vec4",
             Self::Texture => "texture",
+            Self::Attributes => "attributes",
         }
     }
 
@@ -835,7 +892,7 @@ impl ValueType {
             Self::Float => "f32",
             Self::Vec2 => "vec2<f32>",
             Self::Vec3 => "vec3<f32>",
-            Self::Vec4 | Self::Texture => "vec4<f32>",
+            Self::Vec4 | Self::Texture | Self::Attributes => "vec4<f32>",
         }
     }
 
@@ -850,10 +907,10 @@ impl ValueType {
     /// # Errors
     /// A message for conversions the rules do not allow.
     pub fn convert(self, expr: &str, target: Self) -> Result<String, String> {
-        use ValueType::{Float, Texture, Vec2, Vec3, Vec4};
+        use ValueType::{Attributes, Float, Texture, Vec2, Vec3, Vec4};
         Ok(match (self, target) {
             (a, b) if a == b => expr.to_string(),
-            (Texture, _) | (_, Texture) => {
+            (Texture | Attributes, _) | (_, Texture | Attributes) => {
                 return Err(format!(
                     "expects a {}, got a {}",
                     target.name(),

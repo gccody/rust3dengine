@@ -14,6 +14,7 @@ use super::methods::{
 };
 use super::server::RpcError;
 use crate::core::arrange::Arrange;
+use crate::core::piece_look::PieceLook;
 use crate::core::{EditorCore, SurfaceHit, blockout};
 
 /// The level-design methods, in documentation order.
@@ -82,6 +83,21 @@ pub const METHODS: &[MethodDoc] = &[
         name: "play.characters",
         params: "(none)",
         doc: "While playing: every active character (character controller and collider) with what its last move found, what View › Character collision draws: [{id, name, position, collider, moved, grounded, sliding, on_wall, on_ceiling, ground_point, ground_normal, wall_normal}] (`moved` false until it moved as a character). Empty when not playing.",
+    },
+    MethodDoc {
+        name: "entity.piece_look",
+        params: "id: int",
+        doc: "The Parts card of an object that draws and collides through its children (a blockout platform's Deck, a coin's Disc): {look: null | {solid, visible, transparency, color}} read from its first parts (each null when it has no part of that kind); `look` is null when the object draws and collides by itself or has no parts.",
+    },
+    MethodDoc {
+        name: "entity.set_piece_look",
+        params: "ids: [int], solid?: bool, visible?: bool, transparency?: float (0..=1), color?: [r,g,b]",
+        doc: "Set Solid (colliders block; off makes them triggers), Visible, Transparency (above 0 switches the material to blending) and Colour on every part of the objects (on their own components when they have them): what the inspector's Parts card and the Spark properties `solid`, `visible`, `alpha`, `color` on the object do. One undo step. Returns {changed} (parts changed).",
+    },
+    MethodDoc {
+        name: "play.collision_shapes",
+        params: "(none)",
+        doc: "While playing: every active collider, what Show collision shapes while playing draws (View menu, play toolbar): [{id, name, role: \"solid\"|\"trigger\"|\"deadly\", collider, mesh}] in id order (at most 4096); `deadly` when a Kill zone or Hazard script (or a script with `kills` on, a Spinner) is on it or an object it belongs to. Empty when not playing.",
     },
     MethodDoc {
         name: "entity.duplicate_array",
@@ -161,6 +177,9 @@ fn piece_json(core: &EditorCore, id: EntityId) -> Value {
 /// Handles a level-design method; `None` when `method` is not one.
 pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result<Value, RpcError>> {
     let result = match method {
+        "play.collision_shapes" => serde_json::to_value(core.collision_shapes())
+            .map(|v| json!({"shapes": v}))
+            .map_err(|e| RpcError::app(e.to_string())),
         "play.characters" => serde_json::to_value(core.character_probes())
             .map(|v| json!({"characters": v}))
             .map_err(|e| RpcError::app(e.to_string())),
@@ -387,6 +406,36 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                     .to_array()
             });
             Ok(json!({ "player": player.map(|id| id.0), "position": position }))
+        })(),
+        "entity.piece_look" => (|| {
+            let id = req_id(p, "id")?;
+            if !core.active_world().contains(id) {
+                return Err(RpcError::invalid_params(format!(
+                    "entity {id} does not exist"
+                )));
+            }
+            let look = PieceLook::read(core.active_world(), id).map(|l| {
+                json!({
+                    "solid": l.solid,
+                    "visible": l.visible,
+                    "transparency": l.transparency,
+                    "color": l.color.map(|c| c.to_array()),
+                })
+            });
+            Ok(json!({ "look": look }))
+        })(),
+        "entity.set_piece_look" => (|| {
+            let ids = id_list(p, "ids")?;
+            let look = PieceLook {
+                solid: opt_bool(p, "solid")?,
+                visible: opt_bool(p, "visible")?,
+                transparency: finite_param(p, "transparency")?,
+                color: vec3_param(p, "color")?
+                    .map(|c| finite3(c, "color"))
+                    .transpose()?,
+            };
+            let changed = core.set_piece_look(&ids, look).map_err(from_editor)?;
+            Ok(json!({ "changed": changed }))
         })(),
         "entity.duplicate_array" => (|| {
             let ids = id_list(p, "ids")?;

@@ -21,7 +21,11 @@ fn on_collision(other: entity) {
     }
     let spawn = world.find_tagged(SPAWN_TAG)
     if spawn.valid() {
-        // The spawn point moves the player back at its next update.
+        // The spawn point moves the player back at its next update, and
+        // shows what sent it there.
+        if spawn.has_field("respawn_cause") {
+            spawn.set_str("respawn_cause", self.name)
+        }
         spawn.set_bool("respawn_now", true)
         return
     }

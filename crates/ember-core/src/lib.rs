@@ -69,6 +69,7 @@ pub mod data_asset;
 pub mod decal;
 pub mod editable_mesh;
 pub mod editor_flags;
+pub mod effect_asset;
 pub mod finite;
 pub mod fsutil;
 mod global_pass;
@@ -92,6 +93,7 @@ pub mod par_write;
 pub mod particle_modules;
 pub mod particle_presets;
 pub mod particles;
+pub mod parts;
 pub mod persistent;
 pub mod physics;
 pub mod prefab;
@@ -101,11 +103,13 @@ pub mod render_features;
 pub mod save;
 pub mod scene;
 pub mod sequence;
+pub mod spline;
 pub mod steam;
 pub mod time;
 pub mod ui;
 pub mod userdata;
 pub mod vehicle;
+pub mod vertex_paint;
 pub mod world;
 
 pub use activation::Inactive;
@@ -143,6 +147,7 @@ pub use physics::{
 };
 pub use prefab::{EntityOverride, PrefabInstance};
 pub use sequence::SequencePlayer;
+pub use spline::{NavPatrol, PathFollower, PathMode, Spline, SplinePath, SplinePoint, TangentMode};
 pub use ui::{
     UiButton, UiCanvas, UiContentFit, UiDropdown, UiGroup, UiImage, UiLayout, UiLayoutElement,
     UiNavigation, UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,

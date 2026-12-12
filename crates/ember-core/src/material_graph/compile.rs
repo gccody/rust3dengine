@@ -15,7 +15,9 @@ use std::fmt;
 use glam::Vec4;
 use serde::Serialize;
 
-use super::nodes::{self, MaterialSlot, MathOp, NoiseKind, OUTPUT_PINS, PinClass, PinDefault};
+use super::nodes::{
+    self, ATTRIBUTE_PINS, MaterialSlot, MathOp, NoiseKind, OUTPUT_PINS, PinClass, PinDefault,
+};
 use super::{GraphLink, GraphNode, MaterialGraph, NodeKind, TextureKind, ValueType};
 
 /// Numbers available to a shader's parameters (the custom shaders' limit).
@@ -155,6 +157,9 @@ pub struct GraphShader {
     pub alpha_clip: bool,
     /// Whether the Opacity is connected (needs a blended material to show).
     pub uses_opacity: bool,
+    /// The material functions (`.matfunc`) inlined into it, sorted (see
+    /// [`super::compile_with_functions`]); changing one changes the shader.
+    pub functions: Vec<String>,
 }
 
 impl GraphShader {
@@ -565,7 +570,7 @@ impl<'g> Compiler<'g> {
         node: &'g GraphNode,
         ins: &BTreeMap<&'static str, Value>,
     ) -> Option<Outputs> {
-        use ValueType::{Float, Texture, Vec2, Vec3, Vec4 as V4};
+        use ValueType::{Attributes, Float, Texture, Vec2, Vec3, Vec4 as V4};
         let id = node.id;
         let v = var(id);
         let mut outs = Outputs::new();
@@ -780,10 +785,69 @@ impl<'g> Compiler<'g> {
                 outs.insert("rgb", Value::new(Vec3, format!("{v}.rgb")));
             }
             NodeKind::Math(op) => return self.math(g, node, *op, ins),
+            NodeKind::FunctionInput { ty, .. } | NodeKind::FunctionOutput { ty, .. } => {
+                // A typed pass-through: what enters a function converts as it would
+                // entering the call's pin.
+                let x = input("value");
+                let e = self.conv(id, "value", &x, *ty)?;
+                outs.insert(
+                    "value",
+                    Value {
+                        ty: *ty,
+                        expr: e,
+                        tex: x.tex.clone(),
+                    },
+                );
+            }
+            NodeKind::Function(call) => {
+                self.diag(
+                    id,
+                    None,
+                    format!(
+                        "calls the material function {}, which could not be inlined here",
+                        call.path
+                    ),
+                );
+                return None;
+            }
+            NodeKind::MakeAttributes => {
+                let mut parts = Vec::new();
+                for (name, _, ty) in ATTRIBUTE_PINS {
+                    parts.push((name, self.conv(id, name, &input(name), ty)));
+                }
+                for (name, e) in parts {
+                    g.emit(id, format!("let {v}_{name} = {};", e?));
+                }
+                outs.insert("attributes", Value::new(Attributes, v.clone()));
+            }
+            NodeKind::BreakAttributes => {
+                let a = self.conv(id, "attributes", &input("attributes"), Attributes)?;
+                for (name, _, ty) in ATTRIBUTE_PINS {
+                    outs.insert(name, Value::new(ty, format!("{a}_{name}")));
+                }
+            }
+            NodeKind::BlendAttributes => {
+                let a = self.conv(id, "base", &input("base"), Attributes);
+                let b = self.conv(id, "layer", &input("layer"), Attributes);
+                let t = self.conv(id, "alpha", &input("alpha"), Float);
+                let (a, b, t) = (a?, b?, t?);
+                g.emit(id, format!("let {v}_t = saturate({t});"));
+                for (name, _, _) in ATTRIBUTE_PINS {
+                    g.emit(
+                        id,
+                        format!("let {v}_{name} = mix({a}_{name}, {b}_{name}, {v}_t);"),
+                    );
+                }
+                outs.insert("attributes", Value::new(Attributes, v.clone()));
+            }
             NodeKind::Split => {
                 let x = input("in");
-                if x.ty == Texture {
-                    self.diag(id, Some("in"), "expects a number or vector, got a texture");
+                if matches!(x.ty, Texture | Attributes) {
+                    self.diag(
+                        id,
+                        Some("in"),
+                        format!("expects a number or vector, got {}", x.ty.name()),
+                    );
                     return None;
                 }
                 g.emit(id, format!("let {v} = {};", x.expr));
@@ -817,8 +881,12 @@ impl<'g> Compiler<'g> {
                     Vec2 => format!("vec3<f32>({}, 0.0)", pos.expr),
                     Vec3 => pos.expr.clone(),
                     V4 => format!("({}).xyz", pos.expr),
-                    Texture => {
-                        self.diag(id, Some("position"), "expects a position, got a texture");
+                    Texture | Attributes => {
+                        self.diag(
+                            id,
+                            Some("position"),
+                            format!("expects a position, got {}", pos.ty.name()),
+                        );
                         return None;
                     }
                 };
@@ -922,7 +990,7 @@ impl<'g> Compiler<'g> {
         op: MathOp,
         ins: &BTreeMap<&'static str, Value>,
     ) -> Option<Outputs> {
-        use ValueType::{Float, Texture, Vec3};
+        use ValueType::{Attributes, Float, Texture, Vec3};
         let id = node.id;
         let v = var(id);
         let specs = nodes::inputs(&node.kind);
@@ -949,11 +1017,11 @@ impl<'g> Compiler<'g> {
             let Some(x) = ins.get(spec.name) else {
                 continue;
             };
-            if x.ty == Texture {
+            if matches!(x.ty, Texture | Attributes) {
                 self.diag(
                     id,
                     Some(spec.name),
-                    "expects a number or vector, got a texture",
+                    format!("expects a number or vector, got {}", x.ty.name()),
                 );
                 return None;
             }
@@ -1092,8 +1160,43 @@ impl<'g> Compiler<'g> {
                 "sheen",
             ],
         };
+        // Material Attributes (a layer) fill the surface pins not connected separately.
+        let attributes = match (g.stage, self.links.get(&(output, "attributes")).copied()) {
+            (Stage::Surface, Some(link)) => {
+                if self.nodes.contains_key(&link.from) {
+                    self.eval(g, link.from).and_then(|outs| {
+                        match outs.get(link.output.as_str()).cloned() {
+                            Some(v) => self.conv(output, "attributes", &v, ValueType::Attributes),
+                            None => {
+                                self.diag(
+                                    output,
+                                    Some("attributes"),
+                                    format!("the linked node has no output `{}`", link.output),
+                                );
+                                None
+                            }
+                        }
+                    })
+                } else {
+                    self.diag(
+                        output,
+                        Some("attributes"),
+                        "is linked from a node that no longer exists",
+                    );
+                    None
+                }
+            }
+            _ => None,
+        };
         for spec in OUTPUT_PINS.iter().filter(|p| pins.contains(&p.name)) {
             let Some(link) = self.links.get(&(output, spec.name)).copied() else {
+                if let Some(a) = &attributes
+                    && ATTRIBUTE_PINS.iter().any(|(n, _, _)| *n == spec.name)
+                {
+                    connected.insert(spec.name);
+                    let e = format!("{a}_{}", spec.name);
+                    g.emit(output, output_line(spec.name, &e));
+                }
                 continue;
             };
             connected.insert(spec.name);
@@ -1122,24 +1225,28 @@ impl<'g> Compiler<'g> {
             let Some(e) = self.conv(output, spec.name, &value, ty) else {
                 continue;
             };
-            let line = match spec.name {
-                "base_color" => format!("out.base_color = {e};"),
-                "metallic" => format!("out.metallic = {e};"),
-                "roughness" => format!("out.roughness = {e};"),
-                "normal" => format!(
-                    "out.normal = tangent_to_world(input, normalize({e} + vec3<f32>(0.0, 0.0, 1e-6)));"
-                ),
-                "emissive" => format!("out.emissive = {e};"),
-                "ao" => format!("out.occlusion = {e};"),
-                "opacity" | "opacity_mask" => format!("out.alpha = {e};"),
-                "clearcoat" => format!("out.clearcoat = {e};"),
-                "clearcoat_roughness" => format!("out.clearcoat_roughness = {e};"),
-                "sheen" => format!("out.sheen = {e};"),
-                _ => format!("return input.position + {e};"),
-            };
-            g.emit(output, line);
+            g.emit(output, output_line(spec.name, &e));
         }
         connected
+    }
+}
+
+/// The statement assigning expression `e` to the Material Output pin `pin`.
+fn output_line(pin: &str, e: &str) -> String {
+    match pin {
+        "base_color" => format!("out.base_color = {e};"),
+        "metallic" => format!("out.metallic = {e};"),
+        "roughness" => format!("out.roughness = {e};"),
+        "normal" => format!(
+            "out.normal = tangent_to_world(input, normalize({e} + vec3<f32>(0.0, 0.0, 1e-6)));"
+        ),
+        "emissive" => format!("out.emissive = {e};"),
+        "ao" => format!("out.occlusion = {e};"),
+        "opacity" | "opacity_mask" => format!("out.alpha = {e};"),
+        "clearcoat" => format!("out.clearcoat = {e};"),
+        "clearcoat_roughness" => format!("out.clearcoat_roughness = {e};"),
+        "sheen" => format!("out.sheen = {e};"),
+        _ => format!("return input.position + {e};"),
     }
 }
 
@@ -1365,6 +1472,7 @@ pub fn compile(graph: &MaterialGraph) -> Result<GraphShader, Vec<GraphDiagnostic
         moves_vertices: moves,
         alpha_clip,
         uses_opacity: surface_pins.contains("opacity"),
+        functions: Vec::new(),
     })
 }
 

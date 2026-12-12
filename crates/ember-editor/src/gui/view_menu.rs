@@ -49,6 +49,8 @@ pub fn contents(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         m.checkbox(&mut ui.view.colliders, "Colliders of the selection");
         m.checkbox(&mut ui.view.character_collision, "Character collision (playing)")
             .on_hover_text("While the game runs: the player's capsule (green on walkable ground, orange sliding, red in the air), the ground contact with its normal, and the wall it pushes against");
+        m.checkbox(&mut ui.view.play_collision, "Collision shapes while playing")
+            .on_hover_text("While the game runs: every collider, solid ones green, triggers blue, kill zones and hazards red (also on the play toolbar)");
         m.checkbox(&mut ui.view.navmesh, "Navigation mesh (always)");
         m.checkbox(&mut ui.view.probes, "Light probes")
             .on_hover_text("Every irradiance volume's probes, coloured by the light they baked (red crosses: probes inside geometry, grey: not baked yet), and every reflection probe's capture point and box");
@@ -63,17 +65,21 @@ pub fn contents(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         view_tools::view_menu_rows(m, core, ui);
         m.separator();
         m.menu_button(format!("{}  Game UI and play", icons::GAME_CONTROLLER), |m| {
-            m.checkbox(&mut ui.view.game_ui, "Game UI (edit and pick in the view)");
             m.checkbox(
-                &mut ui.view.fade_game_ui,
-                "Fade game UI unless a UI element is selected",
-            );
+                &mut ui.view.game_ui_always,
+                "Always show game UI (pick it in the view)",
+            )
+            .on_hover_text("Off: the game's menus and HUD show only while a UI canvas or element is selected, so they never cover the level you build");
             m.add_enabled(
-                ui.view.game_ui,
+                ui.view.game_ui_always,
                 egui::Checkbox::new(
-                    &mut ui.view.text_placeholders,
-                    "Placeholders for empty texts",
+                    &mut ui.view.fade_game_ui,
+                    "Fade game UI unless a UI element is selected",
                 ),
+            );
+            m.checkbox(
+                &mut ui.view.text_placeholders,
+                "Placeholders for empty texts",
             )
             .on_hover_text("Texts a script fills at run time show as a small faint ‹Name› while editing");
             m.checkbox(&mut ui.view.game_camera, "Game camera while playing");

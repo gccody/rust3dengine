@@ -306,6 +306,8 @@ pub struct GameState {
     pub animation: crate::animation::Animations,
     /// The navmesh, agents and obstacles ([`crate::navigation`]).
     pub navigation: crate::navigation::Navigation,
+    /// Path followers and patrols ([`crate::paths`]).
+    pub paths: crate::paths::Paths,
     /// Simulates the particle emitters ([`crate::particles`]).
     pub particles: crate::particles::ParticleSystem,
     /// State of the IK pass ([`crate::ik`]): smoothed feet and hips.
@@ -434,6 +436,7 @@ impl GameState {
             model_cache: HashMap::new(),
             animation: crate::animation::Animations::default(),
             navigation: crate::navigation::Navigation::default(),
+            paths: crate::paths::Paths::default(),
             particles: crate::particles::ParticleSystem::new(),
             ik: crate::ik::IkSystem::default(),
             sequencer: crate::sequencer::Sequencer::default(),

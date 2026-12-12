@@ -37,6 +37,7 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_message(msg: T)` / `fn on_message(msg: T, from: entity)` | A message of type `T` arrived (see [Messages](#messages-between-entities)). |
 | `fn on_late_update(dt: float)` | Every rendered frame after the animators posed their models (look-at, aiming, IK, reading this frame's bones, applying manual root motion). |
 | `fn on_destination_reached()` | This entity's nav agent reached the end of its path (once per `set_destination`; see [Navigation](#navigation)). Runs in the fixed step, after `on_fixed_update`. |
+| `fn on_path_end()` | This entity's path follower reached the end of a `Once` route (see [Splines and paths](#splines-and-paths)). Runs in the fixed step, after `on_fixed_update`. |
 | `fn on_ui_click(e: entity)` | UI button or toggle `e` was clicked (or submitted with Enter/Space while focused). See [Retained UI](#retained-ui). |
 | `fn on_ui_hover(e: entity, entered: bool)` | The pointer entered or left interactive UI element `e`. |
 | `fn on_ui_value_changed(e: entity, value: float)` | The player moved slider `e` (its new value) or flipped toggle `e` (1 or 0). |
@@ -691,6 +692,34 @@ nothing matches; check with `e.valid()`.
 
 ### Properties (read/write unless noted)
 
+**Objects built of parts.** A blockout platform draws and collides through
+its generated "Deck" child, a coin through its "Disc", a checkpoint through
+its pad, pole and flag. On such an object the look properties (`color`,
+`alpha`, `transparent`, `alpha_mode`, `metallic`, `roughness`, `emissive`,
+`visible`, `cast_shadows`, ...) and the collision ones (`solid`,
+`collision_layers`, `collision_mask`, `set_sensor`, ...) act on its parts:
+reading gives the first part's value, setting changes every part. For a
+blockout piece the parts are its generated children; for other objects,
+the children (and theirs) down to the next object with its own rigid body
+or script. An object with neither the component nor such parts is an error
+that names it.
+
+```spark
+// On a blockout platform: walk-through and see-through for two seconds.
+fn on_collision(other: entity) {
+    start(vanish)
+}
+
+fn vanish() {
+    self.solid = false
+    self.alpha = 0.3
+    self.transparent = true
+    wait(2.0)
+    self.solid = true
+    self.transparent = false
+}
+```
+
 | Property | Type | Notes |
 |----------|------|-------|
 | `name` | `str` | |
@@ -736,6 +765,7 @@ nothing matches; check with `e.valid()`.
 | `active_in_hierarchy` | `bool` | Read-only: the entity and all its ancestors are active. |
 | `collision_layers` | `int` | Layer bits of the entity's collider (bit `i` is the project's layer `i`, see `physics.layer`). Errors without a collider; must fit 32 bits. |
 | `collision_mask` | `int` | Layers the collider interacts with. Two colliders touch (and a sensor reports an overlap) only if each one's layers intersect the other's mask. |
+| `solid` | `bool` | Whether the collider blocks (Roblox's CanCollide). `false` makes it a trigger: things pass through it and it still reports touches (`on_trigger_enter`). The opposite of `set_sensor`. |
 | `center_of_mass` | `vec3` | Read-only world-space centre of mass of the body (the world position without one). |
 | `is_grounded` | `bool` | Read-only: the character stood on walkable ground after its last `walk` / `move_and_slide`. |
 | `just_landed` / `just_jumped` | `bool` | Read-only: the character's last move landed it (airborne before, grounded after) / its last `walk` started a jump. Use them for landing dust and jump sounds. |
@@ -2152,6 +2182,76 @@ fn on_update(dt: float) {
 }
 ```
 
+## Splines and paths
+
+A `spline` component is a smooth curve through points placed in the scene
+view (select the entity: drag its points, Ctrl+click on the ground to add
+one, see [editor-reference.md](editor-reference.md)). Two components move
+things along routes without a script:
+
+* `path_follower` moves its entity along the spline of the entity in its
+  `path` field at `speed` m/s: `Once` (stops, then calls `on_path_end()`),
+  `Loop` or `PingPong` (`Back and forth` in the inspector), optionally
+  waiting `wait_at_ends` seconds, easing over `ease_distance` metres near the
+  ends, and facing the direction of travel (`upright` keeps it level). An
+  entity with a character controller walks the route through the controller
+  (it collides, and an animator's speed driver sees it walk); a kinematic
+  body placed on a route carries whoever stands on it, like a moving
+  platform.
+* `nav_patrol` walks a nav agent from waypoint to waypoint, waiting `wait`
+  seconds at each: its own `waypoints` list, or the `route` entity's spline
+  points or child markers. One waypoint with `Once` is a "Move To". The
+  agent calls `on_destination_reached()` at every waypoint.
+
+The `spline` module works in world space and by distance along the curve
+(metres), whatever the spacing of the points. Every function takes the
+entity with the `spline` component; indices are checked and floats must be
+finite.
+
+| Function | Returns | Description |
+|----------|---------|-------------|
+| `spline.length(path: entity)` | `float` | Length of the curve. |
+| `spline.point_at(path: entity, distance: float)` | `vec3` | The point `distance` metres along (wrapped round a closed spline, clamped on an open one). |
+| `spline.direction_at(path: entity, distance: float)` | `vec3` | The unit direction of travel there. |
+| `spline.closest_distance(path: entity, p: vec3)` | `float` | The distance along the curve of the point nearest to `p`. |
+| `spline.point_count(path: entity)` | `int` | Number of points. |
+| `spline.get_point(path: entity, i: int)` / `spline.set_point(path: entity, i: int, p: vec3)` | `vec3` / | Read or move point `i`. |
+| `spline.add_point(path: entity, p: vec3)` | `int` | Append a smooth point; returns its index. |
+| `spline.remove_point(path: entity, i: int)` | | Remove point `i`. |
+| `spline.is_closed(path: entity)` / `spline.set_closed(path: entity, closed: bool)` | `bool` / | Whether the last point joins the first. |
+
+| Method / property | Returns | Description |
+|-------------------|---------|-------------|
+| `add_spline(points: [vec3], closed: bool)` | | Give the entity a spline through `points` (world space), replacing any it had. |
+| `follow_path(path: entity)` | | Follow `path`'s spline from the follower's `start_distance` (adds a `path_follower` with default settings when the entity has none). |
+| `stop_path()` / `resume_path()` | | Pause / go on (resuming a finished `Once` route goes back the other way). |
+| `path_finished()` | `bool` | A `Once` route reached its end. |
+| `path_distance` | `float` | Distance along the path (m); writing it jumps there. |
+| `path_speed` | `float` | Speed along the path (m/s, not negative). |
+| `start_patrol()` / `stop_patrol()` | | Start a `nav_patrol` over from its first waypoint (re-reading its route) / stop where it is. |
+| `patrol_index()` | `int` | The waypoint the patrol walks to or waits at. |
+
+```spark
+export var track: entity
+var laps = 0
+
+fn on_start() {
+    self.follow_path(track)
+    self.path_speed = 4.0
+}
+
+fn on_path_end() {
+    laps += 1
+    print(f"lap {laps}: {spline.length(track)} m")
+}
+
+fn on_update(dt: float) {
+    // A marker 2 m ahead of the follower.
+    let ahead = spline.point_at(track, self.path_distance + 2.0)
+    debug.line(self.position, ahead, vec3(1, 1, 0))
+}
+```
+
 ## Particles
 
 A `particle_emitter` component emits camera-facing particles (fire, smoke,
@@ -2725,12 +2825,14 @@ move freely.
 | **Follow camera** | Follows the player from behind and above, in front of walls. | The camera. | `target`, `target_tag`, `offset`, `smoothing`, `look_height`, `avoid_walls`, `wall_margin` |
 | **Collectible** | A coin or pickup: spins, disappears when the player touches it. Tags its entity `coin`. | A trigger. | `target_tag`, `spin_degrees` |
 | **Hazard** | Lava, spikes, lasers: hurts and knocks back the player, again every `repeat_every` seconds while touching. | A trigger or a solid. | `damage`, `target_tag`, `repeat_every`, `knockback` |
-| **Moving platform** | Moves back and forth, pausing at the ends; carries characters. | A Kinematic body with a collider. | `travel`, `speed`, `pause` |
+| **Moving platform** | Moves back and forth (1.2 m/s on average, easing in and out), pausing 1.5 s at the ends; carries characters. | A Kinematic body with a collider. | `travel`, `speed`, `pause` |
 | **Health** | Takes damage messages, flashes, is destroyed at 0. | Enemies, crates, targets. | `health`, `max_health`, `destroy_at_zero` |
 | **Timer** | Counts down, shows m:ss, sets `time_up`. | Any entity. | `seconds`, `label`, `running`, `time_up` |
 | **Character animation** | Plays idle / walk / run / jump clips from how its parent moves. | The model under the player. | the clip names, `run_speed`, `blend`, `turn_speed` |
 | **Rotator** | Spinner: spins around any of its own axes (obstacles, fans, windmills, coins). | Anything; a Kinematic body to push the player. | `axis` (Up, Forward or Side: a dropdown), `speed` (degrees per second), `reverse` |
-| **Spawn point** | Moves the player onto it at start (not with the editor's Play From Here: the player starts, and respawns, on the chosen spot); respawns it there (without reloading) when it falls below `fall_height`, its `health` drops to 0, or a kill zone asks; gives the health back and keeps it full for `protect_time`. A respawn is seen and heard: the screen flashes `flash_color` for `flash_seconds`, `respawn_message` ("Try again!") fades out and `respawn_sound` plays (**Create → Gameplay → Spawn Point** picks the starter `hurt.wav`); clear them to turn each off. Tags its entity `spawn_point`. | A flat pad. | `target_tag`, `place_at_start`, `spawn_height`, `fall_height`, `respawn_at_zero_health`, `protect_time`, `flash_seconds`, `flash_color`, `respawn_message`, `respawn_sound`, `respawn_position`, `respawn_now`, `respawns` |
+| **Disappearing platform** | When the player touches it: flashes `flash_color` for `warning_time` seconds (faster and faster), then turns non-solid and see-through (`ghost_alpha`; 0 hides it) for `gone_time` seconds and comes back. `gone` is true meanwhile. **Create → Gameplay → Disappearing Platform** makes one. | A platform with a collider, or a blockout piece (its parts vanish). | `target_tag`, `warning_time`, `gone_time`, `ghost_alpha`, `flash_color`, `gone` |
+| **Spinner** | Turns `degrees_per_second` around one of its own axes (`axis`: **Up**, **Side**, **Forward**); with `kills` touching it sends the player back like a kill zone (the respawn message names it), otherwise it pushes and carries. **Create → Gameplay → Spinner** (a kill bar) and **Spinning Platform** make one. | A Kinematic body with colliders (on it or its parts). | `degrees_per_second`, `axis`, `kills`, `target_tag` |
+| **Spawn point** | Moves the player onto it at start (not with the editor's Play From Here: the player starts, and respawns, on the chosen spot); respawns it there (without reloading) when it falls below `fall_height`, its `health` drops to 0, or a kill zone asks; gives the health back and keeps it full for `protect_time`. A respawn is seen and heard: the screen flashes `flash_color` for `flash_seconds`, `respawn_message` ("Try again!") fades out and `respawn_sound` plays (**Create → Gameplay → Spawn Point** picks the starter `hurt.wav`); clear them to turn each off. Under the message it says what sent the player back ("Touched Spinner", "Fell off the level", "Out of health: hit by Enemy"): kill zones and spinners set `respawn_cause` to their name, hazards and enemies set `last_hurt_by` whenever they hurt the player (`show_cause` turns the line off). Tags its entity `spawn_point`. | A flat pad. | `target_tag`, `place_at_start`, `spawn_height`, `fall_height`, `respawn_at_zero_health`, `protect_time`, `flash_seconds`, `flash_color`, `respawn_message`, `respawn_sound`, `respawn_position`, `respawn_now`, `respawns`, `respawn_cause`, `last_hurt_by`, `show_cause` |
 | **Checkpoint** | When the player touches it, the spawn point's `respawn_position` moves above it (the last one touched wins); lights up and says "Checkpoint!" the first time. | A trigger. | `target_tag`, `spawn_height`, `reached_color`, `reached` |
 | **Kill zone** | Sends the player back to the last checkpoint (sets the spawn point's `respawn_now`); without a spawn point, restarts the level. | A trigger (the void under a level) or a solid (a kill brick). | `target_tag` |
 | **Jump pad** | Launches the player up (plus `push_forward` along its forward axis) by setting its `velocity`: a walking character and a dynamic body (a rolling ball) alike; `target_height` (m, when > 0) replaces `launch_speed` with the speed that reaches that height; `cooldown` makes one touch one jump. A selected pad shows its throw in the Scene view. **Create → Gameplay → Jump Pad** makes one. | A trigger reaching a little above the pad. | `target_tag`, `launch_speed`, `target_height`, `push_forward`, `sound`, `cooldown` |

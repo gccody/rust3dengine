@@ -24,7 +24,7 @@ to it.
 |--------|-----------|--------------|
 | Ramp | `builtin:ramp` | Toon shading: three colour bands per light, shadows in the dark band, optional rim. |
 | Triplanar | `builtin:triplanar` | Projects all the material's textures (base colour, normal, metallic-roughness, occlusion, emissive) along the world axes: no UVs, no stretching. Textures stand upright on walls. |
-| Vertex blend | `builtin:vertex_blend` | Paints a second layer (moss, dirt, snow) where the vertex colour's red channel is high, with a noisy edge and optional top coverage. |
+| Vertex blend | `builtin:vertex_blend` | Paints a second layer (moss, dirt, snow) where the vertex colour's red channel is high (paint it with Tools → Paint Mesh, red channel only), with a noisy edge and optional top coverage. |
 | Wind | `builtin:wind` | Sways vertices with travelling gusts, weighted by height or vertex colour. |
 | Dissolve | `builtin:dissolve` | Burns the surface away along noise with a glowing edge (animate `amount`). |
 | Blockout grid | `builtin:grid` | A world-aligned grid of metre cells (a heavier line every 4) over the material colour, projected along the world axes: every greybox piece shows the same 1 m squares however it is scaled. New blockout pieces use it. |

@@ -236,6 +236,7 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             .or_else(|| super::inspector_decal::component_info(other))
             .or_else(|| super::lighting_ui::component_info(other))
             .or_else(|| super::inspector_ik::component_info(other))
+            .or_else(|| super::inspector_paths::component_info(other))
             .unwrap_or(("", icons::PUZZLE_PIECE, "Other", "")),
     };
     ComponentInfo {
@@ -786,6 +787,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             if let Some(owner) = blockout_owner(core.active_world(), id) {
                 blockout_part_banner(u, core, owner);
             }
+            if !folder && let Some(look) = super::inspector_parts::card(u, core, id) {
+                actions.push(InspectorAction::PieceLook(look));
+            }
             for kind in order {
                 let info = component_info(kind);
                 let can_paste = can_paste_kind.as_deref() == Some(kind.name());
@@ -983,6 +987,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 | InspectorAction::LookThrough
                 | InspectorAction::Command(_)
                 | InspectorAction::Particles(_)
+                | InspectorAction::Effect(_)
                 | InspectorAction::LodPreview(_)
                 | InspectorAction::Material(_)
                 | InspectorAction::Grading(_)
@@ -1176,6 +1181,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         let _ = world.insert(id, c);
                     }
                 }
+                InspectorAction::PieceLook(look) => {
+                    for e in std::iter::once(id).chain(others.iter().copied()) {
+                        if let Err(err) = crate::core::piece_look::apply(world, e, *look) {
+                            ui.error(err);
+                        }
+                    }
+                }
                 InspectorAction::MakeKinematic => {
                     let _ = world.insert(
                         id,
@@ -1267,6 +1279,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let r = core.particle_control(id, a);
                 ui.report(r.map(|_| ()), |_| String::new());
             }
+            InspectorAction::Effect(r) => super::inspector_effect::run(core, ui, id, r),
             InspectorAction::LodPreview(level) => {
                 let r = core.set_lod_preview(id, level);
                 ui.report(r, |_| String::new());
@@ -1569,6 +1582,8 @@ pub(super) enum InspectorAction {
     RegenerateBlockout,
     /// A particle preview control (not an edit).
     Particles(crate::core::ParticleAction),
+    /// A shared-effect operation (its own undo step).
+    Effect(super::inspector_effect::EffectRequest),
     /// A level-of-detail preview in the editor (not an edit; `None` = automatic).
     LodPreview(Option<u32>),
     /// A material operation (extraction, opening a material asset); not an inline edit.
@@ -1581,6 +1596,8 @@ pub(super) enum InspectorAction {
     NewAnimGraph(String),
     /// Open a model's import settings (where it borrows other models' animations).
     ModelSettings(String),
+    /// Solid / Visible / Transparency / Colour set on an object's parts.
+    PieceLook(crate::core::piece_look::PieceLook),
 }
 
 /// The kind of shape "Fit to mesh" gives `id`'s collider: a primitive's own
@@ -1808,6 +1825,11 @@ fn component_body(
                     );
                 }
                 c |= super::lightmap_ui::mesh_rows(u, core.active_world(), id, &mut mr.lightmap);
+                let mut paint = false;
+                c |= super::paint_tool::mesh_rows(u, &mut mr.vertex_paint, &mut paint);
+                if paint {
+                    actions.push(InspectorAction::Command(commands::Command::PaintTool));
+                }
                 let mut requests = Vec::new();
                 c |= super::material_ui::mesh_section(u, core, id, mr, ctx, &mut requests);
                 actions.extend(requests.into_iter().map(InspectorAction::Material));
@@ -2200,6 +2222,14 @@ fn component_body(
         }
         "particle_emitter" => {
             if let Some(j) = json.get_mut(&kind) {
+                if let Ok(e) =
+                    serde_json::from_value::<ember_runtime::core::ParticleEmitter>(j.clone())
+                {
+                    actions.extend(
+                        super::inspector_effect::effect_strip(u, core, id, &e)
+                            .map(InspectorAction::Effect),
+                    );
+                }
                 let (changed, action) =
                     super::inspector_vfx::particle_emitter_ui(u, core, id, j, ctx);
                 c |= changed;
@@ -2252,6 +2282,20 @@ fn component_body(
                         (s.x, s.y)
                     });
                 c |= super::lighting_ui::area_light_ui(u, id, j, scale, ctx);
+            }
+        }
+        "spline" | "path_follower" | "nav_patrol" => {
+            if let Some(j) = json.get_mut(&kind) {
+                let world = core.active_world();
+                let mut cmds = Vec::new();
+                c |= match kind.name() {
+                    "spline" => super::inspector_paths::spline_ui(u, world, id, j, ctx, &mut cmds),
+                    "path_follower" => {
+                        super::inspector_paths::path_follower_ui(u, world, id, j, ctx, &mut cmds)
+                    }
+                    _ => super::inspector_paths::nav_patrol_ui(u, world, id, j, ctx, &mut cmds),
+                };
+                actions.extend(cmds.into_iter().map(InspectorAction::Command));
             }
         }
         "two_bone_ik" => {

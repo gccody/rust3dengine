@@ -328,11 +328,16 @@ pub fn link_points(
 #[must_use]
 pub fn accepts(class: PinClass, ty: Option<ValueType>) -> bool {
     let Some(ty) = ty else {
-        return !matches!(class, PinClass::Fixed(ValueType::Texture));
+        return !matches!(
+            class,
+            PinClass::Fixed(ValueType::Texture | ValueType::Attributes)
+        );
     };
     match class {
         PinClass::Fixed(target) => ty.convert("x", target).is_ok(),
-        PinClass::Generic | PinClass::Any | PinClass::Coords => ty != ValueType::Texture,
+        PinClass::Generic | PinClass::Any | PinClass::Coords => {
+            !matches!(ty, ValueType::Texture | ValueType::Attributes)
+        }
     }
 }
 
@@ -437,6 +442,16 @@ pub fn search(
     query: &str,
     from: Option<(&PinRef, Option<ValueType>, Option<PinClass>)>,
 ) -> Vec<CatalogEntry> {
+    search_with(query, from, &[])
+}
+
+/// [`search`] over the catalog followed by `extra` entries (the project's material
+/// functions).
+pub fn search_with(
+    query: &str,
+    from: Option<(&PinRef, Option<ValueType>, Option<PinClass>)>,
+    extra: &[CatalogEntry],
+) -> Vec<CatalogEntry> {
     let q = query.trim().to_lowercase();
     let fits = |e: &CatalogEntry| match from {
         None => true,
@@ -446,15 +461,19 @@ pub fn search(
     };
     let mut ranked: Vec<(u8, usize, CatalogEntry)> = catalog()
         .into_iter()
+        .chain(extra.iter().cloned())
         .enumerate()
         .filter(|(_, e)| fits(e))
         .filter_map(|(i, e)| {
             let title = e.title.to_lowercase();
             let category = e.category.to_lowercase();
             // Every word of a multi-word query must match the title, the category or a
-            // keyword ("tex coord" finds Texture Coordinate).
+            // keyword ("tex coord" finds Texture Coordinate; "wet rock" finds the
+            // project function wet_rock).
             let word_matches = |w: &str| {
-                title.split_whitespace().any(|t| t.starts_with(w))
+                title
+                    .split(|c: char| c.is_whitespace() || c == '_' || c == '-')
+                    .any(|t| t.starts_with(w))
                     || category.contains(w)
                     || e.keywords.split_whitespace().any(|k| k.starts_with(w))
             };

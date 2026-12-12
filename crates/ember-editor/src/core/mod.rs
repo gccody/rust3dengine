@@ -30,9 +30,11 @@ mod character_model;
 mod clipboard;
 mod code_nav;
 mod collider_fit;
+pub mod collision_view;
 pub mod connections;
 pub mod debugger;
 mod disk_sync;
+mod effect_assets;
 mod effects;
 mod find_lint;
 mod gameplay;
@@ -41,6 +43,8 @@ pub mod light_defaults;
 pub mod local_view;
 pub mod mesh_edit;
 mod name_check;
+pub mod paint;
+pub mod retarget;
 pub mod scatter;
 mod script_attach;
 pub mod script_list;
@@ -68,10 +72,12 @@ mod level;
 mod log_groups;
 pub mod net_play;
 pub(crate) mod organize;
+pub mod piece_look;
 pub mod placement;
 pub mod playtest;
 pub mod plugins;
 pub mod profiling;
+pub mod splines;
 pub mod trigger_check;
 mod trigger_geometry;
 pub use character_model::{
@@ -353,6 +359,12 @@ pub struct EditorCore {
     pub game_screen: Option<(Vec2, f32)>,
     /// Prefab documents and expansions (linked instances).
     prefabs: PrefabCache,
+    /// Effect assets read for linked particle emitters (see [`effect_assets`]).
+    effects: effect_assets::EffectCache,
+    /// Mesh painting caches (geometry, pictures being painted); see `paint`.
+    paint: paint::PaintState,
+    /// The animation retarget preview (see `core::retarget`).
+    retarget: Option<retarget::RetargetPreview>,
     /// The prefab open for editing (the scene waits inside).
     prefab_mode: Option<prefabs::PrefabMode>,
     /// Opened for tools ([`EditorCore::open_for_tools`], the language
@@ -508,6 +520,9 @@ impl EditorCore {
             manifest,
             level: level::LevelGeometry::new(shared.clone()),
             prefabs: PrefabCache::new(shared),
+            effects: effect_assets::EffectCache::default(),
+            paint: paint::PaintState::default(),
+            retarget: None,
             prefab_mode: None,
             tools_only: !full,
             prefab_views: Default::default(),
@@ -624,6 +639,7 @@ impl EditorCore {
         self.history.clear();
         self.pending = None;
         self.dirty = false;
+        self.refresh_effect_instances();
         self.refresh_prefab_problems();
         Ok(())
     }
@@ -805,6 +821,14 @@ impl EditorCore {
             // Linked prefab instances the edit touched record their new
             // overrides in the same undo step.
             prefabs::sync_touched(&mut self.prefabs, world, &before, &mut after);
+            // Linked particle emitters record what now differs from their effect.
+            effect_assets::sync_touched(
+                &mut self.effects,
+                &self.assets,
+                world,
+                &before,
+                &mut after,
+            );
         }
         let change = Change::diff(label, &before, &after);
         match (&result, change) {
@@ -892,6 +916,13 @@ impl EditorCore {
             }
             self.align_instance_scripts(&before, &mut after);
             prefabs::sync_touched(&mut self.prefabs, &mut self.world, &before, &mut after);
+            effect_assets::sync_touched(
+                &mut self.effects,
+                &self.assets,
+                &mut self.world,
+                &before,
+                &mut after,
+            );
             let label = if label == crate::history::DESCRIBED_EDIT {
                 crate::history::describe_edit(&before, &after).unwrap_or(label)
             } else {
@@ -2666,7 +2697,8 @@ pub use model_info::{
 };
 mod material_graph;
 pub use material_graph::{
-    GraphCheck, MaterialGraphWrite, check_graph, material_path_for, starter_graph,
+    GraphCheck, MaterialGraphWrite, check_graph, check_graph_with, editable_graph_path,
+    material_path_for, starter_graph,
 };
 mod materials;
 pub(crate) use materials::lod_level_nodes;

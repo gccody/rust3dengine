@@ -64,7 +64,9 @@ pub fn rows(
         "Play another model's clips on this one. Bones match by name (LeftUpLeg = thigh_l); \
          each bone's rotation is transferred relative to both rest poses (both should stand \
          in the same posture, e.g. a T-pose) and the hips' motion is scaled by the legs. The \
-         clips then show in the Animator, animation graphs, sequences and scripts.",
+         clips then show in the Animator, animation graphs, sequences and scripts. To watch \
+         both models side by side while matching bones, or to bake the clips to a file, use \
+         Tools → Retarget Animations….",
     );
     let mut changed = false;
     let mut remove = None;
@@ -128,7 +130,11 @@ pub fn rows(
 }
 
 /// Clips, match summary, warnings and the bone map of one source.
-fn report_rows(u: &mut Ui, source: &mut AnimationSource, report: &RetargetReport) -> bool {
+pub(crate) fn report_rows(
+    u: &mut Ui,
+    source: &mut AnimationSource,
+    report: &RetargetReport,
+) -> bool {
     let mut changed = false;
     let taken = if source.clips.is_empty() {
         report.clips.len()

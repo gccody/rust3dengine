@@ -442,6 +442,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         let on_widget = game_widget_under_pointer(&ctx, core, rect);
         capture_game_input(core, ui);
         if on_widget {
+            // Pressed on a game button, but never quits the game from here.
+            ui.handover_click.pressed(ctx.input(|i| i.time));
             forward_game_input(&ctx, core, ui, rect);
         } else {
             ui.capture_click = true;
@@ -692,6 +694,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let scene_keys =
         ctx.memory(|m| m.focused().is_none()) && super::focus::scene_keys_active(&ctx, ui);
     super::scatter_tool::settle(core, ui);
+    super::paint_tool::settle(core, ui);
     let tool_busy = if modal_transform::input(&ctx, core, ui, &painter, &cam, size, rect, pointer)
         || modal_transform::owns_pointer(&ctx, ui)
         || (!playing && view_tools::cancel_tools(&ctx, ui))
@@ -701,6 +704,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         blockout_handles::input(
             core, ui, &response, &cam, size, to_local, pointer, tool_snap,
         )
+    } else if ui.spline.drag.is_some() {
+        super::spline_edit::input(core, ui, &response, &cam, size, to_local, pointer)
     } else if ui.mesh.session.is_some() {
         // Editing a mesh: clicks, boxes and handles pick and move its
         // elements; navigation keeps working.
@@ -724,6 +729,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         view_tools::ruler_input(
             core, ui, &response, &cam, size, to_local, press, vertex, tool_snap,
         )
+    } else if ui.view_tools.paint.on
+        && super::paint_tool::input(
+            core, ui, &response, &cam, size, to_local, pointer, modifiers,
+        )
+    {
+        true
     } else if ui.view_tools.scatter.on {
         super::scatter_tool::input(
             core,
@@ -745,9 +756,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         // handles included) grabs the vertex under the cursor instead.
         false
     } else {
-        blockout_handles::input(
-            core, ui, &response, &cam, size, to_local, pointer, tool_snap,
-        )
+        // Path points and patrol waypoints of the selection, then the
+        // blockout handles.
+        super::spline_edit::input(core, ui, &response, &cam, size, to_local, pointer)
+            || blockout_handles::input(
+                core, ui, &response, &cam, size, to_local, pointer, tool_snap,
+            )
     };
     ui.hovered_axis = None;
     // With Alt the handles still highlight where an Alt+drag duplicates.
@@ -1105,7 +1119,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         && !tool_busy
         && let Some(p) = pointer
     {
-        let ui_hit = if ui.view.game_ui && !playing {
+        let shown = ui_preview::preview_shown(
+            core.active_world(),
+            core.selection.primary(),
+            ui.view.game_ui_always,
+            ui.view.fade_game_ui,
+        );
+        let ui_hit = if shown.is_some() && !playing {
             let v = match ui_view.take() {
                 Some(v) => v,
                 None => ui.ui_tools.take_view(core, ui_map, &cam),
@@ -1121,11 +1141,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         } else {
             None
         };
-        let faded = ui_preview::preview_alpha(
-            core.active_world(),
-            core.selection.primary(),
-            ui.view.fade_game_ui,
-        ) < 1.0;
+        let faded = shown.unwrap_or(1.0) < 1.0;
         match ui_preview::click_target(hovered_icon, ui_hit, faded) {
             ui_preview::ClickTarget::Select(id) => {
                 ui.entity_clicked();
@@ -1200,6 +1216,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     level_tools::draw_object_snap(&painter, ui, &cam, size, rect);
     super::scatter_tool::draw(&painter, ui, &cam, rect, modifiers.shift);
     super::scatter_tool::panel(&ctx, core, ui, rect);
+    super::paint_tool::draw(&painter, ui, &cam, rect, modifiers.shift);
+    super::paint_tool::panel(&ctx, core, ui, rect);
     super::brush_tools::show_panel(&ctx, core, ui, rect);
     // The mesh toolbar and the draw panel would cover most of a quad pane:
     // they float over the pane beside the active one instead.
@@ -1208,6 +1226,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     super::draw_tool::panel(&ctx, core, ui, tools_rect);
     if !playing {
         blockout_handles::draw(&painter, core, ui, &cam, rect, pointer);
+        super::spline_edit::draw(&painter, core, ui, &cam, rect, pointer);
         view_tools::draw_dimensions(&painter, core, ui, &cam, rect);
         view_tools::draw_ruler(&painter, ui, &cam, rect);
         place_palette::draw_ghost(&painter, core, ui, &cam, rect, pointer);
@@ -2055,20 +2074,26 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                     })
                     .response
                     .on_hover_text("View options: shading, overlays, gizmos, camera");
-                    let game_ui_tip = "Game UI preview: show the scene's menus and HUD in the \
-                        view. They are faded until you select a UI canvas or element (in the \
-                        Hierarchy, or by clicking it where nothing 3D is behind it); see View";
-                    // Labelled where there is room; the icon alone on a laptop.
+                    let editing_ui =
+                        ui_preview::editing_ui(core.active_world(), core.selection.primary());
+                    let (state, game_ui_tip) = game_ui_button(ui.view.game_ui_always, editing_ui);
+                    // Labelled (with its state) where there is room; the icon alone on a
+                    // laptop.
                     let game_ui = if bar.width() >= SNAP_FIELDS_WIDTH {
                         widgets::icon_text_toggle(
                             a,
-                            ui.view.game_ui,
+                            ui.view.game_ui_always,
                             icons::SQUARES_FOUR,
-                            "UI",
+                            &format!("UI {state}"),
                             game_ui_tip,
                         )
                     } else {
-                        widgets::icon_toggle(a, ui.view.game_ui, icons::SQUARES_FOUR, game_ui_tip)
+                        widgets::icon_toggle(
+                            a,
+                            ui.view.game_ui_always,
+                            icons::SQUARES_FOUR,
+                            game_ui_tip,
+                        )
                     };
                     if game_ui.clicked() {
                         commands::run(Command::ToggleGameUi, &ctx, core, ui);
@@ -2088,7 +2113,14 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
     // small view, and hidden by View › Orientation widget.
     if ui.view.orientation {
         let radius = orientation_radius(rect);
-        let hud = if core.is_playing() || !ui.view.game_ui {
+        let hidden = ui_preview::preview_shown(
+            core.active_world(),
+            core.selection.primary(),
+            ui.view.game_ui_always,
+            ui.view.fade_game_ui,
+        )
+        .is_none();
+        let hud = if core.is_playing() || hidden {
             Vec::new()
         } else {
             game_ui_rects(core, ui)
@@ -2102,6 +2134,30 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
     }
     view_mode_chip(&ctx, core, ui, rect);
     stats_overlay(&ctx, core, ui, rect);
+}
+
+/// The scene view toolbar's game-UI button: the word after "UI" (its state) and its
+/// tooltip. `always` is the button; `editing_ui` whether a UI canvas or element is
+/// selected (the preview shows then anyway).
+pub fn game_ui_button(always: bool, editing_ui: bool) -> (&'static str, &'static str) {
+    match (always, editing_ui) {
+        (true, _) => (
+            "on",
+            "Game UI: always shown in the view (faded while you work on 3D objects). \
+             Click to show it only while a UI canvas or element is selected.",
+        ),
+        (false, true) => (
+            "editing",
+            "Game UI: shown because a UI canvas or element is selected; hidden again when \
+             you select a 3D object. Click to always show it.",
+        ),
+        (false, false) => (
+            "hidden",
+            "Game UI: hidden while you build the level; it shows when you select a UI \
+             canvas or element in the Hierarchy. Click to always show it (and pick UI \
+             elements in the view).",
+        ),
+    }
 }
 
 /// The snapping popover (the caret beside the snap steps, or a right-click
@@ -2786,6 +2842,9 @@ pub fn overlay_lines_from(
     if ui.view.character_collision {
         character_lines(&mut lines, core);
     }
+    if ui.view.play_collision {
+        play_collision_lines(&mut lines, core);
+    }
     if game_view {
         return lines;
     }
@@ -3106,6 +3165,46 @@ pub fn character_lines(out: &mut Vec<DebugLine>, core: &EditorCore) {
     }
 }
 
+/// Colour of a collision shape drawn while playing (see
+/// `core::collision_view`): solid green, trigger blue, deadly red.
+pub fn collision_role_color(role: crate::core::collision_view::ShapeRole) -> Vec4 {
+    use crate::core::collision_view::ShapeRole;
+    match role {
+        ShapeRole::Solid => Vec4::new(0.25, 1.0, 0.45, 0.9),
+        ShapeRole::Trigger => Vec4::new(0.3, 0.75, 1.0, 0.9),
+        ShapeRole::Deadly => Vec4::new(1.0, 0.2, 0.15, 1.0),
+    }
+}
+
+/// Every collider of the running game (View › Collision shapes while
+/// playing), coloured by what touching it does.
+pub fn play_collision_lines(out: &mut Vec<DebugLine>, core: &EditorCore) {
+    let Some(play) = &core.play else {
+        return;
+    };
+    let world = &play.sim.state.world;
+    for s in core.collision_shapes() {
+        let color = collision_role_color(s.role);
+        let mesh = s
+            .mesh
+            .then(|| world.get::<MeshCollider>(s.id).map(|m| m.shape.clone()))
+            .flatten();
+        match mesh {
+            Some(shape) => super::inspector_mesh_collider::wire_lines(
+                out,
+                s.matrix
+                    * Mat4::from_rotation_translation(
+                        s.collider.rotation.normalize(),
+                        s.collider.offset,
+                    ),
+                &shape,
+                color,
+            ),
+            None => collider_lines(out, s.matrix, &s.collider, color),
+        }
+    }
+}
+
 fn collider_lines(out: &mut Vec<DebugLine>, m: Mat4, c: &Collider, color: Vec4) {
     let o = c.offset;
     match c.shape {
@@ -3332,6 +3431,19 @@ mod tests {
         // No room below (a full-height panel at the right): stays put.
         let side = Rect::from_min_max(egui::pos2(900.0, 100.0), egui::pos2(1000.0, 600.0));
         assert_eq!(orientation_center(view, r, &[side]), corner);
+    }
+
+    #[test]
+    fn the_ui_button_names_its_state() {
+        assert_eq!(game_ui_button(false, false).0, "hidden");
+        assert_eq!(game_ui_button(false, true).0, "editing");
+        assert_eq!(game_ui_button(true, false).0, "on");
+        assert_eq!(game_ui_button(true, true).0, "on");
+        assert!(
+            game_ui_button(false, false)
+                .1
+                .contains("Click to always show")
+        );
     }
 
     #[test]

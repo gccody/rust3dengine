@@ -1022,6 +1022,15 @@ pub struct ParticleEmitter {
     /// modules with their settings (see [`crate::particle_modules`]). Empty: the canonical
     /// stack of the settings above (every file saved before stacks existed).
     pub modules: Vec<crate::particle_modules::ModuleSlot>,
+    /// The shared effect asset (`*.vfx.ron`, see [`crate::effect_asset`]) this emitter
+    /// follows; `None`: an emitter of its own (every file saved before effect assets).
+    /// The emitter still carries every setting, so a game never needs the asset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
+    /// The settings (field names) this emitter keeps its own values for instead of the
+    /// shared effect's; ignored without [`ParticleEmitter::effect`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<String>,
 }
 
 /// Hard cap of live particles of an emitter simulated on the GPU
@@ -1378,6 +1387,8 @@ impl Default for ParticleEmitter {
             lights: ParticleLights::default(),
             gpu: false,
             modules: Vec::new(),
+            effect: None,
+            overrides: Vec::new(),
         }
     }
 }

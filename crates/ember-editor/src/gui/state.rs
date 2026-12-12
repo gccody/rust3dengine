@@ -139,6 +139,15 @@ pub enum Dialog {
         /// Graph name (the file name is derived from it).
         name: String,
     },
+    /// Create a material function (or a material layer).
+    NewMaterialFunction {
+        /// Folder (project-relative, "" for the root).
+        dir: String,
+        /// Function name (the file name is derived from it).
+        name: String,
+        /// Start as a material layer (an attributes output).
+        layer: bool,
+    },
     /// Create a sequence (cinematic).
     NewSequence {
         /// Folder (project-relative, "" for the root).
@@ -656,8 +665,10 @@ pub struct ViewOptions {
     /// Render mode of the edit view: an index into
     /// `ember_runtime::renderer::DebugView::ALL` (0 = lit).
     pub debug_view: u8,
-    /// Draw the scene's game UI in the edit view (and pick UI elements by clicking them).
-    pub game_ui: bool,
+    /// Always draw the scene's game UI in the edit view (and pick UI elements by
+    /// clicking them). Off (the default), it shows only while a UI canvas or element is
+    /// selected, so menus never cover the level being built (see `ui_preview`).
+    pub game_ui_always: bool,
     /// Fade that preview while a 3D object (not a UI element) is selected, so the level
     /// shows through a full-screen menu.
     pub fade_game_ui: bool,
@@ -681,6 +692,10 @@ pub struct ViewOptions {
     /// its ground state, with the ground contact and the wall it touches
     /// (see `core::character_debug`).
     pub character_collision: bool,
+    /// While playing, draw every collider of the game: solid green,
+    /// triggers blue, kill zones and hazards red (see
+    /// `core::collision_view`).
+    pub play_collision: bool,
 }
 
 impl Default for ViewOptions {
@@ -693,7 +708,7 @@ impl Default for ViewOptions {
             stats: false,
             draw_timing: false,
             debug_view: 0,
-            game_ui: true,
+            game_ui_always: false,
             fade_game_ui: true,
             text_placeholders: true,
             navmesh: false,
@@ -702,6 +717,7 @@ impl Default for ViewOptions {
             orientation: true,
             probes: false,
             character_collision: false,
+            play_collision: false,
         }
     }
 }
@@ -821,6 +837,9 @@ pub struct UiState {
     /// not take the input back as a click elsewhere. A click on one of the
     /// game's own buttons is passed on instead (see `viewport`).
     pub capture_click: bool,
+    /// The handover click that pressed a game button: a quit it causes is
+    /// held back (see `handover_click`).
+    pub handover_click: super::handover_click::HandoverClick,
     /// Keeps keys held for the game out of the editor after it loses them.
     pub input_guard: super::input_guard::InputGuard,
     /// Active gizmo drag: (drag, entity) for each moved root.
@@ -853,6 +872,10 @@ pub struct UiState {
     pub quad: super::quad_view::QuadPanes,
     /// The animation graph panel's preview picture (see `gui::anim_preview_ui`).
     pub anim_preview: super::anim_preview_ui::PreviewFrame,
+    /// The Retarget Animations window (see `gui::retarget_ui`).
+    pub retarget: Option<super::retarget_ui::RetargetWindow>,
+    /// The Retarget Animations window's preview picture.
+    pub retarget_preview: super::anim_preview_ui::PreviewFrame,
     /// Box selection in progress.
     pub marquee: Option<Marquee>,
     /// Preferences.
@@ -974,6 +997,8 @@ pub struct UiState {
     /// Scene-view navigation and level-design aids (ruler, palette,
     /// orbit pivot, blockout handles).
     pub view_tools: super::view_tools::ViewToolsState,
+    /// Path point and patrol waypoint dragging (see `gui::spline_edit`).
+    pub spline: super::spline_edit::SplineEditState,
     /// Mesh edit mode (see `gui::mesh_edit_ui`).
     pub mesh: super::mesh_edit_ui::MeshEditUi,
     /// The draw-to-create tool (see `gui::draw_tool`).
@@ -1155,6 +1180,7 @@ impl Default for UiState {
             focus_paused: false,
             control_hint_since: None,
             capture_click: false,
+            handover_click: Default::default(),
             input_guard: Default::default(),
             drag: None,
             hovered_axis: None,
@@ -1173,6 +1199,8 @@ impl Default for UiState {
             renderer_starting: false,
             quad: Default::default(),
             anim_preview: Default::default(),
+            retarget: None,
+            retarget_preview: Default::default(),
             marquee: None,
             prefs: Prefs::default(),
             prefs_dirty: false,
@@ -1226,6 +1254,7 @@ impl Default for UiState {
             search: Default::default(),
             safety: Default::default(),
             view_tools: Default::default(),
+            spline: Default::default(),
             mesh: Default::default(),
             draw: Default::default(),
             focus: Default::default(),

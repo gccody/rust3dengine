@@ -86,7 +86,9 @@ impl PreviewKind {
         let p = path.to_ascii_lowercase();
         if p.ends_with(MATERIAL_EXTENSION) {
             Some(Self::Material)
-        } else if ember_runtime::core::material_graph::is_graph_path(&p) {
+        } else if ember_runtime::core::material_graph::is_graph_path(&p)
+            || ember_runtime::core::material_graph::is_function_path(&p)
+        {
             Some(Self::MaterialGraph)
         } else if p.ends_with(".glb") || p.ends_with(".gltf") {
             Some(Self::Model)
@@ -568,7 +570,8 @@ pub fn graph_preview_material(assets: &dyn AssetSource, path: &str) -> Result<Ma
         shader_textures: graph.default_textures(),
         ..Material::default()
     };
-    if let Ok(shader) = ember_runtime::core::material_graph::compile(&graph) {
+    let compiled = ember_runtime::material_shaders::graph_shader(assets, path);
+    if let Ok(shader) = compiled {
         if shader.uses_opacity {
             material.alpha_mode = ember_runtime::core::AlphaMode::Blend;
         }

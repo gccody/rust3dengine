@@ -39,6 +39,13 @@ pub enum GameplayPreset {
     Coin,
     /// A kinematic platform moving back and forth.
     MovingPlatform,
+    /// A platform that flashes, vanishes after the player touches it and
+    /// comes back.
+    DisappearingPlatform,
+    /// A bar spinning around a hub that sends the player back on touch.
+    Spinner,
+    /// A round platform turning slowly that carries the player.
+    SpinningPlatform,
     /// A red capsule that chases the player and hurts on touch.
     Enemy,
     /// The rules (score, timer, win, lose, restart) and the HUD texts they fill.
@@ -52,7 +59,7 @@ pub enum GameplayPreset {
 
 impl GameplayPreset {
     /// Every preset, in menu order.
-    pub const ALL: [GameplayPreset; 11] = [
+    pub const ALL: [GameplayPreset; 14] = [
         GameplayPreset::SpawnPoint,
         GameplayPreset::Checkpoint,
         GameplayPreset::KillZone,
@@ -60,6 +67,9 @@ impl GameplayPreset {
         GameplayPreset::Goal,
         GameplayPreset::Coin,
         GameplayPreset::MovingPlatform,
+        GameplayPreset::DisappearingPlatform,
+        GameplayPreset::Spinner,
+        GameplayPreset::SpinningPlatform,
         GameplayPreset::Enemy,
         GameplayPreset::GameRules,
         GameplayPreset::TitleScreen,
@@ -76,6 +86,9 @@ impl GameplayPreset {
             GameplayPreset::Goal => "Goal",
             GameplayPreset::Coin => "Coin",
             GameplayPreset::MovingPlatform => "Moving Platform",
+            GameplayPreset::DisappearingPlatform => "Disappearing Platform",
+            GameplayPreset::Spinner => "Spinner",
+            GameplayPreset::SpinningPlatform => "Spinning Platform",
             GameplayPreset::Enemy => "Enemy",
             GameplayPreset::GameRules => "Game Rules + HUD",
             GameplayPreset::TitleScreen => "Title Screen",
@@ -93,6 +106,9 @@ impl GameplayPreset {
             GameplayPreset::Goal => "goal",
             GameplayPreset::Coin => "coin",
             GameplayPreset::MovingPlatform => "moving_platform",
+            GameplayPreset::DisappearingPlatform => "disappearing_platform",
+            GameplayPreset::Spinner => "spinner",
+            GameplayPreset::SpinningPlatform => "spinning_platform",
             GameplayPreset::Enemy => "enemy",
             GameplayPreset::GameRules => "game_rules",
             GameplayPreset::TitleScreen => "title_screen",
@@ -125,6 +141,15 @@ impl GameplayPreset {
             GameplayPreset::MovingPlatform => {
                 "Moves back and forth and carries the player (a Kinematic body)."
             }
+            GameplayPreset::DisappearingPlatform => {
+                "Flashes when the player steps on it, vanishes so the player falls through, and comes back a few seconds later."
+            }
+            GameplayPreset::Spinner => {
+                "A spinning bar: touching it sends the player back to the last checkpoint. Set the spin speed and axis in the inspector; untick Kills to make it only push."
+            }
+            GameplayPreset::SpinningPlatform => {
+                "A round platform turning slowly that carries the player. Set the spin speed in the inspector."
+            }
             GameplayPreset::Enemy => {
                 "Chases the player when it comes near and hurts on touch. Pick Easy, Normal or Hard (Difficulty) in the inspector."
             }
@@ -150,6 +175,12 @@ impl GameplayPreset {
             GameplayPreset::Goal => ("Goal", "scripts/goal.spk"),
             GameplayPreset::Coin => ("Collectible", "scripts/coin.spk"),
             GameplayPreset::MovingPlatform => ("Moving platform", "scripts/moving_platform.spk"),
+            GameplayPreset::DisappearingPlatform => {
+                ("Disappearing platform", "scripts/disappearing_platform.spk")
+            }
+            GameplayPreset::Spinner | GameplayPreset::SpinningPlatform => {
+                ("Spinner", "scripts/spinning.spk")
+            }
             GameplayPreset::Enemy => ("Enemy chaser", "scripts/enemy.spk"),
             GameplayPreset::GameRules => ("Game rules", "scripts/game_rules.spk"),
             GameplayPreset::TitleScreen => ("Title screen", "scripts/title_screen.spk"),
@@ -300,6 +331,18 @@ pub fn away_from_player(world: &World, at: Vec3) -> Vec3 {
     let dir = flat.try_normalize().unwrap_or(Vec3::NEG_Z);
     let moved = p + dir * ENEMY_DISTANCE;
     Vec3::new(moved.x, at.y, moved.z)
+}
+
+/// The sight range of an enemy made on a floor `arena` metres across
+/// (its narrower side): about a third of it, between 4 and the template's
+/// 8 m. In a 20 m arena an enemy that sees 8 m sees most of it and never
+/// stops chasing; at 6 m the player can get away. `None` keeps the default.
+pub fn enemy_sight_for(arena: f32) -> Option<f32> {
+    if !arena.is_finite() || arena <= 0.0 {
+        return None;
+    }
+    let sight = (arena * 0.3).clamp(4.0, 8.0);
+    (sight < 8.0).then(|| (sight * 2.0).round() / 2.0)
 }
 
 /// What the HUD calls a level's collectibles, from their names: "Gem", "Gem (2)" and
@@ -466,6 +509,16 @@ impl EditorCore {
         usual.to_string()
     }
 
+    /// How wide (m, its narrower horizontal side) the floor under `at` is:
+    /// the mesh a ray straight down from just above `at` hits first.
+    pub fn arena_size(&mut self, at: Vec3) -> Option<f32> {
+        let hit = self.raycast_surface(at + Vec3::Y * 0.5, Vec3::NEG_Y, &[], false)?;
+        let floor = hit.entity?;
+        let (lo, hi) = self.world_bounds(&[floor])?;
+        let size = hi - lo;
+        Some(size.x.min(size.z))
+    }
+
     /// Creates a Create → Gameplay object standing at `at` (under `parent` when given,
     /// keeping its world placement), writing its script template to its file first when
     /// that file does not exist yet. The object is one undo step. Returns the new
@@ -574,6 +627,25 @@ impl EditorCore {
                         .is_some_and(|s| s.slots().any(|slot| slot.path.ends_with("hazard.spk")))
             })
         };
+        // A spinner kills and turns fast; a spinning platform carries and
+        // turns slowly (the same script; `kills` is written out so the
+        // collision view knows it is deadly).
+        let spin = match preset {
+            GameplayPreset::Spinner => Some((true, 90.0)),
+            GameplayPreset::SpinningPlatform => Some((false, 30.0)),
+            _ => None,
+        }
+        .filter(|_| {
+            fields.iter().any(|(n, _)| n == "kills")
+                && fields.iter().any(|(n, _)| n == "degrees_per_second")
+        });
+        // An enemy in a small arena sees less far (see `enemy_sight_for`).
+        let enemy_sight =
+            if preset == GameplayPreset::Enemy && fields.iter().any(|(n, _)| n == "sight_range") {
+                self.arena_size(at).and_then(enemy_sight_for)
+            } else {
+                None
+            };
         let show_health = preset == GameplayPreset::GameRules
             && hurts
             && fields.iter().any(|(n, _)| n == "show_health");
@@ -594,6 +666,21 @@ impl EditorCore {
                 script.fields.insert(
                     "respawn_sound".into(),
                     ember_runtime::core::FieldValue::Str(path),
+                );
+            }
+            if let Some(sight) = enemy_sight {
+                script.fields.insert(
+                    "sight_range".into(),
+                    ember_runtime::core::FieldValue::Float(f64::from(sight)),
+                );
+            }
+            if let Some((kills, speed)) = spin {
+                script
+                    .fields
+                    .insert("kills".into(), ember_runtime::core::FieldValue::Bool(kills));
+                script.fields.insert(
+                    "degrees_per_second".into(),
+                    ember_runtime::core::FieldValue::Float(speed),
                 );
             }
             if show_health {
@@ -762,6 +849,106 @@ impl EditorCore {
                     )
                     .map_err(err)?;
                     w.insert(id, Collider::default()).map_err(err)?;
+                }
+                GameplayPreset::DisappearingPlatform => {
+                    // A pale blue slab to stand on; the script makes it a
+                    // trigger and see-through while it is gone.
+                    t.translation.y += 0.25;
+                    t.scale = Vec3::new(3.0, 0.5, 3.0);
+                    w.insert(
+                        id,
+                        mesh(
+                            Primitive::Cube,
+                            Vec3::new(0.45, 0.8, 0.95),
+                            Vec3::new(0.02, 0.06, 0.1),
+                        ),
+                    )
+                    .map_err(err)?;
+                    w.insert(id, fixed_body()).map_err(err)?;
+                    w.insert(id, Collider::default()).map_err(err)?;
+                }
+                GameplayPreset::Spinner => {
+                    // A kinematic body turning around its up axis: a hub with
+                    // a glowing bar across it at waist height, both solid (the
+                    // bar's collider is the part that sweeps the player off).
+                    w.insert(
+                        id,
+                        RigidBody {
+                            body_type: BodyType::KinematicPosition,
+                            ..RigidBody::default()
+                        },
+                    )
+                    .map_err(err)?;
+                    let hub = visual(
+                        w,
+                        id,
+                        "Hub",
+                        Transform::from_translation(Vec3::new(0.0, 0.6, 0.0))
+                            .with_scale(Vec3::new(0.7, 1.2, 0.7)),
+                        mesh(Primitive::Cylinder, Vec3::splat(0.25), Vec3::ZERO),
+                    )?;
+                    w.insert(
+                        hub,
+                        Collider {
+                            shape: ColliderShape::Cylinder {
+                                half_height: 0.5,
+                                radius: 0.5,
+                            },
+                            ..Collider::default()
+                        },
+                    )
+                    .map_err(err)?;
+                    let bar = visual(
+                        w,
+                        id,
+                        "Bar",
+                        Transform::from_translation(Vec3::new(0.0, 0.9, 0.0))
+                            .with_scale(Vec3::new(8.0, 0.35, 0.35)),
+                        mesh(
+                            Primitive::Cube,
+                            Vec3::new(0.95, 0.2, 0.1),
+                            Vec3::new(0.9, 0.12, 0.04),
+                        ),
+                    )?;
+                    w.insert(bar, Collider::default()).map_err(err)?;
+                }
+                GameplayPreset::SpinningPlatform => {
+                    // A wide disc on a kinematic body, with a stripe across
+                    // it so the turning shows.
+                    t.translation.y += 0.2;
+                    t.scale = Vec3::new(5.0, 0.4, 5.0);
+                    w.insert(
+                        id,
+                        mesh(Primitive::Cylinder, Vec3::new(0.95, 0.75, 0.3), Vec3::ZERO),
+                    )
+                    .map_err(err)?;
+                    w.insert(
+                        id,
+                        RigidBody {
+                            body_type: BodyType::KinematicPosition,
+                            ..RigidBody::default()
+                        },
+                    )
+                    .map_err(err)?;
+                    w.insert(
+                        id,
+                        Collider {
+                            shape: ColliderShape::Cylinder {
+                                half_height: 0.5,
+                                radius: 0.5,
+                            },
+                            ..Collider::default()
+                        },
+                    )
+                    .map_err(err)?;
+                    visual(
+                        w,
+                        id,
+                        "Stripe",
+                        Transform::from_translation(Vec3::new(0.0, 0.03, 0.0))
+                            .with_scale(Vec3::new(0.95, 1.0, 0.07)),
+                        mesh(Primitive::Cube, Vec3::new(0.9, 0.35, 0.1), Vec3::ZERO),
+                    )?;
                 }
                 GameplayPreset::Enemy => {
                     // A red capsule standing on its feet, moved by the character motor.
@@ -984,6 +1171,42 @@ mod tests {
         // Far enough already: kept.
         let far = Vec3::new(0.0, 2.0, 20.0);
         assert_eq!(away_from_player(&core.world, far), far);
+    }
+
+    #[test]
+    fn enemies_in_a_small_arena_see_less_far() {
+        use ember_runtime::core::{BlockoutShape, FieldValue};
+        assert_eq!(enemy_sight_for(20.0), Some(6.0));
+        assert_eq!(enemy_sight_for(10.0), Some(4.0));
+        assert_eq!(enemy_sight_for(60.0), None, "big levels keep 8 m");
+        assert_eq!(enemy_sight_for(f32::NAN), None);
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let sight = |core: &EditorCore, e: EntityId| {
+            core.world
+                .get::<Script>(e)
+                .and_then(|s| s.fields.get("sight_range").cloned())
+        };
+        // A 20 m arena floor.
+        core.create_blockout(
+            BlockoutShape::Platform {
+                width: 20.0,
+                depth: 20.0,
+                height: 0.5,
+            },
+            None,
+            Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+        )
+        .unwrap();
+        let e = core
+            .create_gameplay(GameplayPreset::Enemy, Vec3::new(3.0, 0.0, 3.0), None)
+            .unwrap();
+        assert_eq!(sight(&core, e), Some(FieldValue::Float(6.0)));
+        // Off the arena (nothing under it): the template's default.
+        let e = core
+            .create_gameplay(GameplayPreset::Enemy, Vec3::new(80.0, 0.0, 0.0), None)
+            .unwrap();
+        assert_eq!(sight(&core, e), None);
     }
 
     #[test]

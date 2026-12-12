@@ -94,7 +94,7 @@ pub fn shader_source(
                     known.join(", ")
                 )
             }),
-        ShaderRef::Asset(path) if is_graph_path(path) => {
+        ShaderRef::Asset(path) if is_node_graph(path) => {
             graph_shader(assets, path).map(|g| Cow::Owned(g.source))
         }
         ShaderRef::Asset(path) => {
@@ -125,7 +125,7 @@ pub fn compile_reference(
 ) -> Result<CompiledShader, String> {
     let parsed = parse_shader_ref(reference).map_err(|e| e.to_string())?;
     if let ShaderRef::Asset(path) = &parsed
-        && is_graph_path(path)
+        && is_node_graph(path)
     {
         let graph = graph_shader(assets, path)?;
         return custom_shader::compile(&graph.source)
@@ -151,11 +151,16 @@ pub fn graph_shader(assets: &dyn AssetSource, path: &str) -> Result<GraphShader,
             material_graph::MAX_GRAPH_BYTES
         ));
     }
-    let bytes = assets.read(path).map_err(|e| format!("{path}: {e}"))?;
-    let text =
-        String::from_utf8(bytes).map_err(|_| format!("{path}: the graph is not UTF-8 text"))?;
-    let graph = material_graph::parse_graph(&text).map_err(|e| format!("{path}: {e}"))?;
-    material_graph::compile(&graph).map_err(|errors| {
+    let mut graph = read_graph(assets, path).map_err(|e| format!("{path}: {e}"))?;
+    if material_graph::is_function_path(path) {
+        // A function used as a shader shows its preview (its first output).
+        graph = material_graph::function_preview(&graph);
+    }
+    material_graph::compile_with_functions(&graph, &mut |f| {
+        material_graph::function_path(f).map_err(|e| e.to_string())?;
+        read_graph(assets, f)
+    })
+    .map_err(|errors| {
         let more = match errors.len() {
             0 | 1 => String::new(),
             n => format!(" (and {} more)", n - 1),
@@ -166,6 +171,74 @@ pub fn graph_shader(assets: &dyn AssetSource, path: &str) -> Result<GraphShader,
         );
         format!("{path}: {first}{more}")
     })
+}
+
+/// Whether `path` is compiled from nodes: a material graph, or a material function (its
+/// preview).
+fn is_node_graph(path: &str) -> bool {
+    is_graph_path(path) || material_graph::is_function_path(path)
+}
+
+/// Reads and parses the graph or material function file `path` (size-checked).
+///
+/// # Errors
+/// A readable message for missing, oversized, non-UTF-8 or malformed files.
+pub fn read_graph(
+    assets: &dyn AssetSource,
+    path: &str,
+) -> Result<material_graph::MaterialGraph, String> {
+    if assets
+        .size(path)
+        .is_some_and(|n| n > material_graph::MAX_GRAPH_BYTES as u64)
+    {
+        return Err(format!(
+            "larger than {} bytes",
+            material_graph::MAX_GRAPH_BYTES
+        ));
+    }
+    let bytes = assets.read(path).map_err(|e| e.to_string())?;
+    let text = String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_string())?;
+    material_graph::parse_graph(&text).map_err(|e| e.to_string())
+}
+
+/// The files a shader reference is made from, with their modification times: the
+/// shader or graph file and every material function the graph calls (directly or
+/// through other functions). Empty for built-in presets.
+pub fn shader_files(
+    assets: &dyn AssetSource,
+    reference: &str,
+) -> Vec<(String, Option<SystemTime>)> {
+    let Ok(ShaderRef::Asset(path)) = parse_shader_ref(reference) else {
+        return Vec::new();
+    };
+    let mut files = vec![path.clone()];
+    if is_node_graph(&path) {
+        let mut todo = vec![(path, 0usize)];
+        while let Some((p, depth)) = todo.pop() {
+            if depth > material_graph::MAX_FUNCTION_DEPTH {
+                continue;
+            }
+            let Ok(g) = read_graph(assets, &p) else {
+                continue;
+            };
+            for n in &g.nodes {
+                if let material_graph::NodeKind::Function(call) = &n.kind
+                    && let Ok(f) = material_graph::function_path(&call.path)
+                    && !files.contains(&f)
+                {
+                    files.push(f.clone());
+                    todo.push((f, depth + 1));
+                }
+            }
+        }
+    }
+    files
+        .into_iter()
+        .map(|f| {
+            let t = assets.modified(&f);
+            (f, t)
+        })
+        .collect()
 }
 
 /// A validation error of a graph's generated shader, named after the node whose code the
@@ -224,8 +297,9 @@ pub struct LoadedShader {
 #[derive(Debug)]
 struct CachedShader {
     result: Result<LoadedShader, String>,
-    /// File the shader was read from and its time then (`None` for presets).
-    file: Option<(String, Option<SystemTime>)>,
+    /// Files the shader was made from (the shader or graph, then the material functions
+    /// a graph calls) and their times then (empty for presets).
+    files: Vec<(String, Option<SystemTime>)>,
     /// A GPU failure of the loaded shader was already reported.
     gpu_reported: bool,
 }
@@ -259,11 +333,7 @@ impl ShaderCache {
         errors: &mut Vec<String>,
     ) -> Result<&mut CachedShader, ()> {
         if !self.entries.contains_key(reference) {
-            let parsed = parse_shader_ref(reference);
-            let file = match &parsed {
-                Ok(ShaderRef::Asset(path)) => Some((path.clone(), assets.modified(path))),
-                _ => None,
-            };
+            let files = shader_files(assets, reference);
             let result = compile_reference(assets, reference).and_then(|compiled| {
                 renderer
                     .create_custom_shader(ctx, &compiled)
@@ -280,7 +350,7 @@ impl ShaderCache {
                 reference.to_string(),
                 CachedShader {
                     result,
-                    file,
+                    files,
                     gpu_reported: false,
                 },
             );
@@ -349,9 +419,9 @@ impl ShaderCache {
             .entries
             .iter()
             .filter(|(_, e)| {
-                e.file
-                    .as_ref()
-                    .is_some_and(|(path, time)| assets.modified(path) != *time)
+                e.files
+                    .iter()
+                    .any(|(path, time)| assets.modified(path) != *time)
             })
             .map(|(reference, _)| reference.clone())
             .collect();
@@ -361,7 +431,7 @@ impl ShaderCache {
                 if let Ok(loaded) = entry.result {
                     renderer.destroy_custom_shader(loaded.handle);
                 }
-                if let Some((path, _)) = entry.file {
+                if let Some((path, _)) = entry.files.into_iter().next() {
                     paths.push(path);
                 }
             }
@@ -386,7 +456,13 @@ const MAX_CACHED_INFOS: usize = 64;
 /// what scripts check parameter names against without compiling the shader.
 #[derive(Debug, Default)]
 pub struct InfoCache {
-    entries: HashMap<String, (Option<SystemTime>, Result<CustomShaderInfo, String>)>,
+    entries: HashMap<
+        String,
+        (
+            Vec<(String, Option<SystemTime>)>,
+            Result<CustomShaderInfo, String>,
+        ),
+    >,
     /// The shader reference of material assets by path (`None`: no shader or unreadable).
     /// The shader of each material asset, with the files it was read from (its own and its
     /// parents') and their modification times.
@@ -448,14 +524,10 @@ impl InfoCache {
         reference: &str,
     ) -> Result<&CustomShaderInfo, String> {
         let parsed = parse_shader_ref(reference).map_err(|e| e.to_string())?;
-        let modified = match &parsed {
-            ShaderRef::Asset(path) => assets.modified(path),
-            ShaderRef::Builtin(_) => None,
-        };
         let fresh = self
             .entries
             .get(reference)
-            .is_some_and(|(time, _)| *time == modified);
+            .is_some_and(|(files, _)| files.iter().all(|(f, t)| assets.modified(f) == *t));
         if !fresh {
             if self.entries.len() >= MAX_CACHED_INFOS {
                 self.entries.clear();
@@ -463,7 +535,10 @@ impl InfoCache {
             let info = shader_source(assets, &parsed).and_then(|source| {
                 custom_shader::parse_info(&source).map_err(|e| describe(reference, &e))
             });
-            self.entries.insert(reference.to_string(), (modified, info));
+            self.entries.insert(
+                reference.to_string(),
+                (shader_files(assets, reference), info),
+            );
         }
         match self.entries.get(reference) {
             Some((_, Ok(info))) => Ok(info),

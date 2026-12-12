@@ -11,6 +11,9 @@ export var repeat_every: float = 1.0
 // off) the hazard; 0: none.
 export var knockback: float = 4.0
 
+// The tag of the Spawn point (the Spawn point template adds it).
+const SPAWN_TAG = "spawn_point"
+
 var touching: [entity] = []
 var timers: [float] = []
 
@@ -59,6 +62,12 @@ fn on_update(dt: float) {
 
 fn hurt(other: entity) {
     other.send(damage)
+    // The Spawn point shows who hurt the player last when it runs out of
+    // health ("Out of health: hit by Lava").
+    let spawn = world.find_tagged(SPAWN_TAG)
+    if spawn.valid() and spawn.has_field("last_hurt_by") {
+        spawn.set_str("last_hurt_by", self.name)
+    }
     if knockback <= 0.0 {
         return
     }

@@ -42,6 +42,8 @@ pub mod float_windows;
 pub mod focus;
 pub mod gradient_editor;
 pub mod grading_ui;
+pub mod graph_place;
+pub mod handover_click;
 #[cfg(test)]
 mod harness;
 pub mod hierarchy;
@@ -57,10 +59,13 @@ pub mod inspector;
 pub mod inspector_decal;
 pub mod inspector_drivers;
 pub mod inspector_drop;
+pub mod inspector_effect;
 pub mod inspector_ik;
 pub mod inspector_lights;
 pub mod inspector_mesh_collider;
 pub mod inspector_particles;
+pub mod inspector_parts;
+pub mod inspector_paths;
 pub mod inspector_render;
 pub mod inspector_script;
 #[cfg(test)]
@@ -99,6 +104,7 @@ pub mod native_dialog;
 pub mod nav_tools;
 pub mod net_play_ui;
 pub mod number_edit;
+pub mod paint_tool;
 pub mod palette;
 #[cfg(test)]
 mod particle_input_tests;
@@ -120,6 +126,7 @@ pub mod recent_projects;
 pub mod reflect;
 pub mod render_tools;
 pub mod replace_files;
+pub mod retarget_ui;
 pub mod saves_panel;
 pub mod scatter_tool;
 pub mod scene_settings;
@@ -137,6 +144,9 @@ pub mod settings_search;
 pub mod shader_ui;
 pub mod simple_mode;
 pub mod sound_status;
+pub mod spline_edit;
+#[cfg(test)]
+mod spline_tests;
 pub mod stable_ids;
 pub mod state;
 pub mod steam_settings_ui;
@@ -279,11 +289,20 @@ struct Gpu {
     pane_scene: Option<SceneRenderer>,
     /// The inactive panes' images, by pane.
     pane_targets: [Option<ViewportTarget>; crate::core::view_panes::PANES],
-    /// Renderer of the animation graph panel's preview (created on first use): its own,
-    /// so the preview's models and eye adaptation never touch the scene view's.
-    anim_preview_scene: Option<SceneRenderer>,
-    /// The animation preview's image.
-    anim_preview_target: Option<ViewportTarget>,
+    /// Renderers of the preview pictures (by [`PreviewSlot`]; created on first use): their
+    /// own, so the previews' models and eye adaptation never touch the scene view's.
+    preview_scenes: [Option<SceneRenderer>; 2],
+    /// The preview pictures (by [`PreviewSlot`]).
+    preview_targets: [Option<ViewportTarget>; 2],
+}
+
+/// A preview picture drawn by the app for a panel or window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewSlot {
+    /// The animation graph panel's preview (`anim_preview_ui`).
+    AnimGraph = 0,
+    /// The Retarget Animations window (`retarget_ui`).
+    Retarget = 1,
 }
 
 struct GuiCapture<'a> {
@@ -860,23 +879,32 @@ fn render_pane_images(
     }
 }
 
-/// The animation graph panel's preview, when the panel asked for one this frame (see
-/// `anim_preview_ui`); its memory goes when no panel shows it.
-fn render_anim_preview(gpu: &mut Gpu, core: &mut EditorCore, ui: &mut UiState) {
-    let Some(req) = ui.anim_preview.request.take() else {
-        if let Some(t) = gpu.anim_preview_target.take() {
+/// The preview pictures panels and windows asked for this frame (the animation graph
+/// panel's, see `anim_preview_ui`; the Retarget Animations window's, see `retarget_ui`);
+/// a picture's memory goes when nothing shows it.
+fn render_previews(gpu: &mut Gpu, core: &mut EditorCore, ui: &mut UiState) {
+    render_preview(gpu, core, ui, PreviewSlot::AnimGraph);
+    render_preview(gpu, core, ui, PreviewSlot::Retarget);
+}
+
+/// Draws one preview picture (see [`render_previews`]).
+fn render_preview(gpu: &mut Gpu, core: &mut EditorCore, ui: &mut UiState, slot: PreviewSlot) {
+    let i = slot as usize;
+    let frame = match slot {
+        PreviewSlot::AnimGraph => &mut ui.anim_preview,
+        PreviewSlot::Retarget => &mut ui.retarget_preview,
+    };
+    let Some(req) = frame.request.take() else {
+        if let Some(t) = gpu.preview_targets[i].take() {
             gpu.egui_renderer.free_texture(&t.id);
         }
-        gpu.anim_preview_scene = None;
-        ui.anim_preview.texture = None;
+        gpu.preview_scenes[i] = None;
+        frame.texture = None;
         return;
     };
-    let Some(preview) = core.anim_preview(&req.graph) else {
-        return;
-    };
-    if gpu.anim_preview_scene.is_none() {
+    if gpu.preview_scenes[i].is_none() {
         match SceneRenderer::new(&gpu.ctx, VIEWPORT_FORMAT) {
-            Ok(r) => gpu.anim_preview_scene = Some(r),
+            Ok(r) => gpu.preview_scenes[i] = Some(r),
             Err(e) => {
                 core.log
                     .error("animation", format!("animation preview: {e}"));
@@ -884,39 +912,54 @@ fn render_anim_preview(gpu: &mut Gpu, core: &mut EditorCore, ui: &mut UiState) {
             }
         }
     }
-    if gpu
-        .anim_preview_target
+    if gpu.preview_targets[i]
         .as_ref()
         .is_none_or(|t| t.size != req.size)
     {
-        let old = gpu.anim_preview_target.take();
-        gpu.anim_preview_target = Some(new_view_target(gpu, req.size, old));
+        let old = gpu.preview_targets[i].take();
+        gpu.preview_targets[i] = Some(new_view_target(gpu, req.size, old));
     }
-    use ember_runtime::renderer::DebugLine as RDebugLine;
-    let overlay: Vec<RDebugLine> = if req.skeleton {
-        preview
-            .skeleton_lines(anim_preview_ui::SKELETON_COLOR)
-            .into_iter()
-            .map(|l| RDebugLine {
-                a: l.a,
-                b: l.b,
-                color: l.color,
-                depth_test: false,
-            })
-            .collect()
-    } else {
-        Vec::new()
+    let color = anim_preview_ui::SKELETON_COLOR;
+    let (world, settings, lines) = match slot {
+        PreviewSlot::AnimGraph => {
+            let Some(p) = core.anim_preview(&req.graph) else {
+                return;
+            };
+            let lines = if req.skeleton {
+                p.skeleton_lines(color)
+            } else {
+                Vec::new()
+            };
+            (p.world(), p.settings(), lines)
+        }
+        PreviewSlot::Retarget => {
+            let Some(p) = core.retarget_preview() else {
+                return;
+            };
+            let lines = p.skeleton_lines(color, req.skeleton);
+            (p.world(), p.settings(), lines)
+        }
     };
+    use ember_runtime::renderer::DebugLine as RDebugLine;
+    let overlay: Vec<RDebugLine> = lines
+        .into_iter()
+        .map(|l| RDebugLine {
+            a: l.a,
+            b: l.b,
+            color: l.color,
+            depth_test: false,
+        })
+        .collect();
     let (Some(scene), Some(target)) = (
-        gpu.anim_preview_scene.as_mut(),
-        gpu.anim_preview_target.as_ref(),
+        gpu.preview_scenes[i].as_mut(),
+        gpu.preview_targets[i].as_ref(),
     ) else {
         return;
     };
     scene.render(
         &gpu.ctx,
-        preview.world(),
-        preview.settings(),
+        world,
+        settings,
         core.assets.as_ref(),
         req.camera,
         &[],
@@ -927,7 +970,11 @@ fn render_anim_preview(gpu: &mut Gpu, core: &mut EditorCore, ui: &mut UiState) {
         req.size.1,
     );
     let errors = scene.take_errors();
-    ui.anim_preview.texture = Some((req.graph, target.id));
+    let frame = match slot {
+        PreviewSlot::AnimGraph => &mut ui.anim_preview,
+        PreviewSlot::Retarget => &mut ui.retarget_preview,
+    };
+    frame.texture = Some((req.graph, target.id));
     for e in errors {
         core.log.error("assets", e);
     }
@@ -1043,8 +1090,8 @@ impl App {
             viewport: None,
             pane_scene: None,
             pane_targets: Default::default(),
-            anim_preview_scene: None,
-            anim_preview_target: None,
+            preview_scenes: [None, None],
+            preview_targets: [None, None],
         });
         Ok(())
     }
@@ -1466,12 +1513,28 @@ impl App {
         // (`core::profiling`): panels, painting, waiting for the display.
         let ui_scope = ember_runtime::core::profiler::scope("editor: ui");
         self.sync_cursor_grab();
+        let (egui_now, primary_down) = self.egui_ctx.input(|i| (i.time, i.pointer.primary_down()));
+        self.ui.handover_click.update(egui_now, primary_down);
+        if self
+            .core
+            .play
+            .as_ref()
+            .is_some_and(|p| p.sim.state.quit_requested)
+            && self.ui.handover_click.holds_back_quit(egui_now)
+        {
+            if let Some(play) = &mut self.core.play {
+                play.sim.state.quit_requested = false;
+            }
+            self.ui.handover_click.clear();
+            self.ui.status(handover_click::HELD_BACK);
+        }
         if self
             .core
             .play
             .as_ref()
             .is_some_and(|p| p.sim.state.quit_requested)
         {
+            self.ui.handover_click.clear();
             self.core.stop_play();
             self.ui.game_input = false;
             self.ui.status("The game requested quit; play mode stopped");
@@ -1686,6 +1749,14 @@ impl App {
                     ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET,
                 );
             }
+            // Textures being painted show each dab before the stroke saves them.
+            for (path, w, h, pixels) in self.core.take_texture_previews() {
+                if let Err(e) =
+                    scene.preview_texture(&gpu.ctx, self.core.assets.as_ref(), &path, w, h, &pixels)
+                {
+                    log::warn!("{e}");
+                }
+            }
             let (world, settings, lines) = match (&self.core.play, self.core.sequence_preview()) {
                 (Some(p), _) => (
                     &p.sim.state.world,
@@ -1728,7 +1799,15 @@ impl App {
                     // Edit mode: the scene's retained UI as the game will lay it out at
                     // this view's logical size, world-space canvases seen through the
                     // editor camera (the same layout the UI handles use).
-                    (None, _) if self.ui.view.game_ui => {
+                    (None, _)
+                        if ui_preview::preview_shown(
+                            &self.core.world,
+                            self.core.selection.primary(),
+                            self.ui.view.game_ui_always,
+                            self.ui.view.fade_game_ui,
+                        )
+                        .is_some() =>
+                    {
                         let map = ui_tools::ViewMap::new(
                             self.ui.viewport_rect,
                             wanted,
@@ -1845,7 +1924,7 @@ impl App {
         }
 
         render_panes(gpu, &mut self.core, &mut self.ui);
-        render_anim_preview(gpu, &mut self.core, &mut self.ui);
+        render_previews(gpu, &mut self.core, &mut self.ui);
 
         // A few probes of a running irradiance bake per frame (see `lighting_bake`).
         if let Some(scene) = gpu.scene.as_mut() {

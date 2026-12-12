@@ -68,6 +68,8 @@ pub enum AssetKind {
     Sequence,
     /// Data asset (`.data.ron`: values of a script struct).
     Data,
+    /// Shared particle effect (`.vfx.ron`).
+    Effect,
     /// PNG/JPEG image.
     Image,
     /// HDR environment.
@@ -95,10 +97,14 @@ pub fn kind_of(path: &str) -> AssetKind {
         AssetKind::Material
     } else if p.ends_with(ember_runtime::core::anim_graph::ANIM_GRAPH_EXTENSION) {
         AssetKind::AnimGraph
-    } else if ember_runtime::core::material_graph::is_graph_path(&p) {
+    } else if ember_runtime::core::material_graph::is_graph_path(&p)
+        || ember_runtime::core::material_graph::is_function_path(&p)
+    {
         AssetKind::MaterialGraph
     } else if ember_runtime::core::sequence::is_sequence_path(&p) {
         AssetKind::Sequence
+    } else if ember_runtime::core::effect_asset::is_effect_path(&p) {
+        AssetKind::Effect
     } else if p.ends_with(".glb") || p.ends_with(".gltf") {
         AssetKind::Model
     } else if p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") {
@@ -160,6 +166,11 @@ pub fn kind_style(k: AssetKind) -> (&'static str, Color32, &'static str) {
             Color32::from_rgb(0xe8, 0xba, 0x52),
             "Sequence",
         ),
+        AssetKind::Effect => (
+            icons::FIRE,
+            Color32::from_rgb(0xf0, 0x7a, 0x4a),
+            "Particle effect",
+        ),
         AssetKind::Image => (icons::IMAGE, Color32::from_rgb(0xe8, 0xb4, 0x6a), "Texture"),
         AssetKind::Hdri => (
             icons::SUN_HORIZON,
@@ -209,6 +220,9 @@ fn open_hint(k: AssetKind) -> &'static str {
         AssetKind::Data => {
             "Click to edit its values · scripts load it with data.load<Struct>(path)"
         }
+        AssetKind::Effect => {
+            "Double-click or drag into the scene to place it · drag onto an entity to give it this effect"
+        }
         AssetKind::Other => "",
     }
 }
@@ -254,7 +268,7 @@ pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
         AssetKind::Script => super::external_editor::open_script(core, ui, path, None),
         AssetKind::Scene => commands::request(core, ui, PendingAction::OpenScene(path.to_string())),
         AssetKind::Prefab => super::prefab_ui::open(core, ui, path),
-        AssetKind::Model | AssetKind::Hdri | AssetKind::Audio => {
+        AssetKind::Model | AssetKind::Hdri | AssetKind::Audio | AssetKind::Effect => {
             commands::drop_asset(core, ui, path, None, None)
         }
         AssetKind::Material => open_material(core, ui, path),
@@ -357,6 +371,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
                 ui.dialog = Some(Dialog::NewMaterialGraph {
                     dir: super::dialogs::default_material_dir(&base),
                     name: "New Material Graph".into(),
+                });
+                m.close();
+            }
+            if m.button(format!("{}  Material Function…", icons::CIRCLE_HALF))
+                .on_hover_text("A reusable piece of material graphs, or a material layer")
+                .clicked()
+            {
+                ui.dialog = Some(Dialog::NewMaterialFunction {
+                    dir: super::dialogs::default_material_dir(&base),
+                    name: "New Material Function".into(),
+                    layer: false,
                 });
                 m.close();
             }
@@ -769,6 +794,17 @@ fn new_in_folder_menu(m: &mut Ui, ui: &mut UiState, dir: &str) {
             ui.dialog = Some(Dialog::NewMaterialGraph {
                 dir: dir.to_string(),
                 name: "New Material Graph".into(),
+            });
+            m.close();
+        }
+        if m.button(format!("{}  Material Function…", icons::CIRCLE_HALF))
+            .on_hover_text("A reusable piece of material graphs, or a material layer")
+            .clicked()
+        {
+            ui.dialog = Some(Dialog::NewMaterialFunction {
+                dir: dir.to_string(),
+                name: "New Material Function".into(),
+                layer: false,
             });
             m.close();
         }
@@ -1324,6 +1360,7 @@ mod tests {
         assert_eq!(kind_of("scripts/a.spk"), AssetKind::Script);
         assert_eq!(kind_of("s/m.scene.ron"), AssetKind::Scene);
         assert_eq!(kind_of("p/c.prefab.ron"), AssetKind::Prefab);
+        assert_eq!(kind_of("effects/fire.vfx.ron"), AssetKind::Effect);
         assert_eq!(kind_of("m/x.GLB"), AssetKind::Model);
         assert_eq!(kind_of("t/a.jpeg"), AssetKind::Image);
         assert_eq!(kind_of("sky.hdr"), AssetKind::Hdri);

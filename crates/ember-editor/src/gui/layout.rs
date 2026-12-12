@@ -485,6 +485,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             commands::menu_item(m, Command::NewMaterial, core, ui);
             commands::menu_item(m, Command::NewAnimGraph, core, ui);
             commands::menu_item(m, Command::NewMaterialGraph, core, ui);
+            commands::menu_item(m, Command::NewMaterialFunction, core, ui);
             commands::menu_item(m, Command::NewSequence, core, ui);
             commands::menu_item(m, Command::NewDataAsset, core, ui);
             m.separator();
@@ -604,12 +605,15 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         m.menu_button("Tools", |m| {
             for c in [
                 Command::ScatterTool,
+                Command::PaintTool,
                 Command::View(super::view_tools::ViewCmd::Palette),
                 Command::View(super::view_tools::ViewCmd::Ruler),
                 Command::DuplicateArray,
             ] {
                 commands::menu_item(m, c, core, ui);
             }
+            m.separator();
+            commands::menu_item(m, Command::RetargetAnimations, core, ui);
             m.menu_button(format!("{}  Mesh", icons::POLYGON), |m| {
                 use super::mesh_edit_ui::MeshCmd;
                 for c in MeshCmd::ALL {
@@ -658,7 +662,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 egui::Checkbox::new(&mut ui.view.draw_timing, "Time each draw"),
             )
             .on_hover_text("Time every opaque and transparent draw on the GPU and list the costliest in the statistics (needs timestamps inside render passes; the timestamps cost a little GPU time themselves)");
-            m.checkbox(&mut ui.view.game_ui, "Game UI");
+            m.checkbox(&mut ui.view.game_ui_always, "Game UI (always)");
             m.checkbox(&mut ui.view.navmesh, "Navigation mesh");
             let mut particles = core.particle_preview_enabled();
             if m
@@ -932,6 +936,25 @@ fn play_controls(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     .clicked()
                 {
                     commands::run(Command::Step, &ctx, core, ui);
+                }
+                let shapes = ui.view.play_collision;
+                let b = egui::Button::new(RichText::new(icons::CUBE_TRANSPARENT).size(16.0).color(
+                    if shapes {
+                        PALETTE.accent
+                    } else {
+                        PALETTE.text
+                    },
+                ))
+                .min_size(egui::vec2(32.0, 24.0))
+                .selected(shapes);
+                if m.add(b)
+                    .on_hover_text(format!(
+                        "Show collision shapes while playing: solid green, triggers blue, kill zones and hazards red{}",
+                        keys(Command::ToggleCollisionShapes)
+                    ))
+                    .clicked()
+                {
+                    commands::run(Command::ToggleCollisionShapes, &ctx, core, ui);
                 }
                 super::net_play_ui::show(m, core);
                 debugger::play_controls(m, core, ui);
@@ -1243,6 +1266,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     }
     super::sequence_ui::begin_frame(ui);
     super::sequence_render::poll(&ctx, core, ui);
+    super::retarget_ui::show(&ctx, core, ui);
     // Keys still held for the game never reach the editor's widgets.
     super::input_guard::begin_frame(&ctx, &mut ui.input_guard, ui.game_input);
     super::play_follow::update(core, ui);

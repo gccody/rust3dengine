@@ -5,6 +5,7 @@
 use glam::{Vec2, Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
+use super::functions::{IN_LABELS, IN_PINS, OUT_LABELS, OUT_PINS};
 use super::{NodeKind, ValueType};
 
 /// How a texture parameter's texels are stored.
@@ -335,10 +336,28 @@ const fn out(name: &'static str, label: &'static str, ty: Option<ValueType>) -> 
 }
 
 use PinClass::{Coords, Fixed, Generic};
-use ValueType::{Float, Texture, Vec2 as V2, Vec3 as V3, Vec4 as V4};
+use ValueType::{Attributes, Float, Texture, Vec2 as V2, Vec3 as V3, Vec4 as V4};
+
+/// The material attributes (a layer) in order: `(name, label, type)`. Make Attributes
+/// takes them, Break Attributes gives them, and the Material Output's Material
+/// Attributes pin fills the ones not connected separately.
+pub const ATTRIBUTE_PINS: [(&str, &str, ValueType); 6] = [
+    ("base_color", "Base Color", V3),
+    ("metallic", "Metallic", Float),
+    ("roughness", "Roughness", Float),
+    ("normal", "Normal", V3),
+    ("emissive", "Emissive", V3),
+    ("ao", "Ambient Occlusion", Float),
+];
 
 /// The Material Output's pins in order.
-pub(crate) const OUTPUT_PINS: [PinSpec; 12] = [
+pub(crate) const OUTPUT_PINS: [PinSpec; 13] = [
+    pin(
+        "attributes",
+        "Material Attributes",
+        Fixed(Attributes),
+        PinDefault::Required,
+    ),
     pin("base_color", "Base Color", Fixed(V3), PinDefault::Required),
     pin("metallic", "Metallic", Fixed(Float), PinDefault::Required),
     pin("roughness", "Roughness", Fixed(Float), PinDefault::Required),
@@ -447,6 +466,52 @@ pub fn inputs(kind: &NodeKind) -> Vec<PinSpec> {
             ),
             value("speed", "Speed", Fixed(Float), 1.0),
             pin("time", "Time", Fixed(Float), PinDefault::Time),
+        ],
+        NodeKind::FunctionInput { ty, default, .. } => {
+            vec![pin(
+                "value",
+                "Preview",
+                Fixed(*ty),
+                default.pin_default(*ty),
+            )]
+        }
+        NodeKind::FunctionOutput { ty, .. } => {
+            vec![pin("value", "Value", Fixed(*ty), PinDefault::Required)]
+        }
+        NodeKind::Function(call) => call
+            .inputs
+            .iter()
+            .zip(IN_PINS.iter().zip(IN_LABELS))
+            .map(|(p, (name, label))| pin(name, label, Fixed(p.ty), p.default.pin_default(p.ty)))
+            .collect(),
+        NodeKind::MakeAttributes => vec![
+            pin(
+                "base_color",
+                "Base Color",
+                Fixed(V3),
+                PinDefault::Value([0.8, 0.8, 0.8, 0.0]),
+            ),
+            value("metallic", "Metallic", Fixed(Float), 0.0),
+            value("roughness", "Roughness", Fixed(Float), 0.5),
+            pin(
+                "normal",
+                "Normal",
+                Fixed(V3),
+                PinDefault::Value([0.0, 0.0, 1.0, 0.0]),
+            ),
+            value("emissive", "Emissive", Fixed(V3), 0.0),
+            value("ao", "Ambient Occlusion", Fixed(Float), 1.0),
+        ],
+        NodeKind::BreakAttributes => vec![pin(
+            "attributes",
+            "Attributes",
+            Fixed(Attributes),
+            PinDefault::Required,
+        )],
+        NodeKind::BlendAttributes => vec![
+            pin("base", "Base", Fixed(Attributes), PinDefault::Required),
+            pin("layer", "Layer", Fixed(Attributes), PinDefault::Required),
+            value("alpha", "Alpha", Fixed(Float), 0.5),
         ],
         _ => Vec::new(),
     }
@@ -560,6 +625,22 @@ pub fn outputs(kind: &NodeKind) -> Vec<OutputSpec> {
         NodeKind::NormalBlend => vec![out("normal", "Normal", Some(V3))],
         NodeKind::Triplanar => vec![out("rgba", "RGBA", Some(V4)), out("rgb", "RGB", Some(V3))],
         NodeKind::Panner | NodeKind::Rotator => vec![out("uv", "UV", Some(V2))],
+        NodeKind::FunctionInput { ty, .. } => vec![out("value", "Value", Some(*ty))],
+        // The function's result leaves through the call node.
+        NodeKind::FunctionOutput { .. } => Vec::new(),
+        NodeKind::Function(call) => call
+            .outputs
+            .iter()
+            .zip(OUT_PINS.iter().zip(OUT_LABELS))
+            .map(|(p, (name, label))| out(name, label, Some(p.ty)))
+            .collect(),
+        NodeKind::MakeAttributes | NodeKind::BlendAttributes => {
+            vec![out("attributes", "Attributes", Some(Attributes))]
+        }
+        NodeKind::BreakAttributes => ATTRIBUTE_PINS
+            .iter()
+            .map(|(name, label, ty)| out(name, label, Some(*ty)))
+            .collect(),
     }
 }
 
@@ -598,6 +679,12 @@ pub fn title(kind: &NodeKind) -> String {
         NodeKind::Triplanar => "Triplanar".into(),
         NodeKind::Panner => "Panner".into(),
         NodeKind::Rotator => "Rotator".into(),
+        NodeKind::FunctionInput { name, .. } => format!("Function Input · {name}"),
+        NodeKind::FunctionOutput { name, .. } => format!("Function Output · {name}"),
+        NodeKind::Function(call) => format!("Function · {}", call.name()),
+        NodeKind::MakeAttributes => "Make Attributes".into(),
+        NodeKind::BreakAttributes => "Break Attributes".into(),
+        NodeKind::BlendAttributes => "Layer Blend".into(),
     }
 }
 
@@ -628,6 +715,12 @@ pub fn category(kind: &NodeKind) -> &'static str {
         NodeKind::Noise(_) => "Noise",
         NodeKind::Fresnel | NodeKind::NormalBlend => "Shading",
         NodeKind::Panner | NodeKind::Rotator => "UV",
+        NodeKind::FunctionInput { .. }
+        | NodeKind::FunctionOutput { .. }
+        | NodeKind::Function(_) => "Functions",
+        NodeKind::MakeAttributes | NodeKind::BreakAttributes | NodeKind::BlendAttributes => {
+            "Layers"
+        }
     }
 }
 
@@ -643,6 +736,12 @@ pub(crate) fn kind_numbers(kind: &NodeKind) -> Vec<f32> {
         } => vec![*default, *min, *max],
         NodeKind::VectorParameter { default, .. } => default.to_array().to_vec(),
         NodeKind::ColorParameter { default, .. } => default.to_array().to_vec(),
+        NodeKind::FunctionInput { default, .. } => default.numbers(),
+        NodeKind::Function(call) => call
+            .inputs
+            .iter()
+            .flat_map(|p| p.default.numbers())
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -732,5 +831,32 @@ pub fn catalog() -> Vec<CatalogEntry> {
     add(NodeKind::NormalBlend, "detail normal combine");
     add(NodeKind::Panner, "scroll move uv");
     add(NodeKind::Rotator, "rotate spin uv");
+    add(
+        NodeKind::MakeAttributes,
+        "material layer attributes make set",
+    );
+    add(
+        NodeKind::BreakAttributes,
+        "material layer attributes break get split",
+    );
+    add(
+        NodeKind::BlendAttributes,
+        "material layer blend mix mask attributes",
+    );
+    add(
+        NodeKind::FunctionInput {
+            name: "input".into(),
+            ty: Float,
+            default: super::FunctionDefault::default(),
+        },
+        "material function parameter argument in",
+    );
+    add(
+        NodeKind::FunctionOutput {
+            name: "result".into(),
+            ty: Float,
+        },
+        "material function result return out",
+    );
     entries
 }

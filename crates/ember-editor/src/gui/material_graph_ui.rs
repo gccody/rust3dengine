@@ -37,8 +37,8 @@ use egui::{
 use ember_runtime::core::glam::{Vec2 as GVec2, Vec3, Vec4};
 use ember_runtime::core::material_graph::{
     self as mg, GraphComment, MaterialGraph, MaterialSlot, MathOp, NodeKind, NoiseKind, PinClass,
-    PinDefault, PreviewShape, TextureKind, ValueType, graph_path, graph_to_ron, node_category,
-    node_inputs, node_outputs, node_title, parse_graph,
+    PinDefault, PreviewShape, TextureKind, ValueType, graph_to_ron, node_category, node_inputs,
+    node_outputs, node_title, parse_graph,
 };
 
 use super::anim_graph_view::GraphView;
@@ -94,6 +94,12 @@ pub struct GraphDoc {
     last_frame: Option<Instant>,
     /// Where the pointer last was over the canvas (graph units), for pastes and Space.
     pointer: Option<GVec2>,
+    /// The material functions the graph calls and their times when it was read: one
+    /// changing re-checks the graph.
+    deps: Vec<(String, Option<SystemTime>)>,
+    /// The project's material functions (offered by the add-node menu), read with the
+    /// graph.
+    functions: Vec<(String, mg::FunctionSignature)>,
 }
 
 /// The searchable add-node menu.
@@ -170,15 +176,28 @@ impl GraphDoc {
             return;
         }
         let modified = core.assets.modified(&self.path);
-        if self.loaded && modified == self.modified {
+        let deps_fresh = self.deps.iter().all(|(f, t)| core.assets.modified(f) == *t);
+        if self.loaded && modified == self.modified && deps_fresh {
             return;
         }
         match core.read_material_graph(&self.path) {
             Ok(g) => {
-                self.check = crate::core::check_graph(&g);
-                self.graph = Some(g.clone());
+                // Function nodes follow their functions' current inputs and outputs (the
+                // update is saved as its own step).
+                let mut fresh = g.clone();
+                if core.refresh_function_calls(&mut fresh) {
+                    self.edited("Update function pins");
+                }
+                self.check = core.check_graph_at(&self.path, &fresh);
+                self.graph = Some(fresh);
                 self.saved = Some(g);
                 self.error = None;
+                self.deps =
+                    ember_runtime::material_shaders::shader_files(core.assets.as_ref(), &self.path)
+                        .into_iter()
+                        .skip(1)
+                        .collect();
+                self.functions = core.material_functions();
             }
             Err(e) => {
                 self.graph = None;
@@ -251,7 +270,14 @@ impl GraphDoc {
     pub fn add_node(&mut self, kind: NodeKind, at: GVec2, from: Option<&PinRef>) -> Option<u32> {
         let graph = self.graph.as_mut()?;
         let title = node_title(&kind);
-        let id = match graph.add_node(kind, view::snap(at)) {
+        // Never on top of another node: the nearest free spot instead.
+        let wanted = view::snap(at);
+        let free = super::graph_place::free_spot(
+            vec2(wanted.x, wanted.y),
+            node_size(&kind),
+            &view::all_rects(graph),
+        );
+        let id = match graph.add_node(kind, view::snap(GVec2::new(free.x, free.y))) {
             Ok(id) => id,
             Err(e) => {
                 self.error = Some(e.to_string());
@@ -420,6 +446,7 @@ fn file_name(path: &str) -> &str {
 pub fn title(ui: &UiState, path: &str) -> String {
     let stem = file_name(path)
         .strip_suffix(mg::MATERIAL_GRAPH_EXTENSION)
+        .or_else(|| file_name(path).strip_suffix(mg::MATERIAL_FUNCTION_EXTENSION))
         .unwrap_or(file_name(path));
     let doc = ui.material_graphs.get(path);
     let pending = doc.is_some_and(GraphDoc::pending);
@@ -434,7 +461,7 @@ pub fn title(ui: &UiState, path: &str) -> String {
 
 /// Opens graph `path` in its panel (next to the scene view).
 pub fn open(ui: &mut UiState, path: &str) {
-    match graph_path(path) {
+    match crate::core::editable_graph_path(path) {
         Ok(p) => ui.open_tab(Tab::MaterialGraph(p)),
         Err(e) => ui.error(e.to_string()),
     }
@@ -478,6 +505,7 @@ pub fn type_color(ty: Option<ValueType>) -> Color32 {
         Some(ValueType::Vec3) => Color32::from_rgb(0xe8, 0xc5, 0x4a),
         Some(ValueType::Vec4) => Color32::from_rgb(0xd9, 0x7a, 0xd6),
         Some(ValueType::Texture) => Color32::from_rgb(0xe0, 0x6c, 0x4c),
+        Some(ValueType::Attributes) => Color32::from_rgb(0x5c, 0xc8, 0xc0),
         None => Color32::from_rgb(0x6f, 0xb4, 0xe6),
     }
 }
@@ -492,6 +520,8 @@ fn category_color(category: &str) -> Color32 {
         "Math" => Color32::from_rgb(0x4d, 0x4a, 0x7a),
         "Noise" => Color32::from_rgb(0x6c, 0x4a, 0x7a),
         "UV" => Color32::from_rgb(0x3d, 0x72, 0x7a),
+        "Functions" => Color32::from_rgb(0x2e, 0x6a, 0x8a),
+        "Layers" => Color32::from_rgb(0x2c, 0x7a, 0x70),
         _ => Color32::from_rgb(0x5a, 0x5a, 0x42),
     }
 }
@@ -662,7 +692,12 @@ fn toolbar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, doc: &mut GraphD
             doc.frame_all();
         }
         u.separator();
-        if widgets::icon_text_button(u, icons::SPHERE, "Create Material")
+        if mg::is_function_path(&doc.path) {
+            u.label(RichText::new("Material function").color(PALETTE.text_dim))
+                .on_hover_text(
+                    "Use it in any material graph: Add node → Functions (or Layers for one with an attributes output). The preview shows its first output.",
+                );
+        } else if widgets::icon_text_button(u, icons::SPHERE, "Create Material")
             .on_hover_text("A material asset using this graph, with its parameters exposed to material instances")
             .clicked()
         {
@@ -1115,6 +1150,32 @@ fn node_menu(m: &mut Ui, doc: &mut GraphDoc) {
     }
 }
 
+/// The project's material functions as add-node entries (a function never calls
+/// itself).
+fn function_entries(
+    path: &str,
+    functions: &[(String, mg::FunctionSignature)],
+) -> Vec<mg::CatalogEntry> {
+    functions
+        .iter()
+        .filter(|(p, _)| p != path)
+        .map(|(p, sig)| {
+            let call = mg::FunctionCall::new(p, sig);
+            let layer = sig.outputs.iter().any(|o| o.ty == ValueType::Attributes);
+            mg::CatalogEntry {
+                category: if layer { "Layers" } else { "Functions" },
+                title: format!(
+                    "{} {}",
+                    if layer { "Layer ·" } else { "Function ·" },
+                    call.name()
+                ),
+                kind: NodeKind::Function(call),
+                keywords: "material function call project",
+            }
+        })
+        .collect()
+}
+
 /// The searchable add-node menu (a floating popup at the pointer).
 fn add_menu(u: &mut Ui, doc: &mut GraphDoc) {
     let Some(mut menu) = doc.menu.take() else {
@@ -1155,9 +1216,10 @@ fn add_menu(u: &mut Ui, doc: &mut GraphDoc) {
                     r.request_focus();
                     menu.focus = false;
                 }
-                let entries = view::search(
+                let entries = view::search_with(
                     &menu.query,
                     menu.from.as_ref().map(|p| (p, from_ty, from_class)),
+                    &function_entries(&doc.path, &doc.functions),
                 );
                 let (sel, enter) = widgets::picker_keys(u, id, &menu.query, entries.len());
                 if enter && let Some(i) = sel {
@@ -1345,7 +1407,8 @@ fn draw(
         for (i, spec) in inputs.iter().enumerate() {
             let p = scr(input_pos(n.pos, i));
             let linked = graph.link_into(n.id, spec.name).is_some();
-            let label = spec.label;
+            let label = pin_display(&n.kind, spec.name, spec.label);
+            let label = label.as_str();
             let err = errors.iter().any(|e| e.pin.as_deref() == Some(label));
             let color = if err {
                 PALETTE.error
@@ -1405,7 +1468,7 @@ fn draw(
                 painter.text(
                     p - vec2(10.0 * z, 0.0),
                     Align2::RIGHT_CENTER,
-                    spec.label,
+                    pin_display(&n.kind, spec.name, spec.label),
                     font(12.0),
                     PALETTE.text,
                 );
@@ -1494,10 +1557,21 @@ fn check_types(doc: &GraphDoc) -> &std::collections::BTreeMap<(u32, String), Val
 }
 
 fn pin_label(graph: &MaterialGraph, node: u32, pin: &str) -> Option<String> {
-    graph
-        .node(node)
-        .and_then(|n| node_inputs(&n.kind).into_iter().find(|p| p.name == pin))
-        .map(|p| p.label.to_string())
+    let n = graph.node(node)?;
+    node_inputs(&n.kind)
+        .into_iter()
+        .find(|p| p.name == pin)
+        .map(|p| pin_display(&n.kind, p.name, p.label))
+}
+
+/// The label a pin shows: a Function node's pins carry the function's own input and
+/// output names, every other pin its fixed label.
+#[must_use]
+pub fn pin_display(kind: &NodeKind, pin: &str, label: &str) -> String {
+    match kind {
+        NodeKind::Function(call) => call.pin_label(pin).unwrap_or(label).to_string(),
+        _ => label.to_string(),
+    }
 }
 
 fn pin_circle(painter: &egui::Painter, p: Pos2, z: f32, color: Color32, filled: bool) {
@@ -1637,7 +1711,59 @@ fn node_details(u: &mut Ui, ui: &mut UiState, doc: &mut GraphDoc, id: u32) {
         NodeKind::Output => {
             widgets::hint(
                 u,
-                "Base Color, Metallic, Roughness, Normal (tangent space, like a normal map), Emissive, Ambient Occlusion, Opacity (blended materials) or Opacity Mask (cut-outs), and World Position Offset (moves vertices; set Bounds in the graph settings). Unconnected pins keep the material's own values.",
+                "Base Color, Metallic, Roughness, Normal (tangent space, like a normal map), Emissive, Ambient Occlusion, Opacity (blended materials) or Opacity Mask (cut-outs), and World Position Offset (moves vertices; set Bounds in the graph settings). Unconnected pins keep the material's own values. Material Attributes takes a whole layer (Make Attributes, Layer Blend, a layer function); pins connected separately win over it.",
+            );
+        }
+        NodeKind::FunctionInput { name, ty, default } => {
+            changed |= row(u, "Name", |u| u.text_edit_singleline(name).changed());
+            changed |= type_row(u, ty);
+            if !matches!(ty, ValueType::Texture | ValueType::Attributes) {
+                let mut choice = default.choice();
+                let labels: Vec<&str> = mg::FunctionDefault::CHOICES
+                    .iter()
+                    .map(|(_, l)| *l)
+                    .collect();
+                if row(u, "Unconnected", |u| {
+                    widgets::combo(u, ("mg_fn_default", id), &mut choice, &labels)
+                }) {
+                    *default = match mg::FunctionDefault::CHOICES[choice].0 {
+                        mg::FunctionDefault::Value(_) => mg::FunctionDefault::Value(Vec4::ZERO),
+                        d => d,
+                    };
+                    changed = true;
+                }
+                if let mg::FunctionDefault::Value(v) = default {
+                    changed |= vec4_row(u, "Default", v);
+                }
+            }
+            widgets::hint(
+                u,
+                "An input of the function: calls connect to it (or use the default). Its Preview pin feeds the function's own preview.",
+            );
+            label = "Edit function input";
+        }
+        NodeKind::FunctionOutput { name, ty } => {
+            changed |= row(u, "Name", |u| u.text_edit_singleline(name).changed());
+            changed |= type_row(u, ty);
+            widgets::hint(
+                u,
+                "An output of the function. A function whose output is Attributes is a material layer: blend layers with Layer Blend into the Material Attributes pin.",
+            );
+            label = "Edit function output";
+        }
+        NodeKind::Function(call) => {
+            u.label(RichText::new(&call.path).small().color(PALETTE.text_dim));
+            if u.button(format!("{}  Open function", icons::ARROW_SQUARE_OUT))
+                .on_hover_text("Edit the function; every graph using it follows")
+                .clicked()
+            {
+                open(ui, &call.path.clone());
+            }
+        }
+        NodeKind::MakeAttributes | NodeKind::BreakAttributes | NodeKind::BlendAttributes => {
+            widgets::hint(
+                u,
+                "Material attributes travel as one wire (a layer): Make Attributes builds one, Break Attributes takes one apart, Layer Blend mixes two by Alpha (0: Base, 1: Layer), and the Material Output's Material Attributes pin uses the result.",
             );
         }
         NodeKind::Scalar(v) => {
@@ -1851,6 +1977,27 @@ fn node_details(u: &mut Ui, ui: &mut UiState, doc: &mut GraphDoc, id: u32) {
     }
 }
 
+/// The type picker of a function input or output.
+fn type_row(u: &mut Ui, ty: &mut ValueType) -> bool {
+    const TYPES: [ValueType; 6] = [
+        ValueType::Float,
+        ValueType::Vec2,
+        ValueType::Vec3,
+        ValueType::Vec4,
+        ValueType::Texture,
+        ValueType::Attributes,
+    ];
+    let mut i = TYPES.iter().position(|t| t == ty).unwrap_or(0);
+    let labels: Vec<&str> = TYPES.iter().map(|t| t.name()).collect();
+    if row(u, "Type", |u| {
+        widgets::combo(u, "mg_fn_type", &mut i, &labels)
+    }) {
+        *ty = TYPES[i];
+        return true;
+    }
+    false
+}
+
 fn param_hint(u: &mut Ui) {
     widgets::hint(
         u,
@@ -1875,7 +2022,21 @@ fn vec4_row(u: &mut Ui, label: &str, v: &mut Vec4) -> bool {
 }
 
 fn graph_details(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, doc: &mut GraphDoc) {
-    u.label(RichText::new("Material graph").strong());
+    let function = mg::is_function_path(&doc.path);
+    u.label(
+        RichText::new(if function {
+            "Material function"
+        } else {
+            "Material graph"
+        })
+        .strong(),
+    );
+    if function {
+        widgets::hint(
+            u,
+            "Its Function Input and Function Output nodes are what calls see. Add it to a graph with Add node → Functions; a function with an Attributes output is a layer (Add node → Layers).",
+        );
+    }
     let mut changed = false;
     if let Some(g) = doc.graph.as_mut() {
         changed |= row(u, "Description", |u| {
@@ -1928,9 +2089,25 @@ fn graph_details(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, doc: &mut 
         u.label(format!("{}  {} (texture)", icons::DIAMOND, t.name));
     }
     u.add_space(6.0);
-    u.label(RichText::new("Materials using it").color(PALETTE.text_dim));
-    let users = core.material_graph_users(&doc.path);
-    if users.is_empty() {
+    if function {
+        u.label(RichText::new("Graphs using it").color(PALETTE.text_dim));
+        let users = core.function_users(&doc.path);
+        if users.is_empty() {
+            widgets::hint(u, "None yet: Add node → Functions in a material graph.");
+        }
+        for g in users {
+            if u.link(file_name(&g)).on_hover_text(&g).clicked() {
+                open(ui, &g);
+            }
+        }
+    }
+    let users = if function {
+        Vec::new()
+    } else {
+        u.label(RichText::new("Materials using it").color(PALETTE.text_dim));
+        core.material_graph_users(&doc.path)
+    };
+    if users.is_empty() && !function {
         widgets::hint(
             u,
             "None yet: Create Material makes one (then Create material instance in its inspector for variations).",

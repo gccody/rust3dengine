@@ -18,8 +18,10 @@ use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{Vec2, Vec3};
 use ember_runtime::core::lookdev;
 use ember_runtime::core::material_graph::{
-    GraphDiagnostic, GraphParamInfo, GraphTextureInfo, MAX_GRAPH_BYTES, MaterialGraph, NodeKind,
-    compile, graph_path, graph_to_ron, parse_graph,
+    FunctionCall, FunctionSignature, GraphDiagnostic, GraphParamInfo, GraphShader,
+    GraphTextureInfo, MAX_GRAPH_BYTES, MaterialGraph, NodeKind, compile_with_functions,
+    function_path, function_preview, graph_path, graph_to_ron, is_function_path, new_function,
+    parse_graph, refresh_calls, signature,
 };
 use ember_runtime::core::material_instance::MaterialParameter;
 use ember_runtime::material_shaders::describe_graph;
@@ -59,11 +61,53 @@ pub struct MaterialGraphWrite {
     pub check: GraphCheck,
 }
 
-/// Checks `graph`: compiles it and validates the generated shader like a `.wgsl` file. A
-/// validation error of the generated code is put on the node it came from.
+/// A graph or material function path, normalized (`.matgraph` or `.matfunc`).
+///
+/// # Errors
+/// Any other path.
+pub fn editable_graph_path(path: &str) -> EditorResult<String> {
+    if is_function_path(path) {
+        function_path(path).map_err(|e| invalid(e.to_string()))
+    } else {
+        graph_path(path).map_err(|e| invalid(e.to_string()))
+    }
+}
+
+/// Checks `graph` without reading material functions (calls are errors); see
+/// [`EditorCore::check_graph_at`] for graphs in a project.
 #[must_use]
 pub fn check_graph(graph: &MaterialGraph) -> GraphCheck {
-    let shader = match compile(graph) {
+    check_graph_with(graph, false, &mut |p| {
+        Err(format!("{p}: material functions are not available here"))
+    })
+}
+
+/// Checks `graph` (a material function when `function`: its preview, with its interface
+/// checked too), reading the functions it calls through `load`: compiles it and validates
+/// the generated shader like a `.wgsl` file. A validation error of the generated code is
+/// put on the node it came from (the call node for code of an inlined function).
+pub fn check_graph_with(
+    graph: &MaterialGraph,
+    function: bool,
+    load: &mut dyn FnMut(&str) -> Result<MaterialGraph, String>,
+) -> GraphCheck {
+    if function && let Err(e) = signature(graph) {
+        return GraphCheck {
+            errors: vec![GraphDiagnostic {
+                node: None,
+                title: String::new(),
+                pin: None,
+                message: e,
+            }],
+            ..GraphCheck::default()
+        };
+    }
+    let compiled: Result<GraphShader, Vec<GraphDiagnostic>> = if function {
+        compile_with_functions(&function_preview(graph), load)
+    } else {
+        compile_with_functions(graph, load)
+    };
+    let shader = match compiled {
         Ok(s) => s,
         Err(errors) => {
             return GraphCheck {
@@ -154,9 +198,73 @@ fn file_name(path: &str) -> &str {
 }
 
 impl EditorCore {
-    /// Reads and parses the material graph `path`.
+    /// Reads material function `path` for compiling (any graph path is refused).
+    fn load_function(&self, path: &str) -> Result<MaterialGraph, String> {
+        let p = function_path(path).map_err(|e| e.to_string())?;
+        ember_runtime::material_shaders::read_graph(self.assets.as_ref(), &p)
+    }
+
+    /// Checks `graph`, stored at `path` (a material function when the path is a
+    /// `.matfunc`), with the project's material functions (see [`check_graph_with`]).
+    pub fn check_graph_at(&self, path: &str, graph: &MaterialGraph) -> GraphCheck {
+        check_graph_with(graph, is_function_path(path), &mut |p| {
+            self.load_function(p)
+        })
+    }
+
+    /// Updates the interface copies of `graph`'s Function nodes from the current
+    /// function files (dropping links to pins that are gone). Returns whether anything
+    /// changed.
+    pub fn refresh_function_calls(&self, graph: &mut MaterialGraph) -> bool {
+        refresh_calls(graph, &mut |p| self.load_function(p))
+    }
+
+    /// The project's material functions with their interfaces (functions whose file
+    /// cannot be read or whose interface is invalid are left out), sorted by path.
+    pub fn material_functions(&self) -> Vec<(String, FunctionSignature)> {
+        let mut out: Vec<(String, FunctionSignature)> = self
+            .assets
+            .list()
+            .into_iter()
+            .filter(|p| is_function_path(p))
+            .filter_map(|p| {
+                let sig = self
+                    .load_function(&p)
+                    .ok()
+                    .and_then(|g| signature(&g).ok())?;
+                Some((p, sig))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// A Function node kind calling `function` (with its current interface).
+    pub fn function_call(&self, function: &str) -> EditorResult<NodeKind> {
+        let path = function_path(function).map_err(|e| invalid(e.to_string()))?;
+        let g = self.load_function(&path).map_err(invalid)?;
+        let sig = signature(&g).map_err(|e| invalid(format!("{path}: {e}")))?;
+        Ok(NodeKind::Function(FunctionCall::new(&path, &sig)))
+    }
+
+    /// Creates the material function `path`: a pass-through (one input, one output), or a
+    /// material layer (a Make Attributes node with tint and roughness inputs feeding an
+    /// attributes output). Fails when the file exists. Undoable.
+    pub fn create_material_function(&mut self, path: &str, layer: bool) -> EditorResult<String> {
+        let path = function_path(path).map_err(|e| invalid(e.to_string()))?;
+        if self.assets.exists(&path) {
+            return Err(invalid(format!("`{path}` already exists")));
+        }
+        let label = format!("Create {}", file_name(&path));
+        self.write_material_graph(&path, &new_function(layer), &label)?;
+        self.log
+            .info("editor", format!("created material function {path}"));
+        Ok(path)
+    }
+
+    /// Reads and parses the material graph or material function `path`.
     pub fn read_material_graph(&self, path: &str) -> EditorResult<MaterialGraph> {
-        let path = graph_path(path).map_err(|e| invalid(e.to_string()))?;
+        let path = editable_graph_path(path)?;
         if self
             .assets
             .size(&path)
@@ -173,9 +281,9 @@ impl EditorCore {
         parse_graph(&text).map_err(|e| invalid(format!("{path}: {e}")))
     }
 
-    /// Checks the material graph file `path` (see [`check_graph`]).
+    /// Checks the material graph file `path` (see [`EditorCore::check_graph_at`]).
     pub fn check_material_graph(&self, path: &str) -> EditorResult<GraphCheck> {
-        Ok(check_graph(&self.read_material_graph(path)?))
+        Ok(self.check_graph_at(path, &self.read_material_graph(path)?))
     }
 
     /// Writes `graph` to `path` as one undo step labelled `label` (empty: "Edit <file>").
@@ -187,7 +295,7 @@ impl EditorCore {
         graph: &MaterialGraph,
         label: &str,
     ) -> EditorResult<MaterialGraphWrite> {
-        let path = graph_path(path).map_err(|e| invalid(e.to_string()))?;
+        let path = editable_graph_path(path)?;
         graph.check_limits().map_err(|e| invalid(e.to_string()))?;
         let text = graph_to_ron(graph).map_err(|e| invalid(e.to_string()))?;
         if text.len() > MAX_GRAPH_BYTES {
@@ -215,7 +323,7 @@ impl EditorCore {
             }
         }
         Ok(MaterialGraphWrite {
-            check: check_graph(graph),
+            check: self.check_graph_at(&path, graph),
             path,
             changed,
         })
@@ -228,11 +336,17 @@ impl EditorCore {
         path: &str,
         graph: Option<&MaterialGraph>,
     ) -> EditorResult<String> {
-        let path = graph_path(path).map_err(|e| invalid(e.to_string()))?;
+        let path = editable_graph_path(path)?;
         if self.assets.exists(&path) {
             return Err(invalid(format!("`{path}` already exists")));
         }
-        let graph = graph.cloned().unwrap_or_else(starter_graph);
+        let graph = graph.cloned().unwrap_or_else(|| {
+            if is_function_path(&path) {
+                new_function(false)
+            } else {
+                starter_graph()
+            }
+        });
         let label = format!("Create {}", file_name(&path));
         self.write_material_graph(&path, &graph, &label)?;
         self.log
@@ -273,7 +387,7 @@ impl EditorCore {
         if self.assets.exists(&path) {
             return Err(invalid(format!("material asset `{path}` already exists")));
         }
-        let shader = compile(&g).ok();
+        let shader = compile_with_functions(&g, &mut |p| self.load_function(p)).ok();
         let mut m = Material {
             shader: Some(graph.clone()),
             shader_textures: g.default_textures(),
@@ -319,6 +433,31 @@ impl EditorCore {
         self.log
             .info("editor", format!("created material {path} from {graph}"));
         Ok(path)
+    }
+
+    /// Material graphs and functions of the project that call function `function`
+    /// directly, sorted.
+    pub fn function_users(&self, function: &str) -> Vec<String> {
+        let Ok(function) = function_path(function) else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = self
+            .assets
+            .list()
+            .into_iter()
+            .filter(|p| {
+                ember_runtime::core::material_graph::is_graph_path(p) || is_function_path(p)
+            })
+            .filter(|p| {
+                self.read_material_graph(p).is_ok_and(|g| {
+                    g.nodes
+                        .iter()
+                        .any(|n| matches!(&n.kind, NodeKind::Function(c) if c.path == function))
+                })
+            })
+            .collect();
+        out.sort();
+        out
     }
 
     /// Material assets of the project whose shader is graph `graph`.

@@ -127,6 +127,20 @@ pub const SCRIPT_TEMPLATES: &[ScriptTemplate] = &[
         body: Some(BodyType::KinematicPosition),
     },
     ScriptTemplate {
+        name: "Disappearing platform",
+        description: "Flashes when the player steps on it, vanishes (the player falls through) and comes back after a few seconds. On a platform with a collider or a blockout piece.",
+        source: include_str!("../templates/scripts/disappearing_platform.spk"),
+        tags: &[],
+        body: None,
+    },
+    ScriptTemplate {
+        name: "Spinner",
+        description: "A bar or platform turning around one axis (degrees per second): kills on touch like a kill zone, or with Kills off just pushes and carries. Turns with a Kinematic body.",
+        source: include_str!("../templates/scripts/spinner.spk"),
+        tags: &[],
+        body: Some(BodyType::KinematicPosition),
+    },
+    ScriptTemplate {
         name: "Spawn point",
         description: "Where the player starts; brings it back (without reloading) when it falls, loses all its health or touches a kill zone. Counts respawns. Put it on a flat pad.",
         source: include_str!("../templates/scripts/spawn_point.spk"),

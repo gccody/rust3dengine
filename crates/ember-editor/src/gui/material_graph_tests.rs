@@ -242,3 +242,85 @@ fn a_wire_dropped_on_a_node_connects_to_its_first_free_input() {
     // No add menu opened: the drop found its pin.
     assert!(h.find("Add a node for this wire").is_none());
 }
+
+/// Nodes added one after another from the toolbar's Add node button (or at one
+/// pointer position) never land on each other or on the starter nodes.
+#[test]
+fn new_nodes_never_stack_on_other_nodes() {
+    use super::material_graph_view::node_rect;
+    let mut h = open(None);
+    for query in ["voronoi", "multiply", "lerp", "noise"] {
+        let button = h
+            .find_containing("Add node")
+            .expect("the toolbar's Add node");
+        h.click(button.center());
+        h.idle();
+        h.type_text(query);
+        h.idle();
+        h.key(Key::Enter, Modifiers::NONE);
+        h.idle();
+        h.idle();
+    }
+    let g = graph(&h);
+    assert_eq!(g.nodes.len(), 7, "{:?}", g.nodes);
+    let rects: Vec<_> = g
+        .nodes
+        .iter()
+        .map(|n| node_rect(&g, n.id).unwrap())
+        .collect();
+    for (i, a) in rects.iter().enumerate() {
+        for b in &rects[i + 1..] {
+            assert!(!a.intersects(*b), "{a:?} overlaps {b:?}");
+        }
+    }
+}
+
+#[test]
+fn a_project_function_is_added_from_the_menu_and_shows_its_own_pin_names() {
+    let dir_fn = "assets/functions/wet_rock.matfunc";
+    let mut h = Harness::with_screen(vec2(1600.0, 1000.0));
+    h.core.create_material_function(dir_fn, true).unwrap();
+    h.core.create_material_graph(GRAPH, None).unwrap();
+    h.ui.open_tab(Tab::MaterialGraph(GRAPH.into()));
+    for _ in 0..4 {
+        h.idle();
+    }
+    h.click_with(empty_spot(&h), PointerButton::Secondary);
+    h.idle();
+    h.type_text("wet rock");
+    h.idle();
+    assert!(
+        h.find_containing("Layer · wet_rock").is_some(),
+        "{:?}",
+        h.texts()
+    );
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    h.idle();
+    let g = graph(&h);
+    assert_eq!(
+        count(
+            &g,
+            |k| matches!(k, NodeKind::Function(c) if c.path == dir_fn)
+        ),
+        1,
+        "{:?}",
+        g.nodes
+    );
+    // The call shows the function's own input and output names.
+    assert!(h.find_containing("Tint").is_some(), "{:?}", h.texts());
+    assert!(h.find("Layer").is_some(), "{:?}", h.texts());
+    // Wire the layer into the Material Attributes: the graph still compiles.
+    let from = output_pin(&h, "Layer");
+    let to = input_pin(&h, "Material Attributes");
+    h.drag(from, to, 10);
+    h.idle();
+    h.idle();
+    assert!(h.find_containing("Compiles").is_some(), "{:?}", h.texts());
+    let g = graph(&h);
+    assert!(
+        g.links.iter().any(|l| l.input == "attributes"),
+        "{:?}",
+        g.links
+    );
+}

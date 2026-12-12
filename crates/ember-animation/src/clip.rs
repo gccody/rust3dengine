@@ -285,6 +285,14 @@ impl Channel {
         &self.times
     }
 
+    /// The stored values, flat: per keyframe `elements_per_key` elements of
+    /// [`Self::width`] floats (in-tangent, value, out-tangent for cubic splines), as glTF
+    /// stores them (for writing clips back out).
+    #[must_use]
+    pub fn values(&self) -> &[f32] {
+        &self.values
+    }
+
     /// Floats per sampled element (3, 4 or the morph target count).
     #[must_use]
     pub fn width(&self) -> usize {

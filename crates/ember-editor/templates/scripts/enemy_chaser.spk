@@ -18,6 +18,8 @@ export var target_tag: str = "player"
 // Walking speed (m/s); the Player controller walks at 6.
 export var speed: float = 2.5
 // How close (m) the player must come before it gives chase.
+// Create > Gameplay > Enemy lowers it in a small arena (6 m on a floor
+// 20 m across), so the player can get away.
 export var sight_range: float = 8.0
 // Damage per hit: sent as a number, like the Hazard template does (the
 // Player controller and Health templates take it in on_message).
@@ -37,6 +39,9 @@ export var knockback: float = 5.0
 export var turn_speed: float = 8.0
 // Whether it is chasing right now (other scripts can read it).
 export var chasing: bool = false
+
+// The tag of the Spawn point (the Spawn point template adds it).
+const SPAWN_TAG = "spawn_point"
 
 var player: entity
 // Seconds until the next look for a player (when there is none yet).
@@ -177,6 +182,12 @@ fn try_to_hit(dt: float) {
     cooldown = hit_cooldown
     stunned = pause_after_hit
     player.send(damage)
+    // The Spawn point shows who hurt the player last when it runs out of
+    // health ("Out of health: hit by Enemy").
+    let spawn = world.find_tagged(SPAWN_TAG)
+    if spawn.valid() and spawn.has_field("last_hurt_by") {
+        spawn.set_str("last_hurt_by", self.name)
+    }
     if knockback <= 0.0 {
         return
     }

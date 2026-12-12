@@ -9,12 +9,12 @@ use std::time::{Duration, SystemTime};
 use ember_runtime::core::assets::{AssetSource, FsAssetSource};
 use ember_runtime::core::glam::{Vec2, Vec3, Vec4};
 use ember_runtime::core::material_graph::{
-    MaterialGraph, MathOp, NodeKind, NoiseKind, TextureKind, catalog, graph_to_ron, node_inputs,
-    node_outputs,
+    FunctionCall, MaterialGraph, MathOp, NodeKind, NoiseKind, PinClass, TextureKind, ValueType,
+    catalog, graph_to_ron, new_function, node_inputs, node_outputs, signature,
 };
 use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{Material, MeshRenderer, Primitive, World};
-use ember_runtime::material_shaders::compile_reference;
+use ember_runtime::material_shaders::{compile_reference, shader_files};
 use ember_runtime::render::SceneRenderer;
 use ember_runtime::renderer::{CameraDesc, GpuContext};
 
@@ -57,18 +57,29 @@ fn every_catalog_node_passes_shader_validation_in_both_stages() {
             let t = tex_param(&mut g, "detail", TextureKind::Color);
             g.connect(t, "texture", id, "texture").unwrap();
         }
-        let first = node_outputs(&entry.kind)[0];
-        let (src, pin) =
-            if first.ty == Some(ember_runtime::core::material_graph::ValueType::Texture) {
-                let s = g.add_node(NodeKind::TextureSample, at()).unwrap();
-                g.connect(id, first.name, s, "texture").unwrap();
-                (s, "rgb")
-            } else {
-                (id, first.name)
-            };
+        // Layer inputs get a layer.
+        for p in node_inputs(&entry.kind)
+            .iter()
+            .filter(|p| p.class == PinClass::Fixed(ValueType::Attributes))
+        {
+            let m = g.add_node(NodeKind::MakeAttributes, at()).unwrap();
+            g.connect(m, "attributes", id, p.name).unwrap();
+        }
+        // A Function Output has no pins outside its function (see the layer test).
+        let Some(&first) = node_outputs(&entry.kind).first() else {
+            continue;
+        };
+        let (src, pin) = if first.ty == Some(ValueType::Texture) {
+            let s = g.add_node(NodeKind::TextureSample, at()).unwrap();
+            g.connect(id, first.name, s, "texture").unwrap();
+            (s, "rgb")
+        } else {
+            (id, first.name)
+        };
         // Into a surface pin (widening to vec3 where allowed) ...
         let target = match first.ty {
-            Some(ember_runtime::core::material_graph::ValueType::Vec2) => "metallic",
+            Some(ValueType::Attributes) => "attributes",
+            Some(ValueType::Vec2) => "metallic",
             _ => "emissive",
         };
         g.connect(src, pin, out, target).unwrap();
@@ -89,6 +100,90 @@ fn every_catalog_node_passes_shader_validation_in_both_stages() {
             assert!(r.is_ok(), "{} (vertex): {:?}", entry.title, r.err());
         }
     }
+}
+
+/// A layered material made of functions: a rock layer and a moss layer (each a material
+/// function with a noise-driven tint) blended by how much the surface faces up, plus a
+/// helper function the moss layer itself calls. The generated WGSL passes the full
+/// validation, problems inside a function name the call node, and the shader's files
+/// list every function so editing one reloads the material.
+#[test]
+fn layered_materials_built_from_functions_validate() {
+    let dir = tempfile::tempdir().unwrap();
+    let assets = FsAssetSource::new(dir.path());
+    // A helper: noise of the world position, scaled.
+    let mut speckle = new_function(false);
+    let input = speckle.nodes[0].id;
+    let output = speckle.nodes[1].id;
+    speckle.links.clear();
+    let noise = speckle
+        .add_node(NodeKind::Noise(NoiseKind::Gradient), at())
+        .unwrap();
+    speckle.connect(input, "value", noise, "scale").unwrap();
+    speckle.connect(noise, "value", output, "value").unwrap();
+    save(dir.path(), "functions/speckle.matfunc", &speckle);
+    // The moss layer calls the helper for its roughness.
+    let mut moss = new_function(true);
+    let make = moss
+        .nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::MakeAttributes)
+        .unwrap()
+        .id;
+    let call = moss
+        .add_node(
+            NodeKind::Function(FunctionCall::new(
+                "functions/speckle.matfunc",
+                &signature(&speckle).unwrap(),
+            )),
+            at(),
+        )
+        .unwrap();
+    moss.connect(call, "out1", make, "roughness").unwrap();
+    save(dir.path(), "functions/moss.matfunc", &moss);
+    save(dir.path(), "functions/rock.matfunc", &new_function(true));
+    let layer_sig = signature(&new_function(true)).unwrap();
+    let mut g = MaterialGraph::default();
+    let out = g.output_node().unwrap();
+    let rock = g
+        .add_node(
+            NodeKind::Function(FunctionCall::new("functions/rock.matfunc", &layer_sig)),
+            at(),
+        )
+        .unwrap();
+    let moss_call = g
+        .add_node(
+            NodeKind::Function(FunctionCall::new("functions/moss.matfunc", &layer_sig)),
+            at(),
+        )
+        .unwrap();
+    let blend = g.add_node(NodeKind::BlendAttributes, at()).unwrap();
+    let normal = g.add_node(NodeKind::WorldNormal, at()).unwrap();
+    let split = g.add_node(NodeKind::Split, at()).unwrap();
+    g.connect(rock, "out1", blend, "base").unwrap();
+    g.connect(moss_call, "out1", blend, "layer").unwrap();
+    g.connect(normal, "normal", split, "in").unwrap();
+    g.connect(split, "y", blend, "alpha").unwrap();
+    g.connect(blend, "attributes", out, "attributes").unwrap();
+    save(dir.path(), "materials/mossy_rock.matgraph", &g);
+    let r = compile_reference(&assets, "materials/mossy_rock.matgraph");
+    assert!(r.is_ok(), "{:?}", r.err());
+    let files: Vec<String> = shader_files(&assets, "materials/mossy_rock.matgraph")
+        .into_iter()
+        .map(|(f, _)| f)
+        .collect();
+    for f in [
+        "materials/mossy_rock.matgraph",
+        "functions/rock.matfunc",
+        "functions/moss.matfunc",
+        "functions/speckle.matfunc",
+    ] {
+        assert!(files.iter().any(|x| x == f), "{f} in {files:?}");
+    }
+    // A broken helper makes the material fail, naming the call in the graph.
+    std::fs::remove_file(dir.path().join("functions/speckle.matfunc")).unwrap();
+    let err = compile_reference(&assets, "materials/mossy_rock.matgraph").unwrap_err();
+    assert!(err.contains("moss") && err.contains("speckle"), "{err}");
 }
 
 /// A material an artist would build: scrolling, rotated, triplanar-detailed lava with

@@ -155,23 +155,40 @@ fn edit_transform(state: &mut GameState, id: EntityId, f: impl FnOnce(&mut Trans
     unit()
 }
 
+/// The renderer a look property reads: the entity's own, or the first of its
+/// parts' (a blockout piece's "Deck", a coin's "Disc"; see
+/// [`ember_core::parts`]).
 fn mesh_renderer(state: &GameState, id: EntityId) -> Result<MeshRenderer, String> {
     alive(state, id)?;
-    state
-        .world
-        .get::<MeshRenderer>(id)
-        .map(|m| (*m).clone())
-        .ok_or_else(|| format!("entity {id} has no mesh_renderer"))
+    let parts = ember_core::parts::mesh_parts(&state.world, id);
+    parts
+        .first()
+        .and_then(|&p| state.world.get::<MeshRenderer>(p).map(|m| (*m).clone()))
+        .ok_or_else(|| no_mesh_renderer(state, id))
 }
 
-fn edit_mesh(state: &mut GameState, id: EntityId, f: impl FnOnce(&mut MeshRenderer)) -> R {
+/// The error of a look property on an entity that draws nothing, naming it.
+pub(crate) fn no_mesh_renderer(state: &GameState, id: EntityId) -> String {
+    format!(
+        "entity {id} (\"{}\") has no mesh_renderer, and none of its parts draws a mesh",
+        state.world.name(id)
+    )
+}
+
+/// Applies `f` to the renderer of the entity, or of every one of its parts
+/// when it is built of parts (see [`mesh_renderer`]).
+fn edit_mesh(state: &mut GameState, id: EntityId, f: impl Fn(&mut MeshRenderer)) -> R {
     alive(state, id)?;
-    // In place, without cloning the material (which owns texture paths).
-    let mut m = state
-        .world
-        .get_mut::<MeshRenderer>(id)
-        .ok_or_else(|| format!("entity {id} has no mesh_renderer"))?;
-    f(&mut m);
+    let parts = ember_core::parts::mesh_parts(&state.world, id);
+    if parts.is_empty() {
+        return Err(no_mesh_renderer(state, id));
+    }
+    for p in parts {
+        // In place, without cloning the material (which owns texture paths).
+        if let Some(mut m) = state.world.get_mut::<MeshRenderer>(p) {
+            f(&mut m);
+        }
+    }
     unit()
 }
 
@@ -453,6 +470,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::bindings_lookdev::register(&mut r)?;
     crate::bindings_audio::register(&mut r)?;
     crate::bindings_nav::register(&mut r)?;
+    crate::bindings_paths::register(&mut r)?;
     crate::bindings_sequence::register(&mut r)?;
     crate::bindings_particles::register(&mut r)?;
     crate::bindings_shaders::register(&mut r)?;
@@ -1211,14 +1229,7 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             let id = entity(a, 0)?;
             alive(s, id)?;
             let flag = boolean(a, 1)?;
-            let mut c = s
-                .world
-                .get::<Collider>(id)
-                .map(|c| *c)
-                .ok_or_else(|| format!("entity {id} has no collider"))?;
-            c.is_sensor = flag;
-            s.world.insert(id, c).map_err(|e| e.to_string())?;
-            unit()
+            crate::bindings_physics::edit_collider(s, id, |c| c.is_sensor = flag)
         }
     ));
     reg!(r.method(

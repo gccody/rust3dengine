@@ -53,8 +53,12 @@ pub enum Command {
     NewMaterial,
     /// New animation graph asset.
     NewAnimGraph,
+    /// Open the Retarget Animations window (one model's clips on another's skeleton).
+    RetargetAnimations,
     /// New material graph asset (node material).
     NewMaterialGraph,
+    /// New material function asset (a reusable piece of graphs, or a material layer).
+    NewMaterialFunction,
     /// New sequence asset (cinematic timeline).
     NewSequence,
     /// New data asset (values of a script struct).
@@ -176,6 +180,8 @@ pub enum Command {
     ToggleObjectSnap,
     /// Turn the prop scatter brush on or off.
     ScatterTool,
+    /// Turn the mesh paint tool (vertex colours, textures) on or off.
+    PaintTool,
     /// Duplicate the selection several times with an offset.
     DuplicateArray,
     /// Save the selected prefab instance as a variant of its prefab.
@@ -207,6 +213,8 @@ pub enum Command {
     ToggleGrid,
     /// Toggle viewport statistics.
     ToggleStats,
+    /// Draw every collider while the game runs (solid, trigger, deadly).
+    ToggleCollisionShapes,
     /// Toggle per-draw GPU timings in the statistics.
     ToggleDrawTiming,
     /// Toggle the game UI preview in the edit view.
@@ -221,6 +229,14 @@ pub enum Command {
     NavClear,
     /// Fit every navmesh surface's bake box to the scene's geometry.
     NavFitBounds,
+    /// Add a point to the selected path after its selected point.
+    SplineAddPoint,
+    /// Put every point of the selected path on the surface under it.
+    SplineDropToGround,
+    /// Create a path starting at the selected object and make it follow it.
+    NewPathForSelection,
+    /// Add a waypoint to the selected object's patrol.
+    PatrolAddWaypoint,
     /// Size the selected UI image to its texture.
     UiNativeSize,
     /// Apply an anchor preset to the selected UI element: `(preset, also set the pivot,
@@ -360,7 +376,9 @@ impl Command {
         Command::NewScript,
         Command::NewMaterial,
         Command::NewAnimGraph,
+        Command::RetargetAnimations,
         Command::NewMaterialGraph,
+        Command::NewMaterialFunction,
         Command::NewSequence,
         Command::NewDataAsset,
         Command::RenderSequence,
@@ -425,6 +443,7 @@ impl Command {
         Command::ToggleSurfaceAlign,
         Command::ToggleObjectSnap,
         Command::ScatterTool,
+        Command::PaintTool,
         Command::CreatePrefabVariant,
         Command::EditableChildren,
         Command::CollapseAll,
@@ -493,6 +512,7 @@ impl Command {
         Command::Mesh(MeshCmd::ALL[22]),
         Command::Mesh(MeshCmd::ALL[23]),
         Command::ToggleStats,
+        Command::ToggleCollisionShapes,
         Command::ToggleDrawTiming,
         Command::ToggleGameUi,
         Command::ToggleNavMesh,
@@ -500,6 +520,10 @@ impl Command {
         Command::NavBake,
         Command::NavClear,
         Command::NavFitBounds,
+        Command::SplineAddPoint,
+        Command::SplineDropToGround,
+        Command::NewPathForSelection,
+        Command::PatrolAddWaypoint,
         Command::UiNativeSize,
         Command::ToggleParticlePreview,
         Command::ToggleSimpleInspector,
@@ -575,7 +599,9 @@ impl Command {
             Command::Import => "Import…",
             Command::NewMaterial => "New Material…",
             Command::NewAnimGraph => "New Animation Graph…",
+            Command::RetargetAnimations => "Retarget Animations…",
             Command::NewMaterialGraph => "New Material Graph…",
+            Command::NewMaterialFunction => "New Material Function…",
             Command::NewSequence => "New Sequence…",
             Command::NewDataAsset => "New Data Asset…",
             Command::RenderSequence => "Render Sequence…",
@@ -635,6 +661,7 @@ impl Command {
             Command::ToggleSurfaceAlign => "Toggle Align to Surface Normal",
             Command::ToggleObjectSnap => "Toggle Snap to Objects",
             Command::ScatterTool => "Scatter Props",
+            Command::PaintTool => "Paint Mesh",
             Command::CreatePrefabVariant => "Create Prefab Variant…",
             Command::EditableChildren => "Toggle Editable Children",
             Command::DuplicateArray => "Duplicate Array…",
@@ -650,6 +677,7 @@ impl Command {
             Command::ReloadPlugins => "Reload Editor Plugins",
             Command::ToggleGrid => "Toggle Grid",
             Command::ToggleStats => "Toggle Statistics",
+            Command::ToggleCollisionShapes => "Show Collision Shapes While Playing",
             Command::ToggleDrawTiming => "Toggle Per-Draw GPU Timings",
             Command::ToggleGameUi => "Toggle Game UI in Scene View",
             Command::ToggleNavMesh => "Toggle Navigation Mesh",
@@ -657,6 +685,10 @@ impl Command {
             Command::NavBake => "Bake Navigation Mesh",
             Command::NavClear => "Clear Baked Navigation Mesh",
             Command::NavFitBounds => "Fit Navigation Bounds to Scene",
+            Command::SplineAddPoint => "Add Point to Path",
+            Command::SplineDropToGround => "Drop Path Points to Ground",
+            Command::NewPathForSelection => "New Path for Selection",
+            Command::PatrolAddWaypoint => "Add Patrol Waypoint",
             Command::UiNativeSize => "Set UI Image to Native Size",
             Command::UiAnchorPreset(..) => "Apply Anchor Preset",
             Command::ToggleParticlePreview => "Toggle Particle Preview",
@@ -757,6 +789,22 @@ impl Command {
                 "config",
                 "table",
             ],
+            Command::PaintTool => &[
+                "vertex paint",
+                "vertex colors",
+                "vertex colours",
+                "texture paint",
+                "mask",
+                "mesh paint",
+                "brush",
+            ],
+            Command::NewMaterialFunction => &[
+                "material layer",
+                "sub graph",
+                "subgraph",
+                "reusable nodes",
+                "layered material",
+            ],
             Command::NewSequence => &[
                 "cinematic",
                 "cutscene",
@@ -773,6 +821,15 @@ impl Command {
                 "cinematic",
                 "frames",
                 "movie render queue",
+            ],
+            Command::RetargetAnimations => &[
+                "retarget",
+                "ik retargeter",
+                "avatar",
+                "humanoid",
+                "bone map",
+                "mixamo",
+                "bake animations",
             ],
             Command::NewAnimGraph => &[
                 "state machine",
@@ -859,10 +916,29 @@ impl Command {
                 "monitor",
             ],
             Command::ToggleDrawTiming => &["performance", "perf", "gpu", "draw calls"],
+            Command::ToggleCollisionShapes => &[
+                "colliders",
+                "hitboxes",
+                "triggers",
+                "kill zone",
+                "why did i die",
+                "debug physics",
+                "show collisions",
+            ],
             Command::ToggleNavMesh => &["navmesh", "pathfinding"],
             Command::NavBake => &["navmesh", "pathfinding", "ai"],
             Command::NavClear => &["navmesh"],
             Command::NavFitBounds => &["navmesh", "bounds", "fit", "volume", "extent"],
+            Command::SplineAddPoint => &["spline", "curve", "path", "point", "knot", "waypoint"],
+            Command::SplineDropToGround => {
+                &["spline", "path", "snap", "ground", "floor", "surface"]
+            }
+            Command::NewPathForSelection => {
+                &["spline", "move along", "rail", "track", "moving platform"]
+            }
+            Command::PatrolAddWaypoint => {
+                &["patrol", "waypoint", "move to", "ai", "guard", "enemy"]
+            }
             Command::BakeLighting => &["gi", "global illumination", "irradiance", "probes"],
             Command::BakeLightmaps => &[
                 "lightmap",
@@ -988,7 +1064,8 @@ impl Command {
             Command::Import => icons::DOWNLOAD_SIMPLE,
             Command::NewMaterial => icons::PALETTE,
             Command::NewAnimGraph => icons::GRAPH,
-            Command::NewMaterialGraph => icons::CIRCLE_HALF,
+            Command::RetargetAnimations => icons::PERSON_SIMPLE_RUN,
+            Command::NewMaterialGraph | Command::NewMaterialFunction => icons::CIRCLE_HALF,
             Command::NewSequence => icons::FILM_STRIP,
             Command::NewDataAsset => icons::LIST_BULLETS,
             Command::RenderSequence => icons::RECORD,
@@ -1040,6 +1117,7 @@ impl Command {
             Command::ToggleSurfaceAlign => icons::ARROW_FAT_UP,
             Command::ToggleObjectSnap => icons::BOUNDING_BOX,
             Command::ScatterTool => icons::PAINT_BRUSH,
+            Command::PaintTool => icons::PALETTE,
             Command::CreatePrefabVariant => icons::PACKAGE,
             Command::EditableChildren => icons::LOCK,
             Command::DuplicateArray => icons::DOTS_THREE,
@@ -1055,6 +1133,7 @@ impl Command {
             Command::ReloadPlugins => icons::PUZZLE_PIECE,
             Command::ToggleGrid => icons::GRID_FOUR,
             Command::ToggleStats => icons::GAUGE,
+            Command::ToggleCollisionShapes => icons::CUBE_TRANSPARENT,
             Command::ToggleDrawTiming => icons::GAUGE,
             Command::ToggleGameUi => icons::SQUARES_FOUR,
             Command::ToggleNavMesh => icons::MOUNTAINS,
@@ -1062,6 +1141,10 @@ impl Command {
             Command::NavBake => icons::FIRE,
             Command::NavClear => icons::TRASH,
             Command::NavFitBounds => icons::BOUNDING_BOX,
+            Command::SplineAddPoint => icons::PLUS,
+            Command::SplineDropToGround => icons::ARROW_DOWN,
+            Command::NewPathForSelection => icons::PATH,
+            Command::PatrolAddWaypoint => icons::MAP_PIN,
             Command::UiNativeSize => icons::FRAME_CORNERS,
             Command::UiAnchorPreset(..) => icons::ANCHOR,
             Command::ToggleParticlePreview => icons::FIRE,
@@ -1309,6 +1392,7 @@ impl Command {
             | Command::ToggleSurfaceAlign
             | Command::ToggleObjectSnap
             | Command::ScatterTool
+            | Command::PaintTool
             | Command::UiNativeSize
             | Command::UiAnchorPreset(..)
             // Camera views, bookmarks, ruler, placement, grid height.
@@ -1473,6 +1557,7 @@ impl Command {
             | Command::NewMaterial
             | Command::NewAnimGraph
             | Command::NewMaterialGraph
+            | Command::NewMaterialFunction
             | Command::NewSequence
             | Command::NewDataAsset
             | Command::RenderSequence => !playing,
@@ -1486,6 +1571,18 @@ impl Command {
             Command::ProfilerExport => !core.profiler.frames().is_empty(),
             Command::NavBake | Command::NavClear => super::nav_tools::can_bake(core),
             Command::NavFitBounds => super::nav_tools::can_bake(core) && !core.is_playing(),
+            Command::SplineAddPoint | Command::SplineDropToGround => {
+                !playing && super::spline_edit::selected_spline(core).is_some()
+            }
+            Command::NewPathForSelection => {
+                !playing
+                    && core.selection.len() == 1
+                    && core.selection.primary().is_some_and(|id| {
+                        core.world.contains(id)
+                            && !core.world.has::<ember_runtime::core::Spline>(id)
+                    })
+            }
+            Command::PatrolAddWaypoint => !playing && core.selection.len() == 1,
             Command::BakeReflectionProbes => crate::core::probe_count(core.active_world()) > 0,
             Command::BakeLighting => {
                 super::lighting_ui::bake_blocked_reason(playing, &core.world).is_none()
@@ -1724,6 +1821,14 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 name: "New Material Graph".into(),
             })
         }
+        Command::NewMaterialFunction => {
+            ui.dialog = Some(Dialog::NewMaterialFunction {
+                dir: super::dialogs::default_material_dir(&ui.assets.dir),
+                name: "New Material Function".into(),
+                layer: false,
+            })
+        }
+        Command::RetargetAnimations => super::retarget_ui::open(core, ui),
         Command::NewAnimGraph => {
             // From a selected animated model: a graph for its clips, assigned to it.
             let animated = core.selection.primary().and_then(|id| {
@@ -1874,6 +1979,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             });
         }
         Command::ScatterTool => super::scatter_tool::toggle(core, ui),
+        Command::PaintTool => super::paint_tool::toggle(core, ui),
         Command::CreatePrefabVariant => create_prefab_variant(core, ui),
         Command::EditableChildren => toggle_children_locked(core, ui),
         Command::ToggleObjectSnap => {
@@ -1920,17 +2026,36 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::ToggleGrid => ui.view.grid = !ui.view.grid,
         Command::ToggleStats => ui.view.stats = !ui.view.stats,
+        Command::ToggleCollisionShapes => {
+            ui.view.play_collision = !ui.view.play_collision;
+            ui.status(if ui.view.play_collision {
+                "Collision shapes show while playing: solid green, triggers blue, kill zones and hazards red"
+            } else {
+                "Collision shapes hidden"
+            });
+        }
         Command::ToggleDrawTiming => {
             // Draw timings show in the statistics overlay: turning them on shows it.
             ui.view.draw_timing = !ui.view.draw_timing;
             ui.view.stats |= ui.view.draw_timing;
         }
-        Command::ToggleGameUi => ui.view.game_ui = !ui.view.game_ui,
+        Command::ToggleGameUi => {
+            ui.view.game_ui_always = !ui.view.game_ui_always;
+            ui.status(if ui.view.game_ui_always {
+                "Game UI always shown in the scene view"
+            } else {
+                "Game UI shown only while a UI canvas or element is selected"
+            });
+        }
         Command::ToggleNavMesh => ui.view.navmesh = !ui.view.navmesh,
         Command::ToggleLightProbes => ui.view.probes = !ui.view.probes,
         Command::NavBake => super::nav_tools::bake(core, ui),
         Command::NavClear => super::nav_tools::clear(core, ui),
         Command::NavFitBounds => super::nav_tools::fit_bounds(core, ui),
+        Command::SplineAddPoint
+        | Command::SplineDropToGround
+        | Command::NewPathForSelection
+        | Command::PatrolAddWaypoint => super::spline_edit::run(cmd, ctx, core, ui),
         Command::UiNativeSize => super::ui_tools::set_native_size(core, ui),
         Command::UiAnchorPreset(preset, set_pivot, snap) => {
             super::ui_tools::apply_anchor_preset(core, ui, preset, set_pivot, snap)
@@ -3363,6 +3488,9 @@ pub const PRESETS: &[(&str, &str, &[(&str, &str)])] = &[
             ("Goal", icons::FLAG_CHECKERED),
             ("Coin", icons::COINS),
             ("Moving Platform", icons::ARROWS_HORIZONTAL),
+            ("Disappearing Platform", icons::CUBE_TRANSPARENT),
+            ("Spinner", icons::ARROWS_CLOCKWISE),
+            ("Spinning Platform", icons::CIRCLE),
             ("Enemy", icons::GHOST),
             ("Game Rules + HUD", icons::TROPHY),
             ("Title Screen", icons::GAME_CONTROLLER),
@@ -3408,7 +3536,11 @@ pub const PRESETS: &[(&str, &str, &[(&str, &str)])] = &[
     (
         "Navigation",
         icons::MOUNTAINS,
-        &[("NavMesh Surface", icons::MOUNTAINS)],
+        &[
+            ("NavMesh Surface", icons::MOUNTAINS),
+            // A spline for path followers and patrols (`core::splines`).
+            ("Path", icons::PATH),
+        ],
     ),
     (
         "Audio",
@@ -3482,6 +3614,9 @@ pub fn create_menu_at(
                     m.close();
                 }
             }
+            if *group == EFFECTS_GROUP {
+                project_effects_menu(m, core, ui, parent, at);
+            }
         });
         if *group == EFFECTS_GROUP {
             m.menu_button(format!("{}  Game UI", icons::SQUARES_FOUR), |m| {
@@ -3500,6 +3635,68 @@ pub fn create_menu_at(
             });
         }
     }
+}
+
+/// The project's shared effect assets at the end of Create → Effects: each
+/// creates an emitter following that asset (see
+/// [`EditorCore::create_effect_from_asset`]).
+fn project_effects_menu(
+    m: &mut Ui,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    parent: Option<EntityId>,
+    at: Option<Placement>,
+) {
+    let paths = core.effect_assets();
+    if paths.is_empty() {
+        return;
+    }
+    m.separator();
+    m.label(
+        egui::RichText::new("Project effects")
+            .color(super::theme::PALETTE.text_dim)
+            .size(11.0),
+    );
+    for path in paths {
+        let name = ember_runtime::core::effect_asset::effect_name(&path).to_string();
+        if m.button(format!("{}  {name}", icons::FIRE))
+            .on_hover_text(format!(
+                "{path}: a shared effect; the new emitter follows its changes"
+            ))
+            .clicked()
+        {
+            create_effect_asset_at(core, ui, &path, parent, at);
+            m.close();
+        }
+    }
+}
+
+/// Creates an emitter following the effect asset `path` where Create puts new
+/// objects (a little above the ground), selected.
+pub fn create_effect_asset_at(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    path: &str,
+    parent: Option<EntityId>,
+    at: Option<Placement>,
+) -> Option<EntityId> {
+    let at = at.unwrap_or_else(|| {
+        Placement::upright(
+            spawn_point_snapped(core, ui.prefs.snap_translate),
+            super::place_palette::placement_yaw(core, ui),
+        )
+    });
+    let parent = parent.or_else(|| core.placement_nest().parent);
+    let r = core.create_effect_from_asset(path, at.ground + at.up() * 0.05, parent);
+    let id = ui.report(r, |_| {
+        format!(
+            "Created {} (follows {path})",
+            ember_runtime::core::effect_asset::effect_name(path)
+        )
+    })?;
+    core.selection.set(Some(id));
+    super::hierarchy::reveal(core.active_world(), ui, id);
+    Some(id)
 }
 
 /// The Folder and Empty Child entries of the create menus.
@@ -3696,6 +3893,21 @@ fn create_preset_object(
     }
     if let Some(effect) = ember_runtime::core::EffectPreset::from_label(preset) {
         return create_effect(core, ui, effect, parent, at);
+    }
+    if preset == "Path" {
+        let name = match nest {
+            Some(_) => crate::core::unique_instance_name(core.active_world(), "Path"),
+            None => "Path".to_string(),
+        };
+        let parent = nest.map_or(parent, |n| n.parent);
+        // A little above the ground so the curve is not hidden in it.
+        let r = core.create_path(&name, at.ground + Vec3::Y * 0.05, None, false, parent);
+        let id = ui.report(r, |_| {
+            "Created a path — drag its points, Ctrl+click to add more; give an object a Path Follower to ride it".to_string()
+        })?;
+        core.selection.set(Some(id));
+        super::hierarchy::reveal(core.active_world(), ui, id);
+        return Some(id);
     }
     if let Some(piece) = crate::core::GameplayPreset::from_name(preset) {
         let script = core.gameplay_script_path(piece);
@@ -4333,6 +4545,23 @@ pub fn drop_asset(
             return;
         };
         attach_script(core, ui, target, path);
+    } else if ember_runtime::core::effect_asset::is_effect_path(&lower) {
+        // Onto an entity: its emitter (added when missing) follows the effect;
+        // on empty space: a new emitter where it was dropped.
+        if let Some(target) = onto {
+            let r = core.link_effect(target, path);
+            if ui
+                .report(r, |_| {
+                    format!("{} now uses the effect {path}", core.world.name(target))
+                })
+                .is_some()
+            {
+                core.selection.set(Some(target));
+            }
+        } else {
+            let at = at.map(|p| Placement::upright(p, 0.0));
+            create_effect_asset_at(core, ui, path, None, at);
+        }
     } else if lower.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION) {
         let Some(target) = onto else {
             ui.error("Drop the material onto a mesh to use it");
@@ -5467,6 +5696,10 @@ mod tests {
                     "Coin" => 2,
                     // Trigger root with its disc and arrow.
                     "Jump Pad" => 3,
+                    // Kinematic root with its hub and bar.
+                    "Spinner" => 3,
+                    // The disc with its stripe.
+                    "Spinning Platform" => 2,
                     // Rules, canvas and its three texts.
                     "Game Rules + HUD" => 5,
                     // Canvas, background, title, the column of three buttons
@@ -5504,7 +5737,7 @@ mod tests {
             PRESETS
                 .iter()
                 .skip(1)
-                .all(|(g, icon, items)| { !g.is_empty() && !icon.is_empty() && items.len() <= 12 })
+                .all(|(g, icon, items)| { !g.is_empty() && !icon.is_empty() && items.len() <= 14 })
         );
         // Area and spot lights from the menu hang in front of the camera,
         // above what the view looks at, and shine onto it; area lights are

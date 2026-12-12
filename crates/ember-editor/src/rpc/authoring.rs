@@ -22,8 +22,48 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "effects.create",
-        params: "preset: string, position?: [x, y, z] ([0, 0, 0]), parent?: int",
-        doc: "Create an entity named after a preset (Sparkles, Sparkle Burst, Fire, Smoke, Dust, Magic Swirl; case and spaces ignored) with its particle emitter at a world position, under `parent` if given. Undoable. Returns {id}.",
+        params: "preset?: string, asset?: string, position?: [x, y, z] ([0, 0, 0]), parent?: int",
+        doc: "Create an entity named after a preset (Sparkles, Sparkle Burst, Fire, Smoke, Dust, Magic Swirl; case and spaces ignored) with its particle emitter at a world position, under `parent` if given. With `asset` (a *.vfx.ron effect asset) instead of `preset`, the emitter follows that shared effect. Undoable. Returns {id}.",
+    },
+    MethodDoc {
+        name: "effects.assets",
+        params: "",
+        doc: "The project's shared effect assets: [{path, instances: [ids of emitters in the active world following it]}].",
+    },
+    MethodDoc {
+        name: "effects.asset",
+        params: "path: string",
+        doc: "The particle_emitter settings stored in a shared effect asset (*.vfx.ron).",
+    },
+    MethodDoc {
+        name: "effects.save_asset",
+        params: "id: int, path?: string",
+        doc: "Save an entity's particle emitter as a new shared effect asset (default: effects/<entity name>.vfx.ron, numbered when taken; an explicit path must be free and end in .vfx.ron) and make the emitter follow it. One undo step, the file included. Returns {path}.",
+    },
+    MethodDoc {
+        name: "effects.link",
+        params: "id: int, path: string",
+        doc: "Make an entity's particle emitter (added when missing) use a shared effect asset: it takes every setting of the asset and follows its changes. Undoable.",
+    },
+    MethodDoc {
+        name: "effects.unlink",
+        params: "id: int",
+        doc: "Stop an emitter following its shared effect; it keeps its current settings. Undoable.",
+    },
+    MethodDoc {
+        name: "effects.overrides",
+        params: "id: int",
+        doc: "An emitter's link: {effect (path or null), overrides: [field names it keeps its own values for]}. Editing a linked emitter's field (entity.set_component) makes it an override; setting it back to the asset's value removes it.",
+    },
+    MethodDoc {
+        name: "effects.apply",
+        params: "id: int",
+        doc: "Write a linked emitter's settings (overrides included) to its effect asset and update every other emitter following it (they keep their own overrides). One undo step, the file included. Returns {updated: [ids]}.",
+    },
+    MethodDoc {
+        name: "effects.revert",
+        params: "id: int, field?: string",
+        doc: "Give a linked emitter the asset's value back for one overridden field, or for every override without `field`. Undoable.",
     },
     MethodDoc {
         name: "gameplay.presets",
@@ -109,6 +149,11 @@ fn entity(p: &Value, name: &str) -> Result<Option<EntityId>, RpcError> {
     }
 }
 
+/// The required `id` parameter.
+fn req_entity(p: &Value) -> Result<EntityId, RpcError> {
+    entity(p, "id")?.ok_or_else(|| RpcError::invalid_params("missing `id`"))
+}
+
 fn vec3(p: &Value, name: &str) -> Result<Option<Vec3>, RpcError> {
     let Some(v) = param(p, name) else {
         return Ok(None);
@@ -142,6 +187,14 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 .collect(),
         )),
         "effects.create" => (|| {
+            if let Some(asset) = param(p, "asset").and_then(Value::as_str) {
+                let position = vec3(p, "position")?.unwrap_or(Vec3::ZERO);
+                let parent = entity(p, "parent")?;
+                let id = core
+                    .create_effect_from_asset(asset, position, parent)
+                    .map_err(from_editor)?;
+                return Ok(json!({"id": id.0}));
+            }
             let name = req_str(p, "preset")?;
             let preset = EffectPreset::from_label(name).ok_or_else(|| {
                 RpcError::invalid_params(format!(
@@ -159,6 +212,57 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 .create_effect(preset, position, parent)
                 .map_err(from_editor)?;
             Ok(json!({"id": id.0}))
+        })(),
+        "effects.assets" => Ok(Value::Array(
+            core.effect_assets()
+                .into_iter()
+                .map(|path| {
+                    let ids: Vec<u64> = core.effect_instances(&path).iter().map(|i| i.0).collect();
+                    json!({"path": path, "instances": ids})
+                })
+                .collect(),
+        )),
+        "effects.asset" => (|| {
+            let e = core
+                .effect_asset(req_str(p, "path")?)
+                .map_err(from_editor)?;
+            serde_json::to_value(e).map_err(|e| RpcError::app(e.to_string()))
+        })(),
+        "effects.save_asset" => (|| {
+            let id = req_entity(p)?;
+            let path = param(p, "path").and_then(Value::as_str);
+            let path = core.save_effect_asset(id, path).map_err(from_editor)?;
+            Ok(json!({"path": path}))
+        })(),
+        "effects.link" => (|| {
+            let id = req_entity(p)?;
+            core.link_effect(id, req_str(p, "path")?)
+                .map_err(from_editor)?;
+            Ok(Value::Null)
+        })(),
+        "effects.unlink" => (|| {
+            core.unlink_effect(req_entity(p)?).map_err(from_editor)?;
+            Ok(Value::Null)
+        })(),
+        "effects.overrides" => (|| {
+            let id = req_entity(p)?;
+            let world = core.active_world();
+            let e = world
+                .get::<ember_runtime::core::ParticleEmitter>(id)
+                .ok_or_else(|| {
+                    RpcError::invalid_params(format!("entity {id} has no particle emitter"))
+                })?;
+            Ok(json!({"effect": e.effect, "overrides": e.overrides}))
+        })(),
+        "effects.apply" => (|| {
+            let ids = core.apply_effect(req_entity(p)?).map_err(from_editor)?;
+            Ok(json!({"updated": ids.iter().map(|i| i.0).collect::<Vec<_>>()}))
+        })(),
+        "effects.revert" => (|| {
+            let id = req_entity(p)?;
+            let field = param(p, "field").and_then(Value::as_str);
+            core.revert_effect(id, field).map_err(from_editor)?;
+            Ok(Value::Null)
         })(),
         "gameplay.presets" => Ok(Value::Array(
             crate::core::GameplayPreset::ALL
@@ -300,4 +404,86 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
         })(),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::methods::{Effects, dispatch as rpc};
+    use super::*;
+
+    fn call(core: &mut EditorCore, method: &str, params: Value) -> Result<Value, RpcError> {
+        rpc(core, None, method, &params, &mut Effects::default())
+    }
+
+    #[test]
+    fn shared_effects_over_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let fire = call(&mut core, "effects.create", json!({"preset": "Fire"})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let saved = call(&mut core, "effects.save_asset", json!({"id": fire})).unwrap();
+        let path = saved["path"].as_str().unwrap().to_string();
+        assert_eq!(path, "effects/fire.vfx.ron");
+        let torch = call(
+            &mut core,
+            "effects.create",
+            json!({"asset": path, "position": [4, 0, 0]}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let listed = call(&mut core, "effects.assets", json!({})).unwrap();
+        assert_eq!(listed, json!([{"path": path, "instances": [fire, torch]}]));
+        // An edit over RPC becomes an override; apply spreads it.
+        call(
+            &mut core,
+            "component.patch",
+            json!({"id": fire, "component": "particle_emitter", "value": {"duration": 4.0}}),
+        )
+        .unwrap();
+        let link = call(&mut core, "effects.overrides", json!({"id": fire})).unwrap();
+        assert_eq!(link, json!({"effect": path, "overrides": ["duration"]}));
+        let applied = call(&mut core, "effects.apply", json!({"id": fire})).unwrap();
+        assert_eq!(applied, json!({"updated": [torch]}));
+        let asset = call(&mut core, "effects.asset", json!({"path": path})).unwrap();
+        assert_eq!(asset["duration"], json!(4.0));
+        assert!(asset.get("effect").is_none());
+        // Revert and unlink; errors are invalid params, not crashes.
+        assert!(
+            call(
+                &mut core,
+                "effects.revert",
+                json!({"id": torch, "field": "seed"})
+            )
+            .is_err()
+        );
+        call(&mut core, "effects.revert", json!({"id": torch})).unwrap();
+        call(&mut core, "effects.unlink", json!({"id": torch})).unwrap();
+        let link = call(&mut core, "effects.overrides", json!({"id": torch})).unwrap();
+        assert_eq!(link, json!({"effect": null, "overrides": []}));
+        call(
+            &mut core,
+            "effects.link",
+            json!({"id": torch, "path": path}),
+        )
+        .unwrap();
+        assert!(
+            call(
+                &mut core,
+                "effects.link",
+                json!({"id": torch, "path": "x.ron"})
+            )
+            .is_err()
+        );
+        assert!(call(&mut core, "effects.apply", json!({})).is_err());
+        assert!(
+            call(
+                &mut core,
+                "effects.asset",
+                json!({"path": "effects/none.vfx.ron"})
+            )
+            .is_err()
+        );
+    }
 }

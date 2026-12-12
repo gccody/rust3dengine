@@ -233,11 +233,11 @@ everything it can do.
 3. In **UI Text**, set **Align** to `Left`, **Outline width** to `2` (easy
    to read on any background) and **Size** to `48`. Leave **Text** empty.
 4. `‹Score›` now sits in the top-left corner of the Scene view, where the
-   game will show the score. The Scene view previews the game UI: the
-   **UI** button in the view's toolbar hides and shows it, and it is faded
-   unless a UI element is selected, so the level always shows through
-   (**View → Fade game UI unless a UI element is selected** turns that
-   off).
+   game will show the score. The Scene view previews the game UI while a
+   UI element is selected and hides it while you work on the level, so
+   menus never cover what you build; the **UI** button in the view's
+   toolbar (**UI hidden** / **UI editing** / **UI on**) switches it on for
+   good.
 
 **Shortcut:** **Create → Game UI → HUD Text** does steps 1 to 3 in one
 click: a big outlined text pinned to the top-left corner (rename it
@@ -423,7 +423,9 @@ the lava three times and **The lava got you!** appears.
 You don't have to write every rule yourself. **Create → Gameplay** makes
 ready-to-play pieces with their script already attached — **Spawn Point**,
 **Checkpoint**, **Kill Zone**, **Jump Pad**, **Goal**, **Coin**, **Moving
-Platform**, **Enemy**, **Game Rules + HUD** (a score, a timer, win and lose messages
+Platform**, **Disappearing Platform** (flashes, vanishes under the player and
+comes back), **Spinner** (a spinning bar that sends the player back; untick
+**Kills** to make it only push), **Spinning Platform**, **Enemy**, **Game Rules + HUD** (a score, a timer, win and lose messages
 and R to restart), **Title Screen** (the menu the game opens on: Play,
 Options with a volume slider, Quit) — and **Create → Game UI → HUD Text** is a big outlined
 text already pinned to the top-left corner, like the `Score` you made in
@@ -652,6 +654,22 @@ spread them further apart, put a **Create → Gameplay → Jump Pad** in front
 of a high platform (its **Launch Speed** sets how high it throws you), add
 **Create → Gameplay → Enemy**, or give the
 platforms colours and models from the [Starter Content](#starter-content).
+For a harder course add **Create → Gameplay → Disappearing Platform** and
+**Spinner** (its **Degrees Per Second** and **Axis** are in the inspector).
+
+**Why did I go back?** The respawn message says what sent you back
+("Touched Spinner", "Fell off the level"). To see every invisible trigger
+and kill zone while you play, click the see-through cube on the play
+toolbar (**Show collision shapes while playing**, also in the View menu):
+solid things are drawn green, triggers blue, and whatever kills or hurts
+red.
+
+**See-through or walk-through platforms.** A blockout platform draws and
+collides through its part (the `Deck` child). Its inspector has a **Parts**
+card with **Solid** (untick it and the player walks through, like Roblox's
+CanCollide), **Visible**, **Transparency** and **Colour**, and in a script
+`self.solid = false` or `self.alpha = 0.3` on the platform itself works the
+same way.
 The **Place** strip under the Scene view (**B**) puts platforms, ramps and
 stairs where you click, which is quicker than typing positions once you get
 going.

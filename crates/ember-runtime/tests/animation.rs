@@ -1096,6 +1096,46 @@ fn borrowed_animations_play_retargeted_on_a_differently_built_rig() {
 }
 
 #[test]
+fn a_retarget_being_set_up_is_built_from_its_own_settings() {
+    use ember_runtime::core::import_settings::AnimationSource;
+    use ember_runtime::ember_animation::Property;
+    // The saved settings leave the left thigh out; the library being set up does not see
+    // them, nor the hero's own clips (its Wave does not hide the mannequin's).
+    let assets = biped_assets(&[("thigh_l", "")]);
+    let source = AnimationSource {
+        model: MANNEQUIN.into(),
+        ..AnimationSource::default()
+    };
+    let library =
+        ember_runtime::animation::retargeted_library(assets.as_ref(), HERO, &source).unwrap();
+    assert_eq!(library.clip_names(), ["Walk", "Wave"]);
+    assert_eq!(library.clip_origin(1), Some(MANNEQUIN));
+    let walk = &library.clips()[library.clip_index("Walk").unwrap()];
+    assert!(
+        walk.channel(4, Property::Rotation).is_some(),
+        "the left thigh moves"
+    );
+    assert_eq!(library.node_parents().len(), library.node_count());
+    assert_eq!(library.node_parents()[5], Some(4), "calf under thigh");
+    assert!(library.default_root_motion_node().is_some());
+    // Its own bone map applies.
+    let only_right = AnimationSource {
+        bone_map: [("thigh_l".to_string(), String::new())].into(),
+        ..source.clone()
+    };
+    let library =
+        ember_runtime::animation::retargeted_library(assets.as_ref(), HERO, &only_right).unwrap();
+    let walk = &library.clips()[library.clip_index("Walk").unwrap()];
+    assert!(walk.channel(4, Property::Rotation).is_none());
+    // A model cannot be its own source.
+    let own = AnimationSource {
+        model: HERO.into(),
+        ..AnimationSource::default()
+    };
+    assert!(ember_runtime::animation::retargeted_library(assets.as_ref(), HERO, &own).is_err());
+}
+
+#[test]
 fn the_bone_map_overrides_matches_and_reports_bad_names() {
     use ember_runtime::core::import_settings::AnimationSource;
     // Unmatching the left thigh: the hero's left leg no longer follows the walk.

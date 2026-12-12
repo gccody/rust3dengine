@@ -150,7 +150,7 @@ pub(crate) fn sync_touched(
 
 /// The entities whose records differ between two snapshots (added ones
 /// included).
-fn changed_entities(before: &Snapshot, after: &Snapshot) -> BTreeSet<EntityId> {
+pub(crate) fn changed_entities(before: &Snapshot, after: &Snapshot) -> BTreeSet<EntityId> {
     let mut changed: BTreeSet<EntityId> = before
         .records
         .iter()
@@ -1335,7 +1335,8 @@ impl EditorCore {
 
     /// Hot reload: notices changed asset files and reloads them. Prefabs
     /// that changed on disk update their instances in the edited world as
-    /// one undo step (see [`EditorCore::push_prefab_reload`]); in play mode
+    /// one undo step (see [`EditorCore::push_prefab_reload`]), and so do
+    /// particle emitters following a changed effect asset; in play mode
     /// the running game reloads its scripts, sounds, models and prefabs.
     /// Textures and models shown in the viewport reload in the renderer by
     /// themselves, and the snapping geometry forgets changed models.
@@ -1347,9 +1348,10 @@ impl EditorCore {
             self.pump_play_log();
             return changed;
         }
+        let effects = self.poll_effect_changes();
         let changed = self.prefabs.changed_paths();
         if changed.is_empty() {
-            return changed;
+            return effects;
         }
         // Overrides are recorded against the old versions first.
         self.prefabs.sync_all(&mut self.world);
@@ -1378,6 +1380,8 @@ impl EditorCore {
         self.log_prefab_warnings();
         self.prune_selection();
         self.refresh_prefab_problems();
+        let mut changed = changed;
+        changed.extend(effects);
         changed
     }
 

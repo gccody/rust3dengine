@@ -32,6 +32,7 @@ use crate::physics::{CharacterController, InterpolatedPose, Joint, MeshCollider}
 use crate::prefab::PrefabInstance;
 use crate::render_features::{PostProcessVolume, ReflectionProbe};
 use crate::sequence::SequencePlayer;
+use crate::spline::{NavPatrol, PathFollower, Spline};
 use crate::ui::{
     UiButton, UiCanvas, UiContentFit, UiDropdown, UiGroup, UiImage, UiLayout, UiLayoutElement,
     UiNavigation, UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,
@@ -423,6 +424,9 @@ define_components! {
     Vehicle => vehicle: Vehicle,
     VehicleWheel => vehicle_wheel: VehicleWheel,
     NetworkSync => network_sync: NetworkSync,
+    Spline => spline: Spline,
+    PathFollower => path_follower: PathFollower,
+    NavPatrol => nav_patrol: NavPatrol,
     EditorFlags => editor_flags: EditorFlags,
 }
 
@@ -447,7 +451,8 @@ impl EntityRecord {
     /// targets (of every script), skin joints, animator
     /// nodes, UI widget references (slider fill/handle, toggle graphic,
     /// text-field text, scroll-view content, navigation targets), particle
-    /// sub-emitter targets, IK targets, poles and pelvises, the entity
+    /// sub-emitter targets, IK targets, poles and pelvises, path follower
+    /// paths and patrol routes, the entity
     /// map of a prefab instance and the references held by its override
     /// values. `f` maps an id to its replacement, or to `None` to
     /// drop the reference (the parent is removed, a joint target or script
@@ -518,6 +523,12 @@ impl EntityRecord {
         }
         if let Some(ik) = &mut self.foot_ik {
             remap_one(&mut ik.pelvis);
+        }
+        if let Some(f) = &mut self.path_follower {
+            remap_one(&mut f.path);
+        }
+        if let Some(p) = &mut self.nav_patrol {
+            remap_one(&mut p.route);
         }
         if let Some(n) = &mut self.ui_navigation {
             for t in n.targets_mut() {

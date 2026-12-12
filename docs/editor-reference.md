@@ -304,6 +304,70 @@ stuck, this shows whether it hangs on an edge, stands on something you
 cannot see, or is pressed into a wall; `play.characters` returns the same
 over RPC.
 
+**Paths, followers and patrols.** **Create → Navigation → Path** adds a
+spline: a smooth curve through points drawn in the scene view (every path
+shows as a faint line; the selected one brightly with numbered points).
+Drag a point to move it over the ground at its height (**Shift**: up and
+down, hold **S**: onto the surface under the cursor); **Ctrl+click** adds a
+point where you click, after the selected one. Select a point to edit its
+**shape** in the inspector: Smooth (automatic), Corner, or Mirrored / Free
+handles you drag in the view. **Add point** and **Drop to ground** sit in the
+Spline section (also in the command palette), and **Closed loop** joins the
+ends. Give anything a **Path Follower** (Add Component, or **New Path for
+Selection** from the palette, which draws a path ahead of it) to move it along the
+curve while playing: speed, Once / Loop / Back and forth, waiting and easing
+at the ends, facing the way it goes; a kinematic platform carries the player,
+a character walks through its controller (its animator sees it walk). A
+**Patrol** walks a nav agent between waypoints (Ctrl+click them in the view
+like path points, or point it at a route object whose spline or child
+markers are the waypoints); one waypoint with Once is a Move To. The section
+says what is missing (a Nav Agent, a NavMesh Surface, waypoints). Over RPC:
+`spline.*`, `path.*`, `patrol.*` and `play.path_state`.
+
+## Mesh painting
+
+**Tools → Paint Mesh** (or the command palette, "vertex paint"; **Paint…** on the
+Vertex colours row of a mesh renderer) paints the selected objects with a brush, like
+Unreal's mesh paint mode. Click an object to select what to paint (clicks off the
+selection still select), then drag over it: the ring on the surface shows the brush in
+the colour it paints, the dashed inner ring where its falloff starts. **Shift+drag**
+paints the erase colour, **Ctrl+click** picks the colour under the cursor (the
+eyedropper), **Esc** stops. Each stroke is one **Undo**.
+
+* **Vertex colours** paint the object's own colours (they replace the mesh's and are
+  saved with the scene, per object: two copies of one rock carry different moss). Use
+  them as masks for layered materials (the **Vertex blend** shader, a material graph's
+  Vertex Color node driving a Layer Blend), tints or dirt. **Clear** (in the panel or
+  on the inspector's Vertex colours row) gives the mesh its own colours back. Skinned
+  meshes cannot be painted; the detail follows the mesh's vertices.
+* **Texture** paints into a PNG the object's material uses, through its UVs (the
+  brush is a sphere, so seams and UV islands paint continuously). The list shows the
+  material's paintable textures; **New** makes one for a slot (base colour,
+  occlusion, metallic/roughness, or a shader's texture parameter such as a material
+  graph's mask), sized 256 to 4096, and assigns it (to the material asset when the
+  object has one, so every object using that material shows it). A stroke shows live
+  and saves the PNG when you let go; undo restores the file.
+
+The panel holds the brush: **Colour** and **Erase** colour (swap them with the arrows),
+**Channels** (R, G, B, A: paint a mask into one channel and leave the others alone),
+**Radius** in metres, **Strength** (how far one dab moves towards the colour),
+**Falloff** (Smooth, Linear, Hard) and **Front faces only** (on: surfaces facing away,
+such as the far side of a wall, are left alone). **Fill** fills the whole target.
+Colours are stored as picked: 50% grey is a 0.5 mask. Over RPC: `paint.*`.
+
+## Retargeting animations
+
+**Tools → Retarget Animations…** (palette: "retarget", "mixamo") plays one model's
+clips on another model's skeleton side by side: pick the **Source** (the clips) and the
+**Target** (it opens on the selected object's model). The source plays on the left, the
+target the same clip retargeted on the right, in lockstep; pick the clip, scrub, show
+the bones. The **Bone map** below is the import settings' (bones match by name; pick a
+source bone where they do not), and every pick shows at once. **Use on <target>** saves
+the source in the target's import settings; **Bake clips** writes the retargeted clips to
+a `.glb` of their own that plays without the source (one undo step), and **Use baked
+clips** switches the target to it. See Retargeting in `docs/animation.md`. Over
+RPC: `retarget.*`.
+
 ## The script editor
 
 In a script, **Ctrl+F** finds, **Ctrl+H** replaces and **Ctrl+W** closes the
