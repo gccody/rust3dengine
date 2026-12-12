@@ -76,8 +76,14 @@ use ember_renderer::{
 };
 
 mod editable_meshes;
+mod lightmaps;
 mod model_loads;
 mod particle_draws;
+
+pub use lightmaps::{
+    LightmapBake, LightmapInfo, MAX_LIGHTMAPPED_DRAWS, bake_settings as lightmap_bake_settings,
+    lightmap_key, object_id as lightmap_object_id, same_place,
+};
 
 pub use editable_meshes::editable_mesh_parts;
 
@@ -1353,6 +1359,8 @@ pub struct SceneRenderer {
     debug_view: DebugView,
     /// Irradiance volumes light the frames (an editor view switches them off to compare).
     baked_gi: bool,
+    /// The scene's loaded lightmaps (`render/lightmaps.rs`).
+    lightmap: lightmaps::LightmapState,
     last_render: Option<Instant>,
     errors: Vec<String>,
     draws: Vec<DrawItem>,
@@ -1759,6 +1767,7 @@ impl SceneRenderer {
             lut_files: Vec::new(),
             debug_view: DebugView::Lit,
             baked_gi: true,
+            lightmap: lightmaps::LightmapState::default(),
             last_render: None,
             errors: Vec::new(),
             draws: Vec::new(),
@@ -1978,6 +1987,10 @@ impl SceneRenderer {
     /// Whether irradiance volumes light the following frames (on by default). The editor
     /// switches them off to show a scene without its baked GI; probe captures keep them.
     pub fn set_baked_gi(&mut self, on: bool) {
+        if self.baked_gi != on {
+            // Lightmaps are part of the draws.
+            self.draw_epoch += 1;
+        }
         self.baked_gi = on;
     }
 
@@ -2677,6 +2690,7 @@ impl SceneRenderer {
         let scene = SceneContents::gather_lights(world, &inactive);
         let sky_sun = sky_sun(world, &scene.suns);
         self.sync_environment(ctx, assets, &settings.environment, sky_sun);
+        self.sync_lightmaps(ctx, assets, &settings.environment);
         self.point_lights.clear();
         self.spot_lights.clear();
         self.directional_lights.clear();
@@ -3586,6 +3600,11 @@ impl SceneRenderer {
         if hit
             && let Some(cached) = self.draw_cache.get_mut(&id)
             && cached.epoch == self.draw_epoch
+            // A lightmapped mesh that moved is stale: resolve it again (without).
+            && !cached
+                .items
+                .iter()
+                .any(|i| i.lightmap.is_some() && !same_place(&i.transform, &transform))
         {
             *cached.last_used.get_mut() = self.extract_count;
             if let Some(lod) = &cached.lod {
@@ -3796,6 +3815,24 @@ impl SceneRenderer {
     /// with the mesh renderer's material.
     #[allow(clippy::too_many_arguments)]
     fn push_mesh(
+        &mut self,
+        ctx: &GpuContext,
+        world: &World,
+        assets: &dyn AssetSource,
+        id: EntityId,
+        mr: &MeshRenderer,
+        mesh: &MeshSource,
+        transform: Mat4,
+        fade: f32,
+    ) {
+        let first = self.draws.len();
+        self.push_mesh_draws(ctx, world, assets, id, mr, mesh, transform, fade);
+        self.apply_lightmaps(id, mr.lightmap, mesh, &transform, first);
+    }
+
+    /// [`Self::push_mesh`] without lightmaps.
+    #[allow(clippy::too_many_arguments)]
+    fn push_mesh_draws(
         &mut self,
         ctx: &GpuContext,
         world: &World,

@@ -1718,6 +1718,12 @@ impl Renderer {
         MeshHandle { index, generation }
     }
 
+    /// Index count of a mesh (`None` for unknown handles; 0 for empty meshes).
+    #[must_use]
+    pub fn mesh_index_count(&self, mesh: MeshHandle) -> Option<u32> {
+        Some(self.meshes.get(mesh.index, mesh.generation)?.index_count)
+    }
+
     /// Local-space bounds of a mesh (`None` for unknown handles and empty meshes).
     #[must_use]
     pub fn mesh_bounds(&self, mesh: MeshHandle) -> Option<Aabb> {

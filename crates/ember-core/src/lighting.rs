@@ -30,6 +30,8 @@ use crate::lookdev::DEFAULT_TEMPERATURE;
 
 /// File suffix of baked irradiance volumes.
 pub const IRRADIANCE_EXTENSION: &str = ".irradiance";
+/// File suffix of a scene's baked lightmaps.
+pub const LIGHTMAP_EXTENSION: &str = ".lightmap";
 /// Largest probe count along one axis of a volume.
 pub const MAX_PROBES_PER_AXIS: u32 = 64;
 /// Largest probe count of one volume.
@@ -323,6 +325,91 @@ pub fn default_irradiance_path(scene_path: Option<&str>, entity: u64) -> String 
         })
         .unwrap_or_else(|| "lighting/untitled".to_string());
     format!("{stem}.{entity}{IRRADIANCE_EXTENSION}")
+}
+
+/// Where a scene's lightmap bake is saved: next to the scene, with
+/// [`LIGHTMAP_EXTENSION`] (`scenes/level.scene.ron` → `scenes/level.lightmap`; an unsaved
+/// scene bakes to `lighting/untitled.lightmap`).
+#[must_use]
+pub fn default_lightmap_path(scene_path: Option<&str>) -> String {
+    let stem = scene_path
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            p.strip_suffix(".scene.ron")
+                .or_else(|| p.strip_suffix(".ron"))
+                .unwrap_or(p)
+                .to_string()
+        })
+        .unwrap_or_else(|| "lighting/untitled".to_string());
+    format!("{stem}{LIGHTMAP_EXTENSION}")
+}
+
+/// A scene's baked lightmaps (`EnvironmentSettings::lightmaps`): where the bake is and how
+/// the next one samples the scene. Static meshes take part when their
+/// [`crate::components::MeshLightmap::enabled`] is on; lights stay real time and the
+/// lightmap holds the indirect light (sky, bounces, emissive surfaces). See
+/// `docs/renderer.md` ("Baked lightmaps").
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LightmapSettings {
+    /// The baked lightmaps (a [`LIGHTMAP_EXTENSION`] file); `None` until baked.
+    pub data: Option<String>,
+    /// Lightmap texels per metre of surface.
+    pub texels_per_meter: f32,
+    /// Width and height of a lightmap page in texels.
+    pub page_size: u32,
+    /// Rays per texel.
+    pub samples: u32,
+    /// Times light may bounce.
+    pub bounces: u32,
+    /// Filter the noise after tracing.
+    pub denoise: bool,
+}
+
+impl Default for LightmapSettings {
+    fn default() -> Self {
+        Self {
+            data: None,
+            texels_per_meter: 8.0,
+            page_size: 1024,
+            samples: 128,
+            bounces: 3,
+            denoise: true,
+        }
+    }
+}
+
+/// Largest lightmap page size.
+pub const MAX_LIGHTMAP_PAGE: u32 = 4096;
+/// Most rays per lightmap texel.
+pub const MAX_LIGHTMAP_SAMPLES: u32 = 4096;
+/// Most light bounces of a lightmap bake.
+pub const MAX_LIGHTMAP_BOUNCES: u32 = 8;
+
+impl LightmapSettings {
+    /// Whether these are the defaults (scenes do not write them then).
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// A copy with every value finite and inside its range (the page size a power of two).
+    #[must_use]
+    pub fn sanitized(&self) -> Self {
+        let page = self.page_size.clamp(64, MAX_LIGHTMAP_PAGE);
+        Self {
+            data: self.data.clone().filter(|p| !p.is_empty()),
+            texels_per_meter: finite_or(self.texels_per_meter, 8.0).clamp(0.05, 1024.0),
+            page_size: if page.is_power_of_two() {
+                page
+            } else {
+                page.next_power_of_two().min(MAX_LIGHTMAP_PAGE)
+            },
+            samples: self.samples.clamp(1, MAX_LIGHTMAP_SAMPLES),
+            bounces: self.bounces.clamp(1, MAX_LIGHTMAP_BOUNCES),
+            denoise: self.denoise,
+        }
+    }
 }
 
 /// Where a bake for a dynamic volume saves the probes' surface captures: next to its
@@ -805,6 +892,39 @@ mod tests {
         assert_eq!(v.normal_bias_for(Vec3::splat(4.0), [4, 2, 4]), 0.1);
         v.normal_bias = f32::NAN;
         assert_eq!(v.normal_bias_for(Vec3::splat(4.0), [4, 2, 4]), 0.0);
+    }
+
+    #[test]
+    fn lightmaps_bake_next_to_the_scene_and_sanitize_their_settings() {
+        assert_eq!(
+            default_lightmap_path(Some("scenes/level.scene.ron")),
+            "scenes/level.lightmap"
+        );
+        assert_eq!(default_lightmap_path(None), "lighting/untitled.lightmap");
+        let wild = LightmapSettings {
+            data: Some(String::new()),
+            texels_per_meter: f32::NAN,
+            page_size: 1000,
+            samples: 0,
+            bounces: 99,
+            denoise: false,
+        }
+        .sanitized();
+        assert_eq!(wild.data, None);
+        assert_eq!(wild.texels_per_meter, 8.0);
+        assert_eq!(wild.page_size, 1024);
+        assert_eq!(wild.samples, 1);
+        assert_eq!(wild.bounces, MAX_LIGHTMAP_BOUNCES);
+        assert!(LightmapSettings::default().is_default());
+        // Scenes without lightmaps do not mention them.
+        let env = crate::scene::EnvironmentSettings::default();
+        let text = ron::to_string(&env).unwrap();
+        assert!(!text.contains("lightmaps"), "{text}");
+        let mut baked = env.clone();
+        baked.lightmaps.data = Some("scenes/level.lightmap".into());
+        let back: crate::scene::EnvironmentSettings =
+            ron::from_str(&ron::to_string(&baked).unwrap()).unwrap();
+        assert_eq!(back.lightmaps, baked.lightmaps);
     }
 
     #[test]
