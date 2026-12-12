@@ -1,0 +1,17 @@
+// Starter Content: woven cotton (with a soft sheen). CC0.
+// Procedural tiling PBR textures (base colour, normal, occlusion-roughness-metallic)
+// projected in world space by the triplanar shader, so scaled blocks never stretch
+// them (0.25 m per repeat). Metallic and roughness come from the ORM
+// texture; the factors below multiply it.
+(
+  base_color: (1.0, 1.0, 1.0, 1.0),
+  metallic: 1.0,
+  roughness: 1.0,
+  base_color_texture: "assets/starter/textures/fabric_albedo.png",
+  metallic_roughness_texture: "assets/starter/textures/fabric_orm.png",
+  normal_texture: "assets/starter/textures/fabric_normal.png",
+  occlusion_texture: "assets/starter/textures/fabric_orm.png",
+  layers: (sheen_color: (0.3, 0.32, 0.45), sheen_roughness: 0.6),
+  shader: "builtin:triplanar",
+  shader_params: { "scale": (4.0, 4.0, 4.0, 4.0), "sharpness": (6.0, 6.0, 6.0, 6.0) },
+)

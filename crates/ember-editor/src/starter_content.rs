@@ -189,6 +189,66 @@ const TEXTURES: &[Texture] = &[
         id: "textures/wood_orm.png",
         bytes: file!("textures/wood_orm.png"),
     },
+    Texture {
+        id: "textures/brick_albedo.png",
+        bytes: file!("textures/brick_albedo.png"),
+    },
+    Texture {
+        id: "textures/brick_normal.png",
+        bytes: file!("textures/brick_normal.png"),
+    },
+    Texture {
+        id: "textures/brick_orm.png",
+        bytes: file!("textures/brick_orm.png"),
+    },
+    Texture {
+        id: "textures/concrete_albedo.png",
+        bytes: file!("textures/concrete_albedo.png"),
+    },
+    Texture {
+        id: "textures/concrete_normal.png",
+        bytes: file!("textures/concrete_normal.png"),
+    },
+    Texture {
+        id: "textures/concrete_orm.png",
+        bytes: file!("textures/concrete_orm.png"),
+    },
+    Texture {
+        id: "textures/tiles_albedo.png",
+        bytes: file!("textures/tiles_albedo.png"),
+    },
+    Texture {
+        id: "textures/tiles_normal.png",
+        bytes: file!("textures/tiles_normal.png"),
+    },
+    Texture {
+        id: "textures/tiles_orm.png",
+        bytes: file!("textures/tiles_orm.png"),
+    },
+    Texture {
+        id: "textures/metal_albedo.png",
+        bytes: file!("textures/metal_albedo.png"),
+    },
+    Texture {
+        id: "textures/metal_normal.png",
+        bytes: file!("textures/metal_normal.png"),
+    },
+    Texture {
+        id: "textures/metal_orm.png",
+        bytes: file!("textures/metal_orm.png"),
+    },
+    Texture {
+        id: "textures/fabric_albedo.png",
+        bytes: file!("textures/fabric_albedo.png"),
+    },
+    Texture {
+        id: "textures/fabric_normal.png",
+        bytes: file!("textures/fabric_normal.png"),
+    },
+    Texture {
+        id: "textures/fabric_orm.png",
+        bytes: file!("textures/fabric_orm.png"),
+    },
 ];
 
 /// Every library item, in panel order within each category.
@@ -386,6 +446,71 @@ pub const ITEMS: &[StarterItem] = &[
             "textures/wood_orm.png",
         ],
         thumbnail: thumb!("wood"),
+    },
+    StarterItem {
+        id: "materials/brick.material.ron",
+        name: "Brick",
+        category: Category::Materials,
+        description: "Red brick walls in running bond, with mortar.",
+        bytes: file!("materials/brick.material.ron"),
+        needs: &[
+            "textures/brick_albedo.png",
+            "textures/brick_normal.png",
+            "textures/brick_orm.png",
+        ],
+        thumbnail: thumb!("brick"),
+    },
+    StarterItem {
+        id: "materials/concrete.material.ron",
+        name: "Concrete",
+        category: Category::Materials,
+        description: "Poured grey concrete with pores, for floors, walls and pillars.",
+        bytes: file!("materials/concrete.material.ron"),
+        needs: &[
+            "textures/concrete_albedo.png",
+            "textures/concrete_normal.png",
+            "textures/concrete_orm.png",
+        ],
+        thumbnail: thumb!("concrete"),
+    },
+    StarterItem {
+        id: "materials/tiles.material.ron",
+        name: "Tiles",
+        category: Category::Materials,
+        description: "Glossy white floor tiles with grout lines.",
+        bytes: file!("materials/tiles.material.ron"),
+        needs: &[
+            "textures/tiles_albedo.png",
+            "textures/tiles_normal.png",
+            "textures/tiles_orm.png",
+        ],
+        thumbnail: thumb!("tiles"),
+    },
+    StarterItem {
+        id: "materials/metal.material.ron",
+        name: "Steel",
+        category: Category::Materials,
+        description: "Brushed steel with fine scratches.",
+        bytes: file!("materials/metal.material.ron"),
+        needs: &[
+            "textures/metal_albedo.png",
+            "textures/metal_normal.png",
+            "textures/metal_orm.png",
+        ],
+        thumbnail: thumb!("metal"),
+    },
+    StarterItem {
+        id: "materials/fabric.material.ron",
+        name: "Fabric",
+        category: Category::Materials,
+        description: "Woven blue cotton with a soft sheen, for cushions, banners and cloth.",
+        bytes: file!("materials/fabric.material.ron"),
+        needs: &[
+            "textures/fabric_albedo.png",
+            "textures/fabric_normal.png",
+            "textures/fabric_orm.png",
+        ],
+        thumbnail: thumb!("fabric"),
     },
     // Sounds.
     StarterItem {

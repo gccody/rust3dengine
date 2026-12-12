@@ -9,10 +9,11 @@ models, prototype textures and materials to build a first game with:
 * ``music/``     2 seamless music loops (16-bit mono PCM WAV, 22.05 kHz)
 * ``models/``    9 low-poly props (glTF 2.0 binary, metres, +Y up)
 * ``textures/``  5 tiling prototype grid textures (512x512 RGB PNG, 1 tile = 1 m) and
-                 the tiling PBR textures of 5 surfaces (512x512 RGB PNG: base colour,
+                 the tiling PBR textures of 10 surfaces (512x512 RGB PNG: base colour,
                  normal, occlusion-roughness-metallic, emission for lava)
-* ``materials/`` 10 ``.material.ron`` assets (5 prototype grids; stone, wood, grass,
-                 lava and gold on their PBR textures), all projected in world space
+* ``materials/`` 15 ``.material.ron`` assets (5 prototype grids; stone, wood, grass,
+                 lava, gold, brick, concrete, tiles, metal and fabric on their PBR
+                 textures), all projected in world space
 * ``LICENSE.txt`` CC0 1.0 dedication
 
 Everything is synthesised from code with the Python standard library only (no
@@ -1003,7 +1004,8 @@ def write_png(path, width, height, rows):
 
 
 # ---------------------------------------------------------------------------
-# Textures: PBR surfaces (stone, wood, grass, lava, gold)
+# Textures: PBR surfaces (stone, wood, grass, lava, gold, brick, concrete, tiles, metal,
+# fabric)
 # ---------------------------------------------------------------------------
 #
 # Each surface is grown from tileable procedural fields (periodic gradient noise, periodic
@@ -1385,12 +1387,178 @@ def surface_gold(size):
     return s, 2.0
 
 
+def surface_brick(size):
+    """Red brick in running bond: 16 courses of four bricks per repeat, each brick its own
+    shade, with worn edges and chips, set in recessed grey mortar."""
+    s = Surface(size)
+    courses, per_row = 16, 4
+    detail = fbm_field("brick/detail", size, 16, 4)
+    blotch = fbm_field("brick/blotch", size, 4, 3)
+    grit = fbm_field("brick/grit", size, 96, 1)
+    rng = seeded("brick/bricks")
+    tones = {}
+    for r in range(courses):
+        for b in range(per_row):
+            red = rng.uniform(0.22, 0.42)
+            tones[(r, b)] = ((red, red * rng.uniform(0.30, 0.42), red * rng.uniform(0.20, 0.30)),
+                             rng.uniform(-0.05, 0.05))
+    mortar = (0.30, 0.29, 0.27)
+    joint = 0.07  # mortar half-width, in brick heights
+    for y in range(size):
+        v = (y + 0.5) / size * courses
+        r = int(v)
+        across = v - r
+        shift = 0.5 if r % 2 else 0.0
+        for x in range(size):
+            u = ((x + 0.5) / size * per_row + shift) % per_row
+            b = int(u)
+            along = u - b
+            # Distance to the nearest joint, in brick heights (bricks are 4x as long).
+            edge = min(across, 1.0 - across, min(along, 1.0 - along) * 4.0 / (per_row / 4.0))
+            e = edge + detail[y][x] * 0.035
+            brick = smoothstep(joint, joint + 0.05, e)
+            tone, lift = tones[(r, b)]
+            d = detail[y][x]
+            shade = (0.85 + 0.25 * d + 0.12 * blotch[y][x] + 0.08 * grit[y][x])
+            brick_c = tuple(c * shade for c in tone)
+            mortar_c = tuple(c * (0.9 + 0.15 * grit[y][x]) for c in mortar)
+            s.albedo[y][x] = lerp3(mortar_c, brick_c, brick)
+            bevel = smoothstep(joint, joint + 0.25, e)
+            s.height[y][x] = lerp(0.1 + 0.05 * grit[y][x],
+                                  0.55 + 0.25 * bevel + 0.1 * d + lift, brick)
+            s.roughness[y][x] = lerp(0.95, 0.82 + 0.1 * d, brick)
+    return s, 6.0
+
+
+def surface_concrete(size):
+    """Poured concrete: cloudy grey with darker patches, fine aggregate and air pores."""
+    s = Surface(size)
+    cloud = fbm_field("concrete/cloud", size, 3, 5)
+    stain = fbm_field("concrete/stain", size, 6, 3)
+    sand = fbm_field("concrete/sand", size, 128, 1)
+    pores = fbm_field("concrete/pores", size, 48, 2)
+    for y in range(size):
+        for x in range(size):
+            c, st, sd = cloud[y][x], stain[y][x], sand[y][x]
+            pore = smoothstep(0.45, 0.62, pores[y][x])
+            g = 0.30 + 0.05 * c - 0.04 * max(0.0, st) + 0.025 * sd
+            g *= 1.0 - 0.5 * pore
+            s.albedo[y][x] = (g * 0.99, g * 0.98, g * 0.95)
+            s.height[y][x] = 0.6 + 0.08 * c + 0.06 * sd - 0.5 * pore
+            s.roughness[y][x] = min(1.0, 0.82 + 0.06 * c + 0.05 * sd + 0.1 * pore)
+    return s, 4.0
+
+
+def surface_tiles(size):
+    """Glazed ceramic floor tiles: four by four per repeat, each slightly off-white and
+    tilted, glossy, in rough grout."""
+    s = Surface(size)
+    n = 4
+    wave = fbm_field("tiles/wave", size, 4, 3)
+    speck = fbm_field("tiles/speck", size, 64, 1)
+    grime = fbm_field("tiles/grime", size, 8, 3)
+    rng = seeded("tiles/tiles")
+    tiles = {(i, j): (rng.uniform(0.66, 0.74), rng.uniform(-0.02, 0.02),
+                      rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0))
+             for i in range(n) for j in range(n)}
+    grout = (0.20, 0.19, 0.17)
+    for y in range(size):
+        v = (y + 0.5) / size * n
+        j = int(v)
+        fy = v - j
+        for x in range(size):
+            u = (x + 0.5) / size * n
+            i = int(u)
+            fx = u - i
+            edge = min(fx, 1.0 - fx, fy, 1.0 - fy) * size / n  # texels to the grout line
+            tile = smoothstep(2.0, 4.5, edge)
+            g, warm, tx, ty = tiles[(i, j)]
+            g *= 1.0 + 0.015 * wave[y][x] + 0.01 * speck[y][x]
+            tile_c = (g + warm, g + warm * 0.5, g - warm * 0.3)
+            grout_c = tuple(c * (0.85 + 0.2 * grime[y][x]) for c in grout)
+            s.albedo[y][x] = lerp3(grout_c, tile_c, tile)
+            # Each tile is set a touch off level; its rounded edge drops into the grout.
+            tilt = 0.04 * (tx * (fx - 0.5) + ty * (fy - 0.5))
+            round_edge = smoothstep(1.0, 9.0, edge)
+            s.height[y][x] = lerp(0.1, 0.65 + 0.3 * round_edge + tilt + 0.01 * wave[y][x], tile)
+            s.roughness[y][x] = lerp(0.92, 0.12 + 0.05 * max(0.0, grime[y][x]), tile)
+    return s, 5.0
+
+
+def surface_metal(size):
+    """Brushed steel: fine brushing along one direction, a few scratches and smudges."""
+    s = Surface(size)
+    brush = fbm_field("metal/brush", size, 2, 5, stretch=(1, 64))
+    smudge = fbm_field("metal/smudge", size, 3, 4)
+    for y in range(size):
+        for x in range(size):
+            b, m = brush[y][x], smudge[y][x]
+            k = 1.0 + 0.04 * b
+            s.albedo[y][x] = (0.56 * k, 0.57 * k, 0.58 * k)
+            s.metallic[y][x] = 1.0
+            s.roughness[y][x] = max(0.08, 0.34 + 0.08 * b + 0.12 * max(0.0, m))
+            s.height[y][x] = 0.5 + 0.06 * b
+    rng = seeded("metal/scratches")
+    for _ in range(int(60 * size / 512)):
+        x0, y0 = rng.random() * size, rng.random() * size
+        angle = rng.uniform(-0.5, 0.5) + (math.pi if rng.random() < 0.5 else 0.0)
+        length = rng.uniform(20.0, 120.0) * size / 512
+        dx, dy = math.cos(angle), math.sin(angle)
+        for i in range(int(length * 2)):
+            t = i * 0.5
+            px, py = int(x0 + dx * t) % size, int(y0 + dy * t) % size
+            s.height[py][px] -= 0.12
+            s.roughness[py][px] = min(1.0, s.roughness[py][px] + 0.15)
+    return s, 2.0
+
+
+def surface_fabric(size):
+    """Woven cotton: a plain weave of slightly uneven threads in deep blue."""
+    s = Surface(size)
+    threads = 48  # per repeat, each way
+    slub = fbm_field("fabric/slub", size, 8, 3, stretch=(1, 6))
+    slub2 = fbm_field("fabric/slub2", size, 8, 3, stretch=(6, 1))
+    fuzz = fbm_field("fabric/fuzz", size, 128, 1)
+    warp_c, weft_c = (0.045, 0.07, 0.16), (0.06, 0.085, 0.19)
+    for y in range(size):
+        v = (y + 0.5) / size * threads
+        j = int(v)
+        fy = v - j
+        for x in range(size):
+            u = (x + 0.5) / size * threads
+            i = int(u)
+            fx = u - i
+            # Plain weave: the warp (along y) is on top where i + j is even.
+            warp_on_top = (i + j) % 2 == 0
+            warp_h = math.sin(math.pi * fx) * (0.9 + 0.2 * slub[y][x])
+            weft_h = math.sin(math.pi * fy) * (0.9 + 0.2 * slub2[y][x])
+            # Each thread arches over the crossing it covers.
+            if warp_on_top:
+                h = 0.5 + 0.5 * warp_h * (0.6 + 0.4 * math.sin(math.pi * fy))
+                c = warp_c
+                shade = 0.75 + 0.35 * warp_h
+            else:
+                h = 0.5 + 0.5 * weft_h * (0.6 + 0.4 * math.sin(math.pi * fx))
+                c = weft_c
+                shade = 0.75 + 0.35 * weft_h
+            shade *= 1.0 + 0.06 * fuzz[y][x]
+            s.albedo[y][x] = tuple(ch * shade for ch in c)
+            s.height[y][x] = h
+            s.roughness[y][x] = 0.9 + 0.06 * fuzz[y][x]
+    return s, 3.0
+
+
 SURFACES = {
     "stone": surface_stone,
     "wood": surface_wood,
     "grass": surface_grass,
     "lava": surface_lava,
     "gold": surface_gold,
+    "brick": surface_brick,
+    "concrete": surface_concrete,
+    "tiles": surface_tiles,
+    "metal": surface_metal,
+    "fabric": surface_fabric,
 }
 
 
@@ -1441,7 +1609,7 @@ def grid_material(color_name, texture):
     )
 
 
-def textured_material(comment, name, scale, emissive_strength=None):
+def textured_material(comment, name, scale, emissive_strength=None, layers=None):
     """A PBR material on the `name` surface textures, projected along the world axes."""
     tex = f"{PROJECT_PREFIX}/textures/{name}"
     lines = [
@@ -1466,6 +1634,8 @@ def textured_material(comment, name, scale, emissive_strength=None):
     ]
     if emissive_strength:
         lines.append(f'  emissive_texture: "{tex}_emissive.png",')
+    if layers:
+        lines.append(f"  layers: {layers},")
     lines += [
         '  shader: "builtin:triplanar",',
         f'  shader_params: {{ "scale": {tup((scale,) * 4)}, "sharpness": (6.0, 6.0, 6.0, 6.0) }},',
@@ -1487,6 +1657,13 @@ MATERIALS = {
     "grass.material.ron": textured_material("lawn grass", "grass", 1.0),
     "stone.material.ron": textured_material("cobblestones", "stone", 0.5),
     "wood.material.ron": textured_material("wooden floor planks", "wood", 0.5),
+    "brick.material.ron": textured_material("red brick in running bond", "brick", 1.0),
+    "concrete.material.ron": textured_material("poured concrete", "concrete", 0.5),
+    "tiles.material.ron": textured_material("glazed floor tiles", "tiles", 1.0),
+    "metal.material.ron": textured_material("brushed steel", "metal", 1.0),
+    "fabric.material.ron": textured_material(
+        "woven cotton (with a soft sheen)", "fabric", 4.0,
+        layers="(sheen_color: (0.3, 0.32, 0.45), sheen_roughness: 0.6)"),
 }
 
 # ---------------------------------------------------------------------------
@@ -2417,7 +2594,7 @@ def main():
         for f in sorted(files):
             total += os.path.getsize(os.path.join(base, f))
     # The editor binary embeds all of it; the PBR textures are most of it.
-    problems.check(total < 6_500_000, f"content/starter is {total} bytes")
+    problems.check(total < 11_000_000, f"content/starter is {total} bytes")
     if problems.items:
         for p in problems.items:
             sys.stderr.write(f"error: {p}\n")
