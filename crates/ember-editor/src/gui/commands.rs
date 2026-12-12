@@ -206,6 +206,9 @@ pub enum Command {
     UiAnchorPreset(ember_runtime::ui::layout::AnchorPreset, bool, bool),
     /// Toggle the live particle preview of the edited scene.
     ToggleParticlePreview,
+    /// Switch the Inspector and Scene Settings between the beginner's
+    /// Simple view and the full one (see [`super::simple_mode`]).
+    ToggleSimpleInspector,
     /// Recapture every reflection probe (after their surroundings changed).
     BakeReflectionProbes,
     /// Bake every active irradiance volume of the scene.
@@ -433,6 +436,7 @@ impl Command {
         Command::NavFitBounds,
         Command::UiNativeSize,
         Command::ToggleParticlePreview,
+        Command::ToggleSimpleInspector,
         Command::BakeReflectionProbes,
         Command::BakeLighting,
         Command::CancelLightingBake,
@@ -565,6 +569,7 @@ impl Command {
             Command::UiNativeSize => "Set UI Image to Native Size",
             Command::UiAnchorPreset(..) => "Apply Anchor Preset",
             Command::ToggleParticlePreview => "Toggle Particle Preview",
+            Command::ToggleSimpleInspector => "Toggle Simple Inspector",
             Command::BakeReflectionProbes => "Bake Reflection Probes",
             Command::BakeLighting => "Bake Lighting",
             Command::CancelLightingBake => "Cancel Lighting Bake",
@@ -617,6 +622,14 @@ impl Command {
             Command::NewScene => &["level", "map", "create scene"],
             Command::NewScript => &["create script", "code", "add script"],
             Command::Export => &["build", "package", "publish", "ship", "release"],
+            Command::ToggleSimpleInspector => &[
+                "simple mode",
+                "beginner",
+                "basic",
+                "advanced settings",
+                "show advanced",
+                "hide advanced",
+            ],
             Command::Import => &["add asset", "model", "gltf", "glb", "fbx", "obj"],
             Command::NewMaterial => &["create material", "shader"],
             Command::NewMaterialGraph => {
@@ -863,6 +876,7 @@ impl Command {
             Command::UiNativeSize => icons::FRAME_CORNERS,
             Command::UiAnchorPreset(..) => icons::ANCHOR,
             Command::ToggleParticlePreview => icons::FIRE,
+            Command::ToggleSimpleInspector => icons::SLIDERS_HORIZONTAL,
             Command::BakeReflectionProbes => icons::SPHERE,
             Command::BakeLighting => icons::LIGHTBULB,
             Command::CancelLightingBake => icons::STOP,
@@ -1585,6 +1599,15 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             if core.cancel_irradiance_bake() {
                 ui.status("Lighting bake cancelled");
             }
+        }
+        Command::ToggleSimpleInspector => {
+            ui.prefs.inspector_simple = !ui.prefs.inspector_simple;
+            ui.prefs_dirty = true;
+            ui.status(if ui.prefs.inspector_simple {
+                "Simple inspector: advanced settings at their defaults are hidden"
+            } else {
+                "Full inspector: every setting is shown"
+            });
         }
         Command::ToggleParticlePreview => {
             let on = !core.particle_preview_enabled();
@@ -4091,6 +4114,21 @@ mod tests {
         // still protected.
         assert!(core.dirty);
         assert!(core.has_unsaved_changes());
+    }
+
+    #[test]
+    fn simple_inspector_toggles_through_the_command_and_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        assert!(!ui.prefs.inspector_simple, "the full view by default");
+        assert!(Command::ALL.contains(&Command::ToggleSimpleInspector));
+        run(Command::ToggleSimpleInspector, &ctx, &mut core, &mut ui);
+        assert!(ui.prefs.inspector_simple);
+        assert!(ui.prefs_dirty, "the choice is saved with the preferences");
+        run(Command::ToggleSimpleInspector, &ctx, &mut core, &mut ui);
+        assert!(!ui.prefs.inspector_simple);
     }
 
     #[test]

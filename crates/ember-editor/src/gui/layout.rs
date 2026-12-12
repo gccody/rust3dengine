@@ -578,6 +578,15 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let ctx = m.ctx().clone();
                 commands::run(Command::ToggleParticlePreview, &ctx, core, ui);
             }
+            let mut simple = ui.prefs.inspector_simple;
+            if m
+                .checkbox(&mut simple, "Simple inspector")
+                .on_hover_text("Hide advanced settings left at their defaults in the Inspector and Scene Settings, and use plainer names")
+                .changed()
+            {
+                let ctx = m.ctx().clone();
+                commands::run(Command::ToggleSimpleInspector, &ctx, core, ui);
+            }
             m.separator();
             commands::menu_item(m, Command::ToggleMaximize, core, ui);
             m.menu_button(format!("{}  Layout", icons::SQUARES_FOUR), |m| {

@@ -516,3 +516,80 @@ fn a_prefab_part_fits_a_laptop_inspector() {
         "chip {chip:?} overlaps the title {title:?}"
     );
 }
+
+#[test]
+fn the_simple_view_hides_advanced_rows_until_they_are_set() {
+    use ember_runtime::core::{Camera, Material, MeshRenderer, Primitive};
+    // Tall, so every card of the inspector is on screen.
+    let mut h = Harness::with_screen(Vec2::new(1600.0, 2400.0));
+    let id = h.core.create_entity("Cube", None, None).unwrap();
+    h.core
+        .edit("setup", |w, _| {
+            w.insert(
+                id,
+                MeshRenderer::primitive(Primitive::Cube, Material::default()),
+            )
+            .unwrap();
+            w.insert(id, Camera::default()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    // Long labels are cut short with an ellipsis: match their start.
+    let has = |h: &Harness, label: &str| {
+        h.texts()
+            .iter()
+            .any(|(t, r)| t.starts_with(label) && inspector.contains(r.center()))
+    };
+    for label in ["Decal layers", "Double-sided", "Primary", "Base color"] {
+        assert!(has(&h, label), "full view: {label}");
+    }
+    assert!(h.find_containing("advanced settings hidden").is_none());
+
+    // The header's toggle switches to the Simple view (and is remembered).
+    let toggle = h
+        .find_in("\u{E434}  Simple", inspector)
+        .expect("the Simple toggle");
+    h.click(toggle.center());
+    h.idle();
+    h.idle();
+    assert!(h.ui.prefs.inspector_simple);
+    assert!(h.ui.prefs_dirty);
+    for label in ["Decal layers", "Double-sided", "Primary", "Base color"] {
+        assert!(!has(&h, label), "simple view: {label}");
+    }
+    for label in ["Main camera", "Colour", "Cast shadows", "Roughness"] {
+        assert!(
+            h.find_in(label, inspector).is_some(),
+            "simple view: {label}"
+        );
+    }
+    assert!(
+        h.find_containing("advanced settings hidden").is_some(),
+        "{:?}",
+        h.texts_containing("Simple")
+    );
+
+    // A value someone set is never hidden.
+    h.core
+        .edit("layers", |w, _| {
+            w.get_mut::<MeshRenderer>(id).unwrap().decal_layers = 0;
+            Ok(())
+        })
+        .unwrap();
+    h.idle();
+    assert!(has(&h, "Decal layers"));
+    assert!(!has(&h, "Double-sided"));
+
+    // "Show all" goes back to the full view.
+    let all = h.find_in("Show all", inspector).expect("Show all");
+    h.click(all.center());
+    h.idle();
+    h.idle();
+    assert!(!h.ui.prefs.inspector_simple);
+    assert!(has(&h, "Double-sided"));
+    assert!(has(&h, "Primary"));
+}

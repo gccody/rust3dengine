@@ -233,6 +233,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Apply a lighting mood in one undo step: the physical sky (Studio: a neutral grey gradient), the exposure, and the sun's elevation, intensity and colour (a sun is created when the scene has none; it keeps its compass direction). Returns {sun}.",
     },
     MethodDoc {
+        name: "scene.time_of_day",
+        params: "hours?: number",
+        doc: "The time of day of the scene's sun: with `hours` (0–24) the sun is placed on the time-of-day path (rising due east at 6:00, highest due south at noon, setting due west at 18:00, below the horizon at night; the physical sky follows) in one undo step, a sun being created when the scene has none. Returns {sun, hours, elevation, azimuth} (sun and hours null without a sun).",
+    },
+    MethodDoc {
         name: "project.settings",
         params: "",
         doc: "The settings of File > Project Settings: {name, version, escape_menu, icon, company, copyright, window: {mode, width, height, vsync, resizable, run_in_background}, splash: {image, seconds, made_with_ember, background}} (escape_menu: \"Auto\" (the built-in pause menu unless the game uses Escape), \"Always\" or \"Off\"; window.mode: \"Windowed\", \"Borderless\" or \"Exclusive\"; icon and splash.image: project images, \"\" for none).",
@@ -1394,6 +1399,29 @@ pub fn dispatch(
             })?;
             let sun = core.apply_sky_preset(preset).map_err(from_editor)?;
             Ok(json!({"sun": sun.0}))
+        }
+        "scene.time_of_day" => {
+            if let Some(v) = param(p, "hours").filter(|v| !v.is_null()) {
+                let hours = v
+                    .as_f64()
+                    .map(|h| h as f32)
+                    .ok_or_else(|| RpcError::invalid_params("`hours` must be a number"))?;
+                core.set_time_of_day(hours).map_err(from_editor)?;
+            }
+            let w = core.active_world();
+            Ok(match crate::core::sky_presets::find_sun(w) {
+                Some(sun) => {
+                    let rot = w.global_transform(sun).to_transform().rotation;
+                    let (elevation, azimuth) = crate::core::sky_presets::sun_direction(rot);
+                    json!({
+                        "sun": sun.0,
+                        "hours": crate::core::sky_presets::time_of_day_of(elevation, azimuth),
+                        "elevation": elevation,
+                        "azimuth": azimuth,
+                    })
+                }
+                None => json!({"sun": null, "hours": null, "elevation": null, "azimuth": null}),
+            })
         }
         "scene.set_settings" => {
             let patch = param(p, "patch")
@@ -4508,6 +4536,16 @@ mod tests {
         assert!(r["sun"].as_u64().is_some());
         assert!(core.settings.environment.physical_sky.is_some());
         assert!(rpc(&mut core, "scene.sky_preset", json!({"preset": "dusk"})).is_err());
+        // The time of day moves the same sun.
+        let t = rpc(&mut core, "scene.time_of_day", json!({"hours": 7.5})).unwrap();
+        assert_eq!(t["sun"], r["sun"]);
+        assert!((t["hours"].as_f64().unwrap() - 7.5).abs() < 0.01);
+        assert!(t["elevation"].as_f64().unwrap() > 0.0, "morning sun is up");
+        let read = rpc(&mut core, "scene.time_of_day", json!({})).unwrap();
+        assert_eq!(read, t);
+        for bad in [json!({"hours": 30}), json!({"hours": "noon"})] {
+            assert!(rpc(&mut core, "scene.time_of_day", bad).is_err());
+        }
         // The physical sky is an ordinary setting too.
         rpc(
             &mut core,

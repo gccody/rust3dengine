@@ -396,6 +396,10 @@ pub struct Prefs {
     pub save_blocked: bool,
     /// Light intensities are typed in lux / candela instead of Ember units.
     pub physical_light_units: bool,
+    /// The Inspector and Scene Settings show the beginner's Simple view:
+    /// advanced settings left at their defaults are hidden and some rows
+    /// have plainer names (see [`super::simple_mode`]).
+    pub inspector_simple: bool,
     /// Placed pieces arrive world-aligned (stairs and ramps rise along +Z)
     /// instead of rising away from the camera (their low end towards the
     /// viewer, turned in quarter turns; see `place_palette::placement_yaw`).
@@ -456,6 +460,7 @@ impl Default for Prefs {
             external_editor: Default::default(),
             save_blocked: false,
             physical_light_units: false,
+            inspector_simple: false,
             place_world_aligned: false,
             place_labels: true,
             docs_docked: true,

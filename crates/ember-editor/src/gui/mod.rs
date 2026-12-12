@@ -118,6 +118,7 @@ mod sequence_tests;
 pub mod sequence_ui;
 pub mod sequence_view;
 pub mod shader_ui;
+pub mod simple_mode;
 pub mod sound_status;
 pub mod stable_ids;
 pub mod state;

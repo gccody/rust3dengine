@@ -114,7 +114,9 @@ pub fn format_number(v: f32) -> String {
 /// A light intensity row (stored in Ember units) showing lux/candela as well. Returns true
 /// when the value changed.
 pub fn intensity_row(u: &mut Ui, quantity: LightQuantity, intensity: &mut f32) -> bool {
-    let physical = physical_pref(u);
+    // The Simple view types Ember units only, without the physical reading.
+    let simple = super::simple_mode::is_simple(u.ctx());
+    let physical = physical_pref(u) && !simple;
     row_with_tip(u, "Intensity", Some(quantity.tip()), |u| {
         let mut changed = false;
         if physical {
@@ -136,6 +138,9 @@ pub fn intensity_row(u: &mut Ui, quantity: LightQuantity, intensity: &mut f32) -
             }
         } else {
             changed |= widgets::drag_f32(u, intensity, 0.05, 0.0..=1e6).changed();
+        }
+        if simple {
+            return changed;
         }
         u.label(
             RichText::new(other_reading(quantity, *intensity, physical))

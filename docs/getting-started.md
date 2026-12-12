@@ -53,7 +53,7 @@ starter game, as in the launcher).
 |-------|----------------|
 | **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag one onto another to put it inside. |
 | **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** to fly; the wheel zooms, **F** frames the selection. |
-| **Inspector** (right) | What the selected object is made of: position, mesh, physics, script… Hover any label for an explanation; click a number to type a new value. |
+| **Inspector** (right) | What the selected object is made of: position, mesh, physics, script… Hover any label for an explanation; click a number to type a new value. New to all this? Click **Simple** in its header: advanced settings you have not touched are hidden and some rows get plainer names. |
 | **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. |
 | **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. |
 | **Starter Content** (bottom) | Free models, materials and sounds to drag into your game (see [Starter Content](#starter-content)). |
@@ -690,10 +690,13 @@ operations, shortcuts and options is in the
 
 ## Set the mood
 
-Open **Scene Settings** (the tab next to the Inspector) and pick a preset in
-**Sky & Ambient Light**: **Day**, **Sunset**, **Night**, **Overcast**,
-**Space** or **Studio**. Each one sets the sky, the sun and the exposure in
-one step (Ctrl+Z undoes it). With the *Physical* sky, the sun's
+Open **Scene Settings** (the tab next to the Inspector). **Quick setup** at
+the top has what you need most: pick a **Sky** (**Day**, **Sunset**,
+**Night**, **Overcast**, **Space** or **Studio**; each sets the sky, the sun
+and the exposure in one step, and Ctrl+Z undoes it), drag **Time of day** to
+move the sun from sunrise through noon to night, switch **Fog** on, and make
+the picture lighter or darker with **Brightness**. The same presets are
+buttons in **Sky & Ambient Light**. With the *Physical* sky, the sun's
 **Elevation** in the **Sun** section is the time of day: lower it and the sky
 turns red and the light orange; below the horizon the stars and the moon come
 out and the sun becomes moonlight. **Sky → Sky colour** is the quick

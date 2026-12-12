@@ -1374,6 +1374,12 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                         "Clear console on play",
                         &mut ui.prefs.clear_console_on_play,
                     );
+                    c |= widgets::row_with_tip(
+                        u,
+                        "Simple inspector",
+                        Some("The beginner's view of the Inspector and Scene Settings: advanced settings left at their defaults are hidden and some rows have plainer names. Also in the Inspector's header and View ▸ Simple inspector."),
+                        |u| widgets::checkbox(u, &mut ui.prefs.inspector_simple).changed(),
+                    );
                     u.add_space(6.0);
                     u.label(RichText::new("Scene view camera").color(PALETTE.text_dim));
                     c |= widgets::f32_row(

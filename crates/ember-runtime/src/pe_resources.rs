@@ -804,8 +804,10 @@ pub fn read_version_strings(data: &[u8]) -> Result<(BTreeMap<String, String>, [u
             for s in table.children.iter().filter(|s| s.text) {
                 let units: Vec<u16> = s
                     .value
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .take_while(|u| *u != 0)
                     .collect();
                 strings.insert(s.key.clone(), String::from_utf16_lossy(&units));

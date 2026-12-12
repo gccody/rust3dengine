@@ -17,6 +17,11 @@
 //! Rows that do not apply (fog distance in linear mode, everything in a
 //! disabled section) are disabled, never hidden, so no row moves between
 //! the press and the release of a click.
+//!
+//! The Quick setup card on top ([`quick`]) has the beginner's four
+//! settings. In the Simple view ([`super::simple_mode`]) the everyday
+//! sections ([`SIMPLE_SECTIONS`]) follow it and the rest are folded under
+//! "Advanced" (a search still finds them all).
 
 pub mod ambient_occlusion;
 pub mod anti_aliasing;
@@ -26,6 +31,7 @@ pub mod exposure;
 pub mod fog;
 pub mod grading;
 pub mod physics;
+pub mod quick;
 pub mod reflection_probes;
 pub mod reflections;
 pub mod screen_space_gi;
@@ -55,6 +61,24 @@ struct CardMenu {
     reset: bool,
     copy: bool,
     paste: bool,
+}
+
+/// The sections the Simple view shows above its "Advanced" fold.
+pub const SIMPLE_SECTIONS: &[&str] = &["quick", "sky", "sun", "fog", "exposure", "physics"];
+
+/// Splits the sections matching `query` into those drawn first and those
+/// folded under "Advanced" (only in the Simple view, and never while
+/// searching, so a search finds every setting).
+pub fn simple_split<'s>(
+    sections: &'s [Section],
+    query: &str,
+    simple: bool,
+) -> (Vec<&'s Section>, Vec<&'s Section>) {
+    let searching = !query.trim().is_empty();
+    sections
+        .iter()
+        .filter(|s| section::matches(s, query))
+        .partition(|s| !simple || searching || SIMPLE_SECTIONS.contains(&s.id))
 }
 
 fn search_id() -> Id {
@@ -364,6 +388,7 @@ fn other_settings(
 
 /// Draws the scene settings panel.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    super::simple_mode::sync(u.ctx(), ui.prefs.inspector_simple);
     let playing = core.is_playing();
     let current = match &core.play {
         Some(p) => p.sim.state.settings.clone(),
@@ -445,12 +470,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .id_salt("scene_settings_scroll")
         .auto_shrink([false, false])
         .show(u, |u| {
-            let mut shown = 0;
-            for s in sections::SECTIONS {
-                if !section::matches(s, &query) {
-                    continue;
-                }
-                shown += 1;
+            let simple = super::simple_mode::is_simple(u.ctx());
+            let (first, folded) = simple_split(sections::SECTIONS, &query, simple);
+            let mut shown = first.len() + folded.len();
+            let mut draw = |u: &mut Ui, s: &Section| {
                 let mut ctx = SectionCtx {
                     settings: &mut next,
                     defaults: &defaults,
@@ -472,6 +495,26 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     wanted: &mut wanted,
                 };
                 section_card(u, s, &mut ctx, searching, &mut clipboard, &mut errors);
+            };
+            for s in first {
+                draw(u, s);
+            }
+            if !folded.is_empty() {
+                u.add_space(4.0);
+                egui::CollapsingHeader::new(
+                    RichText::new(format!(
+                        "{}  Advanced ({} sections)",
+                        icons::SLIDERS_HORIZONTAL,
+                        folded.len()
+                    ))
+                    .color(PALETTE.text_dim),
+                )
+                .id_salt("scene_settings_advanced")
+                .show(u, |u| {
+                    for s in folded {
+                        draw(u, s);
+                    }
+                });
             }
             let other_matches = unowned.iter().any(|k| {
                 query

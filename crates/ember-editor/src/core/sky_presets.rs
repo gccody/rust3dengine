@@ -9,6 +9,12 @@
 //! the sun placed for the time of day, Space removes the air, and Studio is
 //! the neutral grey look-development sky. Each is one undo step; the sun is
 //! created when the scene has none and keeps its compass direction.
+//!
+//! The time of day ([`time_of_day_sun`], [`EditorCore::set_time_of_day`])
+//! is the beginner's handle on the same sun: a clock time placed on a simple
+//! sun path (rising in the east at 6:00, highest in the south at noon,
+//! setting in the west at 18:00, below the horizon at night). The physical
+//! sky follows the sun, so moving the clock changes the sky's colours too.
 
 use ember_runtime::core::atmosphere::SkyLook;
 use ember_runtime::core::glam::{Quat, Vec3};
@@ -136,6 +142,28 @@ impl SkyPreset {
     }
 }
 
+/// The preset whose sky `env` shows, or `None` for any other sky (an HDRI,
+/// an edited physical sky or gradient). Only the sky is compared, the
+/// exposure and the sun may have been adjusted since; Day and Night share
+/// one physical sky (night is the sun below the horizon), so the sun's
+/// `sun_elevation` (degrees, when the scene has a sun) tells them apart.
+pub fn matching_preset(env: &EnvironmentSettings, sun_elevation: Option<f32>) -> Option<SkyPreset> {
+    if env.hdri.is_some() {
+        return None;
+    }
+    let mut matches = SkyPreset::ALL.into_iter().filter(|p| match p.look() {
+        Some(look) => env.physical_sky == Some(look.sky()),
+        None => env.physical_sky.is_none() && env.sky_gradient == Some(studio_gradient()),
+    });
+    let first = matches.next()?;
+    let below = sun_elevation.is_some_and(|e| e < 0.0);
+    let night = |p: &SkyPreset| p.sun_and_exposure().0 < 0.0;
+    if night(&first) == below {
+        return Some(first);
+    }
+    Some(matches.find(|p| night(p) == below).unwrap_or(first))
+}
+
 /// The Studio preset's neutral grey sky.
 pub fn studio_gradient() -> SkyGradient {
     SkyGradient {
@@ -167,6 +195,83 @@ pub fn find_sun(world: &World) -> Option<EntityId> {
     best.map(|(_, id)| id)
 }
 
+/// How high the sun stands at noon on the time-of-day path (degrees).
+pub const NOON_ELEVATION: f32 = 70.0;
+
+/// The sun's elevation and compass azimuth (degrees, see [`sun_rotation`])
+/// at clock time `hours` (0–24, wrapped) on the time-of-day path: it rises
+/// due east (azimuth 90°) at 6:00, culminates due south (180°) at noon at
+/// [`NOON_ELEVATION`] and sets due west (270°) at 18:00.
+pub fn time_of_day_sun(hours: f32) -> (f32, f32) {
+    let h = hours.rem_euclid(24.0);
+    let elevation = NOON_ELEVATION * (std::f32::consts::PI * (h - 6.0) / 12.0).sin();
+    let azimuth = (90.0 + 15.0 * (h - 6.0)).rem_euclid(360.0);
+    (elevation, azimuth)
+}
+
+/// The clock time (0–24) whose sun on the time-of-day path is nearest to a
+/// sun at `elevation` and `azimuth` (degrees): the time is read from the
+/// height (morning or afternoon chosen by the compass direction), so a sun
+/// placed by hand or by a preset shows a sensible time.
+pub fn time_of_day_of(elevation: f32, azimuth: f32) -> f32 {
+    let s = (elevation / NOON_ELEVATION).clamp(-1.0, 1.0);
+    let theta = s.asin() * 12.0 / std::f32::consts::PI;
+    // Rising (6:00 ± 6 h) or setting (18:00 ∓ 6 h).
+    let rising = (6.0 + theta).rem_euclid(24.0);
+    let setting = (18.0 - theta).rem_euclid(24.0);
+    let off = |h: f32| {
+        let d = (time_of_day_sun(h).1 - azimuth).rem_euclid(360.0);
+        d.min(360.0 - d)
+    };
+    if off(rising) <= off(setting) {
+        rising
+    } else {
+        setting
+    }
+}
+
+/// The elevation and azimuth (degrees) a light with world rotation `rot`
+/// comes from (see [`sun_rotation`]); the azimuth is 0 straight up or down.
+pub fn sun_direction(rot: Quat) -> (f32, f32) {
+    let source = -(rot * Vec3::NEG_Z);
+    let elevation = source.y.clamp(-1.0, 1.0).asin().to_degrees();
+    (elevation, azimuth_of(rot).unwrap_or(0.0))
+}
+
+/// "14:30" for 14.5 hours.
+pub fn clock_text(hours: f32) -> String {
+    let minutes = (hours.rem_euclid(24.0) * 60.0).round() as u32 % (24 * 60);
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// The sun of `w` (see [`find_sun`]), or a new one named "Sun".
+fn sun_or_new(w: &mut World) -> EditorResult<EntityId> {
+    if let Some(id) = find_sun(w) {
+        return Ok(id);
+    }
+    let id = w.spawn_named("Sun");
+    w.insert(id, Transform::default())
+        .map_err(|e| EditorError::Invalid(e.to_string()))?;
+    w.insert(id, DirectionalLight::default())
+        .map_err(|e| EditorError::Invalid(e.to_string()))?;
+    w.update_global_transforms();
+    Ok(id)
+}
+
+/// Turns `sun` so that it comes from `elevation` and `azimuth` (degrees) in
+/// world space, whatever its parent's rotation.
+fn aim_sun(w: &mut World, sun: EntityId, elevation: f32, azimuth: f32) -> EditorResult<()> {
+    let parent = w
+        .parent(sun)
+        .map(|p| w.global_transform(p).to_transform().rotation)
+        .unwrap_or(Quat::IDENTITY);
+    let local = (parent.inverse() * sun_rotation(elevation, azimuth)).normalize();
+    let mut t = w.get::<Transform>(sun).map(|t| *t).unwrap_or_default();
+    t.rotation = local;
+    w.insert(sun, t)
+        .map_err(|e| EditorError::Invalid(e.to_string()))
+}
+
 /// The world rotation of a light coming from `elevation` degrees above the
 /// horizon (negative: below) and compass `azimuth` degrees (0 at +Z, 90 at
 /// +X): the light's −Z points away from that direction.
@@ -191,31 +296,12 @@ impl EditorCore {
         let (elevation, intensity, _) = preset.sun_and_exposure();
         self.edit(&format!("Sky preset: {}", preset.label()), |w, s| {
             preset.apply_environment(&mut s.environment);
-            let sun = match find_sun(w) {
-                Some(id) => id,
-                None => {
-                    let id = w.spawn_named("Sun");
-                    w.insert(id, Transform::default())
-                        .map_err(|e| EditorError::Invalid(e.to_string()))?;
-                    w.insert(id, DirectionalLight::default())
-                        .map_err(|e| EditorError::Invalid(e.to_string()))?;
-                    w.update_global_transforms();
-                    id
-                }
-            };
+            let sun = sun_or_new(w)?;
             let global = w.global_transform(sun).to_transform().rotation;
             // Afternoon light from the south-west unless the sun already
             // has a direction.
             let azimuth = azimuth_of(global).unwrap_or(200.0);
-            let parent = w
-                .parent(sun)
-                .map(|p| w.global_transform(p).to_transform().rotation)
-                .unwrap_or(Quat::IDENTITY);
-            let local = (parent.inverse() * sun_rotation(elevation, azimuth)).normalize();
-            let mut t = w.get::<Transform>(sun).map(|t| *t).unwrap_or_default();
-            t.rotation = local;
-            w.insert(sun, t)
-                .map_err(|e| EditorError::Invalid(e.to_string()))?;
+            aim_sun(w, sun, elevation, azimuth)?;
             let mut light = w
                 .get::<DirectionalLight>(sun)
                 .map(|l| *l)
@@ -232,9 +318,102 @@ impl EditorCore {
     }
 }
 
+impl EditorCore {
+    /// Places the scene's sun at clock time `hours` (0–24) on the
+    /// time-of-day path ([`time_of_day_sun`]) as one undo step, creating a
+    /// sun when the scene has none. Returns the sun.
+    pub fn set_time_of_day(&mut self, hours: f32) -> EditorResult<EntityId> {
+        if !hours.is_finite() || !(0.0..=24.0).contains(&hours) {
+            return Err(EditorError::Invalid(format!(
+                "the time of day must be between 0 and 24 hours, not {hours}"
+            )));
+        }
+        let (elevation, azimuth) = time_of_day_sun(hours);
+        self.edit(&format!("Time of day: {}", clock_text(hours)), |w, _| {
+            let sun = sun_or_new(w)?;
+            aim_sun(w, sun, elevation, azimuth)?;
+            Ok(sun)
+        })
+    }
+
+    /// The clock time of the scene's sun (see [`time_of_day_of`]), or
+    /// `None` without a sun.
+    pub fn time_of_day(&self) -> Option<f32> {
+        let w = self.active_world();
+        let sun = find_sun(w)?;
+        let (e, a) = sun_direction(w.global_transform(sun).to_transform().rotation);
+        Some(time_of_day_of(e, a))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_time_of_day_path_rises_east_peaks_south_and_sets_west() {
+        let (e, a) = time_of_day_sun(6.0);
+        assert!(e.abs() < 1e-3 && (a - 90.0).abs() < 1e-3);
+        let (e, a) = time_of_day_sun(12.0);
+        assert!((e - NOON_ELEVATION).abs() < 1e-3 && (a - 180.0).abs() < 1e-3);
+        let (e, a) = time_of_day_sun(18.0);
+        assert!(e.abs() < 1e-3 && (a - 270.0).abs() < 1e-3);
+        assert!(time_of_day_sun(0.0).0 < -60.0, "midnight is dark");
+        assert_eq!(time_of_day_sun(24.0), time_of_day_sun(0.0));
+        // Every time on the path reads back as itself.
+        for h in [0.5, 4.0, 6.0, 9.25, 13.0, 17.5, 20.0, 23.0] {
+            let (e, a) = time_of_day_sun(h);
+            assert!((time_of_day_of(e, a) - h).abs() < 0.01, "{h}");
+        }
+        // A sun off the path reads as the nearest time: the Day preset's
+        // afternoon sun (55° from the south-west) is early afternoon.
+        let h = time_of_day_of(55.0, 200.0);
+        assert!((14.0..15.0).contains(&h), "{h}");
+        assert_eq!(clock_text(14.5), "14:30");
+        assert_eq!(clock_text(23.999), "00:00");
+        assert_eq!(clock_text(24.0), "00:00");
+    }
+
+    #[test]
+    fn setting_the_time_of_day_moves_the_sun_in_one_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        // A fresh project's scene may or may not have a sun: one is created
+        // when it has none.
+        let sun = core.set_time_of_day(18.0).unwrap();
+        assert!(core.world.has::<DirectionalLight>(sun));
+        assert!(
+            elevation(&core, sun).abs() < 0.1,
+            "sunset is on the horizon"
+        );
+        assert!((core.time_of_day().unwrap() - 18.0).abs() < 0.01);
+        // A parented sun is aimed in world space.
+        let pivot = core
+            .edit("pivot", |w, _| {
+                let p = w.spawn_named("Pivot");
+                w.insert(
+                    p,
+                    Transform {
+                        rotation: Quat::from_rotation_y(1.0),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                w.set_parent(sun, Some(p)).unwrap();
+                w.update_global_transforms();
+                Ok(p)
+            })
+            .unwrap();
+        assert!(core.world.contains(pivot));
+        assert_eq!(core.set_time_of_day(12.0).unwrap(), sun);
+        assert!((elevation(&core, sun) - NOON_ELEVATION).abs() < 0.1);
+        assert!((core.time_of_day().unwrap() - 12.0).abs() < 0.01);
+        core.undo().unwrap();
+        assert!((core.time_of_day().unwrap() - 18.0).abs() < 0.05);
+        for bad in [f32::NAN, -1.0, 25.0] {
+            assert!(core.set_time_of_day(bad).is_err());
+        }
+    }
 
     fn elevation(core: &EditorCore, sun: EntityId) -> f32 {
         let f = core.world.global_transform(sun).to_transform().rotation * Vec3::NEG_Z;
@@ -286,7 +465,24 @@ mod tests {
         for p in SkyPreset::ALL {
             assert_eq!(SkyPreset::from_name(p.name()), Some(p));
             assert!(!p.description().is_empty());
+            let sun = core.apply_sky_preset(p).unwrap();
+            let e = elevation(&core, sun);
+            assert_eq!(
+                matching_preset(&core.settings.environment, Some(e)),
+                Some(p)
+            );
         }
+        // Day and Night share a sky: the sun decides.
+        core.apply_sky_preset(SkyPreset::Day).unwrap();
+        let env = &core.settings.environment;
+        assert_eq!(matching_preset(env, Some(-10.0)), Some(SkyPreset::Night));
+        assert_eq!(matching_preset(env, Some(10.0)), Some(SkyPreset::Day));
+        assert_eq!(matching_preset(env, None), Some(SkyPreset::Day));
+        core.settings.environment.hdri = Some("sky.hdr".into());
+        assert_eq!(
+            matching_preset(&core.settings.environment, Some(10.0)),
+            None
+        );
     }
 
     #[test]

@@ -321,6 +321,16 @@ mod tests {
         assert_eq!(fx.prefs_changed, vec!["recent_projects", "ui_scale"]);
         let (r, _) = call(&mut core, "prefs.get", json!({"key": "recent_projects"}));
         assert_eq!(r.unwrap()["value"], json!(["/a", "/b"]));
+        // The beginner's Simple inspector is a preference too.
+        let (r, _) = call(&mut core, "prefs.get", json!({"key": "inspector_simple"}));
+        assert_eq!(r.unwrap()["value"], json!(false));
+        let (r, fx) = call(
+            &mut core,
+            "prefs.set",
+            json!({"values": {"inspector_simple": true}}),
+        );
+        assert_eq!(r.unwrap()["changed"], json!(["inspector_simple"]));
+        assert_eq!(fx.prefs_changed, vec!["inspector_simple"]);
         // Errors change nothing.
         let (r, fx) = call(
             &mut core,

@@ -14,6 +14,7 @@ use ember_runtime::core::scene::{
 use super::super::icons;
 use super::super::prop_rows;
 use super::super::reflect;
+use super::super::simple_mode;
 use super::super::widgets;
 use super::section::{PanelAction, Section, SectionCtx};
 use crate::core::SkyPreset;
@@ -233,26 +234,34 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
         &mut env.ibl_tint,
         d.ibl_tint,
     );
-    c |= sun_clamp_rows(u, &mut env.ibl_max_radiance);
-    prop_rows::subheading(u, "Flat ambient light");
-    c |= prop_rows::color(
+    if simple_mode::show_advanced(u, env.ibl_max_radiance == d.ibl_max_radiance) {
+        c |= sun_clamp_rows(u, &mut env.ibl_max_radiance);
+    }
+    if simple_mode::show_advanced(
         u,
-        "Flat ambient colour",
-        "Colour of a constant light arriving from every direction (Bevy's ambient light), independent of the sky.",
-        &mut env.flat_ambient_color,
-        d.flat_ambient_color,
-    );
-    c |= prop_rows::log_slider_typed(
-        u,
-        "Flat ambient intensity",
-        "Brightness of the flat ambient light in light units (1 = 39,321.6 cd/m²; 0.002 is Bevy's default of 80 cd/m²). 0 = off. Lights every surface evenly, also where the sky cannot reach.",
-        &mut env.flat_ambient_intensity,
-        d.flat_ambient_intensity,
-        0.0001..=1.0,
-        0.0..=MAX_FLAT_AMBIENT_INTENSITY,
-        "",
-        5,
-    );
+        env.flat_ambient_color == d.flat_ambient_color
+            && env.flat_ambient_intensity == d.flat_ambient_intensity,
+    ) {
+        prop_rows::subheading(u, "Flat ambient light");
+        c |= prop_rows::color(
+            u,
+            "Flat ambient colour",
+            "Colour of a constant light arriving from every direction (Bevy's ambient light), independent of the sky.",
+            &mut env.flat_ambient_color,
+            d.flat_ambient_color,
+        );
+        c |= prop_rows::log_slider_typed(
+            u,
+            "Flat ambient intensity",
+            "Brightness of the flat ambient light in light units (1 = 39,321.6 cd/m²; 0.002 is Bevy's default of 80 cd/m²). 0 = off. Lights every surface evenly, also where the sky cannot reach.",
+            &mut env.flat_ambient_intensity,
+            d.flat_ambient_intensity,
+            0.0001..=1.0,
+            0.0..=MAX_FLAT_AMBIENT_INTENSITY,
+            "",
+            5,
+        );
+    }
     c |= prop_rows::choice(
         u,
         "Background",

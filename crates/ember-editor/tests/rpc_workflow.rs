@@ -360,6 +360,18 @@ fn agent_builds_and_plays_a_game() {
         assert_eq!(hook["ok"], true);
         assert_eq!(hook["diagnostics"][0]["severity"], "warning");
         assert_eq!(hook["diagnostics"][0]["suggestion"], "on_update");
+        // A misspelt field of another script, read by name: a warning with
+        // the field the project's scripts do export.
+        let field = call(
+            &mut c,
+            "script.check",
+            json!({"source": "fn speed_of(other: entity) -> float {\n    return other.get_float(\"sped\")\n}\n"}),
+        );
+        assert_eq!(field["ok"], true);
+        let d = &field["diagnostics"][0];
+        assert_eq!(d["severity"], "warning", "{field}");
+        assert_eq!(d["line"], 2);
+        assert_eq!(d["suggestion"], "\"speed\"");
         let listed = call(&mut c, "entity.list", json!({"tag": "paddle"}));
         assert_eq!(listed.as_array().unwrap().len(), 1);
         assert_eq!(
@@ -2322,7 +2334,11 @@ fn agent_exports_for_windows_and_macos() {
         // What ships: no build marker in a fake player, its size, and no
         // warning for a small player outside cargo's debug folder.
         assert!(w["details"]["build"].is_null(), "{w}");
-        assert_eq!(w["details"]["size_bytes"], 128);
+        assert_eq!(
+            w["details"]["size_bytes"],
+            fake_player("pe").len(),
+            "the player's size"
+        );
         assert_eq!(w["details"]["warnings"], json!([]));
         let m = by("macos");
         assert!(m["player"].is_null());
@@ -2358,7 +2374,6 @@ fn agent_exports_for_windows_and_macos() {
             r["zip"]["bytes"].as_u64(),
             Some(std::fs::metadata(&zip).unwrap().len())
         );
-        assert_eq!(r["executable_bytes"], 128);
         assert!(r["identifier_assigned"].is_string(), "first export: {r}");
         assert!(
             r["escape"].as_str().unwrap().starts_with("Escape "),
@@ -2366,6 +2381,11 @@ fn agent_exports_for_windows_and_macos() {
         );
         let exe = std::path::PathBuf::from(r["executable"].as_str().unwrap());
         assert!(exe.is_file());
+        // The player branded with the game's icon and version: bigger than
+        // the player it came from, and reported as it is on disk.
+        let exe_bytes = std::fs::metadata(&exe).unwrap().len();
+        assert_eq!(r["executable_bytes"].as_u64(), Some(exe_bytes));
+        assert!(exe_bytes > fake_player("pe").len() as u64, "{r}");
         assert!(exe.to_string_lossy().ends_with(".exe"), "{}", exe.display());
         assert!(std::path::Path::new(r["bundle"].as_str().unwrap()).is_file());
         // A zip that cannot be written (a folder is in its place) does not

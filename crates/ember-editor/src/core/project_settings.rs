@@ -437,7 +437,8 @@ mod tests {
         assert_eq!(json["splash"]["image"], "art/logo.png");
 
         // Each bad value is refused and nothing is saved.
-        let bad: Vec<(&str, Box<dyn Fn(&mut ProjectSettings)>)> = vec![
+        type Breaks = Box<dyn Fn(&mut ProjectSettings)>;
+        let bad: Vec<(&str, Breaks)> = vec![
             ("missing icon", Box::new(|s| s.icon = "art/gone.png".into())),
             (
                 "not an image",
