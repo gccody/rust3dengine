@@ -33,6 +33,9 @@ use crate::core::data_assets::DataAssetView;
 /// edited in the file).
 pub const MAX_LIST_ROWS: usize = 200;
 
+/// Room at the end of each field row for its reset button.
+const RESET_WIDTH: f32 = 26.0;
+
 /// The data asset the inspector shows instead of the entity selection.
 #[derive(Debug)]
 pub struct DataAssetEdit {
@@ -212,9 +215,12 @@ fn show_body(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) -> bool {
         let mut v = current.clone();
         let salt = format!("data.{}.{}", edit.path, f.name());
         let mut reset = false;
+        // Every row keeps room for the reset button, so the value columns
+        // line up whether a field is set or not; the button sits at the
+        // top of its field (a list or struct header).
         let changed = u
-            .horizontal(|u| {
-                let w = u.available_width() - if set { 26.0 } else { 0.0 };
+            .with_layout(egui::Layout::left_to_right(egui::Align::Min), |u| {
+                let w = u.available_width() - RESET_WIDTH;
                 let changed = u
                     .allocate_ui(egui::vec2(w.max(60.0), 0.0), |u| {
                         u.vertical(|u| {
@@ -231,13 +237,14 @@ fn show_body(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) -> bool {
                         .inner
                     })
                     .inner;
-                if set
-                    && widgets::icon_button(
-                        u,
-                        icons::ARROW_COUNTER_CLOCKWISE,
-                        "Reset to the struct's default (the field then follows it)",
-                    )
-                    .clicked()
+                if !set {
+                    u.add_space(RESET_WIDTH - u.spacing().item_spacing.x);
+                } else if widgets::icon_button(
+                    u,
+                    icons::ARROW_COUNTER_CLOCKWISE,
+                    "Reset to the struct's default (the field then follows it)",
+                )
+                .clicked()
                 {
                     reset = true;
                 }
