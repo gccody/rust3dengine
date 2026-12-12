@@ -2811,6 +2811,42 @@ fn agent_lays_out_a_level_from_orthographic_views() {
             .unwrap_err();
         assert_eq!(err.code, codes::INVALID_PARAMS);
 
+        // The quad layout: four panes, each with its own camera; camera.*
+        // acts on the active one.
+        let l = call(&mut c, "camera.layout", json!({}));
+        assert_eq!(l["layout"], "single");
+        assert_eq!(l["panes"], json!([]));
+        let l = call(&mut c, "camera.layout", json!({"layout": "quad"}));
+        assert_eq!(l["layout"], "quad");
+        let views: Vec<&str> = l["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["view"].as_str().unwrap())
+            .collect();
+        assert_eq!(views, ["Perspective", "Top", "Front", "Right"]);
+        assert_eq!(l["active"], 1, "the Top view opened in the Top pane");
+        let l = call(&mut c, "camera.layout", json!({"pane": 0}));
+        assert_eq!(l["active"], 0);
+        call(&mut c, "camera.view", json!({"view": "perspective"}));
+        let l = call(&mut c, "camera.layout", json!({"pane": 2}));
+        assert_eq!(l["panes"][0]["view"], "Perspective");
+        assert_eq!(call(&mut c, "camera.get", json!({}))["view"], "Front");
+        for bad in [
+            json!({"pane": 4}),
+            json!({"layout": "triple"}),
+            json!({"pane": -1}),
+        ] {
+            let err = c.call("camera.layout", bad).unwrap().unwrap_err();
+            assert_eq!(err.code, codes::INVALID_PARAMS);
+        }
+        let l = call(&mut c, "camera.layout", json!({"layout": "single"}));
+        assert_eq!(
+            (l["layout"].as_str(), l["active"].as_u64()),
+            (Some("single"), Some(2))
+        );
+        call(&mut c, "camera.layout", json!({"pane": 1}));
+
         // Placement points land on the floor, rounded to the grid.
         let p = call(
             &mut c,

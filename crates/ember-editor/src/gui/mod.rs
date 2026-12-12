@@ -93,6 +93,9 @@ pub mod previews;
 pub mod probe_view;
 pub mod profiler_panel;
 pub mod prop_rows;
+pub mod quad_view;
+#[cfg(test)]
+mod quad_view_tests;
 pub mod recent_projects;
 pub mod reflect;
 pub mod render_tools;
@@ -172,6 +175,12 @@ struct Gpu {
     /// Offscreen renderer of HDRI previews: its own, so material and model previews (which
     /// use the procedural sky) never make it filter an HDRI's lighting again.
     hdri_previews: Option<SceneRenderer>,
+    /// Renderer of the quad layout's inactive panes (created on first use):
+    /// its own, so their eye adaptation and screen-space history never mix
+    /// with the active view's (see `quad_view`).
+    pane_scene: Option<SceneRenderer>,
+    /// The inactive panes' images, by pane.
+    pane_targets: [Option<ViewportTarget>; crate::core::view_panes::PANES],
 }
 
 struct GuiCapture<'a> {
@@ -538,6 +547,7 @@ fn session_text(core: &EditorCore, ui: &UiState) -> Option<String> {
         view: ui.view,
         asset_dir: ui.assets.dir.clone(),
         docs_page: ui.doc_viewer.as_ref().map(|v| v.page.clone()),
+        panes: core.pane_session(),
     };
     ron::to_string(&s).ok()
 }
@@ -563,6 +573,13 @@ fn save_session(core: &EditorCore, ui: &UiState) {
 // ---------------------------------------------------------------- GPU helpers
 
 fn create_viewport(gpu: &mut Gpu, size: (u32, u32)) {
+    let old = gpu.viewport.take();
+    gpu.viewport = Some(new_view_target(gpu, size, old));
+}
+
+/// A render target shown by egui of `size` pixels, reusing the egui
+/// texture id of `old`.
+fn new_view_target(gpu: &mut Gpu, size: (u32, u32), old: Option<ViewportTarget>) -> ViewportTarget {
     let texture = gpu.ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("editor viewport"),
         size: wgpu::Extent3d {
@@ -578,7 +595,7 @@ fn create_viewport(gpu: &mut Gpu, size: (u32, u32)) {
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let id = match &gpu.viewport {
+    let id = match &old {
         Some(v) => {
             gpu.egui_renderer.update_egui_texture_from_wgpu_texture(
                 &gpu.ctx.device,
@@ -594,7 +611,110 @@ fn create_viewport(gpu: &mut Gpu, size: (u32, u32)) {
             wgpu::FilterMode::Linear,
         ),
     };
-    gpu.viewport = Some(ViewportTarget { view, id, size });
+    ViewportTarget { view, id, size }
+}
+
+/// The quad layout's inactive panes, each through its own camera, into
+/// their own targets (shown by `quad_view` on the next frame). Lines and
+/// selection outlines are drawn like in the active view; the game's HUD
+/// and UI preview only in the active one.
+fn render_panes(gpu: &mut Gpu, core: &mut EditorCore, ui: &mut UiState) {
+    if !ui.quad.shown {
+        // Back to one view: the panes' memory goes, the renderer stays.
+        for t in gpu.pane_targets.iter_mut() {
+            if let Some(t) = t.take() {
+                gpu.egui_renderer.free_texture(&t.id);
+            }
+        }
+        ui.quad.textures = Default::default();
+        return;
+    }
+    if gpu.pane_scene.is_none() {
+        match SceneRenderer::new(&gpu.ctx, VIEWPORT_FORMAT) {
+            Ok(r) => gpu.pane_scene = Some(r),
+            Err(e) => {
+                core.log.error("viewport", format!("quad view: {e}"));
+                return;
+            }
+        }
+    }
+    let mut errors = Vec::new();
+    render_pane_images(gpu, core, ui, &mut errors);
+    for e in errors {
+        core.log.error("assets", e);
+    }
+}
+
+/// [`render_panes`] once the renderer exists; asset errors go to `errors`.
+fn render_pane_images(
+    gpu: &mut Gpu,
+    core: &EditorCore,
+    ui: &mut UiState,
+    errors: &mut Vec<String>,
+) {
+    let active = core.view_panes().active();
+    let (world, settings, lines) = match &core.play {
+        Some(p) => (
+            &p.sim.state.world,
+            &p.sim.state.settings,
+            p.sim.debug_lines(),
+        ),
+        None => (&core.world, &core.settings, &[][..]),
+    };
+    let view = ember_runtime::renderer::DebugView::ALL
+        .get(usize::from(ui.view.debug_view))
+        .copied()
+        .unwrap_or_default();
+    for pane in 0..crate::core::view_panes::PANES {
+        let Some(cam) = core.pane_camera(pane).filter(|_| pane != active) else {
+            continue;
+        };
+        let size = ui.quad.pixels[pane];
+        if gpu.pane_targets[pane]
+            .as_ref()
+            .is_none_or(|t| t.size != size)
+        {
+            let old = gpu.pane_targets[pane].take();
+            gpu.pane_targets[pane] = Some(new_view_target(gpu, size, old));
+        }
+        let overlay = {
+            let scene = std::cell::RefCell::new(&mut gpu.scene);
+            let ctx = &gpu.ctx;
+            let bounds = |id: EntityId| {
+                scene
+                    .borrow_mut()
+                    .local_bounds(ctx, core.assets.as_ref(), core.active_world(), id)
+                    .map(|b| (b.min, b.max))
+            };
+            viewport::overlay_lines_from(core, ui, &cam, &bounds)
+        };
+        let (Some(scene), Some(target)) =
+            (gpu.pane_scene.as_mut(), gpu.pane_targets[pane].as_ref())
+        else {
+            continue;
+        };
+        scene.set_debug_view(view);
+        scene.set_lod_overrides(core.lod_previews());
+        scene.sync_probe_bakes(core.probe_bake_generation());
+        scene.set_background_loading(Some(
+            core.assets.clone() as Arc<dyn ember_runtime::core::assets::AssetSource>
+        ));
+        scene.render(
+            &gpu.ctx,
+            world,
+            settings,
+            core.assets.as_ref(),
+            cam.desc(),
+            lines,
+            &overlay,
+            &[],
+            &target.view,
+            size.0,
+            size.1,
+        );
+        errors.extend(scene.take_errors());
+        ui.quad.textures[pane] = Some(target.id);
+    }
 }
 
 /// Nearest mesh hit along a ray: (entity, distance).
@@ -692,6 +812,8 @@ impl App {
             previews: None,
             hdri_previews: None,
             viewport: None,
+            pane_scene: None,
+            pane_targets: Default::default(),
         });
         Ok(())
     }
@@ -1409,6 +1531,8 @@ impl App {
             }
         }
 
+        render_panes(gpu, &mut self.core, &mut self.ui);
+
         // A few probes of a running irradiance bake per frame (see `lighting_bake`).
         crate::lighting_bake::drive(
             &gpu.ctx,
@@ -1656,6 +1780,9 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     if let Some(c) = session.camera {
         core.editor_camera.set_from_array(c);
         core.editor_camera.ortho = session.camera_ortho;
+    }
+    if let Some(panes) = &session.panes {
+        core.restore_panes(panes);
     }
     ui.view = session.view;
     ui.assets.dir = session.asset_dir;

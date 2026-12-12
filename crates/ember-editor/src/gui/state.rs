@@ -511,6 +511,8 @@ pub struct ProjectSession {
     /// The documentation page open when the editor closed (it opens again
     /// with the Documentation panel, see `doc_viewer::restore`).
     pub docs_page: Option<String>,
+    /// The scene view's quad layout and its panes' cameras.
+    pub panes: Option<crate::core::view_panes::PaneSession>,
 }
 
 /// Viewport display options.
@@ -684,6 +686,8 @@ pub struct UiState {
     pub hierarchy: HierarchyState,
     /// Viewport texture to display.
     pub viewport_texture: Option<egui::TextureId>,
+    /// The quad layout's panes as laid out this frame (see `gui::quad_view`).
+    pub quad: super::quad_view::QuadPanes,
     /// Box selection in progress.
     pub marquee: Option<Marquee>,
     /// Preferences.
@@ -956,6 +960,7 @@ impl Default for UiState {
             },
             hierarchy: HierarchyState::default(),
             viewport_texture: None,
+            quad: Default::default(),
             marquee: None,
             prefs: Prefs::default(),
             prefs_dirty: false,
@@ -1436,11 +1441,17 @@ mod tests {
             view: ViewOptions::default(),
             asset_dir: "scripts".into(),
             docs_page: Some("getting-started.md".into()),
+            panes: Some(crate::core::view_panes::PaneSession {
+                quad: true,
+                active: 2,
+                cameras: [crate::camera::EditorCamera::default().bookmark(); 4],
+            }),
         };
         let text = ron::to_string(&s).unwrap();
         let back: ProjectSession = ron::from_str(&text).unwrap();
         assert_eq!(back.asset_dir, "scripts");
         assert_eq!(back.docs_page.as_deref(), Some("getting-started.md"));
+        assert_eq!(back.panes.map(|p| (p.quad, p.active)), Some((true, 2)));
         assert!(back.layout.is_some());
         assert!(back.camera_ortho);
         // Sessions saved before orthographic views existed still load.

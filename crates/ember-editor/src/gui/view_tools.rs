@@ -273,6 +273,8 @@ pub enum ViewCmd {
     GridToSelection,
     /// Turn the pieces placed next a quarter turn about +Y.
     PlaceRotate,
+    /// Four panes (perspective, Top, Front, Side) or one.
+    QuadView,
 }
 
 const SAVE_LABELS: [&str; BOOKMARK_SLOTS] = [
@@ -381,6 +383,7 @@ impl ViewCmd {
             ViewCmd::GridDown => "Lower Grid",
             ViewCmd::GridToSelection => "Grid to Selection Bottom",
             ViewCmd::PlaceRotate => "Rotate Placement 90°",
+            ViewCmd::QuadView => "Quad View (Perspective, Top, Front, Side)",
         }
     }
 
@@ -402,6 +405,7 @@ impl ViewCmd {
             ViewCmd::GridDown => "grid_down".into(),
             ViewCmd::GridToSelection => "grid_to_selection".into(),
             ViewCmd::PlaceRotate => "place_rotate".into(),
+            ViewCmd::QuadView => "quad_view".into(),
         }
     }
 
@@ -419,13 +423,14 @@ impl ViewCmd {
             ViewCmd::GridDown => icons::ARROW_DOWN,
             ViewCmd::GridToSelection => icons::GRID_FOUR,
             ViewCmd::PlaceRotate => icons::ARROWS_CLOCKWISE,
+            ViewCmd::QuadView => icons::SQUARES_FOUR,
         }
     }
 
     /// Keyboard shortcut: Alt+J/H/K top/front/right (Unreal), with Shift
     /// for the opposite sides, Alt+G perspective, Ctrl+1..9 / 1..9 saved
     /// views, M ruler, B place, `.` turns placed pieces, Page Up / Page
-    /// Down grid height.
+    /// Down grid height, Alt+Q quad view.
     pub fn shortcut(self) -> Option<KeyboardShortcut> {
         let alt = Modifiers::ALT;
         let alt_shift = Modifiers::ALT | Modifiers::SHIFT;
@@ -446,6 +451,7 @@ impl ViewCmd {
             ViewCmd::GridUp => k(Modifiers::NONE, Key::PageUp),
             ViewCmd::GridDown => k(Modifiers::NONE, Key::PageDown),
             ViewCmd::PlaceRotate => k(Modifiers::NONE, Key::Period),
+            ViewCmd::QuadView => k(alt, Key::Q),
             ViewCmd::ToggleOrtho
             | ViewCmd::Palette
             | ViewCmd::Dimensions
@@ -529,6 +535,18 @@ impl ViewCmd {
                 let h = grid_step_height(core.grid_height(), step, dir);
                 let r = core.set_grid_height(h);
                 ui.report(r, |_| format!("Grid height {}", fmt_m(h)));
+            }
+            ViewCmd::QuadView => {
+                let quad = !core.view_panes().quad;
+                core.set_quad_view(quad);
+                let key = key_hint(ui, Command::View(ViewCmd::QuadView))
+                    .map(|k| format!("; {k} shows the active one alone"))
+                    .unwrap_or_default();
+                ui.status(if quad {
+                    format!("Quad view: click or scroll in a pane to work in it{key}")
+                } else {
+                    "Single view".to_string()
+                });
             }
             ViewCmd::GridToSelection => {
                 let ids = core.selection.ids().to_vec();
@@ -1201,6 +1219,7 @@ pub fn view_picker(a: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     } else {
         icons::PERSPECTIVE
     };
+    let quad = core.view_panes().quad;
     a.menu_button(format!("{icon}  {name}"), |m| {
         let cam = core.editor_camera;
         let mut item = |m: &mut Ui, cmd: ViewCmd, selected: bool| {
@@ -1219,6 +1238,7 @@ pub fn view_picker(a: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             item(m, ViewCmd::Axis(v), cam.ortho && cam.axis_view() == Some(v));
         }
         item(m, ViewCmd::ToggleOrtho, false);
+        item(m, ViewCmd::QuadView, quad);
         m.separator();
         m.label(
             egui::RichText::new("Saved views")
@@ -1680,6 +1700,8 @@ mod tests {
             ViewCmd::GridUp,
             ViewCmd::GridDown,
             ViewCmd::GridToSelection,
+            ViewCmd::PlaceRotate,
+            ViewCmd::QuadView,
         ];
         all.extend(AxisView::ALL.map(ViewCmd::Axis));
         for n in 1..=9 {

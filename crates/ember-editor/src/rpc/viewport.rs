@@ -63,6 +63,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Every bookmark slot: {bookmarks: [null | {slot, focus, yaw, pitch, distance, ortho}]} (index 0 is slot 1).",
     },
     MethodDoc {
+        name: "camera.layout",
+        params: "layout?: \"single\"|\"quad\", pane?: int (0..=3)",
+        doc: "The scene view's layout: one view, or four panes (0 perspective, 1 Top, 2 Front, 3 Side, each with a camera of its own; Ctrl+Alt+Q in the scene view). `pane` makes a pane active: its camera is the one camera.* methods, framing and saved views act on, and the single layout shows it. Returns {layout, active, panes: [camera.get of each pane]} (panes is empty until the quad layout was first opened).",
+    },
+    MethodDoc {
         name: "viewport.grid",
         params: "height?: float (±10000)",
         doc: "Get or set the height of the editor grid, which is also the plane objects are placed on when nothing is under the cursor. Saved per project. Returns {height}.",
@@ -129,6 +134,24 @@ fn ids_or_selection(core: &EditorCore, p: &Value) -> Result<Vec<EntityId>, RpcEr
     } else {
         Ok(core.selection.ids().to_vec())
     }
+}
+
+/// The `camera.layout` result.
+fn layout_json(core: &EditorCore) -> Value {
+    let panes: Vec<Value> = (0..crate::core::view_panes::PANES)
+        .filter_map(|i| core.pane_camera(i))
+        .map(|c| camera_json(&c))
+        .collect();
+    let panes = if panes.len() == crate::core::view_panes::PANES {
+        panes
+    } else {
+        Vec::new()
+    };
+    json!({
+        "layout": if core.view_panes().quad { "quad" } else { "single" },
+        "active": core.view_panes().active(),
+        "panes": panes,
+    })
 }
 
 /// The editor camera as JSON (`camera.get`).
@@ -278,6 +301,26 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             debug_assert_eq!(list.len(), BOOKMARK_SLOTS);
             Ok(json!({ "bookmarks": list }))
         }
+        "camera.layout" => (|| {
+            match param(p, "layout").map(|v| v.as_str()) {
+                None => {}
+                Some(Some("single")) => core.set_quad_view(false),
+                Some(Some("quad")) => core.set_quad_view(true),
+                Some(_) => {
+                    return Err(RpcError::invalid_params(
+                        "`layout` must be \"single\" or \"quad\"",
+                    ));
+                }
+            }
+            if let Some(v) = param(p, "pane") {
+                let pane = v
+                    .as_u64()
+                    .ok_or_else(|| RpcError::invalid_params("`pane` must be 0..=3"))?;
+                core.activate_pane(usize::try_from(pane).unwrap_or(usize::MAX))
+                    .map_err(from_editor)?;
+            }
+            Ok(layout_json(core))
+        })(),
         "viewport.grid" => (|| {
             if let Some(h) = finite_param(p, "height")? {
                 core.set_grid_height(h).map_err(from_editor)?;

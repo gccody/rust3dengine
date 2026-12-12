@@ -277,21 +277,27 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         u.painter()
             .rect_filled(band, CornerRadius::ZERO, PALETTE.bg_panel);
     }
-    let avail = image.size().max(EVec2::splat(16.0));
-    let ppp = u.ctx().pixels_per_point();
-    ui.viewport_pixels = (
-        (avail.x * ppp).round().max(1.0) as u32,
-        (avail.y * ppp).round().max(1.0) as u32,
-    );
-    let image = Rect::from_min_size(image.min, avail);
-    let response = match ui.viewport_texture {
-        Some(tex) => u.put(
-            image,
-            egui::Image::new((tex, avail)).sense(Sense::click_and_drag()),
-        ),
-        None => u.allocate_rect(image, Sense::click_and_drag()),
+    let image = Rect::from_min_size(image.min, image.size().max(EVec2::splat(16.0)));
+    // The quad layout: the active pane is the scene view below, the others
+    // show their own cameras (the game camera fills the view alone).
+    let response = if core.view_panes().quad && !play_follow::through_game_camera(core, ui) {
+        super::quad_view::show(u, core, ui, image)
+    } else {
+        ui.quad.shown = false;
+        match ui.viewport_texture {
+            Some(tex) => u.put(
+                image,
+                egui::Image::new((tex, image.size())).sense(Sense::click_and_drag()),
+            ),
+            None => u.allocate_rect(image, Sense::click_and_drag()),
+        }
     };
     let rect = response.rect;
+    let ppp = u.ctx().pixels_per_point();
+    ui.viewport_pixels = (
+        (rect.width() * ppp).round().max(1.0) as u32,
+        (rect.height() * ppp).round().max(1.0) as u32,
+    );
     ui.viewport_rect = rect;
     let ctx = u.ctx().clone();
     let size = Vec2::new(rect.width(), rect.height());
@@ -1625,6 +1631,17 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
         .show(&ctx, |a| {
             overlay_frame().show(a, |a| {
                 a.horizontal(|a| {
+                    let quad = Command::View(ViewCmd::QuadView);
+                    let tip = quad.tip(
+                        &ctx,
+                        "Quad view: perspective, Top, Front and Side panes, each with its own \
+                         camera (click a pane to work in it)",
+                    );
+                    if widgets::icon_toggle(a, core.view_panes().quad, icons::FRAME_CORNERS, &tip)
+                        .clicked()
+                    {
+                        commands::run(quad, &ctx, core, ui);
+                    }
                     view_tools::view_picker(a, core, ui);
                     a.menu_button(RichText::new(format!("{}  View", icons::EYE)), |m| {
                         super::view_menu::contents(m, core, ui);
@@ -2169,12 +2186,23 @@ pub fn overlay_lines(
     ui: &UiState,
     bounds: &dyn Fn(EntityId) -> Option<(Vec3, Vec3)>,
 ) -> Vec<DebugLine> {
+    overlay_lines_from(core, ui, &core.editor_camera, bounds)
+}
+
+/// [`overlay_lines`] for a view through `cam` (a pane of the quad layout:
+/// the grid follows each pane's camera).
+pub fn overlay_lines_from(
+    core: &EditorCore,
+    ui: &UiState,
+    cam: &crate::camera::EditorCamera,
+    bounds: &dyn Fn(EntityId) -> Option<(Vec3, Vec3)>,
+) -> Vec<DebugLine> {
     let mut lines = Vec::new();
     let game_view = play_follow::through_game_camera(core, ui);
     if ui.view.grid && !game_view {
         view_tools::grid_lines(
             &mut lines,
-            &core.editor_camera,
+            cam,
             core.grid_height(),
             ui.prefs.snap.then_some(ui.prefs.snap_translate),
         );

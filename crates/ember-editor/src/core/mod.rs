@@ -74,6 +74,7 @@ mod replace;
 mod search;
 pub mod trash;
 mod usages;
+pub mod view_panes;
 pub mod viewport;
 pub mod watcher;
 pub use viewport::PreviewEnvironment;
@@ -230,6 +231,9 @@ pub struct EditorCore {
     pub log: EngineLog,
     /// Viewport camera (also used for `camera: "editor"` screenshots).
     pub editor_camera: EditorCamera,
+    /// The scene view's panes (quad layout); the active pane's camera is
+    /// `editor_camera` (see [`view_panes`]).
+    panes: view_panes::ViewPanes,
     /// Content hash of the open document's file when it was last opened or
     /// saved by the editor (external-change detection).
     scene_hash: Option<u64>,
@@ -380,6 +384,7 @@ impl EditorCore {
             play: None,
             log: EngineLog::default(),
             editor_camera: EditorCamera::default(),
+            panes: view_panes::ViewPanes::default(),
             checker,
             export_cache: Default::default(),
             module_cache: Default::default(),

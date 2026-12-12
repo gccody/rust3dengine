@@ -1,0 +1,134 @@
+//! The quad layout on a laptop screen (1366×768), driven through
+//! [`super::harness::Harness`]: Alt+Q splits the scene view into
+//! perspective, Top, Front and Side panes; the first click in another pane
+//! both makes it active and picks through its camera; scrolling zooms the
+//! pane under the pointer only; saved views go to the active pane; Alt+Q
+//! shows the active pane alone again.
+
+use egui::{Key, Modifiers, Pos2, Vec2};
+use ember_runtime::core::glam::{Vec2 as GVec2, Vec3};
+use ember_runtime::render::world_to_screen;
+
+use super::harness::Harness;
+use crate::camera::AxisView;
+
+const LAPTOP: Vec2 = Vec2::new(1366.0, 768.0);
+
+/// Screen position of `p` in a pane.
+fn in_pane(h: &Harness, pane: usize, p: Vec3) -> Pos2 {
+    let rect = h.ui.quad.rects[pane];
+    let cam = h.core.pane_camera(pane).unwrap();
+    let s = world_to_screen(&cam.desc(), p, GVec2::new(rect.width(), rect.height())).unwrap();
+    Pos2::new(rect.min.x + s.x, rect.min.y + s.y)
+}
+
+fn wheel(h: &mut Harness, at: Pos2, dy: f32) {
+    h.hover(at);
+    h.frame(vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, dy),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    }]);
+    for _ in 0..20 {
+        h.idle();
+    }
+}
+
+#[test]
+fn quad_panes_each_have_a_camera_and_the_first_click_works_in_them() {
+    let mut h = Harness::with_screen(LAPTOP);
+    super::commands::create_preset(&mut h.core, &mut h.ui, "Cube", None);
+    let cube = h.core.selection.primary().unwrap();
+    h.core.selection.clear();
+    let at = h.core.world.global_transform(cube).translation();
+    h.core.editor_camera.frame(at, 2.0);
+    h.idle();
+    let single = h.ui.viewport_rect;
+    let perspective = h.core.editor_camera;
+
+    h.hover(single.center());
+    h.key(Key::Q, Modifiers::ALT);
+    h.idle();
+    assert!(h.core.view_panes().quad, "Alt+Q splits the view");
+    assert!(h.ui.quad.shown);
+    let rects = h.ui.quad.rects;
+    for r in rects {
+        assert!(single.expand(0.5).contains_rect(r), "{r:?} in {single:?}");
+        assert!(
+            r.width() > 300.0 && r.height() > 150.0,
+            "usable on a laptop: {r:?}"
+        );
+    }
+    assert_eq!(h.core.view_panes().active(), 0);
+    assert_eq!(h.ui.viewport_rect, rects[0], "tools run in the active pane");
+    assert_eq!(h.core.editor_camera, perspective);
+    for label in [
+        "Perspective",
+        "Top · ortho",
+        "Front · ortho",
+        "Right · ortho",
+    ] {
+        assert!(h.find(label).is_some(), "header {label}");
+    }
+
+    // One click in the Top pane activates it and selects the cube there.
+    let click = in_pane(&h, 1, at);
+    assert!(rects[1].contains(click));
+    h.click(click);
+    h.run_picks();
+    assert_eq!(h.core.view_panes().active(), 1);
+    assert_eq!(h.core.editor_camera.axis_view(), Some(AxisView::Top));
+    assert_eq!(h.ui.viewport_rect, rects[1]);
+    assert!(
+        h.core.selection.contains(cube),
+        "the activating click picks too"
+    );
+    assert_eq!(h.core.pane_camera(0), Some(perspective), "pane 0 unchanged");
+
+    // Scrolling over the Front pane zooms that pane only.
+    let top = h.core.editor_camera;
+    let front_before = h.core.pane_camera(2).unwrap().distance;
+    wheel(&mut h, rects[2].center(), 120.0);
+    assert_eq!(h.core.view_panes().active(), 2);
+    let front = h.core.editor_camera;
+    assert_eq!(front.axis_view(), Some(AxisView::Front));
+    assert!(
+        front.distance < front_before,
+        "zoomed in: {}",
+        front.distance
+    );
+    assert_eq!(h.core.pane_camera(1), Some(top));
+
+    // Saved views go to the active pane: save the Front view, look from the
+    // Top in it, and restore.
+    h.key(Key::Num1, Modifiers::COMMAND);
+    h.key(Key::J, Modifiers::ALT);
+    assert_eq!(h.core.editor_camera.axis_view(), Some(AxisView::Top));
+    h.key(Key::Num1, Modifiers::NONE);
+    assert_eq!(h.core.editor_camera.axis_view(), Some(AxisView::Front));
+    assert_eq!(h.core.pane_camera(1), Some(top), "other panes untouched");
+
+    // Alt+Q shows the active pane alone, the full size again.
+    h.key(Key::Q, Modifiers::ALT);
+    h.idle();
+    assert!(!h.core.view_panes().quad);
+    assert!(!h.ui.quad.shown);
+    assert_eq!(h.ui.viewport_rect, single);
+    assert_eq!(h.core.editor_camera.axis_view(), Some(AxisView::Front));
+}
+
+#[test]
+fn a_drag_that_starts_in_one_pane_stays_there() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.core.set_quad_view(true);
+    h.idle();
+    let rects = h.ui.quad.rects;
+    let perspective = h.core.editor_camera;
+    // A box selection from the perspective pane across into the Top pane.
+    h.drag(rects[0].center(), rects[1].center(), 6);
+    h.idle();
+    assert_eq!(h.core.view_panes().active(), 0, "the drag kept its pane");
+    assert_eq!(h.core.editor_camera, perspective);
+}
