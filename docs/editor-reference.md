@@ -471,8 +471,11 @@ Content. You can also ask it: "coin" or "how do I make a coin" lists
 **Create › Gameplay › Coin** (Enter creates one) and the documentation
 sections about coins (Enter opens the page at that section).
 **Help → Keyboard Shortcuts** lists all shortcuts and lets you change them:
+it opens with the cursor in its search field (type a command or a key),
 click a key to record a new one, **+** adds a second key, and a key that
-another command already uses asks before it moves. Presets make the editor
+another command already uses asks before it moves. Recording waits only
+for the key you press next: a click anywhere else (or Esc) stops it, so a
+stray click never turns your next keystroke into a shortcut. Presets make the editor
 feel like **Unity** (Ctrl+P plays), **Godot** (F5 plays, F8 stops) or
 **Unreal** (Alt+P plays, Ctrl+W duplicates, End drops to the floor); each
 preset keeps its own changes, so trying another one loses nothing. Your

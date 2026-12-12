@@ -7,6 +7,12 @@
 //! and asks before moving the key. Changes are saved to the preferences at
 //! once, and menus, the command palette and tooltips show them on the next
 //! frame because they all read the same keymap.
+//!
+//! The window opens with the keyboard in its search field, so typing
+//! searches (as in VS Code's and Rider's keymap editors). Recording a key
+//! is only ever started by a click on a binding or its **+**, and any
+//! other click ends it: a stray click can never leave the editor waiting
+//! to turn the next key typed into a shortcut.
 
 use egui::{KeyboardShortcut, RichText, Ui};
 
@@ -52,6 +58,9 @@ pub struct KeymapEditState {
     pub confirm_reset: bool,
     /// Why the last recorded key was refused (a clipboard or fixed key).
     pub refused: Option<String>,
+    /// The window was drawn since it opened (the search field took the
+    /// keyboard on its first frame).
+    pub shown: bool,
 }
 
 /// What a key press means while a binding is recorded.
@@ -148,6 +157,20 @@ fn process_capture(ctx: &egui::Context, ui: &mut UiState) {
     let Some(capture) = ui.keymap_edit.capture else {
         return;
     };
+    // A click anywhere ends the recording (a click on another binding then
+    // starts that one); the click itself goes on to what it hit.
+    if ctx.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::PointerButton { pressed: true, .. }
+            )
+        })
+    }) {
+        ui.keymap_edit.capture = None;
+        ui.keymap_edit.refused = None;
+        return;
+    }
     let input = ctx.input_mut(|i| {
         let input = captured_input(&i.events);
         i.events.retain(|e| {
@@ -219,6 +242,7 @@ pub fn dialog(ctx: &egui::Context, ui: &mut UiState) {
     );
     if done || esc {
         ui.dialog = None;
+        ui.keymap_edit.shown = false;
         ui.keymap_edit.capture = None;
         ui.keymap_edit.pending = None;
         ui.keymap_edit.confirm_reset = false;
@@ -331,7 +355,11 @@ fn body(u: &mut Ui, ui: &mut UiState, map: &Keymap) {
             });
     }
     u.add_space(4.0);
-    widgets::search_field(u, &mut ui.keymap_edit.filter, "Search commands or keys");
+    let search = widgets::search_field(u, &mut ui.keymap_edit.filter, "Search commands or keys");
+    if !std::mem::replace(&mut ui.keymap_edit.shown, true) {
+        // Opened: typing searches at once.
+        search.request_focus();
+    }
     u.add_space(4.0);
     let filter = ui.keymap_edit.filter.trim().to_lowercase();
     egui::ScrollArea::vertical()
@@ -758,5 +786,53 @@ mod tests {
         frame(&mut ui, vec![key(Key::Escape, Modifiers::NONE)]);
         assert_eq!(ui.dialog, None);
         assert!(ui.keymap_edit.pending.is_none());
+        assert!(!ui.keymap_edit.shown, "the next open focuses the search again");
+    }
+
+    #[test]
+    fn the_search_has_the_keyboard_and_clicks_end_a_recording() {
+        let ctx = egui::Context::default();
+        let mut ui = UiState {
+            dialog: Some(Dialog::Shortcuts),
+            ..Default::default()
+        };
+        let frame = |ui: &mut UiState, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |root| dialog(root.ctx(), ui));
+            out.textures_delta.clear();
+        };
+        frame(&mut ui, vec![]);
+        frame(&mut ui, vec![egui::Event::Text("undo".into())]);
+        assert_eq!(ui.keymap_edit.filter, "undo", "typing searches");
+
+        // Recording, then a click somewhere else: no longer recording, and
+        // the next key is not bound.
+        ui.keymap_edit.capture = Some(Capture {
+            cmd: Command::Frame,
+            replace: Some(0),
+        });
+        let at = egui::pos2(5.0, 5.0);
+        frame(
+            &mut ui,
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(ui.keymap_edit.capture.is_none(), "the click ended it");
+        frame(&mut ui, vec![key(Key::J, Modifiers::NONE)]);
+        assert!(ui.prefs.keymap.overrides.is_empty(), "nothing bound");
     }
 }
