@@ -298,6 +298,18 @@ pub fn column(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, doc: &mut Gra
         doc.snapshot = None;
         return;
     }
+    // While the game runs, the panels show the debugged character (read by the graph
+    // editor before this column draws) and the preview plays what it plays.
+    let core_playing = core.is_playing();
+    let live = if core_playing {
+        doc.snapshot.clone()
+    } else {
+        None
+    };
+    let live_name = doc
+        .debug
+        .filter(|_| live.is_some())
+        .map(|id| super::inspector::entity_label(core.active_world(), id));
     // Advance time (the editor repaints while it plays).
     let dt = u.ctx().input(|i| i.stable_dt);
     let Some(preview) = core.anim_preview_mut(&path) else {
@@ -310,11 +322,25 @@ pub fn column(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, doc: &mut Gra
         return;
     };
     preview.used = preview.used.max(1);
+    match &live {
+        Some(l) => preview.mirror(l),
+        None if preview.mirroring() => {
+            if let Err(e) = preview.stop_mirroring() {
+                view.error = Some(e.to_string());
+            }
+        }
+        None => {}
+    }
     preview.step(dt);
     if preview.playing {
         u.ctx().request_repaint();
     }
-    doc.snapshot = preview.graph_state();
+    // The preview's own state; it drives the panels only while the game is stopped
+    // (playing, they show the live character, never the preview).
+    let own = preview.graph_state();
+    if live.is_none() && !core_playing {
+        doc.snapshot = own.clone();
+    }
     // Viewport.
     let width = u.available_width().max(64.0);
     let height = (width * 0.75).clamp(120.0, 520.0);
@@ -363,7 +389,7 @@ pub fn column(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, doc: &mut Gra
     );
     let _ = resp;
     // Overlay: what plays.
-    let caption = match (&preview.motion, &doc.snapshot) {
+    let caption = match (&preview.motion, &own) {
         (PreviewMotion::Clip(c), _) => format!("Clip: {c}"),
         (PreviewMotion::Graph, Some(s)) => s
             .layers
@@ -469,7 +495,7 @@ pub fn column(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, doc: &mut Gra
             r.on_hover_text("Drag to scrub the clip (the preview pauses)");
         }
         (PreviewMotion::Graph, _) => {
-            if let Some(l) = doc.snapshot.as_ref().and_then(|s| s.layers.first()) {
+            if let Some(l) = own.as_ref().and_then(|s| s.layers.first()) {
                 let progress = l.normalized_time.fract();
                 u.add(
                     egui::ProgressBar::new(progress)
@@ -493,10 +519,18 @@ pub fn column(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, doc: &mut Gra
             .on_hover_text("Draw the bones over the model");
     });
     if preview.motion == PreviewMotion::Graph {
-        widgets::hint(
-            u,
-            "Drag the parameters below to drive the graph; the canvas highlights the playing state.",
-        );
+        match &live_name {
+            Some(name) => widgets::hint(
+                u,
+                &format!(
+                    "While the game runs the preview plays what {name} plays, and the parameters, canvas and blend spaces show {name}'s live values. Stop the game to drive the preview by hand again."
+                ),
+            ),
+            None => widgets::hint(
+                u,
+                "Drag the parameters below to drive the graph; the canvas highlights the playing state.",
+            ),
+        }
     }
     let mut error = None;
     if let Some(m) = motion

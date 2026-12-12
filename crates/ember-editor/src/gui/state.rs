@@ -846,6 +846,9 @@ pub struct UiState {
     pub hierarchy: HierarchyState,
     /// Viewport texture to display.
     pub viewport_texture: Option<egui::TextureId>,
+    /// The scene renderer is still starting (on a worker thread at launch): the scene
+    /// view says so instead of showing an empty image.
+    pub renderer_starting: bool,
     /// The quad layout's panes as laid out this frame (see `gui::quad_view`).
     pub quad: super::quad_view::QuadPanes,
     /// The animation graph panel's preview picture (see `gui::anim_preview_ui`).
@@ -1167,6 +1170,7 @@ impl Default for UiState {
             },
             hierarchy: HierarchyState::default(),
             viewport_texture: None,
+            renderer_starting: false,
             quad: Default::default(),
             anim_preview: Default::default(),
             marquee: None,

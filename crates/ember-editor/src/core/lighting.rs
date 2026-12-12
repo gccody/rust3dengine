@@ -11,7 +11,9 @@
 //!
 //! **Where a bake goes.** Finished probes are always written to the volume's own file
 //! next to the scene, `scenes/level.<entity>.irradiance`
-//! ([`lighting::default_irradiance_path`]), never to whatever `data` path the volume
+//! ([`lighting::default_irradiance_path`]; with a lighting scenario active,
+//! `scenes/level.<scenario>.<entity>.irradiance`, [`lighting::scenario_irradiance_path`],
+//! so every scenario keeps a bake of its own), never to whatever `data` path the volume
 //! carries: a duplicated or pasted volume, a prefab instance or a scene saved under
 //! another name carries the `data` of the volume it came from, and baking it must not
 //! overwrite that volume's light. The write and the repointed `data` are one undo step
@@ -355,14 +357,15 @@ impl EditorCore {
 
     /// Writes `data` to the volume's own file (see the module docs) and points the volume
     /// at it, as one undo step that restores the file's previous contents.
-    fn save_irradiance(
+    pub(super) fn save_irradiance(
         &mut self,
         entity: EntityId,
         data: &IrradianceVolumeData,
     ) -> EditorResult<String> {
         check_volume(&self.world, entity)?;
-        let path = normalize_path(&lighting::default_irradiance_path(
+        let path = normalize_path(&lighting::scenario_irradiance_path(
             Some(&self.scene_path),
+            self.settings.lighting_scenarios.active_name(),
             entity.0,
         ))
         .map_err(|e| invalid(e.to_string()))?;

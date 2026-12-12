@@ -54,7 +54,11 @@ pub fn sun_edit(world: &World) -> Option<SunEdit> {
     })
 }
 
-/// Writes an edited sun back into `world` (its light and transform).
+/// Writes an edited sun back into `world` (its light and transform) and
+/// refreshes the world transforms, which the renderer reads the sun's
+/// direction from: without that, the Quick setup's time of day and this
+/// section's Elevation moved the sun's transform but not its light until
+/// something else refreshed them.
 pub fn apply_sun(world: &mut World, sun: &SunEdit) -> Result<(), String> {
     if !world.contains(sun.id) {
         return Err(format!("the sun ({}) no longer exists", sun.name));
@@ -63,6 +67,7 @@ pub fn apply_sun(world: &mut World, sun: &SunEdit) -> Result<(), String> {
     world
         .insert(sun.id, sun.transform)
         .map_err(|e| e.to_string())?;
+    world.update_global_transforms();
     Ok(())
 }
 
@@ -150,6 +155,9 @@ mod tests {
             w.get::<Transform>(sun).unwrap().rotation,
             e.transform.rotation
         );
+        // The renderer reads the world transform: it follows at once.
+        let world_rot = w.global_transform(sun).to_transform().rotation;
+        assert!(world_rot.angle_between(e.transform.rotation) < 1e-4);
         w.despawn(sun).unwrap();
         assert!(apply_sun(&mut w, &e).is_err());
     }

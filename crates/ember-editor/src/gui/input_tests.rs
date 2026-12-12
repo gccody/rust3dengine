@@ -1233,6 +1233,55 @@ fn the_scale_link_scales_every_axis_in_proportion() {
     );
 }
 
+/// Review item (proportional scale lock): with the link on, the axis typed in
+/// drives and the other two keep their ratio to it, and the status bar says
+/// which axis drove; the scale edits of a linked row are not mistaken for X.
+#[test]
+fn a_linked_scale_edit_says_which_axis_drove() {
+    use ember_runtime::core::Transform;
+    use ember_runtime::core::glam::Vec3;
+    let mut h = harness_with_entities();
+    let alpha = h.core.selection.primary().unwrap();
+    h.core
+        .edit("scale", |w, _| {
+            let mut t = w.get::<Transform>(alpha).map(|t| *t).unwrap_or_default();
+            t.scale = Vec3::new(1.0, 2.0, 4.0);
+            w.insert(alpha, t)
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+    h.ui.prefs.scale_linked = true;
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    let row = h.find_in("Scale", inspector).expect("scale row");
+    let y_field = h
+        .texts()
+        .iter()
+        .find(|(t, r)| t.starts_with("2.0") && (r.center().y - row.center().y).abs() < 6.0)
+        .map(|(_, r)| r.center())
+        .unwrap_or_else(|| panic!("the Y scale field: {:?}", h.texts()));
+    h.click(y_field);
+    h.idle();
+    h.key(Key::A, Modifiers::COMMAND);
+    h.type_text("3");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    let scale = h.core.active_world().get::<Transform>(alpha).unwrap().scale;
+    assert!(
+        scale.abs_diff_eq(Vec3::new(1.5, 3.0, 6.0), 1e-4),
+        "Y drives: {scale}"
+    );
+    let status =
+        h.ui.status
+            .as_ref()
+            .map(|s| s.0.clone())
+            .unwrap_or_default();
+    assert!(
+        status.contains("Y drove") && status.contains("X and Z scaled ×1.5"),
+        "{status}"
+    );
+}
+
 #[test]
 fn long_problem_messages_wrap_inside_the_problems_strip() {
     // A 1366×768 laptop: the strip is narrow.
@@ -1631,6 +1680,41 @@ fn a_hierarchy_click_never_lands_on_a_row_that_moved_under_the_pointer() {
     let dup = h.core.selection.primary().unwrap();
     assert_ne!(dup, ids[5]);
     assert!(h.core.active_world().name(dup).starts_with("Row 05"));
+}
+
+/// Shift+H over the scene isolates the selection (a chip says so and leaves it), and
+/// Shift+H again shows the whole scene; the scene itself never changes.
+#[test]
+fn shift_h_isolates_the_selection_and_the_chip_leaves_it() {
+    let mut h = harness_with_entities();
+    let first = h.core.selection.primary().unwrap();
+    h.core.dirty = false;
+    let centre = h.panel(&Tab::Scene).center();
+    h.hover(centre);
+    h.key(Key::H, Modifiers::SHIFT);
+    h.idle();
+    let view = h.core.local_view().expect("local view on");
+    assert_eq!(
+        view.roots().iter().copied().collect::<Vec<_>>(),
+        vec![first]
+    );
+    assert!(!h.core.dirty, "view state only");
+    assert!(
+        h.find_containing("Local view: 1 object").is_some(),
+        "{:?}",
+        h.texts_containing("Local view")
+    );
+    h.key(Key::H, Modifiers::SHIFT);
+    h.idle();
+    assert!(h.core.local_view().is_none(), "Shift+H again leaves");
+    assert!(h.find_containing("Local view:").is_none());
+
+    h.key(Key::H, Modifiers::SHIFT);
+    h.idle();
+    let exit = h.find("Exit").expect("the chip's Exit button");
+    h.click(exit.center());
+    h.idle();
+    assert!(h.core.local_view().is_none(), "Exit leaves");
 }
 
 /// Lena typed in the Hierarchy's search box, clicked a row, pressed

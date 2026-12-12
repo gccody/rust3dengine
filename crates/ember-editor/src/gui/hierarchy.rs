@@ -1486,6 +1486,20 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
         ui.actions.push(super::state::Action::FrameSelection);
         m.close();
     }
+    let isolate = if core.local_view().is_some() {
+        "Leave Local View"
+    } else {
+        "Local View (Isolate)"
+    };
+    if m.add_enabled(
+        !playing,
+        Command::LocalView.button(&ctx, format!("{}  {isolate}", icons::CROSSHAIR)),
+    )
+    .clicked()
+    {
+        commands::toggle_local_view(core, ui);
+        m.close();
+    }
     m.separator();
     if m.add(Command::Copy.button(&ctx, format!("{}  Copy", icons::COPY)))
         .clicked()

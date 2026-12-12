@@ -20,7 +20,9 @@ pub(crate) use gi_surface::SURFACE_ATLAS_FORMAT;
 mod instances;
 mod lightmaps;
 pub use lightmaps::LightmapDraw;
+mod meter;
 pub(crate) use lightmaps::{LIGHTMAP_BINDING, LightmapResources};
+pub use meter::{ExposureMeter, METER_BINS, METER_MAX_EV, METER_MIN_EV};
 mod outline_flood;
 pub use instances::MAX_FRAME_MESH_INSTANCES;
 mod gpu_particles;
@@ -31,6 +33,7 @@ pub use probes::{ProbeRefreshRequest, ProbeRefreshStep};
 mod scale;
 pub use scale::{MAX_RENDER_SCALE, MIN_RENDER_SCALE, clamp_render_scale, scaled_size};
 mod screen_fx;
+mod settle;
 mod ssgi;
 pub(crate) use ssgi::SsgiTargets;
 mod stats;
@@ -1080,8 +1083,13 @@ pub struct Renderer {
     tonemap_buffer: wgpu::Buffer,
     sky_buffer: wgpu::Buffer,
     exposure_params_buffer: wgpu::Buffer,
-    /// Adapted EV of eye adaptation (persists across frames).
+    /// Adapted EV of eye adaptation (persists across frames), the metered average and the
+    /// histogram (see [`meter`]).
     exposure_state_buffer: wgpu::Buffer,
+    /// Run the exposure meter every frame and read it back ([`Self::set_exposure_metering`]).
+    exposure_metering: bool,
+    /// The meter's readback.
+    meter: meter::MeterReadback,
     view_group: wgpu::BindGroup,
     /// [`LightmapResources::generation`] `view_group` was made with.
     view_lightmaps: u64,
@@ -1166,6 +1174,9 @@ pub struct Renderer {
     gi: gi::GiState,
     /// Screen-space reflections, volumetric fog and area lights.
     fx: screen_fx::ScreenFxState,
+    /// How far the main view's frame-averaged effects and eye adaptation have come
+    /// ([`Self::settling`]).
+    settle: settle::Settle,
     /// Draw calls and triangles of the frame being encoded.
     draw_counter: stats::DrawCounter,
     /// Draw calls and triangles of the last finished frame.
@@ -1362,8 +1373,10 @@ impl Renderer {
         let ssao_buffer = uniform_buffer(device, "ssao params", size_of::<SsaoUniform>() as u64);
         let exposure_state_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("eye adaptation state"),
-            contents: bytemuck::cast_slice(&[0.0f32; 4]),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            contents: bytemuck::cast_slice(&[0.0f32; meter::STATE_FLOATS]),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         });
         let lut_view = Self::upload_lut(ctx, &ColorLut::identity(2));
         let renderer = Self {
@@ -1417,6 +1430,8 @@ impl Renderer {
                 size_of::<ExposureUniform>() as u64,
             ),
             exposure_state_buffer,
+            exposure_metering: false,
+            meter: meter::MeterReadback::new(device),
             view_group,
             view_lightmaps: lightmaps.generation,
             lightmaps,
@@ -1463,6 +1478,7 @@ impl Renderer {
             decals: decals::DecalPass::new(device, &pipelines.view_layout),
             gi: gi::GiState::new(device),
             fx: screen_fx::ScreenFxState::new(device),
+            settle: settle::Settle::default(),
             draw_counter: stats::DrawCounter::default(),
             last_counts: (0, 0),
             last_shadow_tiles: Vec::new(),
@@ -2466,6 +2482,61 @@ impl Renderer {
         if let Some(t) = &mut self.gpu_timer {
             t.after_submit();
         }
+        self.meter.after_submit();
+    }
+
+    /// Runs the exposure meter on every shaded frame, even with a fixed exposure, and reads
+    /// it back asynchronously for [`Self::exposure_meter`] (an exposure readout and
+    /// histogram in a tool). Costs one small compute dispatch and a 272-byte readback per
+    /// frame; off by default.
+    pub fn set_exposure_metering(&mut self, on: bool) {
+        self.exposure_metering = on;
+    }
+
+    /// Whether the exposure meter runs on every frame ([`Self::set_exposure_metering`]).
+    #[must_use]
+    pub fn exposure_metering(&self) -> bool {
+        self.exposure_metering
+    }
+
+    /// Whether drawing the same view again would still change the image: screen-space GI
+    /// or temporal volumetric fog has not yet averaged enough frames since the view, the
+    /// settings or the scene ([`Self::restart_settling`]) last changed, or eye adaptation
+    /// has not arrived at its target. A host that draws only when something happens (a tool
+    /// view that redraws on input) keeps drawing while this holds, so it never stops on a
+    /// half-converged frame; a game drawing every frame can ignore it.
+    #[must_use]
+    pub fn settling(&self) -> bool {
+        let adapting = self
+            .settle
+            .auto_exposure()
+            .then(|| self.meter.latest())
+            .flatten()
+            .is_some_and(|m| {
+                m.auto_exposure && (m.adapted_ev - m.target_ev).abs() > settle::ADAPTED_STOPS
+            });
+        self.settle.settling(adapting)
+    }
+
+    /// Tells [`Self::settling`] that the scene changed (an object moved, a light changed):
+    /// the effects averaged over frames start converging again. View and settings
+    /// changes are noticed without it.
+    pub fn restart_settling(&mut self) {
+        self.settle.restart();
+    }
+
+    /// What the exposure meter measured in a recent frame (a frame or two behind), while
+    /// metering is on or auto exposure ran; `None` until a reading arrived.
+    #[must_use]
+    pub fn exposure_meter(&self) -> Option<&ExposureMeter> {
+        self.meter.latest()
+    }
+
+    /// Waits for the exposure meter's readback in flight and returns the latest reading
+    /// (tools and tests that render a frame and want its measurement at once).
+    pub fn read_exposure_meter(&mut self, ctx: &GpuContext) -> Option<&ExposureMeter> {
+        self.meter.collect(ctx, true);
+        self.meter.latest()
     }
 
     /// Renders offscreen and reads the result back as tightly packed sRGB-encoded RGBA8
@@ -2820,6 +2891,18 @@ impl Renderer {
 
     /// Largest MSAA sample count `<= requested` that the device supports for every
     /// multisampled target format (1 when none is).
+    /// Compiles the pipelines nearly every lit frame needs (static and skinned meshes,
+    /// their shadows, the sky) for `msaa` samples ahead of time: creating them costs the
+    /// first frame that draws such meshes a second or more on some drivers, so a host
+    /// warms them up while it shows something else (the editor does it on a worker
+    /// thread while its window opens).
+    pub fn warm_up_pipelines(&mut self, ctx: &GpuContext, msaa: u32) {
+        let samples = self.supported_samples(ctx, msaa);
+        for deformed in [false, true] {
+            self.pipelines.ensure_mesh(&ctx.device, deformed, samples);
+        }
+    }
+
     fn supported_samples(&mut self, ctx: &GpuContext, requested: u32) -> u32 {
         if requested <= 1 {
             return 1;

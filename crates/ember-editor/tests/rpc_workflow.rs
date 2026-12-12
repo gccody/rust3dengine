@@ -541,6 +541,27 @@ fn agent_builds_and_plays_a_game() {
                     && d["instances"].as_u64().unwrap() >= 1
                     && d["transparent"].is_boolean()));
             }
+            // The exposure meter reads the view like a light meter.
+            let meter = call(&mut c, "render.exposure_meter", json!({"camera": "editor"}));
+            let scene = meter["scene_ev100"].as_f64().unwrap();
+            let camera = meter["camera_ev100"].as_f64().unwrap();
+            assert!(scene.is_finite() && (camera - 15.0).abs() < 1e-3, "{meter}");
+            assert!((meter["stops_over"].as_f64().unwrap() - (scene - camera)).abs() < 1e-3);
+            assert!(
+                meter["target_ev100"].is_null(),
+                "auto exposure is off: {meter}"
+            );
+            let shares: f64 = meter["histogram"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b["share"].as_f64().unwrap())
+                .sum();
+            assert!((shares - 1.0).abs() < 0.02, "{shares}");
+            let bad = c
+                .call("render.exposure_meter", json!({"camera": "drone"}))
+                .unwrap();
+            assert!(bad.is_err());
             // Every debug view renders through the headless host.
             let views = call(&mut c, "render.debug_views", json!({}));
             for view in views["views"].as_array().unwrap() {
@@ -3508,7 +3529,7 @@ fn agent_sets_up_lighting_features() {
             json!({"kind": "point", "distance": 2.0}),
         );
         assert_eq!(point_day["lights"][0]["unit"], "lm");
-        assert!((point_day["lights"][0]["value"].as_f64().unwrap() - 3.0e6).abs() < 10.0);
+        assert!((point_day["lights"][0]["value"].as_f64().unwrap() - 1.0e6).abs() < 10.0);
         call(
             &mut c,
             "scene.set_settings",
@@ -3747,7 +3768,7 @@ fn scene_settings_refuse_every_non_finite_number_and_only_check_what_a_patch_cha
         json!({"environment": {"fog": {"height_density": -1e300}}}),
         json!({"environment": {"grading": {"contrast": 1e300}}}),
         json!({"environment": {"grading": {"lift": [0.0, 1e300, 0.0]}}}),
-        json!({"environment": {"auto_exposure": {"min_ev": 1e300}}}),
+        json!({"environment": {"auto_exposure": {"min_ev100": 1e300}}}),
         json!({"environment": {"ssao": {"direct_lighting": 1e300}}}),
         json!({"environment": {"sky_tint": [1e300, 1.0, 1.0]}}),
     ] {
@@ -4712,6 +4733,158 @@ fn itch_status_reports_butler_and_the_upload_command() {
     ] {
         assert!(dispatch(&mut core, "export.itch_status", bad).is_err());
     }
+}
+
+/// An agent lights one level for day and night with lighting scenarios: the scenarios
+/// keep their own sun and exposure, switching is one undo step, bad names are refused
+/// and switching while playing changes only the game.
+#[test]
+fn agent_lights_a_scene_for_day_and_night() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let none = call(&mut c, "lighting.scenarios", json!({}));
+        assert_eq!(none["active"], Value::Null);
+        assert_eq!(none["scenarios"], json!([]));
+        let sun = call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Sun", "components": {"transform": {}, "directional_light": {}}}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let intensity = |c: &mut RpcClient| {
+            call(
+                c,
+                "component.get",
+                json!({"id": sun, "component": "directional_light"}),
+            )["intensity"]
+                .as_f64()
+                .unwrap()
+        };
+        let exposure = |c: &mut RpcClient| {
+            call(c, "scene.get", json!({}))["settings"]["environment"]["exposure_ev"]
+                .as_f64()
+                .unwrap()
+        };
+        call(&mut c, "lighting.scenario_add", json!({"name": "Day"}));
+        let s = call(&mut c, "lighting.scenario_add", json!({"name": "Night"}));
+        assert_eq!(s["active"], "Night");
+        assert_eq!(s["scenarios"][0]["name"], "Day");
+        assert!(s["scenarios"][0]["lights"].as_u64().unwrap() >= 1, "{s}");
+        // Make the night.
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": sun, "component": "directional_light", "value": {"intensity": 0.05}}),
+        );
+        call(
+            &mut c,
+            "scene.set_settings",
+            json!({"patch": {"environment": {"exposure_ev": 3.0}}}),
+        );
+        let day = call(&mut c, "lighting.scenario_switch", json!({"name": "Day"}));
+        assert_eq!(day["active"], "Day");
+        assert_eq!(intensity(&mut c), 3.0);
+        assert_ne!(exposure(&mut c), 3.0);
+        call(&mut c, "lighting.scenario_switch", json!({"name": "Night"}));
+        assert!((intensity(&mut c) - 0.05).abs() < 1e-6);
+        assert_eq!(exposure(&mut c), 3.0);
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "lighting.scenarios", json!({}))["active"],
+            "Day",
+            "a switch is one undo step"
+        );
+        assert_eq!(intensity(&mut c), 3.0);
+        for (method, bad) in [
+            ("lighting.scenario_switch", json!({"name": "Noon"})),
+            ("lighting.scenario_switch", json!({})),
+            ("lighting.scenario_add", json!({"name": ""})),
+            ("lighting.scenario_add", json!({"name": "night"})),
+            ("lighting.scenario_add", json!({"name": "a/b"})),
+            ("lighting.scenario_remove", json!({"name": "Day"})),
+            (
+                "lighting.scenario_rename",
+                json!({"name": "Day", "new_name": "Night"}),
+            ),
+        ] {
+            let e = c.call(method, bad.clone()).unwrap().unwrap_err();
+            assert_eq!(e.code, codes::INVALID_PARAMS, "{method} {bad}");
+        }
+        let renamed = call(
+            &mut c,
+            "lighting.scenario_rename",
+            json!({"name": "Day", "new_name": "Noon"}),
+        );
+        assert_eq!(renamed["active"], "Noon");
+
+        // While playing, switching lights the game only.
+        call(&mut c, "play.start", json!({}));
+        call(&mut c, "lighting.scenario_switch", json!({"name": "Night"}));
+        assert_eq!(
+            call(&mut c, "lighting.scenarios", json!({}))["active"],
+            "Night"
+        );
+        call(&mut c, "play.stop", json!({}));
+        assert_eq!(
+            call(&mut c, "lighting.scenarios", json!({}))["active"],
+            "Noon"
+        );
+        assert_eq!(intensity(&mut c), 3.0);
+        call(&mut c, "lighting.scenario_remove", json!({"name": "Night"}));
+        let last = call(&mut c, "lighting.scenario_remove", json!({"name": "Noon"}));
+        assert_eq!(last["scenarios"], json!([]));
+        assert_eq!(intensity(&mut c), 3.0, "the scene keeps its lighting");
+
+        // Dynamic GI for the whole level in one call, then a quality preset.
+        let gi = call(&mut c, "lighting.dynamic_gi", json!({}));
+        assert_eq!(gi["quality"], "medium");
+        assert_eq!(gi["volumes"], json!([]));
+        call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Floor", "components": {"transform": {"scale": [20.0, 1.0, 20.0]}, "mesh_renderer": {}}}),
+        );
+        let gi = call(
+            &mut c,
+            "lighting.dynamic_gi",
+            json!({"add_volume": true, "quality": "low"}),
+        );
+        let volume = gi["added"].as_u64().expect("a volume was added");
+        assert_eq!(gi["quality"], "low");
+        assert_eq!(gi["settings"]["probes_per_frame"], 256);
+        assert_eq!(gi["volumes"][0]["id"], volume);
+        let v = call(
+            &mut c,
+            "component.get",
+            json!({"id": volume, "component": "irradiance_volume"}),
+        );
+        assert_eq!(
+            v["update"], "OnLightChange",
+            "Low relights after light changes only"
+        );
+        let gi = call(&mut c, "lighting.dynamic_gi", json!({"quality": "high"}));
+        assert_eq!(gi["quality"], "high");
+        assert_eq!(gi["added"], Value::Null);
+        let v = call(
+            &mut c,
+            "component.get",
+            json!({"id": volume, "component": "irradiance_volume"}),
+        );
+        assert_eq!(v["bounces"], 3);
+        assert_eq!(v["update"], "Realtime");
+        for bad in [json!({"quality": "ultra"}), json!({"add_volume": "yes"})] {
+            let e = c
+                .call("lighting.dynamic_gi", bad.clone())
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(e.code, codes::INVALID_PARAMS, "{bad}");
+        }
+    });
 }
 
 #[test]

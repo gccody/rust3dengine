@@ -649,6 +649,13 @@ with `<name>_LOD<n>` siblings become one entity with a `lod` component at
 import. Status of the parity checklist items "particles/VFX" and
 "LOD": done (see `renderer.md` for the component fields and limitations).
 
+The editor's local view (Shift+H) is the same kind of transient view state:
+`SceneRenderer::set_isolation` limits what live frames draw (meshes, decals,
+particles, trails) to a set of entities; the lights, sky and exposure stay,
+so an isolated prop is seen under the scene's lighting (objects left out
+neither draw nor cast shadows). `EditorCore` (`core/local_view.rs`) owns the set,
+the camera to return to and its end conditions; nothing reaches the scene.
+
 ## Reflection probes, post-process volumes, stylised shading
 
 The data lives in `ember_core::render_features` (pure, GPU-free math: volume

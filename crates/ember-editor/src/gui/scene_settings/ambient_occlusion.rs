@@ -68,7 +68,7 @@ pub const SECTION: Section = Section {
     id: "ambient_occlusion",
     title: "Ambient Occlusion",
     icon: icons::CIRCLE_HALF,
-    keywords: "ssao ao occlusion contact shadows radius intensity",
+    keywords: "post-processing postprocessing ambient occlusion ssao ao occlusion contact shadows radius intensity",
     owns: &["environment.ssao"],
     enabled: Some(|s| &mut s.environment.ssao.enabled),
     default_open: false,

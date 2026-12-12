@@ -724,7 +724,11 @@ pub fn floats_fields(ui: &mut Ui, values: &mut [f32], speed: f64) -> bool {
 /// Scale fields with a link toggle in front: while linked (or while Ctrl
 /// is held during a drag or as a typed value is committed) changing one
 /// axis scales all three in proportion ([`uniform_scale`]), like the
-/// scale lock of Unity and Unreal. Returns whether the scale changed.
+/// scale lock of Unity and Unreal: the axis you edit drives, the other two
+/// keep their ratio to it. While linked, a bracket under the three fields
+/// shows they move together, and each linked edit is recorded for
+/// [`take_linked_scale_edit`] so the caller can say which axis drove.
+/// Returns whether the scale changed.
 pub fn scale_fields(ui: &mut Ui, s: &mut Vec3, linked: &mut bool) -> bool {
     let before = *s;
     let icon = if *linked {
@@ -733,9 +737,9 @@ pub fn scale_fields(ui: &mut Ui, s: &mut Vec3, linked: &mut bool) -> bool {
         super::icons::LINK_BREAK
     };
     let tip = if *linked {
-        "Scale linked: changing one axis scales all three in proportion. Click to unlink."
+        "Scale linked (on): the axis you type in or drag drives, and the other two scale by the same factor, keeping the proportions. Click to unlink and edit one axis at a time."
     } else {
-        "Link the axes: changing one scales all three in proportion (or hold Ctrl while dragging or typing)."
+        "Scale unlinked: each axis changes on its own. Click to link them, so editing one axis scales all three by the same factor (or hold Ctrl while dragging or typing)."
     };
     // Clickable but not focusable: Tab goes from Rotation Z straight to
     // Scale X, as the fields read.
@@ -760,10 +764,45 @@ pub fn scale_fields(ui: &mut Ui, s: &mut Vec3, linked: &mut bool) -> bool {
     if r.clicked() {
         *linked = !*linked;
     }
+    let fields_left = ui.cursor().min.x;
     let changed = vec3_fields(ui, s, 0.01);
+    if *linked {
+        // A bracket joining the three fields: they move together.
+        let row = ui.min_rect();
+        let y = row.max.y + 1.5;
+        let (l, rgt) = (fields_left + 2.0, row.max.x - 2.0);
+        let stroke = Stroke::new(1.0, PALETTE.accent.gamma_multiply(0.7));
+        ui.painter()
+            .line_segment([egui::pos2(l, y), egui::pos2(rgt, y)], stroke);
+        for x in [l, rgt] {
+            ui.painter()
+                .line_segment([egui::pos2(x, y - 3.0), egui::pos2(x, y)], stroke);
+        }
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.center().x, rect.max.y),
+                egui::pos2(rect.center().x, y),
+            ],
+            stroke,
+        );
+        ui.painter()
+            .line_segment([egui::pos2(rect.center().x, y), egui::pos2(l, y)], stroke);
+    }
     let ctrl = ui.input(|i| i.modifiers.command);
     if changed && (*linked || ctrl) {
+        // The axis edited, read before the others follow it.
+        let driver = driving_axis(before, *s);
         *s = uniform_scale(before, *s);
+        if let Some(axis) = driver {
+            let ratio = if before[axis].abs() < 1e-6 {
+                None
+            } else {
+                Some(s[axis] / before[axis])
+            };
+            ui.data_mut(|d| {
+                d.insert_temp(linked_scale_id(), LinkedScaleEdit { axis, ratio });
+            });
+        }
     }
     if !s.is_finite() {
         *s = before;
@@ -772,10 +811,57 @@ pub fn scale_fields(ui: &mut Ui, s: &mut Vec3, linked: &mut bool) -> bool {
     changed && *s != before
 }
 
-/// The uniform version of a scale edit from `before` to `after`: the axis
-/// that changed most sets the ratio all three follow. An axis that was 0
-/// cannot give a ratio: then every axis takes its new value.
-pub fn uniform_scale(before: Vec3, after: Vec3) -> Vec3 {
+/// A linked scale edit ([`scale_fields`]): which axis drove it and by what
+/// factor the others followed (`None` when the driving axis was 0, so all
+/// three took its new value).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LinkedScaleEdit {
+    /// The axis typed in or dragged (0 = X, 1 = Y, 2 = Z).
+    pub axis: usize,
+    /// The factor every axis was multiplied by.
+    pub ratio: Option<f32>,
+}
+
+impl LinkedScaleEdit {
+    /// What the status bar says after the edit: which axis drove, which followed.
+    #[must_use]
+    pub fn message(&self) -> String {
+        let names = ["X", "Y", "Z"];
+        let driver = names[self.axis.min(2)];
+        let others: Vec<&str> = (0..3)
+            .filter(|&i| i != self.axis)
+            .map(|i| names[i])
+            .collect();
+        let how = match self.ratio {
+            Some(r) => format!("scaled ×{} with it", trim_ratio(r)),
+            None => "took the same value (it was 0)".to_string(),
+        };
+        format!(
+            "Scale linked: {driver} drove, {} and {} {how}. Click the link icon before Scale to edit one axis.",
+            others[0], others[1]
+        )
+    }
+}
+
+/// A factor for messages: up to three decimals, no trailing zeros.
+fn trim_ratio(r: f32) -> String {
+    let s = format!("{r:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn linked_scale_id() -> egui::Id {
+    egui::Id::unique("widgets_linked_scale_edit")
+}
+
+/// The linked scale edit [`scale_fields`] made this frame, if any (taken: a
+/// second call returns `None`).
+pub fn take_linked_scale_edit(ctx: &egui::Context) -> Option<LinkedScaleEdit> {
+    ctx.data_mut(|d| d.remove_temp::<LinkedScaleEdit>(linked_scale_id()))
+}
+
+/// The axis that changed most from `before` to `after`: the one a uniform
+/// scale edit follows. `None` when nothing changed.
+pub fn driving_axis(before: Vec3, after: Vec3) -> Option<usize> {
     let delta = (after - before).abs();
     let axis = if delta.x >= delta.y && delta.x >= delta.z {
         0
@@ -784,9 +870,16 @@ pub fn uniform_scale(before: Vec3, after: Vec3) -> Vec3 {
     } else {
         2
     };
-    if delta[axis] == 0.0 {
+    (delta[axis] > 0.0).then_some(axis)
+}
+
+/// The uniform version of a scale edit from `before` to `after`: the axis
+/// that changed most sets the ratio all three follow. An axis that was 0
+/// cannot give a ratio: then every axis takes its new value.
+pub fn uniform_scale(before: Vec3, after: Vec3) -> Vec3 {
+    let Some(axis) = driving_axis(before, after) else {
         return after;
-    }
+    };
     if before[axis].abs() < 1e-6 {
         return Vec3::splat(after[axis]);
     }
@@ -1282,6 +1375,26 @@ mod tests {
             Vec3::new(0.5, 1.0, 2.0)
         );
         assert_eq!(uniform_scale(b, b), b, "no change");
+        assert_eq!(driving_axis(b, b), None);
+        assert_eq!(driving_axis(b, Vec3::new(1.0, 1.0, 4.0)), Some(1));
+        let msg = LinkedScaleEdit {
+            axis: 1,
+            ratio: Some(2.5),
+        }
+        .message();
+        assert!(
+            msg.starts_with("Scale linked: Y drove, X and Z scaled ×2.5"),
+            "{msg}"
+        );
+        let zero = LinkedScaleEdit {
+            axis: 0,
+            ratio: None,
+        }
+        .message();
+        assert!(
+            zero.contains("X drove, Y and Z took the same value"),
+            "{zero}"
+        );
         // From a zero axis every axis takes the new value.
         let z = Vec3::new(0.0, 2.0, 2.0);
         assert_eq!(uniform_scale(z, Vec3::new(0.5, 2.0, 2.0)), Vec3::splat(0.5));

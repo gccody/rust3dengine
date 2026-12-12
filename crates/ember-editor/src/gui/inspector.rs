@@ -358,6 +358,84 @@ fn blockout_part_banner(u: &mut Ui, core: &mut EditorCore, owner: EntityId) {
     u.add_space(4.0);
 }
 
+/// The model behind a selected instance, when that model is a kit stacked where it was
+/// placed: `(model, parts)`. Reading a model's layout parses the file, so the result is
+/// kept per model and re-read only when the file changes on disk.
+fn stacked_kit(u: &Ui, core: &EditorCore, id: EntityId) -> Option<(String, usize)> {
+    let world = core.active_world();
+    let model = crate::core::instance_model(world, id)?;
+    type Cached = (
+        Option<std::time::SystemTime>,
+        Option<std::sync::Arc<crate::core::ModelDimensions>>,
+    );
+    let stamp = std::fs::metadata(core.project_dir.join(&model))
+        .and_then(|m| m.modified())
+        .ok();
+    let key = egui::Id::unique(("model_kit_dims", model.as_str()));
+    let cached: Option<Cached> = u.ctx().data(|d| d.get_temp(key));
+    let dims = match cached {
+        Some((s, dims)) if s == stamp => dims,
+        _ => {
+            let dims = core
+                .model_dimensions(&model)
+                .ok()
+                .filter(crate::core::ModelDimensions::stacked)
+                .map(std::sync::Arc::new);
+            u.ctx()
+                .data_mut(|d| d.insert_temp::<Cached>(key, (stamp, dims.clone())));
+            dims
+        }
+    }?;
+    let parts = crate::core::placed_kit_stacked(world, id, &model, &dims)?;
+    Some((model, parts))
+}
+
+/// A placed model whose separate objects were all authored at the origin (a vehicle kit),
+/// so they stand stacked: say so, and offer to spread them apart here or split the model
+/// into one prefab per part.
+fn kit_banner(
+    u: &mut Ui,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    id: EntityId,
+    model: &str,
+    parts: usize,
+) {
+    let file = model.rsplit('/').next().unwrap_or(model).to_string();
+    egui::Frame::new()
+        .fill(PALETTE.accent_bg.gamma_multiply(0.5))
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(u, |u| {
+            u.label(
+                RichText::new(format!(
+                    "{}  {file} holds {parts} separate models, all authored at the same spot, so they stand stacked.",
+                    icons::STACK
+                ))
+                .color(PALETTE.text),
+            );
+            u.horizontal_wrapped(|u| {
+                let playing = core.is_playing();
+                if u
+                    .add_enabled(!playing, egui::Button::new(format!("{}  Spread apart", icons::ARROWS_OUT)))
+                    .on_hover_text("Line the parts up side by side here (one undo step); they stay one object")
+                    .clicked()
+                {
+                    let r = core.spread_model_parts(id);
+                    ui.report(r, |n| format!("Spread {n} parts of {file} apart"));
+                }
+                if u
+                    .add_enabled(!playing, egui::Button::new(format!("{}  Split into separate models", icons::STACK)))
+                    .on_hover_text("Make one prefab per part next to the model, to place each on its own")
+                    .clicked()
+                {
+                    super::import_dialog::split_model(core, ui, model);
+                }
+            });
+        });
+    u.add_space(4.0);
+}
+
 /// The inspector of a hierarchy folder: what it is, instead of a
 /// transform (folders stay at the origin) and components.
 fn folder_card(u: &mut Ui) {
@@ -670,6 +748,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         super::mesh_edit_ui::inspector_card(u, core, ui);
         u.add_space(4.0);
     }
+    if let Some((model, parts)) = stacked_kit(u, core, id) {
+        kit_banner(u, core, ui, id, &model, parts);
+    }
 
     let mut ctx = FieldCtx {
         files: &ui.assets.files,
@@ -854,6 +935,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
             u.add_space(40.0);
         });
+    if let Some(edit) = widgets::take_linked_scale_edit(u.ctx()) {
+        ui.status(edit.message());
+    }
 
     // ---- Apply.
     for (kind, field) in key_actions {
@@ -893,6 +977,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         if matches!(
             a,
             InspectorAction::OpenScript(_)
+                | InspectorAction::OpenScriptAt(..)
                 | InspectorAction::NewScript
                 | InspectorAction::AddScript(_)
                 | InspectorAction::LookThrough
@@ -1130,6 +1215,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         match a {
             InspectorAction::OpenScript(p) => {
                 super::external_editor::open_script(core, ui, &p, None)
+            }
+            InspectorAction::OpenScriptAt(p, line, col) => {
+                super::external_editor::open_script(core, ui, &p, Some((line, col)))
             }
             InspectorAction::NewScript => {
                 ui.dialog = Some(Dialog::NewScript {
@@ -1467,6 +1555,8 @@ pub(super) enum InspectorAction {
     /// Give a body-less collider moved by its script a kinematic body.
     MakeKinematic,
     OpenScript(String),
+    /// Open a script at a 1-based line and column (its first compile error).
+    OpenScriptAt(String, usize, usize),
     NewScript,
     /// Add a project script to the end of the entity's list (its own undo step).
     AddScript(String),

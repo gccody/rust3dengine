@@ -837,6 +837,14 @@ fn color_rows(u: &mut Ui, e: &mut ParticleEmitter) -> bool {
         Some("HDR brightness multiplier (values above 1 bloom)."),
         |u| widgets::drag_f32(u, &mut e.intensity, 0.05, 0.0..=1000.0).changed(),
     );
+    c |= row_with_tip(
+        u,
+        "Exposure weight",
+        Some(
+            "How much the scene's exposure brightens the particles. 1: physical, like a lamp (a night exposure blows a bright fire out to white). 0: the same on screen at any exposure. Fire and magic read well at about 0.2.",
+        ),
+        |u| widgets::drag_f32(u, &mut e.exposure_weight, 0.01, 0.0..=1.0).changed(),
+    );
     c
 }
 

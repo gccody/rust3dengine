@@ -44,6 +44,42 @@ struct TonemapParams {
 @group(0) @binding(7) var t_dirt: texture_2d<f32>;
 
 const VIEW_OVERDRAW: u32 = 8u;
+const VIEW_FALSE_COLOR: u32 = 13u;
+
+// False colour: the exposed brightness of a pixel in stops from middle grey (0.18), in
+// bands like a cinema camera's exposure tool. Under-exposed stops are cold, middle grey is
+// green, highlights warm and clipping red; each band keeps a little of the image's own
+// brightness so shapes stay readable.
+fn false_color(c: vec3<f32>) -> vec3<f32> {
+    let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let stops = log2(max(luma, 1e-8) / 0.18);
+    var band = vec3<f32>(0.0);
+    if stops < -6.0 {
+        band = vec3<f32>(0.05, 0.0, 0.1);
+    } else if stops < -4.0 {
+        band = vec3<f32>(0.35, 0.05, 0.55);
+    } else if stops < -2.5 {
+        band = vec3<f32>(0.05, 0.15, 0.75);
+    } else if stops < -1.0 {
+        band = vec3<f32>(0.0, 0.5, 0.6);
+    } else if stops < -0.5 {
+        band = vec3<f32>(0.35, 0.35, 0.35);
+    } else if stops < 0.5 {
+        band = vec3<f32>(0.1, 0.65, 0.15);
+    } else if stops < 1.5 {
+        band = vec3<f32>(0.6, 0.6, 0.6);
+    } else if stops < 2.5 {
+        band = vec3<f32>(0.95, 0.55, 0.7);
+    } else if stops < 3.5 {
+        band = vec3<f32>(0.95, 0.9, 0.1);
+    } else if stops < 4.5 {
+        band = vec3<f32>(1.0, 0.5, 0.0);
+    } else {
+        band = vec3<f32>(1.0, 0.0, 0.0);
+    }
+    let shade = 0.8 + 0.2 * clamp(luma / (1.0 + luma), 0.0, 1.0);
+    return tm_srgb_decode(band * shade);
+}
 
 // Stephen Hill's fitted ACES RRT + ODT (sRGB primaries).
 fn aces_fitted(color: vec3<f32>) -> vec3<f32> {
@@ -176,9 +212,9 @@ fn fs_tonemap(in: FullscreenOut) -> @location(0) vec4<f32> {
     if debug_view == VIEW_OVERDRAW {
         return output(tm_srgb_decode(heat_map(textureLoad(t_hdr, px, 0).r)));
     }
-    // Lit (0), lighting only (2), wireframe (7), indirect lighting (10) and reflections (11)
-    // are HDR radiance and tonemapped; every other view is data.
-    if debug_view != 0u && debug_view != 2u && debug_view != 7u && debug_view != 10u && debug_view != 11u {
+    // Lit (0), lighting only (2), wireframe (7), indirect lighting (10), reflections (11)
+    // and false colour (13) are HDR radiance and tonemapped; every other view is data.
+    if debug_view != 0u && debug_view != 2u && debug_view != 7u && debug_view != 10u && debug_view != 11u && debug_view != VIEW_FALSE_COLOR {
         // Data views wrote display values already.
         return output(clamp(textureLoad(t_hdr, px, 0).rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
     }
@@ -210,6 +246,9 @@ fn fs_tonemap(in: FullscreenOut) -> @location(0) vec4<f32> {
         c += glow * (vec3<f32>(1.0) + dirt * tonemap.lut_scale.w);
     }
     c = clamp(c, vec3<f32>(0.0), vec3<f32>(65504.0));
+    if debug_view == VIEW_FALSE_COLOR {
+        return output(false_color(c));
+    }
 
     // Scene-linear grading: white balance, contrast around middle grey, saturation.
     c = max(mat3x3<f32>(tonemap.wb0.xyz, tonemap.wb1.xyz, tonemap.wb2.xyz) * c, vec3<f32>(0.0));

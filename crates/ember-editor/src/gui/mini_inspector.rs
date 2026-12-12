@@ -226,6 +226,9 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: 
                                     ui.prefs.scale_linked = linked;
                                     ui.prefs_dirty = true;
                                 }
+                                if let Some(edit) = widgets::take_linked_scale_edit(a.ctx()) {
+                                    ui.status(edit.message());
+                                }
                             });
                     });
                 let open = shown.body_returned.is_some();

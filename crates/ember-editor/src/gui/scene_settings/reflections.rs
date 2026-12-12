@@ -89,7 +89,7 @@ pub const SECTION: Section = Section {
     id: "ssr",
     title: "Screen-space Reflections",
     icon: icons::DROP,
-    keywords: "ssr reflections mirror glossy puddles wet floor roughness",
+    keywords: "post-processing postprocessing ssr reflections mirror glossy puddles wet floor roughness",
     owns: &["environment.ssr"],
     enabled: Some(|s| &mut s.environment.ssr.enabled),
     default_open: false,

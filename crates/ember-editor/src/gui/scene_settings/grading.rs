@@ -80,7 +80,7 @@ pub const SECTION: Section = Section {
     id: "grading",
     title: "Colour Grading",
     icon: icons::PALETTE,
-    keywords: "color colour grading white balance temperature tint contrast saturation lift gamma gain wheels lut look up table hdr acescct cube vignette chromatic aberration grain lens exposure offset",
+    keywords: "post-processing postprocessing color colour grading white balance temperature tint contrast saturation lift gamma gain wheels lut look up table hdr acescct cube vignette chromatic aberration grain lens exposure offset",
     owns: &[
         "environment.grading",
         "environment.color_lut",

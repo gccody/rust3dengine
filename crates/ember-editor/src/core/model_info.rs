@@ -2,7 +2,8 @@
 //! its dimensions at the chosen import scale, a suggested scale when the size is implausible
 //! (a centimetre file read as metres comes in a hundred times too big), and its top-level
 //! parts, so a file that holds several separate models stacked at the origin (a vehicle kit)
-//! can be split into one placeable asset per part.
+//! can be split into one placeable asset per part, or a placed instance of it spread apart
+//! in the scene ([`EditorCore::spread_model_parts`]).
 //!
 //! glTF has no unit field (metres by specification), so units can only be guessed from
 //! size. The guess is a suggestion the user applies with one click, never automatic: level
@@ -12,6 +13,7 @@ use std::path::Path;
 
 use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{Mat4, Vec3};
+use ember_runtime::core::{EntityId, MeshRenderer, MeshSource, Transform, World};
 use ember_runtime::renderer::gltf_import::{
     GltfScene, ParseOptions, node_world_matrices, parse_gltf_with_options,
 };
@@ -40,6 +42,14 @@ pub struct ModelPart {
     pub min: Vec3,
     /// Bounds in the file's units.
     pub max: Vec3,
+    /// The nodes with a mesh in this part (the root and its descendants), ascending: how a
+    /// placed instance's entities are matched to their part ([`kit_parts`]).
+    #[serde(skip)]
+    pub mesh_nodes: Vec<usize>,
+    /// The root node's own translation as authored: where a placed part stands when nobody
+    /// moved it.
+    #[serde(skip)]
+    pub translation: Vec3,
 }
 
 /// A model's size and parts as authored (import scale 1, no up-axis fix).
@@ -106,12 +116,17 @@ impl ModelDimensions {
                     Some(p) => {
                         p.min = p.min.min(b.min);
                         p.max = p.max.max(b.max);
+                        if p.mesh_nodes.last() != Some(&i) {
+                            p.mesh_nodes.push(i);
+                        }
                     }
                     None => parts.push(ModelPart {
                         node: root,
                         name: scene.nodes[root].name.clone(),
                         min: b.min,
                         max: b.max,
+                        mesh_nodes: vec![i],
+                        translation: scene.nodes[root].translation,
                     }),
                 }
             }
@@ -342,7 +357,7 @@ impl EditorCore {
         let mut taken = std::collections::BTreeSet::new();
         let mut written = Vec::new();
         for part in &dims.parts {
-            let mut w = ember_runtime::core::World::new();
+            let mut w = World::new();
             let (root, ids) = plan.instantiate_nodes(&mut w, None);
             let Some(&entity) = ids.get(part.node).filter(|e| e.is_valid()) else {
                 continue;
@@ -373,11 +388,183 @@ impl EditorCore {
     }
 }
 
+/// The model a placed instance comes from: the one `.glb`/`.gltf` every mesh below `root`
+/// draws. `None` when `root` draws a mesh itself (a part, not the instance), or when its
+/// descendants draw no model or several.
+#[must_use]
+pub fn instance_model(world: &World, root: EntityId) -> Option<String> {
+    if world.has::<MeshRenderer>(root) {
+        return None;
+    }
+    let mut model: Option<String> = None;
+    for e in world.descendants(root) {
+        if let Some(mr) = world.get::<MeshRenderer>(e)
+            && let MeshSource::Gltf { path, .. } = &mr.mesh
+        {
+            match &model {
+                Some(m) if m != path => return None,
+                Some(_) => {}
+                None => model = Some(path.clone()),
+            }
+        }
+    }
+    model
+}
+
+/// The entities of a placed instance of `model` (below `root`) matched to the model's
+/// top-level parts: each direct child of `root` whose meshes all belong to one part, in
+/// part order. A child that draws meshes of several parts (the user regrouped them) or
+/// none is left out.
+#[must_use]
+pub fn kit_parts<'a>(
+    world: &World,
+    root: EntityId,
+    model: &str,
+    dims: &'a ModelDimensions,
+) -> Vec<(EntityId, &'a ModelPart)> {
+    let mut out: Vec<(EntityId, &ModelPart)> = Vec::new();
+    for child in world.children(root) {
+        let mut part: Option<usize> = None;
+        let mut mixed = false;
+        let mut subtree = vec![child];
+        subtree.extend(world.descendants(child));
+        for e in subtree {
+            let Some(mr) = world.get::<MeshRenderer>(e) else {
+                continue;
+            };
+            let MeshSource::Gltf { path, node } = &mr.mesh else {
+                continue;
+            };
+            if path != model {
+                continue;
+            }
+            let Some(i) = dims
+                .parts
+                .iter()
+                .position(|p| p.mesh_nodes.binary_search(node).is_ok())
+            else {
+                continue;
+            };
+            match part {
+                Some(p) if p != i => mixed = true,
+                _ => part = Some(i),
+            }
+        }
+        if let (Some(i), false) = (part, mixed)
+            && !out.iter().any(|(_, p)| p.node == dims.parts[i].node)
+        {
+            out.push((child, &dims.parts[i]));
+        }
+    }
+    out.sort_by_key(|(_, p)| p.node);
+    out
+}
+
+/// Whether the parts of a placed kit still stand stacked in the scene: the model's
+/// [`ModelDimensions::stacked`] test on the parts where they are now (each moved by how far
+/// its entity was moved from the authored spot). `Some(parts)` while they overlap, `None`
+/// once spread apart, or when `root` is not a kit.
+#[must_use]
+pub fn placed_kit_stacked(
+    world: &World,
+    root: EntityId,
+    model: &str,
+    dims: &ModelDimensions,
+) -> Option<usize> {
+    let parts: Vec<ModelPart> = kit_parts(world, root, model, dims)
+        .into_iter()
+        .map(|(e, p)| {
+            let at = world
+                .get::<Transform>(e)
+                .map_or(p.translation, |t| t.translation);
+            let shift = at - p.translation;
+            ModelPart {
+                min: p.min + shift,
+                max: p.max + shift,
+                ..p.clone()
+            }
+        })
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let n = parts.len();
+    let placed = ModelDimensions {
+        min: dims.min,
+        max: dims.max,
+        parts,
+    };
+    placed.stacked().then_some(n)
+}
+
+/// Where each part of a kit goes when spread apart: the translation (file units, in the
+/// instance's space) that lines the parts up in a row along X, in part order, centred on
+/// the instance, with a gap of a quarter of the widest part between neighbours. Y and Z
+/// are kept, so parts stay on the ground they were authored on.
+#[must_use]
+pub fn spread_offsets(parts: &[&ModelPart]) -> Vec<Vec3> {
+    let widths: Vec<f32> = parts.iter().map(|p| (p.max.x - p.min.x).max(0.0)).collect();
+    let widest = widths.iter().copied().fold(0.0f32, f32::max);
+    let gap = (widest * 0.25).max(1e-3);
+    let total = widths.iter().sum::<f32>() + gap * parts.len().saturating_sub(1) as f32;
+    let mut x = -total * 0.5;
+    parts
+        .iter()
+        .zip(&widths)
+        .map(|(p, w)| {
+            let centre = x + w * 0.5;
+            x += w + gap;
+            Vec3::new(centre - (p.min.x + p.max.x) * 0.5, 0.0, 0.0)
+        })
+        .collect()
+}
+
+impl EditorCore {
+    /// Lines up the parts of a placed kit (a model whose separate objects were all authored
+    /// at the origin, so they land stacked) side by side along X, centred where the
+    /// instance is, as one undo step. Each part's own transform moves; the instance keeps
+    /// its transform and its link to the model. Returns how many parts moved.
+    ///
+    /// # Errors
+    /// `root` is not a placed model with at least two separate parts, or the model cannot
+    /// be read.
+    pub fn spread_model_parts(&mut self, root: EntityId) -> EditorResult<usize> {
+        let world = self.active_world();
+        if !world.contains(root) {
+            return Err(invalid(format!("entity {root} does not exist")));
+        }
+        let model = instance_model(world, root).ok_or_else(|| {
+            invalid(format!(
+                "entity {root} is not a placed model (select the model's root object)"
+            ))
+        })?;
+        let dims = self.model_dimensions(&model)?;
+        let parts = kit_parts(self.active_world(), root, &model, &dims);
+        if parts.len() < 2 {
+            return Err(invalid(format!(
+                "{model} has a single part here; there is nothing to spread apart"
+            )));
+        }
+        let offsets = spread_offsets(&parts.iter().map(|(_, p)| *p).collect::<Vec<_>>());
+        let moves: Vec<(EntityId, Vec3)> = parts.iter().map(|(e, _)| *e).zip(offsets).collect();
+        let n = moves.len();
+        self.edit("Spread apart model parts", |w, _| {
+            for (e, offset) in &moves {
+                let mut t = w.get::<Transform>(*e).map(|t| *t).unwrap_or_default();
+                t.translation += *offset;
+                w.insert(*e, t).map_err(|err| invalid(err.to_string()))?;
+            }
+            Ok(())
+        })?;
+        Ok(n)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::UpAxis;
-    use ember_runtime::core::EntityId;
+    use ember_runtime::core::glam::Quat;
 
     fn dims(parts: &[(&str, Vec3, Vec3)]) -> ModelDimensions {
         let parts: Vec<ModelPart> = parts
@@ -388,6 +575,8 @@ mod tests {
                 name: (*name).into(),
                 min: *min,
                 max: *max,
+                mesh_nodes: vec![i],
+                translation: Vec3::ZERO,
             })
             .collect();
         ModelDimensions {
@@ -518,10 +707,7 @@ mod tests {
         let mut m = Mat4::IDENTITY;
         let mut at = Some(id);
         while let Some(e) = at {
-            let t = w
-                .get::<ember_runtime::core::Transform>(e)
-                .map(|t| *t)
-                .unwrap_or_default();
+            let t = w.get::<Transform>(e).map(|t| *t).unwrap_or_default();
             m = Mat4::from_scale_rotation_translation(t.scale, t.rotation, t.translation) * m;
             at = w.parent(e);
         }
@@ -548,7 +734,7 @@ mod tests {
         let first = core.import_model(&model, None, None).unwrap();
         let moved = core.active_world().children(first)[1];
         core.edit("move", |w, _| {
-            let mut t = *w.get::<ember_runtime::core::Transform>(moved).unwrap();
+            let mut t = *w.get::<Transform>(moved).unwrap();
             t.translation.x += 300.0;
             w.insert(moved, t).map_err(|e| invalid(e.to_string()))
         })
@@ -565,17 +751,11 @@ mod tests {
         .unwrap();
         assert!((global_scale(&core, part) - Vec3::splat(0.01)).length() < 1e-6);
         assert_eq!(
-            core.active_world()
-                .get::<ember_runtime::core::Transform>(before)
-                .unwrap()
-                .scale,
+            core.active_world().get::<Transform>(before).unwrap().scale,
             Vec3::ONE,
             "the instance root keeps a scale of 1"
         );
-        let t = *core
-            .active_world()
-            .get::<ember_runtime::core::Transform>(part)
-            .unwrap();
+        let t = *core.active_world().get::<Transform>(part).unwrap();
         assert!((t.translation.y - 0.5).abs() < 1e-5, "{}", t.translation);
         // One undo step puts the open scene back.
         let undo = core.history.undo_label().map(str::to_string);
@@ -596,16 +776,159 @@ mod tests {
         assert!(((hi - lo).z - 2.6).abs() < 1e-4);
         // The scene on disk was rewritten; the hand-moved part kept its offset (scaled).
         core.open_scene("scenes/b.scene.ron").unwrap();
-        let t = *core
-            .active_world()
-            .get::<ember_runtime::core::Transform>(moved)
-            .unwrap();
+        let t = *core.active_world().get::<Transform>(moved).unwrap();
         assert!((t.translation.x - 3.0).abs() < 1e-4, "{}", t.translation);
         assert!((t.scale - Vec3::splat(0.01)).length() < 1e-6);
         let dims = core.model_dimensions(&model).unwrap();
         let s = core.model_import_settings(&model).unwrap();
         assert!(s.baked);
         assert!(dims.suggestion(&s).is_none());
+    }
+
+    /// A scene of separate objects whose nodes are placed apart (a street of three
+    /// vehicles), the middle one an empty group whose mesh is its child, rotated and
+    /// offset: placing it keeps every node's transform, so nothing lands stacked.
+    fn spread_glb() -> Vec<u8> {
+        use ember_runtime::renderer::MeshData;
+        use ember_runtime::renderer::glb::{GlbBuilder, GlbNode, PrimitiveAttributes};
+        let mut b = GlbBuilder::new();
+        let body = MeshData::cuboid(Vec3::new(1.8, 1.4, 4.2));
+        let mesh = b.add_mesh("body", &[(&body, None, PrimitiveAttributes::default())]);
+        let truck = b.add_node(GlbNode {
+            name: "Truck".into(),
+            mesh: Some(mesh),
+            translation: [-6.0, 0.7, 0.0],
+            ..GlbNode::default()
+        });
+        let van_body = b.add_node(GlbNode {
+            name: "VanBody".into(),
+            mesh: Some(mesh),
+            translation: [0.0, 0.7, 1.5],
+            ..GlbNode::default()
+        });
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let van = b.add_node(GlbNode {
+            name: "Van".into(),
+            translation: [0.0, 0.0, -2.0],
+            rotation: [0.0, half, 0.0, half],
+            children: vec![van_body],
+            ..GlbNode::default()
+        });
+        let car = b.add_node(GlbNode {
+            name: "Car".into(),
+            mesh: Some(mesh),
+            translation: [6.0, 0.7, 3.0],
+            scale: [1.0, 1.0, 0.9],
+            ..GlbNode::default()
+        });
+        b.set_scene_roots(vec![truck, van, car]);
+        b.to_glb().unwrap()
+    }
+
+    /// Regression (vehicles.glb review): a multi-node model keeps every node's
+    /// translation, rotation and scale when placed, nested nodes included, and is not
+    /// called a stacked kit.
+    #[test]
+    fn placing_a_multi_node_model_keeps_its_node_transforms() {
+        let (_d, mut core, _) = kit_project();
+        let model = "models/street.glb";
+        core.write_asset_bytes(model, &spread_glb()).unwrap();
+        let dims = core.model_dimensions(model).unwrap();
+        assert_eq!(dims.parts.len(), 3);
+        assert!(!dims.stacked(), "{:?}", dims.parts);
+        let parts = &dims.parts;
+        assert_eq!(parts[1].name, "Van");
+        assert_eq!(
+            parts[1].mesh_nodes,
+            vec![1],
+            "the van's mesh is its child node"
+        );
+        let root = core.import_model(model, None, None).unwrap();
+        let w = core.active_world();
+        let by_name = |n: &str| {
+            w.descendants(root)
+                .into_iter()
+                .find(|&e| {
+                    w.get::<ember_runtime::core::Name>(e)
+                        .is_some_and(|x| x.0 == n)
+                })
+                .unwrap()
+        };
+        let t = |e| *w.get::<Transform>(e).unwrap();
+        assert_eq!(t(by_name("Truck")).translation, Vec3::new(-6.0, 0.7, 0.0));
+        assert_eq!(t(by_name("Car")).translation, Vec3::new(6.0, 0.7, 3.0));
+        assert_eq!(t(by_name("Car")).scale, Vec3::new(1.0, 1.0, 0.9));
+        let van = by_name("Van");
+        assert_eq!(t(van).translation, Vec3::new(0.0, 0.0, -2.0));
+        assert!(
+            t(van)
+                .rotation
+                .angle_between(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2))
+                < 1e-4
+        );
+        let body = by_name("VanBody");
+        assert_eq!(w.parent(body), Some(van));
+        // The nested body's world position composes both transforms: the van's quarter
+        // turn about Y carries its local +Z (1.5) onto world +X.
+        let g = w
+            .get::<ember_runtime::core::GlobalTransform>(body)
+            .unwrap()
+            .0
+            .to_scale_rotation_translation()
+            .2;
+        assert!((g - Vec3::new(1.5, 0.7, -2.0)).length() < 1e-4, "{g}");
+        // Not a kit: nothing to spread.
+        assert!(core.spread_model_parts(root).is_ok());
+    }
+
+    /// Item (vehicles.glb review): a kit whose parts were all authored at the origin is
+    /// recognised on the placed instance and spread apart side by side as one undo step,
+    /// the instance keeping its transform.
+    #[test]
+    fn a_placed_kit_spreads_apart_in_one_step() {
+        let (_d, mut core, model) = kit_project();
+        let root = core.import_model(&model, None, None).unwrap();
+        let w = core.active_world();
+        assert_eq!(instance_model(w, root).as_deref(), Some(model.as_str()));
+        let part = w.children(root)[0];
+        assert_eq!(instance_model(w, part), None, "a part is not the instance");
+        let dims = core.model_dimensions(&model).unwrap();
+        assert!(dims.stacked());
+        assert_eq!(kit_parts(core.active_world(), root, &model, &dims).len(), 2);
+        assert_eq!(
+            placed_kit_stacked(core.active_world(), root, &model, &dims),
+            Some(2)
+        );
+        let root_before = *core.active_world().get::<Transform>(root).unwrap();
+        let moved = core.spread_model_parts(root).unwrap();
+        assert_eq!(moved, 2);
+        assert_eq!(core.history.undo_label(), Some("Spread apart model parts"));
+        let w = core.active_world();
+        assert_eq!(*w.get::<Transform>(root).unwrap(), root_before);
+        let xs: Vec<f32> = w
+            .children(root)
+            .iter()
+            .map(|&e| w.get::<Transform>(e).unwrap().translation.x)
+            .collect();
+        // Two 130-wide cars with a 32.5 gap, centred on the instance.
+        assert!(
+            (xs[0] + 81.25).abs() < 1e-3 && (xs[1] - 81.25).abs() < 1e-3,
+            "{xs:?}"
+        );
+        // Their bounds no longer overlap, so the inspector stops calling them stacked.
+        assert!(xs[1] - xs[0] > 130.0);
+        assert_eq!(placed_kit_stacked(w, root, &model, &dims), None);
+        core.undo().unwrap();
+        let w = core.active_world();
+        assert!(
+            w.children(root)
+                .iter()
+                .all(|&e| w.get::<Transform>(e).unwrap().translation.x == 0.0)
+        );
+        // Not a placed model: a clear error.
+        let lone = core.create_entity("Lone", None, None).unwrap();
+        let err = core.spread_model_parts(lone).unwrap_err().to_string();
+        assert!(err.contains("not a placed model"), "{err}");
     }
 
     /// Settings written before the scale was baked kept it on the instance roots; saving
@@ -623,11 +946,7 @@ mod tests {
         core.set_model_import_settings(&model, s).unwrap();
         assert!(core.model_import_settings(&model).unwrap().baked);
         assert!((global_scale(&core, part) - Vec3::splat(0.01)).length() < 1e-6);
-        let root_scale = core
-            .active_world()
-            .get::<ember_runtime::core::Transform>(root)
-            .unwrap()
-            .scale;
+        let root_scale = core.active_world().get::<Transform>(root).unwrap().scale;
         assert!((root_scale - Vec3::ONE).length() < 1e-5, "{root_scale}");
     }
 
@@ -647,7 +966,7 @@ mod tests {
         assert_eq!(effective[0].label, extracted.materials[0]);
         assert!(
             core.active_world()
-                .get::<ember_runtime::core::MeshRenderer>(mesh)
+                .get::<MeshRenderer>(mesh)
                 .unwrap()
                 .material_slots
                 .is_empty()
@@ -683,11 +1002,8 @@ mod tests {
         let root = core.instantiate_prefab(&prefabs[1], None, None).unwrap();
         assert_eq!(core.active_world().name(root), "Minivan");
         assert_eq!(
-            core.active_world()
-                .get::<ember_runtime::core::MeshRenderer>(root)
-                .unwrap()
-                .mesh,
-            ember_runtime::core::MeshSource::Gltf {
+            core.active_world().get::<MeshRenderer>(root).unwrap().mesh,
+            MeshSource::Gltf {
                 path: model.clone(),
                 node: 1
             }

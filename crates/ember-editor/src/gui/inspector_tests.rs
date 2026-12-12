@@ -1071,6 +1071,136 @@ fn plates_wired_to_their_own_gates_show_each_connection() {
     assert!(connect(&h), "the ordinary editable Events");
 }
 
+/// Two cars of one model file, both authored at the origin (like vehicles.glb).
+fn stacked_kit_glb() -> Vec<u8> {
+    use ember_runtime::renderer::MeshData;
+    use ember_runtime::renderer::glb::{GlbBuilder, GlbNode, PrimitiveAttributes};
+    let mut b = GlbBuilder::new();
+    let body = MeshData::cuboid(Vec3::new(1.8, 1.4, 4.2));
+    let mut roots = Vec::new();
+    for name in ["TruckCab", "Minivan"] {
+        let mesh = b.add_mesh(name, &[(&body, None, PrimitiveAttributes::default())]);
+        roots.push(b.add_node(GlbNode {
+            name: name.into(),
+            mesh: Some(mesh),
+            translation: [0.0, 0.7, 0.0],
+            ..GlbNode::default()
+        }));
+    }
+    b.set_scene_roots(roots);
+    b.to_glb().unwrap()
+}
+
+/// Review item (vehicles.glb): a placed kit whose parts stand stacked says so on its
+/// inspector, and Spread apart lines them up, after which the notice goes away.
+#[test]
+fn a_stacked_kit_says_so_and_spreads_apart() {
+    let mut h = Harness::new();
+    h.core
+        .write_asset_bytes("models/vehicles.glb", &stacked_kit_glb())
+        .unwrap();
+    let root = h
+        .core
+        .import_model("models/vehicles.glb", None, None)
+        .unwrap();
+    h.core.selection.set(Some(root));
+    h.idle();
+    h.idle();
+    let notice = h
+        .find_containing("2 separate models")
+        .unwrap_or_else(|| panic!("{:?}", h.texts_containing("vehicles")));
+    let inspector = h.panel(&Tab::Inspector);
+    assert!(inspector.contains(notice.center()));
+    // A part on its own is not the kit.
+    let part = h.core.active_world().children(root)[0];
+    h.core.selection.set(Some(part));
+    h.idle();
+    h.idle();
+    assert!(h.find_containing("2 separate models").is_none());
+    h.core.selection.set(Some(root));
+    h.idle();
+    h.idle();
+    let spread = h.find_containing("Spread apart").unwrap();
+    h.click(spread.center());
+    h.idle();
+    h.idle();
+    let w = h.core.active_world();
+    let xs: Vec<f32> = w
+        .children(root)
+        .iter()
+        .map(|&e| w.get::<Transform>(e).unwrap().translation.x)
+        .collect();
+    assert!(xs[1] - xs[0] > 1.8, "{xs:?}");
+    assert!(
+        h.find_containing("2 separate models").is_none(),
+        "spread apart, the notice goes"
+    );
+    assert_eq!(
+        h.core.history.undo_label(),
+        Some("Spread apart model parts")
+    );
+}
+
+/// Review item: a script that does not compile says so on the object using it, with its
+/// first error and a button that opens the script there, and the console lists the error
+/// (and drops it once the script is fixed).
+#[test]
+fn a_script_with_compile_errors_says_so_in_the_inspector_and_the_console() {
+    let mut h = Harness::new();
+    let broken = "export var speed: float = 1.0\nfn on_update(dt: float) {\n    let v: float = sped * dt\n}\n";
+    h.core
+        .write_script("scripts/wander.spk", broken, true)
+        .unwrap();
+    let id = h.core.create_entity("Fox", None, None).unwrap();
+    h.core.add_script(id, "scripts/wander.spk").unwrap();
+    h.core.log.retain(|_| false);
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    assert!(
+        h.find_containing("wander.spk has an error and does not run")
+            .is_some(),
+        "{:?}",
+        h.texts_containing("wander")
+    );
+    assert!(
+        h.find_containing("Line 3:").is_some(),
+        "{:?}",
+        h.texts_containing("Line")
+    );
+    assert!(h.find_containing("Declare `export var").is_none());
+    // The console lists it.
+    h.core.tick(0.0);
+    assert_eq!(
+        h.core.log.error_count(),
+        1,
+        "{:?}",
+        h.core.log.entries().collect::<Vec<_>>()
+    );
+    let entry = h.core.log.entries().last().unwrap().clone();
+    assert_eq!(entry.source, "scripts/wander.spk");
+    assert!(entry.message.contains("sped"), "{}", entry.message);
+    // Open at the error.
+    let open = h.find_containing("Open at line 3").unwrap();
+    h.click(open.center());
+    assert_eq!(
+        h.ui.scripts["scripts/wander.spk"].goto.map(|g| g.0),
+        Some(3),
+        "the editor goes to the error's line"
+    );
+    h.idle();
+    // Fixed: the banner and the console entry go.
+    h.core
+        .write_script("scripts/wander.spk", &broken.replace("sped", "speed"), true)
+        .unwrap();
+    h.ui.open_tab(Tab::Inspector);
+    h.idle();
+    h.idle();
+    h.core.tick(0.0);
+    assert!(h.find_containing("does not run").is_none());
+    assert_eq!(h.core.log.error_count(), 0);
+}
+
 #[test]
 fn add_component_search_puts_the_best_match_first_for_every_component() {
     use super::inspector::{component_info, hidden_kind, ranked_components};

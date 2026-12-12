@@ -195,6 +195,24 @@ pub fn capture_view_with(
     result
 }
 
+/// Renders a small frame of the active world with the exposure meter on and returns
+/// what it measured (`render.exposure_meter`). The renderer's own metering choice (the
+/// viewport's) is restored afterwards.
+pub fn exposure_reading_with(
+    ctx: &GpuContext,
+    renderer: &mut SceneRenderer,
+    core: &EditorCore,
+    camera: CameraChoice,
+) -> Result<ember_runtime::render::ExposureReading, String> {
+    let previous = renderer.exposure_metering();
+    renderer.set_exposure_metering(true);
+    let result = capture_lit(ctx, renderer, core, 160, 90, camera);
+    let reading = renderer.read_exposure_reading(ctx);
+    renderer.set_exposure_metering(previous);
+    result?;
+    reading.ok_or_else(|| "the exposure meter has no reading (a data debug view?)".to_string())
+}
+
 fn capture_lit(
     ctx: &GpuContext,
     renderer: &mut SceneRenderer,
@@ -240,6 +258,12 @@ fn capture_lit(
     };
     renderer.set_baked_gi(baked_gi);
     renderer.set_lod_overrides(core.lod_previews());
+    // The editor camera sees what the scene view's local view shows.
+    let isolation = match camera {
+        CameraChoice::Game => None,
+        CameraChoice::Editor => core.local_view_entities(),
+    };
+    renderer.set_isolation(isolation.as_ref());
     renderer.sync_probe_bakes(core.probe_bake_generation());
     let pixels = renderer
         .render_to_rgba(
@@ -296,6 +320,14 @@ impl FrameCapture for HeadlessCapture {
         job: &crate::asset_preview::PreviewJob,
     ) -> Result<Vec<u8>, String> {
         preview_with(&self.ctx, &mut self.previews, core, job)
+    }
+
+    fn exposure_reading(
+        &mut self,
+        core: &EditorCore,
+        camera: CameraChoice,
+    ) -> Result<ember_runtime::render::ExposureReading, String> {
+        exposure_reading_with(&self.ctx, &mut self.renderer, core, camera)
     }
 
     fn frame_stats(&mut self, draws: bool) -> Option<ember_runtime::renderer::FrameStats> {

@@ -85,7 +85,7 @@ pub const SECTION: Section = Section {
     id: "bloom",
     title: "Bloom",
     icon: icons::SPARKLE,
-    keywords: "glow threshold intensity highlights emissive size radius spread lens dirt",
+    keywords: "post-processing postprocessing glow threshold intensity highlights emissive size radius spread lens dirt",
     owns: &["environment.bloom", "environment.bloom_lens_dirt"],
     enabled: Some(|s| &mut s.environment.bloom.enabled),
     default_open: false,

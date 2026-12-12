@@ -132,6 +132,17 @@ impl SkyPreset {
         env.ibl_intensity = d.ibl_intensity;
         env.ibl_tint = d.ibl_tint;
         env.exposure_ev = self.sun_and_exposure().2;
+        // Auto exposure (on or off) adapts within two stops of the preset's own
+        // exposure: a night never meters into day.
+        let compensation = env.grading.exposure_compensation;
+        env.auto_exposure = env.auto_exposure.around(
+            env.exposure_ev
+                + if compensation.is_finite() {
+                    compensation
+                } else {
+                    0.0
+                },
+        );
         match self.look() {
             Some(look) => env.physical_sky = Some(look.sky()),
             None => {

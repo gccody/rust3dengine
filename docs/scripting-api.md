@@ -1733,6 +1733,8 @@ any reload cost.
 | `env.auto_exposure()` / `env.set_auto_exposure(on: bool)` | `bool` | Eye adaptation (range and speeds are scene settings). |
 | `env.shadow_distance()` / `env.set_shadow_distance(m: float)` | `float` | How far from the camera the sun's shadow cascades reach, in metres (1–10000; the scene's shadow "Distance"). Shorter gives sharper shadows; a script can fit it to a level built at run time. |
 | `env.msaa_samples()` / `env.set_msaa_samples(n: int)` | `int` | Multisample anti-aliasing: 1, 2, 4 or 8 (other values are an error; counts the GPU lacks fall back). |
+| `env.lighting_scenario()` / `env.set_lighting_scenario(name: str)` | `str` | The scene's active lighting scenario (`""` without scenarios) / switch to another: its sky, exposure, post, lights (on/off, colour, intensity, the sun's direction) and baked bounce light take over at once, and reflection probes recapture. The lighting so far is kept in the scenario left. An unknown name is an error listing the scenario names. See `docs/renderer.md` ("Lighting scenarios"). |
+| `env.lighting_scenarios()` | `[str]` | Every lighting scenario name of the scene, in menu order. |
 | `env.volumetric_fog_enabled()` / `env.set_volumetric_fog_enabled(on: bool)` | `bool` | Volumetric fog: fog lit by the sun and the point and spot lights with their shadows (light shafts). Off by default; costs GPU time (`docs/renderer.md`). |
 | `env.volumetric_fog_density()` / `env.set_volumetric_fog_density(v: float)` | `float` | Volumetric fog extinction per world unit (0–10). |
 | `env.volumetric_fog_color()` / `env.set_volumetric_fog_color(c: vec3)` | `vec3` | Scattering albedo of the volumetric fog (0–1 per channel). |
@@ -1746,6 +1748,7 @@ any reload cost.
 | `env.probe_face_budget()` / `env.set_probe_face_budget(n: int)` | `int` | Cube faces the `OnChange` and `Realtime` reflection probes render per frame together (0–24, default 6 = one capture); 0 pauses their refreshes. |
 | `env.gi_probes_per_frame()` / `env.set_gi_probes_per_frame(n: int)` | `int` | Probes the dynamic irradiance volumes light again per frame together (0–65536, default 1024; each costs a few microseconds of GPU time); 0 pauses their relights. |
 | `env.gi_captures_per_frame()` / `env.set_gi_captures_per_frame(n: int)` | `int` | Probes per frame that capture the surfaces they see, together (0–64, default 1; each is six small renders of the scene): every probe once before its volume's first relight, then again in turn for `Realtime` volumes; 0 pauses captures. |
+| `env.gi_quality()` / `env.set_gi_quality(q: str)` | `str` | Dynamic GI quality preset of the relight budget: `"low"` (256 probes relit, 1 captured per frame), `"medium"` (the default: 1024, 1), `"high"` (4096, 4); `"custom"` when the budget is none of them. For a graphics options menu; costs in `docs/renderer.md` ("Dynamic GI quality"). Unknown names are an error. |
 | `env.gi_blend_time()` / `env.set_gi_blend_time(s: float)` | `float` | Seconds over which a finished relight's light replaces the old one (0–60, default 0.5; 0 switches at once). |
 
 Values must be finite and are clamped to the documented ranges (negative

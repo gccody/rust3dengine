@@ -107,6 +107,9 @@ pub struct AnimPreview {
     pub clips: Vec<(String, f32)>,
     /// Parameter values set by hand (re-applied when the preview is rebuilt).
     params: BTreeMap<String, f32>,
+    /// While the game runs, the preview mirrors the debugged character's parameters
+    /// ([`AnimPreview::mirror`]); the values set by hand come back when it stops.
+    mirroring: bool,
     state: GameState,
     root: EntityId,
     /// The graph file's modification time when last loaded.
@@ -315,6 +318,50 @@ impl AnimPreview {
         Ok(())
     }
 
+    /// Plays what a live character plays: sets the preview's parameters to the values
+    /// of `live` (a running character's graph, e.g. the one debugged during play), so the
+    /// preview shows the same states and blends instead of stale hand-set values.
+    /// Triggers are left alone (the character's own transition uses them up). The values
+    /// set by hand are kept and come back with [`AnimPreview::stop_mirroring`].
+    pub fn mirror(&mut self, live: &GraphSnapshot) {
+        if self.motion != PreviewMotion::Graph {
+            return;
+        }
+        self.mirroring = true;
+        let current = self.graph_state();
+        for p in live.parameters.iter().filter(|p| p.kind != "trigger") {
+            if !p.value.is_finite() {
+                continue;
+            }
+            let same = current.as_ref().is_some_and(|c| {
+                c.parameters
+                    .iter()
+                    .any(|q| q.name == p.name && q.value == p.value)
+            });
+            if !same {
+                let _ =
+                    animation::set_graph_parameter(&mut self.state, self.root, &p.name, p.value);
+            }
+        }
+    }
+
+    /// Whether the preview mirrors a live character ([`AnimPreview::mirror`]).
+    pub fn mirroring(&self) -> bool {
+        self.mirroring
+    }
+
+    /// Ends [`AnimPreview::mirror`]: the preview starts again from the graph's entry
+    /// with the parameters set by hand (the others at their defaults).
+    ///
+    /// # Errors
+    /// The model cannot be instantiated again.
+    pub fn stop_mirroring(&mut self) -> EditorResult<()> {
+        if !std::mem::take(&mut self.mirroring) {
+            return Ok(());
+        }
+        self.build()
+    }
+
     /// Shows the pose of the current clip at `time` seconds (clip mode; the preview
     /// pauses).
     ///
@@ -505,6 +552,7 @@ impl EditorCore {
             root_motion,
             clips,
             params: BTreeMap::new(),
+            mirroring: false,
             state: GameState::new(
                 World::new(),
                 SceneSettings::default(),

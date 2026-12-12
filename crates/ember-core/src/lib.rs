@@ -79,6 +79,7 @@ pub mod import_settings;
 pub mod input;
 pub mod input_labels;
 pub mod lighting;
+pub mod lighting_scenarios;
 pub mod lod;
 pub mod lookdev;
 pub mod material_graph;

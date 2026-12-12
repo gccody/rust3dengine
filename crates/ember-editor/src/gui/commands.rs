@@ -89,6 +89,8 @@ pub enum Command {
     ToggleVisibility,
     /// Frame the selection.
     Frame,
+    /// Show only the selection in the scene view (local view), or leave it.
+    LocalView,
     /// Group the selection under a new empty entity.
     Group,
     /// Create an empty hierarchy folder.
@@ -378,6 +380,7 @@ impl Command {
         Command::Rename,
         Command::ToggleVisibility,
         Command::Frame,
+        Command::LocalView,
         Command::Group,
         Command::NewFolder,
         Command::MoveToNewFolder,
@@ -590,6 +593,7 @@ impl Command {
             Command::Rename => "Rename",
             Command::ToggleVisibility => "Hide / Show Selection",
             Command::Frame => "Frame Selection",
+            Command::LocalView => "Local View (Isolate Selection)",
             Command::Group => "Group Selection",
             Command::NewFolder => "New Folder",
             Command::MoveToNewFolder => "Move to New Folder",
@@ -1000,6 +1004,7 @@ impl Command {
             Command::Rename => icons::PENCIL_SIMPLE,
             Command::ToggleVisibility => icons::EYE_SLASH,
             Command::Frame => icons::FRAME_CORNERS,
+            Command::LocalView => icons::CROSSHAIR,
             Command::Group => icons::STACK,
             Command::NewFolder => icons::FOLDER_PLUS,
             Command::MoveToNewFolder => icons::FOLDER_SIMPLE,
@@ -1142,6 +1147,7 @@ impl Command {
             Command::Rename => k(n, Key::F2),
             Command::ToggleVisibility => k(n, Key::H),
             Command::Frame => k(n, Key::F),
+            Command::LocalView => k(Modifiers::SHIFT, Key::H),
             Command::Group => k(c, Key::G),
             Command::DropToFloor => k(n, Key::End),
             Command::ToggleMaximize => k(Modifiers::SHIFT, Key::Space),
@@ -1273,6 +1279,7 @@ impl Command {
             | Command::Rename
             | Command::ToggleVisibility
             | Command::Frame
+            | Command::LocalView
             | Command::Group
             | Command::NewFolder
             | Command::MoveToNewFolder
@@ -1450,6 +1457,7 @@ impl Command {
             | Command::DistributeZ => core.selection.len() > 1 && !playing,
             Command::Rename => core.selection.len() == 1,
             Command::ToggleVisibility => !playing && has_sel,
+            Command::LocalView => !playing && (has_sel || core.local_view().is_some()),
             Command::Pause | Command::Step => playing,
             Command::SaveAs | Command::Export => !playing && core.prefab_mode().is_none(),
             Command::NewScene | Command::ReloadFromDisk | Command::NewFolder => !playing,
@@ -1772,6 +1780,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::ToggleVisibility => toggle_visibility(core, ui),
         Command::Frame => ui.actions.push(Action::FrameSelection),
+        Command::LocalView => toggle_local_view(core, ui),
         Command::Group => group_selection(core, ui),
         Command::NewFolder => new_folder(core, ui, false),
         Command::MoveToNewFolder => new_folder(core, ui, true),
@@ -3123,6 +3132,26 @@ pub fn toggle_visibility(core: &mut EditorCore, ui: &mut UiState) {
         .iter()
         .any(|&id| world.get::<MeshRenderer>(id).is_some_and(|m| m.visible));
     set_visible(core, ui, &meshes, !any_visible);
+}
+
+/// Enters the scene view's local view on the selection and frames it, or leaves the
+/// local view that is on (the camera goes back): Blender's numpad `/`, Unity's Shift+H.
+pub fn toggle_local_view(core: &mut EditorCore, ui: &mut UiState) {
+    if core.leave_local_view() {
+        ui.status("Local view off: the whole scene shows again");
+        return;
+    }
+    let ids = core.selection.ids().to_vec();
+    match core.enter_local_view(&ids) {
+        Ok(shown) => {
+            ui.actions.push(Action::FrameSelection);
+            ui.status(format!(
+                "Local view: {shown} object{} shown, the rest hidden from the view only (the scene is unchanged)",
+                if shown == 1 { "" } else { "s" }
+            ));
+        }
+        Err(e) => ui.error(e.to_string()),
+    }
 }
 
 /// The meshes of `id` and everything under it, in id order: what its eye
@@ -5510,11 +5539,12 @@ mod tests {
                 (shape, width, height),
                 "{name}"
             );
-            // Sized to light what it is aimed at with about half the key
-            // light of the scene's exposure (the default sun at 0 EV).
+            // Sized to light what it is aimed at with about a fifth of the
+            // key light of the scene's exposure (the default sun at 0 EV):
+            // a fill, not a second sun (`light_defaults::LOCAL_SHARE`).
             let t = *core.world.get::<Transform>(id).unwrap();
             let lit = l.intensity / t.translation.distance_squared(target);
-            assert!((1.0..=2.0).contains(&lit), "{name}: {lit}");
+            assert!((0.35..=0.9).contains(&lit), "{name}: {lit}");
             assert!(l.cast_shadows, "{name}");
             aimed_at_target(&core, id, name);
         }

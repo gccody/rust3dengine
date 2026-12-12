@@ -57,6 +57,12 @@ pub fn take_changed_row(ctx: &egui::Context) -> Option<String> {
     ctx.data_mut(|d| d.remove_temp::<String>(changed_row_id()))
 }
 
+/// Records `label` as the row that changed, for a row drawn without
+/// [`prop`] (a custom slider): the undo step is then named after it.
+pub fn note_changed_row(ctx: &egui::Context, label: &str) {
+    ctx.data_mut(|d| d.insert_temp(changed_row_id(), label.to_string()));
+}
+
 /// A note that keeps its place: the space of the tallest of `all` (laid
 /// out at the available width in `style`) is always taken, and `note`
 /// (text and colour, `None`: nothing) is drawn in it. A note that appears

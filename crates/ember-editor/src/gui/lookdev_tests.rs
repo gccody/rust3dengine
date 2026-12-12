@@ -393,7 +393,7 @@ fn odd_settings(s: &mut ember_runtime::core::scene::SceneSettings, inverted: boo
     f.height_falloff = 50.0;
     let a = &mut e.auto_exposure;
     a.enabled = true;
-    (a.min_ev, a.max_ev) = if inverted { (8.0, -8.0) } else { (-20.0, 18.0) };
+    (a.min_ev100, a.max_ev100) = if inverted { (23.0, 7.0) } else { (-5.0, 33.0) };
     a.speed_up = 50.0;
     a.speed_down = -1.0;
     let g = &mut e.grading;
@@ -464,7 +464,7 @@ fn displaying_every_section_and_light_never_changes_values() {
         }
         for label in [
             "Max opacity",
-            "Metering range",
+            "Camera EV100 limits",
             "Max lights",
             "Exposure offset",
             "Threshold",
@@ -778,4 +778,295 @@ fn exposed_parameters_show_their_whole_field_name_above_the_name_and_group() {
         whole.right() <= panel.right() && name.top() >= whole.bottom() - 1.0,
         "{label} at {whole:?}, name at {name:?}"
     );
+}
+
+/// The handle of the Quick setup's time-of-day slider: the filled circle
+/// between its label and the clock text on the same row.
+fn time_of_day_handle(h: &Harness) -> Pos2 {
+    let label = h.find("Time of day").expect("Time of day row");
+    let clock = h
+        .texts()
+        .iter()
+        .find(|(t, r)| {
+            t.len() == 5
+                && t.as_bytes()[2] == b':'
+                && (r.center().y - label.center().y).abs() < 8.0
+                && r.min.x > label.max.x
+        })
+        .map(|(_, r)| *r)
+        .expect("the clock text next to the slider");
+    let row = Rect::from_min_max(
+        egui::pos2(label.max.x, label.min.y - 6.0),
+        egui::pos2(clock.min.x, label.max.y + 6.0),
+    );
+    h.circles_in(row)
+        .into_iter()
+        .next()
+        .expect("the slider's handle")
+}
+
+#[test]
+fn dragging_the_time_of_day_slider_moves_the_rendered_sun() {
+    use crate::core::sky_presets::{find_sun, sun_direction};
+    use crate::rpc::methods::{CameraChoice, FrameCapture};
+    let mut h = scene_settings();
+    let sun = find_sun(&h.core.world).expect("the template has a sun");
+    let world_dir =
+        |h: &Harness| sun_direction(h.core.world.global_transform(sun).to_transform().rotation);
+    let mut gpu = crate::host::HeadlessCapture::new().ok();
+    let capture = |gpu: &mut Option<crate::host::HeadlessCapture>, h: &Harness| {
+        gpu.as_mut()
+            .map(|g| g.capture(&h.core, 64, 48, CameraChoice::Editor).unwrap())
+    };
+    let before_pixels = capture(&mut gpu, &h);
+    let (e0, _) = world_dir(&h);
+    // Drag the slider towards the evening: the sun the renderer reads
+    // (its world transform) follows during the drag, not later.
+    let start = h.core.time_of_day().unwrap();
+    let handle = time_of_day_handle(&h);
+    h.drag(handle, handle + egui::vec2(30.0, 0.0), 6);
+    h.idle();
+    let (e1, _) = world_dir(&h);
+    assert!(
+        (e1 - e0).abs() > 10.0,
+        "the sun's world direction moved: {e0}° -> {e1}°"
+    );
+    let time = h.core.time_of_day().unwrap();
+    assert!(time > start + 1.0, "later in the day: {start} -> {time}");
+    assert_eq!(
+        h.core.history.undo_label(),
+        Some("Set Quick setup \u{203a} Time of day")
+    );
+    // And the frame changes with it (skipped without a GPU adapter).
+    if let (Some(before), Some(after)) = (before_pixels, capture(&mut gpu, &h)) {
+        let diff: u64 = before
+            .iter()
+            .zip(&after)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum();
+        let mean = diff as f64 / before.len() as f64;
+        assert!(
+            mean > 2.0,
+            "the rendered frame changed (mean difference {mean})"
+        );
+    } else {
+        log::warn!("no GPU adapter: skipping the rendered half of the time-of-day test");
+    }
+}
+
+#[test]
+fn searching_post_finds_the_post_processing_cards_and_their_volumes() {
+    let mut h = scene_settings();
+    let ids = |query: &str| -> Vec<&'static str> {
+        let (first, folded) = super::scene_settings::simple_split(
+            super::scene_settings::sections::SECTIONS,
+            query,
+            false,
+        );
+        first.iter().chain(&folded).map(|s| s.id).collect()
+    };
+    for query in [
+        "post",
+        "PP",
+        "post-processing",
+        "postprocess",
+        "Post-Processing",
+    ] {
+        let found = ids(query);
+        for id in [
+            "exposure",
+            "tonemapping",
+            "grading",
+            "bloom",
+            "post_volumes",
+        ] {
+            assert!(found.contains(&id), "{query:?} finds {id}: {found:?}");
+        }
+        assert!(!found.contains(&"physics"), "{query:?}: {found:?}");
+    }
+    // Other engines' abbreviations.
+    for (query, id) in [
+        ("gi", "ssgi"),
+        ("ao", "ambient_occlusion"),
+        ("lut", "grading"),
+        ("tonemap", "tonemapping"),
+    ] {
+        assert!(ids(query).contains(&id), "{query:?} finds {id}");
+    }
+    // On screen too.
+    super::scene_settings::set_search_text(&h.ctx, "post");
+    h.idle();
+    h.idle();
+    assert!(h.find_containing("Exposure").is_some());
+    // Camera settings are pointed at, not "nothing".
+    super::scene_settings::set_search_text(&h.ctx, "dof");
+    h.idle();
+    assert!(h.find_containing("select the camera").is_some());
+    // The volumes card adds one in a click and lists it.
+    super::scene_settings::set_search_text(&h.ctx, "region");
+    h.idle();
+    h.idle();
+    let add = h
+        .find_containing("Add local volume")
+        .expect("Add local volume button");
+    h.click(add.center());
+    h.idle();
+    h.idle();
+    let volumes: Vec<EntityId> = h
+        .core
+        .world
+        .entities()
+        .into_iter()
+        .filter(|id| h.core.world.has::<PostProcessVolume>(*id))
+        .collect();
+    assert_eq!(volumes.len(), 1, "one volume created");
+    assert!(
+        !h.core
+            .world
+            .get::<PostProcessVolume>(volumes[0])
+            .unwrap()
+            .global
+    );
+    assert!(h.find_containing("(local)").is_some(), "listed");
+    let add = h.find_containing("Add global volume").unwrap();
+    h.click(add.center());
+    h.idle();
+    let globals = h
+        .core
+        .world
+        .entities()
+        .into_iter()
+        .filter(|id| {
+            h.core
+                .world
+                .get::<PostProcessVolume>(*id)
+                .is_some_and(|v| v.global)
+        })
+        .count();
+    assert_eq!(globals, 1);
+    h.core.undo().unwrap();
+    let left = h
+        .core
+        .world
+        .entities()
+        .into_iter()
+        .filter(|id| h.core.world.has::<PostProcessVolume>(*id))
+        .count();
+    assert_eq!(left, 1, "the global volume was one undo step");
+    super::scene_settings::set_search_text(&h.ctx, "");
+}
+
+#[test]
+fn a_card_folds_with_its_caret_while_a_search_is_active() {
+    let mut h = scene_settings();
+    super::scene_settings::set_search_text(&h.ctx, "exposure");
+    h.idle();
+    h.idle();
+    assert!(
+        h.find("Speed to bright").is_some(),
+        "the matching card is open"
+    );
+    let header = h
+        .texts()
+        .iter()
+        .find(|(t, _)| t.ends_with("  Exposure"))
+        .map(|(_, r)| *r)
+        .expect("the Exposure card header");
+    h.click(header.center());
+    h.idle();
+    assert!(h.find("Speed to bright").is_none(), "folded by its caret");
+    h.click(header.center());
+    h.idle();
+    assert!(h.find("Speed to bright").is_some(), "and opened again");
+    // A new search opens every match again.
+    h.click(header.center());
+    h.idle();
+    super::scene_settings::set_search_text(&h.ctx, "exposur");
+    h.idle();
+    h.idle();
+    assert!(h.find("Speed to bright").is_some());
+    super::scene_settings::set_search_text(&h.ctx, "");
+}
+
+#[test]
+fn auto_exposure_in_a_night_scene_stays_night_and_the_meter_reads_the_view() {
+    use crate::core::SkyPreset;
+    let mut h = scene_settings();
+    h.core.apply_sky_preset(SkyPreset::Night).unwrap();
+    super::scene_settings::set_search_text(&h.ctx, "eye adaptation");
+    h.idle();
+    h.idle();
+    // The night preset holds auto exposure near its own exposure (+2 EV,
+    // camera EV100 13), whether or not it is on.
+    let a = h.core.settings.environment.auto_exposure;
+    assert_eq!((a.min_ev100, a.max_ev100), (11.0, 15.0));
+    // The limits are labelled as camera EV100.
+    assert!(h.find("Camera EV100 limits").is_some());
+    assert!(h.find_containing("EV100").is_some());
+    // The meter asks the viewport for readings while the card shows.
+    assert!(super::scene_settings::exposure::metering_wanted(&h.ctx));
+    assert!(
+        h.find_containing("open a Scene view").is_some()
+            || h.find_containing("View: EV100").is_some()
+    );
+    // A reading from the viewport shows as numbers and a histogram.
+    let reading = ember_runtime::render::ExposureReading {
+        scene_ev100: 6.0,
+        camera_ev100: 11.0,
+        target_ev100: Some(11.0),
+        histogram: vec![1.0 / 64.0; 64],
+    };
+    h.ctx.data_mut(|d| {
+        d.insert_temp(super::scene_settings::exposure::reading_id(), reading);
+    });
+    h.idle();
+    assert!(
+        h.find_containing("View: EV100 6.0 · camera: EV100 11.0")
+            .is_some(),
+        "{:?}",
+        h.texts_containing("EV100")
+    );
+    // False colour from the card, and back.
+    let fc = h.find_containing("False colour view").unwrap();
+    h.click(fc.center());
+    h.idle();
+    assert_eq!(
+        ember_runtime::renderer::DebugView::ALL[usize::from(h.ui.view.debug_view)],
+        ember_runtime::renderer::DebugView::FalseColor
+    );
+    let fc = h.find_containing("False colour view").unwrap();
+    h.click(fc.center());
+    h.idle();
+    assert_eq!(h.ui.view.debug_view, 0);
+    super::scene_settings::set_search_text(&h.ctx, "");
+}
+
+/// Review item: the scene view is never a black rectangle at launch. While the renderer
+/// starts it says so in the middle of the view (the panels already work), and models
+/// loading in the background are named at the top of the view.
+#[test]
+fn the_scene_view_says_what_it_is_waiting_for() {
+    let mut h = Harness::new();
+    h.ui.renderer_starting = true;
+    h.idle();
+    let view = h.panel(&Tab::Scene);
+    let text = h
+        .find_containing("Starting the renderer")
+        .expect("the starting line");
+    assert!(view.contains(text.center()), "{text:?} in {view:?}");
+    h.ui.renderer_starting = false;
+    h.ui.model_loads = vec![ember_runtime::render::ModelLoad {
+        path: "assets/models/vehicles.glb".into(),
+        progress: 0.4,
+        seconds: 1.0,
+        texture: false,
+    }];
+    h.idle();
+    assert!(h.find_containing("Starting the renderer").is_none());
+    let pill = h
+        .texts()
+        .iter()
+        .find(|(t, r)| t.contains("vehicles.glb (40%)") && view.contains(r.center()))
+        .map(|(_, r)| *r);
+    assert!(pill.is_some(), "{:?}", h.texts_containing("vehicles"));
 }

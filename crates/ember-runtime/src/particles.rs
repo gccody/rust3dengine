@@ -1483,6 +1483,9 @@ pub fn status(world: &World, id: EntityId) -> (bool, usize) {
 #[derive(Debug, Default)]
 pub struct ParticleExtraction {
     ids: Vec<EntityId>,
+    /// When set, only these emitters are drawn (the editor's local view, see
+    /// [`crate::render::SceneRenderer::set_isolation`]).
+    pub only: Option<std::sync::Arc<ember_core::IdSet>>,
     /// This frame's batches.
     pub batches: Vec<ParticleBatch>,
     /// This frame's particles.
@@ -1498,6 +1501,7 @@ pub struct ParticleExtraction {
 /// `texture` resolves a texture path to a GPU handle.
 pub fn extract(
     world: &World,
+    exposure_ev: f32,
     out: &mut ParticleExtraction,
     transform_of: &dyn Fn(EntityId) -> Mat4,
     texture: &mut dyn FnMut(&str) -> Option<TextureHandle>,
@@ -1522,7 +1526,7 @@ pub fn extract(
     out.ids.sort_unstable();
     for i in 0..out.ids.len() {
         let id = out.ids[i];
-        if !world.is_active(id) {
+        if !world.is_active(id) || out.only.as_ref().is_some_and(|only| !only.contains(&id)) {
             continue;
         }
         let (Some(e), Some(state)) = (
@@ -1533,11 +1537,11 @@ pub fn extract(
         };
         if let Some(g) = &state.gpu {
             let texture = e.texture.as_deref().and_then(&mut *texture);
-            extract_gpu(&e, &state, g, transform_of(id), texture, out);
+            extract_gpu(&e, &state, g, transform_of(id), texture, exposure_ev, out);
             continue;
         }
         let local = (e.space == SimulationSpace::Local).then(|| transform_of(id));
-        let intensity = e.intensity_clamped();
+        let intensity = e.exposed_intensity(exposure_ev);
         let life = e.life_view();
         let first = out.instances.len() as u32;
         out.instances.extend(state.particles.iter().map(|p| {
@@ -1576,6 +1580,7 @@ fn extract_gpu(
     g: &GpuSlots,
     world: Mat4,
     texture: Option<TextureHandle>,
+    exposure_ev: f32,
     out: &mut ParticleExtraction,
 ) {
     let first = out.gpu_spawns.len() as u32;
@@ -1626,7 +1631,7 @@ fn extract_gpu(
             color: colored
                 .then(|| ember_renderer::gpu_particles::sample_curve(|t| e.lifetime_color(t))),
         },
-        intensity: e.intensity_clamped(),
+        intensity: e.exposed_intensity(exposure_ev),
         to_world: if local { world } else { Mat4::IDENTITY },
         center: world.w_axis.truncate(),
         texture,
@@ -2064,6 +2069,7 @@ mod tests {
             let mut out = ParticleExtraction::default();
             extract(
                 &w,
+                0.0,
                 &mut out,
                 &|e| w.global_transform(e).matrix(),
                 &mut |_| None,
@@ -2074,6 +2080,32 @@ mod tests {
                 SimulationSpace::Local => assert!((x - 9.0).abs() < 1e-4),
             }
         }
+    }
+
+    /// A low exposure weight takes the scene exposure back out of the drawn colour, so a
+    /// fire under a night exposure is not drawn many stops brighter.
+    #[test]
+    fn the_exposure_weight_reaches_the_drawn_colour() {
+        let drawn = |weight: f32| {
+            let (mut w, _) = world_with(ParticleEmitter {
+                rate: 10.0,
+                lifetime: FloatRange::constant(10.0),
+                intensity: 2.0,
+                exposure_weight: weight,
+                ..ParticleEmitter::default()
+            });
+            let mut sys = ParticleSystem::new();
+            run(&mut sys, &mut w, 3, 0.1);
+            let mut out = ParticleExtraction::default();
+            extract(&w, 4.0, &mut out, &|_| Mat4::IDENTITY, &mut |_| None);
+            out.instances[0].color
+        };
+        let (physical, flat) = (drawn(1.0), drawn(0.0));
+        assert!(
+            (flat.x * 16.0 - physical.x).abs() < 1e-4,
+            "{flat} vs {physical}"
+        );
+        assert_eq!(flat.w, physical.w, "alpha is untouched");
     }
 
     #[test]
@@ -2090,7 +2122,7 @@ mod tests {
         run(&mut sys, &mut w, 5, 0.1);
         assert_eq!(count(&w, id), before);
         let mut out = ParticleExtraction::default();
-        extract(&w, &mut out, &|_| Mat4::IDENTITY, &mut |_| None);
+        extract(&w, 0.0, &mut out, &|_| Mat4::IDENTITY, &mut |_| None);
         assert!(out.batches.is_empty());
         w.remove::<Inactive>(id);
         run(&mut sys, &mut w, 5, 0.1);
@@ -2130,7 +2162,7 @@ mod tests {
         run(&mut sys, &mut w, 5, 0.1);
         let mut out = ParticleExtraction::default();
         let mut asked = Vec::new();
-        extract(&w, &mut out, &|_| Mat4::IDENTITY, &mut |p| {
+        extract(&w, 0.0, &mut out, &|_| Mat4::IDENTITY, &mut |p| {
             asked.push(p.to_string());
             None
         });
@@ -2241,7 +2273,7 @@ mod tests {
         hidden.add_module(ParticleModule::Mesh).unwrap();
         let (_, w, _) = simulate(hidden);
         let mut out = ParticleExtraction::default();
-        extract(&w, &mut out, &|_| Mat4::IDENTITY, &mut |_| None);
+        extract(&w, 0.0, &mut out, &|_| Mat4::IDENTITY, &mut |_| None);
         assert!(
             out.instances.is_empty(),
             "mesh particles draw no billboards"
@@ -2411,7 +2443,7 @@ mod tests {
         burst(&mut w, id, 1).unwrap();
         run(&mut sys, &mut w, 5, 0.1);
         let mut out = ParticleExtraction::default();
-        extract(&w, &mut out, &|_| Mat4::IDENTITY, &mut |_| None);
+        extract(&w, 0.0, &mut out, &|_| Mat4::IDENTITY, &mut |_| None);
         let a = out.instances[0].color.w;
         assert!((a - 0.5).abs() < 1e-3, "half way through: alpha {a}");
     }
@@ -2743,6 +2775,7 @@ mod tests {
             let mut out = ParticleExtraction::default();
             extract(
                 &w,
+                0.0,
                 &mut out,
                 &|e| w.global_transform(e).matrix(),
                 &mut |_| None,

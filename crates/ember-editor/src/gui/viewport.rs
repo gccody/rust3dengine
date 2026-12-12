@@ -268,6 +268,7 @@ pub fn debug_view_label(v: ember_runtime::renderer::DebugView) -> &'static str {
         D::Overdraw => "Overdraw",
         D::LightComplexity => "Light complexity",
         D::LightmapDensity => "Lightmap density",
+        D::FalseColor => "False colour (exposure)",
     }
 }
 
@@ -358,7 +359,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         super::quad_view::show(u, core, ui, image)
     } else {
         ui.quad.shown = false;
-        match ui.viewport_texture {
+        match ui.viewport_texture.filter(|_| !ui.renderer_starting) {
             Some(tex) => u.put(
                 image,
                 egui::Image::new((tex, image.size())).sense(Sense::click_and_drag()),
@@ -379,6 +380,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let playing = core.is_playing();
     super::mesh_edit_ui::settle(core, ui);
     let painter = u.painter_at(rect);
+    if ember_runtime::renderer::DebugView::ALL.get(usize::from(ui.view.debug_view))
+        == Some(&ember_runtime::renderer::DebugView::FalseColor)
+    {
+        false_colour_legend(&painter, rect);
+    }
+    loading_overlay(u, &painter, rect, ui.renderer_starting, &ui.model_loads);
     ui.viewport_hover = response.hover_pos();
     // A press that began on a popup or closed one is not the scene's.
     let press_ok = !press_swallowed(&ctx, &response);
@@ -1414,6 +1421,115 @@ fn badge_rect(rect: Rect, size: egui::Vec2, stats: bool) -> Rect {
     r
 }
 
+/// What the scene view is waiting for, over the view: while the renderer starts (its
+/// shaders compile on a worker thread at launch) a spinner and a line saying so in the
+/// middle of an otherwise empty view, and while models load in the background a small
+/// note at the top (they appear as they arrive). Never a black view without a word.
+fn loading_overlay(
+    u: &Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    starting: bool,
+    loads: &[ember_runtime::render::ModelLoad],
+) {
+    if starting {
+        painter.rect_filled(rect, CornerRadius::ZERO, PALETTE.bg_panel);
+        let center = rect.center();
+        let t = u.input(|i| i.time) as f32;
+        let start = t * 4.0;
+        let points: Vec<Pos2> = (0..=24)
+            .map(|i| {
+                let a = start + i as f32 / 24.0 * std::f32::consts::PI * 1.5;
+                center + EVec2::new(a.cos(), a.sin()) * 12.0 - EVec2::new(0.0, 18.0)
+            })
+            .collect();
+        painter.add(egui::Shape::line(points, Stroke::new(2.5, PALETTE.accent)));
+        painter.text(
+            center + EVec2::new(0.0, 12.0),
+            Align2::CENTER_TOP,
+            STARTING_TEXT,
+            FontId::proportional(14.0),
+            PALETTE.text,
+        );
+        painter.text(
+            center + EVec2::new(0.0, 32.0),
+            Align2::CENTER_TOP,
+            "The panels work already; the scene appears in a moment.",
+            FontId::proportional(12.0),
+            PALETTE.text_dim,
+        );
+        u.ctx().request_repaint();
+        return;
+    }
+    let Some(text) = super::layout::model_loads_text(loads) else {
+        return;
+    };
+    let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), PALETTE.text);
+    let size = galley.size() + EVec2::new(20.0, 8.0);
+    let pill = Rect::from_center_size(
+        Pos2::new(rect.center().x, rect.top() + 44.0 + size.y * 0.5),
+        size,
+    );
+    painter.rect_filled(
+        pill,
+        CornerRadius::same(10),
+        PALETTE.bg_panel.gamma_multiply(0.92),
+    );
+    painter.galley(pill.center() - galley.size() * 0.5, galley, PALETTE.text);
+}
+
+/// The line the scene view shows while its renderer starts.
+pub const STARTING_TEXT: &str = "Starting the renderer: compiling shaders…";
+
+/// The bands of the False colour view (`tonemap.wgsl`'s `false_color`): the
+/// stops from middle grey each starts at, the sRGB colour and the label.
+pub const FALSE_COLOUR_BANDS: [(f32, [u8; 3], &str); 11] = [
+    (f32::NEG_INFINITY, [13, 0, 26], "< −6"),
+    (-6.0, [89, 13, 140], "−6"),
+    (-4.0, [13, 38, 191], "−4"),
+    (-2.5, [0, 128, 153], "−2.5"),
+    (-1.0, [89, 89, 89], "−1"),
+    (-0.5, [26, 166, 38], "0"),
+    (0.5, [153, 153, 153], "+0.5"),
+    (1.5, [242, 140, 179], "+1.5"),
+    (2.5, [242, 230, 26], "+2.5"),
+    (3.5, [255, 128, 0], "+3.5"),
+    (4.5, [255, 0, 0], "clip"),
+];
+
+/// The False colour view's key: a strip of its bands with the stops from
+/// middle grey each starts at, in the view's top-left corner.
+fn false_colour_legend(painter: &egui::Painter, rect: Rect) {
+    let cell = egui::vec2(34.0, 14.0);
+    let origin = rect.min + egui::vec2(8.0, 40.0);
+    let total = Rect::from_min_size(
+        origin - egui::vec2(4.0, 18.0),
+        egui::vec2(
+            cell.x * FALSE_COLOUR_BANDS.len() as f32 + 8.0,
+            cell.y + 34.0,
+        ),
+    );
+    painter.rect_filled(total, 4.0, Color32::from_black_alpha(170));
+    painter.text(
+        origin - egui::vec2(0.0, 4.0),
+        Align2::LEFT_BOTTOM,
+        "Stops from middle grey (green)",
+        FontId::proportional(11.0),
+        Color32::WHITE,
+    );
+    for (i, (_, rgb, label)) in FALSE_COLOUR_BANDS.iter().enumerate() {
+        let r = Rect::from_min_size(origin + egui::vec2(cell.x * i as f32, 0.0), cell);
+        painter.rect_filled(r, 0.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+        painter.text(
+            egui::pos2(r.center().x, r.max.y + 2.0),
+            Align2::CENTER_TOP,
+            *label,
+            FontId::proportional(10.0),
+            Color32::WHITE,
+        );
+    }
+}
+
 fn badge(painter: &egui::Painter, rect: Rect, stats: bool, text: &str, color: Color32) {
     badge_faded(painter, rect, stats, text, color, 1.0);
 }
@@ -1579,7 +1695,12 @@ fn draw_icons(
 ) -> Vec<(EntityId, Rect)> {
     let world = core.active_world();
     let mut hits = Vec::new();
+    // A local view leaves the other objects' icons out with them.
+    let only = core.local_view_entities();
     for (id, icon, color) in icon_entities(world) {
+        if only.as_ref().is_some_and(|o| !o.contains(&id)) {
+            continue;
+        }
         let p = world.global_transform(id).translation();
         let Some(s) = world_to_screen(cam, p, size) else {
             continue;
@@ -1632,6 +1753,7 @@ fn box_select(
     if (a - b).abs().max_element() < 4.0 {
         return;
     }
+    let only = core.local_view_entities();
     let hits = crate::core::viewport::box_select_targets(
         core.active_world(),
         cam,
@@ -1639,6 +1761,7 @@ fn box_select(
         a,
         b,
         core.selection.ids(),
+        only.as_ref(),
     );
     if !m.additive {
         core.selection.clear();
@@ -2263,38 +2386,80 @@ pub fn view_mode_text(debug_view: u8, flags: &crate::core::show_flags::ShowFlags
     parts.join(" · ")
 }
 
-/// A chip in the view's top-left corner naming the render mode and switched-off features
-/// while the view is not the game's look, with a button back to it, so a view left in
-/// "Lighting only" or without fog is never mistaken for the final image.
+/// The local view chip's words: how many objects show and the key that leaves (`keys`,
+/// empty when the command has no key).
+pub fn local_view_text(shown: usize, keys: &str) -> String {
+    let objects = if shown == 1 { "object" } else { "objects" };
+    if keys.is_empty() {
+        format!("Local view: {shown} {objects}")
+    } else {
+        format!("Local view: {shown} {objects} · {keys} to leave")
+    }
+}
+
+/// Chips in the view's top-left corner: the render mode and switched-off features while
+/// the view is not the game's look, with a button back to it, so a view left in
+/// "Lighting only" or without fog is never mistaken for the final image; and the local
+/// view (only a few objects drawn), with a button that leaves it, so isolated objects are
+/// never mistaken for a scene that lost the rest.
 fn view_mode_chip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
     let text = view_mode_text(ui.view.debug_view, &core.show_flags());
-    if text.is_empty() {
+    let local = core
+        .local_view_entities()
+        .map(|shown| local_view_text(shown.len(), &Command::LocalView.shortcut_text(ctx)));
+    if text.is_empty() && local.is_none() {
         return;
     }
     egui::Area::new(egui::Id::unique("viewport_view_mode"))
         .order(egui::Order::Middle)
         .fixed_pos(rect.min + egui::vec2(8.0, 8.0))
         .show(ctx, |a| {
-            overlay_frame().show(a, |a| {
-                a.set_max_width((rect.width() * 0.6).max(160.0));
-                a.horizontal(|a| {
-                    a.label(RichText::new(icons::EYE).color(PALETTE.accent));
-                    a.add(
-                        egui::Label::new(RichText::new(&text).size(12.0).color(PALETTE.text))
-                            .truncate(),
-                    )
-                    .on_hover_text(format!(
-                        "The view is not showing the final image: {text}. Change it in View › Render mode and View › Show."
-                    ));
-                    if a.small_button("Reset")
-                        .on_hover_text("Back to the lit image with everything the game shows")
-                        .clicked()
-                    {
-                        ui.view.debug_view = 0;
-                        core.set_show_flags(crate::core::show_flags::ShowFlags::default());
-                    }
+            a.spacing_mut().item_spacing.y = 4.0;
+            if !text.is_empty() {
+                overlay_frame().show(a, |a| {
+                    a.set_max_width((rect.width() * 0.6).max(160.0));
+                    a.horizontal(|a| {
+                        a.label(RichText::new(icons::EYE).color(PALETTE.accent));
+                        a.add(
+                            egui::Label::new(RichText::new(&text).size(12.0).color(PALETTE.text))
+                                .truncate(),
+                        )
+                        .on_hover_text(format!(
+                            "The view is not showing the final image: {text}. Change it in View › Render mode and View › Show."
+                        ));
+                        if a.small_button("Reset")
+                            .on_hover_text("Back to the lit image with everything the game shows")
+                            .clicked()
+                        {
+                            ui.view.debug_view = 0;
+                            core.set_show_flags(crate::core::show_flags::ShowFlags::default());
+                        }
+                    });
                 });
-            });
+            }
+            if let Some(local) = local {
+                overlay_frame().show(a, |a| {
+                    a.set_max_width((rect.width() * 0.6).max(160.0));
+                    a.horizontal(|a| {
+                        a.label(RichText::new(icons::CROSSHAIR).color(PALETTE.accent));
+                        a.add(
+                            egui::Label::new(RichText::new(&local).size(12.0).color(PALETTE.text))
+                                .truncate(),
+                        )
+                        .on_hover_text(
+                            "Only the isolated objects are drawn and can be picked; the scene \
+                             itself is unchanged (nothing is hidden or saved). Leaving puts the \
+                             camera back.",
+                        );
+                        if a.small_button("Exit")
+                            .on_hover_text("Show the whole scene again")
+                            .clicked()
+                        {
+                            commands::run(Command::LocalView, ctx, core, ui);
+                        }
+                    });
+                });
+            }
         });
 }
 
@@ -3221,6 +3386,15 @@ mod tests {
             "",
             "unknown modes are the lit image"
         );
+    }
+
+    #[test]
+    fn the_local_view_chip_says_how_much_shows_and_how_to_leave() {
+        assert_eq!(
+            local_view_text(1, "Shift+H"),
+            "Local view: 1 object · Shift+H to leave"
+        );
+        assert_eq!(local_view_text(3, ""), "Local view: 3 objects");
     }
 
     #[test]

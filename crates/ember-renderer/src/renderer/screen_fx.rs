@@ -632,6 +632,11 @@ impl Renderer {
             self.lighting_group = None;
         }
         let history = ssr || ssgi;
+        if !self.capturing {
+            let temporal = (ssgi && settings.ssgi.temporal) || (vfog && fog_settings.temporal);
+            let view = (camera.view, camera.proj, camera.width, camera.height);
+            self.settle.frame(view, settings, temporal);
+        }
         if !history && !vfog {
             if self.fx.uniform_active {
                 ctx.queue.write_buffer(

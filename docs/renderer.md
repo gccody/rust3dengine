@@ -309,12 +309,15 @@ slider shows the matching EV100.
 New lights made in the editor (Create menu, Add Component) are sized for the scene's exposure
 (`core::light_defaults`, also `lighting.new_light_intensity` over RPC): the camera renders an
 illuminance of `3 × 2^-EV` like the default sun at 0 EV, so a new sun gets that and a new lamp
-half of it on what it lights (`intensity = 0.5 × 3 × 2^-EV × d²` for its distance `d`: the
+a fifth of it on what it lights (`intensity = 0.2 × 3 × 2^-EV × d²` for its distance `d`: the
 2 m of a point light above the ground, the 3 m of a spot light, the 2.5 m of an area light, or
 the distance to what a Create-menu spot or area light is aimed at), rounded to a readable
-value in the inspector's unit. A lamp at the default sun's exposure is 3,000,000 lm; at an
-interior exposure (+10 EV) about 3,000 lm, a household bulb. A fixed default looked right by
-day and blew the frame out in a night or interior scene.
+value in the inspector's unit. A lamp at the default sun's exposure is 1,000,000 lm; at an
+interior exposure (+10 EV, camera EV100 5) about 1,000 lm, a household bulb like Unreal's and
+Unity's default lamps. A fixed default looked right by day and blew the frame out in a night
+or interior scene; half the key (the earlier share) made a torch in a small room a second sun.
+The numbers are large at daylight exposures because they are physical: at camera EV100 13 a
+real 800 lm bulb is invisible, as it is to a camera exposed for the street outside.
 
 ### IES profiles and cookies
 
@@ -428,10 +431,32 @@ The editor's Tone Mapping section explains the trade-off next to the menu.
 With `auto_exposure.enabled`, a compute pass meters the resolved HDR image on a 64×64 grid
 (center weighted 4:1) into a 64-bin histogram of `log2(luminance / 0.18)` (−16..16 EV, with
 per-bin EV sums so the mean is exact), averages the bins between `low_percent` and
-`high_percent`, clamps to `min_ev..=max_ev` and moves the stored EV towards it with
-`1 − exp(−dt · speed)` (`speed_up` when the scene got brighter, `speed_down` otherwise). The EV
-lives in a storage buffer that bloom and tonemap read, so there is no CPU readback;
-`delta_time = 0` (screenshots) adapts instantly.
+`high_percent` and moves the stored EV towards it with `1 − exp(−dt · speed)` (`speed_up`
+when the scene got brighter, `speed_down` otherwise). The fixed exposure (manual exposure
+and compensations) works as a compensation on top of the metered one, and the EV is clamped
+so that the camera's resulting exposure stays within `min_ev..=max_ev` stops of the
+reference (`renderer::AutoExposureSettings`); Ember's scenes store these limits as absolute
+camera EV100 (`auto_exposure.min_ev100`/`max_ev100`, 15 a sunny day; scenes saved with the
+older relative `min_ev`/`max_ev` are converted to the same camera exposures on load). A
+night stays a night because its limits sit near its own exposure: the sky presets set
+`AutoExposureSettings::around` their exposure (two stops either way), and so does turning
+auto exposure on in the editor while the limits are the defaults. The EV lives in a storage
+buffer that bloom and tonemap read, so eye adaptation needs no CPU readback; `delta_time = 0`
+(screenshots) adapts instantly.
+
+**Exposure metering.** `Renderer::set_exposure_metering(true)` runs the same pass on every
+shaded frame even with a fixed exposure and copies its state (adapted and target EV, the
+unclamped average and the histogram's share per bin) into a 272-byte staging buffer mapped
+asynchronously, one readback in flight, so it never stalls a frame;
+`Renderer::exposure_meter()` returns what a recent frame measured (`ExposureMeter`), and
+`read_exposure_meter` waits for it. The editor's Exposure card turns it on while it is open
+and shows the scene's metered EV100, the camera's EV100 and the histogram with the camera's
+exposure marked (`render.exposure_meter` over RPC). The **False colour** debug view
+(`DebugView::FalseColor`, `"false_color"`) shows the exposed image (after exposure, eye
+adaptation and bloom, before grading and tone mapping) in bands of stops from middle grey,
+like a cinema camera's exposure tool: purple and blue under-exposed (below −2.5 stops), teal
+−2.5..−1, grey −1..−0.5, green middle grey (±0.5), light grey +0.5..+1.5, pink +1.5..+2.5,
+yellow +2.5..+3.5, orange +3.5..+4.5 and red beyond (clipping under every tone mapper).
 
 ### Anti-aliasing
 
@@ -567,6 +592,45 @@ dynamic volume saves the captures instead (a 65 MB `.surfaces` file here), and a
 that loads them relights from its first frame (about 0.1 s to read, check and upload the
 file). The cache takes 18 KiB per probe at 16² (65 MB here, was 30 KiB and 108 MB);
 irradiance volumes hold 71 MB in all.
+
+#### Dynamic GI quality
+
+Dynamic irradiance volumes are Ember's answer to Lumen-style GI: every probe sees all
+around it, so bounce light comes from surfaces off screen and behind the camera (which
+screen-space GI cannot see), and relights follow moving lights, and with `Realtime`
+moving geometry. **Add dynamic GI for the whole level** (Scene Settings › Baked Lighting ›
+Dynamic volumes; `lighting.dynamic_gi` with `add_volume` over RPC) fits one volume to the
+scene's bounds with a preset's probe spacing (`ember_core::lighting::dynamic_gi_volume`),
+so no volume has to be placed by hand; SSGI can stay on for the fine near-field bounce
+on top. The presets (`LightingQuality::dynamic_gi` for the scene's budget,
+`dynamic_volume` for each volume; the **Quality** row, `lighting.dynamic_gi`,
+`env.set_gi_quality` for an options menu):
+
+| Preset | Probes relit / captured per frame | Blend | Volumes | Spacing of a new volume |
+|---|---|---|---|---|
+| Low | 256 / 1 | 1 s | 1 bounce, 8² captures, `OnLightChange` | 4 m |
+| Medium (the default budget) | 1,024 / 1 | 0.5 s | 2 bounces, 16², `Realtime` | 3 m |
+| High | 4,096 / 4 | 0.25 s | 3 bounces, 16², `Realtime` | 2 m |
+
+Measured on `projects/tps_demo` (`lighting_perf -- --ignored --nocapture
+tps_demo_dynamic_gi_presets`: its 24×10×24 volume with each preset's settings, 1280×720,
+RTX 3080, 2026-12-12; each frame interleaved with one without relights, medians of 60;
+the machine was running three other builds, load average 8-9, so the CPU-bound frames
+are about twice what an idle machine gives, compare the table above):
+
+| Preset | Frame (without relights) | Whole relight after a lamp changed |
+|---|---|---|
+| Low, nothing changing | 2.6-2.9 ms (2.6-2.9 ms): free | 14 frames, 51-58 ms |
+| Medium | 8.5-10.1 ms (2.5-3.0 ms) | 7 frames, 22-29 ms |
+| High | 8.6-11.1 ms (2.1-2.7 ms) | 3 frames, 11-19 ms |
+
+What a `Realtime` volume costs per frame is mostly CPU: one relight's shadow passes and
+the batch of surface captures (planning and recording six small views per probe), so
+High's four captures and four times the relit probes cost about what Medium's one does;
+the presets differ in how quickly light settles after a change and how soon moving
+objects show up. Low costs nothing until a light changes and then relights over about
+14 frames; its captures are taken once (56 frames of warm-up at the largest capture
+budget here; a bake with saved surfaces skips them).
 
 ### Frame statistics
 
@@ -1107,8 +1171,9 @@ The module docs of `lighting.rs` explain the choices; in short:
   and shown with the bake, since its bounce light adds to the baked light and near the
   camera can drown it out. When the queue ends, the status bar's "Baking N irradiance
   volume(s)" gives way to the outcome.
-- **Dynamic volumes.** `relight_irradiance_volumes` bakes uploaded volumes again while the
-  game runs, spread over frames (`renderer/gi_relight.rs`). A bake's probe costs six renders
+- **Dynamic volumes.** (For the editor's one-click level-wide setup and the quality
+  presets, see *Performance › Dynamic GI quality*.) `relight_irradiance_volumes` bakes
+  uploaded volumes again while the game runs, spread over frames (`renderer/gi_relight.rs`). A bake's probe costs six renders
   of the scene, most of it the CPU work of culling and recording draws; a relight cannot
   afford that for thousands of probes. But what a probe sees changes only when geometry
   moves; when lights change, only how it is lit does. So each probe first captures a
@@ -1293,8 +1358,11 @@ The module docs of `lighting.rs` explain the choices; in short:
   per pixel (`quality`) through the linear depth, up to `max_distance`, with `thickness`
   for hits, and reads what a ray hits from the previous frame's HDR image (the reflection
   history, reprojected, from a blurred mip; so light bounces again every frame); *temporal*
-  reprojects the last result and averages exponentially (weight 0.92, about 12 frames),
-  rejecting taps whose depth shows another surface; *denoise* runs an edge-aware 5×5
+  reprojects the last result and averages exponentially (weight 0.92, about 12 frames,
+  while the view or the scene changes; once they have been still for a while every frame
+  weighs the same until the weight reaches 0.975, about 40 frames, so a still view up
+  close loses the blotches a dozen frames of a few rays leave), rejecting taps whose depth
+  shows another surface; *denoise* runs an edge-aware 5×5
   à-trous filter twice (steps 1 and 2, depth and normal weights); *resolve* upsamples to
   full resolution guided by depth. The result's `rgb` is the hits' light averaged over all
   rays and `a` the fraction of rays that missed; the forward shader computes
@@ -1308,6 +1376,14 @@ The module docs of `lighting.rs` explain the choices; in short:
   still); the first frame after enabling it, a resize or an MSAA change has no previous
   image, so `render_to_rgba` renders a warm-up frame, as for reflections. GPU cost: see
   *Performance*.
+- **Settling.** `Renderer::settling` (and `SceneRenderer::settling`, which adds dynamic
+  irradiance volumes still capturing, relighting or blending) says whether drawing the
+  same view again would still change the image: SSGI or temporal fog has averaged fewer
+  than 60 frames since the camera, the settings or the scene last changed, or eye
+  adaptation has not reached its target (given up after 1200 frames). The renderer notices
+  view and settings changes; `SceneRenderer` restarts the count when the world's change
+  cursor moves (`Renderer::restart_settling`). A host that draws on demand keeps drawing
+  while it holds; the count is also what lengthens SSGI's memory on a still view.
 - **Binding budget.** The forward shader's fragment stage may sample 16 textures (the
   WebGPU limit). These features add two (the fog volume and the reflection history, in the
   lighting group at bindings 13–19) and the decal buffer one more (binding 24), for 16 in
@@ -1408,6 +1484,36 @@ their bounce is baked).
   cut out texels in the bake. Skinned meshes are never lightmapped. The bake runs on the
   CPU: a level with a few hundred thousand texels at 128 samples takes
   seconds to a minute on a desktop CPU.
+
+### Lighting scenarios
+
+A scene can keep several named lightings ("Day", "Night", "Power cut") over one layout
+(`ember_core::lighting_scenarios`, saved in the scene's settings; Unreal's lighting
+scenarios and Unity's baking sets serve the same purpose). A scenario records:
+
+- the **environment** (sky, sun disc and time of day, ambient light, exposure and eye
+  adaptation, fog, grading and the other post effects, SSAO/SSR/SSGI, the dynamic GI budget,
+  and the lightmap file); anti-aliasing (MSAA, FXAA) stays shared, being a quality choice;
+- every **light**: its components (colour, intensity, range, cones, shadows…), whether the
+  light entity is switched on, and for directional lights the rotation (where the sun or
+  moon stands). Where lights stand is layout and shared, like everything else in the scene;
+- every irradiance volume's **baked file**.
+
+The scene always shows the active scenario: editing the lighting edits it. Switching
+(Scene Settings › Lighting Scenarios, `lighting.scenario_switch` over RPC,
+`env.set_lighting_scenario` in scripts) first records the lighting into the scenario being
+left, then applies the other one. **New** duplicates the current lighting under a new
+name and makes it active, so the usual workflow is: set up the day, add "Day", add
+"Night", make the night, switch back and forth. Bakes made while a scenario is active go
+to files named after it (`scenes/level.night.7.irradiance`, `scenes/level.night.lightmap`),
+so baking the night never overwrites the day's bounce light; the scenario remembers its
+files. Every reflection probe recaptures when the scenario changes (static ones too), so
+reflections follow. A light added after a scenario was recorded keeps its state when that
+scenario is applied, until the scenario is left once (which records it).
+
+Switching costs what loading the other scenario's baked files costs (each volume's file is
+read and uploaded once and then cached by path; a lightmap file is reloaded) plus one
+recapture of every probe; nothing else is rebaked.
 
 ### Particles
 
@@ -1859,13 +1965,23 @@ rebuilt only when a setting or the sun's quantized direction changes.
 
 Settings: `air` (Rayleigh density, 0 = space), `haze` (Mie density; 30 is an overcast
 whiteout), `haze_anisotropy`, `ground_color` (the ground below the horizon, lit by the sun and
-the sky), `intensity`, `sun_disk`, `sun_size`, `drive_sun`, and the night: `stars`,
+the sky; under a low sun the haze over distant land keeps the horizon's glow for the first
+tens of degrees below it, so a sunset seen from a platform is not a black void), `intensity`, `sun_disk`, `sun_size`, `drive_sun`, and the night: `stars`,
 `moon`, `moon_intensity`. With `drive_sun` the primary directional light is filtered
 through the same air (`PhysicalSky::sun_light`: transmittance normalised so a clear midday sun
-keeps its colour, so it turns orange at sunset); below the horizon (`sun.y` under −0.035,
-fully night at −0.17) it crossfades into moonlight, a cool light of `moon_intensity` times the
-sun's intensity shining from the moon, while the sky shows stars and the moon over a moonlit
-sky: the moon scatters through the same air as the sun, `moon_intensity` times dimmer and
+keeps its colour, so it turns orange at sunset). The direct light fades out as the disk sets
+(`PhysicalSky::sun_visibility`: whole from 0.5° above the horizon, gone 0.8° below it), so a
+sun under the horizon never lights a wall. Night begins as the disk sets (`sun.y` under
+−0.014, about −0.8°) and is whole at −4° (`PhysicalSky::night`, an ease-out: it rises fastest
+just after sunset, where the sky's own light falls fastest), and moonlight fades in with it,
+a cool light of `moon_intensity` times the sun's intensity shining from the moon
+(`PhysicalSky::moon_direction`: opposite the sun in azimuth, at the sun's depth but never
+lower than 25°, so moonlight at dusk comes from high enough to light anything). The Sunset
+and Night presets light the ground about equally at the same exposure, and dusk between them
+dips by less than two stops at the moment of sunset and stays within a stop of night after
+(a test integrates the light on the ground across it); before, the moon came in late and low
+and dusk was four stops darker than either. Meanwhile the sky shows stars and the moon over
+a moonlit sky: the moon scatters through the same air as the sun, `moon_intensity` times dimmer and
 cool, so a night scene has a dark blue sky and the ambient light that keeps its shadows from
 going pure black (without the moon only a faint airglow is left).
 

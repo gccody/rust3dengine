@@ -803,12 +803,16 @@ pub enum DebugView {
     /// A checker of lightmap texels on lightmapped surfaces (dark red: no lightmap), to
     /// judge texel density.
     LightmapDensity,
+    /// The exposed image in bands of stops from middle grey (a camera's false colour:
+    /// cold under-exposed, green middle grey, warm highlights, red clipping), to judge
+    /// exposure and the brightness of lights.
+    FalseColor,
 }
 
 impl DebugView {
     /// Every view. New views are appended, so an index into this list (the editor stores
     /// one per project) keeps naming the same view.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Lit,
         Self::Unlit,
         Self::LightingOnly,
@@ -822,6 +826,7 @@ impl DebugView {
         Self::IndirectLighting,
         Self::Reflections,
         Self::LightmapDensity,
+        Self::FalseColor,
     ];
 
     /// Snake-case name used by RPC and the editor (`"lit"`, `"normals"`, ...).
@@ -841,6 +846,7 @@ impl DebugView {
             Self::Overdraw => "overdraw",
             Self::LightComplexity => "light_complexity",
             Self::LightmapDensity => "lightmap_density",
+            Self::FalseColor => "false_color",
         }
     }
 
@@ -867,6 +873,7 @@ impl DebugView {
             Self::IndirectLighting => 10,
             Self::Reflections => 11,
             Self::LightmapDensity => 12,
+            Self::FalseColor => 13,
         }
     }
 

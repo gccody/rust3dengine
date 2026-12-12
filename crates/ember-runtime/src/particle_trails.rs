@@ -227,6 +227,9 @@ pub(crate) fn update(
 #[derive(Debug, Default)]
 pub struct TrailExtraction {
     ids: Vec<EntityId>,
+    /// When set, only these emitters' trails are drawn (the editor's local view, see
+    /// [`crate::render::SceneRenderer::set_isolation`]).
+    pub only: Option<std::sync::Arc<ember_core::IdSet>>,
     /// This frame's trail batches (one per emitter).
     pub batches: Vec<TrailBatch>,
     /// This frame's strips.
@@ -313,7 +316,7 @@ pub fn extract(
     out.points.reserve(points);
     out.strips.reserve(strips.min(points / 2));
     for &id in &out.ids {
-        if !world.is_active(id) {
+        if !world.is_active(id) || out.only.as_ref().is_some_and(|only| !only.contains(&id)) {
             continue;
         }
         let (Some(e), Some(state)) = (

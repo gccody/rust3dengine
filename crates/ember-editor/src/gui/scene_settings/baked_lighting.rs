@@ -14,7 +14,7 @@
 use egui::{RichText, Ui};
 use ember_runtime::core::World;
 use ember_runtime::core::lighting::{
-    GiUpdate, IrradianceVolume, MAX_GI_BLEND_TIME, MAX_RELIGHT_PROBES_PER_FRAME,
+    GiUpdate, IrradianceVolume, LightingQuality, MAX_GI_BLEND_TIME, MAX_RELIGHT_PROBES_PER_FRAME,
     MAX_SURFACE_CAPTURES_PER_FRAME,
 };
 
@@ -128,6 +128,7 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
             .color(PALETTE.text_dim),
     );
     volume_update_rows(u, ctx);
+    dynamic_gi_quality_row(u, ctx, dynamic);
     let d = &ctx.defaults.environment.dynamic_gi;
     let s = &mut ctx.settings.environment.dynamic_gi;
     let mut c = prop_rows::drag_u32(
@@ -159,12 +160,70 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
     c
 }
 
+/// What preset `q` sets, for its button's tooltip.
+fn preset_tip(q: LightingQuality) -> String {
+    let b = q.dynamic_gi();
+    let v = q.dynamic_volume();
+    format!(
+        "{} probes relit and {} captured per frame, a {} s fade; dynamic volumes: {} bounce{}, {}² captures, {}; a new level-wide volume: probes every {} m",
+        b.probes_per_frame,
+        b.captures_per_frame,
+        b.blend_time,
+        v.bounces,
+        if v.bounces == 1 { "" } else { "s" },
+        v.resolution,
+        match v.update {
+            GiUpdate::OnLightChange => "relit after a light changes (free while nothing does)",
+            _ => "relit all the time (moving objects show too)",
+        },
+        v.spacing
+    )
+}
+
+/// The dynamic GI quality presets (budget, and each dynamic volume's bounces and capture
+/// size; see [`LightingQuality::dynamic_gi`]) and, without a dynamic volume, one click to
+/// cover the whole level.
+fn dynamic_gi_quality_row(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>, dynamic: usize) {
+    let current = ctx.settings.environment.dynamic_gi.preset();
+    u.add_enabled_ui(!ctx.playing, |u| {
+        u.horizontal_wrapped(|u| {
+            u.label("Quality")
+                .on_hover_text("Presets of the relight budget below and of every dynamic volume's bounces and capture size. Costs measured on a large level are in the renderer docs (Dynamic GI quality).");
+            for q in LightingQuality::ALL {
+                if u.selectable_label(current == Some(q), q.label())
+                    .on_hover_text(preset_tip(q))
+                    .clicked()
+                    && current != Some(q)
+                {
+                    ctx.actions.push(PanelAction::DynamicGiQuality(q));
+                }
+            }
+            if current.is_none() {
+                u.label(RichText::new("Custom").small().color(PALETTE.text_dim));
+            }
+        });
+        if dynamic == 0 {
+            let q = current.unwrap_or_default();
+            if widgets::icon_text_button(u, icons::PLUS, "Add dynamic GI for the whole level")
+                .on_hover_text(format!(
+                    "Bounce light from everything around, also off screen, that follows moving lights (and, above Low, moving objects) while the game runs: a dynamic irradiance volume fitted to the scene's bounds (probes every {} m, {} quality). One undo step.",
+                    q.dynamic_volume().spacing,
+                    q.label()
+                ))
+                .clicked()
+            {
+                ctx.actions.push(PanelAction::AddDynamicGi(q));
+            }
+        }
+    });
+}
+
 /// The section.
 pub const SECTION: Section = Section {
     id: "baked_lighting",
     title: "Baked Lighting",
     icon: icons::LIGHTBULB,
-    keywords: "irradiance probes gi global illumination bounce bake volume indirect dynamic realtime relight",
+    keywords: "irradiance probes gi global illumination bounce bake volume indirect dynamic realtime relight lumen ddgi off-screen offscreen quality preset",
     owns: &["environment.dynamic_gi"],
     enabled: None,
     default_open: false,
@@ -174,6 +233,14 @@ pub const SECTION: Section = Section {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preset_tips_name_what_they_set() {
+        let tip = preset_tip(LightingQuality::High);
+        assert!(tip.starts_with("4096 probes relit and 4 captured"), "{tip}");
+        assert!(tip.contains("3 bounces, 16² captures"), "{tip}");
+        assert!(preset_tip(LightingQuality::Low).contains("1 bounce,"));
+    }
 
     #[test]
     fn summary_counts_volumes_and_bakes() {

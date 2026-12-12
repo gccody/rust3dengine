@@ -239,7 +239,7 @@ fn allocations(n: usize, frames: usize) -> usize {
         // Only the particle work is counted (the transform update is not part of it).
         let before = ALLOCATIONS.load(Ordering::Relaxed);
         system.update_with(world, 1.0 / 60.0, 1.0 / 60.0, Some(&Wall));
-        particles::extract(world, &mut extraction, &transform, &mut |_| None);
+        particles::extract(world, 0.0, &mut extraction, &transform, &mut |_| None);
         particle_trails::extract(world, &mut trails, &transform, &mut |_| None);
         particle_meshes::extract(world, &mut meshes, &transform);
         let allocated = ALLOCATIONS.load(Ordering::Relaxed) - before;

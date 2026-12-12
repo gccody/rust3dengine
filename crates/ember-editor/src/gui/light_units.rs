@@ -289,7 +289,24 @@ fn physical_row(
     row_with_tip(u, "Intensity", Some(tip), |u| {
         let mut changed = false;
         if ember {
-            changed |= widgets::drag_f32(u, intensity, 0.05, 0.0..=1e6).changed();
+            // The unit is part of the value ("4.86 Ember"), so the switch
+            // button next to it never reads as the value's unit.
+            let mut shown = *intensity;
+            if widgets::number(
+                u,
+                egui::DragValue::new(&mut shown)
+                    .speed(0.05)
+                    .range(0.0..=1e6)
+                    .clamp_existing_to_range(false)
+                    .custom_formatter(|v, _| format!("{} Ember", format_number(v as f32)))
+                    .custom_parser(parse_number),
+            )
+            .changed()
+                && shown.is_finite()
+            {
+                *intensity = shown.max(0.0);
+                changed = true;
+            }
         } else {
             let mut shown = primary.of(*intensity);
             let speed = (shown.abs() * 0.01).max(0.01);
@@ -314,11 +331,30 @@ fn physical_row(
             return changed;
         }
         let text = side_text(primary, secondary, *intensity, ember);
-        let button = if ember { primary.unit } else { "Ember" };
-        let tip = if ember {
-            "Type physical units (lux for a sun, lumens for lamps and panels) instead"
+        // A laptop's column with a large value has no room for the unit's name: the
+        // arrow alone (its tooltip names the unit it switches to).
+        let full = unit_switch_label(ember, primary.unit);
+        let needed = u.fonts_mut(|f| {
+            f.layout_no_wrap(
+                full.clone(),
+                egui::TextStyle::Small.resolve(u.style()),
+                PALETTE.text,
+            )
+            .size()
+            .x
+        }) + 2.0 * u.spacing().button_padding.x
+            + u.spacing().item_spacing.x
+            + 6.0;
+        let roomy = u.available_width() >= needed.max(SWITCH_LABEL_MIN_WIDTH);
+        let button = if roomy {
+            full
         } else {
-            "Type Ember units (what the scene file stores) instead"
+            super::icons::ARROWS_LEFT_RIGHT.to_string()
+        };
+        let tip = if ember {
+            "Switch to physical units: type lux for a sun, lumens for lamps and panels"
+        } else {
+            "Switch to Ember units: type what the scene file stores"
         };
         if u.small_button(button)
             .on_hover_text(format!("{tip}\n\n{text}"))
@@ -330,7 +366,7 @@ fn physical_row(
         // button out of view; with no room left for a few characters (a large value in a
         // laptop's column) they stay in the button's tooltip instead of widening the
         // panel past its edge.
-        if u.available_width() >= READINGS_MIN_WIDTH {
+        if roomy && u.available_width() >= READINGS_MIN_WIDTH {
             u.add(
                 egui::Label::new(RichText::new(&text).small().color(PALETTE.text_faint)).truncate(),
             )
@@ -338,6 +374,18 @@ fn physical_row(
         }
         changed
     })
+}
+
+/// The room an intensity row needs left for its unit button to name the unit it switches
+/// to; with less, the button shows only its arrow.
+const SWITCH_LABEL_MIN_WIDTH: f32 = 64.0;
+
+/// The text of the button that switches an intensity row's unit: an arrow
+/// and the unit it switches *to* (the value shows the current unit), so
+/// "4.86 Ember  [⇄ lm]" never reads as 4.86 lumens.
+pub fn unit_switch_label(ember_units: bool, physical_unit: &str) -> String {
+    let target = if ember_units { physical_unit } else { "Ember" };
+    format!("{} {target}", super::icons::ARROWS_LEFT_RIGHT)
 }
 
 /// The camera EV100 text of a scene exposure ("EV100 15 · sunny day").
@@ -357,6 +405,16 @@ pub fn ev100_label(exposure_ev: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_unit_button_names_the_unit_it_switches_to() {
+        let to_lm = unit_switch_label(true, "lm");
+        assert!(
+            to_lm.ends_with(" lm") && to_lm.starts_with(super::super::icons::ARROWS_LEFT_RIGHT)
+        );
+        assert!(unit_switch_label(false, "lm").ends_with(" Ember"));
+        assert!(unit_switch_label(true, "lux").ends_with(" lux"));
+    }
 
     #[test]
     fn readings_show_the_other_units() {

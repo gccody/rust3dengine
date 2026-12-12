@@ -236,6 +236,15 @@ pub fn physical_sky_image(
     }
 }
 
+/// What a live frame of the editor's local view leaves out of the drawing: the
+/// `inactive` entities and every entity outside `only` (see
+/// [`SceneRenderer::set_isolation`]).
+fn isolation_hidden(world: &World, inactive: &IdSet, only: &IdSet) -> IdSet {
+    let mut hidden = inactive.clone();
+    hidden.extend(world.entities().into_iter().filter(|id| !only.contains(id)));
+    hidden
+}
+
 /// The primary sun of `suns` (see [`primary_sun`]) as a physical sky sees it:
 /// the direction towards it and its colour × intensity before the atmosphere.
 #[must_use]
@@ -408,8 +417,10 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
     s.grading = grading(&env.grading);
     let a = &env.auto_exposure;
     s.auto_exposure.enabled = a.enabled;
-    s.auto_exposure.min_ev = a.min_ev;
-    s.auto_exposure.max_ev = a.max_ev;
+    // Absolute camera EV100 limits, relative to the exposure reference for the renderer.
+    let reference = lookdev::REFERENCE_EV100;
+    s.auto_exposure.min_ev = a.min_ev100 - reference;
+    s.auto_exposure.max_ev = a.max_ev100 - reference;
     s.auto_exposure.speed_up = a.speed_up;
     s.auto_exposure.speed_down = a.speed_down;
     s.volumetric_fog = crate::render_lighting::volumetric_fog(&env.volumetric_fog);
@@ -1428,6 +1439,15 @@ pub struct SceneRenderer {
     /// Baked irradiance volumes and area lights (see
     /// [`crate::render_lighting::LightingCache`]).
     lighting: crate::render_lighting::LightingCache,
+    /// The editor's local view ([`Self::set_isolation`]): live frames draw only these
+    /// entities.
+    isolation: Option<Arc<IdSet>>,
+    /// The world's change cursor at the last live extraction: a new one means the scene
+    /// was edited, which restarts the renderer's settling ([`Self::settling`]).
+    settle_cursor: Option<ember_core::ChangeCursor>,
+    /// The lighting scenario of the last live extraction (`Some(None)`: none active): when
+    /// another one takes over, every reflection probe recaptures, the static ones too.
+    scenario: Option<Option<String>>,
     /// IES profiles and cookies of the lights.
     light_textures: crate::light_textures::LightTextureCache,
     /// The irradiance bake in progress (see [`Self::step_irradiance_bake`]).
@@ -1801,6 +1821,9 @@ impl SceneRenderer {
             shaders: crate::material_shaders::ShaderCache::default(),
             time: 0.0,
             lighting: crate::render_lighting::LightingCache::default(),
+            settle_cursor: None,
+            scenario: None,
+            isolation: None,
             light_textures: crate::light_textures::LightTextureCache::default(),
             baker: crate::render_lighting::IrradianceBaker::default(),
             draw_cache: IdMap::default(),
@@ -1939,6 +1962,38 @@ impl SceneRenderer {
                 None
             }
         }
+    }
+
+    /// The editor's local view (Blender's Local View, Unity's Isolation): with `Some`, live
+    /// frames draw the meshes, decals, particles and trails of these entities only (the
+    /// caller includes descendants); every light still lights them, so a prop is seen in
+    /// the scene's lighting without the level around it. Offscreen renders (captures,
+    /// screenshots, bakes) draw everything. `None` draws the whole scene again.
+    pub fn set_isolation(&mut self, ids: Option<&IdSet>) {
+        if self.isolation.as_deref() != ids {
+            self.isolation = ids.map(|ids| Arc::new(ids.clone()));
+            // The kept draw lists were filtered by the old set.
+            self.draw_epoch += 1;
+        }
+    }
+
+    /// The entities live frames are limited to ([`Self::set_isolation`]).
+    #[must_use]
+    pub fn isolation(&self) -> Option<&IdSet> {
+        self.isolation.as_deref()
+    }
+
+    /// The isolation as the extraction in progress applies it: only for live frames.
+    fn live_isolation(&self) -> Option<Arc<IdSet>> {
+        self.isolation
+            .clone()
+            .filter(|_| self.lod_view == LodView::Live)
+    }
+
+    /// Whether entity `id` is drawn by the extraction in progress (see
+    /// [`Self::set_isolation`]).
+    fn shown(&self, id: EntityId) -> bool {
+        self.lod_view != LodView::Live || self.isolation.as_ref().is_none_or(|s| s.contains(&id))
     }
 
     /// Editor level-of-detail previews: each entity in `overrides` draws that level
@@ -2690,6 +2745,13 @@ impl SceneRenderer {
         self.maintain(world, assets);
         let inactive = world.inactive_entities();
         let scene = SceneContents::gather_lights(world, &inactive);
+        // The editor's local view leaves everything outside the isolated set out of the
+        // drawing (lights keep lighting what is drawn).
+        let isolated = match (&self.isolation, view) {
+            (Some(only), LodView::Live) => Some(isolation_hidden(world, &inactive, only)),
+            _ => None,
+        };
+        let draw_inactive = isolated.as_ref().unwrap_or(&inactive);
         let sky_sun = sky_sun(world, &scene.suns);
         self.sync_environment(ctx, assets, &settings.environment, sky_sun);
         self.sync_lightmaps(ctx, assets, &settings.environment);
@@ -2735,8 +2797,14 @@ impl SceneRenderer {
         let mut redo = Redo::TooMany;
         if retained.is_some() {
             if let ember_core::Changes::Entities(ids) = &changes {
-                redo =
-                    self.extract_changes(ctx, world, assets, camera, &inactive, Edits::Logged(ids));
+                redo = self.extract_changes(
+                    ctx,
+                    world,
+                    assets,
+                    camera,
+                    draw_inactive,
+                    Edits::Logged(ids),
+                );
             }
             if redo == Redo::TooMany
                 && let Some(contents) = &contents
@@ -2746,13 +2814,13 @@ impl SceneRenderer {
                     world,
                     assets,
                     camera,
-                    &inactive,
+                    draw_inactive,
                     Edits::Content(contents),
                 );
             }
         }
         if redo != Redo::Done {
-            self.extract_all(ctx, world, assets, camera, &inactive, view);
+            self.extract_all(ctx, world, assets, camera, draw_inactive, view);
         }
         match (cursor, &mut self.retained) {
             (Some(cursor), Some(retained)) => {
@@ -2877,9 +2945,12 @@ impl SceneRenderer {
             });
         self.errors.extend(self.lighting.take_errors());
         // Particles of active emitters; local-space ones follow the drawn transform.
+        let exposure_ev = self.applied_exposure_ev(&settings.environment);
         let mut particles = std::mem::take(&mut self.particles);
+        particles.only = self.live_isolation();
         crate::particles::extract(
             world,
+            exposure_ev,
             &mut particles,
             &|id| drawn(id).matrix(),
             &mut |path| self.particle_texture(ctx, assets, path),
@@ -2896,7 +2967,7 @@ impl SceneRenderer {
             free,
             &mut self.point_lights,
         );
-        for (id, mut decal) in crate::decals::gather(world, &inactive) {
+        for (id, mut decal) in crate::decals::gather(world, draw_inactive) {
             // A material asset supplies the maps and values (one that does not load leaves
             // the decal's own; the asset cache reports why).
             if let Some(m) = decal
@@ -4152,6 +4223,64 @@ impl SceneRenderer {
         self.renderer.request_gpu_timing();
     }
 
+    /// Runs the exposure meter on every frame for tools (see
+    /// [`ember_renderer::Renderer::set_exposure_metering`]).
+    pub fn set_exposure_metering(&mut self, on: bool) {
+        self.renderer.set_exposure_metering(on);
+    }
+
+    /// Whether the exposure meter runs on every frame.
+    #[must_use]
+    pub fn exposure_metering(&self) -> bool {
+        self.renderer.exposure_metering()
+    }
+
+    /// What the exposure meter measured in a recent frame, in camera EV100 (see
+    /// [`ExposureReading`]); `None` until metering or auto exposure produced a reading.
+    #[must_use]
+    pub fn exposure_reading(&self) -> Option<ExposureReading> {
+        self.renderer
+            .exposure_meter()
+            .map(ExposureReading::from_meter)
+    }
+
+    /// The exposure the image is drawn with, in stops: the fixed exposure, and with auto
+    /// exposure on what eye adaptation has reached (from the meter's latest reading, a
+    /// frame or two behind, which suits a value that moves over seconds). Particles'
+    /// exposure weight takes part of it back
+    /// ([`ember_core::particles::ParticleEmitter::exposed_intensity`]).
+    #[must_use]
+    pub fn applied_exposure_ev(&self, env: &EnvironmentSettings) -> f32 {
+        let fixed = env.effective_exposure_ev();
+        if !env.auto_exposure.enabled {
+            return fixed;
+        }
+        self.renderer
+            .exposure_meter()
+            .filter(|m| m.auto_exposure && m.applied_stops().is_finite())
+            .map_or(fixed, ember_renderer::ExposureMeter::applied_stops)
+    }
+
+    /// Whether drawing the same view again would still change the image: screen-space GI
+    /// or temporal fog is still averaging frames since the view, the settings or the scene
+    /// last changed, eye adaptation is on its way, or a dynamic irradiance volume is
+    /// capturing, relighting or blending (see [`ember_renderer::Renderer::settling`]). A
+    /// host that draws only when something happens (a tool view that redraws on input)
+    /// keeps drawing while this holds, so a still view never stops on a half-converged
+    /// frame.
+    #[must_use]
+    pub fn settling(&self) -> bool {
+        self.renderer.settling() || self.lighting.relighting(&self.renderer)
+    }
+
+    /// [`Self::exposure_reading`] after waiting for the readback in flight (tools and
+    /// tests that render a frame and want its measurement at once).
+    pub fn read_exposure_reading(&mut self, ctx: &GpuContext) -> Option<ExposureReading> {
+        self.renderer
+            .read_exposure_meter(ctx)
+            .map(ExposureReading::from_meter)
+    }
+
     /// Times each forward draw too while GPU timing is on (off by default; see
     /// [`ember_renderer::Renderer::set_draw_timing`]).
     pub fn set_draw_timing(&mut self, on: bool) {
@@ -4162,6 +4291,62 @@ impl SceneRenderer {
     /// [`ember_renderer::Renderer::request_draw_timing`]).
     pub fn request_draw_timing(&mut self) {
         self.renderer.request_draw_timing();
+    }
+
+    /// Gets the renderer ready to draw `settings`' scenes without stalling: compiles the
+    /// mesh, shadow and sky pipelines for its anti-aliasing and renders one small frame
+    /// of a lit cube offscreen (the frame passes create theirs). Call it where a pause
+    /// is acceptable, e.g. on a worker thread while a window opens; afterwards the first
+    /// real frames only upload the scene.
+    pub fn warm_up(&mut self, ctx: &GpuContext, settings: &SceneSettings) {
+        let msaa = render_settings(&settings.environment).msaa_sample_count();
+        self.renderer.warm_up_pipelines(ctx, msaa);
+        let (width, height) = (64, 48);
+        let texture = ctx
+            .device
+            .create_texture(&ember_renderer::wgpu::TextureDescriptor {
+                label: Some("warm-up target"),
+                size: ember_renderer::wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: ember_renderer::wgpu::TextureDimension::D2,
+                format: self.renderer.output_format(),
+                usage: ember_renderer::wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+        let view = texture.create_view(&Default::default());
+        let mut world = World::new();
+        let cube = world.spawn_named("warm-up cube");
+        let _ = world.insert(cube, Transform::default());
+        let _ = world.insert(
+            cube,
+            MeshRenderer::primitive(Primitive::Cube, Material::default()),
+        );
+        world.update_global_transforms();
+        let camera = CameraDesc::look_at(
+            Vec3::new(2.0, 1.5, 3.0),
+            Vec3::ZERO,
+            std::f32::consts::FRAC_PI_3,
+            0.1,
+            100.0,
+        );
+        self.render(
+            ctx,
+            &world,
+            settings,
+            &NoAssets,
+            camera,
+            &[],
+            &[],
+            &[],
+            &view,
+            width,
+            height,
+        );
     }
 
     /// Renders `world` from `camera` into `target` (a `width`×`height` view
@@ -4236,6 +4421,14 @@ impl SceneRenderer {
             self.renderer.request_gpu_timing();
         }
         let extract = ember_core::profiler::scope("render: extract");
+        // An edit of the scene restarts the settling of the frame-averaged effects (the
+        // renderer notices view and settings changes itself).
+        let cursor = world.change_cursor();
+        if self.settle_cursor != Some(cursor) {
+            self.settle_cursor = Some(cursor);
+            self.renderer.restart_settling();
+        }
+        self.note_scenario(settings);
         let sun = self.extract(ctx, world, settings, assets, &camera, lines, LodView::Live);
         self.sync_lut(
             ctx,
@@ -4410,6 +4603,7 @@ impl SceneRenderer {
         );
         self.sync_lens_dirt(ctx, assets, settings.environment.bloom_lens_dirt.as_deref());
         let render_settings = render_settings(&settings.environment);
+        self.note_scenario(settings);
         // Screenshots capture every due probe now: never a stale or missing reflection.
         let mode = crate::render_effects::CaptureMode::Immediate;
         self.update_probes(ctx, world, &render_settings, camera, sun, (mode, u32::MAX));
@@ -4462,6 +4656,26 @@ impl SceneRenderer {
     }
 
     /// Captures due reflection probes from this frame's extracted draws and lights.
+    /// Another lighting scenario took over since the last frame: every reflection probe
+    /// shows the old lighting, so all of them recapture (the static ones too).
+    fn note_scenario(&mut self, settings: &SceneSettings) {
+        let scenario = settings.lighting_scenarios.active_name();
+        if self
+            .scenario
+            .as_ref()
+            .is_some_and(|s| s.as_deref() != scenario)
+        {
+            self.probes.request_bake();
+        }
+        if self
+            .scenario
+            .as_ref()
+            .is_none_or(|s| s.as_deref() != scenario)
+        {
+            self.scenario = Some(scenario.map(str::to_owned));
+        }
+    }
+
     fn update_probes(
         &mut self,
         ctx: &GpuContext,
@@ -5394,6 +5608,66 @@ fn record_frame_stats(stats: &ember_renderer::FrameStats) {
     profiler::record_counter("triangles", stats.triangles as f64);
 }
 
+/// An exposure meter reading ([`SceneRenderer::exposure_reading`]) on the camera's EV100
+/// scale (15 a sunny day, see [`lookdev::REFERENCE_EV100`]): what a light meter
+/// would say about the view and what the camera is set to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExposureReading {
+    /// The camera EV100 that would expose the view's average luminance as middle grey.
+    pub scene_ev100: f32,
+    /// The camera EV100 the frame was exposed with (the fixed exposure and compensations,
+    /// and eye adaptation when it is on).
+    pub camera_ev100: f32,
+    /// Where eye adaptation is heading (camera EV100), when it is on.
+    pub target_ev100: Option<f32>,
+    /// Share of the view in each histogram bin (see [`Self::bin_ev100`]).
+    pub histogram: Vec<f32>,
+}
+
+impl ExposureReading {
+    fn from_meter(m: &ember_renderer::ExposureMeter) -> Self {
+        let reference = lookdev::REFERENCE_EV100;
+        Self {
+            scene_ev100: reference + m.average_ev,
+            camera_ev100: reference - m.applied_stops(),
+            target_ev100: m
+                .auto_exposure
+                .then_some(reference - (m.exposure_stops - m.target_ev)),
+            histogram: m.histogram.clone(),
+        }
+    }
+
+    /// The scene EV100 at the centre of histogram bin `bin` (a pixel in it is exposed as
+    /// middle grey by a camera at that EV100).
+    #[must_use]
+    pub fn bin_ev100(bin: usize) -> f32 {
+        lookdev::REFERENCE_EV100 + ember_renderer::ExposureMeter::bin_ev(bin)
+    }
+
+    /// Stops between the camera's exposure and the scene's: positive when the view is
+    /// rendered brighter than a light meter would expose it.
+    #[must_use]
+    pub fn stops_over(&self) -> f32 {
+        self.scene_ev100 - self.camera_ev100
+    }
+}
+
+/// An asset source without files: what [`SceneRenderer::warm_up`] draws needs none.
+#[derive(Debug)]
+struct NoAssets;
+
+impl AssetSource for NoAssets {
+    fn read(&self, path: &str) -> Result<Vec<u8>, ember_core::assets::AssetError> {
+        Err(ember_core::assets::AssetError::NotFound(path.to_string()))
+    }
+    fn exists(&self, _path: &str) -> bool {
+        false
+    }
+    fn list(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5572,6 +5846,256 @@ mod tests {
         assert_eq!(frame.joint_len, 12);
     }
 
+    /// The editor builds its scene renderer on a worker thread while the window opens.
+    #[test]
+    fn the_scene_renderer_can_start_on_a_worker_thread() {
+        fn send<T: Send>() {}
+        send::<SceneRenderer>();
+    }
+
+    /// Warming up compiles the common pipelines and draws offscreen without errors; a
+    /// real frame follows normally.
+    #[test]
+    fn warming_up_draws_offscreen_and_leaves_the_renderer_ready() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            eprintln!("skipping GPU test: no adapter");
+            return;
+        };
+        let format = ember_renderer::wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut renderer = SceneRenderer::new(&ctx, format).unwrap();
+        let settings = SceneSettings::default();
+        renderer.warm_up(&ctx, &settings);
+        assert!(renderer.take_errors().is_empty());
+        let mut world = World::new();
+        let cube = world.spawn_named("cube");
+        world
+            .insert(
+                cube,
+                MeshRenderer::primitive(Primitive::Sphere, Material::default()),
+            )
+            .unwrap();
+        world.update_global_transforms();
+        let pixels = renderer
+            .render_to_rgba(
+                &ctx,
+                &world,
+                &settings,
+                &NoAssets,
+                CameraDesc::look_at(
+                    Vec3::new(0.0, 0.0, 3.0),
+                    Vec3::ZERO,
+                    std::f32::consts::FRAC_PI_3,
+                    0.1,
+                    50.0,
+                ),
+                &[],
+                &[],
+                32,
+                32,
+            )
+            .unwrap();
+        assert_eq!(pixels.len(), 32 * 32 * 4);
+    }
+
+    /// With screen-space GI on, a still view settles after the frames its accumulation
+    /// needs; an edit of the scene or a camera move starts it over, and without
+    /// frame-averaged effects there is nothing to wait for.
+    #[test]
+    fn a_still_view_settles_and_edits_start_it_over() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            eprintln!("skipping GPU test: no adapter");
+            return;
+        };
+        let mut renderer =
+            SceneRenderer::new(&ctx, ember_renderer::wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let (width, height) = (64, 48);
+        let texture = ctx
+            .device
+            .create_texture(&ember_renderer::wgpu::TextureDescriptor {
+                label: Some("settle target"),
+                size: ember_renderer::wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: ember_renderer::wgpu::TextureDimension::D2,
+                format: renderer.output_format(),
+                usage: ember_renderer::wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+        let target = texture.create_view(&Default::default());
+        let mut world = World::new();
+        let ball = world.spawn_named("ball");
+        world.insert(ball, Transform::default()).unwrap();
+        world
+            .insert(
+                ball,
+                MeshRenderer::primitive(Primitive::Sphere, Material::default()),
+            )
+            .unwrap();
+        world.update_global_transforms();
+        let mut settings = SceneSettings::default();
+        settings.environment.ssgi.enabled = true;
+        let camera = |z: f32| {
+            CameraDesc::look_at(
+                Vec3::new(0.0, 0.5, z),
+                Vec3::ZERO,
+                std::f32::consts::FRAC_PI_3,
+                0.1,
+                50.0,
+            )
+        };
+        let draw = |r: &mut SceneRenderer, w: &World, s: &SceneSettings, z: f32, n: usize| {
+            for _ in 0..n {
+                r.render(
+                    &ctx,
+                    w,
+                    s,
+                    &NoAssets,
+                    camera(z),
+                    &[],
+                    &[],
+                    &[],
+                    &target,
+                    width,
+                    height,
+                );
+            }
+            r.settling()
+        };
+        assert!(
+            draw(&mut renderer, &world, &settings, 3.0, 2),
+            "just started"
+        );
+        assert!(!draw(&mut renderer, &world, &settings, 3.0, 80), "settled");
+        assert!(
+            !draw(&mut renderer, &world, &settings, 3.0, 1),
+            "stays settled"
+        );
+
+        world.get_mut::<Transform>(ball).unwrap().translation.x = 0.3;
+        world.update_global_transforms();
+        assert!(
+            draw(&mut renderer, &world, &settings, 3.0, 1),
+            "an edit starts over"
+        );
+        assert!(!draw(&mut renderer, &world, &settings, 3.0, 80));
+
+        assert!(
+            draw(&mut renderer, &world, &settings, 2.5, 1),
+            "the camera moved"
+        );
+        assert!(!draw(&mut renderer, &world, &settings, 2.5, 80));
+
+        settings.environment.ssgi.enabled = false;
+        assert!(
+            !draw(&mut renderer, &world, &settings, 2.5, 1),
+            "nothing averages over frames"
+        );
+
+        // With eye adaptation the particles' exposure is the one the image got.
+        let fixed = settings.environment.effective_exposure_ev();
+        assert_eq!(renderer.applied_exposure_ev(&settings.environment), fixed);
+        settings.environment.auto_exposure.enabled = true;
+        draw(&mut renderer, &world, &settings, 2.5, 10);
+        let reading = renderer.read_exposure_reading(&ctx).expect("a reading");
+        let applied = renderer.applied_exposure_ev(&settings.environment);
+        assert!(
+            (applied - (lookdev::REFERENCE_EV100 - reading.camera_ev100)).abs() < 1e-4,
+            "{applied} vs {reading:?}"
+        );
+        assert!(renderer.take_errors().is_empty());
+    }
+
+    /// The editor's local view draws only the isolated entities in live frames (their
+    /// lights still on); clearing it draws everything again.
+    #[test]
+    fn a_local_view_draws_only_the_isolated_entities() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            eprintln!("skipping GPU test: no adapter");
+            return;
+        };
+        let mut renderer =
+            SceneRenderer::new(&ctx, ember_renderer::wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let (width, height) = (64, 48);
+        let texture = ctx
+            .device
+            .create_texture(&ember_renderer::wgpu::TextureDescriptor {
+                label: Some("isolation target"),
+                size: ember_renderer::wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: ember_renderer::wgpu::TextureDimension::D2,
+                format: renderer.output_format(),
+                usage: ember_renderer::wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+        let target = texture.create_view(&Default::default());
+        let mut world = World::new();
+        let mut cubes = Vec::new();
+        for x in [-1.0, 0.0, 1.0] {
+            let cube = world.spawn_named("cube");
+            world
+                .insert(cube, Transform::from_translation(Vec3::new(x, 0.0, 0.0)))
+                .unwrap();
+            world
+                .insert(
+                    cube,
+                    MeshRenderer::primitive(Primitive::Cube, Material::default()),
+                )
+                .unwrap();
+            cubes.push(cube);
+        }
+        world.update_global_transforms();
+        let settings = SceneSettings::default();
+        let camera = CameraDesc::look_at(
+            Vec3::new(0.0, 1.0, 5.0),
+            Vec3::ZERO,
+            std::f32::consts::FRAC_PI_3,
+            0.1,
+            50.0,
+        );
+        let draws = |r: &mut SceneRenderer| {
+            r.render(
+                &ctx,
+                &world,
+                &settings,
+                &NoAssets,
+                camera,
+                &[],
+                &[],
+                &[],
+                &target,
+                width,
+                height,
+            );
+            r.frame_stats().triangles
+        };
+        let all = draws(&mut renderer);
+        let only: IdSet = [cubes[1]].into_iter().collect();
+        renderer.set_isolation(Some(&only));
+        assert_eq!(renderer.isolation(), Some(&only));
+        let isolated = draws(&mut renderer);
+        assert!(
+            isolated < all,
+            "{isolated} triangles isolated, {all} in all"
+        );
+        // Offscreen renders (thumbnails, captures) still see the whole scene.
+        let pixels = renderer
+            .render_to_rgba(&ctx, &world, &settings, &NoAssets, camera, &[], &[], 32, 32)
+            .unwrap();
+        assert_eq!(pixels.len(), 32 * 32 * 4);
+        renderer.set_isolation(None);
+        assert_eq!(draws(&mut renderer), all, "everything again");
+        assert!(renderer.take_errors().is_empty());
+    }
+
     /// `builtin:` particle textures are generated without any file, uploaded once and
     /// survive the path cache being cleared by a texture reload.
     #[test]
@@ -5735,7 +6259,7 @@ mod tests {
         env.grading.saturation = 0.5;
         env.grading.lut_strength = 0.25;
         env.auto_exposure.enabled = true;
-        env.auto_exposure.max_ev = 3.0;
+        env.auto_exposure.max_ev100 = 18.0;
         env.hdri_rotation = 90.0;
         env.sky_intensity = 0.5;
         env.msaa_samples = 4;
@@ -5755,7 +6279,10 @@ mod tests {
         assert_eq!(s.fog.mode, ember_renderer::FogMode::ExponentialSquared);
         assert_eq!(s.grading.saturation, 0.5);
         assert_eq!(s.grading.lut_strength, 0.25);
-        assert!(s.auto_exposure.enabled && s.auto_exposure.max_ev == 3.0);
+        assert!(
+            s.auto_exposure.enabled && s.auto_exposure.max_ev == 3.0,
+            "EV100 18 is 3 over the reference"
+        );
         assert!((s.environment_rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
         assert_eq!(s.sky_intensity, 0.5);
         assert_eq!(s.msaa_samples, 4);

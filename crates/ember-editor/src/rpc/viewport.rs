@@ -78,6 +78,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Get or change what the scene view (and render.screenshot with camera \"editor\") renders: the primary game camera's exposure and grading (on) and depth of field (off), and switches that take post-processing, fog, ambient occlusion, screen-space reflections, screen-space GI or the baked GI of irradiance volumes out of the edit view only (all on). `reset` goes back to the game's view first. Saved per project. Returns {flags, differences: [labels of switches that differ from the game's view]}.",
     },
     MethodDoc {
+        name: "viewport.local_view",
+        params: "ids?: [int], leave?: bool",
+        doc: "Local view (Shift+H in the scene view): only the given entities and everything under them are drawn and can be picked or box-selected in the scene view and in render.screenshot with camera \"editor\", for lighting or modelling one prop. View state only: the scene is unchanged, nothing is saved or undone. `ids` isolates them (replacing a local view already on), `leave` ends it and puts the editor camera back; neither: the current state. Playing, opening another scene or deleting everything isolated ends it. Returns {on, ids: [isolated], shown: count drawn}.",
+    },
+    MethodDoc {
         name: "selection.box",
         params: "min: [x,y], max: [x,y] (viewport pixels), viewport: [w,h], additive?: bool",
         doc: "Box selection through the editor camera: selects every visible object whose origin projects into the rectangle, as a click would given the current selection (an imported model, blockout piece or level folder is selected as a whole only when all of its visible parts are inside; with a group selected the box drills one level into it). `additive` keeps the current selection. Returns selection.get.",
@@ -337,6 +342,21 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             }
             Ok(json!({ "height": core.grid_height() }))
         })(),
+        "viewport.local_view" => (|| {
+            let leave = opt_bool(p, "leave")?.unwrap_or(false);
+            if leave && param(p, "ids").is_some() {
+                return Err(RpcError::invalid_params(
+                    "give `ids` to isolate or `leave`, not both",
+                ));
+            }
+            if leave {
+                core.leave_local_view();
+            } else if param(p, "ids").is_some() {
+                let ids = id_list(p, "ids")?;
+                core.enter_local_view(&ids).map_err(from_editor)?;
+            }
+            Ok(local_view_json(core))
+        })(),
         "viewport.show_flags" => (|| {
             use crate::core::show_flags::{SHOW_FLAGS, ShowFlags};
             let mut flags = if opt_bool(p, "reset")?.unwrap_or(false) {
@@ -376,6 +396,7 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             }
             let additive = opt_bool(p, "additive")?.unwrap_or(false);
             let cam = core.editor_camera.desc();
+            let only = core.local_view_entities();
             let hits = box_select_targets(
                 core.active_world(),
                 &cam,
@@ -383,6 +404,7 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 min,
                 max,
                 core.selection.ids(),
+                only.as_ref(),
             );
             if !additive {
                 core.selection.clear();
@@ -469,6 +491,19 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
     Some(result)
 }
 
+/// `viewport.local_view`'s answer: whether a local view is on, what it isolates and how
+/// many entities the view draws.
+fn local_view_json(core: &EditorCore) -> Value {
+    match core.local_view() {
+        Some(v) => json!({
+            "on": true,
+            "ids": v.roots().iter().map(|id| id.0).collect::<Vec<_>>(),
+            "shown": core.local_view_entities().map_or(0, |s| s.len()),
+        }),
+        None => json!({ "on": false, "ids": [], "shown": 0 }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,6 +564,43 @@ mod tests {
         assert!(call(&mut core, "camera.bookmark_save", json!({})).is_err());
         let c = call(&mut core, "camera.bookmark_clear", json!({"slot": 2})).unwrap();
         assert_eq!(c["cleared"], true);
+    }
+
+    #[test]
+    fn local_view_over_rpc() {
+        let (_d, mut core) = project();
+        let off = call(&mut core, "viewport.local_view", json!({})).unwrap();
+        assert_eq!(off, json!({"on": false, "ids": [], "shown": 0}));
+        let table = core.create_entity("Table", None, None).unwrap();
+        core.create_entity("Cup", Some(table), None).unwrap();
+        core.create_entity("Chair", None, None).unwrap();
+        core.dirty = false;
+        let v = call(&mut core, "viewport.local_view", json!({"ids": [table.0]})).unwrap();
+        assert_eq!(v, json!({"on": true, "ids": [table.0], "shown": 2}));
+        assert_eq!(
+            call(&mut core, "viewport.local_view", json!({})).unwrap(),
+            v
+        );
+        for bad in [
+            json!({"ids": []}),
+            json!({"ids": [999_999]}),
+            json!({"ids": "all"}),
+            json!({"ids": [table.0], "leave": true}),
+            json!({"leave": "yes"}),
+        ] {
+            assert!(
+                call(&mut core, "viewport.local_view", bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            call(&mut core, "viewport.local_view", json!({})).unwrap()["on"],
+            true,
+            "a refused call leaves it as it was"
+        );
+        let left = call(&mut core, "viewport.local_view", json!({"leave": true})).unwrap();
+        assert_eq!(left["on"], false);
+        assert!(!core.dirty, "view state only");
     }
 
     #[test]

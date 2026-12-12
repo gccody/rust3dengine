@@ -24,7 +24,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "lighting.bake",
         params: "id?: int",
-        doc: "Bake the irradiance volume entity `id`, or every active irradiance_volume of the scene (in entity order). Replaces a bake in progress. The editor's renderer (viewport or headless screenshot renderer) captures a few probes per frame; poll lighting.bake_status. Each finished volume is written atomically to its `data` path (or `<scene>.<id>.irradiance` next to the scene, which then becomes its `data`, one undo step). Not while playing. Returns {queued: [ids]} and the lighting.bake_status fields.",
+        doc: "Bake the irradiance volume entity `id`, or every active irradiance_volume of the scene (in entity order). Replaces a bake in progress. The editor's renderer (viewport or headless screenshot renderer) captures a few probes per frame; poll lighting.bake_status. Each finished volume is written atomically to its own file next to the scene (`<scene>.<id>.irradiance`; `<scene>.<scenario>.<id>.irradiance` while a lighting scenario is active), which then becomes its `data` (one undo step). Not while playing. Returns {queued: [ids]} and the lighting.bake_status fields.",
     },
     MethodDoc {
         name: "lighting.bake_status",
@@ -75,6 +75,36 @@ pub const METHODS: &[MethodDoc] = &[
         name: "lighting.set_environment",
         params: "volumetric_fog?: object, ssr?: object, ssgi?: object",
         doc: "Change volumetric fog, screen-space reflection and/or screen-space GI settings: each object's fields replace the current ones (fields not given are kept); values are clamped to their ranges, unknown fields are errors. One undo step. Returns lighting.environment.",
+    },
+    MethodDoc {
+        name: "lighting.scenarios",
+        params: "",
+        doc: "The scene's lighting scenarios (named lightings over one layout: environment, lights, baked files; see docs/renderer.md \"Lighting scenarios\"): {active (name or null), scenarios: [{name, active, lights (count), volumes: {id: file|null}, lightmaps (file|null)}], note (baked lighting the active scenario still shares with another, or null)}. The running game's while playing.",
+    },
+    MethodDoc {
+        name: "lighting.scenario_add",
+        params: "name: string",
+        doc: "Record the current lighting as scenario `name` (1-48 letters, digits, spaces, `-`, `_`; unique, also as a file name) and make it active: with a scenario active this duplicates it, and later lighting edits belong to the new one. One undo step. Returns lighting.scenarios.",
+    },
+    MethodDoc {
+        name: "lighting.scenario_switch",
+        params: "name: string",
+        doc: "Make scenario `name` active: the lighting so far is recorded into the scenario left, then `name`'s environment (anti-aliasing stays shared), lights (components, on/off, directional lights' rotation) and irradiance volume files are applied, and reflection probes recapture. Bakes made next go to files named after it (`<scene>.<scenario>.<id>.irradiance`, `<scene>.<scenario>.lightmap`). One undo step (while playing: the game only). Returns lighting.scenarios.",
+    },
+    MethodDoc {
+        name: "lighting.scenario_rename",
+        params: "name: string, new_name: string",
+        doc: "Rename a scenario (files it baked keep their names; the next bake uses the new one). One undo step. Returns lighting.scenarios.",
+    },
+    MethodDoc {
+        name: "lighting.scenario_remove",
+        params: "name: string",
+        doc: "Remove a scenario; the active one only when it is the last (the scene keeps its lighting). Baked files stay on disk. One undo step. Returns lighting.scenarios.",
+    },
+    MethodDoc {
+        name: "lighting.dynamic_gi",
+        params: "quality?: \"low\"|\"medium\"|\"high\", add_volume?: bool",
+        doc: "Dynamic GI (bounce light from off screen that follows moving lights and objects: irradiance volumes relit on the GPU while the game runs). `quality` applies a preset: the scene's relight budget and every dynamic volume's bounces, capture size and update mode (Low: OnLightChange; Medium, High: Realtime) (one undo step). `add_volume` adds a dynamic volume fitted to the scene's bounds at that quality (default: the current preset, else medium; one undo step, not while playing). Returns {quality (\"low\"|\"medium\"|\"high\"|\"custom\"), settings (environment.dynamic_gi), volumes: [{id, name}], added (id or null)}.",
     },
     MethodDoc {
         name: "lighting.new_light_intensity",
@@ -152,6 +182,42 @@ fn merged<T: Serialize + DeserializeOwned>(
     serde_json::from_value(value).map_err(|e| RpcError::invalid_params(format!("`{name}`: {e}")))
 }
 
+/// A required string parameter.
+fn str_param<'a>(p: &'a Value, name: &str) -> Result<&'a str, RpcError> {
+    param(p, name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::invalid_params(format!("`{name}` must be a string")))
+}
+
+/// `lighting.scenarios`' answer.
+fn scenarios(core: &EditorCore) -> Value {
+    let s = core.lighting_scenarios();
+    let active = s.active_name();
+    let list: Vec<Value> = s
+        .list
+        .iter()
+        .map(|sc| {
+            let volumes: serde_json::Map<String, Value> = sc
+                .volumes
+                .iter()
+                .map(|(id, file)| (id.0.to_string(), json!(file)))
+                .collect();
+            json!({
+                "name": sc.name,
+                "active": Some(sc.name.as_str()) == active,
+                "lights": sc.lights.len(),
+                "volumes": volumes,
+                "lightmaps": sc.environment.lightmaps.data,
+            })
+        })
+        .collect();
+    json!({
+        "active": active,
+        "scenarios": list,
+        "note": core.scenario_bake_note(),
+    })
+}
+
 /// Executes one lighting method, or returns `None` if `method` is not one of [`METHODS`].
 pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result<Value, RpcError>> {
     let result = match method {
@@ -210,6 +276,72 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             Ok(out)
         })(),
         "lighting.environment" => environment(core),
+        "lighting.scenarios" => Ok(scenarios(core)),
+        "lighting.dynamic_gi" => (|| {
+            use ember_runtime::core::lighting::LightingQuality;
+            let quality = match param(p, "quality") {
+                None => None,
+                Some(v) => Some(v.as_str().and_then(LightingQuality::from_name).ok_or_else(
+                    || {
+                        RpcError::invalid_params(
+                            "`quality` must be \"low\", \"medium\" or \"high\"",
+                        )
+                    },
+                )?),
+            };
+            let add = match param(p, "add_volume") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    RpcError::invalid_params("`add_volume` must be true or false")
+                })?,
+            };
+            let added = if add {
+                let q = quality
+                    .or_else(|| core.dynamic_gi_quality())
+                    .unwrap_or_default();
+                Some(core.add_dynamic_gi(q).map_err(from_editor)?)
+            } else {
+                if let Some(q) = quality {
+                    core.set_dynamic_gi_quality(q).map_err(from_editor)?;
+                }
+                None
+            };
+            let settings = match &core.play {
+                Some(p) => p.sim.state.settings.environment.dynamic_gi,
+                None => core.settings.environment.dynamic_gi,
+            };
+            let volumes: Vec<Value> = core
+                .dynamic_gi_volumes()
+                .into_iter()
+                .map(|(id, name)| json!({"id": id.0, "name": name}))
+                .collect();
+            Ok(json!({
+                "quality": core.dynamic_gi_quality().map_or("custom", |q| q.name()),
+                "settings": to_json(settings)?,
+                "volumes": volumes,
+                "added": added.map(|id| id.0),
+            }))
+        })(),
+        "lighting.scenario_add" => (|| {
+            core.add_lighting_scenario(str_param(p, "name")?)
+                .map_err(from_editor)?;
+            Ok(scenarios(core))
+        })(),
+        "lighting.scenario_switch" => (|| {
+            core.switch_lighting_scenario(str_param(p, "name")?)
+                .map_err(from_editor)?;
+            Ok(scenarios(core))
+        })(),
+        "lighting.scenario_rename" => (|| {
+            core.rename_lighting_scenario(str_param(p, "name")?, str_param(p, "new_name")?)
+                .map_err(from_editor)?;
+            Ok(scenarios(core))
+        })(),
+        "lighting.scenario_remove" => (|| {
+            core.remove_lighting_scenario(str_param(p, "name")?)
+                .map_err(from_editor)?;
+            Ok(scenarios(core))
+        })(),
         "lighting.new_light_intensity" => (|| {
             use crate::core::light_defaults::NewLightKind;
             let kinds = match param(p, "kind") {

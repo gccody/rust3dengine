@@ -42,8 +42,22 @@ use crate::pipelines::storage_rw_entry;
 use crate::targets::{Targets, bind_group};
 
 const CS: wgpu::ShaderStages = wgpu::ShaderStages::COMPUTE;
-/// Weight of the reprojected history in the temporal accumulation (about 12 frames).
+/// Weight of the reprojected history in the temporal accumulation (about 12 frames) while
+/// the view or the scene changes.
 pub(crate) const SSGI_HISTORY_WEIGHT: f32 = 0.92;
+/// Weight of the history once the view has been still for a while (about 40 frames): a
+/// still view keeps refining its average, so the few rays per pixel stop showing as
+/// blotches up close, where the denoiser's footprint covers little of the surface.
+pub(crate) const SSGI_STILL_HISTORY_WEIGHT: f32 = 0.975;
+
+/// The history weight after `still` frames of an unchanged view and scene: a running
+/// average (`1 - 1 / (n + 2)`, every frame weighs the same) between the moving weight and
+/// the still one, so the result converges as fast as an average can and then keeps
+/// [`SSGI_STILL_HISTORY_WEIGHT`]'s long memory.
+#[must_use]
+pub(crate) fn history_weight(still: u32) -> f32 {
+    (1.0 - 1.0 / (still as f32 + 2.0)).clamp(SSGI_HISTORY_WEIGHT, SSGI_STILL_HISTORY_WEIGHT)
+}
 /// Bytes per half-resolution texel of an RGBA16F buffer.
 const TEXEL_BYTES: u64 = 8;
 
@@ -391,6 +405,7 @@ impl Renderer {
         history_mips: u32,
         frame_number: u64,
     ) -> Option<SsgiPlan> {
+        let still = self.settle.frames();
         let pipelines = self.fx.ssgi_pipelines.as_ref()?;
         let targets = self.targets.as_mut()?.fx.as_mut()?.ssgi.as_mut()?;
         let current = targets.current;
@@ -413,7 +428,11 @@ impl Renderer {
             params: [
                 finite_or(settings.max_distance, 6.0).clamp(0.1, 1e4),
                 finite_or(settings.thickness, 0.5).clamp(1e-3, 1e3),
-                if accumulate { SSGI_HISTORY_WEIGHT } else { 0.0 },
+                if accumulate {
+                    history_weight(still)
+                } else {
+                    0.0
+                },
                 history_mips.saturating_sub(1) as f32,
             ],
             params2: [
@@ -520,5 +539,29 @@ mod tests {
         s.intensity = f32::NAN;
         assert!(!wanted(&s, true));
         assert_eq!(LightingQuality::Low.gi_rays(), (2, 12));
+    }
+
+    /// A moving view keeps a short memory; a still one averages every frame evenly, then
+    /// keeps the long one, never past it.
+    #[test]
+    fn a_still_view_remembers_more_frames() {
+        assert_eq!(history_weight(0), SSGI_HISTORY_WEIGHT);
+        let mut last = 0.0;
+        for n in 0..200 {
+            let w = history_weight(n);
+            assert!(w >= last, "never forgets faster as the view stays still");
+            assert!((SSGI_HISTORY_WEIGHT..=SSGI_STILL_HISTORY_WEIGHT).contains(&w));
+            last = w;
+        }
+        assert!(
+            (history_weight(20) - (1.0 - 1.0 / 22.0)).abs() < 1e-6,
+            "an even average"
+        );
+        assert_eq!(history_weight(u32::MAX), SSGI_STILL_HISTORY_WEIGHT);
+        assert!(
+            history_weight(super::super::settle::TEMPORAL_SETTLE_FRAMES)
+                >= SSGI_STILL_HISTORY_WEIGHT,
+            "the long memory is reached before the view counts as settled"
+        );
     }
 }
