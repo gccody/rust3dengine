@@ -23,6 +23,7 @@
 //! not allocate in a steady state either.
 
 use ember_core::glam::{Mat4, Vec3, Vec4};
+use ember_core::particle_modules::LifeView;
 use ember_core::particles::{
     ParticleBlend, ParticleEmitter, ParticleTrails, SimulationSpace, TrailMode, TrailTextureMode,
 };
@@ -184,9 +185,10 @@ pub(crate) fn update(
     pool: &mut TrailPool,
     particles: &mut [Particle],
     trails: &ParticleTrails,
+    active: bool,
     max_particles: u32,
 ) {
-    if !trails.enabled || trails.mode == TrailMode::Ribbon {
+    if !active || !trails.enabled || trails.mode == TrailMode::Ribbon {
         if pool.slots() > 0 {
             pool.reset(pool.stride());
             for p in particles.iter_mut() {
@@ -234,12 +236,12 @@ pub struct TrailExtraction {
 }
 
 /// The current colour and size of a particle (as its billboard would be drawn).
-fn particle_look(e: &ParticleEmitter, p: &Particle) -> (Vec4, f32) {
+fn particle_look(e: &ParticleEmitter, life: &LifeView<'_>, p: &Particle) -> (Vec4, f32) {
     let t = p.t();
     let i = e.intensity_clamped();
     (
-        p.color * e.lifetime_color(t) * Vec4::new(i, i, i, 1.0),
-        p.size * e.size_over_lifetime.evaluate(t).max(0.0),
+        p.color * life.color(t) * Vec4::new(i, i, i, 1.0),
+        p.size * life.size(t),
     )
 }
 
@@ -289,7 +291,7 @@ pub fn extract(
             .ecs()
             .query::<(&Uid, &ParticleEmitter, &ParticleState)>()
             .iter()
-            .filter(|(_, e, s)| e.trails.enabled && !s.particles().is_empty())
+            .filter(|(_, e, s)| e.trails_active() && !s.particles().is_empty())
             .map(|(u, _, _)| u.0),
     );
     out.ids.sort_unstable();
@@ -321,6 +323,7 @@ pub fn extract(
             continue;
         };
         let cfg = &e.trails;
+        let life = e.life_view();
         let local = (e.space == SimulationSpace::Local).then(|| transform_of(id));
         let first_strip = out.strips.len() as u32;
         let particles = state.particles();
@@ -337,7 +340,7 @@ pub fn extract(
                         continue;
                     }
                     let first = out.points.len() as u32;
-                    let look = particle_look(&e, p);
+                    let look = particle_look(&e, &life, p);
                     push_point(&mut out.points, cfg, local, p.position, 0.0, 0.0, look);
                     let mut prev = p.position;
                     let mut distance = 0.0;
@@ -372,7 +375,7 @@ pub fn extract(
                     } else {
                         0.0
                     };
-                    let look = particle_look(&e, p);
+                    let look = particle_look(&e, &life, p);
                     push_point(&mut out.points, cfg, local, p.position, x, distance, look);
                 }
                 let count = out.points.len() as u32 - first;

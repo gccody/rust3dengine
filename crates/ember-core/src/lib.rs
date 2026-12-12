@@ -86,6 +86,7 @@ pub mod material_shader;
 pub mod navigation;
 pub mod pak;
 pub mod par_write;
+pub mod particle_modules;
 pub mod particle_presets;
 pub mod particles;
 pub mod persistent;

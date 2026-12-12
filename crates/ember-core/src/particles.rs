@@ -1011,6 +1011,10 @@ pub struct ParticleEmitter {
     /// same particles either way and live counts stay exact; the GPU moves, ages and draws
     /// them. Up to [`MAX_GPU_PARTICLES`] particles.
     pub gpu: bool,
+    /// The module stack: the order modules run in, which are on, and the stackable
+    /// modules with their settings (see [`crate::particle_modules`]). Empty: the canonical
+    /// stack of the settings above (every file saved before stacks existed).
+    pub modules: Vec<crate::particle_modules::ModuleSlot>,
 }
 
 /// Hard cap of live particles of an emitter simulated on the GPU
@@ -1365,6 +1369,7 @@ impl Default for ParticleEmitter {
             noise: ParticleNoise::default(),
             lights: ParticleLights::default(),
             gpu: false,
+            modules: Vec::new(),
         }
     }
 }
@@ -1385,6 +1390,8 @@ impl ParticleEmitter {
             Some("sub-emitters")
         } else if self.lights.enabled {
             Some("particle lights")
+        } else if !self.has_plain_stack() {
+            Some("a customised module stack (reordered, switched off or added modules)")
         } else {
             None
         }
@@ -1481,9 +1488,16 @@ impl ParticleEmitter {
         finite_or(self.intensity, 1.0).clamp(0.0, 1000.0)
     }
 
-    /// The sub-emitters that are used (the first [`MAX_SUB_EMITTERS`] with a valid target).
+    /// The sub-emitters that are used (the first [`MAX_SUB_EMITTERS`] with a valid target,
+    /// none while the Sub-emitters module is off).
     pub fn active_sub_emitters(&self) -> impl Iterator<Item = &SubEmitter> {
-        self.sub_emitters[..self.sub_emitters.len().min(MAX_SUB_EMITTERS)]
+        let on = self.module_enabled(&crate::particle_modules::ParticleModule::SubEmitters);
+        let n = if on {
+            self.sub_emitters.len().min(MAX_SUB_EMITTERS)
+        } else {
+            0
+        };
+        self.sub_emitters[..n]
             .iter()
             .filter(|s| s.emitter.is_valid() && s.count_clamped() > 0)
     }
@@ -1495,9 +1509,13 @@ impl ParticleEmitter {
             .fold(0, |mask, s| mask | s.trigger.bit())
     }
 
-    /// The bursts that are used (the first [`MAX_BURSTS`]).
+    /// The bursts that are used (the first [`MAX_BURSTS`]; none while the Spawn Bursts
+    /// module is off).
     #[must_use]
     pub fn active_bursts(&self) -> &[ParticleBurst] {
+        if !self.module_enabled(&crate::particle_modules::ParticleModule::SpawnBursts) {
+            return &[];
+        }
         &self.bursts[..self.bursts.len().min(MAX_BURSTS)]
     }
 
@@ -1514,20 +1532,20 @@ impl ParticleEmitter {
     }
 
     /// The colour multiplier at normalized age `t`: the colour gradient with its alpha
-    /// scaled by the opacity curve (never negative).
+    /// scaled by the opacity curve (never negative), as far as their modules run. For many
+    /// particles use [`Self::life_view`].
     #[must_use]
     pub fn lifetime_color(&self, t: f32) -> Vec4 {
-        let mut c = self.color_over_lifetime.evaluate(t);
-        if !self.alpha_over_lifetime.keys.is_empty() {
-            c.w *= self.alpha_over_lifetime.evaluate(t).max(0.0);
-        }
-        c
+        self.life_view().color(t)
     }
 
     /// The emission rate (particles per second) at `t` in `0..=1` of the cycle: the rate
     /// scaled by the rate curve (never negative).
     #[must_use]
     pub fn rate_at(&self, t: f32) -> f32 {
+        if !self.module_enabled(&crate::particle_modules::ParticleModule::SpawnRate) {
+            return 0.0;
+        }
         let rate = self.rate_clamped();
         if self.rate_over_time.keys.is_empty() {
             rate

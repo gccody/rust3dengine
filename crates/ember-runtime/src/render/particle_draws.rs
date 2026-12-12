@@ -45,7 +45,9 @@ impl SceneRenderer {
             let Some(e) = world.get::<ParticleEmitter>(emitter.id) else {
                 continue;
             };
-            let Some(mesh) = &e.mesh else { continue };
+            let Some(mesh) = e.active_mesh() else {
+                continue;
+            };
             let range = ParticleRange {
                 first: emitter.first as u32,
                 count: emitter.count as u32,
