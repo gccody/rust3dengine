@@ -149,6 +149,12 @@ impl<C> Checker<'_, C> {
                 out.push(member(name, MemberKind::Method, signature(&params, &ret)));
             }
         }
+        if matches!(ty, Type::Array(_)) {
+            for d in super::prelude::array_functions() {
+                let detail = super::prelude::signature_text(&d, 1);
+                out.push(member(&d.name.name, MemberKind::Method, detail));
+            }
+        }
         if *ty == Type::Entity {
             out.push(member("send", MemberKind::Method, "(message)".into()));
         }
@@ -199,6 +205,9 @@ impl<C> Checker<'_, C> {
                 out.push(member(name, MemberKind::Function, entry.signature_text()));
             }
         }
+        for (name, detail) in self.prelude_fn_names(module) {
+            out.push(member(&name, MemberKind::Function, detail));
+        }
         self.record(None, format!("module {module}"), out);
     }
 
@@ -221,6 +230,16 @@ impl<C> Checker<'_, C> {
                         signature(&params, &s.ret)
                     });
                     out.push(member(name, MemberKind::Function, detail));
+                }
+                for (name, &id) in &unit.generic_fns {
+                    out.push(member(
+                        name,
+                        MemberKind::Function,
+                        self.generic_fn_detail(id),
+                    ));
+                }
+                for name in unit.generic_types.keys() {
+                    out.push(member(name, MemberKind::Type, "generic struct".into()));
                 }
                 for (name, c) in &unit.consts {
                     out.push(member(name, MemberKind::Constant, format!(": {}", c.ty)));

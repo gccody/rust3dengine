@@ -20,9 +20,11 @@
 mod coroutine;
 mod data;
 mod decl;
+mod generic;
 mod iface;
 mod lambda;
 mod pattern;
+pub(crate) mod prelude;
 mod probe;
 mod script;
 mod symbols;
@@ -32,7 +34,7 @@ pub(crate) use symbols::index_symbols;
 
 use crate::ast::{
     AssignOp, BinaryOp, Block, Expr, ExprKind, FnDecl, ForIter, GlobalDecl, Ident, Item, Stmt,
-    StmtKind, UnaryOp,
+    StmtKind, TypeExpr, UnaryOp,
 };
 use crate::builtins::{self, Builtin, Sig};
 use crate::diagnostic::Diagnostic;
@@ -61,11 +63,7 @@ pub(crate) fn check<C>(
 ) -> (TProgram, Vec<Vec<Diagnostic>>) {
     let mut checker = Checker::new(registry, graph, interfaces);
     let tprogram = checker.run(graph);
-    let mut diags = std::mem::take(&mut checker.unit_diags);
-    if let Some(slot) = diags.get_mut(checker.cur) {
-        slot.append(&mut checker.diags);
-    }
-    (tprogram, diags)
+    (tprogram, checker.take_diags(graph.units.len()))
 }
 
 /// Extracts the interface of the root script of `graph` from its
@@ -79,11 +77,7 @@ pub(crate) fn interface<C>(
     let mut checker = Checker::new(registry, graph, Interfaces::default());
     checker.interface_only = true;
     let tprogram = checker.run(graph);
-    let mut diags = std::mem::take(&mut checker.unit_diags);
-    if let Some(slot) = diags.get_mut(checker.cur) {
-        slot.append(&mut checker.diags);
-    }
-    (tprogram.interface, diags)
+    (tprogram.interface, checker.take_diags(graph.units.len()))
 }
 
 /// An entry of a module's import table: a registry function (instantiated
@@ -187,6 +181,13 @@ struct UnitScope {
     consts: HashMap<String, ConstSym>,
     /// Constants whose declaration failed (uses are not reported again).
     failed_consts: HashSet<String>,
+    /// Generic functions by name (index into `Generics`).
+    generic_fns: HashMap<String, usize>,
+    /// Generic structs by name (index into `Generics`).
+    generic_types: HashMap<String, usize>,
+    /// The script functions of a module or the array methods taking a
+    /// function (see `prelude.rs`), not a file.
+    prelude: bool,
 }
 
 /// A function whose body is checked after all declarations of its unit.
@@ -282,6 +283,10 @@ struct Checker<'r, C> {
     /// The function being checked had an error that makes control-flow
     /// analysis meaningless (e.g. a broken `match`).
     fn_poisoned: bool,
+    /// The lambda (function index) whose return type its first `return`
+    /// with a value decides: a block lambda passed where the result type
+    /// is still being inferred (`items.map(fn(x) { ... return y })`).
+    infer_ret: Option<u32>,
 
     // Per-function state.
     bindings: HashMap<String, Vec<Binding>>,
@@ -329,6 +334,14 @@ struct Checker<'r, C> {
     named_dispatchers: Vec<u32>,
     /// The interfaces the root script implements (interface paths).
     root_implements: Vec<Rc<str>>,
+    /// Type parameters in scope while checking a generic instantiation
+    /// (name → type argument).
+    subst: HashMap<String, Type>,
+    /// Generic functions and structs and their instantiations.
+    generics: generic::Generics,
+    /// Units of the script functions of modules, by module, once used
+    /// (`None`: the module has none).
+    preludes: HashMap<String, Option<usize>>,
 }
 
 /// Whether evaluating `t` as a statement does something besides computing
@@ -473,6 +486,7 @@ impl<'r, C> Checker<'r, C> {
             vars_ahead: HashSet::new(),
             consts_ahead: HashSet::new(),
             fn_poisoned: false,
+            infer_ret: None,
             bindings: HashMap::new(),
             scopes: Vec::new(),
             next_local: 0,
@@ -493,7 +507,35 @@ impl<'r, C> Checker<'r, C> {
             extra_no_wait: Vec::new(),
             named_dispatchers: Vec::new(),
             root_implements: Vec::new(),
+            subst: HashMap::new(),
+            generics: generic::Generics::default(),
+            preludes: HashMap::new(),
         }
+    }
+
+    /// The diagnostics of the first `files` units (the files of the
+    /// graph). Errors left in the units of script functions (which their
+    /// instantiations report at the user's call) go to the root.
+    fn take_diags(&mut self, files: usize) -> Vec<Vec<Diagnostic>> {
+        let mut diags = std::mem::take(&mut self.unit_diags);
+        if let Some(slot) = diags.get_mut(self.cur) {
+            slot.append(&mut self.diags);
+        }
+        let extra: Vec<Diagnostic> = diags
+            .drain(files.min(diags.len())..)
+            .flatten()
+            .filter(Diagnostic::is_error)
+            .map(|d| {
+                Diagnostic::error(
+                    format!("internal error in {}: {}", prelude::BUILTIN_PATH, d.message),
+                    Span::default(),
+                )
+            })
+            .collect();
+        if let Some(root) = diags.first_mut() {
+            root.extend(extra);
+        }
+        diags
     }
 
     fn error(&mut self, msg: impl Into<String>, span: Span) {
@@ -772,10 +814,13 @@ impl<'r, C> Checker<'r, C> {
                     functions[slot] = Some(tf);
                 }
             }
+            self.drain_instantiations(&mut functions, &mut no_wait);
             self.take_extra_fns(&mut functions, &mut no_wait);
         }
         self.enter_unit(0);
         if !self.interface_only {
+            self.drain_instantiations(&mut functions, &mut no_wait);
+            self.take_extra_fns(&mut functions, &mut no_wait);
             self.build_dispatchers();
             self.take_extra_fns(&mut functions, &mut no_wait);
             root_functions.extend(self.named_dispatchers.iter().copied());
@@ -806,7 +851,7 @@ impl<'r, C> Checker<'r, C> {
         let functions: Vec<TFunction> = functions.into_iter().flatten().collect();
         let named_literals = self.named_literals(&functions, &graph.units[0].path);
 
-        TProgram {
+        let program = TProgram {
             interface,
             globals: tglobals,
             functions,
@@ -820,7 +865,14 @@ impl<'r, C> Checker<'r, C> {
             enums,
             wait_signals: std::mem::take(&mut self.wait_signals),
             named_literals,
+        };
+        // Generic bodies with opaque type parameters, for the errors that do
+        // not depend on them and for symbols (after the program is built:
+        // what this pass compiles is not part of it).
+        if !self.interface_only {
+            self.check_generic_templates();
         }
+        program
     }
 
     /// Moves the functions synthesized while checking into `functions`.
@@ -943,7 +995,9 @@ impl<'r, C> Checker<'r, C> {
                     f.name.span,
                 );
                 ok = false;
-            } else if self.unit().funcs.contains_key(name) && !self.is_message_overload(name) {
+            } else if (self.unit().funcs.contains_key(name) && !self.is_message_overload(name))
+                || self.unit().generic_fns.contains_key(name)
+            {
                 self.error(format!("duplicate function `{name}`"), f.name.span);
                 ok = false;
             } else if self.is_root() && self.global_map.contains_key(name) {
@@ -1915,6 +1969,23 @@ impl<'r, C> Checker<'r, C> {
     }
 
     fn check_return(&mut self, value: Option<&Expr>, span: Span) -> TStmt {
+        if let Some(func) = self.infer_ret.take()
+            && let Some(e) = value
+        {
+            let t = self.check_expr(e, None);
+            if !t.is_error() && t.ty != Type::Unit {
+                self.ret = t.ty.clone();
+                if let Some(sig) = self.funcs.get_mut(func as usize) {
+                    sig.ret = t.ty.clone();
+                }
+                return TStmt::Return(Some(t), span);
+            }
+            if t.is_error() {
+                self.fn_poisoned = true;
+                return TStmt::Return(None, span);
+            }
+            return TStmt::Block(vec![TStmt::Expr(t), TStmt::Return(None, span)]);
+        }
         let ret = self.ret.clone();
         match value {
             Some(e) => {
@@ -2356,12 +2427,17 @@ impl<'r, C> Checker<'r, C> {
                     _ => e,
                 }
             }
-            ExprKind::Call { callee, args } => self.check_call(callee, args, span),
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => self.check_call(callee, type_args, args, span),
             ExprKind::MethodCall {
                 receiver,
                 method,
+                type_args,
                 args,
-            } => self.check_method_call(receiver, method, args, span),
+            } => self.check_method_call(receiver, method, type_args, args, span),
             ExprKind::Field { object, field } => self.check_field(object, field, span),
             ExprKind::Index { object, index } => {
                 let coll = self.check_expr(object, None);
@@ -2389,7 +2465,11 @@ impl<'r, C> Checker<'r, C> {
                 mk(TExprKind::Index(Box::new(coll), Box::new(idx)), *elem)
             }
             ExprKind::Array(elems) => self.check_array(elems, expected, span),
-            ExprKind::StructLit { path, fields } => self.check_struct_lit(path, fields, span),
+            ExprKind::StructLit {
+                path,
+                type_args,
+                fields,
+            } => self.check_struct_lit(path, type_args, fields, expected, span),
             ExprKind::Map(entries) => self.check_map_lit(entries, expected, span),
             ExprKind::Format(parts) => self.check_format(parts, span),
             ExprKind::Lambda(l) => self
@@ -2611,6 +2691,8 @@ impl<'r, C> Checker<'r, C> {
             );
         } else if self.is_module(name) {
             self.error(format!("`{name}` is a module, not a value"), span);
+        } else if self.unit().generic_fns.contains_key(name) {
+            self.generic_fn_value_error(name, span);
         } else if let Some(&idx) = self.unit().funcs.get(name) {
             if self.const_context {
                 self.push_diag(
@@ -2921,7 +3003,13 @@ impl<'r, C> Checker<'r, C> {
         Self::finish_call(|a| TExprKind::Call(idx, a), targs, sig.ret, span)
     }
 
-    fn check_call(&mut self, callee: &Ident, args: &[Expr], span: Span) -> TExpr {
+    fn check_call(
+        &mut self,
+        callee: &Ident,
+        type_args: &[TypeExpr],
+        args: &[Expr],
+        span: Span,
+    ) -> TExpr {
         let name = callee.name.as_str();
         let holds_fn = match self.lookup_local(name) {
             Some(b) => matches!(b.ty, Some(Type::Func(_))),
@@ -2930,9 +3018,14 @@ impl<'r, C> Checker<'r, C> {
                 .is_some_and(|(_, g)| matches!(g.ty, Some(Type::Func(_)))),
         };
         if holds_fn {
+            self.deny_type_args(name, type_args);
             let f = self.check_ident(name, callee.span);
             return self.call_fn_value(f, args, span);
         }
+        if let Some(id) = self.generic_fn_in(self.cur, name, args.len()) {
+            return self.call_generic_fn(id, name, type_args, None, args, callee.span, span);
+        }
+        self.deny_type_args(name, type_args);
         if self.message_fns.len() > 1 && self.is_message_overload(name) && !self.const_context {
             return self.call_message_handler(name, args, span);
         }
@@ -3211,11 +3304,22 @@ impl<'r, C> Checker<'r, C> {
         Self::finish_call(|a| TExprKind::CallHost(import, a), targs, ret, span)
     }
 
+    /// Reports type arguments written after something that is not generic.
+    fn deny_type_args(&mut self, name: &str, type_args: &[TypeExpr]) {
+        if let Some(first) = type_args.first() {
+            self.error(
+                format!("`{name}` is not a generic function: it takes no type arguments"),
+                first.span,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn check_method_call(
         &mut self,
         receiver: &Expr,
         method: &Ident,
+        type_args: &[TypeExpr],
         args: &[Expr],
         span: Span,
     ) -> TExpr {
@@ -3233,7 +3337,13 @@ impl<'r, C> Checker<'r, C> {
             if self.probe.is_some() {
                 self.probe_static(&res, &expr_display(receiver), method.span);
             }
-            return self.check_static_call(res, receiver, method, args, span);
+            return self.check_static_call(res, receiver, method, type_args, args, span);
+        }
+        // `items.map<str>(f)`: the array methods taking a function are
+        // generic; any other method with type arguments is an error.
+        let array_fn = prelude::ARRAY_FUNCTION_NAMES.contains(&method.name.as_str());
+        if !array_fn {
+            self.deny_type_args(&method.name, type_args);
         }
         // Module calls: `math.sin(x)`, `input.key_down("W")`.
         if let ExprKind::Ident(module) = &receiver.kind
@@ -3261,23 +3371,40 @@ impl<'r, C> Checker<'r, C> {
                 if self.const_context {
                     return self.const_call_error(&format!("{module}.{}", method.name), span);
                 }
+                let qualified = format!("{module}.{}", method.name);
                 return match self.reg.lookup_module_fn(module, &method.name) {
                     Some(id) => {
                         self.sym_host(SymbolKind::HostFunction, id, method.span);
                         self.check_host_call(id, None, args, span)
                     }
-                    None => {
-                        let suggestion =
-                            did_you_mean(&method.name, self.reg.module_function_names(module));
-                        self.push_diag(with_suggestion(
-                            Diagnostic::error(
-                                format!("unknown function `{}` in module `{module}`", method.name),
-                                method.span,
-                            ),
-                            suggestion,
-                        ));
-                        TExpr::error(span)
-                    }
+                    None => match self.call_prelude_fn(
+                        module,
+                        &qualified,
+                        method,
+                        &[],
+                        None,
+                        args,
+                        span,
+                    ) {
+                        Ok(e) => e,
+                        Err(_) => {
+                            let script_fns = self.prelude_fn_names(module);
+                            let mut cands = self.reg.module_function_names(module);
+                            cands.extend(script_fns.iter().map(|(n, _)| n.as_str()));
+                            let suggestion = did_you_mean(&method.name, cands);
+                            self.push_diag(with_suggestion(
+                                Diagnostic::error(
+                                    format!(
+                                        "unknown function `{}` in module `{module}`",
+                                        method.name
+                                    ),
+                                    method.span,
+                                ),
+                                suggestion,
+                            ));
+                            TExpr::error(span)
+                        }
+                    },
                 };
             }
             if self.script_named(module).is_some() {
@@ -3324,7 +3451,7 @@ impl<'r, C> Checker<'r, C> {
             }
         }
 
-        let recv = if signal_method && matches!(receiver.kind, ExprKind::Field { .. }) {
+        let mut recv = if signal_method && matches!(receiver.kind, ExprKind::Field { .. }) {
             // `door.opened.connect(f)`: the receiver may be a signal.
             self.allow_signal_ref = true;
             let e = self.check_expr(receiver, None);
@@ -3351,6 +3478,24 @@ impl<'r, C> Checker<'r, C> {
         }
         if self.probe.is_some() {
             self.probe_value(&recv.ty, method.span);
+        }
+        if array_fn && matches!(recv.ty, Type::Array(_)) {
+            let shown = format!("array.{}", method.name);
+            match self.call_prelude_fn(
+                prelude::ARRAY_MODULE,
+                &shown,
+                method,
+                type_args,
+                Some(recv),
+                args,
+                span,
+            ) {
+                Ok(e) => return e,
+                Err(Some(r)) => recv = r,
+                Err(None) => return TExpr::error(span),
+            }
+        } else if array_fn {
+            self.deny_type_args(&method.name, type_args);
         }
         if method.name == "script" && recv.ty.is_entity_like() {
             return self.check_script_of(recv, args, span);
@@ -3443,6 +3588,9 @@ impl<'r, C> Checker<'r, C> {
             );
             let user = self.method_names(&recv.ty);
             cands.extend(user.iter().map(String::as_str));
+            if matches!(&recv.ty, Type::Array(_)) {
+                cands.extend(prelude::ARRAY_FUNCTION_NAMES);
+            }
             let mut d = Diagnostic::error(
                 format!("unknown method `{}` on type `{}`", method.name, recv.ty),
                 method.span,
@@ -3450,12 +3598,11 @@ impl<'r, C> Checker<'r, C> {
             if matches!(&recv.ty, Type::Array(_))
                 && matches!(method.name.as_str(), "sort" | "sorted_indices")
             {
-                // Spark has no function values, so no comparator: say how
-                // to order other elements.
+                // Say how to order other elements.
                 d = d.with_note(
-                    "note: only arrays of `int`, `float` or `str` can be sorted; \
-                     to order other elements, build an array of keys and use its \
-                     `sorted_indices()`",
+                    "note: only arrays of `int`, `float` or `str` have `sort()`; \
+                     order other elements with a comparison: \
+                     `items.sort_by(fn(a, b) => a.hp < b.hp)`",
                 );
             } else {
                 d = with_suggestion(d, did_you_mean(&method.name, cands));

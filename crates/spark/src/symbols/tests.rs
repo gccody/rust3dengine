@@ -258,3 +258,43 @@ fn interfaces_are_symbols_in_declarations_implements_and_handles() {
             .declaration
     );
 }
+
+#[test]
+fn generic_declarations_collect_the_uses_of_every_instantiation() {
+    let src = "struct Stack<T> {\n    items: [T]\n    mut fn push(v: T) { this.items.push(v) }\n}\nfn top<T>(s: Stack<T>) -> T {\n    let n = s.items.len()\n    return s.items[n - 1]\n}\nfn on_start() {\n    var a = Stack<int> { items: [] }\n    a.push(1)\n    var b: Stack<str> = Stack { items: [] }\n    b.push(\"x\")\n    print(top(a))\n    print(top<str>(b))\n}\n";
+    let ix = index(src);
+    let stack = key_at(&ix, src, "Stack", 0);
+    assert_eq!(
+        (stack.kind, stack.name.as_str()),
+        (SymbolKind::Struct, "Stack")
+    );
+    assert_eq!(
+        ix.symbol(&stack).unwrap().detail,
+        "struct Stack<T> { items: [T] }"
+    );
+    // Declaration, `Stack<T>` in `top`, two literals and the annotation.
+    assert_eq!(starts(&ix, &stack).len(), 5, "{:?}", starts(&ix, &stack));
+    let push = key_at(&ix, src, "push", 2);
+    assert_eq!(
+        (push.kind, push.name.as_str()),
+        (SymbolKind::Method, "Stack.push")
+    );
+    assert_eq!(starts(&ix, &push).len(), 3, "declaration and two calls");
+    let items = key_at(&ix, src, "items", 0);
+    assert_eq!(
+        (items.kind, items.name.as_str()),
+        (SymbolKind::Field, "Stack.items")
+    );
+    assert!(starts(&ix, &items).len() >= 6, "{:?}", starts(&ix, &items));
+    let top = key_at(&ix, src, "top", 0);
+    assert_eq!(top.kind, SymbolKind::Function);
+    assert_eq!(
+        ix.symbol(&top).unwrap().detail,
+        "fn top<T>(s: Stack<T>) -> T"
+    );
+    assert_eq!(starts(&ix, &top).len(), 3, "declaration and two calls");
+    // Locals of the generic body are indexed once, not per instantiation.
+    let n = key_at(&ix, src, "n = s", 0);
+    assert_eq!(n.kind, SymbolKind::Local);
+    assert_eq!(starts(&ix, &n).len(), 2);
+}

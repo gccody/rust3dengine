@@ -1,0 +1,78 @@
+// Ember library: a small behaviour tree evaluated every frame.
+//
+//     import "ember/behavior_tree.spk" as bt
+//
+//     fn on_update(dt: float) {
+//         bt.selector([
+//             fn() => bt.sequence([
+//                 fn() => bt.check(sees_player()),
+//                 fn() => chase(dt),
+//             ]),
+//             fn() => patrol(dt),
+//         ])
+//     }
+//
+// A node is a function returning a `Status`: leaves are the script's own
+// functions (an action returns `Running` while it is not finished), and
+// the composites below combine them. The tree is rebuilt from code each
+// frame, so it always reacts to the current situation (a higher-priority
+// branch interrupts a running one); keep what an action needs between
+// frames in the script's variables.
+
+// The result of a node.
+enum Status { Success, Failure, Running }
+
+// Runs the children in order until one does not succeed: Success if all
+// do, otherwise that child's status (Failure, or Running to resume next
+// frame).
+fn sequence(children: [fn() -> Status]) -> Status {
+    for child in children {
+        let s = child()
+        if s != Status.Success { return s }
+    }
+    return Status.Success
+}
+
+// Runs the children in order until one does not fail: Failure if all do,
+// otherwise that child's status (the first that succeeds or is running).
+fn selector(children: [fn() -> Status]) -> Status {
+    for child in children {
+        let s = child()
+        if s != Status.Failure { return s }
+    }
+    return Status.Failure
+}
+
+// Runs every child: Success once `needed` of them succeeded, Failure once
+// so many failed that `needed` cannot be reached, otherwise Running.
+fn parallel(needed: int, children: [fn() -> Status]) -> Status {
+    var ok = 0
+    var failed = 0
+    for child in children {
+        let s = child()
+        if s == Status.Success { ok += 1 }
+        if s == Status.Failure { failed += 1 }
+    }
+    if ok >= needed { return Status.Success }
+    if children.len() - failed < needed { return Status.Failure }
+    return Status.Running
+}
+
+// Success for true, Failure for false: a condition leaf.
+fn check(ok: bool) -> Status {
+    if ok { return Status.Success }
+    return Status.Failure
+}
+
+// Swaps Success and Failure (Running stays).
+fn invert(s: Status) -> Status {
+    if s == Status.Success { return Status.Failure }
+    if s == Status.Failure { return Status.Success }
+    return Status.Running
+}
+
+// Success whatever the child did, unless it is still running.
+fn succeed(s: Status) -> Status {
+    if s == Status.Running { return s }
+    return Status.Success
+}

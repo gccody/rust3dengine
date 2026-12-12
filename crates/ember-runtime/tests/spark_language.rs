@@ -535,11 +535,22 @@ fn import_paths_follow_the_asset_rules() {
         e[0].starts_with("cannot import `scripts/lib/missing.spk`:"),
         "{e:?}"
     );
-    // Without assets, imports are not available.
+    // Without assets, only the Ember library can be imported.
     let e = runtime
         .compile("scripts/main.spk", "import \"scripts/lib/a.spk\"")
         .unwrap_err();
-    assert!(e[0].message.contains("does not support imports"), "{e:?}");
+    assert!(
+        e[0].message.contains("not a module of the Ember library"),
+        "{e:?}"
+    );
+    assert!(
+        runtime
+            .compile(
+                "scripts/main.spk",
+                "import \"ember/behavior_tree.spk\" as bt\nfn f() -> bt.Status { return bt.check(true) }"
+            )
+            .is_ok()
+    );
 }
 
 #[test]
@@ -553,4 +564,96 @@ fn check_all_resolves_imports() {
     let diags = runtime.check_all(files.as_ref());
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert_eq!(diags[0].path, "scripts/bad.spk");
+}
+
+const LIBRARY_USER: &str = "\
+import \"ember/state_machine.spk\" as fsm
+import \"ember/behavior_tree.spk\" as bt
+enum Mode { Idle, Chase, Rest }
+var brain = fsm.start(Mode.Idle)
+export var changes_log: str = \"\"
+export var entered: int = 0
+export var changes: int = 0
+export var ticks: int = 0
+export var tree: str = \"\"
+
+fn on_start() {
+    brain.on_enter = fn(now, before) { entered += 1 }
+    brain.on_exit = fn(before, next) { changes_log += f\"{before}>{next} \" }
+}
+
+fn sees() -> bool { return ticks >= 2 }
+fn chase() -> bt.Status {
+    tree += \"c\"
+    return bt.Status.Running
+}
+fn patrol() -> bt.Status {
+    tree += \"p\"
+    return bt.Status.Success
+}
+
+fn on_update(dt: float) {
+    ticks += 1
+    brain.update(dt)
+    match brain.state {
+        Idle => if sees() { brain.go(Mode.Chase) }
+        Chase => if brain.frames >= 2 { brain.go(Mode.Rest) }
+        Rest => if brain.after(0.04) { brain.go(brain.previous) }
+    }
+    changes = brain.changes
+    let s = bt.selector([
+        fn() => bt.sequence([fn() => bt.check(sees()), fn() => chase()]),
+        fn() => patrol(),
+    ])
+    tree += f\"{s};\"
+}
+";
+
+#[test]
+fn the_ember_library_state_machine_and_behavior_tree() {
+    let mut s = sim_with(
+        &scene(&[("Brain", "scripts/brain.spk")]),
+        assets(&[("scripts/brain.spk", LIBRARY_USER)]),
+    );
+    let brain = id(&s, "Brain");
+    let problems: Vec<String> = log_lines(&s, LogLevel::Error)
+        .into_iter()
+        .chain(log_lines(&s, LogLevel::Warn))
+        .collect();
+    assert!(problems.is_empty(), "{problems:?}");
+    s.step_frames(7, DT);
+    assert_eq!(
+        export(&s, brain, "changes_log"),
+        Value::str("Mode.Idle>Mode.Chase Mode.Chase>Mode.Rest Mode.Rest>Mode.Chase ")
+    );
+    assert_eq!(export(&s, brain, "entered"), Value::Int(3));
+    assert_eq!(export(&s, brain, "changes"), Value::Int(3));
+    let tree = export(&s, brain, "tree");
+    assert!(
+        tree.as_str()
+            .unwrap()
+            .starts_with("pStatus.Success;cStatus.Running;cStatus.Running;"),
+        "{tree:?}"
+    );
+}
+
+#[test]
+fn a_project_file_takes_the_place_of_a_library_module() {
+    let user = "\
+import \"ember/state_machine.spk\"
+export var got: int = 0
+fn on_start() { got = state_machine.answer() }
+";
+    let s = sim_with(
+        &scene(&[("User", "scripts/user.spk")]),
+        assets(&[
+            ("scripts/user.spk", user),
+            (
+                "ember/state_machine.spk",
+                "fn answer() -> int { return 42 }",
+            ),
+        ]),
+    );
+    let user = id(&s, "User");
+    assert_eq!(export(&s, user, "got"), Value::Int(42));
 }

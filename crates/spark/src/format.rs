@@ -91,6 +91,32 @@ fn continues(k: &TokenKind) -> bool {
     )
 }
 
+/// Does `line` end with the `>` closing type arguments (`var s: Stack<int>`)
+/// rather than a comparison operator? A `<` written right after a name
+/// (`Stack<`) opens type arguments; `a < b` has a space.
+fn ends_type_args(line: &[&Token]) -> bool {
+    let mut open = 0usize;
+    for (i, t) in line.iter().enumerate() {
+        match t.kind {
+            TokenKind::Lt
+                if i > 0
+                    && matches!(line[i - 1].kind, TokenKind::Ident(_))
+                    && line[i - 1].span.end == t.span.start =>
+            {
+                open += 1;
+            }
+            TokenKind::Gt | TokenKind::Shr if open > 0 => {
+                open = open.saturating_sub(if t.kind == TokenKind::Shr { 2 } else { 1 });
+                if i + 1 == line.len() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Byte ranges of the block comments of `source` (nested comments are one
 /// range), found in the gaps between `tokens`.
 fn block_comments(source: &str, tokens: &[Token]) -> Vec<(usize, usize)> {
@@ -173,6 +199,7 @@ pub fn format_source(source: &str) -> Option<String> {
     let mut stack: Vec<(&TokenKind, usize)> = Vec::new();
     let mut next = 0usize; // next token
     let mut prev_last: Option<&TokenKind> = None; // last token of the previous code line
+    let mut prev_type_args = false; // ... and it closed type arguments
     let mut out = String::with_capacity(source.len() + source.len() / 8);
     let mut blank_run = 0usize;
     let mut wrote_code = false;
@@ -207,6 +234,7 @@ pub fn format_source(source: &str) -> Option<String> {
             }
             if let Some(t) = line_tokens.last() {
                 prev_last = Some(&t.kind);
+                prev_type_args = ends_type_args(line_tokens);
             }
             out.push_str(raw);
             out.push_str(newline);
@@ -223,7 +251,7 @@ pub fn format_source(source: &str) -> Option<String> {
                 // A comment: at the level of the code around it.
                 stack.last().map_or(0, |&(_, l)| l + 1)
             } else {
-                let cont = usize::from(prev_last.is_some_and(continues));
+                let cont = usize::from(prev_last.is_some_and(continues) && !prev_type_args);
                 stack.last().map_or(0, |&(_, l)| l + 1) + cont
             };
             for t in line_tokens {
@@ -238,6 +266,7 @@ pub fn format_source(source: &str) -> Option<String> {
             }
             if let Some(t) = line_tokens.last() {
                 prev_last = Some(&t.kind);
+                prev_type_args = ends_type_args(line_tokens);
             }
             blank_run = 0;
             wrote_code = true;
@@ -279,6 +308,16 @@ mod tests {
         );
         assert_eq!(format_source(&out).unwrap(), out, "idempotent");
         assert_eq!(kinds(src), kinds(&out));
+    }
+
+    #[test]
+    fn a_line_ending_in_type_arguments_does_not_continue() {
+        let src =
+            "var s: Stack<int>\nvar t: Pair<int, Stack<str>>\nfn f() {\nlet big = a >\nb\n}\n";
+        assert_eq!(
+            format_source(src).unwrap(),
+            "var s: Stack<int>\nvar t: Pair<int, Stack<str>>\nfn f() {\n    let big = a >\n        b\n}\n"
+        );
     }
 
     #[test]

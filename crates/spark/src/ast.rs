@@ -203,6 +203,9 @@ pub struct FieldDecl {
 pub struct StructDecl {
     /// Type name.
     pub name: Ident,
+    /// Type parameters of a generic struct (`struct Stack<T>`); empty for
+    /// ordinary structs.
+    pub type_params: Vec<Ident>,
     /// Fields in declaration order.
     pub fields: Vec<FieldDecl>,
     /// Methods.
@@ -260,6 +263,14 @@ pub enum TypeExprKind {
     Named(String),
     /// A type from an imported module: `util.Point`.
     Qualified(Box<(Ident, Ident)>),
+    /// A generic struct with type arguments: `Stack<int>`,
+    /// `util.Pair<str, float>` (`base` is `Named` or `Qualified`).
+    Applied {
+        /// The generic type's name.
+        base: Box<TypeExpr>,
+        /// The type arguments, at least one.
+        args: Vec<TypeExpr>,
+    },
     /// An array type `[T]`.
     Array(Box<TypeExpr>),
     /// A map type `{K: V}`.
@@ -287,6 +298,9 @@ pub struct FnDecl {
     pub test: bool,
     /// Function name.
     pub name: Ident,
+    /// Type parameters of a generic function (`fn max<T>(a: T, b: T)`);
+    /// empty for ordinary functions.
+    pub type_params: Vec<Ident>,
     /// Parameters (types are mandatory).
     pub params: Vec<Param>,
     /// Declared return type; `None` means `unit`.
@@ -710,6 +724,9 @@ pub enum ExprKind {
     Call {
         /// Called function name.
         callee: Ident,
+        /// Explicit type arguments of a generic function (`max<int>(a, b)`);
+        /// usually empty (inferred from the arguments).
+        type_args: Vec<TypeExpr>,
         /// Arguments.
         args: Vec<Expr>,
     },
@@ -719,6 +736,8 @@ pub enum ExprKind {
         receiver: Box<Expr>,
         /// Method name.
         method: Ident,
+        /// Explicit type arguments (`util.max<int>(a, b)`); usually empty.
+        type_args: Vec<TypeExpr>,
         /// Arguments.
         args: Vec<Expr>,
     },
@@ -742,6 +761,9 @@ pub enum ExprKind {
     StructLit {
         /// The (possibly qualified) type name.
         path: Vec<Ident>,
+        /// Type arguments of a generic struct (`Stack<int> { ... }`); empty
+        /// when there are none or they come from the expected type.
+        type_args: Vec<TypeExpr>,
         /// Field initializers; `None` is the shorthand `Point { x }` that
         /// reads the variable `x`.
         fields: Vec<(Ident, Option<Expr>)>,
@@ -836,6 +858,7 @@ mod tests {
                     name: "f".into(),
                     span: s,
                 },
+                type_args: Vec::new(),
                 args: vec![bin, leaf],
             },
             s,

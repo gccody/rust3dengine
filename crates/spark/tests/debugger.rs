@@ -776,3 +776,53 @@ fn skipping_a_breakpoint_keeps_the_step_that_was_pending() {
     assert_eq!(ctx.log, vec!["total 3", "total 6"]);
     assert!(!vm.debugger().unwrap().is_stepping());
 }
+
+#[test]
+fn steps_go_through_array_methods_into_their_callbacks() {
+    // `map` is Spark code compiled into the script, but not the user's:
+    // Step Into on the call stops in the lambda, Step Out of the lambda
+    // returns to the calling line, and nothing stops inside `map`.
+    let src = "\
+fn on_update(dt: float) {
+    let xs = [1, 2]
+    let ys = xs.map(fn(x) {
+        let doubled = x * 2
+        return doubled
+    })
+    game.log(f\"{ys}\")
+}
+";
+    let s = build(src);
+    let mut ctx = Ctx::default();
+    let mut vm = Vm::new();
+    let mut inst = instance(&s, &mut vm, &mut ctx);
+    vm.set_debugger(Some(debugger("main.spk", &[3])));
+    let out = inst
+        .call_hook_debuggable(&mut vm, s.update, &[Value::Float(0.1)], &mut ctx)
+        .unwrap();
+    assert_eq!(out, CallOutcome::Paused);
+    assert_eq!(line(&inst, &vm), 3);
+    inst.resume(&mut vm, &mut ctx, Resume::StepInto).unwrap();
+    let stack = inst.paused_stack(&vm);
+    assert_eq!(stack[0].line, 4, "{stack:?}");
+    assert_eq!(stack[0].path, "main.spk");
+    assert!(
+        stack.iter().any(|f| f.function.starts_with("array.map")),
+        "{stack:?}"
+    );
+    assert_eq!(local(&inst, &vm, 0, "x"), Some(Value::Int(1)));
+    // Stepping on goes through the lambda's lines only.
+    inst.resume(&mut vm, &mut ctx, Resume::StepInto).unwrap();
+    assert_eq!(line(&inst, &vm), 5);
+    inst.resume(&mut vm, &mut ctx, Resume::StepInto).unwrap();
+    assert_eq!(line(&inst, &vm), 4, "the second element");
+    assert_eq!(local(&inst, &vm, 0, "x"), Some(Value::Int(2)));
+    inst.resume(&mut vm, &mut ctx, Resume::StepOut).unwrap();
+    assert_eq!(line(&inst, &vm), 7);
+    assert_eq!(inst.paused_stack(&vm).len(), 1);
+    assert_eq!(
+        inst.resume(&mut vm, &mut ctx, Resume::Continue).unwrap(),
+        CallOutcome::Done(Value::Unit)
+    );
+    assert_eq!(ctx.log, vec!["[2, 4]"]);
+}

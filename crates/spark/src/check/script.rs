@@ -15,7 +15,7 @@
 //! another (`door.opened.connect(lamp.turn_on)`). A connected function
 //! takes exactly the signal's values, or none.
 
-use super::{Checker, ImportKey, ScriptImportKey};
+use super::{Checker, ImportKey, ScriptImportKey, with_suggestion};
 use crate::ast::{Expr, ExprKind, Ident, Program};
 use crate::diagnostic::Diagnostic;
 use crate::host::ScriptOp;
@@ -108,6 +108,31 @@ impl<C> Checker<'_, C> {
             return None;
         }
         unit.scripts.get(name).cloned()
+    }
+
+    /// Reports `module` (the left side of `module.Name` in a type or a
+    /// struct literal) as not an imported module. An imported *script*
+    /// gets its own message: scripts are entity components, so their types
+    /// cannot be shared; that is what modules are for.
+    pub(super) fn unknown_module(&mut self, module: &Ident) {
+        let name = &module.name;
+        if self.script_named(name).is_some() {
+            self.push_diag(
+                Diagnostic::error(
+                    format!("`{name}` is a script; put shared types in a module"),
+                    module.span,
+                )
+                .with_note(format!(
+                    "help: `{name}.spk` declares variables, signals or `pub fn`s, so importing it gives the handle type `{name}`, not its contents; move the types into a file without them (for example `{name}_types.spk`) and import that from both scripts"
+                )),
+            );
+            return;
+        }
+        let suggestion = did_you_mean(name, self.unit().imports.keys().map(String::as_str));
+        self.push_diag(with_suggestion(
+            Diagnostic::error(format!("unknown module `{name}`"), module.span),
+            suggestion,
+        ));
     }
 
     /// Declares the root script's signals.

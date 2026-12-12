@@ -187,7 +187,19 @@ impl<'r, C> Checker<'r, C> {
             if !self.check_type_name(name) {
                 continue;
             }
-            if self.pending_types.contains_key(&name.name) {
+            if let TypeDecl::Struct(d) = decl
+                && !d.type_params.is_empty()
+            {
+                if self.pending_types.contains_key(&name.name) {
+                    self.error(format!("duplicate type `{}`", name.name), name.span);
+                } else {
+                    self.declare_generic_struct(d);
+                }
+                continue;
+            }
+            if self.pending_types.contains_key(&name.name)
+                || self.unit().generic_types.contains_key(&name.name)
+            {
                 self.error(format!("duplicate type `{}`", name.name), name.span);
                 continue;
             }
@@ -341,6 +353,12 @@ impl<'r, C> Checker<'r, C> {
     }
 
     fn build_struct(&mut self, d: &StructDecl) -> Rc<StructType> {
+        self.build_struct_named(d, d.name.name.clone())
+    }
+
+    /// Builds struct `d` under the type name `name` (`Stack<int>` for an
+    /// instantiation of a generic struct).
+    pub(super) fn build_struct_named(&mut self, d: &StructDecl, name: String) -> Rc<StructType> {
         let mut fields = Vec::with_capacity(d.fields.len());
         let mut seen = HashSet::new();
         if d.fields.len() > MAX_FIELDS {
@@ -370,11 +388,7 @@ impl<'r, C> Checker<'r, C> {
                 default,
             });
         }
-        Rc::new(StructType::new(
-            d.name.name.clone(),
-            self.unit().path.to_string(),
-            fields,
-        ))
+        Rc::new(StructType::new(name, self.unit().path.to_string(), fields))
     }
 
     /// Checks a field default: a constant of the field's type. Arrays and
@@ -644,7 +658,16 @@ impl<'r, C> Checker<'r, C> {
     pub(super) fn declare_functions<'a>(&mut self, program: &'a Program) -> Vec<PendingFn<'a>> {
         let mut pending = Vec::new();
         for item in &program.items {
-            if let Item::Fn(f) = item {
+            if let Item::Fn(f) = item
+                && !f.type_params.is_empty()
+            {
+                self.declare_generic_fn(f);
+            }
+        }
+        for item in &program.items {
+            if let Item::Fn(f) = item
+                && f.type_params.is_empty()
+            {
                 let (sig, ok) = self.declare_fn(f, None);
                 pending.push(PendingFn {
                     unit: self.cur,
@@ -669,6 +692,10 @@ impl<'r, C> Checker<'r, C> {
             };
             let mut seen = HashSet::new();
             for m in methods {
+                if !m.func.type_params.is_empty() {
+                    self.deny_method_type_params(&m.func);
+                    continue;
+                }
                 let mname = &m.func.name;
                 let mut ok = true;
                 if !seen.insert(mname.name.as_str()) {
@@ -759,8 +786,16 @@ impl<'r, C> Checker<'r, C> {
     pub(super) fn resolve_type(&mut self, t: &TypeExpr) -> Option<Type> {
         match &t.kind {
             TypeExprKind::Named(name) => {
+                // Type parameters of the generic being instantiated.
+                if let Some(ty) = self.subst.get(name) {
+                    return Some(ty.clone());
+                }
                 if let Some(ty) = Type::from_name(name) {
                     return Some(ty);
+                }
+                if self.unit().generic_types.contains_key(name) {
+                    self.missing_type_args(name, t.span);
+                    return None;
                 }
                 if let Some(nt) = self.unit().types.get(name).cloned() {
                     self.sym_named_type(&nt, t.span);
@@ -788,12 +823,7 @@ impl<'r, C> Checker<'r, C> {
             TypeExprKind::Qualified(path) => {
                 let (module, name) = &**path;
                 let Some(&u) = self.unit().imports.get(&module.name) else {
-                    let suggestion =
-                        did_you_mean(&module.name, self.unit().imports.keys().map(String::as_str));
-                    self.push_diag(with_suggestion(
-                        Diagnostic::error(format!("unknown module `{}`", module.name), module.span),
-                        suggestion,
-                    ));
+                    self.unknown_module(module);
                     return None;
                 };
                 self.sym_module_use(u, module.span);
@@ -812,6 +842,22 @@ impl<'r, C> Checker<'r, C> {
                         Some(nt.ty())
                     }
                     None if self.failed_units[u] => None,
+                    None if self.units[u].generic_types.contains_key(&name.name) => {
+                        self.push_diag(
+                            Diagnostic::error(
+                                format!(
+                                    "`{}.{}` is generic: write its type arguments",
+                                    module.name, name.name
+                                ),
+                                name.span,
+                            )
+                            .with_note(format!(
+                                "help: for example `{}.{}<int>`",
+                                module.name, name.name
+                            )),
+                        );
+                        None
+                    }
                     None => {
                         self.unknown_type(&name.name, Some((&module.name, u)), name.span);
                         None
@@ -819,6 +865,7 @@ impl<'r, C> Checker<'r, C> {
                 }
             }
             TypeExprKind::Func { params, ret } => self.resolve_fn_type(params, ret.as_deref()),
+            TypeExprKind::Applied { base, args } => self.resolve_applied(base, args),
             TypeExprKind::Array(inner) => {
                 let elem = self.resolve_type(inner)?;
                 if elem == Type::Unit {

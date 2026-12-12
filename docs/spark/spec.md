@@ -255,16 +255,18 @@ implements_decl = "implements" ident [ "." ident ] term ;
 test_decl    = "test" string block ;
 const_decl   = "const" ident [ ":" type ] "=" expr term ;
 import_decl  = "import" string [ "as" ident ] term ;
-fn_decl      = "fn" ident "(" [ param { "," param } [ "," ] ] ")"
+fn_decl      = "fn" ident [ type_params ] "(" [ param { "," param } [ "," ] ] ")"
                [ "->" type ] block ;
+type_params  = "<" ident { "," ident } ">" ;      (* generics, §5.13 *)
 param        = ident ":" type ;
-struct_decl  = "struct" ident "{" { NL | ";" | "," | field | method } "}" ;
+struct_decl  = "struct" ident [ type_params ] "{" { NL | ";" | "," | field | method } "}" ;
 field        = ident ":" type [ "=" expr ] ;          (* ends at NL, ";", "," or "}" *)
 enum_decl    = "enum" ident "{" { NL | ";" | "," | variant | method } "}" ;
 variant      = ident [ "(" [ type { "," type } [ "," ] ] ")" ] ;
 method       = [ "mut" ] fn_decl ;
 type         = ident                    (* built-in, struct, enum, interface or imported script name *)
              | ident "." ident          (* type of an imported module *)
+             | ( ident | ident "." ident ) type_args   (* generic struct: Stack<int> *)
              | "[" type "]"
              | "{" type ":" type "}"    (* map *)
              | "fn" "(" [ type { "," type } [ "," ] ] ")" [ "->" type ] ;  (* function type *)
@@ -299,15 +301,16 @@ shift_expr   = add_expr { ( "<<" | ">>" ) add_expr } ;
 add_expr     = mul_expr { ( "+" | "-" ) mul_expr } ;
 mul_expr     = unary_expr { ( "*" | "/" | "%" ) unary_expr } ;
 unary_expr   = "-" unary_expr | postfix_expr ;
-postfix_expr = primary { "." ident [ call_args ] | "[" expr "]" | call_args } ;
+postfix_expr = primary { "." ident [ type_args ] [ call_args ] | "[" expr "]" | call_args } ;
+type_args    = "<" type { "," type } ">" ;         (* ">>" closes two lists *)
 primary      = int | float | string | fstring | "true" | "false" | "self"
-             | ident [ call_args ]
+             | ident [ type_args ] [ call_args ]
              | lambda
              | struct_lit
              | "(" expr ")"
              | "[" [ expr { "," expr } [ "," ] ] "]"
              | "{" [ expr ":" expr { "," expr ":" expr } [ "," ] ] "}" ;   (* map *)
-struct_lit   = ident [ "." ident ] "{" [ field_init { "," field_init } [ "," ] ] "}" ;
+struct_lit   = ident [ "." ident ] [ type_args ] "{" [ field_init { "," field_init } [ "," ] ] "}" ;
 field_init   = ident [ ":" expr ] ;
 fstring      = 'f"' { text | "{" expr [ ":" spec ] "}" } '"' ;
 call_args    = "(" [ expr { "," expr } [ "," ] ] ")" ;
@@ -321,6 +324,13 @@ body, so `Name {` is not read as a struct literal there and `{` not as a map
 literal; parenthesize them to use them in a condition
 (`if (p == Point { x: 0 }) { }`). Newlines are allowed inside struct and map
 literals.
+
+In an expression, `name<` starts type arguments only when what follows up
+to the matching `>` is type syntax and the `>` is followed by `(` (a
+generic call) or, outside such headers, `{` (a generic struct literal);
+otherwise `<` is the comparison. As in C#, `f(a < b, c > (d))` is
+therefore a call of a generic `a<b, c>`: parenthesize the comparison
+(`(c > (d))`) when that is not meant.
 
 ### 3.1 Operator precedence (lowest to highest)
 
@@ -661,7 +671,10 @@ fn on_message(h: combat.Hit) { ... }
   importing it does not link its functions but makes its name a *script
   type* for handles (§5.9). A module only declares functions, constants
   (`const`, or `let` with a constant initializer) and types. Hooks in an
-  imported module are ordinary functions.
+  imported module are ordinary functions. Naming a script's types from
+  outside (`hits.Hit`) is an error ("`hits` is a script; put shared types
+  in a module"): types shared between scripts belong in a module both
+  import.
 * Errors inside an imported module are reported at the `import` that brought
   it in, with the module's own locations in the notes.
 * Imported functions are compiled into the importing script (static
@@ -892,6 +905,84 @@ test "adds two numbers" {
 * Ember runs every test in a fresh, empty game (see "Testing" in
   `docs/scripting-api.md`): the Test Runner panel, `ember-editor test`
   and the `test.*` RPC methods.
+
+### 5.13 Generics
+
+Functions and structs can take *type parameters*, written in `<...>` after
+their name, and are then used at any types:
+
+```spark
+fn max_of<T>(items: [T]) -> T {
+    var best = items[0]
+    for x in items { if x > best { best = x } }
+    return best
+}
+
+fn map<T, U>(items: [T], f: fn(T) -> U) -> [U] {
+    var out: [U] = []
+    for x in items { out.push(f(x)) }
+    return out
+}
+
+struct Stack<T> {
+    items: [T]
+    mut fn push(v: T) { this.items.push(v) }
+    mut fn pop() -> T { return this.items.pop() }
+}
+
+fn on_start() {
+    let best = max_of([3, 9, 2])                  // T = int
+    let names = map([1, 2], fn(x) => f"#{x}")     // T = int, U = str
+    var s = Stack<float> { items: [] }
+    s.push(2)                                     // ints widen to float
+    var t: Stack<str> = Stack { items: [] }       // arguments from the type
+    let z = max_of<float>([])                     // written explicitly
+}
+```
+
+* **Instantiation.** Each distinct list of type arguments makes its own
+  copy of the function (or of the struct with its methods), checked in the
+  file that declares the generic with the parameters replaced by the
+  arguments (*monomorphisation*). The copy is an ordinary function or
+  struct: it costs exactly what writing it out by hand would, in every
+  tier (interpreter, JIT, ahead-of-time C). Its name in traces and the
+  profiler includes the arguments (`max_of<int>`, `Stack<str>.push`).
+* **Type parameters are unconstrained.** A body may do anything with a
+  `T`; an instantiation at a type that does not support it is an error at
+  the offending line of the generic, with a note naming the instantiation
+  and the line that required it (`in \`max_of<str>\`, required at line
+  12`). Errors that do not depend on a type parameter (an unknown name, a
+  missing `return`) are reported even when the generic is never used.
+* **Inference.** A call's type arguments come from its arguments: each
+  parameter's written type is matched against the argument's type
+  (`[T]` against `[int]` gives `T = int`). Lambda arguments are checked
+  last, so their parameter types can come from the other arguments and
+  their result type from their body (`map(xs, fn(x) => x * 2)`; a block
+  body's result type is the type of its first `return` with a value). When a
+  parameter is matched against `int` and `float`, it is `float` (ints
+  widen as in ordinary calls); other disagreements are errors. A type
+  parameter no argument mentions (`fn make<T>() -> [T]`) must be written:
+  `make<int>()`, and explicit arguments always win.
+* **Generic structs** are named with their arguments wherever a type is
+  written (`Stack<int>`, `[Pair<str, float>]`, `util.Box<vec3>`). A
+  literal takes them from its written type (`Stack<int> { items: [] }`)
+  or, without them, from the expected type (a typed variable, parameter,
+  field or `return`). Methods use the struct's parameters; they cannot
+  declare their own. A struct may not contain itself through its type
+  arguments (`struct Node<T> { next: [Node<T>] }` is a recursive type, as
+  for ordinary structs).
+* **Imports.** Generic functions and structs of a module are used like
+  its other members: `util.max_of(xs)`, `util.Box<int> { ... }`; they are
+  instantiated and checked in the module's scope.
+* **Restrictions.** A `pub fn`, an engine hook or a test cannot be
+  generic (they are called from outside the script, with no types to
+  instantiate at), and a generic function cannot be used as a value
+  (wrap a call in a lambda with concrete types). Enums and interfaces
+  are not generic. A generic has at most 8 type parameters and at most
+  64 instantiations; more almost always means it instantiates itself at
+  ever larger types (`f<T>` calling `f<[T]>`), which is an error.
+* Type parameters are names like any type; built-in type names (`int`)
+  cannot be used. They shadow types of the same name inside the generic.
 
 ---
 
@@ -1313,9 +1404,16 @@ seed; identical seeds give identical sequences on every platform.
 | | `clear()` | removes all elements |
 | | `copy() -> [T]` | a deep copy: nested arrays and maps (also inside structs and enums) are copied, so changing the copy never changes the original |
 | | `reverse()` | reverses the order of the elements in place |
+| | `sort_by(less: fn(T, T) -> bool)` | sorts in place, `less(x, y)` meaning "`x` goes before `y`"; stable (a merge sort) and deterministic for any `less`, which is called O(n log n) times |
+| | `map(f: fn(T) -> U) -> [U]` | a new array of `f(x)` for each element, in order |
+| | `filter(keep: fn(T) -> bool) -> [T]` | a new array of the elements `keep` accepts |
+| | `find(pred: fn(T) -> bool) -> int` | index of the first element `pred` accepts, or `-1` |
+| | `any(pred: fn(T) -> bool) -> bool`, `all(pred)` | some / every element accepted (`all` of `[]` is `true`); stop at the first answer |
+| | `count(pred: fn(T) -> bool) -> int` | number of elements accepted |
+| | `reduce(init: A, f: fn(A, T) -> A) -> A` | `f(...f(f(init, a[0]), a[1])..., a[n-1])` |
 | `[str]` | `join(sep: str) -> str` | the elements with `sep` between them |
 | `[int]`, `[float]`, `[str]` | `sort()` | sorts the elements in ascending order in place: numbers by value, strings by Unicode code point (`"B" < "a" < "é"`). The sort is stable (elements that are equal, such as `-0.0` and `0.0`, keep their order) and deterministic. A `NaN` element is a runtime error, and the array is left unchanged |
-| | `sorted_indices() -> [int]` | the indices of the elements in the order `sort()` would put them (equal elements in ascending index order); the array is not changed. Spark has no function values, so there is no comparator argument: to order other elements (structs, entities), build an array of keys and read the others through its `sorted_indices()` |
+| | `sorted_indices() -> [int]` | the indices of the elements in the order `sort()` would put them (equal elements in ascending index order); the array is not changed. To order other elements (structs, entities) use `sort_by` |
 | `{K: V}` | `len()` | `int`, number of entries |
 | | `has(k: K) -> bool` | |
 | | `get(k: K, default: V) -> V` | the value, or `default` if the key is missing |
@@ -1326,6 +1424,16 @@ seed; identical seeds give identical sequences on every platform.
 | | `copy() -> {K: V}` | a deep copy, as for arrays |
 | `entity` | `valid()` | `false` only for the invalid entity handle (the host may override `valid` to check liveness) |
 | | `send(value)` | queues a message for the entity (when the host enables messages) |
+
+The methods taking a function (`sort_by` to `reduce`) take a lambda (its
+parameter types come from the array) or a named function, and are
+implemented in Spark as generic functions (§5.13) that the compiler
+instantiates per element type: they run as ordinary script code in every
+tier, count against the instruction budget, and appear in traces as
+`array.map<int, str>` at the location `<builtin>`. The debugger never
+stops inside them, so Step Into from such a call enters the lambda.
+Hosts can add functions written in Spark to their modules the same way
+(`HostRegistry::script_functions`, `docs/spark/abi.md`).
 
 `broadcast(value)` queues a message for every script whose handler accepts
 the value's type (when the host enables messages).
@@ -1398,6 +1506,8 @@ state modified before the fault is kept. Faults never crash the engine.
 | buffered `print` output kept by the VM | 4 MiB (oldest lines dropped) |
 | default maximum call depth | 1 024 (configurable) |
 | coroutines per script instance | 4 096 |
+| type parameters of a generic function or struct | 8 |
+| instantiations of one generic function or struct | 64 |
 
 Exceeding a compile-time limit produces a diagnostic, never a crash.
 

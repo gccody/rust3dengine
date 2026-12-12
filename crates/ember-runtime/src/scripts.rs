@@ -304,7 +304,8 @@ impl CompiledScript {
 }
 
 /// Resolves `import` paths against the project's assets (validated
-/// paths, `.spk` only). `overrides` supplies unsaved source text (hot
+/// paths, `.spk` only), then Ember's Spark library (`ember/...`, see
+/// [`crate::library`]). `overrides` supplies unsaved source text (hot
 /// reload from the editor). Public so that hosts compiling scripts against
 /// another registry (the editor's plugins) resolve imports the same way.
 pub struct AssetResolver<'a> {
@@ -340,17 +341,45 @@ impl ImportResolver for AssetResolver<'_> {
                 source: source.clone(),
             });
         }
-        let source = self.assets.read_string(&path).map_err(|e| e.to_string())?;
+        let source = match self.assets.read_string(&path) {
+            Ok(source) => source,
+            // `ember/...`: Ember's Spark library, unless the project has
+            // its own file there.
+            Err(e) => crate::library::source(&path)
+                .map(str::to_string)
+                .ok_or_else(|| e.to_string())?,
+        };
         Ok(ResolvedImport { path, source })
     }
 }
 
-/// The hash of an asset's current text (0 if it cannot be read), compared
-/// with [`spark::Dependency::hash`].
+/// Resolves only the modules of Ember's Spark library (`ember/...`): the
+/// imports a script compiled without a project can have.
+#[derive(Debug)]
+struct LibraryResolver;
+
+impl ImportResolver for LibraryResolver {
+    fn resolve(&mut self, _from: &str, path: &str) -> Result<ResolvedImport, String> {
+        let path = normalize_path(path).map_err(|e| e.to_string())?;
+        match crate::library::source(&path) {
+            Some(source) => Ok(ResolvedImport {
+                source: source.to_string(),
+                path,
+            }),
+            None => Err(format!(
+                "`{path}` is not a module of the Ember library (`ember/...`); scripts compiled without a project cannot import project files"
+            )),
+        }
+    }
+}
+
+/// The hash of an asset's current text (or of the library module the path
+/// names; 0 if neither exists), compared with [`spark::Dependency::hash`].
 fn asset_hash(assets: &dyn AssetSource, path: &str) -> u64 {
-    assets
-        .read_string(path)
-        .map_or(0, |text| spark::source_hash(&text))
+    match assets.read_string(path) {
+        Ok(text) => spark::source_hash(&text),
+        Err(_) => crate::library::source(path).map_or(0, spark::source_hash),
+    }
 }
 
 /// Seconds between two reports of the same kind of runtime error (same
@@ -691,10 +720,11 @@ impl ScriptRuntime {
         &self.errors
     }
 
-    /// Compiles source text without caching. The script cannot `import`
-    /// other scripts (use [`ScriptRuntime::compile_in`]).
+    /// Compiles source text without caching. The script can import only
+    /// the Ember library (`ember/...`); for project files use
+    /// [`ScriptRuntime::compile_in`].
     pub fn compile(&self, path: &str, source: &str) -> Result<Rc<Module>, Vec<ScriptDiagnostic>> {
-        spark::compile(source, path, &self.registry)
+        spark::compile_with_imports(source, path, &self.registry, &mut LibraryResolver)
             .map(Rc::new)
             .map_err(|d| script_diagnostics(path, source, &d))
     }

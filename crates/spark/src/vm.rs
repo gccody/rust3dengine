@@ -1694,10 +1694,13 @@ impl Vm {
             }
             // The implicit return at the end of a function belongs to no
             // statement: stepping past the last line leaves the function.
+            // The builtin script functions (`items.map(f)`) are not the
+            // user's code: steps go through them to the callbacks.
             if DEBUG
                 && let Some(span) = f.spans.get(pc)
                 && span.line != dbg_line
                 && !(pc + 1 == code.len() && matches!(code.get(pc), Some(Instr::ReturnUnit)))
+                && &*f.path != crate::check::prelude::BUILTIN_PATH
             {
                 dbg_line = span.line;
                 let breakpoint = bp_lines.is_some_and(|l| l.contains(&dbg_line));

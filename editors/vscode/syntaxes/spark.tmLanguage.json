@@ -40,6 +40,27 @@
     "declarations": {
       "patterns": [
         {
+          "match": "\\b(mut\\s+)?(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(<)([A-Za-z0-9_,\\s]*)(>)",
+          "captures": {
+            "1": { "name": "storage.modifier.spark" },
+            "2": { "name": "storage.type.function.spark" },
+            "3": { "name": "entity.name.function.spark" },
+            "4": { "name": "punctuation.definition.typeparameters.begin.spark" },
+            "5": { "name": "entity.name.type.parameter.spark" },
+            "6": { "name": "punctuation.definition.typeparameters.end.spark" }
+          }
+        },
+        {
+          "match": "\\b(struct)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(<)([A-Za-z0-9_,\\s]*)(>)",
+          "captures": {
+            "1": { "name": "storage.type.struct.spark" },
+            "2": { "name": "entity.name.type.spark" },
+            "3": { "name": "punctuation.definition.typeparameters.begin.spark" },
+            "4": { "name": "entity.name.type.parameter.spark" },
+            "5": { "name": "punctuation.definition.typeparameters.end.spark" }
+          }
+        },
+        {
           "match": "\\b(mut\\s+)?(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.modifier.spark" },
@@ -126,6 +147,17 @@
         {
           "name": "variable.language.self.spark",
           "match": "\\b(self|this)\\b"
+        },
+        {
+          "name": "meta.type.arguments.spark",
+          "begin": "\\b([A-Za-z_][A-Za-z0-9_]*)(<)(?=[A-Za-z_\\[{][A-Za-z0-9_\\[\\]{}():,. <>-]*>)",
+          "beginCaptures": {
+            "1": { "name": "entity.name.type.spark" },
+            "2": { "name": "punctuation.definition.typeparameters.begin.spark" }
+          },
+          "end": ">",
+          "endCaptures": { "0": { "name": "punctuation.definition.typeparameters.end.spark" } },
+          "patterns": [ { "include": "#expression" } ]
         },
         {
           "name": "support.type.primitive.spark",

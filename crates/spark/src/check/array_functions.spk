@@ -1,0 +1,92 @@
+// The array methods that take a function (`items.map(f)`), compiled into
+// every script that calls them (see `prelude.rs`). `items` is the
+// receiver. Keep the order of `ARRAY_FUNCTION_NAMES`.
+
+fn map<T, U>(items: [T], f: fn(T) -> U) -> [U] {
+    var out: [U] = []
+    for x in items { out.push(f(x)) }
+    return out
+}
+
+fn filter<T>(items: [T], keep: fn(T) -> bool) -> [T] {
+    var out: [T] = []
+    for x in items {
+        if keep(x) { out.push(x) }
+    }
+    return out
+}
+
+fn find<T>(items: [T], pred: fn(T) -> bool) -> int {
+    for i, x in items {
+        if pred(x) { return i }
+    }
+    return -1
+}
+
+fn any<T>(items: [T], pred: fn(T) -> bool) -> bool {
+    for x in items {
+        if pred(x) { return true }
+    }
+    return false
+}
+
+fn all<T>(items: [T], pred: fn(T) -> bool) -> bool {
+    for x in items {
+        if not pred(x) { return false }
+    }
+    return true
+}
+
+fn count<T>(items: [T], pred: fn(T) -> bool) -> int {
+    var n = 0
+    for x in items {
+        if pred(x) { n += 1 }
+    }
+    return n
+}
+
+fn reduce<T, A>(items: [T], init: A, f: fn(A, T) -> A) -> A {
+    var acc = init
+    for x in items { acc = f(acc, x) }
+    return acc
+}
+
+fn sort_by<T>(items: [T], less: fn(T, T) -> bool) {
+    let n = items.len()
+    if n < 2 { return }
+    var src: [T] = []
+    var dst: [T] = []
+    for x in items {
+        src.push(x)
+        dst.push(x)
+    }
+    var width = 1
+    while width < n {
+        var i = 0
+        while i < n {
+            var mid = i + width
+            if mid > n { mid = n }
+            var hi = i + 2 * width
+            if hi > n { hi = n }
+            var a = i
+            var b = mid
+            var k = i
+            while k < hi {
+                if a < mid and (b >= hi or not less(src[b], src[a])) {
+                    dst[k] = src[a]
+                    a += 1
+                } else {
+                    dst[k] = src[b]
+                    b += 1
+                }
+                k += 1
+            }
+            i += 2 * width
+        }
+        let t = src
+        src = dst
+        dst = t
+        width *= 2
+    }
+    for i in 0..n { items[i] = src[i] }
+}
