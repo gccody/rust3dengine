@@ -2453,7 +2453,8 @@ pub use import::{
     is_texture_path, settings_path as import_settings_path,
 };
 pub use model_info::{
-    ModelDimensions, ModelPart, ScaleSuggestion, file_dimensions, metres as format_metres,
+    ModelDimensions, ModelPart, ScaleSuggestion, file_dimensions, instance_model, kit_parts,
+    metres as format_metres, placed_kit_stacked, spread_offsets,
 };
 mod material_graph;
 pub use material_graph::{

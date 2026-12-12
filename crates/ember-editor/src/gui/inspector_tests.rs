@@ -1070,3 +1070,73 @@ fn plates_wired_to_their_own_gates_show_each_connection() {
     assert!(h.find_containing("connected differently").is_none());
     assert!(connect(&h), "the ordinary editable Events");
 }
+
+/// Two cars of one model file, both authored at the origin (like vehicles.glb).
+fn stacked_kit_glb() -> Vec<u8> {
+    use ember_runtime::renderer::MeshData;
+    use ember_runtime::renderer::glb::{GlbBuilder, GlbNode, PrimitiveAttributes};
+    let mut b = GlbBuilder::new();
+    let body = MeshData::cuboid(Vec3::new(1.8, 1.4, 4.2));
+    let mut roots = Vec::new();
+    for name in ["TruckCab", "Minivan"] {
+        let mesh = b.add_mesh(name, &[(&body, None, PrimitiveAttributes::default())]);
+        roots.push(b.add_node(GlbNode {
+            name: name.into(),
+            mesh: Some(mesh),
+            translation: [0.0, 0.7, 0.0],
+            ..GlbNode::default()
+        }));
+    }
+    b.set_scene_roots(roots);
+    b.to_glb().unwrap()
+}
+
+/// Review item (vehicles.glb): a placed kit whose parts stand stacked says so on its
+/// inspector, and Spread apart lines them up, after which the notice goes away.
+#[test]
+fn a_stacked_kit_says_so_and_spreads_apart() {
+    let mut h = Harness::new();
+    h.core
+        .write_asset_bytes("models/vehicles.glb", &stacked_kit_glb())
+        .unwrap();
+    let root = h
+        .core
+        .import_model("models/vehicles.glb", None, None)
+        .unwrap();
+    h.core.selection.set(Some(root));
+    h.idle();
+    h.idle();
+    let notice = h
+        .find_containing("2 separate models")
+        .unwrap_or_else(|| panic!("{:?}", h.texts_containing("vehicles")));
+    let inspector = h.panel(&Tab::Inspector);
+    assert!(inspector.contains(notice.center()));
+    // A part on its own is not the kit.
+    let part = h.core.active_world().children(root)[0];
+    h.core.selection.set(Some(part));
+    h.idle();
+    h.idle();
+    assert!(h.find_containing("2 separate models").is_none());
+    h.core.selection.set(Some(root));
+    h.idle();
+    h.idle();
+    let spread = h.find_containing("Spread apart").unwrap();
+    h.click(spread.center());
+    h.idle();
+    h.idle();
+    let w = h.core.active_world();
+    let xs: Vec<f32> = w
+        .children(root)
+        .iter()
+        .map(|&e| w.get::<Transform>(e).unwrap().translation.x)
+        .collect();
+    assert!(xs[1] - xs[0] > 1.8, "{xs:?}");
+    assert!(
+        h.find_containing("2 separate models").is_none(),
+        "spread apart, the notice goes"
+    );
+    assert_eq!(
+        h.core.history.undo_label(),
+        Some("Spread apart model parts")
+    );
+}

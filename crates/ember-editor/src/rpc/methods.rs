@@ -848,6 +848,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Split a model whose top-level parts are separate objects into one prefab per part (into `dir`, default `<model>_parts` next to it; existing files are never overwritten). The parts keep using the model's meshes and import settings. Animated models are kept whole (error). Returns {prefabs: string[]}.",
     },
     MethodDoc {
+        name: "model.spread_parts",
+        params: "id: number",
+        doc: "Line up the parts of a placed kit (entity `id` is the placed model's root; its separate objects were authored at the same spot, so they stand stacked) side by side along X, centred on the instance, as one undo step. The instance keeps its transform. Returns {moved: number}.",
+    },
+    MethodDoc {
         name: "texture.import_settings",
         params: "path: string",
         doc: "A PNG/JPEG texture's import settings and what they give: {settings: {color_space: \"Auto\"|\"Srgb\"|\"Linear\", max_size: int|null, mipmaps, compression: \"Auto\"|\"Off\"}, info: {width, height, loaded_width, loaded_height, format, data_map, srgb_as_color, srgb_as_data, compressed, gpu_bytes}}.",
@@ -3000,6 +3005,11 @@ pub fn dispatch(
             let prefabs = core.split_model(path, dir).map_err(from_editor)?;
             Ok(json!({"prefabs": prefabs}))
         }
+        "model.spread_parts" => {
+            let id = req_id(p, "id")?;
+            let moved = core.spread_model_parts(id).map_err(from_editor)?;
+            Ok(json!({"moved": moved}))
+        }
         "texture.import_settings" => {
             let path = req_str(p, "path")?;
             let settings = core.texture_import_settings(path).map_err(from_editor)?;
@@ -4223,6 +4233,8 @@ mod tests {
             .is_err(),
             "one part: nothing to split"
         );
+        let err = rpc(&mut core, "model.spread_parts", json!({"id": root.0})).unwrap_err();
+        assert!(err.message.contains("single part"), "{}", err.message);
         let mesh = core
             .world
             .entities()
