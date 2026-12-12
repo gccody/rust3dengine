@@ -116,6 +116,13 @@ pub enum PaletteAction {
     AddComponent(ComponentKind),
     /// Create a Create menu preset (its label in [`commands::PRESETS`]).
     Create(&'static str),
+    /// Run an editor plugin's menu item, command or tool.
+    Plugin {
+        /// Plugin file.
+        path: String,
+        /// Function to run.
+        function: String,
+    },
     /// Open a documentation page at a heading.
     OpenDoc {
         /// Page under `docs/`.
@@ -187,6 +194,7 @@ pub fn entries(
             action: PaletteAction::Command(c),
         });
     }
+    out.extend(super::plugins_ui::palette_rows(core, query));
     let asked = content_words(query);
     if !asked.is_empty() {
         create_entries(&asked, &mut out);
@@ -389,6 +397,9 @@ pub fn run(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, action:
         }
         PaletteAction::Create(name) => {
             commands::create_preset_at(core, ui, name, None, None);
+        }
+        PaletteAction::Plugin { path, function } => {
+            super::plugins_ui::run_action(core, ui, &path, &function);
         }
         PaletteAction::OpenDoc { page, heading } => {
             super::doc_viewer::open(ui, &page);

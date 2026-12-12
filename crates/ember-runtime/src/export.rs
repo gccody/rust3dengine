@@ -261,11 +261,26 @@ pub fn is_packable(path: &str) -> bool {
     let first = path.split('/').next().unwrap_or("");
     // Build output and authoring tools never ship with the game.
     let excluded_dirs = ["target", "dist", "export", "build", "tools"];
-    if excluded_dirs.contains(&first) || path.split('/').any(|seg| seg.starts_with('.')) {
+    if excluded_dirs.contains(&first)
+        || is_editor_only(path)
+        || path.split('/').any(|seg| seg.starts_with('.'))
+    {
         return false;
     }
     let excluded_ext = [".pak", ".tmp", ".py", ".sh", ".ps1", ".bat"];
     !(excluded_ext.iter().any(|e| path.ends_with(e)) || path.ends_with('~'))
+}
+
+/// Folders of editor extensions (`editor/` and `addons/`): plugins and tool
+/// scripts that run in the editor against its own API. They are never
+/// packed into exported games, and the game's script checks skip them.
+pub const EDITOR_ONLY_DIRS: [&str; 2] = ["editor", "addons"];
+
+/// Is `path` (a normalized project path) inside an editor-only folder
+/// ([`EDITOR_ONLY_DIRS`])?
+pub fn is_editor_only(path: &str) -> bool {
+    path.split_once('/')
+        .is_some_and(|(first, _)| EDITOR_ONLY_DIRS.contains(&first))
 }
 
 /// Validates the project, packs its assets and copies the player.
@@ -668,6 +683,10 @@ mod tests {
     #[test]
     fn packable_filter() {
         assert!(is_packable("scripts/a.spk"));
+        assert!(!is_packable("editor/ring_tool.spk"));
+        assert!(!is_packable("addons/door_tools/door_tools.spk"));
+        assert!(is_packable("scripts/editor/x.spk"));
+        assert!(is_editor_only("addons/a/b.spk") && !is_editor_only("editor.spk"));
         assert!(is_packable("ember.project.ron"));
         // Baked lighting ships with the game: probes and their surface captures.
         assert!(is_packable("scenes/level.7.irradiance"));

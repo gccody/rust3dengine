@@ -91,6 +91,7 @@ pub mod palette;
 mod particle_input_tests;
 pub mod place_palette;
 pub mod play_follow;
+pub mod plugins_ui;
 pub mod prefab_ui;
 pub mod prefs_file;
 pub mod previews;

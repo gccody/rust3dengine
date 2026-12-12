@@ -287,11 +287,29 @@ impl CompiledScript {
     }
 }
 
-/// Resolves `import` paths against the project's assets. `overrides`
-/// supplies unsaved source text (hot reload from the editor).
-struct AssetResolver<'a> {
+/// Resolves `import` paths against the project's assets (validated
+/// paths, `.spk` only). `overrides` supplies unsaved source text (hot
+/// reload from the editor). Public so that hosts compiling scripts against
+/// another registry (the editor's plugins) resolve imports the same way.
+pub struct AssetResolver<'a> {
     assets: &'a dyn AssetSource,
     overrides: &'a HashMap<String, String>,
+}
+
+impl<'a> AssetResolver<'a> {
+    /// A resolver reading `assets`, with `overrides` (path → text) taking
+    /// precedence.
+    pub fn new(assets: &'a dyn AssetSource, overrides: &'a HashMap<String, String>) -> Self {
+        Self { assets, overrides }
+    }
+}
+
+impl std::fmt::Debug for AssetResolver<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AssetResolver")
+            .field("overrides", &self.overrides.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl ImportResolver for AssetResolver<'_> {
@@ -698,7 +716,8 @@ impl ScriptRuntime {
     pub fn check_all(&self, assets: &dyn AssetSource) -> Vec<ScriptDiagnostic> {
         let mut out = Vec::new();
         for path in assets.list() {
-            if !path.ends_with(".spk") {
+            // Editor plugins compile against the editor's API, not the game's.
+            if !path.ends_with(".spk") || crate::export::is_editor_only(&path) {
                 continue;
             }
             match assets.read_string(&path) {

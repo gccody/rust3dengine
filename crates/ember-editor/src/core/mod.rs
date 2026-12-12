@@ -57,6 +57,7 @@ mod log_groups;
 pub(crate) mod organize;
 pub mod placement;
 pub mod playtest;
+pub mod plugins;
 pub mod profiling;
 pub mod trigger_check;
 mod trigger_geometry;
@@ -123,6 +124,15 @@ pub enum EditorError {
 
 /// Result alias for editor operations.
 pub type EditorResult<T> = Result<T, EditorError>;
+
+/// The normalized path of a script that runs in the editor (a plugin or a
+/// module of `editor/` or `addons/`): compiled against the plugin API, not
+/// the game's (see [`plugins`]).
+fn editor_script(path: &str) -> Option<String> {
+    normalize_path(path)
+        .ok()
+        .filter(|p| ember_runtime::export::is_editor_only(p))
+}
 
 fn invalid(msg: impl Into<String>) -> EditorError {
     EditorError::Invalid(msg.into())
@@ -320,6 +330,8 @@ pub struct EditorCore {
     /// The latest profiler frames for the Profiler window and the
     /// `profiler.*` methods (see [`profiling`]).
     pub profiler: profiling::ProfilerSession,
+    /// Editor plugins and tool scripts (see [`plugins`]).
+    plugins: plugins::Plugins,
 }
 
 impl std::fmt::Debug for EditorCore {
@@ -426,6 +438,7 @@ impl EditorCore {
             sound_watch: sound_log::SoundWatch::default(),
             prefs_path: None,
             profiler: Default::default(),
+            plugins: plugins::Plugins::default(),
         };
         if !full {
             core.scene_name = "Main".into();
@@ -444,6 +457,7 @@ impl EditorCore {
             );
             core.scene_name = "Main".into();
         }
+        core.reload_changed_plugins();
         Ok(core)
     }
 
@@ -619,6 +633,7 @@ impl EditorCore {
         self.remember_scene_on_disk();
         self.refresh_recovery();
         self.log.info("editor", format!("saved scene {path}"));
+        self.notify_plugins_saved(&path);
         Ok(path)
     }
 
@@ -1514,6 +1529,14 @@ impl EditorCore {
     /// Compiles one script from source (without saving). Empty when it
     /// compiles; otherwise its errors (and the warnings found with them).
     pub fn check_script_source(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
+        if let Some(p) = editor_script(path) {
+            let diags = self.lint_plugin_source(&p, source, &std::collections::HashMap::new());
+            return if diags.iter().any(ScriptDiagnostic::is_error) {
+                diags
+            } else {
+                Vec::new()
+            };
+        }
         self.checker
             .compile_in(self.assets.as_ref(), path, source)
             .err()
@@ -1525,6 +1548,9 @@ impl EditorCore {
     /// name the engine never calls, for example). The script editor and
     /// `script.check` show these.
     pub fn lint_script_source(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
+        if let Some(p) = editor_script(path) {
+            return self.lint_plugin_source(&p, source, &std::collections::HashMap::new());
+        }
         let (module, mut diags) = self.checker.lint_in(self.assets.as_ref(), path, source);
         if module.is_some() {
             diags.extend(self.project_lints(path, source));
@@ -1542,6 +1568,9 @@ impl EditorCore {
         source: &str,
         overrides: &std::collections::HashMap<String, String>,
     ) -> Vec<ScriptDiagnostic> {
+        if let Some(p) = editor_script(path) {
+            return self.lint_plugin_source(&p, source, overrides);
+        }
         let (module, mut diags) =
             self.checker
                 .lint_with(self.assets.as_ref(), overrides, path, source);
@@ -1651,7 +1680,10 @@ impl EditorCore {
         if let Some(before) = before {
             self.rebase_breakpoints(&path, &before, source);
         }
-        if diags.is_empty()
+        if editor_script(&path).is_some() {
+            // An editor plugin (or a module one imports): reload it now.
+            self.reload_changed_plugins();
+        } else if diags.is_empty()
             && let Some(play) = &mut self.play
         {
             let _ = play.sim.hot_reload(&path, source);
@@ -2011,6 +2043,7 @@ impl EditorCore {
             }
         }
         self.note_debug_pause(was);
+        self.tick_plugins();
         self.tick_particle_preview(real_dt);
         self.pump_play_log();
         self.update_sound_preview(real_dt);
@@ -2128,7 +2161,9 @@ impl EditorCore {
     /// Same as [`EditorCore::poll_asset_changes`]; hosts call it a few times
     /// per second.
     pub fn reload_changed_scripts(&mut self) -> Vec<String> {
-        self.poll_asset_changes()
+        let mut changed = self.reload_changed_plugins();
+        changed.extend(self.poll_asset_changes());
+        changed
     }
 
     // ------------------------------------------------------------ export

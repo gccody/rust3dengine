@@ -1,0 +1,68 @@
+// Example editor plugin: a tool that spawns a ring of objects around the
+// selected entity (or the world origin), as one undo step.
+//
+// It adds Tools > Sandbox > Spawn Ring of Objects and the palette command
+// "Spawn ring of objects"; `run` makes it a tool (Tools > Run Tool). The
+// ring's settings are remembered in the plugin while the editor runs.
+// See docs/editor-plugins.md.
+
+var count = 12
+var radius = 4.0
+var shape = "cube"
+
+fn on_load() {
+    editor.add_menu_item("Sandbox/Spawn Ring of Objects", "spawn_ring")
+    editor.add_command("Spawn ring of objects", "spawn_ring")
+}
+
+fn run() {
+    spawn_ring()
+}
+
+fn spawn_ring() {
+    var center = vec3(0, 0, 0)
+    let around = editor.selected()
+    if around.valid() {
+        center = around.world_position
+    }
+    let ring = scene.create("Ring")
+    ring.position = center
+    for i in 0..count {
+        let a = float(i) / float(count) * math.pi() * 2.0
+        let offset = vec3(math.cos(a) * radius, 0.5, math.sin(a) * radius)
+        let e = scene.create_primitive(shape, f"Ring {shape} {i + 1}", center + offset)
+        e.parent = ring
+        e.color = vec3(0.5 + 0.5 * math.cos(a), 0.6, 0.5 + 0.5 * math.sin(a))
+    }
+    editor.select(ring)
+    editor.status(f"Spawned a ring of {count} objects (Ctrl+Z removes it)")
+}
+
+// Settings for the ring, shown on the selected ring's inspector.
+fn on_inspector(e: entity) {
+    if e.name != "Ring" {
+        return
+    }
+    gui.section("Ring Tool")
+    count = gui.int_field("Count", count)
+    if count < 1 {
+        count = 1
+    }
+    if count > 200 {
+        count = 200
+    }
+    radius = gui.float_field("Radius", radius)
+    shape = gui.text_field("Shape", shape)
+    if gui.button("Spawn another ring") {
+        spawn_ring()
+    }
+}
+
+// A circle under every selected ring shows its radius.
+fn on_draw_gizmos() {
+    for e in editor.selection() {
+        if e.name == "Ring" {
+            gizmo.circle(e.world_position, radius, vec3(0.3, 0.8, 1.0))
+        }
+    }
+}

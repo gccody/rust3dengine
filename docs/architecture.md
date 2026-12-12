@@ -1240,6 +1240,23 @@ deterministic stepping, simulated input, screenshots, export, the script
 debugger — is an RPC method. `ember-editor --headless` runs the same core
 without a window. See [rpc.md](rpc.md).
 
+## Editor plugins
+
+Projects extend the editor in Spark: `.spk` files directly in `editor/` or
+`addons/<name>/` are plugins (`ember-editor/src/core/plugins/`). They are
+compiled against a second host registry whose context is the `EditorCore`
+itself (`plugins/api.rs`: `editor`, `scene`, entity members, `gui`,
+`gizmo`, `assets`), never the game's `GameState`, and run on their own VM
+with the JIT off and an instruction budget per call. Every call goes
+through one envelope (`EditorCore::call_plugin`): API functions that change
+the scene first open a long edit (`begin_edit`), so the whole call becomes
+one undo step at `end_edit`; a failing call is reverted with `cancel_edit`
+and its plugin stopped. Draw-only calls (`on_load`, `on_draw_gizmos`, an
+inspector redraw) refuse changes, and play mode refuses them all. The game
+side never sees these files: the runtime's script check and the exporter
+skip `editor/` and `addons/` (`ember_runtime::export::is_editor_only`).
+See [editor-plugins.md](editor-plugins.md).
+
 ## Spark language server
 
 `ember-editor lsp` (module `ember_editor::lsp`) serves the Language

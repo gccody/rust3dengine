@@ -3062,6 +3062,7 @@ pub fn dispatch(
             .or_else(|| super::material_graph::dispatch(core, method, p))
             .or_else(|| super::sequence::dispatch(core, method, p))
             .or_else(|| super::behaviours::dispatch(core, method, p))
+            .or_else(|| super::plugins::dispatch(core, method, p))
             .unwrap_or_else(|| {
                 Err(RpcError::new(
                     codes::METHOD_NOT_FOUND,
@@ -3122,6 +3123,7 @@ pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
         .chain(super::sequence::METHODS)
         .chain(super::behaviours::METHODS)
         .chain(super::prefs::METHODS)
+        .chain(super::plugins::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {

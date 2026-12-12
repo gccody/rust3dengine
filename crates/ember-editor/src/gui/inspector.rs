@@ -432,6 +432,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         end_if_idle(u, core, ui);
         return;
     };
+    // Editor plugins' sections (their widgets' events from last frame may
+    // change the entity, so they run before it is read).
+    let plugin_sections = super::plugins_ui::run_inspector(core, ui, id);
     let Ok(original) = core.active_world().record(id) else {
         core.selection.remove(id);
         return;
@@ -753,6 +756,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 }
                 u.add_space(4.0);
             }
+            super::plugins_ui::draw_sections(u, &mut ui.plugins, &plugin_sections);
             u.add_space(6.0);
             if !folder {
                 add = add_component_button(u, &rec, &mut ui.inspector.add_filter);

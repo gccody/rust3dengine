@@ -412,6 +412,9 @@ impl EditorCore {
                 "offset {offset} is not a character position in the script"
             )));
         }
+        if ember_runtime::export::is_editor_only(&path) {
+            return Ok(self.plugin_members_at(&path, source, offset, overrides));
+        }
         Ok(self
             .checker
             .members_at_with(self.assets.as_ref(), overrides, &path, source, offset))

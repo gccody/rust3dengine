@@ -2216,6 +2216,13 @@ pub fn overlay_lines_from(
     if game_view {
         return lines;
     }
+    // Editor plugins' gizmos (`on_draw_gizmos`, edit mode).
+    lines.extend(core.plugin_gizmo_lines().map(|g| DebugLine {
+        a: g.a,
+        b: g.b,
+        color: g.color,
+        depth_test: false,
+    }));
     let world = core.active_world();
     for &id in core.selection.ids() {
         if !world.contains(id) {

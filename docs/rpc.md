@@ -455,6 +455,23 @@ ember-ctl -p my_game prefs.bind '{"command": "debug_pause", "keys": ["F6", "Ctrl
 ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 ```
 
+## Editor plugins
+
+The `plugin.*` methods reach the project's editor plugins (Spark files in
+`editor/` and `addons/<name>/`, see [Editor plugins](editor-plugins.md))
+like the GUI does: `plugin.run` is a Tools menu item, a palette command or
+Run Tool; `plugin.inspector` runs their inspector sections and sends what a
+user would click or type; `plugin.set_enabled` and `plugin.reload` are the
+Plugins section of Project Settings. Plugin changes to the scene are one
+undo step per call, and a call that fails is undone and stops its plugin.
+
+```sh
+ember-ctl -p my_game plugin.list
+ember-ctl -p my_game plugin.run '{"path": "editor/ring_tool.spk", "function": "spawn_ring"}'
+ember-ctl -p my_game plugin.inspector '{"id": 412}'     # sections and widget keys
+ember-ctl -p my_game plugin.inspector '{"id": 412, "events": [{"plugin": "addons/door_tools/door_tools.spk", "key": "Door\u001fOpen door\u001f0"}]}'
+```
+
 ## Methods
 
 | Method | Params | Description |
@@ -789,3 +806,10 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `prefs.keymap` | — | The effective keyboard shortcuts: `{preset, presets, commands: [{id, label, bindings: ["Ctrl+S", …], overridden}], conflicts: [{key, first, second}], warnings: [text]}` (warnings: bindings on a fixed key, or a plain key on a command that takes it from a running game, such as a letter on Debug Pause). |
 | `prefs.bind` | `command?: string, keys?: [string], preset?: string` | Remap a command (id from `prefs.keymap`) to `keys` (`"Ctrl+Shift+S"`, `"F6"`; `[]` unbinds; omitted or null restores the preset's keys), and/or switch the keymap `preset` (Ember, Unity, Godot, Unreal; each preset keeps its own remaps). Clipboard chords (Ctrl+C/X/V) and fixed keys are refused. Returns `prefs.keymap`. |
 | `prefs.external_editors` | — | Code editors for opening scripts externally: `{current: {enabled, command}, detected: [{name, command, program}]` (installed editors found on `PATH`; terminal editors such as Neovim inside the first terminal emulator found)`, presets: [{name, command}]}`. Choose one with `prefs.set {"external_editor": {"enabled": true, "command": …}}`. |
+| `plugin.list` | — | Editor plugins of the project (`.spk` files in `editor/` and `addons/<name>/`): [{path, name, status: {state: loaded\|disabled\|error\|stopped, message?}, actions: [{label, function, menu}], tool, inspector, gizmos}]. |
+| `plugin.run` | `path: string, function?: string` | Run a plugin function without parameters (a menu item, command, or the tool's `run`, the default) in edit mode. Its scene changes are one undo step; an error undoes them, stops the plugin and is returned. Returns {path, function}. |
+| `plugin.reload` | `path?: string` | Reload one plugin from disk (also restarts one stopped by an error), or, without `path`, every plugin whose file or imports changed, and new or deleted ones. Returns plugin.list. |
+| `plugin.set_enabled` | `path: string, enabled: bool` | Enable or disable a plugin (saved per project in .ember/plugins.json; disabling runs its on_unload). Returns plugin.list. |
+| `plugin.inspector` | `id: int, events?: [{plugin, key, value?}]` | Run the plugins' on_inspector for an entity and return the sections they draw: [{plugin, title, widgets: [{kind: label\|button\|checkbox\|float\|int\|text\|separator, key, label, value}]}]. `events` are what the user did since the last call (a button's key without value is a click; fields give their new value); a call with events may change the scene, as one undo step, and the sections returned are drawn after it. |
+| `plugin.dialogs` | — | Dialogs plugins opened (editor.message, editor.confirm) that wait for an answer: [{id, plugin, title, text, on_ok}]. |
+| `plugin.answer` | `id: int, ok: bool` | Close a plugin dialog; `ok` on a confirmation runs its function (one undo step). |

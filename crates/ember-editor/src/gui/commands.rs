@@ -181,6 +181,8 @@ pub enum Command {
     InputActions,
     /// The project's settings (name, version, Escape menu).
     ProjectSettings,
+    /// Reload every editor plugin from disk (restarting stopped ones).
+    ReloadPlugins,
     /// Toggle grid.
     ToggleGrid,
     /// Toggle viewport statistics.
@@ -469,6 +471,7 @@ impl Command {
         Command::Shortcuts,
         Command::InputActions,
         Command::ProjectSettings,
+        Command::ReloadPlugins,
         Command::GettingStarted,
         Command::InteractiveTutorial,
         Command::Palette,
@@ -553,6 +556,7 @@ impl Command {
             Command::Shortcuts => "Keyboard Shortcuts…",
             Command::InputActions => "Input Actions…",
             Command::ProjectSettings => "Project Settings…",
+            Command::ReloadPlugins => "Reload Editor Plugins",
             Command::ToggleGrid => "Toggle Grid",
             Command::ToggleStats => "Toggle Statistics",
             Command::ToggleDrawTiming => "Toggle Per-Draw GPU Timings",
@@ -675,9 +679,15 @@ impl Command {
             Command::Preferences => &["settings", "options", "config", "editor settings"],
             Command::Shortcuts => &["keymap", "hotkeys", "keybindings", "key bindings"],
             Command::InputActions => &["input map", "controls", "bindings", "gamepad"],
-            Command::ProjectSettings => {
-                &["game name", "version", "escape", "pause menu", "manifest"]
-            }
+            Command::ProjectSettings => &[
+                "game name",
+                "version",
+                "escape",
+                "pause menu",
+                "manifest",
+                "plugins",
+            ],
+            Command::ReloadPlugins => &["plugins", "addons", "editor scripts", "tool scripts"],
             Command::ToggleStats => &[
                 "performance",
                 "perf",
@@ -836,6 +846,7 @@ impl Command {
             Command::Shortcuts => icons::KEYBOARD,
             Command::InputActions => icons::GAME_CONTROLLER,
             Command::ProjectSettings => icons::GEAR,
+            Command::ReloadPlugins => icons::PUZZLE_PIECE,
             Command::ToggleGrid => icons::GRID_FOUR,
             Command::ToggleStats => icons::GAUGE,
             Command::ToggleDrawTiming => icons::GAUGE,
@@ -1536,6 +1547,10 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::ProjectSettings => {
             ui.dialog = Some(Dialog::ProjectSettings(Box::new(core.project_settings())));
+        }
+        Command::ReloadPlugins => {
+            let n = core.reload_all_plugins();
+            ui.status(format!("Reloaded {n} editor plugin(s)"));
         }
         Command::ToggleGrid => ui.view.grid = !ui.view.grid,
         Command::ToggleStats => ui.view.stats = !ui.view.stats,

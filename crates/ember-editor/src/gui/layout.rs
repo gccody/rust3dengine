@@ -540,6 +540,8 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ] {
                 commands::menu_item(m, c, core, ui);
             }
+            // Menu items and tools of the project's editor plugins.
+            super::plugins_ui::tools_menu(m, core, ui);
         });
         m.menu_button("View", |m| {
             for c in [
@@ -1174,6 +1176,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     if let Some(path) = super::code_nav::take_pending_toggle_comment(&ctx) {
         script_editor::toggle_comment_in(&ctx, ui, &path);
     }
+    super::plugins_ui::frame(&ctx, core, ui);
     dialogs::show(&ctx, core, ui);
     dialogs::palette(&ctx, core, ui);
     toasts(&ctx, ui);

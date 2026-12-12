@@ -14,7 +14,10 @@
 // post-process volume, toon, rim-lit and outlined materials, soft lit smoke
 // and a depth-of-field "Lab Camera"), and the full Spark scripting API (api_test.spk; its
 // "API Test" entity is inactive so Play shows the scene without test output:
-// activate it to run the test).
+// activate it to run the test), and a hinged "Door" (door.spk) that the
+// example editor plugins work on: Tools > Sandbox > Spawn Ring of Objects
+// (editor/ring_tool.spk) and the Door Tools inspector section
+// (addons/door_tools).
 (
   version: 1,
   name: "Sandbox",
@@ -699,6 +702,20 @@
       transform: (translation: (6.0, 0.0, 6.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
       sequence_player: (sequence: "assets/sequences/api_test.sequence", play_on_start: false),
       script: (path: "scripts/cutscene_probe.spk"),
+    ),
+    (
+      id: 412,
+      name: "Door",
+      transform: (translation: (-3.0, 0.0, 6.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      tags: ["door"],
+      script: (path: "scripts/door.spk"),
+    ),
+    (
+      id: 413,
+      name: "Door Panel",
+      parent: 412,
+      transform: (translation: (0.6, 1.1, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.2, 2.2, 0.1)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.55, 0.35, 0.2, 1.0), roughness: 0.7)),
     ),
   ],
 )

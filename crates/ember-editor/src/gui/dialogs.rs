@@ -1227,6 +1227,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
         Dialog::ProjectSettings(mut draft) => {
             use ember_runtime::core::project::EscapeMenu;
             let valid = !draft.name.trim().is_empty();
+            let mut plugin_msg: Option<Result<String, String>> = None;
             let ((ok, cancel), esc) = modal(
                 ctx,
                 "projectsettings",
@@ -1298,6 +1299,11 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                             EscapeMenu::Off => "Escape goes to your game like any other key.",
                         },
                     );
+                    match super::plugins_ui::settings_section(u, core) {
+                        Some(Ok(msg)) => plugin_msg = Some(Ok(msg)),
+                        Some(Err(e)) => plugin_msg = Some(Err(e)),
+                        None => {}
+                    }
                     if !valid {
                         u.label(
                             RichText::new("The game needs a name.")
@@ -1308,6 +1314,11 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                     buttons(u, "Save", valid)
                 },
             );
+            match plugin_msg {
+                Some(Ok(msg)) => ui.status(msg),
+                Some(Err(e)) => ui.error(e),
+                None => {}
+            }
             if cancel || esc {
                 ui.dialog = None;
             } else if ok {

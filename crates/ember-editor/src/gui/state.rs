@@ -858,6 +858,9 @@ pub struct UiState {
     pub material_asset: Option<super::material_ui::MaterialAssetEdit>,
     /// The image, HDRI or LUT the inspector shows instead of the entity selection.
     pub texture_asset: Option<super::texture_ui::TextureAssetView>,
+    /// Editor plugins' inspector widgets: what the user did with them this
+    /// frame (delivered to the plugins next frame) and fields being edited.
+    pub plugins: super::plugins_ui::PluginUi,
 }
 
 /// Console filters.
@@ -1063,6 +1066,7 @@ impl Default for UiState {
             native_dialogs: Default::default(),
             material_asset: None,
             texture_asset: None,
+            plugins: Default::default(),
         }
     }
 }

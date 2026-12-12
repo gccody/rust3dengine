@@ -1,0 +1,47 @@
+// A door that swings around its hinge (this entity's origin; the panel is
+// a child) when `open` changes: from another script (`door.set_bool("open",
+// true)`), or in the editor with the Door Tools inspector button
+// (addons/door_tools).
+
+export var open = false
+export var open_angle = 90.0
+export var speed = 120.0
+
+signal opened()
+
+var angle = 0.0
+var base = quat.identity()
+
+fn on_start() {
+    base = self.rotation
+    if open {
+        angle = open_angle
+    }
+    apply()
+}
+
+fn on_update(dt: float) {
+    var target = 0.0
+    if open {
+        target = open_angle
+    }
+    if angle == target {
+        return
+    }
+    let step = speed * dt
+    if math.abs(target - angle) <= step {
+        angle = target
+        if open {
+            opened.emit()
+        }
+    } else if target > angle {
+        angle += step
+    } else {
+        angle -= step
+    }
+    apply()
+}
+
+fn apply() {
+    self.rotation = base * quat.from_axis_angle(vec3(0, 1, 0), angle * math.pi() / 180.0)
+}
