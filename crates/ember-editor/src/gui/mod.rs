@@ -40,6 +40,7 @@ pub mod float_windows;
 pub mod focus;
 pub mod gradient_editor;
 pub mod grading_ui;
+pub mod graph_place;
 pub mod handover_click;
 #[cfg(test)]
 mod harness;

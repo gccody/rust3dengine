@@ -242,3 +242,35 @@ fn a_wire_dropped_on_a_node_connects_to_its_first_free_input() {
     // No add menu opened: the drop found its pin.
     assert!(h.find("Add a node for this wire").is_none());
 }
+
+/// Nodes added one after another from the toolbar's Add node button (or at one
+/// pointer position) never land on each other or on the starter nodes.
+#[test]
+fn new_nodes_never_stack_on_other_nodes() {
+    use super::material_graph_view::node_rect;
+    let mut h = open(None);
+    for query in ["voronoi", "multiply", "lerp", "noise"] {
+        let button = h
+            .find_containing("Add node")
+            .expect("the toolbar's Add node");
+        h.click(button.center());
+        h.idle();
+        h.type_text(query);
+        h.idle();
+        h.key(Key::Enter, Modifiers::NONE);
+        h.idle();
+        h.idle();
+    }
+    let g = graph(&h);
+    assert_eq!(g.nodes.len(), 7, "{:?}", g.nodes);
+    let rects: Vec<_> = g
+        .nodes
+        .iter()
+        .map(|n| node_rect(&g, n.id).unwrap())
+        .collect();
+    for (i, a) in rects.iter().enumerate() {
+        for b in &rects[i + 1..] {
+            assert!(!a.intersects(*b), "{a:?} overlaps {b:?}");
+        }
+    }
+}

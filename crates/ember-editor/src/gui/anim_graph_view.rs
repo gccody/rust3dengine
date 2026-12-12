@@ -237,15 +237,19 @@ pub fn all_rects(layer: &AnimLayer) -> Vec<Rect> {
         .collect()
 }
 
-/// Adds a state playing `motion` with its node centred at `at`, named after `base`;
-/// returns its index. The first state of a layer becomes its entry state.
+/// Adds a state playing `motion` with its node centred at `at` (or at the nearest
+/// free spot when another node is there), named after `base`; returns its index. The
+/// first state of a layer becomes its entry state.
 pub fn add_state(layer: &mut AnimLayer, base: &str, motion: AnimMotion, at: GVec2) -> usize {
     let name = layer.unique_state_name(base);
     let half = GVec2::new(NODE_SIZE.x, NODE_SIZE.y) * 0.5;
+    let corner = snap(at - half);
+    let free =
+        super::graph_place::free_spot(egui::vec2(corner.x, corner.y), NODE_SIZE, &all_rects(layer));
     layer.states.push(AnimState {
         name: name.clone(),
         motion,
-        position: snap(at - half),
+        position: snap(GVec2::new(free.x, free.y)),
         ..AnimState::default()
     });
     if layer.states.len() == 1 {
@@ -568,6 +572,21 @@ mod tests {
             GVec2::new(388.0, 25.0),
         );
         l
+    }
+
+    #[test]
+    fn states_added_at_one_spot_never_stack() {
+        let mut l = AnimLayer::default();
+        let at = GVec2::new(300.0, 200.0);
+        for name in ["Idle", "Walk", "Run", "Jump"] {
+            add_state(&mut l, name, AnimMotion::default(), at);
+        }
+        let rects = all_rects(&l);
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                assert!(!a.intersects(*b), "{a:?} overlaps {b:?}");
+            }
+        }
     }
 
     #[test]

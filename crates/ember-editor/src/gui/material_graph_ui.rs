@@ -251,7 +251,14 @@ impl GraphDoc {
     pub fn add_node(&mut self, kind: NodeKind, at: GVec2, from: Option<&PinRef>) -> Option<u32> {
         let graph = self.graph.as_mut()?;
         let title = node_title(&kind);
-        let id = match graph.add_node(kind, view::snap(at)) {
+        // Never on top of another node: the nearest free spot instead.
+        let wanted = view::snap(at);
+        let free = super::graph_place::free_spot(
+            egui::vec2(wanted.x, wanted.y),
+            view::node_size(&kind),
+            &view::all_rects(graph),
+        );
+        let id = match graph.add_node(kind, view::snap(GVec2::new(free.x, free.y))) {
             Ok(id) => id,
             Err(e) => {
                 self.error = Some(e.to_string());
