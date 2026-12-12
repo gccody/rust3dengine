@@ -5,11 +5,12 @@
 //! only in their global variables and `self` entity.
 
 use crate::bytecode::{ExportSlot, GlobalInit, Module};
+use crate::coroutine::{CoOutcome, CoState, CoTable, CoroutineInfo, Wait};
 use crate::debug::{CallOutcome, Resume, StackFrame, Variable};
 use crate::host::HookId;
 use crate::types::Type;
 use crate::value::{EnumValue, StructValue, Value};
-use crate::vm::{Message, RuntimeError, Vm};
+use crate::vm::{CoRun, CoStart, Message, RuntimeError, Vm};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -78,6 +79,9 @@ pub struct MigrationReport {
     /// (``"`stats`: `Stats.armor` was added; `Stats.old` was removed"``),
     /// describing each change once per type.
     pub notes: Vec<String>,
+    /// Coroutines of the old instance that were stopped: their suspended
+    /// frames belong to the old code.
+    pub stopped_coroutines: usize,
 }
 
 /// The outcome of [`Instance::deliver_message`].
@@ -98,6 +102,8 @@ pub struct Instance<C> {
     self_entity: u64,
     /// Unique identity (pairs a paused call with its instance).
     id: u64,
+    /// The instance's coroutines (see [`crate::coroutine`]).
+    co: CoTable,
 }
 
 impl<C> fmt::Debug for Instance<C> {
@@ -296,11 +302,13 @@ impl<C> Instance<C> {
                 GlobalInit::Default | GlobalInit::Func(_) => info.ty.default_value(),
             })
             .collect();
+        let id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             module,
             globals,
             self_entity,
-            id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            id,
+            co: CoTable::new(id),
         }
     }
 
@@ -327,19 +335,27 @@ impl<C> Instance<C> {
             globals,
             self_entity,
             id: _,
+            co,
         } = self;
         // All initializers of one batch share a single instruction and
         // allocation budget, so many slow initializers cannot multiply it.
         let mut meter = vm.new_meter();
+        lend(module, vm, co);
+        let mut result = Ok(());
         for (i, init) in module.global_inits.iter().enumerate() {
             if skip.is_some_and(|s| s.get(i).copied().unwrap_or(false)) {
                 continue;
             }
-            if let GlobalInit::Func(f) = init {
-                vm.execute_metered(module, globals, *self_entity, *f, &[], ctx, &mut meter)?;
+            if let GlobalInit::Func(f) = init
+                && let Err(e) =
+                    vm.execute_metered(module, globals, *self_entity, *f, &[], ctx, &mut meter)
+            {
+                result = Err(e);
+                break;
             }
         }
-        Ok(())
+        lend(module, vm, co);
+        result
     }
 
     /// The module this instance runs.
@@ -466,6 +482,9 @@ impl<C> Instance<C> {
         Ok(Delivery::Delivered)
     }
 
+    /// Calls function `func`. A function that waits runs as a coroutine:
+    /// until its first wait now, the rest in later coroutine passes; the
+    /// call returns `unit` then.
     fn call_index(
         &mut self,
         vm: &mut Vm,
@@ -473,14 +492,23 @@ impl<C> Instance<C> {
         args: &[Value],
         ctx: &mut C,
     ) -> Result<Value, RuntimeError> {
+        let args = validate_args(&self.module, func, args)?;
+        if self.suspends(func) {
+            let args = args.into_owned();
+            self.start_now(vm, ctx, func, args, false)?;
+            return Ok(Value::Unit);
+        }
         let Instance {
             module,
             globals,
             self_entity,
             id: _,
+            co,
         } = self;
-        let args = validate_args(module, func, args)?;
-        vm.execute(module, globals, *self_entity, func, &args, ctx)
+        lend(module, vm, co);
+        let r = vm.execute(module, globals, *self_entity, func, &args, ctx);
+        lend(module, vm, co);
+        r
     }
 
     fn call_index_debuggable(
@@ -490,14 +518,203 @@ impl<C> Instance<C> {
         args: &[Value],
         ctx: &mut C,
     ) -> Result<CallOutcome<Value>, RuntimeError> {
+        let args = validate_args(&self.module, func, args)?;
+        if self.suspends(func) {
+            let args = args.into_owned();
+            return Ok(match self.start_now(vm, ctx, func, args, true)? {
+                CallOutcome::Done(_) => CallOutcome::Done(Value::Unit),
+                CallOutcome::Paused => CallOutcome::Paused,
+            });
+        }
         let Instance {
             module,
             globals,
             self_entity,
             id,
+            co,
         } = self;
-        let args = validate_args(module, func, args)?;
-        vm.execute_debuggable(module, globals, *self_entity, func, &args, ctx, *id)
+        lend(module, vm, co);
+        let r = vm.execute_debuggable(module, globals, *self_entity, func, &args, ctx, *id);
+        lend(module, vm, co);
+        r
+    }
+
+    /// Does function `func` wait (so calls to it start a coroutine)?
+    fn suspends(&self, func: u32) -> bool {
+        self.module
+            .functions
+            .get(func as usize)
+            .is_some_and(|f| f.suspends)
+    }
+
+    /// Starts `func` as a coroutine and runs it until its first wait.
+    fn start_now(
+        &mut self,
+        vm: &mut Vm,
+        ctx: &mut C,
+        func: u32,
+        args: Vec<Value>,
+        debuggable: bool,
+    ) -> Result<CallOutcome<CoOutcome>, RuntimeError> {
+        self.co
+            .start(func, args)
+            .map_err(|e| RuntimeError::new(e, self.module.path()))?;
+        let i = self.co.len() - 1;
+        self.co.mark_ran(i);
+        self.run_co(vm, ctx, i, debuggable)
+    }
+
+    /// Runs coroutine `i` (its first part, or from its wait on) and
+    /// records how it ended.
+    fn run_co(
+        &mut self,
+        vm: &mut Vm,
+        ctx: &mut C,
+        i: usize,
+        debuggable: bool,
+    ) -> Result<CallOutcome<CoOutcome>, RuntimeError> {
+        let Instance {
+            module,
+            globals,
+            self_entity,
+            id,
+            co,
+        } = self;
+        let Some(c) = co.list.get_mut(i) else {
+            return Err(RuntimeError::new(
+                "internal error: no such coroutine",
+                module.path(),
+            ));
+        };
+        let start = match std::mem::replace(&mut c.state, CoState::Running) {
+            CoState::New(args) => CoStart::New { func: c.func, args },
+            CoState::Suspended(saved) => CoStart::Resume(saved),
+            CoState::Running => {
+                return Err(RuntimeError::new(
+                    "internal error: the coroutine is already running",
+                    module.path(),
+                ));
+            }
+        };
+        // Coroutines always need the table (a coroutine may start others).
+        std::mem::swap(&mut vm.co, co);
+        let r = vm.run_coroutine(
+            module,
+            globals,
+            *self_entity,
+            ctx,
+            start,
+            debuggable.then_some(*id),
+        );
+        std::mem::swap(&mut vm.co, co);
+        finish_run(co, r)
+    }
+
+    /// Begins a coroutine pass (see [`crate::coroutine`]): counts `dt`
+    /// seconds of game time, `unscaled` seconds of real time and one frame
+    /// off what the coroutines wait for. Then run the coroutines that are
+    /// due with [`Instance::resume_next_coroutine`]. A host that does not
+    /// run a pass for an instance (the engine: while its entity is
+    /// inactive) freezes its coroutines.
+    pub fn advance_coroutines(&mut self, dt: f64, unscaled: f64) {
+        self.co.advance(dt, unscaled);
+    }
+
+    /// Resumes the next coroutine due in the current pass, in start order
+    /// (`None` when none is left; each runs at most once per pass, those
+    /// started during the pass included). The run has the usual
+    /// instruction and allocation budgets; a coroutine that faults ends.
+    ///
+    /// # Errors
+    /// The coroutine's runtime error.
+    pub fn resume_next_coroutine(
+        &mut self,
+        vm: &mut Vm,
+        ctx: &mut C,
+    ) -> Option<Result<CoOutcome, RuntimeError>> {
+        let i = self.co.next_due()?;
+        Some(self.run_co(vm, ctx, i, false).map(|o| match o {
+            CallOutcome::Done(o) => o,
+            CallOutcome::Paused => CoOutcome::Finished,
+        }))
+    }
+
+    /// Like [`Instance::resume_next_coroutine`], but the coroutine may
+    /// pause in the debugger attached to `vm` (continue it with
+    /// [`Instance::resume`]).
+    ///
+    /// # Errors
+    /// The coroutine's runtime error (unless it pauses on it).
+    pub fn resume_next_coroutine_debuggable(
+        &mut self,
+        vm: &mut Vm,
+        ctx: &mut C,
+    ) -> Option<Result<CallOutcome<CoOutcome>, RuntimeError>> {
+        let i = self.co.next_due()?;
+        Some(self.run_co(vm, ctx, i, true))
+    }
+
+    /// Wakes this instance's coroutines waiting (`wait_signal`) for the
+    /// signal `signal` of script `script` emitted by `entity`; they run in
+    /// the next pass (or later in the current one). Returns how many woke.
+    pub fn signal_emitted(&mut self, entity: u64, script: &str, signal: &str) -> usize {
+        self.co.signal(entity, script, signal)
+    }
+
+    /// Does any coroutine of this instance wait for a signal?
+    #[must_use]
+    pub fn waits_for_signals(&self) -> bool {
+        self.co.waits_for_signals()
+    }
+
+    /// Does this instance have coroutines (running, waiting or about to
+    /// start)?
+    #[must_use]
+    pub fn has_coroutines(&self) -> bool {
+        self.co.len() > 0
+    }
+
+    /// Stops every coroutine of this instance (one running now ends at its
+    /// next wait); returns how many were stopped.
+    pub fn stop_coroutines(&mut self) -> usize {
+        self.co.stop_all()
+    }
+
+    /// The instance's coroutines in start order, for tools (the debugger
+    /// lists them).
+    #[must_use]
+    pub fn coroutines(&self) -> Vec<CoroutineInfo> {
+        self.co
+            .list
+            .iter()
+            .map(|c| {
+                let f = self.module.functions.get(c.func as usize);
+                let function = f.map_or_else(String::new, |f| f.name.to_string());
+                let (at, line) = match &c.state {
+                    CoState::Suspended(saved) => {
+                        let at = self.module.functions.get(saved.pos.cur as usize);
+                        let line = at
+                            .and_then(|f| f.spans.get(saved.pos.pc.saturating_sub(1)))
+                            .map_or(0, |s| s.line);
+                        (at, line)
+                    }
+                    _ => (f, 0),
+                };
+                CoroutineInfo {
+                    id: c.id,
+                    function,
+                    at_function: at.map_or_else(String::new, |f| f.name.to_string()),
+                    path: at.map_or_else(String::new, |f| f.path.to_string()),
+                    line,
+                    wait: if c.stopped {
+                        Wait::Start
+                    } else {
+                        c.wait.clone()
+                    },
+                    running: matches!(c.state, CoState::Running),
+                }
+            })
+            .collect()
     }
 
     /// Like [`Instance::call_hook_id`], but the call may pause in the
@@ -611,8 +828,35 @@ impl<C> Instance<C> {
             globals,
             self_entity,
             id,
+            co,
         } = self;
-        vm.resume_paused(module, globals, *self_entity, ctx, *id, how)
+        let coroutine = vm.is_paused_on(*id) && vm.paused_coroutine();
+        if coroutine {
+            std::mem::swap(&mut vm.co, co);
+        } else {
+            lend(module, vm, co);
+        }
+        let r = vm.resume_paused(module, globals, *self_entity, ctx, *id, how);
+        if coroutine {
+            std::mem::swap(&mut vm.co, co);
+        } else {
+            lend(module, vm, co);
+        }
+        if !coroutine {
+            return r;
+        }
+        let run = match r {
+            Ok(CallOutcome::Paused) => Ok(CoRun::Paused),
+            Ok(CallOutcome::Done(_)) => Ok(match vm.take_yielded() {
+                Some((wait, saved)) => CoRun::Waiting(wait, saved),
+                None => CoRun::Finished,
+            }),
+            Err(e) => Err(e),
+        };
+        finish_run(co, run).map(|o| match o {
+            CallOutcome::Done(_) => CallOutcome::Done(Value::Unit),
+            CallOutcome::Paused => CallOutcome::Paused,
+        })
     }
 
     /// Does `vm` hold a paused call of this instance?
@@ -864,8 +1108,59 @@ impl<C> Instance<C> {
                 report.removed.push(g.name.clone());
             }
         }
+        // Suspended frames belong to the old code: they cannot continue in
+        // the new one.
+        let stopped = self.co.len();
+        if stopped > 0 {
+            report.stopped_coroutines = stopped;
+            report.notes.push(format!(
+                "{stopped} running coroutine(s) stopped: code changed under them (start them again, e.g. from `on_start` by re-adding the script, or from the function that started them)"
+            ));
+        }
         inst.run_initializers(vm, ctx, Some(&preserved))?;
         Ok((inst, report))
+    }
+}
+
+/// Lends the instance's coroutine table to the VM for a call, or takes it
+/// back (a swap; only modules that use coroutines need it).
+fn lend<C>(module: &Module<C>, vm: &mut Vm, co: &mut CoTable) {
+    if module.uses_coroutines {
+        std::mem::swap(&mut vm.co, co);
+    }
+}
+
+/// Records how the running coroutine's run ended in its table.
+fn finish_run(
+    co: &mut CoTable,
+    run: Result<CoRun, RuntimeError>,
+) -> Result<CallOutcome<CoOutcome>, RuntimeError> {
+    let Some(i) = co.running_index() else {
+        // Removed while it ran (the table was cleared): nothing to keep.
+        return run.map(|r| match r {
+            CoRun::Paused => CallOutcome::Paused,
+            _ => CallOutcome::Done(CoOutcome::Finished),
+        });
+    };
+    match run {
+        Ok(CoRun::Finished) => {
+            co.finish(i);
+            Ok(CallOutcome::Done(CoOutcome::Finished))
+        }
+        Ok(CoRun::Waiting(wait, saved)) => {
+            let stopped = co.list.get(i).is_some_and(|c| c.stopped);
+            co.suspend(i, wait.clone(), saved);
+            Ok(CallOutcome::Done(if stopped {
+                CoOutcome::Finished
+            } else {
+                CoOutcome::Waiting(wait)
+            }))
+        }
+        Ok(CoRun::Paused) => Ok(CallOutcome::Paused),
+        Err(e) => {
+            co.finish(i);
+            Err(e)
+        }
     }
 }
 

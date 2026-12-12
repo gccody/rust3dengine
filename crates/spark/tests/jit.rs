@@ -5319,3 +5319,72 @@ fn inline_vector_builtins_match_the_interpreter() {
         );
     }
 }
+
+/// Coroutine bodies stay interpreted on every tier; what they call, and
+/// the functions that start, query and stop them, run as machine code.
+/// Logs, globals, outcomes and instruction counts of every resumption
+/// must agree.
+#[test]
+fn coroutines_run_the_same_on_every_tier() {
+    let src = r#"
+var total = 0
+var handles: [coroutine] = []
+fn work(n: int) -> int {
+    var s = 0
+    for i in 0..n { s += i * 3 % 7 }
+    return s
+}
+fn body(id: int) {
+    for k in 0..4 {
+        total += work(50 + id)
+        world.log(f"{id}:{k}:{total}")
+        if k == 1 { wait(0.03) } else { wait_frames(1) }
+    }
+}
+fn launch() -> int {
+    for i in 0..3 { handles.push(start(body, i)) }
+    var alive = 0
+    for h in handles { if h.running() { alive += 1 } }
+    return alive
+}
+fn stop_one() { handles[1].stop() }
+fn alive() -> int {
+    var n = 0
+    for h in handles { if h.running() { n += 1 } }
+    return n
+}
+"#;
+    let mut reference: Option<Vec<String>> = None;
+    for mode in MODES {
+        let module = compile_ok(src);
+        let mut vm = Vm::new();
+        vm.config_mut().jit = mode;
+        let mut world = World::new();
+        let mut inst = Instance::new(Rc::clone(&module), SELF);
+        inst.init_globals(&mut vm, &mut world).unwrap();
+        let mut trace = Vec::new();
+        let started = inst.call(&mut vm, "launch", &[], &mut world).unwrap();
+        trace.push(format!(
+            "launch {started:?} {}",
+            vm.last_instruction_count()
+        ));
+        for frame in 0..8 {
+            if frame == 2 {
+                inst.call(&mut vm, "stop_one", &[], &mut world).unwrap();
+            }
+            inst.advance_coroutines(0.016, 0.016);
+            while let Some(r) = inst.resume_next_coroutine(&mut vm, &mut world) {
+                trace.push(format!("{frame}: {r:?} {}", vm.last_instruction_count()));
+            }
+            let alive = inst.call(&mut vm, "alive", &[], &mut world).unwrap();
+            trace.push(format!("{frame}: alive {alive:?}"));
+        }
+        trace.extend(world.log.iter().cloned());
+        trace.push(format!("{:?}", inst.get_global("total")));
+        assert!(!inst.has_coroutines());
+        match &reference {
+            None => reference = Some(trace),
+            Some(r) => assert_eq!(r, &trace, "{mode:?} disagrees with the interpreter"),
+        }
+    }
+}

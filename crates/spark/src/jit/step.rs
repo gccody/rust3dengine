@@ -37,6 +37,7 @@ pub(super) struct St<'a, C> {
     pub print_handler: &'a mut Option<Box<dyn FnMut(&str)>>,
     pub output: &'a mut OutputBuffer,
     pub outbox: &'a mut Vec<Message>,
+    pub co: &'a mut crate::coroutine::CoTable,
     pub self_entity: u64,
     pub critical: &'a mut bool,
     pub deferred: &'a mut Option<String>,
@@ -591,8 +592,46 @@ pub(super) fn exec<C>(s: &mut St<'_, C>, f: &Function, pc: usize) -> Step {
                 fault!(vm::CHECK_SAME_FAULT);
             }
         }
+        Instr::StartCo { func, args, dst } => {
+            let Some(callee) = s.module.functions.get(usize::from(func)) else {
+                fault!("internal error: invalid function index");
+            };
+            let n = callee.params.len();
+            let first = usize::from(args);
+            let Some(window) = regs.get(first..first + n) else {
+                fault!("internal error: register out of range");
+            };
+            let values: Vec<Value> = window.to_vec();
+            metered!(meter.alloc(n * size_of::<Value>()));
+            match s.co.start(u32::from(func), values) {
+                Ok(id) => set!(dst, Value::Int(id)),
+                Err(e) => fault!(e),
+            }
+        }
+        Instr::CoOp { op, dst, src } => {
+            let id = match reg!(src) {
+                Value::Int(i) => *i,
+                _ => 0,
+            };
+            match crate::bytecode::CoOp::from_code(op) {
+                Some(crate::bytecode::CoOp::Running) => match s.co.running(id) {
+                    Ok(b) => set!(dst, Value::Bool(b)),
+                    Err(e) => fault!(e),
+                },
+                Some(crate::bytecode::CoOp::Stop) => {
+                    if let Err(e) = s.co.stop(id) {
+                        fault!(e);
+                    }
+                }
+                Some(crate::bytecode::CoOp::StopAll) => {
+                    s.co.stop_all();
+                }
+                None => fault!("internal error: invalid coroutine operation"),
+            }
+        }
         // Everything else is machine code; the interpreter handles any
-        // other case.
+        // other case (`Wait` only occurs in suspending functions, which
+        // are never compiled).
         _ => return Step::Deopt,
     }
     Step::Next

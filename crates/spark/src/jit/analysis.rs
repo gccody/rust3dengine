@@ -119,7 +119,7 @@ impl Class {
     pub(super) fn of(ty: &Type) -> Option<Class> {
         Some(match ty {
             Type::Bool => Class::Bool,
-            Type::Int => Class::Int,
+            Type::Int | Type::Coroutine => Class::Int,
             Type::Float => Class::Float,
             Type::Vec2 => Class::Vec2,
             Type::Vec3 => Class::Vec3,
@@ -715,6 +715,18 @@ pub(super) fn effect<C>(cx: &Ctx<'_, C>, pc: usize, instr: &Instr, s: &dyn Locs)
         I::Send { args } => step().use_(args, U::Mem).use_(args.wrapping_add(1), U::Mem),
         I::Broadcast { src } => step().use_(src, U::Mem),
         I::CheckSame { a, b } => step().use_(a, U::Mem).use_(b, U::Mem),
+        I::StartCo { func, args, dst } => {
+            let n = cx
+                .module
+                .functions
+                .get(usize::from(func))
+                .map_or(0, |f| f.params.len());
+            step().use_window(args, n).def(dst, D::Mem)
+        }
+        I::CoOp { dst, src, .. } => step().use_(src, U::Mem).def(dst, D::Mem),
+        // Never compiled (functions that wait are refused); described as
+        // the generic helper, which leaves machine code at it.
+        I::Wait { src, .. } => step().use_(src, U::Mem),
     }
 }
 
@@ -1259,7 +1271,10 @@ fn effect_plan_only(instr: &Instr, _s: &dyn Locs) -> Plan {
         | I::ConcatN { .. }
         | I::Send { .. }
         | I::Broadcast { .. }
-        | I::CheckSame { .. } => Plan::Step,
+        | I::CheckSame { .. }
+        | I::Wait { .. }
+        | I::StartCo { .. }
+        | I::CoOp { .. } => Plan::Step,
         _ => Plan::Native,
     }
 }
@@ -1668,6 +1683,11 @@ pub(super) fn analyze<C>(
         .functions
         .get(fidx)
         .ok_or_else(|| "no such function".to_string())?;
+    if f.suspends {
+        // A coroutine suspends in the interpreter, with its frames as data
+        // (`crate::coroutine`); what it calls is compiled as usual.
+        return Err("waits (a coroutine body)".to_string());
+    }
     let n = f.code.len();
     if n == 0 || n > MAX_CODE {
         return Err(format!("{n} instructions"));

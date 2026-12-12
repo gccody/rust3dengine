@@ -17,6 +17,7 @@
 //! types, constants, signatures), [`data`] structs, enums, maps, format
 //! strings and messages, and [`pattern`] the `match` statement.
 
+mod coroutine;
 mod data;
 mod decl;
 mod pattern;
@@ -254,6 +255,8 @@ struct Checker<'r, C> {
     /// method call that consumes them.
     pending_signals: Vec<Option<script::SignalRef>>,
     pending_fn_refs: Vec<Option<(Option<TExpr>, Rc<str>, String, Vec<Type>)>>,
+    /// Signals awaited by `wait_signal` (see [`TProgram::wait_signals`]).
+    wait_signals: Vec<(Rc<str>, Rc<str>)>,
 
     struct_types: Vec<Rc<StructType>>,
     struct_index: HashMap<usize, u32>,
@@ -416,6 +419,7 @@ impl<'r, C> Checker<'r, C> {
             allow_fn_ref: false,
             pending_signals: Vec::new(),
             pending_fn_refs: Vec::new(),
+            wait_signals: Vec::new(),
             struct_types: Vec::new(),
             struct_index: HashMap::new(),
             variant_ctors: Vec::new(),
@@ -572,6 +576,7 @@ impl<'r, C> Checker<'r, C> {
         let mut hooks = Vec::new();
         let mut message_handlers: Vec<TMessageHandler> = Vec::new();
         let mut handler_lines: Vec<u32> = Vec::new();
+        let mut no_wait: Vec<coroutine::NoWaitFn> = Vec::new();
 
         for &u in &graph.order {
             self.enter_unit(u);
@@ -624,6 +629,27 @@ impl<'r, C> Checker<'r, C> {
             for p in &pending {
                 let tf = self.check_fn(p);
                 if let Some(idx) = p.idx {
+                    let why = if p.method.is_some() {
+                        Some(coroutine::NoWait::Method)
+                    } else if !self.is_root() {
+                        None
+                    } else if self.reg.hook_decl(&p.decl.name.name).is_some()
+                        && !self.reg.hook_may_wait(&p.decl.name.name)
+                    {
+                        Some(coroutine::NoWait::Hook(p.decl.name.name.clone()))
+                    } else if p.decl.public && tf.ret != Type::Unit {
+                        Some(coroutine::NoWait::PubFnWithResult)
+                    } else {
+                        None
+                    };
+                    if let Some(why) = why {
+                        no_wait.push(coroutine::NoWaitFn {
+                            func: idx,
+                            unit: u,
+                            span: p.decl.name.span,
+                            why,
+                        });
+                    }
                     if self.is_root() && p.method.is_none() {
                         if let Some(hook) = self.check_hook(p.decl, idx) {
                             hooks.push((hook, idx));
@@ -660,6 +686,9 @@ impl<'r, C> Checker<'r, C> {
             }
         }
         self.enter_unit(0);
+        if !self.interface_only {
+            self.suspension_pass(&mut functions, &no_wait, &tglobals);
+        }
         let mut consts: Vec<(String, Value)> = self
             .unit()
             .consts
@@ -693,6 +722,7 @@ impl<'r, C> Checker<'r, C> {
             message_handlers,
             consts,
             enums,
+            wait_signals: std::mem::take(&mut self.wait_signals),
         }
     }
 
@@ -731,6 +761,17 @@ impl<'r, C> Checker<'r, C> {
     fn declare_fn(&mut self, f: &FnDecl, method: Option<&(Type, bool)>) -> (u32, bool) {
         let name = &f.name.name;
         let mut ok = true;
+        if method.is_none() && coroutine::COROUTINE_FUNCTIONS.contains(&name.as_str()) {
+            // Allowed (scripts written before coroutines keep working), but
+            // calls in this file reach this function instead.
+            self.push_diag(
+                Diagnostic::warning(
+                    format!("the function `{name}` hides the coroutine builtin `{name}(...)` in this file"),
+                    f.name.span,
+                )
+                .with_note(format!("calls to `{name}` here call this function; rename it to use the builtin (see \"Coroutines\" in docs/spark/spec.md)")),
+            );
+        }
         if method.is_none() {
             if builtins::BUILTIN_FUNCTIONS.contains(&name.as_str()) {
                 self.error(
@@ -1145,6 +1186,7 @@ impl<'r, C> Checker<'r, C> {
             span: f.span,
             keep_receiver: p.method.as_ref().is_some_and(|(_, m)| *m),
             locals: std::mem::take(&mut self.local_info),
+            suspends: false,
         }
     }
 
@@ -2647,6 +2689,7 @@ impl<'r, C> Checker<'r, C> {
         }
         if self.symbols.is_some()
             && (matches!(name, "print" | "int" | "float" | "str" | "broadcast")
+                || coroutine::COROUTINE_FUNCTIONS.contains(&name)
                 || builtins::global_fn(name, args.len()).is_some())
         {
             self.sym_engine(
@@ -2655,6 +2698,9 @@ impl<'r, C> Checker<'r, C> {
                 callee.span,
                 format!("{name}(...)"),
             );
+        }
+        if let Some(e) = self.check_coroutine_call(name, args, span) {
+            return e;
         }
         match name {
             "print" => {
@@ -2725,6 +2771,7 @@ impl<'r, C> Checker<'r, C> {
         }
         let mut cands: Vec<&str> = self.unit().funcs.keys().map(String::as_str).collect();
         cands.extend(builtins::BUILTIN_FUNCTIONS);
+        cands.extend(coroutine::COROUTINE_FUNCTIONS);
         cands.extend(self.reg.global_names());
         let suggestion = did_you_mean(name, cands);
         if suggestion.is_none()
@@ -3030,6 +3077,9 @@ impl<'r, C> Checker<'r, C> {
         if let Type::Script(st) = &recv.ty {
             let st = Rc::clone(st);
             return self.check_handle_call(recv, &st, method, args, span);
+        }
+        if recv.ty == Type::Coroutine {
+            return self.check_coroutine_method(recv, method, args, span);
         }
         if let Some(m) = self.lookup_method(&recv.ty, &method.name) {
             self.sym_member_use(SymbolKind::Method, &recv.ty, &method.name, method.span);

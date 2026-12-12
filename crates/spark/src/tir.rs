@@ -157,6 +157,20 @@ pub(crate) enum TExprKind {
     /// checker's pending function references (never reaches code
     /// generation).
     FnRef(u32),
+    /// `wait(s)`, `wait_realtime(s)`, `wait_frames(n)`: suspends the
+    /// coroutine ([`crate::bytecode::WaitKind`] code, operand).
+    Wait(u8, Box<TExpr>),
+    /// `wait_until(cond)`: re-evaluates `cond` once per frame until it
+    /// holds.
+    WaitUntil(Box<TExpr>),
+    /// `wait_signal(sig)`: the emitting entity and the index of the
+    /// signal in [`TProgram::wait_signals`].
+    WaitSignal(Box<TExpr>, u32),
+    /// `start(f, args...)`: function index and arguments.
+    StartCo(u32, Vec<TExpr>),
+    /// A coroutine handle operation ([`crate::bytecode::CoOp`] code) on
+    /// the handle (`None` for `stop_coroutines()`).
+    CoOp(u8, Option<Box<TExpr>>),
     /// Placeholder for an expression that failed to type check.
     Error,
 }
@@ -305,6 +319,9 @@ pub(crate) struct TFunction {
     /// Name and (if known) type of every local, indexed by [`LocalId`]
     /// (parameters first). Debug information only.
     pub(crate) locals: Vec<(String, Option<Type>)>,
+    /// The function waits or calls a function that does (set by the
+    /// checker's suspension pass once every body is known).
+    pub(crate) suspends: bool,
 }
 
 /// How a global gets its initial value.
@@ -368,4 +385,6 @@ pub(crate) struct TProgram {
     /// The root script's enum types by name (sorted), for watch
     /// expressions (`State.Idle`).
     pub(crate) enums: Vec<Rc<EnumType>>,
+    /// Signals awaited by `wait_signal`: `(script path, signal name)`.
+    pub(crate) wait_signals: Vec<(Rc<str>, Rc<str>)>,
 }

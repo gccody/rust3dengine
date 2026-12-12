@@ -57,6 +57,7 @@ mod builtins;
 mod bytecode;
 mod check;
 mod codegen;
+pub mod coroutine;
 pub mod debug;
 pub mod diagnostic;
 pub mod format;
@@ -86,6 +87,7 @@ pub mod watch;
 
 pub use builtins::{MAX_ARRAY_LEN, MAX_MAP_LEN, MAX_STRING_LEN};
 pub use bytecode::{ExportInfo, GlobalInfo, JitStats, Module};
+pub use coroutine::{CoOutcome, CoroutineInfo, MAX_COROUTINES, Wait};
 pub use debug::{
     BreakpointError, CallOutcome, Debugger, PauseReason, Resume, StackFrame, VarNode, Variable,
 };

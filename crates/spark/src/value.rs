@@ -659,7 +659,7 @@ impl Value {
                 (self, ty),
                 (Value::Unit, Type::Unit)
                     | (Value::Bool(_), Type::Bool)
-                    | (Value::Int(_), Type::Int)
+                    | (Value::Int(_), Type::Int | Type::Coroutine)
                     | (Value::Float(_), Type::Float)
                     | (Value::Vec2(_), Type::Vec2)
                     | (Value::Vec3(_), Type::Vec3)
@@ -686,7 +686,7 @@ impl Value {
                             || matches!(
                                 (typed.kind(), &**elem),
                                 (ArrayKind::Bool, Type::Bool)
-                                    | (ArrayKind::Int, Type::Int)
+                                    | (ArrayKind::Int, Type::Int | Type::Coroutine)
                                     | (ArrayKind::Float, Type::Float)
                                     | (ArrayKind::Vec2, Type::Vec2)
                                     | (ArrayKind::Vec3, Type::Vec3)

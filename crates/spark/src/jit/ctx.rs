@@ -115,6 +115,8 @@ pub(crate) struct JitCtx {
     pub(super) print_handler: *mut Option<Box<dyn FnMut(&str)>>,
     pub(super) output: *mut OutputBuffer,
     pub(super) outbox: *mut Vec<Message>,
+    /// The running instance's coroutines (`StartCo`, `CoOp`).
+    pub(super) co: *mut crate::coroutine::CoTable,
     /// Budget above what fits in the native `i64` fuel counter.
     pub(super) excess: u64,
     /// The interpreter's deferred write-back fault.

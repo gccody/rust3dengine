@@ -23,7 +23,7 @@ use crate::builtins;
 use crate::lexer::TokenKind;
 use crate::types::Type;
 use crate::value::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
@@ -281,6 +281,8 @@ pub struct HostRegistry<C> {
     /// scripts and tell editors which files an `export var` refers to,
     /// with the file extensions they accept.
     asset_types: BTreeMap<String, Vec<String>>,
+    /// Hooks that must not wait (see [`HostRegistry::forbid_waiting`]).
+    no_wait_hooks: HashSet<u32>,
 }
 
 impl<C> Default for HostRegistry<C> {
@@ -361,6 +363,7 @@ impl<C> HostRegistry<C> {
             message_hook: None,
             script_host: None,
             asset_types: BTreeMap::new(),
+            no_wait_hooks: HashSet::new(),
         }
     }
 
@@ -710,14 +713,38 @@ impl<C> HostRegistry<C> {
     /// # Errors
     /// Fails if any of them was already declared.
     pub fn register_standard_hooks(&mut self) -> Result<StandardHooks, RegistryError> {
-        Ok(StandardHooks {
+        let hooks = StandardHooks {
             on_start: self.hook("on_start", &[])?,
             on_update: self.hook("on_update", &[Type::Float])?,
             on_fixed_update: self.hook("on_fixed_update", &[Type::Float])?,
             on_collision: self.hook("on_collision", &[Type::Entity])?,
             on_collision_end: self.hook("on_collision_end", &[Type::Entity])?,
             on_destroy: self.hook("on_destroy", &[])?,
-        })
+        };
+        // Per-frame hooks, and the last call an instance gets.
+        self.forbid_waiting(hooks.on_update);
+        self.forbid_waiting(hooks.on_fixed_update);
+        self.forbid_waiting(hooks.on_destroy);
+        Ok(hooks)
+    }
+
+    /// Declares that `hook` must not wait: a script whose implementation
+    /// of it waits (`wait(...)`, or calls a function that does) does not
+    /// compile. Use it for hooks called every frame (a wait there would
+    /// start a new coroutine each frame) and for hooks after which the
+    /// instance is gone. Other hooks that wait run as coroutines (see
+    /// [`Instance`](crate::Instance)).
+    pub fn forbid_waiting(&mut self, hook: HookId) {
+        self.no_wait_hooks.insert(hook.0);
+    }
+
+    /// May the hook named `name` wait (see [`HostRegistry::forbid_waiting`])?
+    /// `true` for names that are not hooks.
+    #[must_use]
+    pub fn hook_may_wait(&self, name: &str) -> bool {
+        self.hook_map
+            .get(name)
+            .is_none_or(|id| !self.no_wait_hooks.contains(id))
     }
 
     /// Enables typed messages between script instances.

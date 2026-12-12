@@ -878,6 +878,83 @@ pub(crate) enum Instr {
         a: Reg,
         b: Reg,
     },
+    /// Suspends the running coroutine (see `docs/spark/spec.md`,
+    /// "Coroutines"): `kind` is a [`WaitKind`] code, `src` its operand
+    /// (seconds, frames, or the entity of a signal) and `sig` the index of
+    /// the awaited signal in [`Module::wait_signals`] (signals only).
+    /// Execution continues at the next instruction when the host resumes
+    /// the coroutine.
+    Wait {
+        kind: u8,
+        src: Reg,
+        sig: u16,
+    },
+    /// Starts function `func` as a coroutine with the arguments in
+    /// `args..` (copied); `dst` receives its handle. It first runs in the
+    /// instance's next coroutine pass.
+    StartCo {
+        func: u16,
+        args: Reg,
+        dst: Reg,
+    },
+    /// A coroutine handle operation ([`CoOp`] code `op`) on `r[src]`;
+    /// `running` writes a `bool` to `dst`.
+    CoOp {
+        op: u8,
+        dst: Reg,
+        src: Reg,
+    },
+}
+
+/// What a [`Instr::Wait`] waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum WaitKind {
+    /// `wait(seconds)`: scaled game time.
+    Seconds = 0,
+    /// `wait_realtime(seconds)`: unscaled time.
+    Realtime = 1,
+    /// `wait_frames(n)` (and each frame of `wait_until`).
+    Frames = 2,
+    /// `wait_signal(sig)`.
+    Signal = 3,
+}
+
+impl WaitKind {
+    /// The kind with code `k`.
+    pub(crate) fn from_code(k: u8) -> Option<Self> {
+        Some(match k {
+            0 => Self::Seconds,
+            1 => Self::Realtime,
+            2 => Self::Frames,
+            3 => Self::Signal,
+            _ => return None,
+        })
+    }
+}
+
+/// Operations of [`Instr::CoOp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum CoOp {
+    /// `h.running()`.
+    Running = 0,
+    /// `h.stop()`.
+    Stop = 1,
+    /// `stop_coroutines()` (operand unused).
+    StopAll = 2,
+}
+
+impl CoOp {
+    /// The operation with code `k`.
+    pub(crate) fn from_code(k: u8) -> Option<Self> {
+        Some(match k {
+            0 => Self::Running,
+            1 => Self::Stop,
+            2 => Self::StopAll,
+            _ => return None,
+        })
+    }
 }
 
 impl Instr {
@@ -938,6 +1015,11 @@ pub(crate) struct Function {
     /// `mut fn` method: register 0 is not cleared on return, so the caller
     /// can write the (modified) receiver back.
     pub(crate) keep_receiver: bool,
+    /// The function can suspend: it waits (`wait`, `wait_frames`, ...) or
+    /// calls a function that does. It only runs inside a coroutine, always
+    /// in the interpreter (the native-code tiers refuse it; what it calls
+    /// is compiled as usual).
+    pub(crate) suspends: bool,
     /// Jump tables of `Switch` instructions (absolute pcs, indexed by tag).
     pub(crate) jump_tables: Vec<Box<[u32]>>,
     /// Debug information: where each named local lives and when it is in
@@ -1103,6 +1185,13 @@ pub struct Module<C> {
     pub(crate) jit: crate::jit::JitState<C>,
     /// What other scripts see of this script.
     pub(crate) interface: crate::interface::ScriptInterface,
+    /// Signals awaited by `wait_signal`: `(script path, signal name)`,
+    /// indexed by [`Instr::Wait`]'s `sig`.
+    pub(crate) wait_signals: Vec<(Rc<str>, Rc<str>)>,
+    /// The module starts, stops or queries coroutines (it has
+    /// `StartCo`/`CoOp`/`Wait` instructions): calls hand the instance's
+    /// coroutine table to the VM only then.
+    pub(crate) uses_coroutines: bool,
 }
 
 /// Counters of what the native-code tier did for one module

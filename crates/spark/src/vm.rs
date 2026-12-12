@@ -14,7 +14,8 @@ use profile::CallProfile;
 pub use profile::{CallRecord, MAX_RECORDS as MAX_CALL_RECORDS};
 
 use crate::builtins::{self, Builtin, MAX_STRING_LEN, TYPE_FAULT};
-use crate::bytecode::{Function, HostImport, Instr, Module, Reg};
+use crate::bytecode::{CoOp, Function, HostImport, Instr, Module, Reg, WaitKind};
+use crate::coroutine::{CoTable, Saved, Wait};
 use crate::debug::{
     CallOutcome, Debugger, PauseReason, Resume, StackFrame, Step, Variable, line_pause, step_pause,
 };
@@ -372,13 +373,13 @@ fn grow_window(regs: &mut Vec<Value>, base: usize) -> Option<()> {
 
 /// Interpreter position: where a call (re)starts.
 #[derive(Clone, Copy, Debug)]
-struct Pos {
+pub(crate) struct Pos {
     /// Current function.
-    cur: u32,
+    pub(crate) cur: u32,
     /// Next instruction.
-    pc: usize,
+    pub(crate) pc: usize,
     /// Register base of the current frame.
-    base: usize,
+    pub(crate) base: usize,
     /// Inside a write-back sequence (see `critical` in the interpreter).
     critical: bool,
     /// Source line the debugger last saw in the current frame (0: none).
@@ -395,6 +396,32 @@ pub(crate) enum Exit {
     /// they were at the fault. (Read only by the native-code tier.)
     #[cfg_attr(not(spark_jit), allow(dead_code))]
     Fault(Box<NestedFault>),
+    /// The running coroutine waits (its frames stay on the stacks).
+    Yield(Box<YieldPoint>),
+}
+
+/// Where a coroutine suspended (see [`Exit::Yield`]).
+pub(crate) struct YieldPoint {
+    pos: Pos,
+    wait: Wait,
+}
+
+/// How a coroutine run begins.
+pub(crate) enum CoStart {
+    /// Its first run: the function and its arguments.
+    New { func: u32, args: Vec<Value> },
+    /// After a wait.
+    Resume(Box<Saved>),
+}
+
+/// How a coroutine run ended.
+pub(crate) enum CoRun {
+    /// The coroutine's function returned.
+    Finished,
+    /// It waits again.
+    Waiting(Wait, Box<Saved>),
+    /// It paused in the debugger (continue it with `resume_paused`).
+    Paused,
 }
 
 /// Where a nested run faulted (see [`Exit::Fault`]).
@@ -429,6 +456,8 @@ struct Suspended {
     /// The step that was pending when the call paused (for
     /// [`Resume::Skip`]).
     step: Option<Step>,
+    /// The paused call is a coroutine run (it may wait when continued).
+    coroutine: bool,
 }
 
 /// The Spark virtual machine: register stack, call frames, RNG, output sink
@@ -456,6 +485,14 @@ pub struct Vm {
     depth_base: usize,
     /// Per-function call timing, while on (see [`Vm::set_call_profiling`]).
     profile: Option<Box<CallProfile>>,
+    /// The coroutines of the instance whose call is running (lent by the
+    /// instance for the call, see [`crate::coroutine`]).
+    pub(crate) co: CoTable,
+    /// The running top-level call is a coroutine run: `wait` suspends it.
+    in_coroutine: bool,
+    /// A paused coroutine run that waited when the debugger continued it
+    /// (taken by the instance, see [`Vm::take_yielded`]).
+    yielded: Option<(Wait, Box<Saved>)>,
 }
 
 impl fmt::Debug for Vm {
@@ -504,6 +541,9 @@ impl Vm {
             nested: false,
             depth_base: 0,
             profile: None,
+            co: CoTable::default(),
+            in_coroutine: false,
+            yielded: None,
         }
     }
 
@@ -697,6 +737,7 @@ impl Vm {
         meter: &mut Meter,
     ) -> Result<Value, RuntimeError> {
         let pos = self.enter(module, func, args)?;
+        let in_coroutine = std::mem::replace(&mut self.in_coroutine, false);
         let exit = if self.profile.is_some() {
             // The recording copy, watching no lines: this call never pauses.
             self.interpret::<C, true>(
@@ -709,7 +750,7 @@ impl Vm {
                 None,
                 false,
                 false,
-            )?
+            )
         } else {
             self.interpret::<C, false>(
                 module,
@@ -721,11 +762,14 @@ impl Vm {
                 None,
                 false,
                 false,
-            )?
+            )
         };
-        match exit {
+        self.in_coroutine = in_coroutine;
+        match exit? {
             Exit::Done(v) => Ok(v),
-            Exit::Pause(_) | Exit::Fault(_) => Err(self.internal_pause_error(module)),
+            Exit::Pause(_) | Exit::Fault(_) | Exit::Yield(_) => {
+                Err(self.internal_pause_error(module))
+            }
         }
     }
 
@@ -788,6 +832,7 @@ impl Vm {
             step: pending,
             instance: _,
             at,
+            coroutine,
         } = *susp;
         // Steps count call depth from the paused frame.
         let depth = frames.len();
@@ -809,6 +854,7 @@ impl Vm {
                         meter,
                         reason: again,
                         step: None,
+                        coroutine,
                     }));
                     return Ok(CallOutcome::Paused);
                 }
@@ -832,7 +878,8 @@ impl Vm {
         }
         self.regs = regs;
         self.frames = frames;
-        self.run_debuggable(
+        self.in_coroutine = coroutine;
+        let r = self.run_debuggable(
             module,
             globals,
             self_entity,
@@ -841,7 +888,11 @@ impl Vm {
             pos,
             deferred,
             instance,
-        )
+        );
+        if !self.suspended.is_some() {
+            self.in_coroutine = false;
+        }
+        r
     }
 
     /// Runs the interpreter for a debuggable call and parks its state if it
@@ -911,8 +962,19 @@ impl Vm {
                     meter,
                     reason,
                     step,
+                    coroutine: self.in_coroutine,
                 }));
                 Ok(CallOutcome::Paused)
+            }
+            Ok(Exit::Yield(point)) => {
+                // Only a coroutine run yields: its state goes to the
+                // instance (`take_yielded`); the call itself is done.
+                if let Some(d) = self.debugger.as_deref_mut() {
+                    d.call_finished();
+                }
+                let saved = self.save_yield(module, point.pos);
+                self.yielded = Some((point.wait, saved));
+                Ok(CallOutcome::Done(Value::Unit))
             }
             other => {
                 if let Some(d) = self.debugger.as_deref_mut() {
@@ -920,10 +982,142 @@ impl Vm {
                 }
                 other.map(|e| match e {
                     Exit::Done(v) => CallOutcome::Done(v),
-                    Exit::Pause(_) | Exit::Fault(_) => CallOutcome::Paused,
+                    Exit::Pause(_) | Exit::Fault(_) | Exit::Yield(_) => CallOutcome::Paused,
                 })
             }
         }
+    }
+
+    /// Runs a coroutine (its first run or after a wait) until it waits,
+    /// returns, faults or — with `debug` set to the instance and no other
+    /// call paused — pauses in the debugger. Every run is a top-level call
+    /// with its own instruction and allocation budget.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_coroutine<C>(
+        &mut self,
+        module: &Module<C>,
+        globals: &mut [Value],
+        self_entity: u64,
+        ctx: &mut C,
+        start: CoStart,
+        debug: Option<u64>,
+    ) -> Result<CoRun, RuntimeError> {
+        let pos = match start {
+            CoStart::New { func, args } => self.enter(module, func, &args)?,
+            CoStart::Resume(saved) => self.restore(module, *saved),
+        };
+        self.in_coroutine = true;
+        let r = match debug {
+            Some(instance) if self.suspended.is_none() => {
+                let meter = self.new_meter();
+                self.yielded = None;
+                match self.run_debuggable(
+                    module,
+                    globals,
+                    self_entity,
+                    ctx,
+                    meter,
+                    pos,
+                    None,
+                    instance,
+                ) {
+                    Ok(CallOutcome::Paused) => Ok(CoRun::Paused),
+                    Ok(CallOutcome::Done(_)) => Ok(match self.yielded.take() {
+                        Some((wait, saved)) => CoRun::Waiting(wait, saved),
+                        None => CoRun::Finished,
+                    }),
+                    Err(e) => Err(e),
+                }
+            }
+            _ => {
+                let mut meter = self.new_meter();
+                let exit = if self.profile.is_some() {
+                    self.interpret::<C, true>(
+                        module,
+                        globals,
+                        self_entity,
+                        ctx,
+                        &mut meter,
+                        pos,
+                        None,
+                        false,
+                        false,
+                    )
+                } else {
+                    self.interpret::<C, false>(
+                        module,
+                        globals,
+                        self_entity,
+                        ctx,
+                        &mut meter,
+                        pos,
+                        None,
+                        false,
+                        false,
+                    )
+                };
+                match exit {
+                    Ok(Exit::Done(_)) => Ok(CoRun::Finished),
+                    Ok(Exit::Yield(point)) => {
+                        let saved = self.save_yield(module, point.pos);
+                        Ok(CoRun::Waiting(point.wait, saved))
+                    }
+                    Ok(Exit::Pause(_) | Exit::Fault(_)) => Err(self.internal_pause_error(module)),
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        if !matches!(r, Ok(CoRun::Paused)) {
+            self.in_coroutine = false;
+        }
+        r
+    }
+
+    /// A paused coroutine run that waited when the debugger continued it:
+    /// what it waits for and its state (see [`Vm::run_coroutine`]).
+    pub(crate) fn take_yielded(&mut self) -> Option<(Wait, Box<Saved>)> {
+        self.yielded.take()
+    }
+
+    /// Is the paused call a coroutine run?
+    pub(crate) fn paused_coroutine(&self) -> bool {
+        self.suspended.as_ref().is_some_and(|s| s.coroutine)
+    }
+
+    /// Moves the frames and registers of a coroutine that waits at `pos`
+    /// out of the VM.
+    fn save_yield<C>(&mut self, module: &Module<C>, pos: Pos) -> Box<Saved> {
+        let top = module
+            .functions
+            .get(pos.cur as usize)
+            .map_or(0, |f| pos.base + f.num_regs as usize)
+            .min(self.regs.len());
+        let regs = self.regs[..top].iter_mut().map(std::mem::take).collect();
+        let frames = std::mem::take(&mut self.frames);
+        Box::new(Saved { regs, frames, pos })
+    }
+
+    /// Puts a suspended coroutine's frames and registers back on the
+    /// stacks; where it continues.
+    fn restore<C>(&mut self, module: &Module<C>, saved: Saved) -> Pos {
+        let Saved { regs, frames, pos } = saved;
+        self.frames.clear();
+        self.frames.extend(frames);
+        if self.regs.len() < regs.len() {
+            self.regs.resize(regs.len(), Value::Unit);
+        }
+        for (slot, v) in self.regs.iter_mut().zip(regs) {
+            *slot = v;
+        }
+        if let Some(p) = self.profile.as_deref_mut() {
+            p.begin();
+            for fi in self.frames.iter().map(|fr| fr.func).chain([pos.cur]) {
+                if let Some(f) = module.functions.get(fi as usize) {
+                    p.enter(&f.name, &f.path);
+                }
+            }
+        }
+        pos
     }
 
     #[cold]
@@ -1082,8 +1276,12 @@ impl Vm {
             nested,
             depth_base,
             profile,
+            co,
+            in_coroutine,
+            yielded: _,
         } = self;
         let nested = *nested;
+        let in_coroutine = *in_coroutine;
         // The limit (for messages), and the frames this run may still push
         // on top of what is below it (for the checks).
         let max_depth = config.max_call_depth.max(1);
@@ -1347,6 +1545,7 @@ impl Vm {
                             print_handler: &mut *print_handler,
                             output: &mut *output,
                             outbox: &mut *outbox,
+                            co: &mut *co,
                             self_entity,
                             max_depth: depth_limit,
                             call_depth_max: max_depth,
@@ -2409,6 +2608,96 @@ impl Vm {
                     });
                 }
 
+                Instr::Wait { kind, src, sig } => {
+                    let (x, n, e) = match &reg!(src) {
+                        Value::Float(x) => (*x, 0, 0),
+                        Value::Int(n) => (0.0, *n, 0),
+                        Value::Entity(e) => (0.0, 0, *e),
+                        _ => fault!(TYPE_FAULT),
+                    };
+                    let wait = match WaitKind::from_code(kind) {
+                        Some(WaitKind::Seconds | WaitKind::Realtime) if !x.is_finite() => {
+                            fault!(format!("`wait` needs a finite number of seconds, got {x}"));
+                        }
+                        Some(WaitKind::Seconds) => Wait::Seconds(x.max(0.0)),
+                        Some(WaitKind::Realtime) => Wait::Realtime(x.max(0.0)),
+                        Some(WaitKind::Frames) => {
+                            Wait::Frames(u64::try_from(n).unwrap_or(0).max(1))
+                        }
+                        Some(WaitKind::Signal) => {
+                            if e == crate::INVALID_ENTITY {
+                                fault!(
+                                    "`wait_signal` on a handle whose entity is not set (it would wait forever)"
+                                );
+                            }
+                            let Some((script, signal)) = module.wait_signals.get(usize::from(sig))
+                            else {
+                                fault!("internal error: invalid signal index");
+                            };
+                            Wait::Signal {
+                                entity: e,
+                                script: Rc::clone(script),
+                                signal: Rc::clone(signal),
+                            }
+                        }
+                        None => fault!("internal error: invalid wait kind"),
+                    };
+                    if !in_coroutine || nested || critical {
+                        fault!(
+                            "`wait` can only run in a coroutine: start the function with `start(f)`"
+                        );
+                    }
+                    meter.fuel = budget;
+                    *last_instructions = meter.used();
+                    let line = f.spans.get(pc - 1).map_or(0, |s| s.line);
+                    return Ok(Exit::Yield(Box::new(YieldPoint {
+                        pos: Pos {
+                            cur,
+                            pc,
+                            base,
+                            critical: false,
+                            line,
+                        },
+                        wait,
+                    })));
+                }
+                Instr::StartCo { func, args, dst } => {
+                    let Some(callee) = module.functions.get(usize::from(func)) else {
+                        fault!("internal error: invalid function index");
+                    };
+                    let n = callee.params.len();
+                    let first = usize::from(args);
+                    let Some(window) = regs.get(first..first + n) else {
+                        fault!("internal error: register out of range");
+                    };
+                    let values: Vec<Value> = window.to_vec();
+                    metered!(meter.alloc(n * size_of::<Value>()));
+                    match co.start(u32::from(func), values) {
+                        Ok(id) => set!(dst, Value::Int(id)),
+                        Err(e) => fault!(e),
+                    }
+                }
+                Instr::CoOp { op, dst, src } => {
+                    let id = match &reg!(src) {
+                        Value::Int(i) => *i,
+                        _ => 0,
+                    };
+                    match CoOp::from_code(op) {
+                        Some(CoOp::Running) => match co.running(id) {
+                            Ok(b) => set!(dst, Value::Bool(b)),
+                            Err(e) => fault!(e),
+                        },
+                        Some(CoOp::Stop) => {
+                            if let Err(e) = co.stop(id) {
+                                fault!(e);
+                            }
+                        }
+                        Some(CoOp::StopAll) => {
+                            co.stop_all();
+                        }
+                        None => fault!("internal error: invalid coroutine operation"),
+                    }
+                }
                 Instr::CheckSame { a, b } => {
                     let same = match (&reg!(a), &reg!(b)) {
                         (Value::Struct(x), Value::Struct(y)) => Rc::ptr_eq(x, y),
@@ -2504,6 +2793,7 @@ pub(crate) struct NestedVm<'a, C> {
     pub print_handler: &'a mut Option<Box<dyn FnMut(&str)>>,
     pub output: &'a mut OutputBuffer,
     pub outbox: &'a mut Vec<Message>,
+    pub co: &'a mut CoTable,
     pub self_entity: u64,
 }
 
@@ -2561,6 +2851,9 @@ pub(crate) fn call_nested<C>(
         nested: true,
         depth_base,
         profile: None,
+        co: std::mem::take(n.co),
+        in_coroutine: false,
+        yielded: None,
     };
     let pos = Pos {
         cur: func,
@@ -2589,6 +2882,7 @@ pub(crate) fn call_nested<C>(
     *n.print_handler = vm.print_handler.take();
     *n.output = std::mem::take(&mut vm.output);
     *n.outbox = std::mem::take(&mut vm.outbox);
+    *n.co = std::mem::take(&mut vm.co);
     match r {
         Err(payload) => std::panic::resume_unwind(payload),
         Ok(Ok(Exit::Done(v))) => Nested::Done(v),
@@ -2601,7 +2895,7 @@ pub(crate) fn call_nested<C>(
         },
         // Neither can happen (no debugger, and internal errors are raised
         // before the run starts); reported as a fault at the call.
-        Ok(Ok(Exit::Pause(_))) => Nested::Fault {
+        Ok(Ok(Exit::Pause(_) | Exit::Yield(_))) => Nested::Fault {
             cur: func,
             pc: 0,
             base,

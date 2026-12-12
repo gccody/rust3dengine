@@ -60,6 +60,10 @@ pub enum Type {
     /// ([`Value::Entity`]); its members are reached through the host
     /// (see [`HostRegistry::enable_script_handles`](crate::HostRegistry::enable_script_handles)).
     Script(Rc<ScriptType>),
+    /// `coroutine` — a handle to a coroutine started with `start(f, ...)`
+    /// (see `docs/spark/spec.md`, "Coroutines"). Represented at run time
+    /// as an [`Value::Int`] id; `0` (the default) is no coroutine.
+    Coroutine,
 }
 
 /// Descriptor of a [`Type::Script`]: the script file a handle refers to.
@@ -526,13 +530,23 @@ impl Type {
             "vec3" => Type::Vec3,
             "quat" => Type::Quat,
             "entity" => Type::Entity,
+            "coroutine" => Type::Coroutine,
             _ => return None,
         })
     }
 
     /// Names of the built-in named types.
     pub(crate) const BUILTIN_NAMES: &'static [&'static str] = &[
-        "unit", "bool", "int", "float", "str", "vec2", "vec3", "quat", "entity",
+        "unit",
+        "bool",
+        "int",
+        "float",
+        "str",
+        "vec2",
+        "vec3",
+        "quat",
+        "entity",
+        "coroutine",
     ];
 
     /// Returns `true` for `int` and `float`.
@@ -672,6 +686,7 @@ impl Type {
             Type::Vec3 => Value::Vec3(glam::Vec3::ZERO),
             Type::Quat => Value::from(glam::Quat::IDENTITY),
             Type::Entity | Type::Script(_) => Value::Entity(crate::INVALID_ENTITY),
+            Type::Coroutine => Value::Int(0),
             Type::Array(_) => Value::array(Vec::new()),
             Type::Map(..) => Value::empty_map(),
             Type::Struct(s) => s.default_value(),
@@ -734,6 +749,7 @@ impl fmt::Display for Type {
             Type::Struct(s) => f.write_str(&s.name),
             Type::Enum(e) => f.write_str(&e.name),
             Type::Script(s) => f.write_str(&s.name),
+            Type::Coroutine => f.write_str("coroutine"),
         }
     }
 }

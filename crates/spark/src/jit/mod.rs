@@ -768,6 +768,8 @@ pub(crate) struct Entry<'a, 'm, C> {
     pub print_handler: &'a mut Option<Box<dyn FnMut(&str)>>,
     pub output: &'a mut OutputBuffer,
     pub outbox: &'a mut Vec<Message>,
+    /// The running instance's coroutines (`start`, `stop`).
+    pub co: &'a mut crate::coroutine::CoTable,
     pub self_entity: u64,
     /// Frames the interpreter may still push on top of `frames`.
     pub max_depth: usize,
@@ -980,6 +982,7 @@ pub(crate) fn enter<C>(
         print_handler: std::ptr::from_mut(e.print_handler),
         output: std::ptr::from_mut(e.output),
         outbox: std::ptr::from_mut(e.outbox),
+        co: std::ptr::from_mut(e.co),
         excess,
         deferred: e.deferred.take(),
         fault: None,

@@ -18,7 +18,7 @@
 use crate::builtins::Builtin;
 use crate::bytecode::{
     ExportInfo, ExportSlot, Function, GlobalInfo, GlobalInit, HostImport, ImportFn, Instr,
-    LocalDebug, MessageHandler, Module, Reg,
+    LocalDebug, MessageHandler, Module, Reg, WaitKind,
 };
 use crate::check::{ImportKey, ScriptImportKey};
 use crate::diagnostic::Diagnostic;
@@ -199,6 +199,14 @@ pub(crate) fn generate<C>(
         }
     }
     let jit = crate::jit::JitState::new(functions.len());
+    let uses_coroutines = functions.iter().any(|f| {
+        f.code.iter().any(|i| {
+            matches!(
+                i,
+                Instr::Wait { .. } | Instr::StartCo { .. } | Instr::CoOp { .. }
+            )
+        })
+    });
     let module = Module {
         jit,
         source_paths: source_paths.into_boxed_slice(),
@@ -229,6 +237,8 @@ pub(crate) fn generate<C>(
         hook_names,
         warnings,
         interface: program.interface,
+        wait_signals: program.wait_signals,
+        uses_coroutines,
     };
     // Ahead-of-time code from a loaded library, if one has code for it.
     crate::jit::attach_aot(&module);
@@ -467,7 +477,9 @@ impl FnGen {
     }
 
     fn finish_fn(self, f: &TFunction) -> (Function, Vec<Diagnostic>) {
-        self.finish(&f.name, &f.path, f.params.clone(), f.ret.clone())
+        let (mut func, errors) = self.finish(&f.name, &f.path, f.params.clone(), f.ret.clone());
+        func.suspends = f.suspends;
+        (func, errors)
     }
 
     fn function_with(f: &TFunction, fuse: bool) -> Self {
@@ -518,6 +530,7 @@ impl FnGen {
                 iconsts: self.iconsts,
                 clear_on_return: self.clear,
                 keep_receiver: self.keep_receiver,
+                suspends: false,
                 jump_tables: self.jump_tables,
                 locals: self.debug_locals,
             },
@@ -2125,6 +2138,70 @@ impl FnGen {
                 let src = self.expr_any(msg);
                 self.emit(Instr::Broadcast { src }, span);
             }
+            TExprKind::Wait(kind, arg) => {
+                let src = self.expr_any(arg);
+                self.emit(
+                    Instr::Wait {
+                        kind: *kind,
+                        src,
+                        sig: 0,
+                    },
+                    span,
+                );
+            }
+            TExprKind::WaitSignal(entity, sig) => {
+                let src = self.expr_any(entity);
+                let sig = u16::try_from(*sig).unwrap_or(u16::MAX);
+                self.emit(
+                    Instr::Wait {
+                        kind: WaitKind::Signal as u8,
+                        src,
+                        sig,
+                    },
+                    span,
+                );
+            }
+            TExprKind::WaitUntil(cond) => {
+                // `while not cond { wait_frames(1) }`: the condition is
+                // evaluated again after every frame.
+                let top = self.here();
+                let inner = self.next_reg;
+                let c = self.expr_any(cond);
+                let exit = self.emit(Instr::JumpIfTrue { cond: c, target: 0 }, span);
+                self.next_reg = inner;
+                let one = self.alloc();
+                self.emit(Instr::LoadInt { dst: one, value: 1 }, span);
+                self.emit(
+                    Instr::Wait {
+                        kind: WaitKind::Frames as u8,
+                        src: one,
+                        sig: 0,
+                    },
+                    span,
+                );
+                self.emit(Instr::Jump { target: top }, span);
+                let end = self.here();
+                self.patch(exit, end);
+            }
+            TExprKind::StartCo(func, args) => {
+                let base = self.args_window(args);
+                let func = u16::try_from(*func).unwrap_or(u16::MAX);
+                self.emit(
+                    Instr::StartCo {
+                        func,
+                        args: base,
+                        dst,
+                    },
+                    span,
+                );
+            }
+            TExprKind::CoOp(op, handle) => {
+                let src = match handle {
+                    Some(h) => self.expr_any(h),
+                    None => dst,
+                };
+                self.emit(Instr::CoOp { op: *op, dst, src }, span);
+            }
             // Consumed by the checker; an error was reported if one remains.
             TExprKind::Error | TExprKind::SignalRef(_) | TExprKind::FnRef(_) => {}
         }
@@ -2320,6 +2397,11 @@ fn has_effects(e: &TExpr) -> bool {
         | TExprKind::CallMut { .. }
         | TExprKind::Send(..)
         | TExprKind::Broadcast(..)
+        | TExprKind::Wait(..)
+        | TExprKind::WaitUntil(..)
+        | TExprKind::WaitSignal(..)
+        | TExprKind::StartCo(..)
+        | TExprKind::CoOp(..)
         | TExprKind::Print(..) => true,
         TExprKind::CallBuiltin(b, args) => !b.is_pure() || any(args),
         TExprKind::Const(_)
