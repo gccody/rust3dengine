@@ -1596,7 +1596,12 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
     // small view, and hidden by View › Orientation widget.
     if ui.view.orientation {
         let radius = orientation_radius(rect);
-        let center = egui::pos2(rect.max.x - radius - 22.0, rect.min.y + radius + 22.0);
+        let hud = if core.is_playing() || !ui.view.game_ui {
+            Vec::new()
+        } else {
+            game_ui_rects(core, ui)
+        };
+        let center = orientation_center(rect, radius, &hud);
         orientation_widget(u, core, ui, center, radius, rect);
     }
     super::mini_inspector::show(&ctx, core, ui, rect);
@@ -1845,6 +1850,81 @@ pub fn nav_handle_centers(center: Pos2, radius: f32) -> [Pos2; 2] {
 
 /// Radius of the pan and zoom handles under the orientation widget.
 const NAV_HANDLE_RADIUS: f32 = 11.0;
+
+/// The screen area the orientation widget centred at `center` covers,
+/// with its pan and zoom handles.
+pub fn orientation_footprint(center: Pos2, radius: f32) -> Rect {
+    let handles = nav_handle_centers(center, radius);
+    Rect::from_min_max(
+        egui::pos2(center.x - radius - 4.0, center.y - radius - 4.0),
+        egui::pos2(
+            center.x + radius + 4.0,
+            handles[0].y + NAV_HANDLE_RADIUS + 4.0,
+        ),
+    )
+}
+
+/// Where the orientation widget goes in a view of `view`: the top-right
+/// corner, moved down below the game-UI elements the edit-mode preview
+/// draws there (`hud`, in points: a HUD timer pinned to the corner), so
+/// neither covers the other, as Unity keeps its scene gizmo clear of the
+/// overlays. When there is no room below them it stays in the corner.
+pub fn orientation_center(view: Rect, radius: f32, hud: &[Rect]) -> Pos2 {
+    let corner = egui::pos2(view.max.x - radius - 22.0, view.min.y + radius + 22.0);
+    let mut center = corner;
+    for _ in 0..8 {
+        let area = orientation_footprint(center, radius);
+        if area.max.y > view.max.y {
+            break;
+        }
+        let Some(bottom) = hud
+            .iter()
+            .filter(|r| r.intersects(area))
+            .map(|r| r.max.y)
+            .reduce(f32::max)
+        else {
+            return center;
+        };
+        center.y = bottom + radius + 10.0;
+    }
+    corner
+}
+
+/// Screen rects (points) of the game-UI elements that draw something in
+/// the edit-mode preview: non-empty texts, images and controls (not empty
+/// boxes such as a message text waiting for the game's end). From the
+/// preview's last layout.
+fn game_ui_rects(core: &EditorCore, ui: &UiState) -> Vec<Rect> {
+    use ember_runtime::core::ui::{
+        UiButton, UiDropdown, UiImage, UiSlider, UiText, UiTextField, UiToggle,
+    };
+    let Some(v) = &ui.ui_tools.view else {
+        return Vec::new();
+    };
+    let world = core.active_world();
+    let draws = |id: EntityId| match world.get::<UiText>(id) {
+        Some(t) => !t.text.trim().is_empty(),
+        None => {
+            world.has::<UiImage>(id)
+                || world.has::<UiButton>(id)
+                || world.has::<UiToggle>(id)
+                || world.has::<UiSlider>(id)
+                || world.has::<UiTextField>(id)
+                || world.has::<UiDropdown>(id)
+        }
+    };
+    let l = &v.layout;
+    (0..l.nodes.len())
+        .filter(|&i| world.contains(l.nodes[i].entity) && draws(l.nodes[i].entity))
+        .filter_map(|i| {
+            let f = ui_tools::edit_frame(l, i)?;
+            let q = f.space.quad(f.rect)?;
+            let pts: Vec<Pos2> = q.iter().map(|p| v.map.to_points(*p)).collect();
+            let r = Rect::from_points(&pts);
+            r.is_finite().then_some(r)
+        })
+        .collect()
+}
 
 /// The orientation widget: click an axis to look along it, the hub toggles
 /// orthographic. Dragging it orbits, and the hand and magnifier under it pan
@@ -2505,6 +2585,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_orientation_widget_moves_below_a_hud_in_its_corner() {
+        let view = Rect::from_min_size(egui::pos2(200.0, 100.0), egui::vec2(800.0, 500.0));
+        let r = orientation_radius(view);
+        let corner = orientation_center(view, r, &[]);
+        assert_eq!(corner, egui::pos2(1000.0 - r - 22.0, 100.0 + r + 22.0));
+        // A score at the left does not move it.
+        let score = Rect::from_min_size(egui::pos2(220.0, 110.0), egui::vec2(300.0, 40.0));
+        assert_eq!(orientation_center(view, r, &[score]), corner);
+        // A timer in the corner: the widget goes below it, clear of it.
+        let timer = Rect::from_min_max(egui::pos2(880.0, 110.0), egui::pos2(990.0, 150.0));
+        let c = orientation_center(view, r, &[score, timer]);
+        assert!(c.y > corner.y);
+        assert!(!orientation_footprint(c, r).intersects(timer));
+        assert!(orientation_footprint(c, r).max.y <= view.max.y);
+        // No room below (a full-height panel at the right): stays put.
+        let side = Rect::from_min_max(egui::pos2(900.0, 100.0), egui::pos2(1000.0, 600.0));
+        assert_eq!(orientation_center(view, r, &[side]), corner);
+    }
 
     #[test]
     fn regaining_game_input_does_not_jump_the_camera() {

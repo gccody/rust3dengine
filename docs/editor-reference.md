@@ -270,7 +270,10 @@ they read: Position X, Y, Z, then Rotation, then Scale.
 While playing, click the Scene view to give the game the keyboard and mouse
 (that click only hands the input over: it does not reach the game or select
 anything); **Shift+Esc**, or a click on any other panel or a script tab,
-gives them back to the editor.
+gives them back to the editor. The play controls' key chords work from
+anywhere, the game included: **Shift+F5** stops and **Ctrl+P** plays or
+stops whichever panel has the keys (plain **F5** stays the game's while it
+has the keyboard).
 
 ## Saving and recovery
 
@@ -334,8 +337,10 @@ same sources as the editor wins, and a stale one (say, an old
 
 When the export is done the dialog shows where the game is, its size and
 anything left to do, with **Open Folder** and, for the system the editor
-runs on, **Play**. **Create .zip** packs the game and its `.pak` (or the
-macOS app) into `<game>-<system>.zip` next to the system's folder (for
+runs on, **Play**, and **Done** (or Enter) to close it. **Create .zip**
+packs the game, its `.pak` and, when scripts were compiled to native code,
+its scripts library (`<game>_scripts.so`/`.dll`; or the whole macOS app)
+into `<game>-<system>.zip` next to the system's folder (for
 example `my_game-build/my-game-windows.zip`; inside the folder when you
 typed another one), with the executable permission Linux and macOS need
 recorded inside, whichever system you export on. The zip is made in the

@@ -204,13 +204,22 @@ pub fn share_text(report: &ExportReport, zip: &Path) -> String {
             "To share the game, send your friends one file: \"Create .zip\" packs the app into {zip_name}. They unzip it and open the app."
         ),
         t => {
-            let exe = report
-                .executable
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let name = |p: &Path| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            };
+            let exe = name(&report.executable);
+            let packed = match &report.native_scripts {
+                Some(n) => format!(
+                    "{exe}, its assets ({}) and its compiled scripts ({})",
+                    name(&report.bundle),
+                    name(&n.library)
+                ),
+                None => format!("{exe} and its assets ({})", name(&report.bundle)),
+            };
             format!(
-                "To share the game, send your friends one file: \"Create .zip\" packs {exe} and its .pak into {zip_name}. They unzip it on {} and start {exe}.",
+                "To share the game, send your friends one file: \"Create .zip\" packs {packed} into {zip_name}. They unzip it on {} and start {exe}.",
                 t.label()
             )
         }
@@ -642,7 +651,10 @@ fn show_result(
                     }
                 }
                 u.with_layout(egui::Layout::right_to_left(egui::Align::Min), |u| {
-                    if widgets::primary_button(u, "Close").clicked() {
+                    if widgets::primary_button(u, "Done")
+                        .on_hover_text("Close this page (Enter)")
+                        .clicked()
+                    {
                         action = Some(ResultAction::Close);
                     }
                 });
@@ -1200,7 +1212,8 @@ mod tests {
         // The page describes what the zip holds: the game and its .pak.
         assert!(
             r.share.contains("one file")
-                && r.share.contains("space-game.exe and its .pak")
+                && r.share
+                    .contains("space-game.exe and its assets (space-game.pak)")
                 && r.share.contains("space-game-windows.zip")
                 && !r.share.contains("folder"),
             "{}",
@@ -1287,6 +1300,55 @@ mod tests {
         let mut slot = Some(job);
         forget_finished_zip(&mut slot);
         assert!(slot.is_some());
+    }
+
+    #[test]
+    fn the_share_text_names_every_file_the_zip_packs() {
+        let out = Path::new("/out/game");
+        let mut r = report(ExportTarget::Windows, out);
+        let text = share_text(&r, Path::new("/out/space-game-windows.zip"));
+        assert!(
+            text.contains("space-game.exe and its assets (space-game.pak)"),
+            "{text}"
+        );
+        r.native_scripts = Some(ember_runtime::export_scripts::NativeScripts {
+            library: out.join("space-game_scripts.dll"),
+            modules: 3,
+            functions: 12,
+            bytes: 1 << 20,
+        });
+        let text = share_text(&r, Path::new("/out/space-game-windows.zip"));
+        for file in [
+            "space-game.exe",
+            "space-game.pak",
+            "space-game_scripts.dll",
+            "space-game-windows.zip",
+        ] {
+            assert!(text.contains(file), "{file} missing: {text}");
+        }
+    }
+
+    #[test]
+    fn done_closes_the_result_page() {
+        let mut h = crate::gui::harness::Harness::new();
+        let mut d = ExportDialog::with_toolchain("/out".into(), &Prefs::default(), no_tools());
+        d.finish(&report(ExportTarget::Windows, Path::new("/out/game")));
+        h.ui.dialog = Some(Dialog::Export(Box::new(d)));
+        h.idle();
+        h.idle();
+        assert!(h.find("Game Exported").is_some(), "{:?}", h.texts());
+        let done = h.find("Done").expect("a Done button");
+        h.click(done.center());
+        h.idle();
+        assert!(h.ui.dialog.is_none(), "Done closes the page");
+        // Enter closes it as well.
+        let mut d = ExportDialog::with_toolchain("/out".into(), &Prefs::default(), no_tools());
+        d.finish(&report(ExportTarget::Windows, Path::new("/out/game")));
+        h.ui.dialog = Some(Dialog::Export(Box::new(d)));
+        h.idle();
+        h.key(egui::Key::Enter, egui::Modifiers::NONE);
+        h.idle();
+        assert!(h.ui.dialog.is_none(), "Enter closes the page");
     }
 
     #[test]

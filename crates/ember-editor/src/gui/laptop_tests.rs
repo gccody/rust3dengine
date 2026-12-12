@@ -940,3 +940,57 @@ fn documentation_opens_as_a_panel_beside_the_scene_and_can_float() {
     h.idle();
     assert!(h.ui.doc_viewer.is_none());
 }
+
+#[test]
+fn play_and_stop_keys_work_from_every_panel() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    let panel = h.panel(&Tab::Hierarchy);
+    let shift_f5 = |h: &mut Harness| h.key(egui::Key::F5, Modifiers::SHIFT);
+    for place in [
+        "hierarchy",
+        "inspector",
+        "game",
+        "game then hierarchy",
+        "assets",
+    ] {
+        h.key(egui::Key::F5, Modifiers::NONE);
+        h.idle();
+        assert!(h.core.is_playing(), "{place}: F5 plays");
+        h.idle();
+        match place {
+            "hierarchy" => {
+                let row = h.find_in("Main Camera", panel).expect("a row");
+                h.click(row.center());
+            }
+            "inspector" => {
+                let row = h.find_in("Main Camera", panel).expect("a row");
+                h.click(row.center());
+                h.idle();
+                let inspector = h.panel(&Tab::Inspector);
+                h.click(inspector.center());
+            }
+            "game" => {
+                let view = h.ui.viewport_rect;
+                h.click(view.center());
+                h.idle();
+                assert!(h.ui.game_input, "the game has the keyboard");
+            }
+            "game then hierarchy" => {
+                let view = h.ui.viewport_rect;
+                h.click(view.center());
+                h.idle();
+                let row = h.find_in("Main Camera", panel).expect("a row");
+                h.click(row.center());
+            }
+            _ => {
+                let assets = h.panel(&Tab::Assets);
+                h.click(assets.center());
+            }
+        }
+        h.idle();
+        shift_f5(&mut h);
+        h.idle();
+        assert!(!h.core.is_playing(), "{place}: the first Shift+F5 stops");
+    }
+}

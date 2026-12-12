@@ -444,14 +444,30 @@ impl EditorCore {
                 }
                 GameplayPreset::GameRules => {
                     // The rules live on an empty entity; the texts on a screen canvas.
-                    let canvas = w.spawn_named("HUD");
+                    let canvas = w.spawn_named(super::unique_instance_name(w, "HUD"));
                     w.insert(canvas, ember_runtime::core::ui::UiCanvas::default())
                         .map_err(err)?;
+                    // What the rules script shows at the start, so the
+                    // scene view's preview matches the game: the score,
+                    // and the coins when the level has some already.
+                    let coins = w
+                        .entities()
+                        .into_iter()
+                        .filter(|&e| {
+                            w.get::<Tags>(e)
+                                .is_some_and(|t| t.0.iter().any(|x| x == "coin"))
+                        })
+                        .count();
+                    let score_line = if coins > 0 {
+                        format!("Score 0   Coins 0 / {coins}")
+                    } else {
+                        "Score 0".to_string()
+                    };
                     hud_text(
                         w,
                         canvas,
                         "Score Text",
-                        "Coins: 0",
+                        &score_line,
                         [0.0, 0.0],
                         [32.0, 24.0],
                         [560.0, 72.0],
@@ -624,5 +640,28 @@ mod tests {
         let at = core.world.live_global_transform(c).translation();
         assert!((at.x - 4.0).abs() < 1e-4, "kept its place: {at}");
         assert!(core.world.editor_flags(c).select_as_group);
+        // The HUD shows what the rules script will show at the start.
+        core.create_gameplay(GameplayPreset::GameRules, Vec3::ZERO, None)
+            .unwrap();
+        let score = core.world.find_by_name("Score Text").unwrap();
+        let text = core
+            .world
+            .get::<UiText>(score)
+            .map(|t| t.text.clone());
+        assert_eq!(text.as_deref(), Some("Score 0   Coins 0 / 2"));
+        // A level that already has a "HUD" gets a numbered canvas.
+        let canvas = core.world.parent(score).unwrap();
+        assert_eq!(core.world.name(canvas), "HUD");
+        core.create_gameplay(GameplayPreset::GameRules, Vec3::ZERO, None)
+            .unwrap();
+        let huds: Vec<String> = core
+            .world
+            .entities()
+            .into_iter()
+            .map(|e| core.world.name(e).to_string())
+            .filter(|n| n.starts_with("HUD"))
+            .collect();
+        assert_eq!(huds.len(), 2, "{huds:?}");
+        assert_ne!(huds[0], huds[1], "{huds:?}");
     }
 }

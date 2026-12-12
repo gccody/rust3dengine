@@ -1023,6 +1023,14 @@ impl Command {
         )
     }
 
+    /// Play mode controls (Play/Stop, Stop, Pause): their chords (Shift+F5,
+    /// Ctrl+P) reach the editor even while the running game has the
+    /// keyboard, as Ctrl+P does in Unity's game view, so stopping never
+    /// needs a click out of the game first. Plain keys (F5) stay the game's.
+    pub fn controls_play(self) -> bool {
+        matches!(self, Command::PlayToggle | Command::Stop | Command::Pause)
+    }
+
     /// Debugger commands: their function keys also work while a text field
     /// (the script editor) has focus, and they leave their keys to other
     /// commands while disabled (F5 plays and F10 steps a frame unless a
@@ -1549,7 +1557,7 @@ pub fn handle_shortcuts(
         return;
     }
     // While the game has the keyboard only the debugger's keys (Break, ...)
-    // reach the editor.
+    // and the play controls' chords (Shift+F5, ...) reach the editor.
     let game = ui.game_input;
     // A rename that has not reached its text field yet (the hierarchy
     // row or the rename window appears next frame) already owns the
@@ -1576,7 +1584,10 @@ pub fn handle_shortcuts(
     let mut refused: Option<(Command, KeyboardShortcut)> = None;
     ctx.input_mut(|i| {
         for (cmd, shortcut, _) in keymap.match_order() {
-            if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug()) {
+            // A chord (Shift+F5, Ctrl+P) stops the game from inside it; a
+            // plain key (F5, F8) stays the game's.
+            let play_chord = cmd.controls_play() && !shortcut.modifiers.is_none();
+            if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug() && !play_chord) {
                 continue;
             }
             // Flying takes the letter keys, with Shift for speed.
