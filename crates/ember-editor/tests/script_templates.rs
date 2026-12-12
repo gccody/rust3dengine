@@ -2306,3 +2306,217 @@ fn the_title_screen_quits_and_can_show_on_every_restart() {
     assert_eq!(sim.state.time.time_scale, 0.0);
     assert_no_errors(&sim);
 }
+
+/// A level built with Create → Gameplay in the editor (`build` places the
+/// pieces), with the floor, a Spawn Point at the origin and a Player
+/// Character with the Player controller, played from its project folder.
+/// Returns the folder, the game and the player.
+fn gameplay_level(
+    build: impl FnOnce(&mut ember_editor::core::EditorCore),
+) -> (tempfile::TempDir, Simulation, EntityId) {
+    use ember_editor::core::{EditorCore, GameplayPreset};
+    use ember_runtime::core::assets::FsAssetSource;
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    core.write_script(
+        "scripts/player.spk",
+        script_templates::source("Player controller"),
+        true,
+    )
+    .unwrap();
+    core.create_gameplay(GameplayPreset::SpawnPoint, Vec3::ZERO, None)
+        .unwrap();
+    build(&mut core);
+    let mut p = EntityId::INVALID;
+    core.edit("level", |w, _| {
+        floor(w);
+        p = player(w, Vec3::new(0.0, 0.2, 0.0), &[]);
+        Ok(())
+    })
+    .unwrap();
+    let scene = SceneFile::from_world(&core.world, "Level", SceneSettings::default());
+    let assets: Arc<dyn AssetSource> = Arc::new(FsAssetSource::new(dir.path()));
+    let mut sim = Simulation::new(
+        &scene,
+        assets,
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap();
+    sim.state.screen_size = Vec2::new(1280.0, 720.0);
+    sim.start();
+    (dir, sim, p)
+}
+
+fn ui_says(sim: &Simulation, needle: &str) -> bool {
+    sim.state.ui.iter().any(
+        |c| matches!(c, ember_runtime::hud::UiCommand::Text { text, .. } if text.contains(needle)),
+    )
+}
+
+#[test]
+fn a_disappearing_platform_flashes_drops_the_player_and_comes_back() {
+    use ember_editor::core::GameplayPreset;
+    let at = Vec3::new(8.0, 3.0, 0.0);
+    let mut platform = EntityId::INVALID;
+    let (_dir, mut sim, p) = gameplay_level(|core| {
+        platform = core
+            .create_gameplay(GameplayPreset::DisappearingPlatform, at, None)
+            .unwrap();
+    });
+    let top = pos(&sim, platform).y + 0.25;
+    let color = |sim: &Simulation| {
+        sim.state
+            .world
+            .get::<ember_runtime::core::MeshRenderer>(platform)
+            .unwrap()
+            .material
+            .base_color
+    };
+    let base = color(&sim);
+    sim.step_frames(30, DT);
+    // The player lands on it.
+    teleport(&mut sim, p, Vec3::new(at.x, top + 1.2, at.z));
+    sim.step_frames(20, DT);
+    assert!(
+        (pos(&sim, p).y - (top + 1.0)).abs() < 0.15,
+        "standing on it: {}",
+        pos(&sim, p)
+    );
+    // It warns by flashing before it goes.
+    let mut flashed = false;
+    for _ in 0..40 {
+        sim.step_frames(1, DT);
+        flashed |= color(&sim) != base;
+    }
+    assert!(flashed, "it flashes as a warning");
+    assert!(!flag(&sim, platform, "gone"), "still there while warning");
+    // Gone: the player falls through and it is a faint ghost.
+    assert!(step_until(&mut sim, 60, |s| flag(s, platform, "gone")));
+    sim.step_frames(30, DT);
+    assert!(pos(&sim, p).y < top, "fell through: {}", pos(&sim, p));
+    let c = color(&sim);
+    assert!(c.w < 0.5, "see-through while gone: {c}");
+    // Back after `gone_time`.
+    assert!(step_until(&mut sim, 240, |s| !flag(s, platform, "gone")));
+    assert_eq!(color(&sim), base, "solid colour again");
+    let solid = !sim.state.world.get::<Collider>(platform).unwrap().is_sensor;
+    assert!(solid, "solid again");
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn a_spinner_sends_the_player_back_and_says_so() {
+    use ember_editor::core::GameplayPreset;
+    let at = Vec3::new(6.0, 0.0, 0.0);
+    let mut spinner = EntityId::INVALID;
+    let (_dir, mut sim, p) = gameplay_level(|core| {
+        spinner = core
+            .create_gameplay(GameplayPreset::Spinner, at, None)
+            .unwrap();
+    });
+    let spawn = sim.state.world.find_by_name("Spawn Point").unwrap();
+    sim.step_frames(10, DT);
+    let r0 = sim
+        .state
+        .world
+        .global_transform(spinner)
+        .to_transform()
+        .rotation;
+    sim.step_frames(30, DT);
+    let r1 = sim
+        .state
+        .world
+        .global_transform(spinner)
+        .to_transform()
+        .rotation;
+    let turned = r0.angle_between(r1).to_degrees();
+    assert!((turned - 45.0).abs() < 5.0, "90 degrees a second: {turned}");
+    // The player stands in the bar's sweep, 3 m from the hub.
+    teleport(&mut sim, p, at + Vec3::new(0.0, 1.0, 3.0));
+    let hit = step_until(&mut sim, 300, |s| int(s, spawn, "respawns") >= 1);
+    assert!(hit, "the bar sent the player back: {}", pos(&sim, p));
+    sim.step_frames(2, DT);
+    assert!(
+        ui_says(&sim, "Touched Spinner"),
+        "the respawn says what hit"
+    );
+    assert!(logged(&sim, "Touched Spinner. Back to the spawn point"));
+    assert!(
+        pos(&sim, p).with_y(0.0).length() < 0.5,
+        "back on the spawn point: {}",
+        pos(&sim, p)
+    );
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn a_spinning_platform_carries_the_player_round() {
+    use ember_editor::core::GameplayPreset;
+    let at = Vec3::new(10.0, 0.0, 0.0);
+    let mut disc = EntityId::INVALID;
+    let (_dir, mut sim, p) = gameplay_level(|core| {
+        disc = core
+            .create_gameplay(GameplayPreset::SpinningPlatform, at, None)
+            .unwrap();
+    });
+    let spawn = sim.state.world.find_by_name("Spawn Point").unwrap();
+    sim.step_frames(10, DT);
+    // On the disc, 1.5 m from its centre.
+    let start = at + Vec3::new(1.5, 0.0, 0.0);
+    teleport(&mut sim, p, start + Vec3::Y * 1.5);
+    sim.step_frames(30, DT);
+    let before = pos(&sim, p) - at;
+    // Three seconds at 30 degrees a second: a quarter turn.
+    sim.step_frames(180, DT);
+    let after = pos(&sim, p) - at;
+    let turned = before
+        .with_y(0.0)
+        .angle_between(after.with_y(0.0))
+        .to_degrees();
+    assert!(
+        (turned - 90.0).abs() < 15.0,
+        "rode round with it: {turned} degrees ({before} -> {after})"
+    );
+    assert!(
+        (after.with_y(0.0).length() - 1.5).abs() < 0.3,
+        "stayed where it stood on the disc: {after}"
+    );
+    assert_eq!(int(&sim, spawn, "respawns"), 0, "a platform does not kill");
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn the_moving_platform_piece_is_easy_to_ride() {
+    use ember_editor::core::GameplayPreset;
+    let at = Vec3::new(0.0, 0.0, -6.0);
+    let mut lift = EntityId::INVALID;
+    let (_dir, mut sim, p) = gameplay_level(|core| {
+        lift = core
+            .create_gameplay(GameplayPreset::MovingPlatform, at, None)
+            .unwrap();
+    });
+    assert_eq!(float(&sim, lift, "speed"), 1.2, "gentle by default");
+    assert_eq!(float(&sim, lift, "pause"), 1.5, "time to get on");
+    sim.step_frames(5, DT);
+    let on = pos(&sim, lift) + Vec3::Y * 1.5;
+    teleport(&mut sim, p, on);
+    sim.step_frames(20, DT);
+    // A whole trip there and back (4 m each way, 1.5 s pauses): the rider
+    // stays on it, moving with it without jerks.
+    let mut worst = 0.0f32;
+    let mut last = pos(&sim, p) - pos(&sim, lift);
+    for _ in 0..600 {
+        sim.step_frames(1, DT);
+        let rel = pos(&sim, p) - pos(&sim, lift);
+        worst = worst.max(rel.distance(last));
+        last = rel;
+    }
+    assert!(
+        last.with_y(0.0).length() < 0.5 && (last.y - 1.25).abs() < 0.1,
+        "still on the platform: {last}"
+    );
+    assert!(worst < 0.05, "carried smoothly (largest slip {worst} m)");
+    assert_no_errors(&sim);
+}

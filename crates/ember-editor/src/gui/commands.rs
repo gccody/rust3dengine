@@ -2912,6 +2912,9 @@ pub const PRESETS: &[(&str, &str, &[(&str, &str)])] = &[
             ("Goal", icons::FLAG_CHECKERED),
             ("Coin", icons::COINS),
             ("Moving Platform", icons::ARROWS_HORIZONTAL),
+            ("Disappearing Platform", icons::CUBE_TRANSPARENT),
+            ("Spinner", icons::ARROWS_CLOCKWISE),
+            ("Spinning Platform", icons::CIRCLE),
             ("Enemy", icons::GHOST),
             ("Game Rules + HUD", icons::TROPHY),
             ("Title Screen", icons::GAME_CONTROLLER),
@@ -4988,6 +4991,10 @@ mod tests {
                     "Coin" => 2,
                     // Trigger root with its disc and arrow.
                     "Jump Pad" => 3,
+                    // Kinematic root with its hub and bar.
+                    "Spinner" => 3,
+                    // The disc with its stripe.
+                    "Spinning Platform" => 2,
                     // Rules, canvas and its three texts.
                     "Game Rules + HUD" => 5,
                     // Canvas, background, title, the column of three buttons
@@ -5025,7 +5032,7 @@ mod tests {
             PRESETS
                 .iter()
                 .skip(1)
-                .all(|(g, icon, items)| { !g.is_empty() && !icon.is_empty() && items.len() <= 12 })
+                .all(|(g, icon, items)| { !g.is_empty() && !icon.is_empty() && items.len() <= 14 })
         );
         // Area and spot lights from the menu hang in front of the camera,
         // above what the view looks at, and shine onto it; area lights are
