@@ -175,7 +175,7 @@ fn ring(out: &mut Vec<DebugLine>, center: Vec3, radius: f32, color: Vec4) {
 pub fn throw_points(start: Vec3, v: Vec3, gravity: f32) -> Vec<Vec3> {
     let rise = if v.y > 0.0 { 2.0 * v.y / gravity } else { 0.0 };
     // Falling from the start height takes one more second of drawing.
-    let total = (rise.max(0.5)).min(MAX_FLIGHT);
+    let total = rise.clamp(0.5, MAX_FLIGHT);
     (0..=SEGMENTS)
         .map(|k| {
             let t = total * k as f32 / SEGMENTS as f32;
@@ -220,10 +220,10 @@ pub fn jump_lines(out: &mut Vec<DebugLine>, core: &EditorCore, world: &World, id
     }
     let player =
         crate::core::playtest::find_player(world).filter(|p| world.has::<CharacterController>(*p));
-    if has_script(world, id, "spawn_point.spk") {
-        if let Some(jump) = player.and_then(|p| jump_params(core, world, p)) {
-            reach_lines(out, pos, flat_forward(m), jump);
-        }
+    if has_script(world, id, "spawn_point.spk")
+        && let Some(jump) = player.and_then(|p| jump_params(core, world, p))
+    {
+        reach_lines(out, pos, flat_forward(m), jump);
     }
     if has_script(world, id, "jump_pad.spk") {
         let gravity = player

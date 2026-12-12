@@ -823,9 +823,7 @@ fn itch_section(
             u.label(RichText::new(icons::INFO).color(PALETTE.text_dim));
             rich_line(u, &advice);
         });
-        if butler.path.is_none() {
-            return None;
-        }
+        butler.path.as_ref()?;
         // Installed, no login: paste an API key here instead of a terminal.
         let mut save = None;
         u.horizontal(|u| {
