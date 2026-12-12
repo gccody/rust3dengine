@@ -244,6 +244,35 @@ fn typed_sizes_and_tab_make_an_exact_platform() {
 }
 
 #[test]
+fn a_diagonal_drag_draws_a_diagonal_wall() {
+    let mut h = drawing(false);
+    super::draw_tool::toggle(&mut h.core, &mut h.ui, DrawShape::Wall);
+    // Snapped to the 1 m grid: (-1, -1) to (2, 3), a 5 m line.
+    let a = screen(&h, Vec3::new(-1.0, 0.0, -1.0));
+    let b = screen(&h, Vec3::new(2.0, 0.0, 3.0));
+    h.drag(a, b, 8);
+    h.key(Key::Enter, Modifiers::NONE);
+    let id = h.core.selection.primary().expect("a wall was drawn");
+    let piece = *h
+        .core
+        .world
+        .get::<ember_runtime::core::Blockout>(id)
+        .expect("a wall piece");
+    let ember_runtime::core::BlockoutShape::Wall {
+        length, thickness, ..
+    } = piece.shape
+    else {
+        panic!("{:?}", piece.shape);
+    };
+    assert!((length - 5.0).abs() < 1e-3, "{length}");
+    assert!((thickness - super::draw_tool::LINE_WALL_THICKNESS).abs() < 1e-4);
+    // Its length runs along the drag, not along X or Z.
+    let along = h.core.world.global_transform(id).to_transform().rotation * Vec3::X;
+    let dir = Vec3::new(3.0, 0.0, 4.0) / 5.0;
+    assert!(along.normalize().dot(dir).abs() > 0.999, "{along}");
+}
+
+#[test]
 fn escape_cancels_the_drawing_then_turns_the_tool_off() {
     let mut h = drawing(true);
     let entities = h.core.world.len();

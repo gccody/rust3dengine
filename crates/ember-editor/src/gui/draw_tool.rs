@@ -137,13 +137,27 @@ impl Drawn {
 }
 
 /// The footprint from `a` to `b` (both on the drawing plane): axis-aligned
-/// boxes, platforms and cylinders; walls, ramps and stairs along the
-/// longer side of the drag, rising (ramps, stairs) towards `b`. A drag
-/// thinner than [`MIN_SIZE`] draws a line: walls get
-/// [`LINE_WALL_THICKNESS`], ramps and stairs [`LINE_WIDTH`].
+/// boxes, platforms and cylinders; walls run from `a` to `b` as a line at
+/// any angle (the way a wall tool draws a centre line), [`LINE_WALL_THICKNESS`]
+/// thick unless one is typed; ramps and stairs along the longer side of the
+/// drag, rising towards `b`, [`LINE_WIDTH`] wide when the drag is thinner
+/// than [`MIN_SIZE`].
 pub fn footprint(shape: DrawShape, a: Vec3, b: Vec3, height: f32) -> Drawn {
     let d = b - a;
     let mid = (a + b) * 0.5;
+    if shape == DrawShape::Wall {
+        let flat = Vec2::new(d.x, d.z);
+        let length = flat.length();
+        return Drawn {
+            base: Vec3::new(mid.x, a.y, mid.z),
+            // Local +Z turned onto the line (along +Z while it has no
+            // length yet).
+            yaw: if length > 0.0 { d.x.atan2(d.z) } else { 0.0 },
+            across: LINE_WALL_THICKNESS,
+            along: length,
+            height,
+        };
+    }
     if !shape.follows_drag() {
         return Drawn {
             base: Vec3::new(mid.x, a.y, mid.z),
@@ -160,10 +174,7 @@ pub fn footprint(shape: DrawShape, a: Vec3, b: Vec3, height: f32) -> Drawn {
         (d.z.abs(), d.x.abs(), Vec3::Z * d.z.signum())
     };
     let across = if across < MIN_SIZE {
-        match shape {
-            DrawShape::Wall => LINE_WALL_THICKNESS,
-            _ => LINE_WIDTH,
-        }
+        LINE_WIDTH
     } else {
         across
     };
@@ -737,6 +748,48 @@ mod tests {
         assert!(close(zmin, -5.0) && close(zmax, 0.0), "{a} {b}");
         assert!(close((a.x + b.x) * 0.5, 0.0));
         assert!(close(a.y.min(b.y), 0.0));
+    }
+
+    #[test]
+    fn a_diagonal_drag_draws_the_wall_along_the_line() {
+        // From (1, 0, 2) to (4, 0, 6): a 5 m line at an angle.
+        let (a, b) = (Vec3::new(1.0, 0.0, 2.0), Vec3::new(4.0, 0.0, 6.0));
+        let d = footprint(DrawShape::Wall, a, b, 3.0);
+        assert!(close(d.along, 5.0), "{d:?}");
+        assert!(close(d.across, LINE_WALL_THICKNESS));
+        let Ok(Created::Piece(shape, t)) = created(DrawShape::Wall, &d) else {
+            panic!("a wall piece");
+        };
+        // Both ends of the wall's centre line sit on the drag's ends.
+        let (lo, hi) = super::super::blockout_handles::local_box(&Blockout::new(shape));
+        let m = t.to_affine();
+        let mid_z = (lo.z + hi.z) * 0.5;
+        let ends = [
+            m.transform_point3(Vec3::new(lo.x, lo.y, mid_z)),
+            m.transform_point3(Vec3::new(hi.x, lo.y, mid_z)),
+        ];
+        let at = |p: Vec3| ends.iter().any(|e| e.distance(p) < 1e-3);
+        assert!(at(a) && at(b), "{ends:?}");
+        // A typed thickness still applies to a diagonal wall.
+        let thick = d.with_sizes([Some(0.5), None, None]);
+        let Ok(Created::Piece(BlockoutShape::Wall { thickness, .. }, _)) =
+            created(DrawShape::Wall, &thick)
+        else {
+            panic!("a wall piece");
+        };
+        assert!(close(thickness, 0.5));
+        // The preview is the rotated wall too, not an axis-aligned box.
+        let lines = preview_lines(DrawShape::Wall, &d);
+        assert!(
+            lines
+                .iter()
+                .any(|(p, q)| p.distance(a) < 0.2 || q.distance(a) < 0.2)
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|(p, q)| p.distance(b) < 0.2 || q.distance(b) < 0.2)
+        );
     }
 
     #[test]

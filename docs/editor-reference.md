@@ -156,8 +156,11 @@ surface, let go, move the mouse up to pull the height, and click. Sizes snap
 to the grid (Ctrl inverts it). While drawing, the panel at the bottom left
 shows the sizes: type them instead (**Tab** goes from width to depth to
 height) and press **Enter**. **Esc** cancels the shape, a second **Esc**
-turns the tool off. Walls, ramps and stairs run along the drag, so a wall is
-drawn as a line. Walls, platforms, ramps and stairs become parametric
+turns the tool off. A wall follows the drag as a line from where you pressed
+to where you let go, at any angle (diagonal walls included; with snapping
+both ends sit on grid points so walls meet end to end), 0.2 m thick unless
+you type a **Thick**ness. Ramps and stairs run along the longer side of the
+drag. Walls, platforms, ramps and stairs become parametric
 blockout pieces; boxes and cylinders become editable meshes. Each shape is
 one **Undo**.
 
