@@ -130,6 +130,10 @@ pub fn overrides(ui: &UiState) -> HashMap<String, String> {
 
 /// Runs a script-editor command on `path`.
 pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    if let Some(op) = cmd.line_edit() {
+        super::script_editor::line_edit_in(ctx, ui, path, op);
+        return;
+    }
     match cmd {
         Command::GoToLine => super::script_editor::open_goto_line(ui, path),
         Command::ToggleComment => super::script_editor::toggle_comment_in(ctx, ui, path),

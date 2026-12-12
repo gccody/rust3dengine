@@ -258,7 +258,19 @@ after `{`); if you type your own indentation there (spaces or Tab) it
 replaces that, so code typed from the tutorial keeps its shape, and a `}`
 on such a line moves back a step. Pasted code keeps its indentation, moved
 as a block to where you paste it. **Tab** and **Shift+Tab** indent or
-outdent the selected lines. Code blocks in the documentation have a
+outdent the selected lines.
+
+The line keys of VS Code work too: **Ctrl+/** comments or uncomments the
+selected lines, **Ctrl+Shift+K** deletes them, **Alt+Up** / **Alt+Down**
+move them, **Shift+Alt+Up** / **Shift+Alt+Down** copy them above or below,
+and **Ctrl+L** selects the line (again: the next one too). **Ctrl+D**
+selects the word at the caret; pressed again it adds the next occurrence as
+a second cursor, and what you type, paste, Backspace or Delete then edits at
+every cursor (**Esc**, an arrow key or a click goes back to one). Each is a
+command you can find in the palette and give other keys in **Help →
+Keyboard Shortcuts**; each edit is one **Ctrl+Z**.
+
+Code blocks in the documentation have a
 **Copy** button, and Spark examples a **New script** button that puts the
 example in a new script and opens it.
 
@@ -485,7 +497,7 @@ changes are saved with your preferences and every menu shows the keys you
 chose. Ctrl+C, Ctrl+X and Ctrl+V are the system clipboard keys and cannot be
 recorded (they run whatever is bound to them, Copy, Cut and Paste by
 default); the hierarchy's arrow keys, the scene view's held V (vertex snap)
-and S (drop onto a surface) and the script editor's Ctrl+Space and Ctrl+/ are
+and S (drop onto a surface) and the script editor's Ctrl+Space (completion) are
 fixed. A plain letter on **Pause Scripts (Break)** gets a warning: it works
 while the game has the keyboard, so the game would never see that key. The camera views (Alt+J/H/K, Alt+G), saved views (Ctrl+1..9, 1..9),
 the ruler (M), placing again (B) and the grid height (Page Up / Page Down)

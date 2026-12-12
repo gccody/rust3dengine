@@ -398,3 +398,86 @@ fn soft_wrap_keeps_long_lines_inside_the_editor() {
     );
     assert!(code.height() > 3.0 * 13.0, "on several rows: {code:?}");
 }
+
+/// VS Code's line keys work in the editor: Alt+Down moves the line (the
+/// caret does not move to the next line), Shift+Alt+Down copies it,
+/// Ctrl+Shift+K deletes it, each one Ctrl+Z, and Ctrl+D picks the word and
+/// then its next occurrence, after which typing edits both.
+/// Puts the caret of the editor at char `at`.
+fn set_caret(h: &mut Harness, at: usize) {
+    let id = super::script_editor::editor_id(PATH);
+    let mut st = egui::TextEdit::load_state(&h.ctx, id).unwrap();
+    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+        egui::text::CCursor::new(at),
+    )));
+    st.store(&h.ctx, id);
+}
+
+#[test]
+fn vs_code_line_keys_edit_lines_and_add_cursors() {
+    let mut h = Harness::new();
+    h.core
+        .write_script(
+            PATH,
+            "var hp = 1\nvar speed = 2\nvar total = hp + hp",
+            false,
+        )
+        .unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, PATH);
+    h.idle();
+    h.idle();
+    h.click(h.find_containing("var hp").expect("the code").center());
+    set_caret(&mut h, 0);
+    h.key(Key::ArrowDown, Modifiers::ALT);
+    h.idle();
+    assert_eq!(text(&h), "var speed = 2\nvar hp = 1\nvar total = hp + hp");
+    // The caret followed the line: moving it back restores the text.
+    h.key(Key::ArrowUp, Modifiers::ALT);
+    h.idle();
+    assert_eq!(text(&h), "var hp = 1\nvar speed = 2\nvar total = hp + hp");
+    h.key(Key::ArrowDown, Modifiers::ALT | Modifiers::SHIFT);
+    h.idle();
+    assert_eq!(
+        text(&h),
+        "var hp = 1\nvar hp = 1\nvar speed = 2\nvar total = hp + hp"
+    );
+    h.key(Key::K, Modifiers::COMMAND | Modifiers::SHIFT);
+    h.idle();
+    assert_eq!(text(&h), "var hp = 1\nvar speed = 2\nvar total = hp + hp");
+    h.key(Key::Z, Modifiers::COMMAND);
+    h.idle();
+    assert_eq!(
+        text(&h),
+        "var hp = 1\nvar hp = 1\nvar speed = 2\nvar total = hp + hp",
+        "one undo step per line command"
+    );
+    h.key(Key::K, Modifiers::COMMAND | Modifiers::SHIFT);
+    h.idle();
+    // Ctrl+D on `hp` of the last line, twice, then type over both.
+    let at = text(&h).find("hp +").unwrap();
+    set_caret(&mut h, at);
+    h.key(Key::D, Modifiers::COMMAND);
+    h.idle();
+    h.key(Key::D, Modifiers::COMMAND);
+    h.idle();
+    assert_eq!(h.ui.scripts[PATH].extra_cursors.len(), 1, "two cursors");
+    type_keys(&mut h, "life", 4);
+    assert_eq!(
+        text(&h),
+        "var hp = 1\nvar speed = 2\nvar total = life + life"
+    );
+    // Esc leaves one cursor; typing goes there only.
+    h.key(Key::Escape, Modifiers::NONE);
+    h.idle();
+    assert!(h.ui.scripts[PATH].extra_cursors.is_empty());
+    type_keys(&mut h, "!", 1);
+    assert_eq!(
+        text(&h),
+        "var hp = 1\nvar speed = 2\nvar total = life + life!"
+    );
+    // Ctrl+L selects the line; typing replaces it.
+    h.key(Key::L, Modifiers::COMMAND);
+    h.idle();
+    type_keys(&mut h, "x", 1);
+    assert_eq!(text(&h), "var hp = 1\nvar speed = 2\nx");
+}

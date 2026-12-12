@@ -337,6 +337,10 @@ pub struct ScriptDoc {
     /// The run of edits Ctrl+Z currently undoes as one step (see
     /// `script_editor::undo_boundary`).
     pub undo_group: Option<super::script_editor::UndoGroup>,
+    /// Extra cursors added with Ctrl+D (anchor, caret as char indices);
+    /// the text field's own cursor is the main one (see
+    /// [`super::line_edits`]).
+    pub extra_cursors: Vec<(usize, usize)>,
 }
 
 impl ScriptDoc {

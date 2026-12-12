@@ -318,6 +318,21 @@ pub enum Command {
     /// Script editor: draw `->`, `!=`, `>=` … as ligatures (never inside
     /// strings or comments).
     ToggleCodeLigatures,
+    /// Script editor: delete the selected lines.
+    DeleteLine,
+    /// Script editor: move the selected lines up one line.
+    MoveLineUp,
+    /// Script editor: move the selected lines down one line.
+    MoveLineDown,
+    /// Script editor: copy the selected lines above themselves.
+    CopyLineUp,
+    /// Script editor: copy the selected lines below themselves.
+    CopyLineDown,
+    /// Script editor: select the line (again: the next one too).
+    SelectLine,
+    /// Script editor: select the word, then add the next occurrence as
+    /// another cursor.
+    SelectNextOccurrence,
     /// A scene-view command (axis views, saved views, ruler, placement
     /// palette, grid height): see [`super::view_tools::ViewCmd`].
     View(ViewCmd),
@@ -513,6 +528,13 @@ impl Command {
         Command::ToggleComment,
         Command::ToggleSoftWrap,
         Command::ToggleCodeLigatures,
+        Command::DeleteLine,
+        Command::MoveLineUp,
+        Command::MoveLineDown,
+        Command::CopyLineUp,
+        Command::CopyLineDown,
+        Command::SelectLine,
+        Command::SelectNextOccurrence,
         Command::CloseTab,
         Command::ResetLayout,
         Command::CompactLayout,
@@ -665,6 +687,13 @@ impl Command {
             Command::RenameSymbol => "Rename Symbol…",
             Command::SignatureHelp => "Show Parameter Info",
             Command::ToggleComment => "Toggle Line Comment",
+            Command::DeleteLine => "Delete Line",
+            Command::MoveLineUp => "Move Line Up",
+            Command::MoveLineDown => "Move Line Down",
+            Command::CopyLineUp => "Copy Line Up",
+            Command::CopyLineDown => "Copy Line Down",
+            Command::SelectLine => "Select Line",
+            Command::SelectNextOccurrence => "Add Selection to Next Find Match",
             Command::ToggleSoftWrap => "Toggle Soft Wrap (Script Editor)",
             Command::ToggleCodeLigatures => "Toggle Font Ligatures (Script Editor)",
             Command::View(v) => v.label(),
@@ -895,6 +924,13 @@ impl Command {
             Command::RenameSymbol => &["refactor"],
             Command::SignatureHelp => &["parameter hints", "arguments"],
             Command::ToggleComment => &["comment out", "uncomment"],
+            Command::DeleteLine => &["remove line", "cut line"],
+            Command::MoveLineUp | Command::MoveLineDown => &["swap lines", "reorder lines"],
+            Command::CopyLineUp | Command::CopyLineDown => &["duplicate line"],
+            Command::SelectLine => &["expand selection"],
+            Command::SelectNextOccurrence => {
+                &["multi-cursor", "multiple cursors", "select occurrence"]
+            }
             Command::ToggleSoftWrap => &["word wrap", "line wrap", "long lines"],
             Command::ToggleCodeLigatures => &["ligatures", "arrow", "font"],
             Command::GettingStarted => &["tutorial", "help", "learn", "docs"],
@@ -1028,6 +1064,11 @@ impl Command {
             Command::RenameSymbol => icons::PENCIL_SIMPLE,
             Command::SignatureHelp => icons::INFO,
             Command::ToggleComment => icons::CODE,
+            Command::DeleteLine => icons::TRASH,
+            Command::MoveLineUp => icons::ARROW_UP,
+            Command::MoveLineDown => icons::ARROW_DOWN,
+            Command::CopyLineUp | Command::CopyLineDown => icons::COPY,
+            Command::SelectLine | Command::SelectNextOccurrence => icons::SELECTION,
             Command::ToggleSoftWrap => icons::ARROW_U_UP_LEFT,
             Command::ToggleCodeLigatures => icons::TEXT_AA,
             Command::View(v) => v.icon(),
@@ -1107,6 +1148,14 @@ impl Command {
             Command::ToggleComment => k(c, Key::Slash),
             // VS Code's View: Toggle Word Wrap.
             Command::ToggleSoftWrap => k(Modifiers::ALT, Key::Z),
+            // VS Code's line commands.
+            Command::DeleteLine => k(cs, Key::K),
+            Command::MoveLineUp => k(Modifiers::ALT, Key::ArrowUp),
+            Command::MoveLineDown => k(Modifiers::ALT, Key::ArrowDown),
+            Command::CopyLineUp => k(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowUp),
+            Command::CopyLineDown => k(Modifiers::ALT | Modifiers::SHIFT, Key::ArrowDown),
+            Command::SelectLine => k(c, Key::L),
+            Command::SelectNextOccurrence => k(c, Key::D),
             _ => None,
         }
     }
@@ -1160,6 +1209,21 @@ impl Command {
         text: impl Into<egui::WidgetText>,
     ) -> egui::Button<'static> {
         egui::Button::new(text).shortcut_text(self.shortcut_text(ctx))
+    }
+
+    /// The script editor's line command this command runs, if it is one.
+    pub fn line_edit(self) -> Option<super::line_edits::LineEdit> {
+        use super::line_edits::LineEdit;
+        Some(match self {
+            Command::DeleteLine => LineEdit::DeleteLines,
+            Command::MoveLineUp => LineEdit::MoveUp,
+            Command::MoveLineDown => LineEdit::MoveDown,
+            Command::CopyLineUp => LineEdit::CopyUp,
+            Command::CopyLineDown => LineEdit::CopyDown,
+            Command::SelectLine => LineEdit::SelectLine,
+            Command::SelectNextOccurrence => LineEdit::SelectNextOccurrence,
+            _ => return None,
+        })
     }
 
     /// Where the command's keyboard shortcuts work (see [`CommandScope`]).
@@ -1217,7 +1281,14 @@ impl Command {
             | Command::RenameSymbol
             | Command::SignatureHelp
             | Command::ToggleComment
-            | Command::ToggleSoftWrap => CommandScope::Script,
+            | Command::ToggleSoftWrap
+            | Command::DeleteLine
+            | Command::MoveLineUp
+            | Command::MoveLineDown
+            | Command::CopyLineUp
+            | Command::CopyLineDown
+            | Command::SelectLine
+            | Command::SelectNextOccurrence => CommandScope::Script,
             _ => CommandScope::Global,
         }
     }
@@ -1849,7 +1920,14 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         | Command::FindReferences
         | Command::RenameSymbol
         | Command::SignatureHelp
-        | Command::ToggleComment => match script_target(ui) {
+        | Command::ToggleComment
+        | Command::DeleteLine
+        | Command::MoveLineUp
+        | Command::MoveLineDown
+        | Command::CopyLineUp
+        | Command::CopyLineDown
+        | Command::SelectLine
+        | Command::SelectNextOccurrence => match script_target(ui) {
             Some(path) => super::code_nav::run(cmd, ctx, core, ui, &path),
             None => ui.status(format!("{} works in a script tab", cmd.label())),
         },

@@ -77,6 +77,7 @@ pub mod library;
 pub mod light_units;
 pub mod lighting_ui;
 pub mod lightmap_ui;
+pub mod line_edits;
 #[cfg(test)]
 mod lookdev_tests;
 pub mod lut_files;

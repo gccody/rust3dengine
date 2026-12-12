@@ -29,6 +29,7 @@ use spark::lexer::{TokenKind, tokenize};
 
 use super::find::{self, FindRequest, FindState};
 use super::icons;
+use super::line_edits::LineEdit;
 use super::script_diagnostics as diag;
 use super::state::{ScriptDoc, Tab, UiState};
 use super::theme::PALETTE;
@@ -1018,9 +1019,41 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     // edit group, never a step that only moves the caret), and an edit
     // that starts a new group marks an undo point first.
     let mut edit_kind = None;
+    if !has_focus && u.input(|i| i.pointer.any_pressed()) {
+        // A click elsewhere ends the extra cursors, as in VS Code.
+        doc.extra_cursors.clear();
+    }
     if has_focus {
         if let Some(redo) = u.input_mut(|i| take_undo_key(&mut i.events)) {
+            doc.extra_cursors.clear();
             status_after = Some(undo_doc(u.ctx(), editor_id, doc, path, redo));
+        }
+        // Line commands (Alt+Up, Ctrl+Shift+K, Ctrl+D…) before the text
+        // widget, which would take Alt+Up as a caret move.
+        let keymap = super::keymap::current(u.ctx());
+        let ops: Vec<LineEdit> = u.input_mut(|i| {
+            let mut ops = Vec::new();
+            for &cmd in super::commands::Command::ALL {
+                let Some(op) = cmd.line_edit() else {
+                    continue;
+                };
+                for s in keymap.bindings(cmd) {
+                    if super::keymap::consume_exact(i, s) {
+                        ops.push(op);
+                    }
+                }
+            }
+            ops
+        });
+        for op in ops {
+            line_edit_doc(u.ctx(), editor_id, doc, op);
+        }
+        if !doc.extra_cursors.is_empty() {
+            // The events leave the input first: the cursor state lives in
+            // the context, which `input_mut` keeps locked.
+            let mut events = u.input_mut(|i| std::mem::take(&mut i.events));
+            multi_cursor_typing(u.ctx(), editor_id, doc, &mut events);
+            u.input_mut(|i| i.events = events);
         }
         edit_kind = u.input(|i| first_edit_kind(&i.events));
         if let Some(kind) = edit_kind {
@@ -1227,6 +1260,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                     .frame(egui::Frame::NONE)
                     .layouter(&mut layouter);
                 let out = te.show(u);
+                paint_extra_cursors(u, &out, &doc.extra_cursors);
                 let cursor_line = out.cursor_range.map(|r| {
                     let b = byte_index(&doc.text, r.primary.index.0);
                     doc.text[..b].matches('\n').count() + 1
@@ -2610,6 +2644,188 @@ pub fn parse_goto_line(input: &str, lines: usize) -> Option<(usize, usize)> {
     let line: usize = line.parse().ok()?;
     let col: usize = if col.is_empty() { 1 } else { col.parse().ok()? };
     Some((line.clamp(1, lines.max(1)), col.max(1)))
+}
+
+/// Runs a line command (see [`super::line_edits`]) on `doc`, the text of
+/// the editor `editor`: one undo step when it changes the text. Returns
+/// whether it did anything.
+fn line_edit_doc(ctx: &egui::Context, editor: egui::Id, doc: &mut ScriptDoc, op: LineEdit) -> bool {
+    let n = doc.text.chars().count();
+    let r = egui::TextEdit::load_state(ctx, editor)
+        .and_then(|st| st.cursor.char_range())
+        .unwrap_or_else(|| CCursorRange::one(CCursor::new(n)));
+    let sel = (r.secondary.index.0.min(n), r.primary.index.0.min(n));
+    let Some(o) = super::line_edits::apply(&doc.text, sel, &doc.extra_cursors, op) else {
+        return false;
+    };
+    if let Some(text) = o.text {
+        record_undo_point(ctx, editor, &doc.text);
+        doc.text = text;
+        doc.undo_group = None;
+        // Positions the typing rules remembered belong to the old text.
+        doc.typing = Default::default();
+    }
+    let mut state = egui::TextEdit::load_state(ctx, editor).unwrap_or_default();
+    state.cursor.set_char_range(Some(CCursorRange::two(
+        CCursor::new(o.sel.0),
+        CCursor::new(o.sel.1),
+    )));
+    state.store(ctx, editor);
+    doc.extra_cursors = o.extra;
+    true
+}
+
+/// Runs a line command on the script `path` (from the menu, the palette
+/// or a key pressed while its editor is not focused) and gives the editor
+/// the keyboard.
+pub fn line_edit_in(ctx: &egui::Context, ui: &mut UiState, path: &str, op: LineEdit) {
+    let Some(doc) = ui.scripts.get_mut(path) else {
+        return;
+    };
+    let id = editor_id(path);
+    let did = line_edit_doc(ctx, id, doc, op);
+    if !did && op == LineEdit::SelectNextOccurrence {
+        ui.status("No more occurrences of the selection");
+    }
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// Typing with extra cursors: text, pastes, Enter, Backspace and Delete go
+/// to every cursor; Esc, a caret move, a shortcut or a click ends them
+/// (that event then does its usual work at the main cursor).
+fn multi_cursor_typing(
+    ctx: &egui::Context,
+    editor: egui::Id,
+    doc: &mut ScriptDoc,
+    events: &mut Vec<egui::Event>,
+) {
+    use super::line_edits::{MultiOp, apply_multi};
+    use egui::{Event, Key};
+    let Some(r) = egui::TextEdit::load_state(ctx, editor).and_then(|s| s.cursor.char_range())
+    else {
+        doc.extra_cursors.clear();
+        return;
+    };
+    let mut sels = vec![(r.secondary.index.0, r.primary.index.0)];
+    sels.extend(doc.extra_cursors.iter().copied());
+    let before = doc.text.clone();
+    let mut ended = false;
+    let mut changed = false;
+    let mut keep = Vec::with_capacity(events.len());
+    for e in events.drain(..) {
+        if ended {
+            keep.push(e);
+            continue;
+        }
+        let op = match &e {
+            Event::Text(t) => Some(MultiOp::Insert(t.clone())),
+            Event::Paste(t) => Some(MultiOp::Insert(t.replace("\r\n", "\n"))),
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => match key {
+                Key::Backspace => Some(MultiOp::Backspace),
+                Key::Delete => Some(MultiOp::Delete),
+                Key::Enter if modifiers.is_none() => Some(MultiOp::Insert("\n".into())),
+                Key::Escape => {
+                    ended = true;
+                    continue;
+                }
+                _ if modifiers.command
+                    || modifiers.alt
+                    || matches!(
+                        key,
+                        Key::ArrowLeft
+                            | Key::ArrowRight
+                            | Key::ArrowUp
+                            | Key::ArrowDown
+                            | Key::Home
+                            | Key::End
+                            | Key::PageUp
+                            | Key::PageDown
+                            | Key::Enter
+                            | Key::Tab
+                    ) =>
+                {
+                    ended = true;
+                    keep.push(e);
+                    continue;
+                }
+                _ => None,
+            },
+            Event::Cut | Event::PointerButton { pressed: true, .. } => {
+                ended = true;
+                keep.push(e);
+                continue;
+            }
+            _ => None,
+        };
+        match op {
+            Some(op) => {
+                let (text, next) = apply_multi(&doc.text, &sels, &op);
+                doc.text = text;
+                sels = next;
+                changed = true;
+            }
+            None => keep.push(e),
+        }
+    }
+    *events = keep;
+    if changed {
+        record_undo_point(ctx, editor, &before);
+        doc.undo_group = None;
+        doc.typing = Default::default();
+    }
+    let mut state = egui::TextEdit::load_state(ctx, editor).unwrap_or_default();
+    let main = sels[0];
+    state.cursor.set_char_range(Some(CCursorRange::two(
+        CCursor::new(main.0),
+        CCursor::new(main.1),
+    )));
+    state.store(ctx, editor);
+    doc.extra_cursors = if ended || sels.len() < 2 {
+        Vec::new()
+    } else {
+        sels[1..].to_vec()
+    };
+}
+
+/// Draws the extra cursors over the code: their selections and carets.
+fn paint_extra_cursors(u: &Ui, out: &egui::text_edit::TextEditOutput, extra: &[(usize, usize)]) {
+    if extra.is_empty() {
+        return;
+    }
+    let painter = u.painter_at(out.response.rect);
+    let visuals = u.visuals();
+    let origin = out.galley_pos.to_vec2();
+    for &(a, c) in extra {
+        let (lo, hi) = (a.min(c), a.max(c));
+        let start = out
+            .galley
+            .pos_from_cursor(CCursor::new(lo))
+            .translate(origin);
+        let end = out
+            .galley
+            .pos_from_cursor(CCursor::new(hi))
+            .translate(origin);
+        if hi > lo && (start.min.y - end.min.y).abs() < 1.0 {
+            painter.rect_filled(
+                egui::Rect::from_min_max(start.min, egui::pos2(end.min.x, end.max.y)),
+                1.0,
+                visuals.selection.bg_fill,
+            );
+        }
+        let caret = out
+            .galley
+            .pos_from_cursor(CCursor::new(c))
+            .translate(origin);
+        painter.line_segment(
+            [caret.center_top(), caret.center_bottom()],
+            egui::Stroke::new(2.0, visuals.text_cursor.stroke.color),
+        );
+    }
 }
 
 /// Comments or uncomments the selected lines of `path` (Ctrl+/).

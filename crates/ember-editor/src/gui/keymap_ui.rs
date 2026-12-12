@@ -986,7 +986,7 @@ mod tests {
         // A command's key is asked about first, then moved.
         let ctrl_d = KeyboardShortcut::new(Modifiers::COMMAND, Key::D);
         let err = apply_plugin_binding(&mut prefs, &ring, ctrl_d, false).unwrap_err();
-        assert_eq!(err.commands, vec![Command::Duplicate]);
+        assert!(err.commands.contains(&Command::Duplicate), "{err:?}");
         apply_plugin_binding(&mut prefs, &ring, ctrl_d, true).unwrap();
         let map = Keymap::new(&prefs);
         assert!(map.bindings(Command::Duplicate).is_empty());
