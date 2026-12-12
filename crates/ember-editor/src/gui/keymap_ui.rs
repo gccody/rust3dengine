@@ -353,15 +353,14 @@ fn process_capture(ctx: &egui::Context, ui: &mut UiState) {
 /// `plugins` are the running editor plugins' actions (see
 /// [`super::plugins_ui::actions`]), listed below the commands.
 pub fn dialog(ctx: &egui::Context, ui: &mut UiState, plugins: &[super::plugins_ui::ActionRow]) {
-    ui.keymap_edit.plugin_labels = plugins
-        .iter()
-        .map(|a| {
-            (
-                keymap::plugin_action_id(&a.plugin, &a.function),
-                plugin_row_label(a),
-            )
-        })
-        .collect();
+    // The first label of each action (its menu item before its command).
+    ui.keymap_edit.plugin_labels.clear();
+    for a in plugins {
+        ui.keymap_edit
+            .plugin_labels
+            .entry(keymap::plugin_action_id(&a.plugin, &a.function))
+            .or_insert_with(|| plugin_row_label(a));
+    }
     process_capture(ctx, ui);
     // The keymap being edited (the context's one is installed per frame).
     let map = Keymap::new(&ui.prefs.keymap);
@@ -558,8 +557,15 @@ fn body(u: &mut Ui, ui: &mut UiState, map: &Keymap, plugins: &[super::plugins_ui
                 .striped(true)
                 .spacing([16.0, 4.0])
                 .show(u, |u| {
+                    // A menu item and a command that run the same
+                    // function are one action with one set of keys: one
+                    // row (the menu item's, listed first).
+                    let mut seen = std::collections::BTreeSet::new();
                     for a in plugins {
                         let id = keymap::plugin_action_id(&a.plugin, &a.function);
+                        if !seen.insert(id.clone()) {
+                            continue;
+                        }
                         let label = plugin_row_label(a);
                         let keys = map
                             .plugin_bindings(&id)
@@ -1040,6 +1046,51 @@ mod tests {
         assert!(
             !prefs.is_overridden(Command::ToggleGrid),
             "back to the preset (unbound)"
+        );
+    }
+
+    #[test]
+    fn a_menu_item_and_command_running_one_function_are_one_row() {
+        let ctx = egui::Context::default();
+        let mut ui = UiState {
+            dialog: Some(Dialog::Shortcuts),
+            ..Default::default()
+        };
+        let row = |label: &str, menu: bool| super::super::plugins_ui::ActionRow {
+            plugin: "editor/ring_tool.spk".into(),
+            function: "spawn_ring".into(),
+            label: label.into(),
+            menu,
+        };
+        let rows = [row("Level/Spawn Ring", true), row("Spawn ring now", false)];
+        // Searched, so the rows are on screen.
+        ui.keymap_edit.filter = "ring".into();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 4000.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |root| dialog(root.ctx(), &mut ui, &rows));
+            out.textures_delta.clear();
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        let listed: Vec<&String> = texts.iter().filter(|t| t.contains("(ring_tool)")).collect();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(listed[0].contains("Level › Spawn Ring"), "{listed:?}");
+        assert_eq!(
+            plugin_label(&ui, "editor/ring_tool.spk::spawn_ring"),
+            plugin_row_label(&rows[0])
         );
     }
 
