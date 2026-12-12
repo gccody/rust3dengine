@@ -385,13 +385,29 @@ fn an_override_appearing_does_not_move_the_fields_and_its_badge_is_whole() {
     h.idle();
     let after = h.find_in("Open time", inspector).expect("the row");
     assert_eq!(before.min.y, after.min.y, "the fields stay where they were");
+    // On a laptop the chip is the prefab icon and the count (its words
+    // would run over the card's title); the tooltip names the fields.
     let badge = h
-        .find_containing("3 overridden")
+        .texts()
+        .iter()
+        .find(|(t, r)| {
+            t.starts_with(super::icons::PACKAGE)
+                && t.contains('3')
+                && inspector.contains(r.center())
+        })
+        .map(|(_, r)| *r)
         .expect("the badge says how many");
     assert!(
         inspector.contains(badge.max),
         "never cut off: {badge:?} in {inspector:?}"
     );
+    let title = h
+        .texts()
+        .iter()
+        .find(|(t, r)| t.ends_with("Script") && (r.center().y - badge.center().y).abs() < 6.0)
+        .map(|(_, r)| *r)
+        .expect("the Script title");
+    assert!(badge.min.x > title.max.x, "{badge:?} over {title:?}");
     let (_, tip) = super::prefab_ui::override_badge_text(
         id,
         ember_runtime::core::ComponentKind::Script,
@@ -429,4 +445,74 @@ fn tab_walks_the_transform_fields_in_reading_order() {
         "then rotation X, Y, Z"
     );
     assert_eq!(t.scale, Vec3::new(7.0, 8.0, 9.0), "then scale X, Y, Z");
+}
+
+#[test]
+fn a_prefab_part_fits_a_laptop_inspector() {
+    let mut h = Harness::with_screen(LAPTOP);
+    let pair = h
+        .core
+        .create_entity("Crate Pair With A Long Name", None, None)
+        .unwrap();
+    h.core.create_entity("Crate", Some(pair), None).unwrap();
+    let path = h
+        .core
+        .create_prefab(pair, "prefabs/crate_pair_with_a_long_name.prefab.ron")
+        .unwrap();
+    let root = h.core.instantiate_prefab(&path, None, None).unwrap();
+    let part = h.core.world.children_ordered(root)[0];
+    h.core.begin_edit("Scale");
+    h.core.world.get_mut::<Transform>(part).unwrap().scale = Vec3::splat(2.0);
+    h.core.end_edit();
+    h.ui.prefab.invalidate();
+    h.core.selection.set(Some(part));
+    h.idle();
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    // The banner offers the way to the instance root without widening
+    // the inspector: every field stays inside it, nothing scrolls sideways.
+    assert!(
+        h.find_containing("Crate Pair With A Long Name").is_some(),
+        "{:?}",
+        h.texts()
+    );
+    let scale = h.find_in("Scale", inspector).expect("the scale row");
+    let rightmost = h
+        .texts()
+        .iter()
+        .filter(|(t, r)| t.starts_with("2.0") && (r.center().y - scale.center().y).abs() < 6.0)
+        .map(|(_, r)| r.max.x)
+        .fold(f32::MIN, f32::max);
+    assert!(rightmost > inspector.min.x, "the scale values are shown");
+    assert!(
+        rightmost <= inspector.max.x,
+        "scale Z ends at {rightmost}, the inspector at {}",
+        inspector.max.x
+    );
+    for button in ["Apply all", "Revert all"] {
+        let r = h.find_in(button, inspector).expect(button);
+        assert!(
+            r.max.x <= inspector.max.x,
+            "{button} at {r:?} in {inspector:?}"
+        );
+    }
+    // The Transform card's override chip does not run over its title.
+    let title = h
+        .texts()
+        .iter()
+        .find(|(t, r)| t.ends_with("Transform") && inspector.contains(r.center()))
+        .map(|(_, r)| *r)
+        .expect("the Transform title");
+    let chip = h
+        .texts()
+        .iter()
+        .find(|(t, r)| {
+            t.starts_with(super::icons::PACKAGE) && (r.center().y - title.center().y).abs() < 6.0
+        })
+        .map(|(_, r)| *r)
+        .expect("the override chip");
+    assert!(
+        chip.min.x >= title.max.x,
+        "chip {chip:?} overlaps the title {title:?}"
+    );
 }

@@ -64,6 +64,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let steps = core.history_steps();
     let playing = core.is_playing();
     u.horizontal(|u| {
+        // In line with the rows' icons below.
+        u.add_space(6.0);
         u.label(
             RichText::new(format!(
                 "{} done · {} to redo",
@@ -75,11 +77,14 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         );
     });
     if playing {
-        u.label(
-            RichText::new("Stop the game to go back in the history.")
-                .small()
-                .color(PALETTE.warning),
-        );
+        u.horizontal(|u| {
+            u.add_space(6.0);
+            u.label(
+                RichText::new("Stop the game to go back in the history.")
+                    .small()
+                    .color(PALETTE.warning),
+            );
+        });
     }
     u.separator();
     let mut jump = None;

@@ -285,30 +285,29 @@ pub fn inspector_bar(
         .show(u, |u| {
             u.horizontal(|u| {
                 u.label(RichText::new(icons::PACKAGE).color(PALETTE.prefab));
+                // The file name gives way (shortened with "…") to the menu
+                // button, so a narrow inspector never scrolls sideways.
+                let room = (u.available_width() - 28.0).max(40.0);
                 let link = u
-                    .add(
-                        egui::Label::new(
-                            RichText::new(short_name(&m.path))
-                                .color(PALETTE.prefab)
-                                .strong(),
+                    .scope(|u| {
+                        u.set_max_width(room);
+                        u.add(
+                            egui::Label::new(
+                                RichText::new(short_name(&m.path))
+                                    .color(PALETTE.prefab)
+                                    .strong(),
+                            )
+                            .truncate()
+                            .sense(egui::Sense::click()),
                         )
-                        .sense(egui::Sense::click()),
-                    )
+                    })
+                    .inner
                     .on_hover_text(format!(
                         "{}\nLinked prefab instance: changes to the prefab update this entity, and your edits here are kept as overrides. Click to show the file.",
                         m.path
                     ));
                 if link.clicked() {
                     actions.push(PrefabAction::Reveal(m.path.clone()));
-                }
-                if !m.is_root {
-                    let root_name = core.active_world().name(m.root);
-                    if u.small_button(format!("part of {root_name}"))
-                        .on_hover_text("Select the instance root")
-                        .clicked()
-                    {
-                        actions.push(PrefabAction::SelectRoot(m.root));
-                    }
                 }
                 u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
                     if playing {
@@ -346,6 +345,18 @@ pub fn inspector_bar(
                 return;
             }
             u.horizontal_wrapped(|u| {
+                if !m.is_root {
+                    let root_name = core.active_world().name(m.root);
+                    if u
+                        .button(format!("{}  {root_name}", icons::ARROW_U_UP_LEFT))
+                        .on_hover_text(format!(
+                            "Part of the instance {root_name}: click to select its root"
+                        ))
+                        .clicked()
+                    {
+                        actions.push(PrefabAction::SelectRoot(m.root));
+                    }
+                }
                 // A missing prefab cannot be opened (see the banner above).
                 let usable = core.prefab_problem(m.root).is_none();
                 if u.add_enabled(usable, egui::Button::new(format!("{}  Open", icons::PENCIL_SIMPLE)))
@@ -548,20 +559,42 @@ pub fn override_badge(
             field: None,
         });
     }
+    // In a narrow inspector the words would run over the card's title:
+    // then the chip keeps its icon (and the count), the tooltip says the rest.
+    let full = format!("{}  {short}", icons::PACKAGE);
+    let font = egui::TextStyle::Small.resolve(u.style());
+    let need = u
+        .painter()
+        .layout_no_wrap(full.clone(), font, PALETTE.prefab)
+        .size()
+        .x
+        + 10.0;
+    let text = if u.available_width() >= need {
+        full
+    } else {
+        badge_compact(&short)
+    };
     egui::Frame::new()
         .fill(PALETTE.prefab.gamma_multiply(0.15))
         .corner_radius(3)
         .inner_margin(egui::Margin::symmetric(5, 1))
         .show(u, |u| {
-            u.label(
-                RichText::new(format!("{}  {short}", icons::PACKAGE))
-                    .small()
-                    .color(PALETTE.prefab),
-            )
+            u.label(RichText::new(text).small().color(PALETTE.prefab))
         })
         .response
         .on_hover_text(tip);
     actions
+}
+
+/// The override chip without its words: the icon, and the count when
+/// several fields are overridden ("3 overridden" → "⬡ 3").
+fn badge_compact(short: &str) -> String {
+    let count: String = short.chars().take_while(char::is_ascii_digit).collect();
+    if count.is_empty() {
+        icons::PACKAGE.to_string()
+    } else {
+        format!("{} {count}", icons::PACKAGE)
+    }
 }
 
 /// Performs a prefab action and reports the outcome.
@@ -758,6 +791,14 @@ pub fn mode_banner(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_narrow_override_chip_keeps_its_icon_and_count() {
+        let icon = icons::PACKAGE;
+        assert_eq!(badge_compact("Overridden"), icon);
+        assert_eq!(badge_compact("Added here"), icon);
+        assert_eq!(badge_compact("12 overridden"), format!("{icon} 12"));
+    }
+
     use super::*;
 
     use crate::core::EditorCore;
