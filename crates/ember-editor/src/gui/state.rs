@@ -394,8 +394,11 @@ pub struct Prefs {
     /// saving would destroy it, so nothing is saved this session.
     #[serde(skip)]
     pub save_blocked: bool,
-    /// Light intensities are typed in lux / candela instead of Ember units.
-    pub physical_light_units: bool,
+    /// Light intensities are typed in Ember units (what scenes store) instead of
+    /// lux for a sun and lumens for lamps and panels. Off by default; the
+    /// older `physical_light_units` key (Ember units first) is not read, so
+    /// everyone starts in physical units.
+    pub ember_light_units: bool,
     /// The Inspector and Scene Settings show the beginner's Simple view:
     /// advanced settings left at their defaults are hidden and some rows
     /// have plainer names (see [`super::simple_mode`]).
@@ -459,7 +462,7 @@ impl Default for Prefs {
             keymap: Default::default(),
             external_editor: Default::default(),
             save_blocked: false,
-            physical_light_units: false,
+            ember_light_units: false,
             inspector_simple: false,
             place_world_aligned: false,
             place_labels: true,

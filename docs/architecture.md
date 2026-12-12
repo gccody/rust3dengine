@@ -1223,8 +1223,8 @@ lift/gamma/gain colour wheels from `gui/color_wheels.rs`, LUT, lens) is the
 same code in Scene Settings and on post-process volumes. Every colour field
 is `gui/color_field.rs` (swatch, picker, a hex field that commits a typed
 6-digit value). Lights share `gui/inspector_lights.rs` (colour,
-temperature in Kelvin with presets, intensity in Ember units or lux/cd
-(area lights: nits for their size, lumens in the tooltip), range, cone angles, elevation/azimuth, shadows); lights turn in local space
+temperature in Kelvin with presets, intensity in lux for a sun and lumens
+for lamps and panels, with candela or nits and Ember units next to it, range, cone angles, elevation/azimuth, shadows); lights turn in local space
 under the rotate gizmo so the pitch ring changes elevation alone.
 
 **Stable widget ids.** Inspector rows scope their widgets' ids by the row

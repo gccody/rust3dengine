@@ -22,6 +22,7 @@ use super::state::{Action, Dialog, PendingAction, Tab, UiState};
 use super::view_tools::ViewCmd;
 use crate::camera::AxisView;
 use crate::core::arrange::Arrange;
+use crate::core::light_defaults::NewLightKind;
 use crate::core::placement::{Nest, apply_nest};
 use crate::core::{EditorCore, EditorError};
 use crate::gizmo::{GizmoMode, GizmoSpace};
@@ -2977,7 +2978,14 @@ pub fn create_preset_nested(
     let aimed = (!placed && (preset == "Spot Light" || area_light_preset(preset).is_some()))
         .then(|| aimed_light_pose(core, ui.prefs.snap_translate))
         .flatten();
-    let pos = if let Some((p, _)) = aimed {
+    // New lights are sized for the scene's exposure and how far they are
+    // from what they light (see `core::light_defaults`).
+    let light_kind = new_light_kind(preset);
+    let light_intensity = light_kind.map(|kind| {
+        let distance = aimed.map_or(kind.default_distance(), |(_, _, d)| d);
+        core.new_light_intensity(kind, distance)
+    });
+    let pos = if let Some((p, _, _)) = aimed {
         p
     } else if matches!(preset, "Directional Light") {
         ground + Vec3::new(0.0, 6.0, 0.0)
@@ -3018,7 +3026,7 @@ pub fn create_preset_nested(
             t = Transform::from_translation(pos)
                 .looking_at(ground + Vec3::new(-0.4, 0.0, -0.6), Vec3::Y);
         }
-        if let Some((_, rotation)) = aimed {
+        if let Some((_, rotation, _)) = aimed {
             t.rotation = rotation;
         } else if preset == "Spot Light" || preset == "Decal" || area_light_preset(preset).is_some()
         {
@@ -3116,16 +3124,23 @@ pub fn create_preset_nested(
                 );
             }
             "Point Light" => {
-                let _ = w.insert(id, new_point_light());
+                let mut light = new_point_light();
+                light.intensity = light_intensity.unwrap_or(light.intensity);
+                let _ = w.insert(id, light);
             }
             "Spot Light" => {
-                let _ = w.insert(id, SpotLight::default());
+                let mut light = SpotLight::default();
+                light.intensity = light_intensity.unwrap_or(light.intensity);
+                let _ = w.insert(id, light);
             }
             "Directional Light" => {
-                let _ = w.insert(id, DirectionalLight::default());
+                let mut light = DirectionalLight::default();
+                light.intensity = light_intensity.unwrap_or(light.intensity);
+                let _ = w.insert(id, light);
             }
             p if area_light_preset(p).is_some() => {
-                if let Some(light) = area_light_preset(p) {
+                if let Some(mut light) = area_light_preset(p) {
+                    light.intensity = light_intensity.unwrap_or(light.intensity);
                     let _ = w.insert(id, light);
                 }
             }
@@ -3195,18 +3210,30 @@ pub const PLAYER_RADIUS: f32 = 0.35;
 /// hung [`aimed_light_offset`] from it towards the camera and above it, so
 /// it lights the side the user sees. With snapping on (`step` > 0) it
 /// stands on the snap grid like every new object and is re-aimed from
-/// there. `None` when the view ray is degenerate.
-fn aimed_light_pose(core: &mut EditorCore, step: f32) -> Option<(Vec3, Quat)> {
+/// there. Returns the position, the rotation and the distance to the
+/// target; `None` when the view ray is degenerate.
+fn aimed_light_pose(core: &mut EditorCore, step: f32) -> Option<(Vec3, Quat, f32)> {
     let cam = &core.editor_camera;
     let (eye, fwd) = (cam.eye(), cam.forward());
     let target = core.placement_point(eye, fwd, None, &[]).ok()?.point;
     let (mut pos, rotation) = aimed_light_offset(eye, target)?;
     if !(step > 0.0 && step.is_finite()) {
-        return Some((pos, rotation));
+        return Some((pos, rotation, pos.distance(target)));
     }
     pos.x = (pos.x / step).round() * step;
     pos.z = (pos.z / step).round() * step;
-    Some((pos, aim_rotation(pos, target)?))
+    Some((pos, aim_rotation(pos, target)?, pos.distance(target)))
+}
+
+/// The kind of light a Create preset makes, if it makes one.
+pub fn new_light_kind(preset: &str) -> Option<NewLightKind> {
+    match preset {
+        "Point Light" => Some(NewLightKind::Point),
+        "Spot Light" => Some(NewLightKind::Spot),
+        "Directional Light" => Some(NewLightKind::Directional),
+        p if area_light_preset(p).is_some() => Some(NewLightKind::Area),
+        _ => None,
+    }
 }
 
 /// The light pose of [`aimed_light_pose`] for a camera at `eye` looking at
@@ -3250,12 +3277,6 @@ fn volume_preset_height(preset: &str) -> Option<f32> {
     }
 }
 
-/// The intensity of a new area light: four times a new point light's. A
-/// panel lights only the half-space in front of it, with a cosine falloff,
-/// so this gives it the same total output as the point light (π·I against
-/// 4π·I): bright enough to read in a room, not blown out.
-pub const NEW_AREA_LIGHT_INTENSITY: f32 = 40.0;
-
 /// The point light Create and Add Component make: the data default (what
 /// saved scenes rely on) with shadows on, like Unity, Godot and Unreal; the
 /// scene's local-shadow budget (Scene Settings › Shadows) picks which
@@ -3268,9 +3289,10 @@ pub fn new_point_light() -> PointLight {
 }
 
 /// The area light a Create-menu preset makes: a 2 × 1 m panel, a 1 m disc or a
-/// 2 m strip (a thin panel, like a fluorescent tube or an LED strip), at
-/// [`NEW_AREA_LIGHT_INTENSITY`] with soft shadows on (budgeted like
-/// [`new_point_light`]'s).
+/// 2 m strip (a thin panel, like a fluorescent tube or an LED strip), with
+/// soft shadows on (budgeted like [`new_point_light`]'s). Its intensity is
+/// the data default; Create and Add Component size it for the scene with
+/// [`EditorCore::new_light_intensity`].
 pub fn area_light_preset(preset: &str) -> Option<AreaLight> {
     let (shape, width, height) = match preset {
         "Area Light" => (AreaLightShape::Rectangle, 2.0, 1.0),
@@ -3282,7 +3304,6 @@ pub fn area_light_preset(preset: &str) -> Option<AreaLight> {
         shape,
         width,
         height,
-        intensity: NEW_AREA_LIGHT_INTENSITY,
         cast_shadows: true,
         ..AreaLight::default()
     })
@@ -4675,7 +4696,11 @@ mod tests {
                 (shape, width, height),
                 "{name}"
             );
-            assert_eq!(l.intensity, NEW_AREA_LIGHT_INTENSITY);
+            // Sized to light what it is aimed at with about half the key
+            // light of the scene's exposure (the default sun at 0 EV).
+            let t = *core.world.get::<Transform>(id).unwrap();
+            let lit = l.intensity / t.translation.distance_squared(target);
+            assert!((1.0..=2.0).contains(&lit), "{name}: {lit}");
             assert!(l.cast_shadows, "{name}");
             aimed_at_target(&core, id, name);
         }

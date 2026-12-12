@@ -297,8 +297,24 @@ to it, and `RenderSettings::exposure` receives the linear `2^EV`. Scenes written
 `exposure_ev` stored a linear multiplier (`exposure: 0.8`); loading such a scene folds it into
 `exposure_ev = log2(0.8)` so it looks exactly the same (`EnvironmentSettings::
 migrate_legacy_exposure`, logged once), and saving writes only `exposure_ev`. The editor shows
-light intensities in Ember units or, with the unit toggle next to the field, in lux/cd
-(stored values stay Ember units), and the exposure slider shows the matching EV100.
+and takes light intensities in the units artists light with: a sun in **lux**, a point or spot
+light in **lumens** (4π × candela, as a bare bulb; Unreal's convention, so a spot's cone does
+not change its lumens) with the candela next to it, an area light in **lumens** (π × its
+normal intensity per emitting face) with the luminance of its panel in nits next to it. The
+Ember value is shown too, and the button on the row types Ember units instead (the
+`ember_light_units` preference). Stored values stay Ember units, so scenes are unchanged.
+The field accepts thousands separators and `k`/`M` suffixes (`1.5k`, `3M lm`). The exposure
+slider shows the matching EV100.
+
+New lights made in the editor (Create menu, Add Component) are sized for the scene's exposure
+(`core::light_defaults`, also `lighting.new_light_intensity` over RPC): the camera renders an
+illuminance of `3 × 2^-EV` like the default sun at 0 EV, so a new sun gets that and a new lamp
+half of it on what it lights (`intensity = 0.5 × 3 × 2^-EV × d²` for its distance `d`: the
+2 m of a point light above the ground, the 3 m of a spot light, the 2.5 m of an area light, or
+the distance to what a Create-menu spot or area light is aimed at), rounded to a readable
+value in the inspector's unit. A lamp at the default sun's exposure is 3,000,000 lm; at an
+interior exposure (+10 EV) about 3,000 lm, a household bulb. A fixed default looked right by
+day and blew the frame out in a night or interior scene.
 
 ### IES profiles and cookies
 
@@ -1134,9 +1150,9 @@ The module docs of `lighting.rs` explain the choices; in short:
   *Performance*).
 - **Area lights.** Rectangles and discs (`AreaLightShape`), one- or two-sided, with a
   range. `intensity` is the luminous intensity straight in front of the panel (Ember units,
-  like a point light's); the editor shows and takes it as the panel's luminance in nits
-  (cd/m², for its size in the scene, entity scale included) and lists the total output in
-  lumens (π · intensity per emitting face) in the row's tooltip. Both terms integrate the polygon (a disc is an octagon of the same area) edge by
+  like a point light's); the editor shows and takes it as the panel's total output in lumens
+  (π · intensity per emitting face) with its luminance in nits (cd/m², for its size in the
+  scene, entity scale included) next to it. Both terms integrate the polygon (a disc is an octagon of the same area) edge by
   edge. Diffuse light is its exact form factor. Specular light uses linearly transformed
   cosines (LTC; Heitz, Dupuy, Hill and Neubelt, SIGGRAPH 2016): in the frame of the normal
   and the view direction, the polygon is transformed by the fitted inverse matrix for the
@@ -1731,7 +1747,10 @@ the sky), `intensity`, `sun_disk`, `sun_size`, `drive_sun`, and the night: `star
 through the same air (`PhysicalSky::sun_light`: transmittance normalised so a clear midday sun
 keeps its colour, so it turns orange at sunset); below the horizon (`sun.y` under −0.035,
 fully night at −0.17) it crossfades into moonlight, a cool light of `moon_intensity` times the
-sun's intensity shining from the moon, while the sky shows airglow, stars and the moon.
+sun's intensity shining from the moon, while the sky shows stars and the moon over a moonlit
+sky: the moon scatters through the same air as the sun, `moon_intensity` times dimmer and
+cool, so a night scene has a dark blue sky and the ambient light that keeps its shadows from
+going pure black (without the moon only a faint airglow is left).
 
 The editor's Scene Settings › Sky & Ambient Light has a **Sky** row (Physical, Sky colour,
 Gradient, HDRI map, Default) and presets (`scene.sky_preset`, `EditorCore::apply_sky_preset`):
@@ -1772,8 +1791,8 @@ of the lights uniform, so they cost nothing per draw.
 - Components: `directional_light`, `point_light` and `spot_light` (angles in degrees) all have
   `use_temperature` + `temperature` (Kelvin) and `cast_shadows`. The component defaults stay
   as scenes stored them, but lights made in the editor (Create menu, Add Component) cast
-  shadows, area lights start at intensity 40 (`commands::NEW_AREA_LIGHT_INTENSITY`, the flux
-  of a 10 cd point light), and spot and area lights made from the Create menu hang between
+  shadows, every new light's intensity suits the scene's exposure (`core::light_defaults`, see
+  "Light units"), and spot and area lights made from the Create menu hang between
   the camera and what the middle of the view shows, aimed at it (`commands::aimed_light_offset`),
   so they light the visible side of a wall instead of its back; the `camera` component has
   `orthographic`, `ortho_size` (half height), `exposure_compensation` and `override_grading` +

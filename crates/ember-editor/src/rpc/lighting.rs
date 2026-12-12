@@ -45,6 +45,11 @@ pub const METHODS: &[MethodDoc] = &[
         params: "volumetric_fog?: object, ssr?: object, ssgi?: object",
         doc: "Change volumetric fog, screen-space reflection and/or screen-space GI settings: each object's fields replace the current ones (fields not given are kept); values are clamped to their ranges, unknown fields are errors. One undo step. Returns lighting.environment.",
     },
+    MethodDoc {
+        name: "lighting.new_light_intensity",
+        params: "kind?: \"directional\"|\"point\"|\"spot\"|\"area\", distance?: number",
+        doc: "The intensity the editor gives a new light (Create menu, Add Component) in the scene (or the running game) at its exposure: a sun the illuminance the exposure renders like the noon sun at 0 EV, a lamp half of that on what it lights `distance` m away (default: the Create menu's 2 m point, 3 m spot, 2.5 m area light), rounded to a readable value. Returns {exposure_ev, lights: [{kind, distance, intensity (Ember units), value, unit (\"lux\" or \"lm\")}]} for `kind` or every kind.",
+    },
 ];
 
 fn param<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
@@ -126,6 +131,54 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             })
         }
         "lighting.environment" => environment(core),
+        "lighting.new_light_intensity" => (|| {
+            use crate::core::light_defaults::NewLightKind;
+            let kinds = match param(p, "kind") {
+                None => NewLightKind::ALL.to_vec(),
+                Some(v) => {
+                    let kind = v
+                        .as_str()
+                        .and_then(NewLightKind::from_name)
+                        .ok_or_else(|| {
+                            RpcError::invalid_params(
+                                "`kind` must be directional, point, spot or area",
+                            )
+                        })?;
+                    vec![kind]
+                }
+            };
+            let distance = match param(p, "distance") {
+                None => None,
+                Some(v) => Some(
+                    v.as_f64()
+                        .map(|d| d as f32)
+                        .filter(|d| d.is_finite() && *d > 0.0)
+                        .ok_or_else(|| {
+                            RpcError::invalid_params("`distance` must be a positive number")
+                        })?,
+                ),
+            };
+            let lights: Vec<Value> = kinds
+                .into_iter()
+                .map(|kind| {
+                    let d = distance.unwrap_or(kind.default_distance());
+                    let intensity = core.new_light_intensity(kind, d);
+                    let unit = if kind == NewLightKind::Directional {
+                        "lux"
+                    } else {
+                        "lm"
+                    };
+                    json!({
+                        "kind": kind.name(),
+                        "distance": d,
+                        "intensity": intensity,
+                        "value": intensity * kind.display_per_unit(),
+                        "unit": unit,
+                    })
+                })
+                .collect();
+            Ok(json!({"exposure_ev": core.scene_exposure_ev(), "lights": lights}))
+        })(),
         "lighting.set_environment" => (|| {
             let env = core.lighting_environment();
             let edit = LightingEnvironmentEdit {
