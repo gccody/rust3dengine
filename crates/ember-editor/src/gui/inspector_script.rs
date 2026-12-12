@@ -287,10 +287,16 @@ fn fields_ui(
             if overridden
                 && u.add_sized(
                     [22.0, row_h],
-                    egui::Button::new(RichText::new(icons::ARROW_COUNTER_CLOCKWISE).size(13.0))
-                        .frame(false),
+                    // Not the prefab revert arrow (a counter-clockwise
+                    // arrow in the prefab colour): testers mixed them up.
+                    egui::Button::new(
+                        RichText::new(icons::ARROW_U_UP_LEFT)
+                            .size(13.0)
+                            .color(PALETTE.text_dim),
+                    )
+                    .frame(false),
                 )
-                .on_hover_text("Reset to the script's default")
+                .on_hover_text(script_default_tip(&e.default))
                 .clicked()
             {
                 entry.fields.remove(&e.name);
@@ -849,4 +855,29 @@ pub(super) fn effective_json(core: &EditorCore, json: &serde_json::Value) -> ser
         }
     }
     out
+}
+
+/// The tooltip of a script field's reset button: what the field goes back
+/// to, and that it is the script's value (not a prefab's).
+pub fn script_default_tip(default: &Value) -> String {
+    let shown = match default {
+        Value::Str(s) if s.is_empty() => "empty".to_string(),
+        other => other.to_string(),
+    };
+    format!("Reset to the script's default: {shown} (the value written in the script file)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reset_tip_names_the_scripts_default() {
+        let tip = script_default_tip(&Value::Float(6.0));
+        assert!(
+            tip.contains("script's default: 6") && tip.contains("script file"),
+            "{tip}"
+        );
+        assert!(script_default_tip(&Value::str("")).contains("empty"));
+    }
 }

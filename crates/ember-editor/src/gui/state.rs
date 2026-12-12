@@ -888,6 +888,10 @@ pub struct ConsoleState {
     pub warn: bool,
     /// Show errors.
     pub error: bool,
+    /// Show the `[audio] Playing …` line of every sound the game starts
+    /// (off by default: a busy game buries everything else in them; the
+    /// toggle shows how many there are).
+    pub sounds: bool,
     /// Text filter.
     pub filter: String,
     /// Collapse identical messages (also from different entities) into
@@ -913,6 +917,7 @@ impl Default for ConsoleState {
             info: true,
             warn: true,
             error: true,
+            sounds: false,
             filter: String::new(),
             collapse: true,
             expanded: Default::default(),

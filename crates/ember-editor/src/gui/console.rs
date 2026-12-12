@@ -58,9 +58,16 @@ pub enum Row {
     Entity(usize, EntityId),
 }
 
+/// A "sound started" line (`[audio] Playing …`), shown with the Sounds
+/// toggle only. Audio warnings are not.
+pub fn is_sound_line(e: &LogEntry) -> bool {
+    e.level == LogLevel::Info && e.source == crate::core::SOUND_LOG_SOURCE
+}
+
 /// Does an entry pass the level toggles and the text filter (lowercase)?
 pub fn passes(st: &ConsoleState, e: &LogEntry, filter: &str) -> bool {
     let shown = match e.level {
+        LogLevel::Info if is_sound_line(e) => st.info && st.sounds,
         LogLevel::Info => st.info,
         LogLevel::Warn => st.warn,
         LogLevel::Error => st.error,
@@ -197,9 +204,10 @@ fn level_icon(level: LogLevel) -> &'static str {
 /// Draws the console.
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     ui.console.seen_seq = core.log.last_seq();
-    let (mut n_info, mut n_warn, mut n_err) = (0usize, 0usize, 0usize);
+    let (mut n_info, mut n_warn, mut n_err, mut n_sound) = (0usize, 0usize, 0usize, 0usize);
     for e in core.log.entries() {
         match e.level {
+            LogLevel::Info if is_sound_line(e) => n_sound += 1,
             LogLevel::Info => n_info += 1,
             LogLevel::Warn => n_warn += 1,
             LogLevel::Error => n_err += 1,
@@ -251,6 +259,14 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             n_err,
             PALETTE.error,
             "Show errors",
+        );
+        toggle(
+            u,
+            &mut ui.console.sounds,
+            icons::SPEAKER_HIGH,
+            n_sound,
+            PALETTE.text,
+            "Show a line for every sound the game plays (\"Playing sounds/coin.wav\"), to check that a sound started",
         );
         u.separator();
         u.checkbox(&mut ui.console.collapse, "Collapse")
@@ -682,6 +698,26 @@ mod tests {
                 Row::Line(1),
             ]
         );
+        // Sound lines need the Sounds toggle; audio warnings do not.
+        let sounds = [
+            entry(
+                90,
+                LogLevel::Info,
+                crate::core::SOUND_LOG_SOURCE,
+                "Playing sounds/coin.wav",
+            ),
+            entry(
+                91,
+                LogLevel::Warn,
+                crate::core::SOUND_LOG_SOURCE,
+                "cannot play x.wav",
+            ),
+        ];
+        let shown = |st: &ConsoleState| sounds.iter().filter(|e| passes(st, e, "")).count();
+        assert_eq!(shown(&st), 1, "only the warning by default");
+        st.sounds = true;
+        assert_eq!(shown(&st), 2);
+        st.sounds = false;
         // Filters apply before grouping.
         st.info = false;
         assert_eq!(console_lines(&st, &log).len(), 1);
