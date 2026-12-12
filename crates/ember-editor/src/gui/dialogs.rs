@@ -1193,6 +1193,41 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 ui.dialog = Some(Dialog::DuplicateArray { count, offset });
             }
         }
+        Dialog::DeleteObjects { ids, entities } => {
+            let ((ok, cancel), esc) =
+                modal(ctx, "delete_objects", "Delete", icons::TRASH, 420.0, |u| {
+                    let names: Vec<String> = ids
+                        .iter()
+                        .take(4)
+                        .map(|id| core.active_world().name(*id))
+                        .collect();
+                    let more = ids.len().saturating_sub(names.len());
+                    let list = if more > 0 {
+                        format!("{} and {more} more", names.join(", "))
+                    } else {
+                        names.join(", ")
+                    };
+                    u.label(
+                        RichText::new(format!(
+                            "Delete {} objects ({entities} entities)?",
+                            ids.len()
+                        ))
+                        .strong(),
+                    );
+                    u.label(RichText::new(list).color(PALETTE.text_dim));
+                    widgets::hint(u, "One undo step: Edit → Undo brings them all back.");
+                    buttons(u, "Delete", true)
+                });
+            if cancel || esc {
+                ui.dialog = None;
+                ui.status("Nothing deleted");
+            } else if ok {
+                ui.dialog = None;
+                commands::delete_roots(core, ui, ids);
+            } else {
+                ui.dialog = Some(Dialog::DeleteObjects { ids, entities });
+            }
+        }
         Dialog::DeleteAsset { path, usages } => {
             let mut show = false;
             let width = if usages.is_empty() { 400.0 } else { 520.0 };

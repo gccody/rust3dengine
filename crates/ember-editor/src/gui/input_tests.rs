@@ -1632,3 +1632,99 @@ fn a_hierarchy_click_never_lands_on_a_row_that_moved_under_the_pointer() {
     assert_ne!(dup, ids[5]);
     assert!(h.core.active_world().name(dup).starts_with("Row 05"));
 }
+
+/// Lena typed in the Hierarchy's search box, clicked a row, pressed
+/// Ctrl+A and Backspace to clear the text, and 50 objects were deleted.
+/// Backspace right after a text field (or while the Hierarchy is
+/// filtered) never deletes; deleting every top-level object asks first.
+#[test]
+fn backspace_after_the_search_box_never_deletes_and_mass_deletes_ask_first() {
+    let mut h = harness_with_entities();
+    let before = entity_count(&h);
+    let hierarchy = h.panel(&Tab::Hierarchy);
+    let search = h.find_in("Search", hierarchy).expect("the search box");
+    h.click(search.center());
+    h.type_text("a");
+    h.idle();
+    let alpha = h.find_in("Alpha", hierarchy).expect("the Alpha row");
+    h.click(alpha.center());
+    h.idle();
+    assert!(h.ctx.memory(|m| m.focused()).is_none(), "the box let go");
+    h.key(Key::A, Modifiers::COMMAND);
+    h.key(Key::Backspace, Modifiers::NONE);
+    assert_eq!(entity_count(&h), before, "Backspace deleted objects");
+    assert!(status(&h).contains("Backspace"), "{}", status(&h));
+    // With the search cleared and the field long left, Backspace deletes
+    // again (Unity's habit on macOS), one object without asking.
+    h.ui.hierarchy.filter.clear();
+    h.ui.text_focus_at = None;
+    h.idle();
+    let alpha = h.find_in("Alpha", hierarchy).expect("the Alpha row");
+    h.click(alpha.center());
+    h.ui.text_focus_at = None;
+    h.key(Key::Backspace, Modifiers::NONE);
+    assert_eq!(entity_count(&h), before - 1, "{}", status(&h));
+    h.core.undo().unwrap();
+    h.idle();
+
+    // Select All + Delete: every top-level object goes only after a yes.
+    let beta = h.find_in("Beta", hierarchy).expect("the Beta row");
+    h.click(beta.center());
+    h.key(Key::A, Modifiers::COMMAND);
+    let all = h.core.selection.len();
+    assert!(all >= 3);
+    h.key(Key::Delete, Modifiers::NONE);
+    assert!(matches!(
+        h.ui.dialog,
+        Some(super::state::Dialog::DeleteObjects { .. })
+    ));
+    h.idle();
+    assert!(
+        h.find_containing(&format!("Delete {all} objects"))
+            .is_some(),
+        "{:?}",
+        h.texts_containing("Delete")
+    );
+    h.key(Key::Escape, Modifiers::NONE);
+    h.idle();
+    assert!(h.ui.dialog.is_none());
+    assert_eq!(entity_count(&h), before, "cancel keeps everything");
+    h.key(Key::Delete, Modifiers::NONE);
+    h.idle();
+    let button = h
+        .texts()
+        .iter()
+        .filter(|(t, _)| t == "Delete")
+        .map(|(_, r)| *r)
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("the dialog's Delete button");
+    h.click(button.center());
+    h.idle();
+    assert!(entity_count(&h) <= before - all, "{}", status(&h));
+    h.core.undo().unwrap();
+    assert_eq!(entity_count(&h), before, "one undo brings them back");
+}
+
+#[test]
+fn deleting_many_objects_asks_first() {
+    use super::commands::{CONFIRM_DELETE_OVER, needs_delete_confirmation};
+    use ember_runtime::core::EntityId;
+    let mut w = ember_runtime::core::World::new();
+    let ids: Vec<EntityId> = (0..CONFIRM_DELETE_OVER + 3)
+        .map(|i| w.spawn_named(&format!("E{i}")))
+        .collect();
+    assert!(!needs_delete_confirmation(&w, &ids[..1]));
+    assert!(!needs_delete_confirmation(&w, &ids[..CONFIRM_DELETE_OVER]));
+    assert!(needs_delete_confirmation(
+        &w,
+        &ids[..CONFIRM_DELETE_OVER + 1]
+    ));
+    assert!(needs_delete_confirmation(&w, &ids));
+    // Every top-level object of a small scene.
+    let mut small = ember_runtime::core::World::new();
+    let few: Vec<EntityId> = (0..3)
+        .map(|i| small.spawn_named(&format!("S{i}")))
+        .collect();
+    assert!(needs_delete_confirmation(&small, &few));
+    assert!(!needs_delete_confirmation(&small, &few[..2]));
+}

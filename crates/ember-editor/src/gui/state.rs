@@ -198,6 +198,14 @@ pub enum Dialog {
     Recover(Vec<crate::core::recovery::RecoverySession>),
     /// Relink instances of a prefab that went missing.
     RelinkPrefab(Box<super::data_safety::RelinkState>),
+    /// Confirm deleting many objects at once (more than
+    /// `commands::CONFIRM_DELETE_OVER` or every object of the scene).
+    DeleteObjects {
+        /// The selected roots to delete.
+        ids: Vec<EntityId>,
+        /// How many entities go with them (children included).
+        entities: usize,
+    },
     /// Duplicate the selection several times with an offset.
     DuplicateArray {
         /// Number of copies.
@@ -737,6 +745,10 @@ pub struct UiState {
     pub game_scale: f32,
     /// Keyboard/mouse go to the running game.
     pub game_input: bool,
+    /// When (egui seconds) a text field last had the keyboard: Backspace
+    /// right after leaving one (a search box) is meant for the text, never
+    /// to delete objects (see `commands::backspace_meant_for_text`).
+    pub text_focus_at: Option<f64>,
     /// When (egui seconds) the "Click to control the game" hint last appeared: it shows
     /// for [`super::viewport::CONTROL_HINT_SECONDS`] after play starts or the game lets go
     /// of the input, then fades, so it is not baked into every capture of the game (the
@@ -1033,6 +1045,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             dock: default_layout(),
+            text_focus_at: None,
             gizmo_mode: GizmoMode::Translate,
             gizmo_space: GizmoSpace::World,
             view: ViewOptions::default(),

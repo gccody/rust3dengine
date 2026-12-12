@@ -1902,6 +1902,11 @@ pub fn handle_shortcuts(
     // row or the rename window appears next frame) already owns the
     // keys: what the user types is the new name, never a scene shortcut.
     let text_focus = ctx.memory(|m| m.focused().is_some()) || ui.renaming.is_some();
+    let now = ctx.input(|i| i.time);
+    if text_focus {
+        ui.text_focus_at = Some(now);
+    }
+    let backspace_for_text = backspace_meant_for_text(ui, now);
     let scene_ok = super::focus::scene_keys_active(ctx, ui);
     let script_ok = script_scope(ui).is_some();
     let selection_ok = super::focus::selection_keys_active(ctx, ui);
@@ -1929,6 +1934,7 @@ pub fn handle_shortcuts(
         .collect();
     let mut fire = Vec::new();
     let mut refused: Option<(Command, KeyboardShortcut)> = None;
+    let mut refused_backspace = false;
     let menu_open = ctx.data(|d| d.get_temp::<bool>(menu_open_id())) == Some(true);
     ctx.input_mut(|i| {
         for (cmd, shortcut, _) in keymap.match_order() {
@@ -1946,6 +1952,18 @@ pub fn handle_shortcuts(
             // Flying takes the letter keys, with Shift for speed.
             let fly_key = shortcut.modifiers.is_none() || shortcut.modifiers == Modifiers::SHIFT;
             if (text_focus && blocked_by_text(cmd, &shortcut)) || (flying && fly_key) {
+                continue;
+            }
+            // Backspace just after typing in a search box (or while the
+            // Hierarchy is filtered) was meant for the text: it never
+            // deletes objects then; Delete still does.
+            if cmd == Command::Delete
+                && shortcut.logical_key == Key::Backspace
+                && backspace_for_text
+            {
+                if super::keymap::consume_exact(i, &shortcut) {
+                    refused_backspace = true;
+                }
                 continue;
             }
             // A gizmo, handle or field drag has its undo step open: a
@@ -2013,6 +2031,12 @@ pub fn handle_shortcuts(
             }
         }
     });
+    if refused_backspace {
+        ui.status(format!(
+            "Backspace did not delete anything: it was likely meant for the search text. Press {} to delete the selection.",
+            Command::Delete.shortcut_text(ctx)
+        ));
+    }
     if let Some((cmd, shortcut)) = refused {
         ui.status(format!(
             "{} ({}) works in the Scene view or the Hierarchy; the {} has the keyboard. Click the scene or the hierarchy first.",
@@ -2024,6 +2048,22 @@ pub fn handle_shortcuts(
     for cmd in fire {
         run(cmd, ctx, core, ui);
     }
+}
+
+/// How long after a text field loses the keyboard Backspace still counts
+/// as meant for its text.
+pub const BACKSPACE_TEXT_GRACE: f64 = 3.0;
+
+/// Is a Backspace at `now` likely meant for text rather than for deleting
+/// the selection? Yes within [`BACKSPACE_TEXT_GRACE`] seconds of a text
+/// field having the keyboard, and while the Hierarchy's search box holds
+/// text (the user clears it with Backspace; Lena's Ctrl+A, Backspace
+/// deleted 50 objects instead).
+pub fn backspace_meant_for_text(ui: &UiState, now: f64) -> bool {
+    !ui.hierarchy.filter.is_empty()
+        || ui
+            .text_focus_at
+            .is_some_and(|t| now - t <= BACKSPACE_TEXT_GRACE)
 }
 
 /// Does a focused text field own this key? Plain keys and the text-editing
@@ -2522,6 +2562,46 @@ pub fn duplicate_selection(core: &mut EditorCore, ui: &mut UiState) {
 /// Deletes the selected subtrees.
 pub fn delete_selection(core: &mut EditorCore, ui: &mut UiState) {
     let roots = core.selection.roots(core.active_world());
+    if roots.is_empty() {
+        return;
+    }
+    if needs_delete_confirmation(core.active_world(), &roots) {
+        let world = core.active_world();
+        let entities = roots.iter().map(|r| 1 + world.descendants(*r).len()).sum();
+        ui.dialog = Some(Dialog::DeleteObjects {
+            ids: roots,
+            entities,
+        });
+        return;
+    }
+    delete_roots(core, ui, roots);
+}
+
+/// Deleting more root objects than this at once asks first.
+pub const CONFIRM_DELETE_OVER: usize = 10;
+
+/// Does deleting `roots` ask first? More than [`CONFIRM_DELETE_OVER`]
+/// objects, or every top-level object of a scene that has several (a
+/// Select All followed by a stray Delete), while editing; in play mode
+/// deletions are temporary and never ask.
+pub fn needs_delete_confirmation(world: &World, roots: &[EntityId]) -> bool {
+    if roots.len() > CONFIRM_DELETE_OVER {
+        return true;
+    }
+    let top: Vec<EntityId> = world
+        .entities()
+        .into_iter()
+        .filter(|e| world.parent(*e).is_none())
+        .collect();
+    top.len() >= 3 && top.iter().all(|t| roots.contains(t))
+}
+
+/// Deletes `roots` (and their subtrees) as one undo step and reports it.
+pub fn delete_roots(core: &mut EditorCore, ui: &mut UiState, roots: Vec<EntityId>) {
+    let roots: Vec<EntityId> = roots
+        .into_iter()
+        .filter(|r| core.active_world().contains(*r))
+        .collect();
     if roots.is_empty() {
         return;
     }
