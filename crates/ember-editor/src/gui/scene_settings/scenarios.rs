@@ -121,14 +121,16 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
         });
     }
     u.add_enabled_ui(!ctx.playing, |u| {
-        u.horizontal(|u| {
+        // A labelled row, so the palette finds the card by "scenario" (and
+        // flashes this row) like every other setting.
+        widgets::row_with_tip(u, "New scenario", Some("Name a scenario made from the current lighting"), |u| {
             let key = egui::Id::unique("scenario_new_name");
             let mut draft = u
                 .data_mut(|d| d.get_temp::<String>(key))
                 .unwrap_or_default();
             let field = u.add(
                 egui::TextEdit::singleline(&mut draft)
-                    .desired_width(140.0)
+                    .desired_width((u.available_width() - 70.0).clamp(40.0, 160.0))
                     .hint_text(if names.is_empty() {
                         "Day"
                     } else {
@@ -136,17 +138,12 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
                     }),
             );
             let enter = field.lost_focus() && u.input(|i| i.key_pressed(egui::Key::Enter));
-            let label = if names.is_empty() {
-                "Make scenario"
-            } else {
-                "New from current"
-            };
             let tip = if names.is_empty() {
                 "Record the current lighting as the first scenario"
             } else {
                 "Duplicate the current lighting under this name and make it active, then change it"
             };
-            if (widgets::icon_text_button(u, icons::PLUS, label)
+            if (widgets::icon_text_button(u, icons::PLUS, "Add")
                 .on_hover_text(tip)
                 .clicked()
                 || enter)

@@ -392,6 +392,11 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "blockout.shape",
+        "Pillar",
+        "A free-standing column (pillar, post, pier), centred on the entity along X and Z and standing on its local XZ plane: a box, or a round column whose width and depth are its diameters (equal for a circle).",
+    ),
+    (
+        "blockout.shape",
         "Platform",
         "A solid box (a floor, deck or platform), centred on the entity along X and Z and standing on its local XZ plane. Older scenes made platforms as scaled cubes; those still load as they are.",
     ),
@@ -414,7 +419,7 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
     (
         "blockout.shape",
         "height",
-        "Stairs: Total height climbed (the top of the last step).\nRamp: Height of the high end.\nWall: Height of the wall.\nPlatform: Thickness (local Y).",
+        "Stairs: Total height climbed (the top of the last step).\nRamp: Height of the high end.\nWall: Height of the wall.\nPlatform: Thickness (local Y).\nPillar: Height (local Y).",
     ),
     (
         "blockout.shape",
@@ -438,6 +443,11 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "blockout.shape",
+        "round",
+        "A round column instead of a square one.",
+    ),
+    (
+        "blockout.shape",
         "sill",
         "Height of the opening's bottom edge above the ground (0 for a door).",
     ),
@@ -450,7 +460,7 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
     (
         "blockout.shape",
         "width",
-        "Stairs: Width of the flight (local X).\nRamp: Width (local X).\nPlatform: Size along local X.",
+        "Stairs: Width of the flight (local X).\nRamp: Width (local X).\nPlatform: Size along local X.\nPillar: Size along local X (the diameter of a round pillar).",
     ),
     (
         "body_type",
@@ -1997,6 +2007,11 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
     ("mesh_renderer", "mesh", "Mesh to draw."),
     (
         "mesh_renderer",
+        "vertex_paint",
+        "Vertex colours painted onto this instance (the editor's paint mode), replacing the mesh's own; see crate::vertex_paint. Skinned meshes ignore them.",
+    ),
+    (
+        "mesh_renderer",
         "visible",
         "Whether the mesh is drawn at all.",
     ),
@@ -2758,6 +2773,11 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
         "Node index inside the glTF document.",
     ),
     ("mesh_renderer.mesh", "path", "Project-relative asset path."),
+    (
+        "mesh_renderer.vertex_paint",
+        "parts",
+        "The lists, in the renderer's part order.",
+    ),
     ("metallic_roughness", "filter", "Filtering between texels."),
     (
         "metallic_roughness",
@@ -2778,15 +2798,50 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
     ("metallic_roughness", "wrap_v", "Wrapping along V."),
     (
         "mode",
+        "Auto",
+        "Smooth handles computed from the neighbouring points (the stored ones are ignored).",
+    ),
+    (
+        "mode",
         "Automatic",
         "Neighbours are found by geometry; the explicit targets that are set override it.",
     ),
+    (
+        "mode",
+        "Broken",
+        "Both handles as stored (a deliberate kink).",
+    ),
     ("mode", "Explicit", "Only the explicit targets are used."),
+    (
+        "mode",
+        "Linear",
+        "No handles: the curve has a corner here and runs straight to the neighbours.",
+    ),
+    (
+        "mode",
+        "Loop",
+        "Start again from the beginning (round a closed route, or jump back to the start of an open one).",
+    ),
+    (
+        "mode",
+        "Mirrored",
+        "The out handle as stored, the in handle its mirror image (a smooth curve with a hand-picked direction and tension).",
+    ),
     ("mode", "None", "Never focused by navigation."),
+    (
+        "mode",
+        "Once",
+        "Stop at the end (a lift that goes up once, a \"Move To\").",
+    ),
     (
         "mode",
         "PerParticle",
         "Every particle draws the path it travelled (sparks, comets, magic missiles).",
+    ),
+    (
+        "mode",
+        "PingPong",
+        "Turn round and go back, forever (a platform between two ledges, a guard pacing a corridor).",
     ),
     (
         "mode",
@@ -3141,6 +3196,42 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
     ("nav_obstacle.shape", "height", "Full height."),
     ("nav_obstacle.shape", "radius", "Radius."),
     (
+        "nav_patrol",
+        "mode",
+        "What happens after the last waypoint.",
+    ),
+    (
+        "nav_patrol",
+        "play_on_start",
+        "Start walking when the game starts; off waits for a script's start_patrol().",
+    ),
+    (
+        "nav_patrol",
+        "route",
+        "Optional route entity used instead of waypoints: the knots of its Spline, or else the positions of its children in hierarchy order (empty marker entities a designer moves around).",
+    ),
+    ("nav_patrol", "wait", "Seconds to wait at each waypoint."),
+    (
+        "nav_patrol",
+        "waypoints",
+        "The waypoints, in world space, in order.",
+    ),
+    (
+        "nav_patrol.mode",
+        "Loop",
+        "Start again from the beginning (round a closed route, or jump back to the start of an open one).",
+    ),
+    (
+        "nav_patrol.mode",
+        "Once",
+        "Stop at the end (a lift that goes up once, a \"Move To\").",
+    ),
+    (
+        "nav_patrol.mode",
+        "PingPong",
+        "Turn round and go back, forever (a platform between two ledges, a guard pacing a corridor).",
+    ),
+    (
         "network_sync",
         "despawn_with_owner",
         "A networked spawn disappears when the player owning it leaves.",
@@ -3331,6 +3422,16 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
     ("particle_emitter", "duration", "Length of one cycle (s)."),
     (
         "particle_emitter",
+        "effect",
+        "The shared effect asset (*.vfx.ron, see crate::effect_asset) this emitter follows; None: an emitter of its own (every file saved before effect assets). The emitter still carries every setting, so a game never needs the asset.",
+    ),
+    (
+        "particle_emitter",
+        "exposure_weight",
+        "How much the scene's exposure brightens or darkens the particles, like the exposure weight of Unity's emissive materials: 1 (the default) is physical, the same light as a lamp of this brightness, so a night exposure several stops up blows a fire out to white; 0 looks the same on screen at any exposure (as authored at 0 EV); in between follows the exposure that fraction of its stops.",
+    ),
+    (
+        "particle_emitter",
         "flipbook",
         "Animation frames in the texture.",
     ),
@@ -3384,6 +3485,11 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
         "particle_emitter",
         "noise",
         "Turbulence: a smooth random force field that makes smoke curl and dust swirl (off by default).",
+    ),
+    (
+        "particle_emitter",
+        "overrides",
+        "The settings (field names) this emitter keeps its own values for instead of the shared effect's; ignored without ParticleEmitter::effect.",
     ),
     (
         "particle_emitter",
@@ -4236,6 +4342,63 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
         "Value at that age.",
     ),
     (
+        "path_follower",
+        "ease_distance",
+        "Slow down this far from each end of an open route (m; 0 moves at full speed up to the end).",
+    ),
+    (
+        "path_follower",
+        "face_direction",
+        "Turn to face the direction of travel (-Z forward).",
+    ),
+    ("path_follower", "mode", "What happens at the end."),
+    (
+        "path_follower",
+        "path",
+        "The entity with the Spline to follow.",
+    ),
+    (
+        "path_follower",
+        "play_on_start",
+        "Start moving when the game starts; off waits for a script's follow_path().",
+    ),
+    ("path_follower", "speed", "Speed along the path (m/s)."),
+    (
+        "path_follower",
+        "start_distance",
+        "Where along the path it starts (m).",
+    ),
+    (
+        "path_follower",
+        "turn_speed",
+        "Turning speed while facing the direction (degrees/s; 0 turns at once).",
+    ),
+    (
+        "path_follower",
+        "upright",
+        "Keep upright while facing the direction (turn round the vertical axis only); off also pitches up and down slopes, like a roller-coaster car.",
+    ),
+    (
+        "path_follower",
+        "wait_at_ends",
+        "Seconds to wait at each end before going on (Loop and PingPong).",
+    ),
+    (
+        "path_follower.mode",
+        "Loop",
+        "Start again from the beginning (round a closed route, or jump back to the start of an open one).",
+    ),
+    (
+        "path_follower.mode",
+        "Once",
+        "Stop at the end (a lift that goes up once, a \"Move To\").",
+    ),
+    (
+        "path_follower.mode",
+        "PingPong",
+        "Turn round and go back, forever (a platform between two ledges, a guard pacing a corridor).",
+    ),
+    (
         "pivot",
         "Center",
         "The origin is the centre of the footprint (what older scenes used).",
@@ -4272,6 +4435,18 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
         "point_light",
         "use_temperature",
         "Tint the light by the black-body color of temperature.",
+    ),
+    ("points", "mode", "How the handles are chosen."),
+    ("points", "position", "Where the curve passes."),
+    (
+        "points",
+        "tangent_in",
+        "The handle the curve arrives along, as an offset from position (used by TangentMode::Broken).",
+    ),
+    (
+        "points",
+        "tangent_out",
+        "The handle the curve leaves along, as an offset from position (used by TangentMode::Mirrored and TangentMode::Broken).",
     ),
     (
         "post_process_volume",
@@ -4421,6 +4596,11 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
         "post_process_volume.overrides",
         "vignette_smoothness",
         "Blend vignette_smoothness.",
+    ),
+    (
+        "prefab_instance",
+        "children_locked",
+        "Editor only: the instance is edited as one piece (Godot's Editable Children turned off). The Hierarchy shows no rows inside it and a click in the scene view on any of its parts selects the root, so its parts cannot be changed or deleted by accident. Not an override; the game ignores it.",
     ),
     (
         "prefab_instance",
@@ -4790,6 +4970,11 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "shape",
+        "Pillar",
+        "A free-standing column (pillar, post, pier), centred on the entity along X and Z and standing on its local XZ plane: a box, or a round column whose width and depth are its diameters (equal for a circle).",
+    ),
+    (
+        "shape",
         "Platform",
         "A solid box (a floor, deck or platform), centred on the entity along X and Z and standing on its local XZ plane. Older scenes made platforms as scaled cubes; those still load as they are.",
     ),
@@ -4855,7 +5040,7 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
     (
         "shape",
         "height",
-        "Cylinder: Full height.\nStairs: Total height climbed (the top of the last step).\nRamp: Height of the high end.\nWall: Height of the wall.\nPlatform: Thickness (local Y).",
+        "Cylinder: Full height.\nStairs: Total height climbed (the top of the last step).\nRamp: Height of the high end.\nWall: Height of the wall.\nPlatform: Thickness (local Y).\nPillar: Height (local Y).",
     ),
     (
         "shape",
@@ -4898,6 +5083,7 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
         "radius",
         "Sphere: Radius.\nCapsule: Radius.\nCylinder: Radius.\nSphere: Radius (m).\nCone: Radius of the emitting disc (m).",
     ),
+    ("shape", "round", "A round column instead of a square one."),
     ("shape", "rows", "Samples along Z (at least 2)."),
     (
         "shape",
@@ -4929,7 +5115,7 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
     (
         "shape",
         "width",
-        "Stairs: Width of the flight (local X).\nRamp: Width (local X).\nPlatform: Size along local X.",
+        "Stairs: Width of the flight (local X).\nRamp: Width (local X).\nPlatform: Size along local X.\nPillar: Size along local X (the diameter of a round pillar).",
     ),
     (
         "size",
@@ -5018,6 +5204,44 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
         "spin_over_lifetime",
         "keys",
         "Keys in ascending t (keys out of order are evaluated in list order).",
+    ),
+    ("spline", "closed", "Join the last point back to the first."),
+    (
+        "spline",
+        "points",
+        "The knots, in order, in the entity's local space.",
+    ),
+    ("spline.points", "mode", "How the handles are chosen."),
+    ("spline.points", "position", "Where the curve passes."),
+    (
+        "spline.points",
+        "tangent_in",
+        "The handle the curve arrives along, as an offset from position (used by TangentMode::Broken).",
+    ),
+    (
+        "spline.points",
+        "tangent_out",
+        "The handle the curve leaves along, as an offset from position (used by TangentMode::Mirrored and TangentMode::Broken).",
+    ),
+    (
+        "spline.points.mode",
+        "Auto",
+        "Smooth handles computed from the neighbouring points (the stored ones are ignored).",
+    ),
+    (
+        "spline.points.mode",
+        "Broken",
+        "Both handles as stored (a deliberate kink).",
+    ),
+    (
+        "spline.points.mode",
+        "Linear",
+        "No handles: the curve has a corner here and runs straight to the neighbours.",
+    ),
+    (
+        "spline.points.mode",
+        "Mirrored",
+        "The out handle as stored, the in handle its mirror image (a smooth curve with a hand-picked direction and tension).",
     ),
     (
         "spot_light",
@@ -6129,6 +6353,11 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
         "Angular velocity (rad/s, world space).",
     ),
     ("velocity", "linear", "Linear velocity (m/s, world space)."),
+    (
+        "vertex_paint",
+        "parts",
+        "The lists, in the renderer's part order.",
+    ),
     ("vertical", "Min", "The content's minimum size."),
     ("vertical", "Preferred", "The content's preferred size."),
     ("vertical", "Unconstrained", "Keep the authored size."),

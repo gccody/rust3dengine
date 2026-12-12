@@ -906,9 +906,7 @@ fn searching_post_finds_the_post_processing_cards_and_their_volumes() {
     super::scene_settings::set_search_text(&h.ctx, "region");
     h.idle();
     h.idle();
-    let add = h
-        .find_containing("Add local volume")
-        .expect("Add local volume button");
+    let add = h.find_containing("  Local").expect("the Local button");
     h.click(add.center());
     h.idle();
     h.idle();
@@ -928,7 +926,7 @@ fn searching_post_finds_the_post_processing_cards_and_their_volumes() {
             .global
     );
     assert!(h.find_containing("(local)").is_some(), "listed");
-    let add = h.find_containing("Add global volume").unwrap();
+    let add = h.find_containing("  Global").unwrap();
     h.click(add.center());
     h.idle();
     let globals = h

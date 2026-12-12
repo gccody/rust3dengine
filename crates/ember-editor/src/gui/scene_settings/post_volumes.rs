@@ -59,14 +59,18 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
         widgets::hint(u, &format!("and {} more", volumes.len() - LISTED));
     }
     u.add_enabled_ui(!ctx.playing, |u| {
-        u.horizontal_wrapped(|u| {
-            if widgets::icon_text_button(u, icons::PLUS, "Add local volume")
+        // A labelled row, so the palette finds the card ("post-process volume")
+        // and flashes this row like every other setting.
+        widgets::row_with_tip(u, "Add volume", Some("Add a post-process volume to the scene"), |u| {
+            if u
+                .button(format!("{}  Local", icons::PLUS))
                 .on_hover_text("Create a post-process volume box at the view's focus (Create › Volumes › Post-process Volume)")
                 .clicked()
             {
                 ctx.actions.push(PanelAction::CreatePostVolume { global: false });
             }
-            if widgets::icon_text_button(u, icons::PLUS, "Add global volume")
+            if u
+                .button(format!("{}  Global", icons::PLUS))
                 .on_hover_text("Create a post-process volume that applies everywhere (a grade layered over the scene's, which a priority orders against other volumes)")
                 .clicked()
             {

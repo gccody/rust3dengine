@@ -25,17 +25,17 @@ file.
 
 Six fresh testers per round, driving the shipped distribution package
 (editor, Windows and Linux players) on private displays, without the source,
-this file or earlier scores. A seventh fix wave followed round 3; it has not
-been re-tested by personas yet.
+this file or earlier scores. A seventh fix wave followed round 3 and an
+eighth followed round 4; the eighth has not been re-tested by personas.
 
-| Persona | Round 1 | Round 2 | Round 3 |
-|---------|---------|---------|---------|
-| Maya — indie developer (Unity, ships on Steam) | 6 | 6 | 6 |
-| Sam — 15-year-old beginner (Roblox/Scratch) | 6 | 7 | 7 |
-| Priya — power user (Godot) | 5 | 6 | 7 |
-| Kenji — level designer, 1366×768 laptop | 5 | 6 | 7 |
-| Dmitri — technical artist (Unreal) | 5 | 5 | 6 |
-| Lena — gameplay programmer (C#/GDScript/Luau) | 6 | 7 | 6.5 |
+| Persona | Round 1 | Round 2 | Round 3 | Round 4 |
+|---------|---------|---------|---------|---------|
+| Maya — indie developer (Unity, ships on Steam) | 6 | 6 | 6 | 6 |
+| Sam — 15-year-old beginner (Roblox/Scratch) | 6 | 7 | 7 | 7 |
+| Priya — power user (Godot) | 5 | 6 | 7 | 7 |
+| Kenji — level designer, 1366×768 laptop | 5 | 6 | 7 | 7 |
+| Dmitri — technical artist (Unreal) | 5 | 5 | 6 | 6 |
+| Lena — gameplay programmer (C#/GDScript/Luau) | 6 | 7 | 6.5 | 7 |
 
 What held the round-3 scores down, and the fix wave that followed it:
 Steamworks and macOS export from Linux (Maya: now built), online play with
@@ -45,7 +45,24 @@ fixed), Alt+drag and extrude on a laptop window manager (Kenji: fixed),
 scene-lit material previews, no animation preview, light units and no
 lightmaps (Dmitri: now built).
 
-Still open after that wave:
+What held the round-4 scores down, all addressed by the eighth wave:
+signal handlers skipped when the emitter destroys itself, f-strings with
+quoted keys, debugger header and Step Out, live watches, data assets and a
+live state-machine view (Lena); prefab revert leaving dangling references,
+Add Component ranking, profiler frames missing the simulation, bindable
+plugin actions (Priya); Ctrl+Alt duplicate on a gizmo handle, Draw tool
+sizes, parametric pillars, scatter density, restarts at the Play From Here
+spot (Kenji); palette finding settings, panels restored in place, stale
+export zips, Game view resolution presets, script-editor line shortcuts
+(Maya); collider and visibility on piece roots, death causes, Disappearing
+Platform and Spinner pieces, clicks into the game hitting Quit, doc viewer
+links and layout (Sam); time-of-day slider, stale graph preview during
+Play, absolute auto-exposure limits with a meter and false colour, light
+defaults, twilight, lighting scenarios, dynamic GI presets, local view,
+path following without code, shared effect assets, material functions and
+layers, mesh painting and a retargeting window (Dmitri).
+
+Still open after the eighth wave:
 
 * Ecosystem items no fix wave can close: an asset store or marketplace,
   community plugins, one-click online publishing beyond itch.io (Sam
@@ -72,10 +89,19 @@ Still open after that wave:
 * Lightmaps: skinned meshes are lit dynamically only.
 * Collider world-size editing (World size / radius / height rows) is GUI
   only; RPC clients set component values in local units.
-* Look-dev items Dmitri listed against UE5 that remain: material functions
-  and layers, texture painting, a Lumen-class dynamic GI with off-screen
-  bounce, Blender-style local view, lighting scenarios, an animation
-  retargeting UI.
+* Dynamic GI: the probe volume relights with moving lights and gives
+  off-screen bounce, but there is no camera-following, scrolling volume for
+  very large or open worlds (the next step towards Lumen). Medium/High
+  presets cost about 8.5–11 ms on the TPS demo (`docs/renderer.md`).
+* The idle editor redraws continuously (`ControlFlow::Poll` and an
+  unconditional redraw request in `gui/mod.rs`), using a full CPU core;
+  `SceneRenderer::settling` now reports when another frame would still
+  change the image, which an on-demand redraw could use.
+* Under the vdesk private display, the editor window stays black until the
+  first input event (a mouse move fixes it).
+* `gui::search_panel::tests::find_in_files_results_follow_renames_and_edits`
+  failed once under a heavily loaded full run and passed on reruns: it looks
+  timing-sensitive.
 
 ## Look-dev UI (r6)
 

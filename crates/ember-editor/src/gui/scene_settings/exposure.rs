@@ -131,7 +131,7 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
             &mut a.max_ev100,
             (da.min_ev100, da.max_ev100),
             -10.0..=30.0,
-            " EV100",
+            "",
         );
         let camera = lookdev::ev100_of_exposure(scene_ev);
         widgets::hint(
