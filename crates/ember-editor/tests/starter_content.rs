@@ -1,5 +1,5 @@
 //! The Starter Content library works in a project: every model imports and places,
-//! every material parses with its texture, every sound decodes.
+//! every material parses with its textures (which decode), every sound decodes.
 //!
 //! `render_starter_thumbnails` (ignored: it needs a GPU and writes into the repository)
 //! regenerates the pictures the library panel shows, with the editor's own preview
@@ -34,8 +34,21 @@ fn every_item_loads_in_a_project() {
                 let text = String::from_utf8(bytes).unwrap();
                 let m = ember_runtime::core::lookdev::parse_material(&text)
                     .unwrap_or_else(|e| panic!("{}: {e}", item.id));
-                if let Some(tex) = &m.base_color_texture {
+                for tex in [
+                    &m.base_color_texture,
+                    &m.metallic_roughness_texture,
+                    &m.normal_texture,
+                    &m.occlusion_texture,
+                    &m.emissive_texture,
+                ]
+                .into_iter()
+                .flatten()
+                {
                     assert!(core.assets.exists(tex), "{} needs {tex}", item.id);
+                    let png = core.assets.read(tex).unwrap();
+                    let image = ember_runtime::renderer::image_data::decode_rgba8(&png)
+                        .unwrap_or_else(|e| panic!("{tex}: {e}"));
+                    assert_eq!((image.width, image.height), (512, 512), "{tex}");
                 }
             }
             Category::Sounds | Category::Music => {

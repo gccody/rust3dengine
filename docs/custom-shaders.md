@@ -23,7 +23,7 @@ to it.
 | Preset | Reference | What it does |
 |--------|-----------|--------------|
 | Ramp | `builtin:ramp` | Toon shading: three colour bands per light, shadows in the dark band, optional rim. |
-| Triplanar | `builtin:triplanar` | Projects base colour and normal textures along the world axes: no UVs, no stretching. |
+| Triplanar | `builtin:triplanar` | Projects all the material's textures (base colour, normal, metallic-roughness, occlusion, emissive) along the world axes: no UVs, no stretching. Textures stand upright on walls. |
 | Vertex blend | `builtin:vertex_blend` | Paints a second layer (moss, dirt, snow) where the vertex colour's red channel is high, with a noisy edge and optional top coverage. |
 | Wind | `builtin:wind` | Sways vertices with travelling gusts, weighted by height or vertex colour. |
 | Dissolve | `builtin:dissolve` | Burns the surface away along noise with a glowing edge (animate `amount`). |
@@ -79,7 +79,9 @@ The input structs (`VertexInput`, `SurfaceInput`, `Surface`, `LightInput`) are
 documented field by field in `crates/ember-renderer/src/shaders/custom_types.wgsl`. In
 short: world and object positions, normals, tangent, view direction, UVs, vertex colour,
 the entity's origin, the pixel coordinate, `time` (seconds, wraps every 4096 s), the
-pixel's `camera_distance` (metres; `SurfaceInput` only) and your `params`. `Surface`
+pixel's `camera_distance` (metres; `SurfaceInput` only), the material's own factors
+(`factors`: metallic, roughness, normal scale, occlusion strength; `emissive_factor`;
+`SurfaceInput` only, for shaders that sample the textures themselves) and your `params`. `Surface`
 also carries the clearcoat layer (`clearcoat`, `clearcoat_roughness`) and the `sheen`
 colour, filled from the material, so `surface` can lacquer or velvet just part of it.
 
@@ -89,7 +91,7 @@ Helpers you may call:
 |--------|-----|
 | `sample_material(slot, uv)`, `sample_material_grad(slot, uv, dx, dy)`, `sample_material_level(slot, uv, level)` | Sample the material's own textures. `slot` is `SLOT_BASE_COLOR`, `SLOT_METALLIC_ROUGHNESS`, `SLOT_NORMAL`, `SLOT_OCCLUSION` or `SLOT_EMISSIVE`. In `vertex`, only `sample_material_level` works. |
 | `sample_texture(TEXTURE_NAME, uv)`, `sample_texture_grad(...)`, `sample_texture_level(...)` | Sample one of the shader's own textures (`// @texture name`, see below), with the same rules as `sample_material`. No texture transform is applied; they use the material's filter and wrap modes. |
-| `sample_triplanar(slot, position, normal, scale, sharpness)` | Triplanar projection of a material texture. |
+| `sample_triplanar(slot, position, normal, scale, sharpness)` | Triplanar projection of a material texture (image up is world +Y on the sides, +Z from above). |
 | `unpack_normal_map(texel)` | The tangent-space normal stored in a normal-map texel (`sample_material(SLOT_NORMAL, uv)`): x and y from red and green, z rebuilt. Normal maps are usually block-compressed to two channels (BC5), so never read their blue channel. |
 | `tangent_to_world(input, n)` | A tangent-space normal (e.g. from a normal map) in world space. |
 | `pbr_light(input, s)` | The engine's PBR light response (inside `light`). |

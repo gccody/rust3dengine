@@ -1060,6 +1060,8 @@ fn surface_seen_from(in: VertexOut, front: bool, view_dir: vec3<f32>) -> Surface
             in.color,
             d.base_color,
             base_tex,
+            d.params,
+            d.emissive.rgb,
             d.model[3].xyz,
             in.clip.xy,
             view.time.x,

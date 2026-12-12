@@ -8,8 +8,11 @@ models, prototype textures and materials to build a first game with:
 * ``sounds/``    12 casual-game sound effects (16-bit mono PCM WAV, 44.1 kHz)
 * ``music/``     2 seamless music loops (16-bit mono PCM WAV, 22.05 kHz)
 * ``models/``    9 low-poly props (glTF 2.0 binary, metres, +Y up)
-* ``textures/``  5 tiling prototype grid textures (512x512 RGB PNG, 1 tile = 1 m)
-* ``materials/`` 10 ``.material.ron`` assets (5 prototype grids, 5 plain surfaces)
+* ``textures/``  5 tiling prototype grid textures (512x512 RGB PNG, 1 tile = 1 m) and
+                 the tiling PBR textures of 5 surfaces (512x512 RGB PNG: base colour,
+                 normal, occlusion-roughness-metallic, emission for lava)
+* ``materials/`` 10 ``.material.ron`` assets (5 prototype grids; stone, wood, grass,
+                 lava and gold on their PBR textures), all projected in world space
 * ``LICENSE.txt`` CC0 1.0 dedication
 
 Everything is synthesised from code with the Python standard library only (no
@@ -926,12 +929,69 @@ def grid_pixels(base, major, minor):
     return rows
 
 
+def _paeth(a, b, c):
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def filter_rows(rows, bpp=3):
+    """PNG scanlines with the usual adaptive filter choice: each row gets the filter
+    (None, Sub, Up, Average, Paeth) with the smallest sum of absolute residuals, which
+    makes noisy textures compress far better than unfiltered rows."""
+    out = []
+    prev = bytes(len(rows[0]))
+    for row in rows:
+        n = len(row)
+        left = bytes(bpp) + row[:n - bpp]
+        up_left = bytes(bpp) + prev[:n - bpp]
+        candidates = [
+            row,
+            bytes((row[i] - left[i]) & 255 for i in range(n)),
+            bytes((row[i] - prev[i]) & 255 for i in range(n)),
+            bytes((row[i] - ((left[i] + prev[i]) >> 1)) & 255 for i in range(n)),
+            bytes((row[i] - _paeth(left[i], prev[i], up_left[i])) & 255 for i in range(n)),
+        ]
+        cost = [sum(b if b < 128 else 256 - b for b in c) for c in candidates]
+        kind = cost.index(min(cost))
+        out.append(bytes((kind,)) + candidates[kind])
+        prev = row
+    return out
+
+
+def unfilter_rows(raw, width, height, bpp=3):
+    """The pixel rows of decompressed PNG scanlines (the inverse of `filter_rows`)."""
+    stride = width * bpp
+    rows = []
+    prev = bytearray(stride)
+    for y in range(height):
+        kind = raw[y * (stride + 1)]
+        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            a = line[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if kind == 1:
+                line[i] = (line[i] + a) & 255
+            elif kind == 2:
+                line[i] = (line[i] + b) & 255
+            elif kind == 3:
+                line[i] = (line[i] + ((a + b) >> 1)) & 255
+            elif kind == 4:
+                line[i] = (line[i] + _paeth(a, b, c)) & 255
+        rows.append(bytes(line))
+        prev = line
+    return rows
+
+
 def write_png(path, width, height, rows):
     def chunk(kind, data):
         body = kind + data
         return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
 
-    raw = b"".join(b"\x00" + r for r in rows)
+    raw = b"".join(filter_rows(rows))
     png = (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
@@ -940,6 +1000,416 @@ def write_png(path, width, height, rows):
     )
     with open(path, "wb") as f:
         f.write(png)
+
+
+# ---------------------------------------------------------------------------
+# Textures: PBR surfaces (stone, wood, grass, lava, gold)
+# ---------------------------------------------------------------------------
+#
+# Each surface is grown from tileable procedural fields (periodic gradient noise, periodic
+# Voronoi cells, splatted grass blades) into a height map, a linear albedo, roughness,
+# metallic and, for lava, emission. From those the script writes the textures a PBR
+# material needs, in the conventions glTF uses:
+#
+# * ``<name>_albedo.png``   base colour, sRGB
+# * ``<name>_normal.png``   tangent-space normal map, OpenGL convention (green = image up),
+#                           derived from the height map
+# * ``<name>_orm.png``      packed occlusion (R, from the height map's cavities),
+#                           roughness (G) and metallic (B), linear
+# * ``<name>_emissive.png`` emission colour, sRGB (lava only)
+#
+# Every field wraps around at the texture's edges, so the textures tile without seams;
+# the materials project them along the world axes with the triplanar shader, so they
+# never stretch on scaled blocks and need no UVs.
+
+PBR_SIZE = 512
+
+
+class Noise:
+    """Tileable 2D gradient (Perlin) noise: the lattice wraps every `px` cells along x and
+    every `py` cells along y."""
+
+    def __init__(self, name, px, py):
+        rng = seeded(name)
+        self.px, self.py = px, py
+        self.grads = [[(math.cos(a), math.sin(a)) for a in
+                       (rng.uniform(0.0, TAU) for _ in range(px))] for _ in range(py)]
+
+    def at(self, x, y):
+        """Noise at lattice coordinates (x, y), roughly in [-0.7, 0.7]."""
+        ix, iy = math.floor(x), math.floor(y)
+        fx, fy = x - ix, y - iy
+        ix0, iy0 = ix % self.px, iy % self.py
+        ix1, iy1 = (ix0 + 1) % self.px, (iy0 + 1) % self.py
+        g = self.grads
+        g00, g10, g01, g11 = g[iy0][ix0], g[iy0][ix1], g[iy1][ix0], g[iy1][ix1]
+        n00 = g00[0] * fx + g00[1] * fy
+        n10 = g10[0] * (fx - 1.0) + g10[1] * fy
+        n01 = g01[0] * fx + g01[1] * (fy - 1.0)
+        n11 = g11[0] * (fx - 1.0) + g11[1] * (fy - 1.0)
+        sx = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+        sy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+        a = n00 + (n10 - n00) * sx
+        b = n01 + (n11 - n01) * sx
+        return a + (b - a) * sy
+
+
+def fbm_field(name, size, period, octaves, gain=0.5, stretch=(1, 1)):
+    """A size x size tileable fractal noise field in about [-1, 1].
+
+    `period` is the number of noise cells across the texture at the first octave;
+    `stretch` multiplies it along x and y (integers, so the field still tiles), which
+    makes streaks such as wood grain or brushed metal."""
+    layers = []
+    for o in range(octaves):
+        f = 2 ** o
+        px, py = period * f * stretch[0], period * f * stretch[1]
+        layers.append((Noise(f"{name}/{o}", px, py), px / size, py / size,
+                       gain ** o))
+    total = sum(a for *_, a in layers)
+    out = []
+    for y in range(size):
+        row = []
+        for x in range(size):
+            v = 0.0
+            for noise, kx, ky, amp in layers:
+                v += noise.at(x * kx, y * ky) * amp
+            row.append(v / total * 1.6)
+        out.append(row)
+    return out
+
+
+def voronoi_field(name, size, cells, jitter=0.85):
+    """Tileable Voronoi cells: per pixel, (cell id, distance to the cell's border).
+
+    `cells` x `cells` jittered sites wrap around the texture; the border distance is
+    exact (distance to the nearest bisector), in cell units."""
+    rng = seeded(name)
+    sites = [[(0.5 + (rng.random() - 0.5) * jitter, 0.5 + (rng.random() - 0.5) * jitter)
+              for _ in range(cells)] for _ in range(cells)]
+    ids, edge = [], []
+    for y in range(size):
+        id_row, edge_row = [], []
+        fy = (y + 0.5) / size * cells
+        cy = int(fy)
+        for x in range(size):
+            fx = (x + 0.5) / size * cells
+            cx = int(fx)
+            near = []
+            for dy in (-2, -1, 0, 1, 2):
+                for dx in (-2, -1, 0, 1, 2):
+                    gx, gy = cx + dx, cy + dy
+                    sx, sy = sites[gy % cells][gx % cells]
+                    px, py = gx + sx, gy + sy
+                    near.append(((px - fx) ** 2 + (py - fy) ** 2, px, py, gx % cells,
+                                 gy % cells))
+            near.sort()
+            _, ax, ay, ix, iy = near[0]
+            best = 1e9
+            for _, bx, by, _, _ in near[1:9]:
+                dx, dy = bx - ax, by - ay
+                length = math.sqrt(dx * dx + dy * dy)
+                mx, my = (ax + bx) * 0.5, (ay + by) * 0.5
+                best = min(best, ((mx - fx) * dx + (my - fy) * dy) / length)
+            id_row.append(iy * cells + ix)
+            edge_row.append(best)
+        ids.append(id_row)
+        edge.append(edge_row)
+    return ids, edge
+
+
+def smoothstep(e0, e1, x):
+    t = max(0.0, min(1.0, (x - e0) / (e1 - e0)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def lerp(a, b, t):
+    return a + (b - a) * t
+
+
+def lerp3(a, b, t):
+    return tuple(a[k] + (b[k] - a[k]) * t for k in range(3))
+
+
+def box_blur(field, radius):
+    """Tileable separable box blur (wraps at the edges)."""
+    size = len(field)
+    span = 2 * radius + 1
+
+    def blur_rows(rows):
+        out = []
+        for row in rows:
+            acc = sum(row[i % size] for i in range(-radius, radius + 1))
+            new = []
+            for x in range(size):
+                new.append(acc / span)
+                acc += row[(x + radius + 1) % size] - row[(x - radius) % size]
+            out.append(new)
+        return out
+
+    rows = blur_rows(field)
+    cols = blur_rows([list(c) for c in zip(*rows)])
+    return [list(r) for r in zip(*cols)]
+
+
+def cavity_occlusion(height, radius, strength):
+    """Ambient occlusion from a height map: points below their surroundings are darker."""
+    around = box_blur(height, radius)
+    return [[max(0.0, min(1.0, 1.0 - strength * max(0.0, a - h)))
+             for h, a in zip(hr, ar)] for hr, ar in zip(height, around)]
+
+
+def srgb_byte(linear):
+    c = max(0.0, min(1.0, linear))
+    s = c * 12.92 if c <= 0.0031308 else 1.055 * c ** (1.0 / 2.4) - 0.055
+    return int(round(s * 255.0))
+
+
+def unit_byte(v):
+    return int(round(max(0.0, min(1.0, v)) * 255.0))
+
+
+def normal_rows(height, bump):
+    """Tangent-space normal map rows from a tileable height map (OpenGL convention).
+
+    `bump` is the height difference, in texels, of a height change of 1."""
+    size = len(height)
+    rows = []
+    for y in range(size):
+        up, down = height[(y - 1) % size], height[(y + 1) % size]
+        here = height[y]
+        row = bytearray()
+        for x in range(size):
+            dx = (here[(x + 1) % size] - here[(x - 1) % size]) * 0.5 * bump
+            # Image rows run down, the normal's green axis points up the image.
+            dy = (down[x] - up[x]) * 0.5 * bump
+            nx, ny, nz = -dx, dy, 1.0
+            inv = 1.0 / math.sqrt(nx * nx + ny * ny + nz * nz)
+            row += bytes((unit_byte(nx * inv * 0.5 + 0.5), unit_byte(ny * inv * 0.5 + 0.5),
+                          unit_byte(nz * inv * 0.5 + 0.5)))
+        rows.append(bytes(row))
+    return rows
+
+
+def color_rows(color, encode):
+    return [b"".join(bytes(encode(c) for c in px) for px in row) for row in color]
+
+
+class Surface:
+    """The fields of one PBR surface, size x size, linear values."""
+
+    def __init__(self, size):
+        self.size = size
+        self.height = [[0.0] * size for _ in range(size)]
+        self.albedo = [[(0.0, 0.0, 0.0)] * size for _ in range(size)]
+        self.roughness = [[1.0] * size for _ in range(size)]
+        self.metallic = [[0.0] * size for _ in range(size)]
+        self.emissive = None
+
+
+def surface_stone(size):
+    """Cobblestones: rounded stones of varied greys set in sandy mortar."""
+    s = Surface(size)
+    ids, edge = voronoi_field("stone/cells", size, 5)
+    detail = fbm_field("stone/detail", size, 8, 5)
+    blotch = fbm_field("stone/blotch", size, 3, 3)
+    grit = fbm_field("stone/grit", size, 64, 2)
+    speckle = fbm_field("stone/speckle", size, 128, 1)
+    rng = seeded("stone/tones")
+    tones = []
+    for _ in range(25):
+        g = rng.uniform(0.16, 0.38)
+        warm = rng.uniform(-0.02, 0.035)
+        tones.append(((g + warm, g + warm * 0.4, g - warm * 0.6), rng.uniform(0.0, 1.0)))
+    mortar = (0.20, 0.185, 0.16)
+    for y in range(size):
+        for x in range(size):
+            e = edge[y][x] + detail[y][x] * 0.035
+            stone = smoothstep(0.035, 0.09, e)
+            tone, bump = tones[ids[y][x]]
+            dome = math.sqrt(max(0.0, min(1.0, (e - 0.035) / 0.25)))
+            d = detail[y][x]
+            h_stone = 0.45 + 0.35 * dome + 0.16 * d + 0.05 * bump + 0.05 * grit[y][x]
+            h_mortar = 0.12 + 0.04 * grit[y][x]
+            s.height[y][x] = lerp(h_mortar, h_stone, stone)
+            # Worn edges and pits are darker; mineral speckles break up each stone.
+            shade = (0.78 + 0.3 * d + 0.12 * blotch[y][x] + 0.1 * speckle[y][x]
+                     + 0.06 * grit[y][x]) * (0.72 + 0.28 * smoothstep(0.035, 0.16, e))
+            stone_c = tuple(c * shade for c in tone)
+            mortar_c = tuple(c * (0.9 + 0.2 * grit[y][x]) for c in mortar)
+            s.albedo[y][x] = lerp3(mortar_c, stone_c, stone)
+            s.roughness[y][x] = lerp(0.96, 0.74 - 0.08 * dome + 0.06 * d, stone)
+    return s, 7.0
+
+
+def surface_wood(size):
+    """Wood floor planks: eight rows of staggered boards with grain, knots and seams."""
+    s = Surface(size)
+    rows = 8
+    boards = 2  # boards per row across the texture
+    grain = fbm_field("wood/grain", size, 2, 4, stretch=(1, 24))
+    warp = fbm_field("wood/warp", size, 4, 3)
+    fine = fbm_field("wood/fine", size, 8, 3, stretch=(1, 32))
+    rng = seeded("wood/boards")
+    offsets = [rng.random() for _ in range(rows)]
+    tints = [[(rng.uniform(0.75, 1.15), rng.uniform(-0.03, 0.03), rng.uniform(0.0, 20.0))
+              for _ in range(boards)] for _ in range(rows)]
+    light = (0.43, 0.25, 0.11)
+    dark = (0.22, 0.11, 0.045)
+    for y in range(size):
+        v = (y + 0.5) / size * rows
+        r = int(v)
+        across = v - r  # 0..1 across the board
+        for x in range(size):
+            u = ((x + 0.5) / size - offsets[r]) % 1.0 * boards
+            b = int(u)
+            along = u - b
+            tint, hue, phase = tints[r][b]
+            # Growth rings seen from the side: stretched bands that wander along the board.
+            ring = across * 3.0 + phase + warp[y][x] * 0.6 + grain[y][x] * 2.0
+            band = 0.5 + 0.5 * math.sin(ring * TAU)
+            band = band ** 3
+            streak = fine[y][x]
+            t = max(0.0, min(1.0, 0.35 + 0.45 * band + 0.25 * streak))
+            c = lerp3(light, dark, t)
+            c = (c[0] * tint * (1 + hue), c[1] * tint, c[2] * tint * (1 - hue))
+            # Seams: a groove at each board's long edges and ends.
+            side = min(across, 1.0 - across) * size / rows
+            end = min(along, 1.0 - along) * size / boards
+            groove = min(smoothstep(0.6, 2.2, side), smoothstep(0.6, 2.2, end))
+            s.albedo[y][x] = tuple(ch * (0.35 + 0.65 * groove) for ch in c)
+            s.height[y][x] = 0.15 + 0.85 * groove - 0.06 * band + 0.03 * streak
+            s.roughness[y][x] = lerp(0.9, 0.5 + 0.12 * t, groove)
+    return s, 4.0
+
+
+def surface_grass(size):
+    """Lawn seen from above: thousands of overlapping blades over darker undergrowth."""
+    s = Surface(size)
+    clumps = fbm_field("grass/clumps", size, 4, 4)
+    soil = fbm_field("grass/soil", size, 16, 3)
+    top = [[-1.0] * size for _ in range(size)]
+    for y in range(size):
+        for x in range(size):
+            k = 0.5 + 0.5 * clumps[y][x]
+            s.albedo[y][x] = (0.035 + 0.02 * soil[y][x], 0.065 + 0.03 * k, 0.018)
+            s.height[y][x] = 0.0
+            s.roughness[y][x] = 0.95
+    rng = seeded("grass/blades")
+    count = int(9000 * (size / 512) ** 2)
+    palette = [(0.10, 0.24, 0.035), (0.16, 0.32, 0.05), (0.22, 0.36, 0.07),
+               (0.30, 0.38, 0.10), (0.07, 0.17, 0.03)]
+    for _ in range(count):
+        x0, y0 = rng.random() * size, rng.random() * size
+        k = 0.5 + 0.5 * clumps[int(y0)][int(x0)]
+        angle = rng.uniform(0.0, TAU)
+        length = rng.uniform(6.0, 16.0) * size / 512 * (0.7 + 0.6 * k)
+        width = rng.uniform(0.9, 1.6) * size / 512
+        base = palette[rng.randrange(len(palette))]
+        dry = rng.random() < 0.06
+        if dry:
+            base = (0.36, 0.32, 0.12)
+        lift = rng.uniform(0.3, 1.0)
+        dx, dy = math.cos(angle), math.sin(angle)
+        steps = int(length * 2) + 1
+        for i in range(steps):
+            t = i / max(1, steps - 1)
+            h = lift * (0.25 + 0.75 * t)
+            w = width * (1.0 - 0.7 * t)
+            cxp, cyp = x0 + dx * length * t, y0 + dy * length * t
+            r = int(math.ceil(w))
+            for oy in range(-r, r + 1):
+                for ox in range(-r, r + 1):
+                    px, py = int(cxp) + ox, int(cyp) + oy
+                    dist = math.hypot(px + 0.5 - cxp, py + 0.5 - cyp)
+                    if dist > w:
+                        continue
+                    px, py = px % size, py % size
+                    if h <= top[py][px]:
+                        continue
+                    top[py][px] = h
+                    # Blade tips catch more light; the midrib is a touch lighter.
+                    shade = (0.7 + 0.45 * t) * (1.08 - 0.25 * dist / max(w, 1e-3))
+                    s.albedo[py][px] = tuple(c * shade for c in base)
+                    s.height[py][px] = 0.2 + 0.8 * h
+                    s.roughness[py][px] = 0.78 if not dry else 0.88
+    return s, 5.0
+
+
+def surface_lava(size):
+    """Cooling lava: dark basalt crust plates split by glowing molten cracks."""
+    s = Surface(size)
+    ids, edge = voronoi_field("lava/plates", size, 4, jitter=0.9)
+    wobble = fbm_field("lava/wobble", size, 6, 4)
+    rough = fbm_field("lava/rough", size, 16, 4)
+    heat = fbm_field("lava/heat", size, 3, 3)
+    rng = seeded("lava/plates/tilt")
+    plates = [rng.uniform(0.0, 1.0) for _ in range(16)]
+    s.emissive = [[(0.0, 0.0, 0.0)] * size for _ in range(size)]
+    for y in range(size):
+        for x in range(size):
+            e = edge[y][x] + wobble[y][x] * 0.09
+            hot = 0.5 + 0.5 * heat[y][x]
+            crust = smoothstep(0.03, 0.10 + 0.05 * hot, e)
+            r = rough[y][x]
+            s.height[y][x] = lerp(0.0, 0.55 + 0.25 * smoothstep(0.0, 0.4, e)
+                                  + 0.15 * r + 0.05 * plates[ids[y][x]], crust)
+            basalt = 0.035 + 0.02 * r
+            s.albedo[y][x] = lerp3((0.32, 0.07, 0.015), (basalt, basalt * 0.9, basalt * 0.85),
+                                   crust)
+            s.roughness[y][x] = lerp(0.45, 0.88 + 0.08 * r, crust)
+            # Molten rock glows white-orange in the middle of a crack, deep red at its edge,
+            # and the crust right beside it is still faintly hot.
+            core = 1.0 - smoothstep(0.0, 0.07 + 0.04 * hot, e)
+            rim = (1.0 - smoothstep(0.03, 0.22, e)) * 0.12 * hot
+            glow = lerp3((0.55, 0.06, 0.005), (1.0, 0.55, 0.12), core)
+            g = max(core, rim)
+            s.emissive[y][x] = tuple(c * g for c in glow)
+    return s, 8.0
+
+
+def surface_gold(size):
+    """Polished gold: faint brushing and smudges that vary the shine."""
+    s = Surface(size)
+    brush = fbm_field("gold/brush", size, 2, 4, stretch=(1, 48))
+    smudge = fbm_field("gold/smudge", size, 3, 4)
+    dents = fbm_field("gold/dents", size, 6, 3)
+    for y in range(size):
+        for x in range(size):
+            b, m = brush[y][x], smudge[y][x]
+            k = 1.0 + 0.03 * m
+            s.albedo[y][x] = (min(1.0, 1.0 * k), 0.77 * k, 0.33 * k)
+            s.metallic[y][x] = 1.0
+            s.roughness[y][x] = max(0.05, 0.26 + 0.07 * b + 0.09 * max(0.0, m))
+            s.height[y][x] = 0.5 + 0.08 * dents[y][x] + 0.04 * b
+    return s, 2.0
+
+
+SURFACES = {
+    "stone": surface_stone,
+    "wood": surface_wood,
+    "grass": surface_grass,
+    "lava": surface_lava,
+    "gold": surface_gold,
+}
+
+
+def surface_textures(name, make, size):
+    """The texture files (name -> PNG rows) of one PBR surface."""
+    surface, bump = make(size)
+    occlusion = cavity_occlusion(surface.height, max(2, size // 64), 2.2)
+    files = {
+        f"{name}_albedo.png": color_rows(surface.albedo, srgb_byte),
+        f"{name}_normal.png": normal_rows(surface.height, bump),
+        f"{name}_orm.png": [
+            bytes(b for o, r, m in zip(orow, rrow, mrow)
+                  for b in (unit_byte(o), unit_byte(r), unit_byte(m)))
+            for orow, rrow, mrow in zip(occlusion, surface.roughness, surface.metallic)
+        ],
+    }
+    if surface.emissive is not None:
+        files[f"{name}_emissive.png"] = color_rows(surface.emissive, srgb_byte)
+    return files
 
 
 # ---------------------------------------------------------------------------
@@ -971,16 +1441,36 @@ def grid_material(color_name, texture):
     )
 
 
-def plain_material(comment, base, metallic, roughness, emissive=None, strength=None):
-    lines = [f"// Starter Content: {comment}. CC0.", "("]
-    lines.append(f"  base_color: {tup(base + (1.0,))},")
-    lines.append(f"  metallic: {fmt(metallic)},")
-    lines.append(f"  roughness: {fmt(roughness)},")
-    if emissive:
-        lines.append(f"  emissive: {tup(emissive)},")
-    if strength:
-        lines.append(f"  emissive_strength: {fmt(strength)},")
-    lines.append(")")
+def textured_material(comment, name, scale, emissive_strength=None):
+    """A PBR material on the `name` surface textures, projected along the world axes."""
+    tex = f"{PROJECT_PREFIX}/textures/{name}"
+    lines = [
+        f"// Starter Content: {comment}. CC0.",
+        "// Procedural tiling PBR textures (base colour, normal, occlusion-roughness-metallic)",
+        "// projected in world space by the triplanar shader, so scaled blocks never stretch",
+        f"// them ({fmt(1.0 / scale)} m per repeat). Metallic and roughness come from the ORM",
+        "// texture; the factors below multiply it.",
+        "(",
+        "  base_color: (1.0, 1.0, 1.0, 1.0),",
+        "  metallic: 1.0,",
+        "  roughness: 1.0,",
+    ]
+    if emissive_strength:
+        lines.append("  emissive: (1.0, 1.0, 1.0),")
+        lines.append(f"  emissive_strength: {fmt(emissive_strength)},")
+    lines += [
+        f'  base_color_texture: "{tex}_albedo.png",',
+        f'  metallic_roughness_texture: "{tex}_orm.png",',
+        f'  normal_texture: "{tex}_normal.png",',
+        f'  occlusion_texture: "{tex}_orm.png",',
+    ]
+    if emissive_strength:
+        lines.append(f'  emissive_texture: "{tex}_emissive.png",')
+    lines += [
+        '  shader: "builtin:triplanar",',
+        f'  shader_params: {{ "scale": {tup((scale,) * 4)}, "sharpness": (6.0, 6.0, 6.0, 6.0) }},',
+        ")",
+    ]
     return "\n".join(lines) + "\n"
 
 
@@ -990,13 +1480,13 @@ MATERIALS = {
     "prototype_orange.material.ron": grid_material("orange", "grid_orange.png"),
     "prototype_green.material.ron": grid_material("green", "grid_green.png"),
     "prototype_blue.material.ron": grid_material("blue", "grid_blue.png"),
-    "gold.material.ron": plain_material("polished gold", (1.0, 0.78, 0.25), 1.0, 0.3),
-    "lava.material.ron": plain_material(
-        "glowing lava (emissive, pairs well with bloom)", (0.3, 0.05, 0.02), 0.0, 0.9,
-        (1.0, 0.22, 0.03), 0.6),
-    "grass.material.ron": plain_material("grass green", (0.22, 0.52, 0.14), 0.0, 0.9),
-    "stone.material.ron": plain_material("grey stone", (0.42, 0.42, 0.44), 0.0, 0.85),
-    "wood.material.ron": plain_material("warm wood", (0.47, 0.29, 0.13), 0.0, 0.7),
+    "gold.material.ron": textured_material("polished gold", "gold", 1.0),
+    "lava.material.ron": textured_material(
+        "cooling lava (glowing cracks; pairs well with bloom)", "lava", 0.5,
+        emissive_strength=4.0),
+    "grass.material.ron": textured_material("lawn grass", "grass", 1.0),
+    "stone.material.ron": textured_material("cobblestones", "stone", 0.5),
+    "wood.material.ron": textured_material("wooden floor planks", "wood", 0.5),
 }
 
 # ---------------------------------------------------------------------------
@@ -1807,7 +2297,8 @@ def validate_wav(path, sr_expected, peak_db, loop, problems, max_bytes):
     return x
 
 
-def validate_png(path, problems):
+def read_png_rows(path, problems):
+    """The RGB pixel rows of a PNG this script wrote."""
     name = os.path.basename(path)
     with open(path, "rb") as f:
         data = f.read()
@@ -1820,13 +2311,36 @@ def validate_png(path, problems):
         if kind == b"IDAT":
             idat += data[pos + 8:pos + 8 + length]
         pos += 12 + length
-    raw = zlib.decompress(idat)
-    stride = width * 3 + 1
-    rows = [raw[i * stride + 1:(i + 1) * stride] for i in range(height)]
+    return unfilter_rows(zlib.decompress(idat), width, height)
+
+
+def validate_png(path, problems):
+    name = os.path.basename(path)
+    rows = read_png_rows(path, problems)
     # Seamless tiling: the texture is symmetric about its borders, so the first and last
     # columns/rows must mirror each other.
     problems.check(rows[0] == rows[-1], f"{name}: top/bottom rows do not tile")
     problems.check(all(r[0:3] == r[-3:] for r in rows), f"{name}: left/right columns do not tile")
+
+
+def validate_periodic_png(path, problems):
+    """Seamless tiling of a texture that repeats (rather than mirrors): stepping across the
+    seam (last row to first, last column to first) changes about as much as the largest
+    step between neighbouring rows or columns inside the texture, not more (a seam shows
+    as a jump bigger than anything inside)."""
+    name = os.path.basename(path)
+    rows = read_png_rows(path, problems)
+    size = len(rows)
+    problems.check(size == PBR_SIZE and len(rows[0]) == PBR_SIZE * 3, f"{name}: size")
+
+    def step(a, b):
+        return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+
+    cols = [bytes(r[x * 3 + k] for r in rows for k in range(3)) for x in range(size)]
+    for what, lines in (("rows", rows), ("columns", cols)):
+        inside = max(step(lines[i], lines[i + 1]) for i in range(size - 1))
+        seam = step(lines[-1], lines[0])
+        problems.check(seam <= inside * 1.1, f"{name}: {what} seam step {seam:.1f} > {inside:.1f}")
 
 
 # ---------------------------------------------------------------------------
@@ -1875,6 +2389,11 @@ def main():
         path = os.path.join(dirs["textures"], name)
         write_png(path, TEX_SIZE, TEX_SIZE, grid_pixels(*colors))
         validate_png(path, problems)
+    for surface, make in SURFACES.items():
+        for name, rows in surface_textures(surface, make, PBR_SIZE).items():
+            path = os.path.join(dirs["textures"], name)
+            write_png(path, PBR_SIZE, PBR_SIZE, rows)
+            validate_periodic_png(path, problems)
     for name, text in MATERIALS.items():
         write_text(os.path.join(dirs["materials"], name), text)
         for line in text.splitlines():
@@ -1897,7 +2416,8 @@ def main():
     for base, _, files in sorted(os.walk(OUT)):
         for f in sorted(files):
             total += os.path.getsize(os.path.join(base, f))
-    problems.check(total < 4_000_000, f"content/starter is {total} bytes")
+    # The editor binary embeds all of it; the PBR textures are most of it.
+    problems.check(total < 6_500_000, f"content/starter is {total} bytes")
     if problems.items:
         for p in problems.items:
             sys.stderr.write(f"error: {p}\n")
