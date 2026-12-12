@@ -40,6 +40,7 @@ pub mod float_windows;
 pub mod focus;
 pub mod gradient_editor;
 pub mod grading_ui;
+pub mod handover_click;
 #[cfg(test)]
 mod harness;
 pub mod hierarchy;
@@ -59,6 +60,7 @@ pub mod inspector_ik;
 pub mod inspector_lights;
 pub mod inspector_mesh_collider;
 pub mod inspector_particles;
+pub mod inspector_parts;
 pub mod inspector_render;
 pub mod inspector_script;
 #[cfg(test)]
@@ -1335,12 +1337,28 @@ impl App {
         self.core.absorb_paused_input();
         self.core.tick(dt);
         self.sync_cursor_grab();
+        let (egui_now, primary_down) = self.egui_ctx.input(|i| (i.time, i.pointer.primary_down()));
+        self.ui.handover_click.update(egui_now, primary_down);
+        if self
+            .core
+            .play
+            .as_ref()
+            .is_some_and(|p| p.sim.state.quit_requested)
+            && self.ui.handover_click.holds_back_quit(egui_now)
+        {
+            if let Some(play) = &mut self.core.play {
+                play.sim.state.quit_requested = false;
+            }
+            self.ui.handover_click.clear();
+            self.ui.status(handover_click::HELD_BACK);
+        }
         if self
             .core
             .play
             .as_ref()
             .is_some_and(|p| p.sim.state.quit_requested)
         {
+            self.ui.handover_click.clear();
             self.core.stop_play();
             self.ui.game_input = false;
             self.ui.status("The game requested quit; play mode stopped");

@@ -90,6 +90,7 @@ pub mod par_write;
 pub mod particle_modules;
 pub mod particle_presets;
 pub mod particles;
+pub mod parts;
 pub mod persistent;
 pub mod physics;
 pub mod prefab;

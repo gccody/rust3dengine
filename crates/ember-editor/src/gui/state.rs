@@ -616,6 +616,10 @@ pub struct ViewOptions {
     /// its ground state, with the ground contact and the wall it touches
     /// (see `core::character_debug`).
     pub character_collision: bool,
+    /// While playing, draw every collider of the game: solid green,
+    /// triggers blue, kill zones and hazards red (see
+    /// `core::collision_view`).
+    pub play_collision: bool,
 }
 
 impl Default for ViewOptions {
@@ -637,6 +641,7 @@ impl Default for ViewOptions {
             orientation: true,
             probes: false,
             character_collision: false,
+            play_collision: false,
         }
     }
 }
@@ -748,6 +753,9 @@ pub struct UiState {
     /// not take the input back as a click elsewhere. A click on one of the
     /// game's own buttons is passed on instead (see `viewport`).
     pub capture_click: bool,
+    /// The handover click that pressed a game button: a quit it causes is
+    /// held back (see `handover_click`).
+    pub handover_click: super::handover_click::HandoverClick,
     /// Keeps keys held for the game out of the editor after it loses them.
     pub input_guard: super::input_guard::InputGuard,
     /// Active gizmo drag: (drag, entity) for each moved root.
@@ -1059,6 +1067,7 @@ impl Default for UiState {
             game_input: false,
             control_hint_since: None,
             capture_click: false,
+            handover_click: Default::default(),
             input_guard: Default::default(),
             drag: None,
             hovered_axis: None,

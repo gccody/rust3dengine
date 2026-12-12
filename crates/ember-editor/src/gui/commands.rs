@@ -197,6 +197,8 @@ pub enum Command {
     ToggleGrid,
     /// Toggle viewport statistics.
     ToggleStats,
+    /// Draw every collider while the game runs (solid, trigger, deadly).
+    ToggleCollisionShapes,
     /// Toggle per-draw GPU timings in the statistics.
     ToggleDrawTiming,
     /// Toggle the game UI preview in the edit view.
@@ -458,6 +460,7 @@ impl Command {
         Command::Mesh(MeshCmd::ALL[22]),
         Command::Mesh(MeshCmd::ALL[23]),
         Command::ToggleStats,
+        Command::ToggleCollisionShapes,
         Command::ToggleDrawTiming,
         Command::ToggleGameUi,
         Command::ToggleNavMesh,
@@ -602,6 +605,7 @@ impl Command {
             Command::ReloadPlugins => "Reload Editor Plugins",
             Command::ToggleGrid => "Toggle Grid",
             Command::ToggleStats => "Toggle Statistics",
+            Command::ToggleCollisionShapes => "Show Collision Shapes While Playing",
             Command::ToggleDrawTiming => "Toggle Per-Draw GPU Timings",
             Command::ToggleGameUi => "Toggle Game UI in Scene View",
             Command::ToggleNavMesh => "Toggle Navigation Mesh",
@@ -781,6 +785,15 @@ impl Command {
                 "monitor",
             ],
             Command::ToggleDrawTiming => &["performance", "perf", "gpu", "draw calls"],
+            Command::ToggleCollisionShapes => &[
+                "colliders",
+                "hitboxes",
+                "triggers",
+                "kill zone",
+                "why did i die",
+                "debug physics",
+                "show collisions",
+            ],
             Command::ToggleNavMesh => &["navmesh", "pathfinding"],
             Command::NavBake => &["navmesh", "pathfinding", "ai"],
             Command::NavClear => &["navmesh"],
@@ -964,6 +977,7 @@ impl Command {
             Command::ReloadPlugins => icons::PUZZLE_PIECE,
             Command::ToggleGrid => icons::GRID_FOUR,
             Command::ToggleStats => icons::GAUGE,
+            Command::ToggleCollisionShapes => icons::CUBE_TRANSPARENT,
             Command::ToggleDrawTiming => icons::GAUGE,
             Command::ToggleGameUi => icons::SQUARES_FOUR,
             Command::ToggleNavMesh => icons::MOUNTAINS,
@@ -1713,6 +1727,14 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::ToggleGrid => ui.view.grid = !ui.view.grid,
         Command::ToggleStats => ui.view.stats = !ui.view.stats,
+        Command::ToggleCollisionShapes => {
+            ui.view.play_collision = !ui.view.play_collision;
+            ui.status(if ui.view.play_collision {
+                "Collision shapes show while playing: solid green, triggers blue, kill zones and hazards red"
+            } else {
+                "Collision shapes hidden"
+            });
+        }
         Command::ToggleDrawTiming => {
             // Draw timings show in the statistics overlay: turning them on shows it.
             ui.view.draw_timing = !ui.view.draw_timing;

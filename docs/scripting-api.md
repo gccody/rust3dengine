@@ -624,6 +624,34 @@ nothing matches; check with `e.valid()`.
 
 ### Properties (read/write unless noted)
 
+**Objects built of parts.** A blockout platform draws and collides through
+its generated "Deck" child, a coin through its "Disc", a checkpoint through
+its pad, pole and flag. On such an object the look properties (`color`,
+`alpha`, `transparent`, `alpha_mode`, `metallic`, `roughness`, `emissive`,
+`visible`, `cast_shadows`, ...) and the collision ones (`solid`,
+`collision_layers`, `collision_mask`, `set_sensor`, ...) act on its parts:
+reading gives the first part's value, setting changes every part. For a
+blockout piece the parts are its generated children; for other objects,
+the children (and theirs) down to the next object with its own rigid body
+or script. An object with neither the component nor such parts is an error
+that names it.
+
+```spark
+// On a blockout platform: walk-through and see-through for two seconds.
+fn on_collision(other: entity) {
+    start(vanish)
+}
+
+fn vanish() {
+    self.solid = false
+    self.alpha = 0.3
+    self.transparent = true
+    wait(2.0)
+    self.solid = true
+    self.transparent = false
+}
+```
+
 | Property | Type | Notes |
 |----------|------|-------|
 | `name` | `str` | |
@@ -669,6 +697,7 @@ nothing matches; check with `e.valid()`.
 | `active_in_hierarchy` | `bool` | Read-only: the entity and all its ancestors are active. |
 | `collision_layers` | `int` | Layer bits of the entity's collider (bit `i` is the project's layer `i`, see `physics.layer`). Errors without a collider; must fit 32 bits. |
 | `collision_mask` | `int` | Layers the collider interacts with. Two colliders touch (and a sensor reports an overlap) only if each one's layers intersect the other's mask. |
+| `solid` | `bool` | Whether the collider blocks (Roblox's CanCollide). `false` makes it a trigger: things pass through it and it still reports touches (`on_trigger_enter`). The opposite of `set_sensor`. |
 | `center_of_mass` | `vec3` | Read-only world-space centre of mass of the body (the world position without one). |
 | `is_grounded` | `bool` | Read-only: the character stood on walkable ground after its last `walk` / `move_and_slide`. |
 | `just_landed` / `just_jumped` | `bool` | Read-only: the character's last move landed it (airborne before, grounded after) / its last `walk` started a jump. Use them for landing dust and jump sounds. |

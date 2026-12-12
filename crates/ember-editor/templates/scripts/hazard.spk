@@ -59,6 +59,12 @@ fn on_update(dt: float) {
 
 fn hurt(other: entity) {
     other.send(damage)
+    // The Spawn point shows who hurt the player last when it runs out of
+    // health ("Out of health: hit by Lava").
+    let spawn = world.find_tagged("spawn_point")
+    if spawn.valid() and spawn.has_field("last_hurt_by") {
+        spawn.set_str("last_hurt_by", self.name)
+    }
     if knockback <= 0.0 {
         return
     }

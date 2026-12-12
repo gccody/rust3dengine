@@ -48,6 +48,8 @@ pub fn contents(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         m.checkbox(&mut ui.view.colliders, "Colliders of the selection");
         m.checkbox(&mut ui.view.character_collision, "Character collision (playing)")
             .on_hover_text("While the game runs: the player's capsule (green on walkable ground, orange sliding, red in the air), the ground contact with its normal, and the wall it pushes against");
+        m.checkbox(&mut ui.view.play_collision, "Collision shapes while playing")
+            .on_hover_text("While the game runs: every collider, solid ones green, triggers blue, kill zones and hazards red (also on the play toolbar)");
         m.checkbox(&mut ui.view.navmesh, "Navigation mesh (always)");
         m.checkbox(&mut ui.view.probes, "Light probes")
             .on_hover_text("Every irradiance volume's probes, coloured by the light they baked (red crosses: probes inside geometry, grey: not baked yet), and every reflection probe's capture point and box");

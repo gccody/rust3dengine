@@ -87,18 +87,37 @@ fn direction(args: &[Value], i: usize) -> Result<Vec3, String> {
     Ok(d)
 }
 
+/// The collider a collision property reads: the entity's own, or the first
+/// of its parts' (a blockout platform's "Deck"; see [`ember_core::parts`]).
 fn collider(s: &GameState, id: EntityId) -> Result<Collider, String> {
     alive(s, id)?;
-    s.world
-        .get::<Collider>(id)
-        .map(|c| *c)
-        .ok_or_else(|| format!("entity {id} has no collider"))
+    ember_core::parts::collider_parts(&s.world, id)
+        .first()
+        .and_then(|&p| s.world.get::<Collider>(p).map(|c| *c))
+        .ok_or_else(|| no_collider(s, id))
 }
 
-fn edit_collider(s: &mut GameState, id: EntityId, f: impl FnOnce(&mut Collider)) -> R {
-    let mut c = collider(s, id)?;
-    f(&mut c);
-    s.world.insert(id, c).map_err(|e| e.to_string())?;
+/// The error of a collision property on an entity without colliders, naming it.
+pub(crate) fn no_collider(s: &GameState, id: EntityId) -> String {
+    format!(
+        "entity {id} (\"{}\") has no collider, and none of its parts has one (add a Collider component)",
+        s.world.name(id)
+    )
+}
+
+/// Applies `f` to the entity's collider, or to every one of its parts'
+/// colliders when it is built of parts.
+pub(crate) fn edit_collider(s: &mut GameState, id: EntityId, f: impl Fn(&mut Collider)) -> R {
+    alive(s, id)?;
+    let parts = ember_core::parts::collider_parts(&s.world, id);
+    if parts.is_empty() {
+        return Err(no_collider(s, id));
+    }
+    for p in parts {
+        if let Some(mut c) = s.world.get_mut::<Collider>(p) {
+            f(&mut c);
+        }
+    }
     unit()
 }
 
@@ -210,6 +229,18 @@ fn register_layers(r: &mut HostRegistry<GameState>) -> Result<(), String> {
         |s: &mut GameState, a: &[Value]| {
             let m = mask(a, 1)?;
             edit_collider(s, entity(a, 0)?, |c| c.layers = m)
+        }
+    ));
+    // Roblox's CanCollide: a solid collider blocks, a non-solid one is a
+    // trigger that still reports touches (`on_trigger_enter`).
+    reg!(r.property(
+        e.clone(),
+        "solid",
+        Type::Bool,
+        |s: &mut GameState, a: &[Value]| Ok(Value::Bool(!collider(s, entity(a, 0)?)?.is_sensor)),
+        |s: &mut GameState, a: &[Value]| {
+            let solid = boolean(a, 1)?;
+            edit_collider(s, entity(a, 0)?, |c| c.is_sensor = !solid)
         }
     ));
     reg!(r.property(

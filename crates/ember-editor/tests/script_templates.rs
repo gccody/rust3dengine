@@ -1030,7 +1030,7 @@ fn spawn_point_places_the_player_and_respawns_it() {
     assert!(on_pad(&sim), "back on the pad: {}", pos(&sim, p));
     sim.step_frames(60, DT);
     assert_eq!(shows(&sim), (false, false), "gone after a moment");
-    assert!(logged(&sim, "fell off: back to the spawn point"));
+    assert!(logged(&sim, "Fell off the level. Back to the spawn point"));
     // Past the protection after a respawn.
     sim.step_frames(90, DT);
 
@@ -1142,6 +1142,12 @@ fn kill_zones_respawn_the_player_at_the_last_checkpoint() {
     let respawned = step_until(&mut sim, 300, |s| int(s, spawn, "respawns") == 1);
     sim.state.input.release_key(Key::W);
     assert!(respawned, "never respawned: {}", pos(&sim, p));
+    // The respawn says what killed the player.
+    sim.step_frames(2, DT);
+    let says = sim.state.ui.iter().any(|c| {
+        matches!(c, ember_runtime::hud::UiCommand::Text { text, .. } if text == "Touched Kill Zone")
+    });
+    assert!(says, "the respawn names the kill zone");
     assert!(flag(&sim, first, "reached") && flag(&sim, second, "reached"));
     sim.step_frames(30, DT);
     let at = pos(&sim, p);
@@ -1150,7 +1156,7 @@ fn kill_zones_respawn_the_player_at_the_last_checkpoint() {
         "back at the last checkpoint, not the start: {at}"
     );
     assert!(logged(&sim, "Checkpoint!"));
-    assert!(logged(&sim, "hit a kill zone"));
+    assert!(logged(&sim, "Touched Kill Zone. Back to the spawn point"));
 
     // Touching the first checkpoint again makes it the respawn point again.
     teleport(&mut sim, p, Vec3::new(0.0, 1.0, -3.0));

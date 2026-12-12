@@ -416,6 +416,24 @@ fn on_start() {
     world.destroy(blank)
     check(not blank.valid(), "destroy marks invalid immediately")
 
+    // An object built of parts (a blockout platform's Deck): look and
+    // collision settings on the root act on its parts.
+    let piece = world.spawn("Piece")
+    piece.add_rigid_body("fixed")
+    let deck = world.spawn_primitive("cube", vec3(0, -20, 0))
+    deck.add_box_collider(vec3(0.5, 0.5, 0.5))
+    deck.parent = piece
+    check(piece.solid and deck.solid, "solid")
+    piece.solid = false
+    check(not deck.solid, "solid on parts")
+    piece.collision_mask = physics.mask("player")
+    check(deck.collision_mask == 2 and piece.collision_mask == 2, "collision_mask on parts")
+    piece.color = vec3(0.1, 0.2, 0.3)
+    check(near(deck.color.z, 0.3), "color on parts")
+    piece.visible = false
+    check(not deck.visible and not piece.visible, "visible on parts")
+    world.destroy(piece)
+
     let p = world.instantiate("prefabs/crate.prefab.ron", vec3(-3, 4, 0))
     check(p.valid() and p.has_component("rigid_body"), "instantiate prefab")
     check(p.has_tag("crate"), "prefab tags")

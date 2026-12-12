@@ -692,6 +692,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             if let Some(owner) = blockout_owner(core.active_world(), id) {
                 blockout_part_banner(u, core, owner);
             }
+            if !folder && let Some(look) = super::inspector_parts::card(u, core, id) {
+                actions.push(InspectorAction::PieceLook(look));
+            }
             for kind in order {
                 let info = component_info(kind);
                 let can_paste = can_paste_kind.as_deref() == Some(kind.name());
@@ -1074,6 +1077,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 InspectorAction::TriggerReachUp => {
                     if let Some(c) = reached_up {
                         let _ = world.insert(id, c);
+                    }
+                }
+                InspectorAction::PieceLook(look) => {
+                    for e in std::iter::once(id).chain(others.iter().copied()) {
+                        if let Err(err) = crate::core::piece_look::apply(world, e, *look) {
+                            ui.error(err);
+                        }
                     }
                 }
                 InspectorAction::MakeKinematic => {
@@ -1476,6 +1486,8 @@ pub(super) enum InspectorAction {
     NewAnimGraph(String),
     /// Open a model's import settings (where it borrows other models' animations).
     ModelSettings(String),
+    /// Solid / Visible / Transparency / Colour set on an object's parts.
+    PieceLook(crate::core::piece_look::PieceLook),
 }
 
 /// The kind of shape "Fit to mesh" gives `id`'s collider: a primitive's own

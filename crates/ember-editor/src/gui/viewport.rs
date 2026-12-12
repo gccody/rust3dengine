@@ -414,6 +414,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         let on_widget = game_widget_under_pointer(&ctx, core, ui, rect);
         capture_game_input(core, ui);
         if on_widget {
+            // Pressed on a game button, but never quits the game from here.
+            ui.handover_click.pressed(ctx.input(|i| i.time));
             forward_game_input(&ctx, core, ui, rect);
         } else {
             ui.capture_click = true;
@@ -2509,6 +2511,9 @@ pub fn overlay_lines_from(
     if ui.view.character_collision {
         character_lines(&mut lines, core);
     }
+    if ui.view.play_collision {
+        play_collision_lines(&mut lines, core);
+    }
     if game_view {
         return lines;
     }
@@ -2825,6 +2830,46 @@ pub fn character_lines(out: &mut Vec<DebugLine>, core: &EditorCore) {
         if let Some(n) = c.wall_normal {
             let centre = m.transform_point3(c.collider.offset);
             connection_arrow(out, centre, centre + n * 0.8, Vec4::new(1.0, 0.3, 0.9, 1.0));
+        }
+    }
+}
+
+/// Colour of a collision shape drawn while playing (see
+/// `core::collision_view`): solid green, trigger blue, deadly red.
+pub fn collision_role_color(role: crate::core::collision_view::ShapeRole) -> Vec4 {
+    use crate::core::collision_view::ShapeRole;
+    match role {
+        ShapeRole::Solid => Vec4::new(0.25, 1.0, 0.45, 0.9),
+        ShapeRole::Trigger => Vec4::new(0.3, 0.75, 1.0, 0.9),
+        ShapeRole::Deadly => Vec4::new(1.0, 0.2, 0.15, 1.0),
+    }
+}
+
+/// Every collider of the running game (View › Collision shapes while
+/// playing), coloured by what touching it does.
+pub fn play_collision_lines(out: &mut Vec<DebugLine>, core: &EditorCore) {
+    let Some(play) = &core.play else {
+        return;
+    };
+    let world = &play.sim.state.world;
+    for s in core.collision_shapes() {
+        let color = collision_role_color(s.role);
+        let mesh = s
+            .mesh
+            .then(|| world.get::<MeshCollider>(s.id).map(|m| m.shape.clone()))
+            .flatten();
+        match mesh {
+            Some(shape) => super::inspector_mesh_collider::wire_lines(
+                out,
+                s.matrix
+                    * Mat4::from_rotation_translation(
+                        s.collider.rotation.normalize(),
+                        s.collider.offset,
+                    ),
+                &shape,
+                color,
+            ),
+            None => collider_lines(out, s.matrix, &s.collider, color),
         }
     }
 }
