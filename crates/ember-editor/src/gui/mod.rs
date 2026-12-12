@@ -537,6 +537,7 @@ fn session_text(core: &EditorCore, ui: &UiState) -> Option<String> {
         camera_ortho: core.editor_camera.ortho,
         view: ui.view,
         asset_dir: ui.assets.dir.clone(),
+        docs_page: ui.doc_viewer.as_ref().map(|v| v.page.clone()),
     };
     ron::to_string(&s).ok()
 }
@@ -1658,6 +1659,7 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
     }
     ui.view = session.view;
     ui.assets.dir = session.asset_dir;
+    doc_viewer::restore(&mut ui, session.docs_page.as_deref());
     assets::refresh(&core, &mut ui, true);
     // Work left by an editor that crashed on this project.
     data_safety::offer_recovery(&mut core, &mut ui);

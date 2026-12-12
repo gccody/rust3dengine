@@ -994,3 +994,27 @@ fn play_and_stop_keys_work_from_every_panel() {
         assert!(!h.core.is_playing(), "{place}: the first Shift+F5 stops");
     }
 }
+
+/// A selected hierarchy folder has no gizmo and G does not move it (or
+/// its contents): folders only organise the hierarchy, as in Unreal.
+#[test]
+fn a_selected_folder_shows_no_gizmo_and_does_not_move() {
+    let mut h = Harness::with_screen(LAPTOP);
+    let id = h.core.create_entity("Crate", None, None).unwrap();
+    let folder = h.core.create_scene_folder("Props", None, &[id]).unwrap();
+    h.core.selection.set(Some(folder));
+    h.idle();
+    h.idle();
+    let (p, _) = x_arrow(&h, Vec3::ZERO, 70.0);
+    h.hover(p);
+    assert_eq!(h.ui.hovered_axis, None, "no gizmo on a folder");
+    h.key(egui::Key::G, Modifiers::NONE);
+    assert!(h.ui.view_tools.modal.is_none(), "G does not grab a folder");
+    assert!(!h.core.is_editing());
+    // With an object outside it selected too, the gizmo is the object's.
+    let other = h.core.create_entity("Barrel", None, None).unwrap();
+    h.core.selection.set_many([other, folder]);
+    h.idle();
+    h.hover(p);
+    assert_eq!(h.ui.hovered_axis, Some(crate::gizmo::Axis::X));
+}

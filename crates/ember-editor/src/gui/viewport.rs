@@ -509,15 +509,30 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .then(|| ui.ui_tools.take_view(core, ui_map, &cam));
 
     // ---- Gizmo (edit mode only). UI elements get rect handles instead.
+    // Folders only organise the hierarchy (as in Unreal's outliner): no
+    // gizmo, nothing to move.
     let roots = if playing {
         Vec::new()
     } else {
-        core.selection.roots(&core.world)
+        let world = &core.world;
+        core.selection
+            .roots(world)
+            .into_iter()
+            .filter(|r| !world.is_folder(*r))
+            .collect()
     };
     let primary_id = core
         .selection
         .primary()
-        .filter(|id| roots.contains(id) || core.selection.len() == 1);
+        .filter(|id| !core.world.is_folder(*id))
+        .filter(|id| roots.contains(id) || core.selection.len() == 1)
+        // A folder clicked last: the gizmo sits on the other objects.
+        .or_else(|| {
+            core.selection
+                .primary()
+                .filter(|p| core.world.is_folder(*p))
+                .and(roots.last().copied())
+        });
     // Mesh edit mode has a gizmo of its own over the selected elements.
     let gizmo = if playing || ui.mesh.session.is_some() {
         None

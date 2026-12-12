@@ -247,17 +247,20 @@ fn off_axis(p: Vec3, centre: Vec3, normal: Vec3) -> f32 {
 }
 
 impl EditorCore {
-    /// The scatter folder of a stroke: one at the scene root with the same
-    /// name and tag, else a new one. Works on the world (part of the
-    /// stroke's long edit).
+    /// The scatter folder of a stroke: one with the same name and tag in
+    /// the active folder (where new objects go, see
+    /// [`EditorCore::active_folder`]) or at the scene root without one,
+    /// else a new one there. Works on the world (part of the stroke's long
+    /// edit).
     fn scatter_folder(&mut self, settings: &ScatterSettings) -> EditorResult<EntityId> {
         let name = folder_name(settings);
         let legacy = legacy_folder_name(settings);
+        let parent = self.active_folder();
         let world = &mut self.world;
         let existing = world
             .entities()
             .into_iter()
-            .filter(|&e| world.parent(e).is_none() && is_scatter_folder(world, e))
+            .filter(|&e| world.parent(e) == parent && is_scatter_folder(world, e))
             .filter(|&e| world.name(e) == name || world.name(e) == legacy)
             .min();
         if let Some(f) = existing {
@@ -270,6 +273,11 @@ impl EditorCore {
             .and_then(|_| world.insert(f, EditorFlags::FOLDER))
             .and_then(|_| world.insert(f, Tags(vec![SCATTER_TAG.into()])))
             .map_err(|e| invalid(e.to_string()))?;
+        if let Some(p) = parent {
+            world
+                .set_parent(f, Some(p))
+                .map_err(|e| invalid(e.to_string()))?;
+        }
         Ok(f)
     }
 
@@ -536,6 +544,19 @@ mod tests {
             .scatter(&s, &[(Vec3::new(30.0, 0.0, 0.0), Vec3::Y)], 3, false)
             .unwrap();
         assert_eq!(core.world.parent(more[0]), Some(folder));
+        // With an active folder, a stroke's folder goes inside it.
+        let level = core.create_scene_folder("Level", None, &[]).unwrap();
+        core.set_active_folder(Some(level)).unwrap();
+        let (inside, _) = core
+            .scatter(&s, &[(Vec3::new(60.0, 0.0, 0.0), Vec3::Y)], 5, false)
+            .unwrap();
+        let nested = core.world.parent(inside[0]).unwrap();
+        assert_ne!(nested, folder);
+        assert!(is_scatter_folder(&core.world, nested));
+        assert_eq!(core.world.parent(nested), Some(level));
+        core.undo().unwrap();
+        core.set_active_folder(None).unwrap();
+        core.undo().unwrap();
         core.undo().unwrap();
         core.undo().unwrap();
         for &p in &placed {

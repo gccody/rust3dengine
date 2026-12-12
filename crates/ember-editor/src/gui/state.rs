@@ -508,6 +508,9 @@ pub struct ProjectSession {
     pub view: ViewOptions,
     /// Expanded asset folders.
     pub asset_dir: String,
+    /// The documentation page open when the editor closed (it opens again
+    /// with the Documentation panel, see `doc_viewer::restore`).
+    pub docs_page: Option<String>,
 }
 
 /// Viewport display options.
@@ -1427,10 +1430,12 @@ mod tests {
             camera_ortho: true,
             view: ViewOptions::default(),
             asset_dir: "scripts".into(),
+            docs_page: Some("getting-started.md".into()),
         };
         let text = ron::to_string(&s).unwrap();
         let back: ProjectSession = ron::from_str(&text).unwrap();
         assert_eq!(back.asset_dir, "scripts");
+        assert_eq!(back.docs_page.as_deref(), Some("getting-started.md"));
         assert!(back.layout.is_some());
         assert!(back.camera_ortho);
         // Sessions saved before orthographic views existed still load.

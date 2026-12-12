@@ -1070,6 +1070,24 @@ fn apply(
     out.new_script
 }
 
+/// Reopens the page that was open when the editor closed (`page` from the
+/// project session): a Documentation panel restored with the layout shows
+/// it again instead of coming back empty. Nothing happens without a page,
+/// for a page that no longer exists, or when the viewer is docked but the
+/// layout has no Documentation panel.
+pub fn restore(ui: &mut UiState, page: Option<&str>) {
+    let Some(page) = page else {
+        return;
+    };
+    if ui.prefs.docs_docked && !ui.has_tab(&Tab::Docs) {
+        return;
+    }
+    match DocViewer::open(page) {
+        Ok(v) => ui.doc_viewer = Some(v),
+        Err(e) => log::info!("documentation page {page} not reopened: {e}"),
+    }
+}
+
 /// Shows the documentation as a dock panel (`true`, remembered in the
 /// preferences) or in a floating window.
 pub fn set_docked(ui: &mut UiState, docked: bool) {
@@ -1282,6 +1300,29 @@ fn block_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Documentation panel restored with the layout after a restart shows
+    /// the page it had, not the empty page list.
+    #[test]
+    fn a_restored_docs_panel_gets_its_page_back() {
+        let mut ui = UiState::default();
+        ui.prefs.docs_docked = true;
+        // No panel in the layout: nothing to show it in.
+        restore(&mut ui, Some("editor-reference.md"));
+        assert!(ui.doc_viewer.is_none());
+        let first = ui.dock.iter_all_tabs().next().map(|(p, _)| p).unwrap();
+        ui.dock[first.surface].push_to_first_leaf(Tab::Docs);
+        restore(&mut ui, Some("editor-reference.md"));
+        assert_eq!(
+            ui.doc_viewer.as_ref().map(|v| v.page.as_str()),
+            Some("editor-reference.md")
+        );
+        // A page that went away (or a hostile path) is skipped.
+        ui.doc_viewer = None;
+        restore(&mut ui, Some("../../etc/passwd"));
+        restore(&mut ui, Some("no-such-page.md"));
+        assert!(ui.doc_viewer.is_none());
+    }
 
     #[test]
     fn inline_formatting() {
