@@ -2918,8 +2918,34 @@ pub fn create_preset_at(
 
 /// [`create_preset_at`] with an explicit hierarchy spot: with `nest` the
 /// object keeps its world placement there and gets a unique name; else it
-/// goes under `parent` (at its origin unless `at` places it).
+/// goes under `parent` (at its origin unless `at` places it). A Player
+/// Character also wears the Starter Content humanoid
+/// ([`EditorCore::dress_default_character`]); one undo step either way.
 pub fn create_preset_nested(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    preset: &str,
+    parent: Option<EntityId>,
+    at: Option<Placement>,
+    nest: Option<Nest>,
+) -> Option<EntityId> {
+    core.as_one_step(|core| {
+        let id = create_preset_object(core, ui, preset, parent, at, nest)?;
+        if preset == "Player Character" && !core.is_playing() {
+            if let Err(e) = core.dress_default_character(id) {
+                core.log.warn(
+                    "editor",
+                    format!("the new player keeps its capsule look: {e}"),
+                );
+            }
+            core.selection.set(Some(id));
+        }
+        Some(id)
+    })
+}
+
+/// The object of [`create_preset_nested`] (without the player's model).
+fn create_preset_object(
     core: &mut EditorCore,
     ui: &mut UiState,
     preset: &str,
@@ -4474,7 +4500,16 @@ mod tests {
             .into_iter()
             .find(|c| core.world.has::<ember_runtime::core::Animator>(*c))
             .expect("the model is the player's child");
-        assert!(core.world.len() > before);
+        assert_ne!(core.world.len(), before, "the humanoid was swapped");
+        assert_eq!(
+            core.world
+                .children(player)
+                .into_iter()
+                .filter(|c| core.world.has::<ember_runtime::core::Animator>(*c))
+                .count(),
+            1,
+            "one model at a time"
+        );
         assert!(
             !core.world.has::<MeshRenderer>(player),
             "the capsule mesh is removed"
@@ -4617,8 +4652,11 @@ mod tests {
                 create_preset(&mut core, &mut ui, name, None);
                 let expected = match *name {
                     "Stairs" => 9,
-                    // Root and its one generated part; the player and its look.
-                    "Ramp" | "Wall" | "Platform" | "Player Character" => 2,
+                    // Root and its one generated part.
+                    "Ramp" | "Wall" | "Platform" => 2,
+                    // The player and the Starter Content humanoid it wears
+                    // (its root, skeleton and meshes).
+                    "Player Character" => 24,
                     // Root, wall either side, lintel (and a sill).
                     "Wall with Door" => 4,
                     "Wall with Window" => 5,
@@ -4803,10 +4841,10 @@ mod tests {
             crate::core::viewport::pick_target(&core.world, body, &[]),
             id
         );
-        // One undo step per creation.
+        // One undo step per creation, the humanoid included.
         let n = core.world.len();
         core.undo().unwrap();
-        assert_eq!(core.world.len(), n - 2);
+        assert_eq!(core.world.len(), n - 24);
     }
 
     #[test]

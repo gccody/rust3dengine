@@ -615,6 +615,33 @@ impl History {
         }
     }
 
+    /// Replaces the last `count` changes with one: the difference between
+    /// `before` (the state below them) and `after` (the current state),
+    /// labelled like the first of them, so one action that took several
+    /// edits undoes in one step. Changes that touched files, renamed or
+    /// trashed assets or switched documents are left alone (their file
+    /// steps cannot be merged into a world diff); returns whether it
+    /// squashed.
+    pub fn squash_last(&mut self, count: usize, before: &Snapshot, after: &Snapshot) -> bool {
+        if count < 2 || count > self.undo.len() {
+            return false;
+        }
+        let tail = &self.undo[self.undo.len() - count..];
+        if tail
+            .iter()
+            .any(|c| !c.files.is_empty() || c.renamed.is_some() || c.trash || c.doc.is_some())
+        {
+            return false;
+        }
+        let label = tail[0].label.clone();
+        let Some(change) = Change::diff(label, before, after) else {
+            return false;
+        };
+        self.undo.truncate(self.undo.len() - count);
+        self.push(change);
+        true
+    }
+
     /// Undoes the last change. The caller must perform the returned file
     /// writes (each only if the file still holds what it expects) and move.
     pub fn undo(&mut self, world: &mut World, settings: &mut SceneSettings) -> Option<Step> {

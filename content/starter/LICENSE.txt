@@ -2,9 +2,10 @@ Ember Starter Content
 =====================
 
 Every file in this folder (sounds, music, models, textures and materials) is
-generated from code by tools/make_starter_content.py in the Ember repository,
-using only the Python standard library: no recorded, downloaded or third-party
-material is included. Re-run that script to regenerate the files byte for byte.
+generated from code by tools/make_starter_content.py (the character model by
+tools/make_character.py) in the Ember repository, using only the Python
+standard library: no recorded, downloaded or third-party material is included.
+Re-run those scripts to regenerate the files byte for byte.
 
 To the extent possible under law, the authors have dedicated all copyright and
 related and neighbouring rights to these files to the public domain worldwide,

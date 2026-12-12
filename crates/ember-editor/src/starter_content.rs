@@ -130,6 +130,15 @@ const TEXTURES: &[Texture] = &[
 pub const ITEMS: &[StarterItem] = &[
     // Models.
     StarterItem {
+        id: "models/character.glb",
+        name: "Character",
+        category: Category::Models,
+        description: "A 1.85 m humanoid with idle, walk, run, jump and fall animations. Drop it onto a Player Character to wear it; new Player Characters wear it already.",
+        bytes: file!("models/character.glb"),
+        needs: &[],
+        thumbnail: thumb!("character"),
+    },
+    StarterItem {
         id: "models/coin.glb",
         name: "Coin",
         category: Category::Models,

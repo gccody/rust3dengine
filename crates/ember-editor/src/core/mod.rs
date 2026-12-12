@@ -743,6 +743,24 @@ impl EditorCore {
         result
     }
 
+    /// Runs `f` (which may make several edits) as one undo step, labelled
+    /// like its first edit (see [`crate::history::History::squash_last`]).
+    pub fn as_one_step<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let start = self.history.undo_len();
+        let before = (self.play.is_none()).then(|| Snapshot::capture(&self.world, &self.settings));
+        let out = f(self);
+        let added = self.history.undo_len().saturating_sub(start);
+        if let Some(before) = before
+            && added > 1
+            && self.play.is_none()
+        {
+            let after = Snapshot::capture(&self.world, &self.settings);
+            self.history.squash_last(added, &before, &after);
+            self.dirty = self.history.is_dirty();
+        }
+        out
+    }
+
     /// Starts a long edit (e.g. a gizmo drag); [`EditorCore::end_edit`]
     /// records everything that changed in between as a single undo step.
     pub fn begin_edit(&mut self, label: &str) {

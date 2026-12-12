@@ -79,16 +79,20 @@ in the [Editor cheat sheet](editor-reference.md).
 
 ## 3. Make the player
 
-1. Open the **Create** menu and click **Physics → Player Character**. A blue capsule named `Player` appears on the ground in
-   front of the camera. It already has everything a walking character
-   needs: a **Character Controller** (walks up steps and slopes, sticks to
-   the ground going down them, rides moving platforms), a kinematic **Rigid
-   Body** and a capsule **Collider** (it bumps into things).
-2. Look at the inspector header: the capsule is tagged `player`. Tags let
+1. Open the **Create** menu and click **Physics → Player Character**. A
+   character named `Player` appears on the ground in front of the camera:
+   the Starter Content humanoid (copied into `assets/starter/models/`),
+   with idle, walk, run, jump and fall animations that play from how it
+   moves. It already has everything a walking character needs: a
+   **Character Controller** (walks up steps and slopes, sticks to the
+   ground going down them, rides moving platforms), a kinematic **Rigid
+   Body** and a capsule **Collider** (it bumps into things; the humanoid is
+   only its look).
+2. Look at the inspector header: the player is tagged `player`. Tags let
    scripts recognise objects (type into **+ add tag** and press Enter to add
    one).
 3. Press **Play** (or **Ctrl+P** / **F5**, which also work while you type in
-   a script). The capsule stands on the floor; it does not move yet. Press
+   a script). The player stands on the floor, breathing; it does not move yet. Press
    **Play** again (it shows a stop square while playing) or **Shift+F5** to
    stop — everything goes back to how it was.
 
@@ -103,8 +107,8 @@ and the game script find the player by its `player` tag, whatever its name.
 
 **Have your own character model?** Drag a glTF or GLB file from **Assets**
 onto `Player` in the hierarchy (or onto it in the Scene view). The model
-becomes the player's look — standing on the capsule's feet, sized to it —
-the capsule mesh is removed (its collider stays), and if the model has
+replaces the humanoid as the player's look — standing on the capsule
+collider's feet, sized to it — and if the model has
 animations, a **Character animation** script plays its idle, walk, run and
 jump clips from the controller's speed. See
 [Use your own character](#use-your-own-character).
@@ -746,7 +750,7 @@ you drop on nothing copies nothing.
 
 ## Use your own character
 
-The blue capsule is only the player's stand-in. To give it a real look,
+The Starter Content humanoid is only the player's stand-in. To give it your own look,
 import a glTF or GLB character (drag the file into **Assets**, or **File →
 Import…**), then drag it from **Assets** onto `Player` — its row in the
 hierarchy, or the capsule in the Scene view. In one undo step the editor:
