@@ -379,6 +379,12 @@ fn moving_says_how_to_vertex_snap_until_it_was_used() {
     let hint = super::viewport::move_drag_hint();
     let x = screen(&h, Vec3::new(1.0, 0.0, 0.0));
     let o = screen(&h, Vec3::ZERO);
+    // The exact-size field of an earlier resize makes way for the hint.
+    h.ui.view_tools.last_resize = Some(super::brush_tools::LastResize {
+        id: cube,
+        side: super::brush_tools::ResizeSide::Face(0),
+        text: "1.000".into(),
+    });
     // Drag the gizmo's X arrow a little.
     let grab = o + (x - o) * 0.8;
     h.hover(grab);
@@ -387,7 +393,13 @@ fn moving_says_how_to_vertex_snap_until_it_was_used() {
         h.hover(grab + egui::vec2(6.0 * i as f32, 0.0));
     }
     assert!(h.ui.drag.is_some(), "the gizmo arrow was grabbed");
-    assert!(h.find(&hint).is_some(), "{:?}", h.texts_containing("Hold"));
+    let shown = h.find(&hint).expect("the hint shows while moving");
+    for (text, r) in h.texts() {
+        assert!(
+            text == &hint || !r.intersects(shown) || !h.ui.viewport_rect.contains(r.center()),
+            "{text:?} covers the hint"
+        );
+    }
     h.release_at(grab + egui::vec2(24.0, 0.0), PointerButton::Primary);
     h.idle();
     assert!(h.find(&hint).is_none(), "the hint is gone after the drag");

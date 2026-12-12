@@ -207,6 +207,11 @@ pub fn show_panel(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, 
         ui.view_tools.last_resize = None;
         return;
     }
+    if ui.drag.is_some() {
+        // Out of the way of a move's readouts and hints (it comes back
+        // when the drag ends).
+        return;
+    }
     // Follows undo and other edits while the field is not being typed in.
     let id = egui::Id::unique("exact_size_field");
     let typing = ctx.memory(|m| m.has_focus(id));
