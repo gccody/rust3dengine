@@ -460,7 +460,7 @@ fn a_prefab_part_fits_a_laptop_inspector() {
         .create_prefab(pair, "prefabs/crate_pair_with_a_long_name.prefab.ron")
         .unwrap();
     let root = h.core.instantiate_prefab(&path, None, None).unwrap();
-    let part = h.core.world.children_ordered(root)[0];
+    let part = h.core.world.children(root)[0];
     h.core.begin_edit("Scale");
     h.core.world.get_mut::<Transform>(part).unwrap().scale = Vec3::splat(2.0);
     h.core.end_edit();
@@ -873,4 +873,200 @@ fn a_scaled_plates_collider_is_sized_in_metres() {
     h.idle();
     h.idle();
     assert!(h.find_in("World size", h.panel(&Tab::Inspector)).is_none());
+}
+
+/// Two instances of a plate-and-gate prefab: the plate's `pressed` signal
+/// opens its own instance's gate.
+fn two_plate_gates() -> (Harness, [EntityId; 2], [EntityId; 2]) {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.core
+        .write_script(
+            "scripts/plate.spk",
+            "signal pressed()\nfn on_update(dt: float) {\n}\n",
+            false,
+        )
+        .unwrap();
+    h.core
+        .write_script(
+            "scripts/gate.spk",
+            "pub fn open() {\n}\nfn on_update(dt: float) {\n}\n",
+            false,
+        )
+        .unwrap();
+    let pair = h.core.create_entity("PlateGate", None, None).unwrap();
+    let plate = h.core.create_entity("Plate", Some(pair), None).unwrap();
+    let gate = h.core.create_entity("Gate", Some(pair), None).unwrap();
+    h.core
+        .world
+        .insert(
+            gate,
+            Script {
+                path: "scripts/gate.spk".into(),
+                ..Script::default()
+            },
+        )
+        .unwrap();
+    h.core
+        .world
+        .insert(
+            plate,
+            Script {
+                path: "scripts/plate.spk".into(),
+                connections: vec![ember_runtime::core::SignalConnection {
+                    signal: "pressed".into(),
+                    target: gate,
+                    script: String::new(),
+                    function: "open".into(),
+                    args: Vec::new(),
+                }],
+                ..Script::default()
+            },
+        )
+        .unwrap();
+    let path = h
+        .core
+        .create_prefab(pair, "prefabs/plate_gate.prefab.ron")
+        .unwrap();
+    h.core.delete_entities(&[pair]).unwrap();
+    let a = h
+        .core
+        .instantiate_prefab_named(&path, None, None, true)
+        .unwrap();
+    let b = h
+        .core
+        .instantiate_prefab_named(&path, None, None, true)
+        .unwrap();
+    let parts = |h: &Harness, root: EntityId| {
+        let kids = h.core.world.children(root);
+        let find = |n: &str| *kids.iter().find(|&&k| h.core.world.name(k) == n).expect(n);
+        (find("Plate"), find("Gate"))
+    };
+    let (pa, _) = parts(&h, a);
+    let (pb, _) = parts(&h, b);
+    (h, [a, b], [pa, pb])
+}
+
+#[test]
+fn several_prefab_instances_show_their_overrides_and_apply_together() {
+    let (mut h, [a, b], _) = two_plate_gates();
+    // The first instance is moved (an override of its root), the second
+    // is as in the prefab.
+    h.core.begin_edit("Move");
+    h.core.world.get_mut::<Transform>(a).unwrap().translation = Vec3::new(3.0, 0.0, 0.0);
+    h.core.end_edit();
+    h.core.begin_edit("Scale");
+    let kid = h.core.world.children(a)[0];
+    h.core.world.get_mut::<Transform>(kid).unwrap().scale = Vec3::splat(2.0);
+    h.core.end_edit();
+    h.ui.prefab.invalidate();
+    // Select both, the one without overrides first.
+    h.core.selection.set_many([b, a]);
+    h.idle();
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    assert!(
+        h.find_containing("2 instances · 1 with overrides")
+            .is_some(),
+        "{:?}",
+        h.texts_containing("instances")
+    );
+    // Revert all covers both instances, as one undo step.
+    let undo = h.core.history.undo_len();
+    h.click(h.find_in("Revert all", inspector).unwrap().center());
+    h.idle();
+    h.idle();
+    assert_eq!(h.core.history.undo_len(), undo + 1, "one undo step");
+    assert_eq!(
+        h.core.world.get::<Transform>(kid).unwrap().scale,
+        Vec3::ONE,
+        "the other instance's override was reverted"
+    );
+    h.ui.prefab.invalidate();
+    h.idle();
+    assert!(h.find_containing("2 instances · no overrides").is_some());
+    h.core.undo().unwrap();
+    assert_eq!(
+        h.core.world.get::<Transform>(kid).unwrap().scale,
+        Vec3::splat(2.0)
+    );
+}
+
+#[test]
+fn several_prefab_instances_apply_in_one_undo_step() {
+    let (mut h, [a, b], _) = two_plate_gates();
+    for (root, s) in [(a, 2.0), (b, 3.0)] {
+        h.core.begin_edit("Scale");
+        let kid = h.core.world.children(root)[0];
+        h.core.world.get_mut::<Transform>(kid).unwrap().scale = Vec3::splat(s);
+        h.core.end_edit();
+    }
+    h.ui.prefab.invalidate();
+    h.core.selection.set_many([a, b]);
+    h.idle();
+    h.idle();
+    assert!(
+        h.find_containing("2 instances · all with overrides")
+            .is_some()
+    );
+    let prefab =
+        std::fs::read_to_string(h.core.project_dir.join("prefabs/plate_gate.prefab.ron")).unwrap();
+    let undo = h.core.history.undo_len();
+    let inspector = h.panel(&Tab::Inspector);
+    h.click(h.find_in("Apply all", inspector).unwrap().center());
+    h.idle();
+    assert_eq!(h.core.history.undo_len(), undo + 1, "one undo step");
+    let applied =
+        std::fs::read_to_string(h.core.project_dir.join("prefabs/plate_gate.prefab.ron")).unwrap();
+    assert_ne!(applied, prefab, "the prefab file took the overrides");
+    // Undo puts the prefab file back as it was.
+    h.core.undo().unwrap();
+    let back =
+        std::fs::read_to_string(h.core.project_dir.join("prefabs/plate_gate.prefab.ron")).unwrap();
+    assert_eq!(back, prefab);
+}
+
+#[test]
+fn plates_wired_to_their_own_gates_show_each_connection() {
+    let (mut h, _, [pa, pb]) = two_plate_gates();
+    h.core.selection.set_many([pb, pa]);
+    h.idle();
+    h.idle();
+    let inspector = h.panel(&Tab::Inspector);
+    assert!(
+        h.find_containing("selected objects are connected differently")
+            .is_some(),
+        "{:?}",
+        h.texts_containing("connect")
+    );
+    // Each plate's own gate is named, with which plate it belongs to.
+    let rows = h.texts_containing(".open()");
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().any(|r| r.contains("PlateGate (2)")), "{rows:?}");
+    // Nothing editable pretends they share the primary's target.
+    let connect = |h: &Harness| {
+        let inspector = h.panel(&Tab::Inspector);
+        h.texts()
+            .iter()
+            .any(|(t, r)| t.ends_with("  Connect") && inspector.contains(r.center()))
+    };
+    assert!(!connect(&h));
+    // Clicking an object's name selects it to edit its connections.
+    let name = h
+        .texts()
+        .iter()
+        .find(|(t, r)| t.ends_with("/ Plate") && inspector.contains(r.center()))
+        .map(|(_, r)| *r)
+        .expect("an object button");
+    h.click(name.center());
+    h.idle();
+    assert_eq!(h.core.selection.len(), 1);
+    // Wired alike: the ordinary editable Events.
+    let world = h.core.active_world();
+    let target = world.get::<Script>(pa).unwrap().connections[0].target;
+    h.core.world.get_mut::<Script>(pb).unwrap().connections[0].target = target;
+    h.core.selection.set_many([pa, pb]);
+    h.idle();
+    h.idle();
+    assert!(h.find_containing("connected differently").is_none());
+    assert!(connect(&h), "the ordinary editable Events");
 }

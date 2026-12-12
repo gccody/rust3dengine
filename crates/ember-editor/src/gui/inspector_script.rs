@@ -27,6 +27,7 @@ use spark::{Type, Value};
 
 use super::icons;
 use super::inspector::{InspectorAction, unset_entity_note, value_edit};
+use super::mixed;
 use super::reflect::{self, FieldCtx};
 use super::theme::PALETTE;
 use super::widgets::{self, row, row_with_tip};
@@ -428,6 +429,14 @@ fn events_ui(
             "When the script emits a signal, the connected functions run (in this order), \
              after the code that emitted it finishes.",
         );
+    let others = differing_connections(core, id, index, entry);
+    if !others.is_empty() {
+        // Several objects wired differently: show each one's connections
+        // instead of pretending they share the primary's (editing them
+        // here would copy one object's targets onto the others).
+        mixed_events(u, core, id, entry, &others, &signals);
+        return false;
+    }
     let mut remove: Option<usize> = None;
     for sig in &signals {
         u.push_id(("signal", &sig.name), |u| {
@@ -507,6 +516,123 @@ fn events_ui(
         c = true;
     }
     c
+}
+
+/// The other selected objects whose connections of script `index` differ
+/// from `entry`'s (the primary `id`'s), with theirs (`None`: that object
+/// does not run this script there). Empty when one object is selected or
+/// all of them are wired alike.
+pub fn differing_connections(
+    core: &EditorCore,
+    id: EntityId,
+    index: usize,
+    entry: &ScriptEntry,
+) -> Vec<(EntityId, Option<Vec<SignalConnection>>)> {
+    let sel = core.selection.ids();
+    if sel.len() < 2 || !sel.contains(&id) {
+        return Vec::new();
+    }
+    let world = core.active_world();
+    let theirs: Vec<(EntityId, Option<Vec<SignalConnection>>)> = sel
+        .iter()
+        .filter(|&&o| o != id && world.contains(o))
+        .map(|&o| {
+            let e = world
+                .get::<Script>(o)
+                .and_then(|s| s.entries().into_iter().nth(index))
+                .filter(|e| e.path == entry.path)
+                .map(|e| e.connections);
+            (o, e)
+        })
+        .collect();
+    if theirs
+        .iter()
+        .all(|(_, c)| c.as_ref() == Some(&entry.connections))
+    {
+        return Vec::new();
+    }
+    theirs
+}
+
+/// The Events of several objects wired differently: per signal, each
+/// object's connections (a button selects the object to edit them).
+fn mixed_events(
+    u: &mut Ui,
+    core: &EditorCore,
+    id: EntityId,
+    entry: &ScriptEntry,
+    others: &[(EntityId, Option<Vec<SignalConnection>>)],
+    signals: &[spark::SignalInfo],
+) {
+    let world = core.active_world();
+    let path = |e: EntityId| crate::core::connections::entity_path(world, e);
+    widgets::hint(
+        u,
+        &format!(
+            "{}  The {} selected objects are connected differently. Select one to change its connections.",
+            mixed::DASH,
+            others.len() + 1
+        ),
+    );
+    let all: Vec<(EntityId, Option<&Vec<SignalConnection>>)> =
+        std::iter::once((id, Some(&entry.connections)))
+            .chain(others.iter().map(|(o, c)| (*o, c.as_ref())))
+            .collect();
+    let mut names: Vec<String> = signals.iter().map(|s| s.name.clone()).collect();
+    for (_, c) in &all {
+        for conn in c.iter().flat_map(|c| c.iter()) {
+            if !names.contains(&conn.signal) {
+                names.push(conn.signal.clone());
+            }
+        }
+    }
+    for name in names {
+        u.push_id(("mixed_signal", &name), |u| {
+            u.label(RichText::new(format!("{name}()")).monospace());
+            for (who, conns) in &all {
+                let text = match conns {
+                    None => "doesn't run this script here".to_string(),
+                    Some(list) => {
+                        let mine: Vec<String> = list
+                            .iter()
+                            .filter(|c| c.signal == name)
+                            .map(|c| {
+                                let f = if c.function.is_empty() {
+                                    "?"
+                                } else {
+                                    &c.function
+                                };
+                                if c.target.is_valid() {
+                                    format!("{} .{f}()", path(c.target))
+                                } else {
+                                    format!("(no target) .{f}()")
+                                }
+                            })
+                            .collect();
+                        if mine.is_empty() {
+                            "not connected".to_string()
+                        } else {
+                            mine.join(", ")
+                        }
+                    }
+                };
+                u.horizontal_wrapped(|u| {
+                    u.add_space(12.0);
+                    if u.add(egui::Button::new(RichText::new(path(*who)).small()).frame(false))
+                        .on_hover_text("Select this object to edit its connections")
+                        .clicked()
+                    {
+                        request_select(u.ctx(), *who);
+                    }
+                    u.label(
+                        RichText::new(format!("{}  {text}", icons::ARROW_RIGHT))
+                            .small()
+                            .color(PALETTE.text_dim),
+                    );
+                });
+            }
+        });
+    }
 }
 
 /// One connection: target entity, function, constant arguments. Returns

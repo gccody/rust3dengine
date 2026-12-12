@@ -21,15 +21,18 @@ use crate::core::EditorCore;
 /// How long (seconds) a listed set of overrides is reused.
 const OVERRIDE_CACHE_SECONDS: f64 = 0.3;
 
-/// Cached overrides of the selected instance.
+/// Most instances whose overrides are cached at once (a selection of
+/// more still works, recomputing the rest).
+const MAX_CACHED_INSTANCES: usize = 64;
+
+/// Cached overrides of the selected instances.
 #[derive(Debug, Default)]
 pub struct PrefabUi {
-    cache: Option<OverrideCache>,
+    cache: std::collections::BTreeMap<EntityId, OverrideCache>,
 }
 
 #[derive(Debug)]
 struct OverrideCache {
-    root: EntityId,
     time: f64,
     overrides: Vec<OverrideInfo>,
 }
@@ -37,7 +40,7 @@ struct OverrideCache {
 impl PrefabUi {
     /// Forgets the cached overrides (after an operation changed them).
     pub fn invalidate(&mut self) {
-        self.cache = None;
+        self.cache.clear();
     }
 }
 
@@ -74,10 +77,11 @@ pub enum PrefabAction {
         field: Option<String>,
     },
     /// Apply every visible override (see
-    /// [`crate::core::visible_overrides`]).
-    ApplyAll(EntityId),
-    /// Revert every visible override.
-    RevertAll(EntityId),
+    /// [`crate::core::visible_overrides`]) of these instances (an entity of
+    /// each), as one undo step.
+    ApplyAll(Vec<EntityId>),
+    /// Revert every visible override of these instances, as one undo step.
+    RevertAll(Vec<EntityId>),
     /// Save the instance (its root) as a variant of its prefab.
     CreateVariant(EntityId),
     /// Break the link (`completely`: nested prefabs too).
@@ -104,19 +108,23 @@ pub fn overrides(
     if core.is_playing() {
         return Vec::new();
     }
-    if let Some(c) = &ui.prefab.cache
-        && c.root == root
+    if let Some(c) = ui.prefab.cache.get(&root)
         && now - c.time < OVERRIDE_CACHE_SECONDS
         && now >= c.time
     {
         return c.overrides.clone();
     }
     let list = core.prefab_visible_overrides(root).unwrap_or_default();
-    ui.prefab.cache = Some(OverrideCache {
+    if ui.prefab.cache.len() >= MAX_CACHED_INSTANCES {
+        ui.prefab.cache.clear();
+    }
+    ui.prefab.cache.insert(
         root,
-        time: now,
-        overrides: list.clone(),
-    });
+        OverrideCache {
+            time: now,
+            overrides: list.clone(),
+        },
+    );
     list
 }
 
@@ -266,16 +274,29 @@ fn component_title(name: &str) -> String {
 }
 
 /// The prefab bar in the inspector header. Returns the requested actions.
+///
+/// `instances` are the roots of every selected prefab instance (`m.root`
+/// first): with several, the bar says how many have overrides, lists them
+/// per instance, and Apply all / Revert all cover all of them.
 pub fn inspector_bar(
     u: &mut Ui,
     core: &mut EditorCore,
     ui: &mut UiState,
     id: EntityId,
     m: &PrefabMembership,
+    instances: &[EntityId],
 ) -> Vec<PrefabAction> {
     let mut actions = Vec::new();
     let now = u.input(|i| i.time);
     let list = overrides(core, ui, m.root, now);
+    let many: Vec<(EntityId, Vec<OverrideInfo>)> = if instances.len() > 1 {
+        instances
+            .iter()
+            .map(|&r| (r, overrides(core, ui, r, now)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let playing = core.is_playing();
     egui::Frame::new()
         .fill(PALETTE.prefab.gamma_multiply(0.14))
@@ -366,34 +387,59 @@ pub fn inspector_bar(
                 {
                     actions.push(PrefabAction::Open(m.path.clone()));
                 }
-                let label = match list.len() {
-                    0 => "No overrides".to_string(),
-                    1 => "1 override".to_string(),
-                    n => format!("{n} overrides"),
+                let (has, targets, apply_tip, revert_tip) = if many.is_empty() {
+                    let label = match list.len() {
+                        0 => "No overrides".to_string(),
+                        1 => "1 override".to_string(),
+                        n => format!("{n} overrides"),
+                    };
+                    let resp = u
+                        .add_enabled(!list.is_empty(), egui::Button::new(format!("{label}  {}", icons::CARET_DOWN)))
+                        .on_hover_text("Changes this instance makes to the prefab");
+                    egui::Popup::from_toggle_button_response(&resp)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|u| {
+                            u.set_min_width(300.0);
+                            overrides_list(u, core, id, &list, &mut actions);
+                        });
+                    (
+                        !list.is_empty(),
+                        vec![id],
+                        "Write every override into the prefab (updates all instances)",
+                        "Discard every override of this instance",
+                    )
+                } else {
+                    let label = many_label(&many);
+                    let with = many.iter().filter(|(_, l)| !l.is_empty()).count();
+                    let resp = u
+                        .add_enabled(with > 0, egui::Button::new(format!("{label}  {}", icons::CARET_DOWN)))
+                        .on_hover_text("The selected prefab instances and the changes each makes to its prefab");
+                    egui::Popup::from_toggle_button_response(&resp)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|u| {
+                            u.set_min_width(300.0);
+                            instances_list(u, core, &many, &mut actions);
+                        });
+                    (
+                        with > 0,
+                        many.iter().map(|(r, _)| *r).collect(),
+                        "Write the overrides of every selected instance into their prefabs (one undo step)",
+                        "Discard the overrides of every selected instance (one undo step)",
+                    )
                 };
-                let resp = u
-                    .add_enabled(!list.is_empty(), egui::Button::new(format!("{label}  {}", icons::CARET_DOWN)))
-                    .on_hover_text("Changes this instance makes to the prefab");
-                egui::Popup::from_toggle_button_response(&resp)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .show(|u| {
-                        u.set_min_width(300.0);
-                        overrides_list(u, core, id, &list, &mut actions);
-                    });
-                let has = !list.is_empty();
                 if u.add_enabled(has, egui::Button::new("Apply all"))
-                    .on_hover_text("Write every override into the prefab (updates all instances)")
+                    .on_hover_text(apply_tip)
                     .clicked()
                 {
-                    actions.push(PrefabAction::ApplyAll(id));
+                    actions.push(PrefabAction::ApplyAll(targets.clone()));
                 }
                 if u.add_enabled(has, egui::Button::new("Revert all"))
-                    .on_hover_text("Discard every override of this instance")
+                    .on_hover_text(revert_tip)
                     .clicked()
                 {
-                    actions.push(PrefabAction::RevertAll(id));
+                    actions.push(PrefabAction::RevertAll(targets));
                 }
-                if u.add_enabled(usable, egui::Button::new(format!("{}  Variant…", icons::PACKAGE)))
+                if many.is_empty() && u.add_enabled(usable, egui::Button::new(format!("{}  Variant…", icons::PACKAGE)))
                     .on_hover_text("Save this instance as a prefab variant: a new prefab that inherits from this one. The instance's overrides become the variant's own, and later edits of this prefab still reach it")
                     .on_disabled_hover_text("The prefab file cannot be loaded; relink or unpack the instance")
                     .clicked()
@@ -403,6 +449,81 @@ pub fn inspector_bar(
             });
         });
     actions
+}
+
+/// The override button's label for several selected instances: "2
+/// instances · 1 with overrides".
+pub fn many_label(many: &[(EntityId, Vec<OverrideInfo>)]) -> String {
+    let with = many.iter().filter(|(_, l)| !l.is_empty()).count();
+    let n = many.len();
+    match with {
+        0 => format!("{n} instances · no overrides"),
+        w if w == n => format!("{n} instances · all with overrides"),
+        w => format!("{n} instances · {w} with overrides"),
+    }
+}
+
+/// The popup of several selected instances: each with its override count,
+/// a button selecting it and its own Apply all / Revert all.
+fn instances_list(
+    u: &mut Ui,
+    core: &EditorCore,
+    many: &[(EntityId, Vec<OverrideInfo>)],
+    actions: &mut Vec<PrefabAction>,
+) {
+    egui::ScrollArea::vertical().max_height(320.0).show(u, |u| {
+        for (root, list) in many {
+            let world = core.active_world();
+            let name = world.name(*root);
+            let path = core.prefab_info(*root).map(|m| m.path).unwrap_or_default();
+            u.horizontal(|u| {
+                if u.add(
+                    egui::Label::new(RichText::new(&name).strong()).sense(egui::Sense::click()),
+                )
+                .on_hover_text(format!("{path}\nClick to select this instance"))
+                .clicked()
+                {
+                    actions.push(PrefabAction::SelectRoot(*root));
+                }
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    let has = !list.is_empty();
+                    if u.add_enabled(has, egui::Button::new("Revert").small())
+                        .on_hover_text("Discard this instance's overrides")
+                        .clicked()
+                    {
+                        actions.push(PrefabAction::RevertAll(vec![*root]));
+                    }
+                    if u.add_enabled(has, egui::Button::new("Apply").small())
+                        .on_hover_text("Write this instance's overrides into its prefab")
+                        .clicked()
+                    {
+                        actions.push(PrefabAction::ApplyAll(vec![*root]));
+                    }
+                });
+            });
+            let text = match list.len() {
+                0 => "No overrides".to_string(),
+                1 => format!("1 override · {}", short_name(&path)),
+                n => format!("{n} overrides · {}", short_name(&path)),
+            };
+            u.label(RichText::new(text).small().color(PALETTE.text_dim));
+            for o in list.iter().take(8) {
+                u.label(
+                    RichText::new(format!("   {}", describe(o)))
+                        .small()
+                        .color(PALETTE.text_faint),
+                );
+            }
+            if list.len() > 8 {
+                u.label(
+                    RichText::new(format!("   … and {} more", list.len() - 8))
+                        .small()
+                        .color(PALETTE.text_faint),
+                );
+            }
+            u.separator();
+        }
+    });
 }
 
 fn overrides_list(
@@ -631,8 +752,8 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PrefabAction) {
                 n => format!("Reverted {n} overrides"),
             });
         }
-        PrefabAction::ApplyAll(id) => all_overrides(core, ui, id, true),
-        PrefabAction::RevertAll(id) => all_overrides(core, ui, id, false),
+        PrefabAction::ApplyAll(ids) => all_overrides(core, ui, &ids, true),
+        PrefabAction::RevertAll(ids) => all_overrides(core, ui, &ids, false),
         PrefabAction::CreateVariant(root) => {
             if let Some(m) = core.prefab_info(root) {
                 commands::open_variant_dialog(core, ui, m.root, &m.path);
@@ -645,15 +766,59 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PrefabAction) {
     }
 }
 
+/// Applies (or reverts) every visible override of the instances `ids`
+/// belong to, as one undo step (see [`EditorCore::grouped`]).
+fn all_overrides(core: &mut EditorCore, ui: &mut UiState, ids: &[EntityId], apply: bool) {
+    let mut roots: Vec<EntityId> = Vec::new();
+    for id in ids {
+        if let Some(m) = core.prefab_info(*id)
+            && !roots.contains(&m.root)
+        {
+            roots.push(m.root);
+        }
+    }
+    let verb = if apply { "Applied" } else { "Reverted" };
+    let label = format!(
+        "{} Overrides of {} Instances",
+        if apply { "Apply" } else { "Revert" },
+        roots.len()
+    );
+    let result = if roots.len() > 1 {
+        core.grouped(&label, |core| {
+            let mut n = 0;
+            for root in &roots {
+                n += instance_overrides(core, *root, apply)?;
+            }
+            Ok(n)
+        })
+    } else {
+        match roots.first() {
+            Some(root) => instance_overrides(core, *root, apply),
+            None => return,
+        }
+    };
+    ui.report(result, |n| match roots.len() {
+        1 => format!("{verb} {n} override(s)"),
+        k => format!("{verb} {n} override(s) of {k} instances"),
+    });
+}
+
 /// Applies (or reverts) every visible override of the instance `id`
 /// belongs to: in one step when nothing is hidden, otherwise per entity and
-/// component so the root's placement is kept.
-fn all_overrides(core: &mut EditorCore, ui: &mut UiState, id: EntityId, apply: bool) {
+/// component so the root's placement is kept. Returns how many.
+fn instance_overrides(
+    core: &mut EditorCore,
+    id: EntityId,
+    apply: bool,
+) -> crate::core::EditorResult<usize> {
     let Some(m) = core.prefab_info(id) else {
-        return;
+        return Ok(0);
     };
     let all = core.prefab_overrides(m.root).unwrap_or_default();
     let visible = core.prefab_visible_overrides(m.root).unwrap_or_default();
+    if visible.is_empty() {
+        return Ok(0);
+    }
     let run = |core: &mut EditorCore, key: Option<&str>, component: Option<ComponentKind>| {
         if apply {
             core.apply_prefab_overrides(id, key, component)
@@ -661,7 +826,7 @@ fn all_overrides(core: &mut EditorCore, ui: &mut UiState, id: EntityId, apply: b
             core.revert_prefab_overrides(id, key, component)
         }
     };
-    let result = if visible.len() == all.len() && visible == all {
+    if visible.len() == all.len() && visible == all {
         run(core, None, None)
     } else {
         let mut targets: Vec<(String, Option<ComponentKind>)> = visible
@@ -689,9 +854,7 @@ fn all_overrides(core: &mut EditorCore, ui: &mut UiState, id: EntityId, apply: b
             Some(e) => Err(e),
             None => Ok(n),
         }
-    };
-    let verb = if apply { "Applied" } else { "Reverted" };
-    ui.report(result, |n| format!("{verb} {n} override(s)"));
+    }
 }
 
 /// Opens a prefab for editing (asks first if another prefab has unsaved

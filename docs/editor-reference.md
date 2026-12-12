@@ -130,6 +130,11 @@ A **prefab variant** (right-click a prefab in Assets → **Create variant**,
 or **Variant…** on a prefab instance in the inspector) is a new prefab that
 inherits everything from its base: change the variant freely, and later
 edits of the base still reach it and its instances.
+With several prefab instances selected, the prefab bar counts them and how
+many differ from their prefab ("3 instances · 2 with overrides"); click the
+count for the list (select one, or apply or revert one instance), and
+**Apply all** / **Revert all** cover every selected instance as one undo
+step (the prefab files included).
 
 **Alt+drag** a move, rotate or scale gizmo handle to duplicate the selection
 and drag the copies (Shift+drag does the same with the move tool). Duplicating
@@ -338,7 +343,11 @@ to bottom) and **×** removes one. A script that declares signals
 (`signal opened()`) shows an **Events** block: **Connect** adds a
 connection, pick the entity that should react and one of its scripts'
 `pub fn`s (the list only offers functions that fit the signal), and fill in
-constant arguments if the function takes any. A connection that stops
+constant arguments if the function takes any. With several objects selected, the
+Events block edits all of them while they are connected alike; when they are
+connected differently (two plates, each wired to its own door), it lists each
+object's connections per signal instead, with a note to select one to change
+them (click an object's name to select it). A connection that stops
 working (the function was renamed, the entity deleted) shows a yellow note
 saying why, and the game warns about it once when it starts. The selected
 entity draws purple arrows to the entities its signals reach. A connection

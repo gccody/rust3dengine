@@ -12,7 +12,7 @@
 
 use egui::{RichText, Ui};
 use ember_runtime::core::glam::Vec3;
-use ember_runtime::core::{Collider, ColliderShape, EntityId, World};
+use ember_runtime::core::{ColliderShape, EntityId, World};
 
 use super::icons;
 use super::theme::PALETTE;
@@ -158,7 +158,7 @@ pub fn scaled_collider(shape: ColliderShape, scale: Vec3, to_world: bool) -> Col
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ember_runtime::core::{BodyType, RigidBody, Transform};
+    use ember_runtime::core::{BodyType, Collider, RigidBody, Transform};
 
     #[test]
     fn flush_triggers_get_a_red_note_and_the_fix_removes_it() {

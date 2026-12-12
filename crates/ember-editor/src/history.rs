@@ -623,10 +623,12 @@ impl History {
 
     /// Replaces the steps pushed since `mark` (two or more) by `change`,
     /// one undo step for edits made together (an asset dropped on several
-    /// selected objects). Steps that wrote, moved or trashed files, edited a
-    /// text document or left the saved document alone stay as they are:
-    /// returns false and changes nothing then.
-    pub fn merge_since(&mut self, mark: u64, change: Change) -> bool {
+    /// selected objects, overrides applied from several prefab instances).
+    /// The files those steps wrote go with it: each file goes back to what
+    /// it held before the first of them and forward to what the last one
+    /// wrote. Steps that moved or trashed files or edited a text document
+    /// stay as they are: returns false and changes nothing then.
+    pub fn merge_since(&mut self, mark: u64, mut change: Change) -> bool {
         let start = self
             .undo
             .iter()
@@ -634,11 +636,28 @@ impl History {
             .unwrap_or(self.undo.len());
         let steps = &self.undo[start..];
         let plain = |c: &Change| {
-            c.files.is_empty() && c.renamed.is_none() && !c.trash && c.doc.is_none() && c.document
+            c.renamed.is_none()
+                && !c.trash
+                && c.doc.is_none()
+                && (c.document || !c.files.is_empty())
         };
-        if steps.len() < 2 || !steps.iter().all(plain) || !plain(&change) {
+        if steps.len() < 2
+            || !steps.iter().all(plain)
+            || !change.files.is_empty()
+            || !plain(&change)
+        {
             return false;
         }
+        let mut files: Vec<FileChange> = Vec::new();
+        for f in steps.iter().flat_map(|c| &c.files) {
+            match files.iter_mut().find(|m| m.path == f.path) {
+                Some(m) => m.after = f.after.clone(),
+                None => files.push(f.clone()),
+            }
+        }
+        // A file written back to what it held changes nothing.
+        files.retain(|f| f.before != f.after);
+        change.files = files;
         self.undo.truncate(start);
         self.push(change);
         true
@@ -836,25 +855,61 @@ mod tests {
             assert_ne!(w.get::<Transform>(id).map(|t| t.translation), Some(Vec3::X));
         }
         assert!(w.has::<Camera>(a), "the earlier step stays");
-        // A step that wrote a file keeps its own step.
+        // Steps that wrote files merge with their files: each file goes
+        // back to before the first write and forward to the last one.
         let mark = h.mark();
+        let before = Snapshot::capture(&w, &s);
         edit(&mut w, &mut s, &mut h, "Move", |w, _| {
             w.insert(a, Transform::from_translation(Vec3::Y)).unwrap();
         });
-        h.push(
-            Change::files_only(
-                "Write",
-                vec![FileChange {
-                    path: "x.txt".into(),
-                    before: None,
-                    after: Some(b"x".to_vec()),
-                }],
-            )
-            .unwrap(),
+        for (old, new) in [(None, b"x".to_vec()), (Some(b"x".to_vec()), b"y".to_vec())] {
+            h.push(
+                Change::files_only(
+                    "Write",
+                    vec![FileChange {
+                        path: "x.txt".into(),
+                        before: old,
+                        after: Some(new),
+                    }],
+                )
+                .unwrap(),
+            );
+        }
+        let after = Snapshot::capture(&w, &s);
+        assert!(h.merge_since(mark, Change::diff("Both", &before, &after).unwrap()));
+        assert_eq!(h.undo_len(), 2);
+        let step = h.undo(&mut w, &mut s).unwrap();
+        assert_eq!(step.label, "Both");
+        assert_eq!(
+            step.files,
+            vec![FileWrite {
+                path: "x.txt".into(),
+                expected: Some(b"y".to_vec()),
+                contents: None,
+            }]
         );
+        assert_ne!(w.get::<Transform>(a).map(|t| t.translation), Some(Vec3::Y));
+        h.redo(&mut w, &mut s).unwrap();
+        // A step that moved a file keeps its own step.
+        let mark = h.mark();
+        let before = Snapshot::capture(&w, &s);
+        edit(&mut w, &mut s, &mut h, "Move", |w, _| {
+            w.insert(a, Transform::from_translation(Vec3::Z)).unwrap();
+        });
+        let mut renamed = Change::files_only(
+            "Rename",
+            vec![FileChange {
+                path: "x.txt".into(),
+                before: Some(b"y".to_vec()),
+                after: None,
+            }],
+        )
+        .unwrap();
+        renamed.renamed = Some(("x.txt".into(), "z.txt".into()));
+        h.push(renamed);
         let after = Snapshot::capture(&w, &s);
         assert!(!h.merge_since(mark, Change::diff("Both", &before, &after).unwrap()));
-        assert_eq!(h.undo_len(), 3);
+        assert_eq!(h.undo_len(), 4);
         // A single step is left as it is.
         let mark = h.mark();
         let before = Snapshot::capture(&w, &s);

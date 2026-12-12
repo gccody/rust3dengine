@@ -630,7 +630,18 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             super::data_safety::missing_prefab_banner(u, core, ui, &problem);
             u.add_space(4.0);
         }
-        prefab_actions.extend(super::prefab_ui::inspector_bar(u, core, ui, id, m));
+        // Every selected instance (this one first): the bar covers them all.
+        let mut instances = vec![m.root];
+        for &other in core.selection.ids() {
+            if let Some(o) = core.prefab_info(other)
+                && !instances.contains(&o.root)
+            {
+                instances.push(o.root);
+            }
+        }
+        prefab_actions.extend(super::prefab_ui::inspector_bar(
+            u, core, ui, id, m, &instances,
+        ));
     }
     u.add_space(4.0);
     // Editing this object's mesh: the selected faces' material, UVs and
