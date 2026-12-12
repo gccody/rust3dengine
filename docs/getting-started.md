@@ -233,11 +233,11 @@ everything it can do.
 3. In **UI Text**, set **Align** to `Left`, **Outline width** to `2` (easy
    to read on any background) and **Size** to `48`. Leave **Text** empty.
 4. `‹Score›` now sits in the top-left corner of the Scene view, where the
-   game will show the score. The Scene view previews the game UI: the
-   **UI** button in the view's toolbar hides and shows it, and it is faded
-   unless a UI element is selected, so the level always shows through
-   (**View → Fade game UI unless a UI element is selected** turns that
-   off).
+   game will show the score. The Scene view previews the game UI while a
+   UI element is selected and hides it while you work on the level, so
+   menus never cover what you build; the **UI** button in the view's
+   toolbar (**UI hidden** / **UI editing** / **UI on**) switches it on for
+   good.
 
 **Shortcut:** **Create → Game UI → HUD Text** does steps 1 to 3 in one
 click: a big outlined text pinned to the top-left corner (rename it

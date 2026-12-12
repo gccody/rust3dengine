@@ -591,8 +591,10 @@ pub struct ViewOptions {
     /// Render mode of the edit view: an index into
     /// `ember_runtime::renderer::DebugView::ALL` (0 = lit).
     pub debug_view: u8,
-    /// Draw the scene's game UI in the edit view (and pick UI elements by clicking them).
-    pub game_ui: bool,
+    /// Always draw the scene's game UI in the edit view (and pick UI elements by
+    /// clicking them). Off (the default), it shows only while a UI canvas or element is
+    /// selected, so menus never cover the level being built (see `ui_preview`).
+    pub game_ui_always: bool,
     /// Fade that preview while a 3D object (not a UI element) is selected, so the level
     /// shows through a full-screen menu.
     pub fade_game_ui: bool,
@@ -632,7 +634,7 @@ impl Default for ViewOptions {
             stats: false,
             draw_timing: false,
             debug_view: 0,
-            game_ui: true,
+            game_ui_always: false,
             fade_game_ui: true,
             text_placeholders: true,
             navmesh: false,

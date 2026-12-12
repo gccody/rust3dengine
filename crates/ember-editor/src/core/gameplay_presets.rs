@@ -333,6 +333,18 @@ pub fn away_from_player(world: &World, at: Vec3) -> Vec3 {
     Vec3::new(moved.x, at.y, moved.z)
 }
 
+/// The sight range of an enemy made on a floor `arena` metres across
+/// (its narrower side): about a third of it, between 4 and the template's
+/// 8 m. In a 20 m arena an enemy that sees 8 m sees most of it and never
+/// stops chasing; at 6 m the player can get away. `None` keeps the default.
+pub fn enemy_sight_for(arena: f32) -> Option<f32> {
+    if !arena.is_finite() || arena <= 0.0 {
+        return None;
+    }
+    let sight = (arena * 0.3).clamp(4.0, 8.0);
+    (sight < 8.0).then(|| (sight * 2.0).round() / 2.0)
+}
+
 /// What the HUD calls a level's collectibles, from their names: "Gem", "Gem (2)" and
 /// "Gem 3" are "Gems"; "Coin" or names that differ are "Coins".
 pub fn collectible_noun<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> String {
@@ -447,6 +459,16 @@ fn network_player_prefab() -> EditorResult<String> {
 }
 
 impl EditorCore {
+    /// How wide (m, its narrower horizontal side) the floor under `at` is:
+    /// the mesh a ray straight down from just above `at` hits first.
+    pub fn arena_size(&mut self, at: Vec3) -> Option<f32> {
+        let hit = self.raycast_surface(at + Vec3::Y * 0.5, Vec3::NEG_Y, &[], false)?;
+        let floor = hit.entity?;
+        let (lo, hi) = self.world_bounds(&[floor])?;
+        let size = hi - lo;
+        Some(size.x.min(size.z))
+    }
+
     /// Creates a Create → Gameplay object standing at `at` (under `parent` when given,
     /// keeping its world placement), writing its script template to its file first when
     /// that file does not exist yet. The object is one undo step. Returns the new
@@ -565,6 +587,13 @@ impl EditorCore {
             fields.iter().any(|(n, _)| n == "kills")
                 && fields.iter().any(|(n, _)| n == "degrees_per_second")
         });
+        // An enemy in a small arena sees less far (see `enemy_sight_for`).
+        let enemy_sight =
+            if preset == GameplayPreset::Enemy && fields.iter().any(|(n, _)| n == "sight_range") {
+                self.arena_size(at).and_then(enemy_sight_for)
+            } else {
+                None
+            };
         let show_health = preset == GameplayPreset::GameRules
             && hurts
             && fields.iter().any(|(n, _)| n == "show_health");
@@ -585,6 +614,12 @@ impl EditorCore {
                 script.fields.insert(
                     "respawn_sound".into(),
                     ember_runtime::core::FieldValue::Str(path),
+                );
+            }
+            if let Some(sight) = enemy_sight {
+                script.fields.insert(
+                    "sight_range".into(),
+                    ember_runtime::core::FieldValue::Float(f64::from(sight)),
                 );
             }
             if let Some((kills, speed)) = spin {
@@ -1084,6 +1119,42 @@ mod tests {
         // Far enough already: kept.
         let far = Vec3::new(0.0, 2.0, 20.0);
         assert_eq!(away_from_player(&core.world, far), far);
+    }
+
+    #[test]
+    fn enemies_in_a_small_arena_see_less_far() {
+        use ember_runtime::core::{BlockoutShape, FieldValue};
+        assert_eq!(enemy_sight_for(20.0), Some(6.0));
+        assert_eq!(enemy_sight_for(10.0), Some(4.0));
+        assert_eq!(enemy_sight_for(60.0), None, "big levels keep 8 m");
+        assert_eq!(enemy_sight_for(f32::NAN), None);
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let sight = |core: &EditorCore, e: EntityId| {
+            core.world
+                .get::<Script>(e)
+                .and_then(|s| s.fields.get("sight_range").cloned())
+        };
+        // A 20 m arena floor.
+        core.create_blockout(
+            BlockoutShape::Platform {
+                width: 20.0,
+                depth: 20.0,
+                height: 0.5,
+            },
+            None,
+            Transform::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+        )
+        .unwrap();
+        let e = core
+            .create_gameplay(GameplayPreset::Enemy, Vec3::new(3.0, 0.0, 3.0), None)
+            .unwrap();
+        assert_eq!(sight(&core, e), Some(FieldValue::Float(6.0)));
+        // Off the arena (nothing under it): the template's default.
+        let e = core
+            .create_gameplay(GameplayPreset::Enemy, Vec3::new(80.0, 0.0, 0.0), None)
+            .unwrap();
+        assert_eq!(sight(&core, e), None);
     }
 
     #[test]

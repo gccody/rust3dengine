@@ -18,6 +18,8 @@ export var target_tag: str = "player"
 // Walking speed (m/s); the Player controller walks at 6.
 export var speed: float = 2.5
 // How close (m) the player must come before it gives chase.
+// Create > Gameplay > Enemy lowers it in a small arena (6 m on a floor
+// 20 m across), so the player can get away.
 export var sight_range: float = 8.0
 // Damage per hit: sent as a number, like the Hazard template does (the
 // Player controller and Health templates take it in on_message).

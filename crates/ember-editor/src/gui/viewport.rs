@@ -1077,7 +1077,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         && !tool_busy
         && let Some(p) = pointer
     {
-        let ui_hit = if ui.view.game_ui && !playing {
+        let shown = ui_preview::preview_shown(
+            core.active_world(),
+            core.selection.primary(),
+            ui.view.game_ui_always,
+            ui.view.fade_game_ui,
+        );
+        let ui_hit = if shown.is_some() && !playing {
             let v = match ui_view.take() {
                 Some(v) => v,
                 None => ui.ui_tools.take_view(core, ui_map, &cam),
@@ -1093,11 +1099,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         } else {
             None
         };
-        let faded = ui_preview::preview_alpha(
-            core.active_world(),
-            core.selection.primary(),
-            ui.view.fade_game_ui,
-        ) < 1.0;
+        let faded = shown.unwrap_or(1.0) < 1.0;
         match ui_preview::click_target(hovered_icon, ui_hit, faded) {
             ui_preview::ClickTarget::Select(id) => {
                 ui.entity_clicked();
@@ -1822,20 +1824,26 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                     })
                     .response
                     .on_hover_text("View options: shading, overlays, gizmos, camera");
-                    let game_ui_tip = "Game UI preview: show the scene's menus and HUD in the \
-                        view. They are faded until you select a UI canvas or element (in the \
-                        Hierarchy, or by clicking it where nothing 3D is behind it); see View";
-                    // Labelled where there is room; the icon alone on a laptop.
+                    let editing_ui =
+                        ui_preview::editing_ui(core.active_world(), core.selection.primary());
+                    let (state, game_ui_tip) = game_ui_button(ui.view.game_ui_always, editing_ui);
+                    // Labelled (with its state) where there is room; the icon alone on a
+                    // laptop.
                     let game_ui = if bar.width() >= SNAP_FIELDS_WIDTH {
                         widgets::icon_text_toggle(
                             a,
-                            ui.view.game_ui,
+                            ui.view.game_ui_always,
                             icons::SQUARES_FOUR,
-                            "UI",
+                            &format!("UI {state}"),
                             game_ui_tip,
                         )
                     } else {
-                        widgets::icon_toggle(a, ui.view.game_ui, icons::SQUARES_FOUR, game_ui_tip)
+                        widgets::icon_toggle(
+                            a,
+                            ui.view.game_ui_always,
+                            icons::SQUARES_FOUR,
+                            game_ui_tip,
+                        )
                     };
                     if game_ui.clicked() {
                         commands::run(Command::ToggleGameUi, &ctx, core, ui);
@@ -1855,7 +1863,14 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
     // small view, and hidden by View › Orientation widget.
     if ui.view.orientation {
         let radius = orientation_radius(rect);
-        let hud = if core.is_playing() || !ui.view.game_ui {
+        let hidden = ui_preview::preview_shown(
+            core.active_world(),
+            core.selection.primary(),
+            ui.view.game_ui_always,
+            ui.view.fade_game_ui,
+        )
+        .is_none();
+        let hud = if core.is_playing() || hidden {
             Vec::new()
         } else {
             game_ui_rects(core, ui)
@@ -1869,6 +1884,30 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
     }
     view_mode_chip(&ctx, core, ui, rect);
     stats_overlay(&ctx, core, ui, rect);
+}
+
+/// The scene view toolbar's game-UI button: the word after "UI" (its state) and its
+/// tooltip. `always` is the button; `editing_ui` whether a UI canvas or element is
+/// selected (the preview shows then anyway).
+pub fn game_ui_button(always: bool, editing_ui: bool) -> (&'static str, &'static str) {
+    match (always, editing_ui) {
+        (true, _) => (
+            "on",
+            "Game UI: always shown in the view (faded while you work on 3D objects). \
+             Click to show it only while a UI canvas or element is selected.",
+        ),
+        (false, true) => (
+            "editing",
+            "Game UI: shown because a UI canvas or element is selected; hidden again when \
+             you select a 3D object. Click to always show it.",
+        ),
+        (false, false) => (
+            "hidden",
+            "Game UI: hidden while you build the level; it shows when you select a UI \
+             canvas or element in the Hierarchy. Click to always show it (and pick UI \
+             elements in the view).",
+        ),
+    }
 }
 
 /// The snapping popover (the caret beside the snap steps, or a right-click
@@ -3100,6 +3139,19 @@ mod tests {
         // No room below (a full-height panel at the right): stays put.
         let side = Rect::from_min_max(egui::pos2(900.0, 100.0), egui::pos2(1000.0, 600.0));
         assert_eq!(orientation_center(view, r, &[side]), corner);
+    }
+
+    #[test]
+    fn the_ui_button_names_its_state() {
+        assert_eq!(game_ui_button(false, false).0, "hidden");
+        assert_eq!(game_ui_button(false, true).0, "editing");
+        assert_eq!(game_ui_button(true, false).0, "on");
+        assert_eq!(game_ui_button(true, true).0, "on");
+        assert!(
+            game_ui_button(false, false)
+                .1
+                .contains("Click to always show")
+        );
     }
 
     #[test]

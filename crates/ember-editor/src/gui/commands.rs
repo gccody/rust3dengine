@@ -1740,7 +1740,14 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             ui.view.draw_timing = !ui.view.draw_timing;
             ui.view.stats |= ui.view.draw_timing;
         }
-        Command::ToggleGameUi => ui.view.game_ui = !ui.view.game_ui,
+        Command::ToggleGameUi => {
+            ui.view.game_ui_always = !ui.view.game_ui_always;
+            ui.status(if ui.view.game_ui_always {
+                "Game UI always shown in the scene view"
+            } else {
+                "Game UI shown only while a UI canvas or element is selected"
+            });
+        }
         Command::ToggleNavMesh => ui.view.navmesh = !ui.view.navmesh,
         Command::ToggleLightProbes => ui.view.probes = !ui.view.probes,
         Command::NavBake => super::nav_tools::bake(core, ui),

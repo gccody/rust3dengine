@@ -64,17 +64,21 @@ pub fn contents(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         view_tools::view_menu_rows(m, core, ui);
         m.separator();
         m.menu_button(format!("{}  Game UI and play", icons::GAME_CONTROLLER), |m| {
-            m.checkbox(&mut ui.view.game_ui, "Game UI (edit and pick in the view)");
             m.checkbox(
-                &mut ui.view.fade_game_ui,
-                "Fade game UI unless a UI element is selected",
-            );
+                &mut ui.view.game_ui_always,
+                "Always show game UI (pick it in the view)",
+            )
+            .on_hover_text("Off: the game's menus and HUD show only while a UI canvas or element is selected, so they never cover the level you build");
             m.add_enabled(
-                ui.view.game_ui,
+                ui.view.game_ui_always,
                 egui::Checkbox::new(
-                    &mut ui.view.text_placeholders,
-                    "Placeholders for empty texts",
+                    &mut ui.view.fade_game_ui,
+                    "Fade game UI unless a UI element is selected",
                 ),
+            );
+            m.checkbox(
+                &mut ui.view.text_placeholders,
+                "Placeholders for empty texts",
             )
             .on_hover_text("Texts a script fills at run time show as a small faint ‹Name› while editing");
             m.checkbox(&mut ui.view.game_camera, "Game camera while playing");

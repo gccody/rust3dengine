@@ -1609,7 +1609,15 @@ impl App {
                     // Edit mode: the scene's retained UI as the game will lay it out at
                     // this view's logical size, world-space canvases seen through the
                     // editor camera (the same layout the UI handles use).
-                    (None, _) if self.ui.view.game_ui => {
+                    (None, _)
+                        if ui_preview::preview_shown(
+                            &self.core.world,
+                            self.core.selection.primary(),
+                            self.ui.view.game_ui_always,
+                            self.ui.view.fade_game_ui,
+                        )
+                        .is_some() =>
+                    {
                         let map = ui_tools::ViewMap::new(
                             self.ui.viewport_rect,
                             wanted,
