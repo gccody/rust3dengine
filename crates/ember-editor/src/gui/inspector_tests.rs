@@ -727,3 +727,23 @@ fn the_simple_view_hides_advanced_rows_until_they_are_set() {
     assert!(has(&h, "Double-sided"));
     assert!(has(&h, "Primary"));
 }
+
+#[test]
+fn long_names_read_whole_in_the_inspector_header_on_a_laptop() {
+    let mut h = Harness::with_screen(LAPTOP);
+    for name in ["Deck High (2)", "Moving Platform", "Divider Door Wall"] {
+        let id = h.core.create_entity(name, None, None).unwrap();
+        h.core.selection.set(Some(id));
+        h.idle();
+        h.idle();
+        let inspector = h.panel(&Tab::Inspector);
+        let (_, text, clip) = h
+            .texts_with_clip()
+            .find(|(t, r, _)| *t == name && inspector.contains(r.center()))
+            .unwrap_or_else(|| panic!("{name} in the header"));
+        assert!(
+            clip.contains_rect(text),
+            "{name} is cut off: text {text:?}, field {clip:?}"
+        );
+    }
+}

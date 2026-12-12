@@ -293,13 +293,24 @@ pub fn card_rank(kind: &str) -> u8 {
     }
 }
 
-/// Room the header's Simple toggle takes beside the name field.
-const SIMPLE_TOGGLE_WIDTH: f32 = 66.0;
+/// Room the header's Simple toggle takes beside the name field (`compact`:
+/// the icon alone, in a narrow inspector).
+fn simple_toggle_width(compact: bool) -> f32 {
+    if compact { 30.0 } else { 66.0 }
+}
 
-/// The header's Simple / full view switch (see [`super::simple_mode`]).
-/// Returns true when clicked.
-fn simple_toggle(u: &mut Ui, simple: bool) -> bool {
-    let text = RichText::new(format!("{}  Simple", icons::SLIDERS_HORIZONTAL)).small();
+/// Inspector widths below which the header's Simple toggle shows its icon
+/// alone, leaving the name field the room (a 1366 px laptop's inspector).
+const COMPACT_HEADER_WIDTH: f32 = 330.0;
+
+/// The header's Simple / full view switch (see [`super::simple_mode`]);
+/// `compact` shows the icon alone. Returns true when clicked.
+fn simple_toggle(u: &mut Ui, simple: bool, compact: bool) -> bool {
+    let text = if compact {
+        RichText::new(icons::SLIDERS_HORIZONTAL)
+    } else {
+        RichText::new(format!("{}  Simple", icons::SLIDERS_HORIZONTAL)).small()
+    };
     u.add(egui::Button::selectable(simple, text))
         .on_hover_text(if simple {
             "Simple view: advanced settings left at their defaults are hidden and some rows have plainer names. Click for every setting."
@@ -521,6 +532,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     };
 
     // ---- Header: icon, name, id, tags.
+    let header_width = u.available_width();
     egui::Frame::new()
         .fill(PALETTE.bg_raised)
         .corner_radius(6)
@@ -537,12 +549,26 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let world = core.active_world();
                 u.label(RichText::new(super::hierarchy::entity_icon(world, id)).size(20.0).color(PALETTE.text_dim));
                 let mut name = rec.name.clone().unwrap_or_default().0;
+                // The name takes every pixel the row has left (the id
+                // moved to the tags row, the Simple toggle shrinks to its
+                // icon in a narrow inspector): "Deck High (2)" and "Moving
+                // Platform" read whole at 1366 px.
+                let compact = header_width < COMPACT_HEADER_WIDTH;
+                let spacing = u.spacing().item_spacing.x;
                 let r = u.add(
                     egui::TextEdit::singleline(&mut name)
                         .font(egui::TextStyle::Heading)
                         .hint_text("Unnamed entity")
-                        .desired_width(u.available_width() - 64.0 - SIMPLE_TOGGLE_WIDTH),
+                        .desired_width(
+                            (u.available_width() - simple_toggle_width(compact) - spacing)
+                                .max(40.0),
+                        ),
                 );
+                let r = if name.is_empty() {
+                    r
+                } else {
+                    r.on_hover_text(format!("{name}  ·  #{}  ·  F2 renames", id.0))
+                };
                 if ui.inspector.focus_name.take_if(|e| *e == id).is_some() {
                     let len = name.chars().count();
                     super::dialogs::autofocus(u, &r, Some(0..len));
@@ -550,9 +576,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 if r.changed() {
                     rec.name = Some(Name(name));
                 }
-                u.label(RichText::new(format!("#{}", id.0)).color(PALETTE.text_faint).monospace())
-                    .on_hover_text("Entity id (stable; scripts and the API refer to entities by id)");
-                if simple_toggle(u, ui.prefs.inspector_simple) {
+                if simple_toggle(u, ui.prefs.inspector_simple, compact) {
                     actions.push(InspectorAction::Command(commands::Command::ToggleSimpleInspector));
                 }
             });
@@ -590,6 +614,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     ui.inspector.new_tag.clear();
                     r.request_focus();
                 }
+                u.label(RichText::new(format!("#{}", id.0)).color(PALETTE.text_faint).monospace())
+                    .on_hover_text("Entity id (stable; scripts and the API refer to entities by id)");
             });
         });
     if let Some(m) = &membership {
