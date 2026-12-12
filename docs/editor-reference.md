@@ -138,8 +138,9 @@ without a drag adds nothing.
 
 **Tools → Scatter Props** (or the brush on the Place strip) paints prefabs
 onto surfaces: tick the prefabs in the brush panel's list (painted ones are
-highlighted with a check, "1 of 3 painted"), set the radius, density, size
-range, random rotation and alignment to the surface, and drag; **Shift+drag**
+highlighted with a check, "1 of 3 painted"), set the radius, density (0.1
+per m² to start: about three props per dab, ~2.4 m apart; its tooltip says
+how many a dab places), size range, random rotation and alignment to the surface, and drag; **Shift+drag**
 erases. Surface filters keep props where they belong: **Paint on** "Where the
 stroke starts" (the default: a stroke started on the floor leaves a wall's top
 alone), "Selected objects only" or "Anything under the brush"; **Max slope**

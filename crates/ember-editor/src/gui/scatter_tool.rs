@@ -317,9 +317,12 @@ pub fn panel(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect:
                                         .suffix(" /m²")
                                         .logarithmic(true),
                                 )
-                                .on_hover_text(
-                                    "Props per square metre (they also keep this far apart)",
-                                );
+                                .on_hover_text(format!(
+                                    "Props per square metre; they also keep about {:.1} m apart. \
+                                     About {} per dab at this radius.",
+                                    s.spacing(),
+                                    s.per_dab()
+                                ));
                                 a.end_row();
                                 a.label("Size");
                                 a.horizontal(|a| {
