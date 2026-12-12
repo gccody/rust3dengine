@@ -9,11 +9,13 @@
 //! a running editor window takes them over at once (the methods report the
 //! changed settings in [`Effects::prefs_changed`]).
 
+use egui::KeyboardShortcut;
 use serde_json::{Value, json};
 
 use super::methods::{Effects, MethodDoc};
 use super::server::RpcError;
 use crate::core::EditorCore;
+use crate::gui::commands::Command;
 use crate::gui::external_editor::{self, PRESETS};
 use crate::gui::keymap::{
     self, Keymap, KeymapPreset, MAX_BINDINGS, clipboard_chord, command_by_id, command_id,
@@ -37,12 +39,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "prefs.keymap",
         params: "",
-        doc: "The effective keyboard shortcuts: {preset, presets: [names], commands: [{id, label, bindings: [\"Ctrl+S\", …], overridden}], conflicts: [{key, first, second}], warnings: [text]} (warnings: bindings that use a fixed key, or that take a plain key from a running game, such as a letter on Debug Pause).",
+        doc: "The effective keyboard shortcuts: {preset, presets: [names], commands: [{id, label, bindings: [\"Ctrl+S\", …], overridden}], plugins: [{plugin, function, bindings}] (keys given to editor plugins' menu items and commands), conflicts: [{key, first, second}], warnings: [text]} (warnings: bindings that use a fixed key, that take a plain key from a running game, such as a letter on Debug Pause, or that a plugin action shares with another action).",
     },
     MethodDoc {
         name: "prefs.bind",
-        params: "command?: string, keys?: [string], preset?: string",
-        doc: "Remap a command (id from prefs.keymap) to `keys` (binding texts such as \"Ctrl+Shift+S\", \"F6\"; [] unbinds; omitted or null restores the preset's keys), and/or switch the keymap `preset` (Ember, Unity, Godot; each preset keeps its own remaps). Clipboard chords (Ctrl+C/X/V) and fixed keys are refused. Returns prefs.keymap.",
+        params: "command?: string, plugin?: string, function?: string, keys?: [string], preset?: string",
+        doc: "Remap a command (id from prefs.keymap) to `keys` (binding texts such as \"Ctrl+Shift+S\", \"F6\"; [] unbinds; omitted or null restores the preset's keys), or give an editor plugin's menu item or command (`plugin` file and `function`, as plugins.list shows them) `keys` ([] or null removes them), and/or switch the keymap `preset` (Ember, Unity, Godot; each preset keeps its own remaps). Clipboard chords (Ctrl+C/X/V) and fixed keys are refused. Returns prefs.keymap.",
     },
     MethodDoc {
         name: "prefs.external_editors",
@@ -79,7 +81,7 @@ fn prefs_json(prefs: &Prefs) -> Result<Value, RpcError> {
 /// The `prefs.keymap` result for `prefs`.
 fn keymap_json(prefs: &Prefs) -> Value {
     let map = Keymap::new(&prefs.keymap);
-    let commands: Vec<Value> = crate::gui::commands::Command::ALL
+    let commands: Vec<Value> = Command::ALL
         .iter()
         .map(|&cmd| {
             json!({
@@ -113,10 +115,29 @@ fn keymap_json(prefs: &Prefs) -> Value {
         })
         .collect();
     warnings.extend(map.game_key_warnings().into_iter().map(|(_, _, w)| w));
+    warnings.extend(map.plugin_conflicts().into_iter().map(|(id, s)| {
+        format!(
+            "{} of {id} is also bound to another action",
+            format_binding(&s)
+        )
+    }));
+    let plugins: Vec<Value> = map
+        .plugin_entries()
+        .iter()
+        .filter_map(|(id, keys)| {
+            let (plugin, function) = id.rsplit_once("::")?;
+            Some(json!({
+                "plugin": plugin,
+                "function": function,
+                "bindings": keys.iter().map(format_binding).collect::<Vec<_>>(),
+            }))
+        })
+        .collect();
     json!({
         "preset": prefs.keymap.preset.name(),
         "presets": KeymapPreset::ALL.iter().map(|p| p.name()).collect::<Vec<_>>(),
         "commands": commands,
+        "plugins": plugins,
         "conflicts": conflicts,
         "warnings": warnings,
     })
@@ -126,8 +147,16 @@ fn keymap_json(prefs: &Prefs) -> Value {
 fn bind(prefs: &mut Prefs, p: &Value) -> Result<(), RpcError> {
     let preset = p.get("preset").filter(|v| !v.is_null());
     let command = p.get("command").filter(|v| !v.is_null());
-    if preset.is_none() && command.is_none() {
-        return Err(RpcError::invalid_params("give `command` and/or `preset`"));
+    let plugin = p.get("plugin").filter(|v| !v.is_null());
+    if preset.is_none() && command.is_none() && plugin.is_none() {
+        return Err(RpcError::invalid_params(
+            "give `command`, `plugin` and `function`, and/or `preset`",
+        ));
+    }
+    if command.is_some() && plugin.is_some() {
+        return Err(RpcError::invalid_params(
+            "give either `command` or `plugin`, not both",
+        ));
     }
     if let Some(v) = preset {
         let name = v
@@ -139,6 +168,31 @@ fn bind(prefs: &mut Prefs, p: &Value) -> Result<(), RpcError> {
             ))
         })?;
         prefs.keymap.switch_preset(preset);
+    }
+    if let Some(v) = plugin {
+        let plugin = v
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("`plugin` must be a string"))?;
+        let function = p.get("function").and_then(Value::as_str).ok_or_else(|| {
+            RpcError::invalid_params("`function` (a string) names the plugin's function")
+        })?;
+        if plugin.is_empty() || function.is_empty() || function.contains(':') {
+            return Err(RpcError::invalid_params(
+                "`plugin` and `function` must name a plugin function",
+            ));
+        }
+        let keys = match p.get("keys") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(a)) => parse_keys(a, None)?,
+            Some(_) => {
+                return Err(RpcError::invalid_params(
+                    "`keys` must be an array of strings",
+                ));
+            }
+        };
+        let id = keymap::plugin_action_id(plugin, function);
+        prefs.keymap.set_plugin(&id, &keys);
+        return Ok(());
     }
     let Some(v) = command else {
         return Ok(());
@@ -161,9 +215,17 @@ fn bind(prefs: &mut Prefs, p: &Value) -> Result<(), RpcError> {
             ));
         }
     };
+    let parsed = parse_keys(keys, Some(cmd))?;
+    prefs.keymap.set(cmd, &parsed);
+    Ok(())
+}
+
+/// Parses binding texts for `prefs.bind`, refusing clipboard chords and
+/// fixed keys (`cmd`, when given, gets the running-game key warning).
+fn parse_keys(keys: &[Value], cmd: Option<Command>) -> Result<Vec<KeyboardShortcut>, RpcError> {
     if keys.len() > MAX_BINDINGS {
         return Err(RpcError::invalid_params(format!(
-            "a command has at most {MAX_BINDINGS} bindings"
+            "an action has at most {MAX_BINDINGS} bindings"
         )));
     }
     let mut parsed = Vec::with_capacity(keys.len());
@@ -191,13 +253,12 @@ fn bind(prefs: &mut Prefs, p: &Value) -> Result<(), RpcError> {
         }
         // Logged so an agent's remap that takes a key from the game shows
         // up in the editor console too.
-        if let Some(w) = game_key_warning(cmd, &s) {
+        if let Some(w) = cmd.and_then(|c| game_key_warning(c, &s)) {
             log::warn!("{w}");
         }
         parsed.push(s);
     }
-    prefs.keymap.set(cmd, &parsed);
-    Ok(())
+    Ok(parsed)
 }
 
 /// Saves `prefs` (changed by this call) and reports `keys` as changed.
@@ -290,7 +351,6 @@ pub fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::commands::Command;
 
     fn core_with_prefs(dir: &std::path::Path) -> EditorCore {
         let mut core = EditorCore::open(&dir.join("game"), true).unwrap();
@@ -401,6 +461,29 @@ mod tests {
         let r = r.unwrap();
         assert_eq!(r["preset"], json!("Godot"));
         assert!(r["warnings"].as_array().unwrap().is_empty(), "{r}");
+        // Editor plugins' menu items take keys too.
+        let ring = json!({"plugin": "editor/ring_tool.spk", "function": "spawn_ring", "keys": ["Ctrl+Alt+R"]});
+        let (r, fx) = call(&mut core, "prefs.bind", ring);
+        let r = r.unwrap();
+        assert_eq!(fx.prefs_changed, vec!["keymap"]);
+        assert_eq!(
+            r["plugins"],
+            json!([{"plugin": "editor/ring_tool.spk", "function": "spawn_ring", "bindings": ["Ctrl+Alt+R"]}])
+        );
+        for bad in [
+            json!({"plugin": "editor/ring_tool.spk", "keys": ["F2"]}),
+            json!({"plugin": "editor/ring_tool.spk", "function": "x", "keys": ["Ctrl+V"]}),
+            json!({"plugin": "p.spk", "function": "x", "command": "debug_pause"}),
+        ] {
+            let (r, _) = call(&mut core, "prefs.bind", bad.clone());
+            assert!(r.is_err(), "{bad} was accepted");
+        }
+        let (r, _) = call(
+            &mut core,
+            "prefs.bind",
+            json!({"plugin": "editor/ring_tool.spk", "function": "spawn_ring", "keys": null}),
+        );
+        assert_eq!(r.unwrap()["plugins"], json!([]));
     }
 
     #[test]
