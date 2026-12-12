@@ -2248,6 +2248,38 @@ mod tests {
         );
     }
 
+    /// The Magic Swirl preset is what its stack says: the vortex's pull and the speed
+    /// limit hold the motes on a ring about 0.6 m round the emitter while the force lifts
+    /// them; without the speed limit the vortex flings them out.
+    #[test]
+    fn the_magic_swirl_preset_holds_a_rising_ring() {
+        use ember_core::particle_modules::ParticleModule;
+        let swirl = ember_core::EffectPreset::MagicSwirl.emitter();
+        let simulate = |e: ParticleEmitter| {
+            let (mut w, id) = world_with(e);
+            let mut sys = ParticleSystem::new();
+            run(&mut sys, &mut w, 150, 1.0 / 60.0);
+            positions(&w, id)
+        };
+        let radius =
+            |p: &[Vec3]| p.iter().map(|p| p.with_y(0.0).length()).sum::<f32>() / p.len() as f32;
+        let ring = simulate(swirl.clone());
+        assert!(ring.len() > 50);
+        let r = radius(&ring);
+        assert!((0.35..1.0).contains(&r), "a ring round the emitter: {r}");
+        let high = ring.iter().map(|p| p.y).fold(f32::MIN, f32::max);
+        assert!(high > 0.6, "the motes rise: {high}");
+        let mut unlimited = swirl;
+        let limit = unlimited
+            .module_stack()
+            .iter()
+            .position(|s| matches!(s.module, ParticleModule::SpeedLimit(_)))
+            .unwrap();
+        unlimited.remove_module(limit).unwrap();
+        let flung = radius(&simulate(unlimited));
+        assert!(flung > 1.5 * r, "the limit keeps the ring: {flung} vs {r}");
+    }
+
     #[test]
     fn speed_over_lifetime_scales_motion() {
         let still = ParticleEmitter {

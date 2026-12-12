@@ -160,17 +160,18 @@ impl EffectPreset {
             Self::MagicSwirl => (
                 &[M::SpawnRate],
                 vec![
+                    // At the speed limit a pull of v²/r holds a ring of r = 0.6 m.
                     M::Vortex(VortexModule {
                         axis: Vec3::Y,
                         strength: 6.0,
-                        pull: 2.5,
+                        pull: 3.3,
                     }),
                     M::Force(ForceModule {
-                        acceleration: Vec3::new(0.0, 0.9, 0.0),
+                        acceleration: Vec3::new(0.0, 1.5, 0.0),
                         local: true,
                     }),
                     M::Drag,
-                    M::SpeedLimit(SpeedLimitModule { max_speed: 2.2 }),
+                    M::SpeedLimit(SpeedLimitModule { max_speed: 1.4 }),
                 ],
                 &[M::SizeOverLife, M::ColorOverLife, M::Sprite],
             ),
