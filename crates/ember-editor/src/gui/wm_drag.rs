@@ -15,6 +15,7 @@
 //! programs, and only on Linux (other systems never take Alt+drag).
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The modifier a window manager moves windows with (on a left drag).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,10 +49,61 @@ pub enum Wm {
 /// The detected modifier (set once by [`start_detection`]).
 static DETECTED: OnceLock<Option<WmModifier>> = OnceLock::new();
 
-/// Whether the window manager is known to take Alt+left drag. `false` until
+/// Set when the window was seen moving under an Alt+drag this session
+/// (see [`AltWatch`]): the window manager takes Alt+drag whatever its
+/// settings said.
+static SEEN_TAKING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the window manager is known to take Alt+left drag: its settings
+/// say so, or the window was seen moving under an Alt+drag. `false` until
 /// detection finished, when it could not tell, and on non-Linux systems.
 pub fn takes_alt() -> bool {
-    matches!(DETECTED.get(), Some(Some(WmModifier::Alt)))
+    SEEN_TAKING.load(Ordering::Relaxed) || matches!(DETECTED.get(), Some(Some(WmModifier::Alt)))
+}
+
+/// Records that the window manager took an Alt+drag (the window moved).
+/// Returns whether this is news (the first time this session).
+pub fn note_alt_taken() -> bool {
+    !SEEN_TAKING.swap(true, Ordering::Relaxed)
+        && !matches!(DETECTED.get(), Some(Some(WmModifier::Alt)))
+}
+
+/// Watches for the window manager taking an Alt+drag while the editor
+/// runs: settings can be missing, unreadable or overridden, and a window
+/// manager the editor does not know may grab Alt+drag too. When the
+/// window moves while Alt is held (without Ctrl or Shift) and the editor
+/// saw no mouse button go down, the window manager took the press: the
+/// automatic orbit and duplicate gestures switch to Ctrl+Alt from then on.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AltWatch {
+    /// Window position when Alt went down (`None` while Alt is up).
+    alt_down_at: Option<egui::Pos2>,
+    /// A mouse button went down in the editor while Alt was held.
+    pressed: bool,
+}
+
+impl AltWatch {
+    /// Feeds one frame: `alt_only` is Alt held without Ctrl and Shift,
+    /// `window` the window's outer position (`None` when unknown),
+    /// `pressed` any mouse button down in the editor this frame. Returns
+    /// `true` the frame the window manager is seen taking Alt+drag.
+    pub fn update(&mut self, alt_only: bool, window: Option<egui::Pos2>, pressed: bool) -> bool {
+        if !alt_only {
+            *self = Self::default();
+            return false;
+        }
+        let Some(pos) = window else {
+            return false;
+        };
+        self.pressed |= pressed;
+        let start = *self.alt_down_at.get_or_insert(pos);
+        if !self.pressed && (pos - start).length() > 2.0 {
+            // Once per Alt press.
+            self.pressed = true;
+            return true;
+        }
+        false
+    }
 }
 
 /// Starts the one-off detection on a background thread (Linux only; a
@@ -240,6 +292,26 @@ fn process_names(display: Option<&str>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_moving_under_alt_without_a_press_means_the_wm_took_it() {
+        let p = |x: f32| Some(egui::pos2(x, 100.0));
+        let mut w = AltWatch::default();
+        assert!(!w.update(true, p(10.0), false));
+        assert!(!w.update(true, p(11.0), false), "a pixel is noise");
+        assert!(w.update(true, p(40.0), false), "the window moved");
+        assert!(!w.update(true, p(80.0), false), "reported once");
+        // Alt up resets; a press seen in the editor means the editor got
+        // the drag (moving the window with the title bar afterwards is not
+        // the window manager's Alt+drag).
+        assert!(!w.update(false, p(80.0), false));
+        assert!(!w.update(true, p(80.0), true));
+        assert!(!w.update(true, p(200.0), false));
+        // No position known: nothing to tell.
+        let mut w = AltWatch::default();
+        assert!(!w.update(true, None, false));
+        assert!(!w.update(true, None, false));
+    }
 
     #[test]
     fn the_desktop_name_picks_the_window_manager() {

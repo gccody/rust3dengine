@@ -95,7 +95,14 @@ onto its neighbours' within a few pixels: a cyan outline shows the contact
 under the cursor onto another piece's corner (blockout pieces included).
 With the **Resize** tool (**T**), drag a face to move just that side, or
 **Shift+drag** a face to extrude a new block from it; after either, type an
-exact size in the field at the bottom left and press **Enter**.
+exact size in the field at the bottom left and press **Enter**. Blockout
+pieces extrude the same way from their coloured handles (the handle's label
+says when Shift+drag extrudes): **Shift+drag** a platform's side or top for a
+new platform touching it, a wall's end, top or face for a wall continuing it
+(without the opening), the high end of a ramp or stairs for a landing level
+with its top, and their sides for a flight beside them. The original piece
+stays as it was and the drag sizes the new one (one **Undo**); a Shift+click
+without a drag adds nothing.
 
 **Tools → Scatter Props** (or the brush on the Place strip) paints prefabs
 onto surfaces: tick the prefabs, set the radius, density, size range, random
@@ -107,7 +114,13 @@ inherits everything from its base: change the variant freely, and later
 edits of the base still reach it and its instances.
 
 **Alt+drag** a move, rotate or scale gizmo handle to duplicate the selection
-and drag the copies (Shift+drag does the same with the move tool). For exact moves press
+and drag the copies (Shift+drag does the same with the move tool). Duplicating
+uses the same keys as orbiting: where the window manager moves windows with
+Alt+drag (Xfce, Cinnamon, MATE, Openbox…) both become **Ctrl+Alt+drag**
+(Ctrl then does not invert snapping), and the scene view says so while Alt is
+held over a handle. The editor reads the window manager's setting at start-up
+and also notices when the window moves under an Alt+drag, switching at once
+(Preferences › Scene View › Orbit modifier picks another combination). For exact moves press
 **G** (grab), **Shift+E** (rotate) or **Shift+R** (scale) over the Scene
 view, then **X**, **Y** or **Z** to lock an axis (twice for the object's own
 axis), type a number such as `2` or `-90`, and **Enter** (or a click) to

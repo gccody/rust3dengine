@@ -392,6 +392,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         ui.view_tools.alt_duplicate = view_tools::alt_duplicate_press(
             true,
             modifiers,
+            ui.prefs.orbit_modifier.effective(),
             ui.gizmo_mode,
             ui.view_tools.alt_handle,
         );
@@ -426,13 +427,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         && !(primary || secondary || middle)
     {
         if ui.view_tools.alt_handle.is_some() {
-            badge(
-                u.painter(),
-                rect,
-                ui.view.stats,
-                "Alt+drag duplicates the selection and moves the copies",
-                PALETTE.accent,
-            );
+            let gesture = ui.prefs.orbit_modifier.effective();
+            let text = if gesture.held_exactly(modifiers) {
+                format!(
+                    "{}+drag duplicates the selection and moves the copies",
+                    gesture.label()
+                )
+            } else {
+                // Alt alone where the window manager takes Alt+drag.
+                format!(
+                    "{}+drag a handle to duplicate (the window manager takes Alt+drag here)",
+                    gesture.label()
+                )
+            };
+            badge(u.painter(), rect, ui.view.stats, &text, PALETTE.accent);
         } else if ui.prefs.orbit_modifier.held(modifiers) {
             badge(
                 u.painter(),
@@ -589,7 +597,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // ---- Level-design tools that take the left button over: blockout
     // handles, the ruler, placement from the palette.
     // Snapping is a preference (on by default); Ctrl inverts it while held.
-    let snapping = ui.prefs.snap != modifiers.command;
+    // Ctrl inverts snapping, except while it is part of a Ctrl+Alt
+    // duplicate drag (where the window manager takes Alt+drag).
+    let ctrl_in_gesture = ui.view_tools.alt_duplicate.is_some()
+        && ui.prefs.orbit_modifier.effective() == view_tools::OrbitModifier::CtrlAlt;
+    let snapping = ui.prefs.snap != (modifiers.command && !ctrl_in_gesture);
     let tool_snap = snapping.then_some(ui.prefs.snap_translate);
     // Held keys (V vertex snap, S surface drop) follow the keyboard scope
     // like the scene shortcuts: not while typing or another panel has it.
@@ -656,10 +668,14 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     ui.hovered_axis = None;
     // With Alt the handles still highlight where an Alt+drag duplicates.
     let alt_dup_mode = !playing && view_tools::alt_duplicates(ui.gizmo_mode);
+    let dup_gesture = ui.prefs.orbit_modifier.effective();
     if let (Some((_, g)), Some(p)) = (&gizmo, pointer)
         && ui.drag.is_none()
         && ui.marquee.is_none()
-        && (!modifiers.alt || (alt_dup_mode && !modifiers.command && nav == NavMode::None))
+        && (!modifiers.alt
+            || (alt_dup_mode
+                && (!modifiers.command || dup_gesture.held_exactly(modifiers))
+                && nav == NavMode::None))
         && !tool_busy
     {
         ui.hovered_axis = g.hit(&cam, size, to_local(p));

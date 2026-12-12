@@ -656,11 +656,6 @@ struct RowResult {
     drop: Option<Drop>,
 }
 
-/// The interaction id of an entity's hierarchy row.
-fn row_id(id: EntityId) -> egui::Id {
-    egui::Id::new(("hierarchy_row", id.0))
-}
-
 fn draw_row(
     u: &mut Ui,
     core: &mut EditorCore,
@@ -679,7 +674,11 @@ fn draw_row(
     // then sat in that slot, so Ctrl+D right after a click duplicated an
     // entity the user never clicked.
     let (rect, _) = u.allocate_exact_size(egui::vec2(u.available_width(), ROW_H), Sense::hover());
-    let resp = u.interact(rect, row_id(id), Sense::click_and_drag());
+    let resp = u.interact(
+        rect,
+        u.scope_id().with(("hierarchy_row", id.0)),
+        Sense::click_and_drag(),
+    );
     let world = core.active_world();
     let selected = core.selection.contains(id);
     let primary = core.selection.primary() == Some(id);

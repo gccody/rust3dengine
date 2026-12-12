@@ -59,6 +59,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Extrude a face of a box (a cube primitive without children) into a new box `distance` metres thick, attached flush to that face with the same section, orientation, material and physics. One undo step. Returns {id} of the new box.",
     },
     MethodDoc {
+        name: "level.extrude_blockout",
+        params: "id: int, side: \"+x\"|\"-x\"|\"top\"|\"+z\"|\"-z\", distance: float (0.01..=1000, local units)",
+        doc: "ProBuilder-style extrusion of a parametric blockout piece: add a new piece `distance` deep touching that side of it (local axes; +z is a ramp's or stair flight's high end), with the same rotation and scale. Platforms grow a platform from any side (stacked on the top); walls continue along their length (no opening), rise on top or thicken; the high end of a ramp or stairs grows a landing level with its top and their sides another flight. One undo step. Returns {id} of the new piece.",
+    },
+    MethodDoc {
         name: "level.scatter",
         params: "prefabs: [string], points: [[x,y,z]] (brush centres on surfaces), normal?: [x,y,z] ([0,1,0]), radius?: float (3), density?: float (0.5 per m²), random_rotation?: bool (true), scale_min?: float (0.8), scale_max?: float (1.2), align_to_normal?: bool (false), seed?: int (0), erase?: bool (false)",
         doc: "The scatter brush as one stroke (one undo step): at each point, place prefab instances at random spots of the disc, each resting on the surface under it, at least the density's spacing apart (also from props already there), turned and sized at random; they go into a folder tagged `scatter` (\"Scatter: <prefab>\") in the active folder, or at the scene root without one. With `erase`, remove instead the scattered instances of those prefabs (of any when `prefabs` is empty) within the disc. The same seed gives the same result. Returns {placed: [int], erased: int}.",
@@ -243,6 +248,28 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 .ok_or_else(|| RpcError::invalid_params("missing number `distance`"))?;
             let block = core.extrude_face(id, face, distance).map_err(from_editor)?;
             Ok(json!({ "id": block.0 }))
+        })(),
+        "level.extrude_blockout" => (|| {
+            let id = req_id(p, "id")?;
+            let side = param(p, "side")
+                .and_then(Value::as_str)
+                .and_then(blockout::ExtrudeSide::parse)
+                .ok_or_else(|| {
+                    RpcError::invalid_params(
+                        "`side` must be \"+x\", \"-x\", \"top\", \"+z\" or \"-z\"",
+                    )
+                })?;
+            let distance = finite_param(p, "distance")?
+                .ok_or_else(|| RpcError::invalid_params("missing number `distance`"))?;
+            if !(0.01..=1000.0).contains(&distance) {
+                return Err(RpcError::invalid_params(
+                    "`distance` must be between 0.01 and 1000",
+                ));
+            }
+            let piece = core
+                .extrude_blockout(id, side, distance)
+                .map_err(from_editor)?;
+            Ok(json!({ "id": piece.0 }))
         })(),
         "level.scatter" => (|| {
             let mut settings = crate::core::scatter::ScatterSettings::default();

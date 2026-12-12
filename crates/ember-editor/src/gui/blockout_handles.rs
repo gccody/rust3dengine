@@ -21,7 +21,7 @@ use super::state::UiState;
 use super::theme::PALETTE;
 use crate::camera::{screen_ray, world_to_screen};
 use crate::core::EditorCore;
-use crate::core::blockout::{fit_opening, validate};
+use crate::core::blockout::{ExtrudeSide, fit_opening, validate};
 
 /// Screen radius within which a handle is grabbed (at handle size 1; see
 /// `Prefs::handle_scale`).
@@ -74,6 +74,17 @@ impl Handle {
         }
     }
 
+    /// The side of the piece a Shift+drag on this handle extrudes.
+    pub fn extrude_side(self) -> ExtrudeSide {
+        match self {
+            Handle::Length => ExtrudeSide::PosZ,
+            Handle::LengthStart => ExtrudeSide::NegZ,
+            Handle::Width => ExtrudeSide::PosX,
+            Handle::WidthStart => ExtrudeSide::NegX,
+            Handle::Height => ExtrudeSide::Top,
+        }
+    }
+
     /// Index of its extent in [`extents`] (0 width, 1 height, 2 length).
     pub fn index(self) -> usize {
         match self.dimension() {
@@ -118,45 +129,13 @@ pub struct HandleDrag {
 /// wall runs along X, so its length is the X extent and its thickness the
 /// Z extent.
 pub fn extents(shape: &BlockoutShape) -> Vec3 {
-    match *shape {
-        BlockoutShape::Stairs {
-            height,
-            length,
-            width,
-            ..
-        }
-        | BlockoutShape::Ramp {
-            height,
-            length,
-            width,
-        } => Vec3::new(width, height, length),
-        BlockoutShape::Wall {
-            length,
-            height,
-            thickness,
-            ..
-        } => Vec3::new(length, height, thickness),
-        BlockoutShape::Platform {
-            width,
-            depth,
-            height,
-        } => Vec3::new(width, height, depth),
-    }
+    crate::core::blockout::piece_extents(shape)
 }
 
 /// The piece's local bounding box (min, max): centred on X, standing on
 /// `y = 0`, along Z from its pivot (stairs and ramps) or centred (walls).
 pub fn local_box(piece: &Blockout) -> (Vec3, Vec3) {
-    let e = extents(&piece.shape);
-    let z0 = if piece.shape.climbs() {
-        crate::core::blockout::pivot_offset(piece)
-    } else {
-        -e.z * 0.5
-    };
-    (
-        Vec3::new(-e.x * 0.5, 0.0, z0),
-        Vec3::new(e.x * 0.5, e.y, z0 + e.z),
-    )
+    crate::core::blockout::piece_box(piece)
 }
 
 /// Where a handle sits in the piece's local space.
@@ -412,6 +391,7 @@ pub fn input(
                 follow(core, ui, &drag);
             }
             ui.view_tools.handle_drag = None;
+            let alive = alive && finish_extrude(core, ui, &drag, pointer);
             if core.is_editing() {
                 core.end_edit();
             }
@@ -440,6 +420,21 @@ pub fn input(
         && let Some(h) = hovered(core, cam, viewport, to_local(p), scale)
         && let Some((id, piece)) = target(core)
     {
+        // Shift+drag extrudes a new piece out of that side (ProBuilder,
+        // Hammer) and the drag sizes it; the piece itself stays.
+        let shift = response.ctx.input(|i| i.modifiers.shift);
+        let (id, piece, extruding) = if shift {
+            match begin_extrude(core, ui, id, h) {
+                Some((copy, piece)) => {
+                    // Where the drag began (a release there keeps nothing).
+                    ui.view_tools.press_pos = Some(p);
+                    (copy, piece, true)
+                }
+                None => return true,
+            }
+        } else {
+            (id, piece, false)
+        };
         let m = world_matrix(core, id);
         let origin = m.transform_point3(handle_local(&piece, h));
         let axis_w = m.transform_vector3(h.axis());
@@ -452,8 +447,10 @@ pub fn input(
             start_local,
             axis_scale > 1e-6,
         ) {
-            let name = core.active_world().name(id);
-            core.begin_edit(&format!("Resize {name} ({})", h.label()));
+            if !extruding {
+                let name = core.active_world().name(id);
+                core.begin_edit(&format!("Resize {name} ({})", h.label()));
+            }
             let drag = HandleDrag {
                 id,
                 handle: h,
@@ -468,8 +465,98 @@ pub fn input(
             follow(core, ui, &drag);
             return true;
         }
+        if extruding {
+            // The new piece's handle cannot be dragged from here (seen
+            // edge-on): take it back.
+            discard_extrusion(core, ui);
+            core.end_edit();
+            return true;
+        }
     }
     hover.is_some()
+}
+
+/// The smallest piece an extrusion starts with (local units).
+const EXTRUDE_START: f32 = 0.01;
+
+/// Starts a Shift+drag extrusion of the side of piece `id` under handle
+/// `h`: opens the drag's undo step, adds the new piece (see
+/// [`crate::core::blockout::extruded_piece`]), selects it and returns it.
+/// `None` (nothing changed, the reason in the status bar) when that side
+/// does not extrude.
+fn begin_extrude(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    id: EntityId,
+    h: Handle,
+) -> Option<(EntityId, Blockout)> {
+    let name = core.active_world().name(id);
+    core.begin_edit(&format!("Extrude {name}"));
+    let made = crate::core::blockout::extrude_in_world(
+        core.active_world_mut(),
+        id,
+        h.extrude_side(),
+        EXTRUDE_START,
+    );
+    match made {
+        Ok(copy) => {
+            let world = core.active_world_mut();
+            world.update_global_transforms();
+            let Some(piece) = world.get::<Blockout>(copy).map(|b| *b) else {
+                core.end_edit();
+                return None;
+            };
+            core.selection.set(Some(copy));
+            ui.view_tools.extruding = Some((copy, id));
+            ui.status("Extruding — drag out the new piece; release to keep it");
+            Some((copy, piece))
+        }
+        Err(e) => {
+            core.end_edit();
+            ui.status(format!("Shift+drag cannot extrude here: {e}"));
+            None
+        }
+    }
+}
+
+/// Removes the piece an extrusion added and selects the original again.
+fn discard_extrusion(core: &mut EditorCore, ui: &mut UiState) {
+    if let Some((copy, original)) = ui.view_tools.extruding.take() {
+        let _ = core.active_world_mut().despawn(copy);
+        core.selection.set(Some(original));
+    }
+}
+
+/// Ends an extrusion drag (before its undo step closes): a piece that was
+/// not pulled out (a Shift+click) is removed again. Returns whether the
+/// dragged piece is still there.
+fn finish_extrude(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    drag: &HandleDrag,
+    pointer: Option<Pos2>,
+) -> bool {
+    let Some((copy, _)) = ui.view_tools.extruding else {
+        return true;
+    };
+    if copy != drag.id {
+        ui.view_tools.extruding = None;
+        return true;
+    }
+    let moved = pointer
+        .zip(ui.view_tools.press_pos)
+        .is_some_and(|(a, b)| a.distance(b) > 3.0);
+    if !moved {
+        discard_extrusion(core, ui);
+        ui.status("Nothing extruded — Shift+drag a handle outwards to grow a new piece");
+        return false;
+    }
+    ui.view_tools.extruding = None;
+    ui.status(format!(
+        "Extruded {} — type an exact size at the bottom left of the view",
+        core.active_world().name(copy)
+    ));
+    true
 }
 
 /// Sets one extent of the piece `id` to exactly `value` metres (local
@@ -644,6 +731,13 @@ pub fn draw(
                     format!("thickness {:.2} m", e[i])
                 }
                 _ => format!("{} {:.2} m", h.label(), e[i]),
+            };
+            let extrudes = ui.view_tools.handle_drag.is_none()
+                && crate::core::blockout::extruded_piece(&piece, h.extrude_side(), 1.0).is_ok();
+            let text = if extrudes {
+                format!("{text}\nShift+drag: extrude a new piece")
+            } else {
+                text
             };
             painter.text(
                 s + egui::vec2(12.0, -12.0),
@@ -957,6 +1051,111 @@ mod tests {
         );
         assert!(ui.view_tools.handle_drag.is_none());
         assert_eq!(core.history.undo_len(), before + 1);
+    }
+
+    /// Drives `input` over an 800×600 view through `frames` of events
+    /// (Shift held throughout when `shift`).
+    fn drive(core: &mut EditorCore, ui: &mut UiState, frames: Vec<Vec<egui::Event>>, shift: bool) {
+        let cam = core.editor_camera.desc();
+        let viewport = Vec2::new(800.0, 600.0);
+        let ctx = egui::Context::default();
+        let mods = if shift {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        };
+        for events in frames {
+            let mut events = events;
+            events.insert(0, egui::Event::ModifiersChanged(mods));
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |root| {
+                let r = root.allocate_rect(
+                    Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)),
+                    egui::Sense::click_and_drag(),
+                );
+                let pointer = r.hover_pos().or_else(|| r.interact_pointer_pos());
+                input(
+                    core,
+                    ui,
+                    &r,
+                    &cam,
+                    viewport,
+                    |p| Vec2::new(p.x, p.y),
+                    pointer,
+                    None,
+                );
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn shift_dragging_a_platform_handle_extrudes_a_new_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let deck_shape = BlockoutShape::Platform {
+            width: 4.0,
+            depth: 3.0,
+            height: 1.0,
+        };
+        let id = core
+            .create_blockout(deck_shape, None, Transform::default())
+            .unwrap();
+        core.selection.set(Some(id));
+        let before = core.history.undo_len();
+        let count = core.world.len();
+        let cam = core.editor_camera.desc();
+        let at = |p: Vec3| {
+            let s = world_to_screen(&cam, p, Vec2::new(800.0, 600.0)).unwrap();
+            Pos2::new(s.x, s.y)
+        };
+        let handle = handle_local(&piece(deck_shape), Handle::Length);
+        let (press, pulled) = (at(handle), at(handle + Vec3::Z * 2.0));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        let frames = |to: Pos2| {
+            vec![
+                vec![egui::Event::PointerMoved(press)],
+                vec![button(press, true)],
+                vec![egui::Event::PointerMoved(to)],
+                vec![button(to, false)],
+                vec![],
+            ]
+        };
+        drive(&mut core, &mut ui, frames(pulled), true);
+        // The deck is unchanged; a new platform touches its +Z side.
+        assert_eq!(core.world.get::<Blockout>(id).unwrap().shape, deck_shape);
+        let copy = core.selection.primary().unwrap();
+        assert_ne!(copy, id);
+        let shape = core.world.get::<Blockout>(copy).unwrap().shape;
+        let e = extents(&shape);
+        assert!((e.z - 2.0).abs() < 0.2, "dragged out 2 m: {shape:?}");
+        assert_eq!((e.x, e.y), (4.0, 1.0), "as wide and thick as the deck");
+        let z = core.world.get::<Transform>(copy).unwrap().translation.z;
+        assert!(
+            (z - e.z * 0.5 - 1.5).abs() < 1e-3,
+            "starts at the deck's side: {z}"
+        );
+        assert_eq!(core.history.undo_len(), before + 1, "one undo step");
+        assert!(ui.view_tools.extruding.is_none());
+        core.undo().unwrap();
+        assert_eq!(core.world.len(), count);
+        // A Shift+click (no drag) adds nothing.
+        core.selection.set(Some(id));
+        let undo = core.history.undo_len();
+        drive(&mut core, &mut ui, frames(press), true);
+        assert_eq!(core.world.len(), count);
+        assert_eq!(core.selection.primary(), Some(id));
+        assert_eq!(core.history.undo_len(), undo, "no empty undo step");
     }
 
     #[test]

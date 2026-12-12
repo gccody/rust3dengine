@@ -790,9 +790,366 @@ pub(crate) fn move_keeping_geometry(
     }
 }
 
+/// A side of a blockout piece in its local axes, for extruding a new piece
+/// out of it ([`extruded_piece`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtrudeSide {
+    /// The +X side (a wall's far end).
+    PosX,
+    /// The -X side.
+    NegX,
+    /// The top.
+    Top,
+    /// The +Z side (the high end of a ramp or stair flight).
+    PosZ,
+    /// The -Z side (the low end of a ramp or stair flight).
+    NegZ,
+}
+
+impl ExtrudeSide {
+    /// Every side.
+    pub const ALL: [ExtrudeSide; 5] = [
+        ExtrudeSide::PosX,
+        ExtrudeSide::NegX,
+        ExtrudeSide::Top,
+        ExtrudeSide::PosZ,
+        ExtrudeSide::NegZ,
+    ];
+
+    /// The name used by the RPC API (`"+x"`, `"-x"`, `"top"`, `"+z"`, `"-z"`).
+    pub fn name(self) -> &'static str {
+        match self {
+            ExtrudeSide::PosX => "+x",
+            ExtrudeSide::NegX => "-x",
+            ExtrudeSide::Top => "top",
+            ExtrudeSide::PosZ => "+z",
+            ExtrudeSide::NegZ => "-z",
+        }
+    }
+
+    /// Parses [`ExtrudeSide::name`].
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|x| x.name() == s.trim())
+    }
+}
+
+/// The piece's size in its local space: (X, Y, Z). A wall runs along X, so
+/// its length is the X extent and its thickness the Z extent; ramps and
+/// stairs climb along Z.
+pub fn piece_extents(shape: &BlockoutShape) -> Vec3 {
+    match *shape {
+        BlockoutShape::Stairs {
+            height,
+            length,
+            width,
+            ..
+        }
+        | BlockoutShape::Ramp {
+            height,
+            length,
+            width,
+        } => Vec3::new(width, height, length),
+        BlockoutShape::Wall {
+            length,
+            height,
+            thickness,
+            ..
+        } => Vec3::new(length, height, thickness),
+        BlockoutShape::Platform {
+            width,
+            depth,
+            height,
+        } => Vec3::new(width, height, depth),
+    }
+}
+
+/// The piece's local bounding box (min, max): centred on X, standing on
+/// `y = 0`, along Z from its pivot (stairs and ramps) or centred (walls,
+/// platforms).
+pub fn piece_box(piece: &Blockout) -> (Vec3, Vec3) {
+    let e = piece_extents(&piece.shape);
+    let z0 = if piece.shape.climbs() {
+        pivot_offset(piece)
+    } else {
+        -e.z * 0.5
+    };
+    (
+        Vec3::new(-e.x * 0.5, 0.0, z0),
+        Vec3::new(e.x * 0.5, e.y, z0 + e.z),
+    )
+}
+
+/// The piece a ProBuilder-style extrusion of `side` of `piece` by
+/// `distance` (local units) adds, and where its origin goes in `piece`'s
+/// local space. Platforms and walls grow a piece of their own kind out of
+/// any side (a wall continues along its length, rises on top or doubles
+/// its thickness; the copy has no opening); the high end of a ramp or a
+/// stair flight grows a landing platform level with its top, and their
+/// sides a flight beside them. The new piece touches the side it grew
+/// from, so dragging its far side out sizes it.
+pub fn extruded_piece(
+    piece: &Blockout,
+    side: ExtrudeSide,
+    distance: f32,
+) -> Result<(Blockout, Vec3), String> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err(format!(
+            "the extrusion distance must be positive (got {distance})"
+        ));
+    }
+    let (lo, hi) = piece_box(piece);
+    let e = hi - lo;
+    let c = (lo + hi) * 0.5;
+    let d = distance;
+    let along = |side: ExtrudeSide| match side {
+        ExtrudeSide::PosX => Vec3::new(hi.x + d * 0.5, 0.0, c.z),
+        ExtrudeSide::NegX => Vec3::new(lo.x - d * 0.5, 0.0, c.z),
+        ExtrudeSide::PosZ => Vec3::new(c.x, 0.0, hi.z + d * 0.5),
+        ExtrudeSide::NegZ => Vec3::new(c.x, 0.0, lo.z - d * 0.5),
+        ExtrudeSide::Top => Vec3::new(c.x, hi.y, c.z),
+    };
+    let x_side = matches!(side, ExtrudeSide::PosX | ExtrudeSide::NegX);
+    let z_side = matches!(side, ExtrudeSide::PosZ | ExtrudeSide::NegZ);
+    let shape = match piece.shape {
+        BlockoutShape::Platform { .. } => BlockoutShape::Platform {
+            width: if x_side { d } else { e.x },
+            depth: if z_side { d } else { e.z },
+            height: if side == ExtrudeSide::Top { d } else { e.y },
+        },
+        BlockoutShape::Wall { .. } => BlockoutShape::Wall {
+            length: if x_side { d } else { e.x },
+            height: if side == ExtrudeSide::Top { d } else { e.y },
+            thickness: if z_side { d } else { e.z },
+            opening_width: 0.0,
+            opening_height: 0.0,
+            sill: 0.0,
+            offset: 0.0,
+        },
+        BlockoutShape::Ramp { .. } | BlockoutShape::Stairs { .. } => match side {
+            // A landing level with the top of the high end.
+            ExtrudeSide::PosZ => BlockoutShape::Platform {
+                width: e.x,
+                depth: d,
+                height: e.y,
+            },
+            // Another flight beside this one, from the same start line.
+            ExtrudeSide::PosX | ExtrudeSide::NegX => {
+                let shape = piece.shape;
+                let flight = match shape {
+                    BlockoutShape::Ramp { height, length, .. } => BlockoutShape::Ramp {
+                        height,
+                        length,
+                        width: d,
+                    },
+                    BlockoutShape::Stairs {
+                        height,
+                        length,
+                        steps,
+                        ..
+                    } => BlockoutShape::Stairs {
+                        height,
+                        length,
+                        width: d,
+                        steps,
+                    },
+                    other => other,
+                };
+                let x = if side == ExtrudeSide::PosX {
+                    hi.x + d * 0.5
+                } else {
+                    lo.x - d * 0.5
+                };
+                let new = Blockout {
+                    shape: flight,
+                    pivot: piece.pivot,
+                };
+                validate(&new.shape)?;
+                return Ok((new, Vec3::new(x, 0.0, 0.0)));
+            }
+            ExtrudeSide::NegZ | ExtrudeSide::Top => {
+                return Err(
+                    "a ramp or stair flight extrudes a landing from its high end and another flight from its sides; its low end and top resize"
+                        .into(),
+                );
+            }
+        },
+    };
+    validate(&shape)?;
+    Ok((Blockout::new(shape), along(side)))
+}
+
+/// Adds the piece [`extruded_piece`] describes next to the piece `id`, as
+/// a sibling with the same rotation and scale and a fresh name, its parts
+/// built. Returns it. The caller owns the undo step.
+pub(crate) fn extrude_in_world(
+    world: &mut World,
+    id: EntityId,
+    side: ExtrudeSide,
+    distance: f32,
+) -> EditorResult<EntityId> {
+    let piece = world
+        .get::<Blockout>(id)
+        .map(|b| *b)
+        .ok_or_else(|| invalid(format!("entity {id} is not a blockout piece")))?;
+    let start = world
+        .get::<Transform>(id)
+        .map(|t| *t)
+        .ok_or_else(|| invalid("the piece has no transform"))?;
+    let (new, origin) = extruded_piece(&piece, side, distance).map_err(invalid)?;
+    let mut t = start;
+    t.translation = start.translation + start.rotation * (start.scale * origin);
+    if !t.translation.is_finite() {
+        return Err(invalid("the extrusion does not fit in the world"));
+    }
+    let copy = world.duplicate(id).map_err(|e| invalid(e.to_string()))?;
+    let name = world.name(id);
+    let base = if name.is_empty() {
+        "Block".to_string()
+    } else {
+        name
+    };
+    let unique = super::unique_copy_name(world, &base);
+    world
+        .insert(copy, Name(unique))
+        .and_then(|_| world.insert(copy, t))
+        .and_then(|_| world.insert(copy, new))
+        .map_err(|e| invalid(e.to_string()))?;
+    if let Err(e) = regenerate(world, copy) {
+        let _ = world.despawn(copy);
+        return Err(invalid(e));
+    }
+    Ok(copy)
+}
+
+impl EditorCore {
+    /// Extrudes `side` of the blockout piece `id` into a new piece
+    /// `distance` metres (local units) deep beside it (see
+    /// [`extruded_piece`]) and returns it. One undo step.
+    pub fn extrude_blockout(
+        &mut self,
+        id: EntityId,
+        side: ExtrudeSide,
+        distance: f32,
+    ) -> EditorResult<EntityId> {
+        if !self.active_world().contains(id) {
+            return Err(invalid(format!("entity {id} does not exist")));
+        }
+        let name = self.active_world().name(id);
+        self.edit(&format!("Extrude {name}"), |w, _| {
+            extrude_in_world(w, id, side, distance)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extrusions_touch_the_side_they_grow_from() {
+        let deck = Blockout::new(BlockoutShape::Platform {
+            width: 8.0,
+            depth: 9.5,
+            height: 3.0,
+        });
+        // A platform grows a platform out of each side, as thick as it.
+        let (p, at) = extruded_piece(&deck, ExtrudeSide::PosX, 2.0).unwrap();
+        assert_eq!(
+            p.shape,
+            BlockoutShape::Platform {
+                width: 2.0,
+                depth: 9.5,
+                height: 3.0
+            }
+        );
+        assert_eq!(at, Vec3::new(5.0, 0.0, 0.0));
+        let (p, at) = extruded_piece(&deck, ExtrudeSide::NegZ, 1.0).unwrap();
+        assert_eq!(piece_extents(&p.shape), Vec3::new(8.0, 3.0, 1.0));
+        assert_eq!(at, Vec3::new(0.0, 0.0, -5.25));
+        let (p, at) = extruded_piece(&deck, ExtrudeSide::Top, 0.5).unwrap();
+        assert_eq!(piece_extents(&p.shape), Vec3::new(8.0, 0.5, 9.5));
+        assert_eq!(at, Vec3::new(0.0, 3.0, 0.0), "stacked on the top");
+        // A wall continues along its length, without the opening.
+        let wall = Blockout::new(BlockoutShape::Wall {
+            length: 4.0,
+            height: 3.0,
+            thickness: 0.2,
+            opening_width: 1.0,
+            opening_height: 2.0,
+            sill: 0.0,
+            offset: 0.0,
+        });
+        let (p, at) = extruded_piece(&wall, ExtrudeSide::PosX, 3.0).unwrap();
+        assert!(matches!(
+            p.shape,
+            BlockoutShape::Wall { length, opening_width, .. } if length == 3.0 && opening_width == 0.0
+        ));
+        assert_eq!(at, Vec3::new(3.5, 0.0, 0.0));
+        // A ramp's high end grows a landing level with its top.
+        let ramp = Blockout::new(BlockoutShape::Ramp {
+            height: 2.0,
+            length: 6.0,
+            width: 3.0,
+        });
+        let (p, at) = extruded_piece(&ramp, ExtrudeSide::PosZ, 2.0).unwrap();
+        assert_eq!(
+            p.shape,
+            BlockoutShape::Platform {
+                width: 3.0,
+                depth: 2.0,
+                height: 2.0
+            }
+        );
+        assert_eq!(at, Vec3::new(0.0, 0.0, 7.0));
+        // Its sides grow another flight from the same start line.
+        let (p, at) = extruded_piece(&ramp, ExtrudeSide::NegX, 1.0).unwrap();
+        assert!(matches!(p.shape, BlockoutShape::Ramp { width, .. } if width == 1.0));
+        assert_eq!(at, Vec3::new(-2.0, 0.0, 0.0));
+        // The low end and the top resize instead (with a reason).
+        assert!(extruded_piece(&ramp, ExtrudeSide::NegZ, 1.0).is_err());
+        assert!(extruded_piece(&ramp, ExtrudeSide::Top, 1.0).is_err());
+        assert!(extruded_piece(&deck, ExtrudeSide::Top, f32::NAN).is_err());
+        assert!(extruded_piece(&deck, ExtrudeSide::Top, 0.0).is_err());
+        for s in ExtrudeSide::ALL {
+            assert_eq!(ExtrudeSide::parse(s.name()), Some(s));
+        }
+    }
+
+    #[test]
+    fn extruding_a_turned_platform_adds_a_built_piece_in_one_undo_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let t = Transform {
+            translation: Vec3::new(1.0, 0.0, 2.0),
+            rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            ..Default::default()
+        };
+        let deck = core
+            .create_blockout(
+                BlockoutShape::Platform {
+                    width: 4.0,
+                    depth: 2.0,
+                    height: 1.0,
+                },
+                None,
+                t,
+            )
+            .unwrap();
+        let before = core.world.len();
+        let undo = core.history.undo_len();
+        let copy = core.extrude_blockout(deck, ExtrudeSide::PosX, 3.0).unwrap();
+        assert_eq!(core.history.undo_len(), undo + 1);
+        assert!(core.world.len() > before + 1, "the new piece has parts");
+        assert_eq!(core.world.name(copy), "Platform (2)");
+        // Local +X of a piece turned 90° about Y is world -Z: the copy's
+        // centre is 2 + 1.5 = 3.5 m that way.
+        let p = core.world.get::<Transform>(copy).unwrap().translation;
+        assert!((p - Vec3::new(1.0, 0.0, -1.5)).length() < 1e-4, "{p}");
+        assert!(!parts(&core.world, copy).is_empty());
+        core.undo().unwrap();
+        assert!(!core.world.contains(copy));
+        assert!(core.extrude_blockout(copy, ExtrudeSide::Top, 1.0).is_err());
+    }
 
     /// Stairs of `steps` fixed steps of `rise` × `run`.
     fn stairs(steps: u32, rise: f32, run: f32) -> BlockoutShape {

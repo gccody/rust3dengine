@@ -965,7 +965,10 @@ fn a_held_game_key_never_types_into_the_script_a_breakpoint_opens() {
     // takes the edit back out.
     let code = h.panel(&Tab::Script("scripts/c.spk".into()));
     h.click(code.center());
-    assert!(h.ctx.memory(|m| m.has_focus(editor)), "the click focused it");
+    assert!(
+        h.ctx.memory(|m| m.has_focus(editor)),
+        "the click focused it"
+    );
     h.burst(held(Key::X, "x", false));
     let text = h.ui.scripts["scripts/c.spk"].text.clone();
     assert_eq!(
@@ -1517,14 +1520,21 @@ fn letter_keys_stay_the_games_even_when_bound_to_stop() {
         .set(Command::Stop, &[parse_binding("Q").unwrap()]);
     h.idle();
     h.key(Key::Q, Modifiers::NONE);
-    assert!(h.core.is_playing(), "Q is the game's while it has the keyboard");
+    assert!(
+        h.core.is_playing(),
+        "Q is the game's while it has the keyboard"
+    );
 }
 
 #[test]
 fn a_hierarchy_click_never_lands_on_a_row_that_moved_under_the_pointer() {
     let mut h = Harness::new();
     let ids: Vec<_> = (0..20)
-        .map(|i| h.core.create_entity(&format!("Row {i:02}"), None, None).unwrap())
+        .map(|i| {
+            h.core
+                .create_entity(&format!("Row {i:02}"), None, None)
+                .unwrap()
+        })
         .collect();
     h.core.selection.set(Some(ids[19]));
     h.idle();

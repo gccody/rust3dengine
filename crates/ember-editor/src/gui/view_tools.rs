@@ -144,17 +144,28 @@ pub fn alt_duplicates(mode: crate::gizmo::GizmoMode) -> bool {
 }
 
 /// The handle a primary press grabs for an Alt+drag duplicate: the handle
-/// under the cursor when the press comes with Alt (no Ctrl) in a mode
-/// that duplicates; `None` leaves the press to the camera (orbit).
+/// under the cursor when the press comes with the duplicate gesture's
+/// modifiers (`gesture`: the orbit modifier in effect, Alt unless the
+/// window manager takes Alt+drag, then Ctrl+Alt) in a mode that
+/// duplicates; `None` leaves the press to the camera (orbit). Orbit and
+/// duplicate share one combination: on a handle it copies, elsewhere it
+/// orbits, so a desktop that steals Alt+drag loses neither.
 pub fn alt_duplicate_press(
     pressed: bool,
     modifiers: Modifiers,
+    gesture: OrbitModifier,
     mode: crate::gizmo::GizmoMode,
     handle: Option<crate::gizmo::Axis>,
 ) -> Option<crate::gizmo::Axis> {
-    (pressed && modifiers.alt && !modifiers.command && alt_duplicates(mode))
+    (pressed && gesture.held_exactly(modifiers) && alt_duplicates(mode))
         .then_some(handle)
         .flatten()
+}
+
+/// The modifiers of the duplicate drag in effect, for hints and menus
+/// (`"Alt"`, or `"Ctrl+Alt"` where the window manager takes Alt+drag).
+pub fn duplicate_drag_label(orbit: OrbitModifier) -> &'static str {
+    orbit.effective().label()
 }
 
 /// What a mouse drag in the scene view does to the camera.
@@ -732,6 +743,9 @@ pub fn selection_key(core: &EditorCore) -> u64 {
 /// Scene-view tool state (not persisted except through preferences).
 #[derive(Clone, Debug, Default)]
 pub struct ViewToolsState {
+    /// Watches for the window manager taking Alt+drag (see
+    /// [`super::wm_drag::AltWatch`]).
+    pub alt_watch: super::wm_drag::AltWatch,
     /// World bounds of the selection (orbit pivot, dimension labels), kept
     /// by the app through [`BoundsCache`] while something needs them.
     pub selection_bounds: Option<(Vec3, Vec3)>,
@@ -1486,27 +1500,46 @@ mod tests {
     fn an_alt_press_on_a_handle_duplicates_instead_of_orbiting() {
         use crate::gizmo::{Axis, GizmoMode};
         let alt = Modifiers::ALT;
+        let ctrl_alt = alt | Modifiers::COMMAND;
         let on = Some(Axis::X);
-        assert_eq!(alt_duplicate_press(true, alt, GizmoMode::Translate, on), on);
-        assert_eq!(alt_duplicate_press(true, alt, GizmoMode::Rotate, on), on);
-        assert_eq!(alt_duplicate_press(true, alt, GizmoMode::Scale, on), on);
+        let a = OrbitModifier::Alt;
+        assert_eq!(
+            alt_duplicate_press(true, alt, a, GizmoMode::Translate, on),
+            on
+        );
+        assert_eq!(alt_duplicate_press(true, alt, a, GizmoMode::Rotate, on), on);
+        assert_eq!(alt_duplicate_press(true, alt, a, GizmoMode::Scale, on), on);
         // Off a handle, without Alt, with Ctrl+Alt, in the resize tool or
         // without a press: the camera's (or nothing).
         assert_eq!(
-            alt_duplicate_press(true, alt, GizmoMode::Translate, None),
+            alt_duplicate_press(true, alt, a, GizmoMode::Translate, None),
             None
         );
         assert_eq!(
-            alt_duplicate_press(true, Modifiers::NONE, GizmoMode::Translate, on),
+            alt_duplicate_press(true, Modifiers::NONE, a, GizmoMode::Translate, on),
             None
         );
         assert_eq!(
-            alt_duplicate_press(true, alt | Modifiers::COMMAND, GizmoMode::Translate, on),
+            alt_duplicate_press(true, ctrl_alt, a, GizmoMode::Translate, on),
             None
         );
-        assert_eq!(alt_duplicate_press(true, alt, GizmoMode::Resize, on), None);
         assert_eq!(
-            alt_duplicate_press(false, alt, GizmoMode::Translate, on),
+            alt_duplicate_press(true, alt, a, GizmoMode::Resize, on),
+            None
+        );
+        assert_eq!(
+            alt_duplicate_press(false, alt, a, GizmoMode::Translate, on),
+            None
+        );
+        // Where the window manager takes Alt+drag the gesture is Ctrl+Alt,
+        // like orbiting, and a plain Alt press does nothing here.
+        let ca = OrbitModifier::Auto.resolve(true);
+        assert_eq!(
+            alt_duplicate_press(true, ctrl_alt, ca, GizmoMode::Translate, on),
+            on
+        );
+        assert_eq!(
+            alt_duplicate_press(true, alt, ca, GizmoMode::Translate, on),
             None
         );
     }

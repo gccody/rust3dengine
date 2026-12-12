@@ -366,7 +366,11 @@ fn the_scene_context_menu_keeps_its_labels_on_one_line() {
 
 /// An Alt-held primary drag from `from` to `to` (Alt down first, like a hand).
 fn alt_drag(h: &mut Harness, from: Pos2, to: Pos2) {
-    let alt = Modifiers::ALT;
+    mod_drag(h, from, to, Modifiers::ALT);
+}
+
+/// A primary drag with `alt` (modifiers) held from before the press.
+fn mod_drag(h: &mut Harness, from: Pos2, to: Pos2, alt: Modifiers) {
     h.frame(vec![
         Event::ModifiersChanged(alt),
         Event::PointerMoved(from),
@@ -420,6 +424,44 @@ fn alt_drag_on_a_gizmo_handle_duplicates_and_elsewhere_orbits() {
     let rect = h.ui.viewport_rect;
     let empty = Pos2::new(rect.min.x + 30.0, rect.max.y - 60.0);
     alt_drag(&mut h, empty, empty + egui::vec2(120.0, 0.0));
+    assert_eq!(h.core.world.len(), count);
+    assert_ne!(h.core.editor_camera.eye(), eye, "the camera orbited");
+}
+
+#[test]
+fn where_alt_drag_is_taken_ctrl_alt_drag_on_a_handle_duplicates() {
+    use super::view_tools::OrbitModifier;
+    let mut h = Harness::with_screen(LAPTOP);
+    // The gesture Automatic picks when the window manager takes Alt+drag.
+    h.ui.prefs.orbit_modifier = OrbitModifier::CtrlAlt;
+    let id = h.core.create_entity("Wall", None, None).unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    let count = h.core.world.len();
+    let (p, dir) = x_arrow(&h, Vec3::ZERO, 70.0);
+    mod_drag(
+        &mut h,
+        p,
+        p + dir * 80.0,
+        Modifiers::ALT | Modifiers::COMMAND,
+    );
+    assert_eq!(h.core.world.len(), count + 1, "Ctrl+Alt+drag duplicated");
+    let copy = h.core.selection.primary().unwrap();
+    assert_ne!(copy, id);
+    assert!(h.core.world.global_transform(copy).translation().x > 0.1);
+    assert_eq!(h.core.world.global_transform(id).translation().x, 0.0);
+    // Ctrl+Alt+drag off the handles orbits, as Alt+drag does elsewhere.
+    let eye = h.core.editor_camera.eye();
+    let rect = h.ui.viewport_rect;
+    let empty = Pos2::new(rect.min.x + 30.0, rect.max.y - 60.0);
+    let count = h.core.world.len();
+    mod_drag(
+        &mut h,
+        empty,
+        empty + egui::vec2(120.0, 0.0),
+        Modifiers::ALT | Modifiers::COMMAND,
+    );
     assert_eq!(h.core.world.len(), count);
     assert_ne!(h.core.editor_camera.eye(), eye, "the camera orbited");
 }

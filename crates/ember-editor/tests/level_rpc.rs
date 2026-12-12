@@ -315,6 +315,46 @@ fn brush_edits_resize_a_face_and_extrude_a_new_box() {
 }
 
 #[test]
+fn blockout_pieces_extrude_new_pieces() {
+    let (_d, mut core) = project();
+    let r = ok(
+        &mut core,
+        "level.blockout_create",
+        json!({"blockout": {"shape": {"Ramp": {"height": 2.0, "length": 6.0, "width": 3.0}}}, "position": [0.0, 0.0, 0.0]}),
+    );
+    let ramp = r["id"].as_u64().unwrap();
+    // A 4 m landing level with the ramp's top, beyond its high end.
+    let r = ok(
+        &mut core,
+        "level.extrude_blockout",
+        json!({"id": ramp, "side": "+z", "distance": 4.0}),
+    );
+    let landing = EntityId(r["id"].as_u64().unwrap());
+    let p = pos(&core, landing);
+    assert!(p.abs_diff_eq(Vec3::new(0.0, 0.0, 8.0), 1e-4), "{p}");
+    assert_eq!(
+        core.world.get::<Blockout>(landing).unwrap().shape,
+        BlockoutShape::Platform {
+            width: 3.0,
+            depth: 4.0,
+            height: 2.0
+        }
+    );
+    // Bad sides, distances and pieces are refused with a reason.
+    for bad in [
+        json!({"id": ramp, "side": "up", "distance": 1.0}),
+        json!({"id": ramp, "side": "+z", "distance": 0.0}),
+        json!({"id": ramp, "side": "-z", "distance": 1.0}),
+        json!({"id": ramp, "side": "+z"}),
+    ] {
+        assert!(
+            call(&mut core, "level.extrude_blockout", bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn scatter_paints_and_erases_prefabs_one_stroke_per_step() {
     let (_d, mut core) = project();
     let rock = ok(

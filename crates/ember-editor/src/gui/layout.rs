@@ -1042,6 +1042,31 @@ fn toasts(ctx: &egui::Context, ui: &mut UiState) {
     ctx.request_repaint_after(std::time::Duration::from_millis(250));
 }
 
+/// Notices the window manager taking an Alt+drag (the window moved while
+/// Alt was held and the editor saw no press): the automatic orbit and
+/// duplicate gestures move to Ctrl+Alt, and the user is told once.
+fn watch_alt_drag(ctx: &egui::Context, ui: &mut UiState) {
+    let (alt_only, window, pressed) = ctx.input(|i| {
+        let m = i.modifiers;
+        (
+            m.alt && !m.command && !m.shift,
+            i.viewport().outer_rect.map(|r| r.min),
+            i.pointer.any_down(),
+        )
+    });
+    if ui.view_tools.alt_watch.update(alt_only, window, pressed) && super::wm_drag::note_alt_taken()
+    {
+        let here = ui.prefs.orbit_modifier.effective();
+        ui.toast(
+            ember_runtime::LogLevel::Info,
+            format!(
+                "Your window manager moves windows with Alt+drag, so the Scene view now orbits and duplicates with {}+drag (Preferences › Scene View › Orbit modifier).",
+                here.label()
+            ),
+        );
+    }
+}
+
 /// Draws the whole editor UI for one frame.
 pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Thumbnails) {
     let ctx = root.ctx().clone();
@@ -1051,6 +1076,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     // Every menu, tooltip and shortcut reads the user's keymap.
     let keymap = ui.keymap.get(&ui.prefs.keymap);
     super::keymap::install(&ctx, keymap);
+    watch_alt_drag(&ctx, ui);
     // Hand the keyboard to the panel pressed in (before panels draw).
     super::focus::begin_frame(&ctx, ui);
     if ui.game_input && core.is_playing() && !super::focus::game_keeps_input(&ctx, ui) {
