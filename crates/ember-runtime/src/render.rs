@@ -1430,6 +1430,9 @@ pub struct SceneRenderer {
     /// Baked irradiance volumes and area lights (see
     /// [`crate::render_lighting::LightingCache`]).
     lighting: crate::render_lighting::LightingCache,
+    /// The world's change cursor at the last live extraction: a new one means the scene
+    /// was edited, which restarts the renderer's settling ([`Self::settling`]).
+    settle_cursor: Option<ember_core::ChangeCursor>,
     /// IES profiles and cookies of the lights.
     light_textures: crate::light_textures::LightTextureCache,
     /// The irradiance bake in progress (see [`Self::step_irradiance_bake`]).
@@ -1803,6 +1806,7 @@ impl SceneRenderer {
             shaders: crate::material_shaders::ShaderCache::default(),
             time: 0.0,
             lighting: crate::render_lighting::LightingCache::default(),
+            settle_cursor: None,
             light_textures: crate::light_textures::LightTextureCache::default(),
             baker: crate::render_lighting::IrradianceBaker::default(),
             draw_cache: IdMap::default(),
@@ -4176,6 +4180,18 @@ impl SceneRenderer {
             .map(ExposureReading::from_meter)
     }
 
+    /// Whether drawing the same view again would still change the image: screen-space GI
+    /// or temporal fog is still averaging frames since the view, the settings or the scene
+    /// last changed, eye adaptation is on its way, or a dynamic irradiance volume is
+    /// capturing, relighting or blending (see [`ember_renderer::Renderer::settling`]). A
+    /// host that draws only when something happens (a tool view that redraws on input)
+    /// keeps drawing while this holds, so a still view never stops on a half-converged
+    /// frame.
+    #[must_use]
+    pub fn settling(&self) -> bool {
+        self.renderer.settling() || self.lighting.relighting(&self.renderer)
+    }
+
     /// [`Self::exposure_reading`] after waiting for the readback in flight (tools and
     /// tests that render a frame and want its measurement at once).
     pub fn read_exposure_reading(&mut self, ctx: &GpuContext) -> Option<ExposureReading> {
@@ -4324,6 +4340,13 @@ impl SceneRenderer {
             self.renderer.request_gpu_timing();
         }
         let extract = ember_core::profiler::scope("render: extract");
+        // An edit of the scene restarts the settling of the frame-averaged effects (the
+        // renderer notices view and settings changes itself).
+        let cursor = world.change_cursor();
+        if self.settle_cursor != Some(cursor) {
+            self.settle_cursor = Some(cursor);
+            self.renderer.restart_settling();
+        }
         let sun = self.extract(ctx, world, settings, assets, &camera, lines, LodView::Live);
         self.sync_lut(
             ctx,
@@ -5769,6 +5792,106 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pixels.len(), 32 * 32 * 4);
+    }
+
+    /// With screen-space GI on, a still view settles after the frames its accumulation
+    /// needs; an edit of the scene or a camera move starts it over, and without
+    /// frame-averaged effects there is nothing to wait for.
+    #[test]
+    fn a_still_view_settles_and_edits_start_it_over() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            eprintln!("skipping GPU test: no adapter");
+            return;
+        };
+        let mut renderer =
+            SceneRenderer::new(&ctx, ember_renderer::wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let (width, height) = (64, 48);
+        let texture = ctx
+            .device
+            .create_texture(&ember_renderer::wgpu::TextureDescriptor {
+                label: Some("settle target"),
+                size: ember_renderer::wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: ember_renderer::wgpu::TextureDimension::D2,
+                format: renderer.output_format(),
+                usage: ember_renderer::wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+        let target = texture.create_view(&Default::default());
+        let mut world = World::new();
+        let ball = world.spawn_named("ball");
+        world.insert(ball, Transform::default()).unwrap();
+        world
+            .insert(
+                ball,
+                MeshRenderer::primitive(Primitive::Sphere, Material::default()),
+            )
+            .unwrap();
+        world.update_global_transforms();
+        let mut settings = SceneSettings::default();
+        settings.environment.ssgi.enabled = true;
+        let camera = |z: f32| {
+            CameraDesc::look_at(
+                Vec3::new(0.0, 0.5, z),
+                Vec3::ZERO,
+                std::f32::consts::FRAC_PI_3,
+                0.1,
+                50.0,
+            )
+        };
+        let draw = |r: &mut SceneRenderer, w: &World, s: &SceneSettings, z: f32, n: usize| {
+            for _ in 0..n {
+                r.render(
+                    &ctx,
+                    w,
+                    s,
+                    &NoAssets,
+                    camera(z),
+                    &[],
+                    &[],
+                    &[],
+                    &target,
+                    width,
+                    height,
+                );
+            }
+            r.settling()
+        };
+        assert!(
+            draw(&mut renderer, &world, &settings, 3.0, 2),
+            "just started"
+        );
+        assert!(!draw(&mut renderer, &world, &settings, 3.0, 80), "settled");
+        assert!(
+            !draw(&mut renderer, &world, &settings, 3.0, 1),
+            "stays settled"
+        );
+
+        world.get_mut::<Transform>(ball).unwrap().translation.x = 0.3;
+        world.update_global_transforms();
+        assert!(
+            draw(&mut renderer, &world, &settings, 3.0, 1),
+            "an edit starts over"
+        );
+        assert!(!draw(&mut renderer, &world, &settings, 3.0, 80));
+
+        assert!(
+            draw(&mut renderer, &world, &settings, 2.5, 1),
+            "the camera moved"
+        );
+        assert!(!draw(&mut renderer, &world, &settings, 2.5, 80));
+
+        settings.environment.ssgi.enabled = false;
+        assert!(
+            !draw(&mut renderer, &world, &settings, 2.5, 1),
+            "nothing averages over frames"
+        );
+        assert!(renderer.take_errors().is_empty());
     }
 
     /// `builtin:` particle textures are generated without any file, uploaded once and

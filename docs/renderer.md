@@ -1318,8 +1318,11 @@ The module docs of `lighting.rs` explain the choices; in short:
   per pixel (`quality`) through the linear depth, up to `max_distance`, with `thickness`
   for hits, and reads what a ray hits from the previous frame's HDR image (the reflection
   history, reprojected, from a blurred mip; so light bounces again every frame); *temporal*
-  reprojects the last result and averages exponentially (weight 0.92, about 12 frames),
-  rejecting taps whose depth shows another surface; *denoise* runs an edge-aware 5×5
+  reprojects the last result and averages exponentially (weight 0.92, about 12 frames,
+  while the view or the scene changes; once they have been still for a while every frame
+  weighs the same until the weight reaches 0.975, about 40 frames, so a still view up
+  close loses the blotches a dozen frames of a few rays leave), rejecting taps whose depth
+  shows another surface; *denoise* runs an edge-aware 5×5
   à-trous filter twice (steps 1 and 2, depth and normal weights); *resolve* upsamples to
   full resolution guided by depth. The result's `rgb` is the hits' light averaged over all
   rays and `a` the fraction of rays that missed; the forward shader computes
@@ -1333,6 +1336,14 @@ The module docs of `lighting.rs` explain the choices; in short:
   still); the first frame after enabling it, a resize or an MSAA change has no previous
   image, so `render_to_rgba` renders a warm-up frame, as for reflections. GPU cost: see
   *Performance*.
+- **Settling.** `Renderer::settling` (and `SceneRenderer::settling`, which adds dynamic
+  irradiance volumes still capturing, relighting or blending) says whether drawing the
+  same view again would still change the image: SSGI or temporal fog has averaged fewer
+  than 60 frames since the camera, the settings or the scene last changed, or eye
+  adaptation has not reached its target (given up after 1200 frames). The renderer notices
+  view and settings changes; `SceneRenderer` restarts the count when the world's change
+  cursor moves (`Renderer::restart_settling`). A host that draws on demand keeps drawing
+  while it holds; the count is also what lengthens SSGI's memory on a still view.
 - **Binding budget.** The forward shader's fragment stage may sample 16 textures (the
   WebGPU limit). These features add two (the fog volume and the reflection history, in the
   lighting group at bindings 13–19) and the decal buffer one more (binding 24), for 16 in

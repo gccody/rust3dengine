@@ -33,6 +33,7 @@ pub use probes::{ProbeRefreshRequest, ProbeRefreshStep};
 mod scale;
 pub use scale::{MAX_RENDER_SCALE, MIN_RENDER_SCALE, clamp_render_scale, scaled_size};
 mod screen_fx;
+mod settle;
 mod ssgi;
 pub(crate) use ssgi::SsgiTargets;
 mod stats;
@@ -1173,6 +1174,9 @@ pub struct Renderer {
     gi: gi::GiState,
     /// Screen-space reflections, volumetric fog and area lights.
     fx: screen_fx::ScreenFxState,
+    /// How far the main view's frame-averaged effects and eye adaptation have come
+    /// ([`Self::settling`]).
+    settle: settle::Settle,
     /// Draw calls and triangles of the frame being encoded.
     draw_counter: stats::DrawCounter,
     /// Draw calls and triangles of the last finished frame.
@@ -1474,6 +1478,7 @@ impl Renderer {
             decals: decals::DecalPass::new(device, &pipelines.view_layout),
             gi: gi::GiState::new(device),
             fx: screen_fx::ScreenFxState::new(device),
+            settle: settle::Settle::default(),
             draw_counter: stats::DrawCounter::default(),
             last_counts: (0, 0),
             last_shadow_tiles: Vec::new(),
@@ -2492,6 +2497,32 @@ impl Renderer {
     #[must_use]
     pub fn exposure_metering(&self) -> bool {
         self.exposure_metering
+    }
+
+    /// Whether drawing the same view again would still change the image: screen-space GI
+    /// or temporal volumetric fog has not yet averaged enough frames since the view, the
+    /// settings or the scene ([`Self::restart_settling`]) last changed, or eye adaptation
+    /// has not arrived at its target. A host that draws only when something happens (a tool
+    /// view that redraws on input) keeps drawing while this holds, so it never stops on a
+    /// half-converged frame; a game drawing every frame can ignore it.
+    #[must_use]
+    pub fn settling(&self) -> bool {
+        let adapting = self
+            .settle
+            .auto_exposure()
+            .then(|| self.meter.latest())
+            .flatten()
+            .is_some_and(|m| {
+                m.auto_exposure && (m.adapted_ev - m.target_ev).abs() > settle::ADAPTED_STOPS
+            });
+        self.settle.settling(adapting)
+    }
+
+    /// Tells [`Self::settling`] that the scene changed (an object moved, a light changed):
+    /// the effects averaged over frames start converging again. View and settings
+    /// changes are noticed without it.
+    pub fn restart_settling(&mut self) {
+        self.settle.restart();
     }
 
     /// What the exposure meter measured in a recent frame (a frame or two behind), while

@@ -560,6 +560,10 @@ fn dynamic_volume_entities_relight_when_their_lights_change() {
     assert_eq!(renderer.irradiance_volume_count(), 0, "not a shared file");
     assert!(renderer.irradiance_relight_due(volume));
     assert!(!renderer.irradiance_relight_warm(volume));
+    assert!(
+        renderer.settling(),
+        "a host drawing on demand keeps drawing"
+    );
     assert_eq!(
         dynamic_light(&renderer, &ctx, volume),
         0.0,
@@ -577,6 +581,10 @@ fn dynamic_volume_entities_relight_when_their_lights_change() {
     // Nothing changed: nothing to do.
     frame(&mut renderer, &world, &settings);
     assert!(!renderer.irradiance_relight_due(volume));
+    assert!(
+        !renderer.settling(),
+        "the light arrived: nothing left to draw for"
+    );
     // A lamp out of reach changes: still nothing.
     world.get_mut::<PointLight>(far).unwrap().intensity = 50.0;
     frame(&mut renderer, &world, &settings);
@@ -586,6 +594,7 @@ fn dynamic_volume_entities_relight_when_their_lights_change() {
     world.get_mut::<PointLight>(lamp).unwrap().intensity = 0.0;
     frame(&mut renderer, &world, &settings);
     assert!(renderer.irradiance_relight_due(volume));
+    assert!(renderer.settling());
     assert_eq!(dynamic_light(&renderer, &ctx, volume), lit, "not yet");
     frame(&mut renderer, &world, &settings);
     frame(&mut renderer, &world, &settings);

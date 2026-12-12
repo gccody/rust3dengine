@@ -576,6 +576,23 @@ impl LightingCache {
         self.dynamic.get(&id).is_some_and(|v| v.warm)
     }
 
+    /// Whether a shown dynamic volume is still working towards its light: capturing its
+    /// probes' surfaces, running a relight that is due, or blending the result in. A host
+    /// that draws only when something happens keeps drawing meanwhile (see
+    /// [`crate::render::SceneRenderer::settling`]), since relights advance one frame at a
+    /// time.
+    #[must_use]
+    pub fn relighting(&self, renderer: &Renderer) -> bool {
+        self.dynamic.values().any(|v| {
+            let Some(handle) = v.handle else {
+                return false;
+            };
+            v.shown.is_some()
+                && !v.failed
+                && (!v.warm || v.due || renderer.irradiance_volume_settling(handle))
+        })
+    }
+
     /// Load errors since the last call (each failed file is reported once).
     pub fn take_errors(&mut self) -> Vec<String> {
         std::mem::take(&mut self.errors)
