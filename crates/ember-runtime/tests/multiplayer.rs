@@ -81,6 +81,18 @@ fn count_to(n: int) {
     }
 }
 
+fn steam_host() -> bool {
+    return net.host_steam(4)
+}
+
+fn steam_join(lobby: str) -> bool {
+    return net.join_steam(lobby)
+}
+
+fn open_lobbies() -> [str] {
+    return net.find_lobbies()
+}
+
 fn bonus_for(id: int) {
     // Calls `add_bonus` on the host's copy of player `id`'s character.
     for e in world.find_all("player") {
@@ -594,4 +606,99 @@ fn clients_cannot_do_what_only_the_host_does() {
     assert!(x_of(&solo, p) > 0.5, "it moves itself");
     assert_eq!(solo.state.net.status(), "offline");
     assert!(errors(&solo).is_empty(), "{:?}", errors(&solo));
+}
+
+#[test]
+fn friends_meet_through_simulated_steam_lobbies() {
+    use ember_runtime::core::steam::SteamSettings;
+    use ember_runtime::steam::{SimulatedSteam, Steam};
+    use std::sync::Mutex;
+    let steam = |name: &str| {
+        let mut s = SimulatedSteam::new(SteamSettings {
+            app_id: 480,
+            ..SteamSettings::default()
+        });
+        s.user_name = name.into();
+        Steam::simulated(Arc::new(Mutex::new(s)))
+    };
+    let assets = assets();
+    let mut host = game(&assets);
+    let mut friend = game(&assets);
+    host.state.steam = steam("host");
+    friend.state.steam = steam("friend");
+    let mh = host.state.world.find_by_name("Manager").unwrap();
+    let mf = friend.state.world.find_by_name("Manager").unwrap();
+    assert_eq!(
+        host.call_script_function(mh, "steam_host", &[]).unwrap(),
+        Value::Bool(true)
+    );
+    run(&mut [&mut host], 2);
+    let lobby = host.state.net.lobby().to_string();
+    assert!(!lobby.is_empty(), "the hosted lobby has an id");
+    assert_eq!(host.state.net.transport(), net::Transport::Steam);
+    // The friend finds it in the lobby list (other tests' lobbies may be
+    // there too: the simulated Steam is one per process).
+    friend
+        .call_script_function(mf, "open_lobbies", &[])
+        .unwrap();
+    run(&mut [&mut friend], 2);
+    let list = strs(
+        &friend
+            .call_script_function(mf, "open_lobbies", &[])
+            .unwrap(),
+    );
+    assert!(list.contains(&lobby), "{lobby} in {list:?}");
+    assert_eq!(
+        friend
+            .call_script_function(mf, "steam_join", &[Value::str(&lobby)])
+            .unwrap(),
+        Value::Bool(true)
+    );
+    assert!(run_until(&mut [&mut host, &mut friend], 300, |g| {
+        g[1].state.net.id() >= 2 && player_of(g[0], g[1].state.net.id()).is_some()
+    }));
+    let fid = friend.state.net.id();
+    assert!(run_until(&mut [&mut host, &mut friend], 300, |g| {
+        player_of(g[1], fid).is_some()
+    }));
+    assert_eq!(friend.state.net.lobby(), lobby);
+    assert_eq!(int(Some(global(&friend, "connected"))), 1);
+    // A lobby that does not exist ends in on_disconnected, not a hang.
+    let mut lost = game(&assets);
+    lost.state.steam = steam("lost");
+    let ml = lost.state.world.find_by_name("Manager").unwrap();
+    lost.call_script_function(ml, "steam_join", &[Value::str("12345")])
+        .unwrap();
+    assert!(run_until(&mut [&mut lost], 60, |g| {
+        !strs_or_str(&global(g[0], "disconnected")).is_empty()
+    }));
+    // Without Steam, hosting through it fails and says why.
+    let mut plain = game(&assets);
+    let mp = plain.state.world.find_by_name("Manager").unwrap();
+    assert_eq!(
+        plain.call_script_function(mp, "steam_host", &[]).unwrap(),
+        Value::Bool(false)
+    );
+    assert!(
+        plain.state.net.error().contains("Steam"),
+        "{}",
+        plain.state.net.error()
+    );
+    // The host leaving closes the lobby; the friend hears the game ended.
+    net::leave(&mut host.state);
+    assert!(host.state.net.lobby().is_empty());
+    assert!(run_until(&mut [&mut host, &mut friend], 120, |g| !g[1]
+        .state
+        .net
+        .is_active()));
+    for g in [&host, &friend, &lost, &plain] {
+        assert!(errors(g).is_empty(), "{:?}", errors(g));
+    }
+}
+
+fn strs_or_str(v: &Value) -> String {
+    match v {
+        Value::Str(s) => s.to_string(),
+        _ => String::new(),
+    }
 }

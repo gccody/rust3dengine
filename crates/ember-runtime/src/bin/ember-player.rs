@@ -94,6 +94,7 @@ use ember_runtime::hud::{UiCommand, scale_commands};
 use ember_runtime::input_map::{map_key, map_mouse_button};
 use ember_runtime::logfile;
 use ember_runtime::movie::{self, MovieSettings};
+use ember_runtime::net;
 use ember_runtime::pause_menu::{self, MenuInput, PauseMenu, Routing};
 use ember_runtime::profiling::ProfileSession;
 use ember_runtime::render::{ExtractedScene, SceneRenderer, game_camera};
@@ -1225,11 +1226,14 @@ fn open_assets() -> Result<Arc<dyn AssetSource>> {
             "usage: ember-player [--project <dir>] [--version]\n       \
              ember-player [--project <dir>] --write-movie <dir> [--movie-fps 60] [--movie-frames 600]\n       \
              \x20            [--movie-size 1280x720] [--movie-scene <scene>] [--movie-input <events.ron>]\n       \
-             \x20            [--movie-sequence <path.sequence>]\n\n\
+             \x20            [--movie-sequence <path.sequence>]\n       \
+             ember-player [--project <dir>] [--host [port] | --join <host:port>]\n\n\
              Without arguments the game bundle next to the executable is loaded.\n\
              --write-movie renders the game offscreen at a fixed frame rate into numbered PNG files\n\
              (no window; input from the optional event script, audio silent). With --movie-sequence\n\
-             a sequence plays from the first frame and the recording ends with it."
+             a sequence plays from the first frame and the recording ends with it.\n\
+             --host starts an online game on a UDP port (default 7777, 0 for any free port) before\n\
+             the first frame; --join connects to one."
         );
         std::process::exit(0);
     }
@@ -1335,7 +1339,9 @@ fn main() -> Result<()> {
     // Windows have no console to print them to).
     let result = match MovieSettings::from_args(&args, &manifest) {
         Ok(Some(movie)) => record_movie(assets, &manifest, &movie),
-        Ok(None) => run(assets, manifest, game_dir, &session_env),
+        Ok(None) => net::launch_from_args(&args)
+            .map_err(anyhow::Error::msg)
+            .and_then(|online| run(assets, manifest, game_dir, &session_env, online)),
         Err(e) => Err(e.into()),
     };
     if let Err(e) = &result {
@@ -1374,6 +1380,7 @@ fn run(
     manifest: ProjectManifest,
     game_dir: Option<PathBuf>,
     session_env: &[(&'static str, String)],
+    online: Option<net::NetLaunch>,
 ) -> Result<()> {
     // Who handles Escape is decided from what the game ships (again after
     // hot reload, see `Player::recheck_escape`).
@@ -1429,6 +1436,14 @@ fn run(
         ),
     }
     sim.state.steam = steam;
+    // Players of other games, or of another version of this one, are
+    // turned away when they try to join.
+    sim.state
+        .net
+        .set_game(&manifest.data_identity(), &manifest.version);
+    if let Some(online) = &online {
+        net::launch(&mut sim.state, online).map_err(anyhow::Error::msg)?;
+    }
     let w = &manifest.window;
     sim.state
         .window

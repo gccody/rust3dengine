@@ -472,6 +472,57 @@ pub fn join_memory(state: &mut GameState, hub: &MemoryHub, addr: u64) -> bool {
     true
 }
 
+/// What a player's command line asks for: `--host [port]` hosts on `port`
+/// (default [`DEFAULT_PORT`], 0 for any free port), `--join <address>`
+/// joins (`host:port`). The editor's "Play with N clients" starts its
+/// client windows with `--join`; a dedicated test machine can use either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetLaunch {
+    /// Host on this port.
+    Host(u16),
+    /// Join this address.
+    Join(String),
+}
+
+/// Reads `--host [port]` or `--join <address>` from `args` (the program
+/// name included or not). `None` without either flag.
+///
+/// # Errors
+/// Both flags, `--join` without an address, or a port that is not a number
+/// up to 65535.
+pub fn launch_from_args(args: &[String]) -> Result<Option<NetLaunch>, String> {
+    let host = args.iter().position(|a| a == "--host");
+    let join = args.iter().position(|a| a == "--join");
+    match (host, join) {
+        (Some(_), Some(_)) => Err("use either --host or --join, not both".into()),
+        (Some(i), None) => match args.get(i + 1).filter(|a| !a.starts_with("--")) {
+            None => Ok(Some(NetLaunch::Host(DEFAULT_PORT))),
+            Some(p) => p
+                .parse::<u16>()
+                .map(|p| Some(NetLaunch::Host(p)))
+                .map_err(|_| format!("--host {p}: the port must be a number from 0 to 65535")),
+        },
+        (None, Some(i)) => match args.get(i + 1).filter(|a| !a.starts_with("--")) {
+            Some(addr) if !addr.trim().is_empty() => Ok(Some(NetLaunch::Join(addr.clone()))),
+            _ => Err("--join needs an address (host:port)".into()),
+        },
+        (None, None) => Ok(None),
+    }
+}
+
+/// Starts what [`launch_from_args`] read, before the game's first frame, so
+/// scripts already see `net.is_server()` or a connecting client in
+/// `on_start`.
+///
+/// # Errors
+/// The port is taken, the address is malformed or unknown.
+pub fn launch(state: &mut GameState, launch: &NetLaunch) -> Result<(), String> {
+    match launch {
+        NetLaunch::Host(port) => host(state, *port).map(|_| ()),
+        NetLaunch::Join(address) => join(state, address),
+    }
+}
+
 /// Starts a session made elsewhere (the Steam module's).
 pub(crate) fn start(state: &mut GameState, session: NetSession, transport: Transport) {
     let hosting = session.is_host();
@@ -1616,6 +1667,36 @@ fn authority_entry(state: &mut GameState, net_id: u64, e: EntityId, sync: &Netwo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn command_line_hosts_or_joins() {
+        assert_eq!(launch_from_args(&args(&["player"])), Ok(None));
+        assert_eq!(
+            launch_from_args(&args(&["player", "--host"])),
+            Ok(Some(NetLaunch::Host(DEFAULT_PORT)))
+        );
+        assert_eq!(
+            launch_from_args(&args(&["player", "--host", "0", "--project", "x"])),
+            Ok(Some(NetLaunch::Host(0)))
+        );
+        assert_eq!(
+            launch_from_args(&args(&["player", "--host", "--project", "x"])),
+            Ok(Some(NetLaunch::Host(DEFAULT_PORT)))
+        );
+        assert_eq!(
+            launch_from_args(&args(&["--join", "127.0.0.1:4000"])),
+            Ok(Some(NetLaunch::Join("127.0.0.1:4000".into())))
+        );
+        assert!(launch_from_args(&args(&["--host", "70000"])).is_err());
+        assert!(launch_from_args(&args(&["--host", "x"])).is_err());
+        assert!(launch_from_args(&args(&["--join"])).is_err());
+        assert!(launch_from_args(&args(&["--join", "--host"])).is_err());
+        assert!(launch_from_args(&args(&["--host", "1", "--join", "a:1"])).is_err());
+    }
 
     fn s(t: f64, x: f32) -> Sample {
         Sample {
