@@ -395,6 +395,89 @@ pub fn nearest_gap(moving: Aabb, neighbours: &[Aabb], a: usize) -> Option<(f32, 
     best
 }
 
+/// A ledge a blockout size handle snapped to: where along the handle's
+/// line it stopped and which neighbour it met.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LedgeSnap {
+    /// Distance along the handle's axis from where the drag started.
+    pub along: f32,
+    /// Index of the neighbour box.
+    pub neighbour: usize,
+}
+
+/// Snapping a blockout piece's size handle to the ledges and faces of
+/// nearby objects: a ramp's top to a deck's height, its end against the
+/// deck's side, stairs to a platform's edge (ProBuilder's and Hammer's
+/// "snap to geometry" while sizing a brush).
+///
+/// The handle moves along the line `origin + axis * along` (`axis` unit,
+/// world space) and is now at `along`. Neighbours whose box comes within
+/// `slack` of that line offer the planes of their faces across it (the
+/// projections of their corners: a top is a ledge for an upward handle,
+/// a side for a sideways one). The nearest offer within `reach` of
+/// `along` wins. `None` when nothing is that close.
+pub fn ledge_snap(
+    origin: Vec3,
+    axis: Vec3,
+    along: f32,
+    neighbours: &[Aabb],
+    slack: f32,
+    reach: f32,
+) -> Option<LedgeSnap> {
+    if !(axis.is_finite() && along.is_finite() && reach > 0.0) {
+        return None;
+    }
+    let mut best: Option<(f32, LedgeSnap)> = None;
+    for (i, n) in neighbours.iter().enumerate() {
+        let grown = Aabb {
+            min: n.min - Vec3::splat(slack),
+            max: n.max + Vec3::splat(slack),
+        };
+        if !line_meets_box(origin, axis, grown) {
+            continue;
+        }
+        for c in 0..8 {
+            let corner = Vec3::new(
+                if c & 1 == 0 { n.min.x } else { n.max.x },
+                if c & 2 == 0 { n.min.y } else { n.max.y },
+                if c & 4 == 0 { n.min.z } else { n.max.z },
+            );
+            let at = (corner - origin).dot(axis);
+            let d = (at - along).abs();
+            if at.is_finite() && d <= reach && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((
+                    d,
+                    LedgeSnap {
+                        along: at,
+                        neighbour: i,
+                    },
+                ));
+            }
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+/// Does the infinite line `origin + axis * t` pass through `b`?
+fn line_meets_box(origin: Vec3, axis: Vec3, b: Aabb) -> bool {
+    let (mut lo, mut hi) = (f32::NEG_INFINITY, f32::INFINITY);
+    for k in 0..3 {
+        if axis[k].abs() < 1e-6 {
+            if origin[k] < b.min[k] || origin[k] > b.max[k] {
+                return false;
+            }
+            continue;
+        }
+        let (t0, t1) = (
+            (b.min[k] - origin[k]) / axis[k],
+            (b.max[k] - origin[k]) / axis[k],
+        );
+        lo = lo.max(t0.min(t1));
+        hi = hi.min(t0.max(t1));
+    }
+    lo <= hi
+}
+
 /// World units one screen pixel spans at `point` (for turning pixel
 /// thresholds into distances). `None` behind the camera or for a
 /// degenerate viewport.
@@ -715,5 +798,58 @@ mod tests {
         assert!((far / near - 4.0).abs() < 1e-3, "{near} {far}");
         assert_eq!(world_per_pixel(&cam, Vec3::new(0.0, 0.0, 20.0), vp), None);
         assert_eq!(world_per_pixel(&cam, Vec3::ZERO, Vec2::ZERO), None);
+    }
+
+    #[test]
+    fn size_handles_snap_to_ledges_and_faces_they_reach() {
+        // A deck 4 m wide on X, 1.5 m high, from z = 4 to z = 8.
+        let deck = Aabb {
+            min: Vec3::new(-2.0, 0.0, 4.0),
+            max: Vec3::new(2.0, 1.5, 8.0),
+        };
+        // A ramp's height handle at its high end, against the deck's side
+        // at z = 4, pulled up to 1.4 m: the deck's top is a ledge 0.1 away.
+        let up = ledge_snap(Vec3::new(0.0, 1.0, 4.0), Vec3::Y, 0.4, &[deck], 0.05, 0.2);
+        assert_eq!(
+            up,
+            Some(LedgeSnap {
+                along: 0.5,
+                neighbour: 0
+            })
+        );
+        // Out of reach: no snap.
+        assert_eq!(
+            ledge_snap(Vec3::new(0.0, 1.0, 4.0), Vec3::Y, 0.1, &[deck], 0.05, 0.2),
+            None
+        );
+        // A length handle along +Z at mid height stops against the side.
+        let end = ledge_snap(Vec3::new(0.0, 0.5, 2.0), Vec3::Z, 1.9, &[deck], 0.05, 0.2)
+            .expect("the deck's side");
+        assert!((end.along - 2.0).abs() < 1e-6);
+        // A handle whose line passes beside the deck does not see it.
+        assert_eq!(
+            ledge_snap(Vec3::new(5.0, 0.5, 2.0), Vec3::Z, 1.9, &[deck], 0.05, 0.2),
+            None
+        );
+        // The nearest offer wins when several neighbours line up.
+        let high = Aabb {
+            min: Vec3::new(-2.0, 0.0, 4.0),
+            max: Vec3::new(2.0, 1.6, 8.0),
+        };
+        let s = ledge_snap(
+            Vec3::new(0.0, 1.0, 4.0),
+            Vec3::Y,
+            0.57,
+            &[deck, high],
+            0.05,
+            0.2,
+        )
+        .unwrap();
+        assert_eq!(s.neighbour, 1);
+        // Garbage in, nothing out.
+        assert_eq!(
+            ledge_snap(Vec3::ZERO, Vec3::NAN, 0.0, &[deck], 0.05, 0.2),
+            None
+        );
     }
 }

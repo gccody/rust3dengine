@@ -790,6 +790,11 @@ pub struct ViewToolsState {
     pub place_yaw: f32,
     /// The blockout handle being dragged.
     pub handle_drag: Option<super::blockout_handles::HandleDrag>,
+    /// What the dragged blockout handle can snap to (the other objects'
+    /// bounds, gathered when the drag starts with snapping to objects on).
+    pub handle_ledges: Vec<(EntityId, crate::snapping::Aabb)>,
+    /// The ledge the dragged blockout handle snapped to this frame.
+    pub handle_snap: Option<super::blockout_handles::LedgeView>,
     /// The side resized last, whose exact size the view lets you type.
     pub last_resize: Option<super::brush_tools::LastResize>,
     /// The prop scatter brush.

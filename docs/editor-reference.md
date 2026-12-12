@@ -99,8 +99,13 @@ Toggle Snap to Objects**) pulls the moving piece's faces, edges and centre
 onto its neighbours' within a few pixels: a cyan outline shows the contact
 ("X touching"), and a yellow line measures the gap to the nearest piece
 ("0.50 m to Platform"). Hold **V** and drag to move a piece by the corner
-under the cursor onto another piece's corner (blockout pieces included).
-With the **Resize** tool (**T**), drag a face to move just that side, or
+under the cursor onto another piece's corner (blockout pieces included); until
+you have used it, every move shows these keys at the bottom of the view.
+Snap to objects also catches a blockout piece's size handles: drag a ramp's or
+stairs' top up beside a deck and it stops at the deck's height, drag its end
+towards the deck and it stops against the side ("height meets the top of Deck
+High", outlined in cyan), so a ramp is fitted to a ledge in two drags instead
+of typed numbers. With the **Resize** tool (**T**), drag a face to move just that side, or
 **Shift+drag** a face to extrude a new block from it; after either, type an
 exact size in the field at the bottom left and press **Enter**. Blockout
 pieces extrude the same way from their coloured handles (the handle's label

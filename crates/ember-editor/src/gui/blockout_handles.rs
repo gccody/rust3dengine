@@ -22,6 +22,7 @@ use super::theme::PALETTE;
 use crate::camera::{screen_ray, world_to_screen};
 use crate::core::EditorCore;
 use crate::core::blockout::{ExtrudeSide, fit_opening, validate};
+use crate::snapping::{Aabb, OBJECT_SNAP_PIXELS, ledge_snap, world_per_pixel};
 
 /// Screen radius within which a handle is grabbed (at handle size 1; see
 /// `Prefs::handle_scale`).
@@ -102,6 +103,19 @@ impl Handle {
             _ => "length",
         }
     }
+}
+
+/// A ledge a handle drag snapped to, for drawing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LedgeView {
+    /// Where the handle is (world).
+    pub point: Vec3,
+    /// The world direction the handle moves in (unit).
+    pub axis: Vec3,
+    /// The neighbour's bounds.
+    pub other: Aabb,
+    /// The neighbour's name (empty when unnamed).
+    pub name: String,
 }
 
 /// A handle drag in progress.
@@ -378,7 +392,10 @@ pub fn input(
         if let Some(p) = pointer {
             let (o, d) = screen_ray(cam, to_local(p), viewport);
             if let Some(t) = ray_axis_param(o, d, drag.origin, drag.axis) {
-                apply(core, ui, drag, t, snap);
+                // Ledges within a few pixels of the handle catch it.
+                let at = drag.origin + drag.axis * (t - drag.t0);
+                let reach = world_per_pixel(cam, at, viewport).map(|w| w * OBJECT_SNAP_PIXELS);
+                apply(core, ui, drag, t, snap, reach);
             }
         }
     };
@@ -391,6 +408,8 @@ pub fn input(
                 follow(core, ui, &drag);
             }
             ui.view_tools.handle_drag = None;
+            ui.view_tools.handle_ledges.clear();
+            ui.view_tools.handle_snap = None;
             let alive = alive && finish_extrude(core, ui, &drag, pointer);
             if core.is_editing() {
                 core.end_edit();
@@ -462,6 +481,15 @@ pub fn input(
                 t0,
             };
             ui.view_tools.handle_drag = Some(drag);
+            ui.view_tools.handle_snap = None;
+            ui.view_tools.handle_ledges = if ui.prefs.snap_to_objects {
+                // An extrusion never snaps back onto the piece it grows from.
+                let original = ui.view_tools.extruding.map(|(_, from)| from);
+                let skip: Vec<EntityId> = std::iter::once(id).chain(original).collect();
+                ledge_candidates(core, &skip)
+            } else {
+                Vec::new()
+            };
             follow(core, ui, &drag);
             return true;
         }
@@ -592,17 +620,65 @@ pub fn set_extent(
     })
 }
 
-/// Applies a drag to axis parameter `t`.
-fn apply(core: &mut EditorCore, ui: &mut UiState, drag: &HandleDrag, t: f32, snap: Option<f32>) {
+/// Most neighbours a handle drag gathers to snap to (the nearest ones).
+const MAX_LEDGES: usize = 1024;
+
+/// The bounds of everything but `skip` (the dragged piece first, with
+/// their parts) that a handle drag may snap to, nearest first.
+fn ledge_candidates(core: &mut EditorCore, skip: &[EntityId]) -> Vec<(EntityId, Aabb)> {
+    let Some(own) = core.subtree_bounds(&skip[..1.min(skip.len())]) else {
+        return Vec::new();
+    };
+    core.neighbour_bounds(skip, own, f32::INFINITY, MAX_LEDGES)
+}
+
+/// Applies a drag to axis parameter `t`: the size follows the cursor,
+/// rounded to the grid step `snap`, unless the handle comes within `reach`
+/// (world units) of a neighbour's ledge or face, where it stops exactly
+/// (recorded in `ui.view_tools.handle_snap` for drawing).
+fn apply(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    drag: &HandleDrag,
+    t: f32,
+    snap: Option<f32>,
+    reach: Option<f32>,
+) {
     let start = extents(&drag.start_piece.shape);
     let i = drag.handle.index();
     let mut value = start[i] + (t - drag.t0) / drag.axis_scale;
-    if let Some(step) = snap.filter(|s| s.is_finite() && *s > 0.0) {
+    let boxes: Vec<Aabb> = ui
+        .view_tools
+        .handle_ledges
+        .iter()
+        .map(|(_, b)| *b)
+        .collect();
+    // A line touching a neighbour's side still sees its top (a ramp's end
+    // pushed against a deck).
+    let slack = reach.map_or(0.0, |r| (r * 0.5).max(0.02));
+    let ledge =
+        reach.and_then(|r| ledge_snap(drag.origin, drag.axis, t - drag.t0, &boxes, slack, r));
+    ui.view_tools.handle_snap = None;
+    if let Some(l) = ledge {
+        value = start[i] + l.along / drag.axis_scale;
+        let (id, other) = ui.view_tools.handle_ledges[l.neighbour];
+        ui.view_tools.handle_snap = Some(LedgeView {
+            point: drag.origin + drag.axis * l.along,
+            axis: drag.axis,
+            other,
+            name: core.active_world().name(id),
+        });
+    } else if let Some(step) = snap.filter(|s| s.is_finite() && *s > 0.0) {
         value = ((value / step).round() * step).max(step);
     }
     let Some(shape) = resized(&drag.start_piece.shape, drag.handle, value) else {
+        ui.view_tools.handle_snap = None;
         return;
     };
+    if (extents(&shape)[i] - value).abs() > 1e-3 {
+        // Clamped (a ramp that would get too steep): it does not reach.
+        ui.view_tools.handle_snap = None;
+    }
     let delta = extents(&shape)[i] - start[i];
     let mut local = drag.start_local;
     local.translation += drag.start_local.rotation
@@ -739,6 +815,11 @@ pub fn draw(
             } else {
                 text
             };
+            let text = if ui.view_tools.handle_drag.is_none() && ui.prefs.snap_to_objects {
+                format!("{text}\nStops at the ledges and sides of nearby objects")
+            } else {
+                text
+            };
             painter.text(
                 s + egui::vec2(12.0, -12.0),
                 Align2::LEFT_BOTTOM,
@@ -748,6 +829,75 @@ pub fn draw(
             );
         }
     }
+    if let (Some(drag), Some(ledge)) = (ui.view_tools.handle_drag, &ui.view_tools.handle_snap) {
+        let (lo, hi) = local_box(&piece);
+        let corners = (0..8).map(|c| {
+            m.transform_point3(Vec3::new(
+                if c & 1 == 0 { lo.x } else { hi.x },
+                if c & 2 == 0 { lo.y } else { hi.y },
+                if c & 4 == 0 { lo.z } else { hi.z },
+            ))
+        });
+        if let Some(own) = Aabb::from_points(corners) {
+            draw_ledge(painter, ledge, own, drag.handle, &to_screen);
+        }
+    }
+}
+
+/// Draws the ledge a handle snapped to: the face it meets outlined (on a
+/// world axis) or a dot, and what it met.
+fn draw_ledge(
+    painter: &egui::Painter,
+    ledge: &LedgeView,
+    own: Aabb,
+    handle: Handle,
+    to_screen: &dyn Fn(Vec3) -> Option<Pos2>,
+) {
+    let cyan = Color32::from_rgb(80, 220, 255);
+    let a = ledge.axis.abs();
+    let k = if a.x >= a.y && a.x >= a.z {
+        0
+    } else if a.y >= a.z {
+        1
+    } else {
+        2
+    };
+    let mut at = to_screen(ledge.point);
+    if a[k] > 0.9995 {
+        let quad = super::level_tools::contact_rect(own, ledge.other, k, ledge.point[k]);
+        let pts: Vec<Pos2> = quad.iter().filter_map(|p| to_screen(*p)).collect();
+        if pts.len() == 4 {
+            painter.add(egui::Shape::convex_polygon(
+                pts.clone(),
+                cyan.gamma_multiply(0.18),
+                Stroke::new(2.0, cyan),
+            ));
+            at = Some(Pos2::new(
+                pts.iter().map(|p| p.x).sum::<f32>() / 4.0,
+                pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min),
+            ));
+        }
+    }
+    let Some(at) = at else {
+        return;
+    };
+    painter.circle_filled(to_screen(ledge.point).unwrap_or(at), 4.0, cyan);
+    let what = match k {
+        1 if (ledge.point.y - ledge.other.max.y).abs() < 1e-3 => "the top of",
+        1 => "the bottom of",
+        _ => "the side of",
+    };
+    let name = if ledge.name.is_empty() {
+        "an object".to_string()
+    } else {
+        ledge.name.clone()
+    };
+    let text = format!("{} meets {what} {name}", handle.label());
+    let g = painter.layout_no_wrap(text, FontId::proportional(11.5), Color32::WHITE);
+    let r = Rect::from_center_size(at - egui::vec2(0.0, 14.0), g.size() + egui::vec2(8.0, 4.0));
+    painter.rect_filled(r, 3.0, Color32::from_black_alpha(190));
+    painter.rect_stroke(r, 3.0, Stroke::new(1.0, cyan), egui::StrokeKind::Inside);
+    painter.galley(r.min + egui::vec2(4.0, 2.0), g, Color32::WHITE);
 }
 
 #[cfg(test)]
@@ -964,7 +1114,7 @@ mod tests {
         };
         core.begin_edit("Resize");
         // Dragged 1.3 m outwards, snapping to 0.5: 2.4 + 1.3 = 3.7 → 3.5 m.
-        apply(&mut core, &mut ui, &drag, 1.3, Some(0.5));
+        apply(&mut core, &mut ui, &drag, 1.3, Some(0.5), None);
         core.end_edit();
         assert_eq!(core.history.undo_len(), before + 1);
         let shape = core.world.get::<Blockout>(id).unwrap().shape;

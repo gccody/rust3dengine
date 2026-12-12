@@ -287,3 +287,117 @@ fn escape_cancels_the_drawing_then_turns_the_tool_off() {
     assert_eq!(h.ui.draw.shape, None);
     assert_eq!(h.core.world.len(), entities);
 }
+
+// ------------------------------------------------------- blockout ledges
+
+#[test]
+fn a_ramps_height_handle_stops_at_the_ledge_of_the_deck_it_meets() {
+    use super::blockout_handles::{Handle, handle_local};
+    use ember_runtime::core::{Blockout, BlockoutShape, Transform};
+    let mut h = Harness::with_screen(LAPTOP);
+    // Away from the default scene's cube.
+    let base = Vec3::new(-40.0, 0.0, -40.0);
+    let ramp = h
+        .core
+        .create_blockout(
+            BlockoutShape::Ramp {
+                height: 1.0,
+                length: 4.0,
+                width: 2.0,
+            },
+            None,
+            Transform::from_translation(base),
+        )
+        .unwrap();
+    let deck = h
+        .core
+        .create_blockout(
+            BlockoutShape::Platform {
+                width: 4.0,
+                depth: 4.0,
+                height: 1.37,
+            },
+            None,
+            Transform::default(),
+        )
+        .unwrap();
+    h.core.world.update_global_transforms();
+    // The deck stands right where the ramp ends.
+    let rb = h.core.subtree_bounds(&[ramp]).unwrap();
+    let db = h.core.subtree_bounds(&[deck]).unwrap();
+    let shift = Vec3::new(base.x - db.center().x, 0.0, rb.max.z - db.min.z);
+    h.core
+        .world
+        .insert(deck, Transform::from_translation(shift))
+        .unwrap();
+    h.core.world.update_global_transforms();
+    h.core.selection.set(Some(ramp));
+    let top = |h: &Harness| {
+        let piece = *h.core.world.get::<Blockout>(ramp).unwrap();
+        let m = h.core.world.global_transform(ramp).0;
+        m.transform_point3(handle_local(&piece, Handle::Height))
+    };
+    let height = |h: &Harness| match h.core.world.get::<Blockout>(ramp).unwrap().shape {
+        BlockoutShape::Ramp { height, .. } => height,
+        other => panic!("{other:?}"),
+    };
+    let start = top(&h);
+    h.core.editor_camera.frame(start, 6.0);
+    h.ui.prefs.snap_translate = 0.5;
+    h.idle();
+    // Pull the top up to 1.42 m: the grid would round to 1.5, the deck's
+    // top at 1.37 catches it, and the view says so while dragging.
+    let (a, b) = (screen(&h, start), screen(&h, start + Vec3::Y * 0.42));
+    h.hover(a);
+    h.press_at(a, PointerButton::Primary);
+    for i in 1..=8 {
+        h.hover(a + (b - a) * (i as f32 / 8.0));
+    }
+    assert!(
+        h.find_containing("height meets the top of").is_some(),
+        "{:?}",
+        h.texts_containing("meets")
+    );
+    h.release_at(b, PointerButton::Primary);
+    h.idle();
+    assert!((height(&h) - 1.37).abs() < 1e-3, "{}", height(&h));
+    // With snapping to objects off, the same drag follows the grid.
+    h.core.undo().unwrap();
+    assert!((height(&h) - 1.0).abs() < 1e-3);
+    h.ui.prefs.snap_to_objects = false;
+    h.drag(a, b, 8);
+    assert!((height(&h) - 1.5).abs() < 1e-3, "{}", height(&h));
+}
+
+#[test]
+fn moving_says_how_to_vertex_snap_until_it_was_used() {
+    let mut h = Harness::with_screen(LAPTOP);
+    h.core.editor_camera.frame(Vec3::ZERO, 5.0);
+    let cube = h.core.world.find_by_name("Cube").expect("the default cube");
+    h.core.selection.set(Some(cube));
+    h.idle();
+    let hint = super::viewport::move_drag_hint();
+    let x = screen(&h, Vec3::new(1.0, 0.0, 0.0));
+    let o = screen(&h, Vec3::ZERO);
+    // Drag the gizmo's X arrow a little.
+    let grab = o + (x - o) * 0.8;
+    h.hover(grab);
+    h.press_at(grab, PointerButton::Primary);
+    for i in 1..=4 {
+        h.hover(grab + egui::vec2(6.0 * i as f32, 0.0));
+    }
+    assert!(h.ui.drag.is_some(), "the gizmo arrow was grabbed");
+    assert!(h.find(&hint).is_some(), "{:?}", h.texts_containing("Hold"));
+    h.release_at(grab + egui::vec2(24.0, 0.0), PointerButton::Primary);
+    h.idle();
+    assert!(h.find(&hint).is_none(), "the hint is gone after the drag");
+    // Once V or S was used, moves no longer show it.
+    h.ui.view_tools.surface_hint_shown = true;
+    h.hover(grab);
+    h.press_at(grab, PointerButton::Primary);
+    for i in 1..=4 {
+        h.hover(grab + egui::vec2(6.0 * i as f32, 0.0));
+    }
+    assert!(h.find(&hint).is_none());
+    h.release_at(grab + egui::vec2(24.0, 0.0), PointerButton::Primary);
+}

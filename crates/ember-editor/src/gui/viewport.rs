@@ -971,6 +971,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             PALETTE.accent,
         );
     }
+    // While moving, say how to snap exactly (testers never found V): until
+    // the user has snapped with V or S once.
+    if ui.drag.is_some()
+        && ui.gizmo_mode == GizmoMode::Translate
+        && !ui.view_tools.surface_hint_shown
+    {
+        badge(
+            &painter,
+            rect,
+            ui.view.stats,
+            &move_drag_hint(),
+            PALETTE.accent,
+        );
+    }
     if !flying
         && ui.drag.is_none()
         && matches!(ui.hovered_axis, Some(Axis::Face(_)))
@@ -1296,6 +1310,15 @@ const CONTEXT_MENU_MIN_WIDTH: f32 = 240.0;
 /// Where a hint badge of `size` goes: centred along the bottom of the
 /// view, nudged right past the statistics box when that is shown, or
 /// lifted above it when the view is too narrow to fit beside it.
+/// The hint a move drag shows until V or S has been used: the exact
+/// snapping keys.
+pub fn move_drag_hint() -> String {
+    format!(
+        "{}  Hold V: snap a vertex onto another · hold S: drop onto the surface · Ctrl: grid snapping on/off",
+        icons::LIGHTBULB
+    )
+}
+
 fn badge_rect(rect: Rect, size: egui::Vec2, stats: bool) -> Rect {
     let mut r = Rect::from_center_size(egui::pos2(rect.center().x, rect.max.y - 24.0), size);
     let stats_right = rect.min.x + STATS_BOX.x;
