@@ -24,6 +24,7 @@ use crate::lighting::{AreaLight, IrradianceVolume};
 use crate::lod::Lod;
 use crate::lookdev::{LightCookie, LightProfile, SpotLight};
 use crate::navigation::{NavAgent, NavArea, NavLink, NavMeshSurface, NavObstacle};
+use crate::network::NetworkSync;
 use crate::par_write::WriteTargets;
 use crate::particles::ParticleEmitter;
 use crate::persistent::Persistent;
@@ -421,6 +422,7 @@ define_components! {
     SequencePlayer => sequence_player: SequencePlayer,
     Vehicle => vehicle: Vehicle,
     VehicleWheel => vehicle_wheel: VehicleWheel,
+    NetworkSync => network_sync: NetworkSync,
     EditorFlags => editor_flags: EditorFlags,
 }
 

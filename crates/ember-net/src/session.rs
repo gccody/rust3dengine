@@ -691,6 +691,59 @@ impl NetSession {
         events
     }
 
+    /// Sends what is queued right away, without receiving or advancing the
+    /// clock (a game calls it at the end of its frame, so messages scripts
+    /// sent leave now rather than at the next [`NetSession::update`]).
+    pub fn flush(&mut self) {
+        let now = self.now;
+        match &mut self.role {
+            Role::Host(h) => {
+                let ids: Vec<PeerId> = h.peers.keys().copied().collect();
+                for id in ids {
+                    let packets = h
+                        .server
+                        .get_packets_to_send(u64::from(id))
+                        .unwrap_or_default();
+                    let Some(r) = h.peers.get_mut(&id) else {
+                        continue;
+                    };
+                    if packets.is_empty() {
+                        continue;
+                    }
+                    r.sent = now;
+                    let (addr, token) = (r.addr, r.token);
+                    for p in packets {
+                        send_packet(
+                            &mut *self.link,
+                            &mut self.stats,
+                            &addr,
+                            &Packet::Data { token, payload: &p },
+                        );
+                    }
+                }
+            }
+            Role::Client(c) => {
+                let Some(token) = c.token else {
+                    return;
+                };
+                let packets = c.conn.get_packets_to_send();
+                if !packets.is_empty() {
+                    c.sent = now;
+                }
+                for p in packets {
+                    send_packet(
+                        &mut *self.link,
+                        &mut self.stats,
+                        &c.server,
+                        &Packet::Data { token, payload: &p },
+                    );
+                }
+            }
+            Role::Closed(_) => {}
+        }
+        self.link.advance(self.now);
+    }
+
     /// Everything waiting on the link (bounded per update).
     fn receive(&mut self) -> Vec<(LinkAddr, Vec<u8>)> {
         let mut out = Vec::new();
@@ -711,6 +764,16 @@ impl NetSession {
             }
         }
         out
+    }
+}
+
+impl Drop for NetSession {
+    /// Says goodbye, so peers see this one leave at once instead of timing
+    /// it out (a game closing, the editor stopping play).
+    fn drop(&mut self) {
+        if !matches!(self.role, Role::Closed(_)) {
+            self.close();
+        }
     }
 }
 

@@ -192,6 +192,14 @@ pub enum Hook {
     SequenceFinished,
     /// `on_montage_ended(clip, slot, interrupted)`, when an animation montage ends
     MontageEnded,
+    /// `on_peer_joined(id)`, when a player joins the online game
+    PeerJoined,
+    /// `on_peer_left(id)`, when a player leaves the online game
+    PeerLeft,
+    /// `on_connected()`, when joining an online game succeeded
+    NetConnected,
+    /// `on_disconnected(reason)`, when a client's online game ended
+    NetDisconnected,
 }
 
 impl Hook {
@@ -220,6 +228,10 @@ impl Hook {
             Hook::SequenceEvent => "on_sequence_event",
             Hook::SequenceFinished => "on_sequence_finished",
             Hook::MontageEnded => "on_montage_ended",
+            Hook::PeerJoined => crate::net::PEER_JOINED_HOOK,
+            Hook::PeerLeft => crate::net::PEER_LEFT_HOOK,
+            Hook::NetConnected => crate::net::CONNECTED_HOOK,
+            Hook::NetDisconnected => crate::net::DISCONNECTED_HOOK,
         }
     }
 }
@@ -378,6 +390,8 @@ pub struct ScriptRuntime {
     /// `on_sequence_event`, `on_sequence_finished`.
     sequence_hooks: [HookId; 2],
     on_montage_ended: HookId,
+    /// `on_peer_joined`, `on_peer_left`, `on_connected`, `on_disconnected`.
+    net_hooks: [HookId; 4],
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
     /// Per entity, the kinds of runtime error it reported (at most
@@ -561,6 +575,12 @@ impl ScriptRuntime {
             .ok_or_else(|| "the on_late_update hook is not registered".to_string())?;
         let on_destination_reached = hook(crate::bindings_nav::DESTINATION_REACHED_HOOK)?;
         let on_montage_ended = hook(crate::montage::MONTAGE_ENDED_HOOK)?;
+        let net_hooks = [
+            hook(crate::net::PEER_JOINED_HOOK)?,
+            hook(crate::net::PEER_LEFT_HOOK)?,
+            hook(crate::net::CONNECTED_HOOK)?,
+            hook(crate::net::DISCONNECTED_HOOK)?,
+        ];
         let sequence_hooks = [
             hook(crate::sequencer::SEQUENCE_EVENT_HOOK)?,
             hook(crate::sequencer::SEQUENCE_FINISHED_HOOK)?,
@@ -591,6 +611,7 @@ impl ScriptRuntime {
             ui_hooks,
             sequence_hooks,
             on_montage_ended,
+            net_hooks,
             vm,
             modules: HashMap::new(),
             last_errors: HashMap::new(),
@@ -817,6 +838,10 @@ impl ScriptRuntime {
             Hook::SequenceEvent => self.sequence_hooks[0],
             Hook::SequenceFinished => self.sequence_hooks[1],
             Hook::MontageEnded => self.on_montage_ended,
+            Hook::PeerJoined => self.net_hooks[0],
+            Hook::PeerLeft => self.net_hooks[1],
+            Hook::NetConnected => self.net_hooks[2],
+            Hook::NetDisconnected => self.net_hooks[3],
         }
     }
 

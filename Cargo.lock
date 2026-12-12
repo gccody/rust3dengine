@@ -1284,6 +1284,7 @@ dependencies = [
  "ember-audio",
  "ember-core",
  "ember-navigation",
+ "ember-net",
  "ember-physics",
  "ember-renderer",
  "env_logger",

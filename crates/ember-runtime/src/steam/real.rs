@@ -31,6 +31,7 @@ pub(super) struct RealSteam {
     settings: SteamSettings,
     overlay: Arc<AtomicBool>,
     _overlay_callback: CallbackHandle,
+    _invite_callback: CallbackHandle,
     /// Leaderboard handles found so far, by name.
     boards: Arc<Mutex<HashMap<String, Leaderboard>>>,
 }
@@ -48,15 +49,19 @@ pub(super) fn start(settings: &SteamSettings) -> SteamStart {
             let handle = client.register_callback(move |v: GameOverlayActivated| {
                 flag.store(v.active, Ordering::Relaxed);
             });
+            let lobby: Lobby = Arc::default();
+            let invites = watch_invites(&client, lobby.clone());
             let real = RealSteam {
                 client,
                 settings: settings.clone(),
                 overlay,
                 _overlay_callback: handle,
+                _invite_callback: invites,
                 boards: Arc::new(Mutex::new(HashMap::new())),
             };
             let mut steam = Steam {
                 backend: super::Backend::Real(Box::new(real)),
+                lobby,
                 ..Steam::default()
             };
             steam.info(format!(
@@ -364,4 +369,153 @@ impl SaveBackend for SteamCloud {
     fn location(&self) -> String {
         "Steam Cloud".into()
     }
+}
+
+// ----------------------------------------------------------- lobbies and P2P
+
+/// Packets to and from Steam users through Steam's relays (Steam Networking
+/// Messages, channel 0, unreliable: Ember's session layer does reliability).
+pub(super) struct SteamLink {
+    messages: steamworks::networking_messages::NetworkingMessages,
+    me: u64,
+    inbox: std::collections::VecDeque<(u64, Vec<u8>)>,
+}
+
+impl std::fmt::Debug for SteamLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SteamLink")
+            .field("me", &self.me)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ember_net::Link for SteamLink {
+    fn send(&mut self, to: &ember_net::LinkAddr, packet: &[u8]) -> std::io::Result<()> {
+        use steamworks::networking_types::{NetworkingIdentity, SendFlags};
+        let ember_net::LinkAddr::Steam(id) = *to else {
+            return Ok(());
+        };
+        let who = NetworkingIdentity::new_steam_id(steamworks::SteamId::from_raw(id));
+        // A failed send is packet loss; the session resends or times out.
+        let _ = self.messages.send_message_to_user(
+            who,
+            SendFlags::UNRELIABLE_NO_NAGLE | SendFlags::AUTO_RESTART_BROKEN_SESSION,
+            packet,
+            0,
+        );
+        Ok(())
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(ember_net::LinkAddr, usize)>> {
+        if self.inbox.is_empty() {
+            for m in self.messages.receive_messages_on_channel(0, 256) {
+                if let Some(from) = m.identity_peer().steam_id() {
+                    self.inbox.push_back((from.raw(), m.data().to_vec()));
+                }
+            }
+        }
+        while let Some((from, data)) = self.inbox.pop_front() {
+            if data.len() <= buf.len() {
+                buf[..data.len()].copy_from_slice(&data);
+                return Ok(Some((ember_net::LinkAddr::Steam(from), data.len())));
+            }
+        }
+        Ok(None)
+    }
+
+    fn local_addr(&self) -> Option<ember_net::LinkAddr> {
+        Some(ember_net::LinkAddr::Steam(self.me))
+    }
+}
+
+type Lobby = Arc<Mutex<super::LobbyState>>;
+
+fn lobby_lock(l: &Lobby) -> std::sync::MutexGuard<'_, super::LobbyState> {
+    l.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl RealSteam {
+    /// A P2P link; sessions from anyone are accepted (Ember's handshake
+    /// decides who gets in).
+    pub(super) fn p2p_link(&self) -> Box<dyn ember_net::Link> {
+        let messages = self.client.networking_messages();
+        messages.session_request_callback(|request| {
+            request.accept();
+        });
+        Box::new(SteamLink {
+            messages,
+            me: self.client.user().steam_id().raw(),
+            inbox: std::collections::VecDeque::new(),
+        })
+    }
+
+    pub(super) fn create_lobby(&self, max_members: usize, lobby: Lobby) {
+        let max = u32::try_from(max_members.clamp(2, 250)).unwrap_or(2);
+        self.client.matchmaking().create_lobby(
+            steamworks::LobbyType::FriendsOnly,
+            max,
+            move |result| {
+                if let Ok(id) = result {
+                    lobby_lock(&lobby).created = Some(id.raw());
+                }
+            },
+        );
+    }
+
+    pub(super) fn join_lobby(&self, id: u64, lobby: Lobby) {
+        let client = self.client.clone();
+        self.client
+            .matchmaking()
+            .join_lobby(steamworks::LobbyId::from_raw(id), move |result| {
+                lobby_lock(&lobby).joined = Some(match result {
+                    Ok(l) => {
+                        let owner = client.matchmaking().lobby_owner(l).raw();
+                        if owner == 0 {
+                            Err("the lobby has no host".to_string())
+                        } else {
+                            Ok(ember_net::LinkAddr::Steam(owner))
+                        }
+                    }
+                    Err(()) => Err(format!(
+                        "could not enter lobby {id} (full, closed or private)"
+                    )),
+                });
+            });
+    }
+
+    pub(super) fn leave_lobby(&self, id: u64) {
+        self.client
+            .matchmaking()
+            .leave_lobby(steamworks::LobbyId::from_raw(id));
+    }
+
+    pub(super) fn request_lobbies(&self, lobby: Lobby) {
+        self.client.matchmaking().request_lobby_list(move |result| {
+            if let Ok(list) = result {
+                lobby_lock(&lobby).list = list.iter().map(steamworks::LobbyId::raw).collect();
+            }
+        });
+    }
+
+    pub(super) fn invite_friends(&self, id: u64) -> bool {
+        self.client
+            .friends()
+            .activate_invite_dialog(steamworks::LobbyId::from_raw(id));
+        true
+    }
+}
+
+/// Remembers lobbies friends invite the player to: Steam's "Join Game"
+/// while the game runs, and `+connect_lobby <id>` when Steam starts it for
+/// an invite. The callback handle lives as long as the game.
+pub(super) fn watch_invites(client: &Client, lobby: Lobby) -> CallbackHandle {
+    let mut args = std::env::args().skip_while(|a| a != "+connect_lobby");
+    if args.next().is_some()
+        && let Some(id) = args.next().and_then(|a| a.parse::<u64>().ok())
+    {
+        lobby_lock(&lobby).invite = Some(id);
+    }
+    client.register_callback(move |v: steamworks::GameLobbyJoinRequested| {
+        lobby_lock(&lobby).invite = Some(v.lobby_steam_id.raw());
+    })
 }

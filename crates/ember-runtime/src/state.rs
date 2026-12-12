@@ -173,6 +173,8 @@ pub struct GameState {
     /// Steam: off, the editor's simulated Steam or the real client
     /// ([`crate::steam`]); `steam.*` in scripts.
     pub steam: crate::steam::Steam,
+    /// Online multiplayer ([`crate::net`]); `net.*` in scripts.
+    pub net: crate::net::NetState,
     /// The editor's **Play From Here**: the player and the spot it starts
     /// on, kept until the first scene change (see [`PlayFrom`]).
     pub play_from: Option<PlayFrom>,
@@ -329,6 +331,7 @@ impl GameState {
             quit_requested: false,
             play_from: None,
             steam: crate::steam::Steam::default(),
+            net: crate::net::NetState::default(),
             prefabs,
             asset_uploads: AssetUploadQueue::default(),
             scenes: SceneState::default(),

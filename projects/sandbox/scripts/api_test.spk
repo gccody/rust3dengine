@@ -1901,12 +1901,53 @@ fn steam_checks() {
     check(not steam.overlay_active() and not steam.owns_dlc(1234) and not steam.cloud_enabled(), "steam.overlay_active / owns_dlc / cloud_enabled")
 }
 
+// Online multiplayer offline and briefly hosting (sessions with peers are
+// played by crates/ember-runtime/tests/multiplayer.rs). Offline, a game is
+// its own server and owns everything, so single-player code paths work.
+enum NetProbe { Ping(int), Pong }
+
+fn on_net_message(from: int, msg: NetProbe) {
+    check(false, "no network message arrives offline")
+}
+
+pub fn net_probe(v: int) {
+    check(false, "no remote call arrives offline")
+}
+
+fn net_checks() {
+    check(net.status() == "offline" and net.id() == 0 and net.peers().len() == 0, "net.status / id / peers (offline)")
+    check(net.is_server() and not net.is_client() and not net.is_online(), "net.is_server / is_client / is_online (offline)")
+    check(self.is_network_owner and self.network_owner == 0 and self.network_id == 0, "e.is_network_owner / network_owner / network_id (offline)")
+    check(not net.send(1, NetProbe.Ping(3)) and not net.broadcast(NetProbe.Pong), "net.send / broadcast (offline: nothing sent)")
+    check(not net.send_unreliable(2, 5) and not net.broadcast_unreliable("x"), "net.send_unreliable / broadcast_unreliable (offline)")
+    check(not net.rpc(self, "net_probe", 1) and not net.rpc_to(1, self, "net_probe", 1), "net.rpc / rpc_to (offline)")
+    check(not net.entity(12345).valid() and net.ping(1) == 0.0 and net.port() == 0, "net.entity / ping / port (offline)")
+    check(net.lobby() == "" and net.find_lobbies().len() == 0 and net.pending_invite() == "", "net.lobby / find_lobbies / pending_invite (no Steam)")
+    check(not net.host_steam(4) and net.error() != "", "net.host_steam without Steam fails with a reason")
+    check(not net.invite_friends() and not net.join_steam("123"), "net.invite_friends / join_steam without Steam")
+    check(not net.join("no such host:zz") and net.error().contains("port"), "net.join with a bad address fails with a reason")
+    check(not net.kick(2, "bye"), "net.kick (offline)")
+    // Offline, net.spawn is a plain instance.
+    let crate_copy = net.spawn("prefabs/crate.prefab.ron", vec3(40.0, 1.0, 40.0), 1)
+    check(crate_copy.valid() and crate_copy.is_network_owner, "net.spawn (offline: a plain instance)")
+    world.destroy(crate_copy)
+    net.set_max_players(4)
+    check(net.host(0), "net.host on a free port")
+    check(net.status() == "hosting" and net.id() == 1 and net.port() > 0 and net.is_online() and net.is_server(), "net.host: status / id / port")
+    check(net.lan_address() == "" or net.lan_address().contains("."), "net.lan_address")
+    check(not net.host(0), "net.host twice fails")
+    check(net.broadcast(NetProbe.Pong), "net.broadcast while hosting (nobody there yet)")
+    net.leave()
+    check(net.status() == "offline" and net.id() == 0, "net.leave")
+}
+
 fn scene_checks_start() {
     check(not scene.is_loading(), "scene.is_loading when idle")
     check(near(scene.progress(), 1.0), "scene.progress when idle")
     check(scene.current() == "scenes/main.scene.ron", "scene.current")
     check(not game.play_from_here(), "game.play_from_here (a normal run)")
     steam_checks()
+    net_checks()
     check(not scene.cancel_load(), "scene.cancel_load when idle")
     scene.load_async("scenes/additive_test.scene.ron")
     check(scene.is_loading(), "scene.load_async starts a load")

@@ -42,7 +42,8 @@ pub use conditioner::{ConditionedLink, LinkConditions};
 pub use limits::RateLimiter;
 pub use link::{Link, LinkAddr, MemoryHub, MemoryLink, UdpLink};
 pub use session::{
-    Channel, HOST_ID, NetConfig, NetError, NetEvent, NetSession, NetStats, PeerId, SessionState,
+    Channel, HOST_ID, MAX_PEERS, NetConfig, NetError, NetEvent, NetSession, NetStats, PeerId,
+    SessionState,
 };
 
 /// The default port games host on (`net.host(0)` picks a free one).
