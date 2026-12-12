@@ -1217,6 +1217,9 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
         ui.dragging_asset = None;
     }
     super::input_guard::end_frame(&mut ui.input_guard, ui.game_input);
+    // After every widget: a double-click that opens a number field selects
+    // the whole number.
+    super::number_edit::end_frame(&ctx);
     let _ = Action::Quit;
 }
 
