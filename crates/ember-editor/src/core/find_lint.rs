@@ -1016,6 +1016,17 @@ pub(crate) fn find_warnings(
     script_diagnostics(path, source, &diags)
 }
 
+/// The fields the built-in script templates export (see [`field_warnings`]).
+fn template_fields() -> &'static BTreeSet<String> {
+    static FIELDS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    FIELDS.get_or_init(|| {
+        crate::script_templates::SCRIPT_TEMPLATES
+            .iter()
+            .flat_map(|t| scan(t.source).exports.into_keys())
+            .collect()
+    })
+}
+
 /// Warnings for field accesses by a literal name (see the module docs): a
 /// field no script of the project exports and no scene stores, or one every
 /// script declares with a type the accessor cannot read. `scan` is the
@@ -1023,7 +1034,10 @@ pub(crate) fn find_warnings(
 /// field it guards with `has_field("…")` is optional by design (a Door
 /// template whose Switch is not in the project yet), so a missing one is
 /// reported only when another exported name is close enough to be the
-/// one meant.
+/// one meant. The fields of the built-in script templates count as known
+/// (a Checkpoint sets the Spawn point's `respawn_position` before the
+/// level has a Spawn point, behind a check that one exists), but only for
+/// whether a field exists: their types are not this project's.
 fn field_warnings(
     uses: &[&FieldUse],
     project: &ProjectNames,
@@ -1047,7 +1061,10 @@ fn field_warnings(
             types.insert(*t);
         }
         let accessor = f.accessor();
-        if types.is_empty() && !project.stored_fields.contains(&f.text) {
+        if types.is_empty()
+            && !project.stored_fields.contains(&f.text)
+            && !template_fields().contains(&f.text)
+        {
             let consequence = match f.verb {
                 FieldVerb::Has => "`has_field` will always be false".to_string(),
                 _ => format!("`{accessor}` will fail when it runs"),
@@ -1057,6 +1074,7 @@ fn field_warnings(
                 .keys()
                 .chain(&project.stored_fields)
                 .chain(own.keys())
+                .chain(template_fields())
                 .map(String::as_str);
             let close = spark::did_you_mean(&f.text, known);
             if close.is_none() && guarded.contains(f.text.as_str()) {

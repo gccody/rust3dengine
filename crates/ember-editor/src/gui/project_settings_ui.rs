@@ -684,8 +684,16 @@ mod tests {
     /// Clicks a tab once the dialog has settled (it recentres as its
     /// content changes size).
     fn open_tab(h: &mut Harness, label: &str) {
-        h.idle();
-        h.idle();
+        // The dialog grows into place over a few frames after it opens.
+        let mut last = None;
+        for _ in 0..60 {
+            h.idle();
+            let now = h.find(label);
+            if now.is_some() && now == last {
+                break;
+            }
+            last = now;
+        }
         let at = h.find(label).unwrap().center();
         h.click(at);
         h.idle();

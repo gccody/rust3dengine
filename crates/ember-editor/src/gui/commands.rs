@@ -2657,11 +2657,13 @@ pub const PRESETS: &[(&str, &str, &[(&str, &str)])] = &[
             ("Spawn Point", icons::MAP_PIN),
             ("Checkpoint", icons::FLAG),
             ("Kill Zone", icons::SKULL),
+            ("Jump Pad", icons::ARROW_FAT_UP),
             ("Goal", icons::FLAG_CHECKERED),
             ("Coin", icons::COINS),
             ("Moving Platform", icons::ARROWS_HORIZONTAL),
             ("Enemy", icons::GHOST),
             ("Game Rules + HUD", icons::TROPHY),
+            ("Title Screen", icons::GAME_CONTROLLER),
         ],
     ),
     (
@@ -4559,6 +4561,20 @@ mod tests {
     }
 
     #[test]
+    fn the_gameplay_menu_lists_every_gameplay_piece() {
+        let (_, _, pieces) = PRESETS
+            .iter()
+            .find(|(g, _, _)| *g == GAMEPLAY_GROUP)
+            .unwrap();
+        let labels: Vec<&str> = pieces.iter().map(|(n, _)| *n).collect();
+        let expected: Vec<&str> = crate::core::GameplayPreset::ALL
+            .iter()
+            .map(|p| p.label())
+            .collect();
+        assert_eq!(labels, expected, "every piece is in the menu, in order");
+    }
+
+    #[test]
     fn presets_create_entities_at_spawn_point() {
         let dir = tempfile::tempdir().unwrap();
         let mut core = EditorCore::open(dir.path(), true).unwrap();
@@ -4578,8 +4594,15 @@ mod tests {
                     "Checkpoint" | "Goal" => 4,
                     // Trigger root with the coin's disc.
                     "Coin" => 2,
+                    // Trigger root with its disc and arrow.
+                    "Jump Pad" => 3,
                     // Rules, canvas and its three texts.
                     "Game Rules + HUD" => 5,
+                    // Canvas, background, title, the column of three buttons
+                    // with their labels, the Options panel with its title,
+                    // label, slider (track, fill, handle and their areas) and
+                    // Back button.
+                    "Title Screen" => 21,
                     _ => 1,
                 };
                 assert_eq!(core.world.len(), before + expected, "{name}");
@@ -4600,12 +4623,13 @@ mod tests {
             let kinds = core.world.component_kinds(id).unwrap();
             assert!(kinds.iter().any(|k| k.name() == kind), "{name}");
         }
-        // Every group but Empty is a submenu, each short.
+        // Every group but Empty is a submenu, each short enough to fit a
+        // 768-pixel-high screen.
         assert!(
             PRESETS
                 .iter()
                 .skip(1)
-                .all(|(g, icon, items)| { !g.is_empty() && !icon.is_empty() && items.len() <= 8 })
+                .all(|(g, icon, items)| { !g.is_empty() && !icon.is_empty() && items.len() <= 12 })
         );
         // Area and spot lights from the menu hang in front of the camera,
         // above what the view looks at, and shine onto it; area lights are

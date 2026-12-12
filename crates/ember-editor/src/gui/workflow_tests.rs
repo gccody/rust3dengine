@@ -584,7 +584,7 @@ fn new_script_from_a_folders_context_menu_lands_in_that_folder() {
 #[test]
 fn an_unset_entity_field_the_script_uses_says_so_in_the_inspector() {
     let mut h = Harness::new();
-    let src = "export var target: entity\nexport var spare: entity\nfn on_update(dt: float) {\n    target.send(1)\n}\n";
+    let src = "export var target: entity\nexport var spare: entity\nexport var maybe: entity\nexport var my_maybe: entity\nfn on_update(dt: float) {\n    target.send(1)\n    if my_maybe.valid() {\n        my_maybe.send(1)\n    }\n    maybe.send(1)\n}\n";
     h.core
         .write_script("scripts/sender.spk", src, false)
         .unwrap();
@@ -597,7 +597,10 @@ fn an_unset_entity_field_the_script_uses_says_so_in_the_inspector() {
         .unwrap();
     assert_eq!(
         h.core.script_used_entity_exports("scripts/sender.spk"),
-        ["target".to_string()].into_iter().collect()
+        ["maybe".to_string(), "target".to_string()]
+            .into_iter()
+            .collect(),
+        "a field checked with `.valid()` is optional"
     );
     h.core.selection.set(Some(id));
     h.ui.focus_tab(Tab::Inspector);

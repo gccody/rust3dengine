@@ -2,7 +2,8 @@
 //!
 //! A beginner building an obby or a coin hunt needs a spawn point, checkpoints, kill
 //! bricks, a finish line, coins, a moving platform, an enemy and the rules that tie them
-//! together (score, timer, win and lose, restart). Each one is a primitive shape with the
+//! together (score, timer, win and lose, restart), and the title screen a finished game
+//! opens on (a UI canvas, see [`super::ui`]). Each 3D piece is a primitive shape with the
 //! right physics (a solid pad, a trigger that reaches up so a walking character touches
 //! it, a kinematic platform) and the script template that plays it already attached —
 //! the template is written to `scripts/<name>.spk` the first time (an existing file of
@@ -12,7 +13,7 @@
 
 use ember_runtime::core::assets::AssetSource;
 use ember_runtime::core::glam::{Quat, Vec3, Vec4};
-use ember_runtime::core::ui::{UiHAlign, UiRect, UiText};
+use ember_runtime::core::ui::{UiCanvas, UiHAlign, UiRect, UiText};
 use ember_runtime::core::{
     BodyType, CharacterController, Collider, ColliderShape, EntityId, Material, MeshRenderer,
     Primitive, RigidBody, Script, Tags, Transform, World,
@@ -42,11 +43,13 @@ pub enum GameplayPreset {
     Enemy,
     /// The rules (score, timer, win, lose, restart) and the HUD texts they fill.
     GameRules,
+    /// The start menu (Play, Options with a volume slider, Quit) on its own canvas.
+    TitleScreen,
 }
 
 impl GameplayPreset {
     /// Every preset, in menu order.
-    pub const ALL: [GameplayPreset; 9] = [
+    pub const ALL: [GameplayPreset; 10] = [
         GameplayPreset::SpawnPoint,
         GameplayPreset::Checkpoint,
         GameplayPreset::KillZone,
@@ -56,6 +59,7 @@ impl GameplayPreset {
         GameplayPreset::MovingPlatform,
         GameplayPreset::Enemy,
         GameplayPreset::GameRules,
+        GameplayPreset::TitleScreen,
     ];
 
     /// Menu label (also the new entity's name, except for the rules).
@@ -70,6 +74,7 @@ impl GameplayPreset {
             GameplayPreset::MovingPlatform => "Moving Platform",
             GameplayPreset::Enemy => "Enemy",
             GameplayPreset::GameRules => "Game Rules + HUD",
+            GameplayPreset::TitleScreen => "Title Screen",
         }
     }
 
@@ -85,6 +90,7 @@ impl GameplayPreset {
             GameplayPreset::MovingPlatform => "moving_platform",
             GameplayPreset::Enemy => "enemy",
             GameplayPreset::GameRules => "game_rules",
+            GameplayPreset::TitleScreen => "title_screen",
         }
     }
 
@@ -117,6 +123,9 @@ impl GameplayPreset {
             GameplayPreset::GameRules => {
                 "Score, timer, win and lose messages and R to restart, with the HUD texts they fill."
             }
+            GameplayPreset::TitleScreen => {
+                "The menu the game opens on: Play, Options (volume) and Quit. The game waits behind it."
+            }
         }
     }
 
@@ -132,6 +141,7 @@ impl GameplayPreset {
             GameplayPreset::MovingPlatform => ("Moving platform", "scripts/moving_platform.spk"),
             GameplayPreset::Enemy => ("Enemy chaser", "scripts/enemy.spk"),
             GameplayPreset::GameRules => ("Game rules", "scripts/game_rules.spk"),
+            GameplayPreset::TitleScreen => ("Title screen", "scripts/title_screen.spk"),
         }
     }
 }
@@ -225,6 +235,35 @@ fn hud_text(
     )
     .map_err(err)?;
     Ok(e)
+}
+
+/// The title screen canvas's `sort_order`: drawn over the HUD (0) and other canvases.
+pub const TITLE_SORT_ORDER: i32 = 10;
+
+/// The canvas a title screen hides until the game starts: the one holding the texts of
+/// the level's Game Rules (the first entity tagged `game_rules` whose script shows its
+/// score in a UI text), or else a canvas named "HUD" (the starter game's).
+fn rules_hud(w: &World) -> Option<EntityId> {
+    let rules = w.entities().into_iter().find_map(|e| {
+        let rules = w
+            .get::<Tags>(e)
+            .is_some_and(|t| t.0.iter().any(|x| x == "game_rules"));
+        if !rules {
+            return None;
+        }
+        let label = w
+            .get::<Script>(e)
+            .and_then(|s| match s.fields.get("score_label") {
+                Some(ember_runtime::core::FieldValue::Entity(l)) => Some(*l),
+                _ => None,
+            })?;
+        ember_runtime::bindings_ui::canvas_of(w, label)
+    });
+    rules.or_else(|| {
+        w.entities()
+            .into_iter()
+            .find(|&e| w.has::<UiCanvas>(e) && w.name(e) == "HUD")
+    })
 }
 
 /// Nearest an enemy made by Create → Gameplay stands to the player (m, horizontally).
@@ -363,6 +402,11 @@ impl EditorCore {
             .collect();
         let has_entity_field = |fields: &[(String, bool)], name: &str| {
             fields.iter().any(|(n, entity)| n == name && *entity)
+        };
+        // The title screen shows the game's name.
+        let game_title = match self.manifest.name.trim() {
+            "" => "My Game".to_string(),
+            name => name.to_string(),
         };
         let label = preset.label();
         self.edit(&format!("Create {label}"), move |w, _| {
@@ -565,8 +609,7 @@ impl EditorCore {
                 GameplayPreset::GameRules => {
                     // The rules live on an empty entity; the texts on a screen canvas.
                     let canvas = w.spawn_named(super::unique_instance_name(w, "HUD"));
-                    w.insert(canvas, ember_runtime::core::ui::UiCanvas::default())
-                        .map_err(err)?;
+                    w.insert(canvas, UiCanvas::default()).map_err(err)?;
                     // What the rules script shows at the start, so the
                     // scene view's preview matches the game: the collectibles
                     // the level has already, called what they are ("Gems").
@@ -638,6 +681,28 @@ impl EditorCore {
                         }
                     }
                 }
+                GameplayPreset::TitleScreen => {
+                    // A screen canvas drawn over the HUD holds the menu and its script
+                    // (UI events go to the nearest ancestor with the hook).
+                    t = Transform::default();
+                    w.insert(
+                        id,
+                        UiCanvas {
+                            sort_order: TITLE_SORT_ORDER,
+                            ..UiCanvas::default()
+                        },
+                    )
+                    .map_err(err)?;
+                    let menu = super::ui::build_title_menu(w, id, &game_title)?;
+                    let hud = rules_hud(w).map(|h| ("hud", h));
+                    for (field, e) in menu.fields.into_iter().chain(hud) {
+                        if has_entity_field(&fields, field) {
+                            script
+                                .fields
+                                .insert(field.into(), ember_runtime::core::FieldValue::Entity(e));
+                        }
+                    }
+                }
             }
             w.insert(id, t).map_err(err)?;
             w.insert(id, script).map_err(err)?;
@@ -647,7 +712,8 @@ impl EditorCore {
             // A piece built of parts (a coin's disc, a checkpoint's pad,
             // pole and flag) is one object: picked whole in the scene view
             // and shown collapsed in the Hierarchy, like a prefab instance.
-            if !w.children_ordered(id).is_empty() {
+            // A menu is not: its buttons and texts are edited one by one.
+            if preset != GameplayPreset::TitleScreen && !w.children_ordered(id).is_empty() {
                 w.insert(
                     id,
                     ember_runtime::core::EditorFlags {
@@ -796,6 +862,107 @@ mod tests {
             core.create_gameplay(GameplayPreset::Coin, Vec3::ZERO, Some(EntityId(999_999)))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn the_title_screen_is_a_menu_canvas_connected_to_its_script() {
+        use ember_runtime::core::FieldValue;
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.manifest.name = "Sky Hopper".into();
+        let rules = core
+            .create_gameplay(GameplayPreset::GameRules, Vec3::ZERO, None)
+            .unwrap();
+        let title = core
+            .create_gameplay(GameplayPreset::TitleScreen, Vec3::new(3.0, 0.0, 1.0), None)
+            .unwrap();
+        let w = &core.world;
+        assert_eq!(w.name(title), "Title Screen");
+        let canvas = w.get::<UiCanvas>(title).map(|c| c.sort_order);
+        assert_eq!(canvas, Some(TITLE_SORT_ORDER), "drawn over the HUD");
+        assert_eq!(*w.get::<Transform>(title).unwrap(), Transform::default());
+        assert!(
+            !w.editor_flags(title).select_as_group,
+            "its buttons are picked one by one"
+        );
+        let field = |name: &str| match w.get::<Script>(title).unwrap().fields.get(name) {
+            Some(FieldValue::Entity(e)) => *e,
+            other => panic!("{name}: {other:?}"),
+        };
+        // Every part the script talks to is connected, by reference.
+        for (name, part) in [
+            ("menu", "Menu"),
+            ("buttons", "Buttons"),
+            ("play_button", "Play Button"),
+            ("options_button", "Options Button"),
+            ("quit_button", "Quit Button"),
+            ("options_panel", "Options"),
+            ("volume_slider", "Volume Slider"),
+            ("back_button", "Back Button"),
+        ] {
+            let e = field(name);
+            assert_eq!(w.name(e), part);
+            assert_eq!(
+                ember_runtime::bindings_ui::canvas_of(w, e),
+                Some(title),
+                "{part} is on the title canvas"
+            );
+        }
+        // The Game Rules' HUD is hidden until the game starts.
+        let hud = w.parent(w.find_by_name("Score Text").unwrap()).unwrap();
+        assert_eq!(field("hud"), hud);
+        assert!(w.get::<Script>(rules).is_some());
+        // The game's name is the title; the Options panel starts hidden.
+        let heading = w.find_by_name("Title").unwrap();
+        assert_eq!(
+            w.get::<UiText>(heading).map(|t| t.text.clone()).as_deref(),
+            Some("Sky Hopper")
+        );
+        let panel = field("options_panel");
+        assert!(!w.get::<UiRect>(panel).unwrap().visible);
+        let slider = w
+            .get::<ember_runtime::core::ui::UiSlider>(field("volume_slider"))
+            .map(|s| (s.value, s.step, s.fill.is_valid(), s.handle.is_valid()));
+        assert_eq!(slider, Some((1.0, 0.05, true, true)));
+        // The menu lays out inside the screen, the buttons in a column.
+        use ember_runtime::core::glam::Vec2;
+        let screen = Vec2::new(1280.0, 720.0);
+        let layout = core.ui_layout(screen, 1.0);
+        let rect = |name: &str| {
+            let e = core.world.find_by_name(name).unwrap();
+            layout.screen_rect(layout.index_of(e).unwrap())
+        };
+        let (play, options, quit) = (
+            rect("Play Button"),
+            rect("Options Button"),
+            rect("Quit Button"),
+        );
+        assert!(play.max.y <= options.min.y && options.max.y <= quit.min.y);
+        assert!(quit.max.y <= 720.0 && rect("Title").min.y >= 0.0);
+        // Without Game Rules, a canvas called "HUD" is the one hidden.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut plain = EditorCore::open(dir2.path(), true).unwrap();
+        let hud = plain.create_entity("HUD", None, None).unwrap();
+        plain.world.insert(hud, UiCanvas::default()).unwrap();
+        let t = plain
+            .create_gameplay(GameplayPreset::TitleScreen, Vec3::ZERO, None)
+            .unwrap();
+        assert_eq!(
+            plain.world.get::<Script>(t).unwrap().fields.get("hud"),
+            Some(&FieldValue::Entity(hud))
+        );
+        // A project without a name gets a placeholder title.
+        core.manifest.name = String::new();
+        core.create_gameplay(GameplayPreset::TitleScreen, Vec3::ZERO, None)
+            .unwrap();
+        let titles: Vec<String> = core
+            .world
+            .entities()
+            .into_iter()
+            .filter(|&e| core.world.name(e) == "Title")
+            .filter_map(|e| core.world.get::<UiText>(e).map(|t| t.text.clone()))
+            .collect();
+        assert_eq!(titles, ["Sky Hopper", "My Game"]);
     }
 
     #[test]

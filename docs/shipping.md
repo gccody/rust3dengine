@@ -43,6 +43,12 @@ the splash ends (a key or click skips it after a moment) while the splash
 fades out over it. A frame in which the game switched scenes does not count
 either, so loading a level does not eat into a countdown.
 
+**A start menu.** Players expect a game to open on a title screen rather than
+drop them straight into the level. **Create → Gameplay → Title Screen**
+adds one: the game's name, **Play**, **Options** (a volume slider kept for
+the next time the game runs) and **Quit**, usable with the mouse, the
+keyboard and a gamepad, with the level paused behind it until Play.
+
 ## Sharing the game
 
 **A zip.** On the export result page, **Create .zip** packs exactly the

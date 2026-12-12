@@ -419,7 +419,8 @@ You don't have to write every rule yourself. **Create → Gameplay** makes
 ready-to-play pieces with their script already attached — **Spawn Point**,
 **Checkpoint**, **Kill Zone**, **Jump Pad**, **Goal**, **Coin**, **Moving
 Platform**, **Enemy**, **Game Rules + HUD** (a score, a timer, win and lose messages
-and R to restart) — and **Create → Game UI → HUD Text** is a big outlined
+and R to restart), **Title Screen** (the menu the game opens on: Play,
+Options with a volume slider, Quit) — and **Create → Game UI → HUD Text** is a big outlined
 text already pinned to the top-left corner, like the `Score` you made in
 step 7. [Your first obby](#your-first-obby) builds a whole game from them.
 
@@ -629,6 +630,11 @@ negative Z goes away from the camera).
     timer, and shows **You win!** at the goal; press **R** to play again.
     Its options (a time limit, a number of lives, the restart key) are in the
     inspector when you select `Game Rules`.
+13. **Create → Gameplay → Title Screen**. The game now opens on a menu with
+    the project's name, **Play**, **Options** (a volume slider) and
+    **Quit**; the level waits behind it until you press Play, and the arrow
+    keys, Enter and a gamepad work too. Change the title, the button texts
+    and colours by selecting them under `Title Screen` in the Hierarchy.
 
 Press **Play**, click the Scene view and run the course: walk off the pad,
 jump up to the checkpoint, ride the moving platform, hop the red stripe and

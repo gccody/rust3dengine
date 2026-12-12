@@ -12,8 +12,9 @@
 //! the level; a goal waits for the coins and tells the game rules, which
 //! count the score, time out, count lives and restart on R; enemies chase
 //! (straight, or around a wall on a navmesh) and patrol a route, hurting
-//! with a cooldown; doors open with a key or a switch; switches toggle. And
-//! each template missing its partner says what to add instead of failing.
+//! with a cooldown; doors open with a key or a switch; switches toggle; a
+//! title screen made in the editor waits for Play, sets the volume and quits.
+//! And each template missing its partner says what to add instead of failing.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use std::sync::Arc;
 use ember_editor::script_templates;
 use ember_runtime::audio::Audio;
 use ember_runtime::core::assets::AssetSource;
-use ember_runtime::core::glam::{Quat, Vec3};
+use ember_runtime::core::glam::{Quat, Vec2, Vec3};
 use ember_runtime::core::input::Key;
 use ember_runtime::core::pak::{PakAssetSource, PakWriter};
 use ember_runtime::core::project::SimulationSettings;
@@ -1989,4 +1990,166 @@ fn a_player_without_health_still_respawns() {
         .filter(|e| e.message.contains("has no `health` field"))
         .count();
     assert_eq!(said, 1, "said once, not every frame");
+}
+
+/// A level made in the editor with Create > Gameplay > Game Rules + HUD and
+/// Title Screen, saved at [`LEVEL`] so R restarts it, on a 1280×720 screen.
+fn title_level() -> (tempfile::TempDir, SceneFile) {
+    use ember_editor::core::{EditorCore, GameplayPreset};
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.manifest.name = "Sky Hopper".into();
+    core.create_gameplay(GameplayPreset::GameRules, Vec3::ZERO, None)
+        .unwrap();
+    core.create_gameplay(GameplayPreset::TitleScreen, Vec3::ZERO, None)
+        .unwrap();
+    let scene = SceneFile::from_world(&core.world, "Level", SceneSettings::default());
+    (dir, scene)
+}
+
+fn play_title_level(dir: &tempfile::TempDir, scene: &SceneFile) -> Simulation {
+    use ember_runtime::core::assets::FsAssetSource;
+    let assets: Arc<dyn AssetSource> = Arc::new(FsAssetSource::new(dir.path()));
+    let mut sim = Simulation::new(
+        scene,
+        assets,
+        Audio::silent(),
+        &SimulationSettings::default(),
+    )
+    .unwrap();
+    sim.set_scene_path(LEVEL);
+    sim.set_scene_override(LEVEL, scene.clone()).unwrap();
+    sim.state.screen_size = Vec2::new(1280.0, 720.0);
+    sim.start();
+    sim.step_frames(2, DT);
+    sim
+}
+
+/// Presses and releases `key` (one frame each).
+fn tap(sim: &mut Simulation, key: Key) {
+    hold(sim, key, 1);
+    sim.step_frames(1, DT);
+}
+
+fn focused(sim: &Simulation) -> Option<String> {
+    sim.state
+        .ui_system
+        .focused()
+        .map(|e| sim.state.world.name(e).to_string())
+}
+
+/// Whether the UI element called `name` is laid out (visible with its parents).
+fn shown(sim: &Simulation, name: &str) -> bool {
+    let e = sim.state.world.find_by_name(name).unwrap();
+    sim.state
+        .ui_system
+        .layout()
+        .is_some_and(|l| l.index_of(e).is_some())
+}
+
+fn click_on(sim: &mut Simulation, name: &str) {
+    use ember_runtime::core::input::MouseButton;
+    let e = sim.state.world.find_by_name(name).unwrap();
+    let l = sim.state.ui_system.layout().unwrap();
+    let r = l.screen_rect(l.index_of(e).unwrap());
+    sim.state.input.set_mouse_position((r.min + r.max) * 0.5);
+    sim.step_frames(1, DT);
+    sim.state.input.press_mouse(MouseButton::Left);
+    sim.step_frames(1, DT);
+    sim.state.input.release_mouse(MouseButton::Left);
+    sim.step_frames(1, DT);
+}
+
+fn clock(sim: &Simulation) -> f64 {
+    let rules = sim.state.world.find_by_name("Game Rules").unwrap();
+    match sim.state.script_export(rules, "clock") {
+        Some(Value::Float(f)) => f,
+        other => panic!("clock: {other:?}"),
+    }
+}
+
+#[test]
+fn the_title_screen_waits_for_play_and_sets_the_volume() {
+    let (dir, scene) = title_level();
+    let mut sim = play_title_level(&dir, &scene);
+    let find = |sim: &Simulation, name: &str| sim.state.world.find_by_name(name).unwrap();
+    let title = find(&sim, "Title Screen");
+    let hud = find(&sim, "HUD");
+    // The menu is open, the game waits behind it and the HUD is hidden.
+    assert!(flag(&sim, title, "open"));
+    assert!(shown(&sim, "Play Button") && shown(&sim, "Title"));
+    assert!(!shown(&sim, "Volume Slider"), "Options starts closed");
+    assert_eq!(sim.state.time.time_scale, 0.0);
+    assert!(!sim.state.world.is_active(hud));
+    sim.step_frames(30, DT);
+    assert_eq!(clock(&sim), 0.0, "the clock waits for Play");
+    // Keyboard players start on Play and walk down to Options.
+    sim.state.input.set_mouse_position(Vec2::new(5.0, 5.0));
+    assert_eq!(focused(&sim).as_deref(), Some("Play Button"));
+    tap(&mut sim, Key::Down);
+    assert_eq!(focused(&sim).as_deref(), Some("Options Button"));
+    tap(&mut sim, Key::Enter);
+    assert!(shown(&sim, "Volume Slider") && !shown(&sim, "Play Button"));
+    assert_eq!(focused(&sim).as_deref(), Some("Volume Slider"));
+    // The slider sets the master volume, by its step.
+    assert!((sim.state.audio.master_volume() - 1.0).abs() < 1e-6);
+    tap(&mut sim, Key::Left);
+    tap(&mut sim, Key::Left);
+    assert!((sim.state.audio.master_volume() - 0.9).abs() < 1e-5);
+    // Down to Back, Enter: back to the buttons, on Options.
+    tap(&mut sim, Key::Down);
+    assert_eq!(focused(&sim).as_deref(), Some("Back Button"));
+    tap(&mut sim, Key::Enter);
+    assert!(!shown(&sim, "Volume Slider") && shown(&sim, "Play Button"));
+    assert_eq!(focused(&sim).as_deref(), Some("Options Button"));
+    // Options and Back with the mouse.
+    click_on(&mut sim, "Options Button");
+    assert!(shown(&sim, "Back Button"));
+    click_on(&mut sim, "Back Button");
+    assert!(shown(&sim, "Quit Button"));
+    // Play starts the game: the menu goes, the HUD comes, the clock runs.
+    click_on(&mut sim, "Play Button");
+    assert!(!flag(&sim, title, "open"));
+    assert!(!shown(&sim, "Title") && !shown(&sim, "Play Button"));
+    assert_eq!(sim.state.time.time_scale, 1.0);
+    assert!(sim.state.world.is_active(hud));
+    assert_eq!(sim.state.ui_system.focused(), None);
+    sim.step_frames(60, DT);
+    assert!(clock(&sim) > 0.9, "{}", clock(&sim));
+    // R restarts the level straight into the game, keeping the volume.
+    hold(&mut sim, Key::R, 1);
+    sim.step_frames(3, DT);
+    let title = find(&sim, "Title Screen");
+    assert!(!flag(&sim, title, "open"));
+    assert!(!shown(&sim, "Play Button"));
+    assert_eq!(sim.state.time.time_scale, 1.0);
+    assert!(sim.state.world.is_active(find(&sim, "HUD")));
+    assert!((sim.state.audio.master_volume() - 0.9).abs() < 1e-5);
+    assert_no_errors(&sim);
+}
+
+#[test]
+fn the_title_screen_quits_and_can_show_on_every_restart() {
+    let (dir, mut scene) = title_level();
+    let mut sim = play_title_level(&dir, &scene);
+    click_on(&mut sim, "Quit Button");
+    assert!(sim.state.quit_requested);
+    // With `show_on_restart`, a restart opens the menu again.
+    let w = scene.to_world().unwrap();
+    let title = w.find_by_name("Title Screen").unwrap();
+    w.get_mut::<Script>(title)
+        .unwrap()
+        .fields
+        .insert("show_on_restart".into(), FieldValue::Bool(true));
+    scene = SceneFile::from_world(&w, "Level", SceneSettings::default());
+    let mut sim = play_title_level(&dir, &scene);
+    click_on(&mut sim, "Play Button");
+    assert_eq!(sim.state.time.time_scale, 1.0);
+    hold(&mut sim, Key::R, 1);
+    sim.step_frames(3, DT);
+    let title = sim.state.world.find_by_name("Title Screen").unwrap();
+    assert!(flag(&sim, title, "open"));
+    assert!(shown(&sim, "Play Button"));
+    assert_eq!(sim.state.time.time_scale, 0.0);
+    assert_no_errors(&sim);
 }

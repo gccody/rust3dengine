@@ -168,6 +168,13 @@ pub const SCRIPT_TEMPLATES: &[ScriptTemplate] = &[
         body: None,
     },
     ScriptTemplate {
+        name: "Title screen",
+        description: "The start menu: Play, Options (a volume slider kept for the next run) and Quit, keyboard and gamepad included. The game waits behind it. Put it on a screen canvas (Create > Gameplay > Title Screen builds one).",
+        source: include_str!("../templates/scripts/title_screen.spk"),
+        tags: &[],
+        body: None,
+    },
+    ScriptTemplate {
         name: "Enemy chaser",
         description: "Chases the player when it comes near (around walls with a navmesh) and hurts it on touch. Walks with a Character Controller.",
         source: include_str!("../templates/scripts/enemy_chaser.spk"),
@@ -301,6 +308,17 @@ const WORD_RULES: &[(&str, &[&str])] = &[
     (
         "Switch",
         &["switch", "button", "lever", "plate", "pressureplate"],
+    ),
+    (
+        "Title screen",
+        &[
+            "title",
+            "titlescreen",
+            "menu",
+            "mainmenu",
+            "startmenu",
+            "startscreen",
+        ],
     ),
     (
         "Game rules",
@@ -448,15 +466,16 @@ pub fn suggested(world: &ember_runtime::core::World, id: ember_runtime::core::En
     let named = template_named_by(&world.name(id), &tags);
     if world.has::<UiRect>(id) || world.has::<UiCanvas>(id) {
         // A "Start Button" is no Switch, a "Game Over" text no Game rules; a "HUD"
-        // canvas may hold the rules.
-        return if named == Some("Game rules") && world.has::<UiCanvas>(id) {
-            index("Game rules")
-        } else {
-            0
+        // canvas may hold the rules, a "Main Menu" canvas is a title screen.
+        return match named {
+            Some(t @ ("Game rules" | "Title screen")) if world.has::<UiCanvas>(id) => index(t),
+            _ => 0,
         };
     }
     match named {
         Some("Hazard") if !world.has::<Collider>(id) => {}
+        // The menu needs a canvas to draw on.
+        Some("Title screen") => {}
         Some("Player controller") if rolling_ball => return index("Rolling ball"),
         Some(template) => return index(template),
         None => {}
@@ -552,6 +571,22 @@ mod tests {
     }
 
     #[test]
+    fn no_template_takes_escape_from_the_built_in_pause_menu() {
+        // A script handling Escape turns the exported game's pause menu
+        // off for the whole game (`ember_runtime::pause_menu`): a menu
+        // template doing it would leave fullscreen players without a way
+        // out once the game runs.
+        for t in SCRIPT_TEMPLATES {
+            assert_eq!(
+                ember_runtime::pause_menu::script_escape_use(t.source),
+                None,
+                "{}",
+                t.name
+            );
+        }
+    }
+
+    #[test]
     fn lookup_by_name() {
         assert!(source("Hazard").contains("fn hurt"));
         assert_eq!(source("No such template"), "");
@@ -581,6 +616,15 @@ mod tests {
         let wall = w.spawn_named("Wall");
         w.insert(wall, Collider::default()).unwrap();
         assert_eq!(name(&w, wall), "Empty");
+        let menu = w.spawn_named("Main Menu");
+        assert_eq!(name(&w, menu), "Empty", "a menu needs a canvas");
+        w.insert(menu, ember_runtime::core::UiCanvas::default())
+            .unwrap();
+        assert_eq!(name(&w, menu), "Title screen");
+        let title = w.spawn_named("Title Screen");
+        w.insert(title, ember_runtime::core::UiCanvas::default())
+            .unwrap();
+        assert_eq!(name(&w, title), "Title screen");
         let cam = w.spawn_named("Camera");
         w.insert(cam, Camera::default()).unwrap();
         assert_eq!(name(&w, cam), "Follow camera");

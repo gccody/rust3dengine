@@ -967,7 +967,7 @@ pub(crate) mod tests {
             lang: LANG_EN_US,
             data: b"<assembly/>".to_vec(),
         };
-        let with_manifest = replace_resources(&out, &[], &[manifest.clone()]).unwrap();
+        let with_manifest = replace_resources(&out, &[], std::slice::from_ref(&manifest)).unwrap();
         let again = brand_executable(
             &with_manifest,
             &[checker(48)],
@@ -1011,7 +1011,7 @@ pub(crate) mod tests {
             lang: 0,
             data: vec![1, 2, 3],
         };
-        let out = replace_resources(&tiny_exe(), &[], &[named.clone()]).unwrap();
+        let out = replace_resources(&tiny_exe(), &[], std::slice::from_ref(&named)).unwrap();
         assert_eq!(read_resources(&out).unwrap(), vec![named]);
     }
 
