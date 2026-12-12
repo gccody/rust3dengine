@@ -2882,6 +2882,7 @@ impl SceneRenderer {
         let mut particles = std::mem::take(&mut self.particles);
         crate::particles::extract(
             world,
+            settings.environment.effective_exposure_ev(),
             &mut particles,
             &|id| drawn(id).matrix(),
             &mut |path| self.particle_texture(ctx, assets, path),

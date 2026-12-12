@@ -38,7 +38,7 @@ fn run(sys: &mut ParticleSystem, w: &mut World, frames: u32, dt: f64) {
 
 fn extracted(w: &World) -> ParticleExtraction {
     let mut out = ParticleExtraction::default();
-    extract(w, &mut out, &|_| Mat4::IDENTITY, &mut |_| None);
+    extract(w, 0.0, &mut out, &|_| Mat4::IDENTITY, &mut |_| None);
     out
 }
 

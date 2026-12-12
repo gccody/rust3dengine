@@ -949,6 +949,13 @@ pub struct ParticleEmitter {
     pub color_alt: Option<Vec4>,
     /// Brightness multiplier (above 1 glows through bloom).
     pub intensity: f32,
+    /// How much the scene's exposure brightens or darkens the particles, like the
+    /// exposure weight of Unity's emissive materials: 1 (the default) is physical, the
+    /// same light as a lamp of this brightness, so a night exposure several stops up
+    /// blows a fire out to white; 0 looks the same on screen at any exposure (as authored
+    /// at 0 EV); in between follows the exposure that fraction of its stops. Self-lit
+    /// effects meant to read in day and night scenes alike (fire, magic) use a low weight.
+    pub exposure_weight: f32,
     /// World-space acceleration (m/s²), e.g. `(0, -9.81, 0)` for falling sparks.
     pub gravity: Vec3,
     /// Air resistance: the velocity decays by `exp(-drag · dt)` (1/s).
@@ -1342,6 +1349,7 @@ impl Default for ParticleEmitter {
             color: Vec4::new(1.0, 0.7, 0.35, 1.0),
             color_alt: None,
             intensity: 1.0,
+            exposure_weight: 1.0,
             gravity: Vec3::ZERO,
             drag: 0.0,
             size_over_lifetime: ParticleCurve::default(),
@@ -1488,6 +1496,20 @@ impl ParticleEmitter {
         finite_or(self.intensity, 1.0).clamp(0.0, 1000.0)
     }
 
+    /// [`Self::exposure_weight`] made finite and within `0..=1`.
+    pub fn exposure_weight_clamped(&self) -> f32 {
+        finite_or(self.exposure_weight, 1.0).clamp(0.0, 1.0)
+    }
+
+    /// The brightness the particles are drawn with under a scene exposure of
+    /// `exposure_ev` stops: [`Self::intensity_clamped`] taken back by the part of the
+    /// exposure the [`Self::exposure_weight`] leaves out, so a weight of 0 shows the same
+    /// on screen at any exposure.
+    pub fn exposed_intensity(&self, exposure_ev: f32) -> f32 {
+        let ev = finite_or(exposure_ev, 0.0).clamp(-30.0, 30.0);
+        self.intensity_clamped() * (-(1.0 - self.exposure_weight_clamped()) * ev).exp2()
+    }
+
     /// The sub-emitters that are used (the first [`MAX_SUB_EMITTERS`] with a valid target,
     /// none while the Sub-emitters module is off).
     pub fn active_sub_emitters(&self) -> impl Iterator<Item = &SubEmitter> {
@@ -1558,6 +1580,30 @@ impl ParticleEmitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The exposure weight: 1 follows the scene's exposure (physical), 0 cancels it out
+    /// (the same on screen at any exposure), and odd values are tamed.
+    #[test]
+    fn the_exposure_weight_takes_back_part_of_the_exposure() {
+        let mut e = ParticleEmitter {
+            intensity: 2.0,
+            ..ParticleEmitter::default()
+        };
+        assert_eq!(e.exposed_intensity(5.0), 2.0, "physical by default");
+        e.exposure_weight = 0.0;
+        assert!((e.exposed_intensity(5.0) - 2.0 / 32.0).abs() < 1e-6);
+        assert!((e.exposed_intensity(-2.0) - 8.0).abs() < 1e-5);
+        e.exposure_weight = 0.5;
+        assert!((e.exposed_intensity(4.0) - 0.5).abs() < 1e-6);
+        e.exposure_weight = f32::NAN;
+        assert_eq!(e.exposure_weight_clamped(), 1.0);
+        e.exposure_weight = 7.0;
+        assert_eq!(e.exposure_weight_clamped(), 1.0);
+        assert!(e.exposed_intensity(f32::INFINITY).is_finite());
+        // Older files without the field stay physical.
+        let old: ParticleEmitter = ron::from_str("(intensity: 3.0)").unwrap();
+        assert_eq!(old.exposure_weight, 1.0);
+    }
 
     #[test]
     fn ranges_sample_between_bounds_and_survive_garbage() {

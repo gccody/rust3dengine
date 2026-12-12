@@ -194,6 +194,25 @@ the Render stage's **+**:
   scene's own lights leave free (a placed lamp never goes dark because of an
   effect). The card shows how many lights the emitter can carry.
 
+## Bright effects and exposure
+
+A particle's **Intensity** is absolute HDR light, like a lamp's. The scene's
+exposure then brightens or darkens the whole image, particles included: that
+is right for sparks lighting a cave, but a torch flame tuned in daylight blows
+out to a white blob once the Night preset (or auto exposure) opens the
+exposure by six stops.
+
+**Exposure weight** (Start Color card, next to Intensity) says how much of the
+scene's exposure reaches the particles. **1** is physical (the default for
+every effect but Fire). **0** looks the same on screen at any exposure (a UI
+marker in the world). In between, the particles take only that share of the
+exposure: at **0.2**, the Fire preset's value, a night exposure of +6 stops
+brightens a flame by about 2.3× instead of 64×, so it still reads as orange
+fire with a hot core, and still blooms. Unity's HDRP calls the same control
+*exposure weight*; Unreal's *Exposure compensation* on an emissive material
+is the same idea. Scripts and RPC set it as `exposure_weight` on
+`particle_emitter`.
+
 ## Recipes
 
 * **Campfire:** Fire preset on a log mesh, plus a Smoke preset as a child 0.6 m

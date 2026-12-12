@@ -264,6 +264,9 @@ impl EffectPreset {
                 color: Vec4::new(1.0, 0.6, 0.2, 1.0),
                 color_alt: Some(Vec4::new(1.0, 0.45, 0.12, 1.0)),
                 intensity: 2.2,
+                // A torch reads as a flame in a night scene too, not a white blob: the
+                // night exposure brightens it by only a fifth of its stops.
+                exposure_weight: 0.2,
                 // Buoyancy is the Force module (see `modules`).
                 drag: 0.6,
                 noise: ParticleNoise {
@@ -488,6 +491,13 @@ mod tests {
             "many overlapping tongues"
         );
         assert!(fire.soft_distance > 0.0);
+        // A night exposure (+6 stops) does not blow the flame out to white: it gets
+        // brighter on screen, by far fewer stops than a lamp.
+        let night = fire.exposed_intensity(6.0) * 6.0f32.exp2();
+        assert!(
+            night > fire.intensity && night < 4.0 * fire.intensity,
+            "{night}"
+        );
         // Animated flame tongues that stay upright.
         let flame = BuiltinParticleTexture::Flame;
         assert_eq!(fire.texture.as_deref(), Some(flame.path().as_str()));
