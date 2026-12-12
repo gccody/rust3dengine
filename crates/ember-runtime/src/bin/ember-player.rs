@@ -381,6 +381,8 @@ impl Player {
         let window = Arc::new(event_loop.create_window(attrs).context("creating window")?);
         self.window = Some(window.clone());
         self.gfx = Some(self.build_gfx(event_loop, window)?);
+        // The window draws the world every frame: emitters may simulate on the GPU.
+        self.sim.state.particles.set_gpu(true);
         self.sync_window_state();
         Ok(())
     }

@@ -173,6 +173,7 @@ mod tests {
             axis: Vec3::Y,
             trail: NO_TRAIL,
             serial: 0,
+            gpu_slot: crate::particles::NO_GPU_SLOT,
         }
     }
 

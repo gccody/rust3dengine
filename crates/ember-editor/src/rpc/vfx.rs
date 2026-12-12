@@ -16,7 +16,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "particles.info",
         params: "",
-        doc: "Particle emitters of the active world (edit or play) in entity order: {preview, playing, total_particles, emitters: [{id, name, active, playing, stopped, particles, max_particles}]}.",
+        doc: "Particle emitters of the active world (edit or play) in entity order: {preview, playing, gpu, total_particles, emitters: [{id, name, active, playing, stopped, particles, max_particles, gpu}]} (gpu: a renderer may simulate emitters on the GPU; per emitter: the GPU simulates it).",
     },
     MethodDoc {
         name: "particles.control",

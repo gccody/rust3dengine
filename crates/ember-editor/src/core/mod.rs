@@ -1861,6 +1861,8 @@ impl EditorCore {
         self.warn_about_triggers();
         sim.configure_audio(&self.manifest.audio);
         sim.set_save_backend(self.play_save_backend()?);
+        // The viewport's renderer simulates GPU emitters, as in the player.
+        sim.state.particles.set_gpu(self.gpu_particles());
         self.configure_debugger(&mut sim);
         prepare(&mut sim.state.world);
         sim.start();

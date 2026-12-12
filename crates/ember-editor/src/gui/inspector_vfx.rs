@@ -15,7 +15,8 @@ use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::lod::{MAX_LOD_FADE_TIME, MAX_LOD_LEVELS, default_screen_size};
 use ember_runtime::core::particles::{
     BuiltinParticleTexture, CurveKey, GradientKey, MAX_BURST_COUNT, MAX_BURST_CYCLES, MAX_BURSTS,
-    MAX_CURVE_KEYS, MAX_FLIPBOOK_EDGE, MAX_LIFETIME, MAX_NOISE_OCTAVES, MAX_PARTICLES, MAX_RATE,
+    MAX_CURVE_KEYS, MAX_FLIPBOOK_EDGE, MAX_GPU_PARTICLES, MAX_LIFETIME, MAX_NOISE_OCTAVES,
+    MAX_PARTICLES, MAX_RATE,
 };
 use ember_runtime::core::{
     EmitterShape, EntityId, FloatRange, Lod, LodChoice, LodLevel, MeshRenderer, MeshSource,
@@ -164,12 +165,31 @@ pub fn status_text(state: Option<&ParticleState>, max: u32, preview: bool) -> St
     let (count, what) = match state {
         None if preview => (0, "waiting for the preview"),
         None => (0, "not simulated"),
-        Some(s) if s.is_playing() => (s.particles().len(), "playing"),
-        Some(s) if s.is_stopped() => (s.particles().len(), "stopped"),
-        Some(s) if s.particles().is_empty() => (0, "finished"),
-        Some(s) => (s.particles().len(), "finishing"),
+        Some(s) if s.is_playing() => (s.live_count(), "playing"),
+        Some(s) if s.is_stopped() => (s.live_count(), "stopped"),
+        Some(s) if s.live_count() == 0 => (0, "finished"),
+        Some(s) => (s.live_count(), "finishing"),
     };
-    format!("{count} / {max} particles · {what}")
+    let gpu = if state.is_some_and(ParticleState::on_gpu) {
+        " · GPU"
+    } else {
+        ""
+    };
+    format!("{count} / {max} particles · {what}{gpu}")
+}
+
+/// What the "Simulate on GPU" row says under the checkbox: why the CPU simulates an emitter
+/// that asks for the GPU (`allowed`: whether this host draws on a GPU), or `None`.
+pub fn gpu_hint(e: &ParticleEmitter, allowed: bool) -> Option<String> {
+    if !e.gpu {
+        return None;
+    }
+    if let Some(reason) = e.gpu_unsupported_reason() {
+        return Some(format!(
+            "Simulated on the CPU: the GPU path has no {reason}."
+        ));
+    }
+    (!allowed).then(|| "Simulated on the CPU here (no viewport draws it).".to_string())
 }
 
 /// A new coarser level for `lod`: the previous level's mesh (or `lod0`) and half its
@@ -235,7 +255,8 @@ fn preview_strip(
     let world = core.active_world();
     let state = world.get::<ParticleState>(id);
     let preview = !core.is_playing() && core.particle_preview_enabled();
-    let status = status_text(state.as_deref(), e.max_particles_clamped(), preview);
+    let max = e.capacity(state.as_deref().is_some_and(ParticleState::on_gpu));
+    let status = status_text(state.as_deref(), max, preview);
     let playing = state.as_deref().is_some_and(ParticleState::is_playing);
     drop(state);
     let mut action = None;
@@ -338,15 +359,35 @@ pub(super) fn particle_emitter_ui(
     c |= row_with_tip(
         u,
         "Max particles",
-        Some("Hard cap of live particles (memory is reserved for this many)."),
+        Some(
+            "Hard cap of live particles (memory is reserved for this many). Up to 100 000 on the CPU, about a million on the GPU.",
+        ),
         |u| {
-            widgets::number(
-                u,
-                egui::DragValue::new(&mut e.max_particles).range(1..=MAX_PARTICLES),
-            )
-            .changed()
+            let cap = if e.gpu {
+                MAX_GPU_PARTICLES
+            } else {
+                MAX_PARTICLES
+            };
+            widgets::number(u, egui::DragValue::new(&mut e.max_particles).range(1..=cap)).changed()
         },
     );
+    // Disabled (not hidden) while a CPU-only module is on; still switchable off.
+    let reason = e.gpu_unsupported_reason();
+    let tip = match reason {
+        Some(r) => format!("Not available with {r} (the GPU path has none)."),
+        None => "Simulate the particles in a compute shader: hundreds of thousands per \
+                 emitter. Headless runs still simulate on the CPU."
+            .to_string(),
+    };
+    c |= row_with_tip(u, "Simulate on GPU", Some(&tip), |u| {
+        u.add_enabled_ui(e.gpu || reason.is_none(), |u| {
+            widgets::checkbox(u, &mut e.gpu).changed()
+        })
+        .inner
+    });
+    if let Some(hint) = gpu_hint(&e, core.gpu_particles()) {
+        widgets::hint(u, &hint);
+    }
     c |= bursts_editor(u, id, &mut e.bursts);
 
     heading(u, icons::CIRCLE_HALF, "Shape");
@@ -1131,6 +1172,17 @@ mod tests {
         assert!(status_text(Some(&s), 5, false).ends_with("playing"));
         s.stop();
         assert!(status_text(Some(&s), 5, false).ends_with("stopped"));
+    }
+
+    #[test]
+    fn gpu_hints_say_why_the_cpu_simulates() {
+        let mut e = ParticleEmitter::default();
+        assert_eq!(gpu_hint(&e, true), None);
+        e.gpu = true;
+        assert_eq!(gpu_hint(&e, true), None);
+        assert!(gpu_hint(&e, false).unwrap().contains("no viewport"));
+        e.trails.enabled = true;
+        assert!(gpu_hint(&e, true).unwrap().contains("no trails"));
     }
 
     #[test]

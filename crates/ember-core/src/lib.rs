@@ -125,10 +125,10 @@ pub use par_write::WriteTargets;
 pub use particle_presets::EffectPreset;
 pub use particles::{
     BUILTIN_TEXTURE_PREFIX, BuiltinParticleTexture, CollisionPlane, CurveInterpolation,
-    EmitterShape, Flipbook, FloatRange, MAX_NOISE_OCTAVES, MeshParticleAlign, ParticleBlend,
-    ParticleBurst, ParticleCollision, ParticleCurve, ParticleEmitter, ParticleGradient,
-    ParticleLights, ParticleMesh, ParticleNoise, ParticleTrails, SimulationSpace, SubEmitter,
-    SubEmitterTrigger, TrailMode, TrailTextureMode,
+    EmitterShape, Flipbook, FloatRange, MAX_GPU_PARTICLES, MAX_NOISE_OCTAVES, MeshParticleAlign,
+    ParticleBlend, ParticleBurst, ParticleCollision, ParticleCurve, ParticleEmitter,
+    ParticleGradient, ParticleLights, ParticleMesh, ParticleNoise, ParticleTrails, SimulationSpace,
+    SubEmitter, SubEmitterTrigger, TrailMode, TrailTextureMode,
 };
 pub use persistent::Persistent;
 pub use physics::{

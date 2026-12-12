@@ -1373,6 +1373,31 @@ procedural soft round dot), a flipbook grid and a `ParticleBlendMode`.
   per frame (expansion plus the upload copy) and nothing measurable at the few thousand
   points that 16-point trails on a few hundred particles make, so it is not done.
 
+- **GPU-simulated emitters.** `FrameDesc::gpu_particles` (`GpuParticleEmitter`) and
+  `FrameDesc::gpu_particle_spawns` (`GpuParticleSpawn`) describe emitters whose particles
+  live in a storage buffer the renderer keeps between frames (`gpu_particles.rs`,
+  `renderer/gpu_particles.rs`). The caller spawns: every new particle arrives once, already
+  in its pool slot, with its birth number (`serial`); the renderer keeps per pool the
+  emitter clock it advanced to, the clear `generation` and the last birth it wrote, so a
+  frame only *describes* the emitter and several renderers of one world (the editor's quad
+  view) each keep their own pool in step. Per frame a compute pass (`cs_advance`, 64 per
+  workgroup) advances the pool's active slots by the clock's progress (at most 1 s):
+  gravity, drag, the turbulence field (a WGSL port of the CPU value noise, same constants)
+  and the speed and spin curves, integrated like the CPU step; then `cs_spawn` writes the
+  births the pool does not hold yet, so a particle born this frame is not advanced twice.
+  Curves and the colour × alpha gradient arrive baked to 32 samples. The draw
+  (`vs_gpu_particle` in `gpu_particles.wgsl`) expands every active slot into a billboard
+  through the same `particle_billboard()` and fragment shaders as CPU particles (free slots
+  are moved outside the clip volume); its pool and parameters share bind group 1 with the
+  texture (bindings 9 and 10), which keeps the pipeline within four groups. GPU draws join
+  the back-to-front interleaving of batches and trails by their emitter's centre; their
+  particles are not sorted among themselves. Pools are keyed by `GpuParticleEmitter::pool`,
+  recreated when the capacity changes (at most 2²⁰ slots) and freed after
+  `GPU_POOL_GRACE_FRAMES` frames without a mention. `drawn_gpu_particle_slots()` and
+  `gpu_particle_pool_count()` report them. The runtime side (slot accounting, which
+  emitters qualify) is in `ember-runtime/src/particles.rs`; measured costs in
+  [vfx.md](vfx.md#gpu-simulation).
+
 ### Skinning and morph targets
 
 A `DrawItem` with `deform: Some(Deform { joint_offset, joint_count, weight_offset,

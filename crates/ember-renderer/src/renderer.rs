@@ -20,6 +20,7 @@ pub(crate) use gi_surface::SURFACE_ATLAS_FORMAT;
 mod instances;
 mod outline_flood;
 pub use instances::MAX_FRAME_MESH_INSTANCES;
+mod gpu_particles;
 mod particles;
 mod passes;
 mod probes;

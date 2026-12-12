@@ -388,6 +388,8 @@ pub fn record_scene(
         None => Simulation::from_scene_path(&scene, assets, Audio::silent(), &manifest.simulation)
             .map_err(MovieError::Scene)?,
     };
+    // Every simulated frame is rendered: emitters may simulate on the GPU.
+    sim.state.particles.set_gpu(true);
     let director = match &settings.sequence {
         Some(path) => Some(attach_sequence(&mut sim, path)?),
         None => None,

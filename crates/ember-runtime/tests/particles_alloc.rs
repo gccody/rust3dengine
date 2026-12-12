@@ -1,6 +1,6 @@
 //! Allocation-free steady state of the per-frame particle update (collisions with planes
-//! and colliders, sub-emitters included) and extraction (billboards, trails and ribbons,
-//! mesh particles), and of the per-view reflection probe and
+//! and colliders, sub-emitters and GPU-simulated emitters included) and extraction
+//! (billboards, trails and ribbons, mesh particles, GPU emitters), and of the per-view reflection probe and
 //! post-process volume gathering of scenes without either.
 //!
 //! This test binary installs a counting global allocator, so it lives in its own file: the
@@ -175,8 +175,33 @@ fn allocations(n: usize, frames: usize) -> usize {
             inherit_color: true,
         }];
     }
+    // A GPU-simulated emitter per four (slot bookkeeping and the GPU extraction).
+    for i in 0..n.div_ceil(4) {
+        let id = world.spawn_named(format!("Gpu{i}"));
+        world.insert(id, Transform::default()).unwrap();
+        world
+            .insert(
+                id,
+                ParticleEmitter {
+                    gpu: true,
+                    rate: 240.0,
+                    lifetime: FloatRange { min: 0.5, max: 1.0 },
+                    speed_over_lifetime: curve(true),
+                    alpha_over_lifetime: curve(i % 2 == 0),
+                    noise: ParticleNoise {
+                        strength: 1.0,
+                        ..ParticleNoise::default()
+                    },
+                    seed: 1000 + i as u64,
+                    ..ParticleEmitter::default()
+                },
+            )
+            .unwrap();
+        ids.push(id);
+    }
     world.update_global_transforms();
     let mut system = ParticleSystem::new();
+    system.set_gpu(true);
     let mut extraction = ParticleExtraction::default();
     let mut trails = TrailExtraction::default();
     let mut meshes = MeshExtraction::default();
@@ -197,6 +222,7 @@ fn allocations(n: usize, frames: usize) -> usize {
         particle_meshes::extract(world, &mut meshes, &transform);
         let allocated = ALLOCATIONS.load(Ordering::Relaxed) - before;
         let drawn = extraction.instances.len() + meshes.instances.len();
+        assert_eq!(extraction.gpu.len(), n.div_ceil(4));
         (allocated, drawn, trails.points.len())
     };
     // Three seconds: every emitter has looped and its pool reached its peak.

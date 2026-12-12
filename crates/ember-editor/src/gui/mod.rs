@@ -812,6 +812,8 @@ impl App {
         )));
         // The previews' worker filters skies on this device (never the UI thread).
         self.ui.previews.set_gpu(ctx.clone());
+        // The viewport draws the world every frame: emitters may simulate on the GPU.
+        self.core.set_gpu_particles(true);
         self.gpu = Some(Gpu {
             window,
             ctx,

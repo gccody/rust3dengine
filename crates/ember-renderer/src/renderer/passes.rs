@@ -1940,6 +1940,7 @@ impl Renderer {
         if let Some(lighting_group) = &self.lighting_group {
             self.encode_fx_pre(encoder, &plan.fx, lighting_group);
         }
+        self.encode_gpu_particles(encoder);
         let particles = plan.debug != DebugView::Overdraw && self.has_particle_draws();
         let flood = self.encode_flood_outlines(encoder, plan, scratch);
         let history_kept = self.encode_forward(encoder, plan, scratch, targets, particles, flood);

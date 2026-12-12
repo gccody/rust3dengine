@@ -1241,6 +1241,10 @@ pub struct FrameDesc<'a> {
     pub particle_batches: &'a [crate::particles::ParticleBatch],
     /// The particles the batches refer to.
     pub particles: &'a [crate::particles::ParticleInstance],
+    /// Particle emitters simulated on the GPU (see [`crate::gpu_particles`]).
+    pub gpu_particles: &'a [crate::gpu_particles::GpuParticleEmitter],
+    /// The particles born this frame in the GPU emitters' pools.
+    pub gpu_particle_spawns: &'a [crate::gpu_particles::GpuParticleSpawn],
     /// Particle trails and ribbons drawn as camera-facing strips (see [`crate::trails`]).
     pub trail_batches: &'a [crate::trails::TrailBatch],
     /// The strips the trail batches refer to.
@@ -1360,6 +1364,8 @@ impl<'a> FrameDesc<'a> {
             delta_time: 0.0,
             particle_batches: &[],
             particles: &[],
+            gpu_particles: &[],
+            gpu_particle_spawns: &[],
             trail_batches: &[],
             trail_strips: &[],
             trail_points: &[],

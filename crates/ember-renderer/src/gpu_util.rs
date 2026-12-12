@@ -38,6 +38,9 @@ pub(crate) mod src {
     pub const LINES: &str = include_str!("shaders/lines.wgsl");
     pub const PARTICLES: &str = include_str!("shaders/particles.wgsl");
     pub const TRAILS: &str = include_str!("shaders/trails.wgsl");
+    pub const GPU_PARTICLE_TYPES: &str = include_str!("shaders/gpu_particle_types.wgsl");
+    pub const GPU_PARTICLE_SIM: &str = include_str!("shaders/gpu_particle_sim.wgsl");
+    pub const GPU_PARTICLES: &str = include_str!("shaders/gpu_particles.wgsl");
     pub const SSAO_PREPARE: &str = include_str!("shaders/ssao_prepare.wgsl");
     pub const SSAO: &str = include_str!("shaders/ssao.wgsl");
     pub const SSAO_BLUR: &str = include_str!("shaders/ssao_blur.wgsl");
