@@ -100,6 +100,7 @@ pub mod render_features;
 pub mod save;
 pub mod scene;
 pub mod sequence;
+pub mod spline;
 pub mod steam;
 pub mod time;
 pub mod ui;
@@ -142,6 +143,7 @@ pub use physics::{
 };
 pub use prefab::{EntityOverride, PrefabInstance};
 pub use sequence::SequencePlayer;
+pub use spline::{NavPatrol, PathFollower, PathMode, Spline, SplinePath, SplinePoint, TangentMode};
 pub use ui::{
     UiButton, UiCanvas, UiContentFit, UiDropdown, UiGroup, UiImage, UiLayout, UiLayoutElement,
     UiNavigation, UiRect, UiScrollView, UiSlider, UiText, UiTextField, UiToggle,

@@ -245,6 +245,26 @@ stuck, this shows whether it hangs on an edge, stands on something you
 cannot see, or is pressed into a wall; `play.characters` returns the same
 over RPC.
 
+**Paths, followers and patrols.** **Create → Navigation → Path** adds a
+spline: a smooth curve through points drawn in the scene view (every path
+shows as a faint line; the selected one brightly with numbered points).
+Drag a point to move it over the ground at its height (**Shift**: up and
+down, hold **S**: onto the surface under the cursor); **Ctrl+click** adds a
+point where you click, after the selected one. Select a point to edit its
+**shape** in the inspector: Smooth (automatic), Corner, or Mirrored / Free
+handles you drag in the view. **Add point** and **Drop to ground** sit in the
+Spline section (also in the command palette), and **Closed loop** joins the
+ends. Give anything a **Path Follower** (Add Component, or **New Path for
+Selection** from the palette, which draws a path ahead of it) to move it along the
+curve while playing: speed, Once / Loop / Back and forth, waiting and easing
+at the ends, facing the way it goes; a kinematic platform carries the player,
+a character walks through its controller (its animator sees it walk). A
+**Patrol** walks a nav agent between waypoints (Ctrl+click them in the view
+like path points, or point it at a route object whose spline or child
+markers are the waypoints); one waypoint with Once is a Move To. The section
+says what is missing (a Nav Agent, a NavMesh Surface, waypoints). Over RPC:
+`spline.*`, `path.*`, `patrol.*` and `play.path_state`.
+
 ## The script editor
 
 In a script, **Ctrl+F** finds, **Ctrl+H** replaces and **Ctrl+W** closes the

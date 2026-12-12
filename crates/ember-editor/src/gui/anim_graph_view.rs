@@ -245,7 +245,7 @@ pub fn add_state(layer: &mut AnimLayer, base: &str, motion: AnimMotion, at: GVec
     let half = GVec2::new(NODE_SIZE.x, NODE_SIZE.y) * 0.5;
     let corner = snap(at - half);
     let free =
-        super::graph_place::free_spot(egui::vec2(corner.x, corner.y), NODE_SIZE, &all_rects(layer));
+        super::graph_place::free_spot(vec2(corner.x, corner.y), NODE_SIZE, &all_rects(layer));
     layer.states.push(AnimState {
         name: name.clone(),
         motion,

@@ -215,6 +215,16 @@ Each fixed step (after `on_fixed_update`, before physics) the runtime:
 Agents update in ascending entity id order and all velocities are computed
 before any agent moves, so crowds are deterministic.
 
+**Patrols without a script.** A `nav_patrol` component on an agent walks it
+from waypoint to waypoint (its own list, in world space, or the `route`
+entity's spline points or child markers), waiting `wait` seconds at each:
+`Once` stops at the last one (a single waypoint is a "Move To"), `Loop`
+starts over, `PingPong` walks the route back. The patrol sets the agent's
+destination in the same fixed step, before the agents move; arrivals come
+from step 6 above, so `on_destination_reached()` still runs at every
+waypoint. Scripts call `start_patrol()` / `stop_patrol()` and read
+`patrol_index()` (see [scripting-api.md](scripting-api.md#splines-and-paths)).
+
 ## Obstacles
 
 Carving obstacles rebake the tiles under them when they move farther (or turn

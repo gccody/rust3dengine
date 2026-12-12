@@ -610,6 +610,7 @@ fn on_start() {
     audio_mixer_start()
     gameplay_services_checks()
     nav_checks_start()
+    path_checks_start()
     sequence_checks_start()
     particle_checks_start()
 }
@@ -884,6 +885,7 @@ fn on_update(dt: float) {
     animation_checks_update()
     audio_mixer_frame()
     nav_checks_update()
+    path_checks_update()
     particle_checks_update()
     sequence_checks_update()
     co_checks_update()
@@ -1555,6 +1557,70 @@ fn nav_checks_update() {
         // peaks 0.5 m above the platform.
         check(jumper.get_float("top") > 2.8, "jump arc rises above the platform")
         check(jumper.get_int("arrivals") == 1 and jumper.world_position.distance(vec3(-42, 1, -1.5)) < 0.5, "agent type 1 walks its navmesh over the jump")
+    }
+}
+
+// ======================================================================
+// ---- paths: the "Rail Car" rides the closed "Rail" spline (a path
+// follower), the "Nav Guard" patrols two waypoints (a nav patrol), and a
+// spline made here is queried, edited and followed by a script.
+// ======================================================================
+
+var made_track: entity
+var made_cart: entity
+var cart_ends = 0
+
+fn path_checks_start() {
+    let rail = world.find("Rail")
+    check(spline.point_count(rail) == 4 and spline.is_closed(rail), "spline.point_count / spline.is_closed")
+    check(near3(spline.get_point(rail, 1), vec3(-26, 8, 30)), "spline.get_point (world space)")
+    let len = spline.length(rail)
+    check(len > 16.0 and len < 18.0, "spline.length")
+    check(near3(spline.point_at(rail, 0.0), vec3(-30, 8, 30)), "spline.point_at")
+    check(near(spline.point_at(rail, len + 1.0).y, 8.0) and spline.point_at(rail, len + 1.0).distance(spline.point_at(rail, 1.0)) < 0.01, "spline.point_at wraps round a closed spline")
+    check(near(spline.direction_at(rail, 0.01).length(), 1.0), "spline.direction_at")
+    check(spline.closest_distance(rail, vec3(-30, 20, 30)) < 0.2, "spline.closest_distance")
+    made_track = world.spawn("Made Track")
+    made_track.add_spline([vec3(60, 2, 60), vec3(66, 2, 60)], false)
+    let i = spline.add_point(made_track, vec3(70, 2, 60))
+    check(i == 2 and spline.point_count(made_track) == 3, "add_spline / spline.add_point")
+    spline.set_point(made_track, 2, vec3(68, 2, 60))
+    check(near3(spline.get_point(made_track, 2), vec3(68, 2, 60)), "spline.set_point")
+    spline.remove_point(made_track, 2)
+    check(spline.point_count(made_track) == 2, "spline.remove_point")
+    spline.set_closed(made_track, false)
+    check(not spline.is_closed(made_track), "spline.set_closed")
+    made_cart = world.spawn("Made Cart")
+    made_cart.follow_path(made_track)
+    made_cart.path_speed = 3.0
+    check(near(made_cart.path_speed, 3.0), "path_speed")
+    made_cart.path_distance = 1.0
+    check(near(made_cart.path_distance, 1.0), "path_distance")
+    made_cart.stop_path()
+    let guard = world.find("Nav Guard")
+    check(guard.patrol_index() == 0, "patrol_index")
+}
+
+fn path_checks_update() {
+    let car = world.find("Rail Car")
+    let guard = world.find("Nav Guard")
+    if at(20) {
+        check(car.world_position.distance(vec3(-30, 8, 30)) > 0.3 and near(car.world_position.y, 8.0), "path_follower rides its spline")
+        check(car.path_distance > 0.3, "path_distance advances")
+        check(made_cart.world_position.distance(vec3(61, 2, 60)) < 0.05, "stop_path holds a follower")
+        made_cart.resume_path()
+    }
+    if at(70) {
+        check(made_cart.world_position.x > 62.0, "resume_path")
+        check(not made_cart.path_finished(), "path_finished")
+    }
+    if at(120) {
+        check(guard.patrol_index() >= 1, "nav_patrol walks its waypoints")
+        guard.stop_patrol()
+    }
+    if at(130) {
+        check(not guard.has_path(), "stop_patrol")
+        guard.start_patrol()
     }
 }
 

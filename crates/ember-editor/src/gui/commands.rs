@@ -213,6 +213,14 @@ pub enum Command {
     NavClear,
     /// Fit every navmesh surface's bake box to the scene's geometry.
     NavFitBounds,
+    /// Add a point to the selected path after its selected point.
+    SplineAddPoint,
+    /// Put every point of the selected path on the surface under it.
+    SplineDropToGround,
+    /// Create a path starting at the selected object and make it follow it.
+    NewPathForSelection,
+    /// Add a waypoint to the selected object's patrol.
+    PatrolAddWaypoint,
     /// Size the selected UI image to its texture.
     UiNativeSize,
     /// Apply an anchor preset to the selected UI element: `(preset, also set the pivot,
@@ -468,6 +476,10 @@ impl Command {
         Command::NavBake,
         Command::NavClear,
         Command::NavFitBounds,
+        Command::SplineAddPoint,
+        Command::SplineDropToGround,
+        Command::NewPathForSelection,
+        Command::PatrolAddWaypoint,
         Command::UiNativeSize,
         Command::ToggleParticlePreview,
         Command::ToggleSimpleInspector,
@@ -613,6 +625,10 @@ impl Command {
             Command::NavBake => "Bake Navigation Mesh",
             Command::NavClear => "Clear Baked Navigation Mesh",
             Command::NavFitBounds => "Fit Navigation Bounds to Scene",
+            Command::SplineAddPoint => "Add Point to Path",
+            Command::SplineDropToGround => "Drop Path Points to Ground",
+            Command::NewPathForSelection => "New Path for Selection",
+            Command::PatrolAddWaypoint => "Add Patrol Waypoint",
             Command::UiNativeSize => "Set UI Image to Native Size",
             Command::UiAnchorPreset(..) => "Apply Anchor Preset",
             Command::ToggleParticlePreview => "Toggle Particle Preview",
@@ -798,6 +814,16 @@ impl Command {
             Command::NavBake => &["navmesh", "pathfinding", "ai"],
             Command::NavClear => &["navmesh"],
             Command::NavFitBounds => &["navmesh", "bounds", "fit", "volume", "extent"],
+            Command::SplineAddPoint => &["spline", "curve", "path", "point", "knot", "waypoint"],
+            Command::SplineDropToGround => {
+                &["spline", "path", "snap", "ground", "floor", "surface"]
+            }
+            Command::NewPathForSelection => {
+                &["spline", "move along", "rail", "track", "moving platform"]
+            }
+            Command::PatrolAddWaypoint => {
+                &["patrol", "waypoint", "move to", "ai", "guard", "enemy"]
+            }
             Command::BakeLighting => &["gi", "global illumination", "irradiance", "probes"],
             Command::BakeLightmaps => &[
                 "lightmap",
@@ -985,6 +1011,10 @@ impl Command {
             Command::NavBake => icons::FIRE,
             Command::NavClear => icons::TRASH,
             Command::NavFitBounds => icons::BOUNDING_BOX,
+            Command::SplineAddPoint => icons::PLUS,
+            Command::SplineDropToGround => icons::ARROW_DOWN,
+            Command::NewPathForSelection => icons::PATH,
+            Command::PatrolAddWaypoint => icons::MAP_PIN,
             Command::UiNativeSize => icons::FRAME_CORNERS,
             Command::UiAnchorPreset(..) => icons::ANCHOR,
             Command::ToggleParticlePreview => icons::FIRE,
@@ -1363,6 +1393,18 @@ impl Command {
             Command::ProfilerExport => !core.profiler.frames().is_empty(),
             Command::NavBake | Command::NavClear => super::nav_tools::can_bake(core),
             Command::NavFitBounds => super::nav_tools::can_bake(core) && !core.is_playing(),
+            Command::SplineAddPoint | Command::SplineDropToGround => {
+                !playing && super::spline_edit::selected_spline(core).is_some()
+            }
+            Command::NewPathForSelection => {
+                !playing
+                    && core.selection.len() == 1
+                    && core.selection.primary().is_some_and(|id| {
+                        core.world.contains(id)
+                            && !core.world.has::<ember_runtime::core::Spline>(id)
+                    })
+            }
+            Command::PatrolAddWaypoint => !playing && core.selection.len() == 1,
             Command::BakeReflectionProbes => crate::core::probe_count(core.active_world()) > 0,
             Command::BakeLighting => {
                 super::lighting_ui::bake_blocked_reason(playing, &core.world).is_none()
@@ -1753,6 +1795,10 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::NavBake => super::nav_tools::bake(core, ui),
         Command::NavClear => super::nav_tools::clear(core, ui),
         Command::NavFitBounds => super::nav_tools::fit_bounds(core, ui),
+        Command::SplineAddPoint
+        | Command::SplineDropToGround
+        | Command::NewPathForSelection
+        | Command::PatrolAddWaypoint => super::spline_edit::run(cmd, ctx, core, ui),
         Command::UiNativeSize => super::ui_tools::set_native_size(core, ui),
         Command::UiAnchorPreset(preset, set_pivot, snap) => {
             super::ui_tools::apply_anchor_preset(core, ui, preset, set_pivot, snap)
@@ -2967,7 +3013,11 @@ pub const PRESETS: &[(&str, &str, &[(&str, &str)])] = &[
     (
         "Navigation",
         icons::MOUNTAINS,
-        &[("NavMesh Surface", icons::MOUNTAINS)],
+        &[
+            ("NavMesh Surface", icons::MOUNTAINS),
+            // A spline for path followers and patrols (`core::splines`).
+            ("Path", icons::PATH),
+        ],
     ),
     (
         "Audio",
@@ -3217,6 +3267,21 @@ fn create_preset_object(
     }
     if let Some(effect) = ember_runtime::core::EffectPreset::from_label(preset) {
         return create_effect(core, ui, effect, parent, at);
+    }
+    if preset == "Path" {
+        let name = match nest {
+            Some(_) => crate::core::unique_instance_name(core.active_world(), "Path"),
+            None => "Path".to_string(),
+        };
+        let parent = nest.map_or(parent, |n| n.parent);
+        // A little above the ground so the curve is not hidden in it.
+        let r = core.create_path(&name, at.ground + Vec3::Y * 0.05, None, false, parent);
+        let id = ui.report(r, |_| {
+            "Created a path — drag its points, Ctrl+click to add more; give an object a Path Follower to ride it".to_string()
+        })?;
+        core.selection.set(Some(id));
+        super::hierarchy::reveal(core.active_world(), ui, id);
+        return Some(id);
     }
     if let Some(piece) = crate::core::GameplayPreset::from_name(preset) {
         let (_, script) = piece.template();

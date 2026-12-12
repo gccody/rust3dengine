@@ -254,8 +254,8 @@ impl GraphDoc {
         // Never on top of another node: the nearest free spot instead.
         let wanted = view::snap(at);
         let free = super::graph_place::free_spot(
-            egui::vec2(wanted.x, wanted.y),
-            view::node_size(&kind),
+            vec2(wanted.x, wanted.y),
+            node_size(&kind),
             &view::all_rects(graph),
         );
         let id = match graph.add_node(kind, view::snap(GVec2::new(free.x, free.y))) {

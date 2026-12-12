@@ -12,6 +12,7 @@ pub mod material_graph;
 pub mod mesh;
 pub mod methods;
 pub mod multiplayer;
+pub mod paths;
 pub mod plugins;
 pub mod prefs;
 pub mod rendering;

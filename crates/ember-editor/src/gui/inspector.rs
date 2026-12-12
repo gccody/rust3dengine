@@ -236,6 +236,7 @@ pub fn component_info(kind: ComponentKind) -> ComponentInfo {
             .or_else(|| super::inspector_decal::component_info(other))
             .or_else(|| super::lighting_ui::component_info(other))
             .or_else(|| super::inspector_ik::component_info(other))
+            .or_else(|| super::inspector_paths::component_info(other))
             .unwrap_or(("", icons::PUZZLE_PIECE, "Other", "")),
     };
     ComponentInfo {
@@ -2159,6 +2160,20 @@ fn component_body(
                         (s.x, s.y)
                     });
                 c |= super::lighting_ui::area_light_ui(u, id, j, scale, ctx);
+            }
+        }
+        "spline" | "path_follower" | "nav_patrol" => {
+            if let Some(j) = json.get_mut(&kind) {
+                let world = core.active_world();
+                let mut cmds = Vec::new();
+                c |= match kind.name() {
+                    "spline" => super::inspector_paths::spline_ui(u, world, id, j, ctx, &mut cmds),
+                    "path_follower" => {
+                        super::inspector_paths::path_follower_ui(u, world, id, j, ctx, &mut cmds)
+                    }
+                    _ => super::inspector_paths::nav_patrol_ui(u, world, id, j, ctx, &mut cmds),
+                };
+                actions.extend(cmds.into_iter().map(InspectorAction::Command));
             }
         }
         "two_bone_ik" => {

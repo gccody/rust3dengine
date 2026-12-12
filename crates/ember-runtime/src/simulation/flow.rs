@@ -81,7 +81,8 @@ pub(super) enum Step {
     FixedSteps,
     /// Start of one fixed step.
     FixedBegin,
-    /// Moves the nav agents and queues `on_destination_reached`.
+    /// Moves the path followers, patrols and nav agents and queues
+    /// `on_destination_reached` and `on_path_end`.
     Navigation { dt: f64 },
     /// Physics step, write-back and the physics callbacks.
     Physics { dt: f64 },
@@ -319,6 +320,7 @@ impl Simulation {
                 self.state.world.update_global_transforms();
                 self.state.physics.sync_from_world(&self.state.world);
                 crate::navigation::start(&mut self.state);
+                crate::paths::start(&mut self.state);
                 Flow::Done
             }
             Step::FrameBegin { real_dt } => {
@@ -400,9 +402,19 @@ impl Simulation {
                 if let Some(started) = self.state.fixed_hooks_started.take() {
                     self.state.fixed_hooks_seconds = started.elapsed().as_secs_f64();
                 }
-                let calls = crate::navigation::fixed_update(&mut self.state, dt)
+                // Path followers and patrols move first, like scripts moving
+                // things in `on_fixed_update`.
+                let ended = crate::paths::fixed_update(&mut self.state, dt);
+                let reached = crate::navigation::fixed_update(&mut self.state, dt);
+                crate::paths::arrived(&mut self.state, &reached);
+                let calls = reached
                     .into_iter()
                     .map(|id| Call::new(id, Hook::DestinationReached, Vec::new()))
+                    .chain(
+                        ended
+                            .into_iter()
+                            .map(|id| Call::new(id, Hook::PathEnd, Vec::new())),
+                    )
                     .collect();
                 self.push_front([Step::Calls {
                     calls,

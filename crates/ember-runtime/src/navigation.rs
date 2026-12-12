@@ -1074,7 +1074,8 @@ fn agent_params(a: &NavAgent, costs: &[f32; MAX_AREAS], mesh: usize) -> AgentPar
 }
 
 /// Moves an entity to a world position (converting through its parent).
-fn set_world_position(world: &mut World, id: EntityId, p: Vec3) {
+/// Moves `id` so its world position is `p` (converted into its parent's space).
+pub(crate) fn set_world_position(world: &mut World, id: EntityId, p: Vec3) {
     let local = match world.parent(id) {
         Some(parent) => world
             .compute_global_transform(parent)

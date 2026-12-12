@@ -17,8 +17,8 @@ pub const GAP: f32 = 16.0;
 /// free, otherwise the free spot nearest to it, searched below, to the
 /// right, above and to the left in growing rings of half a node.
 #[must_use]
-pub fn free_spot(at: egui::Vec2, size: Vec2, occupied: &[Rect]) -> egui::Vec2 {
-    let fits = |p: egui::Vec2| {
+pub fn free_spot(at: Vec2, size: Vec2, occupied: &[Rect]) -> Vec2 {
+    let fits = |p: Vec2| {
         let r = Rect::from_min_size(pos2(p.x, p.y), size).expand(GAP * 0.5);
         occupied.iter().all(|o| !o.expand(GAP * 0.5).intersects(r))
     };
@@ -26,7 +26,7 @@ pub fn free_spot(at: egui::Vec2, size: Vec2, occupied: &[Rect]) -> egui::Vec2 {
         return at;
     }
     let step = egui::vec2((size.x + GAP) * 0.5, (size.y + GAP) * 0.5);
-    let mut best: Option<(f32, egui::Vec2)> = None;
+    let mut best: Option<(f32, Vec2)> = None;
     for ring in 1..=24i32 {
         for dx in -ring..=ring {
             for dy in -ring..=ring {

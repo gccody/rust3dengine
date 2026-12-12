@@ -717,5 +717,26 @@
       transform: (translation: (0.6, 1.1, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.2, 2.2, 0.1)),
       mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.55, 0.35, 0.2, 1.0), roughness: 0.7)),
     ),
+    (
+      id: 414,
+      name: "Nav Guard",
+      transform: (translation: (-55.0, 0.6, 1.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.6, 0.6, 0.6)),
+      mesh_renderer: (mesh: Primitive(Capsule), material: (base_color: (0.9, 0.3, 0.3, 1.0), roughness: 0.4)),
+      nav_agent: (base_offset: 0.6, radius: 0.3, speed: 3.0),
+      nav_patrol: (waypoints: [(-55.0, 0.0, 4.0), (-55.0, 0.0, 1.0)], mode: PingPong, wait: 0.2),
+    ),
+    (
+      id: 415,
+      name: "Rail",
+      transform: (translation: (-30.0, 8.0, 30.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      spline: (points: [(position: (0.0, 0.0, 0.0)), (position: (4.0, 0.0, 0.0)), (position: (4.0, 0.0, 4.0)), (position: (0.0, 0.0, 4.0))], closed: true),
+    ),
+    (
+      id: 416,
+      name: "Rail Car",
+      transform: (translation: (-30.0, 8.0, 30.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (0.5, 0.5, 0.5)),
+      mesh_renderer: (mesh: Primitive(Cube), material: (base_color: (0.3, 0.6, 0.95, 1.0), roughness: 0.5)),
+      path_follower: (path: 415, speed: 2.0),
+    ),
   ],
 )

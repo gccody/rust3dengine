@@ -71,6 +71,7 @@ pub mod placement;
 pub mod playtest;
 pub mod plugins;
 pub mod profiling;
+pub mod splines;
 pub mod trigger_check;
 mod trigger_geometry;
 pub use character_model::{

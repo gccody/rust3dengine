@@ -62,6 +62,7 @@ pub mod inspector_lights;
 pub mod inspector_mesh_collider;
 pub mod inspector_particles;
 pub mod inspector_parts;
+pub mod inspector_paths;
 pub mod inspector_render;
 pub mod inspector_script;
 #[cfg(test)]
@@ -136,6 +137,9 @@ pub mod sequence_view;
 pub mod shader_ui;
 pub mod simple_mode;
 pub mod sound_status;
+pub mod spline_edit;
+#[cfg(test)]
+mod spline_tests;
 pub mod stable_ids;
 pub mod state;
 pub mod steam_settings_ui;

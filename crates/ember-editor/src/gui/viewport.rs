@@ -673,6 +673,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         blockout_handles::input(
             core, ui, &response, &cam, size, to_local, pointer, tool_snap,
         )
+    } else if ui.spline.drag.is_some() {
+        super::spline_edit::input(core, ui, &response, &cam, size, to_local, pointer)
     } else if ui.mesh.session.is_some() {
         // Editing a mesh: clicks, boxes and handles pick and move its
         // elements; navigation keeps working.
@@ -717,9 +719,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         // handles included) grabs the vertex under the cursor instead.
         false
     } else {
-        blockout_handles::input(
-            core, ui, &response, &cam, size, to_local, pointer, tool_snap,
-        )
+        // Path points and patrol waypoints of the selection, then the
+        // blockout handles.
+        super::spline_edit::input(core, ui, &response, &cam, size, to_local, pointer)
+            || blockout_handles::input(
+                core, ui, &response, &cam, size, to_local, pointer, tool_snap,
+            )
     };
     ui.hovered_axis = None;
     // With Alt the handles still highlight where an Alt+drag duplicates.
@@ -1182,6 +1187,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     super::draw_tool::panel(&ctx, core, ui, tools_rect);
     if !playing {
         blockout_handles::draw(&painter, core, ui, &cam, rect, pointer);
+        super::spline_edit::draw(&painter, core, ui, &cam, rect, pointer);
         view_tools::draw_dimensions(&painter, core, ui, &cam, rect);
         view_tools::draw_ruler(&painter, ui, &cam, rect);
         place_palette::draw_ghost(&painter, core, ui, &cam, rect, pointer);

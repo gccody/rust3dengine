@@ -1166,7 +1166,12 @@ fn register_character(r: &mut HostRegistry<GameState>) -> Result<(), String> {
 // ----------------------------------------------------------- mesh colliders
 
 /// Argument `i` as a list of at most `max` finite vectors.
-fn vec3_list(a: &[Value], i: usize, what: &str, max: usize) -> Result<Vec<Vec3>, String> {
+pub(crate) fn vec3_list(
+    a: &[Value],
+    i: usize,
+    what: &str,
+    max: usize,
+) -> Result<Vec<Vec3>, String> {
     let list = a
         .get(i)
         .and_then(Value::as_array)

@@ -171,6 +171,8 @@ pub enum Hook {
     LateUpdate,
     /// `on_destination_reached()`, when a nav agent arrives
     DestinationReached,
+    /// `on_path_end()`, when a path follower's `Once` route ends
+    PathEnd,
     /// `on_ui_click(e)`
     UiClick,
     /// `on_ui_hover(e, entered)`
@@ -218,6 +220,7 @@ impl Hook {
             Hook::AnimationEvent => "on_animation_event",
             Hook::LateUpdate => "on_late_update",
             Hook::DestinationReached => "on_destination_reached",
+            Hook::PathEnd => crate::paths::PATH_END_HOOK,
             Hook::UiClick => "on_ui_click",
             Hook::UiHover => "on_ui_hover",
             Hook::UiValueChanged => "on_ui_value_changed",
@@ -461,6 +464,7 @@ pub struct ScriptRuntime {
     on_animation_event: HookId,
     on_late_update: HookId,
     on_destination_reached: HookId,
+    on_path_end: HookId,
     /// UI hooks in [`Hook::UiClick`]..=[`Hook::UiSelectionChanged`] order.
     ui_hooks: [HookId; 8],
     /// `on_sequence_event`, `on_sequence_finished`.
@@ -658,6 +662,7 @@ impl ScriptRuntime {
             .ok_or_else(|| "the on_late_update hook is not registered".to_string())?;
         let on_destination_reached = hook(crate::bindings_nav::DESTINATION_REACHED_HOOK)?;
         let on_montage_ended = hook(crate::montage::MONTAGE_ENDED_HOOK)?;
+        let on_path_end = hook(crate::paths::PATH_END_HOOK)?;
         let net_hooks = [
             hook(crate::net::PEER_JOINED_HOOK)?,
             hook(crate::net::PEER_LEFT_HOOK)?,
@@ -691,6 +696,7 @@ impl ScriptRuntime {
             on_animation_event,
             on_late_update,
             on_destination_reached,
+            on_path_end,
             ui_hooks,
             sequence_hooks,
             on_montage_ended,
@@ -965,6 +971,7 @@ impl ScriptRuntime {
             Hook::AnimationEvent => self.on_animation_event,
             Hook::LateUpdate => self.on_late_update,
             Hook::DestinationReached => self.on_destination_reached,
+            Hook::PathEnd => self.on_path_end,
             Hook::UiClick => self.ui_hooks[0],
             Hook::UiHover => self.ui_hooks[1],
             Hook::UiValueChanged => self.ui_hooks[2],

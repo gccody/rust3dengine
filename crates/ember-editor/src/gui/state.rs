@@ -899,6 +899,8 @@ pub struct UiState {
     /// Scene-view navigation and level-design aids (ruler, palette,
     /// orbit pivot, blockout handles).
     pub view_tools: super::view_tools::ViewToolsState,
+    /// Path point and patrol waypoint dragging (see `gui::spline_edit`).
+    pub spline: super::spline_edit::SplineEditState,
     /// Mesh edit mode (see `gui::mesh_edit_ui`).
     pub mesh: super::mesh_edit_ui::MeshEditUi,
     /// The draw-to-create tool (see `gui::draw_tool`).
@@ -1137,6 +1139,7 @@ impl Default for UiState {
             search: Default::default(),
             safety: Default::default(),
             view_tools: Default::default(),
+            spline: Default::default(),
             mesh: Default::default(),
             draw: Default::default(),
             focus: Default::default(),
