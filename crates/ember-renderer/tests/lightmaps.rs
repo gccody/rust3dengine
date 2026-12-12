@@ -67,6 +67,8 @@ fn lightmaps_replace_the_sky_light_and_bake_shadowing() {
             double_sided: false,
             lightmapped: true,
             scale: 1.0,
+            lod: None,
+            alpha_mask: None,
         }];
         if roof {
             meshes.push(BakeMesh {
@@ -79,6 +81,8 @@ fn lightmaps_replace_the_sky_light_and_bake_shadowing() {
                 double_sided: true,
                 lightmapped: false,
                 scale: 1.0,
+                lod: None,
+                alpha_mask: None,
             });
         }
         let input = LightmapBakeInput {

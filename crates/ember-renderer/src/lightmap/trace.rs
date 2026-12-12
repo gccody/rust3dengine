@@ -137,16 +137,52 @@ impl Bvh {
     /// `t_max`.
     #[must_use]
     pub fn intersect(&self, origin: Vec3, dir: Vec3, t_max: f32) -> Option<Hit> {
-        self.traverse(origin, dir, t_max, false)
+        self.traverse(origin, dir, t_max, false, &|_, _, _| true)
     }
 
     /// Whether anything lies on the ray closer than `t_max` (shadow rays).
     #[must_use]
     pub fn occluded(&self, origin: Vec3, dir: Vec3, t_max: f32) -> bool {
-        self.traverse(origin, dir, t_max, true).is_some()
+        self.traverse(origin, dir, t_max, true, &|_, _, _| true)
+            .is_some()
     }
 
-    fn traverse(&self, origin: Vec3, dir: Vec3, t_max: f32, any: bool) -> Option<Hit> {
+    /// [`Self::intersect`] over the triangles `accept` keeps: it is asked with the
+    /// triangle's id and the hit's `u`, `v` (see [`Hit`]) and returns `false` for hits
+    /// that do not count (a hole of an alpha-tested surface, geometry the ray does not
+    /// see).
+    #[must_use]
+    pub fn intersect_filtered(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_max: f32,
+        accept: &impl Fn(u32, f32, f32) -> bool,
+    ) -> Option<Hit> {
+        self.traverse(origin, dir, t_max, false, accept)
+    }
+
+    /// [`Self::occluded`] over the triangles `accept` keeps (see
+    /// [`Self::intersect_filtered`]).
+    #[must_use]
+    pub fn occluded_filtered(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_max: f32,
+        accept: &impl Fn(u32, f32, f32) -> bool,
+    ) -> bool {
+        self.traverse(origin, dir, t_max, true, accept).is_some()
+    }
+
+    fn traverse(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        t_max: f32,
+        any: bool,
+        accept: &impl Fn(u32, f32, f32) -> bool,
+    ) -> Option<Hit> {
         if self.nodes.is_empty() {
             return None;
         }
@@ -166,6 +202,7 @@ impl Bvh {
                 for i in first..first + node.count as usize {
                     if let Some((t, u, v, back)) = hit_triangle(&self.tris[i], origin, dir)
                         && t < limit
+                        && accept(self.ids[i], u, v)
                     {
                         limit = t;
                         best = Some(Hit {
@@ -402,5 +439,36 @@ mod tests {
             .unwrap();
         assert!(back.back);
         assert!((front.u - 0.2).abs() < 1e-6 && (front.v - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn filters_skip_rejected_hits_and_find_the_ones_behind() {
+        // Two parallel quads' first triangles at z = 1 (id 0) and z = 2 (id 1).
+        let tris = [
+            [
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(1.0, 0.0, 1.0),
+                Vec3::new(0.0, 1.0, 1.0),
+            ],
+            [
+                Vec3::new(0.0, 0.0, 2.0),
+                Vec3::new(1.0, 0.0, 2.0),
+                Vec3::new(0.0, 1.0, 2.0),
+            ],
+        ];
+        let bvh = Bvh::build(&tris);
+        let o = Vec3::new(0.2, 0.3, 0.0);
+        assert_eq!(bvh.intersect(o, Vec3::Z, 10.0).unwrap().triangle, 0);
+        // The nearer triangle has a hole where u < 0.25: the ray passes to the far one.
+        let holey = |id: u32, u: f32, _v: f32| id != 0 || u >= 0.25;
+        let hit = bvh.intersect_filtered(o, Vec3::Z, 10.0, &holey).unwrap();
+        assert_eq!(hit.triangle, 1);
+        assert!((hit.t - 2.0).abs() < 1e-5);
+        assert!(bvh.occluded_filtered(o, Vec3::Z, 10.0, &holey));
+        assert!(!bvh.occluded_filtered(o, Vec3::Z, 1.5, &holey));
+        assert!(!bvh.occluded_filtered(o, Vec3::Z, 10.0, &|_, _, _| false));
+        // Outside the hole the near triangle still blocks.
+        let o = Vec3::new(0.3, 0.1, 0.0);
+        assert!(bvh.occluded_filtered(o, Vec3::Z, 1.5, &holey));
     }
 }

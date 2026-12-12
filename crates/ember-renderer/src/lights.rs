@@ -344,7 +344,7 @@ fn texture_layer(id: Option<crate::frame::LightTextureId>) -> f32 {
 
 /// A light's (nadir, right) axes from its rotation: `nadir` and +X turned by `rotation`
 /// (identity for a rotation that is not finite).
-fn light_basis(rotation: Quat, nadir: Vec3) -> (Vec3, Vec3) {
+pub(crate) fn light_basis(rotation: Quat, nadir: Vec3) -> (Vec3, Vec3) {
     let r = if rotation.is_finite() && rotation.length_squared() > 1e-6 {
         rotation.normalize()
     } else {
@@ -355,7 +355,7 @@ fn light_basis(rotation: Quat, nadir: Vec3) -> (Vec3, Vec3) {
 
 /// A spot light's right axis: its rotation's +X made square to the axis `dir` (any
 /// square direction when they are parallel).
-fn spot_right(rotation: Quat, dir: Vec3) -> Vec3 {
+pub(crate) fn spot_right(rotation: Quat, dir: Vec3) -> Vec3 {
     let x = light_basis(rotation, Vec3::NEG_Z).1;
     (x - dir * x.dot(dir))
         .try_normalize()

@@ -1336,9 +1336,14 @@ their bounce is baked).
 
 - **What is baked.** Every active, visible mesh whose `MeshRenderer::lightmap` is on
   (`MeshLightmap { enabled, scale }`, off by default; `scale` multiplies the scene's texel
-  density for that mesh). Skinned meshes and meshes with levels of detail are left out
-  (they move or swap; the editor says so under the checkbox). Dynamic objects keep the
-  volumes' and sky's light. The scene's settings are `EnvironmentSettings::lightmaps`
+  density for that mesh). Skinned meshes are left out: they move, so they stay dynamic
+  and keep the volumes' and sky's light like every moving object (the editor says so
+  under the checkbox). Meshes with levels of detail are baked level by level: each
+  distinct level mesh gets its own lightmap (id `entity << 16 | level << 12 | draw`,
+  level 0 keeping the plain ids; up to 16 levels of 4096 draws), the texels of level *n*
+  see that level of the object and level 0 of everything else, and every other object
+  sees level 0 (`BakeMesh::lod`, `lightmap/sources.rs`), so a coarse level is not baked
+  dark inside its full-detail mesh. The drawn level picks its own lightmap. The scene's settings are `EnvironmentSettings::lightmaps`
   (`LightmapSettings { data, texels_per_meter, page_size, samples, bounces, denoise }`,
   8 texels/m, 1024² pages, 128 samples, 3 bounces, denoised by default).
 - **Lightmap UVs** (`lightmap/uv.rs`). Generated at bake time in world space, so they
@@ -1352,9 +1357,16 @@ their bounce is baked).
 - **Bake** (`lightmap/bake.rs`, `lightmap/trace.rs`). A CPU path tracer on all cores
   (rayon) over a binned-SAH BVH of every bake mesh. Charts are rasterized conservatively
   in UV space into a texel position/normal G-buffer. Per texel: cosine-weighted directions
-  (an R2 sequence rotated per texel), next-event estimation of the sun, point and spot
-  lights with the shader's range falloff and cone, emissive hits, the sky, and up to 8
-  bounces with Russian roulette after the first. A texel whose short rays mostly hit back
+  (an R2 sequence rotated per texel), next-event estimation of every light as the
+  forward shader evaluates it (`lightmap/sources.rs`): the sun and directional lights
+  (the primary sun's cookie projected along it), point and spot lights with the shader's
+  range falloff, cone, IES profile (same nadir and 0° axes) and spot cookie, and area
+  lights sampled at 4 random points of their rectangle or disc per shading point, one- or
+  two-sided, in the shader's range window; then emissive hits, the sky, and up to 8
+  bounces with Russian roulette after the first. Alpha-tested surfaces
+  (`BakeMesh::alpha_mask`: base colour alpha × factor through the material's UV
+  transforms, against the cutoff) block rays only where the shader keeps their texels;
+  alpha-blended ones let light through, as they cast no shadow at runtime. A texel whose short rays mostly hit back
   faces is inside geometry and is dropped (no light leaking through walls). An edge-aware
   à-trous filter (chart, normal and position guided) removes the noise and the charts are
   dilated into their padding. The sky is read back from the renderer
@@ -1391,9 +1403,10 @@ their bounce is baked).
   `lighting.clear_lightmaps`. View › Render mode › *Lightmap density* checks the texel
   density.
 - **Limits.** Only diffuse indirect light is baked (no baked direct light, no specular
-  from lightmaps). IES profiles, light cookies and area lights do not reach the bake (their
-  direct light is still real time). Alpha-tested materials are opaque to the bake. The
-  bake runs on the CPU: a level with a few hundred thousand texels at 128 samples takes
+  from lightmaps). Area lights are not visible to bounce rays as glowing surfaces (their
+  light reaches the bake through the surfaces they light). Vertex colour alpha does not
+  cut out texels in the bake. Skinned meshes are never lightmapped. The bake runs on the
+  CPU: a level with a few hundred thousand texels at 128 samples takes
   seconds to a minute on a desktop CPU.
 
 ### Particles

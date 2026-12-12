@@ -11,14 +11,17 @@
 //!
 //! **Steps.**
 //! 1. Every mesh goes to world space; the triangles of all of them (lightmapped or not)
-//!    make one [`Bvh`].
+//!    make one [`Bvh`]. Rays skip the holes of alpha-tested surfaces
+//!    ([`BakeMesh::alpha_mask`]) and the levels of detail they do not see
+//!    ([`BakeMesh::lod`], see [`super::sources`]).
 //! 2. Lightmapped meshes are cut into charts and packed into pages ([`super::uv`]).
 //! 3. Each chart triangle is rasterized in texel space, conservatively (texels a triangle
 //!    only grazes take the nearest point of it), giving every texel a position and normal.
 //! 4. Per texel, [`LightmapBakeSettings::samples`] cosine-distributed rays (a rotated
 //!    R2 sequence per texel, so the result is deterministic) gather radiance: the sky where
 //!    they escape, and at surfaces their emission plus direct light from every light
-//!    (shadow rays, the forward shader's falloff and cone) times the surface's albedo / π,
+//!    (shadow rays, the forward shader's falloff, cone, IES profile and cookie; area lights
+//!    by a few points of their shape) times the surface's albedo / π,
 //!    continuing in a new direction until the bounces run out (Russian roulette after the
 //!    second).
 //! 5. A texel whose short rays mostly hit back faces lies inside geometry (a floor under a
@@ -33,22 +36,22 @@
 //! light (see `sample_lightmap` in `mesh.wgsl`).
 //!
 //! The work is spread over all cores (rayon) and checks [`BakeControl`] between rows, so
-//! a host can show progress and cancel. Light textures (IES profiles, cookies) and area
-//! lights are not part of the bake.
+//! a host can show progress and cancel.
 
 use std::f32::consts::PI;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use glam::{Mat3, Mat4, Vec2, Vec3};
 use rayon::prelude::*;
 
+use super::sources::{AlphaMask, BakeLight, BakeLod, lod_visible};
 use super::trace::Bvh;
 use super::uv::{PackObject, build_charts, chart_texels, pack_atlas};
 use super::{
     LightmapData, LightmapError, LightmapMesh, LightmapPage, encode_direction, encode_rgb9e5,
 };
 use crate::MeshData;
-use crate::frame::{DirectionalLightDesc, FrameDesc, PointLightDesc, SpotLightDesc};
 
 /// Padding (texels) around every chart.
 pub const CHART_PADDING: u32 = 2;
@@ -128,90 +131,17 @@ pub struct BakeMesh {
     pub lightmapped: bool,
     /// Multiplies [`LightmapBakeSettings::texels_per_meter`] for this mesh.
     pub scale: f32,
+    /// The level of detail this mesh is (see [`BakeLod`]); `None` for a mesh without
+    /// levels, which every ray sees.
+    pub lod: Option<BakeLod>,
+    /// Alpha-tested cut-outs (by the mesh's first UV set): rays pass where it is not
+    /// covered. `None`: opaque.
+    pub alpha_mask: Option<Arc<AlphaMask>>,
 }
 
-/// A light as the bake sees it: colour already multiplied by intensity, as the forward
-/// shader receives it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum BakeLight {
-    /// Parallel light travelling along `direction` (unit).
-    Directional {
-        /// Direction the light travels.
-        direction: Vec3,
-        /// Illuminance (RGB).
-        color: Vec3,
-    },
-    /// A point light (inverse-square falloff windowed to `range`).
-    Point {
-        /// Position.
-        position: Vec3,
-        /// Intensity (RGB).
-        color: Vec3,
-        /// Distance where the light reaches zero.
-        range: f32,
-    },
-    /// A spot light: a point light inside a cone.
-    Spot {
-        /// Position.
-        position: Vec3,
-        /// Unit cone axis.
-        direction: Vec3,
-        /// Intensity along the axis (RGB).
-        color: Vec3,
-        /// Distance where the light reaches zero.
-        range: f32,
-        /// `1 / (cos inner − cos outer)`.
-        cone_scale: f32,
-        /// `−cos outer × cone_scale`.
-        cone_offset: f32,
-    },
-}
-
-impl BakeLight {
-    /// The lights of a frame: the sun, the other directional lights, point and spot lights
-    /// (invalid ones dropped, like the forward shader's).
-    #[must_use]
-    pub fn from_frame(frame: &FrameDesc<'_>) -> Vec<Self> {
-        let mut out = Vec::new();
-        let directional = |l: &DirectionalLightDesc| {
-            let color = light_color(l.color, l.intensity)?;
-            let direction = l.direction.try_normalize()?;
-            Some(Self::Directional { direction, color })
-        };
-        out.extend(frame.sun.as_ref().and_then(directional));
-        out.extend(frame.directional_lights.iter().filter_map(directional));
-        out.extend(frame.point_lights.iter().filter_map(|l: &PointLightDesc| {
-            let color = light_color(l.color, l.intensity)?;
-            (l.position.is_finite() && l.range.is_finite() && l.range > 0.0).then_some(
-                Self::Point {
-                    position: l.position,
-                    color,
-                    range: l.range,
-                },
-            )
-        }));
-        out.extend(frame.spot_lights.iter().filter_map(|l: &SpotLightDesc| {
-            let color = light_color(l.color, l.intensity)?;
-            let direction = l.direction.try_normalize()?;
-            if !(l.position.is_finite() && l.range.is_finite() && l.range > 0.0) {
-                return None;
-            }
-            let (inner, outer) = l.cone_angles();
-            let scale = 1.0 / (inner.cos() - outer.cos()).max(1e-4);
-            Some(Self::Spot {
-                position: l.position,
-                direction,
-                color,
-                range: l.range,
-                cone_scale: scale,
-                cone_offset: -outer.cos() * scale,
-            })
-        }));
-        out
-    }
-}
-
-fn light_color(color: Vec3, intensity: f32) -> Option<Vec3> {
+/// A light's colour × intensity, clamped as the shader clamps it (`None`: it emits
+/// nothing or is not finite).
+pub(super) fn light_color(color: Vec3, intensity: f32) -> Option<Vec3> {
     (color.is_finite() && intensity.is_finite() && intensity > 0.0)
         .then(|| crate::uniforms::clamp_radiance(color.max(Vec3::ZERO) * intensity))
 }
@@ -331,9 +261,13 @@ impl BakeControl {
 /// A mesh in world space, ready for tracing.
 struct WorldMesh {
     normals: Vec<Vec3>,
+    /// First UV set (only for meshes with an alpha mask).
+    uvs: Vec<Vec2>,
     albedo: Vec3,
     emissive: Vec3,
     double_sided: bool,
+    lod: Option<BakeLod>,
+    mask: Option<Arc<AlphaMask>>,
 }
 
 /// Triangle → (mesh, its three vertices) for shading hits.
@@ -350,6 +284,48 @@ struct Scene<'a> {
     lights: &'a [BakeLight],
     sky: &'a SkyMap,
     bounces: u32,
+    /// Some mesh has levels of detail or an alpha mask (rays must ask [`Self::sees`]).
+    filtered: bool,
+}
+
+impl Scene<'_> {
+    /// Whether a ray from a texel of `view` stops at triangle `tri` at barycentrics `u`,
+    /// `v`: the triangle's level of detail is one the ray sees and its alpha mask covers
+    /// the point.
+    fn sees(&self, view: Option<BakeLod>, tri: u32, u: f32, v: f32) -> bool {
+        let r = &self.tris[tri as usize];
+        let m = &self.meshes[r.mesh as usize];
+        if !lod_visible(view, m.lod) {
+            return false;
+        }
+        match &m.mask {
+            Some(mask) if !m.uvs.is_empty() => {
+                let [a, b, c] = r.v.map(|i| m.uvs[i as usize]);
+                mask.covered(a * (1.0 - u - v) + b * u + c * v)
+            }
+            _ => true,
+        }
+    }
+
+    /// The nearest surface along a ray from a texel of `view`.
+    fn intersect(&self, view: Option<BakeLod>, o: Vec3, d: Vec3) -> Option<super::trace::Hit> {
+        if self.filtered {
+            self.bvh
+                .intersect_filtered(o, d, f32::INFINITY, &|t, u, v| self.sees(view, t, u, v))
+        } else {
+            self.bvh.intersect(o, d, f32::INFINITY)
+        }
+    }
+
+    /// Whether a surface lies on the ray closer than `t_max` (see [`Self::intersect`]).
+    fn occluded(&self, view: Option<BakeLod>, o: Vec3, d: Vec3, t_max: f32) -> bool {
+        if self.filtered {
+            self.bvh
+                .occluded_filtered(o, d, t_max, &|t, u, v| self.sees(view, t, u, v))
+        } else {
+            self.bvh.occluded(o, d, t_max)
+        }
+    }
 }
 
 /// One texel's surface point.
@@ -364,6 +340,8 @@ struct Texel {
     exact: bool,
     /// World size of a texel.
     size: f32,
+    /// The level of detail of the texel's mesh.
+    lod: Option<BakeLod>,
 }
 
 const EMPTY: Texel = Texel {
@@ -373,6 +351,7 @@ const EMPTY: Texel = Texel {
     chart: 0,
     exact: false,
     size: 0.0,
+    lod: None,
 };
 
 /// Bakes the scene's lightmaps (see the module docs).
@@ -430,8 +409,20 @@ pub fn bake_lightmaps(
                 Vec3::splat(0.5)
             }
         };
+        let mask = m.alpha_mask.clone();
         world.push(WorldMesh {
             normals,
+            uvs: if mask.is_some() {
+                m.mesh
+                    .vertices
+                    .iter()
+                    .map(|v| Vec2::from_array(v.uv))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            lod: m.lod,
+            mask,
             albedo: clamp01(m.albedo),
             emissive: if m.emissive.is_finite() {
                 crate::uniforms::clamp_radiance(m.emissive.max(Vec3::ZERO))
@@ -548,6 +539,7 @@ pub fn bake_lightmaps(
                 [corner(0), corner(1), corner(2)],
                 chart,
                 texel_size,
+                input.meshes[i].lod,
             );
         }
         chart_offset += c.sizes.len() as u32;
@@ -555,6 +547,10 @@ pub fn bake_lightmaps(
     if control.is_cancelled() {
         return Err(LightmapError::Cancelled);
     }
+    let filtered = input
+        .meshes
+        .iter()
+        .any(|m| m.lod.is_some() || m.alpha_mask.is_some());
     let scene = Scene {
         bvh: Bvh::build(&triangles),
         tris,
@@ -562,6 +558,7 @@ pub fn bake_lightmaps(
         lights: &input.lights,
         sky: &input.sky,
         bounces: settings.bounces,
+        filtered,
     };
     control.done.store(0, Ordering::Relaxed);
     control.total.store(
@@ -634,6 +631,7 @@ fn rasterize(
     corners: [(Vec2, Vec3, Vec3); 3],
     chart: u32,
     texel_size: f32,
+    lod: Option<BakeLod>,
 ) {
     let [a, b, c] = corners.map(|c| c.0);
     let area = (b - a).perp_dot(c - a);
@@ -682,6 +680,7 @@ fn rasterize(
                 chart,
                 exact,
                 size: texel_size,
+                lod,
             };
         }
     }
@@ -784,7 +783,7 @@ fn trace_texel(scene: &Scene<'_>, texel: &Texel, samples: u32, seed: u32) -> (Ve
         let r = (Vec2::new(s as f32 * 0.754_877_7, s as f32 * 0.569_840_3) + rotation).fract();
         let dir = above(cosine_direction(texel.normal, r), texel.geo_normal);
         let mut rng = Rng(hash(seed ^ s.wrapping_mul(0x2c1b_3c6d)));
-        let (l, back_near) = radiance(scene, origin, dir, texel.size, &mut rng);
+        let (l, back_near) = radiance(scene, texel.lod, origin, dir, texel.size, &mut rng);
         if back_near {
             inside += 1;
         }
@@ -807,16 +806,23 @@ fn luminance(c: Vec3) -> f32 {
     c.dot(Vec3::new(0.2126, 0.7152, 0.0722))
 }
 
-/// Radiance arriving along the ray, and whether its first hit was a back face closer than
-/// `near` (the texel is inside geometry).
-fn radiance(scene: &Scene<'_>, origin: Vec3, dir: Vec3, near: f32, rng: &mut Rng) -> (Vec3, bool) {
+/// Radiance arriving along the ray cast from a texel of `view`, and whether its first hit
+/// was a back face closer than `near` (the texel is inside geometry).
+fn radiance(
+    scene: &Scene<'_>,
+    view: Option<BakeLod>,
+    origin: Vec3,
+    dir: Vec3,
+    near: f32,
+    rng: &mut Rng,
+) -> (Vec3, bool) {
     let mut throughput = Vec3::ONE;
     let mut light = Vec3::ZERO;
     let mut o = origin;
     let mut d = dir;
     let mut back_near = false;
     for bounce in 0..scene.bounces {
-        let Some(hit) = scene.bvh.intersect(o, d, f32::INFINITY) else {
+        let Some(hit) = scene.intersect(view, o, d) else {
             light += throughput * scene.sky.radiance(d);
             break;
         };
@@ -845,7 +851,7 @@ fn radiance(scene: &Scene<'_>, origin: Vec3, dir: Vec3, near: f32, rng: &mut Rng
         }
         light += throughput * mesh.emissive;
         let p = x + geo * 1e-3;
-        let direct = direct_light(scene, p, n);
+        let direct = direct_light(scene, view, p, n, rng);
         light += throughput * mesh.albedo / PI * direct;
         throughput *= mesh.albedo;
         if bounce >= 1 {
@@ -861,24 +867,37 @@ fn radiance(scene: &Scene<'_>, origin: Vec3, dir: Vec3, near: f32, rng: &mut Rng
     (light, back_near)
 }
 
-/// Irradiance from the scene's lights at `p` with normal `n`, shadowed.
-fn direct_light(scene: &Scene<'_>, p: Vec3, n: Vec3) -> Vec3 {
+/// Samples per area light and shading point (the texel's many paths average them).
+const AREA_SAMPLES: u32 = 4;
+
+/// Irradiance from the scene's lights at `p` with normal `n`, shadowed for a ray from a
+/// texel of `view`, with the forward shader's falloff, cones, profiles and cookies.
+fn direct_light(scene: &Scene<'_>, view: Option<BakeLod>, p: Vec3, n: Vec3, rng: &mut Rng) -> Vec3 {
     let mut e = Vec3::ZERO;
     for light in scene.lights {
-        match *light {
-            BakeLight::Directional { direction, color } => {
-                let l = -direction;
+        match light {
+            BakeLight::Directional {
+                direction,
+                color,
+                cookie,
+            } => {
+                let l = -*direction;
                 let cos = n.dot(l);
-                if cos > 0.0 && !scene.bvh.occluded(p, l, f32::INFINITY) {
-                    e += color * cos;
+                if cos > 0.0 && !scene.occluded(view, p, l, f32::INFINITY) {
+                    let tint = cookie.as_ref().map_or(Vec3::ONE, |c| c.color(p));
+                    e += *color * tint * cos;
                 }
             }
             BakeLight::Point {
                 position,
                 color,
                 range,
+                profile,
             } => {
-                e += local_light(scene, p, n, position, color, range, 1.0, None);
+                e += local_light(scene, view, p, n, *position, *range, &|d| {
+                    let f = profile.as_ref().map_or(1.0, |pr| pr.factor(d));
+                    *color * f
+                });
             }
             BakeLight::Spot {
                 position,
@@ -887,33 +906,41 @@ fn direct_light(scene: &Scene<'_>, p: Vec3, n: Vec3) -> Vec3 {
                 range,
                 cone_scale,
                 cone_offset,
+                profile,
+                cookie,
             } => {
-                e += local_light(
-                    scene,
-                    p,
-                    n,
-                    position,
-                    color,
-                    range,
-                    1.0,
-                    Some((direction, cone_scale, cone_offset)),
-                );
+                e += local_light(scene, view, p, n, *position, *range, &|d| {
+                    let t = (direction.dot(d) * cone_scale + cone_offset).clamp(0.0, 1.0);
+                    let mut f = t * t;
+                    if f > 0.0
+                        && let Some(pr) = profile
+                    {
+                        f *= pr.factor(d);
+                    }
+                    if f <= 0.0 {
+                        return Vec3::ZERO;
+                    }
+                    let tint = cookie.as_ref().map_or(Vec3::ONE, |c| c.color(d));
+                    *color * tint * f
+                });
             }
+            BakeLight::Area(area) => e += area_light(scene, view, p, n, area, rng),
         }
     }
     e
 }
 
+/// Irradiance from a point or spot light at `position`: `emit(d)` is its intensity
+/// towards unit direction `d` from the light (cone, profile, cookie applied).
 #[allow(clippy::too_many_arguments)]
 fn local_light(
     scene: &Scene<'_>,
+    view: Option<BakeLod>,
     p: Vec3,
     n: Vec3,
     position: Vec3,
-    color: Vec3,
     range: f32,
-    scale: f32,
-    cone: Option<(Vec3, f32, f32)>,
+    emit: &impl Fn(Vec3) -> Vec3,
 ) -> Vec3 {
     let to = position - p;
     let dist = to.length();
@@ -925,15 +952,64 @@ fn local_light(
     if cos <= 0.0 {
         return Vec3::ZERO;
     }
-    let mut factor = range_attenuation(dist, range) * scale;
-    if let Some((axis, s, o)) = cone {
-        let t = (axis.dot(-l) * s + o).clamp(0.0, 1.0);
-        factor *= t * t;
-    }
-    if factor <= 0.0 || scene.bvh.occluded(p, l, dist - 1e-3) {
+    let factor = range_attenuation(dist, range);
+    if factor <= 0.0 {
         return Vec3::ZERO;
     }
-    color * factor * cos
+    let c = emit(-l);
+    if c.max_element() <= 0.0 || scene.occluded(view, p, l, dist - 1e-3) {
+        return Vec3::ZERO;
+    }
+    c * factor * cos
+}
+
+/// Irradiance from an area light: [`AREA_SAMPLES`] points of its shape, each shadowed,
+/// in the shader's range window.
+fn area_light(
+    scene: &Scene<'_>,
+    view: Option<BakeLod>,
+    p: Vec3,
+    n: Vec3,
+    light: &super::sources::BakeAreaLight,
+    rng: &mut Rng,
+) -> Vec3 {
+    let window = light.window(p);
+    if window <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let ln = light.normal();
+    if !light.two_sided && (p - light.position).dot(ln) <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let area = light.area();
+    let mut sum = 0.0;
+    for _ in 0..AREA_SAMPLES {
+        let q = light.point(Vec2::new(rng.next(), rng.next()));
+        let to = q - p;
+        let d2 = to.length_squared();
+        if d2 <= 1e-10 {
+            continue;
+        }
+        let dist = d2.sqrt();
+        let l = to / dist;
+        let cos = n.dot(l);
+        let cos_light = (-l).dot(ln);
+        let cos_light = if light.two_sided {
+            cos_light.abs()
+        } else {
+            cos_light
+        };
+        if cos <= 0.0 || cos_light <= 0.0 {
+            continue;
+        }
+        if scene.occluded(view, p, l, dist - 1e-3) {
+            continue;
+        }
+        // Solid angle of the sample, bounded by the hemisphere's (points very close to
+        // the light would otherwise spike).
+        sum += cos * (cos_light * area / d2).min(2.0 * PI);
+    }
+    light.radiance * window * sum / AREA_SAMPLES as f32
 }
 
 /// The forward shader's point-light falloff (`range_attenuation` in `mesh.wgsl`).
@@ -1056,6 +1132,8 @@ mod tests {
             double_sided: false,
             lightmapped: true,
             scale: 1.0,
+            lod: None,
+            alpha_mask: None,
         }
     }
 
@@ -1134,6 +1212,7 @@ mod tests {
             lights: vec![BakeLight::Directional {
                 direction: Vec3::new(60f32.to_radians().sin(), -0.5, 0.0),
                 color: Vec3::splat(3.0),
+                cookie: None,
             }],
             sky: SkyMap::uniform(Vec3::ZERO),
             settings: LightmapBakeSettings {
@@ -1167,6 +1246,8 @@ mod tests {
             double_sided: true,
             lightmapped: false,
             scale: 1.0,
+            lod: None,
+            alpha_mask: None,
         };
         // A small lightmapped disc in the middle measures it (it sees the sphere above).
         let probe = plane(2, 0.5, Vec3::ZERO);
@@ -1222,6 +1303,8 @@ mod tests {
             double_sided: false,
             lightmapped: true,
             scale: 1.0,
+            lod: None,
+            alpha_mask: None,
         };
         let input = LightmapBakeInput {
             meshes: vec![floor, boxed],
@@ -1250,6 +1333,216 @@ mod tests {
             / 3.0;
         let (light, _) = sample_at(&data, 1, uv);
         assert!(light.x > 0.9, "{light}");
+    }
+
+    /// Lightmap UV at object-space point `p` (on the XZ plane) of output mesh `mesh`.
+    fn uv_at(data: &LightmapData, mesh: usize, p: Vec2) -> Vec2 {
+        let m = &data.meshes[mesh];
+        for t in m.mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = t.map(|i| {
+                let v = m.mesh.vertices[i as usize].position;
+                Vec2::new(v[0], v[2])
+            });
+            let area = (b - a).perp_dot(c - a);
+            let w = barycentric(p, a, b, c, area);
+            if w.min_element() >= -1e-4 {
+                let [ua, ub, uc] = t.map(|i| Vec2::from_array(m.uvs[i as usize]));
+                return ua * w.x + ub * w.y + uc * w.z;
+            }
+        }
+        panic!("{p} is not on mesh {mesh}");
+    }
+
+    /// UV of the centroid of a triangle of output mesh `mesh` whose corners all lie above
+    /// `y` (the top face).
+    fn top_uv(data: &LightmapData, mesh: usize, y: f32) -> Vec2 {
+        let m = &data.meshes[mesh];
+        let top = m
+            .mesh
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .find(|t| {
+                t.iter()
+                    .all(|&i| m.mesh.vertices[i as usize].position[1] > y)
+            })
+            .unwrap();
+        top.iter()
+            .map(|&i| Vec2::from_array(m.uvs[i as usize]))
+            .sum::<Vec2>()
+            / 3.0
+    }
+
+    #[test]
+    fn alpha_tested_roofs_let_light_through_their_holes() {
+        // A roof whose left half (u < 0.5, world x < 0) is cut out.
+        let mut pixels = Vec::new();
+        for x in 0..2 {
+            pixels.extend([255, 255, 255, if x == 0 { 0 } else { 255 }]);
+        }
+        let image = crate::image_data::Rgba8Image {
+            width: 2,
+            height: 1,
+            pixels,
+        };
+        let mut roof = plane(2, 40.0, Vec3::new(0.0, 0.5, 0.0));
+        roof.lightmapped = false;
+        roof.double_sided = true;
+        roof.alpha_mask = Some(Arc::new(AlphaMask::new(Some(&image), 1.0, 0.5, &[])));
+        let input = LightmapBakeInput {
+            meshes: vec![plane(1, 4.0, Vec3::ZERO), roof.clone()],
+            lights: vec![],
+            sky: SkyMap::uniform(Vec3::ONE),
+            settings: settings(128, 1),
+        };
+        let data = bake_lightmaps(&input, &BakeControl::default()).unwrap();
+        let (open, _) = sample_at(&data, 0, uv_at(&data, 0, Vec2::new(-1.2, 0.0)));
+        let (covered, _) = sample_at(&data, 0, uv_at(&data, 0, Vec2::new(1.2, 0.0)));
+        // Under the hole most of the sky is visible (the roof's edge 1.2 m away hides a
+        // few per cent); under the roof only a sliver past its edge is.
+        assert!(open.x > 0.8, "under the hole: {open}");
+        assert!(covered.x < 0.2, "under the roof: {covered}");
+
+        // The same roof with a texture-less mask that covers nothing, and one that
+        // covers everything.
+        let mut clear = roof.clone();
+        clear.alpha_mask = Some(Arc::new(AlphaMask::clear()));
+        let mut solid = roof;
+        solid.alpha_mask = Some(Arc::new(AlphaMask::new(None, 1.0, 0.5, &[])));
+        for (roof, lit) in [(clear, true), (solid, false)] {
+            let input = LightmapBakeInput {
+                meshes: vec![plane(1, 4.0, Vec3::ZERO), roof],
+                ..input.clone()
+            };
+            let data = bake_lightmaps(&input, &BakeControl::default()).unwrap();
+            let (light, _) = sample_at(&data, 0, centroid_uv(&data, 0));
+            assert_eq!(light.x > 0.8, lit, "{light}");
+        }
+    }
+
+    #[test]
+    fn coarse_levels_of_detail_see_themselves_not_their_full_detail_mesh() {
+        // Level 1 is a smaller box inside level 0: without levels it would lie inside
+        // level 0 and bake black.
+        let level = |id: u64, size: f32, level: u32| BakeMesh {
+            id,
+            key: 0,
+            mesh: MeshData::cube(size),
+            transform: Mat4::IDENTITY,
+            albedo: Vec3::splat(0.5),
+            emissive: Vec3::ZERO,
+            double_sided: false,
+            lightmapped: true,
+            scale: 1.0,
+            lod: Some(BakeLod { group: 9, level }),
+            alpha_mask: None,
+        };
+        let input = LightmapBakeInput {
+            meshes: vec![level(1, 1.0, 0), level(2, 0.4, 1)],
+            lights: vec![],
+            sky: SkyMap::uniform(Vec3::ONE),
+            settings: settings(64, 2),
+        };
+        let data = bake_lightmaps(&input, &BakeControl::default()).unwrap();
+        for (mesh, y) in [(0, 0.49), (1, 0.19)] {
+            let (light, _) = sample_at(&data, mesh, top_uv(&data, mesh, y));
+            assert!(light.x > 0.9, "level {mesh}'s top: {light}");
+        }
+        // Without levels, the small box is inside the large one.
+        let mut plain = input.clone();
+        for m in &mut plain.meshes {
+            m.lod = None;
+        }
+        let data = bake_lightmaps(&plain, &BakeControl::default()).unwrap();
+        let (light, _) = sample_at(&data, 1, top_uv(&data, 1, 0.19));
+        assert!(light.x < 0.1, "{light}");
+        // Other objects see level 0 only: a floor 5 cm under the large box is shadowed
+        // by it, not by the small one (whose edge is 0.1 m to the side, 0.35 m up).
+        let mut with_floor = input;
+        let mut floor = plane(3, 6.0, Vec3::new(0.0, -0.55, 0.0));
+        floor.scale = 4.0;
+        with_floor.meshes.push(floor);
+        let data = bake_lightmaps(&with_floor, &BakeControl::default()).unwrap();
+        let (light, _) = sample_at(&data, 2, uv_at(&data, 2, Vec2::new(0.3, 0.0)));
+        let (open, _) = sample_at(&data, 2, uv_at(&data, 2, Vec2::new(2.5, 0.0)));
+        assert!(light.x < 0.3 * open.x, "{light} vs {open}");
+        // Under the small box alone the same point is far brighter.
+        let mut small_only = with_floor.clone();
+        small_only.meshes.remove(0);
+        small_only.meshes[0].lod = None;
+        let data = bake_lightmaps(&small_only, &BakeControl::default()).unwrap();
+        let (beside, _) = sample_at(&data, 1, uv_at(&data, 1, Vec2::new(0.3, 0.0)));
+        assert!(beside.x > 2.0 * light.x, "{beside} vs {light}");
+    }
+
+    /// What a small ceiling 3 m above a large lit floor receives from the floor's bounce.
+    fn bounce_under(lights: Vec<BakeLight>) -> f32 {
+        let mut floor = plane(1, 40.0, Vec3::ZERO);
+        floor.albedo = Vec3::splat(0.8);
+        floor.lightmapped = false;
+        let mut ceiling = plane(2, 0.5, Vec3::ZERO);
+        ceiling.transform =
+            Mat4::from_translation(Vec3::new(0.0, 3.0, 0.0)) * Mat4::from_rotation_x(PI);
+        let input = LightmapBakeInput {
+            meshes: vec![floor, ceiling],
+            lights,
+            sky: SkyMap::uniform(Vec3::ZERO),
+            settings: settings(256, 1),
+        };
+        let data = bake_lightmaps(&input, &BakeControl::default()).unwrap();
+        sample_at(&data, 0, centroid_uv(&data, 0)).0.x
+    }
+
+    #[test]
+    fn cookies_profiles_and_area_lights_light_what_bounces() {
+        use super::super::sources::{BakeAreaLight, CookieImage, SpotCookie};
+        let spot = |cookie: Option<SpotCookie>| BakeLight::Spot {
+            position: Vec3::new(0.0, 2.0, 0.0),
+            direction: Vec3::NEG_Y,
+            color: Vec3::splat(20.0),
+            range: 30.0,
+            cone_scale: 1.0 / (0.3f32.cos() - 0.8f32.cos()),
+            cone_offset: -0.8f32.cos() / (0.3f32.cos() - 0.8f32.cos()),
+            profile: None,
+            cookie,
+        };
+        let open = bounce_under(vec![spot(None)]);
+        assert!(open > 0.05, "{open}");
+        // A black gobo stops it.
+        let black = crate::image_data::Rgba8Image {
+            width: 1,
+            height: 1,
+            pixels: vec![0, 0, 0, 255],
+        };
+        let gobo = SpotCookie {
+            image: Arc::new(CookieImage::new(&black)),
+            axis: Vec3::NEG_Y,
+            right: Vec3::X,
+            inv_tan: 1.0 / 0.8f32.tan(),
+        };
+        assert!(bounce_under(vec![spot(Some(gobo))]) < open * 0.01);
+
+        // An area light facing the floor lights it; facing away it does not, unless it
+        // emits from both faces.
+        let area = |up: Vec3, two_sided: bool| {
+            BakeLight::Area(BakeAreaLight {
+                position: Vec3::new(0.0, 2.0, 0.0),
+                right: Vec3::X,
+                up,
+                half: Vec2::splat(0.5),
+                disc: false,
+                radiance: Vec3::splat(20.0),
+                two_sided,
+                range: 30.0,
+            })
+        };
+        // X × Z = −Y: facing down.
+        let down = bounce_under(vec![area(Vec3::Z, false)]);
+        assert!(down > 0.05, "{down}");
+        assert!(bounce_under(vec![area(Vec3::NEG_Z, false)]) < down * 0.01);
+        let both = bounce_under(vec![area(Vec3::NEG_Z, true)]);
+        assert!((both - down).abs() < 0.15 * down, "{both} vs {down}");
     }
 
     #[test]

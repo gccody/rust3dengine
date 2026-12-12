@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use egui::{RichText, Ui};
 use ember_runtime::core::components::MeshLightmap;
-use ember_runtime::core::{EntityId, Lod, Skin, World};
+use ember_runtime::core::{EntityId, Skin, World};
 
 use super::commands::Command;
 use super::icons;
@@ -236,19 +236,12 @@ pub fn bake_controls(
     (cmd, clear)
 }
 
-/// Why lightmapped `id` is left out of bakes (skinned or with levels of detail), if it is.
+/// Why lightmapped `id` is left out of bakes (skinned), if it is. Levels of detail are
+/// baked, each level on its own.
 pub fn excluded_reason(world: &World, id: EntityId) -> Option<&'static str> {
-    if world.has::<Skin>(id) {
-        Some(
-            "Skinned meshes move: they are not lightmapped (they use the volumes' and sky's light).",
-        )
-    } else if world.has::<Lod>(id) {
-        Some(
-            "Meshes with levels of detail are not lightmapped (they use the volumes' and sky's light).",
-        )
-    } else {
-        None
-    }
+    world.has::<Skin>(id).then_some(
+        "Skinned meshes move: they are not lightmapped (they use the volumes' and sky's light).",
+    )
 }
 
 /// The Mesh Renderer's lightmap rows ("Lightmapped", "Lightmap scale"). Returns whether
@@ -388,7 +381,7 @@ mod tests {
 
     #[test]
     fn bakes_need_lightmapped_static_meshes_and_the_edit_mode() {
-        use ember_runtime::core::{Material, MeshRenderer, Primitive};
+        use ember_runtime::core::{Lod, Material, MeshRenderer, Primitive};
         let mut world = World::new();
         assert!(lightmap_bake_blocked_reason(false, &world).is_some());
         let id = world.spawn_named("Floor");
@@ -398,11 +391,15 @@ mod tests {
         assert_eq!(lightmap_bake_blocked_reason(false, &world), None);
         assert!(lightmap_bake_blocked_reason(true, &world).is_some());
         assert_eq!(excluded_reason(&world, id), None);
+        // Levels of detail are baked; skinned meshes are left out.
         world.insert(id, Lod::default()).unwrap();
+        assert_eq!(excluded_reason(&world, id), None);
+        assert_eq!(lightmap_bake_blocked_reason(false, &world), None);
+        world.insert(id, Skin::default()).unwrap();
         assert!(excluded_reason(&world, id).is_some());
         assert!(
             lightmap_bake_blocked_reason(false, &world).is_some(),
-            "LOD meshes are left out"
+            "skinned meshes are left out"
         );
     }
 }

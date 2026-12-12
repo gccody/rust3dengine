@@ -1,15 +1,22 @@
 //! Baked lightmaps through the scene renderer: a bake of a box standing on a lightmapped
 //! floor under the sky gives the floor contact shading next to the box that the sky light
 //! alone does not have; the lightmap loads from the scene setting, and moving the box
-//! makes its lightmap stale. One test: the bake runs on worker threads, which must not
-//! outlive a GPU test binary running others in parallel. Skips without a GPU adapter.
+//! makes its lightmap stale. Then a level of detail under a roof: each level is baked and
+//! the drawn level uses its own lightmap; an alpha-tested roof lets the sky through its
+//! holes, and area lights reach the bake. One test: the bake runs on worker threads, which
+//! must not outlive a GPU test binary running others in parallel. Skips without a GPU
+//! adapter.
 
 use ember_runtime::core::assets::FsAssetSource;
 use ember_runtime::core::components::MeshLightmap;
-use ember_runtime::core::glam::Vec3;
+use ember_runtime::core::glam::{Vec2, Vec3};
 use ember_runtime::core::scene::SceneSettings;
-use ember_runtime::core::{Material, MeshRenderer, Primitive, Transform, World};
-use ember_runtime::render::{SceneRenderer, lightmapped_entities, stale_lightmapped_in};
+use ember_runtime::core::{
+    AlphaMode, Lod, LodLevel, Material, MeshRenderer, MeshSource, Primitive, Transform, World,
+};
+use ember_runtime::render::{
+    SceneRenderer, lightmap_object_id, lightmap_slot, lightmapped_entities, stale_lightmapped_in,
+};
 use ember_runtime::renderer::{CameraDesc, DebugView, GpuContext, wgpu};
 
 const SIZE: u32 = 96;
@@ -185,4 +192,177 @@ fn lightmaps_bake_load_shade_and_go_stale() {
     let cleared = shoot(&mut renderer, &world, &settings);
     assert!(renderer.lightmap_info().is_none());
     assert!((luma(&cleared, near) - near_sky).abs() < 0.08 * far_sky);
+
+    levels_of_detail_cut_outs_and_area_lights(&ctx, &assets, dir.path());
+}
+
+/// A cube with a sphere as level 1 (forced) under a roof that hides the sky: the bake
+/// holds both levels, and the drawn sphere takes its own lightmap (dark under the roof)
+/// instead of the sky's light. Then the roof becomes alpha-tested with a fully cut-out
+/// texture-less material: the sky comes back in the bake.
+fn levels_of_detail_cut_outs_and_area_lights(
+    ctx: &GpuContext,
+    assets: &FsAssetSource,
+    root: &std::path::Path,
+) {
+    let mut world = World::new();
+    // A large floor and roof (coarse lightmaps): the sphere between them sees neither
+    // the sky above nor below the horizon.
+    let coarse = |p: Primitive| {
+        let mut mr = lightmapped(p);
+        mr.lightmap.scale = 0.1;
+        mr
+    };
+    let floor = world.spawn_named("Floor");
+    world.insert(floor, coarse(Primitive::Plane)).unwrap();
+    world
+        .insert(
+            floor,
+            Transform {
+                scale: Vec3::new(40.0, 1.0, 40.0),
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+    // A roof facing up hides the sky from everything under it (its back faces stop rays).
+    let roof = world.spawn_named("Roof");
+    world.insert(roof, coarse(Primitive::Plane)).unwrap();
+    world
+        .insert(
+            roof,
+            Transform {
+                translation: Vec3::new(0.0, 3.0, 0.0),
+                scale: Vec3::new(40.0, 1.0, 40.0),
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+    let thing = world.spawn_named("Thing");
+    world.insert(thing, lightmapped(Primitive::Cube)).unwrap();
+    world
+        .insert(
+            thing,
+            Transform {
+                translation: Vec3::new(0.0, 1.0, 0.0),
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+    world
+        .insert(
+            thing,
+            Lod {
+                levels: vec![LodLevel {
+                    mesh: MeshSource::Primitive(Primitive::Sphere),
+                    ..LodLevel::default()
+                }],
+                force_level: Some(1),
+                ..Lod::default()
+            },
+        )
+        .unwrap();
+    world.update_global_transforms();
+    let mut settings = settings();
+    let mut renderer = SceneRenderer::new(ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    renderer.set_debug_view(DebugView::IndirectLighting);
+    // From the side, under the roof, at the sphere.
+    let camera = CameraDesc::look_at(
+        Vec3::new(0.0, 1.0, 3.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        0.9,
+        0.1,
+        50.0,
+    );
+    let centre = pixel_of(&camera, Vec3::new(0.0, 1.0, 0.5));
+    let shoot = |r: &mut SceneRenderer, world: &World, settings: &SceneSettings| {
+        r.render_to_rgba(ctx, world, settings, assets, camera, &[], &[], SIZE, SIZE)
+            .unwrap()
+    };
+    let unbaked = luma(&shoot(&mut renderer, &world, &settings), centre);
+    assert!(
+        unbaked > 20.0,
+        "the sky lights the sphere unbaked: {unbaked}"
+    );
+
+    let input = renderer
+        .lightmap_bake_input(ctx, &world, &settings, assets)
+        .unwrap();
+    let sphere_id = lightmap_object_id(thing, lightmap_slot(Some(1), 0).unwrap());
+    let thing_meshes: Vec<_> = input
+        .meshes
+        .iter()
+        .filter(|m| m.id >> 16 == thing.0)
+        .map(|m| (m.id, m.lod.map(|l| (l.group, l.level))))
+        .collect();
+    assert_eq!(
+        thing_meshes,
+        vec![
+            (lightmap_object_id(thing, 0), Some((thing.0, 0))),
+            (sphere_id, Some((thing.0, 1))),
+        ]
+    );
+    assert!(input.meshes.iter().all(|m| m.alpha_mask.is_none()));
+    assert!(input.lights.is_empty());
+
+    let data = renderer
+        .start_lightmap_bake(ctx, &world, &settings, assets)
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert!(data.meshes.iter().any(|m| m.id == sphere_id));
+    let path = "scenes/lod.lightmap";
+    std::fs::write(root.join(path), data.to_bytes()).unwrap();
+    settings.environment.lightmaps.data = Some(path.into());
+    let baked = luma(&shoot(&mut renderer, &world, &settings), centre);
+    assert!(renderer.take_errors().is_empty());
+    assert!(stale_lightmapped_in(&world, &data).is_empty());
+    assert!(
+        baked < 0.5 * unbaked,
+        "the drawn level 1 uses its lightmap (dark under the roof): {baked} vs {unbaked}"
+    );
+
+    // An alpha-tested roof whose alpha (0.2) is under its cutoff everywhere: rays pass.
+    {
+        let mut mr = world.get_mut::<MeshRenderer>(roof).unwrap();
+        mr.material.alpha_mode = AlphaMode::Mask(0.5);
+        mr.material.base_color.w = 0.2;
+    }
+    // An area light under the roof joins the bake's lights.
+    let lamp = world.spawn_named("Lamp");
+    world
+        .insert(lamp, ember_runtime::core::lighting::AreaLight::default())
+        .unwrap();
+    world.insert(lamp, Transform::default()).unwrap();
+    world.update_global_transforms();
+    let input = renderer
+        .lightmap_bake_input(ctx, &world, &settings, assets)
+        .unwrap();
+    let roof_mask = input
+        .meshes
+        .iter()
+        .find(|m| m.id == lightmap_object_id(roof, 0))
+        .and_then(|m| m.alpha_mask.clone())
+        .expect("the roof is alpha-tested");
+    assert!(!roof_mask.covered(Vec2::new(0.3, 0.7)));
+    assert!(matches!(
+        input.lights.as_slice(),
+        [ember_runtime::renderer::lightmap::BakeLight::Area(_)]
+    ));
+    // Baked without it (its own light is drawn live, and would light the sphere too).
+    world.despawn(lamp).unwrap();
+    world.update_global_transforms();
+    let data = renderer
+        .start_lightmap_bake(ctx, &world, &settings, assets)
+        .unwrap()
+        .wait()
+        .unwrap();
+    std::fs::write(root.join(path), data.to_bytes()).unwrap();
+    // A fresh renderer loads the new file (the old one polls for changes).
+    let mut fresh = SceneRenderer::new(ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    fresh.set_debug_view(DebugView::IndirectLighting);
+    let open = luma(&shoot(&mut fresh, &world, &settings), centre);
+    assert!(
+        open > 2.0 * baked,
+        "through the cut-out roof the sphere sees the sky: {open} vs {baked}"
+    );
 }
