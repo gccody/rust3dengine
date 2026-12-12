@@ -264,6 +264,10 @@ changes and the game does not start.
   off, the clips play in place. **Skeleton** draws the bones.
 * Saving an edit to the graph reloads it into the preview, keeping the
   parameters and states.
+* While the game runs, the parameters, canvas and blend spaces always show the
+  debugged character (**Live** in the tool bar), never the preview's own
+  values, and the preview mirrors that character: it plays the same states and
+  blends. Stopping the game gives the preview back the values you set by hand.
 
 `animgraph.preview` does the same over RPC.
 

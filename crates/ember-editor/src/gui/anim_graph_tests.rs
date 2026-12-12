@@ -220,6 +220,81 @@ fn play_mode_shows_the_running_graph_live() {
     assert!(h.ui.anim_graphs[GRAPH].snapshot.is_none());
 }
 
+/// Review item: with the preview open, Play shows the debugged character's live values,
+/// never the preview's stale hand-set ones, and the preview plays what the character
+/// plays; stopping gives the preview its own values back.
+#[test]
+fn the_preview_never_masks_the_live_character() {
+    let (mut h, fox) = fox_graph();
+    {
+        let doc = h.ui.anim_graphs.get_mut(GRAPH).unwrap();
+        super::anim_preview_ui::toggle(&mut h.core, doc);
+    }
+    h.idle();
+    h.idle();
+    // Set by hand in the preview: 4.
+    assert!(super::anim_preview_ui::set_param(&mut h.core, GRAPH, "speed", 4.0).is_some());
+    h.idle();
+    let speed = |s: &ember_runtime::anim_graph::GraphSnapshot| {
+        s.parameters
+            .iter()
+            .find(|p| p.name == "speed")
+            .unwrap()
+            .value
+    };
+    assert_eq!(
+        speed(h.ui.anim_graphs[GRAPH].snapshot.as_ref().unwrap()),
+        4.0
+    );
+
+    h.core.start_play().unwrap();
+    h.core.set_anim_graph_parameter(fox, "speed", 0.75).unwrap();
+    h.core.step(2, 1.0 / 60.0).unwrap();
+    h.idle();
+    h.idle();
+    let shown = h.ui.anim_graphs[GRAPH]
+        .snapshot
+        .clone()
+        .expect("live state");
+    assert_eq!(
+        speed(&shown),
+        0.75,
+        "the panels show the character, not the preview"
+    );
+    assert!(
+        h.texts().iter().any(|(t, _)| t == "0.750"),
+        "{:?}",
+        h.texts()
+    );
+    assert!(
+        !h.texts().iter().any(|(t, _)| t == "4.000"),
+        "no stale preview value"
+    );
+    // The preview mirrors the character.
+    let preview = h.core.anim_preview(GRAPH).unwrap();
+    assert!(preview.mirroring());
+    assert_eq!(speed(&preview.graph_state().unwrap()), 0.75);
+    assert!(
+        h.find_containing("While the game runs the preview plays what")
+            .is_some()
+    );
+
+    h.core.stop_play();
+    h.idle();
+    h.idle();
+    let preview = h.core.anim_preview(GRAPH).unwrap();
+    assert!(!preview.mirroring());
+    assert_eq!(
+        speed(&preview.graph_state().unwrap()),
+        4.0,
+        "the hand-set value is back"
+    );
+    assert_eq!(
+        speed(h.ui.anim_graphs[GRAPH].snapshot.as_ref().unwrap()),
+        4.0
+    );
+}
+
 #[test]
 fn montage_slots_are_added_masked_and_deleted() {
     let (mut h, _) = fox_graph_on(vec2(1600.0, 2200.0));
