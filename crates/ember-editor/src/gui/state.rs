@@ -45,6 +45,8 @@ pub enum Tab {
     Connections,
     /// An animation graph (`.animgraph.ron`) open in the graph editor.
     AnimGraph(String),
+    /// A material graph (`.matgraph`) open in the node material editor.
+    MaterialGraph(String),
     /// The Undo History: every step, click one to go back to it.
     History,
     /// The documentation viewer, docked (see `gui::doc_viewer`).
@@ -60,7 +62,10 @@ impl Tab {
     /// A tab showing a project file (a script or an animation graph): such tabs belong to
     /// the project, so saved layouts leave them out and layout changes keep them open.
     pub fn is_document(&self) -> bool {
-        matches!(self, Tab::Script(_) | Tab::AnimGraph(_))
+        matches!(
+            self,
+            Tab::Script(_) | Tab::AnimGraph(_) | Tab::MaterialGraph(_)
+        )
     }
 }
 
@@ -106,6 +111,13 @@ pub enum Dialog {
         /// Folder (project-relative, "" for the root).
         dir: String,
         /// Material name (the file name is derived from it).
+        name: String,
+    },
+    /// Create a material graph.
+    NewMaterialGraph {
+        /// Folder (project-relative, "" for the root).
+        dir: String,
+        /// Graph name (the file name is derived from it).
         name: String,
     },
     /// Create an animation graph.
@@ -629,6 +641,8 @@ pub struct UiState {
     pub scripts: BTreeMap<String, ScriptDoc>,
     /// Open animation graphs by path (see `gui::anim_graph_ui`).
     pub anim_graphs: BTreeMap<String, super::anim_graph_ui::GraphDoc>,
+    /// Open material graphs by path (see `gui::material_graph_ui`).
+    pub material_graphs: BTreeMap<String, super::material_graph_ui::GraphDoc>,
     /// Status message: (text, is_error, when).
     pub status: Option<(String, bool, Instant)>,
     /// Toasts.
@@ -920,6 +934,7 @@ impl Default for UiState {
             probe_view: super::probe_view::ProbeView::default(),
             scripts: BTreeMap::new(),
             anim_graphs: BTreeMap::new(),
+            material_graphs: BTreeMap::new(),
             status: None,
             toasts: Vec::new(),
             dialog: None,
@@ -1109,6 +1124,9 @@ impl UiState {
             if let Tab::AnimGraph(p) = &t {
                 self.anim_graphs.remove(p);
             }
+            if let Tab::MaterialGraph(p) = &t {
+                self.material_graphs.remove(p);
+            }
             self.tab_requests.retain(|r| *r != t);
             let path = self
                 .dock
@@ -1150,7 +1168,9 @@ impl UiState {
             return;
         }
         let near = match &tab {
-            Tab::Script(_) | Tab::AnimGraph(_) | Tab::Scene => Some(Tab::Scene),
+            Tab::Script(_) | Tab::AnimGraph(_) | Tab::MaterialGraph(_) | Tab::Scene => {
+                Some(Tab::Scene)
+            }
             Tab::Inspector | Tab::World | Tab::Debug | Tab::History => Some(Tab::Inspector),
             Tab::Assets
             | Tab::Console
@@ -1165,7 +1185,14 @@ impl UiState {
             self.dock
                 .iter_all_tabs()
                 .find(|(_, t)| {
-                    **t == n || matches!((&n, t), (Tab::Scene, Tab::Script(_) | Tab::AnimGraph(_)))
+                    **t == n
+                        || matches!(
+                            (&n, t),
+                            (
+                                Tab::Scene,
+                                Tab::Script(_) | Tab::AnimGraph(_) | Tab::MaterialGraph(_)
+                            )
+                        )
                 })
                 .map(|(p, _)| p.node_path())
         });
@@ -1183,7 +1210,12 @@ impl UiState {
                 let scene = self
                     .dock
                     .iter_all_tabs()
-                    .find(|(_, t)| matches!(t, Tab::Scene | Tab::Script(_) | Tab::AnimGraph(_)))
+                    .find(|(_, t)| {
+                        matches!(
+                            t,
+                            Tab::Scene | Tab::Script(_) | Tab::AnimGraph(_) | Tab::MaterialGraph(_)
+                        )
+                    })
                     .map(|(p, _)| p.node_path())
                     .filter(|p| p.surface == egui_dock::SurfaceIndex::main());
                 match scene {

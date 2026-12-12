@@ -71,6 +71,10 @@ pub mod lighting_ui;
 #[cfg(test)]
 mod lookdev_tests;
 pub mod lut_files;
+#[cfg(test)]
+mod material_graph_tests;
+pub mod material_graph_ui;
+pub mod material_graph_view;
 pub mod material_params;
 pub mod material_ui;
 pub mod mini_inspector;

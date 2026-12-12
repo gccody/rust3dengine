@@ -79,6 +79,7 @@ pub mod input_labels;
 pub mod lighting;
 pub mod lod;
 pub mod lookdev;
+pub mod material_graph;
 pub mod material_instance;
 pub mod material_shader;
 pub mod navigation;

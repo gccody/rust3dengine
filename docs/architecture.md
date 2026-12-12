@@ -672,6 +672,17 @@ Decals follow the same split: `ember_core::decal` (component and sanitising),
 (screen-space decal pass) and `gui/inspector_decal.rs`. See
 [custom-shaders.md](custom-shaders.md) and `renderer.md`.
 
+Material graphs (`.matgraph`, [materials.md](materials.md)) sit on top of that
+mechanism rather than beside it: `ember_core::material_graph` holds the node model,
+the catalog and a compiler that type-checks the graph (promotion rules, errors tied
+to a node and pin) and emits ordinary custom-shader WGSL, deterministically. A
+material whose `shader` names a graph goes through the same sandbox, cache and hot
+reload as a `.wgsl` file (`material_shaders.rs` compiles the graph first and maps
+WGSL errors back to nodes), so the graph can never do what hand-written code could
+not. The editor adds the node editor (`gui/material_graph_ui.rs`, geometry in
+`gui/material_graph_view.rs`), previews (`asset_preview.rs`) and the `matgraph.*`
+RPC methods (`core/material_graph.rs`, `rpc/material_graph.rs`).
+
 ## Baked and volumetric lighting
 
 The components (`IrradianceVolume`, `AreaLight`) and the scene's

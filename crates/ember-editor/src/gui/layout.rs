@@ -73,6 +73,7 @@ impl Tabs<'_> {
             }
             Tab::Script(p) => script_editor::title(self.ui, p).into(),
             Tab::AnimGraph(p) => super::anim_graph_ui::title(self.ui, p).into(),
+            Tab::MaterialGraph(p) => super::material_graph_ui::title(self.ui, p).into(),
             Tab::Debug => {
                 let t = format!("{}  Debug", icons::BUG);
                 if self.core.is_debug_paused() {
@@ -169,6 +170,10 @@ impl TabViewer for Tabs<'_> {
                 let p = p.clone();
                 super::anim_graph_ui::show(u, self.core, self.ui, &p);
             }
+            Tab::MaterialGraph(p) => {
+                let p = p.clone();
+                super::material_graph_ui::show(u, self.core, self.ui, &p);
+            }
         }
         // A subtle outline marks the panel that owns the keyboard (the
         // last one clicked): its keys go there.
@@ -204,6 +209,12 @@ impl TabViewer for Tabs<'_> {
         {
             self.ui.error(format!("{p}: {e}"));
         }
+        if let Tab::MaterialGraph(p) = tab
+            && let Some(mut doc) = self.ui.material_graphs.remove(p.as_str())
+            && let Err(e) = doc.commit(self.core)
+        {
+            self.ui.error(format!("{p}: {e}"));
+        }
         OnCloseResponse::Close
     }
 
@@ -216,7 +227,7 @@ impl TabViewer for Tabs<'_> {
     }
 
     fn context_menu(&mut self, u: &mut Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
-        if let Tab::AnimGraph(p) = tab {
+        if let Tab::AnimGraph(p) | Tab::MaterialGraph(p) = tab {
             if u.button(format!("{}  Show in Assets", icons::FOLDER_OPEN))
                 .clicked()
             {
@@ -382,6 +393,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             commands::menu_item(m, Command::NewScript, core, ui);
             commands::menu_item(m, Command::NewMaterial, core, ui);
             commands::menu_item(m, Command::NewAnimGraph, core, ui);
+            commands::menu_item(m, Command::NewMaterialGraph, core, ui);
             m.separator();
             commands::menu_item(m, Command::Import, core, ui);
             commands::menu_item(m, Command::Export, core, ui);
@@ -1011,6 +1023,10 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
         viewport::release_game_input(core, ui);
     }
     debugger::frame_update(core, ui);
+    // "Edit graph" in a material's shader section (drawn without the editor state).
+    if let Some(path) = super::material_graph_ui::take_open_request(&ctx) {
+        super::material_graph_ui::open(ui, &path);
+    }
     // Keys still held for the game never reach the editor's widgets.
     super::input_guard::begin_frame(&ctx, &mut ui.input_guard, ui.game_input);
     super::play_follow::update(core, ui);

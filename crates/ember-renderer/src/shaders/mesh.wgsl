@@ -548,14 +548,16 @@ struct Layers {
     sheen: vec3<f32>,
 }
 
-fn draw_layers(d: DrawData, metallic: f32) -> Layers {
-    let coat_rough = clamp(d.coat.y, 0.03, 1.0);
+// The layers of a draw at a pixel: specular strength and sheen roughness from the draw,
+// clearcoat and sheen colour from the surface (the material's, or a custom `surface`'s).
+fn draw_layers(d: DrawData, s: Surface, metallic: f32) -> Layers {
+    let coat_rough = clamp(s.clearcoat_roughness, 0.03, 1.0);
     return Layers(
         mix(clamp(d.specular.w, 0.0, 1.0), 1.0, metallic),
-        clamp(d.coat.x, 0.0, 1.0),
+        clamp(s.clearcoat, 0.0, 1.0),
         coat_rough * coat_rough,
         clamp(d.coat.z, 0.07, 1.0),
-        clamp(d.sheen.rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
+        clamp(s.sheen, vec3<f32>(0.0), vec3<f32>(1.0)),
     );
 }
 
@@ -1001,6 +1003,15 @@ fn sanitize_surface(s: Surface, fallback: Surface) -> Surface {
     if finite1(s.occlusion) {
         r.occlusion = clamp(s.occlusion, 0.0, 1.0);
     }
+    if finite1(s.clearcoat) {
+        r.clearcoat = clamp(s.clearcoat, 0.0, 1.0);
+    }
+    if finite1(s.clearcoat_roughness) {
+        r.clearcoat_roughness = clamp(s.clearcoat_roughness, 0.0, 1.0);
+    }
+    if finite3(s.sheen) {
+        r.sheen = clamp(s.sheen, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
     return r;
 }
 
@@ -1035,6 +1046,9 @@ fn surface_seen_from(in: VertexOut, front: bool, view_dir: vec3<f32>) -> Surface
         n,
         d.emissive.rgb * emissive_tex,
         1.0 + d.params.w * (occlusion_tex - 1.0),
+        d.coat.x,
+        d.coat.y,
+        d.sheen.rgb,
     );
     if CUSTOM_SURFACE {
         let input = SurfaceInput(
@@ -1050,6 +1064,7 @@ fn surface_seen_from(in: VertexOut, front: bool, view_dir: vec3<f32>) -> Surface
             in.clip.xy,
             view.time.x,
             front,
+            distance(in.world_pos, view.camera_pos.xyz),
             material_params(in.draw),
         );
         s = sanitize_surface(custom_surface(input, s), s);
@@ -1327,7 +1342,7 @@ fn shade(in: VertexOut, front: bool, use_ssao: bool) -> vec4<f32> {
     let diffuse_color = base_color * (1.0 - metallic);
     // The dielectric's reflectance comes from its IOR and specular tint (0.04 by default).
     let f0 = mix(d.specular.rgb, base_color, metallic);
-    let ly = draw_layers(d, metallic);
+    let ly = draw_layers(d, s, metallic);
     let view_depth = -(view.view * vec4<f32>(in.world_pos, 1.0)).z;
     let toon = d.toon;
     let is_toon = toon.x > 0.5;

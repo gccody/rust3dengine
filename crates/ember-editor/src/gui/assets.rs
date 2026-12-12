@@ -62,6 +62,8 @@ pub enum AssetKind {
     Material,
     /// Animation graph (`.animgraph.ron`).
     AnimGraph,
+    /// Material graph (`.matgraph`).
+    MaterialGraph,
     /// PNG/JPEG image.
     Image,
     /// HDR environment.
@@ -87,6 +89,8 @@ pub fn kind_of(path: &str) -> AssetKind {
         AssetKind::Material
     } else if p.ends_with(ember_runtime::core::anim_graph::ANIM_GRAPH_EXTENSION) {
         AssetKind::AnimGraph
+    } else if ember_runtime::core::material_graph::is_graph_path(&p) {
+        AssetKind::MaterialGraph
     } else if p.ends_with(".glb") || p.ends_with(".gltf") {
         AssetKind::Model
     } else if p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") {
@@ -138,6 +142,11 @@ pub fn kind_style(k: AssetKind) -> (&'static str, Color32, &'static str) {
             Color32::from_rgb(0x8c, 0xd2, 0xe8),
             "Animation graph",
         ),
+        AssetKind::MaterialGraph => (
+            icons::CIRCLE_HALF,
+            Color32::from_rgb(0xf0, 0x9a, 0x6e),
+            "Material graph",
+        ),
         AssetKind::Image => (icons::IMAGE, Color32::from_rgb(0xe8, 0xb4, 0x6a), "Texture"),
         AssetKind::Hdri => (
             icons::SUN_HORIZON,
@@ -173,6 +182,9 @@ fn open_hint(k: AssetKind) -> &'static str {
         AssetKind::Lut => "Click to preview · drag onto Color LUT in Scene Settings",
         AssetKind::Material => "Click to edit · drag onto a mesh or a material slot",
         AssetKind::AnimGraph => "Double-click to edit · drag onto an Animator's Graph field",
+        AssetKind::MaterialGraph => {
+            "Double-click to edit the nodes · right-click → Create Material to use it"
+        }
         AssetKind::Other => "",
     }
 }
@@ -223,6 +235,7 @@ pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
         }
         AssetKind::Material => open_material(core, ui, path),
         AssetKind::AnimGraph => super::anim_graph_ui::open(ui, path),
+        AssetKind::MaterialGraph => super::material_graph_ui::open(ui, path),
         AssetKind::Image | AssetKind::Lut => open_image(core, ui, path),
         AssetKind::Other => ui.status(format!("{path}: drag it onto a field that uses it")),
     }
@@ -300,6 +313,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
                 ui.dialog = Some(Dialog::NewMaterial {
                     dir: super::dialogs::default_material_dir(&base),
                     name: "New Material".into(),
+                });
+                m.close();
+            }
+            if m.button(format!("{}  Material Graph…", icons::CIRCLE_HALF))
+                .clicked()
+            {
+                ui.dialog = Some(Dialog::NewMaterialGraph {
+                    dir: super::dialogs::default_material_dir(&base),
+                    name: "New Material Graph".into(),
                 });
                 m.close();
             }
@@ -690,6 +712,15 @@ fn new_in_folder_menu(m: &mut Ui, ui: &mut UiState, dir: &str) {
             });
             m.close();
         }
+        if m.button(format!("{}  Material Graph…", icons::CIRCLE_HALF))
+            .clicked()
+        {
+            ui.dialog = Some(Dialog::NewMaterialGraph {
+                dir: dir.to_string(),
+                name: "New Material Graph".into(),
+            });
+            m.close();
+        }
         if m.button(format!("{}  Animation Graph…", icons::GRAPH))
             .clicked()
         {
@@ -716,7 +747,7 @@ fn asset_context_menu(
             AssetKind::Script => Some("Edit"),
             AssetKind::Scene => Some("Open scene"),
             AssetKind::Prefab => Some("Edit prefab"),
-            AssetKind::AnimGraph => Some("Edit graph"),
+            AssetKind::AnimGraph | AssetKind::MaterialGraph => Some("Edit graph"),
             AssetKind::Model => Some("Place in scene"),
             AssetKind::Hdri => Some("Use as sky"),
             AssetKind::Image | AssetKind::Lut => Some("Show in inspector"),
@@ -777,6 +808,21 @@ fn asset_context_menu(
         }
         if k == AssetKind::Model {
             model_context_items(m, core, ui, path);
+        }
+        if k == AssetKind::MaterialGraph
+            && m.button(format!("{}  Create Material", icons::PALETTE))
+                .on_hover_text("A material asset using this graph, with the graph's parameters exposed to material instances")
+                .clicked()
+        {
+            match core.create_material_from_graph(path, None) {
+                Ok(p) => {
+                    ui.status(format!("Created {p}"));
+                    refresh(core, ui, true);
+                    open_material(core, ui, &p);
+                }
+                Err(e) => ui.error(e.to_string()),
+            }
+            m.close();
         }
         if k == AssetKind::Material
             && m.button(format!("{}  Create material instance", icons::LINK))

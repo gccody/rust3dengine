@@ -369,6 +369,30 @@ pub fn new_material_path(dir: &str, name: &str) -> Result<String, String> {
     ember_runtime::core::lookdev::material_path(&path).map_err(|e| e.to_string())
 }
 
+/// The project path of a new material graph called `name` in `dir`.
+///
+/// # Errors
+/// A message for an empty name, slashes, or an invalid path.
+pub fn new_material_graph_path(dir: &str, name: &str) -> Result<String, String> {
+    use ember_runtime::core::material_graph::{MATERIAL_GRAPH_EXTENSION, graph_path};
+    let stem = name.trim().replace(' ', "_");
+    if stem.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if stem.contains('/') || stem.contains('\\') || stem.starts_with('.') {
+        return Err("The name cannot contain slashes or start with a dot".into());
+    }
+    let stem = stem.strip_suffix(MATERIAL_GRAPH_EXTENSION).unwrap_or(&stem);
+    let file = format!("{stem}{MATERIAL_GRAPH_EXTENSION}");
+    let dir = dir.trim().trim_end_matches('/');
+    let path = if dir.is_empty() {
+        file
+    } else {
+        format!("{dir}/{file}")
+    };
+    graph_path(&path).map_err(|e| e.to_string())
+}
+
 fn path_error(path: &str, must_end: &str) -> Option<String> {
     let p = path.trim();
     if p.is_empty() {
@@ -742,6 +766,63 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 }
             } else {
                 ui.dialog = Some(Dialog::NewMaterial { dir, name });
+            }
+        }
+        Dialog::NewMaterialGraph { mut dir, mut name } => {
+            let path = new_material_graph_path(&dir, &name);
+            let err = path.as_ref().err().cloned();
+            let exists = path
+                .as_ref()
+                .is_ok_and(|p| core.project_dir.join(p).is_file());
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "newmaterialgraph",
+                "New Material Graph",
+                icons::CIRCLE_HALF,
+                400.0,
+                |u| {
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
+                    folder_row(
+                        u,
+                        "Folder",
+                        "Project folder for the new graph (created if missing).",
+                        &mut dir,
+                        "project root",
+                        || core.asset_dirs(),
+                    );
+                    match (&err, &path) {
+                        (Some(e), _) => {
+                            u.label(RichText::new(e).color(PALETTE.error).small());
+                        }
+                        (None, Ok(p)) if exists => {
+                            u.label(
+                                RichText::new(format!("{p} already exists"))
+                                    .color(PALETTE.error)
+                                    .small(),
+                            );
+                        }
+                        (None, Ok(p)) => widgets::hint(
+                            u,
+                            &format!(
+                                "Creates {p}: a node material (like Unreal's Material Editor) that starts with a colour and a roughness parameter. Use it on meshes through Create Material."
+                            ),
+                        ),
+                        _ => {}
+                    }
+                    buttons(u, "Create", err.is_none() && !exists)
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if let (true, Ok(p)) = (ok, &path) {
+                ui.dialog = None;
+                let r = core.create_material_graph(p, None);
+                if let Some(p) = ui.report(r, |p| format!("Created {p}")) {
+                    super::assets::refresh(core, ui, true);
+                    super::material_graph_ui::open(ui, &p);
+                }
+            } else {
+                ui.dialog = Some(Dialog::NewMaterialGraph { dir, name });
             }
         }
         Dialog::NewAnimGraph {

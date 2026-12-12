@@ -140,6 +140,18 @@ script would.
 keep playing) and `play.stop` silences everything. `audio.state` shows every
 voice, bus and cached clip of the running game, so tests can check what is
 audible without a sound card; `audio.set_bus` drives the mixer.
+## Material graphs
+
+Node materials (`.matgraph`, see [materials.md](materials.md)) are created with
+`matgraph.create`, read and written whole with `matgraph.get` / `matgraph.set`, or
+edited node by node with `matgraph.add_node`, `matgraph.set_node`, `matgraph.connect`,
+`matgraph.disconnect` and `matgraph.remove_nodes` (one undo step each).
+`matgraph.nodes` lists every node kind with its pins. Every write returns the graph's
+`check`: its errors on their nodes, its parameters and the generated WGSL.
+`matgraph.create_material` makes a material asset that uses the graph; set its
+parameters with `material.write` (`shader_params`) or make instances with
+`material.create_instance`.
+
 ## Look development
 
 Material assets (`.material.ron`, every field of a mesh renderer's `material`) are
@@ -521,6 +533,18 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `animgraph.preview_blend` | `id: int, path: string, state: string, layer?: int (0), x: float, y?: float (0), phase?: float (0)` | Edit mode: pose the entity's model as a blend state at a parameter position and cycle phase (0–1). Undoable; consecutive previews share one undo step. Returns `{weights: [{clip, weight}]}`. |
 | `animgraph.state` | `id: int` | Play mode: the animator's running graph: `{path, parameters: [{name, kind, value}], layers: [{index, name, state, normalized_time, transition: {index, from, to, progress}\|null, blend: {position, weights: [[clip, weight]]}\|null, weight}], warnings}`. |
 | `animgraph.set_parameter` | `id: int, name: string, value: number\|bool` | Play mode: set a parameter of the running graph (converted to its type; `true` sets a trigger). Returns `animgraph.state`. |
+| `matgraph.create` | `path: string (ends in .matgraph), graph?: object` | Create a material graph (fails if it exists): the given graph, else a starter graph (a base colour and a roughness parameter wired to the Material Output). Undoable. Returns `{path, graph, check}`. |
+| `matgraph.get` | `path: string` | Read a graph: `{path, graph: {description, preview: "Sphere"\|"Cube"\|"Plane", bounds, nodes: [{id, pos, kind, values}], links: [{from, output, to, input}], comments: [{text, pos, size, color}]}, check}`. A node's `kind` is e.g. `"Output"`, `"TexCoord"`, `{"Scalar": 0.5}`, `{"Math": "Multiply"}`, `{"Noise": "Voronoi"}`, `{"ScalarParameter": {name, default, min, max, group}}`, `{"TextureParameter": {name, kind: "Color"\|"Linear"\|"Normal", default, group}}`; `values` holds constants of unconnected inputs by pin. |
+| `matgraph.set` | `path: string, graph: object, label?: string` | Write a whole graph (same JSON as `matgraph.get`; unknown fields are errors). One undo step; materials using it reload. Graphs with errors are saved and the errors returned; only graphs beyond the limits (512 nodes, 2048 links, 128 comments) are refused. Returns `{path, changed, check}`. |
+| `matgraph.check` | `path: string` | Compile and validate a graph: `{errors: [{node, title, pin, message}], params: [{name, kind, default, range, group, node}], textures: [{name, kind, default, group, node}], wgsl, notes}` (`wgsl`: the generated custom shader, empty while there are errors). |
+| `matgraph.nodes` | — | The node catalog: `[{category, title, kind, inputs: [{name, label, default}], outputs: [{name, label, type}]}]` (`kind` is the JSON to pass to `matgraph.add_node`). |
+| `matgraph.add_node` | `path: string, kind: object\|string, x?: float, y?: float` | Add a node (parameters get a free name). Undoable. Returns `{id, check}`. |
+| `matgraph.set_node` | `path: string, id: int, kind?: object\|string, values?: {pin: [x, y, z, w]}, x?: float, y?: float` | Change a node's kind (a parameter's name, default, range), the constants of its unconnected inputs or its position. Undoable. Returns `{check}`. |
+| `matgraph.connect` | `path: string, from: int, output: string, to: int, input: string` | Link an output pin to an input pin, replacing the input's link; loops are refused. Undoable. Returns `{check}`. |
+| `matgraph.disconnect` | `path: string, to: int, input: string` | Remove the link into an input pin. Undoable. Returns `{removed, check}`. |
+| `matgraph.remove_nodes` | `path: string, ids: [int]` | Delete nodes and their links (the Material Output stays). Undoable. Returns `{removed, check}`. |
+| `matgraph.create_material` | `graph: string, path?: string` | Make a material asset (default: next to the graph) whose shader is the graph, with the graph's parameters exposed to material instances under their groups, default textures assigned and a fitting alpha mode. Undoable. Returns `{path}`. |
+| `matgraph.users` | `path: string` | Material assets whose shader is the graph: `{materials}`. |
 | `audio.state` | — | Play mode audio snapshot: device, `game_paused`, voice limit, music voice, listener, `stats` (stolen/dropped/recycled/virtualized/promoted/refused voices, streams, clip cache and resident bytes), `buses` (volume, dB, mute, pausable, paused, output gain, enabled and running effects), `voices` (clip, bus, state `playing`/`paused`/`bus_paused`/`stopping`, virtual, priority, volume, output gain, pitch, rate, position, owner entity, spatial gain, doppler ratio, attenuation) and `clips` (streamed, format, duration, bytes, voices, pinned). |
 | `audio.set_bus` | `bus: string, volume?: float (linear), volume_db?: float, muted?: bool, fade?: float (s, 0)` | Change a mixer bus of the running game; returns its `audio.state` entry. |
 | `input.key` | `key: string, down: bool` | Press/release a key in the running game (e.g. "W", "Space"). |
