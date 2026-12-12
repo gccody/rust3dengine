@@ -1324,6 +1324,78 @@ The module docs of `lighting.rs` explain the choices; in short:
   about 15 bytes per pixel). Captures (reflection probes, bakes) and the data
   debug views skip these effects.
 
+### Baked lightmaps
+
+Irradiance volumes and screen-space GI cannot hold the sharp contact shading and bounce
+colour of a level's static surfaces: a volume has a probe every metre or so, and SSGI only
+sees the screen. Lightmaps store that light per surface texel. They are *Mixed* lighting:
+the lightmap holds the **indirect diffuse light** (the sky occluded by the level, the
+bounced light of the sun, point and spot lights, and glowing surfaces), and the lights'
+direct light and shadows stay real time, so lights can still be moved and dimmed (only
+their bounce is baked).
+
+- **What is baked.** Every active, visible mesh whose `MeshRenderer::lightmap` is on
+  (`MeshLightmap { enabled, scale }`, off by default; `scale` multiplies the scene's texel
+  density for that mesh). Skinned meshes and meshes with levels of detail are left out
+  (they move or swap; the editor says so under the checkbox). Dynamic objects keep the
+  volumes' and sky's light. The scene's settings are `EnvironmentSettings::lightmaps`
+  (`LightmapSettings { data, texels_per_meter, page_size, samples, bounces, denoise }`,
+  8 texels/m, 1024² pages, 128 samples, 3 bounces, denoised by default).
+- **Lightmap UVs** (`lightmap/uv.rs`). Generated at bake time in world space, so they
+  follow the object's scale and need nothing from the model: triangles are welded by
+  position and grown into charts while their normals stay within 50° of the chart's;
+  each chart is projected onto its average plane, rotated to its smallest bounding
+  rectangle (convex hull, rotating calipers) and sized at the texel density. Charts are
+  packed with a skyline packer with 2-texel padding, one page per object; an object too
+  large for a page shrinks by 0.8 until it fits. Vertices are split at chart seams, so each
+  lightmapped object is drawn from its own *split mesh*, stored in the lightmap file.
+- **Bake** (`lightmap/bake.rs`, `lightmap/trace.rs`). A CPU path tracer on all cores
+  (rayon) over a binned-SAH BVH of every bake mesh. Charts are rasterized conservatively
+  in UV space into a texel position/normal G-buffer. Per texel: cosine-weighted directions
+  (an R2 sequence rotated per texel), next-event estimation of the sun, point and spot
+  lights with the shader's range falloff and cone, emissive hits, the sky, and up to 8
+  bounces with Russian roulette after the first. A texel whose short rays mostly hit back
+  faces is inside geometry and is dropped (no light leaking through walls). An edge-aware
+  à-trous filter (chart, normal and position guided) removes the noise and the charts are
+  dilated into their padding. The sky is read back from the renderer
+  (`Renderer::lightmap_sky`: the prefiltered environment at roughness 0.25 into a 128 × 64
+  map), so a bake lights with the sky the scene view shows. `BakeControl` reports progress
+  and cancels between texel rows; bakes are deterministic.
+- **Storage.** One file per scene, `scenes/<name>.lightmap` next to the scene
+  (`LightmapData::to_bytes`, magic `EMBRLMAP`): the pages as RGB9E5 irradiance plus an
+  RGBA8 dominant direction per texel, and for every baked draw its id
+  (`entity << 16 | draw`), its *key* (FNV-1a of the mesh source and the transform to a
+  millimetre) and its split mesh with lightmap UVs. Files are written with `atomic_write`
+  and ship in exports like every project file.
+- **Drawing.** `SceneRenderer` loads the file the scene names when the path or the file
+  changes and uploads it (`Renderer::set_lightmaps`): texels in a storage buffer (the
+  fragment stage is at its 16-texture limit, so bilinear filtering is done in the shader)
+  and UVs in a view-group buffer read by vertex index. A draw of a lightmapped entity whose
+  key and index count still match its lightmap uses the split mesh and
+  `DrawData::lightmap`; in `ambient_light` the lightmap's irradiance replaces the volumes',
+  probes' and sky's diffuse light, shaped by the dominant direction for normal maps
+  (`irr × max(n·d + 0.5, 0) / max(n_vertex·d + 0.5, 0.1)`). Specular keeps the reflection
+  probes and sky. An entity moved or changed since the bake is *stale*
+  (`SceneRenderer::stale_lightmapped`, `stale_lightmapped_in` without a renderer) and
+  draws with the volumes' and sky's light until the next bake. The Baked GI show flag hides
+  lightmaps with the volumes.
+- **Editor.** Scene Settings › Lightmaps (`gui/scene_settings/lightmaps.rs`): the summary
+  (objects lightmapped, pages, file size, stale objects), **Bake lightmaps** with a progress
+  bar, time left and Cancel, **Clear**, and the quality rows. The Mesh Renderer has
+  **Lightmapped** and **Lightmap scale**. The bake (`core/lightmaps.rs`) is started on the
+  editor's renderer by `lighting_bake::drive` and runs on worker threads while the editor
+  stays usable; the result is saved as one undo step (the file and the setting). Play mode
+  and loading another scene cancel it. Commands *Bake Lightmaps* / *Cancel Lightmap Bake*
+  (Edit › Rendering, the command palette); RPC `lighting.bake_lightmaps`, `lighting.lightmap_status`,
+  `lighting.cancel_lightmap_bake`, `lighting.lightmaps`, `lighting.set_lightmap_settings`,
+  `lighting.clear_lightmaps`. View › Render mode › *Lightmap density* checks the texel
+  density.
+- **Limits.** Only diffuse indirect light is baked (no baked direct light, no specular
+  from lightmaps). IES profiles, light cookies and area lights do not reach the bake (their
+  direct light is still real time). Alpha-tested materials are opaque to the bake. The
+  bake runs on the CPU: a level with a few hundred thousand texels at 128 samples takes
+  seconds to a minute on a desktop CPU.
+
 ### Particles
 
 The renderer draws particles; it does not simulate them (the runtime does, see *Scene
@@ -2409,100 +2481,6 @@ driver (580.x), in parallel.
 - `projects/sandbox/assets/models/textured_crate.glb`, `rigged_arm.glb`, `morph_cube.glb` and
   `lod_rock.glb`, and `projects/sandbox/assets/textures/smoke_flipbook.png`: generated by the
   engine (see `LICENSE.txt` next to them).
-
-## Future work
-
-### Baked lightmaps
-
-Not implemented. Indirect light today comes from irradiance volumes (L1 probes, baked or
-relit at run time) and screen-space GI; they cannot hold the sharp contact shading, area
-light shadows and bounce colour of a lightmap on large static surfaces. Lightmaps need
-four pieces that do not exist yet (a second UV set, a ray tracer, a denoiser, a storage
-format), each too large to land polished next to other work, so this is the design to
-build them from.
-
-- **Scope.** Static geometry only: `MeshRenderer::lightmap: LightmapSettings { enabled,
-  scale }` (off by default; `scale` multiplies the scene's texel density for one
-  object). Dynamic objects and particles keep using irradiance volumes, which the same
-  tracer fills (a probe is a texel with a sphere of directions). Lights get a `bake` mode:
-  *Realtime* (default, not in lightmaps), *Mixed* (indirect light baked, direct light and
-  shadows stay real time) and *Baked* (direct and indirect baked, no run-time cost; static
-  receivers only).
-- **Second UV set.** glTF `TEXCOORD_1` is used when a model has one (import setting
-  `lightmap_uv: Auto | FromModel | Generate | Off`). Otherwise `lightmap_uv.rs` generates
-  it at import: charts grown over triangles whose normals stay within 66° of the chart's,
-  split at UV seams of hard edges, each flattened by projection onto its average plane
-  (least-squares conformal maps for charts that fold), then packed with a skyline packer at
-  a fixed texels per metre with 2-texel padding. The result lands in the import cache next
-  to the block-compressed textures (keyed by mesh hash and settings). The vertex stream
-  gets a separate `uv1` buffer slot, bound only for lightmapped draws, so other meshes do
-  not pay 8 bytes per vertex. This also lifts the "only `TEXCOORD_0`" limitation below.
-- **Atlas.** At bake time, every lightmapped object's charts are packed into pages of up
-  to 4096² (default 2048²) by world-space area × texel density (scene default 8 texels per
-  metre). Each object gets a page index and a UV scale and offset.
-- **Bake.** This is a GPU path tracer in compute, so it runs on every backend wgpu supports;
-  hardware ray queries are not portable yet.
-  - *Acceleration structure.* A CPU-built binned SAH BVH (`bvh.rs`) over the static
-    triangles, flattened to 32-byte nodes, with per-triangle albedo and emissive averaged
-    from the material's textures. Alpha-tested materials keep a coverage bit per triangle
-    and a low-resolution mask.
-  - *Texel G-buffer.* Charts are rasterized in UV space, conservatively, 4× supersampled,
-    giving each texel a position, a normal and a coverage value.
-  - *Leaks.* A sample whose short rays hit back faces within a texel's radius moves
-    outside that geometry, which stops leaks through thin walls.
-  - *Tracing.* Per texel and sample: a cosine-weighted direction, next-event estimation
-    against the sun, the point, spot and area lights (ray-traced shadows, the same falloff
-    and IES/cookie functions as the forward shader) and the filtered sky. Bounces 1–4 use
-    Russian roulette after the second.
-  - *Result.* Accumulated as L1 spherical harmonics, like the volumes, so normal maps
-    keep working. On the GPU, an irradiance colour plus a dominant direction and its
-    strength.
-  - *Scheduling.* Work is spread over frames like `step_irradiance_bake`:
-    `start_lightmap_bake` / `step_lightmap_bake(max_rays)` with `map_async` read-backs,
-    nothing waiting on the GPU, deterministic per-texel seeds.
-  - *Estimate.* A million texels at 256 samples and 3 bounces is about 0.8 G rays: a few
-    seconds of BVH traversal in compute on an RTX 3080-class GPU, and about 50 MB of
-    buffers.
-- **Denoise.** An edge-aware à-trous wavelet filter in compute (five passes) guided by
-  normal, position, chart id and per-texel variance; no native dependency. Chart edges are
-  then dilated into the padding so bilinear filtering and mips do not pull in black.
-  Seams between charts get a least-squares blend of the texels on both sides.
-- **Storage.** `lightmaps/<scene>/page<N>.ktx2`:
-  - irradiance as BC6H, through the existing block-compression path, with `Rgba16Float`
-    where BC is unavailable;
-  - direction as BC7 or RGBA8.
-  
-  Next to the pages, `lightmaps/<scene>/index.ron` records for each entity id its page,
-  scale and offset, and the mesh and transform hash the bake saw. All files are written
-  with `atomic_write` and packed into `.pak` exports. An object whose hash no longer
-  matches is *stale*: it falls back to volumes and the editor lists it.
-- **Shading.** Pages are bound as one texture array in the frame's bind group, which keeps
-  the pipeline within four groups. The page index, scale and offset travel with the
-  instance data. A lightmapped fragment takes its diffuse indirect light (and Baked
-  lights' direct light) from the lightmap instead of the volume or sky, and scales the sky's
-  specular light by it as volumes do. Reflection probes stay as they are.
-- **Editor and RPC.**
-  - *Lightmaps section.* A Scene Settings section (`scene_settings/lightmaps.rs`): texel
-    density, page size, samples, bounces, denoise, and a **Bake Lightmaps** command (in
-    `gui::commands`) queued with the volume bakes in `core/lighting.rs`, with progress and
-    cancel.
-  - *Debug views.* *Lightmap density* (a checker per texel) and *Lightmap only*.
-  - *Inspector.* Mesh Renderer rows for **Lightmapped** and **Scale in lightmap**.
-  - *RPC.* `lighting.bake` gains a `lightmaps: true` target, reported by
-    `lighting.bake_status` and cancelled by `lighting.cancel_bake` like volume bakes. `lighting.lightmaps_info` lists the pages, texel
-    counts and stale objects. `lighting.clear_lightmaps` removes them.
-- **Tests.**
-  - *UV generator:* rasterizing every chart finds no overlaps and the padding holds, on
-    the sample models.
-  - *Tracer:* BVH hits match brute force. A white furnace test (a closed sphere of albedo
-    a lit by emission L converges to L/(1−a)) passes.
-  - *Bake:* a lightmapped room agrees with an irradiance-volume bake of the same room at
-    the probes' positions within a few percent, and a thin wall does not leak.
-  - *Pipeline:* bakes are deterministic, moving an object marks it stale, and an export
-    ships the pages.
-- **Order of work.** First UV2 import with the density view, then the tracer with
-  irradiance-only lightmaps and shading, then denoising, directional data and light bake
-  modes, then the editor, RPC and export.
 
 ## Known limitations
 

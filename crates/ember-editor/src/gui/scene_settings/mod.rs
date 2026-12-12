@@ -30,6 +30,7 @@ pub mod bloom;
 pub mod exposure;
 pub mod fog;
 pub mod grading;
+pub mod lightmaps;
 pub mod physics;
 pub mod quick;
 pub mod reflection_probes;
@@ -486,6 +487,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let mut sun = sun_before.clone();
     let mut actions: Vec<PanelAction> = Vec::new();
     let bake = super::lighting_ui::bake_view(core);
+    let lightmap_view = super::lightmap_ui::lightmap_view(core);
     let mut errors: Vec<String> = Vec::new();
     let own: Option<String> = egui_ctx.data(|d| d.get_temp(clipboard_id()));
     // The system clipboard's text, when it was read for one of the cards.
@@ -526,6 +528,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     actions: &mut actions,
                     playing,
                     bake: &bake,
+                    lightmaps: &lightmap_view,
                     section_enabled: true,
                 };
                 let mut clipboard = Clipboard {

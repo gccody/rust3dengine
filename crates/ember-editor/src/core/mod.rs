@@ -325,6 +325,8 @@ pub struct EditorCore {
     probe_bakes: u64,
     /// The irradiance bake queue (see [`lighting`]).
     light_bake: lighting::LightBake,
+    /// The lightmap bake (see [`lightmaps`]).
+    lightmap_bake: lightmaps::LightmapBaker,
     /// Entity names and tags of the project's scenes, prefabs and scripts,
     /// for the script checks and the trigger checks (see [`find_lint`]).
     find_names: find_lint::NameIndex,
@@ -445,6 +447,7 @@ impl EditorCore {
             model_materials: Default::default(),
             probe_bakes: 0,
             light_bake: lighting::LightBake::default(),
+            lightmap_bake: lightmaps::LightmapBaker::default(),
             find_names: find_lint::NameIndex::default(),
             disk_watcher: None,
             sound_watch: sound_log::SoundWatch::default(),
@@ -1902,6 +1905,7 @@ impl EditorCore {
         self.log.info("editor", "play mode started");
         // A bake captures and saves the edited scene; the game's world must not receive it.
         self.cancel_irradiance_bake_for("play mode started");
+        self.cancel_lightmap_bake_for("play mode started");
         self.warn_about_triggers();
         sim.configure_audio(&self.manifest.audio);
         sim.set_save_backend(self.play_save_backend()?);
@@ -2303,6 +2307,8 @@ pub use shaders::{
 };
 pub mod lighting;
 pub use lighting::{BakeState, BakeStep};
+pub mod lightmaps;
+pub use lightmaps::{LightmapBakeState, LightmapsReport};
 mod vfx;
 pub use vfx::{MAX_PREVIEW_STEP, ParticleAction};
 #[cfg(test)]

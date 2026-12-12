@@ -647,7 +647,6 @@ pub struct EnvironmentSettings {
     /// Budget of the dynamic irradiance volumes (probes lit again per frame, blend time).
     pub dynamic_gi: crate::lighting::DynamicGiSettings,
     /// Baked lightmaps (the file and the bake's sampling settings).
-    #[serde(skip_serializing_if = "crate::lighting::LightmapSettings::is_default")]
     pub lightmaps: crate::lighting::LightmapSettings,
 }
 

@@ -9,7 +9,7 @@ use ember_runtime::core::components::MeshLightmap;
 use ember_runtime::core::glam::Vec3;
 use ember_runtime::core::scene::SceneSettings;
 use ember_runtime::core::{Material, MeshRenderer, Primitive, Transform, World};
-use ember_runtime::render::SceneRenderer;
+use ember_runtime::render::{SceneRenderer, lightmapped_entities, stale_lightmapped_in};
 use ember_runtime::renderer::{CameraDesc, DebugView, GpuContext, wgpu};
 
 const SIZE: u32 = 96;
@@ -138,6 +138,7 @@ fn lightmaps_bake_load_shade_and_go_stale() {
         .start_lightmap_bake(&ctx, &world, &settings, &assets)
         .unwrap();
     assert_eq!(bake.mesh_count(), 2, "the floor and the box");
+    assert_eq!(lightmapped_entities(&world).len(), 2, "not the prop");
     let data = bake.wait().unwrap();
     assert_eq!(data.meshes.len(), 2);
     let path = "scenes/test.lightmap";
@@ -161,6 +162,7 @@ fn lightmaps_bake_load_shade_and_go_stale() {
         "the floor next to the box is shaded: {near_baked} vs {far_baked}"
     );
     assert!(renderer.stale_lightmapped(&world).is_empty());
+    assert!(stale_lightmapped_in(&world, &data).is_empty());
 
     // Baked GI off (the editor's show flag) draws without the lightmap.
     renderer.set_baked_gi(false);
@@ -172,6 +174,7 @@ fn lightmaps_bake_load_shade_and_go_stale() {
     world.get_mut::<Transform>(block).unwrap().translation.z += 3.0;
     world.update_global_transforms();
     assert_eq!(renderer.stale_lightmapped(&world), vec![block]);
+    assert_eq!(stale_lightmapped_in(&world, &data), vec![block]);
     let moved = shoot(&mut renderer, &world, &settings);
     assert!(renderer.take_errors().is_empty());
     // The floor kept its lightmap (still shaded where the box stood).

@@ -1653,6 +1653,7 @@ fn component_body(
                         &mut mr.decal_layers,
                     );
                 }
+                c |= super::lightmap_ui::mesh_rows(u, core.active_world(), id, &mut mr.lightmap);
                 let mut requests = Vec::new();
                 c |= super::material_ui::mesh_section(u, core, id, mr, ctx, &mut requests);
                 actions.extend(requests.into_iter().map(InspectorAction::Material));

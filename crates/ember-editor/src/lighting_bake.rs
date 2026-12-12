@@ -8,6 +8,10 @@
 //! stays responsive. One capture costs about six frames of the scene at a tiny size, so a
 //! scene that is slow to draw (many shadowed lights) bakes at least one probe per frame
 //! and the editor's frame rate drops while it does.
+//!
+//! The same call starts a queued lightmap bake on the renderer (it reads the sky back
+//! from the GPU, then traces on worker threads) and follows a running one
+//! ([`crate::core::lightmaps`]).
 
 use std::time::Duration;
 
@@ -24,9 +28,33 @@ pub const GUI_FRAME_BUDGET: Duration = Duration::from_millis(8);
 pub const HEADLESS_STEP_BUDGET: Duration = Duration::from_millis(50);
 
 /// Advances the editor's irradiance bake on `renderer` by the probe captures that fit in
-/// `budget`. Returns whether a bake is still queued or running (hosts keep drawing frames
-/// while it is).
+/// `budget`, and starts or follows its lightmap bake. Returns whether a bake is still
+/// queued or running (hosts keep drawing frames while it is).
 pub fn drive(
+    ctx: &GpuContext,
+    renderer: &mut SceneRenderer,
+    core: &mut EditorCore,
+    budget: Duration,
+) -> bool {
+    let lightmaps = drive_lightmaps(ctx, renderer, core);
+    drive_irradiance(ctx, renderer, core, budget) || lightmaps
+}
+
+/// Starts a queued lightmap bake on `renderer` and follows a running one. Returns whether
+/// one is queued or running.
+fn drive_lightmaps(ctx: &GpuContext, renderer: &mut SceneRenderer, core: &mut EditorCore) -> bool {
+    if core.lightmap_bake_wanted() {
+        match renderer.start_lightmap_bake(ctx, &core.world, &core.settings, core.assets.as_ref()) {
+            Ok(job) => core.begin_lightmap_bake(job),
+            Err(e) => core.fail_lightmap_bake(e),
+        }
+    }
+    core.poll_lightmap_bake();
+    core.lightmap_bake_state().is_active()
+}
+
+/// The irradiance part of [`drive`].
+fn drive_irradiance(
     ctx: &GpuContext,
     renderer: &mut SceneRenderer,
     core: &mut EditorCore,
@@ -76,6 +104,12 @@ pub fn drive(
 /// one), so clients are not left waiting.
 pub fn refuse_without_gpu(core: &mut EditorCore) {
     if let BakeStep::Start(id) = core.bake_step(None) {
-        core.fail_irradiance_bake(id, "no GPU is available to bake lighting".into());
+        core.fail_irradiance_bake(id, NO_GPU.into());
+    }
+    if core.lightmap_bake_wanted() {
+        core.fail_lightmap_bake(NO_GPU.into());
     }
 }
+
+/// Why a bake fails on a host without a GPU.
+const NO_GPU: &str = "no GPU is available to bake lighting";

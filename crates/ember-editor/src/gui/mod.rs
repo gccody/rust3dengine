@@ -73,6 +73,7 @@ pub mod level_tools;
 pub mod library;
 pub mod light_units;
 pub mod lighting_ui;
+pub mod lightmap_ui;
 #[cfg(test)]
 mod lookdev_tests;
 pub mod lut_files;
@@ -1712,6 +1713,17 @@ impl App {
             }
         }
         self.ui.lighting_bake_running = baking;
+        let baking = self.core.lightmap_bake_state().is_active();
+        if self.ui.lightmap_bake_running && !baking {
+            let (text, failed) =
+                lightmap_ui::lightmap_outcome_status(self.core.lightmap_bake_state());
+            if failed {
+                self.ui.error(text);
+            } else {
+                self.ui.status(text);
+            }
+        }
+        self.ui.lightmap_bake_running = baking;
 
         // egui into the window.
         let present_start = Instant::now();

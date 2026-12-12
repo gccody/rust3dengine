@@ -301,8 +301,10 @@ mod tests {
 
     #[test]
     fn the_edit_view_shows_the_game_cameras_look() {
-        let mut graded = ColorGradingSettings::default();
-        graded.saturation = 0.2;
+        let graded = ColorGradingSettings {
+            saturation: 0.2,
+            ..ColorGradingSettings::default()
+        };
         let world = scene_with_camera(Camera {
             exposure_compensation: -1.5,
             override_grading: true,

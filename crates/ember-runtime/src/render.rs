@@ -82,7 +82,8 @@ mod particle_draws;
 
 pub use lightmaps::{
     LightmapBake, LightmapInfo, MAX_LIGHTMAPPED_DRAWS, bake_settings as lightmap_bake_settings,
-    lightmap_key, object_id as lightmap_object_id, same_place,
+    lightmap_key, lightmapped_entities, object_id as lightmap_object_id, same_place,
+    stale_lightmapped_in,
 };
 
 pub use editable_meshes::editable_mesh_parts;

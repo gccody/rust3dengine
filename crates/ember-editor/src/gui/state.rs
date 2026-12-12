@@ -701,6 +701,8 @@ pub struct UiState {
     /// A lighting bake was running last frame (its end replaces the "Baking…"
     /// status with the outcome).
     pub lighting_bake_running: bool,
+    /// A lightmap bake was running last frame (its end shows the outcome).
+    pub lightmap_bake_running: bool,
     /// Toasts.
     pub toasts: Vec<Toast>,
     /// Open dialog.
@@ -1017,6 +1019,7 @@ impl Default for UiState {
             sequence_render: None,
             status: None,
             lighting_bake_running: false,
+            lightmap_bake_running: false,
             dock_window_requests: Vec::new(),
             toasts: Vec::new(),
             dialog: None,

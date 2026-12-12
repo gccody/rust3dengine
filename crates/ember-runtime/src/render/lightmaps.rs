@@ -772,18 +772,51 @@ impl SceneRenderer {
     /// changed) in the loaded lightmaps, ascending.
     #[must_use]
     pub fn stale_lightmapped(&mut self, world: &World) -> Vec<EntityId> {
-        let contents = SceneContents::gather(world);
-        let mut out = Vec::new();
-        for (id, mr, transform) in &contents.meshes {
-            if !lightmappable(world, *id, mr) {
-                continue;
-            }
-            let key = self.cached_lightmap_key(&mr.mesh, transform);
-            match self.lightmap.objects.get(&object_id(*id, 0)) {
+        let mut stale = Vec::new();
+        for (id, mesh, transform) in lightmapped_meshes(world) {
+            let key = self.cached_lightmap_key(&mesh, &transform);
+            match self.lightmap.objects.get(&object_id(id, 0)) {
                 Some(o) if o.key == key => {}
-                _ => out.push(*id),
+                _ => stale.push(id),
             }
         }
-        out
+        stale
     }
+}
+
+/// `(entity, mesh, world matrix)` of every mesh of `world` a bake lightmaps, ascending.
+fn lightmapped_meshes(world: &World) -> Vec<(EntityId, MeshSource, Mat4)> {
+    let mut out: Vec<_> = SceneContents::gather(world)
+        .meshes
+        .into_iter()
+        .filter(|(id, mr, _)| lightmappable(world, *id, mr))
+        .map(|(id, mr, m)| (id, mr.mesh, m))
+        .collect();
+    out.sort_by_key(|(id, ..)| *id);
+    out
+}
+
+/// Entities of `world` a lightmap bake covers (on, visible, active, rigid, without levels
+/// of detail), ascending.
+#[must_use]
+pub fn lightmapped_entities(world: &World) -> Vec<EntityId> {
+    lightmapped_meshes(world)
+        .into_iter()
+        .map(|(id, ..)| id)
+        .collect()
+}
+
+/// Lightmapped entities of `world` whose lightmap in `data` is missing or stale, ascending:
+/// what [`SceneRenderer::stale_lightmapped`] reports, without a renderer (the editor's
+/// status of a lightmap file).
+#[must_use]
+pub fn stale_lightmapped_in(world: &World, data: &LightmapData) -> Vec<EntityId> {
+    let baked: HashMap<u64, u64> = data.meshes.iter().map(|m| (m.id, m.key)).collect();
+    lightmapped_meshes(world)
+        .into_iter()
+        .filter(|(id, mesh, transform)| {
+            baked.get(&object_id(*id, 0)) != Some(&lightmap_key(mesh, transform))
+        })
+        .map(|(id, ..)| id)
+        .collect()
 }

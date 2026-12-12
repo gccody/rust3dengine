@@ -387,7 +387,7 @@ pub const MAX_LIGHTMAP_SAMPLES: u32 = 4096;
 pub const MAX_LIGHTMAP_BOUNCES: u32 = 8;
 
 impl LightmapSettings {
-    /// Whether these are the defaults (scenes do not write them then).
+    /// Whether these are the defaults.
     #[must_use]
     pub fn is_default(&self) -> bool {
         *self == Self::default()
@@ -916,10 +916,14 @@ mod tests {
         assert_eq!(wild.samples, 1);
         assert_eq!(wild.bounces, MAX_LIGHTMAP_BOUNCES);
         assert!(LightmapSettings::default().is_default());
-        // Scenes without lightmaps do not mention them.
+        // Scenes written before lightmaps existed load with the defaults.
         let env = crate::scene::EnvironmentSettings::default();
         let text = ron::to_string(&env).unwrap();
-        assert!(!text.contains("lightmaps"), "{text}");
+        let start = text.find("lightmaps:").unwrap();
+        let end = start + text[start..].find(')').unwrap() + 1;
+        let old = format!("{}{}", &text[..start], &text[end..]);
+        let old: crate::scene::EnvironmentSettings = ron::from_str(&old).unwrap();
+        assert!(old.lightmaps.is_default());
         let mut baked = env.clone();
         baked.lightmaps.data = Some("scenes/level.lightmap".into());
         let back: crate::scene::EnvironmentSettings =

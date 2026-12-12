@@ -221,6 +221,10 @@ pub enum Command {
     BakeLighting,
     /// Stop the running lighting bake.
     CancelLightingBake,
+    /// Bake the scene's lightmaps (meshes with Lightmapped on).
+    BakeLightmaps,
+    /// Stop the running lightmap bake.
+    CancelLightmapBake,
     /// Show the scene viewport.
     ShowScene,
     /// Show the hierarchy.
@@ -449,6 +453,8 @@ impl Command {
         Command::BakeReflectionProbes,
         Command::BakeLighting,
         Command::CancelLightingBake,
+        Command::BakeLightmaps,
+        Command::CancelLightmapBake,
         Command::ShowScene,
         Command::ShowHierarchy,
         Command::ShowInspector,
@@ -585,6 +591,8 @@ impl Command {
             Command::BakeReflectionProbes => "Bake Reflection Probes",
             Command::BakeLighting => "Bake Lighting",
             Command::CancelLightingBake => "Cancel Lighting Bake",
+            Command::BakeLightmaps => "Bake Lightmaps",
+            Command::CancelLightmapBake => "Cancel Lightmap Bake",
             Command::ShowScene => "Show Scene View",
             Command::ShowHierarchy => "Show Hierarchy",
             Command::ShowInspector => "Show Inspector",
@@ -748,7 +756,14 @@ impl Command {
             Command::NavBake => &["navmesh", "pathfinding", "ai"],
             Command::NavClear => &["navmesh"],
             Command::NavFitBounds => &["navmesh", "bounds", "fit", "volume", "extent"],
-            Command::BakeLighting => &["lightmap", "gi", "global illumination", "irradiance"],
+            Command::BakeLighting => &["gi", "global illumination", "irradiance", "probes"],
+            Command::BakeLightmaps => &[
+                "lightmap",
+                "gi",
+                "global illumination",
+                "static",
+                "lightmass",
+            ],
             Command::BakeReflectionProbes => &["cubemap", "reflections"],
             Command::ShowScene => &["viewport", "3d view"],
             Command::ShowHierarchy => &["outliner", "scene tree", "entities"],
@@ -910,6 +925,8 @@ impl Command {
             Command::BakeReflectionProbes => icons::SPHERE,
             Command::BakeLighting => icons::LIGHTBULB,
             Command::CancelLightingBake => icons::STOP,
+            Command::BakeLightmaps => icons::GRID_FOUR,
+            Command::CancelLightmapBake => icons::STOP,
             Command::ShowScene => icons::CUBE,
             Command::ShowHierarchy => icons::TREE_STRUCTURE,
             Command::ShowInspector => icons::SLIDERS_HORIZONTAL,
@@ -1266,6 +1283,10 @@ impl Command {
                 super::lighting_ui::bake_blocked_reason(playing, &core.world).is_none()
             }
             Command::CancelLightingBake => core.irradiance_bake_state().is_active(),
+            Command::BakeLightmaps => {
+                super::lightmap_ui::lightmap_bake_blocked_reason(playing, &core.world).is_none()
+            }
+            Command::CancelLightmapBake => core.lightmap_bake_state().is_active(),
             Command::UiNativeSize => super::ui_tools::can_set_native_size(core),
             Command::UiAnchorPreset(..) => super::ui_tools::can_apply_anchor_preset(core),
             Command::View(v) => v.enabled(core),
@@ -1640,6 +1661,20 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         Command::CancelLightingBake => {
             if core.cancel_irradiance_bake() {
                 ui.status("Lighting bake cancelled");
+            }
+        }
+        Command::BakeLightmaps => {
+            let r = core.bake_lightmaps();
+            ui.report(r, |n| {
+                format!(
+                    "Baking lightmaps of {n} object{}",
+                    if *n == 1 { "" } else { "s" }
+                )
+            });
+        }
+        Command::CancelLightmapBake => {
+            if core.cancel_lightmap_bake() {
+                ui.status("Lightmap bake cancelled");
             }
         }
         Command::ToggleSimpleInspector => {
@@ -4257,6 +4292,37 @@ mod tests {
         assert!(Command::CancelLightingBake.enabled(&core));
         run(Command::CancelLightingBake, &ctx, &mut core, &mut ui);
         assert!(!core.irradiance_bake_state().is_active());
+    }
+
+    #[test]
+    fn lightmap_bakes_start_and_cancel_through_commands() {
+        use ember_runtime::core::components::MeshLightmap;
+        use ember_runtime::core::{Material, MeshRenderer, Primitive};
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let mut ui = UiState::default();
+        let ctx = egui::Context::default();
+        for c in [Command::BakeLightmaps, Command::CancelLightmapBake] {
+            assert!(Command::ALL.contains(&c));
+            assert!(!c.enabled(&core), "{c:?}: nothing to bake yet");
+        }
+        let id = core.world.spawn_named("Floor");
+        let mut floor = MeshRenderer::primitive(Primitive::Plane, Material::default());
+        floor.lightmap = MeshLightmap {
+            enabled: true,
+            scale: 1.0,
+        };
+        core.world.insert(id, floor).unwrap();
+        assert!(Command::BakeLightmaps.enabled(&core));
+        run(Command::BakeLightmaps, &ctx, &mut core, &mut ui);
+        assert_eq!(
+            core.lightmap_bake_state(),
+            &crate::core::LightmapBakeState::Queued
+        );
+        assert!(Command::CancelLightmapBake.enabled(&core));
+        run(Command::CancelLightmapBake, &ctx, &mut core, &mut ui);
+        assert!(!core.lightmap_bake_state().is_active());
+        assert!(!Command::CancelLightmapBake.enabled(&core));
     }
 
     #[test]

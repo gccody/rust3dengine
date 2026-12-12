@@ -514,6 +514,8 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     Command::BakeReflectionProbes,
                     Command::BakeLighting,
                     Command::CancelLightingBake,
+                    Command::BakeLightmaps,
+                    Command::CancelLightmapBake,
                     Command::ToggleParticlePreview,
                 ] {
                     commands::menu_item(m, c, core, ui);
