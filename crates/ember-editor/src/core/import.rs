@@ -70,6 +70,10 @@ pub struct ImportOptions {
     pub up_axis: UpAxis,
     /// Extract imported models' materials (and textures) into material assets.
     pub extract_materials: bool,
+    /// Extracted materials use the project's material of the same name (or an
+    /// identical one, for exporter default names) instead of new copies; see
+    /// [`EditorCore::extract_gltf_materials_with`]. On by default.
+    pub reuse_materials: bool,
     /// Folders whose layout is kept: files below one of them import into a new folder of
     /// its name with their sub-folders (folders given as sources are added on their own).
     pub folders: Vec<PathBuf>,
@@ -86,6 +90,7 @@ impl Default for ImportOptions {
             scale: 1.0,
             up_axis: UpAxis::Y,
             extract_materials: false,
+            reuse_materials: true,
             folders: Vec::new(),
             per_file: BTreeMap::new(),
         }
@@ -119,6 +124,8 @@ pub struct ModelImportOptions {
     pub up_axis: UpAxis,
     /// Extract the materials into material assets.
     pub extract_materials: bool,
+    /// Use the project's existing materials (see [`ImportOptions::reuse_materials`]).
+    pub reuse_materials: bool,
 }
 
 impl ImportOptions {
@@ -136,6 +143,7 @@ impl ImportOptions {
             },
             up_axis: o.up_axis.unwrap_or(self.up_axis),
             extract_materials: o.extract_materials.unwrap_or(self.extract_materials),
+            reuse_materials: self.reuse_materials,
         }
     }
 }
@@ -181,8 +189,11 @@ pub struct ImportReport {
     pub imported: Vec<String>,
     /// Buffers and images copied along with `.gltf` files.
     pub dependencies: Vec<String>,
-    /// Material assets extracted from imported models.
+    /// Material assets extracted from imported models (new files).
     pub materials: Vec<String>,
+    /// Material assets the project already had that imported models use
+    /// instead of new copies ([`ImportOptions::reuse_materials`]).
+    pub reused_materials: Vec<String>,
     /// Textures extracted from imported models.
     pub textures: Vec<String>,
     /// Problems that did not stop the import (skipped URIs, failed extraction).
@@ -1212,7 +1223,12 @@ impl EditorCore {
                 ..ModelImportSettings::default()
             };
             if options.extract_materials {
-                match self.extract_gltf_materials(&model_path, None, false) {
+                match self.extract_gltf_materials_with(
+                    &model_path,
+                    None,
+                    false,
+                    options.reuse_materials,
+                ) {
                     Ok(extracted) => {
                         settings.materials =
                             extracted.materials.iter().cloned().map(Some).collect();
@@ -1220,7 +1236,18 @@ impl EditorCore {
                             .model_materials(&model_path)
                             .map(|m| m.keys.clone())
                             .unwrap_or_default();
-                        report.materials.extend(extracted.materials);
+                        for m in &extracted.reused {
+                            // Reused from a model earlier in this import: counted once, as new.
+                            if !report.materials.contains(m) && !report.reused_materials.contains(m)
+                            {
+                                report.reused_materials.push(m.clone());
+                            }
+                        }
+                        for m in extracted.materials {
+                            if !extracted.reused.contains(&m) && !report.materials.contains(&m) {
+                                report.materials.push(m);
+                            }
+                        }
                         report.textures.extend(extracted.textures);
                     }
                     Err(e) => report
@@ -1913,6 +1940,124 @@ mod tests {
         assert!(
             core.import_files(&[empty], &ImportOptions::default())
                 .is_err()
+        );
+    }
+
+    /// Writes `<name>.obj` (one quad per material) and its `.mtl` into `dir`:
+    /// `mats` lists (material name, diffuse grey, diffuse texture file).
+    fn kit_piece(dir: &Path, name: &str, mats: &[(&str, f32, Option<&str>)]) -> PathBuf {
+        let mut obj = format!("mtllib {name}.mtl\no {name}\nvt 0 0\nvt 1 0\nvt 1 1\n");
+        let mut mtl = String::new();
+        for (i, (m, grey, tex)) in mats.iter().enumerate() {
+            let x = i as f32 * 2.0;
+            obj.push_str(&format!(
+                "v {x} 0 0\nv {} 0 0\nv {} 1 0\nusemtl {m}\nf {}/1 {}/2 {}/3\n",
+                x + 1.0,
+                x + 1.0,
+                i * 3 + 1,
+                i * 3 + 2,
+                i * 3 + 3
+            ));
+            mtl.push_str(&format!("newmtl {m}\nKd {grey} {grey} {grey}\n"));
+            if let Some(t) = tex {
+                mtl.push_str(&format!("map_Kd {t}\n"));
+            }
+        }
+        std::fs::write(dir.join(format!("{name}.mtl")), mtl).unwrap();
+        let path = dir.join(format!("{name}.obj"));
+        std::fs::write(&path, obj).unwrap();
+        path
+    }
+
+    /// A kit of models sharing materials imports each material once (Unreal's
+    /// "use existing"): a named material uses the project's material of that
+    /// name, an exporter default name only an identical one.
+    #[test]
+    fn imported_kits_reuse_existing_materials() {
+        let (d, mut core) = core();
+        // The artist already made (and tuned) a Brick material.
+        core.create_material(
+            "assets/materials/Brick.material.ron",
+            Some(serde_json::json!({"roughness": 0.95})),
+            false,
+        )
+        .unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let png = ember_runtime::renderer::glb::encode_png(2, 2, &[90; 16]).unwrap();
+        std::fs::write(src.path().join("stone.png"), &png).unwrap();
+        let wall = kit_piece(
+            src.path(),
+            "wall",
+            &[
+                ("Stone", 0.5, Some("stone.png")),
+                ("Material.001", 0.8, None),
+            ],
+        );
+        let floor = kit_piece(
+            src.path(),
+            "floor",
+            &[
+                ("stone", 0.3, Some("stone.png")),
+                ("Material.001", 0.8, None),
+                ("Brick", 0.7, None),
+            ],
+        );
+        let door = kit_piece(src.path(), "door", &[("Material.001", 0.2, None)]);
+        let options = ImportOptions {
+            extract_materials: true,
+            ..ImportOptions::default()
+        };
+        assert!(options.reuse_materials, "on by default");
+        let r = core
+            .import_files(&[wall.clone(), floor.clone(), door.clone()], &options)
+            .unwrap();
+        let wall_mats = "assets/models/wall_materials";
+        assert_eq!(
+            r.materials,
+            [
+                format!("{wall_mats}/Stone.material.ron"),
+                format!("{wall_mats}/Material_001.material.ron"),
+                "assets/models/door_materials/Material_001.material.ron".to_string(),
+            ],
+            "the floor made no copies; the door's Material.001 differs"
+        );
+        assert_eq!(r.reused_materials, ["assets/materials/Brick.material.ron"]);
+        assert_eq!(r.textures.len(), 1, "the stone texture once");
+        let floor_uses = core
+            .model_import_settings("assets/models/floor.glb")
+            .unwrap()
+            .materials;
+        assert_eq!(
+            floor_uses,
+            [
+                Some(format!("{wall_mats}/Stone.material.ron")),
+                Some(format!("{wall_mats}/Material_001.material.ron")),
+                Some("assets/materials/Brick.material.ron".to_string()),
+            ]
+        );
+        assert!(!d.path().join("assets/models/floor_materials").exists());
+        assert_eq!(
+            core.read_material("assets/materials/Brick.material.ron")
+                .unwrap()
+                .roughness,
+            0.95,
+            "the artist's material is used as it is"
+        );
+
+        // Unticked: every model gets copies of its own, as before.
+        let (_d2, mut core2) = self::core();
+        let options = ImportOptions {
+            extract_materials: true,
+            reuse_materials: false,
+            ..ImportOptions::default()
+        };
+        let r = core2.import_files(&[wall, floor], &options).unwrap();
+        assert_eq!(r.materials.len(), 5);
+        assert!(r.reused_materials.is_empty());
+        assert!(
+            r.materials
+                .iter()
+                .any(|m| m.starts_with("assets/models/floor_materials/"))
         );
     }
 

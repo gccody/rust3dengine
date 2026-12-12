@@ -1615,6 +1615,17 @@ material); on, the slot gets its own filter and wrap rows.
   materials for every instance in every scene. An instance can still override a primitive
   with a slot of its own (`MeshRenderer::material_slots`) or the whole mesh with a material
   asset; precedence: slot, material asset, inline override, remap, the model's own.
+* **Shared materials on import.** With *Extract materials*, *Use existing materials* (on by
+  default; `asset.import`'s `reuse_materials`) works like Unreal's "use existing": a model
+  material named like a material asset the project already has (`Stone` and
+  `Stone.material.ron`, case ignored, one in the model's own `<model>_materials` folder
+  first) uses that asset, the artist's edits included, instead of a new copy, so a kit of
+  wall, floor and door pieces sharing materials imports each once (the import report lists
+  them as reused). Exporter default names (`Material.001`, `lambert1`, `Material #25`, an
+  empty name) say nothing about the material, so those are shared only with an identical
+  material (same values, textures with the same pixels). Textures only reused materials need
+  are not written, and a name taken by a different file gets a free one. Untick it to give
+  every model copies of its own.
 * **Separate parts.** A file holding several separate models at the origin (a vehicle kit)
   can be split into one prefab per top-level part (*Split into separate models* in the import
   settings and the asset's context menu, `model.split`); the prefabs keep using the model's

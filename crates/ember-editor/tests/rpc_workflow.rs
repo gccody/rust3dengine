@@ -3236,7 +3236,7 @@ fn agent_sets_up_lighting_features() {
         assert_eq!(day["lights"][0]["kind"], "directional");
         assert_eq!(day["lights"][0]["intensity"], 3.0);
         assert_eq!(day["lights"][0]["unit"], "lux");
-        let lamp = |v: &serde_json::Value| v["lights"][0]["intensity"].as_f64().unwrap();
+        let lamp = |v: &Value| v["lights"][0]["intensity"].as_f64().unwrap();
         let point_day = call(
             &mut c,
             "lighting.new_light_intensity",

@@ -33,8 +33,11 @@ use crate::history::{Change, FileChange};
 pub struct ExtractedMaterials {
     /// Material asset paths, one per glTF material (document order).
     pub materials: Vec<String>,
-    /// PNG texture paths (each distinct embedded image once).
+    /// PNG texture paths written (each distinct embedded image once).
     pub textures: Vec<String>,
+    /// Materials the project already had that the model uses instead of new
+    /// copies (only when extracting with `reuse`; also listed in `materials`).
+    pub reused: Vec<String>,
 }
 
 /// The materials of a glTF model as the editor shows them (see
@@ -289,6 +292,63 @@ fn file_stem(name: &str, index: usize) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// Whether a model's material name is an exporter's default (`Material.001`,
+/// `lambert1`, 3ds Max's `Material #25`, an empty name…) that says nothing
+/// about the material: such materials are shared with an existing one only
+/// when they are identical, never by name.
+pub fn is_generic_material_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let core = lower.trim_matches(|c: char| {
+        c.is_ascii_digit() || c.is_whitespace() || matches!(c, '.' | '_' | '-' | '#')
+    });
+    core.is_empty()
+        || matches!(
+            core,
+            "material"
+                | "mat"
+                | "default"
+                | "defaultmat"
+                | "defaultmaterial"
+                | "default material"
+                | "default_material"
+                | "none"
+                | "noname"
+                | "unnamed"
+                | "untitled"
+                | "lambert"
+                | "phong"
+                | "blinn"
+                | "standardsurface"
+                | "aistandardsurface"
+                | "initialshadinggroup"
+                | "principled bsdf"
+        )
+}
+
+/// `m` without its five texture paths (the paths of two copies of one
+/// material differ even when their images are the same).
+fn without_textures(m: &Material) -> Material {
+    Material {
+        base_color_texture: None,
+        metallic_roughness_texture: None,
+        normal_texture: None,
+        occlusion_texture: None,
+        emissive_texture: None,
+        ..m.clone()
+    }
+}
+
+/// The five texture slots of `m`, in a fixed order.
+fn texture_slots(m: &Material) -> [&Option<String>; 5] {
+    [
+        &m.base_color_texture,
+        &m.metallic_roughness_texture,
+        &m.normal_texture,
+        &m.occlusion_texture,
+        &m.emissive_texture,
+    ]
 }
 
 /// A glTF texture sampler as scene filter and wrap modes.
@@ -1003,6 +1063,7 @@ impl EditorCore {
                     return Err(e);
                 }
                 let reused = ExtractedMaterials {
+                    reused: existing.clone(),
                     materials: existing,
                     textures: Vec::new(),
                 };
@@ -1445,6 +1506,26 @@ impl EditorCore {
         out_dir: Option<&str>,
         overwrite: bool,
     ) -> EditorResult<ExtractedMaterials> {
+        self.extract_gltf_materials_with(model, out_dir, overwrite, false)
+    }
+
+    /// [`EditorCore::extract_gltf_materials`], optionally reusing the project's
+    /// materials (`reuse`, the import default, like Unreal's "use existing"):
+    /// a model material named like a material asset the project already has
+    /// (`Stone` and `Stone.material.ron`, case ignored; one in `out_dir`
+    /// first) uses that asset, edits included, instead of a new copy, so a
+    /// kit of models sharing materials imports them once. A material with an
+    /// exporter's default name ([`is_generic_material_name`]) is shared only
+    /// with an identical one (same values, textures with the same pixels).
+    /// Textures only reused materials need are not written, and a name taken
+    /// by a different file gets a free one instead of failing.
+    pub fn extract_gltf_materials_with(
+        &mut self,
+        model: &str,
+        out_dir: Option<&str>,
+        overwrite: bool,
+        reuse: bool,
+    ) -> EditorResult<ExtractedMaterials> {
         let model = normalize_path(model).map_err(|e| invalid(e.to_string()))?;
         let bytes = self
             .assets
@@ -1467,9 +1548,30 @@ impl EditorCore {
                 None => format!("{stem}_materials"),
             },
         };
+        // With reuse, a file already there is never replaced: the same bytes are
+        // used as they are, different ones get a free name.
+        let free = |path: String, same: &dyn Fn(&str) -> bool| -> (String, bool) {
+            if !reuse || !self.assets.exists(&path) {
+                return (path, false);
+            }
+            if same(&path) {
+                return (path, true);
+            }
+            let (base, ext) = path.rsplit_once('.').unwrap_or((path.as_str(), ""));
+            let (base, ext) = match base.strip_suffix(".material") {
+                Some(b) => (b, format!("material.{ext}")),
+                None => (base, ext.to_string()),
+            };
+            let free = (1..)
+                .map(|n| format!("{base}_{n}.{ext}"))
+                .find(|p| !self.assets.exists(p))
+                .unwrap_or_else(|| path.clone());
+            (free, false)
+        };
 
         // Each distinct image once (a glTF image used as color and as data is decoded twice).
-        let mut texture_files: Vec<(String, Vec<u8>)> = Vec::new();
+        // (path, PNG bytes, already in the project)
+        let mut texture_files: Vec<(String, Vec<u8>, bool)> = Vec::new();
         let mut texture_paths: Vec<Option<String>> = Vec::with_capacity(scene.textures.len());
         for (i, t) in scene.textures.iter().enumerate() {
             let existing = scene.textures[..i]
@@ -1486,29 +1588,127 @@ impl EditorCore {
             let mut png = std::io::Cursor::new(Vec::new());
             img.write_to(&mut png, image::ImageFormat::Png)
                 .map_err(|e| EditorError::Io(e.to_string()))?;
-            let path = format!("{out_dir}/{stem}_tex{}.png", texture_files.len());
-            texture_files.push((path.clone(), png.into_inner()));
+            let png = png.into_inner();
+            let wanted = format!("{out_dir}/{stem}_tex{}.png", texture_files.len());
+            let (path, there) = free(wanted, &|p| self.assets.read(p).is_ok_and(|b| b == png));
+            texture_files.push((path.clone(), png, there));
             texture_paths.push(Some(path));
         }
 
+        // The project's materials, read once (only to reuse them).
+        let library: Vec<(String, Material)> = if reuse {
+            let mut paths: Vec<String> = self
+                .assets
+                .list()
+                .into_iter()
+                .filter(|p| p.ends_with(lookdev::MATERIAL_EXTENSION))
+                .collect();
+            paths.sort();
+            paths
+                .into_iter()
+                .filter_map(|p| self.read_material(&p).ok().map(|m| (p, m)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let in_out_dir = |p: &str| p.rsplit_once('/').is_some_and(|(d, _)| d == out_dir);
+        // The bytes of one of our textures (by its path) or of a project file.
+        let texture_bytes = |p: &str| -> Option<Vec<u8>> {
+            match texture_files.iter().find(|(q, _, _)| q == p) {
+                Some((_, b, _)) => Some(b.clone()),
+                None => self.assets.read(p).ok(),
+            }
+        };
+        let identical = |theirs: &Material, ours: &Material| {
+            without_textures(theirs) == without_textures(ours)
+                && texture_slots(theirs)
+                    .into_iter()
+                    .zip(texture_slots(ours))
+                    .all(|(a, b)| match (a, b) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => {
+                            a == b || {
+                                let theirs = self.assets.read(a).ok();
+                                theirs.is_some() && theirs == texture_bytes(b)
+                            }
+                        }
+                        _ => false,
+                    })
+        };
+
         let mut used = BTreeSet::new();
-        let mut material_files: Vec<(String, String)> = Vec::new();
+        let mut materials: Vec<String> = Vec::with_capacity(scene.materials.len());
+        let mut reused: Vec<String> = Vec::new();
+        let mut material_files: Vec<(String, String, Material)> = Vec::new();
         for (i, m) in scene.materials.iter().enumerate() {
+            let ours = gltf_to_material(m, &texture_paths);
             let mut name = file_stem(&m.name, i);
+            if reuse {
+                let file_name = format!("{name}{}", lookdev::MATERIAL_EXTENSION);
+                let found = if is_generic_material_name(&m.name) {
+                    let same = |(_, theirs): &&(String, Material)| identical(theirs, &ours);
+                    let mut hits = library.iter().filter(same);
+                    let first = hits.next();
+                    library
+                        .iter()
+                        .filter(|(p, _)| in_out_dir(p))
+                        .find(|e| same(e))
+                        .or(first)
+                } else {
+                    let named = |(p, _): &&(String, Material)| {
+                        p.rsplit('/')
+                            .next()
+                            .is_some_and(|f| f.eq_ignore_ascii_case(&file_name))
+                    };
+                    let first = library.iter().find(named);
+                    library
+                        .iter()
+                        .filter(|(p, _)| in_out_dir(p))
+                        .find(|e| named(e))
+                        .or(first)
+                };
+                // Two materials of this model identical to each other share one
+                // file too (generic duplicates from an exporter).
+                let found = found.map(|(p, _)| p.clone()).or_else(|| {
+                    material_files
+                        .iter()
+                        .find(|(_, _, theirs)| {
+                            is_generic_material_name(&m.name) && identical(theirs, &ours)
+                        })
+                        .map(|(p, _, _)| p.clone())
+                });
+                if let Some(path) = found {
+                    if !reused.contains(&path) && !material_files.iter().any(|(p, ..)| *p == path) {
+                        reused.push(path.clone());
+                    }
+                    materials.push(path);
+                    continue;
+                }
+            }
             while !used.insert(name.clone()) {
                 name = format!("{name}_{i}");
             }
-            let path = format!("{out_dir}/{name}{}", lookdev::MATERIAL_EXTENSION);
-            let text = lookdev::material_to_ron(&gltf_to_material(m, &texture_paths))
-                .map_err(|e| invalid(e.to_string()))?;
-            material_files.push((path, text));
+            let wanted = format!("{out_dir}/{name}{}", lookdev::MATERIAL_EXTENSION);
+            let text = lookdev::material_to_ron(&ours).map_err(|e| invalid(e.to_string()))?;
+            let (path, _) = free(wanted, &|_| false);
+            materials.push(path.clone());
+            material_files.push((path, text, ours));
+        }
+        // Only the textures the new materials use (a reused material has its own).
+        if reuse {
+            texture_files.retain(|(p, _, there)| {
+                !there
+                    && material_files
+                        .iter()
+                        .any(|(_, _, m)| m.texture_paths().any(|t| t == p))
+            });
         }
 
         if !overwrite {
             let taken: Vec<&str> = texture_files
                 .iter()
-                .map(|(p, _)| p.as_str())
-                .chain(material_files.iter().map(|(p, _)| p.as_str()))
+                .map(|(p, _, _)| p.as_str())
+                .chain(material_files.iter().map(|(p, _, _)| p.as_str()))
                 .filter(|p| self.assets.exists(p))
                 .collect();
             if !taken.is_empty() {
@@ -1518,23 +1718,25 @@ impl EditorCore {
                 )));
             }
         }
-        for (path, png) in &texture_files {
+        for (path, png, _) in &texture_files {
             self.write_asset_bytes(path, png)?;
         }
-        for (path, text) in &material_files {
+        for (path, text, _) in &material_files {
             self.write_asset_text(path, text)?;
         }
-        self.log.info(
-            "editor",
-            format!(
-                "extracted {} material(s) and {} texture(s) from {model} into {out_dir}",
-                material_files.len(),
-                texture_files.len()
-            ),
+        let mut msg = format!(
+            "extracted {} material(s) and {} texture(s) from {model} into {out_dir}",
+            material_files.len(),
+            texture_files.len()
         );
+        if !reused.is_empty() {
+            msg.push_str(&format!("; reused {}", reused.join(", ")));
+        }
+        self.log.info("editor", msg);
         Ok(ExtractedMaterials {
-            materials: material_files.into_iter().map(|(p, _)| p).collect(),
-            textures: texture_files.into_iter().map(|(p, _)| p).collect(),
+            materials,
+            textures: texture_files.into_iter().map(|(p, _, _)| p).collect(),
+            reused,
         })
     }
 }
@@ -2738,6 +2940,32 @@ mod tests {
             core.assign_model_materials(&model, &[Some("../bad.material.ron".into())], None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn exporter_default_material_names_are_generic() {
+        for n in [
+            "",
+            "Material",
+            "Material.001",
+            "Material #25",
+            "02 - Default",
+            "lambert1",
+            "DefaultMaterial",
+            "initialShadingGroup",
+            "material3",
+        ] {
+            assert!(is_generic_material_name(n), "{n:?}");
+        }
+        for n in [
+            "Stone",
+            "M_Brick",
+            "Wood Planks",
+            "Metal_02",
+            "Material_Gold",
+        ] {
+            assert!(!is_generic_material_name(n), "{n:?}");
+        }
     }
 
     #[test]

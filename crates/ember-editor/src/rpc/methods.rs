@@ -789,8 +789,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "asset.import",
-        params: "files: string[], dir?: string, scale?: number, up_axis?: \"Y\"|\"Z\", extract_materials?: bool, per_file?: {<file>: {scale?, up_axis?, extract_materials?}}",
-        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). A folder imports every file below it (hidden files and symbolic links skipped) into a new folder of its name under `dir` (or assets/), keeping its layout. A Wavefront .obj is converted to a .glb with its .mtl materials and textures embedded. Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings; `per_file` gives single files (by the path given in `files`, or below a folder) their own values. Returns {imported, dependencies, materials, textures, warnings, converted}.",
+        params: "files: string[], dir?: string, scale?: number, up_axis?: \"Y\"|\"Z\", extract_materials?: bool, reuse_materials?: bool, per_file?: {<file>: {scale?, up_axis?, extract_materials?}}",
+        doc: "Copy files from outside the project into it (a folder per type unless `dir`; free names on collision; a .gltf brings its buffers and images). A folder imports every file below it (hidden files and symbolic links skipped) into a new folder of its name under `dir` (or assets/), keeping its layout. A Wavefront .obj is converted to a .glb with its .mtl materials and textures embedded. Models store `scale`, `up_axis` and (with `extract_materials`) their extracted materials as import settings; extraction uses the project's material of the same name (or an identical one, for exporter default names like `Material.001`) instead of a new copy unless `reuse_materials` is false. `per_file` gives single files (by the path given in `files`, or below a folder) their own values. Returns {imported, dependencies, materials, reused_materials, textures, warnings, converted}.",
     },
     MethodDoc {
         name: "model.import_settings",
@@ -2836,6 +2836,9 @@ pub fn dispatch(
                 extract_materials: param(p, "extract_materials")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                reuse_materials: param(p, "reuse_materials")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
                 folders: Vec::new(),
                 per_file,
             };
@@ -3943,6 +3946,35 @@ mod tests {
                 json!({"files": [src.to_str().unwrap()], "up_axis": "X"})
             )
             .is_err()
+        );
+
+        // Extracting the same model's materials again reuses them (by name, or
+        // as identical copies), unless `reuse_materials` is false.
+        let first = rpc(
+            &mut core,
+            "asset.import",
+            json!({"files": [s], "dir": "kit_a", "extract_materials": true}),
+        )
+        .unwrap();
+        assert!(!first["materials"].as_array().unwrap().is_empty());
+        let again = rpc(
+            &mut core,
+            "asset.import",
+            json!({"files": [s], "dir": "kit_b", "extract_materials": true}),
+        )
+        .unwrap();
+        assert_eq!(again["materials"], json!([]));
+        assert_eq!(again["reused_materials"], first["materials"]);
+        let copies = rpc(
+            &mut core,
+            "asset.import",
+            json!({"files": [s], "dir": "kit_c", "extract_materials": true, "reuse_materials": false}),
+        )
+        .unwrap();
+        assert_eq!(copies["reused_materials"], json!([]));
+        assert_eq!(
+            copies["materials"].as_array().unwrap().len(),
+            first["materials"].as_array().unwrap().len()
         );
 
         // Place it: the import scale is part of the model, the root keeps a scale of 1.
