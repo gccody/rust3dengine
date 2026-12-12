@@ -258,6 +258,12 @@ fn capture_lit(
     };
     renderer.set_baked_gi(baked_gi);
     renderer.set_lod_overrides(core.lod_previews());
+    // The editor camera sees what the scene view's local view shows.
+    let isolation = match camera {
+        CameraChoice::Game => None,
+        CameraChoice::Editor => core.local_view_entities(),
+    };
+    renderer.set_isolation(isolation.as_ref());
     renderer.sync_probe_bakes(core.probe_bake_generation());
     let pixels = renderer
         .render_to_rgba(

@@ -223,6 +223,18 @@ pushed into a wall and subtracted cuts a doorway. The result replaces the
 first object as an editable mesh, the cutter goes, and both come back with
 one **Undo**.
 
+**Local view.** **Shift+H** (Edit → Local View, or **Local View (Isolate)**
+in a hierarchy row's right-click menu) shows only the selected objects and
+everything under them, framed, for lighting or modelling one prop without
+the level in the way (Blender's Local View, Unity's Isolation). Every light,
+the sky and exposure still act on them; only the drawing, picking and box
+selection leave the rest out. It changes nothing in the scene: no undo step,
+nothing saved, the hierarchy's eyes untouched. A chip in the view's top-left
+corner says how many objects show; **Exit** there or **Shift+H** again brings
+the whole scene back and the camera to where it was. Playing, opening another
+scene or deleting what was isolated ends it too. Over RPC:
+`viewport.local_view`.
+
 **Quad view.** **Alt+Q** (the frame button left of the view name in the
 toolbar, or the view name's menu) splits the Scene view into four panes:
 perspective, **Top**, **Front** and **Right**, the three side views

@@ -1672,7 +1672,12 @@ fn draw_icons(
 ) -> Vec<(EntityId, Rect)> {
     let world = core.active_world();
     let mut hits = Vec::new();
+    // A local view leaves the other objects' icons out with them.
+    let only = core.local_view_entities();
     for (id, icon, color) in icon_entities(world) {
+        if only.as_ref().is_some_and(|o| !o.contains(&id)) {
+            continue;
+        }
         let p = world.global_transform(id).translation();
         let Some(s) = world_to_screen(cam, p, size) else {
             continue;
@@ -1725,6 +1730,7 @@ fn box_select(
     if (a - b).abs().max_element() < 4.0 {
         return;
     }
+    let only = core.local_view_entities();
     let hits = crate::core::viewport::box_select_targets(
         core.active_world(),
         cam,
@@ -1732,6 +1738,7 @@ fn box_select(
         a,
         b,
         core.selection.ids(),
+        only.as_ref(),
     );
     if !m.additive {
         core.selection.clear();
@@ -2267,38 +2274,80 @@ pub fn view_mode_text(debug_view: u8, flags: &crate::core::show_flags::ShowFlags
     parts.join(" · ")
 }
 
-/// A chip in the view's top-left corner naming the render mode and switched-off features
-/// while the view is not the game's look, with a button back to it, so a view left in
-/// "Lighting only" or without fog is never mistaken for the final image.
+/// The local view chip's words: how many objects show and the key that leaves (`keys`,
+/// empty when the command has no key).
+pub fn local_view_text(shown: usize, keys: &str) -> String {
+    let objects = if shown == 1 { "object" } else { "objects" };
+    if keys.is_empty() {
+        format!("Local view: {shown} {objects}")
+    } else {
+        format!("Local view: {shown} {objects} · {keys} to leave")
+    }
+}
+
+/// Chips in the view's top-left corner: the render mode and switched-off features while
+/// the view is not the game's look, with a button back to it, so a view left in
+/// "Lighting only" or without fog is never mistaken for the final image; and the local
+/// view (only a few objects drawn), with a button that leaves it, so isolated objects are
+/// never mistaken for a scene that lost the rest.
 fn view_mode_chip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
     let text = view_mode_text(ui.view.debug_view, &core.show_flags());
-    if text.is_empty() {
+    let local = core
+        .local_view_entities()
+        .map(|shown| local_view_text(shown.len(), &Command::LocalView.shortcut_text(ctx)));
+    if text.is_empty() && local.is_none() {
         return;
     }
     egui::Area::new(egui::Id::unique("viewport_view_mode"))
         .order(egui::Order::Middle)
         .fixed_pos(rect.min + egui::vec2(8.0, 8.0))
         .show(ctx, |a| {
-            overlay_frame().show(a, |a| {
-                a.set_max_width((rect.width() * 0.6).max(160.0));
-                a.horizontal(|a| {
-                    a.label(RichText::new(icons::EYE).color(PALETTE.accent));
-                    a.add(
-                        egui::Label::new(RichText::new(&text).size(12.0).color(PALETTE.text))
-                            .truncate(),
-                    )
-                    .on_hover_text(format!(
-                        "The view is not showing the final image: {text}. Change it in View › Render mode and View › Show."
-                    ));
-                    if a.small_button("Reset")
-                        .on_hover_text("Back to the lit image with everything the game shows")
-                        .clicked()
-                    {
-                        ui.view.debug_view = 0;
-                        core.set_show_flags(crate::core::show_flags::ShowFlags::default());
-                    }
+            a.spacing_mut().item_spacing.y = 4.0;
+            if !text.is_empty() {
+                overlay_frame().show(a, |a| {
+                    a.set_max_width((rect.width() * 0.6).max(160.0));
+                    a.horizontal(|a| {
+                        a.label(RichText::new(icons::EYE).color(PALETTE.accent));
+                        a.add(
+                            egui::Label::new(RichText::new(&text).size(12.0).color(PALETTE.text))
+                                .truncate(),
+                        )
+                        .on_hover_text(format!(
+                            "The view is not showing the final image: {text}. Change it in View › Render mode and View › Show."
+                        ));
+                        if a.small_button("Reset")
+                            .on_hover_text("Back to the lit image with everything the game shows")
+                            .clicked()
+                        {
+                            ui.view.debug_view = 0;
+                            core.set_show_flags(crate::core::show_flags::ShowFlags::default());
+                        }
+                    });
                 });
-            });
+            }
+            if let Some(local) = local {
+                overlay_frame().show(a, |a| {
+                    a.set_max_width((rect.width() * 0.6).max(160.0));
+                    a.horizontal(|a| {
+                        a.label(RichText::new(icons::CROSSHAIR).color(PALETTE.accent));
+                        a.add(
+                            egui::Label::new(RichText::new(&local).size(12.0).color(PALETTE.text))
+                                .truncate(),
+                        )
+                        .on_hover_text(
+                            "Only the isolated objects are drawn and can be picked; the scene \
+                             itself is unchanged (nothing is hidden or saved). Leaving puts the \
+                             camera back.",
+                        );
+                        if a.small_button("Exit")
+                            .on_hover_text("Show the whole scene again")
+                            .clicked()
+                        {
+                            commands::run(Command::LocalView, ctx, core, ui);
+                        }
+                    });
+                });
+            }
         });
 }
 
@@ -3225,6 +3274,15 @@ mod tests {
             "",
             "unknown modes are the lit image"
         );
+    }
+
+    #[test]
+    fn the_local_view_chip_says_how_much_shows_and_how_to_leave() {
+        assert_eq!(
+            local_view_text(1, "Shift+H"),
+            "Local view: 1 object · Shift+H to leave"
+        );
+        assert_eq!(local_view_text(3, ""), "Local view: 3 objects");
     }
 
     #[test]

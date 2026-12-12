@@ -42,6 +42,9 @@ impl SceneRenderer {
         crate::particle_meshes::extract(world, &mut meshes, transform_of);
         self.instance_batches.clear();
         for emitter in &meshes.emitters {
+            if !self.shown(emitter.id) {
+                continue;
+            }
             let Some(e) = world.get::<ParticleEmitter>(emitter.id) else {
                 continue;
             };
@@ -65,6 +68,7 @@ impl SceneRenderer {
         self.mesh_particles = meshes;
 
         let mut trails = std::mem::take(&mut self.trails);
+        trails.only = self.live_isolation();
         crate::particle_trails::extract(world, &mut trails, transform_of, &mut |path| {
             self.particle_texture(ctx, assets, path)
         });

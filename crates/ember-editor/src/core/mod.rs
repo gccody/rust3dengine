@@ -37,6 +37,7 @@ mod find_lint;
 mod gameplay;
 mod input_actions;
 pub mod light_defaults;
+pub mod local_view;
 pub mod mesh_edit;
 mod name_check;
 pub mod scatter;
@@ -256,6 +257,8 @@ pub struct EditorCore {
     pub log: EngineLog,
     /// Viewport camera (also used for `camera: "editor"` screenshots).
     pub editor_camera: EditorCamera,
+    /// The scene view's local view, if one is on (see [`local_view`]).
+    local_view: Option<local_view::LocalView>,
     /// The scene view's panes (quad layout); the active pane's camera is
     /// `editor_camera` (see [`view_panes`]).
     panes: view_panes::ViewPanes,
@@ -435,6 +438,7 @@ impl EditorCore {
             play: None,
             log: EngineLog::default(),
             editor_camera: EditorCamera::default(),
+            local_view: None,
             panes: view_panes::ViewPanes::default(),
             checker,
             export_cache: Default::default(),
@@ -2115,6 +2119,8 @@ impl EditorCore {
         self.end_edit();
         self.stop_sound_preview();
         self.stop_sequence_audio();
+        // The game shows the whole scene: a local view ends (the camera goes back).
+        self.leave_local_view();
         // The game rebuilds linked instances from their prefabs and the
         // overrides, which must therefore be current.
         self.prefabs.sync_all(&mut self.world);
@@ -2321,6 +2327,7 @@ impl EditorCore {
             }
         }
         self.note_debug_pause(was);
+        self.prune_local_view();
         self.tick_plugins();
         self.pump_script_errors();
         self.tick_particle_preview(real_dt);

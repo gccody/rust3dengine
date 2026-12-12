@@ -401,14 +401,17 @@ pub(crate) fn apply_pick(
     fallback: Option<EntityId>,
 ) {
     let part = hit;
+    let only = core.local_view_entities();
     let hit = hit
         .map(|id| {
-            click_target(
+            let target = click_target(
                 core.active_world(),
                 id,
                 core.selection.ids(),
                 ui.prefs.direct_pick,
-            )
+            );
+            // Never a group above what a local view shows.
+            crate::core::viewport::pick_in_view(core.active_world(), id, target, only.as_ref())
         })
         .or(fallback);
     if let (Some(part), Some(picked)) = (part, hit)
@@ -649,8 +652,9 @@ fn session_text(core: &EditorCore, ui: &UiState) -> Option<String> {
     let s = ProjectSession {
         // While the scene view is maximized, remember the full layout.
         layout: Some(ui.maximized.clone().unwrap_or_else(|| ui.dock.clone())),
-        camera: Some(core.editor_camera.to_array()),
-        camera_ortho: core.editor_camera.ortho,
+        // Outside a local view: it is not part of the session.
+        camera: Some(core.camera_outside_local_view().to_array()),
+        camera_ortho: core.camera_outside_local_view().ortho,
         view: ui.view,
         asset_dir: ui.assets.dir.clone(),
         docs_page: ui.doc_viewer.as_ref().map(|v| v.page.clone()),
@@ -775,6 +779,7 @@ fn render_pane_images(
     // The panes show the scene as the main view does (see `core::show_flags`).
     let flags = core.show_flags();
     let view_settings = flags.apply_settings(settings);
+    let isolation = core.local_view_entities();
     for pane in 0..crate::core::view_panes::PANES {
         let Some(cam) = core.pane_camera(pane).filter(|_| pane != active) else {
             continue;
@@ -809,6 +814,7 @@ fn render_pane_images(
         scene.set_debug_view(view);
         scene.set_baked_gi(flags.baked_gi);
         scene.set_lod_overrides(core.lod_previews());
+        scene.set_isolation(isolation.as_ref());
         scene.sync_probe_bakes(core.probe_bake_generation());
         scene.set_background_loading(Some(
             core.assets.clone() as Arc<dyn ember_runtime::core::assets::AssetSource>
@@ -908,6 +914,8 @@ fn render_anim_preview(gpu: &mut Gpu, core: &mut EditorCore, ui: &mut UiState) {
 fn pick_hit(gpu: &mut Gpu, core: &EditorCore, origin: Vec3, dir: Vec3) -> Option<(EntityId, f32)> {
     let world = core.active_world();
     let mut best: Option<(EntityId, f32)> = None;
+    // A local view hides the rest of the scene from picking too.
+    let only = core.local_view_entities();
     let mut ids: Vec<EntityId> = world
         .entities()
         .into_iter()
@@ -916,6 +924,7 @@ fn pick_hit(gpu: &mut Gpu, core: &EditorCore, origin: Vec3, dir: Vec3) -> Option
                 .get::<ember_runtime::core::MeshRenderer>(id)
                 .is_some_and(|m| m.visible)
                 && !world.is_pick_locked(id)
+                && only.as_ref().is_none_or(|o| o.contains(&id))
         })
         .collect();
     ids.sort_unstable();
@@ -1741,6 +1750,8 @@ impl App {
             scene.set_gpu_timing(viewport::stats_timing(self.ui.view.stats));
             scene.set_draw_timing(self.ui.view.stats && self.ui.view.draw_timing);
             scene.set_lod_overrides(self.core.lod_previews());
+            // Local view (Shift+H): only the isolated objects are drawn.
+            scene.set_isolation(self.core.local_view_entities().as_ref());
             // A material asset being dragged in the inspector shows before it is saved.
             let mut drafts: Vec<(String, ember_runtime::core::Material)> = self
                 .ui

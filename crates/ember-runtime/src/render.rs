@@ -236,6 +236,15 @@ pub fn physical_sky_image(
     }
 }
 
+/// What a live frame of the editor's local view leaves out of the drawing: the
+/// `inactive` entities and every entity outside `only` (see
+/// [`SceneRenderer::set_isolation`]).
+fn isolation_hidden(world: &World, inactive: &IdSet, only: &IdSet) -> IdSet {
+    let mut hidden = inactive.clone();
+    hidden.extend(world.entities().into_iter().filter(|id| !only.contains(id)));
+    hidden
+}
+
 /// The primary sun of `suns` (see [`primary_sun`]) as a physical sky sees it:
 /// the direction towards it and its colour × intensity before the atmosphere.
 #[must_use]
@@ -1430,6 +1439,9 @@ pub struct SceneRenderer {
     /// Baked irradiance volumes and area lights (see
     /// [`crate::render_lighting::LightingCache`]).
     lighting: crate::render_lighting::LightingCache,
+    /// The editor's local view ([`Self::set_isolation`]): live frames draw only these
+    /// entities.
+    isolation: Option<Arc<IdSet>>,
     /// The world's change cursor at the last live extraction: a new one means the scene
     /// was edited, which restarts the renderer's settling ([`Self::settling`]).
     settle_cursor: Option<ember_core::ChangeCursor>,
@@ -1807,6 +1819,7 @@ impl SceneRenderer {
             time: 0.0,
             lighting: crate::render_lighting::LightingCache::default(),
             settle_cursor: None,
+            isolation: None,
             light_textures: crate::light_textures::LightTextureCache::default(),
             baker: crate::render_lighting::IrradianceBaker::default(),
             draw_cache: IdMap::default(),
@@ -1945,6 +1958,38 @@ impl SceneRenderer {
                 None
             }
         }
+    }
+
+    /// The editor's local view (Blender's Local View, Unity's Isolation): with `Some`, live
+    /// frames draw the meshes, decals, particles and trails of these entities only (the
+    /// caller includes descendants); every light still lights them, so a prop is seen in
+    /// the scene's lighting without the level around it. Offscreen renders (captures,
+    /// screenshots, bakes) draw everything. `None` draws the whole scene again.
+    pub fn set_isolation(&mut self, ids: Option<&IdSet>) {
+        if self.isolation.as_deref() != ids {
+            self.isolation = ids.map(|ids| Arc::new(ids.clone()));
+            // The kept draw lists were filtered by the old set.
+            self.draw_epoch += 1;
+        }
+    }
+
+    /// The entities live frames are limited to ([`Self::set_isolation`]).
+    #[must_use]
+    pub fn isolation(&self) -> Option<&IdSet> {
+        self.isolation.as_deref()
+    }
+
+    /// The isolation as the extraction in progress applies it: only for live frames.
+    fn live_isolation(&self) -> Option<Arc<IdSet>> {
+        self.isolation
+            .clone()
+            .filter(|_| self.lod_view == LodView::Live)
+    }
+
+    /// Whether entity `id` is drawn by the extraction in progress (see
+    /// [`Self::set_isolation`]).
+    fn shown(&self, id: EntityId) -> bool {
+        self.lod_view != LodView::Live || self.isolation.as_ref().is_none_or(|s| s.contains(&id))
     }
 
     /// Editor level-of-detail previews: each entity in `overrides` draws that level
@@ -2696,6 +2741,13 @@ impl SceneRenderer {
         self.maintain(world, assets);
         let inactive = world.inactive_entities();
         let scene = SceneContents::gather_lights(world, &inactive);
+        // The editor's local view leaves everything outside the isolated set out of the
+        // drawing (lights keep lighting what is drawn).
+        let isolated = match (&self.isolation, view) {
+            (Some(only), LodView::Live) => Some(isolation_hidden(world, &inactive, only)),
+            _ => None,
+        };
+        let draw_inactive = isolated.as_ref().unwrap_or(&inactive);
         let sky_sun = sky_sun(world, &scene.suns);
         self.sync_environment(ctx, assets, &settings.environment, sky_sun);
         self.sync_lightmaps(ctx, assets, &settings.environment);
@@ -2741,8 +2793,14 @@ impl SceneRenderer {
         let mut redo = Redo::TooMany;
         if retained.is_some() {
             if let ember_core::Changes::Entities(ids) = &changes {
-                redo =
-                    self.extract_changes(ctx, world, assets, camera, &inactive, Edits::Logged(ids));
+                redo = self.extract_changes(
+                    ctx,
+                    world,
+                    assets,
+                    camera,
+                    draw_inactive,
+                    Edits::Logged(ids),
+                );
             }
             if redo == Redo::TooMany
                 && let Some(contents) = &contents
@@ -2752,13 +2810,13 @@ impl SceneRenderer {
                     world,
                     assets,
                     camera,
-                    &inactive,
+                    draw_inactive,
                     Edits::Content(contents),
                 );
             }
         }
         if redo != Redo::Done {
-            self.extract_all(ctx, world, assets, camera, &inactive, view);
+            self.extract_all(ctx, world, assets, camera, draw_inactive, view);
         }
         match (cursor, &mut self.retained) {
             (Some(cursor), Some(retained)) => {
@@ -2885,6 +2943,7 @@ impl SceneRenderer {
         // Particles of active emitters; local-space ones follow the drawn transform.
         let exposure_ev = self.applied_exposure_ev(&settings.environment);
         let mut particles = std::mem::take(&mut self.particles);
+        particles.only = self.live_isolation();
         crate::particles::extract(
             world,
             exposure_ev,
@@ -2904,7 +2963,7 @@ impl SceneRenderer {
             free,
             &mut self.point_lights,
         );
-        for (id, mut decal) in crate::decals::gather(world, &inactive) {
+        for (id, mut decal) in crate::decals::gather(world, draw_inactive) {
             // A material asset supplies the maps and values (one that does not load leaves
             // the decal's own; the asset cache reports why).
             if let Some(m) = decal
@@ -5547,7 +5606,7 @@ impl ExposureReading {
             camera_ev100: reference - m.applied_stops(),
             target_ev100: m
                 .auto_exposure
-                .then(|| reference - (m.exposure_stops - m.target_ev)),
+                .then_some(reference - (m.exposure_stops - m.target_ev)),
             histogram: m.histogram.clone(),
         }
     }
@@ -5921,6 +5980,93 @@ mod tests {
             (applied - (lookdev::REFERENCE_EV100 - reading.camera_ev100)).abs() < 1e-4,
             "{applied} vs {reading:?}"
         );
+        assert!(renderer.take_errors().is_empty());
+    }
+
+    /// The editor's local view draws only the isolated entities in live frames (their
+    /// lights still on); clearing it draws everything again.
+    #[test]
+    fn a_local_view_draws_only_the_isolated_entities() {
+        let Ok(ctx) = GpuContext::new_headless() else {
+            eprintln!("skipping GPU test: no adapter");
+            return;
+        };
+        let mut renderer =
+            SceneRenderer::new(&ctx, ember_renderer::wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let (width, height) = (64, 48);
+        let texture = ctx
+            .device
+            .create_texture(&ember_renderer::wgpu::TextureDescriptor {
+                label: Some("isolation target"),
+                size: ember_renderer::wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: ember_renderer::wgpu::TextureDimension::D2,
+                format: renderer.output_format(),
+                usage: ember_renderer::wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+        let target = texture.create_view(&Default::default());
+        let mut world = World::new();
+        let mut cubes = Vec::new();
+        for x in [-1.0, 0.0, 1.0] {
+            let cube = world.spawn_named("cube");
+            world
+                .insert(cube, Transform::from_translation(Vec3::new(x, 0.0, 0.0)))
+                .unwrap();
+            world
+                .insert(
+                    cube,
+                    MeshRenderer::primitive(Primitive::Cube, Material::default()),
+                )
+                .unwrap();
+            cubes.push(cube);
+        }
+        world.update_global_transforms();
+        let settings = SceneSettings::default();
+        let camera = CameraDesc::look_at(
+            Vec3::new(0.0, 1.0, 5.0),
+            Vec3::ZERO,
+            std::f32::consts::FRAC_PI_3,
+            0.1,
+            50.0,
+        );
+        let draws = |r: &mut SceneRenderer| {
+            r.render(
+                &ctx,
+                &world,
+                &settings,
+                &NoAssets,
+                camera,
+                &[],
+                &[],
+                &[],
+                &target,
+                width,
+                height,
+            );
+            r.frame_stats().triangles
+        };
+        let all = draws(&mut renderer);
+        let only: IdSet = [cubes[1]].into_iter().collect();
+        renderer.set_isolation(Some(&only));
+        assert_eq!(renderer.isolation(), Some(&only));
+        let isolated = draws(&mut renderer);
+        assert!(
+            isolated < all,
+            "{isolated} triangles isolated, {all} in all"
+        );
+        // Offscreen renders (thumbnails, captures) still see the whole scene.
+        let pixels = renderer
+            .render_to_rgba(&ctx, &world, &settings, &NoAssets, camera, &[], &[], 32, 32)
+            .unwrap();
+        assert_eq!(pixels.len(), 32 * 32 * 4);
+        renderer.set_isolation(None);
+        assert_eq!(draws(&mut renderer), all, "everything again");
         assert!(renderer.take_errors().is_empty());
     }
 

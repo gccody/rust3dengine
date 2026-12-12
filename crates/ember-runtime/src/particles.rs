@@ -1483,6 +1483,9 @@ pub fn status(world: &World, id: EntityId) -> (bool, usize) {
 #[derive(Debug, Default)]
 pub struct ParticleExtraction {
     ids: Vec<EntityId>,
+    /// When set, only these emitters are drawn (the editor's local view, see
+    /// [`crate::render::SceneRenderer::set_isolation`]).
+    pub only: Option<std::sync::Arc<ember_core::IdSet>>,
     /// This frame's batches.
     pub batches: Vec<ParticleBatch>,
     /// This frame's particles.
@@ -1523,7 +1526,7 @@ pub fn extract(
     out.ids.sort_unstable();
     for i in 0..out.ids.len() {
         let id = out.ids[i];
-        if !world.is_active(id) {
+        if !world.is_active(id) || out.only.as_ref().is_some_and(|only| !only.contains(&id)) {
             continue;
         }
         let (Some(e), Some(state)) = (

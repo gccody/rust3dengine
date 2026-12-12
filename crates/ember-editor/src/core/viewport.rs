@@ -317,6 +317,28 @@ pub fn pick_target(world: &World, id: EntityId, selected: &[EntityId]) -> Entity
         .map_or(id, |&i| chain[i])
 }
 
+/// `target` (what a click on `part` selects, [`pick_target`]) kept inside a local view
+/// showing `only`: a group above the isolated objects is not in view, so the highest
+/// ancestor of `part` that is shown is selected instead. Without a local view (`None`),
+/// `target` itself.
+#[must_use]
+pub fn pick_in_view(
+    world: &World,
+    part: EntityId,
+    target: EntityId,
+    only: Option<&ember_runtime::core::IdSet>,
+) -> EntityId {
+    let Some(only) = only else { return target };
+    if only.contains(&target) {
+        return target;
+    }
+    ancestry(world, part)
+        .into_iter()
+        .take_while(|e| only.contains(e))
+        .last()
+        .unwrap_or(part)
+}
+
 /// Entities a box selection between the viewport pixels `a` and `b`
 /// (camera `cam`, viewport `size`) selects: every visible, active object
 /// (mesh, camera, light, sound) whose origin projects into the box, mapped
@@ -326,7 +348,8 @@ pub fn pick_target(world: &World, id: EntityId, selected: &[EntityId]) -> Entity
 /// selects the model, a box around three crates of a level folder selects
 /// the three crates (or the smallest groups wholly inside). Pick-locked
 /// entities are skipped. In ascending id order, without duplicates. Boxes
-/// smaller than 4 pixels select nothing (they are clicks).
+/// smaller than 4 pixels select nothing (they are clicks). In a local view
+/// showing `only`, the rest of the scene is out of reach ([`pick_in_view`]).
 pub fn box_select_targets(
     world: &World,
     cam: &CameraDesc,
@@ -334,6 +357,7 @@ pub fn box_select_targets(
     a: Vec2,
     b: Vec2,
     selected: &[EntityId],
+    only: Option<&ember_runtime::core::IdSet>,
 ) -> Vec<EntityId> {
     let lo = a.min(b);
     let hi = a.max(b);
@@ -342,7 +366,10 @@ pub fn box_select_targets(
     }
     let inactive = world.inactive_entities();
     let shown = |id: EntityId| {
-        !inactive.contains(&id) && selectable_in_view(world, id) && !world.is_pick_locked(id)
+        !inactive.contains(&id)
+            && only.is_none_or(|o| o.contains(&id))
+            && selectable_in_view(world, id)
+            && !world.is_pick_locked(id)
     };
     let inside: BTreeSet<EntityId> = world
         .entities()
@@ -366,7 +393,7 @@ pub fn box_select_targets(
     };
     let mut out = BTreeSet::new();
     for &id in &inside {
-        let target = pick_target(world, id, selected);
+        let target = pick_in_view(world, id, pick_target(world, id, selected), only);
         // From the target down towards the object: the first level whose
         // parts all lie inside the box.
         let chain = ancestry(world, id);
@@ -1043,13 +1070,16 @@ mod tests {
         assert_eq!(pick_target(world, lone, &[]), lone);
         let cam = EditorCamera::default().desc();
         let size = Vec2::new(800.0, 600.0);
-        let all = box_select_targets(world, &cam, size, Vec2::ZERO, size, &[]);
+        let all = box_select_targets(world, &cam, size, Vec2::ZERO, size, &[], None);
         assert!(all.contains(&group) && all.contains(&lone), "{all:?}");
         assert!(!all.contains(&part), "the box picks the group like a click");
         // A tiny box is a click; an empty area selects nothing.
-        assert!(box_select_targets(world, &cam, size, Vec2::ONE, Vec2::splat(2.0), &[]).is_empty());
+        assert!(
+            box_select_targets(world, &cam, size, Vec2::ONE, Vec2::splat(2.0), &[], None)
+                .is_empty()
+        );
         let s = world_to_screen(&cam, Vec3::new(3.0, 0.5, 0.0), size).unwrap();
-        let only = box_select_targets(world, &cam, size, s - 10.0, s + 10.0, &[]);
+        let only = box_select_targets(world, &cam, size, s - 10.0, s + 10.0, &[], None);
         assert_eq!(only, vec![lone]);
         // A plain parent is no selection root: its parts are picked.
         let plain = core.create_entity("Player", None, None).unwrap();
@@ -1058,7 +1088,7 @@ mod tests {
         // Locked objects are never box-selected.
         core.set_editor_flags(&[lone], "Lock", |f| f.locked = true)
             .unwrap();
-        let only = box_select_targets(&core.world, &cam, size, s - 10.0, s + 10.0, &[]);
+        let only = box_select_targets(&core.world, &cam, size, s - 10.0, s + 10.0, &[], None);
         assert!(only.is_empty(), "{only:?}");
     }
 
@@ -1106,7 +1136,7 @@ mod tests {
         // Boxes pick the crates themselves, never the plain group.
         let cam = EditorCamera::default().desc();
         let size = Vec2::new(800.0, 600.0);
-        let all = box_select_targets(world, &cam, size, Vec2::ZERO, size, &[]);
+        let all = box_select_targets(world, &cam, size, Vec2::ZERO, size, &[], None);
         for crate_ in &c {
             assert!(all.contains(crate_), "{all:?}");
         }
@@ -1156,7 +1186,50 @@ mod tests {
         .unwrap();
         let cam = EditorCamera::default().desc();
         let size = Vec2::new(800.0, 600.0);
-        assert!(!box_select_targets(&core.world, &cam, size, Vec2::ZERO, size, &[]).contains(&a));
+        assert!(
+            !box_select_targets(&core.world, &cam, size, Vec2::ZERO, size, &[], None).contains(&a)
+        );
+    }
+
+    /// In a local view a click or a box never selects what is out of view: not the
+    /// rest of the scene, not a model root above the isolated part.
+    #[test]
+    fn a_local_view_keeps_clicks_and_boxes_inside_it() {
+        let (_d, mut core) = project();
+        let root = core.create_entity("Crate Stack", None, None).unwrap();
+        let part = core.create_entity("CrateLarge", Some(root), None).unwrap();
+        core.edit("mesh", |w, _| {
+            w.insert(
+                part,
+                MeshRenderer {
+                    mesh: ember_runtime::core::MeshSource::Gltf {
+                        path: "models/crates.glb".into(),
+                        node: 0,
+                    },
+                    ..MeshRenderer::default()
+                },
+            )
+            .map_err(|e| invalid(e.to_string()))
+        })
+        .unwrap();
+        let other = mesh(&mut core, "Other", Vec3::new(0.5, 0.0, 0.0), None);
+        let target = pick_target(&core.world, part, &[]);
+        assert_eq!(target, root, "a click picks the model");
+        assert_eq!(pick_in_view(&core.world, part, target, None), root);
+
+        core.enter_local_view(&[part]).unwrap();
+        let only = core.local_view_entities().unwrap();
+        assert_eq!(
+            pick_in_view(&core.world, part, target, Some(&only)),
+            part,
+            "the model root is out of view: the part itself"
+        );
+        let cam = EditorCamera::default().desc();
+        let size = Vec2::new(800.0, 600.0);
+        let hits = box_select_targets(&core.world, &cam, size, Vec2::ZERO, size, &[], Some(&only));
+        assert_eq!(hits, vec![part]);
+        let all = box_select_targets(&core.world, &cam, size, Vec2::ZERO, size, &[], None);
+        assert!(all.contains(&root) && all.contains(&other), "{all:?}");
     }
 
     #[test]

@@ -529,6 +529,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 Command::Deselect,
                 Command::Rename,
                 Command::Frame,
+                Command::LocalView,
             ] {
                 commands::menu_item(m, c, core, ui);
             }

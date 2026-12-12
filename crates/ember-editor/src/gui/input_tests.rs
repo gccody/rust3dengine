@@ -1681,3 +1681,38 @@ fn a_hierarchy_click_never_lands_on_a_row_that_moved_under_the_pointer() {
     assert_ne!(dup, ids[5]);
     assert!(h.core.active_world().name(dup).starts_with("Row 05"));
 }
+
+/// Shift+H over the scene isolates the selection (a chip says so and leaves it), and
+/// Shift+H again shows the whole scene; the scene itself never changes.
+#[test]
+fn shift_h_isolates_the_selection_and_the_chip_leaves_it() {
+    let mut h = harness_with_entities();
+    let first = h.core.selection.primary().unwrap();
+    h.core.dirty = false;
+    let centre = h.panel(&Tab::Scene).center();
+    h.hover(centre);
+    h.key(Key::H, Modifiers::SHIFT);
+    h.idle();
+    let view = h.core.local_view().expect("local view on");
+    assert_eq!(
+        view.roots().iter().copied().collect::<Vec<_>>(),
+        vec![first]
+    );
+    assert!(!h.core.dirty, "view state only");
+    assert!(
+        h.find_containing("Local view: 1 object").is_some(),
+        "{:?}",
+        h.texts_containing("Local view")
+    );
+    h.key(Key::H, Modifiers::SHIFT);
+    h.idle();
+    assert!(h.core.local_view().is_none(), "Shift+H again leaves");
+    assert!(h.find_containing("Local view:").is_none());
+
+    h.key(Key::H, Modifiers::SHIFT);
+    h.idle();
+    let exit = h.find("Exit").expect("the chip's Exit button");
+    h.click(exit.center());
+    h.idle();
+    assert!(h.core.local_view().is_none(), "Exit leaves");
+}
