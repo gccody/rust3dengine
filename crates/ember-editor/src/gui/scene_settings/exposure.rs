@@ -29,6 +29,25 @@ pub fn reading_id() -> egui::Id {
     egui::Id::unique("scene_settings_exposure_reading")
 }
 
+/// The exposure the scene view is drawn with, in stops: the fixed exposure, and with
+/// auto exposure on where eye adaptation has taken the camera (from the viewport's latest
+/// reading; the fixed exposure until one arrived). What tools that explain brightness
+/// (the particle emitter's exposure hint) should quote.
+pub fn applied_exposure_ev(
+    ctx: &egui::Context,
+    env: &ember_runtime::core::scene::EnvironmentSettings,
+) -> f32 {
+    let fixed = env.effective_exposure_ev();
+    if !env.auto_exposure.enabled {
+        return fixed;
+    }
+    let reading: Option<ExposureReading> = ctx.data(|d| d.get_temp(reading_id()));
+    reading
+        .map(|r| lookdev::REFERENCE_EV100 - r.camera_ev100)
+        .filter(|ev| ev.is_finite())
+        .unwrap_or(fixed)
+}
+
 /// Where the card asks for metering (the frame number it was last drawn in).
 pub fn wanted_id() -> egui::Id {
     egui::Id::unique("scene_settings_exposure_wanted")
@@ -282,6 +301,34 @@ pub const SECTION: Section = Section {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The exposure tools quote is the fixed one, or with auto exposure on the camera's
+    /// adapted one once the viewport reported it.
+    #[test]
+    fn the_applied_exposure_follows_eye_adaptation() {
+        let ctx = egui::Context::default();
+        let mut env = ember_runtime::core::scene::EnvironmentSettings {
+            exposure_ev: 2.0,
+            ..Default::default()
+        };
+        assert_eq!(applied_exposure_ev(&ctx, &env), 2.0);
+        env.auto_exposure.enabled = true;
+        assert_eq!(applied_exposure_ev(&ctx, &env), 2.0, "no reading yet");
+        let reading = ExposureReading {
+            scene_ev100: 4.0,
+            camera_ev100: lookdev::REFERENCE_EV100 - 7.5,
+            target_ev100: None,
+            histogram: Vec::new(),
+        };
+        ctx.data_mut(|d| d.insert_temp(reading_id(), reading));
+        assert!((applied_exposure_ev(&ctx, &env) - 7.5).abs() < 1e-4);
+        env.auto_exposure.enabled = false;
+        assert_eq!(
+            applied_exposure_ev(&ctx, &env),
+            2.0,
+            "a stale reading is ignored"
+        );
+    }
 
     #[test]
     fn turning_auto_exposure_on_keeps_a_night_dark() {

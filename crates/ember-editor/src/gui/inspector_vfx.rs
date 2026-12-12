@@ -190,6 +190,29 @@ pub fn gpu_hint(e: &ParticleEmitter, allowed: bool) -> Option<String> {
     (!allowed).then(|| "Simulated on the CPU here (no viewport draws it).".to_string())
 }
 
+/// What the emitter section says when the scene's exposure (`exposure_ev` stops, as the
+/// view is drawn: the fixed exposure and what eye adaptation added) brightens these self-lit particles so much
+/// that a bright effect blows out to white, as a torch flame tuned in daylight does at
+/// night: how much brighter they show and the control that tames it, or `None`. Lit
+/// particles (smoke shaded by the scene's lights) follow the exposure like any surface.
+pub fn exposure_hint(e: &ParticleEmitter, exposure_ev: f32) -> Option<String> {
+    let ev = if exposure_ev.is_finite() {
+        exposure_ev
+    } else {
+        0.0
+    };
+    let stops = e.exposure_weight_clamped() * ev;
+    if ev < 2.0 || stops < 2.0 || e.lit >= 0.5 {
+        return None;
+    }
+    Some(format!(
+        "The scene's exposure (+{ev:.1} EV) shows these particles {:.0}× as bright as at \
+         0 EV: bright ones blow out to white. Lower Exposure weight in Start Color (the Fire \
+         preset uses 0.2) to keep a flame reading as fire at night.",
+        stops.exp2()
+    ))
+}
+
 /// A new coarser level for `lod`: the previous level's mesh (or `lod0`) and half its
 /// threshold. Returns false at [`MAX_LOD_LEVELS`].
 pub fn add_lod_level(lod: &mut Lod, lod0: &MeshSource) -> bool {
@@ -403,6 +426,12 @@ pub(super) fn particle_emitter_ui(
         Some("Simulate on real time while the game is paused (time scale 0), e.g. for menus."),
         |u| widgets::checkbox(u, &mut e.unscaled_time).changed(),
     );
+
+    let exposure_ev =
+        super::scene_settings::exposure::applied_exposure_ev(u.ctx(), &core.settings.environment);
+    if let Some(hint) = exposure_hint(&e, exposure_ev) {
+        widgets::hint(u, &hint);
+    }
 
     heading(u, icons::STACK, "Modules");
     let layers = &core.manifest.simulation.collision_layers;
@@ -767,6 +796,29 @@ mod tests {
     use ember_runtime::core::glam::Vec4;
 
     use super::*;
+
+    /// A night exposure warns about self-lit particles that follow it fully, and only
+    /// those: a low exposure weight, a bright scene or lit particles say nothing.
+    #[test]
+    fn a_night_exposure_says_how_to_keep_a_flame_readable() {
+        let mut e = ParticleEmitter::default();
+        let hint = exposure_hint(&e, 6.0).expect("a +6 EV night blows a lamp-bright effect out");
+        assert!(
+            hint.contains("64×") && hint.contains("Exposure weight"),
+            "{hint}"
+        );
+        assert_eq!(exposure_hint(&e, 1.0), None, "a day exposure is fine");
+        assert_eq!(exposure_hint(&e, f32::NAN), None);
+        e.exposure_weight = 0.2;
+        assert_eq!(exposure_hint(&e, 6.0), None, "already tamed");
+        e.exposure_weight = 1.0;
+        e.lit = 1.0;
+        assert_eq!(
+            exposure_hint(&e, 6.0),
+            None,
+            "lit by the scene like any surface"
+        );
+    }
 
     #[test]
     fn new_keys_fill_the_widest_gap() {

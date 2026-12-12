@@ -205,7 +205,9 @@ impl Renderer {
         self.scratch = scratch;
         if !self.capturing {
             self.meter.collect(ctx, false);
-            if plan.meter && self.exposure_metering {
+            // With auto exposure the adapted exposure is read back too (272 bytes a frame):
+            // particles' exposure weight and the settling check follow it.
+            if plan.meter && (self.exposure_metering || plan.auto_exposure) {
                 self.meter.encode(
                     encoder,
                     &self.exposure_state_buffer,

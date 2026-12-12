@@ -210,8 +210,11 @@ exposure: at **0.2**, the Fire preset's value, a night exposure of +6 stops
 brightens a flame by about 2.3× instead of 64×, so it still reads as orange
 fire with a hot core, and still blooms. Unity's HDRP calls the same control
 *exposure weight*; Unreal's *Exposure compensation* on an emissive material
-is the same idea. Scripts and RPC set it as `exposure_weight` on
-`particle_emitter`.
+is the same idea. The exposure counted is the one the image is drawn with:
+with auto exposure on, what eye adaptation has reached. When a scene's
+exposure is two or more stops up and an unlit emitter follows it fully, its
+inspector says how much brighter the particles show and points at this
+control. Scripts and RPC set it as `exposure_weight` on `particle_emitter`.
 
 ## Recipes
 

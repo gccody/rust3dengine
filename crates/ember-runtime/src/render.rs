@@ -2883,10 +2883,11 @@ impl SceneRenderer {
             });
         self.errors.extend(self.lighting.take_errors());
         // Particles of active emitters; local-space ones follow the drawn transform.
+        let exposure_ev = self.applied_exposure_ev(&settings.environment);
         let mut particles = std::mem::take(&mut self.particles);
         crate::particles::extract(
             world,
-            settings.environment.effective_exposure_ev(),
+            exposure_ev,
             &mut particles,
             &|id| drawn(id).matrix(),
             &mut |path| self.particle_texture(ctx, assets, path),
@@ -4178,6 +4179,23 @@ impl SceneRenderer {
         self.renderer
             .exposure_meter()
             .map(ExposureReading::from_meter)
+    }
+
+    /// The exposure the image is drawn with, in stops: the fixed exposure, and with auto
+    /// exposure on what eye adaptation has reached (from the meter's latest reading, a
+    /// frame or two behind, which suits a value that moves over seconds). Particles'
+    /// exposure weight takes part of it back
+    /// ([`ember_core::particles::ParticleEmitter::exposed_intensity`]).
+    #[must_use]
+    pub fn applied_exposure_ev(&self, env: &EnvironmentSettings) -> f32 {
+        let fixed = env.effective_exposure_ev();
+        if !env.auto_exposure.enabled {
+            return fixed;
+        }
+        self.renderer
+            .exposure_meter()
+            .filter(|m| m.auto_exposure && m.applied_stops().is_finite())
+            .map_or(fixed, ember_renderer::ExposureMeter::applied_stops)
     }
 
     /// Whether drawing the same view again would still change the image: screen-space GI
@@ -5890,6 +5908,18 @@ mod tests {
         assert!(
             !draw(&mut renderer, &world, &settings, 2.5, 1),
             "nothing averages over frames"
+        );
+
+        // With eye adaptation the particles' exposure is the one the image got.
+        let fixed = settings.environment.effective_exposure_ev();
+        assert_eq!(renderer.applied_exposure_ev(&settings.environment), fixed);
+        settings.environment.auto_exposure.enabled = true;
+        draw(&mut renderer, &world, &settings, 2.5, 10);
+        let reading = renderer.read_exposure_reading(&ctx).expect("a reading");
+        let applied = renderer.applied_exposure_ev(&settings.environment);
+        assert!(
+            (applied - (lookdev::REFERENCE_EV100 - reading.camera_ev100)).abs() < 1e-4,
+            "{applied} vs {reading:?}"
         );
         assert!(renderer.take_errors().is_empty());
     }
