@@ -95,7 +95,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "debug.watches",
         params: "frame?: int (0)",
-        doc: "The watch list evaluated in a frame: {watches: [{expr, value, error, out_of_scope}]} (out_of_scope: it failed only because a name it uses is not in scope at the paused line).",
+        doc: "The watch list evaluated in a frame of the paused call, or live while the game runs (against the selected entity's scripts, else the last paused entity's; read only): {watches: [{expr, value, error, out_of_scope, live}]} (out_of_scope: it failed only because a name it uses is not in scope; live: evaluated while running).",
     },
 ];
 

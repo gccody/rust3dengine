@@ -329,6 +329,9 @@ pub struct EditorCore {
     debug: DebugSettings,
     /// Number of debugger pauses so far (see [`EditorCore::debug_pause_count`]).
     debug_pauses: u64,
+    /// The entity of the last debugger pause (live watches read its
+    /// scripts when nothing is selected).
+    last_paused_entity: Option<EntityId>,
     /// See [`EditorCore::breakpoint_generation`].
     breakpoint_generation: u64,
     /// Mesh geometry for vertex snapping and surface placement.
@@ -461,6 +464,7 @@ impl EditorCore {
             scene_header: String::new(),
             debug: DebugSettings::default(),
             debug_pauses: 0,
+            last_paused_entity: None,
             breakpoint_generation: 0,
             sound_preview: preview::SoundPreview::default(),
             sequence_audio: sequence_audio::SequenceAudio::default(),

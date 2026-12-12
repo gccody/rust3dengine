@@ -1480,3 +1480,37 @@ fn drive() {
     assert_eq!(int(&s, target, "hits"), 2);
     assert!(errors(&s).is_empty(), "{:?}", errors(&s));
 }
+
+#[test]
+fn live_watches_read_a_running_entitys_scripts() {
+    let (mut s, caller, target) = handle_game();
+    s.frame(DT);
+    assert!(!s.is_debug_paused());
+    // Variables of the entity's scripts, entity properties, handles.
+    assert_eq!(s.live_watch(caller, "got").unwrap().value, "7");
+    assert_eq!(s.live_watch(caller, "after * 2").unwrap().value, "16");
+    assert_eq!(s.live_watch(target, "hits").unwrap().value, "3");
+    assert_eq!(
+        s.live_watch(caller, "self.name").unwrap().value,
+        "\"Caller\""
+    );
+    // Names no script of the entity has are "not in scope", like a
+    // paused frame's.
+    let e = s.live_watch(caller, "hits").unwrap_err();
+    assert!(ember_runtime::spark::watch::is_unknown_name(&e), "{e}");
+    // Only reading: no call, and the game is unchanged.
+    assert!(s.live_watch(caller, "got = 3").is_err());
+    assert!(s.live_watch(caller, "print(1)").is_err());
+    assert_eq!(int(&s, caller, "got"), 7);
+    // The next frame's values.
+    s.frame(DT);
+    assert_eq!(s.live_watch(caller, "got").unwrap().value, "4");
+    // While paused, watches belong to the paused frame.
+    s.set_breakpoints("target.spk", &[4]).unwrap();
+    s.frame(DT);
+    assert!(s.is_debug_paused());
+    assert!(s.live_watch(caller, "got").is_err());
+    s.set_breakpoints("target.spk", &[]).unwrap();
+    assert!(!s.debug_resume(Resume::Continue));
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}

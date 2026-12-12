@@ -17,7 +17,8 @@ use crate::builtins::{self, Builtin, MAX_STRING_LEN, TYPE_FAULT};
 use crate::bytecode::{CoOp, Function, HostImport, Instr, Module, Reg, WaitKind};
 use crate::coroutine::{CoTable, Saved, Wait};
 use crate::debug::{
-    CallOutcome, Debugger, PauseReason, Resume, StackFrame, Step, Variable, line_pause, step_pause,
+    CallOutcome, Debugger, PauseReason, Resume, StackFrame, Step, Variable, line_pause,
+    return_pause, step_pause,
 };
 use crate::diagnostic::render_snippet;
 use crate::map::KeyRef;
@@ -2952,6 +2953,27 @@ impl Vm {
                                 bp_path = &f.path;
                                 bp_lines = dbg.and_then(|d| d.lines_in(&f.path));
                             }
+                            // A step that leaves the function stops at the
+                            // call site, like Rider's and Visual Studio's.
+                            if let Some(reason) = return_pause(step, frames.len())
+                                && dbg_line != 0
+                                && &*f.path != crate::check::prelude::BUILTIN_PATH
+                            {
+                                meter.fuel = budget;
+                                return Ok(Exit::Pause(Box::new(PausePoint {
+                                    pos: Pos {
+                                        cur,
+                                        pc,
+                                        base,
+                                        critical,
+                                        line: dbg_line,
+                                    },
+                                    deferred: deferred.take(),
+                                    at: pc.wrapping_sub(1),
+                                    reason,
+                                    awaiting: None,
+                                })));
+                            }
                         }
                     } else {
                         meter.fuel = budget;
@@ -2983,6 +3005,27 @@ impl Vm {
                             if !Rc::ptr_eq(bp_path, &f.path) {
                                 bp_path = &f.path;
                                 bp_lines = dbg.and_then(|d| d.lines_in(&f.path));
+                            }
+                            // A step that leaves the function stops at the
+                            // call site, like Rider's and Visual Studio's.
+                            if let Some(reason) = return_pause(step, frames.len())
+                                && dbg_line != 0
+                                && &*f.path != crate::check::prelude::BUILTIN_PATH
+                            {
+                                meter.fuel = budget;
+                                return Ok(Exit::Pause(Box::new(PausePoint {
+                                    pos: Pos {
+                                        cur,
+                                        pc,
+                                        base,
+                                        critical,
+                                        line: dbg_line,
+                                    },
+                                    deferred: deferred.take(),
+                                    at: pc.wrapping_sub(1),
+                                    reason,
+                                    awaiting: None,
+                                })));
                             }
                         }
                     } else {

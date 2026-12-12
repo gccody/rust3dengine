@@ -331,6 +331,9 @@ pub struct ScriptDoc {
     /// Byte offset and line of the last right-click in the text (what the
     /// context menu acts on).
     pub context_at: Option<(usize, usize)>,
+    /// What "Add to Watch" in that menu adds: the selected text, or the
+    /// expression under the pointer (`other.pos.x`).
+    pub context_watch: Option<String>,
     /// The run of edits Ctrl+Z currently undoes as one step (see
     /// `script_editor::undo_boundary`).
     pub undo_group: Option<super::script_editor::UndoGroup>,

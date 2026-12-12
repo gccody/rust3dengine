@@ -580,6 +580,17 @@ impl Simulation {
         self.scripts.debug_watch(&mut self.state, frame, expr)
     }
 
+    /// Evaluates a watch expression against the script variables of
+    /// `entity` while the game runs (live watches; read-only, see
+    /// `ScriptRuntime::live_watch`).
+    ///
+    /// # Errors
+    /// A script is paused, the entity runs no script, or the expression
+    /// cannot be evaluated there.
+    pub fn live_watch(&mut self, entity: EntityId, expr: &str) -> Result<DebugVar, String> {
+        self.scripts.live_watch(&mut self.state, entity, expr)
+    }
+
     /// Continues (or steps) the paused hook, then the rest of the frame.
     /// Returns `true` if a script paused again. Does nothing when no
     /// script is paused.

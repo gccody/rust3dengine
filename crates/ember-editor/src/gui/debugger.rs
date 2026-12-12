@@ -180,6 +180,22 @@ pub fn with_watch(list: &[String], expr: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Adds `expr` to the watch list (the script editor's "Add to Watch") and
+/// shows the Debug panel with it.
+pub fn add_watch(core: &mut EditorCore, ui: &mut UiState, expr: &str) {
+    let list = core.debug_settings().watches.clone();
+    match with_watch(&list, expr) {
+        Some(next) => {
+            let r = core.set_watches(next);
+            ui.report(r, |()| {
+                format!("Watching `{}` in the Debug panel", expr.trim())
+            });
+        }
+        None => ui.status(format!("`{}` is already watched", expr.trim())),
+    }
+    ui.focus_tab(Tab::Debug);
+}
+
 /// Runs a debugger command (called by [`commands::run`]).
 pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
     let action = match cmd {
@@ -936,9 +952,31 @@ fn variables(u: &mut Ui, core: &EditorCore, ui: &UiState) {
 fn watches(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let results: Vec<WatchResult> = core.evaluate_watches(ui.debug.frame);
     let paused = core.is_debug_paused();
+    let live = (!paused && core.is_playing()).then(|| core.live_watch_context());
+    if live.is_some() && !results.is_empty() {
+        // Live values follow the game frame by frame.
+        u.ctx().request_repaint();
+    }
     let mut remove = None;
     let mut add = false;
     section(u, "debug_watch", "Watch", Some(results.len()), |u| {
+        match &live {
+            Some(Some((id, name))) => {
+                u.label(
+                    RichText::new(format!("{}  Live · {name} ({})", icons::EYE, id.0))
+                        .small()
+                        .color(PALETTE.accent),
+                )
+                .on_hover_text("While the game runs, watches read the selected entity's script variables every frame (only reading: they cannot change the game). Select another entity to watch its scripts; when paused they show the selected stack frame.");
+            }
+            Some(None) if !results.is_empty() => {
+                widgets::hint(
+                    u,
+                    "Select an entity that runs a script to watch its variables live.",
+                );
+            }
+            _ => {}
+        }
         let base = egui::Id::unique(("debug_watch", core.debug_pause_count(), ui.debug.frame));
         for (i, w) in results.iter().enumerate() {
             u.horizontal(|u| {
@@ -973,7 +1011,7 @@ fn watches(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     (None, err) => {
                         u.vertical(|u| {
                             u.add(egui::Label::new(RichText::new(&w.expr).monospace()).wrap());
-                            if paused {
+                            if paused || w.live {
                                 u.add(
                                     egui::Label::new(
                                         RichText::new(err.as_deref().unwrap_or("cannot evaluate"))

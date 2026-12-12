@@ -27,6 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use ember_runtime::core::EntityId;
 use ember_runtime::core::assets::{AssetSource, normalize_path};
 use ember_runtime::core::fsutil::atomic_write;
 use ember_runtime::scripts::{BreakpointRule, DebugPause, DebugScopes, DebugVar, ScriptDiagnostic};
@@ -121,6 +122,8 @@ pub struct WatchResult {
     /// It failed only because a name it uses is not in scope at the paused
     /// line (shown quietly as "not in scope", not as an error).
     pub out_of_scope: bool,
+    /// Evaluated live, while the game runs (not in a paused frame).
+    pub live: bool,
 }
 
 /// Everything a debugger front end shows.
@@ -676,6 +679,7 @@ impl EditorCore {
             return;
         }
         self.debug_pauses += 1;
+        self.last_paused_entity = play.sim.debug_pause().map(|p| EntityId(p.entity));
         // Breakpoints, errors and pause requests are logged; steps are not
         // (they would flood the console).
         if let Some(p) = play.sim.debug_pause().filter(|p| p.reason != "step") {
@@ -798,9 +802,7 @@ impl EditorCore {
             .play
             .as_ref()
             .ok_or_else(|| EditorError::State("not in play mode".into()))?;
-        Ok(play
-            .sim
-            .debug_coroutines(entity.map(ember_runtime::core::EntityId)))
+        Ok(play.sim.debug_coroutines(entity.map(EntityId)))
     }
 
     /// Locals and script variables of a frame of the paused script.
@@ -824,32 +826,71 @@ impl EditorCore {
             .map_err(EditorError::Invalid)
     }
 
-    /// Every watch expression evaluated in `frame` (errors per entry; all
-    /// unevaluated when nothing is paused).
+    /// The entity live watches read while the game runs (nothing paused):
+    /// the selected entity when it runs a script, otherwise the entity of
+    /// the last pause while it still runs one. With its name.
+    pub fn live_watch_context(&self) -> Option<(EntityId, String)> {
+        let play = self.play.as_ref()?;
+        if play.sim.is_debug_paused() {
+            return None;
+        }
+        let world = &play.sim.state.world;
+        let scripted = |id: EntityId| {
+            world.contains(id) && world.get::<ember_runtime::core::Script>(id).is_some()
+        };
+        let id = self
+            .selection
+            .primary()
+            .filter(|&id| scripted(id))
+            .or(self.last_paused_entity.filter(|&id| scripted(id)))?;
+        Some((id, world.name(id)))
+    }
+
+    /// Every watch expression evaluated in `frame` of the paused script
+    /// (errors per entry). While the game runs, they are evaluated live
+    /// against the scripts of [`EditorCore::live_watch_context`] (read
+    /// only, every call); outside play mode they stay unevaluated.
     pub fn evaluate_watches(&mut self, frame: usize) -> Vec<WatchResult> {
         let watches = self.debug.watches.clone();
-        let mut sim = self.require_paused_mut().ok();
+        let live = self.live_watch_context().map(|(id, _)| id);
+        let paused = self.is_debug_paused();
+        let playing = self.play.is_some();
+        let mut sim = self.play.as_mut().map(|p| &mut p.sim);
         watches
             .iter()
-            .map(|w| match sim.as_mut().map(|s| s.debug_watch(frame, w)) {
-                Some(Ok(v)) => WatchResult {
-                    expr: w.clone(),
-                    value: Some(v),
-                    error: None,
-                    out_of_scope: false,
-                },
-                Some(Err(e)) => WatchResult {
-                    expr: w.clone(),
-                    value: None,
-                    out_of_scope: spark::watch::is_unknown_name(&e),
-                    error: Some(e),
-                },
-                None => WatchResult {
-                    expr: w.clone(),
-                    value: None,
-                    error: Some("not paused".into()),
-                    out_of_scope: false,
-                },
+            .map(|w| {
+                let r = match (sim.as_mut(), paused, live) {
+                    (Some(s), true, _) => Some(s.debug_watch(frame, w)),
+                    (Some(s), false, Some(id)) => Some(s.live_watch(id, w)),
+                    _ => None,
+                };
+                match r {
+                    Some(Ok(v)) => WatchResult {
+                        expr: w.clone(),
+                        value: Some(v),
+                        error: None,
+                        out_of_scope: false,
+                        live: !paused,
+                    },
+                    Some(Err(e)) => WatchResult {
+                        expr: w.clone(),
+                        value: None,
+                        out_of_scope: spark::watch::is_unknown_name(&e),
+                        error: Some(e),
+                        live: !paused,
+                    },
+                    None => WatchResult {
+                        expr: w.clone(),
+                        value: None,
+                        error: Some(if playing {
+                            "select an entity that runs a script to watch it live".into()
+                        } else {
+                            "the game is not running".into()
+                        }),
+                        out_of_scope: false,
+                        live: false,
+                    },
+                }
             })
             .collect()
     }

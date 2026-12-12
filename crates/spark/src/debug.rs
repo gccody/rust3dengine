@@ -367,6 +367,19 @@ pub(crate) fn step_pause(step: Option<Step>, depth: usize) -> Option<PauseReason
     }
 }
 
+/// The pause a pending `step` makes when a function returns to its caller,
+/// leaving `depth` caller frames: a step into, over or out of the
+/// function that just returned stops right there, at the call site on the
+/// calling line (Rider's and Visual Studio's Step Out), instead of running
+/// the rest of the line and stopping on the next one.
+pub(crate) fn return_pause(step: Option<Step>, depth: usize) -> Option<PauseReason> {
+    match step {
+        Some(Step::Any) => Some(PauseReason::Step),
+        Some(Step::Over(d) | Step::Out(d)) if depth < d => Some(PauseReason::Step),
+        _ => None,
+    }
+}
+
 /// One frame of a paused call's stack (see
 /// [`Instance::paused_stack`](crate::Instance::paused_stack)).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -696,6 +709,21 @@ mod tests {
             Some(PauseReason::Requested)
         );
         assert_eq!(line_pause(None, true, 0), Some(PauseReason::Breakpoint));
+        // Returning: steps that leave the function stop at the call site.
+        assert_eq!(return_pause(Some(Step::Out(2)), 1), Some(PauseReason::Step));
+        assert_eq!(
+            return_pause(Some(Step::Over(2)), 1),
+            Some(PauseReason::Step)
+        );
+        assert_eq!(
+            return_pause(Some(Step::Over(2)), 2),
+            None,
+            "a call made by the stepped line"
+        );
+        assert_eq!(return_pause(Some(Step::Out(2)), 2), None);
+        assert_eq!(return_pause(Some(Step::Any), 0), Some(PauseReason::Step));
+        assert_eq!(return_pause(Some(Step::Requested), 0), None);
+        assert_eq!(return_pause(None, 0), None);
         assert_eq!(line_pause(None, false, 0), None);
         let mut d = Debugger::new();
         d.step = Some(Step::Over(0));

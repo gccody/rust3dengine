@@ -168,9 +168,14 @@ fn stepping_over_into_and_out() {
     inst.resume(&mut vm, &mut ctx, Resume::StepInto).unwrap();
     assert_eq!(line(&inst, &vm), 4);
     assert_eq!(local(&inst, &vm, 0, "s"), Some(Value::Int(3)));
+    // Step Out stops at the call site (Rider, Visual Studio), then Step
+    // Over finishes the calling line.
     inst.resume(&mut vm, &mut ctx, Resume::StepOut).unwrap();
-    assert_eq!(line(&inst, &vm), 9);
+    assert_eq!(line(&inst, &vm), 8);
     assert_eq!(inst.paused_stack(&vm).len(), 1);
+    assert_eq!(vm.pause_reason(), Some(&PauseReason::Step));
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
+    assert_eq!(line(&inst, &vm), 9);
     assert_eq!(
         inst.resume(&mut vm, &mut ctx, Resume::Continue).unwrap(),
         CallOutcome::Done(Value::Unit)
@@ -624,14 +629,19 @@ fn recursion_steps_by_frame() {
         assert_eq!(local(&inst, &vm, frame, "n"), Some(Value::Int(n)));
     }
     vm.debugger_mut().unwrap().clear_breakpoints();
-    // Step out lands in the caller's frame of the same function, then step
-    // over stays in that frame until it returns.
+    // Step out lands in the caller's frame of the same function, at the
+    // call site; step over stays in that frame until it returns, which
+    // stops at the call site one frame further out.
     inst.resume(&mut vm, &mut ctx, Resume::StepOut).unwrap();
     assert_eq!(inst.paused_stack(&vm).len(), 4);
+    assert_eq!(line(&inst, &vm), 5);
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
     assert_eq!(line(&inst, &vm), 6);
     assert_eq!(local(&inst, &vm, 0, "r"), Some(Value::Int(2)));
     inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
     assert_eq!(inst.paused_stack(&vm).len(), 3);
+    assert_eq!(line(&inst, &vm), 5);
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
     assert_eq!(line(&inst, &vm), 6);
     assert_eq!(local(&inst, &vm, 0, "r"), Some(Value::Int(6)));
     inst.resume(&mut vm, &mut ctx, Resume::Continue).unwrap();
@@ -815,11 +825,18 @@ fn on_update(dt: float) {
     inst.resume(&mut vm, &mut ctx, Resume::StepInto).unwrap();
     assert_eq!(line(&inst, &vm), 5);
     inst.resume(&mut vm, &mut ctx, Resume::StepInto).unwrap();
-    assert_eq!(line(&inst, &vm), 4, "the second element");
+    assert_eq!(
+        line(&inst, &vm),
+        4,
+        "the second element {:?}",
+        inst.paused_stack(&vm)
+    );
     assert_eq!(local(&inst, &vm, 0, "x"), Some(Value::Int(2)));
     inst.resume(&mut vm, &mut ctx, Resume::StepOut).unwrap();
-    assert_eq!(line(&inst, &vm), 7);
+    assert_eq!(line(&inst, &vm), 3, "the call site of `map`");
     assert_eq!(inst.paused_stack(&vm).len(), 1);
+    inst.resume(&mut vm, &mut ctx, Resume::StepOver).unwrap();
+    assert_eq!(line(&inst, &vm), 7);
     assert_eq!(
         inst.resume(&mut vm, &mut ctx, Resume::Continue).unwrap(),
         CallOutcome::Done(Value::Unit)

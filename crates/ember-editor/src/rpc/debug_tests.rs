@@ -77,7 +77,7 @@ fn agent_debugs_a_running_script() {
         "debug.set_watches",
         json!({"watches": ["n", "total"]}),
     );
-    assert_eq!(watches["watches"][0]["error"], "not paused");
+    assert_eq!(watches["watches"][0]["error"], "the game is not running");
 
     call(&mut core, "play.start", json!({}));
     call(&mut core, "play.step", json!({"frames": 5}));
@@ -138,10 +138,13 @@ fn agent_debugs_a_running_script() {
     assert_eq!(w["watches"][0]["value"]["value"], "1");
     assert_eq!(w["watches"][1]["value"]["value"], "0");
 
-    // Step out: back in on_update at the line after the call. Stepping
-    // over the last line finishes the frame.
+    // Step out: back in on_update at the call site (the calling line, as
+    // in Rider and Visual Studio); Step Over finishes it. Stepping over
+    // the last line finishes the frame.
     let state = call(&mut core, "debug.step_out", json!({}));
     assert_eq!(state["pause"]["frames"][0]["function"], "on_update");
+    assert_eq!(state["pause"]["frames"][0]["line"], 9);
+    let state = call(&mut core, "debug.step_over", json!({}));
     assert_eq!(state["pause"]["frames"][0]["line"], 10);
     let state = call(&mut core, "debug.step_over", json!({}));
     assert_eq!(state["paused"], false);
@@ -537,10 +540,13 @@ fn on_update(dt: float) {
     assert_eq!(v["value"], "0");
     let locals = call(&mut core, "debug.locals", json!({"frame": 1}));
     assert!(locals.to_string().contains("\"t\""), "{locals}");
-    // Step Out returns to the calling line with the result.
+    // Step Out returns to the call site; Step Over finishes the line
+    // with the result.
     let state = call(&mut core, "debug.step_out", json!({}));
     assert_eq!(state["pause"]["entity"], caller);
     assert_eq!(state["pause"]["frames"][0]["path"], "scripts/c.spk");
+    assert_eq!(state["pause"]["frames"][0]["line"], 5);
+    let state = call(&mut core, "debug.step_over", json!({}));
     assert_eq!(state["pause"]["frames"][0]["line"], 6);
     let v = call(&mut core, "debug.evaluate", json!({"expr": "got"}));
     assert_eq!(v["value"], "7");
@@ -562,4 +568,46 @@ fn on_update(dt: float) {
     let fields = call(&mut core, "script.fields", json!({"id": caller}));
     assert_eq!(fields["got"], 5);
     call(&mut core, "play.stop", json!({}));
+}
+
+#[test]
+fn watches_are_live_while_the_game_runs() {
+    let (_dir, mut core, id) = game();
+    call(
+        &mut core,
+        "debug.set_watches",
+        json!({"watches": ["n", "total + 1", "nope"]}),
+    );
+    call(&mut core, "play.start", json!({}));
+    call(&mut core, "play.step", json!({"frames": 3}));
+    // Nothing selected and no pause yet: nothing to read.
+    core.selection.clear();
+    let w = call(&mut core, "debug.watches", json!({}));
+    assert!(
+        w["watches"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("select an entity"),
+        "{w}"
+    );
+    // The selected entity's script variables, every time they are asked.
+    core.selection.set(Some(ember_runtime::core::EntityId(id)));
+    assert_eq!(
+        core.live_watch_context().map(|c| c.1),
+        Some("Counter".to_string())
+    );
+    let w = call(&mut core, "debug.watches", json!({}));
+    assert_eq!(w["watches"][0]["value"]["value"], "3", "{w}");
+    assert_eq!(w["watches"][0]["live"], true);
+    assert_eq!(w["watches"][1]["value"]["value"], "13");
+    assert_eq!(w["watches"][2]["out_of_scope"], true);
+    call(&mut core, "play.step", json!({"frames": 2}));
+    let w = call(&mut core, "debug.watches", json!({}));
+    assert_eq!(w["watches"][0]["value"]["value"], "5", "{w}");
+    // Reading changed nothing.
+    let fields = call(&mut core, "script.fields", json!({"id": id}));
+    assert_eq!(fields["n"], 5);
+    call(&mut core, "play.stop", json!({}));
+    let w = call(&mut core, "debug.watches", json!({}));
+    assert_eq!(w["watches"][0]["live"], false);
 }

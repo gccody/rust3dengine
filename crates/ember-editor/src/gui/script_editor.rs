@@ -938,6 +938,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         ui.debug.last_script = Some(path.to_string());
     }
     let mut toggle_line: Option<usize> = None;
+    let mut add_watch: Option<String> = None;
     // Gutter menu: edit the breakpoint at a line (`true`: as a logpoint).
     let mut edit_line: Option<(usize, bool)> = None;
     let mut nav: Option<super::code_nav::NavRequest> = None;
@@ -1639,8 +1640,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                     let c = out.galley.cursor_from_pos(p - out.galley_pos);
                     let at = byte_index(&doc.text, c.index.0);
                     doc.context_at = Some((at, line_of(&doc.text, at)));
+                    let selected = out.cursor_range.map(|r| {
+                        let (a, b) = (r.primary.index.0, r.secondary.index.0);
+                        (
+                            byte_index(&doc.text, a.min(b)),
+                            byte_index(&doc.text, a.max(b)),
+                        )
+                    });
+                    doc.context_watch = watch_expression(&doc.text, selected, at);
                 }
                 if let Some((at, line)) = doc.context_at {
+                    let expr = doc.context_watch.clone();
                     out.response.context_menu(|m| {
                         super::code_nav::context_menu(
                             m,
@@ -1649,9 +1659,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                             line,
                             &mut nav,
                             &mut toggle_line,
+                            (expr.as_deref(), &mut add_watch),
                         );
                     });
                 }
+
                 if let Some((line, col)) = goto {
                     let b = offset_of(&doc.text, line, col);
                     let ci = char_index(&doc.text, b);
@@ -1784,6 +1796,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if let Some(line) = toggle_line {
         super::debugger::toggle(core, ui, path, line);
     }
+    if let Some(expr) = add_watch {
+        super::debugger::add_watch(core, ui, &expr);
+    }
     if let Some((line, logpoint)) = edit_line {
         let line = u32::try_from(line).unwrap_or(u32::MAX);
         let edit = super::debugger::BreakpointEdit::for_shown_line(core, ui, path, line, logpoint);
@@ -1796,6 +1811,31 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         let ctx = u.ctx().clone();
         super::code_nav::handle(req, &ctx, core, ui, path);
     }
+}
+
+/// What "Add to Watch" in the right-click menu watches: the selected
+/// text (`selected`: byte range) when it is one line of a sensible
+/// length, otherwise the expression under the pointer (`at`).
+pub fn watch_expression(text: &str, selected: Option<(usize, usize)>, at: usize) -> Option<String> {
+    if let Some((a, b)) = selected
+        && a < b
+        && let Some(sel) = text.get(a..b)
+    {
+        let sel = sel.trim();
+        if !sel.is_empty() && !sel.contains('\n') && !spark::debug::watch_too_long(sel) {
+            return Some(sel.to_string());
+        }
+    }
+    super::debugger::hover_expression(text, at).map(str::to_string)
+}
+
+/// `text` cut to `max` characters with an ellipsis (menu labels).
+pub fn short_label(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
 }
 
 /// The other open scripts' text as import overrides.
@@ -2540,6 +2580,31 @@ pub const DISK_POLL: Duration = Duration::from_millis(800);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_to_watch_takes_the_selection_or_the_name_under_the_pointer() {
+        let text = "let d = other.pos.x + hp * 2\nlet e = 1";
+        let at = text.find("pos").unwrap() + 1;
+        // No selection: the expression up to the hovered name.
+        assert_eq!(
+            watch_expression(text, None, at).as_deref(),
+            Some("other.pos")
+        );
+        // A selection wins (trimmed).
+        let a = text.find("hp").unwrap();
+        assert_eq!(
+            watch_expression(text, Some((a - 1, a + 6)), at).as_deref(),
+            Some("hp * 2")
+        );
+        // A selection over several lines is not an expression.
+        assert_eq!(
+            watch_expression(text, Some((0, text.len())), at).as_deref(),
+            Some("other.pos")
+        );
+        assert_eq!(watch_expression(text, None, text.find('=').unwrap()), None);
+        assert_eq!(short_label("short", 32), "short");
+        assert_eq!(short_label("abcdefghij", 5), "abcd…");
+    }
 
     #[test]
     fn line_tops_follow_the_galley_rows() {

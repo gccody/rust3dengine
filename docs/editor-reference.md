@@ -334,7 +334,13 @@ operators and builtins that only read; calls that could change the game and
 array or struct literals are not evaluated), click a frame of the call stack to look at
 its caller, and use **Copy stack** to paste the stack into a bug report.
 A watch over a name the paused line cannot see (a local of another
-function) shows a grey "not in scope" rather than an error.
+function) shows a grey "not in scope" rather than an error. Watches are
+also **live while the game runs**: they read the script variables of the
+selected entity (or, with nothing selected, of the entity the debugger last
+stopped in) every frame, marked "Live · Enemy (12)" above the list;
+evaluation only reads, so watching never changes the game. In the script
+editor, right-click a name (or select an expression) and choose **Add to
+Watch** to add it without typing.
 Tick **Pause on errors** to stop at a script's runtime error instead of
 only logging it (it also stops right after a `target.send(...)` whose
 target is not set, which would otherwise only warn); errors in the console

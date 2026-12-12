@@ -961,6 +961,7 @@ pub fn context_menu(
     line: usize,
     out: &mut Option<NavRequest>,
     toggle_line: &mut Option<usize>,
+    watch: (Option<&str>, &mut Option<String>),
 ) {
     let ctx = m.ctx().clone();
     let item = |m: &mut Ui, cmd: Command| {
@@ -994,6 +995,18 @@ pub fn context_menu(
     m.separator();
     if item(m, Command::DebugToggleBreakpoint) {
         *toggle_line = Some(line);
+    }
+    let (expr, add_watch) = watch;
+    let label = match expr {
+        Some(e) => format!("Add to Watch: {}", super::script_editor::short_label(e, 32)),
+        None => "Add to Watch".to_string(),
+    };
+    if m.add_enabled(expr.is_some(), egui::Button::new(label))
+        .on_hover_text("Watch this expression in the Debug panel (live while the game runs, in the selected frame when paused)")
+        .on_disabled_hover_text("Select an expression, or right-click a name, to watch it")
+        .clicked()
+    {
+        *add_watch = expr.map(str::to_string);
     }
     if item(m, Command::ToggleComment) {
         ctx.memory_mut(|mem| mem.request_focus(id));

@@ -1044,6 +1044,58 @@ impl ScriptRuntime {
         Ok(VarNode::build(expr.trim(), None, &value).into())
     }
 
+    /// Evaluates a watch expression against the script variables of
+    /// entity `id` while the game runs (between frames; nothing is
+    /// paused): live watches, sampled each frame. The scripts of the
+    /// entity are tried in order; the first that knows every name the
+    /// expression uses gives the value. Like paused watches, evaluation
+    /// only reads (variables, fields, entity properties through their
+    /// getters) and cannot change the game.
+    ///
+    /// # Errors
+    /// A script is paused, the entity runs no script, or no script of it
+    /// can evaluate the expression.
+    pub fn live_watch(
+        &self,
+        state: &mut GameState,
+        id: EntityId,
+        expr: &str,
+    ) -> Result<DebugVar, String> {
+        if self.paused.is_some() {
+            return Err("a script is paused: watches show its frame".to_string());
+        }
+        let serials: Vec<u64> = state
+            .instances
+            .get(&id)
+            .map(|slots| slots.iter().map(|s| s.serial).collect())
+            .unwrap_or_default();
+        if serials.is_empty() {
+            return Err(format!("entity {id} runs no script"));
+        }
+        let registry = &self.registry;
+        let mut last = None;
+        for serial in serials {
+            let Some(instance) = state.slot_mut(id, serial).and_then(|s| s.instance.take()) else {
+                continue;
+            };
+            let parked = (id, serial, &instance);
+            let result = instance.eval_watch_with(&self.vm, None, expr, &mut |v, name| {
+                registry
+                    .read_property(state, v, name)
+                    .or_else(|| handle_member(state, parked, v, name))
+            });
+            if let Some(slot) = state.slot_mut(id, serial) {
+                slot.instance = Some(instance);
+            }
+            match result {
+                Ok(v) => return Ok(VarNode::build(expr.trim(), None, &v).into()),
+                Err(e) if spark::watch::is_unknown_name(&e) => last = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| format!("entity {id} has no script to read")))
+    }
+
     /// Evaluates `expr` in frame `frame` of the paused call (see
     /// [`ScriptRuntime::debug_watch`]).
     fn eval_paused(
