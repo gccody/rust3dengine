@@ -101,14 +101,20 @@ pub fn landing_note(prev: Option<&StopPlace>, p: &DebugPause, stepped: bool) -> 
     if prev? == &now {
         return None;
     }
-    let file = p
+    // The current (innermost) frame's file and function, of the entity
+    // whose script runs it: a step into a function another entity's hook
+    // called through a script handle names that function, not the hook
+    // at the bottom of the stack.
+    let (file, function) = p
         .frames
         .first()
-        .map_or(p.script.as_str(), |f| f.path.as_str());
+        .map_or((p.script.as_str(), now.hook.as_str()), |f| {
+            (f.path.as_str(), f.function.as_str())
+        });
     Some(format!(
         "Now in {} · {} of {} ({})",
         file.rsplit('/').next().unwrap_or(file),
-        now.hook,
+        function,
         p.entity_name,
         p.entity
     ))
@@ -1610,6 +1616,31 @@ mod tests {
             landing_note(Some(&prev), &other, false),
             None,
             "after Continue the breakpoint says where"
+        );
+        // A step into `hurt` of the Player's health script, called through
+        // a handle by the Enemy's `on_update`: the current frame's function
+        // and entity, not the hook at the bottom of the stack.
+        let mut nested = p.clone();
+        nested.entity = 4;
+        nested.entity_name = "Player".into();
+        nested.script = "scripts/health.spk".into();
+        nested.frames = vec![
+            DebugFrame {
+                function: "hurt".into(),
+                path: "scripts/health.spk".into(),
+                line: 32,
+                col: 5,
+            },
+            DebugFrame {
+                function: "on_update".into(),
+                path: "scripts/enemy.spk".into(),
+                line: 60,
+                col: 9,
+            },
+        ];
+        assert_eq!(
+            landing_note(Some(&prev), &nested, true).as_deref(),
+            Some("Now in health.spk · hurt of Player (4)")
         );
     }
 

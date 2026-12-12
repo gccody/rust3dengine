@@ -673,6 +673,10 @@ fn format_strings_take_plain_quotes_inside_interpolations() {
     let src = "var items: {str: int} = {}\nfn f() -> str {\n    return f\"Sword: {items[\\\"sword\\\"]}\"\n}\nfn g() -> int {\n    return 1\n}";
     let d = compile_errs(src);
     assert_eq!(d.len(), 1, "{d:?}");
-    assert!(d[0].message.contains("need no backslash"), "{}", d[0].message);
+    assert!(
+        d[0].message.contains("need no backslash"),
+        "{}",
+        d[0].message
+    );
     assert_eq!((d[0].span.line, d[0].span.col), (3, 28));
 }

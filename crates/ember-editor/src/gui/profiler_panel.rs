@@ -1059,7 +1059,10 @@ fn on_update(dt: float) {
         );
         assert!(h.find_containing(&format!("Frame {ours}")).is_some());
         assert!(h.find("Scripts").is_some(), "legend");
-        assert!(h.find("Editor UI").is_some(), "legend: the editor's own work");
+        assert!(
+            h.find("Editor UI").is_some(),
+            "legend: the editor's own work"
+        );
         assert!(!waiting_for_play(&h.core));
 
         // Collapse the hook: the helper row goes.

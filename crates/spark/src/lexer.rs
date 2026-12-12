@@ -1324,14 +1324,25 @@ mod tests {
         // Plain quotes inside `{}` are the way to write it (no error).
         let (toks, d) = tokenize(r#"f"Sword: {items["sword"]} {m.get("a", 0)}""#);
         assert!(d.is_empty(), "{d:?}");
-        assert!(toks.iter().any(|t| t.kind == TokenKind::Str("sword".into())));
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::Str("sword".into()))
+        );
         // Backslash-escaped quotes: exactly one error, and the tokens are
         // what was meant, so nothing cascades.
         let src = "f\"Sword: {items[\\\"sword\\\"]} left\"\nlet x = 1";
         let (toks, d) = tokenize(src);
         assert_eq!(d.len(), 1, "{d:?}");
-        assert!(d[0].message.contains("need no backslash"), "{}", d[0].message);
-        assert!(d[0].message.contains(r#"write "sword""#), "{}", d[0].message);
+        assert!(
+            d[0].message.contains("need no backslash"),
+            "{}",
+            d[0].message
+        );
+        assert!(
+            d[0].message.contains(r#"write "sword""#),
+            "{}",
+            d[0].message
+        );
         let (plain, _) = tokenize("f\"Sword: {items[\"sword\"]} left\"\nlet x = 1");
         let kinds = |t: &[Token]| t.iter().map(|t| t.kind.clone()).collect::<Vec<_>>();
         assert_eq!(kinds(&toks), kinds(&plain));

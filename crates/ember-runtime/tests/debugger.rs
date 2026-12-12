@@ -1273,9 +1273,14 @@ fn step_into_enters_a_handle_call_and_step_out_returns_to_the_caller() {
     );
     assert!(s.debug_resume(Resume::StepOver));
     assert_eq!(frames(&s)[0], ("target.spk".to_string(), 4));
-    // Step Out: back in the caller, on the line after the call, with the
-    // result assigned.
+    // Step Out: back in the caller at the call site (the calling line,
+    // right after the call returned, like Rider and Visual Studio); Step
+    // Over then finishes the line, assigning the result.
     assert!(s.debug_resume(Resume::StepOut));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 6)]);
+    assert_eq!(s.debug_pause().unwrap().reason, "step");
+    assert_eq!(int(&s, caller, "after"), 0);
+    assert!(s.debug_resume(Resume::StepOver));
     assert_eq!(frames(&s), [("caller.spk".to_string(), 7)]);
     assert_eq!(int(&s, caller, "got"), 7);
     assert_eq!(int(&s, caller, "after"), 0);
@@ -1283,12 +1288,16 @@ fn step_into_enters_a_handle_call_and_step_out_returns_to_the_caller() {
     assert_eq!(int(&s, caller, "after"), 8);
 
     // Stepping off the end of the called function also lands on the
-    // caller's next line.
+    // call site.
     s.frame(DT);
     assert!(s.debug_resume(Resume::StepInto));
-    for _ in 0..3 {
+    let mut steps = 0;
+    while frames(&s).len() > 1 && steps < 10 {
         assert!(s.debug_resume(Resume::StepOver));
+        steps += 1;
     }
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 6)]);
+    assert!(s.debug_resume(Resume::StepOver));
     assert_eq!(frames(&s), [("caller.spk".to_string(), 7)]);
     // Step Over a handle call does not stop inside it.
     s.set_breakpoints("caller.spk", &[]).unwrap();
@@ -1405,13 +1414,18 @@ fn on_update(dt: float) {
         ]
     );
     assert_eq!(s.debug_watch(1, "n").unwrap().value, "2");
+    // Each Step Out stops at the call site one level up.
     assert!(s.debug_resume(Resume::StepOut));
     assert_eq!(
         frames(&s),
-        [("mid.spk".to_string(), 5), ("caller.spk".to_string(), 5)]
+        [("mid.spk".to_string(), 4), ("caller.spk".to_string(), 5)]
     );
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(frames(&s)[0], ("mid.spk".to_string(), 5));
     assert_eq!(s.debug_watch(0, "r").unwrap().value, "8");
     assert!(s.debug_resume(Resume::StepOut));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 5)]);
+    assert!(s.debug_resume(Resume::StepOver));
     assert_eq!(frames(&s), [("caller.spk".to_string(), 6)]);
     assert!(!s.debug_resume(Resume::Continue));
     assert_eq!(int(&s, c, "got"), 801);
@@ -1453,8 +1467,11 @@ fn drive() {
         [("target.spk".to_string(), 4), ("caller.spk".to_string(), 7)]
     );
     assert_eq!(s.debug_pause().unwrap().frames[1].function, "drive");
-    // Stepping past the end of `hit` lands on the coroutine's next line.
+    // Stepping past the end of `hit` lands on the coroutine's call site,
+    // then on its next line.
     assert!(s.debug_resume(Resume::StepOver));
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(frames(&s), [("caller.spk".to_string(), 7)]);
     assert!(s.debug_resume(Resume::StepOver));
     assert_eq!(frames(&s), [("caller.spk".to_string(), 8)]);
     assert_eq!(int(&s, caller, "got"), 8);

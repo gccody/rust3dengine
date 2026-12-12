@@ -854,9 +854,10 @@ impl Vm {
     /// Continues the paused call of `instance` (see [`Resume`]); `result` is the result of
     /// the script-handle call it waits for (`None` if it waits for none).
     /// A call that waited goes on after the handle call: with `how` a
-    /// step (the called function was stepped out of), it stops at the next
-    /// line of the calling function; with [`Resume::Skip`] it keeps the
-    /// step it had when it called; an `Err` fails it at the call.
+    /// step (the called function was stepped out of, or past its end), it
+    /// pauses again right away at the call site, on the calling line; with
+    /// [`Resume::Skip`] it keeps the step it had when it called; an `Err`
+    /// fails it at the call.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resume_paused_with<C>(
         &mut self,
@@ -915,10 +916,32 @@ impl Vm {
                     return Err(build_error(module, &frames, pos.cur, at, message));
                 }
             }
+            // A step that left the called function (Step Out, or a step
+            // past its end) stops at the call site, right after the call,
+            // like Rider's and Visual Studio's: the caller is still on the
+            // calling line, not on whatever line runs next.
+            if matches!(how, Resume::StepInto | Resume::StepOver | Resume::StepOut) {
+                if let Some(d) = self.debugger.as_deref_mut() {
+                    d.step = None;
+                }
+                self.suspended = Some(Box::new(Suspended {
+                    instance,
+                    regs,
+                    frames,
+                    pos,
+                    deferred,
+                    at,
+                    meter,
+                    reason: PauseReason::Step,
+                    step: None,
+                    coroutine,
+                    awaiting: None,
+                }));
+                return Ok(CallOutcome::Paused);
+            }
             let step = match how {
-                Resume::Continue => None,
                 Resume::Skip => pending,
-                Resume::StepInto | Resume::StepOver | Resume::StepOut => Some(Step::Over(depth)),
+                _ => None,
             };
             if step.is_some() || self.debugger.is_some() {
                 self.debugger.get_or_insert_with(Box::default).step = step;

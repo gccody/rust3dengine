@@ -310,8 +310,9 @@ calls through a script handle (`self.script(health).damage(2.0)`) is
 entered like any other: its breakpoints stop the game, **Step Into** on the
 calling line stops at its first line, the call stack shows its frames
 above the caller's (each with its script; click one for its locals) and
-**Step Out** (or stepping past its end) returns to the calling line, with
-the call's result. Signals and messages are
+**Step Out** (or stepping past its end) stops on the calling line, right
+after the call returned, as in Rider and Visual Studio (Step Over then
+finishes that line, using the call's result). Signals and messages are
 delivered after the code that emitted or sent them returns, so a function
 connected to a signal, or an `on_message` handler, has no caller on the
 stack: stopped in one, the call stack shows below a link line *where it
