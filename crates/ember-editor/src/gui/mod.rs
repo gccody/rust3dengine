@@ -1334,6 +1334,9 @@ impl App {
         // Input given to a paused game must not pile up until it resumes.
         self.core.absorb_paused_input();
         self.core.tick(dt);
+        // The editor's own work shows in the Profiler next to the game's
+        // (`core::profiling`): panels, painting, waiting for the display.
+        let ui_scope = ember_runtime::core::profiler::scope("editor: ui");
         self.sync_cursor_grab();
         if self
             .core
@@ -1491,6 +1494,7 @@ impl App {
             gpu.window.set_title(&title);
             self.last_title = title;
         }
+        drop(ui_scope);
         let scene_start = Instant::now();
 
         // Overlay lines need renderer bounds.
@@ -1638,8 +1642,10 @@ impl App {
             // GPU timing costs queries and readbacks every frame: only
             // while the statistics overlay shows it (render.stats asks for
             // a while on its own).
-            gpu.scene
-                .set_gpu_timing(viewport::stats_timing(self.ui.view.stats));
+            // ... and while the Profiler records (its GPU view lists the pass groups).
+            gpu.scene.set_gpu_timing(viewport::stats_timing(
+                self.ui.view.stats || self.core.profiler.is_recording(),
+            ));
             gpu.scene
                 .set_draw_timing(self.ui.view.stats && self.ui.view.draw_timing);
             gpu.scene.set_lod_overrides(self.core.lod_previews());
@@ -1730,7 +1736,11 @@ impl App {
 
         // egui into the window.
         let present_start = Instant::now();
-        let frame = match gpu.surface.acquire(&gpu.ctx) {
+        let wait_scope = ember_runtime::core::profiler::scope(crate::core::profiling::WAIT_SCOPE);
+        let acquired = gpu.surface.acquire(&gpu.ctx);
+        drop(wait_scope);
+        let paint_scope = ember_runtime::core::profiler::scope("editor: paint");
+        let frame = match acquired {
             Ok(Some(f)) => f,
             Ok(None) => {
                 gpu.window.request_redraw();
@@ -1794,7 +1804,10 @@ impl App {
         gpu.ctx
             .queue
             .submit(extra.into_iter().chain([encoder.finish()]));
+        drop(paint_scope);
+        let wait_scope = ember_runtime::core::profiler::scope(crate::core::profiling::WAIT_SCOPE);
         gpu.surface.present(&gpu.ctx, frame);
+        drop(wait_scope);
         for id in &frees {
             gpu.egui_renderer.free_texture(id);
         }

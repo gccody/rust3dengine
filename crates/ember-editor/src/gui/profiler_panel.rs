@@ -6,11 +6,17 @@
 //!
 //! * **Record / Stop** starts a rolling capture (the latest 600 frames);
 //!   **Time every function** adds per-function script timing (deep
-//!   profiling: scripts run slower while it is on).
+//!   profiling: scripts run slower while it is on). The **Target** keeps
+//!   only the frames in which the game ran (Play mode, the default, like
+//!   Unity's) or every editor frame (Editor).
 //! * The **timeline** stacks each frame's time by category (scripts,
-//!   physics, animation, rendering, other simulation, the rest) against
-//!   16.7 ms and 33.3 ms guides; click a frame to inspect it. While
-//!   following, the newest frame is selected.
+//!   physics, animation, rendering, other simulation, the editor's panels,
+//!   waiting for the display, the rest) against 16.7 ms and 33.3 ms
+//!   guides; the legend gives the inspected frame's milliseconds per
+//!   category. Click a frame to inspect it. While following, the newest
+//!   frame is selected.
+//! * **GPU** lists the inspected frame's GPU time per pass group (shadows,
+//!   opaque, post...), with its average and worst over the kept frames.
 //! * The selected frame's **flame strip** draws its scopes by time and
 //!   depth, its **counters** (draw calls, entities, bodies, memory) sit
 //!   above, and below either its **call tree** (total and self time,
@@ -44,6 +50,8 @@ pub enum ProfilerView {
     Tree,
     /// Scopes of all kept frames ranked by self time.
     HotSpots,
+    /// GPU time per pass group.
+    Gpu,
 }
 
 /// The Profiler window's own state.
@@ -98,6 +106,8 @@ pub fn category_color(c: Option<Category>) -> Color32 {
         Some(Category::Animation) => Color32::from_rgb(0x4C, 0xC4, 0xB8),
         Some(Category::Render) => Color32::from_rgb(0x6C, 0xC0, 0x5A),
         Some(Category::Simulation) => Color32::from_rgb(0x5C, 0x9C, 0xE6),
+        Some(Category::Editor) => Color32::from_rgb(0xD8, 0xC0, 0x5C),
+        Some(Category::Waiting) => Color32::from_gray(0x3C),
         None => Color32::from_gray(0x5A),
     }
 }
@@ -118,10 +128,12 @@ pub fn run(cmd: Command, core: &mut EditorCore, ui: &mut UiState) {
                 ui.profiler.follow = true;
                 ui.profiler.selected = None;
                 ui.focus_tab(Tab::Profiler);
-                ui.status(if ui.profiler.deep {
-                    "Profiler recording, timing every script function (scripts run slower meanwhile)"
-                } else {
-                    "Profiler recording"
+                let waits = core.profiler.target() == profiling::ProfileTarget::PlayMode
+                    && !core.is_playing();
+                ui.status(match (ui.profiler.deep, waits) {
+                    (true, _) => "Profiler recording, timing every script function (scripts run slower meanwhile)",
+                    (false, true) => "Profiler recording: press Play, the game's frames are kept",
+                    (false, false) => "Profiler recording",
                 });
             }
         }
@@ -166,6 +178,15 @@ pub fn current_frame(core: &EditorCore, ui: &UiState) -> Option<u64> {
 pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     toolbar(u, core, ui);
     u.separator();
+    if core.profiler.frames().is_empty() && waiting_for_play(core) {
+        widgets::empty_state(
+            u,
+            icons::PLAY,
+            "Recording: waiting for Play",
+            "The Target is Play mode, so only frames in which the game runs are kept (editor frames would push them out). Press Play to profile the game, or choose Target \u{2192} Editor to profile the editor itself.",
+        );
+        return;
+    }
     if core.profiler.frames().is_empty() {
         widgets::empty_state(
             u,
@@ -203,6 +224,14 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if let Some(scope) = open {
         open_scope(core, ui, &scope);
     }
+}
+
+/// Recording for play mode while the game does not run (nothing new is
+/// kept)?
+pub fn waiting_for_play(core: &EditorCore) -> bool {
+    core.profiler.is_recording()
+        && core.profiler.target() == profiling::ProfileTarget::PlayMode
+        && !core.play.as_ref().is_some_and(|p| !p.paused)
 }
 
 /// The script and function of a script scope
@@ -285,7 +314,7 @@ fn overview(
 ) {
     let height = (u.available_height() * 0.45).clamp(48.0, TIMELINE_H);
     timeline(u, core, ui, height);
-    legend(u);
+    legend(u, &profiling::breakdown(frame));
     frame_header(u, frame);
     flame_strip(u, frame);
 }
@@ -301,9 +330,13 @@ fn details(
     u.horizontal(|u| {
         u.selectable_value(&mut ui.profiler.view, ProfilerView::Tree, "Call tree");
         u.selectable_value(&mut ui.profiler.view, ProfilerView::HotSpots, "Hot spots");
-        u.separator();
-        u.checkbox(&mut ui.profiler.by_entity, "Per entity")
-            .on_hover_text("One row per entity for each script hook: find the entity whose script costs the most");
+        u.selectable_value(&mut ui.profiler.view, ProfilerView::Gpu, "GPU")
+            .on_hover_text("GPU time per render pass group in this frame");
+        if ui.profiler.view != ProfilerView::Gpu {
+            u.separator();
+            u.checkbox(&mut ui.profiler.by_entity, "Per entity")
+                .on_hover_text("One row per entity for each script hook: find the entity whose script costs the most");
+        }
     });
     match ui.profiler.view {
         ProfilerView::Tree => {
@@ -315,7 +348,71 @@ fn details(
             tree_table(u, core, &tree, frame.dur_us / 1000.0, ui)
         }
         ProfilerView::HotSpots => hot_spot_table(u, core, ui),
+        ProfilerView::Gpu => {
+            gpu_table(u, core, frame);
+            None
+        }
     }
+}
+
+/// The inspected frame's GPU time per pass group, with bars, and each
+/// group's average and worst over the kept frames.
+fn gpu_table(u: &mut Ui, core: &EditorCore, frame: &ember_runtime::core::profiler::Frame) {
+    let rows = profiling::gpu_passes(frame, core.profiler.frames());
+    if rows.is_empty() {
+        widgets::hint(
+            u,
+            "No GPU timings in the kept frames: the Scene view was hidden while recording, or this GPU cannot time render passes (no timestamp queries).",
+        );
+        return;
+    }
+    let total: f64 = rows.iter().map(|r| r.ms).sum();
+    u.label(
+        RichText::new(format!(
+            "GPU {total:.2} ms in frame {} · average and worst over the {} kept frames",
+            frame.index,
+            core.profiler.frames().len()
+        ))
+        .small()
+        .color(PALETTE.text_dim),
+    );
+    let top = rows
+        .iter()
+        .map(|r| r.max_ms)
+        .fold(0.0_f64, f64::max)
+        .max(1e-6);
+    egui::ScrollArea::vertical()
+        .id_salt("profiler_gpu")
+        .auto_shrink([false, false])
+        .show(u, |u| {
+            egui::Grid::new("profiler_gpu_grid")
+                .num_columns(5)
+                .striped(true)
+                .spacing([12.0, 2.0])
+                .show(u, |u| {
+                    for h in ["Pass", "This frame ms", "", "Average ms", "Worst ms"] {
+                        u.label(RichText::new(h).small().color(PALETTE.text_dim));
+                    }
+                    u.end_row();
+                    for r in &rows {
+                        u.label(&r.name);
+                        u.label(format!("{:.3}", r.ms));
+                        let (bar, _) =
+                            u.allocate_exact_size(Vec2::new(120.0, 10.0), Sense::hover());
+                        u.painter()
+                            .rect_filled(bar, CornerRadius::same(2), PALETTE.bg_deep);
+                        let w = (r.ms / top) as f32 * bar.width();
+                        u.painter().rect_filled(
+                            Rect::from_min_size(bar.min, Vec2::new(w.max(1.0), bar.height())),
+                            CornerRadius::same(2),
+                            category_color(Some(Category::Render)),
+                        );
+                        u.label(format!("{:.3}", r.avg_ms));
+                        u.label(format!("{:.3}", r.max_ms));
+                        u.end_row();
+                    }
+                });
+        });
 }
 
 fn toolbar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
@@ -374,9 +471,23 @@ fn toolbar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         {
             super::commands::run(export, u.ctx(), core, ui);
         }
+        let mut target = core.profiler.target();
+        egui::ComboBox::from_id_salt("profiler_target")
+            .selected_text(format!("Target: {}", target.label()))
+            .show_ui(u, |u| {
+                u.selectable_value(&mut target, profiling::ProfileTarget::PlayMode, "Play mode")
+                    .on_hover_text("Keep only the frames in which the game runs (stopping the game keeps them)");
+                u.selectable_value(&mut target, profiling::ProfileTarget::Editor, "Editor")
+                    .on_hover_text("Keep every editor frame, to profile the editor itself");
+            });
+        if target != core.profiler.target() {
+            core.profiler.set_target(target);
+        }
         let n = core.profiler.frames().len();
         let state = if recording {
-            if core.profiler.is_deep() {
+            if waiting_for_play(core) {
+                "recording, waiting for the game to run"
+            } else if core.profiler.is_deep() {
                 "recording, every function timed"
             } else {
                 "recording"
@@ -495,19 +606,28 @@ fn timeline(u: &mut Ui, core: &EditorCore, ui: &mut UiState, height: f32) {
     }
 }
 
-fn legend(u: &mut Ui) {
+/// The categories' colours with the inspected frame's time in each, at
+/// a glance.
+fn legend(u: &mut Ui, b: &profiling::Breakdown) {
     u.horizontal_wrapped(|u| {
-        let mut chip = |c: Option<Category>, text: &str| {
+        let mut chip = |c: Option<Category>, text: &str, ms: f64| {
             let (r, _) = u.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
             u.painter()
                 .rect_filled(r, CornerRadius::same(2), category_color(c));
-            u.label(RichText::new(text).small().color(PALETTE.text_dim));
+            let r = u.label(RichText::new(text).small().color(PALETTE.text_dim));
+            u.label(
+                RichText::new(format!("{ms:.2}"))
+                    .small()
+                    .color(PALETTE.text),
+            );
             u.add_space(6.0);
+            r
         };
-        for c in Category::ALL {
-            chip(Some(c), c.label());
+        for (c, ms) in &b.categories {
+            let _ = chip(Some(*c), c.label(), *ms);
         }
-        chip(None, "Other (editor, idle)");
+        chip(None, "Other", b.other_ms)
+            .on_hover_text("Time no scope covers: between editor frames and uninstrumented work");
     });
 }
 
@@ -885,6 +1005,17 @@ fn on_update(dt: float) {
         h.idle();
         assert!(h.core.profiler.is_recording());
         assert!(h.core.profiler.is_deep());
+        // The default target keeps the game's frames only: until Play the
+        // toolbar says it waits.
+        assert_eq!(h.core.profiler.target(), profiling::ProfileTarget::PlayMode);
+        assert!(waiting_for_play(&h.core));
+        h.core.tick(1.0 / 60.0);
+        h.idle();
+        assert!(
+            h.find_containing("waiting for the game to run").is_some(),
+            "{:?}",
+            h.texts_containing("frames")
+        );
         h.core.start_play().unwrap();
         for _ in 0..6 {
             h.core.tick(1.0 / 60.0);
@@ -928,6 +1059,8 @@ fn on_update(dt: float) {
         );
         assert!(h.find_containing(&format!("Frame {ours}")).is_some());
         assert!(h.find("Scripts").is_some(), "legend");
+        assert!(h.find("Editor UI").is_some(), "legend: the editor's own work");
+        assert!(!waiting_for_play(&h.core));
 
         // Collapse the hook: the helper row goes.
         if !h.ui.profiler.toggled.remove(&hook_path) {
@@ -954,6 +1087,19 @@ fn on_update(dt: float) {
         assert!(h.find("scripts/p.spk::helper").is_some());
         assert!(h.find(hook).is_none(), "filtered out");
         h.ui.profiler.hot_filter.clear();
+
+        // GPU: the pass groups, or why there are none (no GPU here).
+        let tab = h.find("GPU").unwrap();
+        h.click(tab.center());
+        h.idle();
+        assert_eq!(h.ui.profiler.view, ProfilerView::Gpu);
+        assert!(
+            h.find("Pass").is_some() || h.find_containing("No GPU timings").is_some(),
+            "{:?}",
+            h.texts_containing("GPU")
+        );
+        h.ui.profiler.view = ProfilerView::HotSpots;
+        h.idle();
 
         // Per entity: the hook gets one row per entity, named.
         h.ui.profiler.by_entity = true;

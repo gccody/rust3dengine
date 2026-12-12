@@ -679,13 +679,13 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "profiler.record",
-        params: "on?: bool (true), deep?: bool (false)",
-        doc: "Start (or with on=false stop) recording like the Profiler window's Record button: a capture that keeps the latest 600 frames until stopped, inspected with profiler.frames / profiler.frame / profiler.hotspots and saved with profiler.export. Returns profiler.status.",
+        params: "on?: bool (true), deep?: bool (false), target?: \"play_mode\"|\"editor\" (unchanged; play_mode at first)",
+        doc: "Start (or with on=false stop) recording like the Profiler window's Record button: a capture that keeps the latest 600 frames until stopped, inspected with profiler.frames / profiler.frame / profiler.hotspots and saved with profiler.export. `target` play_mode keeps only frames in which the game advanced (so stopping the game keeps its frames), editor keeps every editor tick. Returns profiler.status.",
     },
     MethodDoc {
         name: "profiler.status",
         params: "",
-        doc: "The profiler's state: {recording, deep, frames (kept for inspection), first, last (frame numbers, null when none)}.",
+        doc: "The profiler's state: {recording, deep, target (play_mode or editor), skipped (frames the target left out), frames (kept for inspection), first, last (frame numbers, null when none)}.",
     },
     MethodDoc {
         name: "profiler.frames",
@@ -960,6 +960,8 @@ fn profiler_status(core: &EditorCore) -> Value {
     json!({
         "recording": core.profiler.is_recording(),
         "deep": core.profiler.is_deep(),
+        "target": core.profiler.target(),
+        "skipped": core.profiler.skipped(),
         "frames": frames.len(),
         "first": frames.front().map(|f| f.index),
         "last": frames.back().map(|f| f.index),
@@ -2555,6 +2557,12 @@ pub fn dispatch(
         "profiler.record" => {
             let on = opt_bool(p, "on")?.unwrap_or(true);
             let deep = opt_bool(p, "deep")?.unwrap_or(false);
+            if let Some(t) = opt_str(p, "target")? {
+                let target = crate::core::profiling::ProfileTarget::parse(t).ok_or_else(|| {
+                    RpcError::invalid_params("`target` must be \"play_mode\" or \"editor\"")
+                })?;
+                core.profiler.set_target(target);
+            }
             if on {
                 core.profiler.start(deep);
             } else {

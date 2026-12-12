@@ -20,6 +20,14 @@
 //!
 //! Recording also writes counters into each frame (entities, physics
 //! bodies, process memory) next to the renderer's draw calls.
+//!
+//! **Targets.** Like Unity's Profiler target, a session records either
+//! only the frames in which the game ran ([`ProfileTarget::PlayMode`], the
+//! default: press Record, play, stop the game, and the game's frames stay
+//! instead of being pushed out by editor frames) or every editor frame
+//! ([`ProfileTarget::Editor`], to profile the editor itself). Every frame
+//! also carries the editor's own work (`editor: ui`, `editor: paint`,
+//! `editor: wait for display`), so its call tree accounts for its time.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -30,11 +38,54 @@ use serde::Serialize;
 /// Frames the session keeps (about ten seconds at 60 frames per second).
 pub const HISTORY: usize = 600;
 
+/// Which frames a session keeps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileTarget {
+    /// Only the frames in which the game advanced (play mode, not paused):
+    /// a recording that runs on after the game stops keeps the game's
+    /// frames.
+    #[default]
+    PlayMode,
+    /// Every editor frame, the game's or not (to profile the editor).
+    Editor,
+}
+
+impl ProfileTarget {
+    /// Display name.
+    pub fn label(self) -> &'static str {
+        match self {
+            ProfileTarget::PlayMode => "Play mode",
+            ProfileTarget::Editor => "Editor",
+        }
+    }
+
+    /// Reads `play_mode` / `editor` (RPC).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "play_mode" | "play" => Some(ProfileTarget::PlayMode),
+            "editor" => Some(ProfileTarget::Editor),
+            _ => None,
+        }
+    }
+}
+
+/// Did the game advance in `frame` (its `simulation` scope ran)?
+pub fn is_game_frame(frame: &Frame) -> bool {
+    frame.spans.iter().any(|s| s.name == GAME_SCOPE)
+}
+
+/// The scope every simulated frame opens (`Simulation::frame`).
+const GAME_SCOPE: &str = "simulation";
+
 /// The frames of the running (or last) capture, newest last.
 #[derive(Debug, Default)]
 pub struct ProfilerSession {
     cursor: Cursor,
     frames: VecDeque<Frame>,
+    target: ProfileTarget,
+    /// Frames of the running capture the target left out.
+    skipped: u64,
 }
 
 impl ProfilerSession {
@@ -43,6 +94,7 @@ impl ProfilerSession {
     /// when `deep`. The previous frames are forgotten.
     pub fn start(&mut self, deep: bool) {
         self.frames.clear();
+        self.skipped = 0;
         profiler::set_deep(deep);
         profiler::start_rolling(HISTORY);
         self.cursor = Cursor::default();
@@ -72,19 +124,45 @@ impl ProfilerSession {
         profiler::set_deep(deep);
     }
 
+    /// Which frames are kept.
+    pub fn target(&self) -> ProfileTarget {
+        self.target
+    }
+
+    /// Chooses which frames are kept from now on (the kept ones stay).
+    pub fn set_target(&mut self, target: ProfileTarget) {
+        self.target = target;
+    }
+
+    /// Frames of the running capture the target left out (editor frames
+    /// while recording play mode).
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
     /// Takes the frames that ended since the last update (the editor calls
     /// this after each tick).
     pub fn update(&mut self) {
         let polled = profiler::poll(&mut self.cursor);
         if polled.restarted {
             self.frames.clear();
+            self.skipped = 0;
         }
         for f in polled.frames {
-            if self.frames.len() >= HISTORY {
-                self.frames.pop_front();
-            }
-            self.frames.push_back(f);
+            self.push_frame(f);
         }
+    }
+
+    /// Keeps one ended frame if the target wants it.
+    fn push_frame(&mut self, f: Frame) {
+        if self.target == ProfileTarget::PlayMode && !is_game_frame(&f) {
+            self.skipped += 1;
+            return;
+        }
+        if self.frames.len() >= HISTORY {
+            self.frames.pop_front();
+        }
+        self.frames.push_back(f);
     }
 
     /// Forgets the kept frames (the capture goes on).
@@ -296,6 +374,10 @@ fn merge(raw: &[Raw<'_>], ids: &[usize], by_entity: bool) -> Vec<TreeNode> {
     out
 }
 
+/// The editor scope around acquiring and presenting the window's image
+/// (where a vsync'd frame waits for the display).
+pub const WAIT_SCOPE: &str = "editor: wait for display";
+
 /// What a scope's time counts as in the timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -310,16 +392,22 @@ pub enum Category {
     Render,
     /// The rest of the simulation step.
     Simulation,
+    /// The editor's own panels and their painting.
+    Editor,
+    /// Waiting for the display (vsync) to take the next image.
+    Waiting,
 }
 
 impl Category {
     /// Every category, in the order the timeline stacks them.
-    pub const ALL: [Category; 5] = [
+    pub const ALL: [Category; 7] = [
         Category::Scripts,
         Category::Physics,
         Category::Animation,
         Category::Render,
         Category::Simulation,
+        Category::Editor,
+        Category::Waiting,
     ];
 
     /// Display name.
@@ -330,12 +418,18 @@ impl Category {
             Category::Animation => "Animation",
             Category::Render => "Rendering",
             Category::Simulation => "Simulation",
+            Category::Editor => "Editor UI",
+            Category::Waiting => "Waiting (vsync)",
         }
     }
 
     /// The category a scope name belongs to (`None`: its parent's).
     pub fn of(name: &str) -> Option<Category> {
-        if name == "scripts" || name == "script" || name.contains(".spk::") {
+        if name == WAIT_SCOPE {
+            Some(Category::Waiting)
+        } else if name.starts_with("editor: ") {
+            Some(Category::Editor)
+        } else if name == "scripts" || name == "script" || name.contains(".spk::") {
             Some(Category::Scripts)
         } else if name.starts_with("physics") || name == "sim: physics" {
             Some(Category::Physics)
@@ -369,7 +463,7 @@ pub struct Breakdown {
     pub frame_ms: f64,
     /// Time per category, in [`Category::ALL`] order.
     pub categories: Vec<(Category, f64)>,
-    /// Frame time no category claims (editor UI, idle, uninstrumented).
+    /// Frame time no category claims (between editor frames, uninstrumented).
     pub other_ms: f64,
     /// GPU time the renderer reported in this frame.
     pub gpu_ms: f64,
@@ -403,6 +497,71 @@ pub fn breakdown(frame: &Frame) -> Breakdown {
         other_ms: (frame_ms - claimed).max(0.0),
         gpu_ms: frame.gpu.iter().map(|g| f64::from(g.1)).sum(),
     }
+}
+
+/// One GPU pass group's time (see [`gpu_passes`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct GpuPassRow {
+    /// Pass group (`Shadows`, `Opaque`, `Post`, ...).
+    pub name: String,
+    /// Its time in the inspected frame, in milliseconds (0 when it did
+    /// not run there).
+    pub ms: f64,
+    /// Average over the frames it ran in.
+    pub avg_ms: f64,
+    /// Slowest of them.
+    pub max_ms: f64,
+}
+
+/// The GPU pass groups of `frame` (in the order the GPU ran them), then
+/// those only other kept frames ran, each with its average and worst
+/// time over `frames`.
+pub fn gpu_passes<'a>(
+    frame: &Frame,
+    frames: impl IntoIterator<Item = &'a Frame>,
+) -> Vec<GpuPassRow> {
+    let mut rows: Vec<GpuPassRow> = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    let row = |rows: &mut Vec<GpuPassRow>, name: &str| -> usize {
+        match rows.iter().position(|r| r.name == name) {
+            Some(i) => i,
+            None => {
+                rows.push(GpuPassRow {
+                    name: name.to_string(),
+                    ..GpuPassRow::default()
+                });
+                rows.len() - 1
+            }
+        }
+    };
+    for (name, ms) in &frame.gpu {
+        let i = row(&mut rows, name);
+        rows[i].ms += f64::from(*ms);
+    }
+    for f in frames {
+        // A pass group timed twice in one frame (two views) adds up.
+        let mut sums: Vec<(usize, f64)> = Vec::new();
+        for (name, ms) in &f.gpu {
+            let i = row(&mut rows, name);
+            match sums.iter_mut().find(|s| s.0 == i) {
+                Some(s) => s.1 += f64::from(*ms),
+                None => sums.push((i, f64::from(*ms))),
+            }
+        }
+        counts.resize(rows.len(), 0);
+        for (i, ms) in sums {
+            rows[i].avg_ms += ms;
+            rows[i].max_ms = rows[i].max_ms.max(ms);
+            counts[i] += 1;
+        }
+    }
+    counts.resize(rows.len(), 0);
+    for (r, n) in rows.iter_mut().zip(counts) {
+        if n > 0 {
+            r.avg_ms /= n as f64;
+        }
+    }
+    rows
 }
 
 /// A scope ranked by [`hot_spots`].
@@ -642,6 +801,61 @@ mod tests {
                 .all(|s| s.name != "Main" && s.name != "Thread 1")
         );
         assert!(spots.iter().any(|s| s.name == "worker job"));
+    }
+
+    #[test]
+    fn editor_scopes_have_their_own_categories() {
+        assert_eq!(Category::of("editor: ui"), Some(Category::Editor));
+        assert_eq!(Category::of("editor: paint"), Some(Category::Editor));
+        assert_eq!(Category::of(WAIT_SCOPE), Some(Category::Waiting));
+        let mut f = sample(0);
+        f.spans.push(span("editor: ui", 7_000.0, 1_000.0, 0));
+        f.spans.push(span(WAIT_SCOPE, 8_000.0, 1_500.0, 0));
+        let b = breakdown(&f);
+        let get = |c: Category| b.categories.iter().find(|x| x.0 == c).unwrap().1;
+        assert!(approx(get(Category::Editor), 1.0));
+        assert!(approx(get(Category::Waiting), 1.5));
+        assert!(approx(b.other_ms, 1.5));
+    }
+
+    #[test]
+    fn play_mode_target_keeps_only_game_frames() {
+        let game = sample(0);
+        let mut editor = sample(1);
+        editor
+            .spans
+            .retain(|s| s.name == "render" || s.name == "extract: draws");
+        assert!(is_game_frame(&game));
+        assert!(!is_game_frame(&editor));
+        assert_eq!(ProfileTarget::default(), ProfileTarget::PlayMode);
+        assert_eq!(ProfileTarget::parse("editor"), Some(ProfileTarget::Editor));
+        assert_eq!(ProfileTarget::parse("nope"), None);
+        // A recording that runs on after the game stopped keeps its frames.
+        let mut session = ProfilerSession::default();
+        session.push_frame(game.clone());
+        for _ in 0..HISTORY + 5 {
+            session.push_frame(editor.clone());
+        }
+        assert_eq!(session.frames().len(), 1);
+        assert_eq!(session.skipped(), HISTORY as u64 + 5);
+        session.set_target(ProfileTarget::Editor);
+        session.push_frame(editor.clone());
+        assert_eq!(session.frames().len(), 2);
+    }
+
+    #[test]
+    fn gpu_passes_list_the_frame_then_averages() {
+        let a = sample(0);
+        let mut b = sample(1);
+        b.gpu = vec![("Opaque", 2.5), ("Shadows", 1.0)];
+        let rows = gpu_passes(&a, [&a, &b]);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Opaque", "Post", "Shadows"]);
+        assert!(approx(rows[0].ms, 1.5));
+        assert!(approx(rows[0].avg_ms, 2.0));
+        assert!(approx(rows[0].max_ms, 2.5));
+        assert!(approx(rows[2].ms, 0.0), "not in the inspected frame");
+        assert!(approx(rows[2].avg_ms, 1.0));
     }
 
     #[test]

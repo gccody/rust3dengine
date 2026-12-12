@@ -4244,6 +4244,9 @@ fn agent_profiles_play_mode_frames() {
     assert_eq!(status["recording"], true, "{status}");
     assert_eq!(status["deep"], true);
     assert!(dispatch(&mut core, "profiler.record", json!({"deep": "yes"})).is_err());
+    assert_eq!(status["target"], "play_mode", "{status}");
+    assert!(dispatch(&mut core, "profiler.record", json!({"target": "gpu"})).is_err());
+    assert!(status["skipped"].is_u64(), "{status}");
     dispatch(&mut core, "play.step", json!({"frames": 6})).unwrap();
     let status = dispatch(&mut core, "profiler.status", json!({})).unwrap();
     assert!(status["frames"].as_u64().unwrap() >= 6, "{status}");

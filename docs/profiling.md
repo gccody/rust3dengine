@@ -42,11 +42,17 @@ keymap preset) opens the editor's
 Profiler, docked below the scene view. It works like Unity's Profiler or Godot's Debugger →
 Profiler:
 
-1. Press **Record**, then **Play** (or play first: recording works in edit mode too). The
-   editor ends one profiler frame per tick and keeps the latest 600.
+1. Press **Record**, then **Play** (or play first). The editor ends one profiler frame per
+   tick and keeps the latest 600. The **Target** chooses which: **Play mode** (the default, like
+   Unity's) keeps only the frames in which the game ran, so a recording you stop after the game
+   keeps the game's frames instead of losing them to editor frames (while the game is stopped
+   or paused the toolbar says "waiting for the game to run"); **Editor** keeps every tick, to
+   profile the editor itself.
 2. The **timeline** stacks each frame's time by category: Scripts, Physics, Animation,
-   Rendering, the rest of the Simulation, and Other (the editor's own UI, idle time and
-   anything not instrumented). The guides mark 16.7 ms (60 fps) and 33.3 ms (30 fps). Hover a
+   Rendering, the rest of the Simulation, Editor UI (the editor's panels and their painting),
+   Waiting (vsync: acquiring and presenting the window's image) and Other (between frames and
+   anything not instrumented). The legend gives the inspected frame's milliseconds per
+   category at a glance. The guides mark 16.7 ms (60 fps) and 33.3 ms (30 fps). Hover a
    bar for its numbers; click it to inspect that frame (untick **Follow** to stay on it; ticked,
    the newest frame is shown).
 3. Under the timeline: the frame's time, GPU time and counters (draw calls, triangles,
@@ -63,11 +69,16 @@ Profiler:
    entity contains the text; **Per entity** works here too.
 6. Double-click a script row (a hook or, with deep profiling, a function) in either list to
    open the function in the script editor.
-7. **Export** saves the kept frames as a Chrome trace (`.ember/profiles/profile-<time>.json`,
+7. **GPU**: the inspected frame's GPU time per render pass group (shadows, opaque,
+   transparent, post...) with a bar, and each group's average and worst over the kept frames.
+   GPU timing switches on while recording; it needs timestamp queries and the Scene view on
+   screen.
+8. **Export** saves the kept frames as a Chrome trace (`.ember/profiles/profile-<time>.json`,
    with the summary table next to it) for <https://ui.perfetto.dev>. **Stop** ends recording
    and keeps the frames for inspection; **Clear** forgets them.
 
-The category of a scope comes from its name (`scripts`, `*.spk::*` → Scripts, `physics…` →
+The category of a scope comes from its name (`editor: wait for display` → Waiting, other
+`editor: …` → Editor UI, `scripts`, `*.spk::*` → Scripts, `physics…` →
 Physics, `animation…`/`transforms…` → Animation, `render…`/`extract…`/`hud`/`present`… →
 Rendering, `simulation`/`sim: …` → Simulation); each scope's self time is counted once, for
 the nearest categorised scope around it, so the stack adds up to at most the frame.
