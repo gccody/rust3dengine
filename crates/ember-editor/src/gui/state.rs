@@ -127,6 +127,15 @@ pub enum Dialog {
         /// Graph name (the file name is derived from it).
         name: String,
     },
+    /// Create a material function (or a material layer).
+    NewMaterialFunction {
+        /// Folder (project-relative, "" for the root).
+        dir: String,
+        /// Function name (the file name is derived from it).
+        name: String,
+        /// Start as a material layer (an attributes output).
+        layer: bool,
+    },
     /// Create a sequence (cinematic).
     NewSequence {
         /// Folder (project-relative, "" for the root).

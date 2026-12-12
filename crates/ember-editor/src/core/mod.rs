@@ -2480,7 +2480,8 @@ pub use model_info::{
 };
 mod material_graph;
 pub use material_graph::{
-    GraphCheck, MaterialGraphWrite, check_graph, material_path_for, starter_graph,
+    GraphCheck, MaterialGraphWrite, check_graph, check_graph_with, editable_graph_path,
+    material_path_for, starter_graph,
 };
 mod materials;
 pub(crate) use materials::lod_level_nodes;

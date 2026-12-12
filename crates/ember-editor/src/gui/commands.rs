@@ -55,6 +55,8 @@ pub enum Command {
     NewAnimGraph,
     /// New material graph asset (node material).
     NewMaterialGraph,
+    /// New material function asset (a reusable piece of graphs, or a material layer).
+    NewMaterialFunction,
     /// New sequence asset (cinematic timeline).
     NewSequence,
     /// Render a sequence to an image sequence or a video.
@@ -340,6 +342,7 @@ impl Command {
         Command::NewMaterial,
         Command::NewAnimGraph,
         Command::NewMaterialGraph,
+        Command::NewMaterialFunction,
         Command::NewSequence,
         Command::RenderSequence,
         Command::Import,
@@ -547,6 +550,7 @@ impl Command {
             Command::NewMaterial => "New Material…",
             Command::NewAnimGraph => "New Animation Graph…",
             Command::NewMaterialGraph => "New Material Graph…",
+            Command::NewMaterialFunction => "New Material Function…",
             Command::NewSequence => "New Sequence…",
             Command::RenderSequence => "Render Sequence…",
             Command::Quit => "Quit",
@@ -712,6 +716,13 @@ impl Command {
             Command::NewMaterialGraph => {
                 &["node material", "shader graph", "material editor", "nodes"]
             }
+            Command::NewMaterialFunction => &[
+                "material layer",
+                "sub graph",
+                "subgraph",
+                "reusable nodes",
+                "layered material",
+            ],
             Command::NewSequence => &[
                 "cinematic",
                 "cutscene",
@@ -940,7 +951,7 @@ impl Command {
             Command::Import => icons::DOWNLOAD_SIMPLE,
             Command::NewMaterial => icons::PALETTE,
             Command::NewAnimGraph => icons::GRAPH,
-            Command::NewMaterialGraph => icons::CIRCLE_HALF,
+            Command::NewMaterialGraph | Command::NewMaterialFunction => icons::CIRCLE_HALF,
             Command::NewSequence => icons::FILM_STRIP,
             Command::RenderSequence => icons::RECORD,
             Command::Quit => icons::X,
@@ -1381,6 +1392,7 @@ impl Command {
             | Command::NewMaterial
             | Command::NewAnimGraph
             | Command::NewMaterialGraph
+            | Command::NewMaterialFunction
             | Command::NewSequence
             | Command::RenderSequence => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
@@ -1583,6 +1595,13 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             ui.dialog = Some(Dialog::NewMaterialGraph {
                 dir: super::dialogs::default_material_dir(&ui.assets.dir),
                 name: "New Material Graph".into(),
+            })
+        }
+        Command::NewMaterialFunction => {
+            ui.dialog = Some(Dialog::NewMaterialFunction {
+                dir: super::dialogs::default_material_dir(&ui.assets.dir),
+                name: "New Material Function".into(),
+                layer: false,
             })
         }
         Command::NewAnimGraph => {

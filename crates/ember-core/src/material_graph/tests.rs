@@ -443,9 +443,23 @@ fn every_catalog_node_compiles_with_its_defaults() {
                 .unwrap();
             g.connect(t, "texture", id, "texture").unwrap();
         }
+        // Layer inputs get a layer.
+        for p in ins
+            .iter()
+            .filter(|p| p.class == PinClass::Fixed(ValueType::Attributes))
+        {
+            let m = g.add_node(NodeKind::MakeAttributes, at(0.0)).unwrap();
+            g.connect(m, "attributes", id, p.name).unwrap();
+        }
         let outs = node_outputs(&entry.kind);
-        let first = outs[0].name;
-        if outs[0].ty == Some(ValueType::Texture) {
+        // A Function Output has no pins outside its function (see functions_tests).
+        let Some(first) = outs.first() else {
+            continue;
+        };
+        let first = first.name;
+        if outs[0].ty == Some(ValueType::Attributes) {
+            g.connect(id, first, out, "attributes").unwrap();
+        } else if outs[0].ty == Some(ValueType::Texture) {
             let s = g.add_node(NodeKind::TextureSample, at(0.0)).unwrap();
             g.connect(id, first, s, "texture").unwrap();
             g.connect(s, "rgb", out, "base_color").unwrap();

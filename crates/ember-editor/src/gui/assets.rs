@@ -93,7 +93,9 @@ pub fn kind_of(path: &str) -> AssetKind {
         AssetKind::Material
     } else if p.ends_with(ember_runtime::core::anim_graph::ANIM_GRAPH_EXTENSION) {
         AssetKind::AnimGraph
-    } else if ember_runtime::core::material_graph::is_graph_path(&p) {
+    } else if ember_runtime::core::material_graph::is_graph_path(&p)
+        || ember_runtime::core::material_graph::is_function_path(&p)
+    {
         AssetKind::MaterialGraph
     } else if ember_runtime::core::sequence::is_sequence_path(&p) {
         AssetKind::Sequence
@@ -347,6 +349,17 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
                 ui.dialog = Some(Dialog::NewMaterialGraph {
                     dir: super::dialogs::default_material_dir(&base),
                     name: "New Material Graph".into(),
+                });
+                m.close();
+            }
+            if m.button(format!("{}  Material Function…", icons::CIRCLE_HALF))
+                .on_hover_text("A reusable piece of material graphs, or a material layer")
+                .clicked()
+            {
+                ui.dialog = Some(Dialog::NewMaterialFunction {
+                    dir: super::dialogs::default_material_dir(&base),
+                    name: "New Material Function".into(),
+                    layer: false,
                 });
                 m.close();
             }
@@ -752,6 +765,17 @@ fn new_in_folder_menu(m: &mut Ui, ui: &mut UiState, dir: &str) {
             ui.dialog = Some(Dialog::NewMaterialGraph {
                 dir: dir.to_string(),
                 name: "New Material Graph".into(),
+            });
+            m.close();
+        }
+        if m.button(format!("{}  Material Function…", icons::CIRCLE_HALF))
+            .on_hover_text("A reusable piece of material graphs, or a material layer")
+            .clicked()
+        {
+            ui.dialog = Some(Dialog::NewMaterialFunction {
+                dir: dir.to_string(),
+                name: "New Material Function".into(),
+                layer: false,
             });
             m.close();
         }

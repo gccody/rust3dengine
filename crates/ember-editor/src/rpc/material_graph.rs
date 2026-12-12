@@ -78,6 +78,26 @@ pub const METHODS: &[MethodDoc] = &[
         params: "path: string",
         doc: "Material assets whose shader is the graph: {materials}.",
     },
+    MethodDoc {
+        name: "matfunc.create",
+        params: "path: string (ends in .matfunc), layer?: bool",
+        doc: "Create a material function (fails if it exists): one float input wired to one float output, or with `layer` a material layer (Tint and Roughness inputs into Make Attributes, an attributes output). Edit it with the matgraph.* methods (they take .matfunc paths). Undoable. Returns {path, graph, check}.",
+    },
+    MethodDoc {
+        name: "matfunc.list",
+        params: "",
+        doc: "The project's material functions with valid interfaces: [{path, layer, inputs: [{name, ty, default}], outputs: [{name, ty}]}].",
+    },
+    MethodDoc {
+        name: "matfunc.users",
+        params: "path: string",
+        doc: "Material graphs and functions that call the function: {graphs}.",
+    },
+    MethodDoc {
+        name: "matgraph.add_function",
+        params: "path: string, function: string, x?: float, y?: float",
+        doc: "Add a Function node calling a material function (its pins: in1, in2, … and out1, out2, … in the function's order). Undoable. Returns {id, check}.",
+    },
 ];
 
 fn param<'a>(params: &'a Value, name: &str) -> Option<&'a Value> {
@@ -194,13 +214,13 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 .create_material_graph(path, graph.as_ref())
                 .map_err(from_editor)?;
             let graph = core.read_material_graph(&path).map_err(from_editor)?;
-            let check = crate::core::check_graph(&graph);
+            let check = core.check_graph_at(&path, &graph);
             Ok(json!({"path": path, "graph": graph, "check": check_json(&check)}))
         })(),
         "matgraph.get" => (|| {
             let path = req_str(p, "path")?;
             let graph = core.read_material_graph(path).map_err(from_editor)?;
-            let check = crate::core::check_graph(&graph);
+            let check = core.check_graph_at(path, &graph);
             Ok(json!({"path": path, "graph": graph, "check": check_json(&check)}))
         })(),
         "matgraph.set" => (|| {
@@ -361,6 +381,54 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
         "matgraph.users" => (|| {
             let path = req_str(p, "path")?;
             Ok(json!({"materials": core.material_graph_users(path)}))
+        })(),
+        "matfunc.create" => (|| {
+            let path = req_str(p, "path")?;
+            let layer = param(p, "layer").and_then(Value::as_bool).unwrap_or(false);
+            let path = core
+                .create_material_function(path, layer)
+                .map_err(from_editor)?;
+            let graph = core.read_material_graph(&path).map_err(from_editor)?;
+            let check = core.check_graph_at(&path, &graph);
+            Ok(json!({"path": path, "graph": graph, "check": check_json(&check)}))
+        })(),
+        "matfunc.list" => Ok(Value::Array(
+            core.material_functions()
+                .into_iter()
+                .map(|(path, sig)| {
+                    let layer = sig.outputs.iter().any(|o| o.ty == ValueType::Attributes);
+                    json!({
+                        "path": path,
+                        "layer": layer,
+                        "inputs": sig.inputs,
+                        "outputs": sig.outputs.iter().map(|o| json!({"name": o.name, "ty": o.ty})).collect::<Vec<_>>(),
+                    })
+                })
+                .collect(),
+        )),
+        "matfunc.users" => (|| {
+            let path = req_str(p, "path")?;
+            Ok(json!({"graphs": core.function_users(path)}))
+        })(),
+        "matgraph.add_function" => (|| {
+            let path = req_str(p, "path")?;
+            let function = req_str(p, "function")?;
+            let kind = core.function_call(function).map_err(from_editor)?;
+            if crate::core::editable_graph_path(path).ok()
+                == crate::core::editable_graph_path(function).ok()
+            {
+                return Err(RpcError::invalid_params("a function cannot call itself"));
+            }
+            let pos = Vec2::new(
+                opt_f32(p, "x")?.unwrap_or(0.0),
+                opt_f32(p, "y")?.unwrap_or(0.0),
+            );
+            let label = format!("Add {}", node_title(&kind));
+            let (id, w) = edit_graph(core, path, &label, |g| {
+                g.add_node(kind, pos)
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))
+            })?;
+            Ok(json!({"id": id, "check": check_json(&w.check)}))
         })(),
         _ => return None,
     };
@@ -623,5 +691,115 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn material_functions_and_layers_over_rpc() {
+        let (dir, mut core) = setup();
+        // A layer and a helper function.
+        let made = ok(
+            &mut core,
+            "matfunc.create",
+            json!({"path": "assets/functions/rock.matfunc", "layer": true}),
+        );
+        assert_eq!(made["check"]["errors"], json!([]), "{made}");
+        ok(
+            &mut core,
+            "matfunc.create",
+            json!({"path": "assets/functions/moss.matfunc", "layer": true}),
+        );
+        ok(
+            &mut core,
+            "matfunc.create",
+            json!({"path": "assets/functions/half.matfunc"}),
+        );
+        assert!(
+            rpc(
+                &mut core,
+                "matfunc.create",
+                json!({"path": "assets/x.matgraph"})
+            )
+            .is_err()
+        );
+        let list = ok(&mut core, "matfunc.list", json!({}));
+        assert_eq!(list.as_array().unwrap().len(), 3);
+        assert_eq!(list[0]["path"], "assets/functions/half.matfunc");
+        assert_eq!(list[0]["layer"], false);
+        assert_eq!(list[1]["layer"], true);
+        assert_eq!(list[1]["outputs"][0]["ty"], "Attributes");
+
+        // A graph: rock and moss blended by how much the surface faces up.
+        ok(&mut core, "matgraph.create", json!({"path": G}));
+        let rock = ok(
+            &mut core,
+            "matgraph.add_function",
+            json!({"path": G, "function": "assets/functions/rock.matfunc"}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let moss = ok(
+            &mut core,
+            "matgraph.add_function",
+            json!({"path": G, "function": "assets/functions/moss.matfunc", "x": 0, "y": 200}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let blend = ok(
+            &mut core,
+            "matgraph.add_node",
+            json!({"path": G, "kind": "BlendAttributes"}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        for (from, output, to, input) in [
+            (rock, "out1", blend, "base"),
+            (moss, "out1", blend, "layer"),
+            (blend, "attributes", 1, "attributes"),
+        ] {
+            ok(
+                &mut core,
+                "matgraph.connect",
+                json!({"path": G, "from": from, "output": output, "to": to, "input": input}),
+            );
+        }
+        // The starter graph's own colour and roughness stay connected and win.
+        let checked = ok(&mut core, "matgraph.check", json!({"path": G}));
+        assert_eq!(checked["errors"], json!([]), "{checked}");
+        let wgsl = checked["wgsl"].as_str().unwrap();
+        assert!(wgsl.contains("_t = saturate("), "{wgsl}");
+        assert!(wgsl.contains("out.normal = tangent_to_world"), "{wgsl}");
+        assert_eq!(
+            ok(
+                &mut core,
+                "matfunc.users",
+                json!({"path": "assets/functions/moss.matfunc"})
+            ),
+            json!({"graphs": [G]})
+        );
+
+        // A function cannot call itself; a broken function shows on the call.
+        assert!(
+            rpc(
+                &mut core,
+                "matgraph.add_function",
+                json!({"path": "assets/functions/half.matfunc", "function": "assets/functions/half.matfunc"}),
+            )
+            .is_err()
+        );
+        std::fs::write(
+            dir.path().join("assets/functions/moss.matfunc"),
+            "(nodes: [",
+        )
+        .unwrap();
+        let checked = ok(&mut core, "matgraph.check", json!({"path": G}));
+        let errors = checked["errors"].as_array().unwrap();
+        assert!(errors.iter().any(|e| e["node"] == json!(moss)), "{checked}");
+        // Function previews check like graphs.
+        let f = ok(
+            &mut core,
+            "matgraph.check",
+            json!({"path": "assets/functions/rock.matfunc"}),
+        );
+        assert_eq!(f["errors"], json!([]), "{f}");
     }
 }

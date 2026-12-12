@@ -74,7 +74,9 @@ along fixed rules, and only these:
 * a `vec3` widens to a `vec4` with `1` as the fourth component (an opaque colour);
 * a `vec2` does not widen: where would the third component come from? Build the vector
   you mean with **Combine**;
-* textures connect only to texture inputs (Texture Sample, Triplanar).
+* textures connect only to texture inputs (Texture Sample, Triplanar);
+* `attributes` (a whole set of material attributes, see
+  [Material layers](#material-layers)) connect only to attributes inputs.
 
 Two vectors of different sizes in one generic node (a `vec2` plus a `vec3`) are an
 error on that node: narrow one with Split/Combine first.
@@ -91,6 +93,8 @@ error on that node: narrow one with Split/Combine first.
 | Noise | Value Noise, Gradient Noise (Perlin-style), Voronoi (cell distance and cell id); all take a position and a scale and are deterministic: the same input gives the same value on every GPU and every run |
 | Shading | Fresnel (exponent and base reflectance, for rims), Normal Blend (combines two tangent-space normals, a detail normal over a base one, with whiteout blending) |
 | UV | Panner (UV + speed × time), Rotator (spins UVs about a centre, speed × time; feed Time a constant for a fixed angle) |
+| Functions | Function Input, Function Output (inside a material function), and one **Function · name** entry per project material function (see [Material functions](#material-functions)) |
+| Layers | Make Attributes, Break Attributes, Layer Blend, and one **Layer · name** entry per project material layer (see [Material layers](#material-layers)) |
 
 Unconnected inputs read the constant shown next to them on the node (edited in the
 details column) or a sensible input: UV pins read the mesh UVs, position pins the
@@ -103,6 +107,7 @@ Position Offset is an error that says so.
 
 | Pin | Type | Effect |
 |-----|------|--------|
+| Material Attributes | attributes | A whole material (a layer or a blend of layers): fills every surface pin below that is not connected on its own (Base Color, Metallic, Roughness, Normal, Emissive, Ambient Occlusion) |
 | Base Color | vec3 | Albedo (linear) |
 | Metallic | float | 0 dielectric … 1 metal |
 | Roughness | float | Perceptual roughness |
@@ -118,6 +123,68 @@ Position Offset is an error that says so.
 
 Unconnected outputs keep the material's own value (its base colour factor and textures,
 its roughness and so on), so a graph can change just one aspect of a material.
+
+## Material functions
+
+A **material function** (`.matfunc`) is a reusable piece of graph, like Unreal's
+Material Functions or Shader Graph's Sub Graphs: build "triplanar rock", "wet surface"
+or "tiling detail normal" once and use it in any number of graphs. Editing the function
+updates every graph that calls it.
+
+* **Assets → New → Material Function…** (or **File → New Material Function…**, or the
+  command palette) asks for a name and whether to start from a plain function or a
+  material layer, and creates `assets/functions/<Name>.matfunc`. It opens in the same
+  graph editor.
+* Inside, **Function Input** nodes are the function's inputs and **Function Output**
+  nodes its outputs (at most 8 of each, in the order of the nodes). Each has a name and
+  a type (`float`, `vec2`, `vec3`, `vec4`, `texture` or `attributes`); a number input
+  also has a default used when a call leaves it unconnected: a constant, or the mesh
+  UVs, the world position, the world normal or the time (texture and attributes inputs
+  must be connected). The input's default also drives the
+  function's own preview, which shows the first output (a colour output as base colour,
+  an attributes output as a whole material).
+* In any graph, the add-node menu lists the project's functions under **Functions** as
+  **Function · name** (layers under **Layers**); search by name ("wet rock" finds
+  `wet_rock`). The node shows the
+  function's own input and output names and converts wires like any pin of that type.
+  **Open function** in its details opens the function; a function's details list the
+  **Graphs using it**.
+* Graphs always compile against the function as it is now. When a function's inputs or
+  outputs change (renamed, retyped, added, removed), a graph opened in the editor
+  updates its call nodes (an undoable "Update function pins" step): wires to pins that
+  no longer exist come off, and a wire whose type no longer fits is reported on the
+  call node.
+
+Calls are inlined when the graph compiles, so a function costs nothing at run time
+beyond its nodes. Functions may call other functions up to 8 deep; a function that calls
+itself (directly or through another) is an error, as is a graph that expands to more
+than 4096 nodes. A problem inside a function is shown on the call node, prefixed with
+the function's name and the node it happened in ("inside, Multiply (b): …"). Materials
+using a graph recompile when a function it calls changes, in the editor and in a running
+game alike.
+
+## Material layers
+
+Layered materials (rock with moss, metal with rust, wet and dry ground) are built from
+**material attributes**: one `attributes` wire that carries a whole surface (base
+colour, metallic, roughness, normal, emissive, ambient occlusion), the way Unreal's
+Material Attributes and Material Layers work.
+
+* **Make Attributes** packs separate values into attributes (unconnected pins use the
+  constants shown, a flat normal and no occlusion); **Break Attributes** unpacks them.
+* **Layer Blend** mixes a **Layer** over a **Base** by **Alpha** (0 = base only,
+  1 = layer only; clamped), per attribute. Feed alpha a mask: a texture channel, the
+  world normal's Y for "moss on top", vertex colour, noise.
+* A **material layer** is a material function with an `attributes` output: create one
+  with **New Material Function…** and the *Material layer* choice (it starts with Tint
+  and Roughness inputs wired into Make Attributes). Layers appear in the add-node menu
+  under **Layers**.
+* Wire the final attributes into the Material Output's **Material Attributes** pin.
+  Surface pins connected on their own still win, so a layered material can, say, keep
+  a separate emissive.
+
+A typical layered graph: two layer calls (Rock, Moss), a **Layer Blend** with the
+world normal's Y (through Smoothstep) as alpha, into **Material Attributes**.
 
 ## Parameters and material instances
 
@@ -163,7 +230,20 @@ A `.matgraph` is RON text, readable and diff-friendly:
 )
 ```
 
-`values` holds the constants of unconnected inputs. The generated WGSL is shown in the
+`values` holds the constants of unconnected inputs.
+
+A `.matfunc` has the same format. Its interface nodes and calls look like this:
+
+```ron
+(id: 2, pos: (0.0, 0.0), kind: FunctionInput(name: "Tint", ty: Vec3, default: Value((0.8, 0.8, 0.8, 0.0)))),
+(id: 3, pos: (0.0, 120.0), kind: FunctionInput(name: "Coords", ty: Vec2, default: Uv)),
+(id: 4, pos: (480.0, 0.0), kind: FunctionOutput(name: "Layer", ty: Attributes)),
+// In a graph that uses it: the call remembers the interface it last saw.
+(id: 7, pos: (0.0, 0.0), kind: Function((path: "assets/functions/moss.matfunc", inputs: [...], outputs: [...]))),
+```
+
+A call's pins are named `in1`, `in2`, … and `out1`, `out2`, … in the function's order
+(links use those names); the editor shows the function's own names. The generated WGSL is shown in the
 graph details (and returned by `matgraph.check`), handy for learning the hook API or
 for turning a graph into a hand-written shader.
 
@@ -172,5 +252,7 @@ for turning a graph into a hand-written shader.
 `matgraph.create`, `matgraph.get`, `matgraph.set`, `matgraph.check`, `matgraph.nodes`
 (the catalog with every node's JSON), `matgraph.add_node`, `matgraph.set_node`,
 `matgraph.connect`, `matgraph.disconnect`, `matgraph.remove_nodes`,
-`matgraph.create_material` and `matgraph.users` build and inspect graphs over JSON-RPC;
+`matgraph.create_material` and `matgraph.users` build and inspect graphs over JSON-RPC
+(they accept `.matfunc` paths too); `matfunc.create`, `matfunc.list`, `matfunc.users`
+and `matgraph.add_function` create, list and call material functions;
 see [rpc.md](rpc.md#material-graphs).
