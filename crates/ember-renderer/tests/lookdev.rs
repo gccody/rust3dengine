@@ -1060,6 +1060,136 @@ fn eye_adaptation_meters_and_adapts_over_time() {
 }
 
 #[test]
+fn eye_adaptation_limits_bound_the_camera_whatever_the_fixed_exposure() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mut settings = dark_settings();
+    settings.tonemapper = Tonemapper::Aces;
+    // A dim scene, four stops brighter by the fixed exposure (a night's compensation).
+    settings.exposure = 16.0;
+    let manual = exposure_scene(&mut renderer, &ctx, 0.01, &settings, 0.0);
+    // Limits at the fixed exposure's own camera exposure (EV −4 from the reference):
+    // the meter cannot brighten it, however dark it is.
+    settings.auto_exposure.enabled = true;
+    settings.auto_exposure.min_ev = -4.0;
+    settings.auto_exposure.max_ev = -4.0;
+    let held = exposure_scene(&mut renderer, &ctx, 0.01, &settings, 0.0);
+    assert!(
+        (held - manual).abs() < 3.0,
+        "held at the night's exposure: {held} vs {manual}"
+    );
+    // Two stops of room: at most four times brighter, not daylight.
+    settings.auto_exposure.min_ev = -6.0;
+    let room = exposure_scene(&mut renderer, &ctx, 0.01, &settings, 0.0);
+    assert!(
+        room > held + 10.0,
+        "brightens within the limit: {room} vs {held}"
+    );
+    settings.auto_exposure.min_ev = -12.0;
+    let unbounded = exposure_scene(&mut renderer, &ctx, 0.01, &settings, 0.0);
+    assert!(unbounded > room + 10.0, "{unbounded} vs {room}");
+}
+
+#[test]
+fn the_exposure_meter_reads_back_with_a_fixed_exposure() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let mut settings = dark_settings();
+    settings.tonemapper = Tonemapper::Aces;
+    assert!(renderer.exposure_meter().is_none(), "off by default");
+    renderer.set_exposure_metering(true);
+    // Middle grey (0.18) fills the view: an average of 0 EV.
+    exposure_scene(&mut renderer, &ctx, 0.18, &settings, 0.0);
+    let grey = renderer
+        .read_exposure_meter(&ctx)
+        .expect("a reading")
+        .clone();
+    assert!(!grey.auto_exposure);
+    assert!(grey.average_ev.abs() < 0.3, "{grey:?}");
+    assert!(grey.exposure_stops.abs() < 1e-3);
+    let total: f32 = grey.histogram.iter().sum();
+    assert!((total - 1.0).abs() < 0.01, "shares sum to one: {total}");
+    let peak = grey
+        .histogram
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, _)| ember_renderer::ExposureMeter::bin_ev(i))
+        .unwrap();
+    assert!(peak.abs() < 0.5, "the histogram peaks at 0 EV: {peak}");
+    // Sixteen times brighter: four stops more.
+    exposure_scene(&mut renderer, &ctx, 0.18 * 16.0, &settings, 0.0);
+    let bright = renderer
+        .read_exposure_meter(&ctx)
+        .expect("a reading")
+        .clone();
+    assert!((bright.average_ev - 4.0).abs() < 0.3, "{bright:?}");
+    // The fixed exposure is reported, not metered.
+    settings.exposure = 4.0;
+    exposure_scene(&mut renderer, &ctx, 0.18, &settings, 0.0);
+    let exposed = renderer
+        .read_exposure_meter(&ctx)
+        .expect("a reading")
+        .clone();
+    assert!((exposed.exposure_stops - 2.0).abs() < 1e-3 && exposed.average_ev.abs() < 0.3);
+    assert!((exposed.applied_stops() - 2.0).abs() < 1e-3);
+}
+
+#[test]
+fn false_colour_bands_the_exposure_in_stops() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let settings = dark_settings();
+    let colour = |renderer: &mut ember_renderer::Renderer, radiance: f32| {
+        let wall = renderer.create_mesh(&ctx, &MeshData::plane(Vec2::splat(50.0), 0));
+        let material = MaterialParams {
+            emissive: Vec3::splat(radiance),
+            ..MaterialParams::color(Vec4::new(0.0, 0.0, 0.0, 1.0), 0.0, 1.0)
+        };
+        let draws = [draw(
+            wall,
+            material,
+            Mat4::from_rotation_translation(
+                Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
+                Vec3::new(0.0, 0.0, -5.0),
+            ),
+            false,
+        )];
+        let camera = CameraDesc::look_at(Vec3::ZERO, Vec3::NEG_Z, 0.8, 0.1, 100.0);
+        let frame = FrameDesc {
+            draws: &draws,
+            debug_view: DebugView::FalseColor,
+            ..FrameDesc::new(camera, &settings)
+        };
+        let img = render(renderer, &ctx, &frame, 32, 32);
+        renderer.destroy_mesh(wall);
+        img.pixel(16, 16)
+    };
+    // Middle grey is green, ten times brighter (3.3 stops) yellow, far brighter red, far
+    // darker blue or purple.
+    let grey = colour(&mut renderer, 0.18);
+    assert!(
+        grey[1] > grey[0] + 60 && grey[1] > grey[2] + 60,
+        "green: {grey:?}"
+    );
+    let yellow = colour(&mut renderer, 1.8);
+    assert!(
+        yellow[0] > 180 && yellow[1] > 180 && yellow[2] < 80,
+        "yellow: {yellow:?}"
+    );
+    let clip = colour(&mut renderer, 100.0);
+    assert!(
+        clip[0] > 200 && clip[1] < 40 && clip[2] < 40,
+        "red: {clip:?}"
+    );
+    let dark = colour(&mut renderer, 0.18 / 32.0);
+    assert!(dark[2] > dark[1] && dark[2] > 100, "blue: {dark:?}");
+}
+
+#[test]
 fn environment_rotation_intensity_and_tint() {
     let Some((ctx, mut renderer)) = setup() else {
         return;

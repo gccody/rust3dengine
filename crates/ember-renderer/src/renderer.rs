@@ -20,7 +20,9 @@ pub(crate) use gi_surface::SURFACE_ATLAS_FORMAT;
 mod instances;
 mod lightmaps;
 pub use lightmaps::LightmapDraw;
+mod meter;
 pub(crate) use lightmaps::{LIGHTMAP_BINDING, LightmapResources};
+pub use meter::{ExposureMeter, METER_BINS, METER_MAX_EV, METER_MIN_EV};
 mod outline_flood;
 pub use instances::MAX_FRAME_MESH_INSTANCES;
 mod gpu_particles;
@@ -1080,8 +1082,13 @@ pub struct Renderer {
     tonemap_buffer: wgpu::Buffer,
     sky_buffer: wgpu::Buffer,
     exposure_params_buffer: wgpu::Buffer,
-    /// Adapted EV of eye adaptation (persists across frames).
+    /// Adapted EV of eye adaptation (persists across frames), the metered average and the
+    /// histogram (see [`meter`]).
     exposure_state_buffer: wgpu::Buffer,
+    /// Run the exposure meter every frame and read it back ([`Self::set_exposure_metering`]).
+    exposure_metering: bool,
+    /// The meter's readback.
+    meter: meter::MeterReadback,
     view_group: wgpu::BindGroup,
     /// [`LightmapResources::generation`] `view_group` was made with.
     view_lightmaps: u64,
@@ -1362,8 +1369,10 @@ impl Renderer {
         let ssao_buffer = uniform_buffer(device, "ssao params", size_of::<SsaoUniform>() as u64);
         let exposure_state_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("eye adaptation state"),
-            contents: bytemuck::cast_slice(&[0.0f32; 4]),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            contents: bytemuck::cast_slice(&[0.0f32; meter::STATE_FLOATS]),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         });
         let lut_view = Self::upload_lut(ctx, &ColorLut::identity(2));
         let renderer = Self {
@@ -1417,6 +1426,8 @@ impl Renderer {
                 size_of::<ExposureUniform>() as u64,
             ),
             exposure_state_buffer,
+            exposure_metering: false,
+            meter: meter::MeterReadback::new(device),
             view_group,
             view_lightmaps: lightmaps.generation,
             lightmaps,
@@ -2466,6 +2477,35 @@ impl Renderer {
         if let Some(t) = &mut self.gpu_timer {
             t.after_submit();
         }
+        self.meter.after_submit();
+    }
+
+    /// Runs the exposure meter on every shaded frame, even with a fixed exposure, and reads
+    /// it back asynchronously for [`Self::exposure_meter`] (an exposure readout and
+    /// histogram in a tool). Costs one small compute dispatch and a 272-byte readback per
+    /// frame; off by default.
+    pub fn set_exposure_metering(&mut self, on: bool) {
+        self.exposure_metering = on;
+    }
+
+    /// Whether the exposure meter runs on every frame ([`Self::set_exposure_metering`]).
+    #[must_use]
+    pub fn exposure_metering(&self) -> bool {
+        self.exposure_metering
+    }
+
+    /// What the exposure meter measured in a recent frame (a frame or two behind), while
+    /// metering is on or auto exposure ran; `None` until a reading arrived.
+    #[must_use]
+    pub fn exposure_meter(&self) -> Option<&ExposureMeter> {
+        self.meter.latest()
+    }
+
+    /// Waits for the exposure meter's readback in flight and returns the latest reading
+    /// (tools and tests that render a frame and want its measurement at once).
+    pub fn read_exposure_meter(&mut self, ctx: &GpuContext) -> Option<&ExposureMeter> {
+        self.meter.collect(ctx, true);
+        self.meter.latest()
     }
 
     /// Renders offscreen and reads the result back as tightly packed sRGB-encoded RGBA8

@@ -431,10 +431,32 @@ The editor's Tone Mapping section explains the trade-off next to the menu.
 With `auto_exposure.enabled`, a compute pass meters the resolved HDR image on a 64×64 grid
 (center weighted 4:1) into a 64-bin histogram of `log2(luminance / 0.18)` (−16..16 EV, with
 per-bin EV sums so the mean is exact), averages the bins between `low_percent` and
-`high_percent`, clamps to `min_ev..=max_ev` and moves the stored EV towards it with
-`1 − exp(−dt · speed)` (`speed_up` when the scene got brighter, `speed_down` otherwise). The EV
-lives in a storage buffer that bloom and tonemap read, so there is no CPU readback;
-`delta_time = 0` (screenshots) adapts instantly.
+`high_percent` and moves the stored EV towards it with `1 − exp(−dt · speed)` (`speed_up`
+when the scene got brighter, `speed_down` otherwise). The fixed exposure (manual exposure
+and compensations) works as a compensation on top of the metered one, and the EV is clamped
+so that the camera's resulting exposure stays within `min_ev..=max_ev` stops of the
+reference (`renderer::AutoExposureSettings`); Ember's scenes store these limits as absolute
+camera EV100 (`auto_exposure.min_ev100`/`max_ev100`, 15 a sunny day; scenes saved with the
+older relative `min_ev`/`max_ev` are converted to the same camera exposures on load). A
+night stays a night because its limits sit near its own exposure: the sky presets set
+`AutoExposureSettings::around` their exposure (two stops either way), and so does turning
+auto exposure on in the editor while the limits are the defaults. The EV lives in a storage
+buffer that bloom and tonemap read, so eye adaptation needs no CPU readback; `delta_time = 0`
+(screenshots) adapts instantly.
+
+**Exposure metering.** `Renderer::set_exposure_metering(true)` runs the same pass on every
+shaded frame even with a fixed exposure and copies its state (adapted and target EV, the
+unclamped average and the histogram's share per bin) into a 272-byte staging buffer mapped
+asynchronously, one readback in flight, so it never stalls a frame;
+`Renderer::exposure_meter()` returns what a recent frame measured (`ExposureMeter`), and
+`read_exposure_meter` waits for it. The editor's Exposure card turns it on while it is open
+and shows the scene's metered EV100, the camera's EV100 and the histogram with the camera's
+exposure marked (`render.exposure_meter` over RPC). The **False colour** debug view
+(`DebugView::FalseColor`, `"false_color"`) shows the exposed image (after exposure, eye
+adaptation and bloom, before grading and tone mapping) in bands of stops from middle grey,
+like a cinema camera's exposure tool: purple and blue under-exposed (below −2.5 stops), teal
+−2.5..−1, grey −1..−0.5, green middle grey (±0.5), light grey +0.5..+1.5, pink +1.5..+2.5,
+yellow +2.5..+3.5, orange +3.5..+4.5 and red beyond (clipping under every tone mapper).
 
 ### Anti-aliasing
 

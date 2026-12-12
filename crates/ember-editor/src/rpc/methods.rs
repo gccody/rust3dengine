@@ -70,6 +70,16 @@ pub trait FrameCapture {
         Err("this editor host cannot render asset previews".into())
     }
 
+    /// Renders a frame of the active world with the exposure meter on and returns what it
+    /// measured (`render.exposure_meter`). Hosts without a renderer keep this default.
+    fn exposure_reading(
+        &mut self,
+        _core: &EditorCore,
+        _camera: CameraChoice,
+    ) -> Result<ember_runtime::render::ExposureReading, String> {
+        Err("this editor host has no renderer to meter the exposure".into())
+    }
+
     /// Draw calls, triangles and GPU pass timings of the host's last rendered
     /// frame (the viewport, or the last `render.screenshot`). `None` for
     /// hosts without a renderer. GPU timing is off until statistics are
@@ -671,6 +681,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "render.stats",
         params: "draws?: bool (false)",
         doc: "Statistics of the last rendered frame (the viewport, or the last render.screenshot in headless mode): {draw_calls, triangles, gpu_ms, gpu_passes: [{name, ms}] or null without GPU timestamp support, gpu_details: [{name, group, ms}] (each shadow cascade, local-light shadows and, where the GPU times inside passes, the forward pass's draw groups), gpu_draws: [{mesh, instances, triangles, transparent, ms}] (with `draws`: the 32 costliest forward draws of a frame rendered after the request, costliest first; null when not asked for or the GPU cannot time inside passes)}. Timing switches on with the request: call again after a frame for numbers.",
+    },
+    MethodDoc {
+        name: "render.exposure_meter",
+        params: "camera?: \"game\"|\"editor\" (\"editor\")",
+        doc: "Meter the exposure of the active world (a light meter on the rendered view, like the Exposure card's): {scene_ev100 (the camera EV100 that exposes the view's average as middle grey), camera_ev100 (what the frame was exposed with, eye adaptation included), stops_over (scene − camera: positive renders brighter than metered), target_ev100 (eye adaptation's target, null when off), histogram: [{ev100, share}] (64 bins of the view's luminance)}.",
     },
     MethodDoc {
         name: "profiler.start",
@@ -2542,6 +2557,37 @@ pub fn dispatch(
                 .frame_stats(draws)
                 .ok_or_else(|| RpcError::app("this editor host has no renderer statistics"))?;
             Ok(frame_stats_json(&stats))
+        }
+        "render.exposure_meter" => {
+            let capture =
+                capture.ok_or_else(|| RpcError::app("no GPU renderer available to meter"))?;
+            let camera = match param(p, "camera").and_then(Value::as_str) {
+                None | Some("editor") => CameraChoice::Editor,
+                Some("game") => CameraChoice::Game,
+                Some(other) => {
+                    return Err(RpcError::invalid_params(format!(
+                        "camera must be \"game\" or \"editor\", not {other:?}"
+                    )));
+                }
+            };
+            let r = capture
+                .exposure_reading(core, camera)
+                .map_err(RpcError::app)?;
+            let histogram: Vec<Value> = r
+                .histogram
+                .iter()
+                .enumerate()
+                .map(|(i, share)| {
+                    json!({"ev100": ember_runtime::render::ExposureReading::bin_ev100(i), "share": share})
+                })
+                .collect();
+            Ok(json!({
+                "scene_ev100": r.scene_ev100,
+                "camera_ev100": r.camera_ev100,
+                "stops_over": r.stops_over(),
+                "target_ev100": r.target_ev100,
+                "histogram": histogram,
+            }))
         }
         "profiler.start" => {
             let frames = param(p, "frames")

@@ -344,8 +344,12 @@ impl Default for ColorGradingSettings {
 /// Automatic exposure (eye adaptation) from a luminance histogram of the HDR image.
 ///
 /// The metered EV is `log2(average luminance / 0.18)` over the histogram between
-/// `low_percent` and `high_percent` (center weighted), clamped to `min_ev..=max_ev`. The
-/// image is multiplied by `2^-EV` on top of the manual exposure and compensation, and the EV
+/// `low_percent` and `high_percent` (center weighted). The image is multiplied by `2^-EV`
+/// on top of the fixed exposure `E` (the manual exposure and compensations, in stops), so
+/// the fixed exposure works as a compensation; the EV is clamped so that the exposure the
+/// camera ends up with, `E − EV`, stays between `−max_ev` and `−min_ev` stops: the image is
+/// never brightened by more than `2^-min_ev` nor darkened by more than `2^-max_ev`
+/// whatever the fixed exposure (a host maps these to absolute camera EV100 limits). The EV
 /// adapts towards its target at `speed_up` (getting brighter) or `speed_down` stops per
 /// second (exponential approach).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -353,9 +357,11 @@ impl Default for ColorGradingSettings {
 pub struct AutoExposureSettings {
     /// Enables eye adaptation.
     pub enabled: bool,
-    /// Lowest metered EV (limits how much dark scenes are brightened).
+    /// Lowest camera EV relative to the exposure reference (limits how much dark scenes
+    /// are brightened: at most `2^-min_ev`).
     pub min_ev: f32,
-    /// Highest metered EV (limits how much bright scenes are darkened).
+    /// Highest camera EV relative to the exposure reference (limits how much bright scenes
+    /// are darkened: at most `2^-max_ev`).
     pub max_ev: f32,
     /// Adaptation rate towards a brighter scene (1/s).
     pub speed_up: f32,

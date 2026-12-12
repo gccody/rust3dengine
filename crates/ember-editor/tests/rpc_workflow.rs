@@ -541,6 +541,27 @@ fn agent_builds_and_plays_a_game() {
                     && d["instances"].as_u64().unwrap() >= 1
                     && d["transparent"].is_boolean()));
             }
+            // The exposure meter reads the view like a light meter.
+            let meter = call(&mut c, "render.exposure_meter", json!({"camera": "editor"}));
+            let scene = meter["scene_ev100"].as_f64().unwrap();
+            let camera = meter["camera_ev100"].as_f64().unwrap();
+            assert!(scene.is_finite() && (camera - 15.0).abs() < 1e-3, "{meter}");
+            assert!((meter["stops_over"].as_f64().unwrap() - (scene - camera)).abs() < 1e-3);
+            assert!(
+                meter["target_ev100"].is_null(),
+                "auto exposure is off: {meter}"
+            );
+            let shares: f64 = meter["histogram"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b["share"].as_f64().unwrap())
+                .sum();
+            assert!((shares - 1.0).abs() < 0.02, "{shares}");
+            let bad = c
+                .call("render.exposure_meter", json!({"camera": "drone"}))
+                .unwrap();
+            assert!(bad.is_err());
             // Every debug view renders through the headless host.
             let views = call(&mut c, "render.debug_views", json!({}));
             for view in views["views"].as_array().unwrap() {
@@ -3690,7 +3711,7 @@ fn scene_settings_refuse_every_non_finite_number_and_only_check_what_a_patch_cha
         json!({"environment": {"fog": {"height_density": -1e300}}}),
         json!({"environment": {"grading": {"contrast": 1e300}}}),
         json!({"environment": {"grading": {"lift": [0.0, 1e300, 0.0]}}}),
-        json!({"environment": {"auto_exposure": {"min_ev": 1e300}}}),
+        json!({"environment": {"auto_exposure": {"min_ev100": 1e300}}}),
         json!({"environment": {"ssao": {"direct_lighting": 1e300}}}),
         json!({"environment": {"sky_tint": [1e300, 1.0, 1.0]}}),
     ] {

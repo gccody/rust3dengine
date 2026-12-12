@@ -203,6 +203,17 @@ impl Renderer {
         let scratch = std::mem::take(&mut self.scratch);
         self.encode_passes(encoder, plan, &scratch, target);
         self.scratch = scratch;
+        if !self.capturing {
+            self.meter.collect(ctx, false);
+            if plan.meter && self.exposure_metering {
+                self.meter.encode(
+                    encoder,
+                    &self.exposure_state_buffer,
+                    plan.auto_exposure,
+                    plan.exposure_stops,
+                );
+            }
+        }
         if timed && let Some(t) = &mut self.gpu_timer {
             t.end(encoder);
         }
@@ -586,6 +597,8 @@ impl Renderer {
             ssao_enabled: settings.ssao.enabled && fx.ssgi.is_none(),
             bloom_active: post.bloom_active,
             auto_exposure: post.auto_exposure,
+            meter: post.meter,
+            exposure_stops: post.exposure_stops,
             show_skybox: settings.show_skybox,
             clear_color: if debug.is_data_view() {
                 Vec3::ZERO
@@ -1773,6 +1786,8 @@ impl Renderer {
         .min(MAX_HALF);
         let auto = &settings.auto_exposure;
         let auto_exposure = auto.enabled && !data_view;
+        // The meter also runs for tools (a readout, a histogram) with a fixed exposure.
+        let meter = (auto_exposure || self.exposure_metering) && !data_view && !self.capturing;
         let bloom = &settings.bloom;
         let bloom_levels = self
             .targets
@@ -1799,9 +1814,13 @@ impl Renderer {
                 auto: [if auto_exposure { 1.0 } else { 0.0 }, spread, 0.0, 0.0],
             }),
         );
-        if auto_exposure {
+        // Fixed exposure in stops (manual × compensation): the range bounds the exposure
+        // the camera ends up with, so it moves with it.
+        let exposure_stops = exposure.max(1e-12).log2();
+        if auto_exposure || meter {
             let min_ev = finite_or(auto.min_ev, -5.0).clamp(-20.0, 20.0);
             let max_ev = finite_or(auto.max_ev, 5.0).clamp(min_ev, 20.0);
+            let (min_ev, max_ev) = (min_ev + exposure_stops, max_ev + exposure_stops);
             let low = finite_or(auto.low_percent, 0.1).clamp(0.0, 0.99);
             let high = finite_or(auto.high_percent, 0.9).clamp(low + 0.01, 1.0);
             let dt = frame.delta_time;
@@ -1880,6 +1899,8 @@ impl Renderer {
         PostState {
             bloom_active,
             auto_exposure,
+            meter: meter || (auto_exposure && !self.capturing),
+            exposure_stops,
         }
     }
 
@@ -1974,7 +1995,7 @@ impl Renderer {
             self.encode_ssr_history(encoder, &plan.fx, targets);
         }
         mark(encoder, 4);
-        if plan.auto_exposure {
+        if plan.auto_exposure || plan.meter {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("eye adaptation"),
                 timestamp_writes: self.compute_timestamps(),
@@ -3011,6 +3032,10 @@ struct LightInputs<'a> {
 struct PostState {
     bloom_active: bool,
     auto_exposure: bool,
+    /// The exposure meter runs (eye adaptation or metering for tools).
+    meter: bool,
+    /// The fixed exposure in stops.
+    exposure_stops: f32,
 }
 
 /// Everything the pass encoders need, produced by [`Renderer::prepare_frame`].
@@ -3043,6 +3068,10 @@ pub(super) struct FramePlan {
     fx: FxPlan,
     bloom_active: bool,
     auto_exposure: bool,
+    /// The exposure meter runs this frame (see `PostState::meter`).
+    meter: bool,
+    /// The frame's fixed exposure in stops.
+    exposure_stops: f32,
     show_skybox: bool,
     clear_color: Vec3,
     depth_line_vertices: u32,

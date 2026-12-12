@@ -784,6 +784,20 @@ impl EnvironmentSettings {
     /// legacy value. Returns what happened, or `None` when there was nothing
     /// to migrate.
     pub fn migrate_legacy_exposure(&mut self) -> Option<ExposureMigration> {
+        let result = self.migrate_exposure_value();
+        // Relative auto exposure limits become absolute EV100 for the (migrated) exposure.
+        let compensation = self.grading.exposure_compensation;
+        let total = self.exposure_ev
+            + if compensation.is_finite() {
+                compensation
+            } else {
+                0.0
+            };
+        self.auto_exposure.migrate_legacy(total);
+        result
+    }
+
+    fn migrate_exposure_value(&mut self) -> Option<ExposureMigration> {
         let present = self.exposure_ev.is_finite();
         let legacy = self.legacy_exposure.take();
         match (present, legacy) {
@@ -1557,13 +1571,13 @@ mod tests {
         let mut s = SceneSettings::default();
         s.environment.fog.max_opacity = f32::INFINITY;
         s.environment.grading.lift.y = f32::NAN;
-        s.environment.auto_exposure.min_ev = f32::NEG_INFINITY;
+        s.environment.auto_exposure.min_ev100 = f32::NEG_INFINITY;
         s.environment.ssao.direct_lighting = f32::INFINITY;
         let fields: Vec<String> = s.problems().into_iter().map(|p| p.field).collect();
         for f in [
             "environment.fog.max_opacity",
             "environment.grading.lift[1]",
-            "environment.auto_exposure.min_ev",
+            "environment.auto_exposure.min_ev100",
             "environment.ssao.direct_lighting",
         ] {
             assert!(fields.iter().any(|x| x == f), "{f} in {fields:?}");

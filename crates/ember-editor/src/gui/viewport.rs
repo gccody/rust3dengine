@@ -270,6 +270,7 @@ pub fn debug_view_label(v: ember_runtime::renderer::DebugView) -> &'static str {
         D::Overdraw => "Overdraw",
         D::LightComplexity => "Light complexity",
         D::LightmapDensity => "Lightmap density",
+        D::FalseColor => "False colour (exposure)",
     }
 }
 
@@ -358,6 +359,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let playing = core.is_playing();
     super::mesh_edit_ui::settle(core, ui);
     let painter = u.painter_at(rect);
+    if ember_runtime::renderer::DebugView::ALL.get(usize::from(ui.view.debug_view))
+        == Some(&ember_runtime::renderer::DebugView::FalseColor)
+    {
+        false_colour_legend(&painter, rect);
+    }
     ui.viewport_hover = response.hover_pos();
     // A press that began on a popup or closed one is not the scene's.
     let press_ok = !press_swallowed(&ctx, &response);
@@ -1389,6 +1395,55 @@ fn badge_rect(rect: Rect, size: egui::Vec2, stats: bool) -> Rect {
         }
     }
     r
+}
+
+/// The bands of the False colour view (`tonemap.wgsl`'s `false_color`): the
+/// stops from middle grey each starts at, the sRGB colour and the label.
+pub const FALSE_COLOUR_BANDS: [(f32, [u8; 3], &str); 11] = [
+    (f32::NEG_INFINITY, [13, 0, 26], "< −6"),
+    (-6.0, [89, 13, 140], "−6"),
+    (-4.0, [13, 38, 191], "−4"),
+    (-2.5, [0, 128, 153], "−2.5"),
+    (-1.0, [89, 89, 89], "−1"),
+    (-0.5, [26, 166, 38], "0"),
+    (0.5, [153, 153, 153], "+0.5"),
+    (1.5, [242, 140, 179], "+1.5"),
+    (2.5, [242, 230, 26], "+2.5"),
+    (3.5, [255, 128, 0], "+3.5"),
+    (4.5, [255, 0, 0], "clip"),
+];
+
+/// The False colour view's key: a strip of its bands with the stops from
+/// middle grey each starts at, in the view's top-left corner.
+fn false_colour_legend(painter: &egui::Painter, rect: Rect) {
+    let cell = egui::vec2(34.0, 14.0);
+    let origin = rect.min + egui::vec2(8.0, 40.0);
+    let total = Rect::from_min_size(
+        origin - egui::vec2(4.0, 18.0),
+        egui::vec2(
+            cell.x * FALSE_COLOUR_BANDS.len() as f32 + 8.0,
+            cell.y + 34.0,
+        ),
+    );
+    painter.rect_filled(total, 4.0, Color32::from_black_alpha(170));
+    painter.text(
+        origin - egui::vec2(0.0, 4.0),
+        Align2::LEFT_BOTTOM,
+        "Stops from middle grey (green)",
+        FontId::proportional(11.0),
+        Color32::WHITE,
+    );
+    for (i, (_, rgb, label)) in FALSE_COLOUR_BANDS.iter().enumerate() {
+        let r = Rect::from_min_size(origin + egui::vec2(cell.x * i as f32, 0.0), cell);
+        painter.rect_filled(r, 0.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+        painter.text(
+            egui::pos2(r.center().x, r.max.y + 2.0),
+            Align2::CENTER_TOP,
+            *label,
+            FontId::proportional(10.0),
+            Color32::WHITE,
+        );
+    }
 }
 
 fn badge(painter: &egui::Painter, rect: Rect, stats: bool, text: &str, color: Color32) {

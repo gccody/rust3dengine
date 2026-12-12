@@ -67,6 +67,9 @@ pub enum PanelAction {
     ),
     /// Apply a sky preset (sky, exposure and sun; its own undo step).
     SkyPreset(crate::core::SkyPreset),
+    /// Show the Scene view in a debug view, or back in the lit view when it
+    /// already shows it (the Exposure card's False colour button).
+    ToggleDebugView(ember_runtime::renderer::DebugView),
     /// Create a post-process volume (a global one applies everywhere) and
     /// select it.
     CreatePostVolume {

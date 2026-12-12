@@ -250,6 +250,14 @@ impl FrameCapture for GuiCapture<'_> {
         crate::host::preview_with(self.ctx, self.previews, core, job)
     }
 
+    fn exposure_reading(
+        &mut self,
+        core: &EditorCore,
+        camera: CameraChoice,
+    ) -> Result<ember_runtime::render::ExposureReading, String> {
+        crate::host::exposure_reading_with(self.ctx, self.scene, core, camera)
+    }
+
     fn frame_stats(&mut self, draws: bool) -> Option<ember_runtime::renderer::FrameStats> {
         if draws {
             self.scene.request_draw_timing();
@@ -1635,6 +1643,13 @@ impl App {
                     .unwrap_or_default()
             };
             gpu.scene.set_debug_view(view);
+            // The exposure meter runs while the Exposure card or the false
+            // colour view shows it.
+            gpu.scene.set_exposure_metering(
+                !game_view
+                    && (scene_settings::exposure::metering_wanted(&self.egui_ctx)
+                        || view == ember_runtime::renderer::DebugView::FalseColor),
+            );
             // GPU timing costs queries and readbacks every frame: only
             // while the statistics overlay shows it (render.stats asks for
             // a while on its own).
@@ -1683,6 +1698,11 @@ impl App {
             }
             if self.ui.view.stats {
                 self.ui.render_stats = Some(gpu.scene.frame_stats());
+            }
+            if let Some(reading) = gpu.scene.exposure_reading() {
+                self.egui_ctx.data_mut(|d| {
+                    d.insert_temp(scene_settings::exposure::reading_id(), reading);
+                });
             }
             // The inspector's LOD section shows what the viewport drew.
             if let Some(sel) = self.core.selection.primary() {

@@ -560,30 +560,95 @@ impl Default for ColorGradingSettings {
 }
 
 /// Eye adaptation (automatic exposure).
+///
+/// The camera meters the scene and exposes its average luminance as middle grey, like
+/// Unreal's and Unity's auto exposure. The scene's exposure (`exposure_ev`, with the
+/// grading's and the camera's compensation) then works as an *exposure compensation* on
+/// top of the metered exposure, and the result is held between two absolute camera
+/// exposures, [`Self::min_ev100`] and [`Self::max_ev100`] (EV100, the camera scale where
+/// 15 is a sunny day: see [`REFERENCE_EV100`]). The limits are what keep a night a night:
+/// metering a moonlit scene alone would expose it like day, so its preset holds the camera
+/// within a couple of stops of the night's own exposure ([`Self::around`]).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutoExposureSettings {
     /// Enable eye adaptation.
     pub enabled: bool,
-    /// Lowest metered EV.
-    pub min_ev: f32,
-    /// Highest metered EV.
-    pub max_ev: f32,
+    /// Lowest camera EV100 the adaptation may reach: how far it brightens a dark view
+    /// (a lower value brightens more).
+    pub min_ev100: f32,
+    /// Highest camera EV100 the adaptation may reach: how far it darkens a bright view.
+    pub max_ev100: f32,
     /// Adaptation rate towards brighter scenes (1/s).
     pub speed_up: f32,
     /// Adaptation rate towards darker scenes (1/s).
     pub speed_down: f32,
+    /// The metering limits of scenes saved before they were absolute EV100 (`min_ev`:
+    /// metered EV relative to the reference, whatever the scene's exposure), converted by
+    /// [`crate::scene::EnvironmentSettings::migrate_legacy_exposure`]. Never saved.
+    #[serde(rename = "min_ev", skip_serializing)]
+    pub legacy_min_ev: Option<f32>,
+    /// See [`Self::legacy_min_ev`] (`max_ev`).
+    #[serde(rename = "max_ev", skip_serializing)]
+    pub legacy_max_ev: Option<f32>,
 }
+
+/// Stops the adaptation of [`AutoExposureSettings::around`] may brighten or darken the
+/// camera from a scene's own exposure.
+pub const AUTO_EXPOSURE_REACH: f32 = 2.0;
 
 impl Default for AutoExposureSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            min_ev: -5.0,
-            max_ev: 5.0,
+            min_ev100: 10.0,
+            max_ev100: 17.0,
             speed_up: 3.0,
             speed_down: 1.0,
+            legacy_min_ev: None,
+            legacy_max_ev: None,
         }
+    }
+}
+
+impl AutoExposureSettings {
+    /// Limits [`AUTO_EXPOSURE_REACH`] stops either side of the camera EV100 of a scene
+    /// exposure of `exposure_ev` stops: adaptation follows a dark corner or a bright window
+    /// but never turns the scene into another time of day.
+    #[must_use]
+    pub fn around(self, exposure_ev: f32) -> Self {
+        let ev = if exposure_ev.is_finite() {
+            exposure_ev
+        } else {
+            0.0
+        };
+        let camera = ev100_of_exposure(ev);
+        Self {
+            min_ev100: camera - AUTO_EXPOSURE_REACH,
+            max_ev100: camera + AUTO_EXPOSURE_REACH,
+            ..self
+        }
+    }
+
+    /// Converts limits saved relative to the reference ([`Self::legacy_min_ev`]) into
+    /// absolute EV100 for a scene exposure of `exposure_ev` stops: the same camera
+    /// exposures as before. Returns whether anything was converted.
+    pub fn migrate_legacy(&mut self, exposure_ev: f32) -> bool {
+        let ev = if exposure_ev.is_finite() {
+            exposure_ev
+        } else {
+            0.0
+        };
+        let mut migrated = false;
+        if let Some(min) = self.legacy_min_ev.take() {
+            self.min_ev100 = REFERENCE_EV100 + min - ev;
+            migrated = true;
+        }
+        if let Some(max) = self.legacy_max_ev.take() {
+            self.max_ev100 = REFERENCE_EV100 + max - ev;
+            migrated = true;
+        }
+        migrated
     }
 }
 
@@ -1087,7 +1152,18 @@ mod tests {
         assert_eq!(g.lut_strength, 0.5);
         assert_eq!(g.saturation, 1.0);
         let a: AutoExposureSettings = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
-        assert!(a.enabled && a.max_ev > a.min_ev);
+        assert!(a.enabled && a.max_ev100 > a.min_ev100);
+        // Relative limits of older scenes become the same camera EV100 limits.
+        let mut old: AutoExposureSettings =
+            serde_json::from_str(r#"{"enabled":true,"min_ev":-5.0,"max_ev":5.0}"#).unwrap();
+        assert!(old.migrate_legacy(2.0));
+        assert_eq!((old.min_ev100, old.max_ev100), (8.0, 18.0));
+        assert!(!old.migrate_legacy(2.0), "once");
+        let saved = serde_json::to_value(old).unwrap();
+        assert!(saved.get("min_ev").is_none() && saved.get("min_ev100").is_some());
+        // A night's limits stay near its exposure.
+        let night = AutoExposureSettings::default().around(2.0);
+        assert_eq!((night.min_ev100, night.max_ev100), (11.0, 15.0));
     }
 
     #[test]

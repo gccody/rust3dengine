@@ -767,6 +767,15 @@ fn run_action(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, a: P
                 });
             }
         }
+        PanelAction::ToggleDebugView(view) => {
+            use ember_runtime::renderer::DebugView;
+            let index = DebugView::ALL.iter().position(|v| *v == view).unwrap_or(0);
+            ui.view.debug_view = if usize::from(ui.view.debug_view) == index {
+                0
+            } else {
+                u8::try_from(index).unwrap_or(0)
+            };
+        }
         PanelAction::Select(id) => {
             if core.active_world().contains(id) {
                 core.selection.set(Some(id));

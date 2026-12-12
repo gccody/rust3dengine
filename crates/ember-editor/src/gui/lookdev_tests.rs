@@ -393,7 +393,7 @@ fn odd_settings(s: &mut ember_runtime::core::scene::SceneSettings, inverted: boo
     f.height_falloff = 50.0;
     let a = &mut e.auto_exposure;
     a.enabled = true;
-    (a.min_ev, a.max_ev) = if inverted { (8.0, -8.0) } else { (-20.0, 18.0) };
+    (a.min_ev100, a.max_ev100) = if inverted { (23.0, 7.0) } else { (-5.0, 33.0) };
     a.speed_up = 50.0;
     a.speed_down = -1.0;
     let g = &mut e.grading;
@@ -464,7 +464,7 @@ fn displaying_every_section_and_light_never_changes_values() {
         }
         for label in [
             "Max opacity",
-            "Metering range",
+            "Camera EV100 limits",
             "Max lights",
             "Exposure offset",
             "Threshold",
@@ -985,5 +985,58 @@ fn a_card_folds_with_its_caret_while_a_search_is_active() {
     h.idle();
     h.idle();
     assert!(h.find("Speed to bright").is_some());
+    super::scene_settings::set_search_text(&h.ctx, "");
+}
+
+#[test]
+fn auto_exposure_in_a_night_scene_stays_night_and_the_meter_reads_the_view() {
+    use crate::core::SkyPreset;
+    let mut h = scene_settings();
+    h.core.apply_sky_preset(SkyPreset::Night).unwrap();
+    super::scene_settings::set_search_text(&h.ctx, "eye adaptation");
+    h.idle();
+    h.idle();
+    // The night preset holds auto exposure near its own exposure (+2 EV,
+    // camera EV100 13), whether or not it is on.
+    let a = h.core.settings.environment.auto_exposure;
+    assert_eq!((a.min_ev100, a.max_ev100), (11.0, 15.0));
+    // The limits are labelled as camera EV100.
+    assert!(h.find("Camera EV100 limits").is_some());
+    assert!(h.find_containing("EV100").is_some());
+    // The meter asks the viewport for readings while the card shows.
+    assert!(super::scene_settings::exposure::metering_wanted(&h.ctx));
+    assert!(
+        h.find_containing("open a Scene view").is_some()
+            || h.find_containing("View: EV100").is_some()
+    );
+    // A reading from the viewport shows as numbers and a histogram.
+    let reading = ember_runtime::render::ExposureReading {
+        scene_ev100: 6.0,
+        camera_ev100: 11.0,
+        target_ev100: Some(11.0),
+        histogram: vec![1.0 / 64.0; 64],
+    };
+    h.ctx.data_mut(|d| {
+        d.insert_temp(super::scene_settings::exposure::reading_id(), reading);
+    });
+    h.idle();
+    assert!(
+        h.find_containing("View: EV100 6.0 · camera: EV100 11.0")
+            .is_some(),
+        "{:?}",
+        h.texts_containing("EV100")
+    );
+    // False colour from the card, and back.
+    let fc = h.find_containing("False colour view").unwrap();
+    h.click(fc.center());
+    h.idle();
+    assert_eq!(
+        ember_runtime::renderer::DebugView::ALL[usize::from(h.ui.view.debug_view)],
+        ember_runtime::renderer::DebugView::FalseColor
+    );
+    let fc = h.find_containing("False colour view").unwrap();
+    h.click(fc.center());
+    h.idle();
+    assert_eq!(h.ui.view.debug_view, 0);
     super::scene_settings::set_search_text(&h.ctx, "");
 }

@@ -408,8 +408,10 @@ pub fn render_settings(env: &EnvironmentSettings) -> RenderSettings {
     s.grading = grading(&env.grading);
     let a = &env.auto_exposure;
     s.auto_exposure.enabled = a.enabled;
-    s.auto_exposure.min_ev = a.min_ev;
-    s.auto_exposure.max_ev = a.max_ev;
+    // Absolute camera EV100 limits, relative to the exposure reference for the renderer.
+    let reference = lookdev::REFERENCE_EV100;
+    s.auto_exposure.min_ev = a.min_ev100 - reference;
+    s.auto_exposure.max_ev = a.max_ev100 - reference;
     s.auto_exposure.speed_up = a.speed_up;
     s.auto_exposure.speed_down = a.speed_down;
     s.volumetric_fog = crate::render_lighting::volumetric_fog(&env.volumetric_fog);
@@ -4152,6 +4154,35 @@ impl SceneRenderer {
         self.renderer.request_gpu_timing();
     }
 
+    /// Runs the exposure meter on every frame for tools (see
+    /// [`ember_renderer::Renderer::set_exposure_metering`]).
+    pub fn set_exposure_metering(&mut self, on: bool) {
+        self.renderer.set_exposure_metering(on);
+    }
+
+    /// Whether the exposure meter runs on every frame.
+    #[must_use]
+    pub fn exposure_metering(&self) -> bool {
+        self.renderer.exposure_metering()
+    }
+
+    /// What the exposure meter measured in a recent frame, in camera EV100 (see
+    /// [`ExposureReading`]); `None` until metering or auto exposure produced a reading.
+    #[must_use]
+    pub fn exposure_reading(&self) -> Option<ExposureReading> {
+        self.renderer
+            .exposure_meter()
+            .map(ExposureReading::from_meter)
+    }
+
+    /// [`Self::exposure_reading`] after waiting for the readback in flight (tools and
+    /// tests that render a frame and want its measurement at once).
+    pub fn read_exposure_reading(&mut self, ctx: &GpuContext) -> Option<ExposureReading> {
+        self.renderer
+            .read_exposure_meter(ctx)
+            .map(ExposureReading::from_meter)
+    }
+
     /// Times each forward draw too while GPU timing is on (off by default; see
     /// [`ember_renderer::Renderer::set_draw_timing`]).
     pub fn set_draw_timing(&mut self, on: bool) {
@@ -5394,6 +5425,50 @@ fn record_frame_stats(stats: &ember_renderer::FrameStats) {
     profiler::record_counter("triangles", stats.triangles as f64);
 }
 
+/// An exposure meter reading ([`SceneRenderer::exposure_reading`]) on the camera's EV100
+/// scale (15 a sunny day, see [`lookdev::REFERENCE_EV100`]): what a light meter
+/// would say about the view and what the camera is set to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExposureReading {
+    /// The camera EV100 that would expose the view's average luminance as middle grey.
+    pub scene_ev100: f32,
+    /// The camera EV100 the frame was exposed with (the fixed exposure and compensations,
+    /// and eye adaptation when it is on).
+    pub camera_ev100: f32,
+    /// Where eye adaptation is heading (camera EV100), when it is on.
+    pub target_ev100: Option<f32>,
+    /// Share of the view in each histogram bin (see [`Self::bin_ev100`]).
+    pub histogram: Vec<f32>,
+}
+
+impl ExposureReading {
+    fn from_meter(m: &ember_renderer::ExposureMeter) -> Self {
+        let reference = lookdev::REFERENCE_EV100;
+        Self {
+            scene_ev100: reference + m.average_ev,
+            camera_ev100: reference - m.applied_stops(),
+            target_ev100: m
+                .auto_exposure
+                .then(|| reference - (m.exposure_stops - m.target_ev)),
+            histogram: m.histogram.clone(),
+        }
+    }
+
+    /// The scene EV100 at the centre of histogram bin `bin` (a pixel in it is exposed as
+    /// middle grey by a camera at that EV100).
+    #[must_use]
+    pub fn bin_ev100(bin: usize) -> f32 {
+        lookdev::REFERENCE_EV100 + ember_renderer::ExposureMeter::bin_ev(bin)
+    }
+
+    /// Stops between the camera's exposure and the scene's: positive when the view is
+    /// rendered brighter than a light meter would expose it.
+    #[must_use]
+    pub fn stops_over(&self) -> f32 {
+        self.scene_ev100 - self.camera_ev100
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5735,7 +5810,7 @@ mod tests {
         env.grading.saturation = 0.5;
         env.grading.lut_strength = 0.25;
         env.auto_exposure.enabled = true;
-        env.auto_exposure.max_ev = 3.0;
+        env.auto_exposure.max_ev100 = 18.0;
         env.hdri_rotation = 90.0;
         env.sky_intensity = 0.5;
         env.msaa_samples = 4;
@@ -5755,7 +5830,10 @@ mod tests {
         assert_eq!(s.fog.mode, ember_renderer::FogMode::ExponentialSquared);
         assert_eq!(s.grading.saturation, 0.5);
         assert_eq!(s.grading.lut_strength, 0.25);
-        assert!(s.auto_exposure.enabled && s.auto_exposure.max_ev == 3.0);
+        assert!(
+            s.auto_exposure.enabled && s.auto_exposure.max_ev == 3.0,
+            "EV100 18 is 3 over the reference"
+        );
         assert!((s.environment_rotation - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
         assert_eq!(s.sky_intensity, 0.5);
         assert_eq!(s.msaa_samples, 4);

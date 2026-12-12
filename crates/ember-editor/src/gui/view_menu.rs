@@ -17,7 +17,7 @@ use crate::core::EditorCore;
 /// Render modes in menu order: the lighting views together, then the material data, then
 /// the geometry and cost views. (`DebugView::ALL` is in the order the views were added,
 /// because the session stores an index into it.)
-const RENDER_MODES: [ember_runtime::renderer::DebugView; 13] = {
+const RENDER_MODES: [ember_runtime::renderer::DebugView; 14] = {
     use ember_runtime::renderer::DebugView as D;
     [
         D::Lit,
@@ -25,6 +25,7 @@ const RENDER_MODES: [ember_runtime::renderer::DebugView; 13] = {
         D::LightingOnly,
         D::IndirectLighting,
         D::Reflections,
+        D::FalseColor,
         D::LightmapDensity,
         D::Normals,
         D::Roughness,
