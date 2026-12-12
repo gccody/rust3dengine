@@ -143,6 +143,8 @@ pub struct ViewportState {
     /// is read only for an explicit other choice.
     #[serde(rename = "preview_lighting")]
     pub preview_environment: PreviewEnvironment,
+    /// The scene view's render switches (see [`super::show_flags`]).
+    pub show: super::show_flags::ShowFlags,
     /// Changed since the last save (a grid-height drag saves on release).
     #[serde(skip)]
     unsaved: bool,
@@ -188,6 +190,12 @@ fn parse_viewport_state(text: &str) -> Result<(ViewportState, usize), String> {
         match v.into_rust::<PreviewEnvironment>() {
             Ok(PreviewEnvironment::Scene) => {}
             Ok(e) => state.preview_environment = e,
+            Err(_) => dropped += 1,
+        }
+    }
+    if let Some(v) = field("show") {
+        match v.into_rust::<super::show_flags::ShowFlags>() {
+            Ok(f) => state.show = f,
             Err(_) => dropped += 1,
         }
     }
@@ -480,7 +488,7 @@ impl EditorCore {
 
     /// Saves the state; a failure is a warning (the change is in effect
     /// for this session anyway).
-    fn persist_viewport_state(&mut self) {
+    pub(super) fn persist_viewport_state(&mut self) {
         self.viewport.unsaved = false;
         if let Err(e) = self.save_viewport_state() {
             self.log

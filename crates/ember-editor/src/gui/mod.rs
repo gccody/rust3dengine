@@ -685,6 +685,9 @@ fn render_pane_images(
         .get(usize::from(ui.view.debug_view))
         .copied()
         .unwrap_or_default();
+    // The panes show the scene as the main view does (see `core::show_flags`).
+    let flags = core.show_flags();
+    let view_settings = flags.apply_settings(settings);
     for pane in 0..crate::core::view_panes::PANES {
         let Some(cam) = core.pane_camera(pane).filter(|_| pane != active) else {
             continue;
@@ -714,6 +717,7 @@ fn render_pane_images(
             continue;
         };
         scene.set_debug_view(view);
+        scene.set_baked_gi(flags.baked_gi);
         scene.set_lod_overrides(core.lod_previews());
         scene.sync_probe_bakes(core.probe_bake_generation());
         scene.set_background_loading(Some(
@@ -722,9 +726,9 @@ fn render_pane_images(
         scene.render(
             &gpu.ctx,
             world,
-            settings,
+            &view_settings,
             core.assets.as_ref(),
-            cam.desc(),
+            flags.apply_camera(cam.desc(), world, settings),
             lines,
             &overlay,
             &[],
@@ -1512,15 +1516,24 @@ impl App {
             let game_view = play_follow::through_game_camera(&self.core, &self.ui);
             // The game's HUD is also drawn over the view that follows the player.
             let hud = play_follow::game_owns_view(&self.core, &self.ui);
-            let camera = if game_view {
-                game_camera(world)
+            // The editor camera shows the scene as its show flags say (the game
+            // camera's look by default, see `core::show_flags`); the game and a
+            // sequence's cameras show the final image.
+            let (camera, settings, baked_gi) = if game_view {
+                (
+                    game_camera(world),
+                    std::borrow::Cow::Borrowed(settings),
+                    true,
+                )
             } else if let Some(shot) = self.ui.sequence_camera.filter(|_| self.core.play.is_none())
             {
                 // Locked to the sequence's camera cuts: its lens, exposure and depth of field.
-                shot
+                (shot, std::borrow::Cow::Borrowed(settings), true)
             } else {
-                self.core.editor_camera.desc()
+                let (camera, settings) = self.core.edit_view(world, settings);
+                (camera, settings, self.core.show_flags().baked_gi)
             };
+            gpu.scene.set_baked_gi(baked_gi);
             // HUD commands are in logical pixels; scale them to the view.
             let ui_cmds: std::borrow::Cow<'_, [ember_runtime::hud::UiCommand]> =
                 match (&self.core.play, hud) {
@@ -1603,7 +1616,7 @@ impl App {
             gpu.scene.render(
                 &gpu.ctx,
                 world,
-                settings,
+                &settings,
                 self.core.assets.as_ref(),
                 camera,
                 lines,

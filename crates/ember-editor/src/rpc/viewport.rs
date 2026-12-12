@@ -73,6 +73,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Get or set the height of the editor grid, which is also the plane objects are placed on when nothing is under the cursor. Saved per project. Returns {height}.",
     },
     MethodDoc {
+        name: "viewport.show_flags",
+        params: "flags?: {game_camera_post?, depth_of_field?, post_processing?, fog?, ambient_occlusion?, reflections?, screen_space_gi?, baked_gi?: bool}, reset?: bool",
+        doc: "Get or change what the scene view (and render.screenshot with camera \"editor\") renders: the primary game camera's exposure and grading (on) and depth of field (off), and switches that take post-processing, fog, ambient occlusion, screen-space reflections, screen-space GI or the baked GI of irradiance volumes out of the edit view only (all on). `reset` goes back to the game's view first. Saved per project. Returns {flags, differences: [labels of switches that differ from the game's view]}.",
+    },
+    MethodDoc {
         name: "selection.box",
         params: "min: [x,y], max: [x,y] (viewport pixels), viewport: [w,h], additive?: bool",
         doc: "Box selection through the editor camera: selects every visible object whose origin projects into the rectangle, as a click would given the current selection (an imported model, blockout piece or level folder is selected as a whole only when all of its visible parts are inside; with a group selected the box drills one level into it). `additive` keeps the current selection. Returns selection.get.",
@@ -329,6 +334,34 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             }
             Ok(json!({ "height": core.grid_height() }))
         })(),
+        "viewport.show_flags" => (|| {
+            use crate::core::show_flags::{SHOW_FLAGS, ShowFlags};
+            let mut flags = if opt_bool(p, "reset")?.unwrap_or(false) {
+                ShowFlags::default()
+            } else {
+                core.show_flags()
+            };
+            if let Some(given) = param(p, "flags") {
+                let Some(given) = given.as_object() else {
+                    return Err(RpcError::invalid_params("`flags` must be an object"));
+                };
+                for (name, v) in given {
+                    let flag = SHOW_FLAGS.iter().find(|f| f.name == name).ok_or_else(|| {
+                        RpcError::invalid_params(format!("unknown show flag `{name}`"))
+                    })?;
+                    let on = v.as_bool().ok_or_else(|| {
+                        RpcError::invalid_params(format!("`{name}` must be true or false"))
+                    })?;
+                    flag.set(&mut flags, on);
+                }
+            }
+            core.set_show_flags(flags);
+            let flags = core.show_flags();
+            Ok(json!({
+                "flags": serde_json::to_value(flags).map_err(|e| RpcError::app(e.to_string()))?,
+                "differences": flags.differences(),
+            }))
+        })(),
         "selection.box" => (|| {
             let min = req_vec2(p, "min")?;
             let max = req_vec2(p, "max")?;
@@ -487,6 +520,35 @@ mod tests {
         assert!(call(&mut core, "camera.bookmark_save", json!({})).is_err());
         let c = call(&mut core, "camera.bookmark_clear", json!({"slot": 2})).unwrap();
         assert_eq!(c["cleared"], true);
+    }
+
+    #[test]
+    fn show_flags_over_rpc() {
+        let (_d, mut core) = project();
+        let f = call(&mut core, "viewport.show_flags", json!({})).unwrap();
+        assert_eq!(f["flags"]["game_camera_post"], true);
+        assert_eq!(f["differences"], json!([]));
+        let f = call(
+            &mut core,
+            "viewport.show_flags",
+            json!({"flags": {"fog": false, "baked_gi": false}}),
+        )
+        .unwrap();
+        assert_eq!(f["flags"]["fog"], false);
+        assert_eq!(f["differences"], json!(["Fog off", "Baked GI off"]));
+        assert!(!core.show_flags().baked_gi);
+        for bad in [
+            json!({"flags": {"sparkles": false}}),
+            json!({"flags": {"fog": 1}}),
+            json!({"flags": []}),
+        ] {
+            assert!(
+                call(&mut core, "viewport.show_flags", bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        let f = call(&mut core, "viewport.show_flags", json!({"reset": true})).unwrap();
+        assert_eq!(f["differences"], json!([]));
     }
 
     #[test]

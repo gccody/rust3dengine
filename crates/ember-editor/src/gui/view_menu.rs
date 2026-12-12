@@ -38,6 +38,9 @@ const RENDER_MODES: [ember_runtime::renderer::DebugView; 12] = {
 /// The menu's contents.
 pub fn contents(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let max_h = (m.ctx().content_rect().height() - 120.0).max(160.0);
+    // A popup's area starts at egui's default area size (400 points high):
+    // give the menu the window's height before it decides to scroll.
+    m.set_max_height(max_h);
     egui::ScrollArea::vertical().max_height(max_h).show(m, |m| {
         m.checkbox(&mut ui.view.grid, "Grid");
         m.checkbox(&mut ui.view.icons, "Light, camera and sound icons");
@@ -92,10 +95,40 @@ pub fn contents(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 }
             }
         });
+        m.menu_button(format!("{}  Show", icons::SLIDERS_HORIZONTAL), |m| {
+            show_rows(m, core);
+        });
         m.menu_button(format!("{}  Camera and mouse", icons::VIDEO_CAMERA), |m| {
             camera_rows(m, core, ui);
         });
     });
+}
+
+/// The edit view's show flags (see `core::show_flags`): the game camera's look and the
+/// features that can be taken out of the view while working.
+fn show_rows(m: &mut Ui, core: &mut EditorCore) {
+    use crate::core::show_flags::{SHOW_FLAGS, ShowFlags};
+    let mut flags = core.show_flags();
+    for (i, f) in SHOW_FLAGS.iter().enumerate() {
+        if i == 2 {
+            m.separator();
+        }
+        let mut on = f.get(&flags);
+        if m.checkbox(&mut on, f.label).on_hover_text(f.tip).changed() {
+            f.set(&mut flags, on);
+        }
+    }
+    m.separator();
+    if m.add_enabled(
+        flags != ShowFlags::default(),
+        egui::Button::new("Show the game's view"),
+    )
+    .on_hover_text("Everything on, with the game camera's exposure and grading")
+    .clicked()
+    {
+        flags = ShowFlags::default();
+    }
+    core.set_show_flags(flags);
 }
 
 /// Fly speed, look sensitivity, field of view and the mouse options.

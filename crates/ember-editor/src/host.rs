@@ -226,17 +226,26 @@ fn capture_lit(
         }
         _ => Vec::new(),
     };
-    let cam = match camera {
-        CameraChoice::Game => game_camera(world),
-        CameraChoice::Editor => core.editor_camera.desc(),
+    // The editor camera sees the scene as the scene view's show flags say.
+    let (cam, settings, baked_gi) = match camera {
+        CameraChoice::Game => (
+            game_camera(world),
+            std::borrow::Cow::Borrowed(settings),
+            true,
+        ),
+        CameraChoice::Editor => {
+            let (cam, settings) = core.edit_view(world, settings);
+            (cam, settings, core.show_flags().baked_gi)
+        }
     };
+    renderer.set_baked_gi(baked_gi);
     renderer.set_lod_overrides(core.lod_previews());
     renderer.sync_probe_bakes(core.probe_bake_generation());
     let pixels = renderer
         .render_to_rgba(
             ctx,
             world,
-            settings,
+            &settings,
             core.assets.as_ref(),
             cam,
             lines,

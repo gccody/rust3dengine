@@ -463,7 +463,21 @@ and skip fog, bloom, eye adaptation, grading and FXAA; the sky is black in them.
 through exposure and tonemapping like the final image (the last two skip fog). `DebugView::ALL`
 only ever grows at the end, because the editor stores an index into it; each view's shader id is
 fixed (`shader_id`), so the menu order is free (the editor's View › Render mode groups the
-lighting views first). The editor's View › *Light probes* overlay (`gui/probe_view.rs`) draws
+lighting views first), and a chip in the view's top-left corner names the render mode and
+any show flag that differs from the game's view, with a **Reset** button, so a view left in
+*Lighting only* is never mistaken for the final image.
+
+The editor's scene view shows the game's look (`core::show_flags`, View › Show,
+`viewport.show_flags` over RPC, saved in `.ember/viewport.ron`): the editor camera takes the
+primary game camera's exposure compensation and, when it overrides the grading, its grading,
+so what an artist grades in the editor is what the game shows; the game camera's depth of
+field is opt-in. The other switches take a feature out of the edit view only (the scene does
+not change): post-processing (grading, LUT, bloom, vignette, grain, chromatic aberration,
+lens dirt; exposure and tone mapping stay, and post-process volumes are ignored), fog
+(distance, height and volumetric), SSAO, SSR, SSGI and the baked GI of irradiance volumes
+(`SceneRenderer::set_baked_gi`; probe captures keep it). Turning SSGI off shows the baked GI
+on its own; turning baked GI off shows the scene before the bake. The quad panes and
+`render.screenshot` with `camera: "editor"` render the same way. The editor's View › *Light probes* overlay (`gui/probe_view.rs`) draws
 every active irradiance volume's probes as small diamonds whose faces show the light baked from
 that direction (red crosses: probes the bake found inside geometry, grey crosses: a volume not
 baked yet) and every reflection probe's capture point and box. The bake's scale is checked

@@ -1350,6 +1350,8 @@ pub struct SceneRenderer {
     /// Modification time of the uploaded LUT file.
     lut_files: FileTimes,
     debug_view: DebugView,
+    /// Irradiance volumes light the frames (an editor view switches them off to compare).
+    baked_gi: bool,
     last_render: Option<Instant>,
     errors: Vec<String>,
     draws: Vec<DrawItem>,
@@ -1755,6 +1757,7 @@ impl SceneRenderer {
             lut: None,
             lut_files: Vec::new(),
             debug_view: DebugView::Lit,
+            baked_gi: true,
             last_render: None,
             errors: Vec::new(),
             draws: Vec::new(),
@@ -1969,6 +1972,12 @@ impl SceneRenderer {
     /// The current debug view.
     pub fn debug_view(&self) -> DebugView {
         self.debug_view
+    }
+
+    /// Whether irradiance volumes light the following frames (on by default). The editor
+    /// switches them off to show a scene without its baked GI; probe captures keep them.
+    pub fn set_baked_gi(&mut self, on: bool) {
+        self.baked_gi = on;
     }
 
     /// Drops every cached material asset whose file changed on disk (or appeared or
@@ -4247,7 +4256,11 @@ impl SceneRenderer {
             reflection_probes: self.probes.descs(),
             time: self.time,
             decals: &self.decals,
-            irradiance_volumes: self.lighting.volume_descs(),
+            irradiance_volumes: if self.baked_gi {
+                self.lighting.volume_descs()
+            } else {
+                &[]
+            },
             area_lights: self.lighting.area_lights(),
         };
         PreparedScene {
@@ -4379,7 +4392,11 @@ impl SceneRenderer {
             reflection_probes: self.probes.descs(),
             time: self.time,
             decals: &self.decals,
-            irradiance_volumes: self.lighting.volume_descs(),
+            irradiance_volumes: if self.baked_gi {
+                self.lighting.volume_descs()
+            } else {
+                &[]
+            },
             area_lights: self.lighting.area_lights(),
         };
         let hud = &mut self.hud;

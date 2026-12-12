@@ -41,6 +41,7 @@ pub mod mesh_edit;
 pub mod scatter;
 mod script_attach;
 pub mod script_list;
+pub mod show_flags;
 pub mod sky_presets;
 pub use collider_fit::{FitShape, fit_shape};
 pub use script_attach::{AttachOutcome, body_label, body_name};

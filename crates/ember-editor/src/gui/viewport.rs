@@ -1691,6 +1691,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
     if let Some(band) = ui.view_tools.place_band {
         place_palette::strip(&ctx, core, ui, band);
     }
+    view_mode_chip(&ctx, core, ui, rect);
     stats_overlay(&ctx, core, ui, rect);
 }
 
@@ -1896,6 +1897,57 @@ fn stats_overlay(ctx: &egui::Context, core: &EditorCore, ui: &UiState, rect: Rec
                 });
             });
     }
+}
+
+/// What the edit view shows differently from the game: the render mode when it is not
+/// the lit image, and the show flags that differ from the game's view ("Lighting only ·
+/// Fog off"). Empty for the game's view.
+pub fn view_mode_text(debug_view: u8, flags: &crate::core::show_flags::ShowFlags) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let view = ember_runtime::renderer::DebugView::ALL
+        .get(usize::from(debug_view))
+        .copied()
+        .unwrap_or_default();
+    if view != ember_runtime::renderer::DebugView::Lit {
+        parts.push(debug_view_label(view).to_owned());
+    }
+    parts.extend(flags.differences());
+    parts.join(" · ")
+}
+
+/// A chip in the view's top-left corner naming the render mode and switched-off features
+/// while the view is not the game's look, with a button back to it, so a view left in
+/// "Lighting only" or without fog is never mistaken for the final image.
+fn view_mode_chip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: Rect) {
+    let text = view_mode_text(ui.view.debug_view, &core.show_flags());
+    if text.is_empty() {
+        return;
+    }
+    egui::Area::new(egui::Id::unique("viewport_view_mode"))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min + egui::vec2(8.0, 8.0))
+        .show(ctx, |a| {
+            overlay_frame().show(a, |a| {
+                a.set_max_width((rect.width() * 0.6).max(160.0));
+                a.horizontal(|a| {
+                    a.label(RichText::new(icons::EYE).color(PALETTE.accent));
+                    a.add(
+                        egui::Label::new(RichText::new(&text).size(12.0).color(PALETTE.text))
+                            .truncate(),
+                    )
+                    .on_hover_text(format!(
+                        "The view is not showing the final image: {text}. Change it in View › Render mode and View › Show."
+                    ));
+                    if a.small_button("Reset")
+                        .on_hover_text("Back to the lit image with everything the game shows")
+                        .clicked()
+                    {
+                        ui.view.debug_view = 0;
+                        core.set_show_flags(crate::core::show_flags::ShowFlags::default());
+                    }
+                });
+            });
+        });
 }
 
 /// The frame of the floating scene-view toolbars.
@@ -2777,6 +2829,30 @@ mod tests {
         capture_game_input(&mut core, &mut ui);
         input(&mut core).set_mouse_position(Vec2::new(5.0, 5.0));
         assert_eq!(input(&mut core).mouse_delta(), Vec2::ZERO);
+    }
+
+    #[test]
+    fn the_view_names_what_differs_from_the_game() {
+        use crate::core::show_flags::ShowFlags;
+        let game = ShowFlags::default();
+        assert_eq!(view_mode_text(0, &game), "");
+        let lighting = ember_runtime::renderer::DebugView::ALL
+            .iter()
+            .position(|v| *v == ember_runtime::renderer::DebugView::LightingOnly)
+            .unwrap() as u8;
+        let no_fog = ShowFlags { fog: false, ..game };
+        assert_eq!(
+            view_mode_text(lighting, &no_fog),
+            format!(
+                "{} · Fog off",
+                debug_view_label(ember_runtime::renderer::DebugView::LightingOnly)
+            )
+        );
+        assert_eq!(
+            view_mode_text(200, &game),
+            "",
+            "unknown modes are the lit image"
+        );
     }
 
     #[test]
