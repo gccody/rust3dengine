@@ -1764,15 +1764,19 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                     let game_ui_tip = "Game UI preview: show the scene's menus and HUD in the \
                         view. They are faded until you select a UI canvas or element (in the \
                         Hierarchy, or by clicking it where nothing 3D is behind it); see View";
-                    if widgets::icon_text_toggle(
-                        a,
-                        ui.view.game_ui,
-                        icons::SQUARES_FOUR,
-                        "UI",
-                        game_ui_tip,
-                    )
-                    .clicked()
-                    {
+                    // Labelled where there is room; the icon alone on a laptop.
+                    let game_ui = if bar.width() >= SNAP_FIELDS_WIDTH {
+                        widgets::icon_text_toggle(
+                            a,
+                            ui.view.game_ui,
+                            icons::SQUARES_FOUR,
+                            "UI",
+                            game_ui_tip,
+                        )
+                    } else {
+                        widgets::icon_toggle(a, ui.view.game_ui, icons::SQUARES_FOUR, game_ui_tip)
+                    };
+                    if game_ui.clicked() {
                         commands::run(Command::ToggleGameUi, &ctx, core, ui);
                     }
                     if widgets::icon_toggle(a, ui.view.grid, icons::GRID_FOUR, "Grid").clicked() {
