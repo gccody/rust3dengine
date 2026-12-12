@@ -1580,7 +1580,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 ui.prefs_save_now |= ui.prefs_dirty;
             }
         }
-        Dialog::Shortcuts => super::keymap_ui::dialog(ctx, ui),
+        Dialog::Shortcuts => super::keymap_ui::dialog(ctx, ui, &super::plugins_ui::actions(core)),
         Dialog::InputActions => super::input_actions_ui::dialog(ctx, core, ui),
         Dialog::About => {
             let (done, esc) = modal(ctx, "about", "About Ember", icons::FIRE, 380.0, |u| {

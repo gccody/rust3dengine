@@ -8,6 +8,12 @@
 //! overrides, stored in the editor preferences as readable text
 //! (`"Ctrl+Shift+S"`) under a stable command id (`"save_as"`).
 //!
+//! Editor plugins' menu items and commands are bindable too
+//! ([`KeymapPrefs::plugins`]): they have no preset keys, are stored by
+//! [`plugin_action_id`] (`"editor/ring_tool.spk::spawn_ring"`) and take
+//! part in the same conflict checks as the commands, so a key never
+//! silently does two things.
+//!
 //! The keymap the GUI uses is installed into the egui context each frame
 //! ([`install`]); code that only has the context (menus, tooltips) reads it
 //! with [`current`], which falls back to Ember's defaults (unit tests, the
@@ -125,6 +131,31 @@ pub struct KeymapPrefs {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub other_presets: BTreeMap<String, Overrides>,
+    /// Keys of editor plugins' actions, by [`plugin_action_id`] (the same
+    /// in every preset: plugins have no preset keys).
+    #[serde(
+        deserialize_with = "lenient_overrides",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub plugins: Overrides,
+}
+
+/// The id a plugin action's keys are stored under: its plugin file and
+/// function (`"editor/ring_tool.spk::spawn_ring"`).
+pub fn plugin_action_id(plugin: &str, function: &str) -> String {
+    format!("{plugin}::{function}")
+}
+
+/// Reads bindings from preference texts: readable, distinct, at most
+/// [`MAX_BINDINGS`].
+fn parse_list(texts: &[String]) -> Vec<KeyboardShortcut> {
+    let mut list: Vec<KeyboardShortcut> = Vec::new();
+    for s in texts.iter().filter_map(|t| parse_binding(t)) {
+        if !list.contains(&s) && list.len() < MAX_BINDINGS {
+            list.push(s);
+        }
+    }
+    list
 }
 
 fn lenient_preset<'de, D: serde::Deserializer<'de>>(d: D) -> Result<KeymapPreset, D::Error> {
@@ -215,6 +246,34 @@ impl KeymapPrefs {
                     self.other_presets.insert(p.name(), o);
                 }
             }
+        }
+        let plugins = std::mem::take(&mut self.plugins);
+        for (id, texts) in plugins {
+            if self.plugins.len() >= MAX_OVERRIDES {
+                break;
+            }
+            let list = parse_list(&texts);
+            if id.contains("::") && id.len() <= 512 && !list.is_empty() {
+                self.plugins
+                    .insert(id, list.iter().map(format_binding).collect());
+            }
+        }
+    }
+
+    /// Sets the keys of a plugin action ([`plugin_action_id`]); none
+    /// removes its entry.
+    pub fn set_plugin(&mut self, id: &str, bindings: &[KeyboardShortcut]) {
+        let mut list: Vec<KeyboardShortcut> = Vec::new();
+        for s in bindings {
+            if !list.contains(s) && list.len() < MAX_BINDINGS {
+                list.push(*s);
+            }
+        }
+        if list.is_empty() {
+            self.plugins.remove(id);
+        } else {
+            self.plugins
+                .insert(id.to_string(), list.iter().map(format_binding).collect());
         }
     }
 
@@ -705,10 +764,12 @@ pub struct Conflict {
     pub second: Command,
 }
 
-/// Effective bindings of every bindable command.
+/// Effective bindings of every bindable command and plugin action.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Keymap {
     entries: Vec<(Command, Vec<KeyboardShortcut>)>,
+    /// Plugin actions with keys, by [`plugin_action_id`].
+    plugins: Vec<(String, Vec<KeyboardShortcut>)>,
 }
 
 impl Default for Keymap {
@@ -725,21 +786,72 @@ impl Keymap {
             .iter()
             .map(|&cmd| {
                 let bindings = match prefs.overrides.get(&command_id(cmd)) {
-                    Some(texts) => {
-                        let mut list: Vec<KeyboardShortcut> = Vec::new();
-                        for s in texts.iter().filter_map(|t| parse_binding(t)) {
-                            if !list.contains(&s) && list.len() < MAX_BINDINGS {
-                                list.push(s);
-                            }
-                        }
-                        list
-                    }
+                    Some(texts) => parse_list(texts),
                     None => preset_bindings(prefs.preset, cmd),
                 };
                 (cmd, bindings)
             })
             .collect();
-        Self { entries }
+        let plugins = prefs
+            .plugins
+            .iter()
+            .map(|(id, texts)| (id.clone(), parse_list(texts)))
+            .filter(|(_, list)| !list.is_empty())
+            .collect();
+        Self { entries, plugins }
+    }
+
+    /// The keys of a plugin action ([`plugin_action_id`]).
+    pub fn plugin_bindings(&self, id: &str) -> &[KeyboardShortcut] {
+        self.plugins
+            .iter()
+            .find(|(p, _)| p == id)
+            .map(|(_, b)| b.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Every plugin action with keys, by id.
+    pub fn plugin_entries(&self) -> &[(String, Vec<KeyboardShortcut>)] {
+        &self.plugins
+    }
+
+    /// The plugin actions (other than `except`) bound to `shortcut`.
+    pub fn plugin_users_of(
+        &self,
+        shortcut: &KeyboardShortcut,
+        except: Option<&str>,
+    ) -> Vec<String> {
+        self.plugins
+            .iter()
+            .filter(|(id, b)| Some(id.as_str()) != except && b.contains(shortcut))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Every command bound to `shortcut` (what a plugin action would
+    /// compete with).
+    pub fn commands_using(&self, shortcut: &KeyboardShortcut) -> Vec<Command> {
+        self.entries
+            .iter()
+            .filter(|(_, b)| b.contains(shortcut))
+            .map(|(c, _)| *c)
+            .collect()
+    }
+
+    /// Plugin keys that a command or another plugin action also has:
+    /// (plugin action id, key). The command wins such a key.
+    pub fn plugin_conflicts(&self) -> Vec<(String, KeyboardShortcut)> {
+        let mut out = Vec::new();
+        for (i, (id, keys)) in self.plugins.iter().enumerate() {
+            for s in keys {
+                let shared = !self.commands_using(s).is_empty()
+                    || self.plugins[..i].iter().any(|(_, b)| b.contains(s));
+                if shared {
+                    out.push((id.clone(), *s));
+                }
+            }
+        }
+        out
     }
 
     /// The bindings of a command (empty when unbound or not bindable).
@@ -934,6 +1046,40 @@ impl KeymapCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_actions_keep_their_keys_and_conflicts_are_found() {
+        let mut prefs = KeymapPrefs::default();
+        let id = plugin_action_id("editor/ring_tool.spk", "spawn_ring");
+        assert_eq!(id, "editor/ring_tool.spk::spawn_ring");
+        let k = parse_binding("Ctrl+Alt+R").unwrap();
+        prefs.set_plugin(&id, &[k]);
+        let map = Keymap::new(&prefs);
+        assert_eq!(map.plugin_bindings(&id), &[k]);
+        assert!(map.plugin_conflicts().is_empty());
+        assert_eq!(map.plugin_users_of(&k, None), vec![id.clone()]);
+        assert!(map.plugin_users_of(&k, Some(&id)).is_empty());
+        // A key a command has is a conflict.
+        let save = map.primary(Command::Save).unwrap();
+        prefs.set_plugin(&id, &[k, save]);
+        let map = Keymap::new(&prefs);
+        assert_eq!(map.plugin_conflicts(), vec![(id.clone(), save)]);
+        // Kept through a save and a hand edit; junk is dropped.
+        let json = serde_json::to_string(&prefs).unwrap();
+        let mut back: KeymapPrefs = serde_json::from_str(&json).unwrap();
+        back.plugins
+            .insert("no separator".into(), vec!["F2".into()]);
+        back.plugins
+            .insert("a.spk::f".into(), vec!["not a key".into()]);
+        back.sanitize();
+        assert_eq!(back.plugins.len(), 1);
+        assert_eq!(Keymap::new(&back).plugin_bindings(&id), &[k, save]);
+        // Switching presets keeps them.
+        back.switch_preset(KeymapPreset::Godot);
+        assert_eq!(Keymap::new(&back).plugin_bindings(&id).len(), 2);
+        prefs.set_plugin(&id, &[]);
+        assert!(prefs.plugins.is_empty());
+    }
 
     #[test]
     fn ids_are_snake_case_and_round_trip() {

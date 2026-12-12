@@ -1981,7 +1981,28 @@ pub fn handle_shortcuts(
     let mut fire = Vec::new();
     let mut refused: Option<(Command, KeyboardShortcut)> = None;
     let menu_open = ctx.data(|d| d.get_temp::<bool>(menu_open_id())) == Some(true);
+    let mut plugin_fire: Vec<String> = Vec::new();
     ctx.input_mut(|i| {
+        // Keys given to editor plugins' menu items and commands (Keyboard
+        // Shortcuts > Editor plugins) work like global commands: not while
+        // the game or a fly camera has the keyboard, not as typing in a
+        // text field, not inside an open edit.
+        if !game && !core.is_editing() {
+            for (id, keys) in keymap.plugin_entries() {
+                for shortcut in keys {
+                    let fly_key =
+                        shortcut.modifiers.is_none() || shortcut.modifiers == Modifiers::SHIFT;
+                    if (text_focus && blocked_by_text(Command::ReloadPlugins, shortcut))
+                        || (flying && fly_key)
+                    {
+                        continue;
+                    }
+                    if super::keymap::consume_exact(i, shortcut) && !plugin_fire.contains(id) {
+                        plugin_fire.push(id.clone());
+                    }
+                }
+            }
+        }
         for (cmd, shortcut, _) in keymap.match_order() {
             // Esc closing a menu (a right-click menu, say) does only that.
             if menu_open && shortcut.logical_key == Key::Escape && shortcut.modifiers.is_none() {
@@ -2074,6 +2095,28 @@ pub fn handle_shortcuts(
     }
     for cmd in fire {
         run(cmd, ctx, core, ui);
+    }
+    for id in plugin_fire {
+        run_plugin_key(core, ui, &id);
+    }
+}
+
+/// Runs the plugin action a key is bound to (`plugin::function`), or says
+/// why it cannot: its plugin is not running (deleted, failed to load,
+/// switched off) or no longer has that menu item.
+fn run_plugin_key(core: &mut EditorCore, ui: &mut UiState, id: &str) {
+    let Some((plugin, function)) = id.rsplit_once("::") else {
+        return;
+    };
+    let found = super::plugins_ui::actions(core)
+        .into_iter()
+        .any(|a| a.plugin == plugin && a.function == function);
+    if found {
+        super::plugins_ui::run_action(core, ui, plugin, function);
+    } else {
+        ui.status(format!(
+            "The key is bound to {function} of {plugin}, which is not running. Fix the plugin and use Tools > Reload Editor Plugins, or change the key in Keyboard Shortcuts."
+        ));
     }
 }
 

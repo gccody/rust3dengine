@@ -149,9 +149,19 @@ fn menu_level(m: &mut Ui, rows: &[ActionRow], depth: usize, chosen: &mut Option<
         };
         if parts.len() == depth + 1 {
             let tip = format!("{} ({})", r.function, r.plugin);
-            if m.button(format!("{}  {head}", icons::PUZZLE_PIECE))
-                .on_hover_text(tip)
-                .clicked()
+            let keys = super::keymap::current(m.ctx());
+            let id = super::keymap::plugin_action_id(&r.plugin, &r.function);
+            let shortcut = keys
+                .plugin_bindings(&id)
+                .first()
+                .map(|s| m.ctx().format_shortcut(s))
+                .unwrap_or_default();
+            if m.add(
+                egui::Button::new(format!("{}  {head}", icons::PUZZLE_PIECE))
+                    .shortcut_text(shortcut),
+            )
+            .on_hover_text(tip)
+            .clicked()
             {
                 *chosen = Some(r.clone());
                 m.close();
@@ -519,6 +529,57 @@ fn run() { scene.create("Tool ran") }
         assert!(state.pending().is_empty());
         state.push("p", "k", EventValue::Float(2.0));
         assert_eq!(state.pending().len(), 1);
+    }
+
+    #[test]
+    fn a_key_given_to_a_plugin_menu_item_runs_it() {
+        use crate::gui::harness::Harness;
+        use crate::gui::keymap;
+        use egui::{Key, KeyboardShortcut, Modifiers};
+        let mut h = Harness::new();
+        h.core.write_script("editor/ring.spk", RING, false).unwrap();
+        h.idle();
+        let id = keymap::plugin_action_id("editor/ring.spk", "ring");
+        let chord = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::R);
+        h.ui.prefs.keymap.set_plugin(&id, &[chord]);
+        // The binding survives a save and load of the preferences.
+        let json = serde_json::to_string(&h.ui.prefs.keymap).unwrap();
+        let back: keymap::KeymapPrefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(keymap::Keymap::new(&back).plugin_bindings(&id), &[chord]);
+        // The Keyboard Shortcuts window lists the menu item with its key.
+        h.ui.dialog = Some(crate::gui::state::Dialog::Shortcuts);
+        h.idle();
+        h.idle();
+        // The search has the keyboard; it finds plugin rows too.
+        h.type_text("spawn");
+        h.idle();
+        assert!(h.find("Editor plugins").is_some(), "the plugin section");
+        assert!(
+            h.find_containing("Level › Spawn Ring").is_some(),
+            "the plugin's menu item is listed"
+        );
+        h.ui.dialog = None;
+        h.idle();
+        h.key(Key::R, Modifiers::COMMAND | Modifiers::ALT);
+        h.idle();
+        assert!(
+            h.core.world.find_by_name("Ring").is_some(),
+            "the key ran it"
+        );
+        // A key whose plugin is gone says so instead of doing nothing.
+        let gone = keymap::plugin_action_id("editor/gone.spk", "ring");
+        let f9 = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::G);
+        h.ui.prefs.keymap.set_plugin(&gone, &[f9]);
+        h.idle();
+        h.key(Key::G, Modifiers::COMMAND | Modifiers::ALT);
+        h.idle();
+        assert!(
+            h.ui.status
+                .as_ref()
+                .is_some_and(|s| s.0.contains("not running")),
+            "{:?}",
+            h.ui.status
+        );
     }
 
     const DOOR: &str = "export var open = false\n";

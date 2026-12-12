@@ -664,7 +664,7 @@ fn the_recorder_refuses_a_key_a_debugger_command_uses() {
     });
     h.key(Key::F9, Modifiers::NONE);
     let pending = h.ui.keymap_edit.pending.clone().expect("asks first");
-    assert_eq!(pending.others, vec![Command::DebugToggleBreakpoint]);
+    assert_eq!(pending.users.commands, vec![Command::DebugToggleBreakpoint]);
     // A clipboard chord is refused with an explanation.
     h.ui.keymap_edit.pending = None;
     h.ui.keymap_edit.capture = Some(super::keymap_ui::Capture {

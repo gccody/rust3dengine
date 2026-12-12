@@ -76,6 +76,14 @@ palette too. The function must exist and take no parameters; that is checked
 when you register it, so a typo stops the plugin at load with a clear error
 instead of failing on the first click.
 
+Menu items, commands and tools can have keyboard shortcuts: **Help →
+Keyboard Shortcuts** lists them under **Editor plugins** (search finds them
+like any command), and a key is recorded, added, moved and conflict-checked
+exactly like a built-in command's. The keys are saved with your preferences
+by plugin file and function, so they survive editor restarts and plugin
+reloads, and the Tools menu shows them next to the item. A key whose plugin
+is not running (deleted, stopped by an error) says so in the status bar.
+
 Every call a user starts (a menu item, a command, a tool, a dialog button) is
 **one undo step**, labelled after the plugin and the item
 (`ring_tool: Spawn Ring`), however many entities it creates or changes.

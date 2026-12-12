@@ -8,6 +8,11 @@
 //! once, and menus, the command palette and tooltips show them on the next
 //! frame because they all read the same keymap.
 //!
+//! The menu items and commands of the project's editor plugins are listed
+//! below the commands (**Editor plugins**) and bound the same way; their
+//! keys are kept with the preferences ([`KeymapPrefs::plugins`]) and run
+//! the action like its Tools menu item.
+//!
 //! The window opens with the keyboard in its search field, so typing
 //! searches (as in VS Code's and Rider's keymap editors). Recording a key
 //! is only ever started by a click on a binding or its **+**, and any
@@ -33,16 +38,59 @@ pub struct Capture {
     pub replace: Option<usize>,
 }
 
+/// A plugin action's binding being recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginCapture {
+    /// The action ([`keymap::plugin_action_id`]).
+    pub id: String,
+    /// Index of the binding being replaced (`None`: a new one is added).
+    pub replace: Option<usize>,
+}
+
+/// What a recorded key is for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BindTarget {
+    /// A command.
+    Command(Capture),
+    /// An editor plugin's action.
+    Plugin(PluginCapture),
+}
+
+/// The commands and plugin actions that already use a key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyUsers {
+    /// Commands bound to it.
+    pub commands: Vec<Command>,
+    /// Plugin actions bound to it ([`keymap::plugin_action_id`]).
+    pub plugins: Vec<String>,
+}
+
+impl KeyUsers {
+    /// Nobody uses the key.
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty() && self.plugins.is_empty()
+    }
+
+    /// Their names, commands first (plugin actions by `label`).
+    pub fn names(&self, label: impl Fn(&str) -> String) -> Vec<String> {
+        self.commands
+            .iter()
+            .map(|c| c.label().to_string())
+            .chain(self.plugins.iter().map(|id| label(id)))
+            .collect()
+    }
+}
+
 /// A recorded key that other commands already use, waiting for the user's
 /// decision.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingConflict {
     /// What was being recorded.
-    pub capture: Capture,
+    pub target: BindTarget,
     /// The pressed keys.
     pub shortcut: KeyboardShortcut,
-    /// Commands that would lose the key.
-    pub others: Vec<Command>,
+    /// What would lose the key.
+    pub users: KeyUsers,
 }
 
 /// Shortcut editor state.
@@ -52,6 +100,11 @@ pub struct KeymapEditState {
     pub filter: String,
     /// Recording a binding.
     pub capture: Option<Capture>,
+    /// Recording a plugin action's binding.
+    pub plugin_capture: Option<PluginCapture>,
+    /// Names of the running plugins' actions by id (for messages), as
+    /// the window last listed them.
+    pub plugin_labels: std::collections::BTreeMap<String, String>,
     /// A recorded key that needs confirmation.
     pub pending: Option<PendingConflict>,
     /// "Reset all" asked for confirmation.
@@ -98,31 +151,74 @@ pub fn captured_input(events: &[egui::Event]) -> Option<CaptureInput> {
     })
 }
 
-/// Binds `shortcut` as recorded by `capture`. When other commands use the
-/// key, nothing changes unless `take` is set (then the key moves: it is
-/// removed from them); the competing commands are returned as the error.
+/// Binds `shortcut` as recorded by `capture`. When other commands (or
+/// plugin actions) use the key, nothing changes unless `take` is set (then
+/// the key moves: it is removed from them); the competitors are returned
+/// as the error.
 pub fn apply_binding(
     prefs: &mut KeymapPrefs,
     capture: Capture,
     shortcut: KeyboardShortcut,
     take: bool,
-) -> Result<(), Vec<Command>> {
+) -> Result<(), KeyUsers> {
     let map = Keymap::new(prefs);
-    let others = map.users_of(&shortcut, capture.cmd);
-    if !others.is_empty() && !take {
-        return Err(others);
+    let users = KeyUsers {
+        commands: map.users_of(&shortcut, capture.cmd),
+        plugins: map.plugin_users_of(&shortcut, None),
+    };
+    if !users.is_empty() && !take {
+        return Err(users);
     }
-    for other in others {
-        let rest: Vec<KeyboardShortcut> = map
-            .bindings(other)
-            .iter()
-            .copied()
-            .filter(|s| *s != shortcut)
-            .collect();
-        prefs.set(other, &rest);
+    take_key(prefs, &map, &users, shortcut);
+    let list = with_binding(map.bindings(capture.cmd), capture.replace, shortcut);
+    prefs.set(capture.cmd, &list);
+    Ok(())
+}
+
+/// [`apply_binding`] for a plugin action: it competes with every command
+/// and the other plugin actions bound to the key.
+pub fn apply_plugin_binding(
+    prefs: &mut KeymapPrefs,
+    capture: &PluginCapture,
+    shortcut: KeyboardShortcut,
+    take: bool,
+) -> Result<(), KeyUsers> {
+    let map = Keymap::new(prefs);
+    let users = KeyUsers {
+        commands: map.commands_using(&shortcut),
+        plugins: map.plugin_users_of(&shortcut, Some(&capture.id)),
+    };
+    if !users.is_empty() && !take {
+        return Err(users);
     }
-    let mut list = map.bindings(capture.cmd).to_vec();
-    match capture.replace {
+    take_key(prefs, &map, &users, shortcut);
+    let list = with_binding(map.plugin_bindings(&capture.id), capture.replace, shortcut);
+    prefs.set_plugin(&capture.id, &list);
+    Ok(())
+}
+
+/// Removes `shortcut` from every command and plugin action in `users`.
+fn take_key(prefs: &mut KeymapPrefs, map: &Keymap, users: &KeyUsers, shortcut: KeyboardShortcut) {
+    let without = |list: &[KeyboardShortcut]| -> Vec<KeyboardShortcut> {
+        list.iter().copied().filter(|s| *s != shortcut).collect()
+    };
+    for &other in &users.commands {
+        prefs.set(other, &without(map.bindings(other)));
+    }
+    for id in &users.plugins {
+        prefs.set_plugin(id, &without(map.plugin_bindings(id)));
+    }
+}
+
+/// `list` with `shortcut` replacing entry `replace` (or added), without
+/// duplicates.
+fn with_binding(
+    list: &[KeyboardShortcut],
+    replace: Option<usize>,
+    shortcut: KeyboardShortcut,
+) -> Vec<KeyboardShortcut> {
+    let mut list = list.to_vec();
+    match replace {
         Some(i) if i < list.len() => list[i] = shortcut,
         _ => list.push(shortcut),
     }
@@ -132,8 +228,44 @@ pub fn apply_binding(
             unique.push(s);
         }
     }
-    prefs.set(capture.cmd, &unique);
-    Ok(())
+    unique
+}
+
+/// Binds `shortcut` for `target` ([`apply_binding`] or
+/// [`apply_plugin_binding`]).
+pub fn bind(
+    prefs: &mut KeymapPrefs,
+    target: &BindTarget,
+    shortcut: KeyboardShortcut,
+    take: bool,
+) -> Result<(), KeyUsers> {
+    match target {
+        BindTarget::Command(c) => apply_binding(prefs, *c, shortcut, take),
+        BindTarget::Plugin(p) => apply_plugin_binding(prefs, p, shortcut, take),
+    }
+}
+
+/// The name of a plugin action in messages: its menu label, or its id
+/// when the plugin is not running.
+fn plugin_label(ui: &UiState, id: &str) -> String {
+    ui.keymap_edit
+        .plugin_labels
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| id.to_string())
+}
+
+fn target_label(ui: &UiState, target: &BindTarget) -> String {
+    match target {
+        BindTarget::Command(c) => c.cmd.label().to_string(),
+        BindTarget::Plugin(p) => plugin_label(ui, &p.id),
+    }
+}
+
+/// Stops recording (a command's or a plugin action's binding).
+fn stop_recording(ui: &mut UiState) {
+    ui.keymap_edit.capture = None;
+    ui.keymap_edit.plugin_capture = None;
 }
 
 /// Removes one binding of a command.
@@ -154,20 +286,19 @@ fn changed(ui: &mut UiState) {
 /// drawn, so Escape cancels the capture instead of closing the window, and
 /// the keys reach no widget).
 fn process_capture(ctx: &egui::Context, ui: &mut UiState) {
-    let Some(capture) = ui.keymap_edit.capture else {
-        return;
+    let target = match (&ui.keymap_edit.capture, &ui.keymap_edit.plugin_capture) {
+        (Some(c), _) => BindTarget::Command(*c),
+        (None, Some(p)) => BindTarget::Plugin(p.clone()),
+        (None, None) => return,
     };
     // A click anywhere ends the recording (a click on another binding then
     // starts that one); the click itself goes on to what it hit.
     if ctx.input(|i| {
-        i.events.iter().any(|e| {
-            matches!(
-                e,
-                egui::Event::PointerButton { pressed: true, .. }
-            )
-        })
+        i.events
+            .iter()
+            .any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }))
     }) {
-        ui.keymap_edit.capture = None;
+        stop_recording(ui);
         ui.keymap_edit.refused = None;
         return;
     }
@@ -187,7 +318,7 @@ fn process_capture(ctx: &egui::Context, ui: &mut UiState) {
     });
     match input {
         None => {}
-        Some(CaptureInput::Cancel) => ui.keymap_edit.capture = None,
+        Some(CaptureInput::Cancel) => stop_recording(ui),
         Some(CaptureInput::Clipboard(op)) => {
             // Keep recording: the user picks another key.
             let s = op.chords()[0];
@@ -198,21 +329,18 @@ fn process_capture(ctx: &egui::Context, ui: &mut UiState) {
         }
         Some(CaptureInput::Keys(s)) => {
             ui.keymap_edit.refused = None;
-            ui.keymap_edit.capture = None;
-            match apply_binding(&mut ui.prefs.keymap, capture, s, false) {
+            stop_recording(ui);
+            match bind(&mut ui.prefs.keymap, &target, s, false) {
                 Ok(()) => {
                     changed(ui);
-                    ui.status(format!(
-                        "{} is now {}",
-                        capture.cmd.label(),
-                        ctx.format_shortcut(&s)
-                    ));
+                    let name = target_label(ui, &target);
+                    ui.status(format!("{name} is now {}", ctx.format_shortcut(&s)));
                 }
-                Err(others) => {
+                Err(users) => {
                     ui.keymap_edit.pending = Some(PendingConflict {
-                        capture,
+                        target,
                         shortcut: s,
-                        others,
+                        users,
                     })
                 }
             }
@@ -221,7 +349,19 @@ fn process_capture(ctx: &egui::Context, ui: &mut UiState) {
 }
 
 /// The Keyboard Shortcuts window.
-pub fn dialog(ctx: &egui::Context, ui: &mut UiState) {
+///
+/// `plugins` are the running editor plugins' actions (see
+/// [`super::plugins_ui::actions`]), listed below the commands.
+pub fn dialog(ctx: &egui::Context, ui: &mut UiState, plugins: &[super::plugins_ui::ActionRow]) {
+    ui.keymap_edit.plugin_labels = plugins
+        .iter()
+        .map(|a| {
+            (
+                keymap::plugin_action_id(&a.plugin, &a.function),
+                plugin_row_label(a),
+            )
+        })
+        .collect();
     process_capture(ctx, ui);
     // The keymap being edited (the context's one is installed per frame).
     let map = Keymap::new(&ui.prefs.keymap);
@@ -232,7 +372,7 @@ pub fn dialog(ctx: &egui::Context, ui: &mut UiState) {
         icons::KEYBOARD,
         620.0,
         |u| {
-            body(u, ui, &map);
+            body(u, ui, &map, plugins);
             u.add_space(8.0);
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
                 widgets::primary_button(u, "Close").clicked()
@@ -243,14 +383,25 @@ pub fn dialog(ctx: &egui::Context, ui: &mut UiState) {
     if done || esc {
         ui.dialog = None;
         ui.keymap_edit.shown = false;
-        ui.keymap_edit.capture = None;
+        stop_recording(ui);
         ui.keymap_edit.pending = None;
         ui.keymap_edit.confirm_reset = false;
         ui.keymap_edit.refused = None;
     }
 }
 
-fn body(u: &mut Ui, ui: &mut UiState, map: &Keymap) {
+/// How a plugin action is named in the list: its menu path with `›`.
+fn plugin_row_label(a: &super::plugins_ui::ActionRow) -> String {
+    let path = a
+        .label
+        .split('/')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" › ");
+    format!("{path}  ({})", crate::core::plugins::plugin_name(&a.plugin))
+}
+
+fn body(u: &mut Ui, ui: &mut UiState, map: &Keymap, plugins: &[super::plugins_ui::ActionRow]) {
     let ctx = u.ctx().clone();
     if preset_row(u, ui) {
         changed(ui);
@@ -326,6 +477,18 @@ fn body(u: &mut Ui, ui: &mut UiState, map: &Keymap) {
             .small(),
         );
     }
+    for (id, s) in map.plugin_conflicts() {
+        u.label(
+            RichText::new(format!(
+                "{}  {} of {} is also another shortcut's key; the other one runs. Change it.",
+                icons::WARNING,
+                ctx.format_shortcut(&s),
+                plugin_label(ui, &id),
+            ))
+            .color(PALETTE.error)
+            .small(),
+        );
+    }
     if let Some(p) = ui.keymap_edit.pending.clone() {
         egui::Frame::new()
             .fill(PALETTE.warning.gamma_multiply(0.18))
@@ -333,18 +496,18 @@ fn body(u: &mut Ui, ui: &mut UiState, map: &Keymap) {
             .corner_radius(4)
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(u, |u| {
-                let names: Vec<&str> = p.others.iter().map(|c| c.label()).collect();
+                let names = p.users.names(|id| plugin_label(ui, id));
                 u.label(format!(
                     "{} is already used by {}.",
                     ctx.format_shortcut(&p.shortcut),
                     names.join(", ")
                 ));
                 u.horizontal(|u| {
-                    if u.button(format!("Use it for {}", p.capture.cmd.label()))
+                    if u.button(format!("Use it for {}", target_label(ui, &p.target)))
                         .on_hover_text("Moves the key: the other command loses it")
                         .clicked()
                     {
-                        let _ = apply_binding(&mut ui.prefs.keymap, p.capture, p.shortcut, true);
+                        let _ = bind(&mut ui.prefs.keymap, &p.target, p.shortcut, true);
                         ui.keymap_edit.pending = None;
                         changed(ui);
                     }
@@ -379,6 +542,38 @@ fn body(u: &mut Ui, ui: &mut UiState, map: &Keymap) {
                             continue;
                         }
                         command_row(u, ui, map, cmd, &conflicts);
+                        u.end_row();
+                    }
+                });
+            u.add_space(10.0);
+            u.label(RichText::new("Editor plugins").color(PALETTE.text_dim));
+            if plugins.is_empty() {
+                widgets::hint(
+                    u,
+                    "The menu items and commands of this project's editor plugins (Spark files in editor/ or addons/) are listed here to give them keys.",
+                );
+            }
+            egui::Grid::new("keymap_plugin_grid")
+                .num_columns(3)
+                .striped(true)
+                .spacing([16.0, 4.0])
+                .show(u, |u| {
+                    for a in plugins {
+                        let id = keymap::plugin_action_id(&a.plugin, &a.function);
+                        let label = plugin_row_label(a);
+                        let keys = map
+                            .plugin_bindings(&id)
+                            .iter()
+                            .map(|s| ctx.format_shortcut(s))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if !filter.is_empty()
+                            && !label.to_lowercase().contains(&filter)
+                            && !keys.to_lowercase().contains(&filter)
+                        {
+                            continue;
+                        }
+                        plugin_row(u, ui, map, &id, &label);
                         u.end_row();
                     }
                 });
@@ -505,6 +700,7 @@ fn command_row(
             .on_hover_text("Click, then press the new keys")
             .clicked()
             {
+                ui.keymap_edit.plugin_capture = None;
                 ui.keymap_edit.capture = Some(Capture {
                     cmd,
                     replace: Some(i),
@@ -534,6 +730,7 @@ fn command_row(
             .on_hover_text("Add a shortcut")
             .clicked()
         {
+            ui.keymap_edit.plugin_capture = None;
             ui.keymap_edit.capture = Some(Capture { cmd, replace: None });
             ui.keymap_edit.pending = None;
             ui.keymap_edit.refused = None;
@@ -547,6 +744,77 @@ fn command_row(
         {
             ui.prefs.keymap.reset(cmd);
             changed(ui);
+        }
+    });
+}
+
+/// One plugin action's row: its name, its keys (click one to change it,
+/// × removes it) and + to add one.
+fn plugin_row(u: &mut Ui, ui: &mut UiState, map: &Keymap, id: &str, label: &str) {
+    let ctx = u.ctx().clone();
+    u.label(format!("{}  {label}", icons::PUZZLE_PIECE));
+    let recording_now = ui.keymap_edit.plugin_capture.clone();
+    let bindings = map.plugin_bindings(id).to_vec();
+    let start = |ui: &mut UiState, replace: Option<usize>| {
+        ui.keymap_edit.capture = None;
+        ui.keymap_edit.plugin_capture = Some(PluginCapture {
+            id: id.to_string(),
+            replace,
+        });
+        ui.keymap_edit.pending = None;
+        ui.keymap_edit.refused = None;
+    };
+    u.horizontal(|u| {
+        for (i, s) in bindings.iter().enumerate() {
+            let recording = recording_now
+                .as_ref()
+                .is_some_and(|c| c.id == id && c.replace == Some(i));
+            let text = if recording {
+                RichText::new("Press keys… (Esc cancels)").color(PALETTE.warning)
+            } else {
+                RichText::new(ctx.format_shortcut(s))
+                    .monospace()
+                    .color(PALETTE.accent)
+            };
+            if u.add(
+                egui::Button::new(text)
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selected(recording),
+            )
+            .on_hover_text("Click, then press the new keys")
+            .clicked()
+            {
+                start(ui, Some(i));
+            }
+            if widgets::icon_button(u, icons::X, "Remove this shortcut").clicked() {
+                let mut rest = bindings.clone();
+                rest.remove(i);
+                ui.prefs.keymap.set_plugin(id, &rest);
+                changed(ui);
+            }
+        }
+        let adding = recording_now
+            .as_ref()
+            .is_some_and(|c| c.id == id && c.replace.is_none());
+        if adding {
+            u.add(
+                egui::Label::new(RichText::new("Press keys… (Esc cancels)").color(PALETTE.warning))
+                    .extend(),
+            );
+        }
+        if bindings.is_empty() && !adding {
+            u.label(RichText::new("—").color(PALETTE.text_faint));
+        }
+    });
+    u.horizontal(|u| {
+        if u.add_enabled(
+            bindings.len() < MAX_BINDINGS,
+            egui::Button::new(icons::PLUS),
+        )
+        .on_hover_text("Add a shortcut")
+        .clicked()
+        {
+            start(ui, None);
         }
     });
 }
@@ -653,7 +921,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let mut out = ctx.run_ui(raw, |root| dialog(root.ctx(), ui));
+            let mut out = ctx.run_ui(raw, |root| dialog(root.ctx(), ui, &[]));
             out.textures_delta.clear();
         };
         let cap = Capture {
@@ -692,7 +960,10 @@ mod tests {
         };
         assert_eq!(
             apply_binding(&mut prefs, cap, ctrl_d, false),
-            Err(vec![Command::Duplicate])
+            Err(KeyUsers {
+                commands: vec![Command::Duplicate],
+                plugins: vec![]
+            })
         );
         assert_eq!(prefs, KeymapPrefs::default(), "nothing changed");
         apply_binding(&mut prefs, cap, ctrl_d, true).unwrap();
@@ -700,6 +971,36 @@ mod tests {
         assert_eq!(map.bindings(Command::Frame), &[ctrl_d]);
         assert!(map.bindings(Command::Duplicate).is_empty());
         assert!(map.conflicts().is_empty());
+    }
+
+    #[test]
+    fn plugin_actions_are_bound_with_the_same_conflict_checks() {
+        let mut prefs = KeymapPrefs::default();
+        let ring = PluginCapture {
+            id: keymap::plugin_action_id("editor/ring_tool.spk", "spawn_ring"),
+            replace: None,
+        };
+        let ctrl_alt_r = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::ALT, Key::R);
+        apply_plugin_binding(&mut prefs, &ring, ctrl_alt_r, false).unwrap();
+        assert_eq!(Keymap::new(&prefs).plugin_bindings(&ring.id), &[ctrl_alt_r]);
+        // A command's key is asked about first, then moved.
+        let ctrl_d = KeyboardShortcut::new(Modifiers::COMMAND, Key::D);
+        let err = apply_plugin_binding(&mut prefs, &ring, ctrl_d, false).unwrap_err();
+        assert_eq!(err.commands, vec![Command::Duplicate]);
+        apply_plugin_binding(&mut prefs, &ring, ctrl_d, true).unwrap();
+        let map = Keymap::new(&prefs);
+        assert!(map.bindings(Command::Duplicate).is_empty());
+        assert_eq!(map.plugin_bindings(&ring.id), &[ctrl_alt_r, ctrl_d]);
+        // A command recorded with the plugin's key asks too.
+        let frame = Capture {
+            cmd: Command::Frame,
+            replace: Some(0),
+        };
+        let err = apply_binding(&mut prefs, frame, ctrl_alt_r, false).unwrap_err();
+        assert_eq!(err.plugins, vec![ring.id.clone()]);
+        assert!(err.commands.is_empty());
+        apply_binding(&mut prefs, frame, ctrl_alt_r, true).unwrap();
+        assert_eq!(Keymap::new(&prefs).plugin_bindings(&ring.id), &[ctrl_d]);
     }
 
     #[test]
@@ -716,7 +1017,10 @@ mod tests {
         // runs, so Toggle Grid may only have it by moving it.
         assert_eq!(
             apply_binding(&mut prefs, add, f6, false),
-            Err(vec![Command::DebugPause])
+            Err(KeyUsers {
+                commands: vec![Command::DebugPause],
+                plugins: vec![]
+            })
         );
         apply_binding(&mut prefs, add, f6, true).unwrap();
         assert!(Keymap::new(&prefs).bindings(Command::DebugPause).is_empty());
@@ -755,7 +1059,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let mut out = ctx.run_ui(raw, |root| dialog(root.ctx(), ui));
+            let mut out = ctx.run_ui(raw, |root| dialog(root.ctx(), ui, &[]));
             out.textures_delta.clear();
         };
         frame(&mut ui, vec![]);
@@ -780,13 +1084,16 @@ mod tests {
         });
         frame(&mut ui, vec![key(Key::W, Modifiers::NONE)]);
         let p = ui.keymap_edit.pending.clone().unwrap();
-        assert_eq!(p.others, vec![Command::ToolMove]);
+        assert_eq!(p.users.commands, vec![Command::ToolMove]);
         assert_eq!(ui.prefs.keymap.overrides["frame"], vec!["J".to_string()]);
         // Escape without a capture closes the window.
         frame(&mut ui, vec![key(Key::Escape, Modifiers::NONE)]);
         assert_eq!(ui.dialog, None);
         assert!(ui.keymap_edit.pending.is_none());
-        assert!(!ui.keymap_edit.shown, "the next open focuses the search again");
+        assert!(
+            !ui.keymap_edit.shown,
+            "the next open focuses the search again"
+        );
     }
 
     #[test]
@@ -805,7 +1112,7 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let mut out = ctx.run_ui(raw, |root| dialog(root.ctx(), ui));
+            let mut out = ctx.run_ui(raw, |root| dialog(root.ctx(), ui, &[]));
             out.textures_delta.clear();
         };
         frame(&mut ui, vec![]);
