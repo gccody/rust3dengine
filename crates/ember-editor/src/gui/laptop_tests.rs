@@ -1378,7 +1378,7 @@ fn the_scatter_brush_shows_what_it_paints_and_where() {
             .create_prefab(id, &format!("prefabs/{}.prefab.ron", name.to_lowercase()))
             .unwrap();
     }
-    super::assets::refresh(&mut h.core, &mut h.ui, true);
+    super::assets::refresh(&h.core, &mut h.ui, true);
     let ctx = h.ctx.clone();
     super::commands::run(Command::ScatterTool, &ctx, &mut h.core, &mut h.ui);
     // The panel sizes itself on its first frame.
