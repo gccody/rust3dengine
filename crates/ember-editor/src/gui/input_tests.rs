@@ -1682,3 +1682,38 @@ fn the_game_pauses_in_the_background_only_when_asked() {
     window_focus_changed(&mut h.core, &mut h.ui, true);
     assert!(play_paused(&h));
 }
+
+#[test]
+fn undoing_past_the_save_says_so() {
+    let mut h = Harness::new();
+    h.core.create_entity("Wall", None, None).unwrap();
+    h.core.save_scene(Some("scenes/saved.scene.ron")).unwrap();
+    h.core.create_entity("Ramp", None, None).unwrap();
+    let ctx = h.ctx.clone();
+    let status = |h: &Harness| {
+        h.ui.status
+            .as_ref()
+            .map(|s| s.0.clone())
+            .unwrap_or_default()
+    };
+    super::commands::run(Command::Undo, &ctx, &mut h.core, &mut h.ui);
+    assert_eq!(status(&h), "Undid Create Ramp: back to the saved scene");
+    assert!(h.ui.toasts.is_empty());
+    super::commands::run(Command::Undo, &ctx, &mut h.core, &mut h.ui);
+    assert!(
+        status(&h).starts_with("Undid Create Wall: past the last save"),
+        "{}",
+        status(&h)
+    );
+    assert_eq!(h.ui.toasts.len(), 1, "a warning toast too");
+    // The Undo History marks where the save is: one redo away.
+    assert_eq!(h.core.history_steps().saved, Some(1));
+    super::commands::run(Command::Redo, &ctx, &mut h.core, &mut h.ui);
+    assert_eq!(status(&h), "Redid Create Wall: back to the saved scene");
+    super::commands::run(Command::Redo, &ctx, &mut h.core, &mut h.ui);
+    assert!(
+        status(&h).contains("(Undo goes back to it)"),
+        "{}",
+        status(&h)
+    );
+}

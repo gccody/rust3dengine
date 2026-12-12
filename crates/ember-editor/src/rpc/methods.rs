@@ -610,7 +610,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "history.list",
         params: "",
-        doc: "The undo history: {done: [label], undone: [label]}; `done` oldest first (the last is what undo undoes), `undone` next redo first.",
+        doc: "The undo history: {done: [label], undone: [label], saved}; `done` oldest first (the last is what undo undoes), `undone` next redo first, `saved` the number of done steps at which the scene is its saved file (null: none).",
     },
     MethodDoc {
         name: "history.jump",

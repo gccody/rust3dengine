@@ -5,6 +5,10 @@
 //! Unity's history lists); the top row, "Opened", goes back to before the
 //! oldest step the history remembers.
 //!
+//! The state the scene file was last saved in carries a **saved** tag, so
+//! undoing past it (which leaves the scene different from its file) is
+//! visible before and after it happens.
+//!
 //! The steps are named by `history::describe_edit` ("Set Door › Script ›
 //! Swing degrees"), so the list reads as what was done. The work is
 //! [`EditorCore::jump_history`], shared with the `history.jump` RPC method;
@@ -28,6 +32,8 @@ pub struct Row {
     pub current: bool,
     /// It can be redone (shown dimmed).
     pub undone: bool,
+    /// The scene file holds this state (the save point).
+    pub saved: bool,
 }
 
 /// The rows for `steps`: "Opened" (no step done), the done steps, then the
@@ -39,6 +45,7 @@ pub fn rows(steps: &HistorySteps) -> Vec<Row> {
         done: 0,
         current: done == 0,
         undone: false,
+        saved: steps.saved == Some(0),
     }];
     for (i, l) in steps.done.iter().enumerate() {
         out.push(Row {
@@ -46,6 +53,7 @@ pub fn rows(steps: &HistorySteps) -> Vec<Row> {
             done: i + 1,
             current: i + 1 == done,
             undone: false,
+            saved: steps.saved == Some(i + 1),
         });
     }
     for (i, l) in steps.undone.iter().enumerate() {
@@ -54,6 +62,7 @@ pub fn rows(steps: &HistorySteps) -> Vec<Row> {
             done: done + i + 1,
             current: false,
             undone: true,
+            saved: steps.saved == Some(done + i + 1),
         });
     }
     out
@@ -100,7 +109,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 } else {
                     icons::CHECK
                 };
-                let mut text = RichText::new(format!("{icon}  {}", row.label));
+                let saved_tag = if row.saved {
+                    format!("   {} saved", icons::FLOPPY_DISK)
+                } else {
+                    String::new()
+                };
+                let mut text = RichText::new(format!("{icon}  {}{saved_tag}", row.label));
                 if row.undone {
                     text = text.color(PALETTE.text_dim).italics();
                 }
@@ -114,7 +128,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                             .truncate()
                             .min_size(egui::vec2(u.available_width(), 0.0)),
                     )
-                    .on_hover_text(if row.current {
+                    .on_hover_text(if row.current && row.saved {
+                        format!("{} (the current state, as saved)", row.label)
+                    } else if row.current {
                         format!("{} (the current state)", row.label)
                     } else if row.undone {
                         format!("{}: click to redo up to here", row.label)
@@ -145,8 +161,15 @@ mod tests {
         let steps = HistorySteps {
             done: vec!["Create Wall".into(), "Move".into()],
             undone: vec!["Delete Wall".into()],
+            saved: Some(1),
         };
         let r = rows(&steps);
+        let saved: Vec<bool> = r.iter().map(|r| r.saved).collect();
+        assert_eq!(
+            saved,
+            [false, true, false, false],
+            "saved after Create Wall"
+        );
         let labels: Vec<&str> = r.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(labels, ["Opened", "Create Wall", "Move", "Delete Wall"]);
         let done: Vec<usize> = r.iter().map(|r| r.done).collect();

@@ -1577,17 +1577,17 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         // Every way out asks about unsaved work (menu, Ctrl+Q, window close).
         Command::Quit => request(core, ui, PendingAction::Quit),
-        Command::Undo => {
-            let r = core.undo();
-            ui.report(r, |l| {
-                l.as_ref().map(|l| format!("Undid {l}")).unwrap_or_default()
-            });
-        }
-        Command::Redo => {
-            let r = core.redo();
-            ui.report(r, |l| {
-                l.as_ref().map(|l| format!("Redid {l}")).unwrap_or_default()
-            });
+        Command::Undo | Command::Redo => {
+            let redo = cmd == Command::Redo;
+            let was_dirty = core.history.is_dirty();
+            let r = if redo { core.redo() } else { core.undo() };
+            if let Some(Some(label)) = ui.report(r, |_| String::new()) {
+                let note = undo_note(redo, &label, was_dirty, core.history.is_dirty());
+                if note.crossed {
+                    ui.toast(ember_runtime::LogLevel::Warn, note.text.clone());
+                }
+                ui.status(note.text);
+            }
         }
         Command::ShowHistory => ui.focus_tab(Tab::History),
         Command::Copy => copy_selection(core, ui, ctx),
@@ -2462,6 +2462,36 @@ pub fn stop_play(core: &mut EditorCore, ui: &mut UiState) {
     ui.game_input = false;
     ui.focus_paused = false;
     ui.status("Stopped");
+}
+
+/// What the status bar says after an undo or redo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndoNote {
+    /// The message.
+    pub text: String,
+    /// The step left the saved state: the scene no longer matches its file
+    /// (also shown as a warning toast).
+    pub crossed: bool,
+}
+
+/// The note for undoing (or, with `redo`, redoing) the step `label`, given
+/// whether the scene differed from its file before and after. Leaving the
+/// saved state is a warning, like the save-point marks of Photoshop's and
+/// Unity's history lists; coming back to it is said too.
+pub fn undo_note(redo: bool, label: &str, was_dirty: bool, now_dirty: bool) -> UndoNote {
+    let verb = if redo { "Redid" } else { "Undid" };
+    let back = if redo { "Undo" } else { "Redo" };
+    let (text, crossed) = match (was_dirty, now_dirty) {
+        (false, true) => (
+            format!(
+                "{verb} {label}: past the last save, the scene no longer matches its file ({back} goes back to it)"
+            ),
+            true,
+        ),
+        (true, false) => (format!("{verb} {label}: back to the saved scene"), false),
+        _ => (format!("{verb} {label}"), false),
+    };
+    UndoNote { text, crossed }
 }
 
 /// Follows the editor window's focus: with **Pause When the Editor Loses

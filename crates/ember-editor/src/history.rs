@@ -831,6 +831,35 @@ impl History {
     pub fn is_dirty(&self) -> bool {
         self.unsaved || self.saved != Some(self.document_version())
     }
+
+    /// Where the saved state is in the history: the number of done steps
+    /// (the undo stack's length) at which the document is the saved one,
+    /// the nearest to the current state when several are (steps that do
+    /// not change the document). `None` when no reachable state is saved
+    /// (an edit after undoing past it, or a change made outside the
+    /// history). Undo and redo crossing it say so (see
+    /// `gui::commands::undo_note`), and the Undo History panel marks it.
+    pub fn saved_at(&self) -> Option<usize> {
+        let saved = self.saved?;
+        if self.unsaved {
+            return None;
+        }
+        // Every state in order: the undo stack, then the redo stack (whose
+        // next step is its last).
+        let steps: Vec<&Change> = self.undo.iter().chain(self.redo.iter().rev()).collect();
+        let mut version = self.base;
+        let mut matches = Vec::new();
+        for done in 0..=steps.len() {
+            if done > 0 && steps[done - 1].document {
+                version = steps[done - 1].id;
+            }
+            if version == saved {
+                matches.push(done);
+            }
+        }
+        let here = self.undo.len();
+        matches.into_iter().min_by_key(|&d| d.abs_diff(here))
+    }
 }
 
 #[cfg(test)]
@@ -1215,6 +1244,28 @@ mod tests {
         assert!(h.is_dirty(), "the saved state was the one with A only");
         h.redo(&mut w, &mut s);
         assert!(h.is_dirty());
+        assert_eq!(h.saved_at(), None, "the saved state is gone");
+    }
+
+    #[test]
+    fn the_save_point_is_found_on_either_side() {
+        let mut w = World::new();
+        let mut s = SceneSettings::default();
+        let mut h = History::new(10);
+        assert_eq!(h.saved_at(), Some(0), "opened: the saved state");
+        for l in ["A", "B", "C"] {
+            edit(&mut w, &mut s, &mut h, l, |w, _| {
+                w.spawn();
+            });
+        }
+        assert_eq!(h.saved_at(), Some(0), "three undos away");
+        h.undo(&mut w, &mut s);
+        h.mark_saved();
+        assert_eq!(h.saved_at(), Some(2), "here");
+        h.undo(&mut w, &mut s);
+        assert_eq!(h.saved_at(), Some(2), "one redo away");
+        h.mark_unsaved();
+        assert_eq!(h.saved_at(), None);
     }
 
     #[test]

@@ -225,6 +225,10 @@ pub struct HistorySteps {
     pub done: Vec<String>,
     /// Steps that can be redone, next first.
     pub undone: Vec<String>,
+    /// The number of done steps at which the scene is the saved file
+    /// (`None`: no state in the history is; see
+    /// [`crate::history::History::saved_at`]).
+    pub saved: Option<usize>,
 }
 
 /// The editor model.
@@ -1101,6 +1105,7 @@ impl EditorCore {
                 .into_iter()
                 .map(str::to_string)
                 .collect(),
+            saved: self.history.saved_at(),
         }
     }
 

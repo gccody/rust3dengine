@@ -1794,6 +1794,8 @@ fn the_history_lists_its_steps_and_jumps_to_any_of_them() {
         &done[base..],
         ["Create Wall", "Create Pillar", "Create Ramp"]
     );
+    // The opened scene is the saved one (the panel's "saved" tag).
+    assert_eq!(list["saved"], serde_json::json!(0));
     // Back to right after the wall: two steps undone at once.
     let r = rpc(
         &mut core,
