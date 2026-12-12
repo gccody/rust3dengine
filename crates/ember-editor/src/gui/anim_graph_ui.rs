@@ -1561,63 +1561,14 @@ fn layer_details(u: &mut Ui, core: &EditorCore, doc: &mut GraphDoc, files: &[Str
         ) {
             label = Some("Change layer blending");
         }
-        let mut remove_bone = None;
-        row_with_tip(
+        if row_with_tip(
             u,
             "Bone mask",
             Some(
                 "The layer only moves these bones and everything under them (an upper-body layer: the spine). Empty: every bone.",
             ),
-            |u| {
-                u.vertical(|u| {
-                    for (i, b) in layer.mask.iter().enumerate() {
-                        u.horizontal(|u| {
-                            let known = nodes.is_empty() || nodes.contains(b);
-                            u.label(if known {
-                                RichText::new(format!("{}  {b}", icons::BONE))
-                            } else {
-                                RichText::new(format!("{}  {b}", icons::WARNING))
-                                    .color(PALETTE.warning)
-                            });
-                            if widgets::icon_button(u, icons::X, "Remove from the mask").clicked() {
-                                remove_bone = Some(i);
-                            }
-                        });
-                    }
-                    let mut add = None;
-                    if nodes.is_empty() {
-                        let id = u.make_persistent_id("mask_add");
-                        if let Some(n) = rename_field(u, id, "") {
-                            add = Some(n);
-                        }
-                    } else {
-                        egui::ComboBox::from_id_salt(("mask_bone", li))
-                            .selected_text(if layer.mask.is_empty() {
-                                "Every bone (add one…)"
-                            } else {
-                                "Add bone…"
-                            })
-                            .width((u.available_width() - 8.0).max(80.0))
-                            .height(320.0)
-                            .show_ui(u, |u| {
-                                for n in &nodes {
-                                    if !layer.mask.contains(n)
-                                        && u.selectable_label(false, n).clicked()
-                                    {
-                                        add = Some(n.clone());
-                                    }
-                                }
-                            });
-                    }
-                    if let Some(b) = add {
-                        layer.mask.push(b);
-                        label = Some("Change bone mask");
-                    }
-                });
-            },
-        );
-        if let Some(i) = remove_bone {
-            layer.mask.remove(i);
+            |u| bone_mask_editor(u, ("layer", li), &mut layer.mask, &nodes),
+        ) {
             label = Some("Change bone mask");
         }
     }
@@ -1651,6 +1602,9 @@ fn layer_details(u: &mut Ui, core: &EditorCore, doc: &mut GraphDoc, files: &[Str
             delete_layer = true;
         }
     }
+    if slots_section(u, graph, &nodes) {
+        label = Some("Change montage slots");
+    }
     if delete_layer {
         graph.layers.remove(li);
         doc.layer = li - 1;
@@ -1675,6 +1629,147 @@ fn layer_details(u: &mut Ui, core: &EditorCore, doc: &mut GraphDoc, files: &[Str
         u,
         "Each layer is a state machine: it plays one state at a time and crossfades to another when a transition's conditions hold (all of them) and its exit time has passed. Right-click the canvas to create states; Shift+drag from a state to draw a transition.",
     );
+}
+
+/// A bone mask: the listed bones (warning on names the model lacks) with a remove button
+/// each, and a picker of the model's bones (or a name field without a model). Returns
+/// whether it changed.
+fn bone_mask_editor(
+    u: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug + Copy,
+    mask: &mut Vec<String>,
+    nodes: &[String],
+) -> bool {
+    let mut changed = false;
+    let mut remove_bone = None;
+    u.vertical(|u| {
+        for (i, b) in mask.iter().enumerate() {
+            u.horizontal(|u| {
+                let known = nodes.is_empty() || nodes.contains(b);
+                u.label(if known {
+                    RichText::new(format!("{}  {b}", icons::BONE))
+                } else {
+                    RichText::new(format!("{}  {b}", icons::WARNING)).color(PALETTE.warning)
+                });
+                if widgets::icon_button(u, icons::X, "Remove from the mask").clicked() {
+                    remove_bone = Some(i);
+                }
+            });
+        }
+        let mut add = None;
+        if nodes.is_empty() {
+            let id = u.make_persistent_id(("mask_add", salt));
+            if let Some(n) = rename_field(u, id, "") {
+                add = Some(n);
+            }
+        } else {
+            egui::ComboBox::from_id_salt(("mask_bone", salt))
+                .selected_text(if mask.is_empty() {
+                    "Every bone (add one…)"
+                } else {
+                    "Add bone…"
+                })
+                .truncate()
+                .width((u.available_width() - 8.0).max(80.0))
+                .height(320.0)
+                .show_ui(u, |u| {
+                    for n in nodes {
+                        if !mask.contains(n) && u.selectable_label(false, n).clicked() {
+                            add = Some(n.clone());
+                        }
+                    }
+                });
+        }
+        if let Some(b) = add
+            && !b.trim().is_empty()
+        {
+            mask.push(b);
+            changed = true;
+        }
+    });
+    if let Some(i) = remove_bone {
+        mask.remove(i);
+        changed = true;
+    }
+    changed
+}
+
+/// The graph's montage slots: name, bone mask and delete per slot, and "Add slot".
+/// Returns whether they changed.
+fn slots_section(u: &mut Ui, graph: &mut AnimGraph, nodes: &[String]) -> bool {
+    use ember_runtime::core::anim_graph::{AnimSlot, DEFAULT_SLOT, MAX_SLOTS};
+    section(u, &format!("{}  Montage slots", icons::STACK));
+    widgets::hint(
+        u,
+        &format!(
+            "Scripts play one-shot clips on a slot over the layers: self.play_montage(\"Slash\", \"UpperBody\"). \"{DEFAULT_SLOT}\" (the whole body) always exists."
+        ),
+    );
+    let mut changed = false;
+    let mut delete = None;
+    for (i, slot) in graph.slots.iter_mut().enumerate() {
+        u.push_id(("montage_slot", i), |u| {
+            let mut rename = None;
+            row(u, "Slot", |u| {
+                // Button first, right to left: the name field takes the rest of the row
+                // (a full-width field before it would push the button out and widen the
+                // column every frame).
+                u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                    if widgets::icon_button(u, icons::TRASH, "Delete the slot").clicked() {
+                        delete = Some(i);
+                    }
+                    rename = rename_field(u, u.make_persistent_id("name"), &slot.name);
+                });
+            });
+            if let Some(n) = rename {
+                slot.name = clamp_name(&n);
+                changed = true;
+            }
+            changed |= row_with_tip(
+                u,
+                "Bone mask",
+                Some(
+                    "The slot only moves these bones and everything under them. Empty: every bone.",
+                ),
+                |u| bone_mask_editor(u, ("slot", i), &mut slot.mask, nodes),
+            );
+        });
+    }
+    if let Some(i) = delete {
+        graph.slots.remove(i);
+        changed = true;
+    }
+    let implicit = usize::from(!graph.slots.iter().any(|s| s.name == DEFAULT_SLOT));
+    let full = graph.slots.len() + implicit >= MAX_SLOTS;
+    if u.add_enabled(
+        !full,
+        egui::Button::new(format!("{}  Add slot", icons::PLUS)),
+    )
+    .on_hover_text(if full {
+        "A graph has at most 8 montage slots (Default included)"
+    } else {
+        "A new montage slot (give it a name and, for part of the body, a bone mask)"
+    })
+    .clicked()
+    {
+        let taken = |n: &str| n == DEFAULT_SLOT || graph.slots.iter().any(|s| s.name == n);
+        let name = (1..)
+            .map(|i| {
+                if i == 1 {
+                    "UpperBody".to_string()
+                } else {
+                    format!("Slot {i}")
+                }
+            })
+            .find(|n| !taken(n))
+            .unwrap_or_default();
+        graph.slots.push(AnimSlot {
+            name,
+            mask: Vec::new(),
+        });
+        changed = true;
+    }
+    changed
 }
 
 fn state_details(u: &mut Ui, core: &mut EditorCore, doc: &mut GraphDoc, si: usize) {

@@ -1,6 +1,10 @@
 //! Playback state: layers of clips with speed, looping and crossfades.
 //!
-//! An [`AnimationPlayer`] owns up to [`MAX_LAYERS`] [`Layer`]s. Each layer plays one current
+//! An [`AnimationPlayer`] owns up to [`MAX_LAYERS`] [`Layer`]s, plus [`MAX_SLOT_LAYERS`]
+//! *slot* layers above them (from [`SLOT_LAYER_BASE`]): hosts play one-shot clips there over
+//! whatever the regular layers do (Unreal's montage slots), and unlike regular upper layers,
+//! slot layers take part in root motion (see [`crate::pose::root_motion_delta`]), so an
+//! attack lunge played on a full-body slot moves the character. Each layer plays one current
 //! clip and, while a crossfade is running, the clips it fades out of. Crossfade weights always
 //! sum to the weight the layer had before the fade started (1 for a layer that was playing),
 //! even when a new crossfade interrupts a running one: the interrupted blend is frozen with its
@@ -23,8 +27,18 @@ use glam::Vec2;
 use crate::blend::BlendSpace;
 use crate::clip::{Clip, wrap_time};
 
-/// Maximum number of layers per player.
+/// Maximum number of regular layers per player (`0..MAX_LAYERS`).
 pub const MAX_LAYERS: usize = 8;
+/// Index of the first slot layer (see the module documentation).
+pub const SLOT_LAYER_BASE: usize = MAX_LAYERS;
+/// Maximum number of slot layers per player (`SLOT_LAYER_BASE..SLOT_LAYER_BASE + MAX_SLOT_LAYERS`).
+pub const MAX_SLOT_LAYERS: usize = 8;
+
+/// Whether layer `index` is a slot layer.
+#[must_use]
+pub fn is_slot_layer(index: usize) -> bool {
+    (SLOT_LAYER_BASE..SLOT_LAYER_BASE + MAX_SLOT_LAYERS).contains(&index)
+}
 /// Maximum number of clips fading out on one layer; the faintest are dropped beyond it.
 pub const MAX_FADING: usize = 8;
 /// Motion index of the player's first blend space (see the module documentation): blend space
@@ -532,10 +546,10 @@ impl AnimationPlayer {
         self.layers.get(index)
     }
 
-    /// Layer `index`, created (with all layers below it) when missing. `None` when
-    /// `index >= MAX_LAYERS`.
+    /// Layer `index`, created (with all layers below it) when missing: a regular layer
+    /// (`0..MAX_LAYERS`) or a slot layer ([`is_slot_layer`]). `None` beyond them.
     pub fn layer_mut(&mut self, index: usize) -> Option<&mut Layer> {
-        if index >= MAX_LAYERS {
+        if index >= SLOT_LAYER_BASE + MAX_SLOT_LAYERS {
             return None;
         }
         while self.layers.len() <= index {
@@ -1010,7 +1024,11 @@ mod tests {
     fn layers_are_bounded_and_sanitized() {
         let clips = lib();
         let mut p = AnimationPlayer::new();
-        assert!(p.layer_mut(MAX_LAYERS).is_none());
+        assert!(p.layer_mut(SLOT_LAYER_BASE + MAX_SLOT_LAYERS).is_none());
+        assert!(is_slot_layer(SLOT_LAYER_BASE) && !is_slot_layer(MAX_LAYERS - 1));
+        assert!(p.layer_mut(SLOT_LAYER_BASE + MAX_SLOT_LAYERS - 1).is_some());
+        p.stop_all();
+        let mut p = AnimationPlayer::new();
         let top = p.layer_mut(MAX_LAYERS - 1).unwrap();
         top.set_weight(f32::NAN);
         assert_eq!(top.weight(), 1.0);

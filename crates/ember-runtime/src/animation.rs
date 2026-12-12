@@ -507,6 +507,11 @@ pub(crate) struct AnimatorRuntime {
     /// Names of the player's blend spaces: entry `k` is motion `BLEND_SPACE_BASE + k`
     /// (defined by scripts; dropped with the player when the source model changes).
     pub(crate) blend_names: Vec<String>,
+    /// Montage slots: slot `k` plays on player layer `SLOT_LAYER_BASE + k` (see
+    /// [`crate::montage`]).
+    pub(crate) slots: Vec<crate::montage::MontageSlot>,
+    /// Montages that ended and are not reported yet.
+    pub(crate) montage_ends: Vec<crate::montage::Ended>,
 }
 
 impl AnimatorRuntime {
@@ -587,7 +592,7 @@ pub struct Animations {
     graphs: HashMap<String, Option<Arc<AnimGraph>>>,
     /// Graphs compiled for a model, by (graph path, model path).
     compiled: HashMap<(String, String), Arc<CompiledGraph>>,
-    players: BTreeMap<EntityId, AnimatorRuntime>,
+    pub(crate) players: BTreeMap<EntityId, AnimatorRuntime>,
     /// Scratch list of the animators and their ECS handles, reused every frame.
     animators: Vec<(EntityId, hecs::Entity)>,
     /// Scratch list of the animators [`update`] schedules the slow way.
@@ -600,6 +605,8 @@ pub struct Animations {
     /// Working storage of the pose evaluations, one per sampling chunk (see [`update`]):
     /// shared by the animators of a chunk instead of kept by each.
     scratch: Vec<PoseScratch>,
+    /// Montages that ended in the updates since [`crate::montage::take_ended`] last ran.
+    pub(crate) montage_ended: Vec<crate::montage::MontageEnded>,
 }
 
 impl Animations {
@@ -862,6 +869,7 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
         )
     };
     let mut blend_names = Vec::new();
+    let slots = crate::montage::initial_slots(compiled.as_ref().map_or(&[][..], |c| &c.slots));
     let graph = compiled
         .map(|c| GraphRuntime::new(&graph_path, c, &mut player, &mut blend_names, &library));
     if graph.is_none() && !autoplay.is_empty() {
@@ -905,6 +913,8 @@ pub(crate) fn ensure_runtime(state: &mut GameState, id: EntityId) -> Result<(), 
         root_delta: Vec3::ZERO,
         root_yaw: 0.0,
         blend_names,
+        slots,
+        montage_ends: Vec::new(),
     };
     runtime.rebuild_markers(&events);
     state.animation.players.insert(id, runtime);
@@ -969,6 +979,7 @@ impl Default for Animations {
             parallel_min: PARALLEL_MIN,
             pose_targets: PoseTargets::default(),
             scratch: Vec::new(),
+            montage_ended: Vec::new(),
         }
     }
 }
@@ -1076,6 +1087,7 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
         pose_targets,
         parallel_min,
         scratch,
+        montage_ended,
         ..
     } = animation;
     let mut fired = Vec::new();
@@ -1125,8 +1137,14 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
             let _scope = profiler::scope("animation: events & root motion");
             for s in &mut stepping {
                 if let (true, Some(job)) = (s.motion, s.job) {
-                    s.runtime
-                        .apply_motion(world, log, s.id, job.settings, &mut fired);
+                    s.runtime.apply_motion(
+                        world,
+                        log,
+                        s.id,
+                        job.settings,
+                        &mut fired,
+                        montage_ended,
+                    );
                 }
             }
         }
@@ -1162,7 +1180,7 @@ pub fn update(state: &mut GameState, dt: f64) -> Vec<(EntityId, String)> {
         let _scope = profiler::scope("animation: events & root motion");
         for (&id, runtime) in &mut *players {
             if let Some(job) = runtime.job {
-                runtime.apply_motion(world, log, id, job.settings, &mut fired);
+                runtime.apply_motion(world, log, id, job.settings, &mut fired, montage_ended);
             }
         }
     }
@@ -1318,6 +1336,13 @@ impl AnimatorRuntime {
             graph.step(&mut self.player);
         }
         self.player.advance(dt * settings.speed, clips);
+        crate::montage::update(
+            &mut self.slots,
+            &mut self.player,
+            &mut self.montage_ends,
+            dt * settings.speed,
+            clips,
+        );
         if let Some(graph) = &mut self.graph {
             graph.after_advance(&self.player, dt * settings.speed, clips);
         }
@@ -1434,6 +1459,7 @@ impl AnimatorRuntime {
     /// frame's root motion to reset.
     fn has_motion(&self) -> bool {
         !self.fired.is_empty()
+            || !self.montage_ends.is_empty()
             || self.events_dropped
             || self.root_local.is_some()
             || self.root_delta != Vec3::ZERO
@@ -1449,7 +1475,11 @@ impl AnimatorRuntime {
         id: EntityId,
         settings: StepSettings,
         fired: &mut Vec<(EntityId, String)>,
+        ended: &mut Vec<crate::montage::MontageEnded>,
     ) {
+        if !self.montage_ends.is_empty() {
+            crate::montage::name_ended(self, id, ended);
+        }
         if self.events_dropped {
             log.warn(
                 LOG_SOURCE,

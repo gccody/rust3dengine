@@ -144,6 +144,21 @@ Graph notifies apply to every character using the graph; the Animator
 section's **Events** timeline (under Preview) edits markers of that one
 character.
 
+### Montages
+
+A graph's **Montage slots** (in the details column when nothing is
+selected: name, bone mask, Add slot) name the places
+scripts play one-shot clips: `self.play_montage("Slash", "UpperBody")` plays
+`Slash` once over whatever the state machines play, blending in and out (0.2 s
+by default), only on the bones of the slot's mask (empty: the whole body).
+The full-body slot `Default` always exists. Slots sit above every layer;
+notifies on a montage's clip fire like any other, and the scripts get
+`on_montage_ended(clip, slot, interrupted)` when it is over. A full-body
+montage drives root motion by its weight (an attack lunge moves the
+character). The rest of the API (explicit blend times and speed, stopping,
+querying, slots made by scripts) is in
+[scripting-api.md](scripting-api.md#montages).
+
 ## Debugging in play mode
 
 While the game runs, the panel shows the debugged character (pick another in
@@ -204,6 +219,8 @@ Graphs are RON text (written by the editor, readable by hand and in diffs):
   `Equal`, `NotEqual`, `IsTrue`, `IsFalse`.
 * `from: "Any State"` (or `""`) makes an any-state transition.
 * Layers also take `weight`, `additive` and `mask` (bone names).
+* `slots: [(name: "UpperBody", mask: ["Spine"])]` adds montage slots (at most
+  8 with `Default`; omitted when there are none).
 * `position` fields only place the nodes in the editor.
 
 Limits (a larger file is refused): 64 parameters, 8 layers, 128 states and
@@ -220,7 +237,8 @@ what it can and logs each problem once.
 
 * Spark: `animation_graph`, `set_anim_float/int/bool/trigger`,
   `reset_anim_trigger`, `anim_float/int/bool`, `anim_state`,
-  `anim_state_time`, `anim_in_transition`, `play_anim_state`; see
+  `anim_state_time`, `anim_in_transition`, `play_anim_state`, and the
+  montages (`play_montage`, `stop_montage`, `on_montage_ended`, ...); see
   [scripting-api.md](scripting-api.md#animation-graphs-state-machines).
 * Editor RPC: `animgraph.create`, `get`, `set`, `check`, `clips`, `assign`,
   `users`, `preview_blend`, `state`, `set_parameter`; see [rpc.md](rpc.md).

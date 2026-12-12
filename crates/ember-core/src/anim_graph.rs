@@ -15,6 +15,11 @@
 //! animator layer of the same index: layer 0 is the base pose, upper layers override it
 //! (optionally only below some bones, the *mask*) or add to it (*additive*), at a weight.
 //!
+//! **Montage slots.** Above its layers a graph may name *slots* (Unreal's montage slots):
+//! scripts play one-shot clips on them (`play_montage("Attack", "UpperBody")`) with a
+//! blend in and out, over whatever the state machines play, optionally only below some
+//! bones. The full-body slot [`DEFAULT_SLOT`] always exists.
+//!
 //! **Untrusted data.** Graphs are files users edit by hand and RPC clients write, so
 //! [`AnimGraph::validate`] reports every structural problem (unknown states or parameters,
 //! duplicate names, conditions that do not fit the parameter's type, non-finite numbers,
@@ -43,6 +48,11 @@ pub const MAX_TRANSITIONS: usize = 512;
 pub const MAX_CONDITIONS: usize = 8;
 /// Most clips of one blend space (the animation crate's `MAX_BLEND_POINTS`).
 pub const MAX_GRAPH_BLEND_POINTS: usize = 32;
+/// Most montage slots of one graph (the animator's slot layers, the default slot
+/// included).
+pub const MAX_SLOTS: usize = 8;
+/// The full-body montage slot every animator has (unless a graph redefines it).
+pub const DEFAULT_SLOT: &str = "Default";
 /// Most event markers (notifies) of one graph.
 pub const MAX_GRAPH_EVENTS: usize = 1024;
 /// Longest parameter, state, layer or event name (characters).
@@ -506,6 +516,17 @@ pub fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
         .unwrap_or_else(|| base.to_string())
 }
 
+/// A montage slot: a named layer above the graph's layers that plays one-shot clips started
+/// by scripts (see the module documentation).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnimSlot {
+    /// Name scripts play montages on.
+    pub name: String,
+    /// Bones whose subtrees the slot animates (empty: the whole body).
+    pub mask: Vec<String>,
+}
+
 /// An animation graph asset (see the module documentation).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -520,6 +541,9 @@ pub struct AnimGraph {
     /// Notifies: named markers in clip time; crossing one calls the script hook
     /// `on_animation_event(name)` (in addition to the animator's own markers).
     pub events: Vec<AnimationEvent>,
+    /// Montage slots over the layers (besides the implicit full-body [`DEFAULT_SLOT`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<AnimSlot>,
 }
 
 impl Default for AnimGraph {
@@ -529,6 +553,7 @@ impl Default for AnimGraph {
             parameters: Vec::new(),
             layers: vec![AnimLayer::default()],
             events: Vec::new(),
+            slots: Vec::new(),
         }
     }
 }
@@ -793,6 +818,29 @@ impl AnimGraph {
                 }
             }
         }
+        let implicit = usize::from(!self.slots.iter().any(|s| s.name == DEFAULT_SLOT));
+        if self.slots.len() + implicit > MAX_SLOTS {
+            push(
+                "slots".into(),
+                format!("at most {MAX_SLOTS} montage slots (\"{DEFAULT_SLOT}\" included)"),
+            );
+        }
+        for (i, slot) in self.slots.iter().enumerate() {
+            let at = format!("slot \"{}\"", slot.name);
+            if let Some(m) = name_problem(&slot.name) {
+                push(at.clone(), m);
+            }
+            if self.slots[..i].iter().any(|o| o.name == slot.name) {
+                push(at.clone(), "another slot has this name".into());
+            }
+            if slot
+                .mask
+                .iter()
+                .any(|b| b.trim().is_empty() || b.len() > MAX_NAME_LEN * 4)
+            {
+                push(at, "mask bone names must be non-empty and short".into());
+            }
+        }
         if self.events.len() > MAX_GRAPH_EVENTS {
             push(
                 "events".into(),
@@ -922,6 +970,7 @@ impl AnimGraph {
             parameters,
             layers: vec![layer],
             events: Vec::new(),
+            slots: Vec::new(),
         }
     }
 }
@@ -1044,6 +1093,47 @@ mod tests {
         let g = AnimGraph::for_clips("a.glb", &[("Wave".into(), 1.0), ("Idle".into(), 1.0)]);
         assert_eq!(g.layers[0].entry, "Idle");
         assert!(g.parameters.is_empty());
+    }
+
+    #[test]
+    fn montage_slots_round_trip_and_are_validated() {
+        let mut g = locomotion();
+        g.slots.push(AnimSlot {
+            name: "UpperBody".into(),
+            mask: vec!["Spine".into()],
+        });
+        assert!(g.validate().is_empty(), "{:?}", g.validate());
+        let text = graph_to_ron(&g).unwrap();
+        assert!(text.contains("UpperBody"));
+        assert_eq!(parse_graph(&text).unwrap(), g);
+        // Graphs without slots write none (older files stay unchanged).
+        assert!(!graph_to_ron(&locomotion()).unwrap().contains("slots"));
+        // Duplicates, empty names and masks, too many slots.
+        g.slots.push(AnimSlot {
+            name: "UpperBody".into(),
+            mask: vec![" ".into()],
+        });
+        g.slots.push(AnimSlot::default());
+        let issues: Vec<String> = g.validate().iter().map(|i| i.to_string()).collect();
+        assert!(
+            issues.iter().any(|i| i.contains("another slot")),
+            "{issues:?}"
+        );
+        assert!(issues.iter().any(|i| i.contains("mask bone")), "{issues:?}");
+        assert!(
+            issues.iter().any(|i| i.contains("give it a name")),
+            "{issues:?}"
+        );
+        g.slots = (0..MAX_SLOTS)
+            .map(|i| AnimSlot {
+                name: format!("S{i}"),
+                mask: Vec::new(),
+            })
+            .collect();
+        // Seven named slots and the implicit default one fit; eight do not.
+        assert!(g.validate().iter().any(|i| i.at == "slots"));
+        g.slots[0].name = DEFAULT_SLOT.into();
+        assert!(g.validate().is_empty(), "{:?}", g.validate());
     }
 
     #[test]

@@ -31,7 +31,7 @@ pub use events::{EventMarker, MAX_EVENTS_PER_STEP, crossed_events, crossed_order
 pub use ik::{TwoBoneSolution, aim_rotation, ground_alignment, limit_direction, solve_two_bone};
 pub use player::{
     AnimationPlayer, BLEND_SPACE_BASE, BlendMode, EVENT_WEIGHT_THRESHOLD, Layer, MAX_BLEND_SPACES,
-    MAX_LAYERS, MemberSample, Playback,
+    MAX_LAYERS, MAX_SLOT_LAYERS, MemberSample, Playback, SLOT_LAYER_BASE, is_slot_layer,
 };
 pub use pose::{
     EvalOptions, NodePose, NodeSlot, Pose, PoseBuffer, PoseScratch, RestPose, displacement,

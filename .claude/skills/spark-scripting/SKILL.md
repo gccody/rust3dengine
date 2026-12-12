@@ -22,7 +22,7 @@ let MAX = 10                         // immutable
 fn on_update(dt: float) {            // hooks: on_start, on_update(dt), on_fixed_update(dt),
     var dir = vec3(0, 0, 0)          //        on_collision(other), on_collision_end(other), on_destroy,
                                      //        on_contact(other, point, normal, impulse), on_joint_break(other)
-                                     //        on_animation_event(name)
+                                     //        on_animation_event(name), on_montage_ended(clip, slot, interrupted)
     if input.key_down("W") { dir.z -= 1.0 } else if input.key_down("S") { dir.z += 1.0 }
     if dir.length() > 0.0 { self.position += dir.normalized() * speed * dt }
     for i in 0..MAX { }              // int range, end exclusive; also `for x in array`
@@ -145,6 +145,7 @@ scene.load("scenes/level2.scene.ron")  game.quit()  debug.line(a, b, color)  pri
 model.play_animation("walk")  crossfade_animation("run", 0.25)  play_animation_layer(1, "wave", false, 0.2)
 animation_time / animation_speed (properties)  animation_clip()  animation_playing()  animation_clips()
 add_animation_event("walk", "step", 0.4) -> fn on_animation_event(name: str)  set_morph_weight(i, w)
+self.play_montage("Slash", "UpperBody") (one-shot over the graph, slots in the .animgraph.ron)  stop_montage(slot, 0.2)
 tween.ease("quad_out", t)  tween.vec3(a, b, t, "back_out")  tween.quat(a, b, t, "sine_in_out")
 ui.text/rect/image/button(...) (immediate HUD)   retained UI entities (docs/ui.md):
 fn on_ui_click(e: entity)  on_ui_value_changed(e, v: float)  on_ui_text_changed(e, t: str)  on_ui_submit(e, t: str)
