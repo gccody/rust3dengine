@@ -1489,3 +1489,27 @@ fn the_scatter_brush_shows_what_it_paints_and_where() {
         }
     }
 }
+
+/// At 1366×768 with the default layout the Place strip still names its
+/// pieces under the icons, in one row (a level designer could not tell the
+/// wall-with-door from the window by icon alone).
+#[test]
+fn the_place_strip_shows_names_on_a_laptop() {
+    let mut h = laptop();
+    h.ui.view_tools.palette_open = true;
+    for _ in 0..4 {
+        h.idle();
+    }
+    let fit = h.ui.view_tools.strip_fit;
+    assert!(fit.labels, "{fit:?}");
+    assert_eq!(fit.rows, 1, "{fit:?}");
+    let band = h.ui.view_tools.place_band.expect("strip band");
+    for name in [
+        "Wall", "Door", "Window", "Platform", "Stairs", "Pillar", "Spot",
+    ] {
+        let r = h
+            .find_in(name, band)
+            .unwrap_or_else(|| panic!("{name} is labelled"));
+        assert!(band.contains_rect(r), "{name} {r:?} in {band:?}");
+    }
+}

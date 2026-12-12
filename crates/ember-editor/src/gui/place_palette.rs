@@ -116,6 +116,9 @@ pub fn strip_height(palette_open: bool, playing: bool, fit: StripFit) -> f32 {
     row * f32::from(fit.rows.clamp(1, 3))
 }
 
+/// Font size of the names under the strip's icons.
+const LABEL_SIZE: f32 = 10.0;
+
 /// The short name a piece shows under its icon on the strip.
 pub fn short_label(name: &str) -> &str {
     match name {
@@ -147,13 +150,15 @@ fn piece_button(
         return widgets::icon_toggle(a, on, icon, "");
     }
     let label = short_label(name);
-    let font = FontId::proportional(10.5);
+    let font = FontId::proportional(LABEL_SIZE);
     let text_w = a
         .painter()
         .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE)
         .size()
         .x;
-    let size = egui::vec2((text_w + 10.0).max(34.0), LABELLED_STRIP_HEIGHT - 6.0);
+    // Tight: the twelve named pieces and the strip's tools fit one row of a
+    // 1366-wide laptop's scene view.
+    let size = egui::vec2((text_w + 6.0).max(28.0), LABELLED_STRIP_HEIGHT - 6.0);
     let (rect, r) = a.allocate_exact_size(size, egui::Sense::click());
     let fill = if on {
         PALETTE.accent_bg
@@ -683,6 +688,10 @@ pub fn strip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, band:
                         m.close();
                     }
                 });
+                let spacing = a.spacing().item_spacing.x;
+                if labels {
+                    a.spacing_mut().item_spacing.x = 1.0;
+                }
                 for (name, icon, _) in PIECES {
                     let item = PaletteItem::Preset(name);
                     let on = ui.view_tools.placing.as_ref() == Some(&item);
@@ -694,6 +703,7 @@ pub fn strip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, band:
                         arm(ui, if on { None } else { Some(item) });
                     }
                 }
+                a.spacing_mut().item_spacing.x = spacing;
                 a.separator();
                 let armed_prefab = match &ui.view_tools.placing {
                     Some(PaletteItem::Prefab(p)) => Some(commands::file_title(p)),
