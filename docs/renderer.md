@@ -1099,7 +1099,13 @@ The module docs of `lighting.rs` explain the choices; in short:
   sees the previous one. Back faces of one-sided surfaces mark probes inside geometry as
   invalid. The result is read back with `map_async` and picked up by a later call: nothing
   in a bake waits for the GPU. One probe costs about six renders of the scene at the capture
-  size, so its cost follows the scene's draw and shadow work, not its pixel count.
+  size, so its cost follows the scene's draw and shadow work, not its pixel count. In the
+  editor, the bake controls (the volume's inspector, Scene Settings › Baked Lighting) have
+  **Compare in the view** toggles for the scene view's *Baked GI* and *Screen-space GI*
+  show flags (before/after the bake, and the bake on its own), and a note while SSGI is on
+  and shown with the bake, since its bounce light adds to the baked light and near the
+  camera can drown it out. When the queue ends, the status bar's "Baking N irradiance
+  volume(s)" gives way to the outcome.
 - **Dynamic volumes.** `relight_irradiance_volumes` bakes uploaded volumes again while the
   game runs, spread over frames (`renderer/gi_relight.rs`). A bake's probe costs six renders
   of the scene, most of it the CPU work of culling and recording draws; a relight cannot

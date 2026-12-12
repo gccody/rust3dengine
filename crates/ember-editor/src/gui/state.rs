@@ -693,6 +693,9 @@ pub struct UiState {
     pub sequence_render: Option<super::sequence_render::RenderTask>,
     /// Status message: (text, is_error, when).
     pub status: Option<(String, bool, Instant)>,
+    /// A lighting bake was running last frame (its end replaces the "Baking…"
+    /// status with the outcome).
+    pub lighting_bake_running: bool,
     /// Toasts.
     pub toasts: Vec<Toast>,
     /// Open dialog.
@@ -1003,6 +1006,7 @@ impl Default for UiState {
             sequence_camera: None,
             sequence_render: None,
             status: None,
+            lighting_bake_running: false,
             toasts: Vec::new(),
             dialog: None,
             pending_dialog: None,

@@ -405,6 +405,8 @@ impl Command {
         Command::View(ViewCmd::GridToSelection),
         Command::View(ViewCmd::PlaceRotate),
         Command::View(ViewCmd::QuadView),
+        Command::View(ViewCmd::ShowBakedGi),
+        Command::View(ViewCmd::ShowScreenSpaceGi),
         Command::Mesh(MeshCmd::ALL[0]),
         Command::Mesh(MeshCmd::ALL[1]),
         Command::Mesh(MeshCmd::ALL[2]),

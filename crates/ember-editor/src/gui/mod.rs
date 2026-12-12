@@ -1657,6 +1657,19 @@ impl App {
             &mut self.core,
             crate::lighting_bake::GUI_FRAME_BUDGET,
         );
+        // "Baking N irradiance volume(s)" gives way to the outcome when the queue ends.
+        let baking = self.core.irradiance_bake_state().is_active()
+            || !self.core.queued_irradiance_bakes().is_empty();
+        if self.ui.lighting_bake_running && !baking {
+            let (text, failed) =
+                lighting_ui::bake_outcome_status(self.core.irradiance_bake_state());
+            if failed {
+                self.ui.error(text);
+            } else {
+                self.ui.status(text);
+            }
+        }
+        self.ui.lighting_bake_running = baking;
 
         // egui into the window.
         let present_start = Instant::now();
