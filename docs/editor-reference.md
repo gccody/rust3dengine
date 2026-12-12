@@ -398,7 +398,9 @@ them.
 ## Several scripts and Events
 
 An entity can run several scripts: **Add Script** under the Script section
-adds a project script (or a new one), and dropping a script from Assets on an
+adds a project script (or a new one; editor plugins and their libraries under
+`editor/` and `addons/` are not offered, they run in the editor, never on an
+entity), and dropping a script from Assets on an
 entity that already runs others adds it too. The Inspector itself is a drop
 target as well: drag a script, material, sound or (onto a character) a model
 from Assets or Starter Content anywhere over it and the panel lights up and
