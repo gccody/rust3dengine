@@ -341,6 +341,9 @@ pub struct ScriptDoc {
     /// the text field's own cursor is the main one (see
     /// [`super::line_edits`]).
     pub extra_cursors: Vec<(usize, usize)>,
+    /// Typing with the current extra cursors has begun (its undo point is
+    /// set: everything typed with them is one Ctrl+Z).
+    pub multi_edit_started: bool,
 }
 
 impl ScriptDoc {

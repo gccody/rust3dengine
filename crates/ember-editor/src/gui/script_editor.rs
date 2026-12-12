@@ -2673,6 +2673,7 @@ fn line_edit_doc(ctx: &egui::Context, editor: egui::Id, doc: &mut ScriptDoc, op:
     )));
     state.store(ctx, editor);
     doc.extra_cursors = o.extra;
+    doc.multi_edit_started = false;
     true
 }
 
@@ -2775,7 +2776,11 @@ fn multi_cursor_typing(
     }
     *events = keep;
     if changed {
-        record_undo_point(ctx, editor, &before);
+        // One undo step for everything typed with these cursors.
+        if !doc.multi_edit_started {
+            record_undo_point(ctx, editor, &before);
+            doc.multi_edit_started = true;
+        }
         doc.undo_group = None;
         doc.typing = Default::default();
     }

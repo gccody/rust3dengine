@@ -461,12 +461,19 @@ fn vs_code_line_keys_edit_lines_and_add_cursors() {
     h.key(Key::D, Modifiers::COMMAND);
     h.idle();
     assert_eq!(h.ui.scripts[PATH].extra_cursors.len(), 1, "two cursors");
-    type_keys(&mut h, "life", 4);
-    assert_eq!(
-        text(&h),
-        "var hp = 1\nvar speed = 2\nvar total = life + life"
-    );
+    type_keys(&mut h, "life", 1);
+    let both = "var hp = 1\nvar speed = 2\nvar total = life + life";
+    assert_eq!(text(&h), both);
+    // Typed over several frames, it is still one Ctrl+Z (and Ctrl+Y).
+    h.key(Key::Z, Modifiers::COMMAND);
+    h.idle();
+    assert_eq!(text(&h), "var hp = 1\nvar speed = 2\nvar total = hp + hp");
+    h.key(Key::Y, Modifiers::COMMAND);
+    h.idle();
+    assert_eq!(text(&h), both);
     // Esc leaves one cursor; typing goes there only.
+    let end = text(&h).chars().count();
+    set_caret(&mut h, end);
     h.key(Key::Escape, Modifiers::NONE);
     h.idle();
     assert!(h.ui.scripts[PATH].extra_cursors.is_empty());
