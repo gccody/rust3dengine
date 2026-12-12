@@ -54,7 +54,7 @@ use super::icons;
 use super::state::{Dialog, Prefs, UiState};
 use super::theme::PALETTE;
 use super::widgets;
-use crate::core::{EditorCore, export_summary};
+use crate::core::{EditorCore, export_summary_at};
 
 /// What a finished export left behind, for the result page.
 #[derive(Clone, Debug, PartialEq)]
@@ -236,7 +236,7 @@ impl ExportOutcome {
     pub fn from_report(report: &ExportReport, out_dir: &Path) -> ExportOutcome {
         let zip_path = default_zip_path(report, out_dir);
         ExportOutcome {
-            summary: export_summary(report),
+            summary: export_summary_at(report, &widgets::short_path(&report.package)),
             folder: out_dir.to_path_buf(),
             executable: report.executable.clone(),
             playable_here: Some(report.target) == ExportTarget::host(),
@@ -579,7 +579,8 @@ fn show_result(
         icons::CHECK_CIRCLE,
         520.0,
         |u| {
-            u.label(RichText::new(&outcome.summary).color(PALETTE.success));
+            u.label(RichText::new(&outcome.summary).color(PALETTE.success))
+                .on_hover_text(outcome.report.package.display().to_string());
             u.add_space(4.0);
             for line in &outcome.info {
                 u.horizontal_top(|u| {
@@ -615,11 +616,12 @@ fn show_result(
                         RichText::new(format!(
                             "{}  Created {} ({})",
                             icons::CHECK_CIRCLE,
-                            z.path.display(),
+                            widgets::short_path(&z.path),
                             format_size(z.bytes)
                         ))
                         .color(PALETTE.success),
-                    );
+                    )
+                    .on_hover_text(z.path.display().to_string());
                 }
                 Some(Some(Err(e))) => {
                     u.label(
@@ -888,7 +890,7 @@ pub fn poll_zip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
         Ok(z) => {
             let msg = format!(
                 "Created {} ({}); send this file to share the game",
-                z.path.display(),
+                widgets::short_path(&z.path),
                 format_size(z.bytes)
             );
             core.log.info("editor", msg.clone());
@@ -968,10 +970,15 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
         match (&d.status.player, &d.status.guidance) {
             (Some(p), _) => {
                 u.label(
-                    RichText::new(format!("{}  Ships {}", icons::CHECK_CIRCLE, p.display()))
-                        .color(PALETTE.success)
-                        .small(),
-                );
+                    RichText::new(format!(
+                        "{}  Ships {}",
+                        icons::CHECK_CIRCLE,
+                        widgets::short_path(p)
+                    ))
+                    .color(PALETTE.success)
+                    .small(),
+                )
+                .on_hover_text(p.display().to_string());
                 if let Some(summary) = d.player_summary() {
                     widgets::hint(u, &summary);
                 }
@@ -1064,7 +1071,10 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
     if let Some(player) = d.status.player.clone() {
         match core.export(Path::new(d.out_dir.trim()), &player, d.target, true) {
             Ok(report) => {
-                ui.status(export_summary(&report));
+                ui.status(export_summary_at(
+                    &report,
+                    &widgets::short_path(&report.package),
+                ));
                 d.finish(&report);
                 forget_finished_zip(&mut ui.export_zip);
             }
@@ -1363,6 +1373,24 @@ mod tests {
             r.summary.contains("Windows") && r.summary.contains("32 MB"),
             "{}",
             r.summary
+        );
+        assert!(r.summary.contains("/out/game"), "{}", r.summary);
+        // A giant folder path loses its middle on the page (the label's
+        // tooltip has all of it).
+        let deep: PathBuf = std::iter::once("/home".to_string())
+            .chain((0..12).map(|i| format!("folder-number-{i}")))
+            .chain(["game-build".to_string(), "windows".to_string()])
+            .collect();
+        let long = ExportOutcome::from_report(&report(ExportTarget::Windows, &deep), &deep);
+        assert!(
+            long.summary.contains('…') && long.summary.contains("game-build"),
+            "{}",
+            long.summary
+        );
+        assert!(
+            !long.summary.contains("folder-number-5"),
+            "{}",
+            long.summary
         );
         // The new save name is the console's business, not the page's.
         assert_eq!(r.info.len(), 1, "{:?}", r.info);

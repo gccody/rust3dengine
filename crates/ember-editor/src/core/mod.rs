@@ -2282,7 +2282,7 @@ mod anim_graph;
 pub use anim_graph::GraphWrite;
 mod animation;
 mod export_text;
-pub use export_text::{export_summary, identifier_message};
+pub use export_text::{export_summary, export_summary_at, identifier_message};
 mod navigation;
 pub use navigation::{NavBakeReport, default_navmesh_path, default_navmesh_path_for};
 mod import;

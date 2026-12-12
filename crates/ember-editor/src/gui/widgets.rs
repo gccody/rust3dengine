@@ -221,6 +221,31 @@ pub fn clipped_galley(
     painter.layout_job(job)
 }
 
+/// `text` cut to at most `max` characters by replacing its middle with
+/// "…", keeping more of the end: a long folder path keeps its root and the
+/// folders that tell it apart (show the whole path on hover).
+pub fn elide_middle(text: &str, max: usize) -> String {
+    let n = text.chars().count();
+    if n <= max || max < 5 {
+        return text.to_string();
+    }
+    let keep = max - 1;
+    let head = keep / 3;
+    let tail = keep - head;
+    let start: String = text.chars().take(head).collect();
+    let end: String = text.chars().skip(n - tail).collect();
+    format!("{start}…{end}")
+}
+
+/// How many characters of a path the dialogs show before eliding its
+/// middle.
+pub const PATH_CHARS: usize = 56;
+
+/// A path as dialogs show it: [`elide_middle`] at [`PATH_CHARS`].
+pub fn short_path(path: &std::path::Path) -> String {
+    elide_middle(&path.display().to_string(), PATH_CHARS)
+}
+
 fn ellipsize(text: &str, width: f32, ui: &Ui) -> String {
     let font = egui::FontId::proportional(theme::BODY_SIZE - 0.5);
     let mut s = text.to_string();
@@ -1180,6 +1205,21 @@ pub fn empty_state(ui: &mut Ui, icon: &str, title: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_paths_lose_their_middle() {
+        assert_eq!(elide_middle("/short/path", 40), "/short/path");
+        let long = "/tmp/claude-1000/-home-someone-projects/845ad66e-5c17-4936/scratchpad/ux/Projects/sky_obby-build/windows";
+        let e = elide_middle(long, PATH_CHARS);
+        assert_eq!(e.chars().count(), PATH_CHARS);
+        assert!(
+            e.starts_with("/tmp/clau") && e.ends_with("sky_obby-build/windows"),
+            "{e}"
+        );
+        assert!(e.contains('…'));
+        // Multi-byte characters are cut on character boundaries.
+        assert_eq!(elide_middle("ééééééééééé", 6).chars().count(), 6);
+    }
 
     #[test]
     fn uniform_scale_follows_the_changed_axis() {
