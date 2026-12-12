@@ -239,6 +239,7 @@ pub(crate) fn generate<C>(
         interface: program.interface,
         wait_signals: program.wait_signals,
         uses_coroutines,
+        named_literals: program.named_literals,
     };
     // Ahead-of-time code from a loaded library, if one has code for it.
     crate::jit::attach_aot(&module);

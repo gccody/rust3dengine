@@ -445,6 +445,30 @@ name), `Duplicate`. A script's own struct, enum or imported script of the
 same name takes precedence. Ember registers `prefab`, `scene`, `material`,
 `sound`, `texture` and `model` (`ember_runtime::bindings::ASSET_TYPES`).
 
+### 3.9 Named arguments
+
+```rust
+fn name_arg(&mut self, qualified: &str, arg: usize, kind: &str) -> Result<(), RegistryError>
+// on the compiled module:
+fn named_literals(&self) -> &[NamedLiteral]   // { kind, text, span, function }
+```
+
+Some `str` arguments name something only the host knows: an input
+action, an audio bus, a file. `name_arg("input.action_pressed", 0,
+"input_action")` declares argument 0 (as scripts write the call; a
+method's receiver is not counted, so methods are named `entity.play_clip`)
+of a registered function to be such a name of `kind` (any identifier the
+host chooses). The checker then lists every string constant the root
+script's functions pass there — a literal, or a `const` holding one, with
+the span of what was written — in `Module::named_literals`, in source
+order. Nothing changes at run time; tools compare the names with what the
+project defines before the game runs (Ember's editor, language server and
+`ember-editor check` warn about `input.action_pressed("quiksave")` with the
+closest action as a quick fix; the table is
+`ember_runtime::bindings_names::NAMED_ARGS`). Errors: `Unknown` when no
+such function is registered or the argument is not a `str`,
+`InvalidName` for a `kind` that is not an identifier.
+
 
 ---
 

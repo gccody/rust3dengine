@@ -37,6 +37,7 @@ mod find_lint;
 mod gameplay;
 mod input_actions;
 pub mod mesh_edit;
+mod name_check;
 pub mod scatter;
 mod script_attach;
 pub mod script_list;
@@ -1556,8 +1557,8 @@ impl EditorCore {
             return self.lint_plugin_source(&p, source, &std::collections::HashMap::new());
         }
         let (module, mut diags) = self.checker.lint_in(self.assets.as_ref(), path, source);
-        if module.is_some() {
-            diags.extend(self.project_lints(path, source));
+        if let Some(module) = &module {
+            diags.extend(self.project_lints(path, source, module));
         }
         diags
     }
@@ -1578,8 +1579,8 @@ impl EditorCore {
         let (module, mut diags) =
             self.checker
                 .lint_with(self.assets.as_ref(), overrides, path, source);
-        if module.is_some() {
-            diags.extend(self.project_lints(path, source));
+        if let Some(module) = &module {
+            diags.extend(self.project_lints(path, source, module));
         }
         diags
     }
@@ -1638,24 +1639,107 @@ impl EditorCore {
 
     /// Warnings about a script that compiles which need the project to
     /// find: a `world.find("Name")` that no scene or prefab has an entity
-    /// for (see [`find_lint`]).
-    pub(crate) fn project_lints(&self, path: &str, source: &str) -> Vec<ScriptDiagnostic> {
+    /// for (see [`find_lint`]), an input action, audio bus, file path or
+    /// other name the project does not define (see [`name_check`]).
+    pub(crate) fn project_lints(
+        &self,
+        path: &str,
+        source: &str,
+        module: &spark::Module<ember_runtime::GameState>,
+    ) -> Vec<ScriptDiagnostic> {
         let mut worlds = vec![&self.world];
         if let Some(play) = &self.play {
             worlds.push(&play.sim.state.world);
         }
-        find_lint::find_warnings(
+        let mut diags = find_lint::find_warnings(
             &self.find_names,
             self.assets.as_ref(),
             &worlds,
             path,
             source,
-        )
+        );
+        let literals = module.named_literals();
+        if !literals.is_empty() {
+            let project = self.find_names.project(self.assets.as_ref());
+            diags.extend(name_check::name_warnings(
+                literals,
+                source,
+                path,
+                &project,
+                &self.project_name_facts(),
+                self.assets.as_ref(),
+            ));
+            diags.sort_by_key(|d| (d.line, d.col));
+        }
+        diags
+    }
+
+    /// The names the project's settings define, for [`name_check`]: input
+    /// actions and contexts, audio buses, collision layers.
+    fn project_name_facts(&self) -> name_check::ProjectFacts {
+        let map = self.input_action_map().ok();
+        let mut buses: std::collections::BTreeSet<String> =
+            ember_runtime::audio::bus::BUILTIN_BUSES
+                .iter()
+                .map(|(n, _)| (*n).to_string())
+                .collect();
+        buses.extend(self.manifest.audio.buses.iter().map(|b| b.name.clone()));
+        name_check::ProjectFacts {
+            actions: map.as_ref().map(|m| m.names().into_iter().collect()),
+            contexts: map
+                .as_ref()
+                .map(|m| m.context_names().into_iter().collect()),
+            buses,
+            layers: self
+                .manifest
+                .simulation
+                .collision_layers
+                .iter()
+                .filter(|l| !l.is_empty())
+                .cloned()
+                .collect(),
+            input_file: self.input_actions_path(),
+        }
     }
 
     /// Compiles every script in the project.
     pub fn check_all_scripts(&self) -> Vec<ScriptDiagnostic> {
         self.checker.check_all(self.assets.as_ref())
+    }
+
+    /// Every error and warning of every script in the project, the project
+    /// checks included (unknown entity names, tags, fields, input actions,
+    /// file paths, ...): what `ember-editor check` prints. Sorted by path
+    /// and position.
+    pub fn lint_all_scripts(&self) -> Vec<ScriptDiagnostic> {
+        let mut paths: Vec<String> = self
+            .assets
+            .list()
+            .into_iter()
+            .filter(|p| p.ends_with(".spk"))
+            .collect();
+        paths.sort();
+        let mut out = Vec::new();
+        for path in paths {
+            match self.assets.read_string(&path) {
+                Ok(source) => out.extend(self.lint_script_source(&path, &source)),
+                Err(e) => out.push(ScriptDiagnostic {
+                    path: path.clone(),
+                    line: 0,
+                    col: 0,
+                    end_col: 0,
+                    severity: ember_runtime::ScriptSeverity::Error,
+                    message: e.to_string(),
+                    help: Vec::new(),
+                    suggestion: None,
+                    replaces: None,
+                    rendered: format!("error: {path}: {e}"),
+                    unnecessary: false,
+                    removal: None,
+                }),
+            }
+        }
+        out
     }
 
     /// Saves a script. It is compiled first; with errors nothing is written

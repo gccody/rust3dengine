@@ -80,6 +80,10 @@ use ember_runtime::spark::lexer::{Token, TokenKind, tokenize};
 use ember_runtime::spark::{self, Span};
 use ember_runtime::{ScriptDiagnostic, script_diagnostics};
 
+/// Animation graph files (their parameters and states are names scripts
+/// use).
+const ANIM_GRAPH_EXTENSION: &str = ".animgraph.ron";
+
 /// Scene, prefab and script files larger than this are not read for names.
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -149,6 +153,13 @@ pub(crate) struct ProjectNames {
     pub(crate) script_fields: BTreeMap<String, BTreeSet<Option<FieldType>>>,
     /// Script fields scene and prefab files store values for.
     pub(crate) stored_fields: BTreeSet<String>,
+    /// Every file of the project (asset paths), for checks of the paths
+    /// scripts pass to the engine (see [`super::name_check`]).
+    pub(crate) files: BTreeSet<String>,
+    /// Parameters of the project's animation graphs.
+    pub(crate) anim_params: BTreeSet<String>,
+    /// States of the project's animation graphs.
+    pub(crate) anim_states: BTreeSet<String>,
 }
 
 impl ProjectNames {
@@ -178,6 +189,10 @@ struct FileFacts {
     /// A script's `export var`s and their types, or the script fields a
     /// scene or prefab stores values for (type unknown).
     fields: BTreeMap<String, Option<FieldType>>,
+    /// An animation graph's parameters.
+    params: BTreeSet<String>,
+    /// An animation graph's states (every layer).
+    states: BTreeSet<String>,
 }
 
 /// A file's facts with the stamp they were read at.
@@ -400,19 +415,28 @@ impl NameIndex {
                 dir = parent;
             }
         }
+        let mut out = ProjectNames {
+            files: listed.iter().cloned().collect(),
+            ..ProjectNames::default()
+        };
         let paths: Vec<String> = listed
             .into_iter()
             .filter(|p| {
-                p.ends_with(".scene.ron") || p.ends_with(".prefab.ron") || p.ends_with(".spk")
+                p.ends_with(".scene.ron")
+                    || p.ends_with(".prefab.ron")
+                    || p.ends_with(".spk")
+                    || p.ends_with(ANIM_GRAPH_EXTENSION)
             })
             .collect();
-        let mut out = ProjectNames::default();
         let mut models = BTreeSet::new();
         let mut seen = BTreeSet::new();
         for path in &paths {
             let facts = self.facts(assets, path);
             seen.insert(path.clone());
-            if path.ends_with(".spk") {
+            if path.ends_with(ANIM_GRAPH_EXTENSION) {
+                out.anim_params.extend(facts.params.iter().cloned());
+                out.anim_states.extend(facts.states.iter().cloned());
+            } else if path.ends_with(".spk") {
                 out.given.extend(facts.names.iter().cloned());
                 out.script_tags.extend(facts.tags.iter().cloned());
                 models.extend(facts.models.iter().cloned());
@@ -492,6 +516,21 @@ fn read_facts(assets: &dyn AssetSource, path: &str, size: Option<u64>) -> FileFa
     let Ok(text) = assets.read_string(path) else {
         return FileFacts::default();
     };
+    if lower.ends_with(ANIM_GRAPH_EXTENSION) {
+        let Ok(graph) = ember_runtime::core::anim_graph::parse_graph(&text) else {
+            return FileFacts::default();
+        };
+        return FileFacts {
+            params: graph.parameters.into_iter().map(|p| p.name).collect(),
+            states: graph
+                .layers
+                .into_iter()
+                .flat_map(|l| l.states)
+                .map(|s| s.name)
+                .collect(),
+            ..FileFacts::default()
+        };
+    }
     if lower.ends_with(".spk") {
         let s = scan(&text);
         return FileFacts {
@@ -499,6 +538,7 @@ fn read_facts(assets: &dyn AssetSource, path: &str, size: Option<u64>) -> FileFa
             tags: s.added_tags,
             models: s.models,
             fields: s.exports,
+            ..FileFacts::default()
         };
     }
     let records: Option<Vec<EntityRecord>> = if lower.ends_with(".prefab.ron") {

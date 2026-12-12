@@ -1192,6 +1192,9 @@ pub struct Module<C> {
     /// `StartCo`/`CoOp`/`Wait` instructions): calls hand the instance's
     /// coroutine table to the VM only then.
     pub(crate) uses_coroutines: bool,
+    /// String constants the script passes where a host function expects a
+    /// name (see [`Module::named_literals`]).
+    pub(crate) named_literals: Vec<crate::host::NamedLiteral>,
 }
 
 /// Counters of what the native-code tier did for one module
@@ -1334,6 +1337,16 @@ impl<C> Module<C> {
     #[must_use]
     pub fn warnings(&self) -> &[Diagnostic] {
         &self.warnings
+    }
+
+    /// The string constants the script's own functions pass where a host
+    /// function expects a name (declared with
+    /// [`HostRegistry::name_arg`](crate::HostRegistry::name_arg)), in source
+    /// order: what a host checks against the project
+    /// (`input.action_pressed("quiksave")` naming no action).
+    #[must_use]
+    pub fn named_literals(&self) -> &[crate::host::NamedLiteral] {
+        &self.named_literals
     }
 
     /// Names of the script's own top-level functions in declaration order

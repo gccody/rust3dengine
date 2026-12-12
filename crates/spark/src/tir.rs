@@ -387,4 +387,7 @@ pub(crate) struct TProgram {
     pub(crate) enums: Vec<Rc<EnumType>>,
     /// Signals awaited by `wait_signal`: `(script path, signal name)`.
     pub(crate) wait_signals: Vec<(Rc<str>, Rc<str>)>,
+    /// String constants the root script passes where a host function
+    /// expects a name (see [`crate::host::HostRegistry::name_arg`]).
+    pub(crate) named_literals: Vec<crate::host::NamedLiteral>,
 }

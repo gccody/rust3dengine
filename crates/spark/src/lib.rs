@@ -93,8 +93,8 @@ pub use debug::{
 };
 pub use diagnostic::{Diagnostic, Severity, render_all};
 pub use host::{
-    GenericFilter, GenericHostFn, HookDecl, HookId, HostFn, HostFnId, HostRegistry, RegistryError,
-    ScriptCall, ScriptHostFn, ScriptOp, StandardHooks,
+    GenericFilter, GenericHostFn, HookDecl, HookId, HostFn, HostFnId, HostRegistry, NamedLiteral,
+    RegistryError, ScriptCall, ScriptHostFn, ScriptOp, StandardHooks,
 };
 pub use instance::{Delivery, ExportError, Instance, MigrationReport};
 pub use interface::{

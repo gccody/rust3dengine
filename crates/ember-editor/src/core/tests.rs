@@ -203,6 +203,37 @@ fn play_errors_count_every_occurrence_and_name_the_hook() {
     assert!(core.play_errors().is_none());
 }
 
+/// Names the engine looks up at run time are checked against the project
+/// before the game runs: an input action, a sound path, an audio bus.
+#[test]
+fn unknown_input_actions_and_paths_are_warned_with_a_quick_fix() {
+    let (dir, core) = project();
+    std::fs::write(
+        dir.path().join("input.ron"),
+        "(version: 1, actions: {\"quicksave\": (bindings: [Key(F5)]), \"jump\": (bindings: [Key(Space)])})",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("sounds")).unwrap();
+    std::fs::write(dir.path().join("sounds/coin.wav"), b"RIFF").unwrap();
+    super::find_lint::project_files_changed();
+    let src = "fn on_update(dt: float) {\n    if input.action_pressed(\"quiksave\") { }\n    if input.action_down(\"jump\") { }\n    audio.play(\"sounds/coin.wav\")\n    audio.play(\"sounds/con.wav\")\n    audio.play_on(\"sounds/coin.wav\", \"sfx\")\n    audio.play_on(\"sounds/coin.wav\", \"musik\")\n}\n";
+    let diags = core.lint_script_source("scripts/inventory.spk", src);
+    let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(diags.len(), 3, "{messages:#?}");
+    assert!(messages[0].contains("no input action is named \"quiksave\""));
+    assert_eq!(diags[0].suggestion.as_deref(), Some("\"quicksave\""));
+    assert_eq!((diags[0].line, diags[0].col), (2, 29));
+    assert_eq!(diags[1].suggestion.as_deref(), Some("\"sounds/coin.wav\""));
+    assert_eq!(diags[2].suggestion.as_deref(), Some("\"music\""));
+    // `ember-editor check` sees the same.
+    std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    std::fs::write(dir.path().join("scripts/inventory.spk"), src).unwrap();
+    super::find_lint::project_files_changed();
+    let all = core.lint_all_scripts();
+    assert_eq!(all.len(), 3, "{all:#?}");
+    assert!(all.iter().all(|d| !d.is_error()));
+}
+
 #[test]
 fn play_mode_runs_a_copy_and_supports_hot_reload() {
     let (_dir, mut core) = project();

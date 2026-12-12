@@ -50,6 +50,9 @@ usage:
   ember-editor [--project <dir>] [--new] [--headless] [--launcher] [--port <n>] [--no-auth] [--no-gpu]
   ember-editor new <dir> [--name <name>] [--template empty|starter]
   ember-editor check [--project <dir>]
+                      check every script: compile errors, warnings and the
+                      project checks (unknown input actions, file paths,
+                      entity names, tags, fields); fails on errors
   ember-editor export [--project <dir>] --out <dir> [--target <os>] [--player <path>] [--zip]
                       [--no-native-scripts]
   ember-editor lsp [--stdio]
@@ -186,15 +189,22 @@ fn run(a: Args) -> Result<(), String> {
         }
         Some("check") => {
             let core = EditorCore::open(&project, false).map_err(|e| e.to_string())?;
-            let diags = core.check_all_scripts();
+            let diags = core.lint_all_scripts();
             for d in &diags {
                 println!("{}", d.rendered);
             }
-            if diags.is_empty() {
-                println!("all scripts compile");
-                Ok(())
-            } else {
-                Err(format!("{} error(s)", diags.len()))
+            let errors = diags.iter().filter(|d| d.is_error()).count();
+            let warnings = diags.len() - errors;
+            match (errors, warnings) {
+                (0, 0) => {
+                    println!("all scripts compile");
+                    Ok(())
+                }
+                (0, w) => {
+                    println!("all scripts compile ({w} warning(s))");
+                    Ok(())
+                }
+                (e, w) => Err(format!("{e} error(s), {w} warning(s)")),
             }
         }
         Some("export") => {

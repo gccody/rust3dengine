@@ -369,8 +369,8 @@ impl EditorCore {
         source: &str,
     ) -> (Vec<ScriptDiagnostic>, Option<BTreeSet<u32>>) {
         let (module, mut diags) = self.checker.lint_in(self.assets.as_ref(), path, source);
-        if module.is_some() {
-            diags.extend(self.project_lints(path, source));
+        if let Some(module) = &module {
+            diags.extend(self.project_lints(path, source, module));
         }
         (diags, module.map(|m| m.breakable_lines(path)))
     }

@@ -732,11 +732,13 @@ impl<'r, C> Checker<'r, C> {
 
         let global_types: Vec<Option<Type>> = self.globals.iter().map(|g| g.ty.clone()).collect();
         let interface = self.root_interface(&graph.units[0].program, &global_types);
+        let functions: Vec<TFunction> = functions.into_iter().flatten().collect();
+        let named_literals = self.named_literals(&functions, &graph.units[0].path);
 
         TProgram {
             interface,
             globals: tglobals,
-            functions: functions.into_iter().flatten().collect(),
+            functions,
             root_functions,
             imports: std::mem::take(&mut self.imports),
             hooks,
@@ -746,7 +748,45 @@ impl<'r, C> Checker<'r, C> {
             consts,
             enums,
             wait_signals: std::mem::take(&mut self.wait_signals),
+            named_literals,
         }
+    }
+
+    /// The string constants functions of the file `root` pass where a host
+    /// function expects a name, in source order.
+    fn named_literals(
+        &self,
+        functions: &[TFunction],
+        root: &str,
+    ) -> Vec<crate::host::NamedLiteral> {
+        let mut out = Vec::new();
+        for f in functions.iter().filter(|f| &*f.path == root) {
+            coroutine::visit_stmts(&f.body, &mut |e| {
+                let TExprKind::CallHost(import, args) = &e.kind else {
+                    return;
+                };
+                let Some(ImportKey::Host(id, _)) = self.imports.get(*import as usize) else {
+                    return;
+                };
+                for (param, kind) in self.reg.name_args(*id) {
+                    if let Some(TExpr {
+                        kind: TExprKind::Const(Value::Str(text)),
+                        span,
+                        ..
+                    }) = args.get(*param)
+                    {
+                        out.push(crate::host::NamedLiteral {
+                            kind: kind.clone(),
+                            text: text.to_string(),
+                            span: *span,
+                            function: self.reg.entries[*id as usize].name.clone(),
+                        });
+                    }
+                }
+            });
+        }
+        out.sort_by_key(|l| l.span.start);
+        out
     }
 
     fn declare_global(&mut self, g: &GlobalDecl) {

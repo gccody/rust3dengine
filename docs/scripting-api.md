@@ -603,6 +603,18 @@ interaction, threshold and the contexts themselves). Every
 binding of an action is live at once, so keyboard, mouse and every connected
 gamepad all work without a settings menu.
 
+An action name that the project does not define is an error only when the
+call runs, so the script checker looks for them first: in the editor, the
+language server and `ember-editor check`, `input.action_pressed("quiksave")`
+is underlined with "no input action is named \"quiksave\"" and the closest
+action as a quick fix. The same check covers every other name the engine
+looks up at run time: input contexts, audio buses (`audio.set_bus_volume`,
+`audio.play_on`), animation graph parameters and states
+(`set_anim_float`, `play_anim_state`), collision layers (`physics.layer`)
+and the paths of scenes (`scene.load`), prefabs (`world.instantiate`),
+sounds (`audio.play`, `play_clip`), models, textures and sequences (a file
+that does not exist, or one of the wrong kind).
+
 ```ron
 (
     version: 1,

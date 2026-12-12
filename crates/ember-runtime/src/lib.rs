@@ -22,6 +22,7 @@ mod bindings_character;
 mod bindings_input;
 mod bindings_lighting;
 pub mod bindings_lookdev;
+pub mod bindings_names;
 mod bindings_nav;
 mod bindings_particles;
 mod bindings_physics;
