@@ -92,8 +92,8 @@ pub mod worker;
 pub use log::{EngineLog, LogEntry, LogLevel};
 pub use messages::MessageStats;
 pub use scripts::{
-    CoroutineEntry, Hook, ScriptDiagnostic, ScriptRemoval, ScriptRuntime, ScriptSeverity,
-    ScriptStats, script_diagnostics,
+    CoroutineEntry, Hook, ScriptDiagnostic, ScriptErrorInfo, ScriptErrorSummary, ScriptRemoval,
+    ScriptRuntime, ScriptSeverity, ScriptStats, cut_short_note, script_diagnostics,
 };
 pub use simulation::{Simulation, active_camera};
 pub use state::{DebugLine, GameState};

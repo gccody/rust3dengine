@@ -814,6 +814,36 @@ fn script_stats_count_calls_and_instructions() {
     assert_eq!(sim.scripts().stats()["scripts/loop.spk"].calls, 2);
 }
 
+/// An error that cuts a hook short says which hook and what that means, and
+/// is counted every time even though the log reports it once.
+#[test]
+fn an_error_names_the_hook_it_cut_short_and_is_counted_every_frame() {
+    let bad = "fn on_update(dt: float) {
+    let arr = [1]
+    let x = arr[3]
+    print(\"hud\")
+}
+";
+    let scene = scene_with(|w| {
+        scripted(w, "Hud", "hud.spk");
+    });
+    let mut s = sim(&scene, &[("hud.spk", bad)]);
+    s.step_frames(10, DT);
+    let errs = errors(&s);
+    assert_eq!(errs.len(), 1, "{errs:#?}");
+    assert!(
+        errs[0].contains("note: the rest of `on_update` was skipped"),
+        "{}",
+        errs[0]
+    );
+    let summary = s.scripts().errors();
+    assert_eq!(summary.count, 10);
+    let latest = summary.latest.as_ref().unwrap();
+    assert_eq!(latest.path, "hud.spk");
+    assert_eq!((latest.line, latest.hook.as_str()), (3, "on_update"));
+    assert!(latest.message.contains("out of"), "{}", latest.message);
+}
+
 #[test]
 fn an_entity_failing_in_two_hooks_is_throttled_for_each() {
     // Two hooks of one entity fail every frame with changing values.

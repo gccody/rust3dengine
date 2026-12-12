@@ -1925,6 +1925,13 @@ impl EditorCore {
         self.play.is_some()
     }
 
+    /// Every runtime error the running game's scripts raised (counted
+    /// before the console's flood control), with the latest one; `None`
+    /// outside play mode.
+    pub fn play_errors(&self) -> Option<&ember_runtime::ScriptErrorSummary> {
+        self.play.as_ref().map(|p| p.sim.scripts().errors())
+    }
+
     /// Current value of a running script's exported field (play mode).
     pub fn script_field(&self, id: EntityId, name: &str) -> EditorResult<spark::Value> {
         let play = self

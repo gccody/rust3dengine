@@ -364,6 +364,52 @@ struct ErrorRun {
     seen_at: f64,
 }
 
+/// Every runtime error the running game's scripts raised, counted before
+/// the log's flood control, so a host can show that errors keep happening
+/// (the editor's error banner) even when the console reports them once.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScriptErrorSummary {
+    /// Runtime errors raised so far (every occurrence).
+    pub count: u64,
+    /// The most recent one.
+    pub latest: Option<ScriptErrorInfo>,
+}
+
+/// One runtime error of a script (see [`ScriptErrorSummary`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptErrorInfo {
+    /// The entity whose script raised it.
+    pub entity: EntityId,
+    /// File of the faulting line (the script, or an imported module).
+    pub path: String,
+    /// 1-based line (0 if unknown).
+    pub line: u32,
+    /// 1-based column (0 if unknown).
+    pub col: u32,
+    /// What went wrong (the error's message, without location or trace).
+    pub message: String,
+    /// The hook (or other entry point: a signal handler, a coroutine) that
+    /// was cut short, e.g. `on_update`.
+    pub hook: String,
+    /// Frame number when it happened.
+    pub frame: u64,
+}
+
+/// What a runtime error that stopped `hook` means for the rest of the hook:
+/// the note every error report carries, so a HUD that vanishes is traced to
+/// the hook that stopped drawing it.
+pub fn cut_short_note(hook: &str) -> String {
+    match hook {
+        "on_start" => format!(
+            "the rest of `{hook}` did not run, so what it sets after this point stays unset"
+        ),
+        "on_update" | "on_fixed_update" | "on_late_update" => format!(
+            "the rest of `{hook}` was skipped (every frame this error happens; the hook runs again next frame)"
+        ),
+        _ => format!("the rest of `{hook}` did not run"),
+    }
+}
+
 /// Compiler, VM and module cache for one running game.
 pub struct ScriptRuntime {
     registry: HostRegistry<GameState>,
@@ -386,6 +432,8 @@ pub struct ScriptRuntime {
     /// Per entity, its `on_start` that stopped with an error: later errors
     /// of the entity name it as the likely cause (see [`Aborted`]).
     aborted: HashMap<EntityId, Aborted>,
+    /// Every runtime error so far (see [`ScriptRuntime::errors`]).
+    errors: ScriptErrorSummary,
     stats: BTreeMap<String, ScriptStats>,
     /// The hook paused in the debugger, if any (see [`debug`]).
     paused: Option<debug::PausedCall>,
@@ -595,6 +643,7 @@ impl ScriptRuntime {
             modules: HashMap::new(),
             last_errors: HashMap::new(),
             aborted: HashMap::new(),
+            errors: ScriptErrorSummary::default(),
             stats: BTreeMap::new(),
             paused: None,
             allow_pause: true,
@@ -606,6 +655,12 @@ impl ScriptRuntime {
     /// The registry (used by tooling to list the API).
     pub fn registry(&self) -> &HostRegistry<GameState> {
         &self.registry
+    }
+
+    /// Every runtime error the scripts raised so far, counted before flood
+    /// control (the log reports a repeating error once).
+    pub fn errors(&self) -> &ScriptErrorSummary {
+        &self.errors
     }
 
     /// Compiles source text without caching. The script cannot `import`
@@ -893,6 +948,21 @@ impl ScriptRuntime {
     ) {
         let mut msg = err.to_string();
         let outer = err.trace.last();
+        let hook = outer.map_or("", |f| f.function.as_str());
+        self.errors.count += 1;
+        self.errors.latest = Some(ScriptErrorInfo {
+            entity: id,
+            path: err.path.clone(),
+            line: err.line(),
+            col: err.col(),
+            message: err.message.clone(),
+            hook: hook.to_string(),
+            frame: state.time.frame,
+        });
+        if !hook.is_empty() {
+            msg.push_str("\nnote: ");
+            msg.push_str(&cut_short_note(hook));
+        }
         if let Some(hook) = outer.filter(|f| ONE_SHOT_HOOKS.contains(&f.function.as_str())) {
             self.aborted.entry(id).or_insert_with(|| Aborted {
                 hook: hook.function.clone(),

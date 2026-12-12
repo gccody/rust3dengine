@@ -261,7 +261,13 @@ function) shows a grey "not in scope" rather than an error.
 Tick **Pause on errors** to stop at a script's runtime error instead of
 only logging it (it also stops right after a `target.send(...)` whose
 target is not set, which would otherwise only warn); errors in the console
-link to their line. An entity field (`export var target: entity`) that the
+link to their line. While the game runs, a red banner along the top of the
+scene view keeps runtime errors in sight: how many the game has raised
+(every occurrence, also those the console collapses), the latest message,
+a link to its line and which hook it cut short (an error in `on_update`
+skips the rest of that `on_update` every frame, so a HUD drawn after it
+disappears). **Console** shows the console; closing the banner hides it
+until the next error. An entity field (`export var target: entity`) that the
 script uses but that has no entity assigned shows a yellow "not set" note in
 the inspector. An enum field (`export var mode = Mode.Patrol`) is a dropdown
 of its variants, and an asset field (`export var enemy: prefab`, also

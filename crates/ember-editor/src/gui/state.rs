@@ -692,6 +692,9 @@ pub struct UiState {
     pub status: Option<(String, bool, Instant)>,
     /// Toasts.
     pub toasts: Vec<Toast>,
+    /// The game's runtime error count when the error banner was closed
+    /// (see `gui::error_banner`); 0 outside play mode.
+    pub error_banner_dismissed: u64,
     /// Open dialog.
     pub dialog: Option<Dialog>,
     /// A dialog that replaces the one closing this frame (the export result page
@@ -999,6 +1002,7 @@ impl Default for UiState {
             sequence_render: None,
             status: None,
             toasts: Vec::new(),
+            error_banner_dismissed: 0,
             dialog: None,
             pending_dialog: None,
             viewport_rect: Rect::from_min_size(Pos2::ZERO, EVec2::new(640.0, 480.0)),

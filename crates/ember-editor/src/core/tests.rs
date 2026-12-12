@@ -162,6 +162,47 @@ fn scripts_are_checked_before_saving() {
     assert!(core.write_script("scripts/x.txt", "", false).is_err());
 }
 
+/// Every runtime error is counted (the console reports a repeating one
+/// once) and the latest names the hook it cut short: what the error banner
+/// and `play.state` show.
+#[test]
+fn play_errors_count_every_occurrence_and_name_the_hook() {
+    let (_dir, mut core) = project();
+    core.set_audio_enabled(false);
+    core.write_script(
+        "scripts/hud.spk",
+        "fn on_update(dt: float) {\n    let a = [1]\n    let b = a[5]\n}",
+        false,
+    )
+    .unwrap();
+    let cube = core.world.find_by_name("Cube").unwrap();
+    core.edit("Add script", |w, _| {
+        w.insert(cube, ember_runtime::core::Script::new("scripts/hud.spk"))
+            .map_err(|e| EditorError::Invalid(e.to_string()))
+    })
+    .unwrap();
+    assert!(core.play_errors().is_none());
+    core.start_play().unwrap();
+    core.step(5, 1.0 / 60.0).unwrap();
+    let errors = core.play_errors().unwrap();
+    assert!(errors.count >= 5, "{errors:?}");
+    let latest = errors.latest.as_ref().unwrap();
+    assert_eq!((latest.path.as_str(), latest.line), ("scripts/hud.spk", 3));
+    assert_eq!(latest.hook, "on_update");
+    let state = crate::rpc::methods::dispatch(
+        &mut core,
+        None,
+        "play.state",
+        &serde_json::json!({}),
+        &mut crate::rpc::methods::Effects::default(),
+    )
+    .unwrap();
+    assert_eq!(state["latest_error"]["hook"], "on_update");
+    assert!(state["errors"].as_u64().unwrap() >= 5);
+    core.stop_play();
+    assert!(core.play_errors().is_none());
+}
+
 #[test]
 fn play_mode_runs_a_copy_and_supports_hot_reload() {
     let (_dir, mut core) = project();
