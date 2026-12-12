@@ -887,6 +887,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 | InspectorAction::LookThrough
                 | InspectorAction::Command(_)
                 | InspectorAction::Particles(_)
+                | InspectorAction::Effect(_)
                 | InspectorAction::LodPreview(_)
                 | InspectorAction::Material(_)
                 | InspectorAction::Grading(_)
@@ -1175,6 +1176,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let r = core.particle_control(id, a);
                 ui.report(r.map(|_| ()), |_| String::new());
             }
+            InspectorAction::Effect(r) => super::inspector_effect::run(core, ui, id, r),
             InspectorAction::LodPreview(level) => {
                 let r = core.set_lod_preview(id, level);
                 ui.report(r, |_| String::new());
@@ -1475,6 +1477,8 @@ pub(super) enum InspectorAction {
     RegenerateBlockout,
     /// A particle preview control (not an edit).
     Particles(crate::core::ParticleAction),
+    /// A shared-effect operation (its own undo step).
+    Effect(super::inspector_effect::EffectRequest),
     /// A level-of-detail preview in the editor (not an edit; `None` = automatic).
     LodPreview(Option<u32>),
     /// A material operation (extraction, opening a material asset); not an inline edit.
@@ -2108,6 +2112,14 @@ fn component_body(
         }
         "particle_emitter" => {
             if let Some(j) = json.get_mut(&kind) {
+                if let Ok(e) =
+                    serde_json::from_value::<ember_runtime::core::ParticleEmitter>(j.clone())
+                {
+                    actions.extend(
+                        super::inspector_effect::effect_strip(u, core, id, &e)
+                            .map(InspectorAction::Effect),
+                    );
+                }
                 let (changed, action) =
                     super::inspector_vfx::particle_emitter_ui(u, core, id, j, ctx);
                 c |= changed;

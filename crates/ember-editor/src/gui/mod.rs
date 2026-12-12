@@ -57,6 +57,7 @@ pub mod inspector;
 pub mod inspector_decal;
 pub mod inspector_drivers;
 pub mod inspector_drop;
+pub mod inspector_effect;
 pub mod inspector_ik;
 pub mod inspector_lights;
 pub mod inspector_mesh_collider;

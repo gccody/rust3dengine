@@ -66,6 +66,8 @@ pub enum AssetKind {
     MaterialGraph,
     /// Sequence (`.sequence` cinematic).
     Sequence,
+    /// Shared particle effect (`.vfx.ron`).
+    Effect,
     /// PNG/JPEG image.
     Image,
     /// HDR environment.
@@ -95,6 +97,8 @@ pub fn kind_of(path: &str) -> AssetKind {
         AssetKind::MaterialGraph
     } else if ember_runtime::core::sequence::is_sequence_path(&p) {
         AssetKind::Sequence
+    } else if ember_runtime::core::effect_asset::is_effect_path(&p) {
+        AssetKind::Effect
     } else if p.ends_with(".glb") || p.ends_with(".gltf") {
         AssetKind::Model
     } else if p.ends_with(".png") || p.ends_with(".jpg") || p.ends_with(".jpeg") {
@@ -156,6 +160,11 @@ pub fn kind_style(k: AssetKind) -> (&'static str, Color32, &'static str) {
             Color32::from_rgb(0xe8, 0xba, 0x52),
             "Sequence",
         ),
+        AssetKind::Effect => (
+            icons::FIRE,
+            Color32::from_rgb(0xf0, 0x7a, 0x4a),
+            "Particle effect",
+        ),
         AssetKind::Image => (icons::IMAGE, Color32::from_rgb(0xe8, 0xb4, 0x6a), "Texture"),
         AssetKind::Hdri => (
             icons::SUN_HORIZON,
@@ -196,6 +205,9 @@ fn open_hint(k: AssetKind) -> &'static str {
         }
         AssetKind::Sequence => {
             "Double-click to open in the timeline · drag onto a Sequence Player's Sequence field"
+        }
+        AssetKind::Effect => {
+            "Double-click or drag into the scene to place it · drag onto an entity to give it this effect"
         }
         AssetKind::Other => "",
     }
@@ -242,7 +254,7 @@ pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
         AssetKind::Script => super::external_editor::open_script(core, ui, path, None),
         AssetKind::Scene => commands::request(core, ui, PendingAction::OpenScene(path.to_string())),
         AssetKind::Prefab => super::prefab_ui::open(core, ui, path),
-        AssetKind::Model | AssetKind::Hdri | AssetKind::Audio => {
+        AssetKind::Model | AssetKind::Hdri | AssetKind::Audio | AssetKind::Effect => {
             commands::drop_asset(core, ui, path, None, None)
         }
         AssetKind::Material => open_material(core, ui, path),
@@ -1287,6 +1299,7 @@ mod tests {
         assert_eq!(kind_of("scripts/a.spk"), AssetKind::Script);
         assert_eq!(kind_of("s/m.scene.ron"), AssetKind::Scene);
         assert_eq!(kind_of("p/c.prefab.ron"), AssetKind::Prefab);
+        assert_eq!(kind_of("effects/fire.vfx.ron"), AssetKind::Effect);
         assert_eq!(kind_of("m/x.GLB"), AssetKind::Model);
         assert_eq!(kind_of("t/a.jpeg"), AssetKind::Image);
         assert_eq!(kind_of("sky.hdr"), AssetKind::Hdri);

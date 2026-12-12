@@ -33,6 +33,40 @@ anything afterwards; a preset is only a starting point. Each preset is a
 module stack, so its cards show exactly what it is made of. Over RPC,
 `effects.presets` lists them and `effects.create` places one.
 
+## Shared effects
+
+Tune one fire, then use it on every torch: **Save as shared effect** at the
+top of the Particle Emitter section writes the emitter to an effect asset
+(`effects/<name>.vfx.ron`) and makes the emitter follow it. Any number of
+emitters can follow the same effect:
+
+* **Create → Effects** lists the project's effects under *Project effects*
+  (a preset saved as an effect becomes a preset of your own); dragging a
+  `.vfx.ron` from the Assets panel into the scene places one, and dropping
+  it onto an entity gives that entity the effect (adding the emitter if it
+  has none). **Use effect…** in the inspector links an existing emitter.
+* Changing a setting of a linked emitter makes it an **override**: that
+  emitter keeps its own value (one torch a little bigger) and the strip
+  lists it with a **Revert** button. Setting the value back to the
+  effect's removes the override.
+* **Apply to effect** writes the emitter's settings to the asset, and
+  every other emitter following it updates at once, keeping its own
+  overrides. **Revert all** takes every setting back from the effect,
+  **Save as new effect** forks it, **Unlink** keeps the values and stops
+  following.
+* Editing the `.vfx.ron` file in another program updates the linked
+  emitters while the editor runs (one undo step), and opening a scene
+  brings its emitters up to date with effects changed while it was closed.
+
+Every one of these is one undo step, including the file it writes. The
+scene still stores each emitter's full settings, so games never read the
+effect files, and scenes made before shared effects (emitters of their
+own) load unchanged. An override covers a whole setting: overriding the
+size curve keeps the whole curve, overriding the module stack keeps the
+whole stack. Over RPC: `effects.save_asset`, `effects.link`,
+`effects.unlink`, `effects.overrides`, `effects.apply`, `effects.revert`,
+`effects.assets`, `effects.asset`, and `effects.create` with `asset`.
+
 ## The module stack
 
 Under the emitter's own settings (play on start, looping, duration, max

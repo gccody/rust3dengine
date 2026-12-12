@@ -68,6 +68,7 @@ pub mod components;
 pub mod decal;
 pub mod editable_mesh;
 pub mod editor_flags;
+pub mod effect_asset;
 pub mod finite;
 pub mod fsutil;
 mod global_pass;

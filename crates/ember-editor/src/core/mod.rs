@@ -33,6 +33,7 @@ pub mod collision_view;
 pub mod connections;
 pub mod debugger;
 mod disk_sync;
+mod effect_assets;
 mod effects;
 mod find_lint;
 mod gameplay;
@@ -318,6 +319,8 @@ pub struct EditorCore {
     pub ui_dpi_scale: f32,
     /// Prefab documents and expansions (linked instances).
     prefabs: PrefabCache,
+    /// Effect assets read for linked particle emitters (see [`effect_assets`]).
+    effects: effect_assets::EffectCache,
     /// The prefab open for editing (the scene waits inside).
     prefab_mode: Option<prefabs::PrefabMode>,
     /// Opened for tools ([`EditorCore::open_for_tools`], the language
@@ -458,6 +461,7 @@ impl EditorCore {
             manifest,
             level: level::LevelGeometry::new(shared.clone()),
             prefabs: PrefabCache::new(shared),
+            effects: effect_assets::EffectCache::default(),
             prefab_mode: None,
             tools_only: !full,
             prefab_views: Default::default(),
@@ -571,6 +575,7 @@ impl EditorCore {
         self.history.clear();
         self.pending = None;
         self.dirty = false;
+        self.refresh_effect_instances();
         self.refresh_prefab_problems();
         Ok(())
     }
@@ -752,6 +757,14 @@ impl EditorCore {
             // Linked prefab instances the edit touched record their new
             // overrides in the same undo step.
             prefabs::sync_touched(&mut self.prefabs, world, &before, &mut after);
+            // Linked particle emitters record what now differs from their effect.
+            effect_assets::sync_touched(
+                &mut self.effects,
+                &self.assets,
+                world,
+                &before,
+                &mut after,
+            );
         }
         let change = Change::diff(label, &before, &after);
         match (&result, change) {
@@ -839,6 +852,13 @@ impl EditorCore {
             }
             self.align_instance_scripts(&before, &mut after);
             prefabs::sync_touched(&mut self.prefabs, &mut self.world, &before, &mut after);
+            effect_assets::sync_touched(
+                &mut self.effects,
+                &self.assets,
+                &mut self.world,
+                &before,
+                &mut after,
+            );
             let label = if label == crate::history::DESCRIBED_EDIT {
                 crate::history::describe_edit(&before, &after).unwrap_or(label)
             } else {

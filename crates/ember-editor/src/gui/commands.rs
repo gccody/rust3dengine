@@ -3089,6 +3089,9 @@ pub fn create_menu_at(
                     m.close();
                 }
             }
+            if *group == EFFECTS_GROUP {
+                project_effects_menu(m, core, ui, parent, at);
+            }
         });
         if *group == EFFECTS_GROUP {
             m.menu_button(format!("{}  Game UI", icons::SQUARES_FOUR), |m| {
@@ -3106,6 +3109,68 @@ pub fn create_menu_at(
             });
         }
     }
+}
+
+/// The project's shared effect assets at the end of Create → Effects: each
+/// creates an emitter following that asset (see
+/// [`EditorCore::create_effect_from_asset`]).
+fn project_effects_menu(
+    m: &mut Ui,
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    parent: Option<EntityId>,
+    at: Option<Placement>,
+) {
+    let paths = core.effect_assets();
+    if paths.is_empty() {
+        return;
+    }
+    m.separator();
+    m.label(
+        egui::RichText::new("Project effects")
+            .color(super::theme::PALETTE.text_dim)
+            .size(11.0),
+    );
+    for path in paths {
+        let name = ember_runtime::core::effect_asset::effect_name(&path).to_string();
+        if m.button(format!("{}  {name}", icons::FIRE))
+            .on_hover_text(format!(
+                "{path}: a shared effect; the new emitter follows its changes"
+            ))
+            .clicked()
+        {
+            create_effect_asset_at(core, ui, &path, parent, at);
+            m.close();
+        }
+    }
+}
+
+/// Creates an emitter following the effect asset `path` where Create puts new
+/// objects (a little above the ground), selected.
+pub fn create_effect_asset_at(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    path: &str,
+    parent: Option<EntityId>,
+    at: Option<Placement>,
+) -> Option<EntityId> {
+    let at = at.unwrap_or_else(|| {
+        Placement::upright(
+            spawn_point_snapped(core, ui.prefs.snap_translate),
+            super::place_palette::placement_yaw(core, ui),
+        )
+    });
+    let parent = parent.or_else(|| core.placement_nest().parent);
+    let r = core.create_effect_from_asset(path, at.ground + at.up() * 0.05, parent);
+    let id = ui.report(r, |_| {
+        format!(
+            "Created {} (follows {path})",
+            ember_runtime::core::effect_asset::effect_name(path)
+        )
+    })?;
+    core.selection.set(Some(id));
+    super::hierarchy::reveal(core.active_world(), ui, id);
+    Some(id)
 }
 
 /// The Folder and Empty Child entries of the create menus.
@@ -3929,6 +3994,23 @@ pub fn drop_asset(
             return;
         };
         attach_script(core, ui, target, path);
+    } else if ember_runtime::core::effect_asset::is_effect_path(&lower) {
+        // Onto an entity: its emitter (added when missing) follows the effect;
+        // on empty space: a new emitter where it was dropped.
+        if let Some(target) = onto {
+            let r = core.link_effect(target, path);
+            if ui
+                .report(r, |_| {
+                    format!("{} now uses the effect {path}", core.world.name(target))
+                })
+                .is_some()
+            {
+                core.selection.set(Some(target));
+            }
+        } else {
+            let at = at.map(|p| Placement::upright(p, 0.0));
+            create_effect_asset_at(core, ui, path, None, at);
+        }
     } else if lower.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION) {
         let Some(target) = onto else {
             ui.error("Drop the material onto a mesh to use it");
