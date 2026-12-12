@@ -461,7 +461,12 @@ the names other engines use: "profiler" finds the Profiler, "fps" the
 statistics overlay, "outliner" the hierarchy, "build" the export, "toolbox" the Starter
 Content. You can also ask it: "coin" or "how do I make a coin" lists
 **Create › Gameplay › Coin** (Enter creates one) and the documentation
-sections about coins (Enter opens the page at that section).
+sections about coins (Enter opens the page at that section). Every
+setting is in it too, wherever it lives: "gravity" lists **Scene Settings ›
+Physics › Gravity**, "vsync" **Project Settings › Window › Vsync**, "fly
+speed" the **Preferences** row, "fog" the Fog section. Enter opens the
+panel or dialog at that row (unfolding its section, and showing it even in
+the Simple view) and flashes it.
 **Help → Keyboard Shortcuts** lists all shortcuts and lets you change them:
 click a key to record a new one, **+** adds a second key, and a key that
 another command already uses asks before it moves. Presets make the editor

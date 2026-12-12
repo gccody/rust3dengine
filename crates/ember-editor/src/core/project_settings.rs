@@ -27,7 +27,7 @@ pub const MAX_SETTING_LEN: usize = 120;
 pub const MIN_SPLASH_SECONDS: f32 = 0.5;
 
 /// The project settings the dialog edits.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProjectSettings {
     /// The game's name (the exported executable is named after it).
     pub name: String,

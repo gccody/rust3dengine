@@ -274,6 +274,10 @@ pub fn show(
                 .auto_shrink([false, false])
                 .show(u, |u| {
                     let s = &mut draft.settings;
+                    super::settings_search::set_scope(
+                        u.ctx(),
+                        Some(super::settings_search::SettingsPlace::Project(draft.tab).scope()),
+                    );
                     match draft.tab {
                         SettingsTab::General => general_tab(u, s),
                         SettingsTab::Window => window_tab(u, s),
@@ -294,6 +298,7 @@ pub fn show(
                                 super::steam_settings_ui::steam_tab(u, &mut s.steam, &steam_sim);
                         }
                     }
+                    super::settings_search::set_scope(u.ctx(), None);
                 });
             if !valid {
                 u.label(
@@ -336,6 +341,37 @@ pub fn show(
         }
     } else {
         ui.dialog = Some(Dialog::ProjectSettings(draft));
+    }
+}
+
+/// Draws `tab` for `settings` without previews or the project's plugins
+/// (what [`super::settings_search`] indexes; the Plugins tab lists files,
+/// not settings rows).
+pub fn draw_tab_for_index(u: &mut Ui, tab: SettingsTab, s: &mut ProjectSettings) {
+    let mut dragging = None;
+    let mut fields = FieldCtx {
+        files: &[],
+        dragging_asset: &mut dragging,
+        dragging_entities: &mut None,
+        entities: &[],
+    };
+    let previews = Previews::default();
+    match tab {
+        SettingsTab::General => general_tab(u, s),
+        SettingsTab::Window => window_tab(u, s),
+        SettingsTab::Icon => icon_tab(u, s, &previews, &mut fields),
+        SettingsTab::Splash => {
+            let logo = u.ctx().load_texture(
+                "settings-index-logo",
+                egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255, 255, 255, 255]),
+                egui::TextureOptions::LINEAR,
+            );
+            splash_tab(u, s, &previews, &logo, &mut fields);
+        }
+        SettingsTab::Plugins => {}
+        SettingsTab::Steam => {
+            let _ = super::steam_settings_ui::steam_tab(u, &mut s.steam, &serde_json::Value::Null);
+        }
     }
 }
 

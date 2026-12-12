@@ -339,7 +339,13 @@ fn section_card(
                     })
                     .show(u, |u| {
                         u.add_enabled_ui(on, |u| {
+                            let ectx = u.ctx().clone();
+                            super::settings_search::set_scope(
+                                &ectx,
+                                Some(super::settings_search::SettingsPlace::Scene(s.id).scope()),
+                            );
                             changed |= (s.body)(u, ctx);
+                            super::settings_search::set_scope(&ectx, None);
                         });
                     });
             },
@@ -548,6 +554,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             for s in first {
                 draw(u, s);
             }
+            let pending = super::settings_search::take_pending_section(&egui_ctx);
             if !folded.is_empty() {
                 u.add_space(4.0);
                 egui::CollapsingHeader::new(
@@ -559,6 +566,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     .color(PALETTE.text_dim),
                 )
                 .id_salt("scene_settings_advanced")
+                // The palette jumped to a row in a folded section: unfold
+                // once (the user can fold it again).
+                .open(
+                    pending
+                        .filter(|id| folded.iter().any(|s| s.id == *id))
+                        .map(|_| true),
+                )
                 .show(u, |u| {
                     for s in folded {
                         draw(u, s);

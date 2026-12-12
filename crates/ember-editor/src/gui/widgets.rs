@@ -117,6 +117,8 @@ pub fn row_with_tip<R>(
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let lw = label_width(ui.available_width());
+    super::settings_search::record(ui.ctx(), label, tip);
+    let flash = super::settings_search::reserve(ui, label);
     let tip = tip.or_else(|| implicit_row_tip(ui.ctx(), label));
     let overridden = overridden_path(ui.ctx(), label);
     let mixed_mask = super::mixed::row_mask(ui.ctx(), label);
@@ -227,6 +229,9 @@ pub fn row_with_tip<R>(
         super::mixed::end_row(ui.ctx(), guard);
         inner
     });
+    if let Some(slot) = flash {
+        super::settings_search::paint(ui, slot, r.response.rect);
+    }
     r.inner
 }
 

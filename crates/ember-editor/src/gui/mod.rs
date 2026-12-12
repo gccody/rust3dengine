@@ -131,6 +131,7 @@ pub mod sequence_render;
 mod sequence_tests;
 pub mod sequence_ui;
 pub mod sequence_view;
+pub mod settings_search;
 pub mod shader_ui;
 pub mod simple_mode;
 pub mod sound_status;
