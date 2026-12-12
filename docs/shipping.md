@@ -2,7 +2,8 @@
 
 This page follows a game from **File → Export Game…** to players' machines:
 what the exported files are, how to give the game its icon and publisher,
-how to share it (a zip, itch.io), and what Windows, macOS and Steam expect.
+how to share it (a zip, itch.io), and what Windows, macOS and Steam expect
+(including achievements, stats and leaderboards through Steamworks).
 How exporting itself works (players for each system, native scripts, game
 size) is in [Exporting in detail](editor-reference.md#exporting-in-detail).
 
@@ -136,46 +137,90 @@ reads the resources back and plays it under Wine.
 
 ## Steam
 
-Ember does **not** integrate Steamworks: there is no Spark API for
-achievements, stats, the Steam overlay's purchase flow, workshop or lobbies,
-and the player does not load `steam_api64.dll`. A game can still be sold
-and launched through Steam, with the overlay (Steam injects it into Vulkan
-and DirectX games itself):
+Ember talks to Steam through Valve's Steamworks API: achievements, stats,
+leaderboards, rich presence, the overlay, DLC ownership and cloud saves
+are Spark calls (`steam.*`, see [scripting-api.md](scripting-api.md#steam)).
+Lobbies, networking and the Workshop are not available yet.
 
-1. In Steamworks, create the app; it comes with a depot per platform
-   (for example 1234561 for Windows, 1234562 for Linux).
-2. Upload with SteamPipe: install the Steamworks SDK's `steamcmd`, and
-   describe the build in an app build script that maps each export folder
-   to its depot:
+**1. Tell the project.** In **File → Project Settings → Steam** enter the
+App ID from the Steamworks partner site (480, Valve's *Spacewar*, works for
+trying things) and declare the achievements, stats and leaderboards by
+their API names, as on the partner site. Optional:
 
-   ```
-   "AppBuild"
-   {
-       "AppID" "1234560"
-       "Desc" "1.0.0"
-       "ContentRoot" "my_game-build/"
-       "BuildOutput" "steam-output/"
-       "Depots"
-       {
-           "1234561" { "FileMapping" { "LocalPath" "windows/*" "DepotPath" "." "recursive" "1" } }
-           "1234562" { "FileMapping" { "LocalPath" "linux/*" "DepotPath" "." "recursive" "1" } }
-       }
-   }
-   ```
+* *Cloud saves*: every `save.commit` is also written to Steam Cloud, and
+  the newer copy is loaded. Turn on Steam Cloud for the app in Steamworks
+  too (a byte quota and file count of a few MB and ~20 files is plenty).
+* *Start through Steam*: a copy started outside Steam asks Steam to start
+  the game and quits (Steam's DRM-free launch check). Leave it off while
+  you test exports by hand.
 
-   then `steamcmd +login <builder account> +run_app_build app_build.vdf +quit`
-   and set the build live on a branch in the Steamworks site.
-3. In the app's *Installation → General* settings, add a launch option per
-   platform: executable `my-game.exe` (Windows) or `my-game` (Linux).
-4. Ship the whole export folder per depot: the executable, its `.pak` and
-   the scripts library when there is one. Steam keeps the executable
-   permission on Linux.
+**2. Try it in the editor.** Play mode talks to a *simulated Steam*: the
+calls work and the console says what happened (`steam: achievement
+unlocked: Winner`), a name the project does not declare is a warning, and
+the lower half of the Steam tab shows what the game did (unlocked
+achievements, stats, leaderboard scores, rich presence, overlay requests,
+cloud files) for the rest of the editor session. **Reset** forgets it;
+**Pretend Steam is not running** tries the game's non-Steam path
+(`steam.available()` false). Automation: `steam.simulated`,
+`steam.reset`, `steam.set_offline` over RPC.
 
-Features that need the Steamworks API itself (achievements, stats, cloud
-saves beyond Steam Auto-Cloud, which only needs the save folder set in
-Steamworks: `%APPDATA%/Ember/<identifier>/saves` on Windows,
-`~/.local/share/ember/<identifier>/saves` on Linux) are not available from
-Spark today.
+**3. Export.** A game with an App ID is exported with the *Steam player*:
+the player built with Steam support, plus Valve's library next to the
+executable (`steam_api64.dll` on Windows, `libsteam_api.so` on Linux,
+`libsteam_api.dylib` in `Contents/MacOS` of the macOS app). Editors from
+`tools/build_dist.py` carry it in `players/<system>/steam/` and the export
+picks it on its own; the export report says "Steam: App ID …". From a
+source checkout, build it with
+
+```sh
+cargo build --profile dist -p ember-runtime --features steam --bin ember-player
+```
+
+(the export finds Valve's library in cargo's build folder). A game without
+an App ID ships the plain player and no Valve files. No `steam_appid.txt`
+is needed or written: the player passes the App ID itself, so an export
+started by hand talks to the running Steam client as the game; an old
+`steam_appid.txt` in the export folder is removed because it stops *Start
+through Steam* from working.
+
+Outside Steam (no client running, the account does not own the game, a
+player without Steam) the game still runs: `steam.available()` is false,
+every `steam.*` call does nothing, and the log says why
+(`steam: off: …`).
+
+**4. Upload with SteamPipe.** Create a depot per platform in Steamworks
+(for example 1234561 for Windows, 1234562 for Linux, 1234563 for macOS),
+install the Steamworks SDK's `steamcmd`, and describe the build in an app
+build script that maps each export folder to its depot:
+
+```
+"AppBuild"
+{
+    "AppID" "1234560"
+    "Desc" "1.0.0"
+    "ContentRoot" "my_game-build/"
+    "BuildOutput" "steam-output/"
+    "Depots"
+    {
+        "1234561" { "FileMapping" { "LocalPath" "windows/*" "DepotPath" "." "recursive" "1" } }
+        "1234562" { "FileMapping" { "LocalPath" "linux/*" "DepotPath" "." "recursive" "1" } }
+        "1234563" { "FileMapping" { "LocalPath" "macos/*" "DepotPath" "." "recursive" "1" } }
+    }
+}
+```
+
+then `steamcmd +login <builder account> +run_app_build app_build.vdf +quit`
+and set the build live on a branch in the Steamworks site. In the app's
+*Installation → General* settings add a launch option per platform:
+`my-game.exe` (Windows), `my-game` (Linux), `my-game.app` (macOS). Ship the
+whole export folder per depot: the executable, its `.pak`, Valve's library
+and the scripts library when there is one. Steam keeps the executable
+permission on Linux and macOS.
+
+Steam's own *Auto-Cloud* (no API) also works with any player: point it at
+the save folder, `%APPDATA%/Ember/<identifier>/saves` on Windows,
+`~/.local/share/ember/<identifier>/saves` on Linux and
+`~/Library/Application Support/Ember/<identifier>/saves` on macOS.
 
 ## The web (not yet)
 

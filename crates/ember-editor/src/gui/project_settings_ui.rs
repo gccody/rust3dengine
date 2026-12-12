@@ -1,6 +1,7 @@
 //! The **File → Project Settings…** dialog: the game's identity (name,
-//! version, publisher), the window it opens, its icon and its splash screen,
-//! in four tabs, with previews of what players will see.
+//! version, publisher), the window it opens, its icon, its splash screen,
+//! editor plugins and Steam (`steam_settings_ui`), in tabs, with previews
+//! of what players will see.
 //!
 //! Shipping a game means more than its scenes: testers asked where the icon
 //! goes, why the window always opened at 1280×720, and how to get a "Made
@@ -53,16 +54,20 @@ pub enum SettingsTab {
     Splash,
     /// Editor plugins (`editor/`, `addons/<name>/`): enable, restart.
     Plugins,
+    /// Steam: App ID, achievements, stats, leaderboards, DLC, the
+    /// simulated Steam.
+    Steam,
 }
 
 impl SettingsTab {
     /// Every tab, in order.
-    pub const ALL: [SettingsTab; 5] = [
+    pub const ALL: [SettingsTab; 6] = [
         SettingsTab::General,
         SettingsTab::Window,
         SettingsTab::Icon,
         SettingsTab::Splash,
         SettingsTab::Plugins,
+        SettingsTab::Steam,
     ];
 
     /// The tab's title.
@@ -73,6 +78,7 @@ impl SettingsTab {
             SettingsTab::Icon => "Icon",
             SettingsTab::Splash => "Splash Screen",
             SettingsTab::Plugins => "Plugins",
+            SettingsTab::Steam => "Steam",
         }
     }
 }
@@ -234,6 +240,12 @@ pub fn show(
     let files = ui.assets.files.clone();
     let mut dragging = ui.dragging_asset.take();
     let mut plugin_msg: Option<Result<String, String>> = None;
+    let mut steam_action = super::steam_settings_ui::SteamTabAction::default();
+    let steam_sim = if draft.tab == SettingsTab::Steam {
+        core.simulated_steam_json()
+    } else {
+        serde_json::Value::Null
+    };
     let ((ok, cancel), esc) = modal(
         ctx,
         "projectsettings",
@@ -277,6 +289,10 @@ pub fn show(
                         SettingsTab::Plugins => {
                             plugin_msg = super::plugins_ui::settings_section(u, core);
                         }
+                        SettingsTab::Steam => {
+                            steam_action =
+                                super::steam_settings_ui::steam_tab(u, &mut s.steam, &steam_sim);
+                        }
                     }
                 });
             if !valid {
@@ -290,6 +306,13 @@ pub fn show(
         },
     );
     ui.dragging_asset = dragging;
+    if steam_action.reset {
+        core.reset_simulated_steam();
+        ui.status("Reset the simulated Steam");
+    }
+    if let Some(offline) = steam_action.offline {
+        core.set_simulated_steam_offline(offline);
+    }
     match plugin_msg {
         Some(Ok(msg)) => ui.status(msg),
         Some(Err(e)) => ui.error(e),
@@ -683,7 +706,7 @@ mod tests {
         for m in WindowMode::ALL {
             assert!(!mode_hint(m).is_empty());
         }
-        assert_eq!(SettingsTab::ALL.len(), 5);
+        assert_eq!(SettingsTab::ALL.len(), 6);
     }
 
     fn png(side: u32) -> Vec<u8> {
@@ -758,6 +781,28 @@ mod tests {
         d.settings.window_mode = WindowMode::Exclusive;
         h.idle();
         assert!(h.find_containing("blurry").is_some());
+        // The Steam tab adds an achievement and shows the simulated Steam.
+        open_tab(&mut h, "Steam");
+        assert!(h.find_containing("Steam is off").is_some());
+        assert!(h.find_containing("Simulated Steam").is_some());
+        let Some(Dialog::ProjectSettings(d)) = &mut h.ui.dialog else {
+            panic!("the dialog closed");
+        };
+        d.settings.steam.app_id = 480;
+        h.idle();
+        let add = h.find("Achievements").unwrap();
+        h.click(add.right_center() + egui::vec2(14.0, 0.0));
+        h.idle();
+        h.idle();
+        let Some(Dialog::ProjectSettings(d)) = &mut h.ui.dialog else {
+            panic!("the dialog closed");
+        };
+        assert_eq!(
+            d.settings.steam.achievements.len(),
+            1,
+            "+ adds an achievement"
+        );
+        assert_eq!(d.settings.steam.achievements[0].id, "ACH_1");
         open_tab(&mut h, "Splash Screen");
         assert!(
             h.find(MADE_WITH_EMBER).is_some(),
@@ -770,5 +815,7 @@ mod tests {
         assert_eq!(m.player.icon, "art/icon.png");
         assert!(m.player.splash.made_with_ember);
         assert_eq!(m.window.mode, WindowMode::Exclusive);
+        assert_eq!(m.steam.app_id, 480);
+        assert_eq!(m.steam.achievements[0].id, "ACH_1");
     }
 }

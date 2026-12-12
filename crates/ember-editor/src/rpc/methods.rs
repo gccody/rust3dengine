@@ -244,8 +244,23 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "project.set_settings",
-        params: "name?: string, version?: string, escape_menu?: string, icon?: string, company?: string, copyright?: string, window?: {mode?, width?, height?, vsync?, resizable?, run_in_background?}, splash?: {image?, seconds?, made_with_ember?, background?: [r,g,b]}",
-        doc: "Change project settings (omitted ones are kept; the shape of project.settings) and save ember.project.ron. The name must not be empty; names and versions are at most 120 characters, company and copyright 200; icon and splash images must be PNG/JPEG files in the project; the window is 320 to 16384 pixels; the splash shows 0.5 to 10 seconds. The window title follows the name. Returns the settings and {changed}.",
+        params: "name?: string, version?: string, escape_menu?: string, icon?: string, company?: string, copyright?: string, window?: {mode?, width?, height?, vsync?, resizable?, run_in_background?}, splash?: {image?, seconds?, made_with_ember?, background?: [r,g,b]}, steam?: {app_id, achievements: [{id, name, description, hidden}], stats: [{id, kind: Int|Float, default}], leaderboards: [string], dlc: [{app_id, name, owned_in_editor}], cloud_saves, restart_through_steam}",
+        doc: "Change project settings (omitted ones are kept; the shape of project.settings) and save ember.project.ron. The name must not be empty; names and versions are at most 120 characters, company and copyright 200; icon and splash images must be PNG/JPEG files in the project; the window is 320 to 16384 pixels; the splash shows 0.5 to 10 seconds; `steam` replaces the whole Steam section (API names are letters, digits and _, unique; DLC need an App ID). The window title follows the name. Returns the settings and {changed}.",
+    },
+    MethodDoc {
+        name: "steam.simulated",
+        params: "",
+        doc: "The editor's simulated Steam (what steam.* answers in play mode): {app_id, offline, user, achievements: [{id, name, description, unlocked}], unlocked, stats: [{id, kind, value, stored}], stores, rich_presence, overlay, leaderboards: {name: [{rank, name, score}]}, cloud_saves, cloud_slots, owned_dlc}. It lasts the editor session.",
+    },
+    MethodDoc {
+        name: "steam.reset",
+        params: "",
+        doc: "Forgets what games did to the simulated Steam (achievements, stats, leaderboards, rich presence, overlay requests, cloud files); keeps the settings. Returns steam.simulated.",
+    },
+    MethodDoc {
+        name: "steam.set_offline",
+        params: "offline: bool",
+        doc: "Pretends the Steam client is not running (steam.available() is false in play mode, every call a no-op), to test a game outside Steam; false undoes it. Returns steam.simulated.",
     },
     MethodDoc {
         name: "physics.layers",
@@ -1478,6 +1493,17 @@ pub fn dispatch(
             let mut out = core.project_settings().to_json();
             out["changed"] = json!(changed);
             Ok(out)
+        }
+        "steam.simulated" => Ok(core.simulated_steam_json()),
+        "steam.reset" => {
+            core.reset_simulated_steam();
+            Ok(core.simulated_steam_json())
+        }
+        "steam.set_offline" => {
+            let offline = opt_bool(p, "offline")?
+                .ok_or_else(|| RpcError::invalid_params("`offline` (bool) is required"))?;
+            core.set_simulated_steam_offline(offline);
+            Ok(core.simulated_steam_json())
         }
         "physics.layers" => Ok(layers_json(core.collision_layers())),
         "physics.set_layers" => {

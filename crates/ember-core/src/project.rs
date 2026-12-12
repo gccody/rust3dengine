@@ -286,6 +286,10 @@ pub struct ProjectManifest {
     pub audio: AudioProjectSettings,
     /// Player behaviour outside the game's code (the Escape menu).
     pub player: PlayerSettings,
+    /// Steam: the App ID, achievements, stats, leaderboards and DLC
+    /// (left out of the file while unused).
+    #[serde(skip_serializing_if = "crate::steam::SteamSettings::is_default")]
+    pub steam: crate::steam::SteamSettings,
 }
 
 impl Default for ProjectManifest {
@@ -299,6 +303,7 @@ impl Default for ProjectManifest {
             identifier: String::new(),
             audio: AudioProjectSettings::default(),
             player: PlayerSettings::default(),
+            steam: crate::steam::SteamSettings::default(),
         }
     }
 }

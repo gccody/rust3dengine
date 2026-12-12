@@ -2076,6 +2076,78 @@ fn on_collision(other: entity) {
 }
 ```
 
+## `steam`
+
+Achievements, stats, leaderboards, rich presence, the overlay, DLC and
+cloud saves for games sold on Steam. Declare the game's App ID and its
+achievements, stats and leaderboards in **File → Project Settings →
+Steam**, and export with a Steam player (see
+[shipping.md](shipping.md#steam)).
+
+Every call works everywhere. When the game runs outside Steam (itch.io, the
+Steam client not running, a player built without Steam, no App ID), calls
+do nothing and return `false`, `0` or `""`; `steam.available()` says which
+case it is, for example to hide a leaderboard button. In the editor a
+**simulated Steam** answers instead (Project Settings → Steam shows what it
+received; RPC `steam.simulated`), and an achievement, stat or leaderboard
+the project does not declare is a warning in the console.
+
+| Function | Returns | |
+|---|---|---|
+| `steam.available()` | `bool` | Steam (or the editor's simulated Steam) is there |
+| `steam.is_simulated()` | `bool` | running in the editor's simulated Steam |
+| `steam.status()` | `str` | one line for logs: `"steam"`, `"simulated"`, or `"off: <why>"` |
+| `steam.user_name()` | `str` | the player's Steam name (`""` when off) |
+| `steam.user_id()` | `str` | the player's SteamID64 as text (`""` when off) |
+| `steam.app_id()` | `int` | the App ID Steam runs the game as (0 when off) |
+| `steam.language()` | `str` | the game language chosen in Steam (`"english"`, `"german"`…; `""` when off) |
+| `steam.unlock_achievement(id)` | `bool` | unlocks an achievement (its API name); Steam shows the pop-up |
+| `steam.clear_achievement(id)` | `bool` | locks it again (for testing) |
+| `steam.is_achievement_unlocked(id)` | `bool` | |
+| `steam.set_stat_int(id, value)` / `steam.set_stat_float(id, value)` | `bool` | sets a stat (whole number or decimal, as declared); a non-finite float is an error |
+| `steam.get_stat_int(id)` / `steam.get_stat_float(id)` | `int` / `float` | the stat's value (its default when never set; 0 when off) |
+| `steam.store_stats()` | `bool` | sends changed stats and achievements to Steam (call at checkpoints, not every frame) |
+| `steam.upload_score(board, score)` | `bool` | uploads a score to a leaderboard; Steam keeps the player's best |
+| `steam.request_scores(board, count)` | `bool` | asks for the top `count` (1 to 1000) entries |
+| `steam.scores_ready(board)` | `bool` | the requested entries arrived |
+| `steam.score_names(board)` / `steam.score_values(board)` | `[str]` / `[int]` | the entries, best first |
+| `steam.set_rich_presence(key, value)` | `bool` | what friends see, e.g. `("steam_display", "#Level")`; keys up to 64, values up to 256 characters |
+| `steam.clear_rich_presence()` | | |
+| `steam.open_overlay(page)` | `bool` | `"friends"`, `"community"`, `"players"`, `"settings"`, `"officialgamegroup"`, `"stats"`, `"achievements"` |
+| `steam.open_store(app_id)` | `bool` | the overlay's store page (0: this game), e.g. to sell DLC |
+| `steam.open_url(url)` | `bool` | an `http(s)` page in the overlay's browser |
+| `steam.overlay_active()` | `bool` | the overlay is open (pause the game) |
+| `steam.owns_dlc(app_id)` | `bool` | the player owns and installed this DLC (the editor answers "Owned in editor") |
+| `steam.cloud_enabled()` | `bool` | saves are mirrored to Steam Cloud (Project Settings → Steam → Cloud saves, and the player allows it) |
+
+**Cloud saves** need no calls: with *Cloud saves* on, every `save.commit`
+also writes the slot to Steam Cloud, and `save.load` reads the newer copy.
+
+```spark
+fn on_level_complete(level: int, seconds: float) {
+    steam.unlock_achievement("ACH_FIRST_LEVEL")
+    steam.set_stat_int("LEVELS_DONE", steam.get_stat_int("LEVELS_DONE") + 1)
+    steam.store_stats()
+    steam.upload_score("Fastest Level 1", int(seconds * 1000.0))
+    steam.set_rich_presence("steam_display", "#Playing")
+}
+
+fn show_leaderboard() {
+    if not steam.available() { return }
+    steam.request_scores("Fastest Level 1", 10)
+}
+
+fn on_update(dt: float) {
+    if steam.scores_ready("Fastest Level 1") {
+        let names = steam.score_names("Fastest Level 1")
+        let times = steam.score_values("Fastest Level 1")
+        for i in 0..names.len() {
+            print(names[i] + ": " + str(times[i]))
+        }
+    }
+}
+```
+
 ## `display`
 
 Window settings for settings menus. Requests are validated immediately and

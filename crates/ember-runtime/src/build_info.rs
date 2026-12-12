@@ -71,6 +71,10 @@ pub struct BuildInfo {
     /// Hash of the engine sources the binary was built from (`build.rs`);
     /// `None` in players built before the field existed.
     pub source: Option<String>,
+    /// Built with Steam (the `steam` feature): Valve's `steam_api` library
+    /// must ship next to it. False in players built before the field
+    /// existed.
+    pub steam: bool,
 }
 
 impl BuildInfo {
@@ -103,6 +107,7 @@ impl BuildInfo {
             debuginfo: flag("debuginfo")?,
             debug_assertions: flag("assertions")?,
             source: text("source").filter(|v| !v.is_empty()),
+            steam: flag("steam").unwrap_or(false),
         })
     }
 
@@ -112,11 +117,13 @@ impl BuildInfo {
         self.debug_assertions
     }
 
-    /// One line for people: "release build (dist profile), Ember 0.1.0".
+    /// One line for people: "release build (dist profile), Ember 0.1.0"
+    /// (", with Steam" for Steam players).
     pub fn describe(&self) -> String {
         let kind = if self.is_debug() { "debug" } else { "release" };
+        let steam = if self.steam { ", with Steam" } else { "" };
         format!(
-            "{kind} build ({} profile), Ember {}",
+            "{kind} build ({} profile), Ember {}{steam}",
             self.profile, self.version
         )
     }
@@ -138,6 +145,7 @@ pub fn this_build() -> BuildInfo {
             debuginfo: cfg!(debug_assertions),
             debug_assertions: cfg!(debug_assertions),
             source: None,
+            steam: cfg!(feature = "steam"),
         })
 }
 
@@ -492,6 +500,23 @@ mod tests {
             w[0].contains("Ember 0.0.9") && w[0].contains("Ember 1.2.3"),
             "{w:?}"
         );
+    }
+
+    #[test]
+    fn steam_players_say_so() {
+        assert!(
+            !BuildInfo::parse(FIELDS).unwrap().steam,
+            "older players: no Steam"
+        );
+        let steam = BuildInfo::parse(&format!("{FIELDS};steam=true")).unwrap();
+        assert!(steam.steam);
+        assert!(BuildInfo::parse(&format!("{FIELDS};steam=maybe")).is_some_and(|b| !b.steam));
+        assert!(
+            steam.describe().ends_with(", with Steam"),
+            "{}",
+            steam.describe()
+        );
+        assert_eq!(this_build().steam, cfg!(feature = "steam"));
     }
 
     #[test]

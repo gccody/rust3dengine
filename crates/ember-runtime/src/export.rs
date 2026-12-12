@@ -366,6 +366,11 @@ pub fn export_game(
             found,
         });
     }
+    // A Steam game ships the Steam variant of the player and Valve's
+    // library (see `crate::export_steam`).
+    let steam = crate::export_steam::plan(&manifest.steam, &options.player_binary, target)
+        .map_err(|e| io_err(&options.player_binary, e))?;
+    let player_binary = steam.player.clone();
     // Freeze the save identifier before packing, so the bundle carries it.
     let identifier_assigned = if manifest.identifier.trim().is_empty() {
         let identity = manifest.data_identity();
@@ -407,10 +412,7 @@ pub fn export_game(
     let bundle = data_dir.join(format!("{stem}.pak"));
     let executable = exe_dir.join(format!("{stem}{}", target.exe_suffix()));
     // Copying a file onto itself would truncate it.
-    let same_file = match (
-        options.player_binary.canonicalize(),
-        executable.canonicalize(),
-    ) {
+    let same_file = match (player_binary.canonicalize(), executable.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     };
@@ -425,8 +427,7 @@ pub fn export_game(
     let icon = icon.unwrap_or(GameIcon::Ember);
     if target == ExportTarget::Windows {
         // The copy carries the game's icon and version details.
-        let player =
-            std::fs::read(&options.player_binary).map_err(|e| io_err(&options.player_binary, e))?;
+        let player = std::fs::read(&player_binary).map_err(|e| io_err(&player_binary, e))?;
         let info = crate::pe_resources::VersionInfo {
             product_name: manifest.name.clone(),
             version: manifest.version.clone(),
@@ -435,11 +436,11 @@ pub fn export_game(
             file_name: format!("{stem}.exe"),
         };
         let branded = crate::pe_resources::brand_executable(&player, &icon.windows_images(), &info)
-            .map_err(|e| io_err(&options.player_binary, e))?;
+            .map_err(|e| io_err(&player_binary, e))?;
         ember_core::fsutil::atomic_write(&executable, &branded)
             .map_err(|e| io_err(&executable, e))?;
     } else {
-        std::fs::copy(&options.player_binary, &executable).map_err(|e| io_err(&executable, e))?;
+        std::fs::copy(&player_binary, &executable).map_err(|e| io_err(&executable, e))?;
         make_executable(&executable)?;
     }
     if target == ExportTarget::Linux {
@@ -453,10 +454,12 @@ pub fn export_game(
             .map_err(|e| io_err(&desktop, e))?;
         make_executable(&desktop)?;
     }
+    // Before signing: Valve's library is part of the signed app.
+    crate::export_steam::install(&steam, &exe_dir, target).map_err(|e| io_err(&exe_dir, e))?;
     // Before signing: the library is part of the signed app.
     let library = crate::export_scripts::library_path(&exe_dir, &stem, target);
     let (native_scripts, script_note) = if options.native_scripts {
-        match crate::export_scripts::build(&source, &options.player_binary, &library) {
+        match crate::export_scripts::build(&source, &player_binary, &library) {
             Ok(n) => (n, None),
             Err(e) => (
                 None,
@@ -510,7 +513,7 @@ pub fn export_game(
         manifest.player.escape_menu,
     )
     .note;
-    let mut notes = player_details(&options.player_binary).warnings;
+    let mut notes = player_details(&player_binary).warnings;
     if let Some(size) = icon.source_size()
         && size < RECOMMENDED_ICON_SIZE
     {
@@ -519,6 +522,7 @@ pub fn export_game(
             manifest.player.icon
         ));
     }
+    notes.extend(steam.notes);
     notes.extend(bake_notes);
     notes.extend(texture_notes);
     notes.extend(script_note);
@@ -824,6 +828,47 @@ mod tests {
         assert_eq!(
             bundle_for_executable(&report.executable),
             Some(report.bundle.clone())
+        );
+    }
+
+    /// A game with a Steam App ID ships the Steam player next to the plain
+    /// one and Valve's library inside the app (macOS: `Contents/MacOS`).
+    #[test]
+    fn steam_games_ship_the_steam_player_and_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        create_project(&proj, "Steam Game").unwrap();
+        let mut m = ProjectManifest::load(&proj).unwrap();
+        m.steam.app_id = 480;
+        m.save(&proj).unwrap();
+        let players = tmp.path().join("players/macos");
+        let plain = players.join("ember-player");
+        std::fs::create_dir_all(players.join("steam")).unwrap();
+        let mut steam = fake_binary(BinaryFormat::MachO);
+        steam.extend_from_slice(
+            format!(
+                "{}version=1;profile=dist;target=aarch64-apple-darwin;opt=3;debuginfo=false;assertions=false;source=0011223344556677;steam=true}}",
+                crate::build_info::MARKER_PREFIX
+            )
+            .as_bytes(),
+        );
+        std::fs::write(&plain, fake_binary(BinaryFormat::MachO)).unwrap();
+        std::fs::write(players.join("steam/ember-player"), &steam).unwrap();
+        std::fs::write(players.join("steam/libsteam_api.dylib"), b"dylib").unwrap();
+        let out = tmp.path().join("out");
+        let mut opts = options(proj, out.clone(), plain);
+        opts.target = ExportTarget::MacOs;
+        let report = export_game(&opts, |_| Vec::new()).unwrap();
+        let macos = out.join("steam-game.app/Contents/MacOS");
+        assert_eq!(std::fs::read(macos.join("steam-game")).unwrap(), steam);
+        assert_eq!(
+            std::fs::read(macos.join("libsteam_api.dylib")).unwrap(),
+            b"dylib"
+        );
+        assert!(
+            report.notes.iter().any(|n| n.contains("App ID 480")),
+            "{:?}",
+            report.notes
         );
     }
 

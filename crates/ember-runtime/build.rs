@@ -5,6 +5,10 @@
 //! on Linux, which cannot be run to ask it. The editor uses it to warn
 //! before shipping a debug player (ten times larger and much slower).
 //!
+//! It records whether the player was built with Steam (the `steam`
+//! feature), so the export knows to ship Valve's library with it, and gives
+//! such a player an rpath to find that library next to itself.
+//!
 //! It also records a *source id*: a hash of every source file that ends up
 //! in a player (the engine crates below the editor, their manifests and
 //! `Cargo.lock`). An editor and a player built from the same checkout carry
@@ -151,8 +155,9 @@ fn main() {
     let manifest = PathBuf::from(env("CARGO_MANIFEST_DIR"));
     let root = manifest.join("..").join("..");
     let (source, watched) = source_id(&root);
+    let steam = std::env::var_os("CARGO_FEATURE_STEAM").is_some();
     let info = format!(
-        "version={};profile={};target={};opt={};debuginfo={};assertions={};source={source}",
+        "version={};profile={};target={};opt={};debuginfo={};assertions={};source={source};steam={steam}",
         clean(&env("CARGO_PKG_VERSION")),
         clean(&profile_name()),
         clean(&env("TARGET")),
@@ -161,6 +166,19 @@ fn main() {
         std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some(),
     );
     println!("cargo:rustc-env=EMBER_BUILD_INFO={info}");
+    // A Steam player loads Valve's `steam_api` library, which the export
+    // puts next to the executable: tell the loader to look there (Windows
+    // always does; Linux and macOS only through the binary's rpath).
+    if steam {
+        match env("CARGO_CFG_TARGET_OS").as_str() {
+            "linux" => println!("cargo:rustc-link-arg-bins=-Wl,-rpath,$ORIGIN"),
+            "macos" => {
+                println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path");
+                println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/../Frameworks");
+            }
+            _ => {}
+        }
+    }
     println!("cargo:rerun-if-changed=build.rs");
     for path in watched {
         println!("cargo:rerun-if-changed={}", path.display());

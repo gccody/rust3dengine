@@ -52,6 +52,7 @@ pub use gameplay_presets::GameplayPreset;
 pub use project_settings::ProjectSettings;
 mod music;
 mod sound_log;
+pub mod steam;
 pub use music::{looks_like_music, music_source};
 pub use sound_log::{PlayingSound, SOUND_LOG_SOURCE};
 pub mod folders;
@@ -274,6 +275,9 @@ pub struct EditorCore {
     play_log_seq: u64,
     audio_enabled: bool,
     play_saves: PlaySaves,
+    /// The simulated Steam play mode talks to (kept for the session, see
+    /// `core::steam`).
+    steam_sim: Arc<std::sync::Mutex<ember_runtime::steam::SimulatedSteam>>,
     /// Animation previews: cached clip libraries and the last preview's undo entry.
     animation_preview: animation::PreviewState,
     /// The sequence shown in the viewport while the timeline scrubs (see `core::sequence`).
@@ -411,6 +415,7 @@ impl EditorCore {
             play_log_seq: 0,
             audio_enabled: true,
             play_saves: PlaySaves::default(),
+            steam_sim: Default::default(),
             scene_hash: None,
             reload_undone: None,
             disk_probe: Default::default(),
@@ -1901,7 +1906,8 @@ impl EditorCore {
         self.cancel_irradiance_bake_for("play mode started");
         self.warn_about_triggers();
         sim.configure_audio(&self.manifest.audio);
-        sim.set_save_backend(self.play_save_backend()?);
+        sim.set_save_backend(self.play_save_backend_with_cloud()?);
+        sim.state.steam = self.simulated_steam();
         // The viewport's renderer simulates GPU emitters, as in the player.
         sim.state.particles.set_gpu(self.gpu_particles());
         self.configure_debugger(&mut sim);

@@ -170,6 +170,9 @@ pub struct GameState {
     pub requested_scene: Option<String>,
     /// Set by `game.quit()`.
     pub quit_requested: bool,
+    /// Steam: off, the editor's simulated Steam or the real client
+    /// ([`crate::steam`]); `steam.*` in scripts.
+    pub steam: crate::steam::Steam,
     /// The editor's **Play From Here**: the player and the spot it starts
     /// on, kept until the first scene change (see [`PlayFrom`]).
     pub play_from: Option<PlayFrom>,
@@ -325,6 +328,7 @@ impl GameState {
             requested_scene: None,
             quit_requested: false,
             play_from: None,
+            steam: crate::steam::Steam::default(),
             prefabs,
             asset_uploads: AssetUploadQueue::default(),
             scenes: SceneState::default(),

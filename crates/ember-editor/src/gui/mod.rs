@@ -124,6 +124,7 @@ pub mod simple_mode;
 pub mod sound_status;
 pub mod stable_ids;
 pub mod state;
+pub mod steam_settings_ui;
 pub mod texture_ui;
 pub mod theme;
 pub mod tour;

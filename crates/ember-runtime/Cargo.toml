@@ -45,6 +45,13 @@ rayon.workspace = true
 flate2.workspace = true
 crash-handler.workspace = true
 minidumper.workspace = true
+steamworks = { workspace = true, optional = true }
+
+[features]
+# Steamworks in the player (`ember_runtime::steam`): links Valve's
+# `steam_api` library, which must then ship next to the executable (export
+# copies it). Off by default: tests and the editor use the simulated Steam.
+steam = ["dep:steamworks"]
 
 # The player's `--version` attaches to the parent console (`console.rs`).
 [target.'cfg(windows)'.dependencies]

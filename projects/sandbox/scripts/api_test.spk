@@ -1881,11 +1881,32 @@ fn lighting_checks() {
 var additive_handle = 0
 var additive_marker: entity
 
+// Steam is off here (no App ID, no Steam client): every call is a quiet
+// no-op, so games work the same outside Steam.
+fn steam_checks() {
+    check(not steam.available() and not steam.is_simulated(), "steam.available / is_simulated (off)")
+    check(steam.status().starts_with("off"), "steam.status")
+    check(steam.user_name() == "" and steam.user_id() == "" and steam.app_id() == 0, "steam.user_name / user_id / app_id")
+    check(steam.language() == "", "steam.language")
+    check(not steam.unlock_achievement("ACH_TEST") and not steam.is_achievement_unlocked("ACH_TEST"), "steam.unlock_achievement / is_achievement_unlocked")
+    check(not steam.clear_achievement("ACH_TEST"), "steam.clear_achievement")
+    check(not steam.set_stat_int("STAT_A", 3) and steam.get_stat_int("STAT_A") == 0, "steam.set_stat_int / get_stat_int")
+    check(not steam.set_stat_float("STAT_B", 1.5) and steam.get_stat_float("STAT_B") == 0.0, "steam.set_stat_float / get_stat_float")
+    check(not steam.store_stats(), "steam.store_stats")
+    check(not steam.upload_score("Fastest", 100) and not steam.request_scores("Fastest", 10), "steam.upload_score / request_scores")
+    check(not steam.scores_ready("Fastest") and steam.score_names("Fastest").len() == 0 and steam.score_values("Fastest").len() == 0, "steam.scores_ready / score_names / score_values")
+    check(not steam.set_rich_presence("steam_display", "#Testing"), "steam.set_rich_presence")
+    steam.clear_rich_presence()
+    check(not steam.open_overlay("achievements") and not steam.open_store(0) and not steam.open_url("https://example.com"), "steam.open_overlay / open_store / open_url")
+    check(not steam.overlay_active() and not steam.owns_dlc(1234) and not steam.cloud_enabled(), "steam.overlay_active / owns_dlc / cloud_enabled")
+}
+
 fn scene_checks_start() {
     check(not scene.is_loading(), "scene.is_loading when idle")
     check(near(scene.progress(), 1.0), "scene.progress when idle")
     check(scene.current() == "scenes/main.scene.ron", "scene.current")
     check(not game.play_from_here(), "game.play_from_here (a normal run)")
+    steam_checks()
     check(not scene.cancel_load(), "scene.cancel_load when idle")
     scene.load_async("scenes/additive_test.scene.ron")
     check(scene.is_loading(), "scene.load_async starts a load")

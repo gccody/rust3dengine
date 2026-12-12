@@ -438,6 +438,16 @@ impl Simulation {
         self.state.release_orphaned_text_input();
         self.state.input.end_frame();
         self.report_saves();
+        // Steam's callbacks (leaderboard answers, the overlay opening) and
+        // what it has to say.
+        self.state.steam.update();
+        for (warning, line) in self.state.steam.take_log() {
+            if warning {
+                self.state.log.warn("steam", line);
+            } else {
+                self.state.log.info("steam", line);
+            }
+        }
         if let Some(path) = self.state.requested_scene.take() {
             // A synchronous load wins over one in flight.
             self.state.cancel_scene_load();
