@@ -386,6 +386,62 @@ pub fn new_material_path(dir: &str, name: &str) -> Result<String, String> {
     ember_runtime::core::lookdev::material_path(&path).map_err(|e| e.to_string())
 }
 
+/// The New Data Asset dialog for the Assets browser's folder: the folder when it is
+/// named for data (`data`, `items`, ...), else `assets/data`.
+pub fn new_data_asset(browser_dir: &str) -> Dialog {
+    let last = browser_dir.rsplit('/').next().unwrap_or("").to_lowercase();
+    let dataish = ["data", "item", "stat", "config", "table", "def"]
+        .iter()
+        .any(|w| last.contains(w));
+    new_data_asset_in(if dataish { browser_dir } else { "assets/data" })
+}
+
+/// The New Data Asset dialog creating in `dir`.
+pub fn new_data_asset_in(dir: &str) -> Dialog {
+    Dialog::NewDataAsset {
+        dir: dir.to_string(),
+        name: String::new(),
+        schemas: None,
+        pick: 0,
+    }
+}
+
+/// The project path of a new data asset called `name` in `dir`.
+///
+/// # Errors
+/// A message for an empty name, slashes, or an invalid path.
+pub fn new_data_asset_path(dir: &str, name: &str) -> Result<String, String> {
+    use ember_runtime::core::data_asset::{DATA_EXTENSION, data_path};
+    let stem = name.trim().replace(' ', "_");
+    if stem.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if stem.contains('/') || stem.contains('\\') || stem.starts_with('.') {
+        return Err("The name cannot contain slashes or start with a dot".into());
+    }
+    let stem = stem.strip_suffix(DATA_EXTENSION).unwrap_or(&stem);
+    let file = format!("{stem}{DATA_EXTENSION}");
+    let dir = dir.trim().trim_end_matches('/');
+    let path = if dir.is_empty() {
+        file
+    } else {
+        format!("{dir}/{file}")
+    };
+    data_path(&path).map_err(|e| e.to_string())
+}
+
+/// A file name for a new asset of struct `name`: `Item` → `new_item`.
+pub fn data_asset_name(name: &str) -> String {
+    let mut out = String::from("new_");
+    for (i, c) in name.chars().enumerate() {
+        if c.is_uppercase() && i > 0 {
+            out.push('_');
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
+}
+
 /// The folder new sequences go to: the browser's folder when it holds sequences (or is
 /// named for them), else `assets/sequences`.
 pub fn default_sequence_dir(browser_dir: &str) -> String {
@@ -818,6 +874,115 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 }
             } else {
                 ui.dialog = Some(Dialog::NewMaterial { dir, name });
+            }
+        }
+        Dialog::NewDataAsset {
+            mut dir,
+            mut name,
+            schemas,
+            mut pick,
+        } => {
+            let schemas = schemas.unwrap_or_else(|| {
+                core.data_schemas()
+                    .into_iter()
+                    .map(|(script, s)| (script, s.name().to_string()))
+                    .collect()
+            });
+            pick = pick.min(schemas.len().saturating_sub(1));
+            if name.is_empty()
+                && let Some((_, s)) = schemas.get(pick)
+            {
+                name = data_asset_name(s);
+            }
+            let path = new_data_asset_path(&dir, &name);
+            let err = path.as_ref().err().cloned();
+            let exists = path
+                .as_ref()
+                .is_ok_and(|p| core.project_dir.join(p).is_file());
+            let ((ok, cancel), esc) = modal(
+                ctx,
+                "newdataasset",
+                "New Data Asset",
+                icons::LIST_BULLETS,
+                420.0,
+                |u| {
+                    if schemas.is_empty() {
+                        widgets::hint(
+                            u,
+                            "A data asset holds the values of a struct declared in one of your scripts. Declare one first, for example in scripts/items.spk:",
+                        );
+                        u.label(
+                            RichText::new(
+                                "struct Item {\n    name: str = \"Item\"\n    damage: int = 1\n}",
+                            )
+                            .monospace(),
+                        );
+                        return buttons(u, "Create", false);
+                    }
+                    let labels: Vec<String> = schemas
+                        .iter()
+                        .map(|(script, s)| format!("{s}  ({script})"))
+                        .collect();
+                    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                    let before = pick;
+                    widgets::combo_row(u, "Struct", "newdata_struct", &mut pick, &refs);
+                    if pick != before
+                        && let (Some((_, old)), Some((_, new))) =
+                            (schemas.get(before), schemas.get(pick))
+                        && name == data_asset_name(old)
+                    {
+                        name = data_asset_name(new);
+                    }
+                    widgets::row(u, "Name", |u| name_field(u, &mut name, false));
+                    folder_row(
+                        u,
+                        "Folder",
+                        "Project folder for the new data asset (created if missing).",
+                        &mut dir,
+                        "project root",
+                        || core.asset_dirs(),
+                    );
+                    match (&err, &path) {
+                        (Some(e), _) => {
+                            u.label(RichText::new(e).color(PALETTE.error).small());
+                        }
+                        (None, Ok(p)) if exists => {
+                            u.label(
+                                RichText::new(format!("{p} already exists"))
+                                    .color(PALETTE.error)
+                                    .small(),
+                            );
+                        }
+                        (None, Ok(p)) => {
+                            let s = schemas.get(pick).map_or("", |(_, s)| s.as_str());
+                            widgets::hint(
+                                u,
+                                &format!(
+                                    "Creates {p} with every field at its default; edit it in the inspector. Scripts load it with data.load<{s}>(\"{p}\")."
+                                ),
+                            );
+                        }
+                        _ => {}
+                    }
+                    buttons(u, "Create", err.is_none() && !exists)
+                },
+            );
+            if cancel || esc {
+                ui.dialog = None;
+            } else if let (true, Ok(p), Some((script, s))) = (ok, &path, schemas.get(pick)) {
+                ui.dialog = None;
+                let r = core.create_data_asset(p, script, s);
+                if let Some(p) = ui.report(r, |p| format!("Created {p}")) {
+                    super::assets::refresh(core, ui, true);
+                    super::assets::open_data(core, ui, &p);
+                }
+            } else {
+                ui.dialog = Some(Dialog::NewDataAsset {
+                    dir,
+                    name,
+                    schemas: Some(schemas),
+                    pick,
+                });
             }
         }
         Dialog::NewSequence { mut dir, mut name } => {
@@ -1913,6 +2078,26 @@ mod tests {
         assert_eq!(default_script_dir("scripts/lib", false), "scripts/lib");
         assert_eq!(default_script_dir("textures", true), "textures");
         assert_eq!(default_script_dir("", true), "scripts");
+    }
+
+    #[test]
+    fn new_data_asset_paths_and_names() {
+        assert_eq!(
+            new_data_asset_path("items", " Iron Sword ").unwrap(),
+            "items/Iron_Sword.data.ron"
+        );
+        assert_eq!(new_data_asset_path("", "a.data.ron").unwrap(), "a.data.ron");
+        assert!(new_data_asset_path("items", "").is_err());
+        assert!(new_data_asset_path("items", "../x").is_err());
+        assert_eq!(data_asset_name("EnemyStats"), "new_enemy_stats");
+        assert!(matches!(
+            new_data_asset("assets/items"),
+            Dialog::NewDataAsset { dir, .. } if dir == "assets/items"
+        ));
+        assert!(matches!(
+            new_data_asset("scripts"),
+            Dialog::NewDataAsset { dir, .. } if dir == "assets/data"
+        ));
     }
 
     #[test]

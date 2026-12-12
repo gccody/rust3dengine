@@ -113,6 +113,18 @@ pub enum Dialog {
     Import(Box<super::import_dialog::ImportDialog>),
     /// Edit a model's import settings.
     ImportSettings(Box<super::import_dialog::ImportSettingsDialog>),
+    /// Create a data asset of a script struct.
+    NewDataAsset {
+        /// Folder (project-relative, "" for the root).
+        dir: String,
+        /// File name (the extension is added).
+        name: String,
+        /// The structs it can follow: (script, struct), read when the
+        /// dialog first shows.
+        schemas: Option<Vec<(String, String)>>,
+        /// The chosen one (index into `schemas`).
+        pick: usize,
+    },
     /// Create a material asset.
     NewMaterial {
         /// Folder (project-relative, "" for the root).
@@ -962,6 +974,8 @@ pub struct UiState {
     pub material_asset: Option<super::material_ui::MaterialAssetEdit>,
     /// The image, HDRI or LUT the inspector shows instead of the entity selection.
     pub texture_asset: Option<super::texture_ui::TextureAssetView>,
+    /// The data asset the inspector shows instead of the entity selection.
+    pub data_asset: Option<super::data_asset_ui::DataAssetEdit>,
     /// Editor plugins' inspector widgets: what the user did with them this
     /// frame (delivered to the plugins next frame) and fields being edited.
     pub plugins: super::plugins_ui::PluginUi,
@@ -1186,6 +1200,7 @@ impl Default for UiState {
             native_dialogs: Default::default(),
             material_asset: None,
             texture_asset: None,
+            data_asset: None,
             plugins: Default::default(),
         }
     }
@@ -1197,6 +1212,9 @@ impl UiState {
     /// already selected and the selection did not change.
     pub fn entity_clicked(&mut self) {
         if let Some(view) = &mut self.texture_asset {
+            view.dismiss();
+        }
+        if let Some(view) = &mut self.data_asset {
             view.dismiss();
         }
     }

@@ -24,6 +24,7 @@ pub mod completion;
 pub mod connections_panel;
 pub mod console;
 pub mod curve_graph;
+pub mod data_asset_ui;
 pub mod data_safety;
 pub mod debugger;
 pub mod dialogs;

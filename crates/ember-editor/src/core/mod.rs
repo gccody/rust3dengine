@@ -84,6 +84,7 @@ pub mod recovery;
 mod replace;
 mod script_files;
 pub use script_files::ScriptFileNote;
+pub mod data_assets;
 mod search;
 pub mod state_machines;
 pub mod trash;
@@ -184,6 +185,8 @@ struct CachedExports {
     interface: Option<spark::ScriptInterface>,
     /// Entity exports the script reads somewhere (computed on first ask).
     used_entities: Option<std::collections::BTreeSet<String>>,
+    /// The struct types the script declares (schemas of data assets).
+    structs: Vec<std::rc::Rc<spark::types::StructType>>,
 }
 
 /// An asset source that remembers every file read through it, so a
@@ -291,6 +294,9 @@ pub struct EditorCore {
     /// Exports per script path, keyed by a hash of the source text and the
     /// `(path, hash)` of every module it imports.
     export_cache: std::cell::RefCell<std::collections::HashMap<String, CachedExports>>,
+    /// The last data asset field edit that a quick next edit of the same
+    /// field joins (one undo step).
+    last_data_edit: Option<data_assets::LastDataEdit>,
     /// Which scripts are modules, by path (source hash, module?).
     module_cache: std::cell::RefCell<std::collections::HashMap<String, (u64, bool)>>,
     pending: Option<(String, Snapshot)>,
@@ -452,6 +458,7 @@ impl EditorCore {
             panes: view_panes::ViewPanes::default(),
             checker,
             export_cache: Default::default(),
+            last_data_edit: None,
             module_cache: Default::default(),
             pending: None,
             play_log_seq: 0,
@@ -1941,9 +1948,14 @@ impl EditorCore {
             inner: self.assets.as_ref(),
             reads: Default::default(),
         };
-        let (exports, interface) = match self.checker.compile_in(&recorder, path, &source) {
-            Ok(m) => (m.exports().to_vec(), Some(m.interface().clone())),
-            Err(_) => (Vec::new(), None),
+        let (exports, interface, structs) = match self.checker.compile_in(&recorder, path, &source)
+        {
+            Ok(m) => (
+                m.exports().to_vec(),
+                Some(m.interface().clone()),
+                m.structs().to_vec(),
+            ),
+            Err(_) => (Vec::new(), None, Vec::new()),
         };
         let deps = recorder
             .reads
@@ -1960,6 +1972,7 @@ impl EditorCore {
                 exports: exports.clone(),
                 interface,
                 used_entities: None,
+                structs,
             },
         );
         exports

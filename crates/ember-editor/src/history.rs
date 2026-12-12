@@ -615,6 +615,37 @@ impl History {
         }
     }
 
+    /// The id of the newest undo step, unless a step was undone since it
+    /// (then nothing can be added to it): see [`History::amend_last_file`].
+    pub fn last_id(&self) -> Option<u64> {
+        if self.redo.is_empty() {
+            self.undo.last().map(|c| c.id)
+        } else {
+            None
+        }
+    }
+
+    /// Makes the newest step (if it is still step `id`) also cover a later
+    /// write of `path`: undo then restores what the file held before the
+    /// step, redo writes `after`. Edits of one field made in quick
+    /// succession (a dragged number) are one undo step this way. Returns
+    /// false, changing nothing, when step `id` is not the newest or did not
+    /// write `path`.
+    pub fn amend_last_file(&mut self, id: u64, path: &str, after: Option<Vec<u8>>) -> bool {
+        if !self.redo.is_empty() {
+            return false;
+        }
+        let Some(change) = self.undo.last_mut().filter(|c| c.id == id) else {
+            return false;
+        };
+        let Some(file) = change.files.iter_mut().find(|f| f.path == path) else {
+            return false;
+        };
+        file.after = after;
+        self.revision += 1;
+        true
+    }
+
     /// A marker for [`History::merge_since`]: steps pushed after this call
     /// come after it.
     pub fn mark(&self) -> u64 {

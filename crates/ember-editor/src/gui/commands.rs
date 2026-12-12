@@ -57,6 +57,8 @@ pub enum Command {
     NewMaterialGraph,
     /// New sequence asset (cinematic timeline).
     NewSequence,
+    /// New data asset (values of a script struct).
+    NewDataAsset,
     /// Render a sequence to an image sequence or a video.
     RenderSequence,
     /// Quit.
@@ -355,6 +357,7 @@ impl Command {
         Command::NewAnimGraph,
         Command::NewMaterialGraph,
         Command::NewSequence,
+        Command::NewDataAsset,
         Command::RenderSequence,
         Command::Import,
         Command::Export,
@@ -567,6 +570,7 @@ impl Command {
             Command::NewAnimGraph => "New Animation Graph…",
             Command::NewMaterialGraph => "New Material Graph…",
             Command::NewSequence => "New Sequence…",
+            Command::NewDataAsset => "New Data Asset…",
             Command::RenderSequence => "Render Sequence…",
             Command::Quit => "Quit",
             Command::Undo => "Undo",
@@ -736,6 +740,14 @@ impl Command {
             Command::NewMaterialGraph => {
                 &["node material", "shader graph", "material editor", "nodes"]
             }
+            Command::NewDataAsset => &[
+                "scriptable object",
+                "resource",
+                "item definition",
+                "struct",
+                "config",
+                "table",
+            ],
             Command::NewSequence => &[
                 "cinematic",
                 "cutscene",
@@ -956,6 +968,7 @@ impl Command {
             Command::NewAnimGraph => icons::GRAPH,
             Command::NewMaterialGraph => icons::CIRCLE_HALF,
             Command::NewSequence => icons::FILM_STRIP,
+            Command::NewDataAsset => icons::LIST_BULLETS,
             Command::RenderSequence => icons::RECORD,
             Command::Quit => icons::X,
             Command::Undo => icons::ARROW_U_UP_LEFT,
@@ -1432,6 +1445,7 @@ impl Command {
             | Command::NewAnimGraph
             | Command::NewMaterialGraph
             | Command::NewSequence
+            | Command::NewDataAsset
             | Command::RenderSequence => !playing,
             Command::PlayToggle | Command::PlayFromHere => playing || core.prefab_mode().is_none(),
             Command::Stop => playing,
@@ -1604,6 +1618,9 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 dir: super::dialogs::default_material_dir(&ui.assets.dir),
                 name: "New Material".into(),
             })
+        }
+        Command::NewDataAsset => {
+            ui.dialog = Some(super::dialogs::new_data_asset(&ui.assets.dir));
         }
         Command::NewSequence => {
             ui.dialog = Some(Dialog::NewSequence {

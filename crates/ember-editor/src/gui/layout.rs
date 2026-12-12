@@ -478,6 +478,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             commands::menu_item(m, Command::NewAnimGraph, core, ui);
             commands::menu_item(m, Command::NewMaterialGraph, core, ui);
             commands::menu_item(m, Command::NewSequence, core, ui);
+            commands::menu_item(m, Command::NewDataAsset, core, ui);
             m.separator();
             commands::menu_item(m, Command::Import, core, ui);
             commands::menu_item(m, Command::Export, core, ui);

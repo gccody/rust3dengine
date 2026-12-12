@@ -439,6 +439,19 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     } else {
         ui.texture_asset = None;
     }
+    // A data asset opened from the Assets panel likewise.
+    if ui
+        .data_asset
+        .as_ref()
+        .is_some_and(|v| v.still_current(core.selection.ids()))
+    {
+        if super::data_asset_ui::show(u, core, ui) {
+            return;
+        }
+        ui.data_asset = None;
+    } else {
+        ui.data_asset = None;
+    }
     // A material asset opened from the Assets panel shows until the entity selection
     // changes.
     if ui

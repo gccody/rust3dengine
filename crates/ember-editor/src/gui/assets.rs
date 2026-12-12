@@ -66,6 +66,8 @@ pub enum AssetKind {
     MaterialGraph,
     /// Sequence (`.sequence` cinematic).
     Sequence,
+    /// Data asset (`.data.ron`: values of a script struct).
+    Data,
     /// PNG/JPEG image.
     Image,
     /// HDR environment.
@@ -87,6 +89,8 @@ pub fn kind_of(path: &str) -> AssetKind {
         AssetKind::Scene
     } else if p.ends_with(".prefab.ron") {
         AssetKind::Prefab
+    } else if ember_runtime::core::data_asset::is_data_path(&p) {
+        AssetKind::Data
     } else if p.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION) {
         AssetKind::Material
     } else if p.ends_with(ember_runtime::core::anim_graph::ANIM_GRAPH_EXTENSION) {
@@ -172,6 +176,11 @@ pub fn kind_style(k: AssetKind) -> (&'static str, Color32, &'static str) {
             Color32::from_rgb(0xc9, 0x9c, 0xe8),
             "Audio",
         ),
+        AssetKind::Data => (
+            icons::LIST_BULLETS,
+            Color32::from_rgb(0xb4, 0xd2, 0x78),
+            "Data asset",
+        ),
         AssetKind::Other => (icons::FILE, PALETTE.text_dim, "File"),
     }
 }
@@ -196,6 +205,9 @@ fn open_hint(k: AssetKind) -> &'static str {
         }
         AssetKind::Sequence => {
             "Double-click to open in the timeline · drag onto a Sequence Player's Sequence field"
+        }
+        AssetKind::Data => {
+            "Click to edit its values · scripts load it with data.load<Struct>(path)"
         }
         AssetKind::Other => "",
     }
@@ -250,6 +262,7 @@ pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
         AssetKind::MaterialGraph => super::material_graph_ui::open(ui, path),
         AssetKind::Sequence => super::sequence_ui::open(ui, path),
         AssetKind::Image | AssetKind::Lut => open_image(core, ui, path),
+        AssetKind::Data => open_data(core, ui, path),
         AssetKind::Other => ui.status(format!("{path}: drag it onto a field that uses it")),
     }
 }
@@ -257,7 +270,15 @@ pub fn open_asset(core: &mut EditorCore, ui: &mut UiState, path: &str) {
 /// Shows an image, HDRI or LUT in the inspector (until the entity selection changes):
 /// import settings, previews and sizes.
 pub fn open_image(core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    ui.data_asset = None;
     super::texture_ui::open(core, ui, path);
+    ui.open_tab(super::state::Tab::Inspector);
+}
+
+/// Shows a data asset in the inspector (until the entity selection changes).
+pub fn open_data(core: &mut EditorCore, ui: &mut UiState, path: &str) {
+    super::material_ui::close_asset(core, ui);
+    super::data_asset_ui::open(core, ui, path);
     ui.open_tab(super::state::Tab::Inspector);
 }
 
@@ -265,6 +286,7 @@ pub fn open_image(core: &mut EditorCore, ui: &mut UiState, path: &str) {
 /// pending edits of the material shown before.
 pub fn open_material(core: &mut EditorCore, ui: &mut UiState, path: &str) {
     ui.texture_asset = None;
+    ui.data_asset = None;
     super::material_ui::open_asset(core, ui, path);
     ui.open_tab(super::state::Tab::Inspector);
 }
@@ -345,6 +367,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
                     dir: super::dialogs::default_sequence_dir(&base),
                     name: "New Sequence".into(),
                 });
+                m.close();
+            }
+            if m.button(format!("{}  Data Asset…", icons::LIST_BULLETS))
+                .on_hover_text("A file of values for a struct of your scripts (item definitions, enemy stats), edited in the inspector and loaded with data.load<Struct>(path)")
+                .clicked()
+            {
+                ui.dialog = Some(super::dialogs::new_data_asset(&base));
                 m.close();
             }
             if m.button(format!("{}  Animation Graph…", icons::GRAPH))
@@ -750,6 +779,12 @@ fn new_in_folder_menu(m: &mut Ui, ui: &mut UiState, dir: &str) {
                 dir: dir.to_string(),
                 name: "New Sequence".into(),
             });
+            m.close();
+        }
+        if m.button(format!("{}  Data Asset…", icons::LIST_BULLETS))
+            .clicked()
+        {
+            ui.dialog = Some(super::dialogs::new_data_asset_in(dir));
             m.close();
         }
         if m.button(format!("{}  Animation Graph…", icons::GRAPH))
@@ -1158,6 +1193,7 @@ fn tile_widget(
             match kind {
                 AssetKind::Material => open_material(core, ui, path),
                 AssetKind::Image | AssetKind::Hdri | AssetKind::Lut => open_image(core, ui, path),
+                AssetKind::Data => open_data(core, ui, path),
                 _ => {}
             }
         }
@@ -1240,6 +1276,7 @@ fn list_row(
             match kind {
                 AssetKind::Material => open_material(core, ui, path),
                 AssetKind::Image | AssetKind::Hdri | AssetKind::Lut => open_image(core, ui, path),
+                AssetKind::Data => open_data(core, ui, path),
                 _ => {}
             }
         }
