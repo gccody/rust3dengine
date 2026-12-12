@@ -2482,6 +2482,17 @@ fn agent_exports_for_windows_and_macos() {
         assert!(exe_bytes > fake_player("pe").len() as u64, "{r}");
         assert!(exe.to_string_lossy().ends_with(".exe"), "{}", exe.display());
         assert!(std::path::Path::new(r["bundle"].as_str().unwrap()).is_file());
+        // Exporting again without `zip` still re-zips the zip the first
+        // export made: it never keeps the previous build.
+        std::fs::write(&zip, b"stale").unwrap();
+        let r = call(
+            &mut c,
+            "export.game",
+            json!({"out_dir": win_out, "target": "windows", "player": win, "native_scripts": false}),
+        );
+        assert_eq!(r["zip"]["path"].as_str(), zip.to_str(), "{r}");
+        assert_eq!(r["zip"]["files"], 2, "{r}");
+        assert_ne!(std::fs::read(&zip).unwrap(), b"stale");
         // A zip that cannot be written (a folder is in its place) does not
         // lose the export: the report comes back with `zip_error`.
         std::fs::remove_file(&zip).unwrap();

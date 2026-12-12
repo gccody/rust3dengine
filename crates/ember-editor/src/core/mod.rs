@@ -2417,6 +2417,15 @@ impl EditorCore {
         Ok(report)
     }
 
+    /// The zip an earlier export of `out_dir` left next to it (where
+    /// [`EditorCore::zip_export`] writes), if there is one: after a new
+    /// export it describes the old files, so every export path brings it
+    /// up to date rather than leaving a stale zip to be shared by mistake.
+    pub fn existing_zip(report: &ExportReport, out_dir: &Path) -> Option<std::path::PathBuf> {
+        let path = default_zip_path(report, out_dir);
+        path.is_file().then_some(path)
+    }
+
     /// Zips the game `report` describes (exported into `out_dir`) for
     /// sharing, next to `out_dir` (see `ember_runtime::export_zip`).
     pub fn zip_export(&mut self, report: &ExportReport, out_dir: &Path) -> EditorResult<ZipReport> {

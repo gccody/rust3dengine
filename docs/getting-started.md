@@ -540,7 +540,8 @@ next.
   something is missing, such as the player program for another system.
 * To share the game, send your friends one file: **Create .zip** (on the
   dialog's result page) packs the game into `<game>-<system>.zip`. They
-  unzip it and start the game.
+  unzip it and start the game. Export again later and the zip is updated
+  with it.
 * **File → Project Settings** sets the game's name and version, and whether
   Escape opens a small pause menu (Resume / Quit) in the exported game. By
   default it does, unless your scripts use Escape themselves. Its other

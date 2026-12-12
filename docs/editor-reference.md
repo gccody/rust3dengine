@@ -618,7 +618,10 @@ example `my_game-build/my-game-windows.zip`; inside the folder when you
 typed another one), with the executable permission Linux and macOS need
 recorded inside, whichever system you export on. The zip is made in the
 background: you can close the result page meanwhile, the status bar says
-when it is done, and exporting into the same folder waits until then. From
+when it is done, and exporting into the same folder waits until then. Once
+made, the zip follows the game: exporting again (dialog, command line or
+RPC) re-zips it ("Updating … to this export"), so the zip you send is
+never the previous build. From
 the command line:
 `ember-editor export --project my_game --out dist/my_game --target windows --zip`.
 Below it, **Upload to itch.io** pushes the export folder to your itch.io
