@@ -864,6 +864,8 @@ impl EditorCore {
                     "cannot {what}: moving `{from}` to `{to}` failed ({e}); nothing was changed"
                 ))
             })?;
+        find_lint::project_files_changed();
+        script_files_changed();
         // A model's import settings go with it, as they are now.
         self.move_import_settings(&from, &to);
         Ok(())
@@ -1439,6 +1441,10 @@ impl EditorCore {
         }
         std::fs::rename(&from_full, &to_full)
             .map_err(|e| EditorError::Io(format!("{}: {e}", from_full.display())))?;
+        // Searches, checks and open scripts see the move at once, without
+        // waiting for the disk watcher.
+        find_lint::project_files_changed();
+        script_files_changed();
         // A model's import settings move with it (see `import`); undo and
         // redo move them along with the model (see `move_for_step`).
         self.move_import_settings(&from_n, &to_n);

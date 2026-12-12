@@ -65,6 +65,10 @@ pub struct SearchPanelState {
     /// signal or function matches the query (scenes and prefabs name
     /// script functions too).
     pub connections: Vec<crate::core::connections::ConnectionRow>,
+    /// The script files' version and the unsaved text the results were
+    /// found in: when either moves on (a rename, a replace, an edit), the
+    /// search runs again, as VS Code's search view does.
+    pub stamp: Option<(u64, u64)>,
 }
 
 /// The references of a script symbol, as the Usages tab lists them.
@@ -91,10 +95,49 @@ pub fn unsaved_scripts(ui: &UiState) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// A fingerprint of the unsaved script text a search sees.
+fn unsaved_fingerprint(overrides: &BTreeMap<String, String>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    overrides.hash(&mut h);
+    h.finish()
+}
+
+/// What the results of a search depend on, as it stands now.
+fn current_stamp(core: &EditorCore, ui: &UiState) -> (u64, u64) {
+    (
+        core.scripts_version(),
+        unsaved_fingerprint(&unsaved_scripts(ui)),
+    )
+}
+
+/// Runs the last find-in-files search again when the scripts changed
+/// since (a file renamed or deleted, a replace, an edit in the code
+/// editor), so the list never points at text that moved. The query being
+/// typed is left alone. Returns true when it ran.
+pub fn refresh_if_stale(core: &EditorCore, ui: &mut UiState) -> bool {
+    let Some((query, options)) = ui.search.searched.clone() else {
+        return false;
+    };
+    if ui.search.stamp == Some(current_stamp(core, ui)) {
+        return false;
+    }
+    let typed = std::mem::replace(&mut ui.search.query, query);
+    let typed_options = std::mem::replace(&mut ui.search.options, options);
+    let mode = ui.search.mode.clone();
+    run_search(core, ui);
+    ui.search.mode = mode;
+    ui.search.query = typed;
+    ui.search.options = typed_options;
+    true
+}
+
 /// Runs the find-in-files search for the panel's query.
 pub fn run_search(core: &EditorCore, ui: &mut UiState) {
     let overrides = unsaved_scripts(ui);
+    let stamp = (core.scripts_version(), unsaved_fingerprint(&overrides));
     let st = &mut ui.search;
+    st.stamp = Some(stamp);
     st.mode = SearchMode::Text;
     st.connections.clear();
     if st.query.is_empty() {
@@ -265,6 +308,7 @@ fn file_name(path: &str) -> &str {
 }
 
 fn text_view(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    refresh_if_stale(core, ui);
     let mut run = false;
     u.horizontal(|u| {
         replace_files::toggle_button(u, ui);
@@ -751,6 +795,49 @@ mod tests {
         ui.search.query.clear();
         run_search(&core, &mut ui);
         assert!(ui.search.results.is_empty() && ui.search.searched.is_none());
+    }
+
+    #[test]
+    fn find_in_files_results_follow_renames_and_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        core.write_script(
+            "scripts/a.spk",
+            "fn on_start() {\n    print(\"hp\")\n}\n",
+            false,
+        )
+        .unwrap();
+        let mut ui = UiState::default();
+        ui.search.query = "hp".into();
+        run_search(&core, &mut ui);
+        assert_eq!(ui.search.results[0].path, "scripts/a.spk");
+        assert!(!refresh_if_stale(&core, &mut ui), "nothing changed");
+        // Renamed: the results point at the new file.
+        core.rename_asset("scripts/a.spk", "scripts/health.spk")
+            .unwrap();
+        // Typed but not run: the refresh keeps it and searches "hp" again.
+        ui.search.query = "hpx".into();
+        assert!(refresh_if_stale(&core, &mut ui));
+        assert_eq!(ui.search.query, "hpx");
+        let paths: Vec<_> = ui.search.results.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(paths, vec!["scripts/health.spk"]);
+        // An edit elsewhere adds a match; an unsaved one too.
+        core.write_script("scripts/b.spk", "// hp\n", false)
+            .unwrap();
+        assert!(refresh_if_stale(&core, &mut ui));
+        assert_eq!(ui.search.results.len(), 2);
+        super::super::script_editor::open(&mut core, &mut ui, "scripts/b.spk");
+        ui.scripts.get_mut("scripts/b.spk").unwrap().text = "// nothing\n".into();
+        assert!(refresh_if_stale(&core, &mut ui));
+        assert_eq!(ui.search.results.len(), 1);
+        // Undoing the rename moves the results back.
+        core.undo().unwrap();
+        assert!(refresh_if_stale(&core, &mut ui));
+        assert!(
+            ui.search.results.iter().any(|m| m.path == "scripts/a.spk"),
+            "{:?}",
+            ui.search.results
+        );
     }
 
     #[test]
