@@ -6,10 +6,12 @@
 
 use serde_json::{Value, json};
 
-use super::methods::{MethodDoc, from_editor, opt_bool, param, req_id, req_str};
+use super::methods::{MethodDoc, from_editor, opt_bool, param, req_id, req_str, vec3_param};
 use super::server::RpcError;
 use crate::core::EditorCore;
 use crate::core::mesh_edit::{BooleanOp, MeshOp, MeshSelection};
+use ember_runtime::core::EditableMesh;
+use ember_runtime::core::glam;
 
 /// The mesh methods, in documentation order.
 pub const METHODS: &[MethodDoc] = &[
@@ -17,6 +19,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "mesh.convert",
         params: "id: int",
         doc: "Convert a blockout piece or built-in shape (cube, wedge, plane, cylinder, cone, sphere, capsule) into an editable mesh that looks the same: a blockout piece becomes the union of its parts, a shape's scale is baked into the vertices, the material, collider settings and children are kept, and a triangle-mesh collider follows the mesh. One undo step. Returns the mesh as mesh.get.",
+    },
+    MethodDoc {
+        name: "mesh.create",
+        params: "shape: \"box\" | \"cylinder\", size?: [x,y,z] ([1,1,1]), position?: [x,y,z] (bottom centre, [0,0,0]), sides?: int (16, cylinders), name?: string",
+        doc: "Create a solid greybox object that is an editable mesh from the start (what the scene view's Draw Box and Draw Cylinder make): the grid material, a fixed body and a collider that follows the mesh, standing on `position`, in the active folder. One undo step. Returns {id} and the mesh as mesh.get.",
     },
     MethodDoc {
         name: "mesh.get",
@@ -154,6 +161,67 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 info(core, id)
             })(),
             "mesh.get" => (|| info(core, req_id(p, "id")?))(),
+            "mesh.create" => (|| {
+                let shape = req_str(p, "shape")?;
+                let size = vec3_param(p, "size")?.unwrap_or(glam::Vec3::ONE);
+                let at = vec3_param(p, "position")?.unwrap_or(glam::Vec3::ZERO);
+                if !(size.is_finite()
+                    && size.min_element() >= 0.01
+                    && size.max_element() <= 10_000.0)
+                {
+                    return Err(RpcError::invalid_params(
+                        "`size` must be between 0.01 and 10000 m on every axis",
+                    ));
+                }
+                let sides = match param(p, "sides") {
+                    None => 16,
+                    Some(v) => v
+                        .as_u64()
+                        .filter(|n| (3..=128).contains(n))
+                        .ok_or_else(|| RpcError::invalid_params("`sides` must be 3..=128"))?
+                        as u32,
+                };
+                let (default_name, mesh) = match shape {
+                    "box" => (
+                        "Box",
+                        EditableMesh::cuboid(
+                            glam::Vec3::new(-size.x * 0.5, 0.0, -size.z * 0.5),
+                            glam::Vec3::new(size.x * 0.5, size.y, size.z * 0.5),
+                        ),
+                    ),
+                    "cylinder" => (
+                        "Cylinder",
+                        EditableMesh::cylinder(
+                            glam::Vec2::new(size.x * 0.5, size.z * 0.5),
+                            size.y,
+                            sides,
+                        ),
+                    ),
+                    other => {
+                        return Err(RpcError::invalid_params(format!(
+                            "`shape` must be \"box\" or \"cylinder\" (got \"{other}\"); blockout pieces come from level.blockout_create"
+                        )));
+                    }
+                };
+                let name = match param(p, "name") {
+                    Some(_) => req_str(p, "name")?,
+                    None => default_name,
+                };
+                let nest = core.placement_nest();
+                let id = core
+                    .create_editable_mesh(
+                        name,
+                        mesh,
+                        ember_runtime::core::Transform::from_translation(at),
+                        nest,
+                    )
+                    .map_err(from_editor)?;
+                let mut out = info(core, id)?;
+                if let Value::Object(o) = &mut out {
+                    o.insert("id".into(), json!(id.0));
+                }
+                Ok(out)
+            })(),
             "mesh.op" => (|| {
                 let id = req_id(p, "id")?;
                 let op: MeshOp = serde_json::from_value(

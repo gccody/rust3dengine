@@ -231,3 +231,38 @@ fn convert_and_boolean_refuse_what_they_cannot_do() {
     .unwrap_err();
     assert!(err.contains("subtract"), "{err}");
 }
+
+#[test]
+fn mesh_create_makes_a_solid_editable_box_and_cylinder() {
+    let (_d, mut core) = project();
+    let undo = core.history.undo_len();
+    let b = ok(
+        &mut core,
+        "mesh.create",
+        json!({"shape": "box", "size": [4, 3, 0.5], "position": [1, 0, 6]}),
+    );
+    assert_eq!(core.history.undo_len(), undo + 1);
+    assert_eq!(b["faces"].as_array().unwrap().len(), 6);
+    assert_eq!(b["closed"], json!(true));
+    let id = EntityId(b["id"].as_u64().unwrap());
+    let (lo, hi) = core.editable_mesh(id).unwrap().bounds().unwrap();
+    assert!((hi - lo - Vec3::new(4.0, 3.0, 0.5)).length() < 1e-5);
+    assert!(core.world.has::<ember_runtime::core::Collider>(id));
+    let c = ok(
+        &mut core,
+        "mesh.create",
+        json!({"shape": "cylinder", "size": [2, 1, 2], "sides": 8, "name": "Pillar"}),
+    );
+    // Eight sides and two caps.
+    assert_eq!(c["faces"].as_array().unwrap().len(), 10);
+    let id = EntityId(c["id"].as_u64().unwrap());
+    assert_eq!(core.world.name(id), "Pillar");
+    for (params, needle) in [
+        (json!({"shape": "cone"}), "box"),
+        (json!({"shape": "box", "size": [0, 1, 1]}), "size"),
+        (json!({"shape": "cylinder", "sides": 2}), "sides"),
+    ] {
+        let e = call(&mut core, "mesh.create", params).unwrap_err();
+        assert!(e.contains(needle), "{e}");
+    }
+}

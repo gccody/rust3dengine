@@ -329,10 +329,14 @@ triangle-mesh collider that follows it); `mesh.get` lists its vertices,
 faces and edges by index, and the element operations (`mesh.extrude`,
 `mesh.inset`, `mesh.bevel`, `mesh.loop_cut`, `mesh.merge`, ... or any of
 them through `mesh.op`) each make one undo step and return what they made
-as the new selection. `mesh.boolean` subtracts, unites or intersects two
-pieces (cut a doorway into a deck):
+as the new selection. `mesh.create` makes a box or cylinder that is an
+editable mesh from the start (the scene view's Draw tool; walls, platforms,
+ramps and stairs it draws are `level.blockout_create` pieces).
+`mesh.boolean` subtracts, unites or intersects two pieces (cut a doorway
+into a deck):
 
 ```sh
+ember-ctl -p my_game mesh.create '{"shape": "box", "size": [4, 3, 0.5], "position": [0, 0, 6]}'
 ember-ctl -p my_game mesh.convert '{"id": 12}'
 ember-ctl -p my_game mesh.extrude '{"id": 12, "faces": [2], "distance": 1.0}'
 ember-ctl -p my_game mesh.boolean '{"target": 12, "cutter": 15, "op": "subtract"}'
@@ -653,6 +657,7 @@ ember-ctl -p my_game prefs.external_editors   # installed editors found on PATH
 | `level.arrange` | `ids: [int], op: "align_x"\|"align_y"\|"align_z"\|"distribute_x"\|"distribute_y"\|"distribute_z"\|"snap_to_grid"\|"align_to_surface"\|"drop_to_floor", step?: float (snap_to_grid; 1)` | Edit › Arrange: align the objects' origins on an axis to the first object's, space them evenly along an axis between the outermost two (order kept), round each origin (pivot) to the grid of `step`, rest each object's lowest point on the surface under its pivot turned to its slope, or drop it straight down (keeping its rotation) onto the highest surface under its footprint. Surfaces count from the object's top down, so one it is sunk into is the one below; with no surface below it is an error. Align and distribute need two objects. Objects move rigidly with their children. One undo step. Returns {moved}. |
 | `play.from_here` | `position?: [x,y,z] \| origin: [x,y,z], direction: [x,y,z]` | Play From Here: start (or restart) play mode with the player standing on `position`, or on the surface the ray hits (as level.placement_point). The player is the first active entity tagged `player`, else the first with a CharacterController; it is moved before any `on_start` runs, and the edited scene is untouched. Returns {player: int \| null, position: [x,y,z] \| null} (the player's origin in the game). |
 | `entity.duplicate_array` | `ids: [int], count: int (1..=1000), offset: [x,y,z]` | Duplicate the objects `count` times, each copy shifted by `offset` (world space) from the previous one: duplicate with offset (count 1) or an array. One undo step. Returns {ids} grouped by copy. |
+| `mesh.create` | `shape: "box" \| "cylinder", size?: [x,y,z] ([1,1,1]), position?: [x,y,z] (bottom centre, [0,0,0]), sides?: int (16), name?: string` | Create a solid greybox object that is an editable mesh from the start (what the scene view's Draw Box and Draw Cylinder make): the grid material, a fixed body and a collider that follows the mesh, standing on `position`, in the active folder. One undo step. Returns {id} and the mesh as mesh.get. |
 | `mesh.convert` | `id: int` | Convert a blockout piece or built-in shape (cube, wedge, plane, cylinder, cone, sphere, capsule) into an editable mesh that looks the same: a blockout piece becomes the union of its parts, a shape's scale is baked into the vertices, the material, collider settings and children are kept, and a triangle-mesh collider follows the mesh. One undo step. Returns the mesh as mesh.get. |
 | `mesh.get` | `id: int` | The editable mesh of an entity: {vertices: [[x,y,z]], faces: [{vertices: [int], material?, smooth?, uv?}], edges: [[a,b]], closed: bool, slots: [material path \| null]} (slot 0 is the renderer's material). |
 | `mesh.op` | `id: int, op: object ({op: "extrude", faces, distance} and the other operations below, by snake_case name)` | Apply any mesh operation given as an object with an `op` field (translate, set_positions, extrude, extrude_edges, inset, bevel, subdivide, subdivide_edges, loop_cut, merge, weld, delete_faces, flip, set_material, set_uv, set_smooth). One undo step. Returns {selection: {vertices, edges, faces}}: what the operation made. |
