@@ -88,7 +88,7 @@ pub const SECTION: Section = Section {
     id: "tonemapping",
     title: "Tone Mapping",
     icon: icons::CIRCLE_HALF,
-    keywords: "tonemapper tonemapping aces agx hue preserving tony mcmapface bevy filmic clamp highlights emissive white",
+    keywords: "post-processing postprocessing tonemapper tonemapping aces agx hue preserving tony mcmapface bevy filmic clamp highlights emissive white",
     owns: &["environment.tonemapping"],
     enabled: None,
     default_open: true,

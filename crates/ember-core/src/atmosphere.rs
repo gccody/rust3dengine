@@ -65,6 +65,15 @@ const TABLE_COLS: usize = 32;
 /// looks to the eye.
 const MOON_COLOR: Vec3 = Vec3::new(0.62, 0.72, 1.0);
 const NIGHT_START: f32 = -0.035;
+/// How far below the horizon (elevation sine) the haze over distant land
+/// keeps the horizon's glow ([`SkyTable::radiance`]), and how much of it
+/// shows right under the horizon.
+const HORIZON_FILL_DEPTH: f32 = 0.25;
+const HORIZON_FILL: f32 = 0.85;
+/// Elevations (degrees) between which the sun's direct light fades: gone
+/// once the disk has set, whole once it has risen clear of the horizon.
+const SUN_SET_DEG: f32 = -0.8;
+const SUN_RISEN_DEG: f32 = 0.5;
 const NIGHT_FULL: f32 = -0.17;
 
 /// The physically based sky of a scene (see the module docs). Lives in
@@ -183,14 +192,28 @@ impl PhysicalSky {
         t * t * (3.0 - 2.0 * t)
     }
 
+    /// How much of the sun's disk shows above the horizon for a sun at
+    /// `sun` (unit direction towards the sun, Y up): 1 once its lower limb
+    /// clears the horizon, 0 once its upper limb sets (the real disk is
+    /// about half a degree across; refraction lifts it by about as much).
+    #[must_use]
+    pub fn sun_visibility(sun: Vec3) -> f32 {
+        let elevation = sun.y.clamp(-1.0, 1.0).asin().to_degrees();
+        let t = ((elevation - SUN_SET_DEG) / (SUN_RISEN_DEG - SUN_SET_DEG)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
     /// The light the scene's sun casts through this atmosphere: for a sun
     /// light shining *towards* `travel` (the direction the light travels)
     /// with `color` × `intensity`, the direction, colour and intensity to
     /// light the scene with. By day the colour is filtered by the air
     /// between the sun and the ground, relative to the sun at the zenith
-    /// (noon keeps the authored colour); below the horizon the sun is off
-    /// and, with [`Self::moon`], the moon opposite it lights the scene,
-    /// cool and dim. Unchanged without [`Self::drive_sun`].
+    /// (noon keeps the authored colour). The direct light fades out as the
+    /// disk sets ([`Self::sun_visibility`]), so nothing is lit by a sun
+    /// below the horizon: through twilight only the sky lights the scene
+    /// (its ambient light), and once night falls the moon opposite the sun
+    /// takes over with [`Self::moon`], cool and dim. Unchanged without
+    /// [`Self::drive_sun`].
     #[must_use]
     pub fn sun_light(&self, travel: Vec3, color: Vec3, intensity: f32) -> (Vec3, Vec3, f32) {
         let s = self.sanitized();
@@ -198,26 +221,30 @@ impl PhysicalSky {
         if !s.drive_sun || sun == Vec3::ZERO || !sun.is_finite() {
             return (travel, color, intensity);
         }
+        let night = Self::night(sun);
+        if sun.y < 0.0 && s.moon && night > 0.0 {
+            // Moonlight: from the moon opposite the sun (above the horizon
+            // when the sun is below it), a cool white fading in with the
+            // night.
+            let moon_travel = sun;
+            return (
+                moon_travel,
+                MOON_COLOR,
+                intensity * s.moon_intensity * night,
+            );
+        }
+        let visible = Self::sun_visibility(sun);
+        if visible <= 0.0 {
+            // Twilight or a moonless night: no direct light.
+            return (travel, Vec3::ZERO, intensity);
+        }
         let air = Air::new(&s);
         // Relative to a clear sky's noon sun: haze and thick air dim it.
         let zenith =
             Air::new(&Self::default()).transmittance_to_space(Vec3::Y * view_radius(), Vec3::Y);
         let t = air.transmittance_to_space(Vec3::Y * view_radius(), sun)
             / zenith.max(Vec3::splat(1e-6));
-        let night = Self::night(sun);
-        if s.moon && night > 0.0 {
-            // Moonlight: from the moon opposite the sun, a cool white.
-            let moon = -sun;
-            let moon_color = MOON_COLOR;
-            let day = (color * t).max(Vec3::ZERO);
-            let lit = day * (1.0 - night) + moon_color * night;
-            let strength = intensity * (1.0 - night) + intensity * s.moon_intensity * night;
-            // Below the horizon the sun no longer lights anything (the
-            // planet is in the way): the light comes from the moon.
-            let dir = if sun.y < 0.0 { -moon } else { travel };
-            return (dir, lit, strength);
-        }
-        (travel, (color * t).max(Vec3::ZERO), intensity)
+        (travel, (color * t * visible).max(Vec3::ZERO), intensity)
     }
 }
 
@@ -600,6 +627,24 @@ impl SkyTable {
         let mut l = at(r0, c0)
             .lerp(at(r0, c1), fc)
             .lerp(at(r1, c0).lerp(at(r1, c1), fc), fr);
+        if dir.y < 0.0 {
+            // Aerial perspective of the land below the horizon: a scene's
+            // ground is far wider than the few hundred metres the table's
+            // viewer looks down on, and the haze over kilometres of it glows
+            // with the horizon's light. Without it the lower half of a low
+            // sun's sky (a sunset seen from a platform) was a black void.
+            let horizon_row = row_of(0.0);
+            let (h0, h1) = (
+                horizon_row.floor() as usize,
+                (horizon_row.floor() as usize + 1).min(TABLE_ROWS - 1),
+            );
+            let fh = horizon_row - h0 as f32;
+            let horizon = at(h0, c0)
+                .lerp(at(h0, c1), fc)
+                .lerp(at(h1, c0).lerp(at(h1, c1), fc), fh);
+            let fill = (dir.y / HORIZON_FILL_DEPTH).exp() * HORIZON_FILL;
+            l = l.max(l.lerp(horizon, fill));
+        }
         let s = &self.sky;
         let above = dir.y > -0.01;
         // The sun's disk (illuminance 1 spread over its drawn disk), with
@@ -766,6 +811,74 @@ mod tests {
         // Without a moon the night light is off.
         let dark = PhysicalSky { moon: false, ..sky };
         assert_eq!(dark.sun_light(-sun, Vec3::ONE, 3.0).1, Vec3::ZERO);
+    }
+
+    #[test]
+    fn the_direct_sun_fades_out_as_it_sets_and_twilight_has_none() {
+        let sky = PhysicalSky::default();
+        let light = |deg: f32| {
+            let (dir, color, strength) = sky.sun_light(-sun_at(deg), Vec3::ONE, 3.0);
+            (dir, color.max_element() * strength)
+        };
+        // Above the horizon the sun lights the scene; the disk setting fades
+        // it continuously, with no jump at any elevation.
+        assert!(light(1.0).1 > 0.0);
+        assert!(light(0.0).1 < light(1.0).1);
+        let mut last = light(1.0).1;
+        // (Down to where night, and the moon, begin.)
+        for i in 1..=30 {
+            let deg = 1.0 - i as f32 * 0.1;
+            let now = light(deg).1;
+            assert!(now <= last + 1e-6, "monotonic while setting at {deg}°");
+            last = now;
+        }
+        // Just below the horizon (blue hour) no direct light reaches
+        // anything: a vertical wall facing the sun is lit only by the sky.
+        for deg in [-1.0, -1.5, -2.0] {
+            assert_eq!(light(deg).1, 0.0, "{deg}°: no direct sun");
+        }
+        // Night fades the moon in from the opposite side, from above.
+        let (dir, moon) = light(-12.0);
+        assert!(moon > 0.0 && moon < light(-30.0).1 + 1e-6);
+        assert!(dir.y < 0.0, "moonlight comes down from above: {dir}");
+        assert!(PhysicalSky::sun_visibility(sun_at(10.0)) == 1.0);
+        assert!(PhysicalSky::sun_visibility(sun_at(-5.0)) == 0.0);
+    }
+
+    #[test]
+    fn below_a_sunset_horizon_the_land_glows_instead_of_going_black() {
+        let sky = SkyLook::Sunset.sky();
+        let t = SkyTable::new(&sky, sun_at(SkyLook::Sunset.sun_elevation()));
+        let at = |deg: f32| {
+            let e = deg.to_radians();
+            t.radiance(Vec3::new(0.0, e.sin(), e.cos()))
+        };
+        let horizon = at(0.5).length();
+        // Just below the horizon, the haze over distant land keeps most of
+        // its glow; looking further down it fades to the lit ground.
+        assert!(
+            at(-3.0).length() > horizon * 0.5,
+            "{} vs {horizon}",
+            at(-3.0)
+        );
+        assert!(
+            at(-15.0).length() > horizon * 0.25,
+            "{} vs {horizon}",
+            at(-15.0)
+        );
+        assert!(at(-15.0).length() < horizon);
+        assert!(at(-60.0).length() < at(-15.0).length());
+        // No band: the radiance falls off smoothly through the horizon.
+        let mut last = at(2.0).length();
+        for i in 1..60 {
+            let now = at(2.0 - i as f32 * 0.25).length();
+            assert!(
+                now <= last * 1.05 + 1e-6,
+                "no jump at {}°",
+                2.0 - i as f32 * 0.25
+            );
+            last = now;
+        }
     }
 
     #[test]

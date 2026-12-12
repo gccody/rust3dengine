@@ -3451,7 +3451,7 @@ fn agent_sets_up_lighting_features() {
             json!({"kind": "point", "distance": 2.0}),
         );
         assert_eq!(point_day["lights"][0]["unit"], "lm");
-        assert!((point_day["lights"][0]["value"].as_f64().unwrap() - 3.0e6).abs() < 10.0);
+        assert!((point_day["lights"][0]["value"].as_f64().unwrap() - 1.0e6).abs() < 10.0);
         call(
             &mut c,
             "scene.set_settings",

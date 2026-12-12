@@ -92,6 +92,7 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
                 let local = (sun.parent_rotation.inverse() * sun_rotation(e, a)).normalize();
                 if local.is_finite() {
                     sun.transform.rotation = local;
+                    prop_rows::note_changed_row(u.ctx(), "Time of day");
                     c = true;
                 }
             }

@@ -73,7 +73,7 @@ pub const SECTION: Section = Section {
     id: "exposure",
     title: "Exposure",
     icon: icons::CAMERA,
-    keywords: "ev ev100 stops brightness auto exposure eye adaptation metering speed camera",
+    keywords: "post-processing postprocessing ev ev100 stops brightness auto exposure eye adaptation metering speed camera",
     owns: &["environment.exposure_ev", "environment.auto_exposure"],
     enabled: None,
     default_open: true,

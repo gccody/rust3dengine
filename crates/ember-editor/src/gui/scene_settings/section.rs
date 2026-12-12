@@ -67,6 +67,12 @@ pub enum PanelAction {
     ),
     /// Apply a sky preset (sky, exposure and sun; its own undo step).
     SkyPreset(crate::core::SkyPreset),
+    /// Create a post-process volume (a global one applies everywhere) and
+    /// select it.
+    CreatePostVolume {
+        /// Whether it applies everywhere instead of in its box.
+        global: bool,
+    },
 }
 
 /// What a section's rows may read and change.
@@ -247,11 +253,56 @@ pub fn unowned_environment_keys(sections: &[Section], settings: &SceneSettings) 
         .collect()
 }
 
-/// Whether `section` matches a search: every word of `query` appears in its
-/// title or keywords (case-insensitive). An empty query matches everything.
+/// Words people search for that the sections name differently: the
+/// abbreviations and other engines' names of the same things (a technical
+/// artist from Unreal types "post", "PP", "GI" or "DOF"). A query word
+/// equal to an alias also matches its expansions.
+pub const SEARCH_ALIASES: &[(&str, &[&str])] = &[
+    ("post", &["post-processing"]),
+    ("pp", &["post-processing"]),
+    ("postfx", &["post-processing"]),
+    ("postprocess", &["post-processing"]),
+    ("postprocessing", &["post-processing"]),
+    ("post-process", &["post-processing"]),
+    ("effects", &["post-processing"]),
+    ("fx", &["post-processing"]),
+    ("gi", &["global illumination"]),
+    ("lumen", &["global illumination"]),
+    ("ao", &["ambient occlusion"]),
+    ("hbao", &["ambient occlusion"]),
+    ("gtao", &["ambient occlusion"]),
+    ("dof", &["depth of field"]),
+    ("bokeh", &["depth of field"]),
+    ("tonemap", &["tonemapping"]),
+    ("tone-mapping", &["tonemapping"]),
+    ("cc", &["grading"]),
+    ("correction", &["grading"]),
+    ("lut", &["look up table"]),
+    ("luts", &["look up table"]),
+    ("taa", &["anti-aliasing"]),
+    ("smaa", &["anti-aliasing"]),
+    ("antialiasing", &["anti-aliasing"]),
+    ("skylight", &["ambient"]),
+    ("godrays", &["god rays"]),
+    ("adaptation", &["eye adaptation"]),
+    ("histogram", &["metering"]),
+    ("brightness", &["exposure"]),
+    ("color", &["colour"]),
+    ("grey", &["gray"]),
+];
+
+/// Whether `section` matches a search: every word of `query` (or one of
+/// its [`SEARCH_ALIASES`]) appears in its title or keywords
+/// (case-insensitive). An empty query matches everything.
 pub fn matches(section: &Section, query: &str) -> bool {
     let hay = format!("{} {} {}", section.title, section.keywords, section.id).to_lowercase();
-    query
-        .split_whitespace()
-        .all(|w| hay.contains(&w.to_lowercase()))
+    query.split_whitespace().all(|w| {
+        let w = w.to_lowercase();
+        hay.contains(&w)
+            || SEARCH_ALIASES
+                .iter()
+                .filter(|(alias, _)| *alias == w)
+                .flat_map(|(_, expansions)| expansions.iter())
+                .any(|e| hay.contains(e))
+    })
 }

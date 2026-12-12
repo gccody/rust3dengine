@@ -5,10 +5,11 @@
 //! exposure is several stops brighter, where artists then had to find the slider and drag
 //! it down by orders of magnitude. A camera exposed for a scene renders an illuminance of
 //! [`SUNLIT`] × 2^-EV like the noon sun at 0 EV, so a new light is sized to put a share of
-//! that ([`LOCAL_SHARE`], a key light that never clips a white wall) on what it is aimed at,
-//! at its distance (illuminance = intensity / d²). The value is rounded to a readable
+//! that ([`LOCAL_SHARE`], a practical lamp that never floods a room) on what it is aimed
+//! at, at its distance (illuminance = intensity / d²). The value is rounded to a readable
 //! number in the unit the inspector shows (lumens for lamps and panels, Ember units for a
-//! sun), so the default reads "3,000,000 lm" or "800 lm" rather than an arbitrary figure.
+//! sun), so the default reads "1,000,000 lm" in a sunlit scene and about "1,000 lm" (a
+//! household bulb, Unreal's and Unity's default lamps) at an interior exposure.
 //! The data defaults of the components stay as they were: saved scenes rely on them.
 
 use ember_runtime::core::lookdev;
@@ -18,9 +19,12 @@ use ember_runtime::core::lookdev;
 pub const SUNLIT: f32 = 3.0;
 
 /// Share of the exposure's key illuminance (see [`key_illuminance`]) a new point, spot or
-/// area light puts on what it lights: bright enough to read clearly, never clipping a
-/// white surface.
-pub const LOCAL_SHARE: f32 = 0.5;
+/// area light puts on what it lights: a practical lamp (a torch on a wall, a ceiling bulb)
+/// that reads clearly at its distance without flooding the room. Half the key, which new
+/// lights once used, made every lamp a second sun: a torch put up in a small interior
+/// washed the walls next to it to white (light falls off with the square of the
+/// distance, so a wall at a third of the distance gets nine times as much).
+pub const LOCAL_SHARE: f32 = 0.2;
 
 /// The kinds of lights the editor creates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,10 +177,10 @@ mod tests {
             3.0
         );
         let point = new_light_intensity(NewLightKind::Point, 0.0, 2.0);
-        // 3,000,000 lm: a readable number in the inspector's unit.
+        // 1,000,000 lm: a readable number in the inspector's unit.
         let lumens = point * NewLightKind::Point.display_per_unit();
-        assert!((lumens - 3.0e6).abs() < 1.0, "{lumens}");
-        // About half the sun on the floor below.
+        assert!((lumens - 1.0e6).abs() < 1.0, "{lumens}");
+        // About a fifth of the sun on the floor below.
         let e = lit(point, 2.0);
         assert!((e / SUNLIT - LOCAL_SHARE).abs() < 0.05, "{e}");
     }
@@ -190,10 +194,15 @@ mod tests {
             // Four stops is 16x; rounding to readable values moves it a little.
             assert!((10.0..=24.0).contains(&ratio), "{kind:?}: {ratio}");
         }
-        // An interior exposure (+10 EV, camera EV100 5) gives a household bulb.
+        // An interior exposure (+10 EV, camera EV100 5) gives a household bulb, as
+        // Unreal's and Unity's default lamps are.
         let bulb = new_light_intensity(NewLightKind::Point, 10.0, 2.0)
             * NewLightKind::Point.display_per_unit();
-        assert!((1000.0..=5000.0).contains(&bulb), "{bulb} lm");
+        assert!((600.0..=1500.0).contains(&bulb), "{bulb} lm");
+        // An office ceiling panel at the same exposure.
+        let panel = new_light_intensity(NewLightKind::Area, 10.0, 2.5)
+            * NewLightKind::Area.display_per_unit();
+        assert!((300.0..=3000.0).contains(&panel), "{panel} lm");
     }
 
     #[test]
@@ -204,7 +213,7 @@ mod tests {
                 for d in [0.5, 1.0, 2.5, 6.0, 30.0] {
                     let e = lit(new_light_intensity(kind, ev, d), d);
                     assert!(
-                        e <= key * 0.8 && e >= key * 0.3,
+                        e <= key * 0.35 && e >= key * 0.12,
                         "{kind:?} at {ev} EV, {d} m: {e}"
                     );
                 }

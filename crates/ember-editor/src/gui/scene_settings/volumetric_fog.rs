@@ -147,7 +147,7 @@ pub const SECTION: Section = Section {
     id: "volumetric_fog",
     title: "Volumetric Fog",
     icon: icons::CLOUD,
-    keywords: "light shafts god rays haze scattering froxel density anisotropy mist",
+    keywords: "post-processing postprocessing light shafts god rays haze scattering froxel density anisotropy mist",
     owns: &["environment.volumetric_fog"],
     enabled: Some(|s| &mut s.environment.volumetric_fog.enabled),
     default_open: false,

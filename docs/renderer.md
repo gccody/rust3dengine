@@ -309,12 +309,15 @@ slider shows the matching EV100.
 New lights made in the editor (Create menu, Add Component) are sized for the scene's exposure
 (`core::light_defaults`, also `lighting.new_light_intensity` over RPC): the camera renders an
 illuminance of `3 × 2^-EV` like the default sun at 0 EV, so a new sun gets that and a new lamp
-half of it on what it lights (`intensity = 0.5 × 3 × 2^-EV × d²` for its distance `d`: the
+a fifth of it on what it lights (`intensity = 0.2 × 3 × 2^-EV × d²` for its distance `d`: the
 2 m of a point light above the ground, the 3 m of a spot light, the 2.5 m of an area light, or
 the distance to what a Create-menu spot or area light is aimed at), rounded to a readable
-value in the inspector's unit. A lamp at the default sun's exposure is 3,000,000 lm; at an
-interior exposure (+10 EV) about 3,000 lm, a household bulb. A fixed default looked right by
-day and blew the frame out in a night or interior scene.
+value in the inspector's unit. A lamp at the default sun's exposure is 1,000,000 lm; at an
+interior exposure (+10 EV, camera EV100 5) about 1,000 lm, a household bulb like Unreal's and
+Unity's default lamps. A fixed default looked right by day and blew the frame out in a night
+or interior scene; half the key (the earlier share) made a torch in a small room a second sun.
+The numbers are large at daylight exposures because they are physical: at camera EV100 13 a
+real 800 lm bulb is invisible, as it is to a camera exposed for the street outside.
 
 ### IES profiles and cookies
 
@@ -1859,12 +1862,16 @@ rebuilt only when a setting or the sun's quantized direction changes.
 
 Settings: `air` (Rayleigh density, 0 = space), `haze` (Mie density; 30 is an overcast
 whiteout), `haze_anisotropy`, `ground_color` (the ground below the horizon, lit by the sun and
-the sky), `intensity`, `sun_disk`, `sun_size`, `drive_sun`, and the night: `stars`,
+the sky; under a low sun the haze over distant land keeps the horizon's glow for the first
+tens of degrees below it, so a sunset seen from a platform is not a black void), `intensity`, `sun_disk`, `sun_size`, `drive_sun`, and the night: `stars`,
 `moon`, `moon_intensity`. With `drive_sun` the primary directional light is filtered
 through the same air (`PhysicalSky::sun_light`: transmittance normalised so a clear midday sun
-keeps its colour, so it turns orange at sunset); below the horizon (`sun.y` under −0.035,
-fully night at −0.17) it crossfades into moonlight, a cool light of `moon_intensity` times the
-sun's intensity shining from the moon, while the sky shows stars and the moon over a moonlit
+keeps its colour, so it turns orange at sunset). The direct light fades out as the disk sets
+(`PhysicalSky::sun_visibility`: whole from 0.5° above the horizon, gone 0.8° below it), so a
+sun under the horizon never lights a wall; through twilight only the sky lights the scene.
+Once night begins (`sun.y` under −0.035, fully night at −0.17) moonlight fades in, a cool
+light of `moon_intensity` times the sun's intensity shining from the moon, while the sky
+shows stars and the moon over a moonlit
 sky: the moon scatters through the same air as the sun, `moon_intensity` times dimmer and
 cool, so a night scene has a dark blue sky and the ambient light that keeps its shadows from
 going pure black (without the moon only a faint airglow is left).

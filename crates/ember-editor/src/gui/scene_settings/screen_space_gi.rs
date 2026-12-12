@@ -108,7 +108,7 @@ pub const SECTION: Section = Section {
     id: "ssgi",
     title: "Screen-space GI",
     icon: icons::SPARKLE,
-    keywords: "ssgi gi global illumination bounce indirect colour color bleeding dynamic realtime emissive diffuse",
+    keywords: "post-processing postprocessing ssgi gi global illumination bounce indirect colour color bleeding dynamic realtime emissive diffuse",
     owns: &["environment.ssgi"],
     enabled: Some(|s| &mut s.environment.ssgi.enabled),
     default_open: false,

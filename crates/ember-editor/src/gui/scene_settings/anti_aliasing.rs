@@ -53,7 +53,7 @@ pub const SECTION: Section = Section {
     id: "anti_aliasing",
     title: "Anti-aliasing",
     icon: icons::POLYGON,
-    keywords: "msaa fxaa aa samples multisample jaggies edges smoothing",
+    keywords: "post-processing postprocessing msaa fxaa aa samples multisample jaggies edges smoothing",
     owns: &["environment.msaa_samples", "environment.fxaa"],
     enabled: None,
     default_open: false,
