@@ -265,6 +265,37 @@ markers are the waypoints); one waypoint with Once is a Move To. The section
 says what is missing (a Nav Agent, a NavMesh Surface, waypoints). Over RPC:
 `spline.*`, `path.*`, `patrol.*` and `play.path_state`.
 
+## Mesh painting
+
+**Tools → Paint Mesh** (or the command palette, "vertex paint"; **Paint…** on the
+Vertex colours row of a mesh renderer) paints the selected objects with a brush, like
+Unreal's mesh paint mode. Click an object to select what to paint (clicks off the
+selection still select), then drag over it: the ring on the surface shows the brush in
+the colour it paints, the dashed inner ring where its falloff starts. **Shift+drag**
+paints the erase colour, **Ctrl+click** picks the colour under the cursor (the
+eyedropper), **Esc** stops. Each stroke is one **Undo**.
+
+* **Vertex colours** paint the object's own colours (they replace the mesh's and are
+  saved with the scene, per object: two copies of one rock carry different moss). Use
+  them as masks for layered materials (the **Vertex blend** shader, a material graph's
+  Vertex Color node driving a Layer Blend), tints or dirt. **Clear** (in the panel or
+  on the inspector's Vertex colours row) gives the mesh its own colours back. Skinned
+  meshes cannot be painted; the detail follows the mesh's vertices.
+* **Texture** paints into a PNG the object's material uses, through its UVs (the
+  brush is a sphere, so seams and UV islands paint continuously). The list shows the
+  material's paintable textures; **New** makes one for a slot (base colour,
+  occlusion, metallic/roughness, or a shader's texture parameter such as a material
+  graph's mask), sized 256 to 4096, and assigns it (to the material asset when the
+  object has one, so every object using that material shows it). A stroke shows live
+  and saves the PNG when you let go; undo restores the file.
+
+The panel holds the brush: **Colour** and **Erase** colour (swap them with the arrows),
+**Channels** (R, G, B, A: paint a mask into one channel and leave the others alone),
+**Radius** in metres, **Strength** (how far one dab moves towards the colour),
+**Falloff** (Smooth, Linear, Hard) and **Front faces only** (on: surfaces facing away,
+such as the far side of a wall, are left alone). **Fill** fills the whole target.
+Colours are stored as picked: 50% grey is a 0.5 mask. Over RPC: `paint.*`.
+
 ## The script editor
 
 In a script, **Ctrl+F** finds, **Ctrl+H** replaces and **Ctrl+W** closes the

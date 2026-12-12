@@ -1575,6 +1575,10 @@ pool cost a level of 1,200 rigid meshes and two characters 0.2 ms a frame.
 
 `COLOR_0` (RGB or RGBA, float or normalized integers) multiplies the base color and its alpha
 (also in alpha-masked prepass and shadow coverage); meshes without colors are white.
+Colors painted onto one instance (`MeshRenderer::vertex_paint`, the editor's Paint Mesh tool)
+replace the mesh's own for that instance only: it draws its own copy of each painted part,
+cached by the painted list (`render/painted_meshes.rs`); a list that no longer fits its part
+(the model changed) is ignored, and skinned or morphed meshes keep their own colors.
 `KHR_texture_transform` (offset, rotation, scale) is imported per texture slot and applied in the
 fragment shader (`MaterialParams::uv_transforms`, order: base color, metallic-roughness,
 normal, occlusion, emissive). A `texCoord` override other than 0 is reported and ignored.

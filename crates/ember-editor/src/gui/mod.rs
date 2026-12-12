@@ -101,6 +101,7 @@ pub mod native_dialog;
 pub mod nav_tools;
 pub mod net_play_ui;
 pub mod number_edit;
+pub mod paint_tool;
 pub mod palette;
 #[cfg(test)]
 mod particle_input_tests;
@@ -1571,6 +1572,15 @@ impl App {
                 &mut state.asset_uploads,
                 ember_runtime::scene_manager::DEFAULT_UPLOAD_BUDGET,
             );
+        }
+        // Textures being painted show each dab before the stroke saves them.
+        for (path, w, h, pixels) in self.core.take_texture_previews() {
+            if let Err(e) =
+                gpu.scene
+                    .preview_texture(&gpu.ctx, self.core.assets.as_ref(), &path, w, h, &pixels)
+            {
+                log::warn!("{e}");
+            }
         }
         if let Some(vp) = &gpu.viewport {
             let (world, settings, lines) = match (&self.core.play, self.core.sequence_preview()) {

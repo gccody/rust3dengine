@@ -170,6 +170,15 @@ edited node by node with `matgraph.add_node`, `matgraph.set_node`, `matgraph.con
 parameters with `material.write` (`shader_params`) or make instances with
 `material.create_instance`.
 
+## Mesh painting
+
+The paint methods use the scene view's paint brush (see
+[editor-reference.md](editor-reference.md#mesh-painting)): `paint.stroke` dabs a brush
+along world-space points onto the objects' vertex colours or onto a PNG texture their
+materials use, `paint.fill` fills, `paint.sample` reads a colour back (the eyedropper),
+`paint.textures` lists what can be painted and `paint.create_texture` makes and assigns a
+fresh texture. Each call is one undo step; texture writes are undone with the file.
+
 ## Sequences
 
 Cinematics (`.sequence`, see [sequencer.md](sequencer.md)) are created with
@@ -788,6 +797,12 @@ ember-ctl -p my_game plugin.inspector '{"id": 412, "events": [{"plugin": "addons
 | `entity.piece_look` | `id: int` | The Parts card of an object that draws and collides through its children (a blockout platform's Deck, a coin's Disc): {look: null \| {solid, visible, transparency, color}} read from its first parts (each null when it has no part of that kind); `look` is null when the object draws and collides by itself or has no parts. |
 | `entity.set_piece_look` | `ids: [int], solid?: bool, visible?: bool, transparency?: float (0..=1), color?: [r,g,b]` | Set Solid (colliders block; off makes them triggers), Visible, Transparency (above 0 switches the material to blending) and Colour on every part of the objects (on their own components when they have them): what the inspector's Parts card and the Spark properties `solid`, `visible`, `alpha`, `color` on the object do. One undo step. Returns {changed} (parts changed). |
 | `entity.duplicate_array` | `ids: [int], count: int (1..=1000), offset: [x,y,z]` | Duplicate the objects `count` times, each copy shifted by `offset` (world space) from the previous one: duplicate with offset (count 1) or an array. One undo step. Returns {ids} grouped by copy. |
+| `paint.stroke` | `ids: [int], points: [[x,y,z]], mode?: "vertex" \| "texture" (vertex), texture?: string, brush?: {radius, strength, falloff: "smooth" \| "linear" \| "constant", color: [r,g,b,a], erase_color, channels: [bool; 4], front_only}, erase?: bool, view_dir?: [x,y,z]` | Paint a brush stroke (a dab at each world point) onto objects: their vertex colours (saved with the scene) or a PNG texture their materials use (the file is saved). One undo step; undo restores the file. Returns {changed} (vertices or texels). |
+| `paint.fill` | `ids: [int], color: [r,g,b,a], mode?: "vertex" \| "texture", texture?: string, channels?: [bool; 4]` | Fill the objects' vertex colours, or the whole texture, with one colour in the given channels. One undo step. Returns {changed}. |
+| `paint.clear` | `ids: [int]` | Remove the vertex colours painted onto the objects. One undo step. Returns {cleared}. |
+| `paint.sample` | `id: int, at: [x,y,z], mode?: "vertex" \| "texture", texture?: string` | The colour of the object's surface closest to `at` (vertex colour, or the texel of `texture`): {color: [r,g,b,a]}. |
+| `paint.textures` | `id: int` | The paintable PNG textures of an object's materials: [{path, slot}]. |
+| `paint.create_texture` | `id: int, slot: "base_color" \| "metallic_roughness" \| "occlusion" \| "shader:<parameter>", size?: int (1024)` | Create a square PNG named after the object in assets/textures/ (white; black for shader masks) and assign it to the object's material (its material asset when it has one). One undo step. Returns {path}. |
 | `spline.create` | `name?: string ("Path"), position?: [x,y,z] (origin), points?: [[x,y,z]] (world; default a three-point curve), closed?: bool (false), parent?: int` | Create a path: an entity with a `spline` component (points stored in its local space). One undo step. Returns {id}. |
 | `spline.info` | `id: int` | A spline in world space: {points: [[x,y,z]], modes: ["Auto"\|"Linear"\|"Mirrored"\|"Broken"], closed, length, followers: [int]} (followers: entities whose path follower uses it). |
 | `spline.sample` | `id: int, distance: float` | The point `distance` metres along the curve (wrapped round a closed one, clamped on an open one) and the direction of travel there: {point, direction}. |

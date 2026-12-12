@@ -550,6 +550,10 @@ pub struct MeshRenderer {
     /// Whether and how densely the mesh is lightmapped (static meshes only).
     #[serde(skip_serializing_if = "MeshLightmap::is_default")]
     pub lightmap: MeshLightmap,
+    /// Vertex colours painted onto this instance (the editor's paint mode), replacing the
+    /// mesh's own; see [`crate::vertex_paint`]. Skinned meshes ignore them.
+    #[serde(skip_serializing_if = "crate::vertex_paint::VertexPaint::is_empty")]
+    pub vertex_paint: crate::vertex_paint::VertexPaint,
 }
 
 /// A mesh's part in the scene's baked lightmaps (`docs/renderer.md`, "Baked lightmaps").
@@ -609,6 +613,7 @@ impl Default for MeshRenderer {
             material_slot_names: Vec::new(),
             material_overrides: MaterialOverrides::default(),
             lightmap: MeshLightmap::default(),
+            vertex_paint: crate::vertex_paint::VertexPaint::default(),
         }
     }
 }

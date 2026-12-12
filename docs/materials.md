@@ -174,7 +174,8 @@ Material Attributes and Material Layers work.
   constants shown, a flat normal and no occlusion); **Break Attributes** unpacks them.
 * **Layer Blend** mixes a **Layer** over a **Base** by **Alpha** (0 = base only,
   1 = layer only; clamped), per attribute. Feed alpha a mask: a texture channel, the
-  world normal's Y for "moss on top", vertex colour, noise.
+  world normal's Y for "moss on top", vertex colour painted with Tools → Paint Mesh
+  ([editor-reference.md](editor-reference.md#mesh-painting)), a painted mask texture, noise.
 * A **material layer** is a material function with an `attributes` output: create one
   with **New Material Function…** and the *Material layer* choice (it starts with Tint
   and Roughness inputs wired into Make Attributes). Layers appear in the add-node menu

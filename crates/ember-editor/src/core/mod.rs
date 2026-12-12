@@ -41,6 +41,7 @@ mod input_actions;
 pub mod light_defaults;
 pub mod mesh_edit;
 mod name_check;
+pub mod paint;
 pub mod scatter;
 mod script_attach;
 pub mod script_list;
@@ -321,6 +322,8 @@ pub struct EditorCore {
     prefabs: PrefabCache,
     /// Effect assets read for linked particle emitters (see [`effect_assets`]).
     effects: effect_assets::EffectCache,
+    /// Mesh painting caches (geometry, pictures being painted); see `paint`.
+    paint: paint::PaintState,
     /// The prefab open for editing (the scene waits inside).
     prefab_mode: Option<prefabs::PrefabMode>,
     /// Opened for tools ([`EditorCore::open_for_tools`], the language
@@ -462,6 +465,7 @@ impl EditorCore {
             level: level::LevelGeometry::new(shared.clone()),
             prefabs: PrefabCache::new(shared),
             effects: effect_assets::EffectCache::default(),
+            paint: paint::PaintState::default(),
             prefab_mode: None,
             tools_only: !full,
             prefab_views: Default::default(),

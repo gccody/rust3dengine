@@ -171,6 +171,8 @@ pub enum Command {
     ToggleObjectSnap,
     /// Turn the prop scatter brush on or off.
     ScatterTool,
+    /// Turn the mesh paint tool (vertex colours, textures) on or off.
+    PaintTool,
     /// Duplicate the selection several times with an offset.
     DuplicateArray,
     /// Save the selected prefab instance as a variant of its prefab.
@@ -404,6 +406,7 @@ impl Command {
         Command::ToggleSurfaceAlign,
         Command::ToggleObjectSnap,
         Command::ScatterTool,
+        Command::PaintTool,
         Command::CreatePrefabVariant,
         Command::CollapseAll,
         Command::CollapseOthers,
@@ -607,6 +610,7 @@ impl Command {
             Command::ToggleSurfaceAlign => "Toggle Align to Surface Normal",
             Command::ToggleObjectSnap => "Toggle Snap to Objects",
             Command::ScatterTool => "Scatter Props",
+            Command::PaintTool => "Paint Mesh",
             Command::CreatePrefabVariant => "Create Prefab Variant…",
             Command::DuplicateArray => "Duplicate Array…",
             Command::Palette => "Command Palette…",
@@ -716,6 +720,15 @@ impl Command {
             Command::NewMaterialGraph => {
                 &["node material", "shader graph", "material editor", "nodes"]
             }
+            Command::PaintTool => &[
+                "vertex paint",
+                "vertex colors",
+                "vertex colours",
+                "texture paint",
+                "mask",
+                "mesh paint",
+                "brush",
+            ],
             Command::NewMaterialFunction => &[
                 "material layer",
                 "sub graph",
@@ -1000,6 +1013,7 @@ impl Command {
             Command::ToggleSurfaceAlign => icons::ARROW_FAT_UP,
             Command::ToggleObjectSnap => icons::BOUNDING_BOX,
             Command::ScatterTool => icons::PAINT_BRUSH,
+            Command::PaintTool => icons::PALETTE,
             Command::CreatePrefabVariant => icons::PACKAGE,
             Command::DuplicateArray => icons::DOTS_THREE,
             Command::Palette => icons::MAGNIFYING_GLASS,
@@ -1239,6 +1253,7 @@ impl Command {
             | Command::ToggleSurfaceAlign
             | Command::ToggleObjectSnap
             | Command::ScatterTool
+            | Command::PaintTool
             | Command::UiNativeSize
             | Command::UiAnchorPreset(..)
             // Camera views, bookmarks, ruler, placement, grid height.
@@ -1743,6 +1758,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             });
         }
         Command::ScatterTool => super::scatter_tool::toggle(core, ui),
+        Command::PaintTool => super::paint_tool::toggle(core, ui),
         Command::CreatePrefabVariant => create_prefab_variant(core, ui),
         Command::ToggleObjectSnap => {
             ui.prefs.snap_to_objects = !ui.prefs.snap_to_objects;

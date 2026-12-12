@@ -67,6 +67,7 @@ pub mod montage;
 pub mod movie;
 pub mod navigation;
 pub mod net;
+pub mod paint_mesh;
 pub mod particle_collisions;
 pub mod particle_meshes;
 mod particle_stack;

@@ -591,6 +591,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         m.menu_button("Tools", |m| {
             for c in [
                 Command::ScatterTool,
+                Command::PaintTool,
                 Command::View(super::view_tools::ViewCmd::Palette),
                 Command::View(super::view_tools::ViewCmd::Ruler),
                 Command::DuplicateArray,

@@ -191,7 +191,7 @@ pub struct EffectiveMaterial {
 
 /// A file-name stem made from an entity name ("Red Car (2)" → "red_car_2"; "object" when
 /// nothing usable is left).
-fn project_file_stem(name: &str) -> String {
+pub(crate) fn project_file_stem(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars().take(48) {
         if c.is_ascii_alphanumeric() || c == '-' {

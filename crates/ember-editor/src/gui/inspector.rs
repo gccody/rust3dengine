@@ -1720,6 +1720,11 @@ fn component_body(
                     );
                 }
                 c |= super::lightmap_ui::mesh_rows(u, core.active_world(), id, &mut mr.lightmap);
+                let mut paint = false;
+                c |= super::paint_tool::mesh_rows(u, &mut mr.vertex_paint, &mut paint);
+                if paint {
+                    actions.push(InspectorAction::Command(commands::Command::PaintTool));
+                }
                 let mut requests = Vec::new();
                 c |= super::material_ui::mesh_section(u, core, id, mr, ctx, &mut requests);
                 actions.extend(requests.into_iter().map(InspectorAction::Material));

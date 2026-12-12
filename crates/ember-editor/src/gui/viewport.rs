@@ -664,6 +664,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let scene_keys =
         ctx.memory(|m| m.focused().is_none()) && super::focus::scene_keys_active(&ctx, ui);
     super::scatter_tool::settle(core, ui);
+    super::paint_tool::settle(core, ui);
     let tool_busy = if modal_transform::input(&ctx, core, ui, &painter, &cam, size, rect, pointer)
         || modal_transform::owns_pointer(&ctx, ui)
         || (!playing && view_tools::cancel_tools(&ctx, ui))
@@ -698,6 +699,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         view_tools::ruler_input(
             core, ui, &response, &cam, size, to_local, press, vertex, tool_snap,
         )
+    } else if ui.view_tools.paint.on
+        && super::paint_tool::input(
+            core, ui, &response, &cam, size, to_local, pointer, modifiers,
+        )
+    {
+        true
     } else if ui.view_tools.scatter.on {
         super::scatter_tool::input(
             core,
@@ -1179,6 +1186,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     level_tools::draw_object_snap(&painter, ui, &cam, size, rect);
     super::scatter_tool::draw(&painter, ui, &cam, rect, modifiers.shift);
     super::scatter_tool::panel(&ctx, core, ui, rect);
+    super::paint_tool::draw(&painter, ui, &cam, rect, modifiers.shift);
+    super::paint_tool::panel(&ctx, core, ui, rect);
     super::brush_tools::show_panel(&ctx, core, ui, rect);
     // The mesh toolbar and the draw panel would cover most of a quad pane:
     // they float over the pane beside the active one instead.

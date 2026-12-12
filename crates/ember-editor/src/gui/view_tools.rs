@@ -333,11 +333,15 @@ const DIGITS: [Key; BOOKMARK_SLOTS] = [
 /// any modifier. Returns whether a tool ended.
 pub fn cancel_tools(ctx: &egui::Context, ui: &mut UiState) -> bool {
     let t = &ui.view_tools;
-    if !(t.ruler_on || t.placing.is_some() || t.scatter.on) || !consume_cancel(ctx, ui) {
+    if !(t.ruler_on || t.placing.is_some() || t.scatter.on || t.paint.on)
+        || !consume_cancel(ctx, ui)
+    {
         return false;
     }
     let t = &mut ui.view_tools;
-    let msg = if t.scatter.on {
+    let msg = if t.paint.on {
+        "Paint tool off"
+    } else if t.scatter.on {
         "Scatter brush off"
     } else if t.ruler_on {
         "Ruler off"
@@ -345,6 +349,7 @@ pub fn cancel_tools(ctx: &egui::Context, ui: &mut UiState) -> bool {
         "Placement ended"
     };
     t.scatter.on = false;
+    t.paint.on = false;
     t.ruler_on = false;
     t.ruler = None;
     t.ruler_drag = false;
@@ -830,6 +835,8 @@ pub struct ViewToolsState {
     pub last_resize: Option<super::brush_tools::LastResize>,
     /// The prop scatter brush.
     pub scatter: super::scatter_tool::ScatterToolState,
+    /// The mesh paint tool.
+    pub paint: super::paint_tool::PaintToolState,
     /// The gizmo handle under the cursor while Alt is held (last frame):
     /// an Alt press there duplicates instead of orbiting.
     pub alt_handle: Option<crate::gizmo::Axis>,

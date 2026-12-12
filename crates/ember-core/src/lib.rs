@@ -107,6 +107,7 @@ pub mod time;
 pub mod ui;
 pub mod userdata;
 pub mod vehicle;
+pub mod vertex_paint;
 pub mod world;
 
 pub use activation::Inactive;

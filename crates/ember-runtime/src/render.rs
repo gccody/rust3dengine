@@ -78,6 +78,7 @@ use ember_renderer::{
 mod editable_meshes;
 mod lightmaps;
 mod model_loads;
+mod painted_meshes;
 mod particle_draws;
 
 pub use lightmaps::{
@@ -1339,6 +1340,8 @@ pub struct SceneRenderer {
     primitives: HashMap<Primitive, MeshHandle>,
     /// GPU meshes of the scene's editable meshes (see `editable_meshes`).
     editable_meshes: editable_meshes::EditableCache,
+    /// GPU meshes of vertex-painted instances (see `painted_meshes`).
+    painted: painted_meshes::PaintedCache,
     models: HashMap<String, CachedModel>,
     textures: HashMap<(String, TextureUse), CachedTexture>,
     environment: Option<EnvironmentKey>,
@@ -1755,6 +1758,7 @@ impl SceneRenderer {
             renderer: Renderer::new(ctx, format)?,
             primitives: HashMap::new(),
             editable_meshes: HashMap::new(),
+            painted: painted_meshes::PaintedCache::default(),
             models: HashMap::new(),
             textures: HashMap::new(),
             environment: None,
@@ -1865,6 +1869,7 @@ impl SceneRenderer {
 
     fn drop_model(&mut self, path: &str) {
         self.draw_epoch += 1;
+        self.forget_painted_model(path);
         if let Some(cached) = self.models.remove(path) {
             self.destroy_model(cached.model);
         }
@@ -1889,6 +1894,51 @@ impl SceneRenderer {
         if let Some(t) = self.textures.remove(key).and_then(|c| c.texture) {
             self.renderer.destroy_texture(t);
         }
+    }
+
+    /// Shows `pixels` (RGBA8, `width` × `height`) as the texture asset `path` wherever it
+    /// is drawn, until the file changes on disk: the editor's texture painting shows a
+    /// stroke live and saves the file when the stroke ends. A texture nothing draws yet is
+    /// left alone (it loads from the file when first used). Returns whether a drawn texture
+    /// was replaced.
+    ///
+    /// # Errors
+    /// The pixels do not match the size, or the upload failed.
+    pub fn preview_texture(
+        &mut self,
+        ctx: &GpuContext,
+        assets: &dyn AssetSource,
+        path: &str,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<bool, String> {
+        if pixels.len() != width as usize * height as usize * 4 || width == 0 || height == 0 {
+            return Err(format!(
+                "{path}: preview pixels do not match {width}×{height}"
+            ));
+        }
+        let keys: Vec<(String, TextureUse)> = self
+            .textures
+            .keys()
+            .filter(|k| k.0 == path)
+            .cloned()
+            .collect();
+        for key in &keys {
+            self.drop_texture(key);
+            let texture = self
+                .renderer
+                .create_texture_rgba8(ctx, width, height, pixels, key.1.srgb())
+                .map_err(|e| e.to_string())?;
+            self.textures.insert(
+                key.clone(),
+                CachedTexture {
+                    texture: Some(texture),
+                    files: file_times(assets, [path.to_string(), settings_path(path)]),
+                },
+            );
+        }
+        Ok(!keys.is_empty())
     }
 
     /// The texture of a particle emitter (sRGB), through a cache keyed by the path alone so
@@ -2715,6 +2765,7 @@ impl SceneRenderer {
         };
         self.extract_count += 1;
         self.sweep_editable_meshes();
+        self.sweep_painted_meshes();
         let meshes = ember_core::profiler::scope("extract: meshes");
         // Only what changed since the last extraction of this view when the draws are still
         // there, else everything.
@@ -3852,9 +3903,15 @@ impl SceneRenderer {
         transform: Mat4,
         fade: f32,
     ) {
+        // Painted colours belong to the renderer's own mesh, not its other levels of detail.
+        let paint = (std::ptr::eq(mesh, &mr.mesh) && !mr.vertex_paint.is_empty())
+            .then_some(&mr.vertex_paint);
         match mesh {
             MeshSource::Primitive(p) => {
-                let mesh = self.primitive(ctx, *p);
+                let mesh = match paint.and_then(|v| self.painted_part(ctx, assets, mesh, v, 0)) {
+                    Some(painted) => painted,
+                    None => self.primitive(ctx, *p),
+                };
                 let source = self.asset_material(assets, mr).unwrap_or_else(|| {
                     let mut m = mr.material.clone();
                     mr.material_overrides.apply(&mut m);
@@ -3883,7 +3940,10 @@ impl SceneRenderer {
                     m
                 });
                 let main = self.material(ctx, assets, &main);
-                for (slot, handle) in self.editable(ctx, m) {
+                for (part, (slot, handle)) in self.editable(ctx, m).into_iter().enumerate() {
+                    let handle = paint
+                        .and_then(|v| self.painted_part(ctx, assets, mesh, v, part))
+                        .unwrap_or(handle);
                     let material = mr
                         .material_slots
                         .get(slot as usize)
@@ -3937,7 +3997,14 @@ impl SceneRenderer {
                 } else {
                     None
                 };
-                for (index, (mesh, asset_material)) in n.primitives.iter().enumerate() {
+                for (index, (gpu_mesh, asset_material)) in n.primitives.iter().enumerate() {
+                    // Deformed (skinned, morphed) meshes keep their own colours.
+                    let gpu_mesh = match paint.filter(|_| deform.is_none()) {
+                        Some(v) => self
+                            .painted_part(ctx, assets, mesh, v, index)
+                            .unwrap_or(*gpu_mesh),
+                        None => *gpu_mesh,
+                    };
                     let slot = slot_asset(&model, mr, path, *node, index)
                         .and_then(|p| self.slot_material(assets, mr, p));
                     // Below the instance's own choices: the model's material remap
@@ -3971,7 +4038,7 @@ impl SceneRenderer {
                         }
                     };
                     self.draws.push(DrawItem {
-                        mesh: *mesh,
+                        mesh: gpu_mesh,
                         material,
                         transform,
                         cast_shadows: mr.cast_shadows,
