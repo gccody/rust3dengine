@@ -233,10 +233,28 @@ pub fn open_at(core: &mut EditorCore, ui: &mut UiState, path: &str, goto: Option
     }
     if let Some(doc) = ui.scripts.get_mut(path) {
         doc.goto = goto.or(doc.goto);
+        doc.goto_reveal_only = false;
     }
     ui.open_tab(Tab::Script(path.to_string()));
     // The opened script owns the keyboard: Undo, Ctrl+G and F12 act on it.
     ui.focus.scope = Some(Tab::Script(path.to_string()));
+}
+
+/// Shows a script at a line without giving it the keyboard: the tab comes
+/// to the front, scrolled to the line with the caret on it, but keyboard
+/// focus (and the panel that owns the keyboard) stays where it was. Used
+/// when something other than the user opens a script (the debugger
+/// stopping at a breakpoint): keys meant for the game must never type into
+/// the code, and the code takes the keyboard only when the user clicks it.
+pub fn reveal_at(core: &mut EditorCore, ui: &mut UiState, path: &str, line: usize, col: usize) {
+    if !load(core, ui, path) {
+        return;
+    }
+    if let Some(doc) = ui.scripts.get_mut(path) {
+        doc.goto = Some((line, col));
+        doc.goto_reveal_only = true;
+    }
+    ui.open_tab(Tab::Script(path.to_string()));
 }
 
 /// Loads a script's document from disk unless it is loaded already,
@@ -693,9 +711,23 @@ fn apply_typing(
         return false;
     };
     let sel = (r.secondary.index.0, r.primary.index.0);
+    let before = doc.text.clone();
     let applied = u.input_mut(|i| {
         super::code_input::apply(&mut doc.text, sel, &mut doc.typing, &mut i.events, until)
     });
+    if applied.changed {
+        // This edit happens before the text widget feeds its undoer this
+        // frame. With no history yet (the first keystroke after the editor
+        // got focus), the widget's first undo point would be the text
+        // *after* the edit and Ctrl+Z could never remove it: record the
+        // text before it.
+        let current = (r, doc.text.clone());
+        if !state.undoer().has_undo(&current) {
+            let mut undoer = state.undoer();
+            undoer.add_undo(&(r, before));
+            state.set_undoer(undoer);
+        }
+    }
     if let Some((anchor, caret)) = applied.selection {
         let range = if anchor == caret {
             CCursorRange::one(CCursor::new(caret))
@@ -703,6 +735,8 @@ fn apply_typing(
             CCursorRange::two(CCursor::new(anchor), CCursor::new(caret))
         };
         state.cursor.set_char_range(Some(range));
+    }
+    if applied.changed || applied.selection.is_some() {
         state.store(u.ctx(), editor);
     }
     applied.changed
@@ -934,6 +968,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     let diagnostics = doc.diagnostics.clone();
     let error_lines = diag::by_line(&diagnostics);
     let goto = doc.goto.take();
+    let goto_focus = goto.is_some() && !std::mem::take(&mut doc.goto_reveal_only);
     let select = doc
         .select
         .take()
@@ -1522,7 +1557,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                         .cursor
                         .set_char_range(Some(CCursorRange::one(CCursor::new(c))));
                     state.store(u.ctx(), editor_id);
-                    if goto.is_some() {
+                    if goto_focus {
                         u.memory_mut(|m| m.request_focus(editor_id));
                     }
                 }

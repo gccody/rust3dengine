@@ -376,10 +376,13 @@ they read: Position X, Y, Z, then Rotation, then Scale.
 While playing, click the Scene view to give the game the keyboard and mouse
 (that click only hands the input over: it does not reach the game or select
 anything); **Shift+Esc**, or a click on any other panel or a script tab,
-gives them back to the editor. The play controls' key chords work from
-anywhere, the game included: **Shift+F5** stops and **Ctrl+P** plays or
-stops whichever panel has the keys (plain **F5** stays the game's while it
-has the keyboard).
+gives them back to the editor. The play controls' keys work from
+anywhere, the game included, in every keymap preset: **Shift+F5** stops,
+**Ctrl+P** plays or stops and **Ctrl+Shift+P** pauses whichever panel has
+the keys, and so do the Godot preset's **F8** (stop) and **F7** (pause) and
+**F10** (step a frame). Plain **F5** (Play / Stop) stays the game's while
+it has the keyboard, since games quick-save with it; the status bar shows
+the stop key while the game has the keyboard.
 
 ## Saving and recovery
 

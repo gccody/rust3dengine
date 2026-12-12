@@ -152,7 +152,9 @@ pub fn is_small_screen(screen: Vec2) -> bool {
 }
 
 /// Replaces the layout with `dock`, keeping open script tabs and leaving
-/// a maximized view first.
+/// a maximized view first. The tabs that were in front stay in front (the
+/// Scene view does not give way to the last script carried over), and the
+/// panel that had the keyboard keeps it.
 fn replace_dock(ui: &mut UiState, dock: DockState<Tab>) {
     if let Some(full) = ui.maximized.take() {
         ui.dock = full;
@@ -163,6 +165,16 @@ fn replace_dock(ui: &mut UiState, dock: DockState<Tab>) {
         .filter(|(_, t)| t.is_document())
         .map(|(_, t)| t.clone())
         .collect();
+    let focused = ui.dock.find_active_focused().map(|(_, t)| t.clone());
+    // The focused leaf's tab last: where leaves merge, it wins.
+    let mut in_front: Vec<Tab> = ui
+        .dock
+        .iter_leaves()
+        .filter_map(|(_, leaf)| leaf.tabs.get(leaf.active.0).cloned())
+        .filter(|t| Some(t) != focused.as_ref())
+        .collect();
+    in_front.extend(focused.clone());
+    let scope = ui.focus.scope.clone();
     ui.dock = dock;
     ui.collapsed_panels.clear();
     for s in scripts {
@@ -170,6 +182,20 @@ fn replace_dock(ui: &mut UiState, dock: DockState<Tab>) {
             ui.open_tab_now(s);
         }
     }
+    for tab in &in_front {
+        let found = ui
+            .dock
+            .iter_all_tabs()
+            .find(|(_, t)| *t == tab)
+            .map(|(p, _)| p);
+        if let Some(path) = found {
+            let _ = ui.dock.set_active_tab(path);
+            if Some(tab) == focused.as_ref() {
+                ui.dock.set_focused_node_and_surface(path.node_path());
+            }
+        }
+    }
+    ui.focus.scope = scope;
     super::focus::validate_scope(ui);
 }
 
@@ -471,6 +497,36 @@ mod tests {
         apply(&mut ui, LayoutPreset::Compact);
         auto_choose(&mut ui, false);
         assert!(!columns(&ui.dock));
+    }
+
+    #[test]
+    fn switching_layouts_keeps_the_tabs_in_front() {
+        let mut ui = UiState::default();
+        ui.screen = Vec2::new(1366.0, 768.0);
+        ui.open_tab_now(Tab::Script("scripts/a.spk".into()));
+        ui.open_tab_now(Tab::Script("scripts/b.spk".into()));
+        ui.focus_tab_now_for_tests(Tab::Scene);
+        for preset in [
+            LayoutPreset::Compact,
+            LayoutPreset::Default,
+            LayoutPreset::Compact,
+        ] {
+            apply(&mut ui, preset);
+            assert!(ui.has_tab(&Tab::Script("scripts/b.spk".into())));
+            assert_eq!(
+                ui.dock.find_active_focused().map(|(_, t)| t.clone()),
+                Some(Tab::Scene),
+                "{preset:?}: the Scene view stays the active centre tab"
+            );
+            assert_eq!(ui.focus.scope, Some(Tab::Scene));
+        }
+        // A script in front stays in front.
+        ui.focus_tab_now_for_tests(Tab::Script("scripts/a.spk".into()));
+        apply(&mut ui, LayoutPreset::Default);
+        assert_eq!(
+            ui.dock.find_active_focused().map(|(_, t)| t.clone()),
+            Some(Tab::Script("scripts/a.spk".into()))
+        );
     }
 
     #[test]

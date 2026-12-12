@@ -949,14 +949,34 @@ fn a_held_game_key_never_types_into_the_script_a_breakpoint_opens() {
     assert!(!h.ui.game_input, "the debugger took the keyboard");
     assert!(h.ui.scripts.contains_key("scripts/c.spk"), "script open");
     assert_eq!(h.ui.scripts["scripts/c.spk"].text, COUNTER, "no w typed");
-    // Releasing W ends the swallowing: the next key types normally.
+    // Releasing W ends the swallowing.
     h.burst(vec![key_up(Key::W)]);
+    // The script was shown, not focused: a key pressed now for the game
+    // (W again, the user not yet aware of the pause) types nothing.
+    let editor = super::script_editor::editor_id("scripts/c.spk");
+    assert!(
+        !h.ctx.memory(|m| m.has_focus(editor)),
+        "the debugger does not give the code the keyboard"
+    );
+    h.burst(held(Key::W, "w", false));
+    h.burst(vec![key_up(Key::W)]);
+    assert_eq!(h.ui.scripts["scripts/c.spk"].text, COUNTER, "no w typed");
+    // The user clicks into the code: now typing edits it, and one Ctrl+Z
+    // takes the edit back out.
+    let code = h.panel(&Tab::Script("scripts/c.spk".into()));
+    h.click(code.center());
+    assert!(h.ctx.memory(|m| m.has_focus(editor)), "the click focused it");
     h.burst(held(Key::X, "x", false));
-    let text = &h.ui.scripts["scripts/c.spk"].text;
+    let text = h.ui.scripts["scripts/c.spk"].text.clone();
     assert_eq!(
         text.replacen('x', "", 1),
         COUNTER,
-        "typing works again after the release: {text}"
+        "typing works after a click: {text}"
+    );
+    h.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(
+        h.ui.scripts["scripts/c.spk"].text, COUNTER,
+        "the first keystroke after focusing is undoable"
     );
 }
 
@@ -1424,4 +1444,116 @@ fn play_from_here_by_its_shortcut_hands_the_keys_to_the_game_at_once() {
     assert!(game_key_down(&h), "W reached the game");
     assert_eq!(h.ui.gizmo_mode, mode);
     h.burst(vec![key_up(Key::W)]);
+}
+
+fn play_paused(h: &Harness) -> bool {
+    h.core.play.as_ref().is_some_and(|p| p.paused)
+}
+
+/// Plays with the game holding the keyboard (a click into the Scene view).
+fn playing_with_the_keyboard(preset: super::keymap::KeymapPreset) -> Harness {
+    let mut h = Harness::new();
+    h.ui.prefs.keymap.switch_preset(preset);
+    h.core.create_entity("Thing", None, None).unwrap();
+    h.idle();
+    h.core.start_play().unwrap();
+    h.idle();
+    let centre = h.panel(&Tab::Scene).center();
+    h.click(centre);
+    assert!(h.ui.game_input, "{preset:?}: the game has the keyboard");
+    h
+}
+
+#[test]
+fn every_presets_stop_and_pause_keys_work_while_the_game_has_the_keyboard() {
+    use super::keymap::{KeymapPreset, is_game_key};
+    for preset in KeymapPreset::ALL {
+        let map = super::keymap::Keymap::new(&{
+            let mut p = super::keymap::KeymapPrefs::default();
+            p.switch_preset(preset);
+            p
+        });
+        // Pause, then resume, with each of its keys.
+        for s in map.bindings(Command::Pause).to_vec() {
+            assert!(!is_game_key(&s), "{preset:?}: Pause on a game key");
+            let mut h = playing_with_the_keyboard(preset);
+            h.key(s.logical_key, s.modifiers);
+            assert!(play_paused(&h), "{preset:?}: {s:?} paused");
+            assert!(h.ui.game_input, "{preset:?}: the game keeps the keyboard");
+            h.key(s.logical_key, s.modifiers);
+            assert!(!play_paused(&h), "{preset:?}: {s:?} resumed");
+        }
+        // Stop with each of its keys, Play/Stop with its chords.
+        assert!(!map.bindings(Command::Stop).is_empty(), "{preset:?}");
+        for cmd in [Command::Stop, Command::PlayToggle] {
+            for s in map.bindings(cmd).to_vec() {
+                let mut h = playing_with_the_keyboard(preset);
+                h.key(s.logical_key, s.modifiers);
+                let stops = cmd == Command::Stop || !s.modifiers.is_none();
+                assert_eq!(
+                    !h.core.is_playing(),
+                    stops,
+                    "{preset:?}: {} on {s:?}",
+                    cmd.label()
+                );
+            }
+        }
+    }
+    // A plain F5 stays the game's (games quick-save with it).
+    let mut h = playing_with_the_keyboard(KeymapPreset::Ember);
+    h.key(Key::F5, Modifiers::NONE);
+    assert!(h.core.is_playing(), "F5 reached the game");
+    // Godot's F8 in particular (the user test).
+    let mut h = playing_with_the_keyboard(KeymapPreset::Godot);
+    h.key(Key::F8, Modifiers::NONE);
+    assert!(!h.core.is_playing(), "F8 stops in the Godot preset");
+}
+
+#[test]
+fn letter_keys_stay_the_games_even_when_bound_to_stop() {
+    let mut h = playing_with_the_keyboard(super::keymap::KeymapPreset::Ember);
+    h.ui.prefs
+        .keymap
+        .set(Command::Stop, &[parse_binding("Q").unwrap()]);
+    h.idle();
+    h.key(Key::Q, Modifiers::NONE);
+    assert!(h.core.is_playing(), "Q is the game's while it has the keyboard");
+}
+
+#[test]
+fn a_hierarchy_click_never_lands_on_a_row_that_moved_under_the_pointer() {
+    let mut h = Harness::new();
+    let ids: Vec<_> = (0..20)
+        .map(|i| h.core.create_entity(&format!("Row {i:02}"), None, None).unwrap())
+        .collect();
+    h.core.selection.set(Some(ids[19]));
+    h.idle();
+    h.idle();
+    let list = h.panel(&Tab::Hierarchy);
+    let row = h.find_in("Row 10", list).expect("row drawn");
+    // Press on Row 10; before the release the list moves up a row (an
+    // entity above it goes away: a script, an undo, a collapse), so Row 11
+    // is now under the pointer.
+    h.press_at(row.center(), PointerButton::Primary);
+    h.core.delete_entities(&[ids[0]]).unwrap();
+    h.idle();
+    h.idle();
+    let under = h.find_in("Row 11", list).expect("row drawn");
+    assert!(under.contains(Pos2::new(under.center().x, row.center().y)));
+    h.release_at(row.center(), PointerButton::Primary);
+    h.idle();
+    assert_ne!(
+        h.core.selection.primary(),
+        Some(ids[11]),
+        "the release over a row that moved there does not select it"
+    );
+    // A real click selects what it is on, and Ctrl+D duplicates that.
+    h.click(h.find_in("Row 05", list).unwrap().center());
+    assert_eq!(h.core.selection.ids(), &[ids[5]]);
+    let before = entity_count(&h);
+    h.key(Key::D, Modifiers::COMMAND);
+    assert_eq!(entity_count(&h), before + 1);
+    let dup = h.core.selection.primary().unwrap();
+    assert_ne!(dup, ids[5]);
+    assert!(h.core.active_world().name(dup).starts_with("Row 05"));
 }

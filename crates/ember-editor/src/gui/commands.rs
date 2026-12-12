@@ -1156,12 +1156,27 @@ impl Command {
         ) || matches!(self, Command::Mesh(m) if m.edits_scene())
     }
 
-    /// Play mode controls (Play/Stop, Stop, Pause): their chords (Shift+F5,
-    /// Ctrl+P) reach the editor even while the running game has the
-    /// keyboard, as Ctrl+P does in Unity's game view, so stopping never
-    /// needs a click out of the game first. Plain keys (F5) stay the game's.
+    /// Whether binding `s` of this command reaches the editor while the
+    /// running game has the keyboard. The play controls' keys do, as Ctrl+P
+    /// does in Unity's game view and F8 in Godot's, so stopping or pausing
+    /// never needs a click out of the game first: chords (Shift+F5,
+    /// Ctrl+P, Alt+P) and the function keys of Stop, Pause and Step (F8,
+    /// F7, F10). A binding a game would play with
+    /// ([`super::keymap::is_game_key`]) stays the game's, and so does Play /
+    /// Stop's plain F5 (games quick-save with it; Stop has its own key in
+    /// every preset).
+    pub fn takes_key_from_game(self, s: &KeyboardShortcut) -> bool {
+        self.controls_play()
+            && !super::keymap::is_game_key(s)
+            && (self != Command::PlayToggle || !s.modifiers.is_none())
+    }
+
+    /// Play mode controls (Play/Stop, Stop, Pause, Step).
     pub fn controls_play(self) -> bool {
-        matches!(self, Command::PlayToggle | Command::Stop | Command::Pause)
+        matches!(
+            self,
+            Command::PlayToggle | Command::Stop | Command::Pause | Command::Step
+        )
     }
 
     /// Debugger commands: their function keys also work while a text field
@@ -1770,10 +1785,11 @@ pub fn handle_shortcuts(
     let mut refused: Option<(Command, KeyboardShortcut)> = None;
     ctx.input_mut(|i| {
         for (cmd, shortcut, _) in keymap.match_order() {
-            // A chord (Shift+F5, Ctrl+P) stops the game from inside it; a
-            // plain key (F5, F8) stays the game's.
-            let play_chord = cmd.controls_play() && !shortcut.modifiers.is_none();
-            if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug() && !play_chord) {
+            // The play controls' keys stop, pause and step the game from
+            // inside it in every preset (Godot's F8, Unity's Ctrl+P,
+            // Unreal's Alt+P); see `Command::takes_key_from_game`.
+            let play_key = cmd.takes_key_from_game(&shortcut);
+            if (cmd.is_debug() && !cmd.enabled(core)) || (game && !cmd.is_debug() && !play_key) {
                 continue;
             }
             // Flying takes the letter keys, with Shift for speed.
@@ -2333,7 +2349,13 @@ pub fn duplicate_selection(core: &mut EditorCore, ui: &mut UiState) {
     }
     let r = core.duplicate_entities(&roots);
     if let Some(ids) = ui.report(r, |_| String::new()) {
+        let last = ids.last().copied();
         core.selection.set_many(ids);
+        // The copies are shown (and scrolled to) in the hierarchy, so the
+        // user sees what was duplicated.
+        if let Some(last) = last {
+            super::hierarchy::reveal(core.active_world(), ui, last);
+        }
     }
 }
 

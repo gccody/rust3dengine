@@ -276,6 +276,10 @@ pub struct ScriptDoc {
     pub conflict: bool,
     /// Requested cursor position (line, column; 1-based) for the next frame.
     pub goto: Option<(usize, usize)>,
+    /// The next [`Self::goto`] only reveals the line (scroll and caret)
+    /// and leaves keyboard focus where it is: set when the debugger shows
+    /// a paused line, which the user did not ask to type into.
+    pub goto_reveal_only: bool,
     /// Find & replace bar (None when hidden).
     pub find: Option<super::find::FindState>,
     /// Matches of the find query, recomputed only when it or the text
@@ -1212,6 +1216,12 @@ impl UiState {
         }
         // A closed panel no longer owns the keyboard.
         super::focus::validate_scope(self);
+    }
+
+    /// [`Self::focus_tab_now`] for tests in other modules.
+    #[cfg(test)]
+    pub(crate) fn focus_tab_now_for_tests(&mut self, tab: Tab) {
+        self.focus_tab_now(tab);
     }
 
     fn focus_tab_now(&mut self, tab: Tab) {

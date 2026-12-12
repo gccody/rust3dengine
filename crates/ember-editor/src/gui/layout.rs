@@ -837,7 +837,11 @@ pub fn status_hint(ctx: &egui::Context, core: &EditorCore, ui: &UiState) -> Stri
         |parts: Vec<Option<String>>| parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
     if core.is_playing() {
         if ui.game_input {
-            "Game has the keyboard and mouse · Shift+Esc to release".into()
+            // The play controls' keys work from inside the game too.
+            join(vec![
+                Some("Game has the keyboard and mouse · Shift+Esc to release".into()),
+                key(Command::Stop).map(|k| format!("{k} to stop")),
+            ])
         } else {
             join(vec![
                 Some("Playing · click the Scene view to control the game".into()),

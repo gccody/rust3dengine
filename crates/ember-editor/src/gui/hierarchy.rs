@@ -656,6 +656,11 @@ struct RowResult {
     drop: Option<Drop>,
 }
 
+/// The interaction id of an entity's hierarchy row.
+fn row_id(id: EntityId) -> egui::Id {
+    egui::Id::new(("hierarchy_row", id.0))
+}
+
 fn draw_row(
     u: &mut Ui,
     core: &mut EditorCore,
@@ -667,10 +672,14 @@ fn draw_row(
 ) -> RowResult {
     let mut out = RowResult { drop: None };
     let id = row.id;
-    let (rect, resp) = u.allocate_exact_size(
-        egui::vec2(u.available_width(), ROW_H),
-        Sense::click_and_drag(),
-    );
+    // The row's interaction id belongs to its entity, not to its slot in
+    // the visible range: with the slot's automatic id, a list that moved
+    // between press and release (a row added above, the selection
+    // revealed, the scroll reset) reported the click on whatever entity
+    // then sat in that slot, so Ctrl+D right after a click duplicated an
+    // entity the user never clicked.
+    let (rect, _) = u.allocate_exact_size(egui::vec2(u.available_width(), ROW_H), Sense::hover());
+    let resp = u.interact(rect, row_id(id), Sense::click_and_drag());
     let world = core.active_world();
     let selected = core.selection.contains(id);
     let primary = core.selection.primary() == Some(id);

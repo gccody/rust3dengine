@@ -298,11 +298,13 @@ pub fn frame_update(core: &mut EditorCore, ui: &mut UiState) {
         ui.status(note.clone());
     }
     ui.focus_tab(Tab::Debug);
-    // The script takes the keyboard: whatever is held (a game key, a
-    // letter mid-typing elsewhere) must not type into it.
+    // Whatever is held (a game key, a letter mid-typing elsewhere) must
+    // not reach the editor's widgets.
     ui.input_guard.swallow_held_keys();
     if let Some(f) = pause.frames.first() {
-        script_editor::open_at(core, ui, &f.path, Some((f.line as usize, f.col as usize)));
+        // Shown, not focused: the code takes the keyboard only when the
+        // user clicks into it, so a game key can never type into it.
+        script_editor::reveal_at(core, ui, &f.path, f.line as usize, f.col as usize);
     }
 }
 
