@@ -178,8 +178,8 @@ pub enum Dialog {
     Shortcuts,
     /// The project's input actions and bindings.
     InputActions,
-    /// The project's settings (name, version, Escape menu), being edited.
-    ProjectSettings(Box<crate::core::ProjectSettings>),
+    /// File → Project Settings: the settings being edited and the open tab.
+    ProjectSettings(Box<super::project_settings_ui::ProjectSettingsDraft>),
     /// About Ember.
     About,
     /// Starting play mode with script errors.

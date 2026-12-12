@@ -647,6 +647,7 @@ mod tests {
             identifier_assigned: None,
             escape: String::new(),
             native_scripts: None,
+            icon: String::new(),
         }
     }
 

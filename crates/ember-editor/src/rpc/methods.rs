@@ -235,12 +235,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "project.settings",
         params: "",
-        doc: "The settings of File > Project Settings: {name, version, escape_menu} (escape_menu: \"Auto\" (the built-in pause menu unless the game uses Escape), \"Always\" or \"Off\").",
+        doc: "The settings of File > Project Settings: {name, version, escape_menu, icon, company, copyright, window: {mode, width, height, vsync, resizable, run_in_background}, splash: {image, seconds, made_with_ember, background}} (escape_menu: \"Auto\" (the built-in pause menu unless the game uses Escape), \"Always\" or \"Off\"; window.mode: \"Windowed\", \"Borderless\" or \"Exclusive\"; icon and splash.image: project images, \"\" for none).",
     },
     MethodDoc {
         name: "project.set_settings",
-        params: "name?: string, version?: string, escape_menu?: string",
-        doc: "Change project settings (omitted ones are kept) and save ember.project.ron. The name must not be empty; names and versions are at most 120 characters. Returns the settings and {changed}.",
+        params: "name?: string, version?: string, escape_menu?: string, icon?: string, company?: string, copyright?: string, window?: {mode?, width?, height?, vsync?, resizable?, run_in_background?}, splash?: {image?, seconds?, made_with_ember?, background?: [r,g,b]}",
+        doc: "Change project settings (omitted ones are kept; the shape of project.settings) and save ember.project.ron. The name must not be empty; names and versions are at most 120 characters, company and copyright 200; icon and splash images must be PNG/JPEG files in the project; the window is 320 to 16384 pixels; the splash shows 0.5 to 10 seconds. The window title follows the name. Returns the settings and {changed}.",
     },
     MethodDoc {
         name: "physics.layers",
@@ -1434,28 +1434,8 @@ pub fn dispatch(
         "project.settings" => Ok(core.project_settings().to_json()),
         "project.set_settings" => {
             let mut settings = core.project_settings();
-            let text = |name: &str| -> Result<Option<String>, RpcError> {
-                match param(p, name) {
-                    None => Ok(None),
-                    Some(v) => v.as_str().map(|s| Some(s.to_string())).ok_or_else(|| {
-                        RpcError::invalid_params(format!("`{name}` must be a string"))
-                    }),
-                }
-            };
-            if let Some(name) = text("name")? {
-                settings.name = name;
-            }
-            if let Some(version) = text("version")? {
-                settings.version = version;
-            }
-            if let Some(m) = text("escape_menu")? {
-                settings.escape_menu = crate::core::project_settings::parse_escape_menu(&m)
-                    .ok_or_else(|| {
-                        RpcError::invalid_params(
-                            "`escape_menu` must be \"Auto\", \"Always\" or \"Off\"",
-                        )
-                    })?;
-            }
+            crate::core::project_settings::apply_json(&mut settings, p)
+                .map_err(RpcError::invalid_params)?;
             let changed = core.set_project_settings(settings).map_err(from_editor)?;
             let mut out = core.project_settings().to_json();
             out["changed"] = json!(changed);

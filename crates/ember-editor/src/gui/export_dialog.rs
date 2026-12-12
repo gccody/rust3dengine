@@ -699,7 +699,9 @@ fn show_result(
         }
         Some(ResultAction::Close) => false,
         Some(ResultAction::ProjectSettings) => {
-            ui.pending_dialog = Some(Dialog::ProjectSettings(Box::new(core.project_settings())));
+            ui.pending_dialog = Some(Dialog::ProjectSettings(Box::new(
+                super::project_settings_ui::ProjectSettingsDraft::new(core.project_settings()),
+            )));
             false
         }
         None => !esc,
@@ -1183,6 +1185,7 @@ mod tests {
             identifier_assigned: Some("space-game".into()),
             escape: "Escape opens the built-in pause menu.".into(),
             native_scripts: None,
+            icon: String::new(),
         }
     }
 

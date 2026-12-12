@@ -675,9 +675,24 @@ impl Command {
             Command::Preferences => &["settings", "options", "config", "editor settings"],
             Command::Shortcuts => &["keymap", "hotkeys", "keybindings", "key bindings"],
             Command::InputActions => &["input map", "controls", "bindings", "gamepad"],
-            Command::ProjectSettings => {
-                &["game name", "version", "escape", "pause menu", "manifest"]
-            }
+            Command::ProjectSettings => &[
+                "game name",
+                "version",
+                "escape",
+                "pause menu",
+                "manifest",
+                "icon",
+                "splash",
+                "company",
+                "publisher",
+                "copyright",
+                "window mode",
+                "fullscreen",
+                "resolution",
+                "vsync",
+                "run in background",
+                "player settings",
+            ],
             Command::ToggleStats => &[
                 "performance",
                 "perf",
@@ -1535,7 +1550,9 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             ui.dialog = Some(Dialog::InputActions);
         }
         Command::ProjectSettings => {
-            ui.dialog = Some(Dialog::ProjectSettings(Box::new(core.project_settings())));
+            ui.dialog = Some(Dialog::ProjectSettings(Box::new(
+                super::project_settings_ui::ProjectSettingsDraft::new(core.project_settings()),
+            )));
         }
         Command::ToggleGrid => ui.view.grid = !ui.view.grid,
         Command::ToggleStats => ui.view.stats = !ui.view.stats,

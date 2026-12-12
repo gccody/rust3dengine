@@ -864,7 +864,9 @@ pub fn picker_keys(ui: &Ui, id: egui::Id, query: &str, len: usize) -> (Option<us
         (
             i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
             i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-            i.key_pressed(egui::Key::Enter),
+            // Enter belongs to the open picker: it must not also press the
+            // default button of the dialog the picker is in.
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
         )
     });
     if len == 0 {

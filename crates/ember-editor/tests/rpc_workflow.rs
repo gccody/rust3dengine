@@ -4206,3 +4206,55 @@ fn agent_runs_several_scripts_and_wires_signals() {
         );
     });
 }
+
+#[test]
+fn project_settings_cover_icon_publisher_window_and_splash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(256, 256, image::Rgba([250, 120, 20, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+    std::fs::write(dir.path().join("assets/icon.png"), &png).unwrap();
+    let before = dispatch(&mut core, "project.settings", json!({})).unwrap();
+    assert_eq!(before["window"]["mode"], "Windowed");
+    assert_eq!(before["splash"]["made_with_ember"], false);
+    let r = dispatch(
+        &mut core,
+        "project.set_settings",
+        json!({
+            "name": "Slime Quest",
+            "icon": "assets/icon.png",
+            "company": "Slime Studio",
+            "copyright": "© 2026 Slime Studio",
+            "window": {"mode": "Borderless", "width": 1920, "height": 1080, "run_in_background": false},
+            "splash": {"made_with_ember": true, "seconds": 2.5},
+        }),
+    )
+    .unwrap();
+    assert_eq!(r["changed"], true);
+    assert_eq!(r["icon"], "assets/icon.png");
+    assert_eq!(r["window"]["mode"], "Borderless");
+    assert_eq!(r["window"]["run_in_background"], false);
+    assert_eq!(r["splash"]["seconds"], 2.5);
+    let m = ember_runtime::core::project::ProjectManifest::load(dir.path()).unwrap();
+    assert_eq!(m.player.company, "Slime Studio");
+    assert_eq!(m.window.title, "Slime Quest");
+    // Bad values are refused with the reason, and nothing changes.
+    for (params, want) in [
+        (json!({"icon": "assets/none.png"}), "icon"),
+        (json!({"window": {"width": 10}}), "width"),
+        (json!({"window": {"mode": "huge"}}), "window.mode"),
+        (json!({"splash": {"seconds": 99}}), "seconds"),
+    ] {
+        let e = dispatch(&mut core, "project.set_settings", params.clone()).unwrap_err();
+        assert!(e.contains(want), "{params}: {e}");
+    }
+    let again = dispatch(&mut core, "project.settings", json!({})).unwrap();
+    r.as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| *k != "changed")
+        .for_each(|(k, v)| assert_eq!(&again[k], v, "{k}"));
+}

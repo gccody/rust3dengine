@@ -192,9 +192,10 @@ pub fn binary_format_of(path: &Path) -> std::io::Result<Option<BinaryFormat>> {
     Ok(detect_binary_format(&head))
 }
 
-/// The smallest file [`detect_binary_format`] accepts as an x86-64
-/// executable of `format`: a stand-in player for tests and tools that
-/// exercise exporting without building real players.
+/// A minimal file [`detect_binary_format`] accepts as an x86-64 executable
+/// of `format` (for PE a complete tiny image whose resources an export can
+/// patch): a stand-in player for tests and tools that exercise exporting
+/// without building real players.
 pub fn sample_header(format: BinaryFormat) -> Vec<u8> {
     let mut b = vec![0u8; 128];
     match format {
@@ -212,12 +213,40 @@ pub fn sample_header(format: BinaryFormat) -> Vec<u8> {
             b[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
         }
         BinaryFormat::Pe => {
+            // A whole (tiny) PE32+ image: headers and one `.text` section, so
+            // exporting can patch its resources (`crate::pe_resources`).
+            b.resize(0x400, 0);
+            let put16 = |b: &mut Vec<u8>, at: usize, v: u16| {
+                b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+            };
+            let put32 = |b: &mut Vec<u8>, at: usize, v: u32| {
+                b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            };
             b[..2].copy_from_slice(b"MZ");
-            b[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+            put32(&mut b, 0x3c, 0x40);
             b[0x40..0x44].copy_from_slice(b"PE\0\0");
-            b[0x44..0x46].copy_from_slice(&PE_MACHINES[0].to_le_bytes());
+            put16(&mut b, 0x44, PE_MACHINES[0]);
+            put16(&mut b, 0x46, 1); // one section
+            put16(&mut b, 0x54, 240); // optional header size
             // Executable image, large-address aware.
-            b[0x56..0x58].copy_from_slice(&0x0022u16.to_le_bytes());
+            put16(&mut b, 0x56, 0x0022);
+            let opt = 0x58;
+            put16(&mut b, opt, 0x20b); // PE32+
+            put32(&mut b, opt + 16, 0x1000); // entry point
+            put32(&mut b, opt + 32, 0x1000); // section alignment
+            put32(&mut b, opt + 36, 0x200); // file alignment
+            put32(&mut b, opt + 56, 0x2000); // image size
+            put32(&mut b, opt + 60, 0x200); // header size
+            put16(&mut b, opt + 68, 2); // GUI subsystem
+            put32(&mut b, opt + 108, 16); // data directories
+            let section = opt + 240;
+            b[section..section + 8].copy_from_slice(b".text\0\0\0");
+            put32(&mut b, section + 8, 1);
+            put32(&mut b, section + 12, 0x1000);
+            put32(&mut b, section + 16, 0x200);
+            put32(&mut b, section + 20, 0x200);
+            put32(&mut b, section + 36, 0x6000_0020);
+            b[0x200] = 0xc3; // ret
         }
     }
     b
@@ -972,6 +1001,20 @@ pub fn bundle_version(version: &str) -> String {
 /// (see [`bundle_identifier`]), `version` is reduced with
 /// [`bundle_version`], and control characters are dropped from the names.
 pub fn info_plist(display_name: &str, executable: &str, version: &str, identifier: &str) -> String {
+    branded_info_plist(display_name, executable, version, identifier, "", None)
+}
+
+/// [`info_plist`] with the app's copyright line (Finder's Get Info;
+/// omitted when empty) and icon file in `Contents/Resources` (`None`: the
+/// generic app icon).
+pub fn branded_info_plist(
+    display_name: &str,
+    executable: &str,
+    version: &str,
+    identifier: &str,
+    copyright: &str,
+    icon_file: Option<&str>,
+) -> String {
     let esc = |s: &str| {
         s.chars()
             .filter(|c| !c.is_control())
@@ -989,6 +1032,19 @@ pub fn info_plist(display_name: &str, executable: &str, version: &str, identifie
     };
     let version = bundle_version(version);
     let bundle_id = bundle_identifier(identifier, executable);
+    let mut extra = String::new();
+    if let Some(icon) = icon_file {
+        extra.push_str(&format!(
+            "    <key>CFBundleIconFile</key>\n    <string>{}</string>\n",
+            esc(icon)
+        ));
+    }
+    let copyright = esc(copyright);
+    if !copyright.is_empty() {
+        extra.push_str(&format!(
+            "    <key>NSHumanReadableCopyright</key>\n    <string>{copyright}</string>\n"
+        ));
+    }
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1012,7 +1068,7 @@ pub fn info_plist(display_name: &str, executable: &str, version: &str, identifie
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
-</dict>
+{extra}</dict>
 </plist>
 "#,
         exe = esc(executable),
@@ -1319,7 +1375,7 @@ pub(crate) mod tests {
         assert!(is_cargo_debug_build(&exe));
         let d = player_details(&exe);
         assert_eq!(d.build, None);
-        assert_eq!(d.size_bytes, 128);
+        assert_eq!(d.size_bytes, fake_binary(BinaryFormat::Pe).len() as u64);
         assert_eq!(d.warnings.len(), 1);
         assert!(d.warnings[0].contains("debug"), "{:?}", d.warnings);
         let status = target_status(
@@ -1556,6 +1612,18 @@ pub(crate) mod tests {
         // "macOS players can only be built on a Mac", or on a Mac "No macOS
         // player was found".
         assert!(missing_player_help(ExportTarget::MacOs).contains("macOS"));
+    }
+
+    #[test]
+    fn info_plist_names_the_icon_and_copyright() {
+        let p = branded_info_plist("G", "g", "1", "", "© 2026 <Us>", Some("g.icns"));
+        assert!(p.contains("<key>CFBundleIconFile</key>\n    <string>g.icns</string>"));
+        assert!(p.contains(
+            "<key>NSHumanReadableCopyright</key>\n    <string>© 2026 &lt;Us&gt;</string>"
+        ));
+        assert!(p.ends_with("</dict>\n</plist>\n"));
+        let plain = info_plist("G", "g", "1", "");
+        assert!(!plain.contains("CFBundleIconFile") && !plain.contains("Copyright"));
     }
 
     #[test]
