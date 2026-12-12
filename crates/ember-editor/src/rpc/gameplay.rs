@@ -97,6 +97,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Decoded contents of a slot: {exists, values: {key: {type, value}}}. Corrupt slots are an error.",
     },
     MethodDoc {
+        name: "save.working",
+        params: "store?: \"saves\"|\"prefs\" (saves)",
+        doc: "The running game's working save (what scripts set with save.*, before save.commit) or its preferences, in the save.read form: {playing, values}; values is empty when not playing.",
+    },
+    MethodDoc {
         name: "save.write",
         params: "slot: string, values: {key: {type, value}}, store?: \"saves\"|\"prefs\" (saves), meta?: {string: string}, schema?: int, merge?: bool (false)",
         doc: "Write a slot of the play-mode store, e.g. to seed a save before play.start. Values use the save.read form: types int, float, bool, str, vec2, vec3, list (value: [{type, value}]) and map (value: {key: {type, value}}). With merge, the values and metadata are added to the existing slot. The prefs store has the one slot \"prefs\". Returns {slot, keys}.",
@@ -408,6 +413,16 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 }
             }
         })(),
+        "save.working" => (|| {
+            let store = store(p)?.unwrap_or(StoreKind::Saves);
+            let data = core.running_save(store);
+            let values: Map<String, Value> = data
+                .into_iter()
+                .flat_map(SaveData::iter)
+                .map(|(k, v)| (k.clone(), save_value_json(v)))
+                .collect();
+            Ok(json!({"store": store.name(), "playing": data.is_some(), "values": values}))
+        })(),
         "input.actions" => (|| {
             let map = core.input_action_map().map_err(from_editor)?;
             let actions: Map<String, Value> = map
@@ -678,6 +693,13 @@ mod tests {
         saves.commit("a").unwrap();
         saves.set_pref("vol", SaveValue::Float(0.5)).unwrap();
         saves.save_prefs().unwrap();
+        saves.data.set("unsaved", SaveValue::Bool(true)).unwrap();
+        // The working save holds what is not committed yet.
+        let working = rpc(&mut core, "save.working", json!({})).unwrap();
+        assert_eq!(working["playing"], true);
+        assert_eq!(working["values"]["unsaved"]["value"], true);
+        let prefs = rpc(&mut core, "save.working", json!({"store": "prefs"})).unwrap();
+        assert_eq!(prefs["values"]["vol"]["value"], 0.5);
         assert_eq!(
             rpc(&mut core, "save.list", json!({})).unwrap()["slots"],
             json!(["a"])
@@ -707,6 +729,10 @@ mod tests {
             rpc(&mut core, "save.mode", json!({"mode": "project"})).unwrap()["mode"],
             "project"
         );
+        core.stop_play();
+        let working = rpc(&mut core, "save.working", json!({})).unwrap();
+        assert_eq!(working["playing"], false);
+        assert_eq!(working["values"], json!({}));
     }
 
     #[test]

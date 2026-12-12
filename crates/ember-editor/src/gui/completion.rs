@@ -121,6 +121,16 @@ const BUILTIN_FUNCTIONS: &[(&str, &str, &str)] = &[
         "Raises a runtime error when `cond` is false (the message is optional).",
     ),
     (
+        "assert_eq",
+        "(left, right, msg: str)",
+        "Raises a runtime error showing both values when `left != right` (one type; the message is optional). For tests: `test \"name\" { assert_eq(score, 3) }`.",
+    ),
+    (
+        "assert_ne",
+        "(left, right, msg: str)",
+        "Raises a runtime error showing both values when `left == right` (one type; the message is optional).",
+    ),
+    (
         "wait",
         "(seconds: float)",
         "Suspends the coroutine for `seconds` of game time (scaled by `time.set_scale`).",

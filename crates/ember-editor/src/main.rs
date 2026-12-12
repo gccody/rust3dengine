@@ -4,6 +4,7 @@
 //! ember-editor [--project <dir>] [--new] [--headless] [--port <n>] [--no-auth] [--no-gpu]
 //! ember-editor new <dir> [--name <name>] [--template empty|starter]
 //! ember-editor check [--project <dir>]
+//! ember-editor test [--project <dir>] [<script> [<test name>]] [--filter <text>]
 //! ember-editor export [--project <dir>] --out <dir> [--target linux|windows|macos] [--player <path>] [--zip] [--no-native-scripts]
 //! ember-editor lsp [--stdio]
 //! ember-editor vscode-extension [--out <dir>]
@@ -50,6 +51,13 @@ usage:
   ember-editor [--project <dir>] [--new] [--headless] [--launcher] [--port <n>] [--no-auth] [--no-gpu]
   ember-editor new <dir> [--name <name>] [--template empty|starter]
   ember-editor check [--project <dir>]
+                      check every script: compile errors, warnings and the
+                      project checks (unknown input actions, file paths,
+                      entity names, tags, fields); fails on errors
+  ember-editor test [--project <dir>] [<script> [<test name>]] [--filter <text>]
+                      run the Spark tests (`test \"name\" { ... }` blocks) of
+                      every game script, one script's (`scripts/player.spk`)
+                      or one; fails when a test fails or does not compile
   ember-editor export [--project <dir>] --out <dir> [--target <os>] [--player <path>] [--zip]
                       [--no-native-scripts]
   ember-editor lsp [--stdio]
@@ -69,6 +77,7 @@ options:
   --port <n>       RPC port on 127.0.0.1 (default: 0 = any free port)
   --no-auth        do not require the session token
   --no-gpu         headless: disable GPU screenshots
+  --filter <text>  test: only tests whose name or script path contains it
   --template <t>   new / --new: `starter` (default; a small finished game
                    to learn from) or `empty` (camera, sun, floor, cube)
   --target <os>    export: `linux`, `windows` or `macos` (default: this
@@ -95,6 +104,7 @@ struct Args {
     player: Option<PathBuf>,
     template: Option<String>,
     target: Option<String>,
+    filter: Option<String>,
     port: u16,
     new: bool,
     headless: bool,
@@ -119,6 +129,7 @@ fn parse() -> Result<Args, String> {
             "--player" => a.player = Some(PathBuf::from(value("--player")?)),
             "--template" => a.template = Some(value("--template")?),
             "--target" => a.target = Some(value("--target")?),
+            "--filter" => a.filter = Some(value("--filter")?),
             "--port" => {
                 let v = value("--port")?;
                 a.port = v.parse().map_err(|_| format!("invalid port `{v}`"))?;
@@ -138,7 +149,16 @@ fn parse() -> Result<Args, String> {
             "--help" | "-h" => a.command = Some("help".into()),
             s if s.starts_with('-') => return Err(format!("unknown option `{s}`")),
             s if a.command.is_none()
-                && ["new", "check", "export", "lsp", "vscode-extension", "help"].contains(&s) =>
+                && [
+                    "new",
+                    "check",
+                    "test",
+                    "export",
+                    "lsp",
+                    "vscode-extension",
+                    "help",
+                ]
+                .contains(&s) =>
             {
                 a.command = Some(s.into())
             }
@@ -186,15 +206,38 @@ fn run(a: Args) -> Result<(), String> {
         }
         Some("check") => {
             let core = EditorCore::open(&project, false).map_err(|e| e.to_string())?;
-            let diags = core.check_all_scripts();
+            let diags = core.lint_all_scripts();
             for d in &diags {
                 println!("{}", d.rendered);
             }
-            if diags.is_empty() {
-                println!("all scripts compile");
+            let errors = diags.iter().filter(|d| d.is_error()).count();
+            let warnings = diags.len() - errors;
+            match (errors, warnings) {
+                (0, 0) => {
+                    println!("all scripts compile");
+                    Ok(())
+                }
+                (0, w) => {
+                    println!("all scripts compile ({w} warning(s))");
+                    Ok(())
+                }
+                (e, w) => Err(format!("{e} error(s), {w} warning(s)")),
+            }
+        }
+        Some("test") => {
+            let mut core = EditorCore::open(&project, false).map_err(|e| e.to_string())?;
+            core.set_audio_enabled(false);
+            let selection = ember_runtime::testing::TestSelection {
+                path: a.positional.first().cloned(),
+                name: a.positional.get(1).cloned(),
+                filter: a.filter.clone(),
+            };
+            let report = core.run_script_tests(&selection);
+            print!("{}", ember_runtime::testing::report_text(&report));
+            if report.ok() {
                 Ok(())
             } else {
-                Err(format!("{} error(s)", diags.len()))
+                Err("tests failed".into())
             }
         }
         Some("export") => {

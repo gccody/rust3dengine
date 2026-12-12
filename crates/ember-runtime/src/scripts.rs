@@ -30,7 +30,8 @@ mod coroutines;
 pub use coroutines::CoroutineEntry;
 mod debug;
 pub use debug::{
-    BreakpointRule, DebugFrame, DebugPause, DebugScopes, DebugVar, Flow, HitCount, MAX_LOG_MESSAGE,
+    BreakpointRule, DebugFrame, DebugOrigin, DebugPause, DebugScopes, DebugVar, Flow, HitCount,
+    MAX_LOG_MESSAGE, OriginKind,
 };
 
 use crate::bindings::{build_registry, field_value};
@@ -364,6 +365,52 @@ struct ErrorRun {
     seen_at: f64,
 }
 
+/// Every runtime error the running game's scripts raised, counted before
+/// the log's flood control, so a host can show that errors keep happening
+/// (the editor's error banner) even when the console reports them once.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScriptErrorSummary {
+    /// Runtime errors raised so far (every occurrence).
+    pub count: u64,
+    /// The most recent one.
+    pub latest: Option<ScriptErrorInfo>,
+}
+
+/// One runtime error of a script (see [`ScriptErrorSummary`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptErrorInfo {
+    /// The entity whose script raised it.
+    pub entity: EntityId,
+    /// File of the faulting line (the script, or an imported module).
+    pub path: String,
+    /// 1-based line (0 if unknown).
+    pub line: u32,
+    /// 1-based column (0 if unknown).
+    pub col: u32,
+    /// What went wrong (the error's message, without location or trace).
+    pub message: String,
+    /// The hook (or other entry point: a signal handler, a coroutine) that
+    /// was cut short, e.g. `on_update`.
+    pub hook: String,
+    /// Frame number when it happened.
+    pub frame: u64,
+}
+
+/// What a runtime error that stopped `hook` means for the rest of the hook:
+/// the note every error report carries, so a HUD that vanishes is traced to
+/// the hook that stopped drawing it.
+pub fn cut_short_note(hook: &str) -> String {
+    match hook {
+        "on_start" => format!(
+            "the rest of `{hook}` did not run, so what it sets after this point stays unset"
+        ),
+        "on_update" | "on_fixed_update" | "on_late_update" => format!(
+            "the rest of `{hook}` was skipped (every frame this error happens; the hook runs again next frame)"
+        ),
+        _ => format!("the rest of `{hook}` did not run"),
+    }
+}
+
 /// Compiler, VM and module cache for one running game.
 pub struct ScriptRuntime {
     registry: HostRegistry<GameState>,
@@ -386,9 +433,15 @@ pub struct ScriptRuntime {
     /// Per entity, its `on_start` that stopped with an error: later errors
     /// of the entity name it as the likely cause (see [`Aborted`]).
     aborted: HashMap<EntityId, Aborted>,
+    /// Every runtime error so far (see [`ScriptRuntime::errors`]).
+    errors: ScriptErrorSummary,
     stats: BTreeMap<String, ScriptStats>,
     /// The hook paused in the debugger, if any (see [`debug`]).
     paused: Option<debug::PausedCall>,
+    /// Where the signal whose connected function is running was emitted,
+    /// or the message being handled sent (set by the simulation around
+    /// those calls, kept while one pauses).
+    pub(crate) call_origin: Option<Rc<DebugOrigin>>,
     /// Hooks dispatched with `call_debuggable` may pause (off while the
     /// simulation runs nested work).
     allow_pause: bool,
@@ -491,6 +544,7 @@ fn never_assigned(
                         | SymbolKind::Method
                         | SymbolKind::Struct
                         | SymbolKind::Enum
+                        | SymbolKind::Interface
                         | SymbolKind::Global
                         | SymbolKind::Constant
                 )
@@ -595,8 +649,10 @@ impl ScriptRuntime {
             modules: HashMap::new(),
             last_errors: HashMap::new(),
             aborted: HashMap::new(),
+            errors: ScriptErrorSummary::default(),
             stats: BTreeMap::new(),
             paused: None,
+            call_origin: None,
             allow_pause: true,
             rules: debug::Rules::default(),
             span_names: HashMap::new(),
@@ -606,6 +662,12 @@ impl ScriptRuntime {
     /// The registry (used by tooling to list the API).
     pub fn registry(&self) -> &HostRegistry<GameState> {
         &self.registry
+    }
+
+    /// Every runtime error the scripts raised so far, counted before flood
+    /// control (the log reports a repeating error once).
+    pub fn errors(&self) -> &ScriptErrorSummary {
+        &self.errors
     }
 
     /// Compiles source text without caching. The script cannot `import`
@@ -673,6 +735,52 @@ impl ScriptRuntime {
         spark::compile_with_imports(source, path, &self.registry, &mut resolver)
             .map(Rc::new)
             .map_err(|d| script_diagnostics(path, source, &d))
+    }
+
+    /// Compiles a script with its `test` blocks (see [`crate::testing`]),
+    /// resolving `import`s against `assets`.
+    pub fn compile_tests(
+        &self,
+        assets: &dyn AssetSource,
+        path: &str,
+        source: &str,
+    ) -> Result<Rc<Module>, Vec<ScriptDiagnostic>> {
+        self.compile_tests_with(assets, &HashMap::new(), path, source)
+    }
+
+    /// [`ScriptRuntime::compile_tests`] with `overrides` (script path →
+    /// text) replacing files on disk when imports are resolved.
+    pub fn compile_tests_with(
+        &self,
+        assets: &dyn AssetSource,
+        overrides: &HashMap<String, String>,
+        path: &str,
+        source: &str,
+    ) -> Result<Rc<Module>, Vec<ScriptDiagnostic>> {
+        let mut resolver = AssetResolver { assets, overrides };
+        let options = spark::CompileOptions { tests: true };
+        spark::compile_with_options(source, path, &self.registry, &mut resolver, &options)
+            .map(Rc::new)
+            .map_err(|d| script_diagnostics(path, source, &d))
+    }
+
+    /// [`ScriptRuntime::lint_with`] that also checks the script's `test`
+    /// blocks (games compile without them), so an editor shows their
+    /// errors while they are written.
+    pub fn lint_tests_with(
+        &self,
+        assets: &dyn AssetSource,
+        overrides: &HashMap<String, String>,
+        path: &str,
+        source: &str,
+    ) -> (Option<Rc<Module>>, Vec<ScriptDiagnostic>) {
+        match self.compile_tests_with(assets, overrides, path, source) {
+            Ok(m) => {
+                let warnings = script_diagnostics(path, source, m.warnings());
+                (Some(m), warnings)
+            }
+            Err(d) => (None, d),
+        }
     }
 
     /// The members available after the `.` that ends right before byte
@@ -893,6 +1001,21 @@ impl ScriptRuntime {
     ) {
         let mut msg = err.to_string();
         let outer = err.trace.last();
+        let hook = outer.map_or("", |f| f.function.as_str());
+        self.errors.count += 1;
+        self.errors.latest = Some(ScriptErrorInfo {
+            entity: id,
+            path: err.path.clone(),
+            line: err.line(),
+            col: err.col(),
+            message: err.message.clone(),
+            hook: hook.to_string(),
+            frame: state.time.frame,
+        });
+        if !hook.is_empty() {
+            msg.push_str("\nnote: ");
+            msg.push_str(&cut_short_note(hook));
+        }
         if let Some(hook) = outer.filter(|f| ONE_SHOT_HOOKS.contains(&f.function.as_str())) {
             self.aborted.entry(id).or_insert_with(|| Aborted {
                 hook: hook.function.clone(),
@@ -1003,6 +1126,7 @@ impl ScriptRuntime {
                 instance: None,
                 started: true,
                 failed: true,
+                implements: Vec::new(),
             };
         };
         // Prefabs the entity's fields name (a spawner's `export var prefab`).
@@ -1011,6 +1135,7 @@ impl ScriptRuntime {
             _ => None,
         }));
         state.signal_waits |= module.waits_for_signals();
+        let implements = module.interface().implements.clone();
         let mut instance = spark::Instance::new(module, id.0);
         let previous = state.current_entity.replace(id);
         let init = instance.init_globals(&mut self.vm, state);
@@ -1033,6 +1158,7 @@ impl ScriptRuntime {
             instance: Some(instance),
             started: false,
             failed: false,
+            implements,
         }
     }
 
@@ -1291,6 +1417,7 @@ impl ScriptRuntime {
                 continue;
             };
             state.signal_waits |= module.waits_for_signals();
+            crate::signals::forget_function_values(state, id, path);
             let new_instance = match old.migrate(module.clone(), &mut self.vm, state) {
                 Ok((inst, report)) => {
                     for reset in report.reset.iter().chain(&report.removed) {
@@ -1332,6 +1459,7 @@ impl ScriptRuntime {
             };
             self.flush_prints(state, path);
             if let Some(slot) = state.slot_mut(id, serial) {
+                slot.implements = new_instance.module().interface().implements.clone();
                 slot.instance = Some(new_instance);
             }
             self.last_errors.remove(&id);

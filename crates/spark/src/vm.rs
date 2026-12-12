@@ -57,6 +57,10 @@ pub struct Message {
     /// that reaches no one because its target is not set or was destroyed
     /// is reported at this place.
     pub site: Option<SendSite>,
+    /// The sending code's call stack, innermost first, recorded only
+    /// while a debugger is armed (empty otherwise): a debugger stopped in
+    /// the handler shows where the message came from.
+    pub trace: Vec<TraceFrame>,
 }
 
 /// Where a `target.send(value)` call is in the source.
@@ -1241,7 +1245,9 @@ impl Vm {
         let pc = u32::try_from(pc).ok()?;
         let mut out = Vec::new();
         for l in &f.locals {
-            if l.start <= pc && pc < l.end {
+            // Names starting with a space are compiler-made (a lambda's
+            // own value): not variables of the script.
+            if l.start <= pc && pc < l.end && !l.name.starts_with(' ') {
                 let value = s
                     .regs
                     .get(base + usize::from(l.reg))
@@ -1280,6 +1286,12 @@ impl Vm {
         pause_on_error: bool,
         watch: bool,
     ) -> Result<Exit, RuntimeError> {
+        // While breakpoints are set (or a step is pending) every call of
+        // this VM stays in this loop (no native code, no fast loop), so
+        // emitted signals carry the emitting stack: a stop in a function a
+        // signal called can show the emitter's lines, whichever script
+        // emitted it.
+        let debugging = self.debugger.as_ref().is_some_and(|d| d.is_armed());
         let Vm {
             regs: regs_vec,
             frames,
@@ -1309,9 +1321,10 @@ impl Vm {
         // Frame bookkeeping stores register indices as `u32`.
         let max_regs = config.max_registers.min(u32::MAX as usize);
         let mut budget = meter.fuel;
-        // The native-code tier is off for debuggable calls and calls that
-        // pause on errors (both need every instruction in this loop).
-        let jit_mode = if DEBUG || pause_on_error {
+        // The native-code tier is off for debuggable calls, calls that
+        // pause on errors (both need every instruction in this loop) and
+        // while the debugger is armed (see `debugging`).
+        let jit_mode = if DEBUG || pause_on_error || debugging {
             JitMode::Off
         } else {
             config.jit
@@ -1632,9 +1645,11 @@ impl Vm {
             }
             // Ordinary instructions run in the fast loop; it returns at the
             // first one that needs this loop (see `fast`). It does not watch
-            // lines, so debuggable calls stay here, and write-back sequences
-            // (`critical`) end in this loop too.
-            if !DEBUG && !critical {
+            // lines, so debuggable calls stay here, as does everything while
+            // the debugger is armed (signals then record where they were
+            // emitted), and write-back sequences (`critical`) end in this
+            // loop too.
+            if !DEBUG && !critical && !debugging {
                 let mut m = fast::Machine {
                     regs: regs_vec,
                     frames,
@@ -2253,6 +2268,20 @@ impl Vm {
                 }
                 Instr::CallHost { import, args, dst } => {
                     let r = match module.imports.get(import as usize) {
+                        // While the debugger is armed a signal tells the
+                        // host where it was emitted (shown when a function
+                        // it calls stops).
+                        Some(imp) if debugging && imp.is_emit() => {
+                            let site = build_error(
+                                module,
+                                frames,
+                                cur,
+                                pc.saturating_sub(1),
+                                String::new(),
+                            )
+                            .trace;
+                            call_host_at(imp, ctx, &regs[..], args, &site)
+                        }
                         Some(imp) => call_host(imp, ctx, &regs[..], args),
                         None => Err("internal error: invalid host import".to_string()),
                     };
@@ -2586,6 +2615,11 @@ impl Vm {
                             line: s.line,
                             col: s.col,
                         }),
+                        trace: if debugging {
+                            build_error(module, frames, cur, pc - 1, String::new()).trace
+                        } else {
+                            Vec::new()
+                        },
                     });
                     // "Pause on errors" stops here too: the call would
                     // silently do nothing. Continuing goes on after it.
@@ -2625,6 +2659,11 @@ impl Vm {
                         target: MessageTarget::Broadcast,
                         value: value.deep_clone(),
                         site: None,
+                        trace: if debugging {
+                            build_error(module, frames, cur, pc - 1, String::new()).trace
+                        } else {
+                            Vec::new()
+                        },
                     });
                 }
 
@@ -3005,6 +3044,27 @@ pub(crate) fn call_host<C>(
     let start = usize::from(args);
     let result = match regs.get(start..start + imp.argc) {
         Some(argv) => imp.call(ctx, argv),
+        None => Err("internal error: argument window out of range".to_string()),
+    };
+    match result {
+        Ok(v) if v.shallow_matches(&imp.ret) => Ok(v),
+        other => host_result_error(imp, other),
+    }
+}
+
+/// [`call_host`] for a script-handle operation that receives the calling
+/// code's stack (`site`).
+#[cold]
+pub(crate) fn call_host_at<C>(
+    imp: &HostImport<C>,
+    ctx: &mut C,
+    regs: &[Value],
+    args: Reg,
+    site: &[TraceFrame],
+) -> Result<Value, String> {
+    let start = usize::from(args);
+    let result = match regs.get(start..start + imp.argc) {
+        Some(argv) => imp.call_at(ctx, argv, site),
         None => Err("internal error: argument window out of range".to_string()),
     };
     match result {

@@ -256,6 +256,15 @@ pub enum Command {
     /// Show the Connections panel (every signal connection of the scene
     /// and the prefabs).
     ShowConnections,
+    /// Show the Saves panel (the play-mode save slots and preferences, and
+    /// the running game's working save).
+    ShowSaves,
+    /// Show the Test Runner panel (the project's Spark tests).
+    ShowTests,
+    /// Run every Spark test of the project.
+    RunAllTests,
+    /// Run the Spark tests of the script open in the editor.
+    RunScriptTests,
     /// Show the Undo History panel (every step; click one to go back to it).
     ShowHistory,
     /// Start or stop recording profiler frames.
@@ -461,6 +470,10 @@ impl Command {
         Command::ShowDebug,
         Command::ShowProfiler,
         Command::ShowConnections,
+        Command::ShowSaves,
+        Command::ShowTests,
+        Command::RunAllTests,
+        Command::RunScriptTests,
         Command::ShowHistory,
         Command::ProfilerRecord,
         Command::ProfilerExport,
@@ -605,6 +618,10 @@ impl Command {
             Command::ShowDebug => "Show Debugger",
             Command::ShowProfiler => "Profiler",
             Command::ShowConnections => "Connections",
+            Command::ShowSaves => "Saves Inspector",
+            Command::ShowTests => "Test Runner",
+            Command::RunAllTests => "Run All Tests",
+            Command::RunScriptTests => "Run Tests in This Script",
             Command::ShowHistory => "Undo History",
             Command::ProfilerRecord => "Start/Stop Profiler Recording",
             Command::ProfilerExport => "Export Profiler Trace",
@@ -794,6 +811,27 @@ impl Command {
                 "event dispatchers",
                 "broken connections",
             ],
+            Command::ShowTests | Command::RunAllTests | Command::RunScriptTests => &[
+                "tests",
+                "unit tests",
+                "unit testing",
+                "test runner",
+                "run tests",
+                "assert",
+                "test framework",
+                "gut",
+            ],
+            Command::ShowSaves => &[
+                "save inspector",
+                "saves",
+                "save games",
+                "save data",
+                "save slots",
+                "player prefs",
+                "playerprefs",
+                "preferences data",
+                "prefs",
+            ],
             Command::ProfilerRecord => &["profile", "record frames", "capture"],
             Command::ProfilerExport => &["perfetto", "chrome tracing", "trace file"],
             Command::DebugToggleBreakpoint => &["break"],
@@ -918,6 +956,9 @@ impl Command {
             Command::ShowDebug => icons::BUG,
             Command::ShowProfiler => icons::CHART_BAR,
             Command::ShowConnections => icons::LINK,
+            Command::ShowSaves => icons::FLOPPY_DISK,
+            Command::ShowTests => icons::CHECK_CIRCLE,
+            Command::RunAllTests | Command::RunScriptTests => icons::PLAY_CIRCLE,
             Command::ShowHistory => icons::CLOCK,
             Command::ProfilerRecord => icons::RECORD,
             Command::ProfilerExport => icons::EXPORT,
@@ -1683,6 +1724,10 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         | Command::DebugToggleBreakpoint
         | Command::ShowDebug => super::debugger::run(cmd, ctx, core, ui),
         Command::ShowConnections => super::connections_panel::run(cmd, ui),
+        Command::ShowSaves => super::saves_panel::run(cmd, ui),
+        Command::ShowTests | Command::RunAllTests | Command::RunScriptTests => {
+            super::test_panel::run(cmd, core, ui);
+        }
         Command::ShowProfiler | Command::ProfilerRecord | Command::ProfilerExport => {
             super::profiler_panel::run(cmd, core, ui);
         }

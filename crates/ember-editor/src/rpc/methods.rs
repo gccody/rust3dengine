@@ -465,7 +465,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "play.state",
         params: "",
-        doc: "{playing, paused, frame, elapsed, entities, debug_paused} (debug_paused: a script is stopped in the debugger, see debug.state).",
+        doc: "{playing, paused, frame, elapsed, entities, debug_paused, errors, latest_error} (debug_paused: a script is stopped in the debugger, see debug.state; errors: runtime errors the scripts raised so far, every occurrence; latest_error: {entity, path, line, col, message, hook, frame} or null, hook being the function the error cut short).",
     },
     MethodDoc {
         name: "model.import",
@@ -3129,6 +3129,7 @@ pub fn dispatch(
             .or_else(|| super::sequence::dispatch(core, method, p))
             .or_else(|| super::behaviours::dispatch(core, method, p))
             .or_else(|| super::plugins::dispatch(core, method, p))
+            .or_else(|| super::script_tests::dispatch(core, method, p))
             .unwrap_or_else(|| {
                 Err(RpcError::new(
                     codes::METHOD_NOT_FOUND,
@@ -3190,19 +3191,33 @@ pub fn all_methods() -> impl Iterator<Item = &'static MethodDoc> {
         .chain(super::behaviours::METHODS)
         .chain(super::prefs::METHODS)
         .chain(super::plugins::METHODS)
+        .chain(super::script_tests::METHODS)
 }
 
 fn play_state(core: &EditorCore) -> Value {
     match &core.play {
-        Some(play) => json!({
-            "playing": true,
-            "paused": play.paused,
-            "frame": play.sim.state.time.frame,
-            "elapsed": play.sim.state.time.elapsed,
-            "entities": play.sim.state.world.len(),
-            "quit_requested": play.sim.state.quit_requested,
-            "debug_paused": play.sim.is_debug_paused(),
-        }),
+        Some(play) => {
+            let errors = play.sim.scripts().errors();
+            json!({
+                "playing": true,
+                "paused": play.paused,
+                "frame": play.sim.state.time.frame,
+                "elapsed": play.sim.state.time.elapsed,
+                "entities": play.sim.state.world.len(),
+                "quit_requested": play.sim.state.quit_requested,
+                "debug_paused": play.sim.is_debug_paused(),
+                "errors": errors.count,
+                "latest_error": errors.latest.as_ref().map(|e| json!({
+                    "entity": e.entity.0,
+                    "path": e.path,
+                    "line": e.line,
+                    "col": e.col,
+                    "message": e.message,
+                    "hook": e.hook,
+                    "frame": e.frame,
+                })),
+            })
+        }
         None => json!({"playing": false}),
     }
 }

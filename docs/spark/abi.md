@@ -62,6 +62,7 @@ the thread that created them (one `Vm` per scripting thread).
 | `{K: V}` | `Type::Map(K, V)` / `Type::map(K, V)` | `Value::Map` | `Rc<RefCell<SparkMap>>` (`MapRef`; `get`/`insert`/`remove`/`len`, `iter()` in ascending key order) |
 | struct | `Type::Struct(Rc<StructType>)` | `Value::Struct` | `Rc<StructValue>` (one allocation: type + fields inline) |
 | enum | `Type::Enum(Rc<EnumType>)` | `Value::Enum` | `Rc<EnumValue>` (one allocation: type, tag + payload inline) |
+| `fn(A) -> R` | `Type::Func(Rc<FuncType>)` | `Value::Struct` | a function value (see **Function values** below); never passed to hosts |
 
 * `Value` implements `Debug`, `Clone`, `PartialEq`, `Display` and `Default`
   (`Unit`). Accessors return `Option`: `as_bool`, `as_int`, `as_float`
@@ -124,6 +125,24 @@ the thread that created them (one `Vm` per scripting thread).
   variant_index, &payload)`; both return `None` unless every value
   `matches_type` its field. The descriptors come from the `Type` a generic
   function is instantiated at (§3.1.1) or from values the script passed.
+* **Function values** (lambdas and named functions used as values,
+  `docs/spark/spec.md` §5.10) need no support from hosts or execution
+  tiers: the compiler *defunctionalizes* them. A value is a struct whose
+  field 0 (`fn`) is a tag naming the function among those of its function
+  type, field 1 (`nesting`) counts how many function values it holds inside
+  itself (bounded at 32 when a lambda is created), and the other fields are
+  the captured variables; the default value has tag -1. Each function type
+  used in a program gets a synthesized dispatcher function
+  (`fn(f, args...)`, named like the type, e.g. `fn(int) -> int`) that
+  matches on the tag and calls the target, passing a lambda its own value
+  as an extra last argument; calling a value is an ordinary call of the
+  dispatcher. The interpreter, the JIT and ahead-of-time C therefore run
+  function values with no new instructions. Lambdas appear in traces and
+  the debugger as `outer.lambda` with their captured variables as locals.
+  The checker keeps function values away from every boundary (generic host
+  functions reject `FuncType`-containing types at compile time; `pub`,
+  `export`, signals and messages too), and [`Instance::migrate`] resets
+  globals that hold them, since tags belong to one compilation.
 * `Value::shallow_matches(&Type)` checks the variant (O(1); for structs and
   enums it compares the type descriptor); `Value::matches_type(&Type)` also
   checks array and map elements recursively; `Value::coerce_to(&Type)`
@@ -329,11 +348,14 @@ fn message_hook(&self) -> Option<&str>;
 
 * Scripts get `target.send(value)` (a builtin method of `entity`) and
   `broadcast(value)` for any non-`unit` value. Each call deep-copies the
-  value and queues a `Message { sender, target, value, site }` on the `Vm`
-  (`sender` is the calling instance's `self`; `target` is
+  value and queues a `Message { sender, target, value, site, trace }` on
+  the `Vm` (`sender` is the calling instance's `self`; `target` is
   `MessageTarget::Entity(id)` or `MessageTarget::Broadcast`; `site` is the
   `send` call's `SendSite { path, line, col }`, `None` for broadcasts, so
-  the host can report a message that reaches no one where it was sent).
+  the host can report a message that reaches no one where it was sent;
+  `trace` is the sending code's call stack, innermost first, recorded only
+  while the `Vm`'s debugger is armed, so a debugger stopped in the handler
+  can show where the message came from).
 * A script may define handlers `fn on_message(msg: T)` or
   `fn on_message(msg: T, from: entity)`, one per message type `T`
   (duplicates are compile errors). `Module::message_types()` lists them in
@@ -400,7 +422,11 @@ compiles to a host import that calls the function given to
 `Disconnect` the path of the script declaring the signal; `Connect::target`
 is the path of the connected function's script), `call.params` the
 parameter types of the variable, function or signal and `call.ret` the
-result type. The result must have that type, as for any host function;
+result type. For `Emit`, `call.site` is the emitting code's call stack
+(innermost first) while the `Vm`'s debugger is armed (breakpoints set or a
+step pending: every call then runs in the interpreter), empty otherwise;
+a host keeps it with the queued signal to show where a connected function
+was called from. The result must have that type, as for any host function;
 an `Err(message)` becomes a runtime error with exactly that message.
 
 The host function must not re-enter the calling VM (it is borrowed for the
@@ -425,6 +451,23 @@ compiled module reports its own through `Module::interface()` and
 params)` is the rule editors use to offer compatible functions for a
 signal.
 
+**Interfaces.** An interface handle (`interface Damageable` in
+`shared.spk`, language reference §5.11) is a `ScriptType` whose path is
+`"<module path>#<Name>"` (`"scripts/shared.spk#Damageable"`;
+`ScriptType::is_interface()` tells them apart). Operations through it
+arrive with that path as `call.script`; only `Valid` and `Call` occur.
+A script that says `implements shared.Damageable` lists the interface path
+in `ScriptInterface::implements` (its compiled `Module::interface()` too),
+so a host resolves an interface handle to the first instance on the
+entity whose script's `implements` contains `call.script`.
+
+`ScriptOp::ConnectValue { signal, target, function }` connects a
+function value (`args = [source, connecting entity, value]`): when the
+signal is emitted, call the connecting script's `function` (callable by
+name) with the value followed by the signal's values. Drop these
+connections when the connecting script is reloaded or its entity goes
+away; there is no matching disconnect.
+
 ### 3.8 Asset types
 
 ```rust
@@ -444,6 +487,30 @@ Errors: `InvalidName` (not an identifier), `Reserved` (a built-in type
 name), `Duplicate`. A script's own struct, enum or imported script of the
 same name takes precedence. Ember registers `prefab`, `scene`, `material`,
 `sound`, `texture` and `model` (`ember_runtime::bindings::ASSET_TYPES`).
+
+### 3.9 Named arguments
+
+```rust
+fn name_arg(&mut self, qualified: &str, arg: usize, kind: &str) -> Result<(), RegistryError>
+// on the compiled module:
+fn named_literals(&self) -> &[NamedLiteral]   // { kind, text, span, function }
+```
+
+Some `str` arguments name something only the host knows: an input
+action, an audio bus, a file. `name_arg("input.action_pressed", 0,
+"input_action")` declares argument 0 (as scripts write the call; a
+method's receiver is not counted, so methods are named `entity.play_clip`)
+of a registered function to be such a name of `kind` (any identifier the
+host chooses). The checker then lists every string constant the root
+script's functions pass there — a literal, or a `const` holding one, with
+the span of what was written — in `Module::named_literals`, in source
+order. Nothing changes at run time; tools compare the names with what the
+project defines before the game runs (Ember's editor, language server and
+`ember-editor check` warn about `input.action_pressed("quiksave")` with the
+closest action as a quick fix; the table is
+`ember_runtime::bindings_names::NAMED_ARGS`). Errors: `Unknown` when no
+such function is registered or the argument is not a `str`,
+`InvalidName` for a `kind` that is not an identifier.
 
 
 ---
@@ -483,6 +550,10 @@ pub fn compile<C>(source: &str, path: &str, registry: &HostRegistry<C>)
     -> Result<Module<C>, Vec<Diagnostic>>;
 pub fn compile_with_imports<C>(source: &str, path: &str, registry: &HostRegistry<C>,
     resolver: &mut dyn ImportResolver) -> Result<Module<C>, Vec<Diagnostic>>;
+pub fn compile_with_options<C>(source: &str, path: &str, registry: &HostRegistry<C>,
+    resolver: &mut dyn ImportResolver, options: &CompileOptions)
+    -> Result<Module<C>, Vec<Diagnostic>>;
+pub struct CompileOptions { pub tests: bool }
 
 pub trait ImportResolver {
     fn resolve(&mut self, from: &str, path: &str) -> Result<ResolvedImport, String>;
@@ -516,6 +587,15 @@ pub struct ResolvedImport { pub path: String, pub source: String }
   sorted by position and capped at `MAX_DIAGNOSTICS` (200). Syntax errors are
   all reported; if the file has none, all type errors are reported.
 * On success, warnings are available from `Module::warnings()`.
+* **Tests.** `compile_with_imports` leaves a file's `test "name" { ... }`
+  blocks out entirely (they are neither checked nor compiled; language
+  reference §5.12). With `CompileOptions { tests: true }` they are checked
+  and compiled, and `Module::tests()` lists them as `TestInfo { name,
+  function, line, col }` in source order; a host runs one with
+  `Instance::call(vm, &info.function, &[], ctx)` (the function is named
+  `test "name"`, which no script can call) and reports its result: `Ok`
+  passes, an `Err(RuntimeError)` fails with its message and trace. Tests
+  of imported modules are always left out.
 * `Diagnostic { severity: Severity, message: String, span: Span { start, end, line, col }, notes: Vec<String>, suggestion: Option<String>, unnecessary: bool, removal: Option<Span> }`
   — `start`/`end` are byte offsets, `line`/`col` are 1-based (columns count
   Unicode scalar values). `suggestion` is a quick fix: text that replaces the

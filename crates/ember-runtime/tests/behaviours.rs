@@ -402,6 +402,109 @@ fn on_open(by: entity) {
 }
 
 #[test]
+fn lambdas_connect_to_signals_and_go_away_on_reload() {
+    let listener = "\
+import \"door.spk\"
+export var the_door: entity
+pub var heard: [str] = []
+fn on_start() {
+    let tag = \"first\"
+    the_door.script(door).opened.connect(fn(by: entity) {
+        heard.push(f\"{tag} {by == the_door}\")
+    })
+}
+";
+    let mut w = World::new();
+    let door = w.spawn_named("Door");
+    w.insert(door, Script::new("door.spk")).unwrap();
+    let l = w.spawn_named("Listener");
+    let mut s = Script::new("listener.spk");
+    s.fields.insert("the_door".into(), FieldValue::Entity(door));
+    w.insert(l, s).unwrap();
+    let mut sim = sim_of(&w, &[("door.spk", DOOR), ("listener.spk", listener)]);
+    sim.start();
+    assert_eq!(sim.state.code_connections().len(), 1);
+    sim.frame(DT);
+    assert_eq!(
+        sim.state.script_global(l, "heard").unwrap().to_string(),
+        r#"["first true"]"#,
+        "{:?}",
+        errors(&sim)
+    );
+    // The lambda belongs to the old code: a reload of the listener drops
+    // its connection.
+    sim.hot_reload("listener.spk", &listener.replace("first", "second"))
+        .unwrap();
+    assert!(sim.state.code_connections().is_empty());
+    assert!(errors(&sim).is_empty(), "{:?}", errors(&sim));
+}
+
+#[test]
+fn interface_handles_reach_any_script_that_implements_the_interface() {
+    let shared = "interface Damageable {\n    fn hurt(amount: float)\n}\n";
+    let barrel = "\
+import \"shared.spk\"
+implements shared.Damageable
+pub var hp = 10.0
+pub fn hurt(amount: float) { hp -= amount }
+";
+    let crate_src = "\
+import \"shared.spk\"
+implements shared.Damageable
+pub var dents = 0
+pub fn hurt(amount: float) { dents += 1 }
+";
+    let sword = "\
+import \"shared.spk\"
+export var a: entity
+export var b: entity
+export var c: entity
+pub var results: [str] = []
+fn on_start() {
+    for e in [a, b, c] {
+        let d = e.script(shared.Damageable)
+        if d.valid() {
+            d.hurt(4.0)
+            results.push(\"hit\")
+        } else {
+            results.push(\"skip\")
+        }
+    }
+}
+";
+    let mut w = World::new();
+    let a = w.spawn_named("Barrel");
+    w.insert(a, Script::new("barrel.spk")).unwrap();
+    let b = w.spawn_named("Crate");
+    w.insert(b, Script::new("crate.spk")).unwrap();
+    let c = w.spawn_named("Rock");
+    let s = w.spawn_named("Sword");
+    let mut script = Script::new("sword.spk");
+    script.fields.insert("a".into(), FieldValue::Entity(a));
+    script.fields.insert("b".into(), FieldValue::Entity(b));
+    script.fields.insert("c".into(), FieldValue::Entity(c));
+    w.insert(s, script).unwrap();
+    let mut sim = sim_of(
+        &w,
+        &[
+            ("shared.spk", shared),
+            ("barrel.spk", barrel),
+            ("crate.spk", crate_src),
+            ("sword.spk", sword),
+        ],
+    );
+    sim.start();
+    sim.frame(DT);
+    assert!(errors(&sim).is_empty(), "{:?}", errors(&sim));
+    assert_eq!(
+        sim.state.script_global(s, "results").unwrap().to_string(),
+        r#"["hit", "hit", "skip"]"#
+    );
+    assert_eq!(sim.state.script_global(a, "hp"), Some(Value::Float(6.0)));
+    assert_eq!(sim.state.script_global(b, "dents"), Some(Value::Int(1)));
+}
+
+#[test]
 fn prefab_instances_connect_to_their_own_entities() {
     // A prefab "Door" with a child "Lamp", the door's signal connected to
     // the lamp: every instance's door lights its own lamp.

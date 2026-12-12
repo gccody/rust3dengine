@@ -18,10 +18,12 @@ this page is compiled by the test suite
 * **A script belongs to one entity**, like a Roblox `Script` under a part:
   `self` is that entity (`script.Parent`), top-level `var`s are its own
   state, and the engine calls hook functions such as `on_update`.
-* **No closures or metatables.** Functions are declared at the top level
-  (`start(f, args)` and `connect(f)` take a function's name instead of a
-  closure); structs with methods replace metatable classes. Coroutines and
-  `wait` exist (see below), scheduled by the engine.
+* **Closures copy, and there are no metatables.** Lambdas
+  (`fn(x: int) => x * 2`) capture the local variables they use *by value*
+  (a copy taken when the lambda is created), unlike Lua upvalues, which are
+  shared; script variables are shared as usual. Structs with methods
+  replace metatable classes. Coroutines and `wait` exist (see below),
+  scheduled by the engine.
 
 ## Cheat sheet
 
@@ -57,6 +59,7 @@ this page is compiled by the test suite
 | `print(a, b)` | `print(a, b)` (goes to the editor console) |
 | `require("util")` | `import "scripts/util.spk"` (then `util.fn_name()`) |
 | `error("bad")` / `assert(x, "bad")` | `assert(false, "bad")` / `assert(x, "bad")` |
+| busted's `it("adds", function() assert.are.equal(5, add(2, 3)) end)` | `test "adds" { assert_eq(add(2, 3), 5) }` in the script itself (run by the Test Runner or `ember-editor test`) |
 
 ### Roblox
 
@@ -188,8 +191,27 @@ fn on_start() {
 ```
 
 Functions can be called before they are declared, and from any other
-function in the same script. They cannot be stored in variables or passed
-around.
+function in the same script. They are values too: store them in variables
+and fields or pass them around, and write anonymous ones as lambdas:
+
+```lua
+local function apply(list, f) for i, v in ipairs(list) do list[i] = f(v) end end
+apply(scores, function(s) return s * bonus end)
+```
+
+```spark
+fn apply(list: [int], f: fn(int) -> int) {
+    for i, v in list { list[i] = f(v) }
+}
+fn on_start() {
+    let bonus = 2
+    let scores = [10, 20, 30]
+    apply(scores, fn(s) => s * bonus)    // `bonus` is copied into the lambda
+}
+```
+
+A lambda's copy of `bonus` does not change when `bonus` does later, and a
+lambda cannot assign it (assign a script variable instead).
 
 ### Tables as lists
 
@@ -362,14 +384,15 @@ fn spawn_forever() {
 | `task.wait(s)` | `wait(s)` (game time; `wait_realtime(s)` ignores the time scale) |
 | `task.wait()` / `RunService.Heartbeat:Wait()` | `wait_frames(1)` |
 | `task.spawn(f, ...)` | `start(f, ...)` returns a `coroutine` handle |
+| `task.spawn(function() ... end)` | `start(fn() { ... })` |
 | `task.cancel(t)` | `h.stop()`; `stop_coroutines()` stops them all |
 | `signal:Wait()` | `wait_signal(sig)` |
 
 Differences: `start` does not run the function immediately but in the
 frame's coroutine pass after `on_update` (like `task.defer`); coroutines
-end with their entity or script (no leaked threads); and the function
-must be declared at the top level (no anonymous functions), so pass what
-it needs as arguments. A plain timer in `on_update` still works and is
+end with their entity or script (no leaked threads); and a lambda
+started this way sees copies of the variables around it, taken when it
+starts. A plain timer in `on_update` still works and is
 the cheapest choice for something that repeats every frame anyway:
 
 ```spark

@@ -368,9 +368,12 @@ impl EditorCore {
         path: &str,
         source: &str,
     ) -> (Vec<ScriptDiagnostic>, Option<BTreeSet<u32>>) {
-        let (module, mut diags) = self.checker.lint_in(self.assets.as_ref(), path, source);
-        if module.is_some() {
-            diags.extend(self.project_lints(path, source));
+        let no_overrides = std::collections::HashMap::new();
+        let (module, mut diags) =
+            self.checker
+                .lint_tests_with(self.assets.as_ref(), &no_overrides, path, source);
+        if let Some(module) = &module {
+            diags.extend(self.project_lints(path, source, module));
         }
         (diags, module.map(|m| m.breakable_lines(path)))
     }

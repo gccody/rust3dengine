@@ -31,6 +31,7 @@
 //! on hash order.
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use ember_core::{EntityId, FieldValue, Script, SignalConnection};
 use spark::{HostRegistry, ScriptCall, ScriptOp, Type, Value, Vm, VmConfig};
@@ -51,6 +52,10 @@ pub const MAX_SIGNAL_CALLS_PER_FRAME: usize = 16_384;
 
 /// Most connections made in code that can exist at once.
 pub const MAX_CODE_CONNECTIONS: usize = 65_536;
+
+/// Frames of the sending code kept with a signal or message for the
+/// debugger.
+pub const MAX_ORIGIN_FRAMES: usize = 16;
 
 /// Signal deliveries remembered for the debugger ([`GameState::recent_signals`]).
 pub const SIGNAL_LOG_LEN: usize = 64;
@@ -94,6 +99,9 @@ pub(crate) fn set_budget(state: &mut GameState, budget: u64) {
 
 /// The display name of a script path (`scripts/health.spk` → `health`).
 fn script_name(path: &str) -> &str {
+    if let Some((_, interface)) = path.split_once('#') {
+        return interface;
+    }
     let file = path.rsplit('/').next().unwrap_or(path);
     file.split('.').next().unwrap_or(file)
 }
@@ -120,13 +128,17 @@ fn find_slot(state: &GameState, id: EntityId, path: &str) -> Result<(u64, bool),
     state
         .instances
         .get(&id)
-        .and_then(|slots| slots.iter().find(|s| s.path == path))
+        .and_then(|slots| slots.iter().find(|s| s.answers(path)))
         .map(|s| (s.serial, s.failed))
         .ok_or_else(|| {
+            let what = if path.contains('#') {
+                format!("a script that implements `{}`", script_name(path))
+            } else {
+                format!("the `{}` script", script_name(path))
+            };
             format!(
-                "entity {id} (\"{}\") does not run the `{}` script (check with `.valid()` first)",
+                "entity {id} (\"{}\") does not run {what} (check with `.valid()` first)",
                 state.world.name(id),
-                script_name(path)
             )
         })
 }
@@ -152,7 +164,7 @@ fn handle_op(
             Ok(Value::Bool(
                 state.is_alive(id)
                     && state.instances.get(&id).is_some_and(|slots| {
-                        slots.iter().any(|s| s.path == call.script && !s.failed)
+                        slots.iter().any(|s| s.answers(call.script) && !s.failed)
                     }),
             ))
         }
@@ -228,6 +240,7 @@ fn handle_op(
                 source_name,
                 signal: signal.to_string(),
                 args: args[1..].iter().map(Value::deep_clone).collect(),
+                site: origin_frames(call.site),
             });
             Ok(Value::Unit)
         }
@@ -251,6 +264,7 @@ fn handle_op(
                 target: target_id,
                 target_script: target.to_string(),
                 function: function.to_string(),
+                value: None,
             };
             if !state.code_connections.contains(&c) {
                 if state.code_connections.len() >= MAX_CODE_CONNECTIONS {
@@ -260,6 +274,32 @@ fn handle_op(
                 }
                 state.code_connections.push(c);
             }
+            Ok(Value::Unit)
+        }
+        ScriptOp::ConnectValue {
+            signal,
+            target,
+            function,
+        } => {
+            let source = entity_arg(args, 0)?;
+            let target_id = entity_arg(args, 1)?;
+            find_slot(state, source, call.script)?;
+            let value = args.get(2).cloned().unwrap_or_default();
+            let c = CodeConnection {
+                source,
+                script: call.script.to_string(),
+                signal: signal.to_string(),
+                target: target_id,
+                target_script: target.to_string(),
+                function: function.to_string(),
+                value: Some(value),
+            };
+            if state.code_connections.len() >= MAX_CODE_CONNECTIONS {
+                return Err(format!(
+                    "too many signal connections made in code (at most {MAX_CODE_CONNECTIONS})"
+                ));
+            }
+            state.code_connections.push(c);
             Ok(Value::Unit)
         }
         ScriptOp::Disconnect {
@@ -336,6 +376,21 @@ fn call_through_handle(
     })
 }
 
+/// The sending code's stack kept with a signal or message for the
+/// debugger (its innermost [`MAX_ORIGIN_FRAMES`] frames).
+pub(crate) fn origin_frames(trace: &[spark::TraceFrame]) -> Vec<crate::scripts::DebugFrame> {
+    trace
+        .iter()
+        .take(MAX_ORIGIN_FRAMES)
+        .map(|f| crate::scripts::DebugFrame {
+            function: f.function.clone(),
+            path: f.path.clone(),
+            line: f.line,
+            col: f.col,
+        })
+        .collect()
+}
+
 /// Forgets the code connections from or to an entity that went away.
 pub(crate) fn forget_entity(state: &mut GameState, id: EntityId) {
     if state.code_connections.is_empty() {
@@ -344,6 +399,14 @@ pub(crate) fn forget_entity(state: &mut GameState, id: EntityId) {
     state
         .code_connections
         .retain(|c| c.source != id && c.target != id);
+}
+
+/// Forgets the function values a reloaded script connected (they belong
+/// to its old code).
+pub(crate) fn forget_function_values(state: &mut GameState, target: EntityId, script: &str) {
+    state
+        .code_connections
+        .retain(|c| c.value.is_none() || c.target != target || c.target_script != script);
 }
 
 /// The type a constant connection argument has in Spark.
@@ -383,6 +446,11 @@ pub(crate) type SignalCall = (EntityId, u64, String, Vec<Value>);
 pub(crate) struct SignalPump {
     pending: VecDeque<PendingSignal>,
     calls: VecDeque<SignalCall>,
+    /// Where the signal whose functions `calls` holds was emitted.
+    origin: Option<Rc<crate::scripts::DebugOrigin>>,
+    /// A connected function of this pump ran (so a pending step began in
+    /// one, see `ScriptRuntime::end_step_after_signal`).
+    pub(crate) ran: bool,
 }
 
 impl SignalPump {
@@ -391,6 +459,8 @@ impl SignalPump {
         Box::new(Self {
             pending: std::mem::take(&mut state.signals),
             calls: VecDeque::new(),
+            origin: None,
+            ran: false,
         })
     }
 
@@ -399,7 +469,15 @@ impl SignalPump {
         Box::new(Self {
             pending: VecDeque::new(),
             calls: calls.into(),
+            origin: None,
+            ran: false,
         })
+    }
+
+    /// Where the signal of the call [`SignalPump::next`] returned last was
+    /// emitted (`None` for sequence event keys).
+    pub(crate) fn origin(&self) -> Option<Rc<crate::scripts::DebugOrigin>> {
+        self.origin.clone()
     }
 
     /// The next connected function to call, or `None` when every signal
@@ -431,6 +509,14 @@ impl SignalPump {
                 &signal.signal,
             );
             self.calls = receivers(state, &signal).into();
+            self.origin = Some(Rc::new(crate::scripts::DebugOrigin {
+                kind: crate::scripts::OriginKind::Signal,
+                name: signal.signal.clone(),
+                source: signal.source.0,
+                source_name: signal.source_name.clone(),
+                script: signal.script.clone(),
+                frames: signal.site,
+            }));
         }
     }
 }
@@ -590,10 +676,15 @@ fn receivers(state: &mut GameState, signal: &PendingSignal) -> Vec<SignalCall> {
         else {
             continue;
         };
-        let args = if params.is_empty() {
-            Some(Vec::new())
-        } else {
-            fit(signal.args.clone(), &params)
+        let args = match &c.value {
+            // A function value: its dispatcher takes it first.
+            Some(f) => params.get(1..).and_then(|rest| {
+                let mut all = vec![f.clone()];
+                all.extend(fit(signal.args.clone(), rest)?);
+                Some(all)
+            }),
+            None if params.is_empty() => Some(Vec::new()),
+            None => fit(signal.args.clone(), &params),
         };
         if let Some(args) = args {
             record(state, c.target, &target_script, &c.function, false);

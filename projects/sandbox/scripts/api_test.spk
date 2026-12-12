@@ -82,6 +82,10 @@ fn language_features() {
     check(no_sound == "", "export: unset asset path is empty")
     // Imported constants, functions, structs and methods.
     check(types.MAX_HP == 100 and types.clamp_hp(250) == 100, "import: constants and functions")
+    // assert_eq / assert_ne raise an error (failing this run) when wrong.
+    assert_eq(types.clamp_hp(250), 100, "assert_eq")
+    assert_ne(types.clamp_hp(-5), 100, "assert_ne")
+    check(true, "assert_eq and assert_ne pass when right")
     check(stats.hp == 100 and near(stats.speed, 2.5) and stats.alive(), "import: struct defaults and methods")
     stats.damage(30)
     stats.pos.y += 2.0

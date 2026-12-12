@@ -1534,6 +1534,8 @@ fn box_select(
 /// options (right); the orientation widget and statistics float over the image.
 fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar: Rect) {
     let ctx = u.ctx().clone();
+    // Runtime errors stay in view, also through the game camera.
+    super::error_banner::show(&ctx, core, ui, rect);
     // Looking through the game camera: the game's own HUD owns the view.
     if play_follow::through_game_camera(core, ui) {
         stats_overlay(&ctx, core, ui, rect);

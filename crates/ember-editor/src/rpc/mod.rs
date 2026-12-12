@@ -14,6 +14,7 @@ pub mod methods;
 pub mod plugins;
 pub mod prefs;
 pub mod rendering;
+pub mod script_tests;
 pub mod sequence;
 pub mod server;
 pub mod vfx;

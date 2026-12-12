@@ -208,6 +208,7 @@ pub(crate) fn generate<C>(
         })
     });
     let module = Module {
+        tests: Vec::new(),
         jit,
         source_paths: source_paths.into_boxed_slice(),
         path: root_path,
@@ -239,6 +240,7 @@ pub(crate) fn generate<C>(
         interface: program.interface,
         wait_signals: program.wait_signals,
         uses_coroutines,
+        named_literals: program.named_literals,
     };
     // Ahead-of-time code from a loaded library, if one has code for it.
     crate::jit::attach_aot(&module);
@@ -259,6 +261,7 @@ fn script_import_name(op: &ScriptImportKey) -> String {
         ScriptOp::Connect {
             signal, function, ..
         } => format!("{s}.{signal}.connect({function})"),
+        ScriptOp::ConnectValue { signal, .. } => format!("{s}.{signal}.connect(<function value>)"),
         ScriptOp::Disconnect {
             signal, function, ..
         } => {
@@ -273,6 +276,7 @@ fn script_import_argc(op: &ScriptImportKey) -> usize {
     match &op.op {
         ScriptOp::Valid | ScriptOp::Get(_) => 1,
         ScriptOp::Set(_) | ScriptOp::Connect { .. } | ScriptOp::Disconnect { .. } => 2,
+        ScriptOp::ConnectValue { .. } => 3,
         ScriptOp::Call(_) | ScriptOp::Emit(_) => 1 + op.params.len(),
     }
 }

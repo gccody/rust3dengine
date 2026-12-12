@@ -48,6 +48,35 @@
           }
         },
         {
+          "match": "^\\s*(pub)(?=\\s+(fn|var|let)\\b)",
+          "captures": { "1": { "name": "storage.modifier.spark" } }
+        },
+        {
+          "match": "^\\s*(signal)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.signal.spark" },
+            "2": { "name": "entity.name.function.signal.spark" }
+          }
+        },
+        {
+          "match": "^\\s*(interface)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.interface.spark" },
+            "2": { "name": "entity.name.type.interface.spark" }
+          }
+        },
+        {
+          "match": "^\\s*(test)(?=\\s+\")",
+          "captures": { "1": { "name": "storage.type.test.spark" } }
+        },
+        {
+          "match": "^\\s*(implements)\\s+([A-Za-z_][A-Za-z0-9_.]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.implements.spark" },
+            "2": { "name": "entity.name.type.spark" }
+          }
+        },
+        {
           "match": "\\b(struct|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.type.$1.spark" },
@@ -111,7 +140,7 @@
           "name": "support.class.module.spark"
         },
         {
-          "match": "\\b(print|assert|int|float|str|vec2|vec3|quat|wait|wait_realtime|wait_frames|wait_until|wait_signal|start|stop_coroutines)\\b(?=\\s*\\()",
+          "match": "\\b(print|assert|assert_eq|assert_ne|int|float|str|vec2|vec3|quat|wait|wait_realtime|wait_frames|wait_until|wait_signal|start|stop_coroutines)\\b(?=\\s*\\()",
           "name": "support.function.builtin.spark"
         },
         {

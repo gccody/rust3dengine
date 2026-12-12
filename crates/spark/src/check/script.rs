@@ -145,6 +145,7 @@ impl<C> Checker<'_, C> {
                     );
                 }
                 let ty = self.resolve_value_type(&p.ty);
+                let ty = ty.filter(|t| self.deny_fn_type(t, "signal parameters", p.ty.span));
                 params.push((p.name.name.clone(), ty));
             }
             self.sym_signal_decl(&decl.name, &params);
@@ -212,6 +213,22 @@ impl<C> Checker<'_, C> {
             );
             return TExpr::error(span);
         };
+        if let ExprKind::Field { .. } = &arg.kind
+            && let Some(st) = self.qualified_interface(arg)
+        {
+            if !recv.ty.is_entity_like() {
+                self.error(
+                    format!("`script` is a method of entities, not of `{}`", recv.ty),
+                    span,
+                );
+                return TExpr::error(span);
+            }
+            return TExpr {
+                kind: recv.kind,
+                ty: Type::Script(st),
+                span,
+            };
+        }
         let ExprKind::Ident(name) = &arg.kind else {
             self.push_diag(
                 Diagnostic::error(
@@ -256,6 +273,9 @@ impl<C> Checker<'_, C> {
                 span,
             );
             return TExpr::error(span);
+        }
+        if st.is_interface() {
+            self.sym_interface_use(&st, arg.span);
         }
         TExpr {
             kind: recv.kind,
@@ -623,6 +643,9 @@ impl<C> Checker<'_, C> {
                     );
                     return TExpr::error(span);
                 };
+                if self.is_fn_value_arg(arg) {
+                    return self.connect_fn_value(sig, connect, arg, &display, span);
+                }
                 let Some(target) = self.check_fn_ref(arg) else {
                     return TExpr::error(span);
                 };
@@ -697,6 +720,77 @@ impl<C> Checker<'_, C> {
                 self.push_diag(d);
                 TExpr::error(span)
             }
+        }
+    }
+
+    /// Is the argument of `connect`/`disconnect` a function value (a lambda
+    /// or a variable of function type) rather than a function's name?
+    fn is_fn_value_arg(&self, arg: &Expr) -> bool {
+        match &arg.kind {
+            ExprKind::Lambda(_) | ExprKind::CallValue { .. } | ExprKind::Index { .. } => true,
+            ExprKind::Ident(name) => match self.lookup_local(name) {
+                Some(b) => matches!(b.ty, Some(Type::Func(_))),
+                None => self
+                    .lookup_global(name)
+                    .is_some_and(|(_, g)| matches!(g.ty, Some(Type::Func(_)))),
+            },
+            _ => false,
+        }
+    }
+
+    /// `signal.connect(f)` with a function value `f`.
+    fn connect_fn_value(
+        &mut self,
+        sig: SignalRef,
+        connect: bool,
+        arg: &Expr,
+        display: &str,
+        span: Span,
+    ) -> TExpr {
+        let want = Type::Func(Rc::new(crate::types::FuncType::new(
+            sig.params.clone(),
+            Type::Unit,
+        )));
+        let f = self.check_expr(arg, Some(&want));
+        if f.is_error() {
+            return TExpr::error(span);
+        }
+        if !connect {
+            self.push_diag(
+                Diagnostic::error("a function value cannot be disconnected", arg.span)
+                    .with_note("every lambda is a new function, so there is nothing to compare it with; connect a named function (`on_opened`) to disconnect it later, or check a flag in the lambda"),
+            );
+            return TExpr::error(span);
+        }
+        if f.ty != want {
+            self.push_diag(
+                Diagnostic::error(
+                    format!("`{display}` passes ({}), so a connected function value must be a `{want}`, found `{}`", sig.params.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "), f.ty),
+                    arg.span,
+                )
+                .with_note("help: take exactly the signal's values: `fn(...) { ... }` with one parameter per value"),
+            );
+            return TExpr::error(span);
+        }
+        let Some(function) = self.connect_dispatcher(&want) else {
+            return TExpr::error(span);
+        };
+        let self_entity = || TExpr {
+            kind: TExprKind::SelfEntity,
+            ty: Type::Entity,
+            span,
+        };
+        let source = sig.source.unwrap_or_else(self_entity);
+        let op = ScriptOp::ConnectValue {
+            signal: Rc::from(sig.name.as_str()),
+            target: Rc::clone(&self.units[0].path),
+            function: Rc::from(function.as_str()),
+        };
+        let imp = self.script_import(&sig.script, op, sig.params, Type::Unit);
+        TExpr {
+            kind: TExprKind::CallHost(imp, vec![source, self_entity(), f]),
+            ty: Type::Unit,
+            span,
         }
     }
 
@@ -836,6 +930,11 @@ impl<C> Checker<'_, C> {
             variables,
             functions,
             signals,
+            implements: self
+                .root_implements
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
         }
     }
 }

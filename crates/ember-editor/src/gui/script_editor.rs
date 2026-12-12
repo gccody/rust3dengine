@@ -75,6 +75,9 @@ const CURRENT_MATCH_BG: Color32 = Color32::from_rgba_premultiplied(0xc2, 0x6e, 0
 
 /// Builds a syntax-highlighted layout job for Spark source. `marks` are byte
 /// ranges to highlight (find matches); `current` is drawn more strongly.
+/// Words that are keywords only at the start of a top-level item.
+const CONTEXTUAL_KEYWORDS: [&str; 5] = ["pub", "signal", "interface", "implements", "test"];
+
 pub fn highlight(
     source: &str,
     font: FontId,
@@ -152,8 +155,32 @@ pub fn highlight(
                 // elsewhere: a type only after `:` or `->`.
                 let asset_type = matches!(prev_kind, Some(TokenKind::Colon | TokenKind::Arrow))
                     && ember_runtime::bindings::asset_type_extensions(name).is_some();
+                // Contextual keywords (`pub`, `signal`, `interface`,
+                // `implements`) start a top-level item and are followed
+                // by a name or a declaration keyword; anywhere else they
+                // are ordinary names.
+                let at_item_start = matches!(
+                    prev_kind,
+                    None | Some(TokenKind::Newline | TokenKind::Semi | TokenKind::RBrace)
+                ) || (name != "pub"
+                    && matches!(prev_kind, Some(TokenKind::Ident(p)) if p == "pub"));
+                let next_starts_item = tokens.get(i + 1).is_some_and(|n| {
+                    if name == "test" {
+                        // `test "name" { ... }`
+                        return matches!(n.kind, TokenKind::Str(_));
+                    }
+                    matches!(
+                        n.kind,
+                        TokenKind::Ident(_) | TokenKind::Fn | TokenKind::Var | TokenKind::Let
+                    )
+                });
                 if TYPE_NAMES.contains(&name.as_str()) || asset_type {
                     syntax::TYPE
+                } else if at_item_start
+                    && next_starts_item
+                    && CONTEXTUAL_KEYWORDS.contains(&name.as_str())
+                {
+                    syntax::KEYWORD
                 } else if matches!(prev_kind, Some(TokenKind::Fn)) && is_hook(name) {
                     syntax::HOOK
                 } else if matches!(prev_kind, Some(TokenKind::Fn)) || next_is_call {
@@ -913,6 +940,25 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     // first, in order, so the completion rule below sees the finished word
     // (and letters land before the newline, not after); the rest is applied
     // after the completion list had its say about that key.
+    // Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y are the editor's own (one step per
+    // edit group, never a step that only moves the caret), and an edit
+    // that starts a new group marks an undo point first.
+    let mut edit_kind = None;
+    if has_focus {
+        if let Some(redo) = u.input_mut(|i| take_undo_key(&mut i.events)) {
+            status_after = Some(undo_doc(u.ctx(), editor_id, doc, path, redo));
+        }
+        edit_kind = u.input(|i| first_edit_kind(&i.events));
+        if let Some(kind) = edit_kind {
+            let sel = egui::TextEdit::load_state(u.ctx(), editor_id)
+                .and_then(|s| s.cursor.char_range())
+                .map(|r| (r.secondary.index.0, r.primary.index.0));
+            if undo_boundary(doc.undo_group.as_ref(), kind, sel) {
+                record_undo_point(u.ctx(), editor_id, &doc.text);
+            }
+        }
+    }
+    let text_at_start = (doc.text.len(), edit_kind.is_some());
     let flushed = has_focus && apply_typing(u, editor_id, doc, super::code_input::Until::Confirm);
     let mut typed_now = flushed;
     let cursor_state = egui::TextEdit::load_state(u.ctx(), editor_id)
@@ -1349,6 +1395,18 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                     {
                         new_cursor = Some(c);
                     }
+                }
+                // The edit group continues from where this edit left the
+                // caret.
+                if let Some(kind) = edit_kind
+                    && text_at_start.1
+                    && (typed_now || doc.text != before)
+                    && let Some(r) = out.cursor_range
+                {
+                    doc.undo_group = Some(UndoGroup {
+                        kind,
+                        caret: new_cursor.unwrap_or(r.primary.index.0),
+                    });
                 }
                 // Completion: refresh the list after typing (or Ctrl+Space)
                 // and show it under the cursor.
@@ -2147,6 +2205,150 @@ pub(crate) fn record_undo_point(ctx: &egui::Context, editor: egui::Id, before: &
     state.store(ctx, editor);
 }
 
+/// What an edit does, for grouping edits into undo steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditKind {
+    /// Typing characters.
+    Insert,
+    /// Backspace or Delete.
+    Delete,
+    /// A new line.
+    Newline,
+    /// Paste, Cut or an indentation change: always a step of its own.
+    Block,
+}
+
+/// The run of edits one Ctrl+Z undoes: same kind, each continuing at the
+/// caret where the previous one left it (VS Code's grouping). Moving the
+/// caret, selecting, switching between typing and deleting, a new line or
+/// a paste starts a new group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UndoGroup {
+    /// What the group's edits do.
+    pub kind: EditKind,
+    /// Caret (char index) after the group's last edit.
+    pub caret: usize,
+}
+
+/// The kind of the first edit among a frame's events, if any.
+pub fn first_edit_kind(events: &[egui::Event]) -> Option<EditKind> {
+    events.iter().find_map(|e| match e {
+        egui::Event::Text(t) if t == "\n" || t == "\r\n" => Some(EditKind::Newline),
+        egui::Event::Text(t) if t.contains('\n') => Some(EditKind::Block),
+        egui::Event::Text(t) if !t.is_empty() => Some(EditKind::Insert),
+        egui::Event::Paste(_) | egui::Event::Cut => Some(EditKind::Block),
+        egui::Event::Key {
+            key, pressed: true, ..
+        } => match key {
+            egui::Key::Backspace | egui::Key::Delete => Some(EditKind::Delete),
+            egui::Key::Enter => Some(EditKind::Newline),
+            egui::Key::Tab => Some(EditKind::Block),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Does an edit of `kind` at selection `sel` (anchor, caret) start a new
+/// undo step after `group`?
+pub fn undo_boundary(
+    group: Option<&UndoGroup>,
+    kind: EditKind,
+    sel: Option<(usize, usize)>,
+) -> bool {
+    let Some(g) = group else {
+        return true;
+    };
+    match sel {
+        Some((anchor, caret)) => {
+            matches!(kind, EditKind::Newline | EditKind::Block)
+                || g.kind != kind
+                || anchor != caret
+                || caret != g.caret
+        }
+        None => true,
+    }
+}
+
+/// Takes the frame's first Undo (`Some(false)`) or Redo (`Some(true)`)
+/// key press out of `events` (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, Ctrl/Cmd+Y),
+/// so the text widget's own undo never runs.
+pub fn take_undo_key(events: &mut Vec<egui::Event>) -> Option<bool> {
+    let at = events.iter().position(|e| {
+        matches!(e, egui::Event::Key { key: egui::Key::Z | egui::Key::Y, pressed: true, modifiers, .. } if modifiers.command)
+    })?;
+    let egui::Event::Key { key, modifiers, .. } = events.remove(at) else {
+        return None;
+    };
+    // Later presses of the same keys this frame are dropped too: one
+    // step per frame, like the text widget.
+    events.retain(|e| {
+        !matches!(e, egui::Event::Key { key: egui::Key::Z | egui::Key::Y, modifiers, .. } if modifiers.command)
+    });
+    Some(key == egui::Key::Y || modifiers.shift)
+}
+
+/// Undoes (`redo`: redoes) one step of `doc`'s text in the editor `editor`.
+/// Points that differ from the current text only by the caret (egui
+/// records the caret with the text) are passed over, so every Undo changes
+/// the text. Returns the status line to show.
+fn undo_doc(
+    ctx: &egui::Context,
+    editor: egui::Id,
+    doc: &mut ScriptDoc,
+    path: &str,
+    redo: bool,
+) -> String {
+    let mut state = egui::TextEdit::load_state(ctx, editor).unwrap_or_default();
+    let n = doc.text.chars().count();
+    let mut current = (
+        state
+            .cursor
+            .char_range()
+            .unwrap_or_else(|| CCursorRange::one(CCursor::new(n))),
+        doc.text.clone(),
+    );
+    let mut undoer = state.undoer();
+    let mut target = None;
+    // Bounded by the undoer's size (it keeps at most 100 points).
+    for _ in 0..256 {
+        let next = if redo {
+            undoer.redo(&current).cloned()
+        } else {
+            undoer.undo(&current).cloned()
+        };
+        let Some(next) = next else { break };
+        let changed = next.1 != doc.text;
+        current = next.clone();
+        target = Some(next);
+        if changed {
+            break;
+        }
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    doc.undo_group = None;
+    let message = match target.filter(|t| t.1 != doc.text) {
+        Some((cursor, text)) => {
+            // Only a step that changes the text is kept: passing over
+            // caret-only points without finding one leaves the history as
+            // it was (Redo still works after a Ctrl+Z with nothing left).
+            state.set_undoer(undoer);
+            doc.text = text;
+            state.cursor.set_char_range(Some(cursor));
+            format!(
+                "{} in {name}",
+                if redo { "Redid typing" } else { "Undid typing" }
+            )
+        }
+        None => format!(
+            "Nothing to {} in {name} (scene changes are undone from the Scene view, Hierarchy or Inspector)",
+            if redo { "redo" } else { "undo" }
+        ),
+    };
+    state.store(ctx, editor);
+    message
+}
+
 /// The editor's undo state for `path`: its undoer and the current
 /// (selection, text) as the undoer sees it.
 fn text_undo_state(
@@ -2182,34 +2384,11 @@ pub fn can_undo_text(ctx: &egui::Context, ui: &UiState, path: &str, redo: bool) 
 /// (after a click on the tab, from the Edit menu): Undo in a script tab
 /// never reaches the scene's history.
 pub fn undo_text(ctx: &egui::Context, ui: &mut UiState, path: &str, redo: bool) {
-    let Some((mut state, current)) = text_undo_state(ctx, ui, path) else {
+    let Some(doc) = ui.scripts.get_mut(path) else {
         return;
     };
-    let mut undoer = state.undoer();
-    let target = if redo {
-        undoer.redo(&current).cloned()
-    } else {
-        undoer.undo(&current).cloned()
-    };
-    state.set_undoer(undoer);
-    let name = path.rsplit('/').next().unwrap_or(path);
-    match target {
-        Some((cursor, text)) => {
-            if let Some(doc) = ui.scripts.get_mut(path) {
-                doc.text = text;
-            }
-            state.cursor.set_char_range(Some(cursor));
-            ui.status(format!(
-                "{} in {name}",
-                if redo { "Redid typing" } else { "Undid typing" }
-            ));
-        }
-        None => ui.status(format!(
-            "Nothing to {} in {name} (scene changes are undone from the Scene view, Hierarchy or Inspector)",
-            if redo { "redo" } else { "undo" }
-        )),
-    }
-    state.store(ctx, editor_id(path));
+    let message = undo_doc(ctx, editor_id(path), doc, path, redo);
+    ui.status(message);
     ctx.memory_mut(|m| m.request_focus(editor_id(path)));
 }
 
@@ -2569,6 +2748,34 @@ mod tests {
     }
 
     #[test]
+    fn highlights_contextual_keywords_only_where_they_start_items() {
+        let src = "import \"shared.spk\"\nimplements shared.Damageable\ninterface Usable {\n    fn use(by: entity)\n}\nsignal died()\npub fn hurt(amount: float) {\n    let signal = 1\n    let f = fn(x: int) => x\n}\ntest \"hurts\" {\n    let test = 2\n}\n";
+        let job = highlight(src, FontId::monospace(13.0), &[], None);
+        // The first occurrence of each word is the item keyword.
+        for kw in ["implements", "interface", "signal", "pub", "test"] {
+            assert_eq!(colors(&job, src, kw), syntax::KEYWORD, "{kw}");
+        }
+        let local = src.find("let signal").unwrap() + 4;
+        let color = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= local && local < s.byte_range.end.0)
+            .map(|s| s.format.color);
+        assert_eq!(
+            color,
+            Some(syntax::TEXT),
+            "a local named `signal` is a name"
+        );
+        let local = src.find("let test").unwrap() + 4;
+        let color = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= local && local < s.byte_range.end.0)
+            .map(|s| s.format.color);
+        assert_eq!(color, Some(syntax::TEXT), "a local named `test` is a name");
+    }
+
+    #[test]
     fn highlight_survives_garbage_and_unicode() {
         for src in [
             "",
@@ -2850,6 +3057,121 @@ mod tests {
         assert!(ui.scripts["scripts/b.spk"].conflict);
         assert!(ui.scripts["scripts/b.spk"].text.contains("// mine"));
         assert_eq!(dirty_scripts(&ui), vec!["scripts/b.spk".to_string()]);
+    }
+
+    /// Lena's report: after deleting a `match` arm and clicking elsewhere,
+    /// the first Ctrl+Z only moved the caret back (egui records the caret
+    /// with the text); and quick typing was one step with everything
+    /// before it.
+    #[test]
+    fn every_ctrl_z_undoes_one_edit_group_and_changes_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let path = "scripts/a.spk";
+        let original = "fn f() {\n}\n";
+        core.write_script(path, original, false).unwrap();
+        let mut ui = UiState::default();
+        open(&mut core, &mut ui, path);
+        let ctx = egui::Context::default();
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut t = 0.0;
+        let mut frame = |events: Vec<egui::Event>, dt: f64, ui: &mut UiState| {
+            t += dt;
+            ctx.memory_mut(|m| m.request_focus(editor_id(path)));
+            let input = egui::RawInput {
+                events,
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |root| show(root, &mut core, ui, path));
+            out.textures_delta.clear();
+        };
+        let place = |ctx: &egui::Context, a: usize, b: usize| {
+            let mut st = egui::TextEdit::load_state(ctx, editor_id(path)).unwrap();
+            st.cursor
+                .set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+            st.store(ctx, editor_id(path));
+        };
+        let text = |ui: &UiState| ui.scripts[path].text.clone();
+        frame(vec![], 0.1, &mut ui);
+        place(&ctx, 8, 8);
+        // Type two arms quickly (no pause between the edits).
+        frame(vec![egui::Event::Text("\n".into())], 0.1, &mut ui);
+        for c in ["A", " ", "=", ">", " ", "a"] {
+            frame(vec![egui::Event::Text(c.into())], 0.1, &mut ui);
+        }
+        frame(vec![egui::Event::Text("\n".into())], 0.1, &mut ui);
+        for c in ["B", " ", "=", ">", " ", "b"] {
+            frame(vec![egui::Event::Text(c.into())], 0.1, &mut ui);
+        }
+        let typed = text(&ui);
+        assert!(
+            typed.contains("A => a") && typed.contains("B => b"),
+            "{typed}"
+        );
+        // Pause, select the second arm and delete it, then click away and
+        // pause again (egui records the clicked caret with the text).
+        frame(vec![], 2.0, &mut ui);
+        frame(vec![], 0.1, &mut ui);
+        let b_at = typed.chars().collect::<String>().find("B => b").unwrap();
+        place(&ctx, b_at, b_at + 6);
+        frame(vec![], 0.1, &mut ui);
+        frame(
+            vec![key(egui::Key::Backspace, egui::Modifiers::NONE)],
+            0.1,
+            &mut ui,
+        );
+        let deleted = text(&ui);
+        assert!(!deleted.contains("B => b"), "{deleted}");
+        place(&ctx, 0, 0);
+        frame(vec![], 0.1, &mut ui);
+        frame(vec![], 2.0, &mut ui);
+        frame(vec![], 0.1, &mut ui);
+        // The first Ctrl+Z brings the arm back.
+        frame(
+            vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+            0.1,
+            &mut ui,
+        );
+        assert_eq!(text(&ui), typed, "the deleted arm is back");
+        // The next one undoes the second arm's typing only.
+        frame(
+            vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+            0.1,
+            &mut ui,
+        );
+        let step = text(&ui);
+        assert!(
+            step.contains("A => a") && !step.contains("B => b"),
+            "{step}"
+        );
+        // Undo all the way, then redo once: every step changes the text.
+        let mut seen = vec![step.clone()];
+        for _ in 0..10 {
+            frame(
+                vec![key(egui::Key::Z, egui::Modifiers::COMMAND)],
+                0.1,
+                &mut ui,
+            );
+            if text(&ui) == *seen.last().unwrap() {
+                break;
+            }
+            seen.push(text(&ui));
+        }
+        assert_eq!(seen.last().unwrap(), original, "{seen:#?}");
+        frame(
+            vec![key(egui::Key::Y, egui::Modifiers::COMMAND)],
+            0.1,
+            &mut ui,
+        );
+        assert_ne!(text(&ui), original, "redo changes the text");
+        assert_eq!(text(&ui), seen[seen.len() - 2]);
     }
 
     #[test]

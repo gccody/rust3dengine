@@ -562,8 +562,9 @@ fn the_guide_examples_compile_against_the_plugin_api() {
         let end = body.find("```").unwrap();
         let code = &body[..end];
         let diags = core.lint_plugin_source("editor/example.spk", code, &HashMap::new());
+        // Readers copy these verbatim: no errors and no warnings.
         assert!(
-            diags.iter().all(|d| !d.is_error()),
+            diags.is_empty(),
             "{code}\n{:?}",
             diags.iter().map(ToString::to_string).collect::<Vec<_>>()
         );

@@ -773,6 +773,9 @@ impl<'r, C> Checker<'r, C> {
                     return Some(nt.ty());
                 }
                 if let Some(st) = self.script_named(name) {
+                    if st.is_interface() {
+                        self.sym_interface_use(&st, t.span);
+                    }
                     return Some(Type::Script(st));
                 }
                 // Host asset types (`prefab`, `sound`) are paths: `str`.
@@ -794,6 +797,15 @@ impl<'r, C> Checker<'r, C> {
                     return None;
                 };
                 self.sym_module_use(u, module.span);
+                if let Some(st) = self.units[u]
+                    .scripts
+                    .get(&name.name)
+                    .filter(|st| st.is_interface())
+                    .cloned()
+                {
+                    self.sym_interface_use(&st, name.span);
+                    return Some(Type::Script(st));
+                }
                 match self.units[u].types.get(&name.name).cloned() {
                     Some(nt) => {
                         self.sym_named_type(&nt, name.span);
@@ -806,6 +818,7 @@ impl<'r, C> Checker<'r, C> {
                     }
                 }
             }
+            TypeExprKind::Func { params, ret } => self.resolve_fn_type(params, ret.as_deref()),
             TypeExprKind::Array(inner) => {
                 let elem = self.resolve_type(inner)?;
                 if elem == Type::Unit {

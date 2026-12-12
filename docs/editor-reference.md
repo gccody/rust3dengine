@@ -284,10 +284,22 @@ editor (or press **F9** on a line): a red dot marks a breakpoint. Press
 and the **Debug** panel shows the call stack, the local variables and the
 script's variables. Hover a name in the paused script to see its value;
 click a long value in the Debug panel to read all of it. Step with **F10**
-(over), **F11** (into) and **Shift+F11** (out), continue with **F5**. A step
+(over), **F11** (into) and **Shift+F11** (out), continue with **F5** (the
+Debug panel's buttons are labelled; hover a button, also the glyphs in the
+title bar, for its shortcut and what it does). A step
 past the end of a hook stops at the next line the game runs, and the Debug
 panel says where that is ("Now in camera.spk · on_update of Camera");
-stepping *out* of a hook simply continues. Right-click a line number for
+stepping *out* of a hook simply continues. Signals and messages are
+delivered after the code that emitted or sent them returns, so a function
+connected to a signal, or an `on_message` handler, has no caller on the
+stack: stopped in one, the call stack shows below a link line *where it
+came from* ("signal `opened` emitted by Door", "message `combat.Hit` sent
+by Player") and the sender's frames as they were at the emit or send
+(dimmed; click one to open its line; they are recorded while breakpoints
+are set). Stepping past the end of such a function goes on to the next
+function connected to the same emission (or the next receiver of the
+same broadcast); otherwise the game continues, and the console says why,
+instead of stopping in an unrelated script. Right-click a line number for
 **Add Conditional Breakpoint…** (stop only when an expression such as
 `hp <= 0` is true, or only on some hits) and **Add Logpoint…** (write a
 message such as `hit by {other.name}, hp {hp}` to the console instead of
@@ -303,9 +315,42 @@ function) shows a grey "not in scope" rather than an error.
 Tick **Pause on errors** to stop at a script's runtime error instead of
 only logging it (it also stops right after a `target.send(...)` whose
 target is not set, which would otherwise only warn); errors in the console
-link to their line. An entity field (`export var target: entity`) that the
+link to their line. While the game runs, a red banner along the top of the
+scene view keeps runtime errors in sight: how many the game has raised
+(every occurrence, also those the console collapses), the latest message,
+a link to its line and which hook it cut short (an error in `on_update`
+skips the rest of that `on_update` every frame, so a HUD drawn after it
+disappears). **Console** shows the console; closing the banner hides it
+until the next error. An entity field (`export var target: entity`) that the
 script uses but that has no entity assigned shows a yellow "not set" note in
-the inspector. An enum field (`export var mode = Mode.Patrol`) is a dropdown
+the inspector.
+
+**Saves Inspector** (View → Saves, Play → Saves Inspector, or "save
+inspector" / "playerprefs" in the command palette) shows what the game has
+saved with `save.*` and `prefs.*`: every save slot of the play-mode store
+(newest first, with its display name, age, size, schema version and
+metadata) and the stored preferences, decoded into keys and values (lists,
+maps and structs unfold), with a filter. While the game runs it also shows
+the **working save** (what scripts have set but not committed yet) and the
+live preferences, refreshed every second. **Delete** removes a slot (click
+twice) and **Delete all saves…** starts fresh; the **Store** box picks where
+play mode keeps saves (in memory, the project's `.ember` folder, or the
+exported game's real player data folder).
+
+**Test Runner** (View → Test Runner; Play → **Run All Tests** and **Run
+Tests in This Script**; "unit tests" in the command palette) lists the
+`test "name" { ... }` blocks of every game script, grouped by file, with a
+mark for passed, failed or not run. **Run All**, the ▶ beside a file and
+the ▶ beside a test run them, each in a fresh, empty game against the
+saved files (scripts with unsaved edits are named above the list). The
+first failure is selected: its message (`assert_eq` shows both values),
+the call stack and its `print` output; click the test or a stack line to
+open the script there (double-click a test row). A file whose tests do not
+compile is marked under its name. The same runs from a terminal with
+`ember-editor test --project <dir> [script [test]] [--filter text]` and
+over RPC (`test.run`); see "Testing" in `docs/scripting-api.md`.
+
+An enum field (`export var mode = Mode.Patrol`) is a dropdown
 of its variants, and an asset field (`export var enemy: prefab`, also
 `scene`, `material`, `sound`, `texture`, `model`) a file picker offering
 only that kind of file, which also takes files dragged from Assets; a saved

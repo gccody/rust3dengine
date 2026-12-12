@@ -108,6 +108,39 @@ until it is active again. Inactive entities receive no messages either.
 Module names (`input`, `time`, `save`, `display`, ...) cannot be used as
 variable names.
 
+## Function values and lambdas
+
+Functions are values of a function type such as `fn(entity) -> bool`:
+store them in variables and struct fields, pass them to functions, and
+write anonymous ones as lambdas. A lambda copies the local variables it
+uses when it is created; script variables it reads and writes directly.
+
+```spark
+struct Ability { name: str, cooldown: float, use: fn(entity) }
+
+var abilities: [Ability] = []
+
+fn on_start() {
+    let force = 12.0
+    abilities.push(Ability { name: "Push", cooldown: 1.0, use: fn(target) {
+        target.apply_impulse(vec3(0, 0, -force))
+    } })
+    abilities.push(Ability { name: "Mark", cooldown: 5.0, use: mark })
+}
+
+fn mark(target: entity) { target.add_tag("marked") }
+
+fn use_all(target: entity) {
+    for a in abilities { a.use(target) }
+}
+```
+
+Function values stay inside the script that made them (not in `export`
+or `pub` variables, `pub fn` signatures, signals or messages), cannot be
+compared or printed, and cannot wait — `start(fn() { ... })` runs a lambda
+over several frames instead. See "Function values and lambdas" in
+`docs/spark/spec.md`.
+
 ## Coroutines: waiting
 
 A function that calls `wait` runs over several frames as a *coroutine*.
@@ -159,7 +192,8 @@ fn on_collision(other: entity) {  // an event hook that waits
 | `wait_frames(n: int)` | Suspends for `n` frames (`1`: until the next frame). |
 | `wait_until(cond: bool)` | Checks `cond` now, then once a frame, until it is true. |
 | `wait_signal(sig)` | Until the signal (`opened`, or `h.opened` of a script handle) is emitted. |
-| `start(f, args...) -> coroutine` | Starts function `f` of this file as a coroutine. |
+| `start(f, args...) -> coroutine` | Starts function `f` of this file (or a function value) as a coroutine. |
+| `start(fn() { ... }) -> coroutine` | Starts a lambda as a coroutine; it sees copies of the variables around it. |
 | `h.running() -> bool` / `h.stop()` | Query or stop a coroutine this script started. |
 | `stop_coroutines()` | Stops every coroutine of this script. |
 
@@ -348,6 +382,32 @@ signal or a message for the way back. Breakpoints do not stop inside a
 function called through a handle. A handle can be an `export var`: the
 inspector shows an entity picker and warns when the picked entity does not
 run the script.
+
+**Interfaces.** When several scripts share a role (barrels, crates and
+enemies can all be hurt), declare an `interface` and let each script
+promise it with `implements`; callers then take a handle to whichever
+script an entity runs:
+
+```text
+// shared.spk
+interface Damageable { fn hurt(amount: float) }
+
+// barrel.spk (crate.spk alike)
+import "scripts/shared.spk"
+implements shared.Damageable
+pub fn hurt(amount: float) { hp -= amount }
+
+// sword.spk
+import "scripts/shared.spk"
+fn on_collision(other: entity) {
+    let d = other.script(shared.Damageable)   // first script implementing it
+    if d.valid() { d.hurt(5.0) }
+}
+```
+
+A script missing one of the interface's functions, or with a different
+signature, does not compile. Interfaces list `pub fn`s only; see §5.11 of
+the [language reference](spark/spec.md).
 
 **Signals.** A script declares the events it announces and emits them;
 others listen without the emitter knowing them:
@@ -602,6 +662,18 @@ in their text form or recorded from a key press, kind, context,
 interaction, threshold and the contexts themselves). Every
 binding of an action is live at once, so keyboard, mouse and every connected
 gamepad all work without a settings menu.
+
+An action name that the project does not define is an error only when the
+call runs, so the script checker looks for them first: in the editor, the
+language server and `ember-editor check`, `input.action_pressed("quiksave")`
+is underlined with "no input action is named \"quiksave\"" and the closest
+action as a quick fix. The same check covers every other name the engine
+looks up at run time: input contexts, audio buses (`audio.set_bus_volume`,
+`audio.play_on`), animation graph parameters and states
+(`set_anim_float`, `play_anim_state`), collision layers (`physics.layer`)
+and the paths of scenes (`scene.load`), prefabs (`world.instantiate`),
+sounds (`audio.play`, `play_clip`), models, textures and sequences (a file
+that does not exist, or one of the wrong kind).
 
 ```ron
 (
@@ -1997,7 +2069,7 @@ by older engines).
 map of field name to value, an array as a list, a map as a map (`int` and
 `bool` keys as text: `"3"`, `"true"`), an enum variant without values as
 its name (`"Hard"`) and one with values as `{"variant": "Hit", "values":
-[...]}`, a `quat` as a list of 4 floats; the editor's save inspector shows
+[...]}`, a `quat` as a list of 4 floats; the editor's Saves Inspector (View → Saves) shows
 them as such. Entities cannot be saved (handles change between runs): a
 type that contains `entity` is a compile error at the call. Nesting is
 limited to 16 levels of lists and maps.
@@ -2113,6 +2185,56 @@ fn apply_settings(mode: str, fps: int, music: float) {
     if not prefs.save_settings() { debug.warn("could not save settings") }
 }
 ```
+
+## Testing
+
+Write unit tests next to the code they check, in any game script or
+module, as `test "name" { ... }` blocks (language reference §5.12):
+
+```spark
+export var coins: int = 0
+const COIN_VALUE = 5
+
+fn pick_up() {
+    coins += COIN_VALUE
+}
+
+test "a coin is worth five" {
+    pick_up()
+    pick_up()
+    assert_eq(coins, 10)
+}
+
+test "the player starts on the ground" {
+    on_update(0.016)
+    assert(self.position.y >= 0.0, f"y is {self.position.y}")
+}
+```
+
+* `assert_eq(a, b)` and `assert_ne(a, b)` compare two values of one type
+  like `==`; a failure shows both (`assert_eq failed: the values differ`,
+  then `left:  1` and `right: 2`). Both, and `assert(cond)`, take an
+  optional message: `assert_eq(hp, 0, "the spike kills")`.
+* Each test runs on its own, in a fresh, empty game: one entity named
+  `Test` is `self`, the file's variables start at their initial values
+  (exported ones at their defaults), and engine functions act on that game
+  (`world.spawn(...)`, `self.position`, physics queries), so nothing one
+  test does is seen by the next. Hooks do not run by themselves: call them
+  (`on_start()`, `on_update(0.5)`) to drive the code. A test cannot wait;
+  `print` output is shown with its result.
+* A test fails at the first runtime error, with the message and the line
+  (and the call stack when the failure is in a function it called). An
+  instruction budget stops a test whose loop never ends.
+* Games never contain tests: play mode and exports compile scripts without
+  them, so a broken test does not stop the game. The script editor checks
+  them as you type.
+* Run them from **Play → Run All Tests** (or **Run Tests in This Script**,
+  or the ▶ next to a file or a test in **View → Test Runner**), from a
+  terminal or CI with `ember-editor test --project <dir>` (optionally a
+  script path, a test name and `--filter <text>`; the exit code is non-zero
+  when a test fails), or over RPC (`test.list`, `test.run`). Tests run
+  against the saved files; scripts in `editor/` and `addons/` (editor
+  plugins) are not searched.
 
 ## Script templates
 

@@ -49,6 +49,17 @@ pub(crate) struct InstanceSlot {
     pub(crate) started: bool,
     /// The script did not load or compile: no instance will appear.
     pub(crate) failed: bool,
+    /// Interfaces the script implements (`module.spk#Name`): handles of
+    /// those interfaces reach this slot.
+    pub(crate) implements: Vec<String>,
+}
+
+impl InstanceSlot {
+    /// Does a handle of the script (or interface) at `path` reach this
+    /// slot?
+    pub(crate) fn answers(&self, path: &str) -> bool {
+        self.path == path || self.implements.iter().any(|i| i == path)
+    }
 }
 
 /// A top-level variable of a running script instance (see
@@ -84,11 +95,15 @@ pub(crate) struct PendingSignal {
     pub(crate) signal: String,
     /// The values passed to `emit`.
     pub(crate) args: Vec<spark::Value>,
+    /// Where it was emitted: the emitting code's stack, innermost first
+    /// (empty when that code ran natively); the debugger shows it under
+    /// the stack of a connected function.
+    pub(crate) site: Vec<crate::scripts::DebugFrame>,
 }
 
 /// A connection made in code (`h.signal.connect(f)`), kept until the game
 /// ends or either entity is destroyed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CodeConnection {
     pub(crate) source: EntityId,
     /// Script declaring the signal.
@@ -98,6 +113,10 @@ pub(crate) struct CodeConnection {
     /// Script declaring `function`.
     pub(crate) target_script: String,
     pub(crate) function: String,
+    /// A connected function value (lambda): passed to `function` (its
+    /// dispatcher) before the signal's values. Dropped when the target
+    /// script is reloaded, since the value belongs to its old code.
+    pub(crate) value: Option<spark::Value>,
 }
 
 /// Spare VMs for calls through script handles (one per nesting level), so

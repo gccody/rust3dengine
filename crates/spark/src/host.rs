@@ -21,6 +21,7 @@
 
 use crate::builtins;
 use crate::lexer::TokenKind;
+use crate::span::Span;
 use crate::types::Type;
 use crate::value::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -71,6 +72,21 @@ pub enum ScriptOp {
         /// The connected function.
         function: Rc<str>,
     },
+    /// `source.signal.connect(f)` where `f` is a function value (a lambda
+    /// or a function used as a value): `args = [source entity, the
+    /// connecting entity, f]`. `target` is the connecting script; calling
+    /// its function `function` with `f` followed by the signal's values
+    /// calls `f`. Function values belong to the code that made them, so a
+    /// host drops these connections when that script is reloaded.
+    ConnectValue {
+        /// The signal.
+        signal: Rc<str>,
+        /// Path of the connecting script.
+        target: Rc<str>,
+        /// The function that calls the value (its function type's
+        /// dispatcher).
+        function: Rc<str>,
+    },
     /// `source.signal.disconnect(target.function)` (as for `Connect`).
     Disconnect {
         /// The signal.
@@ -96,6 +112,12 @@ pub struct ScriptCall<'a> {
     pub params: &'a [Type],
     /// The result type (`unit` except for `Valid`, `Get` and `Call`).
     pub ret: &'a Type,
+    /// For `Emit`: the call stack of the emitting code, innermost frame
+    /// first, so a host can show where a signal came from (a debugger
+    /// stopped in a connected function). Recorded while the VM's debugger
+    /// is armed (breakpoints set or a step pending); empty otherwise and
+    /// for other operations.
+    pub site: &'a [crate::vm::TraceFrame],
 }
 
 /// The host side of script handles: receives the host context, the
@@ -140,6 +162,9 @@ pub enum RegistryError {
     Duplicate(String),
     /// A parameter or property type is not allowed (e.g. `unit` parameter).
     InvalidType(String),
+    /// No function or method of this name is registered, or it has no such
+    /// `str` argument (see [`HostRegistry::name_arg`]).
+    Unknown(String),
 }
 
 impl fmt::Display for RegistryError {
@@ -149,11 +174,27 @@ impl fmt::Display for RegistryError {
             RegistryError::Reserved(n) => write!(f, "`{n}` is reserved by a Spark builtin"),
             RegistryError::Duplicate(n) => write!(f, "`{n}` is already registered"),
             RegistryError::InvalidType(m) => write!(f, "invalid type: {m}"),
+            RegistryError::Unknown(m) => write!(f, "{m}"),
         }
     }
 }
 
 impl std::error::Error for RegistryError {}
+
+/// A string literal a script passes where a host function expects a name
+/// (see [`HostRegistry::name_arg`]): `input.action_pressed("jump")`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedLiteral {
+    /// The kind of name the host declared for the argument.
+    pub kind: Rc<str>,
+    /// The string's value.
+    pub text: String,
+    /// Where the argument is (the string literal, or the name of a
+    /// constant holding it).
+    pub span: Span,
+    /// The function called (`input.action_pressed`, `entity.play_anim_state`).
+    pub function: String,
+}
 
 /// A registered host callable.
 pub(crate) struct HostEntry<C> {
@@ -283,6 +324,10 @@ pub struct HostRegistry<C> {
     asset_types: BTreeMap<String, Vec<String>>,
     /// Hooks that must not wait (see [`HostRegistry::forbid_waiting`]).
     no_wait_hooks: HashSet<u32>,
+    /// `str` arguments that name something the host knows (an input
+    /// action, an asset path), by entry: `(parameter index, kind)` (see
+    /// [`HostRegistry::name_arg`]).
+    name_args: HashMap<u32, Vec<(usize, Rc<str>)>>,
 }
 
 impl<C> Default for HostRegistry<C> {
@@ -364,6 +409,7 @@ impl<C> HostRegistry<C> {
             script_host: None,
             asset_types: BTreeMap::new(),
             no_wait_hooks: HashSet::new(),
+            name_args: HashMap::new(),
         }
     }
 
@@ -812,6 +858,62 @@ impl<C> HostRegistry<C> {
             extensions.iter().map(|e| e.to_ascii_lowercase()).collect(),
         );
         Ok(())
+    }
+
+    /// Declares that argument `arg` (0-based, as scripts write the call;
+    /// a method's receiver is not counted) of the registered function or
+    /// method `qualified` (`input.action_pressed`, `entity.play_anim_state`)
+    /// names something of `kind`, a host-defined category such as an input
+    /// action or an asset type. A call passing a string literal there is
+    /// listed by [`Module::named_literals`](crate::Module::named_literals),
+    /// so a host that knows the project can check the name before the game
+    /// runs (an editor warning "no input action `quiksave`").
+    ///
+    /// # Errors
+    /// [`RegistryError::Unknown`] if nothing of that name is registered or
+    /// the argument is not a `str`; [`RegistryError::InvalidName`] for an
+    /// invalid `kind`.
+    pub fn name_arg(
+        &mut self,
+        qualified: &str,
+        arg: usize,
+        kind: &str,
+    ) -> Result<(), RegistryError> {
+        check_name(kind)?;
+        let (owner, name) = qualified
+            .rsplit_once('.')
+            .ok_or_else(|| RegistryError::Unknown(format!("`{qualified}` is not `module.name`")))?;
+        let module = self.modules.get(owner).and_then(|m| m.get(name)).copied();
+        let method = || {
+            self.methods
+                .iter()
+                .find(|(t, _)| t.to_string() == owner)
+                .and_then(|(_, m)| m.get(name))
+                .copied()
+        };
+        let (id, param) = match (module, method()) {
+            (Some(id), _) => (id, arg),
+            (None, Some(id)) => (id, arg + 1),
+            (None, None) => {
+                return Err(RegistryError::Unknown(format!(
+                    "no host function `{qualified}` is registered"
+                )));
+            }
+        };
+        if self.entries[id as usize].params.get(param) != Some(&Type::Str) {
+            return Err(RegistryError::Unknown(format!(
+                "argument {arg} of `{qualified}` is not a `str`"
+            )));
+        }
+        let list = self.name_args.entry(id).or_default();
+        list.retain(|(p, _)| *p != param);
+        list.push((param, Rc::from(kind)));
+        Ok(())
+    }
+
+    /// The named arguments of entry `id`: `(parameter index, kind)`.
+    pub(crate) fn name_args(&self, id: u32) -> &[(usize, Rc<str>)] {
+        self.name_args.get(&id).map_or(&[], Vec::as_slice)
     }
 
     /// The file extensions of asset type `name`, or `None` if it is not

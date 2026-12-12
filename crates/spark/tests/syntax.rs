@@ -418,10 +418,10 @@ fn syntax_error_messages() {
             13,
         ),
         (
-            "fn f() {\n    (a)(1)\n}",
-            "only named functions can be called",
+            "fn f() {\n    let g = fn(x: int) x\n}",
+            "expected `{` or `=>` after the lambda's parameters",
             2,
-            8,
+            24,
         ),
         ("fn () { }", "expected function name, found `(`", 1, 4),
         (

@@ -17,9 +17,62 @@ pub struct Program {
     pub types: Vec<TypeDecl>,
     /// `signal` declarations in source order.
     pub signals: Vec<SignalDecl>,
+    /// `interface` declarations in source order.
+    pub interfaces: Vec<InterfaceDecl>,
+    /// `implements` declarations in source order.
+    pub implements: Vec<ImplementsDecl>,
+}
+
+/// `interface Name { fn method(params) -> ret ... }`: functions a script
+/// promises to have as `pub fn`s (see `implements`), so handles of the
+/// interface reach any script that implements it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InterfaceDecl {
+    /// Interface name.
+    pub name: Ident,
+    /// Required functions (bodies are not allowed).
+    pub methods: Vec<InterfaceMethod>,
+    /// Span of the whole declaration.
+    pub span: Span,
+}
+
+/// One function of an [`InterfaceDecl`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct InterfaceMethod {
+    /// Function name.
+    pub name: Ident,
+    /// Parameters.
+    pub params: Vec<Param>,
+    /// Result type (`None`: nothing).
+    pub ret: Option<TypeExpr>,
+    /// Span of the signature.
+    pub span: Span,
+}
+
+/// `implements Name` / `implements module.Name` in a script.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImplementsDecl {
+    /// The interface (one name, or a module alias and a name).
+    pub path: Vec<Ident>,
+    /// Span of the whole declaration.
+    pub span: Span,
 }
 
 impl Program {
+    /// Removes the `test` blocks (code that is not being tested compiles
+    /// without them).
+    pub fn strip_tests(&mut self) {
+        self.items.retain(|i| !matches!(i, Item::Fn(f) if f.test));
+    }
+
+    /// The `test` blocks: `(name as written, declaration)` in source order.
+    pub fn tests(&self) -> impl Iterator<Item = (&str, &FnDecl)> {
+        self.items.iter().filter_map(|i| match i {
+            Item::Fn(f) if f.test => Some((test_name(&f.name.name), f)),
+            _ => None,
+        })
+    }
+
     /// Is the file a *script* — something attached to entities, with
     /// per-instance state — rather than a module of shared functions,
     /// constants and types? A script declares a variable (`var`,
@@ -28,11 +81,29 @@ impl Program {
     #[must_use]
     pub fn is_script(&self) -> bool {
         !self.signals.is_empty()
+            || !self.implements.is_empty()
             || self.items.iter().any(|i| match i {
                 Item::Fn(f) => f.public,
                 Item::Global(g) => !g.constant && (g.mutable || g.export || g.public),
             })
     }
+}
+
+/// The name of a test as its author wrote it, from its function name
+/// (`test "adds up"` gives `adds up`); other names are returned as they
+/// are.
+#[must_use]
+pub fn test_name(function: &str) -> &str {
+    function
+        .strip_prefix("test \"")
+        .and_then(|n| n.strip_suffix('"'))
+        .unwrap_or(function)
+}
+
+/// The function name of the test called `name` (`test "name"`).
+#[must_use]
+pub fn test_function_name(name: &str) -> String {
+    format!("test \"{name}\"")
 }
 
 /// `signal name(params)`: an event the script emits (`name.emit(...)`) and
@@ -193,6 +264,14 @@ pub enum TypeExprKind {
     Array(Box<TypeExpr>),
     /// A map type `{K: V}`.
     Map(Box<TypeExpr>, Box<TypeExpr>),
+    /// A function type `fn(int, str) -> bool` (`ret` is `None` for
+    /// functions returning nothing).
+    Func {
+        /// Parameter types.
+        params: Vec<TypeExpr>,
+        /// Result type.
+        ret: Option<Box<TypeExpr>>,
+    },
 }
 
 /// A function declaration.
@@ -201,6 +280,11 @@ pub struct FnDecl {
     /// `pub fn`: callable through the script's handle by other scripts
     /// (top-level functions of scripts only).
     pub public: bool,
+    /// A `test "name" { ... }` block: a function without parameters that
+    /// only the test runner calls. Its `name` is `test "name"` (spanning
+    /// the string), which no code can call, and it is compiled only when
+    /// tests are asked for (see `CompileOptions::tests`).
+    pub test: bool,
     /// Function name.
     pub name: Ident,
     /// Parameters (types are mandatory).
@@ -563,6 +647,8 @@ impl Expr {
             | ExprKind::Bool(_)
             | ExprKind::Ident(_)
             | ExprKind::SelfRef => 0,
+            ExprKind::Lambda(l) => l.body_height,
+            ExprKind::CallValue { callee, args } => callee.height.max(max_height(args)),
             ExprKind::Unary(_, e) => e.height,
             ExprKind::Binary(_, a, b) => a.height.max(b.height),
             ExprKind::Call { args, .. } | ExprKind::Array(args) => max_height(args),
@@ -664,6 +750,54 @@ pub enum ExprKind {
     Map(Vec<(Expr, Expr)>),
     /// `f"text {expr} {x:.2}"`.
     Format(Vec<FormatPart>),
+    /// A lambda: `fn(x: int) -> int { return x * 2 }` or
+    /// `fn(x) => x * 2`.
+    Lambda(Box<Lambda>),
+    /// A call of a function value that is not a plain name:
+    /// `handlers[i](x)`, `make_adder(2)(3)`, `(f)(x)`.
+    CallValue {
+        /// The expression producing the function value.
+        callee: Box<Expr>,
+        /// Arguments.
+        args: Vec<Expr>,
+    },
+}
+
+/// A lambda expression (an anonymous function that captures the variables
+/// it uses by value).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lambda {
+    /// Parameters; a type may be left out where the lambda's function type
+    /// is known from context (`list.sort_by(fn(a, b) => a < b)`).
+    pub params: Vec<LambdaParam>,
+    /// Declared return type (`-> T`).
+    pub ret: Option<TypeExpr>,
+    /// The body.
+    pub body: LambdaBody,
+    /// Span of the `fn` keyword.
+    pub fn_span: Span,
+    /// Height of the deepest expression in the body: the lambda counts as
+    /// that deep, which keeps the nesting bound of the whole expression
+    /// (see [`Expr::height`]) meaningful.
+    pub body_height: u32,
+}
+
+/// A lambda parameter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LambdaParam {
+    /// Parameter name.
+    pub name: Ident,
+    /// Parameter type, if written.
+    pub ty: Option<TypeExpr>,
+}
+
+/// The body of a [`Lambda`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum LambdaBody {
+    /// `{ statements }`.
+    Block(Block),
+    /// `=> expr`: returns the expression's value.
+    Expr(Box<Expr>),
 }
 
 /// A piece of a format string.

@@ -229,3 +229,32 @@ fn handle_members_and_signals_name_the_declaring_script() {
         ix.symbol(&take)
     );
 }
+
+#[test]
+fn interfaces_are_symbols_in_declarations_implements_and_handles() {
+    let shared = "interface Damageable {\n    fn hurt(amount: float)\n}\n";
+    let src = "import \"scripts/shared.spk\"\nimplements shared.Damageable\npub fn hurt(amount: float) {\n}\nfn poke(e: entity) {\n    e.script(shared.Damageable).hurt(1.0)\n}\n";
+    let mut reg = registry();
+    reg.enable_script_handles(|_: &mut (), _, _| Ok(Value::Unit));
+    let mut files = SourceMap::new().with("scripts/shared.spk", shared);
+    let ix = index_symbols(src, "scripts/barrel.spk", &reg, &mut files);
+    let key = key_at(&ix, src, "Damageable", 0);
+    assert_eq!(key.kind, SymbolKind::Interface);
+    assert_eq!(key.file, "scripts/shared.spk");
+    assert_eq!(key_at(&ix, src, "Damageable", 1), key, "the handle's type");
+    assert_eq!(starts(&ix, &key).len(), 2, "implements and script()");
+    assert!(
+        ix.symbol(&key).is_some_and(|s| s.span.is_some()),
+        "goto works"
+    );
+
+    let mut files = SourceMap::new();
+    let own = index_symbols(shared, "scripts/shared.spk", &reg, &mut files);
+    let decl = key_at(&own, shared, "Damageable", 0);
+    assert_eq!(decl, key, "the declaration has the same key");
+    assert!(
+        own.at(shared.find("Damageable").unwrap())
+            .unwrap()
+            .declaration
+    );
+}

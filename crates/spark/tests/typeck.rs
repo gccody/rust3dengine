@@ -538,12 +538,9 @@ fn reserved_names() {
         2,
         13,
     );
-    assert_error(
-        "fn g() { }\nfn f() {\n    let m = g\n}",
-        "`g` is a function; call it with `g(...)`",
-        3,
-        13,
-    );
+    // A function named without a call is a function value (§5.10);
+    // using it as a number says what it is.
+    assert_error("fn g() { }\nfn f() {\n    let m = g + 1\n}", "fn()", 3, 13);
     assert_error(
         "fn f() {\n    let p = math.pi\n}",
         "`math` is a module; module members must be called, e.g. `math.pi()`",
@@ -688,6 +685,21 @@ fn warnings_do_not_fail_compilation() {
     assert_eq!(w[1].message, "unused expression result");
     let m = compile_ok("fn g(a: int) {\n    a == 1\n}");
     assert!(m.warnings()[0].notes[0].contains("did you mean"));
+}
+
+/// Calls whose result is optional to use (a coroutine handle, `wait`, a
+/// popped element, a script function's result) are valid statements, as
+/// in C# and GDScript; only value-only expressions are flagged.
+#[test]
+fn calls_used_as_statements_are_not_unused_results() {
+    let src = "fn die_slowly() {\n    wait(0.05)\n    wait_frames(1)\n    wait_until(true)\n}\nfn score() -> int {\n    return 1\n}\nfn f() {\n    start(die_slowly)\n    let c = start(die_slowly)\n    c.stop()\n    c.running()\n    score()\n    var a = [1, 2]\n    a.pop()\n    let m: {str: int} = {}\n    m.remove(\"x\")\n    a.len() > 0 and m.remove(\"y\")\n}";
+    let m = compile_ok(src);
+    assert!(m.warnings().is_empty(), "{:#?}", m.warnings());
+    // Value-only expressions are still mistakes.
+    let m = compile_ok("fn f(a: int) {\n    a + 1\n    a > 0 and a < 3\n}");
+    let w = m.warnings();
+    assert_eq!(w.len(), 2, "{w:#?}");
+    assert!(w.iter().all(|d| d.message == "unused expression result"));
 }
 
 #[test]

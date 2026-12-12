@@ -529,6 +529,17 @@ impl<'r, C> Checker<'r, C> {
                         continue;
                     }
                     let espan = t.span;
+                    if t.ty.contains_func() {
+                        self.error(
+                            format!(
+                                "cannot format a value of type `{}` (it holds a function)",
+                                t.ty
+                            ),
+                            espan,
+                        );
+                        failed = true;
+                        continue;
+                    }
                     let part = match (precision, &t.ty) {
                         (_, Type::Unit) => {
                             self.error("cannot format a value of type `unit`", espan);
@@ -639,6 +650,9 @@ impl<'r, C> Checker<'r, C> {
         let Some(msg) = self.message_value(args, "send", span) else {
             return TExpr::error(span);
         };
+        if !self.deny_fn_type(&msg.ty, "messages", msg.span) {
+            return TExpr::error(span);
+        }
         TExpr {
             kind: TExprKind::Send(Box::new(target), Box::new(msg)),
             ty: Type::Unit,
@@ -656,6 +670,9 @@ impl<'r, C> Checker<'r, C> {
         let Some(msg) = self.message_value(args, "broadcast", span) else {
             return TExpr::error(span);
         };
+        if !self.deny_fn_type(&msg.ty, "messages", msg.span) {
+            return TExpr::error(span);
+        }
         TExpr {
             kind: TExprKind::Broadcast(Box::new(msg)),
             ty: Type::Unit,

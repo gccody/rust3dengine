@@ -21,6 +21,7 @@
 //! [`Simulation::debug_resume`]: super::Simulation::debug_resume
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use ember_core::{AudioSource, EntityId, Script, world::Uid};
 use spark::{Message, MessageTarget, Value};
@@ -210,6 +211,9 @@ pub(super) struct MessagePump {
     deliveries: usize,
     /// A message being delivered.
     current: Option<Delivering>,
+    /// A handler of the current message ran (so a pending step may have
+    /// begun in one, see `ScriptRuntime::end_step_after_delivery`).
+    ran: bool,
 }
 
 /// A message on its way to its receivers: each receiving entity's scripts
@@ -228,6 +232,8 @@ struct Delivering {
     direct: bool,
     /// What the receiver's scripts made of it so far.
     outcome: Option<spark::Delivery>,
+    /// Where it was sent, for the debugger (`None` while it is detached).
+    origin: Option<Rc<crate::scripts::DebugOrigin>>,
 }
 
 /// The script instances of an entity that its list (`script`) still asks
@@ -932,6 +938,49 @@ impl Simulation {
         Flow::Done
     }
 
+    /// Ends a line step that outlived the signal or message receiver it was
+    /// made in (see `ScriptRuntime::end_step_after_delivery`) and says so
+    /// in the console: `what` ran, its `sender` already returned.
+    fn end_step_after_delivery(&mut self, what: &str, sender: &str) {
+        if self.scripts.end_step_after_delivery() {
+            self.state.log.info(
+                "debugger",
+                format!(
+                    "stepped out of {what}: its {sender} already returned, so the game continues"
+                ),
+            );
+        }
+    }
+
+    /// Where `msg` was sent, for the debugger.
+    fn message_origin(&self, msg: &Message) -> crate::scripts::DebugOrigin {
+        let source = EntityId(msg.sender);
+        let mut frames = crate::signals::origin_frames(&msg.trace);
+        if frames.is_empty()
+            && let Some(site) = &msg.site
+        {
+            frames.push(crate::scripts::DebugFrame {
+                function: String::new(),
+                path: site.path.to_string(),
+                line: site.line,
+                col: site.col,
+            });
+        }
+        let script = frames
+            .first()
+            .map(|f| f.path.clone())
+            .or_else(|| self.state.script_path(source).map(str::to_string))
+            .unwrap_or_default();
+        crate::scripts::DebugOrigin {
+            kind: crate::scripts::OriginKind::Message,
+            name: crate::messages::type_name(&msg.value),
+            source: msg.sender,
+            source_name: self.state.world.name(source),
+            script,
+            frames,
+        }
+    }
+
     /// Delivers the next queued message (see [`crate::messages`]): budgets,
     /// dead receivers, broadcasts, every script of a receiver in list
     /// order. A lifecycle pass follows if any handler ran.
@@ -987,9 +1036,14 @@ impl Simulation {
                     pump.current = Some(d);
                     continue;
                 };
+                pump.ran = true;
+                self.scripts.call_origin = d.origin.clone();
                 let (delivery, flow) =
                     self.scripts
                         .deliver_debuggable(&mut self.state, id, serial, &d.msg);
+                if flow == Flow::Done {
+                    self.scripts.call_origin = None;
+                }
                 d.outcome = crate::scripts::merge_delivery(d.outcome, delivery);
                 d.slot += 1;
                 pump.current = Some(d);
@@ -998,6 +1052,11 @@ impl Simulation {
                     return Flow::Paused;
                 }
                 continue;
+            }
+            // The next message (or the rest of the frame) is not where a
+            // step made in a handler of the last one should stop.
+            if std::mem::take(&mut pump.ran) {
+                self.end_step_after_delivery("an `on_message` handler", "sender");
             }
             let Some(msg) = self.state.messages.pop_front() else {
                 break;
@@ -1017,6 +1076,10 @@ impl Simulation {
                 break;
             }
             pump.processed += 1;
+            let origin = self
+                .scripts
+                .is_debugging()
+                .then(|| Rc::new(self.message_origin(&msg)));
             match msg.target {
                 MessageTarget::Entity(raw) => {
                     let id = EntityId(raw);
@@ -1038,6 +1101,7 @@ impl Simulation {
                         slot: 0,
                         direct: true,
                         outcome: None,
+                        origin,
                     });
                 }
                 MessageTarget::Broadcast => {
@@ -1049,6 +1113,7 @@ impl Simulation {
                         slot: 0,
                         direct: false,
                         outcome: None,
+                        origin,
                     });
                 }
             }
@@ -1060,8 +1125,6 @@ impl Simulation {
         Flow::Done
     }
 
-    /// Delivers the signals of `pump` (see [`crate::signals`]): each
-    /// connected function is its own debuggable call.
     /// Runs the coroutine pass from host `next` on: one coroutine per
     /// step, so a pause in the debugger stops right after it and the
     /// signals it emitted are delivered before the next one runs.
@@ -1085,15 +1148,41 @@ impl Simulation {
         Flow::Done
     }
 
+    /// Delivers the signals of `pump` (see [`crate::signals`]): each
+    /// connected function is its own debuggable call.
     fn signals(&mut self, mut pump: Box<crate::signals::SignalPump>) -> Flow {
-        let Some((id, serial, function, args)) = pump.next(&mut self.state) else {
+        let before = pump.origin();
+        let next = pump.next(&mut self.state);
+        let origin = pump.origin();
+        // A step made in a connected function that ran to its end: the
+        // next connected function of the same emission is where it stops;
+        // anything else (the game's next hook) is not "the caller".
+        let same_emission =
+            next.is_some() && matches!((&before, &origin), (Some(a), Some(b)) if Rc::ptr_eq(a, b));
+        if pump.ran && !same_emission {
+            let what = before.as_ref().map_or_else(
+                || "the event function".to_string(),
+                |o| format!("signal `{}`", o.name),
+            );
+            self.end_step_after_delivery(&what, "emitter");
+        }
+        let Some((id, serial, function, args)) = next else {
             return Flow::Done;
         };
+        pump.ran = true;
         self.steps.push_front(Step::Signals(pump));
         if !self.state.is_alive(id) || !self.state.world.is_active(id) {
             return Flow::Done;
         }
-        self.scripts
-            .call_function_debuggable(&mut self.state, id, serial, &function, &args)
+        // The debugger shows where the signal came from while the
+        // connected function is paused.
+        self.scripts.call_origin = origin;
+        let flow =
+            self.scripts
+                .call_function_debuggable(&mut self.state, id, serial, &function, &args);
+        if flow == Flow::Done {
+            self.scripts.call_origin = None;
+        }
+        flow
     }
 }

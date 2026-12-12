@@ -443,6 +443,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::signals::register(&mut r);
     crate::bindings_ui::register(&mut r)?;
     crate::bindings_scene::register(&mut r)?;
+    crate::bindings_names::register(&mut r)?;
     Ok((r, hooks))
 }
 

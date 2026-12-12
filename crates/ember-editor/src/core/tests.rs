@@ -162,6 +162,78 @@ fn scripts_are_checked_before_saving() {
     assert!(core.write_script("scripts/x.txt", "", false).is_err());
 }
 
+/// Every runtime error is counted (the console reports a repeating one
+/// once) and the latest names the hook it cut short: what the error banner
+/// and `play.state` show.
+#[test]
+fn play_errors_count_every_occurrence_and_name_the_hook() {
+    let (_dir, mut core) = project();
+    core.set_audio_enabled(false);
+    core.write_script(
+        "scripts/hud.spk",
+        "fn on_update(dt: float) {\n    let a = [1]\n    let b = a[5]\n}",
+        false,
+    )
+    .unwrap();
+    let cube = core.world.find_by_name("Cube").unwrap();
+    core.edit("Add script", |w, _| {
+        w.insert(cube, ember_runtime::core::Script::new("scripts/hud.spk"))
+            .map_err(|e| EditorError::Invalid(e.to_string()))
+    })
+    .unwrap();
+    assert!(core.play_errors().is_none());
+    core.start_play().unwrap();
+    core.step(5, 1.0 / 60.0).unwrap();
+    let errors = core.play_errors().unwrap();
+    assert!(errors.count >= 5, "{errors:?}");
+    let latest = errors.latest.as_ref().unwrap();
+    assert_eq!((latest.path.as_str(), latest.line), ("scripts/hud.spk", 3));
+    assert_eq!(latest.hook, "on_update");
+    let state = crate::rpc::methods::dispatch(
+        &mut core,
+        None,
+        "play.state",
+        &serde_json::json!({}),
+        &mut crate::rpc::methods::Effects::default(),
+    )
+    .unwrap();
+    assert_eq!(state["latest_error"]["hook"], "on_update");
+    assert!(state["errors"].as_u64().unwrap() >= 5);
+    core.stop_play();
+    assert!(core.play_errors().is_none());
+}
+
+/// Names the engine looks up at run time are checked against the project
+/// before the game runs: an input action, a sound path, an audio bus.
+#[test]
+fn unknown_input_actions_and_paths_are_warned_with_a_quick_fix() {
+    let (dir, core) = project();
+    std::fs::write(
+        dir.path().join("input.ron"),
+        "(version: 1, actions: {\"quicksave\": (bindings: [Key(F5)]), \"jump\": (bindings: [Key(Space)])})",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("sounds")).unwrap();
+    std::fs::write(dir.path().join("sounds/coin.wav"), b"RIFF").unwrap();
+    find_lint::project_files_changed();
+    let src = "fn on_update(dt: float) {\n    if input.action_pressed(\"quiksave\") { }\n    if input.action_down(\"jump\") { }\n    audio.play(\"sounds/coin.wav\")\n    audio.play(\"sounds/con.wav\")\n    audio.play_on(\"sounds/coin.wav\", \"sfx\")\n    audio.play_on(\"sounds/coin.wav\", \"musik\")\n}\n";
+    let diags = core.lint_script_source("scripts/inventory.spk", src);
+    let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+    assert_eq!(diags.len(), 3, "{messages:#?}");
+    assert!(messages[0].contains("no input action is named \"quiksave\""));
+    assert_eq!(diags[0].suggestion.as_deref(), Some("\"quicksave\""));
+    assert_eq!((diags[0].line, diags[0].col), (2, 29));
+    assert_eq!(diags[1].suggestion.as_deref(), Some("\"sounds/coin.wav\""));
+    assert_eq!(diags[2].suggestion.as_deref(), Some("\"music\""));
+    // `ember-editor check` sees the same.
+    std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    std::fs::write(dir.path().join("scripts/inventory.spk"), src).unwrap();
+    find_lint::project_files_changed();
+    let all = core.lint_all_scripts();
+    assert_eq!(all.len(), 3, "{all:#?}");
+    assert!(all.iter().all(|d| !d.is_error()));
+}
+
 #[test]
 fn play_mode_runs_a_copy_and_supports_hot_reload() {
     let (_dir, mut core) = project();

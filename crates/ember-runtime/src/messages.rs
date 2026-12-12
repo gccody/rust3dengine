@@ -110,6 +110,22 @@ pub(crate) fn warn_unset_target(state: &mut GameState, msg: &Message) {
     );
 }
 
+/// A message value's type as users read it: script types with their
+/// module (`combat.Hit`, two modules may declare types of the same name),
+/// others by kind.
+pub(crate) fn type_name(value: &spark::Value) -> String {
+    let qualified = |module: &str, name: &str| {
+        let file = module.rsplit('/').next().unwrap_or(module);
+        let stem = file.split('.').next().unwrap_or(file);
+        format!("{stem}.{name}")
+    };
+    match value {
+        spark::Value::Struct(s) => qualified(s.ty().module(), s.ty().name()),
+        spark::Value::Enum(e) => qualified(e.ty().module(), e.ty().name()),
+        _ => value.kind_name().to_string(),
+    }
+}
+
 /// Moves messages a script call queued on a VM into the game's message
 /// queue (bounded by [`MAX_QUEUED_MESSAGES`]).
 pub(crate) fn queue_messages(state: &mut GameState, msgs: Vec<Message>) {
@@ -223,19 +239,7 @@ impl ScriptRuntime {
         outcome: Option<Delivery>,
     ) {
         let path = state.script_path(id).unwrap_or("").to_string();
-        let ty = msg.value.kind_name();
-        // Script types are shown with their module (`combat.Hit`): two
-        // modules may declare types of the same name.
-        let qualified = |module: &str, name: &str| {
-            let file = module.rsplit('/').next().unwrap_or(module);
-            let stem = file.split('.').next().unwrap_or(file);
-            format!("{stem}.{name}")
-        };
-        let type_name = match &msg.value {
-            spark::Value::Struct(s) => qualified(s.ty().module(), s.ty().name()),
-            spark::Value::Enum(e) => qualified(e.ty().module(), e.ty().name()),
-            _ => ty.to_string(),
-        };
+        let type_name = type_name(&msg.value);
         if !state
             .message_warned
             .insert((path.clone(), type_name.clone()))

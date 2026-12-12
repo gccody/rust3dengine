@@ -1079,6 +1079,18 @@ impl<C> HostImport<C> {
     /// Calls the host function.
     #[inline]
     pub(crate) fn call(&self, ctx: &mut C, args: &[Value]) -> Result<Value, String> {
+        self.call_at(ctx, args, &[])
+    }
+
+    /// Calls the host function; a script-handle operation receives `site`,
+    /// the stack of the calling code (see [`ScriptCall::site`]).
+    #[inline]
+    pub(crate) fn call_at(
+        &self,
+        ctx: &mut C,
+        args: &[Value],
+        site: &[crate::vm::TraceFrame],
+    ) -> Result<Value, String> {
         match &self.func {
             ImportFn::Plain(f) => f(ctx, args),
             ImportFn::Generic(f, ty) => f(ctx, args, ty),
@@ -1089,10 +1101,17 @@ impl<C> HostImport<C> {
                     op: &op.op,
                     params: &op.params,
                     ret: &op.ret,
+                    site,
                 },
                 args,
             ),
         }
+    }
+
+    /// Is this a signal emission (whose host call gets the emitting
+    /// stack)?
+    pub(crate) fn is_emit(&self) -> bool {
+        matches!(&self.func, ImportFn::Script(_, k) if matches!(k.op, crate::host::ScriptOp::Emit(_)))
     }
 
     /// Is this a script-handle operation? Its errors are the host's whole
@@ -1126,6 +1145,21 @@ pub struct GlobalInfo {
     pub exported: bool,
 }
 
+/// A `test "name" { ... }` block of a module compiled with tests (see
+/// [`Module::tests`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestInfo {
+    /// The name as written.
+    pub name: String,
+    /// The function to call (`Instance::call` with this name and no
+    /// arguments): `test "name"`.
+    pub function: String,
+    /// 1-based line of the `test` keyword.
+    pub line: u32,
+    /// 1-based column of the `test` keyword.
+    pub col: u32,
+}
+
 /// Metadata about an `export var`, for editors and serialization.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExportInfo {
@@ -1149,6 +1183,9 @@ pub struct ExportInfo {
 /// compiled against. Share it between instances with `Rc<Module<C>>`.
 pub struct Module<C> {
     pub(crate) path: Rc<str>,
+    /// The file's `test` blocks (compiled only with
+    /// `CompileOptions::tests`).
+    pub(crate) tests: Vec<TestInfo>,
     pub(crate) functions: Vec<Function>,
     /// Indices of the script's own top-level functions (declaration order).
     pub(crate) root_functions: Vec<u32>,
@@ -1192,6 +1229,9 @@ pub struct Module<C> {
     /// `StartCo`/`CoOp`/`Wait` instructions): calls hand the instance's
     /// coroutine table to the VM only then.
     pub(crate) uses_coroutines: bool,
+    /// String constants the script passes where a host function expects a
+    /// name (see [`Module::named_literals`]).
+    pub(crate) named_literals: Vec<crate::host::NamedLiteral>,
 }
 
 /// Counters of what the native-code tier did for one module
@@ -1334,6 +1374,23 @@ impl<C> Module<C> {
     #[must_use]
     pub fn warnings(&self) -> &[Diagnostic] {
         &self.warnings
+    }
+
+    /// The string constants the script's own functions pass where a host
+    /// function expects a name (declared with
+    /// [`HostRegistry::name_arg`](crate::HostRegistry::name_arg)), in source
+    /// order: what a host checks against the project
+    /// (`input.action_pressed("quiksave")` naming no action).
+    #[must_use]
+    pub fn named_literals(&self) -> &[crate::host::NamedLiteral] {
+        &self.named_literals
+    }
+
+    /// The file's `test` blocks in source order (empty unless it was
+    /// compiled with `CompileOptions::tests`).
+    #[must_use]
+    pub fn tests(&self) -> &[TestInfo] {
+        &self.tests
     }
 
     /// Names of the script's own top-level functions in declaration order
