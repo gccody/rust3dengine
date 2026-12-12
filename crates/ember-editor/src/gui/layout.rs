@@ -501,6 +501,12 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ] {
                 commands::menu_item(m, c, core, ui);
             }
+            m.menu_button(format!("{}  Mesh", icons::POLYGON), |m| {
+                use super::mesh_edit_ui::MeshCmd;
+                for c in MeshCmd::ALL {
+                    commands::menu_item(m, Command::Mesh(c), core, ui);
+                }
+            });
             m.separator();
             for c in [
                 Command::ToggleObjectSnap,

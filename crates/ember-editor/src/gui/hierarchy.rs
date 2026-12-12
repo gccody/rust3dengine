@@ -1297,6 +1297,8 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
             m.close();
         }
     }
+    // Mesh editing of blockout pieces, built-in shapes and editable meshes.
+    super::mesh_edit_ui::object_menu(m, core, ui);
     m.separator();
     {
         let world = core.active_world();

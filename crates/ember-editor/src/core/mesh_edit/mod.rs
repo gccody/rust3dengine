@@ -855,6 +855,71 @@ impl EditorCore {
         })
     }
 
+    /// Creates a solid greybox object with the editable mesh `mesh` (the
+    /// grid material, a fixed body and a collider that follows the mesh)
+    /// at `transform`, where placed objects go (`nest`: the active folder),
+    /// as one undo step. Returns the new entity.
+    pub fn create_editable_mesh(
+        &mut self,
+        name: &str,
+        mesh: EditableMesh,
+        transform: Transform,
+        nest: super::placement::Nest,
+    ) -> EditorResult<EntityId> {
+        mesh.validate().map_err(|e| invalid(e.to_string()))?;
+        if mesh.faces.is_empty() {
+            return Err(invalid("the mesh has no faces"));
+        }
+        if !(transform.translation.is_finite()
+            && transform.rotation.is_finite()
+            && transform.scale.is_finite())
+        {
+            return Err(invalid("the placement must be finite"));
+        }
+        self.check_nest(nest)?;
+        let name = if name.trim().is_empty() {
+            "Mesh"
+        } else {
+            name.trim()
+        };
+        self.edit(&format!("Create {name}"), |w, _| {
+            let fail = |e: ember_runtime::core::WorldError| invalid(e.to_string());
+            let id = w.spawn_named(super::unique_instance_name(w, name));
+            w.insert(id, transform).map_err(fail)?;
+            w.insert(
+                id,
+                MeshRenderer::primitive(
+                    ember_runtime::core::Primitive::Cube,
+                    super::blockout::grid_material(0.6),
+                ),
+            )
+            .map_err(fail)?;
+            w.insert(
+                id,
+                RigidBody {
+                    body_type: BodyType::Fixed,
+                    ..RigidBody::default()
+                },
+            )
+            .map_err(fail)?;
+            w.insert(id, Collider::default()).map_err(fail)?;
+            w.insert(
+                id,
+                MeshCollider {
+                    shape: MeshColliderShape::TriMesh {
+                        mesh: MeshSource::default(),
+                    },
+                },
+            )
+            .map_err(fail)?;
+            prepare_collider_follow(w, id);
+            store(w, id, mesh)?;
+            super::placement::apply_nest(w, id, nest).map_err(fail)?;
+            w.update_global_transforms();
+            Ok(id)
+        })
+    }
+
     /// The editable mesh of `id` for RPC clients.
     pub fn mesh_info(&self, id: EntityId) -> EditorResult<MeshInfo> {
         let world = self.active_world();

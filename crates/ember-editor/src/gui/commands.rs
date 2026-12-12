@@ -15,6 +15,7 @@ use ember_runtime::core::lighting::{AreaLight, AreaLightShape, IrradianceVolume}
 use ember_runtime::core::render_features::{PostProcessVolume, ReflectionProbe};
 
 use super::icons;
+use super::mesh_edit_ui::MeshCmd;
 use super::modal_transform::{self, ModalKind};
 use super::place_palette::Placement;
 use super::state::{Action, Dialog, PendingAction, Tab, UiState};
@@ -277,6 +278,9 @@ pub enum Command {
     /// A scene-view command (axis views, saved views, ruler, placement
     /// palette, grid height): see [`super::view_tools::ViewCmd`].
     View(ViewCmd),
+    /// A mesh editing command (edit mode, element operations, booleans):
+    /// see [`super::mesh_edit_ui::MeshCmd`].
+    Mesh(MeshCmd),
 }
 
 impl Command {
@@ -385,6 +389,30 @@ impl Command {
         Command::View(ViewCmd::GridDown),
         Command::View(ViewCmd::GridToSelection),
         Command::View(ViewCmd::PlaceRotate),
+        Command::Mesh(MeshCmd::ALL[0]),
+        Command::Mesh(MeshCmd::ALL[1]),
+        Command::Mesh(MeshCmd::ALL[2]),
+        Command::Mesh(MeshCmd::ALL[3]),
+        Command::Mesh(MeshCmd::ALL[4]),
+        Command::Mesh(MeshCmd::ALL[5]),
+        Command::Mesh(MeshCmd::ALL[6]),
+        Command::Mesh(MeshCmd::ALL[7]),
+        Command::Mesh(MeshCmd::ALL[8]),
+        Command::Mesh(MeshCmd::ALL[9]),
+        Command::Mesh(MeshCmd::ALL[10]),
+        Command::Mesh(MeshCmd::ALL[11]),
+        Command::Mesh(MeshCmd::ALL[12]),
+        Command::Mesh(MeshCmd::ALL[13]),
+        Command::Mesh(MeshCmd::ALL[14]),
+        Command::Mesh(MeshCmd::ALL[15]),
+        Command::Mesh(MeshCmd::ALL[16]),
+        Command::Mesh(MeshCmd::ALL[17]),
+        Command::Mesh(MeshCmd::ALL[18]),
+        Command::Mesh(MeshCmd::ALL[19]),
+        Command::Mesh(MeshCmd::ALL[20]),
+        Command::Mesh(MeshCmd::ALL[21]),
+        Command::Mesh(MeshCmd::ALL[22]),
+        Command::Mesh(MeshCmd::ALL[23]),
         Command::ToggleStats,
         Command::ToggleDrawTiming,
         Command::ToggleGameUi,
@@ -558,6 +586,7 @@ impl Command {
             Command::SignatureHelp => "Show Parameter Info",
             Command::ToggleComment => "Toggle Line Comment",
             Command::View(v) => v.label(),
+            Command::Mesh(m) => m.label(),
             Command::CloseTab => "Close Script Tab",
             Command::GettingStarted => "Getting Started Tutorial",
             Command::InteractiveTutorial => "Interactive Tutorial",
@@ -814,6 +843,7 @@ impl Command {
             Command::SignatureHelp => icons::INFO,
             Command::ToggleComment => icons::CODE,
             Command::View(v) => v.icon(),
+            Command::Mesh(m) => m.icon(),
             Command::CloseTab => icons::X,
             Command::GettingStarted => icons::BOOK_OPEN,
             Command::InteractiveTutorial => icons::CURSOR_CLICK,
@@ -879,6 +909,7 @@ impl Command {
             Command::FindInFiles => k(cs, Key::F),
             Command::ReplaceInFiles => k(cs, Key::H),
             Command::View(v) => v.shortcut(),
+            Command::Mesh(m) => m.shortcut(),
             Command::CloseTab => k(c, Key::W),
             Command::GoToLine => k(c, Key::G),
             Command::GoToDefinition => k(n, Key::F12),
@@ -987,7 +1018,8 @@ impl Command {
             | Command::UiNativeSize
             | Command::UiAnchorPreset(..)
             // Camera views, bookmarks, ruler, placement, grid height.
-            | Command::View(_) => CommandScope::Scene,
+            | Command::View(_)
+            | Command::Mesh(_) => CommandScope::Scene,
             Command::GoToLine
             | Command::GoToDefinition
             | Command::FindReferences
@@ -1049,7 +1081,7 @@ impl Command {
                 | Command::PlayToggle
                 | Command::PlayFromHere
                 | Command::View(ViewCmd::PlaceActive)
-        )
+        ) || matches!(self, Command::Mesh(m) if m.edits_scene())
     }
 
     /// Play mode controls (Play/Stop, Stop, Pause): their chords (Shift+F5,
@@ -1138,6 +1170,7 @@ impl Command {
             Command::UiNativeSize => super::ui_tools::can_set_native_size(core),
             Command::UiAnchorPreset(..) => super::ui_tools::can_apply_anchor_preset(core),
             Command::View(v) => v.enabled(core),
+            Command::Mesh(m) => m.enabled_core(core),
             _ => true,
         }
     }
@@ -1172,6 +1205,7 @@ pub fn enabled_in(cmd: Command, ctx: &egui::Context, core: &EditorCore, ui: &UiS
             }
             None => cmd.enabled(core),
         },
+        Command::Mesh(m) => m.enabled(core, ui),
         _ => cmd.enabled(core),
     }
 }
@@ -1516,6 +1550,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             None => ui.status("Select an asset in the Assets panel first"),
         },
         Command::View(v) => v.run(core, ui),
+        Command::Mesh(m) => m.run(core, ui),
         Command::GoToLine
         | Command::GoToDefinition
         | Command::FindReferences
@@ -1604,6 +1639,14 @@ pub fn handle_shortcuts(
         CommandScope::Script => script_ok,
         CommandScope::Scene => scene_ok || (selection_ok && cmd.works_from_inspector()),
     };
+    // Esc cancels a shape being drawn (also from its size fields).
+    if !game {
+        super::draw_tool::handle_keys(ctx, ui);
+    }
+    // Mesh edit mode's own keys (1 / 2 / 3, Delete, Esc) come first.
+    if scene_ok && !text_focus && !flying && !game {
+        super::mesh_edit_ui::handle_keys(ctx, core, ui);
+    }
     let keymap = super::keymap::current(ctx);
     // Keys of script commands, which scene commands leave alone while a
     // script owns the keyboard.
@@ -4413,7 +4456,7 @@ mod tests {
                 let expected = match *name {
                     "Stairs" => 9,
                     // Root and its one generated part; the player and its look.
-                    "Ramp" | "Wall" | "Player Character" => 2,
+                    "Ramp" | "Wall" | "Platform" | "Player Character" => 2,
                     // Root, wall either side, lintel (and a sill).
                     "Wall with Door" => 4,
                     "Wall with Window" => 5,
@@ -4661,7 +4704,10 @@ mod tests {
             create_preset(&mut core, &mut ui, "Platform", None);
             core.selection.primary().unwrap()
         };
-        for id in [platform, crate::core::blockout::parts(&core.world, wall)[0]] {
+        for id in [
+            crate::core::blockout::parts(&core.world, platform)[0],
+            crate::core::blockout::parts(&core.world, wall)[0],
+        ] {
             assert_eq!(
                 core.world
                     .get::<MeshRenderer>(id)

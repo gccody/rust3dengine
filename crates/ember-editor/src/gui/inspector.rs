@@ -565,6 +565,13 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         prefab_actions.extend(super::prefab_ui::inspector_bar(u, core, ui, id, m));
     }
     u.add_space(4.0);
+    // Editing this object's mesh: the selected faces' material, UVs and
+    // smoothing come first.
+    let editing_mesh = super::mesh_edit_ui::editing(ui) == Some(id);
+    if editing_mesh {
+        super::mesh_edit_ui::inspector_card(u, core, ui);
+        u.add_space(4.0);
+    }
 
     let mut ctx = FieldCtx {
         files: &ui.assets.files,
@@ -659,6 +666,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                             &mut live_fields,
                             &mut actions,
                             &mut scale_linked,
+                            editing_mesh,
                         )
                     },
                 );
@@ -1390,6 +1398,7 @@ fn component_body(
     live_fields: &mut Vec<super::inspector_script::LiveField>,
     actions: &mut Vec<InspectorAction>,
     scale_linked: &mut bool,
+    editing_mesh: bool,
 ) -> bool {
     let mut c = false;
     match kind.name() {
@@ -1480,6 +1489,35 @@ fn component_body(
                                     .color(PALETTE.text),
                             )
                             .on_hover_text(format!("{path}, node {node}"));
+                        });
+                    }
+                    MeshSource::Editable(mesh) => {
+                        let (v, f) = (mesh.vertices.len(), mesh.faces.len());
+                        row(u, "Mesh", |u| {
+                            u.label(
+                                RichText::new(format!(
+                                    "{}  Editable · {v} vertices, {f} faces",
+                                    icons::POLYGON
+                                ))
+                                .color(PALETTE.text),
+                            );
+                        });
+                        row(u, "", |u| {
+                            let text = if editing_mesh {
+                                format!("{}  Done editing", icons::CHECK)
+                            } else {
+                                format!("{}  Edit mesh", icons::PENCIL_SIMPLE)
+                            };
+                            if u.button(text)
+                                .on_hover_text(
+                                    "Edit its vertices, edges and faces in the scene view (Ctrl+E)",
+                                )
+                                .clicked()
+                            {
+                                actions.push(InspectorAction::Command(commands::Command::Mesh(
+                                    super::mesh_edit_ui::MeshCmd::Edit,
+                                )));
+                            }
                         });
                     }
                     #[allow(unreachable_patterns)]

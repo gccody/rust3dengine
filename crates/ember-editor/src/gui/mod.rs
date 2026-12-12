@@ -29,6 +29,7 @@ pub mod dialogs;
 pub mod doc_images;
 pub mod doc_viewer;
 pub mod dock_fit;
+pub mod draw_tool;
 pub mod export_dialog;
 pub mod external_editor;
 pub mod field_hints;
@@ -73,6 +74,9 @@ mod lookdev_tests;
 pub mod lut_files;
 pub mod material_params;
 pub mod material_ui;
+#[cfg(test)]
+mod mesh_edit_tests;
+pub mod mesh_edit_ui;
 pub mod mini_inspector;
 pub mod mixed;
 pub mod modal_transform;
@@ -905,6 +909,21 @@ impl App {
                     // the cast cannot see, takes the whole mesh.
                     if lower.ends_with(ember_runtime::core::lookdev::MATERIAL_EXTENSION) {
                         let cast = self.core.raycast_surface(o, d, &[], false);
+                        // An editable mesh takes it on the face under the
+                        // cursor (or the selected faces it belongs to).
+                        if !whole
+                            && !self.core.is_playing()
+                            && let Some(id) = cast.as_ref().and_then(|h| h.entity)
+                            && mesh_edit_ui::drop_material(
+                                &mut self.core,
+                                &mut self.ui,
+                                id,
+                                (o, d),
+                                &path,
+                            )
+                        {
+                            continue;
+                        }
                         let (target, part) = match cast.and_then(|h| Some((h.entity?, h.primitive)))
                         {
                             Some((id, part)) => (Some(id), part.filter(|_| !whole)),

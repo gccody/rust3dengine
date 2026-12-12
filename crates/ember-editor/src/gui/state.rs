@@ -782,6 +782,10 @@ pub struct UiState {
     /// Scene-view navigation and level-design aids (ruler, palette,
     /// orbit pivot, blockout handles).
     pub view_tools: super::view_tools::ViewToolsState,
+    /// Mesh edit mode (see `gui::mesh_edit_ui`).
+    pub mesh: super::mesh_edit_ui::MeshEditUi,
+    /// The draw-to-create tool (see `gui::draw_tool`).
+    pub draw: super::draw_tool::DrawTool,
     /// Which panel owns the keyboard.
     pub focus: super::focus::FocusState,
     /// The effective keymap of the preferences.
@@ -991,6 +995,8 @@ impl Default for UiState {
             search: Default::default(),
             safety: Default::default(),
             view_tools: Default::default(),
+            mesh: Default::default(),
+            draw: Default::default(),
             focus: Default::default(),
             keymap: Default::default(),
             keymap_edit: Default::default(),

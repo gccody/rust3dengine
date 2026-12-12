@@ -272,6 +272,9 @@ pub fn command_id(cmd: Command) -> String {
     if let Command::View(v) = cmd {
         return v.id();
     }
+    if let Command::Mesh(m) = cmd {
+        return m.id();
+    }
     let name = format!("{cmd:?}");
     let name = name.split('(').next().unwrap_or(&name);
     let mut out = String::with_capacity(name.len() + 4);

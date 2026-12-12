@@ -297,6 +297,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     let size = Vec2::new(rect.width(), rect.height());
     let to_local = |p: Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
     let playing = core.is_playing();
+    super::mesh_edit_ui::settle(core, ui);
     let painter = u.painter_at(rect);
     ui.viewport_hover = response.hover_pos();
     // A press that began on a popup or closed one is not the scene's.
@@ -517,7 +518,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         .selection
         .primary()
         .filter(|id| roots.contains(id) || core.selection.len() == 1);
-    let gizmo = if playing {
+    // Mesh edit mode has a gizmo of its own over the selected elements.
+    let gizmo = if playing || ui.mesh.session.is_some() {
         None
     } else {
         primary_id
@@ -572,6 +574,21 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         blockout_handles::input(
             core, ui, &response, &cam, size, to_local, pointer, tool_snap,
         )
+    } else if ui.mesh.session.is_some() {
+        // Editing a mesh: clicks, boxes and handles pick and move its
+        // elements; navigation keeps working.
+        playing
+            || modifiers.alt
+            || nav != NavMode::None
+            || super::mesh_edit_ui::input(
+                core, ui, &response, &cam, size, rect, pointer, modifiers, press_ok,
+            )
+    } else if ui.draw.shape.is_some() {
+        // Drawing a shape: the left button draws, navigation still works.
+        playing
+            || modifiers.alt
+            || nav != NavMode::None
+            || super::draw_tool::input(core, ui, &response, &cam, size, rect, pointer, tool_snap)
     } else if playing || modifiers.alt || nav != NavMode::None || ui.drag.is_some() {
         false
     } else if ui.view_tools.ruler_on {
@@ -1024,11 +1041,25 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     if let Some((_, g)) = &gizmo {
         draw_gizmo(&painter, ui, g, &cam, size, rect);
     }
+    if !playing {
+        super::draw_tool::draw(&painter, ui, &cam, rect);
+        super::mesh_edit_ui::draw(&painter, core, ui, &cam, rect);
+        if let Some(g) = super::mesh_edit_ui::gizmo(core, ui, &cam, size) {
+            ui.hovered_axis = ui
+                .mesh
+                .session
+                .as_ref()
+                .and_then(|s| s.drag_axis().or(s.hover_axis));
+            draw_gizmo(&painter, ui, &g, &cam, size, rect);
+        }
+    }
     level_tools::draw_marker(&painter, ui, &cam, size, rect);
     level_tools::draw_object_snap(&painter, ui, &cam, size, rect);
     super::scatter_tool::draw(&painter, ui, &cam, rect, modifiers.shift);
     super::scatter_tool::panel(&ctx, core, ui, rect);
     super::brush_tools::show_panel(&ctx, core, ui, rect);
+    super::mesh_edit_ui::toolbar(&ctx, core, ui, rect);
+    super::draw_tool::panel(&ctx, core, ui, rect);
     if !playing {
         blockout_handles::draw(&painter, core, ui, &cam, rect, pointer);
         view_tools::draw_dimensions(&painter, core, ui, &cam, rect);
@@ -1093,14 +1124,16 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             .then(|| place_palette::placement_under(core, ui, &cam, size, to_local(p)))
             .flatten();
         match hovered_icon {
-            _ if tool_busy => {}
+            _ if tool_busy && ui.mesh.session.is_none() => {}
+            // Editing a mesh: the menu lists its operations.
+            _ if ui.mesh.session.is_some() => {}
             Some(id) if !core.selection.contains(id) => core.selection.set(Some(id)),
             Some(_) => {}
             None => ui.actions.push(Action::PickForMenu { pos: to_local(p) }),
         }
     }
     // A right click ends placement or the ruler instead of opening the menu.
-    let menu_allowed = !tool_busy;
+    let menu_allowed = !tool_busy || ui.mesh.session.is_some();
     response.context_menu(|m| {
         if !menu_allowed {
             m.close();
@@ -1110,6 +1143,10 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         // stay on one line on a small screen.
         m.set_min_width(CONTEXT_MENU_MIN_WIDTH);
         m.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        if ui.mesh.session.is_some() {
+            super::mesh_edit_ui::context_menu(m, core, ui);
+            return;
+        }
         // Creating comes first and never parents the new object to what
         // was right-clicked (a child of a scaled floor would take its size
         // and position, and dragging it looked like moving the floor).
@@ -1560,6 +1597,7 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                             commands::run(Command::View(cmd), &ctx, core, ui);
                         }
                     }
+                    super::mesh_edit_ui::toolbar_buttons(a, core, ui);
                 });
             });
         });
