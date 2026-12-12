@@ -823,6 +823,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). Unless `native_scripts` is false, the scripts are compiled to native code with the C compiler found for the target and the library ships with the game (`native_scripts: {library, modules, functions, bytes}` in the result, or a note saying why not). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, baked_models, baked_textures, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
     },
     MethodDoc {
+        name: "export.itch_status",
+        params: "target?: string, project?: string, folder?: string",
+        doc: "Whether exports can be uploaded to itch.io from here: {installed, path, version, logged_in, ready, advice} for butler (itch.io's uploader; logged in means `butler login` was run or BUTLER_API_KEY is set; the editor never reads the credentials). With `target`, also `channel` (windows, linux or mac); with `project` (\"user/game\") and `folder` as well, `command`: the butler arguments that upload the export folder.",
+    },
+    MethodDoc {
         name: "export.targets",
         params: "players?: {target: path}",
         doc: "Readiness of every export target: [{target, label, host, player, problem, guidance: {summary, steps, build_command, ready_to_build}}]. `players` checks chosen player paths instead of searching.",
@@ -2922,6 +2927,38 @@ pub fn dispatch(
                 }
             }
             Ok(value)
+        }
+        "export.itch_status" => {
+            use crate::core::itch;
+            let mut out = itch::butler_status().to_json();
+            let target = match param(p, "target").and_then(Value::as_str) {
+                Some(t) => Some(ExportTarget::from_name(t).ok_or_else(|| {
+                    RpcError::invalid_params(format!("unknown export target `{t}`"))
+                })?),
+                None => None,
+            };
+            if let Some(t) = target {
+                out["channel"] = json!(itch::channel(t));
+            }
+            if let (Some(t), Some(project), Some(folder)) = (
+                target,
+                param(p, "project").and_then(Value::as_str),
+                param(p, "folder").and_then(Value::as_str),
+            ) {
+                let project = itch::check_project(project).map_err(RpcError::invalid_params)?;
+                let args = itch::push_args(
+                    std::path::Path::new(folder),
+                    &project,
+                    itch::channel(t),
+                    &core.manifest.version,
+                );
+                out["command"] = json!(
+                    args.iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                );
+            }
+            Ok(out)
         }
         "export.targets" => {
             let mut players = std::collections::HashMap::new();

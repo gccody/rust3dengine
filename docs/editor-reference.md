@@ -411,7 +411,14 @@ editor: an executable plus a `.pak` file with your assets (on macOS, one
 `.app` bundle). Each system gets its own output folder next to the project,
 `<project>-build/linux`, `<project>-build/windows`, …, so exports for
 different systems never mix. **File → Project Settings** sets the game's
-name, its version and what Escape does in the exported game.
+name, version, company and copyright, what Escape does, how its window
+opens (windowed, borderless or exclusive fullscreen, size, vsync, resizable,
+run in background), its icon and an optional splash screen; the export
+writes the icon and publisher details where each system looks for them (in
+the Windows `.exe` itself, an `.icns` in the macOS app, a `.png` and
+`.desktop` entry beside a Linux game). What happens after exporting —
+sharing, itch.io, signing for Windows, Steam — is in
+[shipping.md](shipping.md).
 
 Every target needs an `ember-player` built for that system. Editors
 downloaded as a package (built with `tools/build_dist.py`; the Windows
@@ -455,6 +462,9 @@ background: you can close the result page meanwhile, the status bar says
 when it is done, and exporting into the same folder waits until then. From
 the command line:
 `ember-editor export --project my_game --out dist/my_game --target windows --zip`.
+Below it, **Upload to itch.io** pushes the export folder to your itch.io
+project with butler when butler is installed and logged in (otherwise the
+page says how to get there); see [shipping.md](shipping.md#sharing-the-game).
 
 **Native scripts.** An export also compiles your scripts to native code
 with a C compiler (any `cc`, `clang` or `gcc` for your own system; MinGW-w64

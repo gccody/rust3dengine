@@ -45,6 +45,7 @@ pub use collider_fit::{FitShape, fit_shape};
 pub use script_attach::{AttachOutcome, body_label, body_name};
 pub use sky_presets::SkyPreset;
 pub mod gameplay_presets;
+pub mod itch;
 pub mod project_settings;
 pub mod static_movers;
 pub use gameplay_presets::GameplayPreset;

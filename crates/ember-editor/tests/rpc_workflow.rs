@@ -4258,3 +4258,37 @@ fn project_settings_cover_icon_publisher_window_and_splash() {
         .filter(|(k, _)| *k != "changed")
         .for_each(|(k, v)| assert_eq!(&again[k], v, "{k}"));
 }
+
+#[test]
+fn itch_status_reports_butler_and_the_upload_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    let s = dispatch(&mut core, "export.itch_status", json!({})).unwrap();
+    // Whether butler is installed depends on the machine; the shape does not.
+    assert!(s["installed"].is_boolean() && s["logged_in"].is_boolean());
+    assert_eq!(
+        s["ready"],
+        s["installed"].as_bool().unwrap() && s["logged_in"].as_bool().unwrap()
+    );
+    let s = dispatch(
+        &mut core,
+        "export.itch_status",
+        json!({"target": "linux", "project": "Me/My-Game", "folder": "/out/linux"}),
+    )
+    .unwrap();
+    assert_eq!(s["channel"], "linux");
+    let cmd: Vec<&str> = s["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(&cmd[..3], ["push", "/out/linux", "me/my-game:linux"]);
+    assert_eq!(cmd[3], "--userversion");
+    for bad in [
+        json!({"target": "amiga"}),
+        json!({"target": "linux", "project": "nope", "folder": "/x"}),
+    ] {
+        assert!(dispatch(&mut core, "export.itch_status", bad).is_err());
+    }
+}

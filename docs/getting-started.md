@@ -537,7 +537,16 @@ next.
   unzip it and start the game.
 * **File → Project Settings** sets the game's name and version, and whether
   Escape opens a small pause menu (Resume / Quit) in the exported game. By
-  default it does, unless your scripts use Escape themselves.
+  default it does, unless your scripts use Escape themselves. Its other
+  tabs give the game its own **Icon** (a square PNG; you see it at every
+  size), a **Splash Screen** (your logo and/or "Made with Ember") and how
+  the **Window** opens: windowed or fullscreen, its size, and whether the
+  game keeps running in the background.
+* To put the game online, upload the zips to a page on
+  [itch.io](https://itch.io/game/new), or let the result page upload it
+  with itch.io's butler tool. [Shipping a game](shipping.md) walks through
+  it, with what Windows shows players for an unsigned game and how to sell
+  on Steam.
 
 Where the players for each system come from, how big a game is, native
 scripts and the details of Escape are in

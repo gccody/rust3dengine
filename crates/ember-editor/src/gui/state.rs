@@ -384,6 +384,8 @@ pub struct Prefs {
     pub export_target: Option<String>,
     /// Player executables chosen in the export dialog, by target name.
     pub export_players: BTreeMap<String, PathBuf>,
+    /// The itch.io project (`user/game`) uploads went to, by project folder.
+    pub itch_projects: BTreeMap<String, String>,
     /// Keyboard shortcuts: preset and the user's remapped commands.
     pub keymap: super::keymap::KeymapPrefs,
     /// Opening scripts in an external code editor.
@@ -449,6 +451,7 @@ impl Default for Prefs {
             recent_projects: Vec::new(),
             export_target: None,
             export_players: BTreeMap::new(),
+            itch_projects: BTreeMap::new(),
             keymap: Default::default(),
             external_editor: Default::default(),
             save_blocked: false,
@@ -486,6 +489,11 @@ impl Prefs {
         }
         self.export_players
             .retain(|name, path| known(name) && !path.as_os_str().is_empty());
+        self.itch_projects
+            .retain(|_, p| crate::core::itch::check_project(p).is_ok());
+        while self.itch_projects.len() > 64 {
+            self.itch_projects.pop_first();
+        }
         self.keymap.sanitize();
         self.external_editor.sanitize();
         super::layouts::sanitize_saved(&mut self.layouts);
@@ -849,6 +857,9 @@ pub struct UiState {
     /// The exported game being zipped (or the last zip made); outlives the
     /// Export dialog (see `export_dialog`).
     pub export_zip: Option<super::export_dialog::ZipJob>,
+    /// The itch.io upload running or finished last (see
+    /// `crate::core::itch`).
+    pub itch_push: Option<crate::core::itch::PushJob>,
     /// Rendered previews of materials, models and skies (thumbnails, material inspector).
     pub previews: super::previews::Previews,
     /// The system file dialogs (File → Import); unavailable by default (tests), detected
@@ -1059,6 +1070,7 @@ impl Default for UiState {
             doc_viewer: None,
             rename: None,
             export_zip: None,
+            itch_push: None,
             previews: Default::default(),
             native_dialogs: Default::default(),
             material_asset: None,

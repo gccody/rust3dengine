@@ -81,6 +81,11 @@ pub struct ExportOutcome {
     pub report: ExportReport,
     /// Where "Create .zip" writes the zip.
     pub zip_path: PathBuf,
+    /// butler, itch.io's uploader, as found when the page first showed
+    /// (`None`: not looked for yet).
+    pub butler: Option<crate::core::itch::ButlerStatus>,
+    /// The itch.io project typed on the page (`user/game`).
+    pub itch_project: String,
 }
 
 /// Zips an export on a background thread (a debug player is hundreds of
@@ -243,6 +248,8 @@ impl ExportOutcome {
             share: share_text(report, &zip_path),
             report: report.clone(),
             zip_path,
+            butler: None,
+            itch_project: String::new(),
         }
     }
 }
@@ -534,6 +541,8 @@ enum ResultAction {
     Play,
     Zip,
     ShowZip,
+    /// Upload the export to itch.io with butler.
+    UploadItch(String),
     Close,
 }
 
@@ -544,6 +553,18 @@ fn show_result(
     ui: &mut UiState,
     outcome: &mut ExportOutcome,
 ) -> bool {
+    let typing = ctx.memory(|m| m.focused().is_some());
+    if outcome.butler.is_none() {
+        // Looked for once per result page (one quick local command).
+        outcome.butler = Some(crate::core::itch::butler_status());
+        let dir = core.project_dir.display().to_string();
+        outcome.itch_project = ui
+            .prefs
+            .itch_projects
+            .get(&dir)
+            .cloned()
+            .unwrap_or_default();
+    }
     let zip_state = ui
         .export_zip
         .as_ref()
@@ -611,8 +632,11 @@ fn show_result(
                 }
                 None => {}
             }
-            u.add_space(10.0);
             let mut action = settings.then_some(ResultAction::ProjectSettings);
+            if let Some(project) = itch_section(u, outcome, ui.itch_push.as_ref()) {
+                action = Some(ResultAction::UploadItch(project));
+            }
+            u.add_space(10.0);
             u.horizontal_wrapped(|u| {
                 if widgets::icon_text_button(u, icons::FOLDER_OPEN, "Open Folder").clicked() {
                     action = Some(ResultAction::OpenFolder);
@@ -659,7 +683,9 @@ fn show_result(
                     }
                 });
             });
-            if u.input(|i| i.key_pressed(egui::Key::Enter)) {
+            // Enter closes the page, except the Enter that ends typing in
+            // the itch.io field.
+            if !typing && action.is_none() && u.input(|i| i.key_pressed(egui::Key::Enter)) {
                 action = Some(ResultAction::Close);
             }
             action
@@ -697,6 +723,25 @@ fn show_result(
             }
             true
         }
+        Some(ResultAction::UploadItch(project)) => {
+            let butler = outcome.butler.as_ref().and_then(|b| b.path.clone());
+            if let Some(butler) = butler {
+                let dir = core.project_dir.display().to_string();
+                ui.prefs.itch_projects.insert(dir, project.clone());
+                ui.prefs_dirty = true;
+                let channel = crate::core::itch::channel(outcome.report.target);
+                let job = crate::core::itch::PushJob::start(
+                    &butler,
+                    outcome.folder.clone(),
+                    &project,
+                    channel,
+                    &core.manifest.version,
+                );
+                ui.status(format!("Uploading to itch.io ({})…", job.destination));
+                ui.itch_push = Some(job);
+            }
+            true
+        }
         Some(ResultAction::Close) => false,
         Some(ResultAction::ProjectSettings) => {
             ui.pending_dialog = Some(Dialog::ProjectSettings(Box::new(
@@ -705,6 +750,122 @@ fn show_result(
             false
         }
         None => !esc,
+    }
+}
+
+/// The "Upload to itch.io" part of the result page: what to do first, or
+/// the project field and the Upload button with the upload's progress.
+/// Returns the project to upload to when Upload was clicked.
+fn itch_section(
+    u: &mut Ui,
+    outcome: &mut ExportOutcome,
+    job: Option<&crate::core::itch::PushJob>,
+) -> Option<String> {
+    let butler = outcome.butler.as_ref()?;
+    u.add_space(6.0);
+    u.horizontal_top(|u| {
+        u.label(RichText::new(icons::GLOBE_HEMISPHERE_WEST).color(PALETTE.accent));
+        rich_line(
+            u,
+            "To put it online, upload the zip on your game's page at itch.io (Upload new project, Kind: Downloadable).",
+        );
+    });
+    if let Some(advice) = butler.advice() {
+        u.horizontal_top(|u| {
+            u.label(RichText::new(icons::INFO).color(PALETTE.text_dim));
+            rich_line(u, &advice);
+        });
+        return None;
+    }
+    let mine = job.filter(|j| same_dir(&j.folder, &outcome.folder));
+    let busy = job.is_some_and(|j| j.result().is_none());
+    let checked = crate::core::itch::check_project(&outcome.itch_project);
+    let mut upload = None;
+    u.horizontal(|u| {
+        u.label("itch.io project");
+        u.add(
+            egui::TextEdit::singleline(&mut outcome.itch_project)
+                .hint_text("your-name/your-game")
+                .desired_width(200.0),
+        );
+        let channel = crate::core::itch::channel(outcome.report.target);
+        let tip = match &checked {
+            Ok(p) => format!("butler push {} {p}:{channel}", outcome.folder.display()),
+            Err(e) => e.clone(),
+        };
+        if u.add_enabled(
+            checked.is_ok() && !busy,
+            egui::Button::new(format!("{}  Upload to itch.io", icons::CLOUD)),
+        )
+        .on_hover_text(tip.clone())
+        .on_disabled_hover_text(if busy {
+            "An upload is running".to_string()
+        } else {
+            tip
+        })
+        .clicked()
+        {
+            upload = checked.clone().ok();
+        }
+    });
+    match mine.map(|j| (j.result(), j.progress(), &j.destination)) {
+        Some((None, progress, dest)) => {
+            u.horizontal(|u| {
+                u.spinner();
+                u.label(
+                    RichText::new(format!(
+                        "Uploading to {dest}… {}",
+                        progress.unwrap_or_default()
+                    ))
+                    .color(PALETTE.text_dim),
+                );
+            });
+            u.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        Some((Some(Ok(())), _, dest)) => {
+            u.label(
+                RichText::new(format!("{}  Uploaded to {dest}", icons::CHECK_CIRCLE))
+                    .color(PALETTE.success),
+            );
+        }
+        Some((Some(Err(e)), _, _)) => {
+            u.label(
+                RichText::new(format!("{}  Upload failed: {e}", icons::WARNING_CIRCLE))
+                    .color(PALETTE.error),
+            );
+        }
+        None => {}
+    }
+    upload
+}
+
+/// Tells the console and the status bar when an itch.io upload finished
+/// (once), with the result page open or not.
+pub fn poll_itch(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
+    let Some(job) = &mut ui.itch_push else {
+        return;
+    };
+    let Some(result) = job.result().cloned() else {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        return;
+    };
+    if job.reported {
+        return;
+    }
+    job.reported = true;
+    let dest = job.destination.clone();
+    match result {
+        Ok(()) => {
+            let msg = format!("Uploaded the game to itch.io ({dest})");
+            core.log.info("editor", msg.clone());
+            ui.status(msg);
+        }
+        Err(e) => {
+            core.log
+                .warn("export", format!("itch.io upload to {dest} failed: {e}"));
+            ui.error(format!("The itch.io upload failed: {e}"));
+        }
     }
 }
 
@@ -1352,6 +1513,78 @@ mod tests {
         h.key(egui::Key::Enter, egui::Modifiers::NONE);
         h.idle();
         assert!(h.ui.dialog.is_none(), "Enter closes the page");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_result_page_uploads_to_itch_with_butler_when_it_is_ready() {
+        use crate::core::itch::ButlerStatus;
+        use std::os::unix::fs::PermissionsExt;
+        let mut h = crate::gui::harness::Harness::new();
+        let dir = tempfile::tempdir().unwrap();
+        let butler = dir.path().join("butler");
+        std::fs::write(&butler, "#!/bin/sh\necho \"pushed $3\"\n").unwrap();
+        std::fs::set_permissions(&butler, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let open = |h: &mut crate::gui::harness::Harness, status: ButlerStatus| {
+            let mut d = ExportDialog::with_toolchain("/out".into(), &Prefs::default(), no_tools());
+            d.finish(&report(ExportTarget::Windows, dir.path()));
+            d.result.as_mut().unwrap().butler = Some(status);
+            h.ui.dialog = Some(Dialog::Export(Box::new(d)));
+            h.idle();
+            h.idle();
+        };
+        // Not installed: what to do instead.
+        open(
+            &mut h,
+            ButlerStatus {
+                path: None,
+                version: None,
+                logged_in: false,
+            },
+        );
+        assert!(h.find_containing("install butler").is_some());
+        assert!(h.find_containing("Upload to itch.io").is_none());
+        // Ready: type the project, upload.
+        open(
+            &mut h,
+            ButlerStatus {
+                path: Some(butler.clone()),
+                version: Some("v15".into()),
+                logged_in: true,
+            },
+        );
+        let field = h.find_containing("your-name/your-game").unwrap().center();
+        h.click(field);
+        h.type_text("Slime/Quest");
+        h.key(egui::Key::Enter, egui::Modifiers::NONE);
+        h.idle();
+        assert!(
+            h.ui.dialog.is_some(),
+            "Enter in the field keeps the page open"
+        );
+        let upload = h.find_containing("Upload to itch.io").unwrap().center();
+        h.click(upload);
+        h.idle();
+        let start = std::time::Instant::now();
+        while h.ui.itch_push.as_ref().unwrap().result().is_none() {
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::yield_now();
+        }
+        h.idle();
+        h.idle();
+        assert_eq!(
+            h.ui.itch_push.as_ref().unwrap().destination,
+            "slime/quest:windows"
+        );
+        assert!(
+            h.find_containing("Uploaded to slime/quest:windows")
+                .is_some()
+        );
+        let key = h.core.project_dir.display().to_string();
+        assert_eq!(
+            h.ui.prefs.itch_projects.get(&key).map(String::as_str),
+            Some("slime/quest")
+        );
     }
 
     #[test]
