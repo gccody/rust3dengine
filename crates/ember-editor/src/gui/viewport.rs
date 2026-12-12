@@ -1079,8 +1079,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     super::scatter_tool::draw(&painter, ui, &cam, rect, modifiers.shift);
     super::scatter_tool::panel(&ctx, core, ui, rect);
     super::brush_tools::show_panel(&ctx, core, ui, rect);
-    super::mesh_edit_ui::toolbar(&ctx, core, ui, rect);
-    super::draw_tool::panel(&ctx, core, ui, rect);
+    // The mesh toolbar and the draw panel would cover most of a quad pane:
+    // they float over the pane beside the active one instead.
+    let tools_rect = super::quad_view::tool_rect(ui, core.view_panes().active(), rect);
+    super::mesh_edit_ui::toolbar(&ctx, core, ui, tools_rect);
+    super::draw_tool::panel(&ctx, core, ui, tools_rect);
     if !playing {
         blockout_handles::draw(&painter, core, ui, &cam, rect, pointer);
         view_tools::draw_dimensions(&painter, core, ui, &cam, rect);

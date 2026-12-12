@@ -59,6 +59,17 @@ pub fn pane_rects(area: Rect) -> [Rect; PANES] {
     [at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0), at(1.0, 1.0)]
 }
 
+/// Where floating tool panels (the mesh toolbar, the draw panel) go: the
+/// view itself, or in the quad layout the pane beside the active one, so
+/// they never cover the pane being worked in.
+pub fn tool_rect(ui: &UiState, active: usize, view: Rect) -> Rect {
+    if ui.quad.shown {
+        ui.quad.rects.get(active ^ 1).copied().unwrap_or(view)
+    } else {
+        view
+    }
+}
+
 /// The widget id of a pane (the same whether it is active or not).
 pub fn pane_id(pane: usize) -> Id {
     Id::unique(("scene_view_pane", pane))

@@ -132,3 +132,54 @@ fn a_drag_that_starts_in_one_pane_stays_there() {
     assert_eq!(h.core.view_panes().active(), 0, "the drag kept its pane");
     assert_eq!(h.core.editor_camera, perspective);
 }
+
+/// The mesh toolbar's Done button (not the inspector's "Done editing").
+fn toolbar_done(h: &Harness) -> Option<egui::Rect> {
+    h.texts()
+        .iter()
+        .find(|(t, _)| t.ends_with("Done"))
+        .map(|(_, r)| *r)
+}
+
+#[test]
+fn tool_panels_float_beside_the_active_pane() {
+    let mut h = Harness::with_screen(LAPTOP);
+    super::commands::create_preset(&mut h.core, &mut h.ui, "Platform", None);
+    let id = h.core.selection.primary().unwrap();
+    h.core
+        .editor_camera
+        .frame(h.core.world.global_transform(id).translation(), 3.0);
+    h.core.set_quad_view(true);
+    h.idle();
+    let rects = h.ui.quad.rects;
+    h.hover(rects[0].center());
+    // The draw panel.
+    h.key(Key::D, Modifiers::SHIFT);
+    h.idle();
+    let cylinder = h.find("Cylinder").expect("the draw panel shows");
+    assert!(
+        rects[1].contains_rect(cylinder),
+        "{cylinder:?} in the Top pane"
+    );
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.ui.draw.shape.is_none(), "Esc turned drawing off");
+    // The mesh toolbar.
+    h.core.selection.set(Some(id));
+    h.hover(rects[0].center());
+    h.key(Key::E, Modifiers::COMMAND);
+    h.idle();
+    let done = toolbar_done(&h).expect("the mesh toolbar shows");
+    assert!(rects[1].contains_rect(done), "{done:?} in the Top pane");
+    // Working in the Top pane puts them over the perspective pane.
+    wheel(
+        &mut h,
+        rects[1].right_bottom() - egui::vec2(60.0, 40.0),
+        60.0,
+    );
+    assert_eq!(h.core.view_panes().active(), 1);
+    let done = toolbar_done(&h).unwrap();
+    assert!(
+        rects[0].contains_rect(done),
+        "{done:?} in the perspective pane"
+    );
+}

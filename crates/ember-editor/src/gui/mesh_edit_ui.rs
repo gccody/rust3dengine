@@ -954,7 +954,9 @@ pub fn toolbar(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rec
         .collect();
     egui::Area::new(egui::Id::unique("mesh_edit_toolbar"))
         .order(egui::Order::Foreground)
-        .fixed_pos(rect.left_top() + egui::vec2(8.0, 72.0))
+        // Below the view's badges; in the quad layout `rect` is the pane
+        // beside the active one, whose only badge is its name.
+        .fixed_pos(rect.left_top() + egui::vec2(8.0, if ui.quad.shown { 28.0 } else { 72.0 }))
         .show(ctx, |a| {
             super::viewport::overlay_frame().show(a, |a| {
                 a.set_max_width(210.0);
