@@ -365,7 +365,12 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "prefab.info",
         params: "id: int",
-        doc: "Prefab link of an entity: {linked, root, path, key, is_root, overrides} (`linked: false` for plain entities; `overrides` counts what the inspector shows, see prefab.overrides).",
+        doc: "Prefab link of an entity: {linked, root, path, key, is_root, overrides, children_locked} (`linked: false` for plain entities; `overrides` counts what the inspector shows, see prefab.overrides; `children_locked`: see prefab.lock_children).",
+    },
+    MethodDoc {
+        name: "prefab.lock_children",
+        params: "id: int, locked: bool",
+        doc: "Lock (`true`) or unlock the children of the instance the entity belongs to (Godot's Editable Children off/on): a locked instance is one row in the hierarchy and a click on any of its parts selects the root, so its parts cannot be changed or deleted by accident. Selected parts give way to the root. Saved with the scene, never an override. Undoable. Returns {locked}.",
     },
     MethodDoc {
         name: "prefab.overrides",
@@ -466,6 +471,11 @@ pub const METHODS: &[MethodDoc] = &[
         name: "play.stop",
         params: "",
         doc: "Leave play mode (game state discarded).",
+    },
+    MethodDoc {
+        name: "play.resolution",
+        params: "resolution?: string (free, W:H or WxH; omitted: only read)",
+        doc: "Get or set the game view's size while playing (Unity's Game view resolution menu): `free` (the whole scene view), an aspect such as `16:9` (letterboxed) or a resolution such as `1920x1080` (scaled down to fit, never up). The game sees it: `ui.screen_size()`, HUD layout, mouse positions and the camera's aspect follow it, from `on_start` on. Remembered per project by the GUI. Returns {resolution, label, presets: [{resolution, label}], screen: [w, h] (the running game's, or null)}.",
     },
     MethodDoc {
         name: "play.pause",
@@ -845,7 +855,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "export.game",
         params: "out_dir: string, target?: string, player?: string, zip?: bool, native_scripts?: bool",
-        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). Unless `native_scripts` is false, the scripts are compiled to native code with the C compiler found for the target and the library ships with the game (`native_scripts: {library, modules, functions, bytes}` in the result, or a note saying why not). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, baked_models, baked_textures, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
+        doc: "Export a standalone game (player executable + .pak bundle; a .app for macOS) for `target` (linux, windows or macos; default: this system). Unless `native_scripts` is false, the scripts are compiled to native code with the C compiler found for the target and the library ships with the game (`native_scripts: {library, modules, functions, bytes}` in the result, or a note saying why not). `player` is an ember-player built for the target (default: found next to the editor or in cargo's target folder). With `zip`, the game is also zipped for sharing as `<game>-<target>.zip` (executable permission recorded): next to `out_dir` when that folder is named after the target (`my-game-build/linux`), else inside it. Returns {target, package, executable, bundle, asset_count, baked_models, baked_textures, bundle_bytes, signed, notes, zip?: {path, bytes, files}, zip_error?: string}; a zip that fails leaves the export in place and comes back as `zip_error`. A zip an earlier export left there is brought up to date even without `zip`. Notes say what to do before sharing (macOS signing, lost executable permissions).",
     },
     MethodDoc {
         name: "export.itch_status",
@@ -1779,6 +1789,10 @@ pub fn dispatch(
                         "key": m.key,
                         "is_root": m.is_root,
                         "overrides": overrides,
+                        "children_locked": core
+                            .active_world()
+                            .get::<ember_runtime::core::PrefabInstance>(m.root)
+                            .is_some_and(|i| i.children_locked),
                     }))
                 }
             }
@@ -1817,6 +1831,13 @@ pub fn dispatch(
                     .map_err(from_editor)?;
                 Ok(json!({"reverted": n}))
             }
+        }
+        "prefab.lock_children" => {
+            let id = req_id(p, "id")?;
+            let locked = req_bool(p, "locked")?;
+            core.set_prefab_children_locked(id, locked)
+                .map_err(from_editor)?;
+            Ok(json!({"locked": locked}))
         }
         "prefab.unpack" => {
             let id = req_id(p, "id")?;
@@ -2045,6 +2066,26 @@ pub fn dispatch(
         "play.stop" => {
             core.stop_play();
             Ok(play_state(core))
+        }
+        "play.resolution" => {
+            use crate::core::game_resolution::{GameResolution, PRESETS};
+            if let Some(text) = opt_str(p, "resolution")? {
+                let r = GameResolution::parse(text).map_err(RpcError::invalid_params)?;
+                core.set_game_resolution(r).map_err(from_editor)?;
+            }
+            let r = core.game_resolution;
+            Ok(json!({
+                "resolution": r.spec(),
+                "label": r.label(),
+                "presets": PRESETS
+                    .iter()
+                    .map(|(label, r)| json!({"resolution": r.spec(), "label": label}))
+                    .collect::<Vec<_>>(),
+                "screen": core
+                    .play
+                    .as_ref()
+                    .map(|p| json!([p.sim.state.screen_size.x, p.sim.state.screen_size.y])),
+            }))
         }
         "play.pause" => {
             core.set_paused(req_bool(p, "paused")?)
@@ -3021,6 +3062,8 @@ pub fn dispatch(
             let report = core
                 .export(&out, &player, target, native)
                 .map_err(from_editor)?;
+            // A zip of an earlier export is brought up to date, asked or not.
+            let zip = zip || EditorCore::existing_zip(&report, &out).is_some();
             let mut value =
                 serde_json::to_value(&report).map_err(|e| RpcError::app(e.to_string()))?;
             if zip {

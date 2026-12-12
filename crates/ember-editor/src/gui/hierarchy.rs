@@ -18,8 +18,10 @@
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui};
 use ember_runtime::core::{
     AudioListener, AudioSource, Camera, Collider, DirectionalLight, EntityId, MeshRenderer,
-    MeshSource, ParticleEmitter, PointLight, Primitive, RigidBody, Script, World,
+    MeshSource, ParticleEmitter, PointLight, PrefabInstance, Primitive, RigidBody, Script, World,
+    prefab::{RemovedChild, locked_owner, removed_children},
 };
+use std::collections::BTreeMap;
 
 use super::commands::{self, Command, create_menu};
 use super::icons;
@@ -254,7 +256,9 @@ fn flatten(world: &World, ui: &UiState) -> Vec<Row> {
         let mut ids = world.entities();
         ids.sort();
         for id in ids {
-            if matches(world, id, filter) {
+            // Parts of an instance whose children are locked are not
+            // listed (the instance is one piece).
+            if matches(world, id, filter) && locked_owner(world, id).is_none() {
                 let mut path = Vec::new();
                 let mut p = world.parent(id);
                 while let Some(pid) = p {
@@ -277,7 +281,13 @@ fn flatten(world: &World, ui: &UiState) -> Vec<Row> {
         return rows;
     }
     fn walk(world: &World, ui: &UiState, id: EntityId, depth: usize, out: &mut Vec<Row>) {
-        let kids = world.children_ordered(id);
+        // A prefab instance with locked children is one row (Godot's
+        // Editable Children off).
+        let kids = if children_locked(world, id) {
+            Vec::new()
+        } else {
+            world.children_ordered(id)
+        };
         let expanded = !kids.is_empty() && is_open(world, ui, id);
         out.push(Row {
             id,
@@ -298,8 +308,25 @@ fn flatten(world: &World, ui: &UiState) -> Vec<Row> {
     rows
 }
 
-/// Expands every ancestor of `id` so it becomes visible.
+/// Is `id` a prefab instance whose children are locked?
+pub fn children_locked(world: &World, id: EntityId) -> bool {
+    world
+        .get::<PrefabInstance>(id)
+        .is_some_and(|i| i.children_locked)
+}
+
+/// Opens the rows above `id` and scrolls the hierarchy to it on the next
+/// frame without selecting it (the active folder when it changes).
+pub fn reveal_row(world: &World, ui: &mut UiState, id: EntityId) {
+    reveal(world, ui, id);
+    ui.hierarchy.reveal_target = Some(id);
+}
+
+/// Expands every ancestor of `id` so it becomes visible (and scrolls the
+/// hierarchy to the selection on the next frame).
 pub fn reveal(world: &World, ui: &mut UiState, id: EntityId) {
+    // The newest reveal wins over one still scrolling.
+    ui.hierarchy.reveal_target = None;
     let mut p = world.parent(id);
     while let Some(pid) = p {
         if !is_open(world, ui, pid) {
@@ -457,6 +484,22 @@ pub fn finish_rename(
 /// The tag drawn after the active folder's name.
 pub const ACTIVE_FOLDER_TAG: &str = "adding here";
 
+/// Distance from a row's right end to its deleted-prefab-parts chip (clear
+/// of the eye and lock buttons).
+const REMOVED_CHIP_RIGHT: f32 = 46.0;
+
+/// The deleted-parts chip's tooltip.
+pub fn removed_tip(names: &[&str]) -> String {
+    let list = names.join(", ");
+    format!(
+        "Deleted from this prefab instance (an override): {list}.\nClick to restore; Prefab › Apply deletes it from the prefab too"
+    )
+}
+
+/// Room kept at a row's right end for the visibility eye, which the active
+/// folder's mark stays clear of.
+const ACTIVE_FOLDER_EYE_ROOM: f32 = 26.0;
+
 /// The bar under the hierarchy's search line while a folder is active:
 /// where new objects go, the folder's name (a click selects and reveals
 /// it) and a ✕ that sends new objects back to the scene root.
@@ -548,6 +591,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     u.add_space(2.0);
 
     let rows = flatten(core.active_world(), ui);
+    // Prefab parts the instances deleted, marked on the row they were under.
+    let removed = if core.is_playing() {
+        BTreeMap::new()
+    } else {
+        removed_children(core.active_world())
+    };
     let edit_ids: std::collections::HashSet<EntityId> = if core.is_playing() {
         core.world.entities().into_iter().collect()
     } else {
@@ -573,12 +622,22 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
 
     let mut drop_target: Option<Drop> = None;
     let dragging = ui.hierarchy.dragging.clone();
-    let reveal_id = if ui.hierarchy.reveal {
-        ui.hierarchy.reveal = false;
-        core.selection.primary()
-    } else {
-        None
+    let reveal_id = match ui.hierarchy.reveal_target.take() {
+        Some(target) => {
+            if ui.hierarchy.reveal {
+                ui.hierarchy.reveal_tries = 0;
+            }
+            ui.hierarchy.reveal = false;
+            Some(target)
+        }
+        None if ui.hierarchy.reveal => {
+            ui.hierarchy.reveal = false;
+            ui.hierarchy.reveal_tries = 0;
+            core.selection.primary()
+        }
+        None => None,
     };
+    let mut reveal_again: Option<EntityId> = None;
     let scroll = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .id_salt("hierarchy_scroll");
@@ -599,34 +658,57 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
             u.ctx().request_repaint();
         }
+        // Scrolled to unless the row is fully in view (the first and last
+        // rows of the range may be cut by the edges).
         if let Some(rid) = reveal_id
             && let Some(i) = rows.iter().position(|r| r.id == rid)
-            && !range.contains(&i)
         {
-            // Scroll so the revealed row is visible next frame. The rows
-            // ui starts at the first visible row, not at the content top.
+            // The rows ui starts at the first visible row, not at the
+            // content top.
             let pitch = row_h + u.spacing().item_spacing.y;
             let top = u.min_rect().top() - range.start as f32 * pitch;
-            let y = i as f32 * pitch;
-            // At once: the row is drawn (and can be clicked) where it will
-            // stay, rather than sliding through the list.
-            u.scroll_to_rect_animation(
-                Rect::from_min_size(
-                    Pos2::new(u.min_rect().left(), top + y),
-                    egui::vec2(1.0, row_h),
-                ),
-                Some(egui::Align::Center),
-                egui::style::ScrollAnimation::none(),
+            let row_rect = Rect::from_min_size(
+                Pos2::new(u.min_rect().left(), top + i as f32 * pitch),
+                egui::vec2(1.0, row_h),
             );
+            let clip = u.clip_rect();
+            if row_rect.top() < clip.top() - 0.5 || row_rect.bottom() > clip.bottom() + 0.5 {
+                // At once: the row is drawn (and can be clicked) where it
+                // will stay, rather than sliding through the list.
+                u.scroll_to_rect_animation(
+                    row_rect,
+                    Some(egui::Align::Center),
+                    egui::style::ScrollAnimation::none(),
+                );
+                reveal_again = Some(rid);
+            }
         }
         for i in range {
             let Some(row) = rows.get(i) else { break };
-            let r = draw_row(u, core, ui, row, &rows, &edit_ids, dragging.as_deref());
+            let r = draw_row(
+                u,
+                core,
+                ui,
+                row,
+                &rows,
+                &edit_ids,
+                dragging.as_deref(),
+                removed.get(&row.id).map(Vec::as_slice).unwrap_or(&[]),
+            );
             if r.drop.is_some() {
                 drop_target = r.drop;
             }
         }
     });
+    // Not fully in view yet (egui clamps a scroll to last frame's list
+    // length, which a just-added row is past): again next frame.
+    if let Some(rid) = reveal_again
+        && ui.hierarchy.reveal_tries < 3
+    {
+        ui.hierarchy.reveal_tries += 1;
+        ui.hierarchy.reveal_target = Some(rid);
+        u.ctx().request_repaint();
+    }
     // The empty area below the rows: drop to root, click to deselect.
     let rest = u.allocate_response(
         egui::vec2(u.available_width(), u.available_height().max(8.0)),
@@ -731,6 +813,7 @@ fn draw_row(
     rows: &[Row],
     edit_ids: &std::collections::HashSet<EntityId>,
     dragging: Option<&[EntityId]>,
+    removed: &[RemovedChild],
 ) -> RowResult {
     let mut out = RowResult { drop: None };
     let row_h = row_height(ui);
@@ -860,6 +943,25 @@ fn draw_row(
         FontId::proportional(14.0),
         icon_col,
     );
+    // Unity's marks: a part the prefab owns says so on hover; an object
+    // added to an instance (an override) gets a "+" on its icon.
+    let parent_prefab = if prefab.is_none() {
+        world
+            .parent(id)
+            .and_then(|p| ember_runtime::core::prefab::membership_of(world, p))
+    } else {
+        None
+    };
+    if parent_prefab.is_some() && !core.is_playing() {
+        painter.text(
+            Pos2::new(icon_x + 13.0, rect.center().y + 5.0),
+            Align2::CENTER_CENTER,
+            icons::PLUS,
+            FontId::proportional(9.0),
+            PALETTE.success,
+        );
+    }
+    let locked_children = children_locked(world, id);
     // Name (or inline rename field).
     let name_x = icon_x + 22.0;
     let runtime_only = core.is_playing() && !edit_ids.contains(&id);
@@ -950,14 +1052,42 @@ fn draw_row(
                 PALETTE.accent,
             );
         }
-        if active_folder {
-            painter.text(
+        if locked_children {
+            let r = painter.text(
                 Pos2::new(extra_x, rect.center().y),
                 Align2::LEFT_CENTER,
-                ACTIVE_FOLDER_TAG,
+                icons::LOCK,
+                FontId::proportional(11.0),
+                PALETTE.prefab.gamma_multiply(0.8),
+            );
+            extra_x = r.max.x + 6.0;
+        }
+        if active_folder {
+            // The words when they fit before the eye column, else the
+            // compact mark at the row's end (a long name in a narrow
+            // panel); the "Adding to" bar names the folder either way.
+            let tag = painter.layout_no_wrap(
+                ACTIVE_FOLDER_TAG.to_string(),
                 FontId::proportional(10.5),
                 PALETTE.accent,
             );
+            let room = rect.max.x - ACTIVE_FOLDER_EYE_ROOM - extra_x;
+            if tag.size().x <= room {
+                painter.galley(
+                    Pos2::new(extra_x, rect.center().y - tag.size().y / 2.0),
+                    tag,
+                    PALETTE.accent,
+                );
+            } else {
+                let at = Pos2::new(rect.max.x - ACTIVE_FOLDER_EYE_ROOM, rect.center().y);
+                painter.text(
+                    at,
+                    Align2::RIGHT_CENTER,
+                    icons::DOWNLOAD_SIMPLE,
+                    FontId::proportional(12.0),
+                    PALETTE.accent,
+                );
+            }
         }
     }
     // Visibility toggle (meshes, and every row with meshes under it):
@@ -1060,6 +1190,39 @@ fn draw_row(
         }
     }
 
+    // Prefab parts this instance deleted from under the row (overrides):
+    // a chip that names them and brings them back.
+    if !removed.is_empty() && !core.is_playing() && !renaming_this {
+        let text = format!("{} {}", icons::MINUS, removed.len());
+        let galley = painter.layout_no_wrap(text, FontId::proportional(10.5), PALETTE.prefab);
+        let size = galley.size() + egui::vec2(8.0, 2.0);
+        let chip = Rect::from_min_size(
+            Pos2::new(
+                rect.max.x - REMOVED_CHIP_RIGHT - size.x,
+                rect.center().y - size.y / 2.0,
+            ),
+            size,
+        );
+        let names: Vec<&str> = removed.iter().map(|r| r.label.as_str()).collect();
+        let c_resp = u
+            .interact(chip, u.scope_id().with(("removed", id.0)), Sense::click())
+            .on_hover_text(removed_tip(&names));
+        painter.rect_filled(
+            chip,
+            CornerRadius::same(3),
+            if c_resp.hovered() {
+                PALETTE.bg_hover
+            } else {
+                PALETTE.bg_raised
+            },
+        );
+        painter.galley(chip.min + egui::vec2(4.0, 1.0), galley, PALETTE.prefab);
+        if c_resp.clicked() {
+            eye_clicked = true;
+            commands::restore_removed_parts(core, ui, removed);
+        }
+    }
+
     // Selection.
     if resp.clicked() && !caret_clicked && !eye_clicked && !renaming_this {
         ui.entity_clicked();
@@ -1110,17 +1273,37 @@ fn draw_row(
         .unwrap_or_default();
     // Beside the row, after a rest, gone on a move; not over the eye and
     // lock buttons, whose own tooltips then show at once.
-    let icons_left = if hovered || selected || hidden || own_lock || inherited_lock {
+    let icons_left = if !removed.is_empty() {
+        rect.max.x - REMOVED_CHIP_RIGHT - 34.0
+    } else if hovered || selected || hidden || own_lock || inherited_lock {
         rect.max.x - 46.0
     } else {
         rect.max.x
     };
     let text_area = Rect::from_min_max(rect.min, Pos2::new(icons_left, rect.max.y));
+    let ownership = match (&prefab, &parent_prefab) {
+        (Some(m), _) if m.is_root && locked_children => format!(
+            "\nInstance of {}: children locked, it is edited as one piece (Prefab › Editable Children)",
+            super::prefab_ui::short_name(&m.path)
+        ),
+        (Some(m), _) if m.is_root => {
+            format!("\nInstance of {}", super::prefab_ui::short_name(&m.path))
+        }
+        (Some(m), _) => format!(
+            "\nPart of {} (owned by the prefab): changes here are overrides of this instance",
+            super::prefab_ui::short_name(&m.path)
+        ),
+        (None, Some(m)) => format!(
+            "\nAdded to this instance of {} (an override): Prefab › Apply adds it to the prefab",
+            super::prefab_ui::short_name(&m.path)
+        ),
+        _ => String::new(),
+    };
     widgets::row_tooltip(
         &resp,
         text_area,
         &format!(
-            "#{}  ·  double-click to frame, F2 to rename, drag to move{problem}",
+            "#{}  ·  double-click to frame, F2 to rename, drag to move{ownership}{problem}",
             id.0
         ),
     );
@@ -1498,6 +1681,19 @@ pub fn context_menu(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, id: Ent
                         .clicked()
                 {
                     action = Some(PrefabAction::SelectRoot(info.root));
+                }
+                // Godot's Editable Children: off edits the instance as one
+                // piece (parts hidden here, a click picks the root).
+                let mut editable = !children_locked(core.active_world(), info.root);
+                if pm
+                    .checkbox(&mut editable, "Editable Children")
+                    .on_hover_text(
+                        "On: the instance's parts are listed and can be selected and changed (changes are overrides). Off: it is edited as one piece, so its parts cannot be changed or deleted by accident",
+                    )
+                    .clicked()
+                {
+                    commands::set_children_locked(core, ui, info.root, !editable);
+                    pm.close();
                 }
                 pm.separator();
                 if pm.button("Apply all overrides").clicked() {

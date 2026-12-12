@@ -12,6 +12,14 @@
 //! stretching steps); boxes and cylinders become editable meshes ready for
 //! face edits. The footprint and placement maths are plain functions
 //! tested below.
+//!
+//! Each shape remembers the sizes the drag does not decide (a wall's
+//! thickness and height, a ramp's width, every shape's height): typed once,
+//! they are filled in for the next one of that shape until cleared, and
+//! Enter on a bare footprint uses the shape's last height. A level built
+//! from 0.3 m walls 2.8 m high is drawn wall after wall without typing the
+//! same numbers again (ProBuilder and SketchUp keep their last values the
+//! same way).
 
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Stroke};
 use ember_runtime::core::glam::{Quat, Vec2, Vec3};
@@ -87,6 +95,18 @@ impl DrawShape {
     /// Does the shape turn to follow the drag (walls, ramps, stairs)?
     pub fn follows_drag(self) -> bool {
         matches!(self, DrawShape::Wall | DrawShape::Ramp | DrawShape::Stairs)
+    }
+
+    /// Its position in [`DrawShape::ALL`].
+    pub fn index(self) -> usize {
+        DrawShape::ALL.iter().position(|s| *s == self).unwrap_or(0)
+    }
+
+    /// Which typed sizes are kept for the next shape of this kind: those the
+    /// drag does not decide (across for shapes drawn along a line, height
+    /// for all).
+    pub fn remembers(self) -> [bool; 3] {
+        [self.follows_drag(), false, true]
     }
 
     /// The height a footprint gets when Enter finishes it before a height
@@ -385,9 +405,45 @@ pub struct DrawTool {
     pub fields: [String; 3],
     /// Focus the first field on the next frame.
     focus_first: bool,
+    /// Per shape ([`DrawShape::index`]): the sizes typed last time that it
+    /// keeps ([`DrawShape::remembers`]).
+    pub memory: [[Option<f32>; 3]; DrawShape::ALL.len()],
+    /// Per shape: the height of the last one made.
+    pub last_height: [Option<f32>; DrawShape::ALL.len()],
 }
 
 impl DrawTool {
+    /// The fields a new drawing of `shape` starts with: the sizes it
+    /// remembers, the rest empty (as drawn).
+    pub fn remembered_fields(&self, shape: DrawShape) -> [String; 3] {
+        self.memory[shape.index()].map(|v| v.map(format_size).unwrap_or_default())
+    }
+
+    /// Keeps what `shape` remembers of the sizes just used: the typed ones
+    /// it keeps ([`DrawShape::remembers`]; an emptied field forgets) and
+    /// the height.
+    pub fn remember(&mut self, shape: DrawShape, typed: [Option<f32>; 3], height: f32) {
+        let keep = shape.remembers();
+        let m = &mut self.memory[shape.index()];
+        for i in 0..3 {
+            m[i] = if keep[i] { typed[i] } else { None };
+        }
+        self.last_height[shape.index()] = Some(height);
+    }
+
+    /// The height Enter gives a footprint of `shape` before one is pulled:
+    /// the last one's, else the shape's default.
+    pub fn enter_height(&self, shape: DrawShape) -> f32 {
+        self.last_height[shape.index()].unwrap_or_else(|| shape.default_height())
+    }
+
+    /// Starts over with `shape`'s remembered sizes in the fields.
+    pub fn reset_fields(&mut self) {
+        self.fields = self
+            .shape
+            .map(|s| self.remembered_fields(s))
+            .unwrap_or_default();
+    }
     /// Typed sizes that parse to a usable number.
     pub fn typed(&self) -> [Option<f32>; 3] {
         self.fields
@@ -424,8 +480,11 @@ pub fn toggle(core: &mut EditorCore, ui: &mut UiState, shape: DrawShape) {
     ui.draw = DrawTool {
         shape: Some(shape),
         last: shape,
+        memory: ui.draw.memory,
+        last_height: ui.draw.last_height,
         ..DrawTool::default()
     };
+    ui.draw.reset_fields();
     ui.status(format!(
         "Draw {}: drag on a surface for the footprint, let go and move up for the height, click to finish · type sizes, Tab for the next · Esc cancels",
         shape.label()
@@ -437,6 +496,8 @@ pub fn stop(ui: &mut UiState) {
     let last = ui.draw.shape.unwrap_or(ui.draw.last);
     ui.draw = DrawTool {
         last,
+        memory: ui.draw.memory,
+        last_height: ui.draw.last_height,
         ..DrawTool::default()
     };
 }
@@ -454,7 +515,7 @@ pub fn handle_keys(ctx: &egui::Context, ui: &mut UiState) {
             ui.status("Drawing off");
         } else {
             ui.draw.phase = Phase::Idle;
-            ui.draw.fields = Default::default();
+            ui.draw.reset_fields();
             ui.status("Drawing cancelled");
         }
     }
@@ -503,7 +564,7 @@ pub fn input(
             {
                 let a = snap_xz(a, snap);
                 ui.draw.phase = Phase::Footprint { a, b: a };
-                ui.draw.fields = Default::default();
+                ui.draw.reset_fields();
                 ui.draw.focus_first = true;
             } else if response.clicked_by(egui::PointerButton::Primary) {
                 ui.status(format!(
@@ -553,6 +614,12 @@ pub fn input(
     true
 }
 
+/// A size as typed in a field: "0.3", "2.75", "3".
+pub fn format_size(v: f32) -> String {
+    let t = format!("{v:.3}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 fn ray_plane_at(ray: (Vec3, Vec3), y: f32) -> Option<Vec3> {
     ray_plane(ray.0, ray.1, Vec3::Y * y, Vec3::Y)
 }
@@ -566,10 +633,12 @@ pub fn finish(core: &mut EditorCore, ui: &mut UiState) {
         return;
     };
     if matches!(ui.draw.phase, Phase::Footprint { .. }) && ui.draw.typed()[2].is_none() {
-        drawn.height = shape.default_height();
+        drawn.height = ui.draw.enter_height(shape);
     }
+    let typed = ui.draw.typed();
     ui.draw.phase = Phase::Idle;
-    ui.draw.fields = Default::default();
+    ui.draw.remember(shape, typed, drawn.height);
+    ui.draw.reset_fields();
     match created(shape, &drawn) {
         Ok(c) => {
             if let Some(id) = create(core, ui, c) {
@@ -644,7 +713,9 @@ pub fn panel(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect:
     let focus_first = std::mem::take(&mut ui.draw.focus_first);
     egui::Area::new(egui::Id::unique("draw_tool_panel"))
         .order(egui::Order::Foreground)
-        .fixed_pos(rect.left_bottom() + egui::vec2(8.0, -78.0))
+        // Anchored by its bottom: the "sizes kept" line grows it upwards.
+        .pivot(Align2::LEFT_BOTTOM)
+        .fixed_pos(rect.left_bottom() + egui::vec2(8.0, -8.0))
         .show(ctx, |a| {
             super::viewport::overlay_frame().show(a, |a| {
                 a.horizontal(|a| {
@@ -686,11 +757,23 @@ pub fn panel(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect:
                     .small()
                     .color(PALETTE.text_dim),
                 );
+                let kept = ui.draw.memory[shape.index()];
+                if kept.iter().any(Option::is_some) {
+                    a.label(
+                        RichText::new(format!(
+                            "Sizes kept from the last {}: empty a field to draw it instead",
+                            shape.label().to_lowercase()
+                        ))
+                        .small()
+                        .color(PALETTE.text_faint),
+                    );
+                }
             });
         });
     if let Some(s) = pick {
         ui.draw.shape = Some(s);
         ui.draw.last = s;
+        ui.draw.reset_fields();
     }
     if enter {
         if drawn.is_some() {

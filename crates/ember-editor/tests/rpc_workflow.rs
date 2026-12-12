@@ -1120,6 +1120,31 @@ fn agent_works_with_linked_prefabs() {
         let info_flag = call(&mut c, "prefab.info", json!({"id": flag}));
         assert_eq!(info_flag["root"], json!(tower));
         assert_eq!(info_flag["key"], "2");
+        assert_eq!(info_flag["children_locked"], false);
+        // Editable Children off and on again (through a part), undoable.
+        call(
+            &mut c,
+            "prefab.lock_children",
+            json!({"id": flag, "locked": true}),
+        );
+        assert_eq!(
+            call(&mut c, "prefab.info", json!({"id": tower}))["children_locked"],
+            true
+        );
+        assert_eq!(
+            call(&mut c, "prefab.info", json!({"id": tower}))["overrides"],
+            0,
+            "not an override"
+        );
+        call(&mut c, "history.undo", json!({}));
+        assert_eq!(
+            call(&mut c, "prefab.info", json!({"id": tower}))["children_locked"],
+            false
+        );
+        assert_eq!(
+            err(&mut c, "prefab.lock_children", json!({"id": flag})),
+            codes::INVALID_PARAMS
+        );
         assert_eq!(
             err(
                 &mut c,
@@ -1147,17 +1172,33 @@ fn agent_works_with_linked_prefabs() {
             "component.patch",
             json!({"id": flag, "component": "point_light", "value": {"range": 9.0}}),
         );
+        // The root's name is the instance's own (not an override); a
+        // part's name is one.
         call(
             &mut c,
             "component.patch",
             json!({"id": tower, "component": "name", "value": "Tall Tower"}),
+        );
+        call(
+            &mut c,
+            "component.patch",
+            json!({"id": flag, "component": "name", "value": "Banner"}),
         );
         let overrides = call(&mut c, "prefab.overrides", json!({"id": flag}));
         let list = overrides.as_array().unwrap();
         assert!(list.iter().any(|o| o["component"] == "point_light"
             && o["kind"] == "modified"
             && o["fields"] == json!(["range"])));
-        assert!(list.iter().any(|o| o["component"] == "name"));
+        assert!(
+            list.iter()
+                .any(|o| o["component"] == "name" && o["key"] == "2")
+        );
+        assert!(
+            !list
+                .iter()
+                .any(|o| o["component"] == "name" && o["key"] != "2"),
+            "{list:?}"
+        );
 
         // Apply only the point light: the copy follows, the name does not.
         let applied = call(
@@ -1196,12 +1237,17 @@ fn agent_works_with_linked_prefabs() {
         let reverted = call(
             &mut c,
             "prefab.revert",
-            json!({"id": tower, "component": "name"}),
+            json!({"id": tower, "key": "2", "component": "name"}),
         );
         assert_eq!(reverted["reverted"], 1);
         assert_eq!(
+            call(&mut c, "entity.get", json!({"id": flag}))["name"],
+            "Flag"
+        );
+        assert_eq!(
             call(&mut c, "entity.get", json!({"id": tower}))["name"],
-            "Tower"
+            "Tall Tower",
+            "the instance's own name stays"
         );
         assert_eq!(
             err(
@@ -2482,6 +2528,17 @@ fn agent_exports_for_windows_and_macos() {
         assert!(exe_bytes > fake_player("pe").len() as u64, "{r}");
         assert!(exe.to_string_lossy().ends_with(".exe"), "{}", exe.display());
         assert!(std::path::Path::new(r["bundle"].as_str().unwrap()).is_file());
+        // Exporting again without `zip` still re-zips the zip the first
+        // export made: it never keeps the previous build.
+        std::fs::write(&zip, b"stale").unwrap();
+        let r = call(
+            &mut c,
+            "export.game",
+            json!({"out_dir": win_out, "target": "windows", "player": win, "native_scripts": false}),
+        );
+        assert_eq!(r["zip"]["path"].as_str(), zip.to_str(), "{r}");
+        assert_eq!(r["zip"]["files"], 2, "{r}");
+        assert_ne!(std::fs::read(&zip).unwrap(), b"stale");
         // A zip that cannot be written (a folder is in its place) does not
         // lose the export: the report comes back with `zip_error`.
         std::fs::remove_file(&zip).unwrap();
@@ -4655,4 +4712,39 @@ fn itch_status_reports_butler_and_the_upload_command() {
     ] {
         assert!(dispatch(&mut core, "export.itch_status", bad).is_err());
     }
+}
+
+#[test]
+fn the_game_view_size_reaches_the_game_over_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    core.set_audio_enabled(false);
+    serve(&mut core, move |info| {
+        let mut c = RpcClient::connect(info.port).unwrap();
+        call(&mut c, "session.auth", json!({"token": info.token}));
+        let r = call(&mut c, "play.resolution", json!({}));
+        assert_eq!(r["resolution"], "free");
+        assert!(r["presets"].as_array().unwrap().len() >= 6);
+        assert_eq!(r["screen"], Value::Null, "not playing");
+        let r = call(&mut c, "play.resolution", json!({"resolution": "4:3"}));
+        assert_eq!(r["label"], "4:3");
+        // The game sees it from its first frame.
+        call(&mut c, "play.start", json!({}));
+        let r = call(&mut c, "play.resolution", json!({}));
+        assert_eq!(r["screen"], json!([960.0, 720.0]));
+        // Changed while playing.
+        let r = call(
+            &mut c,
+            "play.resolution",
+            json!({"resolution": "1920x1080"}),
+        );
+        assert_eq!(r["screen"], json!([1920.0, 1080.0]));
+        assert_eq!(r["label"], "1920×1080 (Full HD)");
+        let err = c
+            .call("play.resolution", json!({"resolution": "0:3"}))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_PARAMS);
+        call(&mut c, "play.stop", json!({}));
+    });
 }

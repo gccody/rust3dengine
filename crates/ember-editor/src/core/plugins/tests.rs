@@ -61,6 +61,28 @@ fn count_named(core: &EditorCore, name: &str) -> usize {
 }
 
 #[test]
+fn editor_scripts_are_not_offered_for_entities() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = EditorCore::open(dir.path(), true).unwrap();
+    let body = "export var speed: float = 1.0\nfn on_update(dt: float) {\n}\n";
+    for p in [
+        "scripts/mover.spk",
+        "editor/ring_tool.spk",
+        "editor/lib/util.spk",
+        "addons/door_tools/door_tools.spk",
+    ] {
+        core.write_script(p, body, true).unwrap();
+    }
+    let list = core.attachable_scripts();
+    assert!(list.contains(&"scripts/mover.spk".to_string()), "{list:?}");
+    assert!(list.iter().all(|p| !is_editor_script(p)), "{list:?}");
+    assert!(is_editor_script("addons/door_tools/door_tools.spk"));
+    assert!(is_editor_script("editor/lib/util.spk"));
+    assert!(!is_editor_script("scripts/editor.spk"));
+    assert!(!is_editor_script("editor/notes.md"));
+}
+
+#[test]
 fn plugin_paths_and_names() {
     assert!(is_plugin_path("editor/ring.spk"));
     assert!(is_plugin_path("addons/door_tools/door_tools.spk"));

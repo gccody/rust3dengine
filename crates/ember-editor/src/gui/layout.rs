@@ -286,6 +286,14 @@ impl TabViewer for Tabs<'_> {
         {
             self.ui.error(format!("{p}: {e}"));
         }
+        if !tab.is_document() {
+            // Where it comes back from (and where it will be).
+            let full = self.full_title(tab).text().to_string();
+            let name = full.split_once("  ").map_or(full.as_str(), |(_, n)| n);
+            self.ui.status(format!(
+                "Closed {name}: the View menu shows it again where it was (View › Reset Layout to Default puts every panel back)"
+            ));
+        }
         OnCloseResponse::Close
     }
 
@@ -637,6 +645,8 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ] {
                 commands::menu_item(m, c, core, ui);
             }
+            // Right under the panels: every panel back where it started.
+            commands::menu_item(m, Command::ResetLayout, core, ui);
             m.separator();
             m.checkbox(&mut ui.view.grid, "Grid");
             m.checkbox(&mut ui.view.icons, "Scene icons");
@@ -713,6 +723,9 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 let ctx = m.ctx().clone();
                 commands::run(Command::TogglePauseOnFocusLoss, &ctx, core, ui);
             }
+            m.menu_button(format!("{}  Game View Size", icons::FRAME_CORNERS), |m| {
+                viewport::game_size_items(m, core, ui);
+            });
             m.checkbox(&mut ui.view.follow_player, "Editor camera follows the player")
                 .on_hover_text(
                     "While playing, show the editor's camera riding along with the player \
@@ -959,13 +972,33 @@ pub fn status_hint(ctx: &egui::Context, core: &EditorCore, ui: &UiState) -> Stri
                 "Right-drag: look + WASD fly (wheel: fly speed) · {orbit}+drag: orbit · {middle} · Wheel: zoom"
             )),
             key(Command::Frame).map(|k| format!("{k}: frame")),
+            (!core.selection.is_empty())
+                .then(|| key(Command::Deselect).map(|k| format!("{k}: deselect")))
+                .flatten(),
             (tools.len() == 3).then(|| format!("{}: move/rotate/scale", tools.join("/"))),
             key(Command::Palette).map(|k| format!("{k}: commands")),
         ])
     }
 }
 
-fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState, unsaved_note: Option<String>) {
+/// The status bar's scene size: `"88 objects · 41 parts"` (see
+/// [`crate::core::viewport::object_and_part_counts`]).
+pub fn count_text(objects: usize, parts: usize) -> String {
+    let objects = match objects {
+        1 => "1 object".to_string(),
+        n => format!("{n} objects"),
+    };
+    match parts {
+        0 => objects,
+        1 => format!("{objects} · 1 part"),
+        n => format!("{objects} · {n} parts"),
+    }
+}
+
+/// The status bar. Returns `true` when its selection count was clicked
+/// (deselect).
+fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState, unsaved_note: Option<String>) -> bool {
+    let mut deselected = false;
     u.horizontal(|u| {
         match &ui.status {
             Some((msg, err, at)) if at.elapsed().as_secs() < 6 => {
@@ -1021,20 +1054,38 @@ fn status_bar(u: &mut Ui, core: &EditorCore, ui: &UiState, unsaved_note: Option<
             }
             let n = core.selection.len();
             if n > 0 {
-                u.label(
-                    RichText::new(format!("{n} selected"))
-                        .small()
-                        .color(PALETTE.text_dim),
-                );
+                let deselect = u
+                    .add(
+                        egui::Label::new(
+                            RichText::new(format!("{n} selected"))
+                                .small()
+                                .color(PALETTE.text_dim),
+                        )
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(format!(
+                        "Click (or press {} in the Scene view or the Hierarchy) to deselect",
+                        Command::Deselect.shortcut_text(u.ctx())
+                    ));
+                if deselect.clicked() {
+                    deselected = true;
+                }
                 u.separator();
             }
+            let world = core.active_world();
+            let (objects, parts) = crate::core::viewport::object_and_part_counts(world);
             u.label(
-                RichText::new(format!("{} entities", core.active_world().len()))
+                RichText::new(count_text(objects, parts))
                     .small()
                     .color(PALETTE.text_faint),
-            );
+            )
+            .on_hover_text(format!(
+                "Objects: what you placed or created (folders and groups included).\nParts: the pieces inside models, prefab instances, blockout pieces and Create → Gameplay pieces.\n{} entities in all.",
+                world.len()
+            ));
         });
     });
+    deselected
 }
 
 /// The status bar's "scene has unsaved changes" note, shown while a script
@@ -1206,13 +1257,16 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
         )
         .show(root, |u| menu_bar(u, core, ui));
     let unsaved_note = unsaved_scene_note(root.ctx(), core, ui);
-    egui::Panel::bottom("status")
+    let deselect = egui::Panel::bottom("status")
         .frame(
             egui::Frame::new()
                 .fill(PALETTE.bg_deep)
                 .inner_margin(egui::Margin::symmetric(10, 3)),
         )
         .show(root, |u| status_bar(u, core, ui, unsaved_note));
+    if deselect.inner {
+        core.selection.clear();
+    }
     if core.prefab_mode().is_some() {
         egui::Panel::top("prefab_mode")
             .frame(
@@ -1302,6 +1356,9 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     ui.dock_active = super::layouts::reveal_active_tabs(&mut dock, &rects, &ui.dock_active);
     ui.dock_tab_rects = rects;
     ui.dock = dock;
+    if ui.maximized.is_none() {
+        super::layouts::remember_homes(&ui.dock, &mut ui.panel_homes);
+    }
     super::float_windows::dock_buttons(&ctx, ui);
     super::float_windows::apply_requests(ui);
     if let Some(tab) = ui.expand_request.take() {

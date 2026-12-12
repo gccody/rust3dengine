@@ -808,3 +808,71 @@ fn variants_of_prefabs_with_nested_prefabs_follow_the_nested_prefab() {
         Some(variant.as_str())
     );
 }
+
+#[test]
+fn locked_children_make_an_instance_one_piece_without_an_override() {
+    let (_dir, mut core) = project();
+    let (_, path) = lamp(&mut core);
+    let a = core
+        .instantiate_prefab(&path, None, Some(Vec3::new(5.0, 0.0, 0.0)))
+        .unwrap();
+    let light = instance(&core, a).entities["2"];
+    // Unlocked (the default): a click goes root first, then the part.
+    assert_eq!(viewport::pick_target(&core.world, light, &[]), a);
+    assert_eq!(viewport::pick_target(&core.world, light, &[a]), light);
+    core.selection.set(Some(light));
+
+    core.set_prefab_children_locked(light, true).unwrap();
+    assert!(
+        instance(&core, a).children_locked,
+        "a part names its instance"
+    );
+    assert_eq!(core.history.undo_label(), Some("Lock Prefab Children"));
+    // A selected part gives way to the root; clicks never reach a part.
+    assert_eq!(core.selection.ids(), &[a]);
+    assert_eq!(viewport::pick_target(&core.world, light, &[a]), a);
+    assert_eq!(viewport::pick_target(&core.world, light, &[light]), a);
+    // Not an override: nothing to apply or revert.
+    assert!(core.prefab_overrides(a).unwrap().is_empty());
+    // Saved with the scene and read back.
+    core.save_scene(None).unwrap();
+    let scene = core.scene_path.clone();
+    core.open_scene(&scene).unwrap();
+    assert!(instance(&core, a).children_locked);
+    // Prefab updates keep it.
+    core.edit("Recolor", |w, _| {
+        w.get_mut::<MeshRenderer>(a).unwrap().material.base_color = Vec4::new(0.0, 1.0, 0.0, 1.0);
+        Ok(())
+    })
+    .unwrap();
+    core.apply_prefab_overrides(a, None, None).unwrap();
+    assert!(instance(&core, a).children_locked);
+    // Unlock, and undo.
+    core.set_prefab_children_locked(a, false).unwrap();
+    assert!(!instance(&core, a).children_locked);
+    assert_eq!(viewport::pick_target(&core.world, light, &[a]), light);
+    core.undo().unwrap();
+    assert!(instance(&core, a).children_locked);
+    // Plain entities have no children to lock.
+    let plain = core.create_entity("Plain", None, None).unwrap();
+    assert!(core.set_prefab_children_locked(plain, true).is_err());
+}
+
+#[test]
+fn deleted_prefab_parts_are_listed_under_their_parent_and_restored() {
+    let (_dir, mut core) = project();
+    let (_, path) = lamp(&mut core);
+    let a = core.instantiate_prefab(&path, None, None).unwrap();
+    let light = instance(&core, a).entities["2"];
+    assert!(ember_runtime::core::prefab::removed_children(&core.world).is_empty());
+    core.delete_entities(&[light]).unwrap();
+    let removed = ember_runtime::core::prefab::removed_children(&core.world);
+    let under = &removed[&a];
+    assert_eq!(under.len(), 1);
+    assert_eq!(under[0].root, a);
+    assert_eq!(under[0].label, "Light");
+    let key = under[0].key.clone();
+    core.revert_prefab_overrides(a, Some(&key), None).unwrap();
+    assert_eq!(core.world.name(light), "Light", "back under its old id");
+    assert!(ember_runtime::core::prefab::removed_children(&core.world).is_empty());
+}

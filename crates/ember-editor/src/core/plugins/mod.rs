@@ -112,6 +112,14 @@ pub fn is_plugin_path(path: &str) -> bool {
     matches!(parts.as_slice(), ["editor", _] | ["addons", _, _])
 }
 
+/// Is `path` (normalized) editor-only code: anything under `editor/` or
+/// `addons/` (plugins and the libraries they import), which runs against
+/// the editor API and never on a game entity (like Unity's `Editor`
+/// folders). Add Script does not offer these.
+pub fn is_editor_script(path: &str) -> bool {
+    path.ends_with(".spk") && (path.starts_with("editor/") || path.starts_with("addons/"))
+}
+
 /// The display name of a plugin: the file name without `.spk`, prefixed
 /// with the addon's folder (`door_tools/inspector`) unless they are equal.
 pub fn plugin_name(path: &str) -> String {

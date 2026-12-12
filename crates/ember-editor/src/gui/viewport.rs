@@ -109,7 +109,7 @@ fn forward_game_input(
 ) {
     let Some(play) = &mut core.play else { return };
     let mut capture_click = ui.capture_click;
-    let game_scale = ui.game_scale.max(0.25);
+    let screen = play.sim.state.screen_size;
     let locked = play.sim.state.cursor_locked;
     let input = &mut play.sim.state.input;
     let mut release = false;
@@ -176,7 +176,7 @@ fn forward_game_input(
             }
         }
         if let Some(p) = i.pointer.latest_pos() {
-            let pos = game_pointer(p, viewport, i.pixels_per_point, game_scale);
+            let pos = game_pointer(p, viewport, screen);
             if locked {
                 input.set_mouse_position_only(pos);
             } else {
@@ -195,12 +195,7 @@ fn forward_game_input(
 
 /// Is the pointer over one of the running game's interactive UI widgets
 /// (with a free cursor: a locked one never clicks the UI)?
-fn game_widget_under_pointer(
-    ctx: &egui::Context,
-    core: &EditorCore,
-    ui: &UiState,
-    viewport: Rect,
-) -> bool {
+fn game_widget_under_pointer(ctx: &egui::Context, core: &EditorCore, viewport: Rect) -> bool {
     let Some(play) = &core.play else {
         return false;
     };
@@ -210,7 +205,7 @@ fn game_widget_under_pointer(
     let Some(p) = ctx.input(|i| i.pointer.latest_pos()) else {
         return false;
     };
-    let pos = game_pointer(p, viewport, ctx.pixels_per_point(), ui.game_scale);
+    let pos = game_pointer(p, viewport, play.sim.state.screen_size);
     play.sim
         .state
         .ui_system
@@ -219,11 +214,14 @@ fn game_widget_under_pointer(
 
 /// The game's mouse position (logical game pixels, like `ui.screen_size()`
 /// and the HUD) of the pointer at `p` over the view `viewport`.
-fn game_pointer(p: Pos2, viewport: Rect, pixels_per_point: f32, game_scale: f32) -> Vec2 {
-    let to_game = pixels_per_point / game_scale.max(0.25);
+/// The game view's image spans `viewport` and shows a `screen`-sized game
+/// (a fixed resolution shown smaller, or the view's own logical size).
+fn game_pointer(p: Pos2, viewport: Rect, screen: Vec2) -> Vec2 {
+    let w = viewport.width().max(1.0);
+    let h = viewport.height().max(1.0);
     Vec2::new(
-        (p.x - viewport.min.x) * to_game,
-        (p.y - viewport.min.y) * to_game,
+        (p.x - viewport.min.x) * screen.x / w,
+        (p.y - viewport.min.y) * screen.y / h,
     )
 }
 
@@ -312,8 +310,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     // previewed in it (see `ui_preview`).
     let area = u.available_rect_before_wrap();
     let area = Rect::from_min_size(area.min, area.size().max(EVec2::splat(16.0)));
-    let toolbar = !play_follow::through_game_camera(core, ui);
-    let (bar, image) = ui_preview::split_toolbar(area, toolbar);
+    // Through the game camera the strip is the game view's own (its size
+    // menu, see `game_toolbar`); otherwise the scene tools.
+    let (bar, image) = ui_preview::split_toolbar(area, true);
     // The placement strip has a band of its own below the image.
     let band_h = place_palette::strip_height(
         ui.view_tools.palette_open,
@@ -331,6 +330,28 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             .rect_filled(band, CornerRadius::ZERO, PALETTE.bg_panel);
     }
     let image = Rect::from_min_size(image.min, image.size().max(EVec2::splat(16.0)));
+    // The game view's size (see `core::game_resolution`): the game gets it
+    // from its first frame on, and through the game camera the image is
+    // letterboxed to it.
+    let fit = core.game_resolution.fit(
+        Vec2::new(image.width(), image.height()),
+        u.ctx().pixels_per_point(),
+        ui.game_scale,
+    );
+    core.game_screen = Some((fit.screen, fit.scale_factor));
+    let image = if play_follow::through_game_camera(core, ui) {
+        let shown = Rect::from_min_size(
+            image.min + EVec2::new(fit.offset.x, fit.offset.y),
+            EVec2::new(fit.size.x, fit.size.y),
+        );
+        if shown != image {
+            u.painter()
+                .rect_filled(image, CornerRadius::ZERO, Color32::BLACK);
+        }
+        shown
+    } else {
+        image
+    };
     // The quad layout: the active pane is the scene view below, the others
     // show their own cameras (the game camera fills the view alone).
     let response = if core.view_panes().quad && !play_follow::through_game_camera(core, ui) {
@@ -411,7 +432,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         // the scene. A press on one of the game's buttons (a title screen's
         // Play) is the exception: it is meant for the button, so it hands
         // the input over and presses it in one click.
-        let on_widget = game_widget_under_pointer(&ctx, core, ui, rect);
+        let on_widget = game_widget_under_pointer(&ctx, core, rect);
         capture_game_input(core, ui);
         if on_widget {
             forward_game_input(&ctx, core, ui, rect);
@@ -441,14 +462,16 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         && !ui.view_tools.modal_release;
     // Alt+drag on a gizmo handle duplicates the selection and drags the
     // copies (Unreal) instead of orbiting: decided at the press, from the
-    // handle under the cursor.
+    // handle under the cursor. That is the one lit last frame, with or
+    // without the modifiers then: they often arrive in the same frame as
+    // the press (Kenji's Ctrl+Alt+drag orbited although the arrow was lit).
     if ctx.input(|i| i.pointer.primary_pressed()) && response.hovered() {
         ui.view_tools.alt_duplicate = view_tools::alt_duplicate_press(
             true,
             modifiers,
             ui.prefs.orbit_modifier.effective(),
             ui.gizmo_mode,
-            ui.view_tools.alt_handle,
+            ui.view_tools.alt_handle.or(ui.hovered_axis),
         );
     }
     let nav = if navigating_here {
@@ -1630,12 +1653,101 @@ fn box_select(
 
 /// Viewport toolbars in the strip `bar` above the image `rect`: tools (left), view
 /// options (right); the orientation widget and statistics float over the image.
+/// The game view's toolbar while playing through the game camera: the
+/// size menu (Unity's Game view resolution dropdown).
+fn game_toolbar(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, bar: Rect) {
+    egui::Area::new(egui::Id::unique("game_view_toolbar"))
+        .order(egui::Order::Middle)
+        .fixed_pos(bar.min + egui::vec2(6.0, 3.0))
+        .show(ctx, |a| {
+            overlay_frame().show(a, |a| {
+                a.horizontal(|a| {
+                    a.label(
+                        RichText::new(format!("{}  Game", icons::GAME_CONTROLLER))
+                            .color(PALETTE.text_dim),
+                    );
+                    game_size_menu(a, core, ui);
+                    if let Some(p) = &core.play {
+                        let s = p.sim.state.screen_size;
+                        a.label(
+                            RichText::new(format!("{:.0} × {:.0}", s.x, s.y))
+                                .small()
+                                .color(PALETTE.text_faint),
+                        )
+                        .on_hover_text("The size the game sees: ui.screen_size()");
+                    }
+                });
+            });
+        });
+}
+
+/// The game view size menu: presets and a custom resolution. Shared by
+/// the game view's toolbar and Play › Game View Size.
+pub fn game_size_menu(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let current = core.game_resolution;
+    u.menu_button(
+        format!("{}  {}  {}", icons::FRAME_CORNERS, current.label(), icons::CARET_DOWN),
+        |m| {
+            game_size_items(m, core, ui);
+        },
+    )
+    .response
+    .on_hover_text(
+        "The game view's size: letterbox to an aspect ratio or show a fixed resolution; the game sees that size (ui.screen_size(), the HUD, mouse positions, the camera's aspect)",
+    );
+}
+
+/// The size choices themselves (radio items and a custom W × H).
+pub fn game_size_items(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    use crate::core::game_resolution::{GameResolution, PRESETS};
+    let current = core.game_resolution;
+    for (i, (label, r)) in PRESETS.iter().enumerate() {
+        if i == 1 || i == 6 {
+            m.separator();
+        }
+        if m.radio(current == *r, *label).clicked() {
+            set_game_size(core, ui, *r);
+            m.close();
+        }
+    }
+    m.separator();
+    let (mut w, mut h) = ui.custom_game_size;
+    m.horizontal(|m| {
+        m.label("Custom");
+        m.add(egui::DragValue::new(&mut w).range(16..=crate::core::game_resolution::MAX_SIDE));
+        m.label("×");
+        m.add(egui::DragValue::new(&mut h).range(16..=crate::core::game_resolution::MAX_SIDE));
+        if m.button("Use").clicked() {
+            set_game_size(core, ui, GameResolution::Fixed { w, h });
+            m.close();
+        }
+    });
+    ui.custom_game_size = (w, h);
+}
+
+/// Chooses the game view's size and says what the game now sees.
+pub fn set_game_size(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    r: crate::core::game_resolution::GameResolution,
+) {
+    let res = core.set_game_resolution(r);
+    ui.report(res, |_| {
+        format!(
+            "Game view: {} (the game sees this size while playing)",
+            r.label()
+        )
+    });
+}
+
 fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar: Rect) {
     let ctx = u.ctx().clone();
     // Runtime errors stay in view, also through the game camera.
     super::error_banner::show(&ctx, core, ui, rect);
-    // Looking through the game camera: the game's own HUD owns the view.
+    // Looking through the game camera: the game's own HUD owns the view;
+    // the strip above it holds the game view's size menu.
     if play_follow::through_game_camera(core, ui) {
+        game_toolbar(&ctx, core, ui, bar);
         stats_overlay(&ctx, core, ui, rect);
         return;
     }

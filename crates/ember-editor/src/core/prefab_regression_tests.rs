@@ -414,17 +414,31 @@ fn a_freshly_placed_instance_shows_no_overrides() {
             .any(|o| o["component"] == "name"),
         "{all}"
     );
-    // A name the user types is a real override.
+    // A name the user types is the instance's own too (as in Unity): not
+    // listed, and reverting everything keeps it.
     core.edit("Rename", |w, _| {
         w.insert(placed, Name("Hall lamp".into()))
             .map_err(|e| invalid(e.to_string()))
     })
     .unwrap();
-    let list = core.prefab_visible_overrides(placed).unwrap();
-    assert_eq!(list.len(), 1, "{list:?}");
-    assert_eq!(list[0].component.as_deref(), Some("name"));
+    assert!(core.prefab_visible_overrides(placed).unwrap().is_empty());
     let shown = rpc(&mut core, "prefab.overrides", json!({"id": placed.0})).unwrap();
-    assert_eq!(shown.as_array().unwrap().len(), 1);
+    assert_eq!(shown.as_array().unwrap().len(), 0);
+    core.edit("Recolor", |w, _| {
+        w.get_mut::<MeshRenderer>(placed)
+            .unwrap()
+            .material
+            .base_color = Vec4::ONE;
+        Ok(())
+    })
+    .unwrap();
+    core.revert_prefab_overrides(placed, None, None).unwrap();
+    assert_eq!(core.world.name(placed), "Hall lamp");
+    assert!(core.prefab_visible_overrides(placed).unwrap().is_empty());
+    // Reverting the name itself is still possible.
+    core.revert_prefab_overrides(placed, None, Some(ComponentKind::Name))
+        .unwrap();
+    assert_eq!(core.world.name(placed), "Cube");
 }
 
 #[test]
@@ -615,4 +629,68 @@ fn a_script_field_set_back_to_the_prefab_value_is_no_override() {
     let label = core.history.undo_label().unwrap().to_string();
     assert!(label.ends_with("› Script › Degrees"), "{label}");
     assert!(!label.contains("objects"), "{label}");
+}
+
+// ------------------------------------------------ reverting a deleted child
+
+/// Priya's gate: an instance whose "Gate" child's script points at its
+/// "Panel" sibling; a lever outside the instance points at the panel too.
+#[test]
+fn reverting_a_deleted_child_in_the_editor_reconnects_every_reference() {
+    use ember_runtime::core::{FieldValue, Script};
+    let (_dir, mut core) = project();
+    let root = core.create_entity("PlateGate", None, None).unwrap();
+    let gate = core.create_entity("Gate", Some(root), None).unwrap();
+    let panel = core.create_entity("Panel", Some(root), None).unwrap();
+    core.edit("Wire", |w, _| {
+        let mut s = Script::new("scripts/gate.spk");
+        s.fields.insert("panel".into(), FieldValue::Entity(panel));
+        w.insert(gate, s).map_err(|e| invalid(e.to_string()))
+    })
+    .unwrap();
+    let path = core
+        .create_prefab(root, "prefabs/plate_gate.prefab.ron")
+        .unwrap();
+    let inst = core.instantiate_prefab(&path, None, None).unwrap();
+    let members = instance(&core, inst).entities;
+    let find = |core: &EditorCore, name: &str| {
+        *members
+            .values()
+            .find(|id| core.world.name(**id) == name)
+            .unwrap()
+    };
+    let (gate, panel) = (find(&core, "Gate"), find(&core, "Panel"));
+    let lever = core.create_entity("Lever", None, None).unwrap();
+    core.edit("Wire lever", |w, _| {
+        let mut s = Script::new("scripts/lever.spk");
+        s.fields.insert("door".into(), FieldValue::Entity(panel));
+        w.insert(lever, s).map_err(|e| invalid(e.to_string()))
+    })
+    .unwrap();
+    let field = |core: &EditorCore, id: EntityId, name: &str| {
+        core.world.get::<Script>(id).unwrap().fields[name].clone()
+    };
+
+    core.delete_entities(&[panel]).unwrap();
+    let list = core.prefab_visible_overrides(inst).unwrap();
+    assert_eq!(list.len(), 1, "only the deletion: {list:?}");
+    assert_eq!(list[0].label, "Panel");
+    assert_eq!(crate::gui::prefab_ui::describe(&list[0]), "Panel deleted");
+
+    core.revert_prefab_overrides(inst, Some(&list[0].key), None)
+        .unwrap();
+    assert!(core.world.contains(panel), "the panel is back under its id");
+    assert_eq!(field(&core, gate, "panel"), FieldValue::Entity(panel));
+    assert_eq!(field(&core, lever, "door"), FieldValue::Entity(panel));
+    assert!(
+        core.prefab_visible_overrides(inst).unwrap().is_empty(),
+        "{:?}",
+        core.prefab_visible_overrides(inst)
+    );
+    // Undo deletes it again, redo restores the same entity.
+    core.undo().unwrap();
+    assert!(!core.world.contains(panel));
+    core.redo().unwrap();
+    assert!(core.world.contains(panel));
+    assert_eq!(field(&core, gate, "panel"), FieldValue::Entity(panel));
 }

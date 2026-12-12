@@ -84,6 +84,14 @@ pub enum PrefabAction {
     RevertAll(Vec<EntityId>),
     /// Save the instance (its root) as a variant of its prefab.
     CreateVariant(EntityId),
+    /// Lock (`locked`) or unlock the instance's children (Godot's
+    /// Editable Children off/on).
+    LockChildren {
+        /// The instance root.
+        root: EntityId,
+        /// Lock them.
+        locked: bool,
+    },
     /// Break the link (`completely`: nested prefabs too).
     Unpack {
         /// The instance root.
@@ -149,8 +157,18 @@ pub fn describe(o: &OverrideInfo) -> String {
         }
         OverrideKind::Added => format!("{what} added"),
         OverrideKind::Removed => format!("{what} removed"),
-        OverrideKind::EntityRemoved => "entity deleted".to_string(),
-        OverrideKind::EntityAdded => "entity added".to_string(),
+        OverrideKind::EntityRemoved => format!("{} deleted", entity_label(o)),
+        OverrideKind::EntityAdded => format!("{} added", entity_label(o)),
+    }
+}
+
+/// The prefab entity an override is about, by its prefab name path
+/// (`Gate/Panel`), never a bare key.
+fn entity_label(o: &OverrideInfo) -> String {
+    if o.label.is_empty() {
+        "Entity".to_string()
+    } else {
+        o.label.clone()
     }
 }
 
@@ -341,6 +359,14 @@ pub fn inspector_bar(
                         }
                         if !m.is_root && mm.button(format!("{}  Select instance root", icons::ARROW_U_UP_LEFT)).clicked() {
                             actions.push(PrefabAction::SelectRoot(m.root));
+                            mm.close();
+                        }
+                        let mut editable = !super::hierarchy::children_locked(core.active_world(), m.root);
+                        if mm.checkbox(&mut editable, "Editable Children")
+                            .on_hover_text("On: the instance's parts are listed and can be selected and changed (changes are overrides). Off: it is edited as one piece, so its parts cannot be changed or deleted by accident")
+                            .clicked()
+                        {
+                            actions.push(PrefabAction::LockChildren { root: m.root, locked: !editable });
                             mm.close();
                         }
                         mm.separator();
@@ -539,7 +565,8 @@ fn overrides_list(
                 .entity
                 .filter(|e| core.active_world().contains(*e))
                 .map(|e| core.active_world().name(e))
-                .unwrap_or_else(|| format!("prefab entity {}", o.key));
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| entity_label(o));
             let component = o.component.as_deref().and_then(ComponentKind::from_name);
             // A modified component lists each field with its own Apply and
             // Revert; anything else is one entry.
@@ -758,6 +785,9 @@ pub fn perform(core: &mut EditorCore, ui: &mut UiState, action: PrefabAction) {
             if let Some(m) = core.prefab_info(root) {
                 commands::open_variant_dialog(core, ui, m.root, &m.path);
             }
+        }
+        PrefabAction::LockChildren { root, locked } => {
+            commands::set_children_locked(core, ui, root, locked);
         }
         PrefabAction::Unpack { id, completely } => {
             let r = core.unpack_prefab(id, completely);
@@ -1202,6 +1232,7 @@ mod tests {
             key: "1".into(),
             entity: None,
             component: component.map(str::to_string),
+            label: "Gate/Panel".into(),
             kind,
         };
         assert_eq!(
@@ -1223,11 +1254,11 @@ mod tests {
         );
         assert_eq!(
             describe(&o(None, OverrideKind::EntityRemoved)),
-            "entity deleted"
+            "Gate/Panel deleted"
         );
         assert_eq!(
             describe(&o(None, OverrideKind::EntityAdded)),
-            "entity added"
+            "Gate/Panel added"
         );
     }
 }

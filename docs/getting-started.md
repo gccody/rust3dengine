@@ -543,7 +543,8 @@ next.
   something is missing, such as the player program for another system.
 * To share the game, send your friends one file: **Create .zip** (on the
   dialog's result page) packs the game into `<game>-<system>.zip`. They
-  unzip it and start the game.
+  unzip it and start the game. Export again later and the zip is updated
+  with it.
 * **File → Project Settings** sets the game's name and version, and whether
   Escape opens a small pause menu (Resume / Quit) in the exported game. By
   default it does, unless your scripts use Escape themselves. Its other
@@ -659,7 +660,8 @@ going.
 the Scene view and choose **Play From Here** (or point at it and press
 **Ctrl+Shift+F5**): the game starts with the player standing right there, skipping the
 title screen, and falling brings you back to that spot until you touch a
-checkpoint. Press the stop button (or **Ctrl+P**) to go back to editing, move
+checkpoint. Restarting the game (**R**) starts you there again too (turn that
+off in **File → Preferences → Restart at Play From Here spot**). Press the stop button (or **Ctrl+P**) to go back to editing, move
 the platform, and try again. Select the `Player` or the `Spawn Point` to see
 how far and how high the player can jump (the green arc in the Scene view);
 select a Jump Pad to see where it throws you.

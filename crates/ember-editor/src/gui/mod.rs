@@ -35,6 +35,7 @@ pub mod draw_tool;
 pub mod error_banner;
 pub mod export_dialog;
 pub mod external_editor;
+pub mod field_docs;
 pub mod field_hints;
 pub mod find;
 pub mod float_windows;
@@ -132,6 +133,7 @@ pub mod sequence_render;
 mod sequence_tests;
 pub mod sequence_ui;
 pub mod sequence_view;
+pub mod settings_search;
 pub mod shader_ui;
 pub mod simple_mode;
 pub mod sound_status;
@@ -313,6 +315,25 @@ pub fn click_target(
     }
 }
 
+/// The status bar's note after a click selected the whole `picked` object
+/// instead of the part under the cursor: what a second click selects
+/// (`next`), named as a part of it ("Selected Wall (the whole object) —
+/// click again to select the part Deck inside Wall").
+pub fn part_click_hint(
+    world: &ember_runtime::core::World,
+    picked: EntityId,
+    next: EntityId,
+) -> String {
+    let whole = inspector::entity_label(world, picked);
+    if next == picked {
+        return format!("Selected {whole}");
+    }
+    format!(
+        "Selected {whole} (the whole object) — click again to select the part {} inside {whole}",
+        inspector::entity_label(world, next)
+    )
+}
+
 /// Selects what a viewport click hit and reveals it in the hierarchy: the
 /// part of [`Action::Pick`] after the GPU ray test (`hit`, the nearest
 /// object under the cursor). The model or group root is preferred over one
@@ -342,11 +363,10 @@ pub(crate) fn apply_pick(
         && !add
     {
         let world = core.active_world();
-        ui.status(format!(
-            "Selected {} — click again to select {}",
-            inspector::entity_label(world, picked),
-            inspector::entity_label(world, part)
-        ));
+        // What the next click on the same spot selects (one level down,
+        // which may be a group inside the object rather than the mesh).
+        let next = click_target(world, part, &[picked], ui.prefs.direct_pick);
+        ui.status(part_click_hint(world, picked, next));
     }
     if hit.is_some() {
         ui.entity_clicked();
@@ -581,6 +601,7 @@ fn session_text(core: &EditorCore, ui: &UiState) -> Option<String> {
         asset_dir: ui.assets.dir.clone(),
         docs_page: ui.doc_viewer.as_ref().map(|v| v.page.clone()),
         panes: core.pane_session(),
+        game_resolution: core.game_resolution,
     };
     ron::to_string(&s).ok()
 }
@@ -1324,11 +1345,17 @@ impl App {
         // Game UI previews and layout queries use the window's scale factor (not egui's
         // pixels per point, which includes the editor's own zoom).
         self.core.ui_dpi_scale = self.ui.game_scale;
+        let game_screen = self.core.game_screen;
         if let Some(play) = &mut self.core.play {
-            let (w, h) = self.ui.viewport_pixels;
-            let scale = self.ui.game_scale;
+            // The game view's size (its letterboxed image, or a fixed
+            // resolution; see `core::game_resolution`).
+            let (screen, scale) = game_screen.unwrap_or_else(|| {
+                let (w, h) = self.ui.viewport_pixels;
+                let scale = self.ui.game_scale;
+                (Vec2::new(w as f32, h as f32) / scale, scale)
+            });
             play.sim.state.scale_factor = scale;
-            play.sim.state.screen_size = Vec2::new(w as f32, h as f32) / scale;
+            play.sim.state.screen_size = screen;
             // Real gamepads reach the running game like in the player.
             let pads = self
                 .gamepads
@@ -1993,6 +2020,7 @@ pub fn run_gui(core: EditorCore, port: u16, auth: bool) -> Result<(), String> {
         core.restore_panes(panes);
     }
     ui.view = session.view;
+    core.game_resolution = session.game_resolution.validate().unwrap_or_default();
     ui.assets.dir = session.asset_dir;
     doc_viewer::restore(&mut ui, session.docs_page.as_deref());
     assets::refresh(&core, &mut ui, true);
@@ -2052,6 +2080,19 @@ pub(crate) fn ran_context() -> egui::Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_part_hint_names_what_the_next_click_selects() {
+        let mut w = ember_runtime::core::World::new();
+        let wall = w.spawn_named("Wall");
+        let deck = w.spawn_named("Deck");
+        w.set_parent(deck, Some(wall)).unwrap();
+        assert_eq!(
+            part_click_hint(&w, wall, deck),
+            "Selected Wall (the whole object) — click again to select the part Deck inside Wall"
+        );
+        assert_eq!(part_click_hint(&w, wall, wall), "Selected Wall");
+    }
 
     #[test]
     fn prefs_load_defaults_and_sanitize() {

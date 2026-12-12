@@ -265,15 +265,13 @@ pub fn is_numbered_copy(name: &str, base: &str) -> bool {
 /// Filters out what every placed instance differs in, so a freshly placed
 /// instance shows no overrides: where it stands (its root's position and
 /// rotation; a root transform the prefab does not have is only a change
-/// when it scales) and the numbered name placement gives it when the
-/// prefab's root name is taken (`Crate (2)` for prefab root `Crate`, see
-/// [`is_numbered_copy`]). A name the user typed stays an override. As in
-/// other engines, "apply/revert all" leave these alone.
+/// when it scales) and its root's name (the numbered `Crate (2)` placement
+/// gives it, or one the user typed: each instance names itself, as in
+/// Unity). As in other engines, "apply/revert all" leave these alone.
 pub fn visible_overrides(
     list: Vec<OverrideInfo>,
     root: EntityId,
     world: &World,
-    base_name: &str,
 ) -> Vec<OverrideInfo> {
     use ember_runtime::core::prefab::OverrideKind;
     list.into_iter()
@@ -282,7 +280,9 @@ pub fn visible_overrides(
                 return Some(o);
             }
             match o.component.as_deref() {
-                Some("name") if is_numbered_copy(&world.name(root), base_name) => return None,
+                // The root's name is the instance's own, like its placement
+                // (Unity's default overrides): never listed, never reverted.
+                Some("name") => return None,
                 Some("transform") => {}
                 _ => return Some(o),
             }
@@ -780,12 +780,7 @@ impl EditorCore {
             .prefabs
             .list_overrides(&mut self.world, root)
             .map_err(prefab_error)?;
-        let base_name = membership_of(&self.world, root)
-            .and_then(|m| self.prefabs.expand(&m.path).ok())
-            .and_then(|exp| exp.root().and_then(|r| r.record.name.clone()))
-            .map(|n| n.0)
-            .unwrap_or_default();
-        Ok(visible_overrides(list, root, &self.world, &base_name))
+        Ok(visible_overrides(list, root, &self.world))
     }
 
     /// Writes overrides of the instance `id` belongs to into its prefab (all
@@ -873,8 +868,19 @@ impl EditorCore {
             component,
             field: field.map(str::to_string),
         };
+        // The root's name belongs to the instance, like its placement (as
+        // in Unity): reverting keeps it unless the name itself is reverted.
+        let keep_name = component != Some(ComponentKind::Name);
         self.edit_assets("Revert prefab overrides", |w, prefabs, _| {
-            prefabs.revert(w, root, &filter).map_err(prefab_error)
+            let name = w
+                .get::<ember_runtime::core::Name>(root)
+                .map(|n| ember_runtime::core::Name(n.0.clone()));
+            let n = prefabs.revert(w, root, &filter).map_err(prefab_error)?;
+            if keep_name && let Some(name) = name {
+                w.insert(root, name).map_err(|e| invalid(e.to_string()))?;
+                prefabs.sync_instance(w, root).map_err(prefab_error)?;
+            }
+            Ok(n)
         })
     }
 
@@ -912,6 +918,49 @@ impl EditorCore {
         self.edit_assets("Unpack prefab", |w, prefabs, _| {
             prefabs.unpack(w, root, completely).map_err(prefab_error)
         })
+    }
+
+    /// Locks (`true`) or unlocks the children of the instance `id` belongs
+    /// to: Godot's Editable Children turned off or on (see
+    /// [`ember_runtime::core::PrefabInstance::children_locked`]). A locked
+    /// instance is picked and listed as one piece; selected parts of it
+    /// give way to its root. Undoable; never an override.
+    pub fn set_prefab_children_locked(&mut self, id: EntityId, locked: bool) -> EditorResult<()> {
+        let root = self.instance_root(id)?;
+        let Some(mut inst) = self
+            .world
+            .get::<ember_runtime::core::PrefabInstance>(root)
+            .map(|i| (*i).clone())
+        else {
+            return Err(invalid(format!("entity {root} is not an instance root")));
+        };
+        if inst.children_locked == locked {
+            return Ok(());
+        }
+        inst.children_locked = locked;
+        let label = if locked {
+            "Lock Prefab Children"
+        } else {
+            "Editable Children"
+        };
+        self.edit(label, |w, _| {
+            w.insert(root, inst).map_err(|e| invalid(e.to_string()))
+        })?;
+        if locked {
+            let world = &self.world;
+            let ids: Vec<EntityId> = self
+                .selection
+                .ids()
+                .iter()
+                .map(|&e| ember_runtime::core::prefab::locked_owner(world, e).unwrap_or(e))
+                .collect();
+            if ids.as_slice() != self.selection.ids() {
+                let mut seen = BTreeSet::new();
+                let ids: Vec<EntityId> = ids.into_iter().filter(|e| seen.insert(*e)).collect();
+                self.selection.set_many(ids);
+            }
+        }
+        Ok(())
     }
 
     /// Instance roots in the edited world that use the prefab at `path`,

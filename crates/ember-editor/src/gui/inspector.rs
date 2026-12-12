@@ -761,6 +761,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                                 }),
                             );
                         }
+                        widgets::set_card_component(u.ctx(), Some(kind.name()));
                         component_body(
                             u,
                             core,
@@ -777,6 +778,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         )
                     },
                 );
+                widgets::set_card_component(u.ctx(), None);
                 let touches = super::mixed::take_touched(u.ctx());
                 super::mixed::set_rows(u.ctx(), None);
                 if !touches.is_empty()
@@ -3141,6 +3143,56 @@ pub(super) fn value_edit(
     }
 }
 
+/// Score of component `kind` for the Add Component search `query` (`None`
+/// = not offered): an exact title (or internal name) first, then titles
+/// starting with the query, words starting with it, titles containing it,
+/// fuzzy title matches, and last the description mentioning it, so
+/// "Collider" + Enter adds the Collider, never a component whose
+/// description happens to mention colliders.
+pub fn component_search_score(kind: ComponentKind, query: &str) -> Option<i32> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let info = component_info(kind);
+    let title = info.title.to_lowercase();
+    let short = title.len() as i32;
+    if title == q {
+        return Some(10_000);
+    }
+    if kind.name() == q.replace(' ', "_") {
+        return Some(9_500);
+    }
+    if title.starts_with(&q) {
+        return Some(8_000 - short);
+    }
+    if title.split_whitespace().any(|w| w.starts_with(&q)) {
+        return Some(6_000 - short);
+    }
+    if title.contains(&q) || kind.name().contains(&q.replace(' ', "_")) {
+        return Some(5_000 - short);
+    }
+    if let Some(s) = commands::fuzzy_score(&q, &info.title) {
+        return Some(3_000 + s.min(1_000));
+    }
+    if info.description.to_lowercase().contains(&q) {
+        return Some(1_000 - short);
+    }
+    None
+}
+
+/// The components offered for `query`, best match first (see
+/// [`component_search_score`]); ties in title order.
+pub fn ranked_components(query: &str) -> Vec<ComponentKind> {
+    let mut v: Vec<(i32, String, ComponentKind)> = ComponentKind::ALL
+        .iter()
+        .filter(|k| !hidden_kind(**k))
+        .filter_map(|&k| component_search_score(k, query).map(|s| (s, component_info(k).title, k)))
+        .collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    v.into_iter().map(|(_, _, k)| k).collect()
+}
+
 fn add_component_button(
     u: &mut Ui,
     rec: &EntityRecord,
@@ -3152,6 +3204,7 @@ fn add_component_button(
             .min_size(egui::vec2(u.available_width().min(260.0), 28.0));
         let resp = u.add(b);
         let popup_id = u.make_persistent_id("add_component_popup");
+        let highlight_id = popup_id.with("highlight");
         if resp.clicked() {
             filter.clear();
         }
@@ -3163,55 +3216,96 @@ fn add_component_button(
                 widgets::search_field(u, filter, "Search components").request_focus();
                 u.separator();
                 let present = rec.kinds();
-                let f = filter.to_lowercase();
-                let mut by_cat: BTreeMap<&str, Vec<(ComponentKind, ComponentInfo)>> =
-                    BTreeMap::new();
-                for &k in ComponentKind::ALL {
-                    if hidden_kind(k) {
-                        continue;
-                    }
-                    let info = component_info(k);
-                    if !f.is_empty()
-                        && !info.title.to_lowercase().contains(&f)
-                        && !info.description.to_lowercase().contains(&f)
-                    {
-                        continue;
-                    }
-                    by_cat.entry(info.category).or_default().push((k, info));
+                // The highlighted entry: the best match until the arrow keys
+                // move it; typing starts again from the best match.
+                let (last_filter, mut highlight) = u
+                    .data(|d| d.get_temp::<(String, usize)>(highlight_id))
+                    .unwrap_or_default();
+                if last_filter != *filter {
+                    highlight = 0;
                 }
-                let mut first: Option<ComponentKind> = None;
+                let searching = !filter.trim().is_empty();
+                // What the user can pick, in list order.
+                let order: Vec<(ComponentKind, ComponentInfo)> = if searching {
+                    ranked_components(filter)
+                        .into_iter()
+                        .map(|k| (k, component_info(k)))
+                        .collect()
+                } else {
+                    let mut by_cat: BTreeMap<&str, Vec<(ComponentKind, ComponentInfo)>> =
+                        BTreeMap::new();
+                    for &k in ComponentKind::ALL {
+                        if !hidden_kind(k) {
+                            let info = component_info(k);
+                            by_cat.entry(info.category).or_default().push((k, info));
+                        }
+                    }
+                    by_cat.into_values().flatten().collect()
+                };
+                let pickable: Vec<ComponentKind> = order
+                    .iter()
+                    .map(|(k, _)| *k)
+                    .filter(|k| !present.contains(k))
+                    .collect();
+                let (down, up) = u.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::ArrowDown),
+                        i.key_pressed(egui::Key::ArrowUp),
+                    )
+                });
+                if down {
+                    highlight += 1;
+                }
+                if up {
+                    highlight = highlight.saturating_sub(1);
+                }
+                highlight = highlight.min(pickable.len().saturating_sub(1));
+                let current = (searching || down || up || highlight > 0)
+                    .then(|| pickable.get(highlight).copied())
+                    .flatten();
                 egui::ScrollArea::vertical().max_height(320.0).show(u, |u| {
-                    for (cat, items) in by_cat {
-                        u.label(RichText::new(cat).small().color(PALETTE.text_faint));
-                        for (k, info) in items {
-                            let has = present.contains(&k);
-                            if !has && first.is_none() {
-                                first = Some(k);
-                            }
-                            let r = u
-                                .add_enabled(
-                                    !has,
-                                    egui::Button::new(format!("{}  {}", info.icon, info.title))
-                                        .frame(false),
-                                )
-                                .on_hover_text(if has {
-                                    "Already added".to_string()
-                                } else {
-                                    info.description.to_string()
-                                });
-                            if r.clicked() {
-                                picked = Some(k);
-                                egui::Popup::close_id(u.ctx(), popup_id);
-                            }
+                    if searching && order.is_empty() {
+                        u.label(RichText::new("No component matches").color(PALETTE.text_dim));
+                    }
+                    let mut last_cat = "";
+                    for (k, info) in &order {
+                        if !searching && info.category != last_cat {
+                            u.label(
+                                RichText::new(info.category)
+                                    .small()
+                                    .color(PALETTE.text_faint),
+                            );
+                            last_cat = info.category;
+                        }
+                        let has = present.contains(k);
+                        let on = current == Some(*k);
+                        let mut text = format!("{}  {}", info.icon, info.title);
+                        if searching {
+                            text = format!("{text}   ·  {}", info.category);
+                        }
+                        let r = u
+                            .add_enabled(!has, egui::Button::new(text).frame(on).selected(on))
+                            .on_hover_text(if has {
+                                "Already added".to_string()
+                            } else {
+                                info.description.to_string()
+                            });
+                        if on && (down || up) {
+                            r.scroll_to_me(None);
+                        }
+                        if r.clicked() {
+                            picked = Some(*k);
+                            egui::Popup::close_id(u.ctx(), popup_id);
                         }
                     }
                 });
                 if u.input(|i| i.key_pressed(egui::Key::Enter))
-                    && let Some(k) = first
+                    && let Some(k) = current.or_else(|| pickable.first().copied())
                 {
                     picked = Some(k);
                     egui::Popup::close_id(u.ctx(), popup_id);
                 }
+                u.data_mut(|d| d.insert_temp(highlight_id, (filter.clone(), highlight)));
             });
     });
     picked

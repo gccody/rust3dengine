@@ -113,6 +113,9 @@ pub struct ZipJob {
     pub path: PathBuf,
     /// The result was announced (status bar, console).
     pub reported: bool,
+    /// It brings the zip of an earlier export up to date (started by the
+    /// export, not by "Create .zip").
+    pub updating: bool,
     slot: Arc<OnceLock<Result<ZipReport, String>>>,
     cancel: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -141,6 +144,7 @@ impl ZipJob {
             folder,
             path,
             reported: false,
+            updating: false,
             slot,
             cancel,
             thread,
@@ -177,6 +181,7 @@ impl ZipJob {
             folder,
             path,
             reported: false,
+            updating: false,
             slot: Arc::new(OnceLock::new()),
             cancel: Arc::new(AtomicBool::new(false)),
             thread: None,
@@ -201,6 +206,22 @@ pub fn forget_finished_zip(job: &mut Option<ZipJob>) {
     if job.as_ref().is_some_and(|j| !j.running()) {
         *job = None;
     }
+}
+
+/// After an export: when the zip of an earlier export is next to the
+/// folder, zips the new files over it (on the background thread), so the
+/// file people send is never the old game. Returns whether it started.
+pub fn start_zip_update(ui: &mut UiState, outcome: Option<&ExportOutcome>) -> bool {
+    let Some(o) = outcome else {
+        return false;
+    };
+    if !o.zip_path.is_file() || ui.export_zip.as_ref().is_some_and(ZipJob::running) {
+        return false;
+    }
+    let mut job = ZipJob::start(o.report.clone(), o.folder.clone(), o.zip_path.clone());
+    job.updating = true;
+    ui.export_zip = Some(job);
+    true
 }
 
 /// Do `a` and `b` name the same folder (typed relative or absolute,
@@ -594,6 +615,10 @@ fn show_result(
         .as_ref()
         .filter(|j| j.path == outcome.zip_path)
         .map(|j| j.result().cloned());
+    let updating = ui
+        .export_zip
+        .as_ref()
+        .is_some_and(|j| j.path == outcome.zip_path && j.updating);
     // Another export's zip is still running: one at a time.
     let other_zip = zip_state.is_none() && ui.export_zip.as_ref().is_some_and(ZipJob::running);
     let (action, esc) = modal(
@@ -632,14 +657,27 @@ fn show_result(
                 Some(None) => {
                     u.horizontal(|u| {
                         u.spinner();
-                        u.label(RichText::new("Creating the zip…").color(PALETTE.text_dim));
+                        let text = if updating {
+                            format!(
+                                "Updating {} to this export (it held the previous one)…",
+                                widgets::short_path(&outcome.zip_path)
+                            )
+                        } else {
+                            "Creating the zip…".to_string()
+                        };
+                        u.label(RichText::new(text).color(PALETTE.text_dim));
                     });
                 }
                 Some(Some(Ok(z))) => {
                     u.label(
                         RichText::new(format!(
-                            "{}  Created {} ({})",
+                            "{}  {} {} ({})",
                             icons::CHECK_CIRCLE,
+                            if updating {
+                                "Updated the zip of the earlier export:"
+                            } else {
+                                "Created"
+                            },
                             widgets::short_path(&z.path),
                             format_size(z.bytes)
                         ))
@@ -988,7 +1026,12 @@ pub fn poll_zip(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
     match result {
         Ok(z) => {
             let msg = format!(
-                "Created {} ({}); send this file to share the game",
+                "{} {} ({}); send this file to share the game",
+                if job.updating {
+                    "Updated the zip of the earlier export,"
+                } else {
+                    "Created"
+                },
                 widgets::short_path(&z.path),
                 format_size(z.bytes)
             );
@@ -1176,6 +1219,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, mut d:
                 ));
                 d.finish(&report);
                 forget_finished_zip(&mut ui.export_zip);
+                start_zip_update(ui, d.result.as_ref());
             }
             Err(e) => {
                 ui.error(format!("Export failed: {e}"));
@@ -1553,6 +1597,47 @@ mod tests {
         };
         let text = share_text(&mac, Path::new("/out/space-game-macos.zip"));
         assert!(text.contains("open the app"), "{text}");
+    }
+
+    /// Re-exporting next to a zip of the earlier export re-zips it, so the
+    /// file people send is never the old game; without a zip, none is made.
+    #[test]
+    fn a_new_export_brings_the_earlier_zip_up_to_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("linux");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut r = report(ExportTarget::Linux, &out);
+        r.executable = out.join("space-game");
+        std::fs::write(&r.executable, b"old player").unwrap();
+        std::fs::write(&r.bundle, b"old assets").unwrap();
+        let outcome = ExportOutcome::from_report(&r, &out);
+        let mut ui = UiState::default();
+        // No zip yet: nothing is zipped unasked.
+        assert!(!start_zip_update(&mut ui, Some(&outcome)));
+        assert!(ui.export_zip.is_none());
+        let mut first = ZipJob::start(r.clone(), out.clone(), outcome.zip_path.clone());
+        first.wait();
+        let old_len = std::fs::metadata(&outcome.zip_path).unwrap().len();
+        // The game is exported again, bigger.
+        std::fs::write(&r.bundle, vec![7u8; 4096]).unwrap();
+        assert_eq!(
+            EditorCore::existing_zip(&r, &out),
+            Some(outcome.zip_path.clone())
+        );
+        assert!(start_zip_update(&mut ui, Some(&outcome)));
+        let job = ui.export_zip.as_mut().unwrap();
+        assert!(job.updating);
+        job.wait();
+        let z = job.result().cloned().unwrap().unwrap();
+        assert_eq!(z.path, outcome.zip_path);
+        let new_len = std::fs::metadata(&outcome.zip_path).unwrap().len();
+        assert!(new_len > old_len, "{old_len} -> {new_len}");
+        let ctx = egui::Context::default();
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir2.path(), true).unwrap();
+        poll_zip(&ctx, &mut core, &mut ui);
+        let status = ui.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.contains("Updated the zip"), "{status}");
     }
 
     #[test]

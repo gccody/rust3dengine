@@ -40,7 +40,7 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "level.blockout_create",
-        params: "blockout?: object ({shape: {Stairs: {height, length, width, steps (0: from the height)}}}, {shape: {Ramp: {height, length, width}}} or {shape: {Wall: {length, height, thickness, opening_width, opening_height, sill, offset}}} or {shape: {Platform: {width, depth, height}}}, pivot?: \"LowEdge\"|\"Center\"; default stairs), position?: [x,y,z], yaw_degrees?: float, parent?: int",
+        params: "blockout?: object ({shape: {Stairs: {height, length, width, steps (0: from the height)}}}, {shape: {Ramp: {height, length, width}}} or {shape: {Wall: {length, height, thickness, opening_width, opening_height, sill, offset}}} or {shape: {Platform: {width, depth, height}}} or {shape: {Pillar: {width, depth, height, round}}}, pivot?: \"LowEdge\"|\"Center\"; default stairs), position?: [x,y,z], yaw_degrees?: float, parent?: int",
         doc: "Create a parametric blockout piece: a static root with the `blockout` component and generated, collidable parts (tagged `blockout_part`) standing on its origin. Stairs and ramps climb along +Z, by default starting at the origin (pivot `LowEdge`; `Center` centres them on it). One undo step. Returns {id, parts}.",
     },
     MethodDoc {
@@ -61,11 +61,11 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "level.extrude_blockout",
         params: "id: int, side: \"+x\"|\"-x\"|\"top\"|\"+z\"|\"-z\", distance: float (0.01..=1000, local units)",
-        doc: "ProBuilder-style extrusion of a parametric blockout piece: add a new piece `distance` deep touching that side of it (local axes; +z is a ramp's or stair flight's high end), with the same rotation and scale. Platforms grow a platform from any side (stacked on the top); walls continue along their length (no opening), rise on top or thicken; the high end of a ramp or stairs grows a landing level with its top and their sides another flight. One undo step. Returns {id} of the new piece.",
+        doc: "ProBuilder-style extrusion of a parametric blockout piece: add a new piece `distance` deep touching that side of it (local axes; +z is a ramp's or stair flight's high end), with the same rotation and scale. Platforms grow a platform from any side (stacked on the top), pillars a pillar; walls continue along their length (no opening), rise on top or thicken; the high end of a ramp or stairs grows a landing level with its top and their sides another flight. One undo step. Returns {id} of the new piece.",
     },
     MethodDoc {
         name: "level.scatter",
-        params: "prefabs: [string], points: [[x,y,z]] (brush centres on surfaces), normal?: [x,y,z] ([0,1,0]), radius?: float (3), density?: float (0.5 per m²), random_rotation?: bool (true), scale_min?: float (0.8), scale_max?: float (1.2), align_to_normal?: bool (false), surfaces?: \"any\"|\"stroke_start\"|\"selected\" (any), max_slope?: float (90, degrees), avoid_overlaps?: bool (false), seed?: int (0), erase?: bool (false)",
+        params: "prefabs: [string], points: [[x,y,z]] (brush centres on surfaces), normal?: [x,y,z] ([0,1,0]), radius?: float (3), density?: float (0.1 per m²), random_rotation?: bool (true), scale_min?: float (0.8), scale_max?: float (1.2), align_to_normal?: bool (false), surfaces?: \"any\"|\"stroke_start\"|\"selected\" (any), max_slope?: float (90, degrees), avoid_overlaps?: bool (false), seed?: int (0), erase?: bool (false)",
         doc: "The scatter brush as one stroke (one undo step): at each point, place prefab instances at random spots of the disc, each resting on the surface under it, at least the density's spacing apart (also from props already there), turned and sized at random; surface filters skip spots on other objects than the one under the first point (`stroke_start`) or than the selected objects and their children (`selected`), surfaces steeper than `max_slope`, and with `avoid_overlaps` spots where the prop would poke into another object; they go into a folder tagged `scatter` (\"Scatter: <prefab>\") in the active folder, or at the scene root without one. With `erase`, remove instead the scattered instances of those prefabs (of any when `prefabs` is empty) within the disc. The same seed gives the same result. Returns {placed: [int], erased: int}.",
     },
     MethodDoc {
@@ -75,8 +75,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "play.from_here",
-        params: "position?: [x,y,z] | origin: [x,y,z], direction: [x,y,z]",
-        doc: "Play From Here: start (or restart) play mode with the player standing on `position`, or on the surface the ray hits (as level.placement_point). The player is the first active entity tagged `player`, else the first with a CharacterController; it is moved before any `on_start` runs, and the edited scene is untouched. Returns {player: int | null, position: [x,y,z] | null} (the player's origin in the game).",
+        params: "position?: [x,y,z] | origin: [x,y,z], direction: [x,y,z], keep_on_restart?: bool (true)",
+        doc: "Play From Here: start (or restart) play mode with the player standing on `position`, or on the surface the ray hits (as level.placement_point). With `keep_on_restart`, the game restarting its scene (`scene.load(scene.current())`) starts the player there again. The player is the first active entity tagged `player`, else the first with a CharacterController; it is moved before any `on_start` runs, and the edited scene is untouched. Returns {player: int | null, position: [x,y,z] | null} (the player's origin in the game).",
     },
     MethodDoc {
         name: "play.characters",
@@ -378,7 +378,8 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                         .point
                 }
             };
-            let player = core.start_play_from(spot).map_err(from_editor)?;
+            let keep = opt_bool(p, "keep_on_restart")?.unwrap_or(true);
+            let player = core.start_play_from(spot, keep).map_err(from_editor)?;
             let position = player.map(|id| {
                 core.active_world()
                     .global_transform(id)

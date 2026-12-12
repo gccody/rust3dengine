@@ -272,6 +272,74 @@ fn a_diagonal_drag_draws_a_diagonal_wall() {
     assert!(along.normalize().dot(dir).abs() > 0.999, "{along}");
 }
 
+fn wall_at(h: &Harness, id: ember_runtime::core::EntityId) -> (f32, f32, f32) {
+    let piece = *h
+        .core
+        .world
+        .get::<ember_runtime::core::Blockout>(id)
+        .expect("a wall piece");
+    let ember_runtime::core::BlockoutShape::Wall {
+        length,
+        thickness,
+        height,
+        ..
+    } = piece.shape
+    else {
+        panic!("{:?}", piece.shape);
+    };
+    (length, thickness, height)
+}
+
+/// A wall's typed thickness and height are kept for the next wall (the
+/// drag still decides its length), and come back after the tool was off;
+/// a box keeps only its height.
+#[test]
+fn the_next_wall_keeps_the_typed_thickness_and_height() {
+    let mut h = drawing(false);
+    super::draw_tool::toggle(&mut h.core, &mut h.ui, DrawShape::Wall);
+    let a = screen(&h, Vec3::new(-2.0, 0.0, -2.0));
+    let b = screen(&h, Vec3::new(2.0, 0.0, -2.0));
+    h.drag(a, b, 6);
+    h.type_text("0.3");
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::Tab, Modifiers::NONE);
+    h.type_text("2.8");
+    h.key(Key::Enter, Modifiers::NONE);
+    let first = h.core.selection.primary().expect("a wall");
+    let (l, t, ht) = wall_at(&h, first);
+    assert!((l - 4.0).abs() < 1e-3 && (t - 0.3).abs() < 1e-4 && (ht - 2.8).abs() < 1e-4);
+    // Off and on again: the fields come back filled.
+    super::draw_tool::stop(&mut h.ui);
+    super::draw_tool::toggle(&mut h.core, &mut h.ui, DrawShape::Wall);
+    assert_eq!(
+        h.ui.draw.fields,
+        ["0.3".to_string(), String::new(), "2.8".to_string()]
+    );
+    h.idle();
+    assert!(h.find_containing("Sizes kept from the last wall").is_some());
+    let a = screen(&h, Vec3::new(-2.0, 0.0, 1.0));
+    let b = screen(&h, Vec3::new(4.0, 0.0, 1.0));
+    h.drag(a, b, 6);
+    h.key(Key::Enter, Modifiers::NONE);
+    let second = h.core.selection.primary().expect("a second wall");
+    assert_ne!(first, second);
+    let (l, t, ht) = wall_at(&h, second);
+    assert!((l - 6.0).abs() < 1e-3, "the drag decides the length: {l}");
+    assert!(
+        (t - 0.3).abs() < 1e-4 && (ht - 2.8).abs() < 1e-4,
+        "{t} {ht}"
+    );
+    // A box keeps its height only: its footprint is the drag.
+    let mut tool = super::draw_tool::DrawTool::default();
+    tool.remember(DrawShape::Box, [Some(2.0), Some(3.0), Some(1.5)], 1.5);
+    assert_eq!(
+        tool.remembered_fields(DrawShape::Box),
+        [String::new(), String::new(), "1.5".to_string()]
+    );
+    assert_eq!(tool.enter_height(DrawShape::Box), 1.5);
+    assert_eq!(tool.enter_height(DrawShape::Platform), 0.5);
+}
+
 #[test]
 fn escape_cancels_the_drawing_then_turns_the_tool_off() {
     let mut h = drawing(true);

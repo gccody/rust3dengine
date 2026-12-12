@@ -72,7 +72,7 @@ pub fn is_simple(ctx: &Context) -> bool {
 /// the Simple view only when its value differs from the default
 /// (`at_default` false). A row left out is counted for [`hidden_rows`].
 pub fn show_advanced(u: &Ui, at_default: bool) -> bool {
-    if !is_simple(u.ctx()) || !at_default {
+    if !is_simple(u.ctx()) || !at_default || super::settings_search::reveals_advanced(u.ctx()) {
         return true;
     }
     u.ctx().data_mut(|d| {

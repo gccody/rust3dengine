@@ -31,6 +31,9 @@ use crate::snapping::{Aabb, surface_placement};
 pub const SCATTER_TAG: &str = "scatter";
 /// Largest brush radius (metres).
 pub const MAX_RADIUS: f32 = 100.0;
+/// The brush's starting density (instances per square metre).
+pub const DEFAULT_DENSITY: f32 = 0.1;
+
 /// Largest density (instances per square metre).
 pub const MAX_DENSITY: f32 = 20.0;
 /// Most instances one dab places.
@@ -103,7 +106,10 @@ impl Default for ScatterSettings {
         Self {
             prefabs: Vec::new(),
             radius: 3.0,
-            density: 0.5,
+            // A few props per dab (about 3 at the default radius), spaced
+            // ~2.4 m: crates, rocks and bushes read as placed, not piled.
+            // Grass-like cover wants more; the slider goes to 5 /m².
+            density: DEFAULT_DENSITY,
             random_rotation: true,
             scale_min: 0.8,
             scale_max: 1.2,
@@ -650,6 +656,13 @@ mod tests {
             density: 0.5,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_default_brush_places_a_few_spaced_props_per_dab() {
+        let s = ScatterSettings::default();
+        assert!((2..=4).contains(&s.per_dab()), "{}", s.per_dab());
+        assert!(s.spacing() > 2.0, "{}", s.spacing());
     }
 
     #[test]

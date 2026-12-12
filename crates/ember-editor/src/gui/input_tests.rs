@@ -1633,6 +1633,285 @@ fn a_hierarchy_click_never_lands_on_a_row_that_moved_under_the_pointer() {
     assert!(h.core.active_world().name(dup).starts_with("Row 05"));
 }
 
+/// Lena typed in the Hierarchy's search box, clicked a row, pressed
+/// Ctrl+A and Backspace to clear the text, and 50 objects were deleted.
+/// Backspace right after a text field (or while the Hierarchy is
+/// filtered) never deletes; deleting every top-level object asks first.
+#[test]
+fn backspace_after_the_search_box_never_deletes_and_mass_deletes_ask_first() {
+    let mut h = harness_with_entities();
+    let before = entity_count(&h);
+    let hierarchy = h.panel(&Tab::Hierarchy);
+    let search = h.find_in("Search", hierarchy).expect("the search box");
+    h.click(search.center());
+    h.type_text("a");
+    h.idle();
+    let alpha = h.find_in("Alpha", hierarchy).expect("the Alpha row");
+    h.click(alpha.center());
+    h.idle();
+    assert!(h.ctx.memory(|m| m.focused()).is_none(), "the box let go");
+    h.key(Key::A, Modifiers::COMMAND);
+    h.key(Key::Backspace, Modifiers::NONE);
+    assert_eq!(entity_count(&h), before, "Backspace deleted objects");
+    assert!(status(&h).contains("Backspace"), "{}", status(&h));
+    // With the search cleared and the field long left, Backspace deletes
+    // again (Unity's habit on macOS), one object without asking.
+    h.ui.hierarchy.filter.clear();
+    h.ui.text_focus_at = None;
+    h.idle();
+    let alpha = h.find_in("Alpha", hierarchy).expect("the Alpha row");
+    h.click(alpha.center());
+    h.ui.text_focus_at = None;
+    h.key(Key::Backspace, Modifiers::NONE);
+    assert_eq!(entity_count(&h), before - 1, "{}", status(&h));
+    h.core.undo().unwrap();
+    h.idle();
+
+    // Select All + Delete: every top-level object goes only after a yes.
+    let beta = h.find_in("Beta", hierarchy).expect("the Beta row");
+    h.click(beta.center());
+    h.key(Key::A, Modifiers::COMMAND);
+    let all = h.core.selection.len();
+    assert!(all >= 3);
+    h.key(Key::Delete, Modifiers::NONE);
+    assert!(matches!(
+        h.ui.dialog,
+        Some(super::state::Dialog::DeleteObjects { .. })
+    ));
+    h.idle();
+    assert!(
+        h.find_containing(&format!("Delete {all} objects"))
+            .is_some(),
+        "{:?}",
+        h.texts_containing("Delete")
+    );
+    h.key(Key::Escape, Modifiers::NONE);
+    h.idle();
+    assert!(h.ui.dialog.is_none());
+    assert_eq!(entity_count(&h), before, "cancel keeps everything");
+    h.key(Key::Delete, Modifiers::NONE);
+    h.idle();
+    let button = h
+        .texts()
+        .iter()
+        .filter(|(t, _)| t == "Delete")
+        .map(|(_, r)| *r)
+        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("the dialog's Delete button");
+    h.click(button.center());
+    h.idle();
+    assert!(entity_count(&h) <= before - all, "{}", status(&h));
+    h.core.undo().unwrap();
+    assert_eq!(entity_count(&h), before, "one undo brings them back");
+}
+
+#[test]
+fn deleting_many_objects_asks_first() {
+    use super::commands::{CONFIRM_DELETE_OVER, needs_delete_confirmation};
+    use ember_runtime::core::EntityId;
+    let mut w = ember_runtime::core::World::new();
+    let ids: Vec<EntityId> = (0..CONFIRM_DELETE_OVER + 3)
+        .map(|i| w.spawn_named(format!("E{i}")))
+        .collect();
+    assert!(!needs_delete_confirmation(&w, &ids[..1]));
+    assert!(!needs_delete_confirmation(&w, &ids[..CONFIRM_DELETE_OVER]));
+    assert!(needs_delete_confirmation(
+        &w,
+        &ids[..CONFIRM_DELETE_OVER + 1]
+    ));
+    assert!(needs_delete_confirmation(&w, &ids));
+    // Every top-level object of a small scene.
+    let mut small = ember_runtime::core::World::new();
+    let few: Vec<EntityId> = (0..3).map(|i| small.spawn_named(format!("S{i}"))).collect();
+    assert!(needs_delete_confirmation(&small, &few));
+    assert!(!needs_delete_confirmation(&small, &few[..2]));
+}
+
+/// Opens the menu bar's Create menu and returns the rectangle of `item`.
+fn create_menu_item(h: &mut Harness, item: &str) -> egui::Rect {
+    let bar = h
+        .texts()
+        .iter()
+        .filter(|(t, _)| t == "Create")
+        .map(|(_, r)| *r)
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("the Create menu");
+    h.click(bar.center());
+    h.idle();
+    h.find_containing(item)
+        .unwrap_or_else(|| panic!("no {item:?} in the Create menu"))
+}
+
+/// Create → Empty starts an inline rename (Unity), like Create → Folder:
+/// the letters typed are the name, never the W/E/R tools.
+#[test]
+fn create_empty_starts_an_inline_rename() {
+    let mut h = harness_with_entities();
+    h.core.selection.clear();
+    h.idle();
+    let mode = h.ui.gizmo_mode;
+    let empty = create_menu_item(&mut h, "Empty");
+    h.click(empty.center());
+    h.idle();
+    let id = h
+        .core
+        .selection
+        .primary()
+        .expect("the new empty is selected");
+    assert!(h.ui.renaming.is_some(), "a rename started");
+    h.type_text("Spawner");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(h.core.active_world().name(id), "Spawner");
+    assert_eq!(h.ui.gizmo_mode, mode, "letters did not reach the tools");
+}
+
+/// The Create menu's entries keep their places whether or not something
+/// is selected: Empty Child is disabled, not inserted (Lena).
+#[test]
+fn create_menu_entries_keep_their_places_with_a_selection() {
+    let mut h = harness_with_entities();
+    h.core.selection.clear();
+    h.idle();
+    let lights = create_menu_item(&mut h, "Lights");
+    assert!(
+        h.find_containing("Empty Child").is_some(),
+        "listed, disabled"
+    );
+    h.key(Key::Escape, Modifiers::NONE);
+    h.idle();
+    let first = h.core.active_world().entities()[0];
+    h.core.selection.set(Some(first));
+    h.idle();
+    let lights2 = create_menu_item(&mut h, "Lights");
+    assert!(
+        (lights.min.y - lights2.min.y).abs() < 0.5,
+        "{lights:?} vs {lights2:?}"
+    );
+}
+
+/// Priya could not deselect in a scene with a big floor (a click on the
+/// ground selects the ground, as in Unity). Esc in the Scene view
+/// deselects, the status bar says so, and its "1 selected" is clickable.
+#[test]
+fn esc_and_the_status_bar_deselect() {
+    let mut h = harness_with_entities();
+    assert_eq!(h.core.selection.len(), 1);
+    h.idle();
+    let hint = super::layout::status_hint(&h.ctx, &h.core, &h.ui);
+    assert!(hint.contains("Escape: deselect"), "{hint}");
+    let centre = h.ui.viewport_rect.center();
+    h.hover(centre);
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.core.selection.is_empty(), "Esc deselected");
+    let first = h.core.active_world().entities()[0];
+    h.core.selection.set(Some(first));
+    h.ui.status = None;
+    h.idle();
+    let count = h.find("1 selected").expect("the selection count");
+    h.click(count.center());
+    h.idle();
+    assert!(h.core.selection.is_empty(), "the count deselects");
+}
+
+#[test]
+fn the_status_bar_counts_objects_and_parts() {
+    use crate::core::viewport::object_and_part_counts;
+    let mut h = harness_with_entities();
+    let (objects, parts) = object_and_part_counts(h.core.active_world());
+    // A gameplay piece is one object however many entities it has.
+    let goal = super::commands::create_preset_at(&mut h.core, &mut h.ui, "Goal", None, None)
+        .expect("a goal");
+    let world = h.core.active_world();
+    assert!(!world.children(goal).is_empty(), "the goal has parts");
+    let (o2, p2) = object_and_part_counts(world);
+    assert_eq!(o2, objects + 1);
+    assert_eq!(p2, parts + world.descendants(goal).len());
+    assert_eq!(o2 + p2, world.len());
+    // A Ctrl+G group holds the user's own objects.
+    let ids: Vec<_> = world
+        .entities()
+        .into_iter()
+        .filter(|e| ["Alpha", "Beta"].contains(&world.name(*e).as_str()))
+        .collect();
+    h.core.group_entities_on_grid(&ids, "Group", 0.0).unwrap();
+    let (o3, p3) = object_and_part_counts(h.core.active_world());
+    assert_eq!((o3, p3), (o2 + 1, p2));
+    assert_eq!(super::layout::count_text(1, 0), "1 object");
+    assert_eq!(super::layout::count_text(88, 41), "88 objects · 41 parts");
+}
+
+/// Maya's game view sizes: a 4:3 game in a wide scene view is letterboxed,
+/// the game sees the image's size, and the mouse maps into it; a fixed
+/// 1920×1080 is what the game sees even shown smaller.
+#[test]
+fn the_game_view_letterboxes_to_its_size_and_the_game_sees_it() {
+    use crate::core::game_resolution::GameResolution;
+    let mut h = Harness::new();
+    h.idle();
+    let area = h.ui.viewport_rect;
+    super::viewport::set_game_size(
+        &mut h.core,
+        &mut h.ui,
+        GameResolution::Aspect { w: 4, h: 3 },
+    );
+    h.idle();
+    h.core.start_play().unwrap();
+    h.idle();
+    h.idle();
+    let view = h.ui.viewport_rect;
+    assert!(
+        (view.width() / view.height() - 4.0 / 3.0).abs() < 0.01,
+        "{view:?} is 4:3"
+    );
+    assert!(view.width() < area.width(), "bars at the sides of {area:?}");
+    assert!((view.center().x - area.center().x).abs() < 1.0, "centred");
+    let screen = h.core.play.as_ref().unwrap().sim.state.screen_size;
+    assert!(
+        (screen.x / screen.y - 4.0 / 3.0).abs() < 0.01,
+        "the game sees 4:3 from on_start: {screen:?}"
+    );
+    // The size menu is in the game view's own strip.
+    assert!(h.find_containing("4:3").is_some());
+    // A click in the middle of the image is the middle of the game.
+    let centre = view.center();
+    h.hover(centre);
+    h.press_at(centre, PointerButton::Primary);
+    h.release_at(centre, PointerButton::Primary);
+    h.hover(centre);
+    let play = h.core.play.as_ref().unwrap();
+    let pos = play.sim.state.input.mouse_position();
+    let screen = play.sim.state.screen_size;
+    assert!(
+        (pos.x - screen.x * 0.5).abs() < 2.0 && (pos.y - screen.y * 0.5).abs() < 2.0,
+        "{pos:?} in {screen:?}"
+    );
+    h.core.stop_play();
+
+    // A fixed resolution: shown scaled to fit, the game sees all of it.
+    super::viewport::set_game_size(
+        &mut h.core,
+        &mut h.ui,
+        GameResolution::Fixed { w: 1920, h: 1080 },
+    );
+    h.idle();
+    h.core.start_play().unwrap();
+    h.idle();
+    h.idle();
+    let play = h.core.play.as_ref().unwrap();
+    assert_eq!(play.sim.state.screen_size, glam::Vec2::new(1920.0, 1080.0));
+    let view = h.ui.viewport_rect;
+    assert!(
+        (view.width() / view.height() - 16.0 / 9.0).abs() < 0.01,
+        "{view:?}"
+    );
+    h.core.stop_play();
+    // Free again: the whole view.
+    super::viewport::set_game_size(&mut h.core, &mut h.ui, GameResolution::Free);
+    h.idle();
+    assert_eq!(h.ui.viewport_rect, area);
+}
+
 #[test]
 fn the_game_pauses_in_the_background_only_when_asked() {
     use super::commands::window_focus_changed;

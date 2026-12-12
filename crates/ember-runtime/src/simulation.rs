@@ -849,33 +849,47 @@ impl Simulation {
             return;
         }
         from.placed = true;
-        let (id, spot) = (from.entity, from.position);
-        let world = &mut self.state.world;
-        if !world.contains(id) || !spot.is_finite() {
-            return;
-        }
-        let now = world.compute_global_transform(id).translation();
-        if now.distance(spot) <= 0.01 {
-            return;
-        }
-        let parent = world
-            .parent(id)
-            .map(|p| world.compute_global_transform(p).0);
-        if let Some(mut t) = world.get::<ember_core::Transform>(id).map(|t| *t) {
-            t.translation = match parent {
-                Some(p) => p.inverse().transform_point3(spot),
-                None => spot,
-            };
-            let _ = world.insert(id, t);
-            world.update_global_transforms();
+        let id = from.entity;
+        if self.move_player_to_spot() {
             self.state.log.info(
                 "engine",
                 format!(
                     "Play From Here: {} was moved by a script at the start; put back on the chosen spot",
-                    world.name(id)
+                    self.state.world.name(id)
                 ),
             );
         }
+    }
+
+    /// Moves the Play From Here player onto its spot (keeping its parent);
+    /// returns whether it had to move.
+    fn move_player_to_spot(&mut self) -> bool {
+        let Some(from) = self.state.play_from else {
+            return false;
+        };
+        let (id, spot) = (from.entity, from.position);
+        let world = &mut self.state.world;
+        if !world.contains(id) || !spot.is_finite() {
+            return false;
+        }
+        world.update_global_transforms();
+        let now = world.compute_global_transform(id).translation();
+        if now.distance(spot) <= 0.01 {
+            return false;
+        }
+        let parent = world
+            .parent(id)
+            .map(|p| world.compute_global_transform(p).0);
+        let Some(mut t) = world.get::<ember_core::Transform>(id).map(|t| *t) else {
+            return false;
+        };
+        t.translation = match parent {
+            Some(p) => p.inverse().transform_point3(spot),
+            None => spot,
+        };
+        let _ = world.insert(id, t);
+        world.update_global_transforms();
+        true
     }
 
     fn switch_scene(&mut self, path: &str) {
@@ -934,8 +948,18 @@ impl Simulation {
             decoded: _,
             clips,
         } = prepared;
-        // Play From Here places the player in the scene it was chosen in only.
+        // Play From Here places the player in the scene it was chosen in
+        // only, and again on a restart of that scene when asked to.
+        let restart = self
+            .state
+            .play_from
+            .filter(|f| f.keep_on_restart && path == self.state.scenes.current);
         self.state.play_from = None;
+        let scene_ids = if restart.is_some() {
+            incoming.entities()
+        } else {
+            Vec::new()
+        };
         let survivors = persistent_entities(&self.state.world);
         // Persistent entities need fresh ids for the incoming scene above
         // everything used so far; refuse before anything runs if they would
@@ -983,6 +1007,7 @@ impl Simulation {
         // What survives is decided now (on_destroy may have marked or
         // spawned entities), except that entities whose scripts were just
         // destroyed never survive.
+        let mut renumbered_from: Option<u64> = None;
         let mut persistent: BTreeSet<EntityId> = persistent_entities(&self.state.world)
             .into_iter()
             .filter(|id| !doomed_set.contains(id))
@@ -994,7 +1019,10 @@ impl Simulation {
             match renumber(&incoming, first)
                 .and_then(|mut w| carry_over(&self.state.world, &mut w, &persistent).map(|()| w))
             {
-                Ok(w) => incoming = w,
+                Ok(w) => {
+                    incoming = w;
+                    renumbered_from = Some(first);
+                }
                 Err(e) => {
                     // Only id exhaustion caused by on_destroy itself gets
                     // here: the switch goes on without persistent entities.
@@ -1090,6 +1118,25 @@ impl Simulation {
         self.scene_name = name;
         let loaded = path.clone();
         self.state.scenes.current = path;
+        if let Some(f) = restart {
+            // The player's id in the restarted scene (renumbered in id
+            // order when persistent entities came along).
+            let entity = match renumbered_from {
+                Some(first) => scene_ids
+                    .iter()
+                    .position(|&id| id == f.scene_entity)
+                    .map(|i| EntityId(first + i as u64)),
+                None => Some(f.scene_entity),
+            };
+            if let Some(entity) = entity.filter(|&e| self.state.world.contains(e)) {
+                self.state.play_from = Some(crate::state::PlayFrom {
+                    entity,
+                    placed: false,
+                    ..f
+                });
+                self.move_player_to_spot();
+            }
+        }
         crate::net::scene_loaded(&mut self.state, &persistent);
         for w in warnings {
             self.state.log.warn("engine", w);

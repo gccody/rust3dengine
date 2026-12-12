@@ -178,6 +178,9 @@ pub enum Command {
     DuplicateArray,
     /// Save the selected prefab instance as a variant of its prefab.
     CreatePrefabVariant,
+    /// Lock or unlock the children of the selected prefab instance
+    /// (Godot's Editable Children).
+    EditableChildren,
     /// Open the command palette.
     Palette,
     /// Reset the dock layout.
@@ -420,6 +423,7 @@ impl Command {
         Command::ToggleObjectSnap,
         Command::ScatterTool,
         Command::CreatePrefabVariant,
+        Command::EditableChildren,
         Command::CollapseAll,
         Command::CollapseOthers,
         Command::ToggleCompactHierarchy,
@@ -628,9 +632,10 @@ impl Command {
             Command::ToggleObjectSnap => "Toggle Snap to Objects",
             Command::ScatterTool => "Scatter Props",
             Command::CreatePrefabVariant => "Create Prefab Variant…",
+            Command::EditableChildren => "Toggle Editable Children",
             Command::DuplicateArray => "Duplicate Array…",
             Command::Palette => "Command Palette…",
-            Command::ResetLayout => "Default Layout",
+            Command::ResetLayout => "Reset Layout to Default",
             Command::CompactLayout => "Compact Layout (Big Scene View)",
             Command::ToggleBottomPanel => "Collapse / Open Bottom Panel",
             Command::SaveLayoutAs => "Save Layout As…",
@@ -789,12 +794,25 @@ impl Command {
                 "place into folder",
             ],
             Command::CreatePrefabVariant => &["inherit", "derived prefab", "child prefab"],
+            Command::EditableChildren => &[
+                "lock prefab children",
+                "lock prefab parts",
+                "unlock prefab children",
+                "prefab contents",
+            ],
             Command::PlayToggle => &["run", "start game", "test game"],
             Command::ToolMove => &["translate", "position"],
             Command::ModalMove => &["grab"],
             Command::ToggleSpace => &["local", "global", "pivot", "coordinates"],
             Command::ToggleMaximize => &["fullscreen", "maximise"],
-            Command::ResetLayout => &["reset layout", "windows", "panels"],
+            Command::ResetLayout => &[
+                "reset layout",
+                "default layout",
+                "revert factory settings",
+                "lost panel",
+                "windows",
+                "panels",
+            ],
             Command::CompactLayout => &["small screen", "laptop"],
             Command::ToggleBottomPanel => &[
                 "hide assets",
@@ -1018,6 +1036,7 @@ impl Command {
             Command::ToggleObjectSnap => icons::BOUNDING_BOX,
             Command::ScatterTool => icons::PAINT_BRUSH,
             Command::CreatePrefabVariant => icons::PACKAGE,
+            Command::EditableChildren => icons::LOCK,
             Command::DuplicateArray => icons::DOTS_THREE,
             Command::Palette => icons::MAGNIFYING_GLASS,
             Command::ResetLayout => icons::SQUARES_FOUR,
@@ -1420,7 +1439,9 @@ impl Command {
             | Command::ModalMove
             | Command::ModalRotate
             | Command::ModalScale => has_sel && !playing,
-            Command::CreatePrefabVariant => !playing && variant_source(core).is_some(),
+            Command::CreatePrefabVariant | Command::EditableChildren => {
+                !playing && variant_source(core).is_some()
+            }
             Command::AlignX
             | Command::AlignY
             | Command::AlignZ
@@ -1519,6 +1540,61 @@ pub fn variant_source(core: &EditorCore) -> Option<(EntityId, String)> {
         .filter_map(|&id| core.prefab_info(id).map(|m| (m.root, m.path)));
     let first = roots.next()?;
     roots.all(|r| r.0 == first.0).then_some(first)
+}
+
+/// Locks or unlocks the children of the selected prefab instance
+/// (Godot's Editable Children; see
+/// [`ember_runtime::core::PrefabInstance::children_locked`]).
+pub fn toggle_children_locked(core: &mut EditorCore, ui: &mut UiState) {
+    match variant_source(core) {
+        Some((root, _)) => {
+            let locked = !super::hierarchy::children_locked(core.active_world(), root);
+            set_children_locked(core, ui, root, locked);
+        }
+        None => ui.status("Select a prefab instance to lock or unlock its children"),
+    }
+}
+
+/// Locks (`true`) or unlocks the children of the instance `root`, as one
+/// undo step, and says what that means.
+pub fn set_children_locked(core: &mut EditorCore, ui: &mut UiState, root: EntityId, locked: bool) {
+    let r = core.set_prefab_children_locked(root, locked);
+    if r.is_ok() {
+        ui.prefab.invalidate();
+    }
+    let name = core.active_world().name(root).to_string();
+    ui.report(r, |_| {
+        if locked {
+            format!(
+                "\"{name}\" is now edited as one piece: its parts are hidden in the Hierarchy and a click selects the whole instance (Prefab › Editable Children unlocks them)"
+            )
+        } else {
+            format!("The parts of \"{name}\" can be selected and edited again (changes are overrides)")
+        }
+    });
+}
+
+/// Restores prefab parts an instance deleted (the hierarchy's deleted-parts
+/// chip): reverts each one's deletion, its deleted children with it.
+pub fn restore_removed_parts(
+    core: &mut EditorCore,
+    ui: &mut UiState,
+    parts: &[ember_runtime::core::prefab::RemovedChild],
+) {
+    let mut restored = Vec::new();
+    for part in parts {
+        match core.revert_prefab_overrides(part.root, Some(&part.key), None) {
+            Ok(_) => restored.push(part.label.clone()),
+            Err(e) => {
+                ui.report::<()>(Err(e), |_| String::new());
+                break;
+            }
+        }
+    }
+    if !restored.is_empty() {
+        ui.prefab.invalidate();
+        ui.status(format!("Restored {} from the prefab", restored.join(", ")));
+    }
 }
 
 /// Asks where to save a variant of the selected instance's prefab (the
@@ -1790,6 +1866,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         }
         Command::ScatterTool => super::scatter_tool::toggle(core, ui),
         Command::CreatePrefabVariant => create_prefab_variant(core, ui),
+        Command::EditableChildren => toggle_children_locked(core, ui),
         Command::ToggleObjectSnap => {
             ui.prefs.snap_to_objects = !ui.prefs.snap_to_objects;
             ui.prefs_dirty = true;
@@ -2048,6 +2125,11 @@ pub fn handle_shortcuts(
     // row or the rename window appears next frame) already owns the
     // keys: what the user types is the new name, never a scene shortcut.
     let text_focus = ctx.memory(|m| m.focused().is_some()) || ui.renaming.is_some();
+    let now = ctx.input(|i| i.time);
+    if text_focus {
+        ui.text_focus_at = Some(now);
+    }
+    let backspace_for_text = backspace_meant_for_text(ui, now);
     let scene_ok = super::focus::scene_keys_active(ctx, ui);
     let script_ok = script_scope(ui).is_some();
     let selection_ok = super::focus::selection_keys_active(ctx, ui);
@@ -2075,6 +2157,7 @@ pub fn handle_shortcuts(
         .collect();
     let mut fire = Vec::new();
     let mut refused: Option<(Command, KeyboardShortcut)> = None;
+    let mut refused_backspace = false;
     let menu_open = ctx.data(|d| d.get_temp::<bool>(menu_open_id())) == Some(true);
     let mut plugin_fire: Vec<String> = Vec::new();
     ctx.input_mut(|i| {
@@ -2113,6 +2196,18 @@ pub fn handle_shortcuts(
             // Flying takes the letter keys, with Shift for speed.
             let fly_key = shortcut.modifiers.is_none() || shortcut.modifiers == Modifiers::SHIFT;
             if (text_focus && blocked_by_text(cmd, &shortcut)) || (flying && fly_key) {
+                continue;
+            }
+            // Backspace just after typing in a search box (or while the
+            // Hierarchy is filtered) was meant for the text: it never
+            // deletes objects then; Delete still does.
+            if cmd == Command::Delete
+                && shortcut.logical_key == Key::Backspace
+                && backspace_for_text
+            {
+                if super::keymap::consume_exact(i, &shortcut) {
+                    refused_backspace = true;
+                }
                 continue;
             }
             // A gizmo, handle or field drag has its undo step open: a
@@ -2180,6 +2275,12 @@ pub fn handle_shortcuts(
             }
         }
     });
+    if refused_backspace {
+        ui.status(format!(
+            "Backspace did not delete anything: it was likely meant for the search text. Press {} to delete the selection.",
+            Command::Delete.shortcut_text(ctx)
+        ));
+    }
     if let Some((cmd, shortcut)) = refused {
         ui.status(format!(
             "{} ({}) works in the Scene view or the Hierarchy; the {} has the keyboard. Click the scene or the hierarchy first.",
@@ -2213,6 +2314,22 @@ fn run_plugin_key(core: &mut EditorCore, ui: &mut UiState, id: &str) {
             "The key is bound to {function} of {plugin}, which is not running. Fix the plugin and use Tools > Reload Editor Plugins, or change the key in Keyboard Shortcuts."
         ));
     }
+}
+
+/// How long after a text field loses the keyboard Backspace still counts
+/// as meant for its text.
+pub const BACKSPACE_TEXT_GRACE: f64 = 3.0;
+
+/// Is a Backspace at `now` likely meant for text rather than for deleting
+/// the selection? Yes within [`BACKSPACE_TEXT_GRACE`] seconds of a text
+/// field having the keyboard, and while the Hierarchy's search box holds
+/// text (the user clears it with Backspace; Lena's Ctrl+A, Backspace
+/// deleted 50 objects instead).
+pub fn backspace_meant_for_text(ui: &UiState, now: f64) -> bool {
+    !ui.hierarchy.filter.is_empty()
+        || ui
+            .text_focus_at
+            .is_some_and(|t| now - t <= BACKSPACE_TEXT_GRACE)
 }
 
 /// Does a focused text field own this key? Plain keys and the text-editing
@@ -2773,10 +2890,81 @@ pub fn delete_selection(core: &mut EditorCore, ui: &mut UiState) {
     if roots.is_empty() {
         return;
     }
+    if needs_delete_confirmation(core.active_world(), &roots) {
+        let world = core.active_world();
+        let entities = roots.iter().map(|r| 1 + world.descendants(*r).len()).sum();
+        ui.dialog = Some(Dialog::DeleteObjects {
+            ids: roots,
+            entities,
+        });
+        return;
+    }
+    delete_roots(core, ui, roots);
+}
+
+/// Deleting more root objects than this at once asks first.
+pub const CONFIRM_DELETE_OVER: usize = 10;
+
+/// Does deleting `roots` ask first? More than [`CONFIRM_DELETE_OVER`]
+/// objects, or every top-level object of a scene that has several (a
+/// Select All followed by a stray Delete), while editing; in play mode
+/// deletions are temporary and never ask.
+pub fn needs_delete_confirmation(world: &World, roots: &[EntityId]) -> bool {
+    if roots.len() > CONFIRM_DELETE_OVER {
+        return true;
+    }
+    let top: Vec<EntityId> = world
+        .entities()
+        .into_iter()
+        .filter(|e| world.parent(*e).is_none())
+        .collect();
+    top.len() >= 3 && top.iter().all(|t| roots.contains(t))
+}
+
+/// Deletes `roots` (and their subtrees) as one undo step and reports it.
+pub fn delete_roots(core: &mut EditorCore, ui: &mut UiState, roots: Vec<EntityId>) {
+    let roots: Vec<EntityId> = roots
+        .into_iter()
+        .filter(|r| core.active_world().contains(*r))
+        .collect();
+    if roots.is_empty() {
+        return;
+    }
     let n = roots.len();
+    // Prefab parts deleted from an instance: say it is an override and
+    // where to get them back (Unity records a removed object the same way).
+    let world = core.active_world();
+    let parts: Vec<(String, String)> = roots
+        .iter()
+        .filter_map(|&r| {
+            let m = ember_runtime::core::prefab::membership_of(world, r)?;
+            (!m.is_root).then(|| {
+                (
+                    world.name(r).to_string(),
+                    super::prefab_ui::short_name(&m.path).to_string(),
+                )
+            })
+        })
+        .collect();
     let r = core.delete_entities(&roots);
+    if r.is_ok() {
+        ui.prefab.invalidate();
+    }
     ui.report(r, |removed| {
-        if n == 1 {
+        if let [(name, prefab)] = parts.as_slice()
+            && n == 1
+        {
+            format!(
+                "Deleted \"{name}\" from this instance of {prefab}: an override, marked {} on the row it was under (click there to restore it; Prefab › Apply deletes it from the prefab)",
+                icons::MINUS
+            )
+        } else if !parts.is_empty() {
+            format!(
+                "Deleted {n} object(s), {} of them prefab parts (overrides of their instances, marked {} in the Hierarchy)",
+                parts.len(),
+                icons::MINUS
+            )
+        } else if n == 1 {
             format!(
                 "Deleted {} entit{}",
                 removed.len(),
@@ -2817,6 +3005,13 @@ pub fn set_active_folder(core: &mut EditorCore, ui: &mut UiState, folder: Option
         return;
     }
     let r = core.set_active_folder(folder);
+    if r.is_ok()
+        && let Some(f) = folder
+    {
+        // Where new objects will go is in view (and stays open).
+        super::hierarchy::reveal_row(core.active_world(), ui, f);
+        super::hierarchy::set_open(ui, f, true);
+    }
     let name = folder.map(|f| core.active_world().name(f).to_string());
     ui.report(r, |_| match name {
         Some(n) => format!("New objects now go into the folder \"{n}\""),
@@ -3113,7 +3308,8 @@ pub const PRESETS: &[(&str, &str, &[(&str, &str)])] = &[
             ("Platform", icons::SQUARES_FOUR),
             ("Ramp", icons::TRIANGLE),
             ("Stairs", icons::STACK),
-            ("Pillar", icons::CYLINDER),
+            ("Pillar", icons::SQUARE),
+            ("Round Pillar", icons::CYLINDER),
         ],
     ),
     (
@@ -3239,7 +3435,8 @@ pub fn create_menu_at(
         if group.is_empty() {
             for (name, icon) in *items {
                 if m.button(format!("{icon}  {name}")).clicked() {
-                    create_preset_at(core, ui, name, parent, at);
+                    let id = create_preset_at(core, ui, name, parent, at);
+                    rename_created(core, ui, id);
                     m.close();
                 }
             }
@@ -3251,7 +3448,8 @@ pub fn create_menu_at(
         m.menu_button(format!("{icon}  {group}"), |m| {
             for (name, icon) in *items {
                 if m.button(format!("{icon}  {name}")).clicked() {
-                    create_preset_at(core, ui, name, parent, at);
+                    let id = create_preset_at(core, ui, name, parent, at);
+                    rename_created(core, ui, id);
                     m.close();
                 }
             }
@@ -3265,6 +3463,7 @@ pub fn create_menu_at(
                         if let Some(id) = ui.report(r, |_| format!("Created {}", preset.label())) {
                             core.selection.set(Some(id));
                             super::hierarchy::reveal(core.active_world(), ui, id);
+                            rename_created(core, ui, Some(id));
                         }
                         m.close();
                     }
@@ -3299,18 +3498,46 @@ fn create_menu_organise(
         }
         m.close();
     }
-    if parent.is_none()
-        && core.selection.len() == 1
-        && let Some(sel) = core.selection.primary()
-        && m.button(format!("{}  Empty Child", icons::CROSSHAIR))
-            .on_hover_text(format!(
+    // Always listed (the entries below keep their places), enabled with
+    // one object selected.
+    if parent.is_none() {
+        let sel = (core.selection.len() == 1)
+            .then(|| core.selection.primary())
+            .flatten();
+        let hover = match sel {
+            Some(sel) => format!(
                 "An empty object under {}",
                 super::inspector::entity_label(core.active_world(), sel)
-            ))
-            .clicked()
+            ),
+            None => "Select one object to add an empty object under it".to_string(),
+        };
+        let r = m
+            .add_enabled(
+                sel.is_some(),
+                egui::Button::new(format!("{}  Empty Child", icons::CROSSHAIR)),
+            )
+            .on_hover_text(&hover)
+            .on_disabled_hover_text(&hover);
+        if r.clicked()
+            && let Some(sel) = sel
+        {
+            let id = create_preset_at(core, ui, "Empty", Some(sel), at);
+            rename_created(core, ui, id);
+            m.close();
+        }
+    }
+}
+
+/// Starts the inline rename of an object just made from a Create menu
+/// (Unity): what the user types next is its name, never a scene shortcut.
+/// Not in play mode (play-mode objects are temporary).
+pub fn rename_created(core: &EditorCore, ui: &mut UiState, id: Option<EntityId>) {
+    if let Some(id) = id
+        && !core.is_playing()
+        && core.active_world().contains(id)
+        && core.selection.primary() == Some(id)
     {
-        create_preset_at(core, ui, "Empty", Some(sel), at);
-        m.close();
+        super::hierarchy::start_rename(core, ui, id);
     }
 }
 
@@ -3364,7 +3591,14 @@ pub fn create_preset(
 pub fn is_blockout_preset(preset: &str) -> bool {
     matches!(
         preset,
-        "Wall" | "Wall with Door" | "Wall with Window" | "Platform" | "Ramp" | "Stairs" | "Pillar"
+        "Wall"
+            | "Wall with Door"
+            | "Wall with Window"
+            | "Platform"
+            | "Ramp"
+            | "Stairs"
+            | "Pillar"
+            | "Round Pillar"
     )
 }
 
@@ -3435,7 +3669,7 @@ fn create_preset_object(
         return create_effect(core, ui, effect, parent, at);
     }
     if let Some(piece) = crate::core::GameplayPreset::from_name(preset) {
-        let (_, script) = piece.template();
+        let script = core.gameplay_script_path(piece);
         let nest = nest.unwrap_or(Nest {
             parent,
             index: None,
@@ -3838,17 +4072,6 @@ pub fn create_blockout(
     let ground = at.ground;
     // Ramps and stairs rise along local +Z: away from the camera.
     let facing = Quat::from_rotation_y(at.yaw);
-    let grey = crate::core::blockout::grid_material;
-    let solid = |w: &mut World, id: EntityId| {
-        let _ = w.insert(
-            id,
-            RigidBody {
-                body_type: BodyType::Fixed,
-                ..RigidBody::default()
-            },
-        );
-        let _ = w.insert(id, Collider::default());
-    };
     // Stairs, ramps and walls (plain or with an opening) are parametric
     // pieces (regenerated from the inspector when a parameter changes).
     let parametric = match preset {
@@ -3858,6 +4081,13 @@ pub fn create_blockout(
         "Wall with Door" => Some(BlockoutShape::DEFAULT_DOOR_WALL),
         "Wall with Window" => Some(BlockoutShape::DEFAULT_WINDOW_WALL),
         "Platform" => Some(BlockoutShape::DEFAULT_PLATFORM),
+        "Pillar" => Some(BlockoutShape::DEFAULT_PILLAR),
+        "Round Pillar" => Some(BlockoutShape::Pillar {
+            width: 0.6,
+            depth: 0.6,
+            height: 3.0,
+            round: true,
+        }),
         _ => None,
     };
     if let Some(shape) = parametric {
@@ -3874,7 +4104,7 @@ pub fn create_blockout(
             BlockoutShape::Wall { .. } => {
                 format!("Created {preset} — size the opening in the inspector")
             }
-            BlockoutShape::Platform { .. } => {
+            BlockoutShape::Platform { .. } | BlockoutShape::Pillar { .. } => {
                 format!("Created {preset} — drag its handles or set width, depth and height")
             }
             _ => format!(
@@ -3892,12 +4122,6 @@ pub fn create_blockout(
         };
         let mut t = Transform::from_translation(ground);
         t.rotation = facing;
-        if preset == "Pillar" {
-            t.scale = Vec3::new(0.5, 3.0, 0.5);
-            t.translation.y += 1.5;
-            let _ = w.insert(root, MeshRenderer::primitive(Primitive::Cube, grey(0.65)));
-            solid(w, root);
-        }
         w.insert(root, t)
             .map_err(|e| EditorError::Invalid(e.to_string()))?;
         if let Some(p) = parent {
@@ -3972,7 +4196,7 @@ fn cursor_ground(core: &mut EditorCore, ui: &UiState) -> Option<Vec3> {
 /// Starts (or restarts) the game with the player standing on `spot`
 /// ([`EditorCore::start_play_from`]); the outcome goes to the status bar.
 pub fn play_from_spot(core: &mut EditorCore, ui: &mut UiState, spot: Vec3) {
-    let r = core.start_play_from(spot);
+    let r = core.start_play_from(spot, ui.prefs.play_from_restarts_on_spot);
     match ui.report(r, |_| String::new()) {
         Some(Some(_)) => ui.status(format!(
             "Playing from ({:.1}, {:.1}, {:.1}) · the game has the keyboard and mouse (Shift+Esc releases them)",
@@ -5201,7 +5425,7 @@ mod tests {
                 let expected = match *name {
                     "Stairs" => 9,
                     // Root and its one generated part.
-                    "Ramp" | "Wall" | "Platform" => 2,
+                    "Ramp" | "Wall" | "Platform" | "Pillar" | "Round Pillar" => 2,
                     // The player and the Starter Content humanoid it wears
                     // (its root, skeleton and meshes).
                     "Player Character" => 24,

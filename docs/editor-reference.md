@@ -11,7 +11,7 @@ Shortcuts** changes them.
 | Panel | What it is for |
 |-------|----------------|
 | **Hierarchy** (left) | Every object ("entity") in the scene. Click to select, F2 to rename, drag to put one inside another (hold the drag near the top or bottom edge to scroll). **Create → Folder** and **Entity → Move to New Folder** organise objects in folders that never move them, and a click on a folder makes it the active folder new objects go into (see *The active folder* below); the lock icon on a row (shown on hover) stops the scene view picking that object and everything under it, handy for floors and walls you build around. The eye next to it hides the row's mesh and, on a folder, group or model, every mesh inside (one undo step; a dim slashed eye means part of it is hidden, and a click hides the rest); **H** does the same for the selection. Imported models, prefab instances and the Create → Gameplay pieces built of parts (Coin, Checkpoint, Goal…) start collapsed (the Title Screen's menu does not: its buttons and texts are edited one by one), and a new object whose name is taken gets a number ("Coin (2)"). The **⋮** menu beside the search **Collapse All** rows, **Collapse Others** (everything but the way to the selection) and switches to **Compact rows** (also in Preferences); Alt+click a row's arrow to open or close its whole branch. |
-| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag or Alt+left-drag orbits, the wheel zooms, **F** frames the selection (with nothing selected, the whole scene). While the game runs, a "Click to control the game" hint shows for a few seconds when play starts (and after **Esc** gives the input back), then fades so it is not in your captures; the status bar keeps the reminder. Where the window manager moves windows on Alt+drag (Xfce, Cinnamon, MATE, KDE Plasma 5, Openbox…) the editor notices and orbits with **Ctrl+Alt**+left-drag instead (the status bar names the binding in use; **File → Preferences → Orbit modifier** picks one yourself, and Alt+middle-drag always orbits). Without a middle button, drag the orientation widget in the top-right corner to orbit, and the hand and magnifier under it to pan and zoom. A click on part of an imported model, a prefab instance, a blockout piece, a Create → Gameplay piece or a **Ctrl+G** group selects the whole first; click again to select the part (the status bar says so; **File → Preferences → Click selects: Object** selects the part at once, as in Godot). Parts of plain parents and of hierarchy folders are picked directly, and locked objects (the lock icon on a hierarchy row) are never picked. The hierarchy scrolls to what you pick. |
+| **Scene** (centre) | The 3D view. Hold the **right mouse button** and use **W A S D** (Q/E for down/up) to fly. Middle-drag pans, Shift+middle-drag or Alt+left-drag orbits, the wheel zooms, **F** frames the selection (with nothing selected, the whole scene). While the game runs, a "Click to control the game" hint shows for a few seconds when play starts (and after **Esc** gives the input back), then fades so it is not in your captures; the status bar keeps the reminder. Where the window manager moves windows on Alt+drag (Xfce, Cinnamon, MATE, KDE Plasma 5, Openbox…) the editor notices and orbits with **Ctrl+Alt**+left-drag instead (the status bar names the binding in use; **File → Preferences → Orbit modifier** picks one yourself, and Alt+middle-drag always orbits). Without a middle button, drag the orientation widget in the top-right corner to orbit, and the hand and magnifier under it to pan and zoom. A click on part of an imported model, a prefab instance, a blockout piece, a Create → Gameplay piece or a **Ctrl+G** group selects the whole first; click again to select the part (the status bar says so; **File → Preferences → Click selects: Object** selects the part at once, as in Godot). Parts of plain parents and of hierarchy folders are picked directly, and locked objects (the lock icon on a hierarchy row) are never picked. The hierarchy scrolls to what you pick. A click on the ground selects the ground (as in Unity); to select nothing press **Esc** in the Scene view or the Hierarchy, click empty sky, or click the status bar's "1 selected". The status bar counts the scene as objects and parts ("88 objects · 41 parts"): a Goal or an imported model is one object, the entities inside it are parts. |
 | **Inspector** (right) | The components of the selected entity: position, mesh, physics, script… Hover any label for an explanation. Click (or double-click) a number to type a new value: the whole number is selected, so typing replaces it. The link icon in front of **Scale** keeps the proportions (changing one axis scales all three; holding **Ctrl** does the same once). Collider sizes are in the object's own units, like Unity's; on a scaled object (a plate scaled 0.1 tall) the Collider card adds **World size** (or **World radius** / **World height**) rows in metres: type the size you want in the world and the collider's own size follows. A card you fold stays folded on every object of that kind; rarely used options sit under **Advanced**. The **Simple** button in the header (also **View → Simple inspector** and **File → Preferences**) is the beginner's view: settings only experts change (decal layers, double-sided shadows, clearcoat and sheen, collision layers, flat ambient light, lux and lumens…) are hidden while they keep their default, a few rows get plainer names (**Main camera** for *Primary*, **Colour** for *Base color*), and a line under the cards counts what is hidden, with **Show all**. A value someone changed is never hidden. Scripted with `prefs.set {"values": {"inspector_simple": true}}`. |
 | **Scene Settings** (right, second tab) | Sky, lighting, post-processing and gravity. **Quick setup** on top has the four everyday settings: **Sky** (the presets), **Time of day** (moves the sun along its path: east at 6:00, highest at noon, west at 18:00, below the horizon at night; the sky follows; `scene.time_of_day` over RPC), **Fog** on or off, and **Brightness** (the exposure). In the Simple view the expert sections are folded under **Advanced**; searching finds every setting. **Baked Lighting** bakes irradiance volumes (light for everything that moves through them); **Lightmaps** bakes the indirect light of static meshes (tick **Lightmapped** in their Mesh Renderer) into lightmaps with soft contact shading and bounced colour: **Bake lightmaps** runs in the background with a progress bar, time left and **Cancel**, and the section lists objects moved since the bake. |
 | **Assets** (bottom) | Your project's files. Double-click to open; drag them into the scene or onto inspector fields. Right-click a file to **Find usages**; sounds have a play button. **Delete** moves a file into the project's trash (`.ember/trash`, emptied after a week): **Undo** puts it back. **New → Data Asset…** (also **File → New Data Asset…**) makes a `.data.ron` file of values for a struct of your scripts (item definitions, enemy stats; Unity's ScriptableObject): pick the struct, name the file. Click one to edit it in the inspector, a widget per field (colour pickers for `color`, dropdowns for enums, file pickers for asset fields, nested structs, lists with **Add**, reorder and remove); a field you set is marked **•** and has a reset button that puts it back to the struct's default. A drag of a number is one undo step, and a running game sees the change at once (`on_data_changed`). Scripts read it with `data.load<Item>(path)`; see [Data assets](scripting-api.md#data-assets). |
@@ -29,7 +29,7 @@ full-height columns, sized for your screen (a 1366×768 laptop included).
 Drag any splitter or tab to rearrange the panels: the layout is kept per
 project. **View → Layout** switches to the **compact layout** (a bigger
 Scene view: the Hierarchy above the Inspector on the right, the bottom panel
-collapsed) or back to the default, and **Save Layout As…** keeps your own arrangement under a name,
+collapsed) or back to the default (**Reset Layout to Default**), and **Save Layout As…** keeps your own arrangement under a name,
 listed in that menu in every project (**Delete Layout** removes one).
 The panel under the Scene view (Assets, Starter Content, Console) collapses
 to its tab bar with the chevron at the right end of its tabs or **Ctrl+J**
@@ -41,6 +41,12 @@ graphs, whose icons look alike, keep the start of their names instead
 button at its right end names every tab of the panel: click a name to open
 it. A tab shows its close button (✕) when it is the panel's open tab or
 under the pointer; middle-click closes any tab, icons included.
+A closed panel comes back from the **View** menu (**Show Hierarchy**,
+**Show Console**, …) exactly where it was: in the same panel among the same
+tabs, or on the same side with the same size when it had a panel of its own.
+**View → Reset Layout to Default** (right under the panel list, also in the
+command palette) puts every panel back in the default layout, keeping open
+scripts and graphs.
 Drag a tab out of its panel and drop it away from a dock target to float it
 in its own window (handy for a material or animation graph next to the
 Scene view). A floating window always stays inside the editor window, even
@@ -51,7 +57,8 @@ panel's drop targets docks it there.
 Double-click any panel's tab, or press **Shift+Space** over
 the Scene view, to maximize it; a maximized Scene view floats a small
 inspector with the selection's position, rotation, scale and blockout
-parameters. While flying, the mouse wheel changes the fly speed, and flying
+parameters (in the quad view it starts folded to its header, and unfolded it
+keeps to a corner of the pane). While flying, the mouse wheel changes the fly speed, and flying
 slows down close to what you look at.
 
 ## Building a level
@@ -70,17 +77,23 @@ them arrive world-aligned. A new piece goes to the end of the scene (or into
 the active folder, below) with a numbered name (`Wall (2)`), selected, and the Hierarchy scrolls to it;
 **F2** names it at once (in the maximized Scene view, right in the floating
 inspector). The Hierarchy's right-click **Create child** menu creates under
-an object.
+an object. An object made from a **Create** menu (Empty, a cube, a light, a
+gameplay piece…) starts with its name being edited in the Hierarchy, as in
+Unity: type the name and press Enter (Esc keeps the given one); the letters go
+to the name, not to the W/E/R tools. **Empty Child** is always listed and
+enabled when one object is selected, so the menu's entries never move.
 
 **The active folder.** Click a hierarchy folder and it becomes the *active
 folder* (Blender's active collection): everything new (the Create menus,
 the Place strip, prefabs, models, sounds and Starter Content dropped into
 the scene view, new folders) goes into it, whatever you select afterwards,
 until you click another folder. The folder's row is tinted and says *adding
-here*, a bar under the Hierarchy's search line says **Adding to
+here* (a small down-arrow mark when the panel is too narrow for the words), a bar under the Hierarchy's search line says **Adding to
 …**, and the Create menu starts with **Into …**. The bar's ✕, or
 right-click → **Clear Active Folder**, sends new objects back to the scene
 root (**Set as Active Folder** is there too, and in the command palette).
+Setting the active folder opens it and scrolls the Hierarchy to it, and every
+object you create scrolls into view, even at the bottom of a long list.
 Build a level one area at a time: make an "Area 1" folder,
 click it, and fill it.
 
@@ -91,6 +104,11 @@ so it walks through them and up the default ramps and stairs. Blockout pieces
 and plain walls are parametric (sizes in the inspector, not scale) and use a
 world-space grid material whose 1 m squares stay square however a piece is
 stretched; drag a piece's arrow handles to lengthen it from either end.
+**Pillars** (Create → Blockout → Pillar or Round Pillar, and the Place strip)
+are parametric too: **Width**, **Depth** and **Height** in metres and a
+**Section** of Square or Round (a round pillar's width is its diameter;
+different width and depth make an oval), standing on their origin with a
+collider that matches the shape.
 
 Moves, turns and scales **snap** by default (like Unreal): the magnet in the
 Scene view's toolbar turns it off (**Tools → Toggle Snapping**), and the
@@ -136,8 +154,9 @@ without a drag adds nothing.
 
 **Tools → Scatter Props** (or the brush on the Place strip) paints prefabs
 onto surfaces: tick the prefabs in the brush panel's list (painted ones are
-highlighted with a check, "1 of 3 painted"), set the radius, density, size
-range, random rotation and alignment to the surface, and drag; **Shift+drag**
+highlighted with a check, "1 of 3 painted"), set the radius, density (0.1
+per m² to start: about three props per dab, ~2.4 m apart; its tooltip says
+how many a dab places), size range, random rotation and alignment to the surface, and drag; **Shift+drag**
 erases. Surface filters keep props where they belong: **Paint on** "Where the
 stroke starts" (the default: a stroke started on the floor leaves a wall's top
 alone), "Selected objects only" or "Anything under the brush"; **Max slope**
@@ -153,6 +172,18 @@ many differ from their prefab ("3 instances · 2 with overrides"); click the
 count for the list (select one, or apply or revert one instance), and
 **Apply all** / **Revert all** cover every selected instance as one undo
 step (the prefab files included).
+In the Hierarchy, the parts of a prefab instance are drawn in the prefab
+colour (hover one: "Part of gate.prefab.ron (owned by the prefab)"), and an
+object you add inside an instance has a small **+** on its icon: it is an
+override, and **Apply** adds it to the prefab. Deleting a prefab part is an
+override too: the status bar says so, and the row it was under gets a
+**− 1** chip that names it on hover and brings it back when clicked.
+**Editable Children** (Godot's name; right-click an instance → **Prefab**,
+the inspector's prefab **⋯** menu, or the command palette) turned off makes
+the instance one piece: its parts leave the Hierarchy (a lock follows its
+name) and a click in the scene view always selects the whole instance, so
+nothing inside can be changed or deleted by accident. It is saved with the
+scene and is not an override.
 
 **Alt+drag** a move, rotate or scale gizmo handle to duplicate the selection
 and drag the copies (Shift+drag does the same with the move tool). Duplicating
@@ -161,7 +192,9 @@ Alt+drag (Xfce, Cinnamon, MATE, Openbox…) both become **Ctrl+Alt+drag**
 (Ctrl then does not invert snapping), and the scene view says so while Alt is
 held over a handle. The editor reads the window manager's setting at start-up
 and also notices when the window moves under an Alt+drag, switching at once
-(Preferences › Scene View › Orbit modifier picks another combination). For exact moves press
+(Preferences › Scene View › Orbit modifier picks another combination; Help ›
+Keyboard Shortcuts lists the keys in effect). Holding the keys and pressing the
+button at the same moment on a lit handle duplicates too. For exact moves press
 **G** (grab), **Shift+E** (rotate) or **Shift+R** (scale) over the Scene
 view, then **X**, **Y** or **Z** to lock an axis (twice for the object's own
 axis), type a number such as `2` or `-90`, and **Enter** (or a click) to
@@ -175,7 +208,15 @@ size** makes the gizmo and the blockout handles bigger. To try a jump you
 just built, right-click the spot in the Scene view and choose **Play from
 here** (or press **Ctrl+Shift+F5** with the mouse over it): the player
 starts there. **Play → Editor camera follows the player** keeps the Scene
-view on the player while you play. The game keeps running while the editor window is in the background (like Unity); switch on **Play → Pause When the Editor Loses Focus** (also in Preferences) to pause it while you are in another window and resume it when you come back; the status bar then reads *paused while the editor is in the background*. A right-click in the Scene view never
+view on the player while you play. **Play → Game View Size** (also the
+**Game** strip above the image while playing) shows the game at an aspect
+ratio (16:9, 16:10, 4:3, 21:9, 9:16 portrait), letterboxed with black bars,
+or at a fixed resolution (1280×720, 1366×768, 1920×1080, 2560×1440, 4K, a
+1080×1920 phone, or a custom size), scaled down to fit but never up. The
+game sees that size from its first frame: `ui.screen_size()`, the HUD's
+layout, mouse positions and the camera's aspect all follow it, as in an
+exported game in a window of that size. The choice is kept per project
+(`play.resolution` over RPC). The game keeps running while the editor window is in the background (like Unity); switch on **Play → Pause When the Editor Loses Focus** (also in Preferences) to pause it while you are in another window and resume it when you come back; the status bar then reads *paused while the editor is in the background*. A right-click in the Scene view never
 changes the selection: its menu always lists **Create here ▸**, **Play from
 here** and **Select** *the object under the cursor* in that order, then the
 selection's own entries (Cut, Copy, Duplicate, …); **Esc** closes it.
@@ -194,7 +235,11 @@ turns the tool off. A wall follows the drag as a line from where you pressed
 to where you let go, at any angle (diagonal walls included; with snapping
 both ends sit on grid points so walls meet end to end), 0.2 m thick unless
 you type a **Thick**ness. Ramps and stairs run along the longer side of the
-drag. Walls, platforms, ramps and stairs become parametric
+drag. Each shape remembers the sizes the drag does not decide: a wall's
+typed thickness and height, a ramp's or stairs' width, and every shape's
+height are filled in for the next one ("Sizes kept from the last wall";
+empty a field to draw it again), and **Enter** on a bare footprint gives it
+the last height. Walls, platforms, ramps and stairs become parametric
 blockout pieces; boxes and cylinders become editable meshes. Each shape is
 one **Undo**.
 
@@ -427,7 +472,9 @@ them.
 ## Several scripts and Events
 
 An entity can run several scripts: **Add Script** under the Script section
-adds a project script (or a new one), and dropping a script from Assets on an
+adds a project script (or a new one; editor plugins and their libraries under
+`editor/` and `addons/` are not offered, they run in the editor, never on an
+entity), and dropping a script from Assets on an
 entity that already runs others adds it too. The Inspector itself is a drop
 target as well: drag a script, material, sound or (onto a character) a model
 from Assets or Starter Content anywhere over it and the panel lights up and
@@ -488,7 +535,12 @@ the names other engines use: "profiler" finds the Profiler, "fps" the
 statistics overlay, "outliner" the hierarchy, "build" the export, "toolbox" the Starter
 Content. You can also ask it: "coin" or "how do I make a coin" lists
 **Create › Gameplay › Coin** (Enter creates one) and the documentation
-sections about coins (Enter opens the page at that section).
+sections about coins (Enter opens the page at that section). Every
+setting is in it too, wherever it lives: "gravity" lists **Scene Settings ›
+Physics › Gravity**, "vsync" **Project Settings › Window › Vsync**, "fly
+speed" the **Preferences** row, "fog" the Fog section. Enter opens the
+panel or dialog at that row (unfolding its section, and showing it even in
+the Simple view) and flashes it.
 **Help → Keyboard Shortcuts** lists all shortcuts and lets you change them:
 it opens with the cursor in its search field (type a command or a key),
 click a key to record a new one, **+** adds a second key, and a key that
@@ -526,7 +578,12 @@ has it (or the mouse is over them), so a stray Ctrl+A after clicking next
 to an inspector field, or inside a window floating over the scene, cannot
 select the whole scene. When
 Select All did select everything, the inspector says so in a yellow banner,
-because an edit then changes every entity. Creating something from another
+because an edit then changes every entity. **Delete** removes the selection;
+**Backspace** does too, except within three seconds of typing in a text field
+and while the Hierarchy's search box holds text (it was meant for the text;
+the status bar says so). Deleting more than ten objects at once, or every
+top-level object of the scene, asks first, and it is always one **Undo**.
+Creating something from another
 panel (a Create menu item, a prefab or model dropped from Assets) hands the
 keyboard to the Hierarchy, and the hierarchy's arrow keys also work from the
 Scene view, so after placing or creating an object **↑**/**↓** walk the list
@@ -636,7 +693,10 @@ example `my_game-build/my-game-windows.zip`; inside the folder when you
 typed another one), with the executable permission Linux and macOS need
 recorded inside, whichever system you export on. The zip is made in the
 background: you can close the result page meanwhile, the status bar says
-when it is done, and exporting into the same folder waits until then. From
+when it is done, and exporting into the same folder waits until then. Once
+made, the zip follows the game: exporting again (dialog, command line or
+RPC) re-zips it ("Updating … to this export"), so the zip you send is
+never the previous build. From
 the command line:
 `ember-editor export --project my_game --out dist/my_game --target windows --zip`.
 Below it, **Upload to itch.io** pushes the export folder to your itch.io

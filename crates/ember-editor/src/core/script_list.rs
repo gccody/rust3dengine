@@ -113,13 +113,19 @@ impl EditorCore {
     }
 
     /// The project's scripts that can run on an entity (every `.spk` file
-    /// but modules, see [`EditorCore::is_module_script`]), sorted.
+    /// but modules, see [`EditorCore::is_module_script`], and editor
+    /// plugins and their libraries under `editor/` and `addons/`, see
+    /// [`super::plugins::is_editor_script`]), sorted.
     pub fn attachable_scripts(&self) -> Vec<String> {
         let mut out: Vec<String> = self
             .assets
             .list()
             .into_iter()
-            .filter(|p| p.ends_with(".spk") && !self.is_module_script(p))
+            .filter(|p| {
+                p.ends_with(".spk")
+                    && !super::plugins::is_editor_script(p)
+                    && !self.is_module_script(p)
+            })
             .collect();
         out.sort();
         out

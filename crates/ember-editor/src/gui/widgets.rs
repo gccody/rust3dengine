@@ -33,6 +33,49 @@ pub struct OverrideRows {
     pub picked: Option<(String, bool)>,
 }
 
+fn next_row_tip_id() -> egui::Id {
+    egui::Id::unique("ember_next_row_tip")
+}
+
+fn card_id() -> egui::Id {
+    egui::Id::unique("ember_card_component")
+}
+
+/// The tooltip the next property row's label shows when its caller gives
+/// none (the generic inspector sets each field's, see
+/// [`super::field_docs`]); `None` clears it.
+pub fn set_next_row_tip(ctx: &egui::Context, tip: Option<&'static str>) {
+    ctx.data_mut(|d| match tip {
+        Some(t) => {
+            d.insert_temp(next_row_tip_id(), t);
+        }
+        None => d.remove::<&'static str>(next_row_tip_id()),
+    });
+}
+
+/// The component whose card is being drawn (its JSON name), or `None`:
+/// rows of hand-made component inspectors find their tooltip from it and
+/// their label ("Cell size" → `cell_size`, see [`super::field_docs`]).
+pub fn set_card_component(ctx: &egui::Context, component: Option<&'static str>) {
+    ctx.data_mut(|d| match component {
+        Some(c) => {
+            d.insert_temp(card_id(), c);
+        }
+        None => d.remove::<&'static str>(card_id()),
+    });
+}
+
+/// The tooltip for a row labelled `label` that was given none: the one
+/// set for it by [`set_next_row_tip`] (taken), else the documented field
+/// of the current card's component the label names.
+fn implicit_row_tip(ctx: &egui::Context, label: &str) -> Option<&'static str> {
+    if let Some(t) = ctx.data_mut(|d| d.remove_temp::<&'static str>(next_row_tip_id())) {
+        return Some(t);
+    }
+    let card = ctx.data(|d| d.get_temp::<&'static str>(card_id()))?;
+    super::field_docs::label_doc(card, label)
+}
+
 fn override_rows_id() -> egui::Id {
     egui::Id::unique("ember_override_rows")
 }
@@ -74,6 +117,9 @@ pub fn row_with_tip<R>(
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let lw = label_width(ui.available_width());
+    super::settings_search::record(ui.ctx(), label, tip);
+    let flash = super::settings_search::reserve(ui, label);
+    let tip = tip.or_else(|| implicit_row_tip(ui.ctx(), label));
     let overridden = overridden_path(ui.ctx(), label);
     let mixed_mask = super::mixed::row_mask(ui.ctx(), label);
     // Widgets in the row get ids from the row's label, not from their
@@ -183,6 +229,9 @@ pub fn row_with_tip<R>(
         super::mixed::end_row(ui.ctx(), guard);
         inner
     });
+    if let Some(slot) = flash {
+        super::settings_search::paint(ui, slot, r.response.rect);
+    }
     r.inner
 }
 

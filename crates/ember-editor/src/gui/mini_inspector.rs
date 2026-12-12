@@ -7,6 +7,12 @@
 //! selection's transform and, for a blockout piece or one of its generated
 //! parts, the piece's parameters (first: they are what a piece is). Edits
 //! are one undo step per gesture, like in the inspector.
+//!
+//! In the quad view a pane is a quarter of the view, and the open panel
+//! covered some 40 % of the active one. There it starts folded to its
+//! header (its own fold state, remembered apart from the single view's),
+//! narrower, and when unfolded it never takes more than about half the
+//! pane's height (the rest scrolls).
 
 use egui::{Rect, RichText};
 use ember_runtime::core::{Blockout, EntityId, Transform};
@@ -18,6 +24,12 @@ use crate::core::EditorCore;
 
 /// Width of the panel in points.
 pub const WIDTH: f32 = 260.0;
+
+/// Most of a quad pane's height the unfolded panel takes.
+pub const QUAD_HEIGHT_SHARE: f32 = 0.5;
+
+/// Most of a quad pane's width the panel takes.
+pub const QUAD_WIDTH_SHARE: f32 = 0.34;
 
 /// What the panel edits for `id`: its transform and blockout parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -133,7 +145,17 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: 
         .map(|(p, _)| core.world.name(p));
     let renaming = hosts_rename(core, ui, id);
     let mut rename = None;
-    let max_h = (rect.height() - 16.0).max(80.0);
+    let quad = ui.quad.shown;
+    let max_h = if quad {
+        (rect.height() * QUAD_HEIGHT_SHARE).max(80.0)
+    } else {
+        (rect.height() - 16.0).max(80.0)
+    };
+    let width = if quad {
+        WIDTH.min(rect.width() * QUAD_WIDTH_SHARE).max(180.0)
+    } else {
+        WIDTH
+    };
     let area_id = egui::Id::unique("mini_inspector");
     // The first frame only measures the panel (drawn invisibly): draw
     // again at once instead of waiting for the next input.
@@ -146,7 +168,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: 
         .fixed_pos(rect.min + egui::vec2(8.0, 8.0))
         .show(ctx, |a| {
             super::viewport::overlay_frame().show(a, |a| {
-                a.set_width(WIDTH);
+                a.set_width(width);
                 // F2: the name becomes a field in place (Enter renames,
                 // Esc cancels), the panel otherwise unchanged.
                 if renaming {
@@ -165,9 +187,15 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: 
                 } else {
                     RichText::new(format!("{}  {name}", icons::SLIDERS_HORIZONTAL)).strong()
                 };
+                // Folded at first in the quad view (a quarter-size pane),
+                // each layout remembering its own fold.
                 let shown = egui::CollapsingHeader::new(header)
-                    .id_salt("mini_inspector_header")
-                    .default_open(true)
+                    .id_salt(if quad {
+                        "mini_inspector_header_quad"
+                    } else {
+                        "mini_inspector_header"
+                    })
+                    .default_open(!quad || renaming)
                     .show(a, |a| {
                         egui::ScrollArea::vertical()
                             .max_height(max_h - 40.0)
@@ -200,16 +228,19 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, rect: 
                                 }
                             });
                     });
+                let open = shown.body_returned.is_some();
                 if let Some(k) = rename_key
                     && !renaming
                 {
                     shown.header_response.on_hover_text(format!("{k} renames"));
                 }
-                a.label(
-                    RichText::new("Shift+Space restores the panels")
-                        .small()
-                        .color(PALETTE.text_faint),
-                );
+                if open || !quad {
+                    a.label(
+                        RichText::new("Shift+Space restores the panels")
+                            .small()
+                            .color(PALETTE.text_faint),
+                    );
+                }
             });
         });
     super::focus::record_scene_overlay(ui, area.response.layer_id);

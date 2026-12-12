@@ -192,7 +192,12 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             let id = core
                 .create_gameplay(preset, position, parent)
                 .map_err(from_editor)?;
-            Ok(json!({"id": id.0, "script": preset.template().1}))
+            let script = core
+                .active_world()
+                .get::<ember_runtime::core::Script>(id)
+                .map(|s| s.path.clone())
+                .unwrap_or_else(|| preset.template().1.to_string());
+            Ok(json!({"id": id.0, "script": script}))
         })(),
         "starter.list" => (|| {
             use crate::starter_content::{self, Category};

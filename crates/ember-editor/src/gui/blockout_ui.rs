@@ -35,7 +35,10 @@ pub struct BlockoutEdit {
 }
 
 /// The shape kinds offered in the picker.
-const KINDS: [&str; 4] = ["Stairs", "Ramp", "Wall", "Platform"];
+const KINDS: [&str; 5] = ["Stairs", "Ramp", "Wall", "Platform", "Pillar"];
+
+/// The cross-sections a pillar can have.
+const SECTIONS: [&str; 2] = ["Square", "Round"];
 
 /// The openings a wall can have.
 const OPENINGS: [&str; 3] = ["None (solid)", "Door", "Window"];
@@ -47,6 +50,7 @@ fn kind_of(shape: &BlockoutShape) -> usize {
         BlockoutShape::Ramp { .. } => 1,
         BlockoutShape::Wall { .. } => 2,
         BlockoutShape::Platform { .. } => 3,
+        BlockoutShape::Pillar { .. } => 4,
     }
 }
 
@@ -127,9 +131,24 @@ pub fn switch_kind(shape: BlockoutShape, kind: usize) -> BlockoutShape {
             length,
         } => (width, Some((height, length))),
         BlockoutShape::Wall { length, .. } => (length, None),
-        BlockoutShape::Platform { width, .. } => (width, None),
+        BlockoutShape::Platform { width, .. } | BlockoutShape::Pillar { width, .. } => {
+            (width, None)
+        }
     };
     let out = match kind {
+        4 => match BlockoutShape::DEFAULT_PILLAR {
+            BlockoutShape::Pillar { height, round, .. } => {
+                // As wide as the piece was, up to a sturdy column.
+                let side = width.min(2.0);
+                BlockoutShape::Pillar {
+                    width: side,
+                    depth: side,
+                    height,
+                    round,
+                }
+            }
+            other => other,
+        },
         3 => BlockoutShape::Platform {
             width,
             depth: climb.map_or(4.0, |(_, l)| l),
@@ -210,6 +229,20 @@ pub fn summary(shape: &BlockoutShape) -> String {
             depth,
             height,
         } => format!("Platform {width:.2} × {depth:.2} m, {height:.2} m thick"),
+        BlockoutShape::Pillar {
+            width,
+            depth,
+            height,
+            round,
+        } => {
+            if round && (width - depth).abs() < 1e-4 {
+                format!("Round pillar Ø {width:.2} m, {height:.2} m tall")
+            } else if round {
+                format!("Oval pillar {width:.2} × {depth:.2} m, {height:.2} m tall")
+            } else {
+                format!("Pillar {width:.2} × {depth:.2} m, {height:.2} m tall")
+            }
+        }
     }
 }
 
@@ -399,6 +432,42 @@ pub fn edit(u: &mut Ui, id: EntityId, b: &mut Blockout) -> BlockoutEdit {
                 "Height",
                 Some("Thickness (m); the platform stands on its origin, its top this high."),
                 |u| widgets::drag_f32(u, height, 0.05, 0.01..=100.0).changed(),
+            );
+        }
+        BlockoutShape::Pillar {
+            width,
+            depth,
+            height,
+            round,
+        } => {
+            let mut section = usize::from(*round);
+            if widgets::combo_row(
+                u,
+                "Section",
+                ("blockout_section", id.0),
+                &mut section,
+                &SECTIONS,
+            ) {
+                *round = section == 1;
+                *c = true;
+            }
+            *c |= row_with_tip(
+                u,
+                "Width",
+                Some("Size along the piece's X axis (m); a round pillar's diameter."),
+                |u| widgets::drag_f32(u, width, 0.05, 0.01..=100.0).changed(),
+            );
+            *c |= row_with_tip(
+                u,
+                "Depth",
+                Some("Size along the piece's Z axis (m); equal to the width for a circle."),
+                |u| widgets::drag_f32(u, depth, 0.05, 0.01..=100.0).changed(),
+            );
+            *c |= row_with_tip(
+                u,
+                "Height",
+                Some("Height (m); the pillar stands on its origin."),
+                |u| widgets::drag_f32(u, height, 0.05, 0.01..=1000.0).changed(),
             );
         }
     }

@@ -1358,6 +1358,41 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                 ui.dialog = Some(Dialog::DuplicateArray { count, offset });
             }
         }
+        Dialog::DeleteObjects { ids, entities } => {
+            let ((ok, cancel), esc) =
+                modal(ctx, "delete_objects", "Delete", icons::TRASH, 420.0, |u| {
+                    let names: Vec<String> = ids
+                        .iter()
+                        .take(4)
+                        .map(|id| core.active_world().name(*id))
+                        .collect();
+                    let more = ids.len().saturating_sub(names.len());
+                    let list = if more > 0 {
+                        format!("{} and {more} more", names.join(", "))
+                    } else {
+                        names.join(", ")
+                    };
+                    u.label(
+                        RichText::new(format!(
+                            "Delete {} objects ({entities} entities)?",
+                            ids.len()
+                        ))
+                        .strong(),
+                    );
+                    u.label(RichText::new(list).color(PALETTE.text_dim));
+                    widgets::hint(u, "One undo step: Edit → Undo brings them all back.");
+                    buttons(u, "Delete", true)
+                });
+            if cancel || esc {
+                ui.dialog = None;
+                ui.status("Nothing deleted");
+            } else if ok {
+                ui.dialog = None;
+                commands::delete_roots(core, ui, ids);
+            } else {
+                ui.dialog = Some(Dialog::DeleteObjects { ids, entities });
+            }
+        }
         Dialog::DeleteAsset { path, usages } => {
             let mut show = false;
             let width = if usages.is_empty() { 400.0 } else { 520.0 };
@@ -1553,187 +1588,7 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
             let max_h = (ui.screen.y * 0.7).max(240.0);
             let (ok, esc) = modal(ctx, "prefs", "Preferences", icons::GEAR, 480.0, |u| {
                 egui::ScrollArea::vertical().max_height(max_h).show(u, |u| {
-                    let mut c = false;
-                    u.label(RichText::new("Interface").color(PALETTE.text_dim));
-                    c |= widgets::row(u, "UI scale", |u| {
-                        u.add(egui::Slider::new(&mut ui.prefs.ui_scale, 0.6..=2.5).step_by(0.05))
-                            .changed()
-                    });
-                    c |= widgets::bool_row(
-                        u,
-                        "Clear console on play",
-                        &mut ui.prefs.console_clear_on_play,
-                    );
-                    c |= widgets::row_with_tip(
-                        u,
-                        "Pause when the editor loses focus",
-                        Some("Pause the game while the editor window is in the background and resume it when you come back. Off by default (like Unity): the game keeps running. Also in the Play menu."),
-                        |u| widgets::checkbox(u, &mut ui.prefs.pause_on_focus_loss).changed(),
-                    );
-                    c |= widgets::row_with_tip(
-                        u,
-                        "Simple inspector",
-                        Some("The beginner's view of the Inspector and Scene Settings: advanced settings left at their defaults are hidden and some rows have plainer names. Also in the Inspector's header and View ▸ Simple inspector."),
-                        |u| widgets::checkbox(u, &mut ui.prefs.inspector_simple).changed(),
-                    );
-                    u.add_space(6.0);
-                    u.label(RichText::new("Scene view camera").color(PALETTE.text_dim));
-                    c |= widgets::f32_row(
-                        u,
-                        "Fly speed",
-                        &mut ui.prefs.camera_speed,
-                        0.05,
-                        0.05..=50.0,
-                    );
-                    c |= widgets::f32_row(
-                        u,
-                        "Look sensitivity",
-                        &mut ui.prefs.look_sensitivity,
-                        0.05,
-                        0.1..=5.0,
-                    );
-                    c |= widgets::bool_row(u, "Invert Y", &mut ui.prefs.invert_y);
-                    c |= widgets::row_with_tip(
-                        u,
-                        "Middle drag",
-                        Some(
-                            "Pan: Shift+middle orbits. Orbit: Shift+middle pans. Ctrl+middle zooms in both. Neither needs Alt, which many window managers take for moving windows.",
-                        ),
-                        |u| {
-                            let mut changed = false;
-                            for (mode, name) in [
-                                (super::view_tools::MiddleDrag::Pan, "Pan"),
-                                (super::view_tools::MiddleDrag::Orbit, "Orbit"),
-                            ] {
-                                changed |= u
-                                    .radio_value(&mut ui.prefs.middle_drag, mode, name)
-                                    .on_hover_text(mode.label())
-                                    .changed();
-                            }
-                            changed
-                        },
-                    );
-                    c |= widgets::row_with_tip(
-                        u,
-                        "Orbit modifier",
-                        Some(
-                            "Held with a left drag to orbit, with a right drag to zoom (Alt in Unity and Unreal). Automatic uses Alt, or Ctrl+Alt where the window manager moves windows on Alt+drag (Xfce, Cinnamon, MATE, KDE Plasma 5…). Alt+middle drag and dragging the orientation widget orbit with any choice.",
-                        ),
-                        |u| {
-                            let mut changed = false;
-                            u.vertical(|u| {
-                                u.horizontal_wrapped(|u| {
-                                    for o in super::view_tools::OrbitModifier::ALL {
-                                        changed |= u
-                                            .radio_value(&mut ui.prefs.orbit_modifier, o, o.label())
-                                            .changed();
-                                    }
-                                });
-                                if ui.prefs.orbit_modifier == super::view_tools::OrbitModifier::Auto
-                                {
-                                    let here = super::view_tools::OrbitModifier::Auto.effective();
-                                    u.label(
-                                        RichText::new(if super::wm_drag::takes_alt() {
-                                            format!(
-                                                "Here: {} (the window manager moves windows on Alt+drag)",
-                                                here.label()
-                                            )
-                                        } else {
-                                            format!("Here: {}", here.label())
-                                        })
-                                        .small()
-                                        .color(PALETTE.text_dim),
-                                    );
-                                }
-                            });
-                            changed
-                        },
-                    );
-                    c |= widgets::bool_row(u, "Orbit around selection", &mut ui.prefs.orbit_selection);
-                    c |= widgets::bool_row(u, "Compact hierarchy rows", &mut ui.prefs.hierarchy_compact);
-                    c |= widgets::row_with_tip(
-                        u,
-                        "Click selects",
-                        Some(
-                            "Group first: a click on a part of an imported model, prefab instance, blockout piece or Ctrl+G group selects the whole; click again for the part (Unity). Parts of plain parents and folders are picked directly. Object: a click selects exactly the object under the cursor (Godot). Locked objects (hierarchy lock icon) are never picked.",
-                        ),
-                        |u| {
-                            let mut changed = false;
-                            for (direct, name) in [(false, "Group first"), (true, "Object")] {
-                                changed |= u
-                                    .radio_value(&mut ui.prefs.direct_pick, direct, name)
-                                    .changed();
-                            }
-                            changed
-                        },
-                    );
-                    c |= widgets::row_with_tip(
-                        u,
-                        "Handle size",
-                        Some("Size of the move/rotate/scale gizmo and the resize and blockout handles, and how close the mouse must be to grab them. Raise it on a touchpad or a small high-DPI screen."),
-                        |u| {
-                            u.add(
-                                egui::Slider::new(
-                                    &mut ui.prefs.handle_scale,
-                                    crate::gizmo::HANDLE_SCALE_RANGE,
-                                )
-                                .step_by(0.05),
-                            )
-                            .changed()
-                        },
-                    );
-                    u.add_space(6.0);
-                    u.label(RichText::new("Snapping").color(PALETTE.text_dim));
-                    c |= widgets::f32_row(
-                        u,
-                        "Move step",
-                        &mut ui.prefs.snap_translate,
-                        0.01,
-                        0.001..=1000.0,
-                    );
-                    c |= widgets::f32_row(
-                        u,
-                        "Rotate step (°)",
-                        &mut ui.prefs.snap_rotate,
-                        0.5,
-                        0.1..=180.0,
-                    );
-                    c |= widgets::f32_row(
-                        u,
-                        "Scale step",
-                        &mut ui.prefs.snap_scale,
-                        0.01,
-                        0.001..=100.0,
-                    );
-                    u.add_space(6.0);
-                    if super::keymap_ui::prefs_section(u, ui) {
-                        ui.prefs_save_now = true;
-                        c = true;
-                    }
-                    u.add_space(6.0);
-                    u.label(RichText::new("Script editor").color(PALETTE.text_dim));
-                    c |= widgets::row_with_tip(
-                        u,
-                        "Soft wrap long lines",
-                        Some("Wrap long lines at the editor's edge instead of scrolling sideways (Alt+Z, also in the editor's ⋮ menu)."),
-                        |u| widgets::checkbox(u, &mut ui.prefs.code_soft_wrap).changed(),
-                    );
-                    c |= widgets::row_with_tip(
-                        u,
-                        "Font ligatures",
-                        Some("Draw -> != >= … as joined symbols in code. Never inside strings or comments. Off by default: every character shows as typed."),
-                        |u| widgets::checkbox(u, &mut ui.prefs.code_ligatures).changed(),
-                    );
-                    u.add_space(6.0);
-                    // Not sanitized while typing (an emptied command field would
-                    // snap back); saved when the window closes.
-                    if super::external_editor::prefs_section(u, ui) {
-                        ui.prefs_dirty = true;
-                    }
-                    if c {
-                        ui.prefs.sanitize();
-                        ui.prefs_dirty = true;
-                    }
+                    preferences_body(u, ui);
                 });
                 u.add_space(10.0);
                 button_row(u, |u| widgets::primary_button(u, "Done").clicked()).inner
@@ -1768,6 +1623,203 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
             }
         }
     }
+}
+
+/// The rows of the Preferences window (also drawn offscreen by
+/// `settings_search` to index them for the command palette).
+pub fn preferences_body(u: &mut Ui, ui: &mut UiState) {
+    let scope = super::settings_search::SettingsPlace::Preferences.scope();
+    super::settings_search::set_scope(u.ctx(), Some(scope));
+    let mut c = false;
+    u.label(RichText::new("Interface").color(PALETTE.text_dim));
+    c |= widgets::row(u, "UI scale", |u| {
+        u.add(egui::Slider::new(&mut ui.prefs.ui_scale, 0.6..=2.5).step_by(0.05))
+            .changed()
+    });
+    c |= widgets::bool_row(
+        u,
+        "Clear console on play",
+        &mut ui.prefs.console_clear_on_play,
+    );
+    c |= widgets::row_with_tip(
+        u,
+        "Pause when the editor loses focus",
+        Some("Pause the game while the editor window is in the background and resume it when you come back. Off by default (like Unity): the game keeps running. Also in the Play menu."),
+        |u| widgets::checkbox(u, &mut ui.prefs.pause_on_focus_loss).changed(),
+    );
+    c |= widgets::row_with_tip(
+        u,
+        "Restart at Play From Here spot",
+        Some(
+            "A game started with Play From Here (Ctrl+Shift+F5, or right-click in the scene) starts on that spot again when it restarts its scene (R in the templates). Off: a restart puts the player where the scene does.",
+        ),
+        |u| widgets::checkbox(u, &mut ui.prefs.play_from_restarts_on_spot).changed(),
+    );
+    c |= widgets::row_with_tip(
+        u,
+        "Simple inspector",
+        Some(
+            "The beginner's view of the Inspector and Scene Settings: advanced settings left at their defaults are hidden and some rows have plainer names. Also in the Inspector's header and View ▸ Simple inspector.",
+        ),
+        |u| widgets::checkbox(u, &mut ui.prefs.inspector_simple).changed(),
+    );
+    u.add_space(6.0);
+    u.label(RichText::new("Scene view camera").color(PALETTE.text_dim));
+    c |= widgets::f32_row(
+        u,
+        "Fly speed",
+        &mut ui.prefs.camera_speed,
+        0.05,
+        0.05..=50.0,
+    );
+    c |= widgets::f32_row(
+        u,
+        "Look sensitivity",
+        &mut ui.prefs.look_sensitivity,
+        0.05,
+        0.1..=5.0,
+    );
+    c |= widgets::bool_row(u, "Invert Y", &mut ui.prefs.invert_y);
+    c |= widgets::row_with_tip(
+        u,
+        "Middle drag",
+        Some(
+            "Pan: Shift+middle orbits. Orbit: Shift+middle pans. Ctrl+middle zooms in both. Neither needs Alt, which many window managers take for moving windows.",
+        ),
+        |u| {
+            let mut changed = false;
+            for (mode, name) in [
+                (super::view_tools::MiddleDrag::Pan, "Pan"),
+                (super::view_tools::MiddleDrag::Orbit, "Orbit"),
+            ] {
+                changed |= u
+                    .radio_value(&mut ui.prefs.middle_drag, mode, name)
+                    .on_hover_text(mode.label())
+                    .changed();
+            }
+            changed
+        },
+    );
+    c |= widgets::row_with_tip(
+        u,
+        "Orbit modifier",
+        Some(
+            "Held with a left drag to orbit, with a right drag to zoom (Alt in Unity and Unreal). Automatic uses Alt, or Ctrl+Alt where the window manager moves windows on Alt+drag (Xfce, Cinnamon, MATE, KDE Plasma 5…). Alt+middle drag and dragging the orientation widget orbit with any choice.",
+        ),
+        |u| {
+            let mut changed = false;
+            u.vertical(|u| {
+                u.horizontal_wrapped(|u| {
+                    for o in super::view_tools::OrbitModifier::ALL {
+                        changed |= u
+                            .radio_value(&mut ui.prefs.orbit_modifier, o, o.label())
+                            .changed();
+                    }
+                });
+                if ui.prefs.orbit_modifier == super::view_tools::OrbitModifier::Auto {
+                    let here = super::view_tools::OrbitModifier::Auto.effective();
+                    u.label(
+                        RichText::new(if super::wm_drag::takes_alt() {
+                            format!(
+                                "Here: {} (the window manager moves windows on Alt+drag)",
+                                here.label()
+                            )
+                        } else {
+                            format!("Here: {}", here.label())
+                        })
+                        .small()
+                        .color(PALETTE.text_dim),
+                    );
+                }
+            });
+            changed
+        },
+    );
+    c |= widgets::bool_row(u, "Orbit around selection", &mut ui.prefs.orbit_selection);
+    c |= widgets::bool_row(u, "Compact hierarchy rows", &mut ui.prefs.hierarchy_compact);
+    c |= widgets::row_with_tip(
+        u,
+        "Click selects",
+        Some(
+            "Group first: a click on a part of an imported model, prefab instance, blockout piece or Ctrl+G group selects the whole; click again for the part (Unity). Parts of plain parents and folders are picked directly. Object: a click selects exactly the object under the cursor (Godot). Locked objects (hierarchy lock icon) are never picked.",
+        ),
+        |u| {
+            let mut changed = false;
+            for (direct, name) in [(false, "Group first"), (true, "Object")] {
+                changed |= u
+                    .radio_value(&mut ui.prefs.direct_pick, direct, name)
+                    .changed();
+            }
+            changed
+        },
+    );
+    c |= widgets::row_with_tip(
+        u,
+        "Handle size",
+        Some(
+            "Size of the move/rotate/scale gizmo and the resize and blockout handles, and how close the mouse must be to grab them. Raise it on a touchpad or a small high-DPI screen.",
+        ),
+        |u| {
+            u.add(
+                egui::Slider::new(&mut ui.prefs.handle_scale, crate::gizmo::HANDLE_SCALE_RANGE)
+                    .step_by(0.05),
+            )
+            .changed()
+        },
+    );
+    u.add_space(6.0);
+    u.label(RichText::new("Snapping").color(PALETTE.text_dim));
+    c |= widgets::f32_row(
+        u,
+        "Move step",
+        &mut ui.prefs.snap_translate,
+        0.01,
+        0.001..=1000.0,
+    );
+    c |= widgets::f32_row(
+        u,
+        "Rotate step (°)",
+        &mut ui.prefs.snap_rotate,
+        0.5,
+        0.1..=180.0,
+    );
+    c |= widgets::f32_row(
+        u,
+        "Scale step",
+        &mut ui.prefs.snap_scale,
+        0.01,
+        0.001..=100.0,
+    );
+    u.add_space(6.0);
+    if super::keymap_ui::prefs_section(u, ui) {
+        ui.prefs_save_now = true;
+        c = true;
+    }
+    u.add_space(6.0);
+    u.label(RichText::new("Script editor").color(PALETTE.text_dim));
+    c |= widgets::row_with_tip(
+        u,
+        "Soft wrap long lines",
+        Some("Wrap long lines at the editor's edge instead of scrolling sideways (Alt+Z, also in the editor's ⋮ menu)."),
+        |u| widgets::checkbox(u, &mut ui.prefs.code_soft_wrap).changed(),
+    );
+    c |= widgets::row_with_tip(
+        u,
+        "Font ligatures",
+        Some("Draw -> != >= … as joined symbols in code. Never inside strings or comments. Off by default: every character shows as typed."),
+        |u| widgets::checkbox(u, &mut ui.prefs.code_ligatures).changed(),
+    );
+    u.add_space(6.0);
+    // Not sanitized while typing (an emptied command field would
+    // snap back); saved when the window closes.
+    if super::external_editor::prefs_section(u, ui) {
+        ui.prefs_dirty = true;
+    }
+    if c {
+        ui.prefs.sanitize();
+        ui.prefs_dirty = true;
+    }
+    super::settings_search::set_scope(u.ctx(), None);
 }
 
 /// Moves open script documents and their tabs after a file or folder rename.

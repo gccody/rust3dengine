@@ -547,6 +547,63 @@ fn where_alt_drag_is_taken_ctrl_alt_drag_on_a_handle_duplicates() {
     assert_ne!(h.core.editor_camera.eye(), eye, "the camera orbited");
 }
 
+/// Kenji hovered the arrow (it lit up), then held Ctrl+Alt and dragged:
+/// the keys and the press reached the editor in the same frame, and the
+/// camera orbited. The handle under the cursor before the keys went down
+/// counts, on a plain object and on a blockout piece.
+#[test]
+fn ctrl_alt_pressed_with_the_button_on_a_hovered_handle_duplicates() {
+    use super::view_tools::OrbitModifier;
+    for blockout in [false, true] {
+        let mut h = Harness::with_screen(LAPTOP);
+        h.ui.prefs.orbit_modifier = OrbitModifier::CtrlAlt;
+        let id = if blockout {
+            place_wall(&mut h)
+        } else {
+            h.core.create_entity("Wall", None, None).unwrap()
+        };
+        h.core.selection.set(Some(id));
+        h.idle();
+        h.idle();
+        let at = h.core.world.global_transform(id).translation();
+        let count = h.core.world.len();
+        let eye = h.core.editor_camera.eye();
+        let (p, dir) = x_arrow(&h, at, 70.0);
+        let chord = Modifiers::ALT | Modifiers::COMMAND;
+        h.hover(p);
+        h.idle();
+        assert!(h.ui.hovered_axis.is_some(), "the arrow lights up");
+        h.frame(vec![
+            Event::ModifiersChanged(chord),
+            Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: chord,
+            },
+        ]);
+        let to = p + dir * 80.0;
+        for i in 1..=6 {
+            h.frame(vec![Event::PointerMoved(p + (to - p) * (i as f32 / 6.0))]);
+        }
+        h.frame(vec![Event::PointerButton {
+            pos: to,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: chord,
+        }]);
+        h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        assert!(
+            h.core.world.len() > count,
+            "Ctrl+Alt+drag duplicated (blockout: {blockout})"
+        );
+        assert_eq!(h.core.editor_camera.eye(), eye, "the camera stayed");
+        let copy = h.core.selection.primary().unwrap();
+        assert_ne!(copy, id);
+        assert!(h.core.world.global_transform(copy).translation().x > at.x + 0.1);
+    }
+}
+
 /// Places a wall from the Place strip at the view's centre (armed, one
 /// click) and returns it.
 fn place_wall(h: &mut Harness) -> ember_runtime::core::EntityId {
@@ -1434,6 +1491,177 @@ fn the_scatter_brush_shows_what_it_paints_and_where() {
             );
         }
     }
+}
+
+/// At 1366×768 with the default layout the Place strip still names its
+/// pieces under the icons, in one row (a level designer could not tell the
+/// wall-with-door from the window by icon alone).
+#[test]
+fn the_place_strip_shows_names_on_a_laptop() {
+    let mut h = laptop();
+    h.ui.view_tools.palette_open = true;
+    for _ in 0..4 {
+        h.idle();
+    }
+    let fit = h.ui.view_tools.strip_fit;
+    assert!(fit.labels, "{fit:?}");
+    assert_eq!(fit.rows, 1, "{fit:?}");
+    let band = h.ui.view_tools.place_band.expect("strip band");
+    for name in [
+        "Wall", "Door", "Window", "Platform", "Stairs", "Pillar", "Spot",
+    ] {
+        let r = h
+            .find_in(name, band)
+            .unwrap_or_else(|| panic!("{name} is labelled"));
+        assert!(band.contains_rect(r), "{name} {r:?} in {band:?}");
+    }
+}
+
+/// In a long hierarchy on a laptop: making a folder active (by command,
+/// not by clicking its row) scrolls to it; objects created into it while
+/// it is far below are scrolled to, fully in view; the row's "adding
+/// here" mark never runs off a narrow panel.
+#[test]
+fn the_active_folder_and_new_objects_scroll_into_view() {
+    let mut h = Harness::with_screen(LAPTOP);
+    for i in 0..60 {
+        h.core
+            .create_entity(&format!("Filler {i}"), None, None)
+            .unwrap();
+    }
+    let folder = h
+        .core
+        .create_scene_folder("Kenji Blockout Area", None, &[])
+        .unwrap();
+    h.core.selection.clear();
+    h.idle();
+    let panel = h.panel(&Tab::Hierarchy);
+    let to_top = |h: &mut Harness| {
+        h.hover(panel.center());
+        h.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 5000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }]);
+        // The wheel scrolls smoothly: let it settle.
+        for _ in 0..60 {
+            h.idle();
+        }
+    };
+    to_top(&mut h);
+    assert!(
+        h.find_in("Kenji Blockout Area", panel).is_none(),
+        "far below"
+    );
+    super::commands::set_active_folder(&mut h.core, &mut h.ui, Some(folder));
+    for _ in 0..3 {
+        h.idle();
+    }
+    // The folder's row in the list (not its name in the "Adding to" bar).
+    let list_row = |h: &Harness, name: &str| {
+        let bar = h
+            .find_containing("Adding to")
+            .map_or(0.0, |b| b.max.y + 4.0);
+        h.texts()
+            .iter()
+            .find(|(t, r)| t == name && panel.contains(r.center()) && r.min.y > bar)
+            .map(|(_, r)| *r)
+    };
+    let row = list_row(&h, "Kenji Blockout Area").expect("the active folder is scrolled to");
+    assert!(panel.contains_rect(row), "{row:?} in {panel:?}");
+    // Scroll back to the top, then create into the folder.
+    to_top(&mut h);
+    assert!(list_row(&h, "Kenji Blockout Area").is_none());
+    for n in 0..3 {
+        let id = super::commands::create_preset_at(&mut h.core, &mut h.ui, "Cube", None, None)
+            .expect("created");
+        assert_eq!(h.core.active_world().parent(id), Some(folder));
+        for _ in 0..3 {
+            h.idle();
+        }
+        let name = h.core.active_world().name(id);
+        let row =
+            list_row(&h, &name).unwrap_or_else(|| panic!("new object {n} ({name}) is scrolled to"));
+        assert!(
+            panel.contains_rect(row.expand2(egui::vec2(0.0, 2.0))),
+            "{row:?} fully in {panel:?}"
+        );
+    }
+    // The mark fits the row: whole, or the compact icon.
+    let folder_row = list_row(&h, "Kenji Blockout Area");
+    if let Some(r) = folder_row {
+        for (t, rect) in h.texts() {
+            if t.contains("adding") && (rect.center().y - r.center().y).abs() < 6.0 {
+                assert!(rect.max.x <= panel.max.x, "{t} {rect:?} in {panel:?}");
+            }
+        }
+    }
+}
+
+/// Maya's lost Hierarchy: a panel closed from its tab comes back from the
+/// View menu where it was (not wherever a related panel sits), and the
+/// status bar says how; Reset Layout to Default sits in the View menu.
+#[test]
+fn view_show_puts_a_closed_panel_back_where_it_was() {
+    use super::commands::Command;
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    h.idle();
+    // Move the Console into the Hierarchy's column, like a user would.
+    h.ui.close_tab_now(&Tab::Console);
+    let (hier_leaf, _) = h.ui.dock.find_main_surface_tab(&Tab::Hierarchy).unwrap();
+    if let egui_dock::Node::Leaf(l) = &mut h.ui.dock.main_surface_mut()[hier_leaf] {
+        l.tabs.push(Tab::Console);
+    }
+    h.idle();
+    h.idle();
+    let hierarchy = h.panel(&Tab::Hierarchy);
+    for tab in [Tab::Console, Tab::Hierarchy] {
+        // Its tab must be the bar's open one for a full title; a middle
+        // click closes it either way.
+        h.click_with(tab_rect(&h, &tab).center(), PointerButton::Middle);
+        h.idle();
+        assert!(!h.ui.has_tab(&tab), "{tab:?} closed");
+    }
+    let status =
+        h.ui.status
+            .as_ref()
+            .map(|s| s.0.clone())
+            .unwrap_or_default();
+    assert!(
+        status.contains("Closed Hierarchy") && status.contains("View menu"),
+        "{status}"
+    );
+    let ctx = h.ctx.clone();
+    for (cmd, tab) in [
+        (Command::ShowHierarchy, Tab::Hierarchy),
+        (Command::ShowConsole, Tab::Console),
+    ] {
+        super::commands::run(cmd, &ctx, &mut h.core, &mut h.ui);
+        h.idle();
+        h.idle();
+        assert!(h.ui.has_tab(&tab));
+    }
+    let back = h.panel(&Tab::Hierarchy);
+    assert!(
+        (back.left() - hierarchy.left()).abs() < 2.0
+            && (back.width() - hierarchy.width()).abs() < 4.0,
+        "{back:?} vs {hierarchy:?}"
+    );
+    let (c_leaf, _) = h.ui.dock.find_main_surface_tab(&Tab::Console).unwrap();
+    let (h_leaf, _) = h.ui.dock.find_main_surface_tab(&Tab::Hierarchy).unwrap();
+    assert_eq!(
+        c_leaf, h_leaf,
+        "the Console is back in the Hierarchy's panel"
+    );
+
+    // The View menu offers the reset right under the panels.
+    let view = h.find("View").expect("View menu");
+    h.click(view.center());
+    h.idle();
+    assert!(h.find_containing("Reset Layout to Default").is_some());
 }
 
 /// Sam opened the tutorial beside four scripts and the Scene: the scene

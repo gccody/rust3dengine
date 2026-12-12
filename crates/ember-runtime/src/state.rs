@@ -334,15 +334,24 @@ pub struct GameState {
 /// template placing the player on its pad), the engine puts it back once every
 /// `on_start` has run, so the chosen spot always wins. Scripts ask
 /// `game.play_from_here()` to skip their own start placement, title screens and intros.
-/// Cleared when the game changes scenes (a restart starts normally).
+///
+/// A restart (the game loading the scene it runs, `scene.load(scene.current())`) starts
+/// the player on the spot again when `keep_on_restart` is set (the editor's preference
+/// "Restarts keep the Play From Here spot", on by default: Unreal's PIE from here does the
+/// same); loading another scene ends it, as does a restart without it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayFrom {
     /// The player.
     pub entity: EntityId,
+    /// The player's id in the scene file (the running world renumbers the scene's
+    /// entities when persistent entities come along on a reload).
+    pub scene_entity: EntityId,
     /// Where its origin starts (world space).
     pub position: Vec3,
     /// The start placement was checked (after the first `on_start` pass).
     pub placed: bool,
+    /// A restart of the same scene starts on the spot again.
+    pub keep_on_restart: bool,
 }
 
 impl std::fmt::Debug for GameState {

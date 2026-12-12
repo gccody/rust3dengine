@@ -210,6 +210,14 @@ pub enum Dialog {
     Recover(Vec<crate::core::recovery::RecoverySession>),
     /// Relink instances of a prefab that went missing.
     RelinkPrefab(Box<super::data_safety::RelinkState>),
+    /// Confirm deleting many objects at once (more than
+    /// `commands::CONFIRM_DELETE_OVER` or every object of the scene).
+    DeleteObjects {
+        /// The selected roots to delete.
+        ids: Vec<EntityId>,
+        /// How many entities go with them (children included).
+        entities: usize,
+    },
     /// Duplicate the selection several times with an offset.
     DuplicateArray {
         /// Number of copies.
@@ -426,6 +434,10 @@ pub struct Prefs {
     /// arrow) in code, never in strings or comments. Off by default, like
     /// VS Code and the JetBrains IDEs: what you see is what you typed.
     pub code_ligatures: bool,
+    /// A game started with Play From Here starts on that spot again when
+    /// it restarts its scene (R in the templates), as Unreal's PIE from
+    /// here does; off, a restart starts where the scene puts the player.
+    pub play_from_restarts_on_spot: bool,
     /// Orbiting turns around the selection (when it is in view) instead
     /// of the point the camera looks at.
     pub orbit_selection: bool,
@@ -517,6 +529,7 @@ impl Default for Prefs {
             pause_on_focus_loss: false,
             code_soft_wrap: false,
             code_ligatures: false,
+            play_from_restarts_on_spot: true,
             orbit_selection: true,
             direct_pick: false,
             hierarchy_compact: false,
@@ -619,6 +632,8 @@ pub struct ProjectSession {
     pub docs_page: Option<String>,
     /// The scene view's quad layout and its panes' cameras.
     pub panes: Option<crate::core::view_panes::PaneSession>,
+    /// The game view's size while playing.
+    pub game_resolution: crate::core::game_resolution::GameResolution,
 }
 
 /// Viewport display options.
@@ -791,6 +806,10 @@ pub struct UiState {
     /// background (see [`super::commands::window_focus_changed`]); it
     /// resumes when the window comes back.
     pub focus_paused: bool,
+    /// When (egui seconds) a text field last had the keyboard: Backspace
+    /// right after leaving one (a search box) is meant for the text, never
+    /// to delete objects (see `commands::backspace_meant_for_text`).
+    pub text_focus_at: Option<f64>,
     /// When (egui seconds) the "Click to control the game" hint last appeared: it shows
     /// for [`super::viewport::CONTROL_HINT_SECONDS`] after play starts or the game lets go
     /// of the input, then fades, so it is not baked into every capture of the game (the
@@ -905,6 +924,12 @@ pub struct UiState {
     pub tab_close_requests: Vec<Tab>,
     /// The full layout while the scene view is maximized.
     pub maximized: Option<DockState<Tab>>,
+    /// Where each panel last sat in the dock, so closing one and showing
+    /// it again from the View menu puts it back there (see
+    /// `gui::layouts::remember_homes`).
+    pub panel_homes: Vec<(Tab, super::layouts::PanelHome)>,
+    /// The custom size typed in the game view size menu.
+    pub custom_game_size: (u32, u32),
     /// A dock tab title was double-clicked: maximize that panel (or restore)
     /// once the dock is drawn.
     pub maximize_request: Option<Tab>,
@@ -1061,6 +1086,13 @@ pub struct HierarchyState {
     pub anchor: Option<EntityId>,
     /// Scroll the primary selection into view on the next frame.
     pub reveal: bool,
+    /// Scroll this row into view on the next frame instead of the
+    /// selection (a folder made active without selecting it).
+    pub reveal_target: Option<EntityId>,
+    /// Frames the current reveal has scrolled so far: it scrolls again
+    /// until the row is fully in view (a row just added lies past the end
+    /// the list had last frame), a few times at most.
+    pub reveal_tries: u8,
     /// Entities the user collapsed.
     pub collapsed: std::collections::HashSet<EntityId>,
     /// Entities the user expanded that start collapsed (imported models,
@@ -1092,6 +1124,7 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             dock: default_layout(),
+            text_focus_at: None,
             gizmo_mode: GizmoMode::Translate,
             gizmo_space: GizmoSpace::World,
             view: ViewOptions::default(),
@@ -1169,6 +1202,8 @@ impl Default for UiState {
             tab_requests: Vec::new(),
             tab_close_requests: Vec::new(),
             maximized: None,
+            panel_homes: Vec::new(),
+            custom_game_size: (1920, 1080),
             layout_auto: false,
             layout_auto_state: Default::default(),
             dock_tab_rects: Vec::new(),
@@ -1361,6 +1396,13 @@ impl UiState {
     /// panels in the leaf that hosts the most similar panel.
     pub(crate) fn open_tab_now(&mut self, tab: Tab) {
         if self.dock.iter_all_tabs().any(|(_, t)| *t == tab) {
+            self.focus_tab_now(tab);
+            return;
+        }
+        // A panel closed earlier goes back where it was.
+        if self.maximized.is_none()
+            && super::layouts::restore_home(&mut self.dock, &self.panel_homes, &tab)
+        {
             self.focus_tab_now(tab);
             return;
         }
@@ -1675,6 +1717,7 @@ mod tests {
                 active: 2,
                 cameras: [crate::camera::EditorCamera::default().bookmark(); 4],
             }),
+            game_resolution: crate::core::game_resolution::GameResolution::Aspect { w: 4, h: 3 },
         };
         let text = ron::to_string(&s).unwrap();
         let back: ProjectSession = ron::from_str(&text).unwrap();
@@ -1683,8 +1726,14 @@ mod tests {
         assert_eq!(back.panes.map(|p| (p.quad, p.active)), Some((true, 2)));
         assert!(back.layout.is_some());
         assert!(back.camera_ortho);
+        assert_eq!(
+            back.game_resolution,
+            crate::core::game_resolution::GameResolution::Aspect { w: 4, h: 3 },
+            "the game view's size is kept per project"
+        );
         // Sessions saved before orthographic views existed still load.
         let old: ProjectSession = ron::from_str("(asset_dir: \"a\")").unwrap();
         assert!(!old.camera_ortho && old.view.dimensions);
+        assert_eq!(old.game_resolution, Default::default());
     }
 }

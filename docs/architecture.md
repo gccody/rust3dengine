@@ -834,8 +834,10 @@ from a field path such as `material/base_color` to the value; objects are
 only descended into when both sides have the same keys, so applying a patch
 is exact, except script fields, which are merged per field so an instance
 adding one never hides later prefab changes to the others; arrays of objects
-of equal length are compared per element, vectors and colors whole), and the
-prefab entities the instance deleted. While editing, the entities are the
+of equal length are compared per element, vectors and colors whole), the
+prefab entities the instance deleted, and the editor-only `children_locked`
+flag (Godot's Editable Children turned off: the Hierarchy lists no parts and
+`viewport::pick_target` answers the root for any of them; never an override). While editing, the entities are the
 truth: `PrefabCache::sync_instance` recomputes the overrides after an edit
 (the editor syncs only the instances the edit touched; before that,
 `EditorCore::align_instance_scripts` gives script fields set back to the

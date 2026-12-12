@@ -14,6 +14,12 @@
 //! where a thing lives find it by asking. Filler words ("how", "do", "i",
 //! "make", "a") are dropped for those matches.
 //!
+//! Settings rows are offered too ([`super::settings_search`]): "gravity"
+//! lists Scene Settings › Physics › Gravity, "vsync" Project Settings ›
+//! Window › Vsync, "fly speed" the Preferences row; choosing one opens the
+//! panel or dialog at that row and flashes it, as Unity's and Godot's
+//! settings searches do.
+//!
 //! Building the list is separate from drawing it so the ranking and the
 //! actions are unit tested; [`super::dialogs::palette`] only draws rows and
 //! handles the keyboard.
@@ -23,6 +29,7 @@ use ember_runtime::core::{ComponentKind, EntityId};
 use super::assets::{AssetKind, kind_of, kind_style};
 use super::commands::{self, Command, fuzzy_score};
 use super::inspector::{add_component_to, component_info, hidden_kind};
+use super::settings_search::{self, SettingsPlace};
 use super::state::UiState;
 use crate::core::EditorCore;
 
@@ -44,6 +51,17 @@ const DOC_QUESTION_BONUS: i32 = COMMAND_WORD_BONUS - 20;
 /// Score added to a documentation section whose heading a plain word
 /// names: below the project's own files and objects of that name.
 const DOC_WORD_BONUS: i32 = -10;
+
+/// Score added to a settings row the query names: just below a command
+/// or a Create item of that name, above files and objects.
+const SETTING_WORD_BONUS: i32 = COMMAND_WORD_BONUS - 8;
+
+/// Score added to a settings row whose explanation (not its label) names
+/// the query: listed, but below the project's own things.
+const SETTING_TIP_BONUS: i32 = DOC_WORD_BONUS - 5;
+
+/// Most settings rows listed for one query.
+const MAX_SETTING_ROWS: usize = 10;
 
 /// Most documentation sections listed for one query.
 const MAX_DOC_ROWS: usize = 8;
@@ -123,6 +141,13 @@ pub enum PaletteAction {
         /// Function to run.
         function: String,
     },
+    /// Open a settings panel or dialog at a row.
+    Setting {
+        /// Where the row is.
+        place: SettingsPlace,
+        /// The row's label (`None`: the section itself).
+        label: Option<String>,
+    },
     /// Open a documentation page at a heading.
     OpenDoc {
         /// Page under `docs/`.
@@ -198,6 +223,7 @@ pub fn entries(
     let asked = content_words(query);
     if !asked.is_empty() {
         create_entries(&asked, &mut out);
+        setting_entries(&asked, &mut out);
         let question = asked.split_whitespace().count() < query.split_whitespace().count();
         doc_entries(&asked, question, &mut out);
     }
@@ -295,6 +321,106 @@ fn create_entries(asked: &str, out: &mut Vec<PaletteEntry>) {
                 action: PaletteAction::Create(name),
             });
         }
+    }
+}
+
+/// The settings rows and Scene Settings sections `asked` names: "gravity",
+/// "fog density", "vsync", "fly speed".
+fn setting_entries(asked: &str, out: &mut Vec<PaletteEntry>) {
+    // "Rotate step (°)", "Sky & Ambient Light": punctuation is not a word.
+    let q = asked
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if q.is_empty() {
+        return;
+    }
+    let mut rows: Vec<PaletteEntry> = Vec::new();
+    for s in super::scene_settings::sections::SECTIONS {
+        let place = SettingsPlace::Scene(s.id);
+        let by_title = names_words_of(&q, s.title).then(|| {
+            fuzzy_score(&q, s.title).unwrap_or(0).min(100)
+                + SETTING_WORD_BONUS
+                + 5
+                + word_fit(&q, s.title)
+        });
+        let by_keyword = names_words_of(&q, s.keywords)
+            .then(|| fuzzy_score(&q, s.keywords))
+            .flatten()
+            .map(|v| v.min(100) + SETTING_WORD_BONUS - 30);
+        if let Some(score) = by_title.max(by_keyword) {
+            rows.push(PaletteEntry {
+                score,
+                label: format!("{}  {}", s.icon, place.path()),
+                hint: "settings".into(),
+                action: PaletteAction::Setting { place, label: None },
+            });
+        }
+    }
+    let mut by_tip: Vec<PaletteEntry> = Vec::new();
+    for r in settings_search::index() {
+        let label = r.label.trim_end_matches(':');
+        let words = format!("{} {label}", r.place.group());
+        let entry = |score: i32| PaletteEntry {
+            score,
+            label: format!("{}  {} › {label}", place_icon(r.place), r.place.path()),
+            hint: "setting".into(),
+            action: PaletteAction::Setting {
+                place: r.place,
+                label: Some(r.label.clone()),
+            },
+        };
+        if names_words_of(&q, &words) {
+            let fuzzy = fuzzy_score(&q, label)
+                .or_else(|| fuzzy_score(&q, &words))
+                .unwrap_or(0)
+                .min(100);
+            let fit = word_fit(&q, label);
+            // Only the section's name: below the section's own row.
+            let section_only = if fit <= 0 { -40 } else { 0 };
+            rows.push(entry(fuzzy + SETTING_WORD_BONUS - 3 + fit + section_only));
+        } else if names_words_of(&q, &r.tip)
+            && let Some(v) = fuzzy_score(&q, &r.tip)
+        {
+            by_tip.push(entry(v.min(60) + SETTING_TIP_BONUS));
+        }
+    }
+    by_tip.sort_by_key(|e| std::cmp::Reverse(e.score));
+    by_tip.truncate(3);
+    rows.extend(by_tip);
+    rows.sort_by_key(|e| std::cmp::Reverse(e.score));
+    rows.truncate(MAX_SETTING_ROWS);
+    out.extend(rows);
+}
+
+/// How well the query's words fit `label`'s words: 25 for each query word
+/// that starts one of them, 8 off for each of the label's words no query
+/// word names ("sky" fits "Sky" better than "Sky intensity").
+fn word_fit(q: &str, label: &str) -> i32 {
+    let hits = q
+        .split_whitespace()
+        .filter(|w| names_words_of(w, label))
+        .count() as i32;
+    let missed = label
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .filter(|w| !q.split_whitespace().any(|x| names_words_of(x, w)))
+        .count() as i32;
+    25 * hits - 8 * missed
+}
+
+/// The icon of a settings place's rows.
+fn place_icon(place: SettingsPlace) -> &'static str {
+    match place {
+        SettingsPlace::Scene(id) => super::scene_settings::sections::SECTIONS
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.icon)
+            .unwrap_or(super::icons::GLOBE_HEMISPHERE_WEST),
+        SettingsPlace::Project(_) | SettingsPlace::Preferences => super::icons::GEAR,
     }
 }
 
@@ -400,6 +526,9 @@ pub fn run(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, action:
         }
         PaletteAction::Plugin { path, function } => {
             super::plugins_ui::run_action(core, ui, &path, &function);
+        }
+        PaletteAction::Setting { place, label } => {
+            settings_search::open(ctx, core, ui, place, label.as_deref());
         }
         PaletteAction::OpenDoc { page, heading } => {
             super::doc_viewer::open(ui, &page);
