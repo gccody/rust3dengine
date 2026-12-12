@@ -600,8 +600,8 @@ pub fn subdivide_faces(mesh: &mut EditableMesh, faces: &[u32]) -> OpResult<Vec<u
             let (a, b) = (c[i % n], c[(i + 1) % n]);
             mids[&[a.min(b), a.max(b)]]
         };
-        for i in 0..n {
-            let quad = vec![c[i], mid(i), cv, mid(i + n - 1)];
+        for (i, &corner) in c.iter().enumerate() {
+            let quad = vec![corner, mid(i), cv, mid(i + n - 1)];
             if i == 0 {
                 mesh.faces[f as usize] = like(&template, quad);
                 out.push(f);

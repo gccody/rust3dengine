@@ -3264,14 +3264,11 @@ pub fn create_blockout(
         };
         let mut t = Transform::from_translation(ground);
         t.rotation = facing;
-        match preset {
-            "Pillar" => {
-                t.scale = Vec3::new(0.5, 3.0, 0.5);
-                t.translation.y += 1.5;
-                let _ = w.insert(root, MeshRenderer::primitive(Primitive::Cube, grey(0.65)));
-                solid(w, root);
-            }
-            _ => {}
+        if preset == "Pillar" {
+            t.scale = Vec3::new(0.5, 3.0, 0.5);
+            t.translation.y += 1.5;
+            let _ = w.insert(root, MeshRenderer::primitive(Primitive::Cube, grey(0.65)));
+            solid(w, root);
         }
         w.insert(root, t)
             .map_err(|e| EditorError::Invalid(e.to_string()))?;

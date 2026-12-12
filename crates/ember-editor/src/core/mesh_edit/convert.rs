@@ -86,7 +86,7 @@ fn from_render_mesh(p: Primitive) -> EditableMesh {
         });
     }
     let mut faces = Vec::new();
-    for t in data.indices.chunks_exact(3) {
+    for t in data.indices.as_chunks::<3>().0 {
         let (a, b, c) = (t[0] as usize, t[1] as usize, t[2] as usize);
         let n = (positions[b] - positions[a])
             .cross(positions[c] - positions[a])

@@ -202,7 +202,7 @@ impl EditorCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ember_runtime::core::glam::Vec3;
+    use ember_runtime::core::glam::{Vec2, Vec3};
 
     fn core() -> (tempfile::TempDir, EditorCore) {
         let dir = tempfile::tempdir().unwrap();
@@ -238,8 +238,7 @@ mod tests {
         core.activate_pane(1).unwrap();
         assert_eq!(core.editor_camera.axis_view(), Some(AxisView::Top));
         // Navigating the top view moves only it.
-        core.editor_camera
-            .pan(ember_runtime::core::glam::Vec2::new(40.0, 0.0), 400.0);
+        core.editor_camera.pan(Vec2::new(40.0, 0.0), 400.0);
         core.editor_camera.zoom(2.0);
         let top = core.editor_camera;
         core.activate_pane(0).unwrap();
