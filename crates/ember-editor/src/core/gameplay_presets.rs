@@ -644,10 +644,7 @@ mod tests {
         core.create_gameplay(GameplayPreset::GameRules, Vec3::ZERO, None)
             .unwrap();
         let score = core.world.find_by_name("Score Text").unwrap();
-        let text = core
-            .world
-            .get::<UiText>(score)
-            .map(|t| t.text.clone());
+        let text = core.world.get::<UiText>(score).map(|t| t.text.clone());
         assert_eq!(text.as_deref(), Some("Score 0   Coins 0 / 2"));
         // A level that already has a "HUD" gets a numbered canvas.
         let canvas = core.world.parent(score).unwrap();

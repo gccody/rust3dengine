@@ -2620,7 +2620,7 @@ pub(super) fn value_edit(
                 widgets::drag_f32(u, &mut x, 0.05, f32::MIN..=f32::MAX).changed()
             });
             if ch {
-                *f = x as f64;
+                *f = widgets::short_f64(x);
             }
             ch
         }

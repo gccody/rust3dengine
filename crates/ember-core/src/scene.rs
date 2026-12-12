@@ -9,7 +9,12 @@
 //!   their default (see [`crate::compact`]), components are one line each,
 //!   linked prefab instances are stored as their root only (see
 //!   [`crate::prefab::document_records`]). Hand-written files stay small
-//!   when the editor saves them.
+//!   when the editor saves them. A linked instance too long for one line
+//!   puts each overridden field on its own line instead, so changing one
+//!   override changes one line of a diff.
+//! * **Exact and short.** Floats are written with the shortest text that
+//!   reads back as the same value (`0.6`, not `0.6000000238418579`; see
+//!   `normalize_floats` in [`crate::prefab`] for override values).
 //! * **Stable.** Entities are written in ascending id order, fields in
 //!   declaration order, maps sorted, so saving unchanged data produces an
 //!   identical file.
@@ -200,7 +205,13 @@ fn capture_error(e: CaptureError) -> SceneError {
 /// document's leading comment block (`header`) kept after the extension
 /// line.
 fn write_document(node: &Node, header: &str) -> Result<String, SceneError> {
-    let text = ron::ser::to_string_pretty(node, pretty()).map_err(ron_error)?;
+    let mut node = node.clone();
+    let mut instances = Vec::new();
+    stand_in_for_instances(&mut node, &mut instances);
+    let mut text = ron::ser::to_string_pretty(&node, pretty()).map_err(ron_error)?;
+    for (token, instance) in &instances {
+        text = place_instance(&text, token, instance)?;
+    }
     if header.is_empty() {
         return Ok(text);
     }
@@ -213,6 +224,113 @@ fn write_document(node: &Node, header: &str) -> Result<String, SceneError> {
         out.push('\n');
     }
     out.push_str(rest);
+    Ok(out)
+}
+
+/// Widest line a linked prefab instance is kept on (see
+/// [`place_instance`]).
+const LINE_WIDTH: usize = 120;
+
+/// Replaces the `prefab_instance` component of every entity record in
+/// `node` by a unique string token, collecting `(token, instance)`: the
+/// writer lays instances out itself (see [`place_instance`]) because RON's
+/// pretty printer has one depth limit for the whole document.
+fn stand_in_for_instances(node: &mut Node, out: &mut Vec<(String, Node)>) {
+    match node {
+        Node::Struct("EntityRecord", fields) => {
+            for (name, value) in fields.iter_mut() {
+                if *name == "prefab_instance" {
+                    let token = format!("@@ember-prefab-instance-{}@@", out.len());
+                    let instance = std::mem::replace(value, Node::Str(token.clone()));
+                    out.push((token, instance));
+                }
+            }
+        }
+        Node::Struct(_, fields) => {
+            for (_, value) in fields.iter_mut() {
+                stand_in_for_instances(value, out);
+            }
+        }
+        Node::Seq(items) => {
+            for item in items {
+                stand_in_for_instances(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Puts `instance` where `text` holds its token. An instance that fits
+/// in [`LINE_WIDTH`] stays on its line, like every other component; a
+/// longer one is broken into one field per line, its overrides one entity
+/// and one field path per line (map keys are sorted, so the order is
+/// stable), so that changing one override changes one line of the file.
+fn place_instance(text: &str, token: &str, instance: &Node) -> Result<String, SceneError> {
+    let quoted = format!("\"{token}\"");
+    let at = text
+        .find(&quoted)
+        .ok_or_else(|| SceneError::Serialize(format!("lost the place of {token}")))?;
+    let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let indent = text[line_start..].chars().take_while(|c| *c == ' ').count();
+    let laid_out = lay_out(instance, indent, at - line_start)?;
+    let mut out = String::with_capacity(text.len() + laid_out.len());
+    out.push_str(&text[..at]);
+    out.push_str(&laid_out);
+    out.push_str(&text[at + quoted.len()..]);
+    Ok(out)
+}
+
+/// `node` on one line, written as the scene writer writes values past its
+/// depth limit. (Prefab instances hold no `Option`s, so the document's
+/// `implicit_some` makes no difference here.)
+fn inline(node: &Node) -> Result<String, SceneError> {
+    let config = PrettyConfig::default().struct_names(false).depth_limit(0);
+    let text = ron::ser::to_string_pretty(node, config).map_err(ron_error)?;
+    Ok(text.trim().to_string())
+}
+
+/// `node` starting at `column` of a line indented by `indent` spaces: on
+/// that line when it fits (and its comma) in [`LINE_WIDTH`], otherwise
+/// structs, maps and sequences put each item on its own line, laid out
+/// the same way.
+fn lay_out(node: &Node, indent: usize, column: usize) -> Result<String, SceneError> {
+    let one_line = inline(node)?;
+    if column + one_line.len() < LINE_WIDTH {
+        return Ok(one_line);
+    }
+    let inner = indent + 2;
+    let pad = " ".repeat(inner);
+    let mut out = String::new();
+    let close = match node {
+        Node::Struct(_, fields) if !fields.is_empty() => {
+            out.push_str("(\n");
+            for (name, value) in fields {
+                let value = lay_out(value, inner, inner + name.len() + 2)?;
+                out.push_str(&format!("{pad}{name}: {value},\n"));
+            }
+            ')'
+        }
+        Node::Map(entries) if !entries.is_empty() => {
+            out.push_str("{\n");
+            for (key, value) in entries {
+                let key = inline(key)?;
+                let value = lay_out(value, inner, inner + key.len() + 2)?;
+                out.push_str(&format!("{pad}{key}: {value},\n"));
+            }
+            '}'
+        }
+        Node::Seq(items) if !items.is_empty() => {
+            out.push_str("[\n");
+            for item in items {
+                let item = lay_out(item, inner, inner)?;
+                out.push_str(&format!("{pad}{item},\n"));
+            }
+            ']'
+        }
+        _ => return Ok(one_line),
+    };
+    out.push_str(&" ".repeat(indent));
+    out.push(close);
     Ok(out)
 }
 
@@ -1772,6 +1890,101 @@ mod tests {
         assert_eq!(s.fields["target"], FieldValue::Entity(EntityId::INVALID));
         let mr = target.get::<MeshRenderer>(a).unwrap();
         assert_eq!(mr.material.base_color, Vec4::new(1.0, 0.2, 0.2, 1.0));
+    }
+
+    /// A scene with one linked instance whose overrides are `overrides`
+    /// (entity key → component → field path → value).
+    fn scene_with_instance(overrides: serde_json::Value) -> SceneFile {
+        let mut w = World::new();
+        let root = w.spawn_named("Gate");
+        let overrides: std::collections::BTreeMap<String, crate::prefab::EntityOverride> =
+            serde_json::from_value(overrides).unwrap();
+        w.insert(
+            root,
+            crate::PrefabInstance {
+                path: "prefabs/gate.prefab.ron".into(),
+                entities: [("1".to_string(), root)].into_iter().collect(),
+                overrides,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        SceneFile::from_world(&w, "T", SceneSettings::default())
+    }
+
+    #[test]
+    fn long_prefab_instances_put_each_override_on_its_own_line() {
+        // A short instance stays on its line, like every component.
+        let short = scene_with_instance(serde_json::json!({}));
+        let text = short.to_ron().unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.contains("prefab_instance"))
+            .unwrap();
+        assert!(line.trim_end().ends_with("),"), "{text}");
+        assert!(line.contains("entities: {\"1\": 1}"), "{text}");
+        assert_eq!(SceneFile::from_ron(&text).unwrap(), short);
+
+        let long = scene_with_instance(serde_json::json!({
+            "1": {"set": {"name": {"": "Gate 2"}}},
+            "3": {"set": {"script": {
+                "fields/open_time": {"Float": 0.6},
+                "fields/swing": {"Bool": true},
+                "fields/swing_degrees": {"Float": 110.0},
+                "connections": [{"function": "on_opened", "signal": "opened", "target": 4}],
+            }}, "removed": ["collider"]},
+        }));
+        let text = long.to_ron().unwrap();
+        assert!(text.lines().all(|l| l.len() <= LINE_WIDTH), "{text}");
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        for expected in [
+            "prefab_instance: (",
+            "path: \"prefabs/gate.prefab.ron\",",
+            "\"fields/open_time\": {\"Float\": 0.6},",
+            "\"fields/swing\": {\"Bool\": true},",
+            "\"fields/swing_degrees\": {\"Float\": 110.0},",
+            "removed: [\"collider\"],",
+        ] {
+            assert!(lines.contains(&expected), "{expected:?} missing:\n{text}");
+        }
+        // Keys in a stable (sorted) order, the text reads back as the same
+        // scene and saving it again changes nothing.
+        let at = |needle: &str| text.find(needle).unwrap();
+        assert!(at("\"connections\"") < at("\"fields/open_time\""));
+        assert!(at("\"fields/open_time\"") < at("\"fields/swing\""));
+        let back = SceneFile::from_ron(&text).unwrap();
+        assert_eq!(back, long);
+        assert_eq!(back.to_ron().unwrap(), text);
+    }
+
+    #[test]
+    fn old_one_line_instances_and_long_floats_still_load() {
+        let text = r#"#![enable(implicit_some)]
+(
+  version: 2,
+  name: "T",
+  entities: [
+    (
+      id: 1,
+      name: "Gate",
+      prefab_instance: (path: "prefabs/plate_gate.prefab.ron", entities: {"1": 1}, overrides: {"3": (set: {"script": {"fields/open_time": {"Float": 0.6000000238418579}, "fields/swing": {"Bool": true}, "fields/swing_degrees": {"Float": 110.0}}})}),
+    ),
+  ],
+)
+"#;
+        let scene = SceneFile::from_ron(text).unwrap();
+        let inst = scene.entities[0].prefab_instance.as_ref().unwrap();
+        let open = &inst.overrides["3"].set["script"]["fields/open_time"];
+        assert_eq!(open["Float"].as_f64(), Some(0.6000000238418579));
+        // Saved in the new layout, with the same values.
+        let saved = scene.to_ron().unwrap();
+        assert!(
+            saved
+                .lines()
+                .any(|l| l.trim() == "\"fields/swing\": {\"Bool\": true},"),
+            "{saved}"
+        );
+        assert_eq!(SceneFile::from_ron(&saved).unwrap(), scene);
     }
 
     #[test]

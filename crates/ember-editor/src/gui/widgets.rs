@@ -279,6 +279,13 @@ pub fn fixed(x: f64, decimals: usize) -> String {
     }
 }
 
+/// The `f64` written as the shortest decimal that reads back as `x`: an
+/// edit made with an `f32` widget stores `0.6`, not `0.6000000238418579`,
+/// in an `f64` value (script fields), so scene files stay readable.
+pub fn short_f64(x: f32) -> f64 {
+    format!("{x}").parse().unwrap_or(f64::from(x))
+}
+
 /// A float drag value with consistent formatting. The range limits what the user enters;
 /// a stored value outside it is shown as it is and never rewritten just by being displayed
 /// (egui would clamp it and report a change, saving an edit nobody made).

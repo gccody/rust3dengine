@@ -212,6 +212,22 @@ fn mixed_values_show_a_dash_and_only_set_fields_are_written() {
         let s = h.core.active_world().get::<Script>(id).unwrap().clone();
         assert_eq!(s.fields.get("speed"), Some(&FieldValue::Float(3.0)));
     }
+    // A typed 0.6 is stored as 0.6, not as the f32 widget's
+    // 0.6000000238418579 (which would end up in the scene file).
+    h.click(value_field(&h, "Speed"));
+    h.idle();
+    h.type_text("0.6");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    let speed = h
+        .core
+        .active_world()
+        .get::<Script>(a)
+        .unwrap()
+        .fields
+        .get("speed")
+        .cloned();
+    assert_eq!(speed, Some(FieldValue::Float(0.6)));
 
     // Typing the primary's own value into the dash sets it on both.
     let primary = h.core.selection.primary().unwrap();
