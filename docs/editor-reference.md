@@ -68,7 +68,11 @@ them arrive world-aligned. A new piece goes to the end of the scene (or into
 the active folder, below) with a numbered name (`Wall (2)`), selected, and the Hierarchy scrolls to it;
 **F2** names it at once (in the maximized Scene view, right in the floating
 inspector). The Hierarchy's right-click **Create child** menu creates under
-an object.
+an object. An object made from a **Create** menu (Empty, a cube, a light, a
+gameplay piece…) starts with its name being edited in the Hierarchy, as in
+Unity: type the name and press Enter (Esc keeps the given one); the letters go
+to the name, not to the W/E/R tools. **Empty Child** is always listed and
+enabled when one object is selected, so the menu's entries never move.
 
 **The active folder.** Click a hierarchy folder and it becomes the *active
 folder* (Blender's active collection): everything new (the Create menus,

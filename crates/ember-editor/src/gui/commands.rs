@@ -3071,7 +3071,8 @@ pub fn create_menu_at(
         if group.is_empty() {
             for (name, icon) in *items {
                 if m.button(format!("{icon}  {name}")).clicked() {
-                    create_preset_at(core, ui, name, parent, at);
+                    let id = create_preset_at(core, ui, name, parent, at);
+                    rename_created(core, ui, id);
                     m.close();
                 }
             }
@@ -3083,7 +3084,8 @@ pub fn create_menu_at(
         m.menu_button(format!("{icon}  {group}"), |m| {
             for (name, icon) in *items {
                 if m.button(format!("{icon}  {name}")).clicked() {
-                    create_preset_at(core, ui, name, parent, at);
+                    let id = create_preset_at(core, ui, name, parent, at);
+                    rename_created(core, ui, id);
                     m.close();
                 }
             }
@@ -3097,6 +3099,7 @@ pub fn create_menu_at(
                         if let Some(id) = ui.report(r, |_| format!("Created {}", preset.label())) {
                             core.selection.set(Some(id));
                             super::hierarchy::reveal(core.active_world(), ui, id);
+                            rename_created(core, ui, Some(id));
                         }
                         m.close();
                     }
@@ -3131,18 +3134,46 @@ fn create_menu_organise(
         }
         m.close();
     }
-    if parent.is_none()
-        && core.selection.len() == 1
-        && let Some(sel) = core.selection.primary()
-        && m.button(format!("{}  Empty Child", icons::CROSSHAIR))
-            .on_hover_text(format!(
+    // Always listed (the entries below keep their places), enabled with
+    // one object selected.
+    if parent.is_none() {
+        let sel = (core.selection.len() == 1)
+            .then(|| core.selection.primary())
+            .flatten();
+        let hover = match sel {
+            Some(sel) => format!(
                 "An empty object under {}",
                 super::inspector::entity_label(core.active_world(), sel)
-            ))
-            .clicked()
+            ),
+            None => "Select one object to add an empty object under it".to_string(),
+        };
+        let r = m
+            .add_enabled(
+                sel.is_some(),
+                egui::Button::new(format!("{}  Empty Child", icons::CROSSHAIR)),
+            )
+            .on_hover_text(&hover)
+            .on_disabled_hover_text(&hover);
+        if r.clicked()
+            && let Some(sel) = sel
+        {
+            let id = create_preset_at(core, ui, "Empty", Some(sel), at);
+            rename_created(core, ui, id);
+            m.close();
+        }
+    }
+}
+
+/// Starts the inline rename of an object just made from a Create menu
+/// (Unity): what the user types next is its name, never a scene shortcut.
+/// Not in play mode (play-mode objects are temporary).
+pub fn rename_created(core: &EditorCore, ui: &mut UiState, id: Option<EntityId>) {
+    if let Some(id) = id
+        && !core.is_playing()
+        && core.active_world().contains(id)
+        && core.selection.primary() == Some(id)
     {
-        create_preset_at(core, ui, "Empty", Some(sel), at);
-        m.close();
+        super::hierarchy::start_rename(core, ui, id);
     }
 }
 

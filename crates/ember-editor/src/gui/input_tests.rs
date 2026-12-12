@@ -1728,3 +1728,66 @@ fn deleting_many_objects_asks_first() {
     assert!(needs_delete_confirmation(&small, &few));
     assert!(!needs_delete_confirmation(&small, &few[..2]));
 }
+
+/// Opens the menu bar's Create menu and returns the rectangle of `item`.
+fn create_menu_item(h: &mut Harness, item: &str) -> egui::Rect {
+    let bar = h
+        .texts()
+        .iter()
+        .filter(|(t, _)| t == "Create")
+        .map(|(_, r)| *r)
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("the Create menu");
+    h.click(bar.center());
+    h.idle();
+    h.find_containing(item)
+        .unwrap_or_else(|| panic!("no {item:?} in the Create menu"))
+}
+
+/// Create → Empty starts an inline rename (Unity), like Create → Folder:
+/// the letters typed are the name, never the W/E/R tools.
+#[test]
+fn create_empty_starts_an_inline_rename() {
+    let mut h = harness_with_entities();
+    h.core.selection.clear();
+    h.idle();
+    let mode = h.ui.gizmo_mode;
+    let empty = create_menu_item(&mut h, "Empty");
+    h.click(empty.center());
+    h.idle();
+    let id = h
+        .core
+        .selection
+        .primary()
+        .expect("the new empty is selected");
+    assert!(h.ui.renaming.is_some(), "a rename started");
+    h.type_text("Spawner");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.idle();
+    assert_eq!(h.core.active_world().name(id), "Spawner");
+    assert_eq!(h.ui.gizmo_mode, mode, "letters did not reach the tools");
+}
+
+/// The Create menu's entries keep their places whether or not something
+/// is selected: Empty Child is disabled, not inserted (Lena).
+#[test]
+fn create_menu_entries_keep_their_places_with_a_selection() {
+    let mut h = harness_with_entities();
+    h.core.selection.clear();
+    h.idle();
+    let lights = create_menu_item(&mut h, "Lights");
+    assert!(
+        h.find_containing("Empty Child").is_some(),
+        "listed, disabled"
+    );
+    h.key(Key::Escape, Modifiers::NONE);
+    h.idle();
+    let first = h.core.active_world().entities()[0];
+    h.core.selection.set(Some(first));
+    h.idle();
+    let lights2 = create_menu_item(&mut h, "Lights");
+    assert!(
+        (lights.min.y - lights2.min.y).abs() < 0.5,
+        "{lights:?} vs {lights2:?}"
+    );
+}
