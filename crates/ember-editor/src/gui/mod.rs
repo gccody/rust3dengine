@@ -1295,6 +1295,8 @@ impl App {
             self.core.scripts_changed_on_disk();
             self.egui_ctx.request_repaint();
         }
+        // Scripts other programs added or deleted are named in the console.
+        self.core.note_script_files(&changes);
         assets::refresh(&self.core, &mut self.ui, true);
         self.thumbs.forget(&changes);
         self.ui.previews.recheck_all();

@@ -82,6 +82,8 @@ pub use prefabs::{is_numbered_copy, visible_overrides};
 mod preview;
 pub mod recovery;
 mod replace;
+mod script_files;
+pub use script_files::ScriptFileNote;
 mod search;
 pub mod trash;
 mod usages;
@@ -335,6 +337,9 @@ pub struct EditorCore {
     /// Log sequence numbers at which play sessions began (see
     /// [`EditorCore::play_session_starts`]).
     play_session_starts: Vec<u64>,
+    /// The project's scripts as [`EditorCore::note_script_files`] last saw
+    /// them (`None` until its first call).
+    known_scripts: Option<std::collections::BTreeSet<String>>,
     /// The entity of the last debugger pause (live watches read its
     /// scripts when nothing is selected).
     last_paused_entity: Option<EntityId>,
@@ -471,6 +476,7 @@ impl EditorCore {
             debug: DebugSettings::default(),
             debug_pauses: 0,
             play_session_starts: Vec::new(),
+            known_scripts: None,
             last_paused_entity: None,
             breakpoint_generation: 0,
             sound_preview: preview::SoundPreview::default(),
@@ -1425,6 +1431,8 @@ impl EditorCore {
             .assets
             .full_path(&normalized)
             .map_err(|e| invalid(e.to_string()))?;
+        // The watcher's echo of this change is not "outside the editor".
+        script_files::note_editor_touch(&full);
         Ok((normalized, full))
     }
 
@@ -1684,6 +1692,8 @@ impl EditorCore {
             watcher::ProjectWatcher::start(&self.project_dir, wake).map_err(EditorError::Io)?;
         self.find_names.follow_disk(watcher.changes());
         self.disk_watcher = Some(watcher);
+        // What other programs add or delete from now on is reported.
+        self.known_scripts = Some(self.script_paths().into_iter().collect());
         Ok(())
     }
 
@@ -2570,6 +2580,8 @@ fn writable_path(assets: &FsAssetSource, path: &str) -> EditorResult<(String, Pa
     let full = assets
         .full_path(&normalized)
         .map_err(|e| invalid(e.to_string()))?;
+    // The watcher's echo of this change is not "outside the editor".
+    script_files::note_editor_touch(&full);
     Ok((normalized, full))
 }
 

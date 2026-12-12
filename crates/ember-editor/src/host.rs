@@ -370,9 +370,11 @@ pub fn run_headless(mut core: EditorCore, port: u16, auth: bool, gpu: bool) -> s
         if now.duration_since(last_reload_check) > Duration::from_millis(500) {
             last_reload_check = now;
             core.reload_changed_scripts();
-            // Nothing shows the changed paths here (the name index follows the
-            // watcher's count); dropping them keeps the set small.
-            let _ = core.take_disk_changes();
+            // The name index follows the watcher's count; the paths only
+            // tell which scripts other programs added or deleted (logged).
+            if let Some(changes) = core.take_disk_changes() {
+                core.note_script_files(&changes);
+            }
         }
         if now.duration_since(last_autosave) > crate::core::recovery::AUTOSAVE_INTERVAL {
             last_autosave = now;
