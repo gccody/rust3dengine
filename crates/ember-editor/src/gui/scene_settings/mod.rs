@@ -783,6 +783,28 @@ fn run_action(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState, a: P
             }
         }
         PanelAction::Scenario(a) => run_scenario_action(core, ui, a),
+        PanelAction::DynamicGiQuality(q) => {
+            let r = core.set_dynamic_gi_quality(q);
+            ui.report(r, |&n| match n {
+                0 => format!("Dynamic GI quality: {}", q.label()),
+                n => format!(
+                    "Dynamic GI quality: {} ({n} dynamic volume{} retuned)",
+                    q.label(),
+                    if n == 1 { "" } else { "s" }
+                ),
+            });
+        }
+        PanelAction::AddDynamicGi(q) => {
+            let r = core.add_dynamic_gi(q);
+            if let Some(id) = ui.report(r, |_| {
+                format!(
+                    "Added dynamic GI ({}): bounce light from the whole level that follows moving lights while the game runs",
+                    q.label()
+                )
+            }) {
+                core.selection.set(Some(id));
+            }
+        }
     }
 }
 

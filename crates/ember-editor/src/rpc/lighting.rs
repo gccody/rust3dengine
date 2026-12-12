@@ -102,6 +102,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Remove a scenario; the active one only when it is the last (the scene keeps its lighting). Baked files stay on disk. One undo step. Returns lighting.scenarios.",
     },
     MethodDoc {
+        name: "lighting.dynamic_gi",
+        params: "quality?: \"low\"|\"medium\"|\"high\", add_volume?: bool",
+        doc: "Dynamic GI (bounce light from off screen that follows moving lights and objects: irradiance volumes relit on the GPU while the game runs). `quality` applies a preset: the scene's relight budget and every dynamic volume's bounces, capture size and update mode (Low: OnLightChange; Medium, High: Realtime) (one undo step). `add_volume` adds a dynamic volume fitted to the scene's bounds at that quality (default: the current preset, else medium; one undo step, not while playing). Returns {quality (\"low\"|\"medium\"|\"high\"|\"custom\"), settings (environment.dynamic_gi), volumes: [{id, name}], added (id or null)}.",
+    },
+    MethodDoc {
         name: "lighting.new_light_intensity",
         params: "kind?: \"directional\"|\"point\"|\"spot\"|\"area\", distance?: number",
         doc: "The intensity the editor gives a new light (Create menu, Add Component) in the scene (or the running game) at its exposure: a sun the illuminance the exposure renders like the noon sun at 0 EV, a lamp half of that on what it lights `distance` m away (default: the Create menu's 2 m point, 3 m spot, 2.5 m area light), rounded to a readable value. Returns {exposure_ev, lights: [{kind, distance, intensity (Ember units), value, unit (\"lux\" or \"lm\")}]} for `kind` or every kind.",
@@ -272,6 +277,51 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
         })(),
         "lighting.environment" => environment(core),
         "lighting.scenarios" => Ok(scenarios(core)),
+        "lighting.dynamic_gi" => (|| {
+            use ember_runtime::core::lighting::LightingQuality;
+            let quality = match param(p, "quality") {
+                None => None,
+                Some(v) => Some(v.as_str().and_then(LightingQuality::from_name).ok_or_else(
+                    || {
+                        RpcError::invalid_params(
+                            "`quality` must be \"low\", \"medium\" or \"high\"",
+                        )
+                    },
+                )?),
+            };
+            let add = match param(p, "add_volume") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    RpcError::invalid_params("`add_volume` must be true or false")
+                })?,
+            };
+            let added = if add {
+                let q = quality
+                    .or_else(|| core.dynamic_gi_quality())
+                    .unwrap_or_default();
+                Some(core.add_dynamic_gi(q).map_err(from_editor)?)
+            } else {
+                if let Some(q) = quality {
+                    core.set_dynamic_gi_quality(q).map_err(from_editor)?;
+                }
+                None
+            };
+            let settings = match &core.play {
+                Some(p) => p.sim.state.settings.environment.dynamic_gi,
+                None => core.settings.environment.dynamic_gi,
+            };
+            let volumes: Vec<Value> = core
+                .dynamic_gi_volumes()
+                .into_iter()
+                .map(|(id, name)| json!({"id": id.0, "name": name}))
+                .collect();
+            Ok(json!({
+                "quality": core.dynamic_gi_quality().map_or("custom", |q| q.name()),
+                "settings": to_json(settings)?,
+                "volumes": volumes,
+                "added": added.map(|id| id.0),
+            }))
+        })(),
         "lighting.scenario_add" => (|| {
             core.add_lighting_scenario(str_param(p, "name")?)
                 .map_err(from_editor)?;

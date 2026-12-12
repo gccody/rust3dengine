@@ -4779,5 +4779,50 @@ fn agent_lights_a_scene_for_day_and_night() {
         let last = call(&mut c, "lighting.scenario_remove", json!({"name": "Noon"}));
         assert_eq!(last["scenarios"], json!([]));
         assert_eq!(intensity(&mut c), 3.0, "the scene keeps its lighting");
+
+        // Dynamic GI for the whole level in one call, then a quality preset.
+        let gi = call(&mut c, "lighting.dynamic_gi", json!({}));
+        assert_eq!(gi["quality"], "medium");
+        assert_eq!(gi["volumes"], json!([]));
+        call(
+            &mut c,
+            "entity.create",
+            json!({"name": "Floor", "components": {"transform": {"scale": [20.0, 1.0, 20.0]}, "mesh_renderer": {}}}),
+        );
+        let gi = call(
+            &mut c,
+            "lighting.dynamic_gi",
+            json!({"add_volume": true, "quality": "low"}),
+        );
+        let volume = gi["added"].as_u64().expect("a volume was added");
+        assert_eq!(gi["quality"], "low");
+        assert_eq!(gi["settings"]["probes_per_frame"], 256);
+        assert_eq!(gi["volumes"][0]["id"], volume);
+        let v = call(
+            &mut c,
+            "component.get",
+            json!({"id": volume, "component": "irradiance_volume"}),
+        );
+        assert_eq!(
+            v["update"], "OnLightChange",
+            "Low relights after light changes only"
+        );
+        let gi = call(&mut c, "lighting.dynamic_gi", json!({"quality": "high"}));
+        assert_eq!(gi["quality"], "high");
+        assert_eq!(gi["added"], Value::Null);
+        let v = call(
+            &mut c,
+            "component.get",
+            json!({"id": volume, "component": "irradiance_volume"}),
+        );
+        assert_eq!(v["bounces"], 3);
+        assert_eq!(v["update"], "Realtime");
+        for bad in [json!({"quality": "ultra"}), json!({"add_volume": "yes"})] {
+            let e = c
+                .call("lighting.dynamic_gi", bad.clone())
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(e.code, codes::INVALID_PARAMS, "{bad}");
+        }
     });
 }

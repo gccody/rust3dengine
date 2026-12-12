@@ -37,8 +37,8 @@ pub const QUALITIES: [(LightingQuality, &str, &str); 3] = [
 /// and that Ambient Occlusion is off while this is on. The same text
 /// whatever Ambient Occlusion's switch says, so toggling it never moves
 /// the cards below.
-pub const HINT: &str = "Where rays leave the screen, irradiance volumes, reflection probes and the sky light the surface: \
-     bake a volume (Baked Lighting) for light from off screen, or set its Update to Realtime for moving lights. \
+pub const HINT: &str = "Screen-space GI only bounces light from what is on screen. Where rays leave it, irradiance volumes, reflection probes and the sky light the surface: \
+     for bounce light from off screen that follows moving lights, add dynamic GI for the whole level (Baked Lighting › Dynamic volumes), or bake a volume for still lighting. \
      Replaces Ambient Occlusion while on.";
 
 fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
@@ -122,6 +122,8 @@ mod tests {
     #[test]
     fn the_hint_says_what_fills_in_and_what_it_replaces() {
         assert!(HINT.contains("Replaces Ambient Occlusion"));
-        assert!(HINT.contains("Realtime"));
+        // It names where off-screen bounce comes from and where to add it.
+        assert!(HINT.contains("from off screen"));
+        assert!(HINT.contains("Baked Lighting › Dynamic volumes"));
     }
 }

@@ -2571,6 +2571,7 @@ mod shaders;
 pub use shaders::{
     PresetSummary, SHADER_TEMPLATE, ShaderCheck, ShaderParamInfo, ShaderSummary, is_color,
 };
+pub mod dynamic_gi;
 pub mod lighting;
 pub mod lighting_scenarios;
 pub use lighting::{BakeState, BakeStep};

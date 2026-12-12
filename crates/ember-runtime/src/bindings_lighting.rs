@@ -401,6 +401,16 @@ fn register_environment(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     );
     env_pair!(
         r,
+        "gi_quality",
+        "set_gi_quality",
+        Type::Str,
+        |e| Value::Str(e.dynamic_gi.preset().map_or("custom", |q| q.name()).into()),
+        |e, a| {
+            e.dynamic_gi = quality(string(a, 0)?)?.dynamic_gi();
+        }
+    );
+    env_pair!(
+        r,
         "gi_blend_time",
         "set_gi_blend_time",
         Type::Float,

@@ -1916,6 +1916,12 @@ fn lighting_checks() {
     env.set_gi_blend_time(-2.0)
     check(near(env.gi_blend_time(), 0.0), "gi blend time is clamped")
     env.set_gi_blend_time(0.5)
+    check(env.gi_quality() == "medium", "env.gi_quality (the default budget)")
+    env.set_gi_quality("high")
+    check(env.gi_quality() == "high" and env.gi_probes_per_frame() == 4096, "env.set_gi_quality")
+    env.set_gi_probes_per_frame(100)
+    check(env.gi_quality() == "custom", "a budget of no preset is custom")
+    env.set_gi_quality("medium")
 }
 
 // ---- scenes and prefabs: additive loading and unloading, load state,

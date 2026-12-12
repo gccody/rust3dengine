@@ -175,6 +175,123 @@ impl DynamicGiSettings {
     }
 }
 
+/// What a dynamic GI quality preset ([`LightingQuality`]) gives each dynamic irradiance
+/// volume: how far apart its probes stand, how many bounces a relight carries and the
+/// face size of the probes' captures.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicVolumeQuality {
+    /// Probe spacing of a volume fitted by [`dynamic_gi_volume`] (metres).
+    pub spacing: f32,
+    /// [`IrradianceVolume::bounces`].
+    pub bounces: u32,
+    /// [`IrradianceVolume::resolution`] (bakes use it as is; relights' surface captures
+    /// are at most 16², see `docs/renderer.md`).
+    pub resolution: u32,
+    /// [`IrradianceVolume::update`]: Low relights only after a light changes (free while
+    /// nothing changes; geometry is captured once), Medium and High all the time with
+    /// surface refreshes, so moving objects show up too.
+    pub update: GiUpdate,
+}
+
+impl LightingQuality {
+    /// The scene-wide dynamic GI budget of this preset: Low relights 256 probes and
+    /// captures 1 per frame, Medium (the default budget) 1024 and 1, High 4096 and 4 (the
+    /// measured costs are in `docs/renderer.md`, "Dynamic GI quality").
+    #[must_use]
+    pub fn dynamic_gi(self) -> DynamicGiSettings {
+        let (probes_per_frame, captures_per_frame, blend_time) = match self {
+            Self::Low => (256, 1, 1.0),
+            Self::Medium => (1024, 1, 0.5),
+            Self::High => (4096, 4, 0.25),
+        };
+        DynamicGiSettings {
+            probes_per_frame,
+            captures_per_frame,
+            blend_time,
+        }
+    }
+
+    /// What this preset gives each dynamic volume ([`DynamicVolumeQuality`]).
+    #[must_use]
+    pub fn dynamic_volume(self) -> DynamicVolumeQuality {
+        match self {
+            Self::Low => DynamicVolumeQuality {
+                spacing: 4.0,
+                bounces: 1,
+                resolution: 8,
+                update: GiUpdate::OnLightChange,
+            },
+            Self::Medium => DynamicVolumeQuality {
+                spacing: 3.0,
+                bounces: 2,
+                resolution: 16,
+                update: GiUpdate::Realtime,
+            },
+            Self::High => DynamicVolumeQuality {
+                spacing: 2.0,
+                bounces: 3,
+                resolution: 16,
+                update: GiUpdate::Realtime,
+            },
+        }
+    }
+}
+
+impl DynamicGiSettings {
+    /// The quality preset these settings are, if any ([`LightingQuality::dynamic_gi`]).
+    #[must_use]
+    pub fn preset(&self) -> Option<LightingQuality> {
+        LightingQuality::ALL
+            .into_iter()
+            .find(|q| q.dynamic_gi() == *self)
+    }
+}
+
+/// A dynamic irradiance volume covering the box `min..max` (a level's bounds), for one-click
+/// dynamic GI: the box grown by one probe spacing on every side (so the level's edges get
+/// probes outside them too), probes `quality`'s spacing apart (wider when the level needs
+/// more than [`MAX_VOLUME_PROBES`] or [`MAX_PROBES_PER_AXIS`] per axis) and the preset's
+/// update mode. Returns the box's centre (the entity's position) and the component;
+/// `None` for a box that is not finite.
+#[must_use]
+pub fn dynamic_gi_volume(
+    min: Vec3,
+    max: Vec3,
+    quality: LightingQuality,
+) -> Option<(Vec3, IrradianceVolume)> {
+    if !(min.is_finite() && max.is_finite()) {
+        return None;
+    }
+    let q = quality.dynamic_volume();
+    let lo = min.min(max);
+    let hi = min.max(max);
+    let size = ((hi - lo) + Vec3::splat(2.0 * q.spacing))
+        .clamp(Vec3::splat(1.0), Vec3::splat(MAX_LIGHT_SIZE));
+    let mut spacing = q.spacing;
+    let counts = |spacing: f32| {
+        (size / spacing)
+            .ceil()
+            .to_array()
+            .map(|n| (n as u32 + 1).clamp(2, MAX_PROBES_PER_AXIS))
+    };
+    let mut c = counts(spacing);
+    while c.iter().product::<u32>() > MAX_VOLUME_PROBES {
+        spacing *= 1.25;
+        c = counts(spacing);
+    }
+    Some((
+        (lo + hi) * 0.5,
+        IrradianceVolume {
+            size,
+            probe_counts: c,
+            bounces: q.bounces,
+            resolution: q.resolution,
+            update: q.update,
+            ..IrradianceVolume::default()
+        },
+    ))
+}
+
 /// A box of baked light probes (see the module docs).
 ///
 /// The box is centred on the entity and follows its rotation and scale. The probes sit at
@@ -955,6 +1072,55 @@ mod tests {
         let back: crate::scene::EnvironmentSettings =
             ron::from_str(&ron::to_string(&baked).unwrap()).unwrap();
         assert_eq!(back.lightmaps, baked.lightmaps);
+    }
+
+    /// The presets are told apart, the default budget is Medium, and a fitted volume
+    /// covers the level with probes about the preset's spacing apart within the limits.
+    #[test]
+    fn dynamic_gi_presets_and_fitted_volumes() {
+        assert_eq!(
+            DynamicGiSettings::default().preset(),
+            Some(LightingQuality::Medium)
+        );
+        for q in LightingQuality::ALL {
+            assert_eq!(q.dynamic_gi().preset(), Some(q));
+        }
+        let custom = DynamicGiSettings {
+            probes_per_frame: 7,
+            ..DynamicGiSettings::default()
+        };
+        assert_eq!(custom.preset(), None);
+        let (centre, v) = dynamic_gi_volume(
+            Vec3::new(-10.0, 0.0, -20.0),
+            Vec3::new(10.0, 6.0, 20.0),
+            LightingQuality::Medium,
+        )
+        .unwrap();
+        assert_eq!(centre, Vec3::new(0.0, 3.0, 0.0));
+        assert_eq!(
+            v.size,
+            Vec3::new(26.0, 12.0, 46.0),
+            "a spacing beyond each side"
+        );
+        assert_eq!(v.probe_counts, [10, 5, 17]);
+        assert_eq!(v.update, GiUpdate::Realtime);
+        assert_eq!((v.bounces, v.resolution), (2, 16));
+        // A huge level: wider spacing, within the limits.
+        let (_, big) = dynamic_gi_volume(
+            Vec3::splat(-2000.0),
+            Vec3::splat(2000.0),
+            LightingQuality::High,
+        )
+        .unwrap();
+        assert!(big.probe_counts.iter().product::<u32>() <= MAX_VOLUME_PROBES);
+        assert!(big.probe_counts.iter().all(|&n| n <= MAX_PROBES_PER_AXIS));
+        assert!(dynamic_gi_volume(Vec3::NAN, Vec3::ONE, LightingQuality::Low).is_none());
+        let (_, low) = dynamic_gi_volume(Vec3::ZERO, Vec3::ONE, LightingQuality::Low).unwrap();
+        assert_eq!(
+            low.update,
+            GiUpdate::OnLightChange,
+            "free while nothing changes"
+        );
     }
 
     #[test]

@@ -593,6 +593,45 @@ that loads them relights from its first frame (about 0.1 s to read, check and up
 file). The cache takes 18 KiB per probe at 16² (65 MB here, was 30 KiB and 108 MB);
 irradiance volumes hold 71 MB in all.
 
+#### Dynamic GI quality
+
+Dynamic irradiance volumes are Ember's answer to Lumen-style GI: every probe sees all
+around it, so bounce light comes from surfaces off screen and behind the camera (which
+screen-space GI cannot see), and relights follow moving lights, and with `Realtime`
+moving geometry. **Add dynamic GI for the whole level** (Scene Settings › Baked Lighting ›
+Dynamic volumes; `lighting.dynamic_gi` with `add_volume` over RPC) fits one volume to the
+scene's bounds with a preset's probe spacing (`ember_core::lighting::dynamic_gi_volume`),
+so no volume has to be placed by hand; SSGI can stay on for the fine near-field bounce
+on top. The presets (`LightingQuality::dynamic_gi` for the scene's budget,
+`dynamic_volume` for each volume; the **Quality** row, `lighting.dynamic_gi`,
+`env.set_gi_quality` for an options menu):
+
+| Preset | Probes relit / captured per frame | Blend | Volumes | Spacing of a new volume |
+|---|---|---|---|---|
+| Low | 256 / 1 | 1 s | 1 bounce, 8² captures, `OnLightChange` | 4 m |
+| Medium (the default budget) | 1,024 / 1 | 0.5 s | 2 bounces, 16², `Realtime` | 3 m |
+| High | 4,096 / 4 | 0.25 s | 3 bounces, 16², `Realtime` | 2 m |
+
+Measured on `projects/tps_demo` (`lighting_perf -- --ignored --nocapture
+tps_demo_dynamic_gi_presets`: its 24×10×24 volume with each preset's settings, 1280×720,
+RTX 3080, 2026-12-12; each frame interleaved with one without relights, medians of 60;
+the machine was running three other builds, load average 8-9, so the CPU-bound frames
+are about twice what an idle machine gives, compare the table above):
+
+| Preset | Frame (without relights) | Whole relight after a lamp changed |
+|---|---|---|
+| Low, nothing changing | 2.6-2.9 ms (2.6-2.9 ms): free | 14 frames, 51-58 ms |
+| Medium | 8.5-10.1 ms (2.5-3.0 ms) | 7 frames, 22-29 ms |
+| High | 8.6-11.1 ms (2.1-2.7 ms) | 3 frames, 11-19 ms |
+
+What a `Realtime` volume costs per frame is mostly CPU: one relight's shadow passes and
+the batch of surface captures (planning and recording six small views per probe), so
+High's four captures and four times the relit probes cost about what Medium's one does;
+the presets differ in how quickly light settles after a change and how soon moving
+objects show up. Low costs nothing until a light changes and then relights over about
+14 frames; its captures are taken once (56 frames of warm-up at the largest capture
+budget here; a bake with saved surfaces skips them).
+
 ### Frame statistics
 
 `Renderer::frame_stats()` reports the last frame (reflection probe captures excluded):
@@ -1132,8 +1171,9 @@ The module docs of `lighting.rs` explain the choices; in short:
   and shown with the bake, since its bounce light adds to the baked light and near the
   camera can drown it out. When the queue ends, the status bar's "Baking N irradiance
   volume(s)" gives way to the outcome.
-- **Dynamic volumes.** `relight_irradiance_volumes` bakes uploaded volumes again while the
-  game runs, spread over frames (`renderer/gi_relight.rs`). A bake's probe costs six renders
+- **Dynamic volumes.** (For the editor's one-click level-wide setup and the quality
+  presets, see *Performance › Dynamic GI quality*.) `relight_irradiance_volumes` bakes
+  uploaded volumes again while the game runs, spread over frames (`renderer/gi_relight.rs`). A bake's probe costs six renders
   of the scene, most of it the CPU work of culling and recording draws; a relight cannot
   afford that for thousands of probes. But what a probe sees changes only when geometry
   moves; when lights change, only how it is lit does. So each probe first captures a

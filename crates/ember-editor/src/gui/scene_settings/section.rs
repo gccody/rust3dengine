@@ -78,6 +78,10 @@ pub enum PanelAction {
     },
     /// A Lighting Scenarios operation (one undo step).
     Scenario(super::scenarios::ScenarioAction),
+    /// Apply a dynamic GI quality preset (one undo step).
+    DynamicGiQuality(ember_runtime::core::lighting::LightingQuality),
+    /// Add a level-wide dynamic GI volume at a quality (one undo step).
+    AddDynamicGi(ember_runtime::core::lighting::LightingQuality),
 }
 
 /// What a section's rows may read and change.
