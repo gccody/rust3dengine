@@ -107,6 +107,87 @@ until it is active again. Inactive entities receive no messages either.
 Module names (`input`, `time`, `save`, `display`, ...) cannot be used as
 variable names.
 
+## Coroutines: waiting
+
+A function that calls `wait` runs over several frames as a *coroutine*.
+Start one with `start(f, args...)`; `on_start`, `on_message` and the event
+hooks (collisions, contacts, joints, animation and sequence events,
+navigation, UI) may wait themselves and then run as one. Scripts that
+need a per-frame hook (`on_update`, `on_fixed_update`, `on_late_update`)
+or `on_destroy` to wait get a compile error pointing at the wait: start a
+coroutine there instead.
+
+```spark
+signal alarm(by: entity)
+var patrol: coroutine
+
+fn on_start() {
+    patrol = start(walk_between, vec3(0, 0, 0), vec3(8, 0, 0))
+    start(wait_for_alarm)
+}
+
+fn walk_between(a: vec3, b: vec3) {
+    while true {
+        self.position = a
+        wait(2.0)                 // game seconds (paused by time.set_scale(0.0))
+        self.position = b
+        wait(2.0)
+    }
+}
+
+fn wait_for_alarm() {
+    wait_signal(alarm)            // or another script's: wait_signal(h.opened)
+    patrol.stop()
+    self.emissive = vec3(1, 0, 0)
+}
+
+fn on_collision(other: entity) {  // an event hook that waits
+    if other.has_tag("player") {
+        alarm.emit(other)
+    }
+    self.emissive = vec3(1, 0.2, 0.2)
+    wait_frames(6)
+    self.emissive = vec3(0, 0, 0)
+}
+```
+
+| Builtin | What it does |
+|---------|--------------|
+| `wait(seconds: float)` | Suspends for game time (scaled by `time.set_scale`). |
+| `wait_realtime(seconds: float)` | Suspends for real time (pause menus). |
+| `wait_frames(n: int)` | Suspends for `n` frames (`1`: until the next frame). |
+| `wait_until(cond: bool)` | Checks `cond` now, then once a frame, until it is true. |
+| `wait_signal(sig)` | Until the signal (`opened`, or `h.opened` of a script handle) is emitted. |
+| `start(f, args...) -> coroutine` | Starts function `f` of this file as a coroutine. |
+| `h.running() -> bool` / `h.stop()` | Query or stop a coroutine this script started. |
+| `stop_coroutines()` | Stops every coroutine of this script. |
+
+**When they run.** Every frame, right after all `on_update`s, the engine
+resumes the coroutines that are due: entities in ascending id, then
+scripts in list order, then coroutines in the order they were started, so
+runs are deterministic. A coroutine started this frame runs in this
+frame's pass; a hook that waits runs at once up to its first wait. Waits
+count from the frame they begin in.
+
+**Cancellation and activity.** Destroying the entity, removing the
+script, changing scene or stopping play ends its coroutines; nothing else
+needs cleaning up. An inactive entity's coroutines are frozen and resume
+when it is active again. A runtime error ends only that coroutine.
+
+**Hot reload** stops the coroutines of the reloaded script (the console
+says how many); re-run what starts them. **Save games** never contain
+coroutines: restart them after loading.
+
+**Debugging.** Breakpoints and stepping work inside coroutines; the Debug
+panel's Coroutines list (RPC `debug.coroutines`) shows each suspended
+coroutine, what it waits for and the line it waits at (click to open it).
+The profiler times each resumption as `<script>::coroutine`.
+
+Coroutines cost nothing for scripts that do not use them. Functions that
+wait run in the interpreter; whatever they call runs on the JIT as usual.
+See [the language reference](spark/spec.md#81-coroutines) for the exact
+rules.
+
 ## Sharing code: imports
 
 A script can import another script's functions, constants, structs and

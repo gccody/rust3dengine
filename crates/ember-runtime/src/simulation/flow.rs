@@ -120,6 +120,13 @@ pub(super) enum Step {
     },
     /// Delivers the signals emitted by the call that just returned.
     Signals(Box<crate::signals::SignalPump>),
+    /// The frame's coroutine pass (see `scripts::coroutines`): `None`
+    /// until it began, then the script slots with coroutines and the one
+    /// being resumed.
+    Coroutines {
+        hosts: Option<Vec<(EntityId, u64)>>,
+        next: usize,
+    },
     /// Logs an engine message at this point of the frame.
     Info(String),
 }
@@ -144,7 +151,7 @@ impl Step {
             Self::StartEnd => "sim: start end",
             Self::FrameEnd { .. } => "sim: frame end",
             Self::Info(_) => "sim: log",
-            Self::Signals(_) => "scripts",
+            Self::Signals(_) | Self::Coroutines { .. } => "scripts",
         }
     }
 }
@@ -312,6 +319,7 @@ impl Simulation {
                 self.begin_frame_drawing();
                 self.state.rumble_requests.clear();
                 self.state.signal_calls = 0;
+                self.scripts.begin_frame();
                 self.state.time.advance(real_dt);
                 self.state.input.set_fixed_context(false);
                 // UI input first: clicks on UI are captured before gameplay (scripts and
@@ -409,6 +417,11 @@ impl Simulation {
                     Step::CallAll {
                         hook: Hook::Update,
                         args: vec![Value::Float(dt)],
+                    },
+                    // Coroutines resume after `on_update`, like Unity's.
+                    Step::Coroutines {
+                        hosts: None,
+                        next: 0,
                     },
                     Step::Lifecycle(Lifecycle::new()),
                     // Messages are delivered after the lifecycle pass (new entities
@@ -530,6 +543,7 @@ impl Simulation {
                 Flow::Done
             }
             Step::Signals(pump) => self.signals(pump),
+            Step::Coroutines { hosts, next } => self.coroutines(hosts, next),
         }
     }
 
@@ -1032,6 +1046,29 @@ impl Simulation {
 
     /// Delivers the signals of `pump` (see [`crate::signals`]): each
     /// connected function is its own debuggable call.
+    /// Runs the coroutine pass from host `next` on: one coroutine per
+    /// step, so a pause in the debugger stops right after it and the
+    /// signals it emitted are delivered before the next one runs.
+    fn coroutines(&mut self, hosts: Option<Vec<(EntityId, u64)>>, mut next: usize) -> Flow {
+        let hosts = match hosts {
+            Some(h) => h,
+            None => self.scripts.begin_coroutine_pass(&mut self.state),
+        };
+        while let Some(&(id, serial)) = hosts.get(next) {
+            match self.scripts.resume_coroutine(&mut self.state, id, serial) {
+                None => next += 1,
+                Some(flow) => {
+                    self.steps.push_front(Step::Coroutines {
+                        hosts: Some(hosts),
+                        next,
+                    });
+                    return flow;
+                }
+            }
+        }
+        Flow::Done
+    }
+
     fn signals(&mut self, mut pump: Box<crate::signals::SignalPump>) -> Flow {
         let Some((id, serial, function, args)) = pump.next(&mut self.state) else {
             return Flow::Done;

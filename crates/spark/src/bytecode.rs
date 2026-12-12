@@ -1463,6 +1463,22 @@ impl<C> Module<C> {
         lines
     }
 
+    /// Does the script (or code it imports) start, stop or wait in
+    /// coroutines? Instances of scripts that do not never have any, so
+    /// hosts can skip them in coroutine passes.
+    #[must_use]
+    pub fn uses_coroutines(&self) -> bool {
+        self.uses_coroutines
+    }
+
+    /// Does the script wait for signals (`wait_signal`)? Hosts only need
+    /// to tell instances of such scripts about emitted signals
+    /// ([`crate::Instance::signal_emitted`]).
+    #[must_use]
+    pub fn waits_for_signals(&self) -> bool {
+        !self.wait_signals.is_empty()
+    }
+
     /// Returns `true` if the script defines a function with this name.
     #[must_use]
     pub fn has_function(&self, name: &str) -> bool {

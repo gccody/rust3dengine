@@ -493,6 +493,8 @@ pub struct Vm {
     /// A paused coroutine run that waited when the debugger continued it
     /// (taken by the instance, see [`Vm::take_yielded`]).
     yielded: Option<(Wait, Box<Saved>)>,
+    /// The host's frame number (see [`Vm::begin_frame`]).
+    frame: u64,
 }
 
 impl fmt::Debug for Vm {
@@ -544,7 +546,24 @@ impl Vm {
             co: CoTable::default(),
             in_coroutine: false,
             yielded: None,
+            frame: 0,
         }
+    }
+
+    /// Tells the VM a new frame began. Hosts that run coroutine passes
+    /// (see [`crate::coroutine`]) call it once per frame, before any hook
+    /// of the frame runs, so a wait that begins in a hook before the
+    /// frame's pass does not count that frame's time: `wait(0.5)` in
+    /// `on_update` waits 0.5 s from that frame on, not from the previous
+    /// one. Without it, a wait skips the first pass after it began.
+    pub fn begin_frame(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    /// The frame number counted by [`Vm::begin_frame`].
+    #[must_use]
+    pub fn frame(&self) -> u64 {
+        self.frame
     }
 
     /// Switches per-function call timing on or off (see [`CallRecord`]).
@@ -1279,6 +1298,7 @@ impl Vm {
             co,
             in_coroutine,
             yielded: _,
+            frame: _,
         } = self;
         let nested = *nested;
         let in_coroutine = *in_coroutine;
@@ -2854,6 +2874,7 @@ pub(crate) fn call_nested<C>(
         co: std::mem::take(n.co),
         in_coroutine: false,
         yielded: None,
+        frame: 0,
     };
     let pos = Pos {
         cur: func,

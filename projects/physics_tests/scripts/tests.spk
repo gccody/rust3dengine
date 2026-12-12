@@ -114,7 +114,7 @@ fn set_static_scene(t: int) {
     world.find("StaticBodyHead").active = t == 1 or t == 2
 }
 
-fn start(t: int) {
+fn start_test(t: int) {
     clear_bodies()
     set_static_scene(t)
     test = t
@@ -193,7 +193,7 @@ fn on_start() {
     if bench {
         display.set_vsync(false)
     }
-    start(test)
+    start_test(test)
 }
 
 fn on_fixed_update(dt: float) {
@@ -259,13 +259,13 @@ fn on_fixed_update(dt: float) {
 
 fn next_test() {
     if bench and test < 3 {
-        start(test + 1)
+        start_test(test + 1)
     } else if bench {
         finished = true
         enter("done", 0)
         game.quit()
     } else {
-        start(test)
+        start_test(test)
     }
 }
 
@@ -275,11 +275,11 @@ fn on_update(dt: float) {
     }
     for t in 1..6 {
         if input.key_pressed(str(t)) {
-            start(t)
+            start_test(t)
         }
     }
     if input.key_pressed("R") {
-        start(test)
+        start_test(test)
     }
     let pad = vec2(16, 16)
     // A dark panel keeps the text readable over the bright floor.

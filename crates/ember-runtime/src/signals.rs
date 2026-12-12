@@ -424,6 +424,12 @@ impl SignalPump {
                 return Some(call);
             }
             let signal = self.pending.pop_front()?;
+            ScriptRuntime::wake_signal_waiters(
+                state,
+                signal.source,
+                &signal.script,
+                &signal.signal,
+            );
             self.calls = receivers(state, &signal).into();
         }
     }

@@ -152,6 +152,10 @@ impl<C> Checker<'_, C> {
         if *ty == Type::Entity {
             out.push(member("send", MemberKind::Method, "(message)".into()));
         }
+        if *ty == Type::Coroutine {
+            out.push(member("running", MemberKind::Method, "() -> bool".into()));
+            out.push(member("stop", MemberKind::Method, "()".into()));
+        }
         if let Type::Script(st) = ty {
             // A handle: its entity, `valid()` and the script's public
             // variables, functions and signals.

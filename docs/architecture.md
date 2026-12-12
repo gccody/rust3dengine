@@ -71,7 +71,9 @@ there is no unit factor.
    dynamic ones.
 3. Global transforms → `Physics::update_interpolation(fixed_alpha)` stores
    each body's render pose (`InterpolatedPose`) → `on_update(dt)` for every
-   script instance (stable entity-id order).
+   script instance (stable entity-id order) → the coroutine pass: suspended
+   Spark coroutines that are due resume, entity id, script and start order
+   (`scripts/coroutines.rs`; skipped for scripts without coroutines).
 4. Lifecycle: instances are created (and `on_start` runs) for new `Script`
    components; entities destroyed via `world.destroy` run `on_destroy` and are
    despawned.

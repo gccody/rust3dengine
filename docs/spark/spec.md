@@ -348,6 +348,7 @@ Assignment is a statement, not an expression.
 | `vec3` | value | 3 × `f32` (`glam::Vec3`) | `vec3(0, 0, 0)` |
 | `quat` | value | 4 × `f32` (`glam::Quat`) | identity `quat(0, 0, 0, 1)` |
 | `entity` | value | opaque 64-bit handle | the invalid entity (`0`) |
+| `coroutine` | value | handle of a coroutine (§8.1), an `int` at run time | no coroutine (`running()` is `false`) |
 | `str` | reference (immutable) | `Rc<str>` | `""` |
 | `[T]` | reference (mutable) | `Rc<RefCell<Array>>`: unboxed elements for `bool`, `int`, `float`, `vec2`, `vec3`, `quat`, `entity` (1–16 bytes each), boxed `Value`s otherwise | a new empty array |
 | `{K: V}` | reference (mutable) | ordered map (`Rc<RefCell<SparkMap>>`: hashed lookups, ascending-key iteration) | a new empty map |
@@ -531,6 +532,11 @@ every module registered by the host (e.g. `input`, `world`) and the modules a
 script imports — cannot be used as variable or parameter names. Within a
 file, functions, global variables, constants, types and import names share
 one namespace.
+
+The coroutine functions (`wait`, `wait_realtime`, `wait_frames`,
+`wait_until`, `wait_signal`, `start`, `stop_coroutines`, §8.1) are not
+reserved: a top-level function of the same name hides the builtin in its
+file, with a warning.
 
 ### 5.5 Structs
 
@@ -939,6 +945,116 @@ messages by default.
 `self` is an implicit `entity` bound to the entity the instance belongs to.
 It cannot be assigned.
 
+### 8.1 Coroutines
+
+A *coroutine* is a function call that runs over several frames: it can
+stop at a `wait` and continue later where it left off, with its locals
+intact.
+
+```spark
+signal opened()
+
+fn on_start() {
+    start(open_slowly, 2.0)          // runs alongside the game
+}
+
+fn open_slowly(seconds: float) {
+    let steps = 20
+    for i in 0..steps {
+        self.position += vec3(0, 0.1, 0)
+        wait(seconds / float(steps))     // game time (stops when time.set_scale(0))
+    }
+    opened.emit()
+}
+
+fn on_collision(other: entity) {     // an event hook may wait: it runs as a coroutine
+    self.color = vec3(1, 0, 0)
+    wait_frames(10)
+    self.color = vec3(1, 1, 1)
+}
+```
+
+| Function | Meaning |
+|---|---|
+| `wait(seconds)` | suspends for `seconds` of game time (scaled; non-finite is a runtime error, negative is 0) |
+| `wait_realtime(seconds)` | suspends for `seconds` of real time (ignores the time scale) |
+| `wait_frames(n)` | suspends for `n` frames (at least 1: `wait_frames(1)` continues next frame) |
+| `wait_until(cond)` | evaluates `cond` now and then once a frame; continues in the frame it is `true` |
+| `wait_signal(sig)` | suspends until the signal `sig` (`opened` of this script, or `h.opened` of another entity's script through a handle) is emitted |
+| `start(f, args...)` | starts the function `f` of this file with `args` as a coroutine; returns a `coroutine` handle |
+| `h.running()` | `bool`: the coroutine has not finished, failed or been stopped |
+| `h.stop()` | stops it (a coroutine that stops itself ends at its next wait) |
+| `stop_coroutines()` | stops every coroutine of this script instance |
+
+**Which functions wait.** A function *suspends* if it calls a `wait*` or
+calls (directly or indirectly) a function that suspends; the compiler
+works this out over the call graph. Calling a suspending function from a
+coroutine is an ordinary call: when the callee waits, the whole coroutine
+waits (as in Lua). Suspending functions can only run as coroutines:
+
+* started with `start(f, ...)`;
+* hooks the host allows to wait (in Ember: `on_start`, the collision,
+  contact, joint, animation, sequence, navigation and UI event
+  hooks, and `on_message`): such a hook runs as a coroutine that starts
+  at once and continues later;
+* functions other code calls as events: signal handlers and handle calls
+  of a `pub fn` without a result.
+
+These are compile errors, each naming the line that waits (or the call
+leading to it): a wait in a hook the host runs every frame (`on_update`,
+`on_fixed_update`, `on_late_update`, `on_destroy`), in a method (`fn`
+inside a `struct` or `enum`), in a `pub fn` that returns a value, and in a
+global initializer. A suspending function's value cannot be used (it has
+none until it finishes): suspending functions return `unit`.
+
+**When coroutines run.** Once a frame the host runs a *coroutine pass*
+(Ember: right after every script's `on_update`, before the frame's
+lifecycle and messages, as Unity resumes coroutines after `Update`). A
+coroutine `start`ed in a frame first runs in that frame's pass (one
+started in `on_start` at the start of the game runs in the first frame's
+pass); a hook that waits runs at once up to its first wait. Waits count
+from the frame they begin in: `wait(0.25)` begun in frame N at 0.1 s per
+frame continues in frame N+3; `wait_frames(1)` in frame N+1. Within a
+pass, entities run in ascending entity id, an entity's scripts in list
+order and a script's coroutines in start order, each at most once per
+pass (one started during the pass runs later in the same pass), so
+coroutine order is deterministic. Each resumption has the normal
+instruction and allocation budgets of a hook call.
+
+**Cancellation.** Coroutines belong to their script instance: destroying
+the entity, removing or replacing the script, loading another scene and
+stopping play all stop them, with nothing left to clean up. While an
+entity is inactive its coroutines are frozen (their timers do not run). A
+runtime error ends the coroutine (it is reported like any script error);
+the script's other coroutines go on. Handles are only meaningful to the
+script that started the coroutine: `stop`/`running` on another script's
+handle is a runtime error. A `coroutine` variable that was never assigned
+holds no coroutine (`running()` is `false`, `stop()` does nothing).
+
+**Hot reload** stops the coroutines of every migrated instance (their
+suspended frames belong to the old code; the log says how many). Start
+them again from code that runs after the reload. **Save games** do not
+contain coroutines: `save` stores values, never running code; on load,
+restart what should be running from `on_start` or the loading code.
+
+**Debugger.** Breakpoints and stepping work inside coroutines (stepping
+over a `wait` continues on the next line when the coroutine resumes). The
+debugger lists the suspended coroutines (Debug panel, RPC
+`debug.coroutines`) with what each waits for and where.
+
+**Execution tiers.** Suspending functions always run in the interpreter
+(whose frames can be saved and restored); everything they call that does
+not wait runs on any tier, including the JIT and ahead-of-time code
+(`docs/spark/jit.md`). Scripts without coroutines pay nothing.
+
+**No closures.** `start` and `connect` take the *name* of a function and
+its arguments instead of a lambda. First-class function values
+(`fn(x) => ...` capturing by value) would need a new value kind in the
+interpreter, the JIT's register classes and the AOT C layout, indirect
+calls on every tier and a way to keep captured values migratable across
+hot reloads; passing arguments to `start` covers the coroutine use cases
+without any of that.
+
 ---
 
 ## 9. Builtins reference
@@ -953,6 +1069,7 @@ It cannot be assigned.
 | `quat(x, y, z, w)` | `(float, float, float, float) -> quat` (raw components) |
 | `int(x)`, `float(x)`, `str(x)` | conversions (§4.2) |
 | `assert(cond)` / `assert(cond, msg)` | runtime error `assertion failed[: msg]` if `cond` is false |
+| `wait(s)`, `wait_realtime(s)`, `wait_frames(n)`, `wait_until(c)`, `wait_signal(sig)`, `start(f, ...)`, `stop_coroutines()` | coroutines (§8.1) |
 
 ### 9.2 `math`
 
@@ -1072,6 +1189,11 @@ state modified before the fault is kept. Faults never crash the engine.
 | zero `for` step | `the step of a `for` loop must not be zero` |
 | too many messages | `message limit exceeded: a single call may send at most 1024 messages` |
 | message queue full | `message queue full (65536 messages are waiting to be delivered)` |
+| a wait outside a coroutine (a host calling a suspending function directly) | `` `wait` can only run in a coroutine: start the function with `start(f)` `` |
+| non-finite `wait` | `` `wait` needs a finite number of seconds, got NaN `` |
+| `wait_signal` through a handle without an entity | `` `wait_signal` on a handle whose entity is not set (it would wait forever) `` |
+| too many coroutines | `too many coroutines (at most 4096 per script instance); is `start` called every frame?` |
+| another script's handle | `this coroutine was started by another script: only the script that started a coroutine can stop or query it (...)` |
 
 ---
 
@@ -1100,6 +1222,7 @@ state modified before the fault is kept. Faults never crash the engine.
 | default allocation budget per top-level call | 256 MiB (configurable) |
 | buffered `print` output kept by the VM | 4 MiB (oldest lines dropped) |
 | default maximum call depth | 1 024 (configurable) |
+| coroutines per script instance | 4 096 |
 
 Exceeding a compile-time limit produces a diagnostic, never a crash.
 

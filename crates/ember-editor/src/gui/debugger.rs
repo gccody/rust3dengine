@@ -387,8 +387,95 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
             watches(u, core, ui);
             breakpoints(u, core, ui);
+            coroutines(u, core, ui);
             signals(u, core);
         });
+}
+
+/// Longest list of coroutines the Debug panel draws (the rest are
+/// counted; `debug.coroutines` over RPC lists them all).
+pub const MAX_LISTED_COROUTINES: usize = 200;
+
+/// One coroutine as the Coroutines list shows it:
+/// `Door  open_slowly   wait 0.50 s   door.spk:12`.
+pub fn coroutine_line(c: &ember_runtime::CoroutineEntry) -> String {
+    let who = if c.entity_name.is_empty() {
+        format!("#{}", c.entity)
+    } else {
+        c.entity_name.clone()
+    };
+    let what = if c.running {
+        "running (paused here)".to_string()
+    } else {
+        c.wait.clone()
+    };
+    let inside = if c.at_function.is_empty() || c.at_function == c.function {
+        String::new()
+    } else {
+        format!(" in {}", c.at_function)
+    };
+    if c.line == 0 {
+        format!("{who}  {}{inside}   {what}", c.function)
+    } else {
+        format!(
+            "{who}  {}{inside}   {what}   {}",
+            c.function,
+            location(&c.path, c.line)
+        )
+    }
+}
+
+/// The running game's suspended coroutines: what each waits for and where;
+/// a click opens the line it waits at.
+fn coroutines(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
+    let Ok(list) = core.debug_coroutines(None) else {
+        return;
+    };
+    let mut open: Option<(String, u32)> = None;
+    section(u, "debug_coroutines", "Coroutines", Some(list.len()), |u| {
+        if list.is_empty() {
+            widgets::hint(
+                u,
+                "No coroutine is running. Functions that `wait` (started with `start(f)`, or hooks such as `on_start` that wait) show here while they are suspended.",
+            );
+        }
+        for c in list.iter().take(MAX_LISTED_COROUTINES) {
+            let color = if c.running { EXEC_ARROW } else { PALETTE.text };
+            let r = u
+                .selectable_label(
+                    false,
+                    RichText::new(coroutine_line(c)).monospace().color(color),
+                )
+                .on_hover_text(format!(
+                    "Coroutine {} of {} (entity {}), started as `{}`{}",
+                    c.id,
+                    c.script,
+                    c.entity,
+                    c.function,
+                    if c.line == 0 {
+                        ": it runs in this frame's coroutine pass".to_string()
+                    } else {
+                        format!(", waiting at {}:{}", c.path, c.line)
+                    }
+                ));
+            if r.clicked() && c.line > 0 {
+                open = Some((c.path.clone(), c.line));
+            }
+        }
+        if list.len() > MAX_LISTED_COROUTINES {
+            u.label(
+                RichText::new(format!(
+                    "{} more not shown",
+                    list.len() - MAX_LISTED_COROUTINES
+                ))
+                .small()
+                .color(PALETTE.text_dim),
+            );
+        }
+    });
+    if let Some((path, line)) = open {
+        script_editor::open_at(core, ui, &path, Some((line as usize, 1)));
+    }
 }
 
 /// One delivered signal as the Signals list shows it:
@@ -1194,6 +1281,41 @@ pub fn value_tooltip(u: &Ui, v: &DebugVar) {
 mod tests {
     use super::*;
     use ember_runtime::scripts::DebugFrame;
+
+    #[test]
+    fn coroutine_lines_name_the_entity_the_wait_and_the_line() {
+        let mut c = ember_runtime::CoroutineEntry {
+            entity: 4,
+            entity_name: "Door".into(),
+            script: "scripts/door.spk".into(),
+            id: 1,
+            function: "open_slowly".into(),
+            at_function: "open_slowly".into(),
+            path: "scripts/door.spk".into(),
+            line: 12,
+            wait: "wait 0.50 s".into(),
+            kind: "seconds",
+            running: false,
+        };
+        assert_eq!(
+            coroutine_line(&c),
+            "Door  open_slowly   wait 0.50 s   door.spk:12"
+        );
+        c.at_function = "fade".into();
+        c.path = "scripts/lib/fx.spk".into();
+        c.line = 3;
+        c.entity_name.clear();
+        assert_eq!(
+            coroutine_line(&c),
+            "#4  open_slowly in fade   wait 0.50 s   fx.spk:3"
+        );
+        c.running = true;
+        assert!(coroutine_line(&c).contains("running (paused here)"));
+        c.running = false;
+        c.line = 0;
+        c.wait = "starting".into();
+        assert_eq!(coroutine_line(&c), "#4  open_slowly in fade   starting");
+    }
 
     fn pause() -> DebugPause {
         let f = |function: &str, path: &str, line| DebugFrame {

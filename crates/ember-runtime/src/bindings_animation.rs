@@ -236,7 +236,9 @@ fn edit_layer(
 /// Only fails if the binding table itself is inconsistent.
 pub fn register(r: &mut HostRegistry<GameState>) -> Result<(), String> {
     reg!(r.hook(ANIMATION_EVENT_HOOK, &[Type::Str]));
-    reg!(r.hook(LATE_UPDATE_HOOK, &[Type::Float]));
+    let late = reg!(r.hook(LATE_UPDATE_HOOK, &[Type::Float]));
+    // Runs every frame: a wait there would start a new coroutine a frame.
+    r.forbid_waiting(late);
     register_playback(r)?;
     register_layers(r)?;
     register_blend_spaces(r)?;

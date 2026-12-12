@@ -69,7 +69,7 @@ use crate::bindings::ensure_clip;
 use crate::bindings_audio;
 use crate::scene_manager::{PreparedScene, build_scene, carry_over, persistent_entities, renumber};
 use crate::scripts::{
-    DebugPause, DebugScopes, DebugVar, Flow, Hook, ScriptDiagnostic, ScriptRuntime,
+    CoroutineEntry, DebugPause, DebugScopes, DebugVar, Flow, Hook, ScriptDiagnostic, ScriptRuntime,
 };
 use crate::state::{DebugLine, GameState};
 
@@ -529,6 +529,13 @@ impl Simulation {
     /// The paused hook: entity, script, reason and call stack.
     pub fn debug_pause(&self) -> Option<DebugPause> {
         self.scripts.pause_info(&self.state)
+    }
+
+    /// The suspended coroutines of `entity`'s scripts (every entity's
+    /// when `None`), in entity, script and start order: what each waits
+    /// for and where it stopped.
+    pub fn debug_coroutines(&self, entity: Option<EntityId>) -> Vec<CoroutineEntry> {
+        self.scripts.coroutines(&self.state, entity)
     }
 
     /// Locals of frame `frame` (0 = innermost) of the paused hook and the

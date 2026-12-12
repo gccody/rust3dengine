@@ -138,9 +138,11 @@ pub(crate) struct Co {
     pub(crate) ran_in: u64,
     /// Stopped while it was running: it ends at its next wait.
     pub(crate) stopped: bool,
-    /// It began waiting outside a pass (in a hook, before this frame's
-    /// pass): the next pass does not count that frame's time against it.
-    pub(crate) fresh: bool,
+    /// The frame ([`Vm::begin_frame`](crate::Vm::begin_frame)) it began
+    /// its current wait in, until the next pass: a wait that began before
+    /// its frame's pass (in `on_update`) does not count that frame's
+    /// time, which had passed before the wait began.
+    pub(crate) waited_in: Option<u64>,
 }
 
 /// An instance's coroutines (see the module docs).
@@ -157,8 +159,6 @@ pub(crate) struct CoTable {
     pass: u64,
     /// Coroutines waiting for a signal.
     signal_waiters: usize,
-    /// Between [`CoTable::advance`] and the end of the pass.
-    in_pass: bool,
 }
 
 /// Message of a handle from another script.
@@ -195,7 +195,7 @@ impl CoTable {
             ready: true,
             ran_in: 0,
             stopped: false,
-            fresh: false,
+            waited_in: None,
         });
         Ok(id)
     }
@@ -246,15 +246,14 @@ impl CoTable {
         before - self.list.len()
     }
 
-    /// Begins a coroutine pass: counts `dt` seconds of game time,
+    /// Begins the pass of frame `frame`: counts `dt` seconds of game time,
     /// `unscaled` seconds of real time and one frame down, and marks the
     /// coroutines that are due.
-    pub(crate) fn advance(&mut self, dt: f64, unscaled: f64) {
+    pub(crate) fn advance(&mut self, frame: u64, dt: f64, unscaled: f64) {
         self.pass += 1;
-        self.in_pass = true;
         for c in &mut self.list {
-            if std::mem::take(&mut c.fresh) && !matches!(c.wait, Wait::Start) {
-                // It began waiting during this frame: count from the next.
+            if c.waited_in.take() == Some(frame) && !matches!(c.wait, Wait::Start) {
+                // It began waiting earlier in this frame: count from the next.
                 continue;
             }
             match &mut c.wait {
@@ -280,14 +279,10 @@ impl CoTable {
     /// and taken out of `ready`: its index.
     pub(crate) fn next_due(&mut self) -> Option<usize> {
         let pass = self.pass;
-        let Some(i) = self
+        let i = self
             .list
             .iter()
-            .position(|c| c.ready && c.ran_in != pass && !matches!(c.state, CoState::Running))
-        else {
-            self.in_pass = false;
-            return None;
-        };
+            .position(|c| c.ready && c.ran_in != pass && !matches!(c.state, CoState::Running))?;
         let c = &mut self.list[i];
         c.ready = false;
         c.ran_in = pass;
@@ -327,8 +322,8 @@ impl CoTable {
         self.signal_waiters > 0
     }
 
-    /// The coroutine at `i` suspended at a wait.
-    pub(crate) fn suspend(&mut self, i: usize, wait: Wait, saved: Box<Saved>) {
+    /// The coroutine at `i` suspended at a wait in frame `frame`.
+    pub(crate) fn suspend(&mut self, i: usize, wait: Wait, saved: Box<Saved>, frame: u64) {
         let Some(c) = self.list.get_mut(i) else {
             return;
         };
@@ -341,7 +336,7 @@ impl CoTable {
         }
         c.wait = wait;
         c.state = CoState::Suspended(saved);
-        c.fresh = !self.in_pass;
+        c.waited_in = Some(frame);
     }
 
     /// The coroutine at `i` runs now, outside the pass order (a hook that

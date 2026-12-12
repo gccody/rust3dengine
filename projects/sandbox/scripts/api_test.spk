@@ -185,8 +185,74 @@ fn sum_to(n: int) -> int {
     return n + sum_to(n - 1)
 }
 
+// ---- coroutines: `start` queues a function that waits; it runs in the
+// coroutine pass after each frame's `on_update`.
+signal co_bell()
+var co_log = ""
+var co_loop: coroutine
+var co_stopped: coroutine
+
+fn co_sequence() {
+    co_log += "a"
+    wait_frames(2)
+    co_log += "b"
+    wait_until(frames >= 6)
+    co_log += "c"
+    wait_signal(co_bell)
+    co_log += "d"
+    co_pause(0.01)
+    co_log += "e"
+}
+
+// Waiting inside a called function suspends the whole coroutine.
+fn co_pause(seconds: float) {
+    wait_realtime(seconds)
+}
+
+fn co_forever() {
+    while true {
+        wait_frames(1)
+    }
+}
+
+fn co_checks_start() {
+    start(co_sequence)
+    co_loop = start(co_forever)
+    co_stopped = start(co_forever)
+    check(co_loop.running() and co_stopped.running(), "start returns running handles")
+    co_stopped.stop()
+    check(not co_stopped.running(), "coroutine.stop")
+    check(co_log == "", "start runs the coroutine in the next pass")
+}
+
+fn co_checks_update() {
+    if frames == 1 {
+        check(co_log == "", "coroutines run after on_update")
+    }
+    if frames == 2 {
+        check(co_log == "a", "coroutine ran to its first wait")
+    }
+    if frames == 4 {
+        check(co_log == "ab", "wait_frames")
+    }
+    if frames == 7 {
+        check(co_log == "abc", "wait_until")
+        co_bell.emit()
+    }
+    if frames == 8 {
+        check(co_log == "abcd", "wait_signal")
+    }
+    if frames == 9 {
+        check(co_log == "abcde", "wait_realtime in a called function")
+        check(co_loop.running(), "looping coroutine keeps running")
+        stop_coroutines()
+        check(not co_loop.running(), "stop_coroutines")
+    }
+}
+
 fn on_start() {
     language_features()
+    co_checks_start()
     scene_checks_start()
     // ---- language & math
     check(1 + 2 * 3 == 7, "int precedence")
@@ -758,6 +824,7 @@ fn on_update(dt: float) {
     nav_checks_update()
     particle_checks_update()
     sequence_checks_update()
+    co_checks_update()
     ui.text("API checks: " + str(checks) + "  failures: " + str(failures), vec2(16, 16), 20.0, vec3(1, 1, 1))
     if frames == 1 {
         check(dt > 0.0, "dt positive")

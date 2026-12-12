@@ -78,9 +78,10 @@ fn instance(s: &Setup, vm: &mut Vm, ctx: &mut Ctx) -> Instance<Ctx> {
 
 /// One frame: `on_update`, then the coroutine pass.
 fn frame(s: &Setup, inst: &mut Instance<Ctx>, vm: &mut Vm, ctx: &mut Ctx, dt: f64) {
+    vm.begin_frame();
     inst.call_hook_id(vm, s.update, &[Value::Float(dt)], ctx)
         .unwrap();
-    inst.advance_coroutines(dt, dt);
+    inst.advance_coroutines(vm, dt, dt);
     while let Some(r) = inst.resume_next_coroutine(vm, ctx) {
         r.unwrap();
     }
@@ -124,12 +125,12 @@ fn on_start_runs_as_a_sequence_over_frames() {
             ctx.log,
             [
                 "start",
-                // `on_start` ran before frame 1, which is its frame (as in
-                // Unity, where `Start` runs before the first `Update`): one
-                // frame later is frame 2.
-                "after one frame (2)",
-                // 0.25 s at 0.1 s per frame: three frames.
-                "after a quarter second (5)",
+                // `on_start` ran before frame 1 (as in Unity, where
+                // `Start` runs before the first `Update`): one frame later
+                // is frame 1.
+                "after one frame (1)",
+                // 0.25 s at 0.1 s per frame, from frame 1 on: frame 4.
+                "after a quarter second (4)",
                 "frames reached 10 (10)",
                 "step 0",
                 "step 1",
@@ -340,7 +341,8 @@ fn on_start() { start(bad) }
     let mut ctx = Ctx::default();
     let mut inst = instance(&s, &mut vm, &mut ctx);
     inst.call_hook_id(&mut vm, s.start, &[], &mut ctx).unwrap();
-    inst.advance_coroutines(0.1, 0.1);
+    vm.begin_frame();
+    inst.advance_coroutines(&vm, 0.1, 0.1);
     assert_eq!(
         inst.resume_next_coroutine(&mut vm, &mut ctx)
             .unwrap()
@@ -348,7 +350,8 @@ fn on_start() { start(bad) }
         CoOutcome::Waiting(Wait::Frames(1))
     );
     assert!(inst.resume_next_coroutine(&mut vm, &mut ctx).is_none());
-    inst.advance_coroutines(0.1, 0.1);
+    vm.begin_frame();
+    inst.advance_coroutines(&vm, 0.1, 0.1);
     let e = inst
         .resume_next_coroutine(&mut vm, &mut ctx)
         .unwrap()
@@ -401,17 +404,21 @@ fn kill(h: coroutine) { h.stop() }
     a.call_hook_id(&mut vm, s.start, &[], &mut ctx).unwrap();
     let h = a.call(&mut vm, "handle", &[], &mut ctx).unwrap();
     assert_eq!(
-        a.call(&mut vm, "poke", std::slice::from_ref(&h), &mut ctx).unwrap(),
+        a.call(&mut vm, "poke", std::slice::from_ref(&h), &mut ctx)
+            .unwrap(),
         Value::Bool(true)
     );
-    let e = b.call(&mut vm, "kill", std::slice::from_ref(&h), &mut ctx).unwrap_err();
+    let e = b
+        .call(&mut vm, "kill", std::slice::from_ref(&h), &mut ctx)
+        .unwrap_err();
     assert!(e.message.contains("another script"), "{e}");
     // The default handle is no coroutine.
     assert_eq!(
         b.call(&mut vm, "poke", &[Value::Int(0)], &mut ctx).unwrap(),
         Value::Bool(false)
     );
-    a.call(&mut vm, "kill", std::slice::from_ref(&h), &mut ctx).unwrap();
+    a.call(&mut vm, "kill", std::slice::from_ref(&h), &mut ctx)
+        .unwrap();
     assert_eq!(
         a.call(&mut vm, "poke", &[h], &mut ctx).unwrap(),
         Value::Bool(false)
@@ -504,7 +511,8 @@ fn on_start() { start(nan) }
     let mut inst = Instance::new(m, 7);
     inst.init_globals(&mut vm, &mut ctx).unwrap();
     inst.call(&mut vm, "on_start", &[], &mut ctx).unwrap();
-    inst.advance_coroutines(0.1, 0.1);
+    vm.begin_frame();
+    inst.advance_coroutines(&vm, 0.1, 0.1);
     let e = inst
         .resume_next_coroutine(&mut vm, &mut ctx)
         .unwrap()
@@ -536,7 +544,8 @@ fn on_start() { start(intro) }
     let mut ctx = Ctx::default();
     let mut inst = instance(&s, &mut vm, &mut ctx);
     inst.call_hook_id(&mut vm, s.start, &[], &mut ctx).unwrap();
-    inst.advance_coroutines(0.1, 0.1);
+    vm.begin_frame();
+    inst.advance_coroutines(&vm, 0.1, 0.1);
     let r = inst
         .resume_next_coroutine_debuggable(&mut vm, &mut ctx)
         .unwrap()
@@ -546,7 +555,8 @@ fn on_start() { start(intro) }
         inst.resume_next_coroutine_debuggable(&mut vm, &mut ctx)
             .is_none()
     );
-    inst.advance_coroutines(0.1, 0.1);
+    vm.begin_frame();
+    inst.advance_coroutines(&vm, 0.1, 0.1);
     let r = inst
         .resume_next_coroutine_debuggable(&mut vm, &mut ctx)
         .unwrap()
@@ -571,7 +581,8 @@ fn on_start() { start(intro) }
     assert_eq!(infos.len(), 1);
     assert!(!infos[0].running);
     assert_eq!(infos[0].line, 7);
-    inst.advance_coroutines(0.1, 0.1);
+    vm.begin_frame();
+    inst.advance_coroutines(&vm, 0.1, 0.1);
     while let Some(r) = inst.resume_next_coroutine_debuggable(&mut vm, &mut ctx) {
         r.unwrap();
     }

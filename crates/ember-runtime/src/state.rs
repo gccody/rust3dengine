@@ -198,6 +198,10 @@ pub struct GameState {
     /// its slot's serial; kept here so its exports stay readable while the
     /// game is paused.
     pub(crate) parked: Option<(EntityId, u64, spark::Instance<GameState>)>,
+    /// Some script instance was created from a script that waits for
+    /// signals (`wait_signal`): emitted signals must wake coroutines.
+    /// Never cleared (it only saves a walk over the instances per signal).
+    pub(crate) signal_waits: bool,
     /// Signals emitted and not yet delivered.
     pub(crate) signals: VecDeque<PendingSignal>,
     /// Connections made in code, in the order they were made.
@@ -310,6 +314,7 @@ impl GameState {
             instances: BTreeMap::new(),
             next_serial: 1,
             parked: None,
+            signal_waits: false,
             signals: VecDeque::new(),
             code_connections: Vec::new(),
             connection_warned: BTreeSet::new(),

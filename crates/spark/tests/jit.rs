@@ -5372,7 +5372,8 @@ fn alive() -> int {
             if frame == 2 {
                 inst.call(&mut vm, "stop_one", &[], &mut world).unwrap();
             }
-            inst.advance_coroutines(0.016, 0.016);
+            vm.begin_frame();
+            inst.advance_coroutines(&vm, 0.016, 0.016);
             while let Some(r) = inst.resume_next_coroutine(&mut vm, &mut world) {
                 trace.push(format!("{frame}: {r:?} {}", vm.last_instruction_count()));
             }

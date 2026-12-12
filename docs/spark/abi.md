@@ -305,6 +305,19 @@ hook names once and calls hooks by id every frame.
 A function whose name is a near miss of a declared hook (`on_udpate`)
 produces a compile warning.
 
+```rust
+fn forbid_waiting(&mut self, hook: HookId);
+fn hook_may_wait(&self, name: &str) -> bool;
+```
+
+A hook may *wait* (contain a `wait*` or call a function that does, see
+§6.1) unless the host forbids it with `forbid_waiting`: then a script whose
+hook waits does not compile, and the error names the wait. Forbid it for
+hooks called every frame or step, where each call would otherwise start a
+new coroutine. `register_standard_hooks` forbids it for `on_update`,
+`on_fixed_update` and `on_destroy`; the Ember engine adds
+`on_late_update`.
+
 ### 3.6 Messages
 
 ```rust
@@ -628,6 +641,62 @@ Calls:
 * `deliver_message(&mut vm, &Message, &mut ctx) -> Result<Delivery, RuntimeError>`
   and `message_type()` — see §3.6.
 
+### 6.1 Coroutines
+
+```rust
+impl<C> Instance<C> {
+    pub fn has_coroutines(&self) -> bool;
+    pub fn advance_coroutines(&mut self, vm: &Vm, dt: f64, unscaled: f64);
+    pub fn resume_next_coroutine(&mut self, vm: &mut Vm, ctx: &mut C)
+        -> Option<Result<CoOutcome, RuntimeError>>;
+    pub fn resume_next_coroutine_debuggable(&mut self, vm: &mut Vm, ctx: &mut C)
+        -> Option<Result<CallOutcome<CoOutcome>, RuntimeError>>;
+    pub fn signal_emitted(&mut self, entity: u64, script: &str, signal: &str) -> usize;
+    pub fn waits_for_signals(&self) -> bool;
+    pub fn stop_coroutines(&mut self) -> usize;
+    pub fn coroutines(&self) -> Vec<CoroutineInfo>;
+}
+impl<C> Module<C> {
+    pub fn uses_coroutines(&self) -> bool;
+    pub fn waits_for_signals(&self) -> bool;
+}
+impl Vm {
+    pub fn begin_frame(&mut self);
+    pub fn frame(&self) -> u64;
+}
+pub enum CoOutcome { Waiting(Wait), Finished }
+pub enum Wait { Start, Seconds(f64), Realtime(f64), Frames(u64),
+                Signal { entity: u64, script: Rc<str>, signal: Rc<str> } }
+```
+
+Coroutines (language rules in `spec.md` §8.1) live in their instance:
+dropping the instance drops them. Calling a function that suspends
+(`call`, `call_hook_id`, a message handler, a handle call or a signal's
+connected function) starts it as a coroutine and runs it at once to its
+first wait; the call returns `Unit`. `start(f)` in a script queues one.
+
+The host schedules them with a **coroutine pass** once a frame:
+
+1. `vm.begin_frame()` at the start of every frame, before any hook. A wait
+   that begins in a hook before the frame's pass is not counted down in
+   that pass (its frame's time had already passed).
+2. For each instance with `has_coroutines()`, in a fixed order (Ember:
+   ascending entity id, then script list order):
+   `advance_coroutines(&vm, dt, unscaled)` counts game time, real time and
+   one frame down, then call `resume_next_coroutine` until it returns
+   `None`. Each resumption is its own top-level call with the usual
+   budgets; an `Err` ends that coroutine only.
+3. When a script emits a signal, call `signal_emitted(source, script_path,
+   signal)` on instances with `waits_for_signals()`; the woken coroutines
+   run in the next pass (or later in the current one).
+
+An instance the host skips (Ember: its entity is inactive) keeps its
+coroutines frozen. Instances of modules where `uses_coroutines()` is
+false never have any, so hosts may skip them. `coroutines()` describes
+each one (function, innermost function and line it waits at, what it
+waits for) for debuggers. Suspending functions are never compiled by the
+JIT or the ahead-of-time generator; their callees are.
+
 ---
 
 ## 7. The VM
@@ -650,6 +719,8 @@ impl Vm {
     pub fn clear_print_handler(&mut self);
     pub fn take_output(&mut self) -> Vec<String>;                   // buffered print lines
     pub fn last_instruction_count(&self) -> u64;
+    pub fn begin_frame(&mut self);                                  // coroutine passes, §6.1
+    pub fn frame(&self) -> u64;
 }
 ```
 
@@ -777,6 +848,9 @@ new module for the same `self` entity and carries state over:
      version (constants always take their new value).
 3. Old globals that no longer exist are dropped (`removed`).
 4. No hooks are called; the engine decides whether to call `on_start` again.
+5. The old instance's coroutines are **not** carried over: their saved
+   frames point into the old code. `stopped_coroutines` counts them (and a
+   note says so); the Ember runtime logs a warning.
 
 ```rust
 pub struct MigrationReport {
@@ -786,6 +860,7 @@ pub struct MigrationReport {
     pub removed: Vec<String>,
     pub migrated: Vec<String>,
     pub notes: Vec<String>,
+    pub stopped_coroutines: usize,
 }
 ```
 

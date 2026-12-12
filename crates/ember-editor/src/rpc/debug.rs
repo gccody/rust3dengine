@@ -83,6 +83,11 @@ pub const METHODS: &[MethodDoc] = &[
         doc: "Evaluate a watch expression (variables, constants, enum variants, fields, entity properties, indexing, operators, `f\"...\"`, pure builtins; no script/engine calls, no array/map/struct literals) in a paused frame. Returns a var tree.",
     },
     MethodDoc {
+        name: "debug.coroutines",
+        params: "entity?: int",
+        doc: "The running game's coroutines (of one entity, or all), paused or not: {coroutines: [{entity, entity_name, script, id, function, at_function, path, line, wait, kind (start|seconds|realtime|frames|signal), running}]} in entity, script and start order; `line` is where it waits (0 before it first ran).",
+    },
+    MethodDoc {
         name: "debug.set_watches",
         params: "watches: [string]",
         doc: "Replace the watch list (saved per project, at most 64). Returns debug.watches.",
@@ -253,6 +258,17 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
             let expr = req_str(p, "expr")?;
             let v = core.debug_evaluate(frame(p)?, expr).map_err(from_editor)?;
             to_json(&v)
+        })(),
+        "debug.coroutines" => (|| {
+            let entity = match param(p, "entity") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .ok_or_else(|| RpcError::invalid_params("`entity` must be an entity id"))?,
+                ),
+            };
+            let list = core.debug_coroutines(entity).map_err(from_editor)?;
+            Ok(json!({"coroutines": to_json(&list)?}))
         })(),
         "debug.set_watches" => (|| {
             let list = param(p, "watches")

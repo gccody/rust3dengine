@@ -18,9 +18,10 @@ this page is compiled by the test suite
 * **A script belongs to one entity**, like a Roblox `Script` under a part:
   `self` is that entity (`script.Parent`), top-level `var`s are its own
   state, and the engine calls hook functions such as `on_update`.
-* **No closures, coroutines or metatables.** Functions are declared at the
-  top level; timers and state machines replace `wait()` and coroutines;
-  structs with methods replace metatable classes.
+* **No closures or metatables.** Functions are declared at the top level
+  (`start(f, args)` and `connect(f)` take a function's name instead of a
+  closure); structs with methods replace metatable classes. Coroutines and
+  `wait` exist (see below), scheduled by the engine.
 
 ## Cheat sheet
 
@@ -78,7 +79,13 @@ this page is compiled by the test suite
 | `InputBegan` for a key | `input.key_pressed("Space")` (true for one frame) |
 | `part:ApplyImpulse(v)` | `e.apply_impulse(v)` |
 | `part.AssemblyLinearVelocity` | `e.velocity` |
-| `task.wait(2)` | a timer in `on_update` (see below) |
+| `task.wait(2)` | `wait(2.0)` in a coroutine (see below) |
+| `task.spawn(f, a)` / `task.defer(f, a)` | `start(f, a)` (runs in this frame's coroutine pass, like `task.defer`) |
+| `task.cancel(thread)` | `h.stop()` where `h = start(...)` |
+| `coroutine.status(co) ~= "dead"` | `h.running()` |
+| `task.delay(2, f)` | `start(later)` with `fn later() { wait(2.0); f() }` |
+| `event.Event:Wait()` | `wait_signal(h.opened)` |
+| `repeat task.wait() until cond` | `wait_until(cond)` |
 | `BindableEvent:Fire(data)` | `target.send(value)` / `broadcast(value)`, received by `fn on_message(msg: T)` |
 | `TweenService:Create(...)` | `tween.vec3(a, b, t, "quad_out")` and friends |
 | `TextLabel.Text = "..."` | `ui.set_text(label, "...")` (see [ui.md](../ui.md)) |
@@ -318,14 +325,49 @@ if door.valid() {          // invalid when nothing is called "Door"
 
 ### `wait()` and timers
 
-There is no `wait`: hooks must return every frame. Count time instead.
+`wait` works as in Luau, inside a *coroutine*: a function started with
+`start(f)` (Luau's `task.spawn`), or a hook such as `on_start` or
+`on_collision` that waits. `on_update` must return every frame, so it
+cannot wait: the compiler points at the wait and suggests `start`.
 
 ```lua
-while true do
-  task.wait(2)
-  spawnEnemy()
-end
+task.spawn(function()
+  while true do
+    task.wait(2)
+    spawnEnemy()
+  end
+end)
 ```
+
+```spark
+export var interval: float = 2.0
+
+fn on_start() {
+    start(spawn_forever)
+}
+
+fn spawn_forever() {
+    while true {
+        wait(interval)
+        world.spawn_primitive("sphere", self.world_position)
+    }
+}
+```
+
+| Luau | Spark |
+|------|-------|
+| `task.wait(s)` | `wait(s)` (game time; `wait_realtime(s)` ignores the time scale) |
+| `task.wait()` / `RunService.Heartbeat:Wait()` | `wait_frames(1)` |
+| `task.spawn(f, ...)` | `start(f, ...)` returns a `coroutine` handle |
+| `task.cancel(t)` | `h.stop()`; `stop_coroutines()` stops them all |
+| `signal:Wait()` | `wait_signal(sig)` |
+
+Differences: `start` does not run the function immediately but in the
+frame's coroutine pass after `on_update` (like `task.defer`); coroutines
+end with their entity or script (no leaked threads); and the function
+must be declared at the top level (no anonymous functions), so pass what
+it needs as arguments. A plain timer in `on_update` still works and is
+the cheapest choice for something that repeats every frame anyway:
 
 ```spark
 export var interval: float = 2.0

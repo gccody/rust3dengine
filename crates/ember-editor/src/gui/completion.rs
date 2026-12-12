@@ -53,7 +53,15 @@ pub const KEYWORDS: &[&str] = &[
 ];
 /// The built-in type names.
 pub const TYPES: &[&str] = &[
-    "int", "float", "bool", "str", "vec2", "vec3", "quat", "entity",
+    "int",
+    "float",
+    "bool",
+    "str",
+    "vec2",
+    "vec3",
+    "quat",
+    "entity",
+    "coroutine",
 ];
 const BUILTIN_MODULES: &[(&str, &[&str])] = &[
     (
@@ -111,6 +119,41 @@ const BUILTIN_FUNCTIONS: &[(&str, &str, &str)] = &[
         "assert",
         "(cond: bool, msg: str)",
         "Raises a runtime error when `cond` is false (the message is optional).",
+    ),
+    (
+        "wait",
+        "(seconds: float)",
+        "Suspends the coroutine for `seconds` of game time (scaled by `time.set_scale`).",
+    ),
+    (
+        "wait_realtime",
+        "(seconds: float)",
+        "Suspends the coroutine for `seconds` of real time (ignores the time scale).",
+    ),
+    (
+        "wait_frames",
+        "(n: int)",
+        "Suspends the coroutine for `n` frames (`wait_frames(1)`: until the next frame).",
+    ),
+    (
+        "wait_until",
+        "(cond: bool)",
+        "Suspends the coroutine until `cond` is true, checking once a frame.",
+    ),
+    (
+        "wait_signal",
+        "(signal)",
+        "Suspends the coroutine until the signal (`opened` or `door.opened`) is emitted.",
+    ),
+    (
+        "start",
+        "(f, args...) -> coroutine",
+        "Starts function `f` as a coroutine; it runs in this frame's coroutine pass, after `on_update`.",
+    ),
+    (
+        "stop_coroutines",
+        "()",
+        "Stops every coroutine of this script.",
     ),
 ];
 
@@ -637,6 +680,19 @@ mod tests {
         // Maps.
         let m = probe("var hp = {\"a\": 1}\nfn on_start() {\n    hp.ke|\n}\n");
         assert_eq!(m.first().map(String::as_str), Some("keys"), "{m:?}");
+        // Coroutine handles.
+        let h = probe(
+            "fn tick() { wait(1.0) }\nfn on_start() {\n    let h = start(tick)\n    h.|\n}\n",
+        );
+        let mut h = h;
+        h.sort();
+        assert_eq!(h, ["running", "stop"]);
+        let w = complete("fn on_start() {\n    wait_fr", 27, false);
+        assert!(
+            w.iter()
+                .any(|i| i.label == "wait_frames" && i.insert == "wait_frames("),
+            "{w:?}"
+        );
         // Strings rank by the typed prefix.
         let s = probe("fn on_start() {\n    let n = \"x\"\n    n.sp|\n}\n");
         assert_eq!(s.first().map(String::as_str), Some("split"), "{s:?}");

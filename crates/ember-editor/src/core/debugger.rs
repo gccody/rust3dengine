@@ -780,6 +780,26 @@ impl EditorCore {
         Ok(())
     }
 
+    /// The running game's suspended coroutines (of `entity`'s scripts, or
+    /// every entity's), in entity, script and start order: what each
+    /// waits for and the line it waits at. Works whether or not a script
+    /// is paused.
+    ///
+    /// # Errors
+    /// Not in play mode.
+    pub fn debug_coroutines(
+        &self,
+        entity: Option<u64>,
+    ) -> EditorResult<Vec<ember_runtime::CoroutineEntry>> {
+        let play = self
+            .play
+            .as_ref()
+            .ok_or_else(|| EditorError::State("not in play mode".into()))?;
+        Ok(play
+            .sim
+            .debug_coroutines(entity.map(ember_runtime::core::EntityId)))
+    }
+
     /// Locals and script variables of a frame of the paused script.
     ///
     /// # Errors

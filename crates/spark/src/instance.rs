@@ -607,7 +607,7 @@ impl<C> Instance<C> {
             debuggable.then_some(*id),
         );
         std::mem::swap(&mut vm.co, co);
-        finish_run(co, r)
+        finish_run(co, r, vm.frame())
     }
 
     /// Begins a coroutine pass (see [`crate::coroutine`]): counts `dt`
@@ -616,8 +616,12 @@ impl<C> Instance<C> {
     /// due with [`Instance::resume_next_coroutine`]. A host that does not
     /// run a pass for an instance (the engine: while its entity is
     /// inactive) freezes its coroutines.
-    pub fn advance_coroutines(&mut self, dt: f64, unscaled: f64) {
-        self.co.advance(dt, unscaled);
+    ///
+    /// Waits that began earlier in the current frame of `vm` (see
+    /// [`Vm::begin_frame`]) are not counted down in this pass: the frame's
+    /// time had passed before they began.
+    pub fn advance_coroutines(&mut self, vm: &Vm, dt: f64, unscaled: f64) {
+        self.co.advance(vm.frame(), dt, unscaled);
     }
 
     /// Resumes the next coroutine due in the current pass, in start order
@@ -853,7 +857,7 @@ impl<C> Instance<C> {
             }),
             Err(e) => Err(e),
         };
-        finish_run(co, run).map(|o| match o {
+        finish_run(co, run, vm.frame()).map(|o| match o {
             CallOutcome::Done(_) => CallOutcome::Done(Value::Unit),
             CallOutcome::Paused => CallOutcome::Paused,
         })
@@ -1134,6 +1138,7 @@ fn lend<C>(module: &Module<C>, vm: &mut Vm, co: &mut CoTable) {
 fn finish_run(
     co: &mut CoTable,
     run: Result<CoRun, RuntimeError>,
+    frame: u64,
 ) -> Result<CallOutcome<CoOutcome>, RuntimeError> {
     let Some(i) = co.running_index() else {
         // Removed while it ran (the table was cleared): nothing to keep.
@@ -1149,7 +1154,7 @@ fn finish_run(
         }
         Ok(CoRun::Waiting(wait, saved)) => {
             let stopped = co.list.get(i).is_some_and(|c| c.stopped);
-            co.suspend(i, wait.clone(), saved);
+            co.suspend(i, wait.clone(), saved, frame);
             Ok(CallOutcome::Done(if stopped {
                 CoOutcome::Finished
             } else {

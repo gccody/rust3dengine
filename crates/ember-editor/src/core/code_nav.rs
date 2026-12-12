@@ -187,7 +187,16 @@ pub fn valid_new_name(name: &str) -> Result<(), String> {
         return Err(format!("`{name}` is a keyword"));
     }
     const TYPES: &[&str] = &[
-        "int", "float", "bool", "str", "vec2", "vec3", "quat", "entity", "unit",
+        "int",
+        "float",
+        "bool",
+        "str",
+        "vec2",
+        "vec3",
+        "quat",
+        "entity",
+        "unit",
+        "coroutine",
     ];
     if TYPES.contains(&name) {
         return Err(format!("`{name}` is a built-in type"));

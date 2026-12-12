@@ -52,7 +52,16 @@ mod syntax {
 }
 
 const TYPE_NAMES: &[&str] = &[
-    "unit", "bool", "int", "float", "str", "vec2", "vec3", "quat", "entity",
+    "unit",
+    "bool",
+    "int",
+    "float",
+    "str",
+    "vec2",
+    "vec3",
+    "quat",
+    "entity",
+    "coroutine",
 ];
 
 fn is_hook(name: &str) -> bool {

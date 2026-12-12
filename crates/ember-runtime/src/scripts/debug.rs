@@ -485,7 +485,7 @@ impl ScriptRuntime {
         std::mem::replace(&mut self.allow_pause, allow)
     }
 
-    fn can_pause(&self) -> bool {
+    pub(super) fn can_pause(&self) -> bool {
         self.allow_pause && self.paused.is_none() && self.vm.debugger().is_some()
     }
 
@@ -642,7 +642,7 @@ impl ScriptRuntime {
     /// Breakpoint rules: while the call is paused at a breakpoint whose
     /// rule says not to stop, it goes on ([`Resume::Skip`]). Returns how
     /// the call ended up.
-    fn apply_rules(&mut self, state: &mut GameState, mut flow: Flow) -> Flow {
+    pub(super) fn apply_rules(&mut self, state: &mut GameState, mut flow: Flow) -> Flow {
         while flow == Flow::Paused && self.rule_skips(state) {
             flow = self.resume_once(state, Resume::Skip);
         }
@@ -769,7 +769,7 @@ impl ScriptRuntime {
 
     /// Finishes a debuggable call: parks it if it paused, otherwise records
     /// its cost, reports its error and puts the instance back.
-    fn settle(
+    pub(super) fn settle(
         &mut self,
         state: &mut GameState,
         (id, serial): (EntityId, u64),

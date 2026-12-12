@@ -26,6 +26,8 @@ use std::collections::BTreeMap as FieldMap;
 
 type Module = spark::Module<GameState>;
 
+mod coroutines;
+pub use coroutines::CoroutineEntry;
 mod debug;
 pub use debug::{
     BreakpointRule, DebugFrame, DebugPause, DebugScopes, DebugVar, Flow, HitCount, MAX_LOG_MESSAGE,
@@ -982,6 +984,7 @@ impl ScriptRuntime {
             FieldValue::Str(s) => Some(s.as_str()),
             _ => None,
         }));
+        state.signal_waits |= module.waits_for_signals();
         let mut instance = spark::Instance::new(module, id.0);
         let previous = state.current_entity.replace(id);
         let init = instance.init_globals(&mut self.vm, state);
@@ -1261,6 +1264,7 @@ impl ScriptRuntime {
                 migrated += 1;
                 continue;
             };
+            state.signal_waits |= module.waits_for_signals();
             let new_instance = match old.migrate(module.clone(), &mut self.vm, state) {
                 Ok((inst, report)) => {
                     for reset in report.reset.iter().chain(&report.removed) {
@@ -1281,6 +1285,15 @@ impl ScriptRuntime {
                             }
                         };
                         state.log.info(path, line);
+                    }
+                    if report.stopped_coroutines > 0 {
+                        state.log.warn(
+                            path,
+                            format!(
+                                "entity {id}: hot reload stopped {} coroutine(s): their suspended code was replaced (start them again)",
+                                report.stopped_coroutines
+                            ),
+                        );
                     }
                     inst
                 }

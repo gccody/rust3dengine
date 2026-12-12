@@ -180,6 +180,32 @@ fn agent_debugs_a_running_script() {
 }
 
 #[test]
+fn coroutines_are_listed_while_playing() {
+    let (_dir, mut core, id) = game();
+    call(
+        &mut core,
+        "script.write",
+        json!({"path": "scripts/c.spk", "source": "fn on_start() { start(blink, 3) }\nfn blink(n: int) {\n    for i in 0..n {\n        wait(10.0)\n    }\n}\n"}),
+    );
+    // Not playing: nothing to list.
+    assert!(try_call(&mut core, "debug.coroutines", json!({})).is_err());
+    call(&mut core, "play.start", json!({}));
+    call(&mut core, "play.step", json!({}));
+    let r = call(&mut core, "debug.coroutines", json!({"entity": id}));
+    let list = r["coroutines"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{r}");
+    assert_eq!(list[0]["function"], "blink");
+    assert_eq!(list[0]["kind"], "seconds");
+    assert_eq!(list[0]["line"], 4);
+    assert_eq!(list[0]["entity_name"], "Counter");
+    let all = call(&mut core, "debug.coroutines", json!({}));
+    assert_eq!(all["coroutines"], r["coroutines"]);
+    let none = call(&mut core, "debug.coroutines", json!({"entity": id + 1000}));
+    assert_eq!(none["coroutines"], json!([]));
+    assert!(try_call(&mut core, "debug.coroutines", json!({"entity": "x"})).is_err());
+}
+
+#[test]
 fn runtime_errors_pause_when_enabled() {
     let (_dir, mut core, _) = game();
     call(

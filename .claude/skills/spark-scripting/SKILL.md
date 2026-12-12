@@ -155,6 +155,41 @@ scene.load_async(path)  scene.progress()  scene.is_loading()  self.persistent = 
 scene.load_additive(path) -> int  scene.unload(handle)  scene.is_loaded(handle)
 ```
 
+## Coroutines (waiting)
+
+```spark
+var blink: coroutine
+
+fn on_start() {
+    blink = start(flash, 3)              // runs in this frame's pass, after on_update
+}
+
+fn flash(times: int) {
+    for i in 0..times {
+        self.visible = false
+        wait(0.2)                        // game time; wait_realtime ignores time scale
+        self.visible = true
+        wait_frames(10)
+    }
+}
+
+fn on_collision(other: entity) {         // event hooks and on_start may wait
+    wait_until(not other.valid())
+    blink.stop()                         // h.running(), stop_coroutines()
+}
+```
+
+* `wait`, `wait_realtime`, `wait_frames`, `wait_until(cond)`,
+  `wait_signal(sig)` / `wait_signal(h.opened)`; `start(f, args...)`
+  returns a `coroutine`.
+* Compile error when `on_update`, `on_fixed_update`, `on_late_update`,
+  `on_destroy`, a method or a value-returning `pub fn` waits: `start` a
+  coroutine instead. Calling a waiting function from a coroutine waits.
+* Coroutines end with their entity or script; frozen while inactive;
+  stopped by hot reload; never saved. Debug panel lists them
+  (`debug.coroutines`).
+* No lambdas: pass arguments to `start(f, a, b)`.
+
 ## Patterns
 
 * **Menus and HUDs:** build them from UI entities (editor presets or
