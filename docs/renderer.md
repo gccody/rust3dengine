@@ -1901,11 +1901,17 @@ tens of degrees below it, so a sunset seen from a platform is not a black void),
 through the same air (`PhysicalSky::sun_light`: transmittance normalised so a clear midday sun
 keeps its colour, so it turns orange at sunset). The direct light fades out as the disk sets
 (`PhysicalSky::sun_visibility`: whole from 0.5° above the horizon, gone 0.8° below it), so a
-sun under the horizon never lights a wall; through twilight only the sky lights the scene.
-Once night begins (`sun.y` under −0.035, fully night at −0.17) moonlight fades in, a cool
-light of `moon_intensity` times the sun's intensity shining from the moon, while the sky
-shows stars and the moon over a moonlit
-sky: the moon scatters through the same air as the sun, `moon_intensity` times dimmer and
+sun under the horizon never lights a wall. Night begins as the disk sets (`sun.y` under
+−0.014, about −0.8°) and is whole at −4° (`PhysicalSky::night`, an ease-out: it rises fastest
+just after sunset, where the sky's own light falls fastest), and moonlight fades in with it,
+a cool light of `moon_intensity` times the sun's intensity shining from the moon
+(`PhysicalSky::moon_direction`: opposite the sun in azimuth, at the sun's depth but never
+lower than 25°, so moonlight at dusk comes from high enough to light anything). The Sunset
+and Night presets light the ground about equally at the same exposure, and dusk between them
+dips by less than two stops at the moment of sunset and stays within a stop of night after
+(a test integrates the light on the ground across it); before, the moon came in late and low
+and dusk was four stops darker than either. Meanwhile the sky shows stars and the moon over
+a moonlit sky: the moon scatters through the same air as the sun, `moon_intensity` times dimmer and
 cool, so a night scene has a dark blue sky and the ambient light that keeps its shadows from
 going pure black (without the moon only a faint airglow is left).
 
