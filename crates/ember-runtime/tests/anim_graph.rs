@@ -272,3 +272,58 @@ fn a_broken_graph_is_reported_and_the_animator_keeps_working() {
     let e = set_graph_parameter(&mut sim.state, fox, "speed", 1.0).unwrap_err();
     assert!(e.contains("could not be loaded"), "{e}");
 }
+
+/// Parameter drivers: moving the fox sets `speed` without a script, smoothed; a teleport
+/// reads as standing still; a driver of a missing parameter is reported once.
+#[test]
+fn drivers_set_the_speed_from_the_motion() {
+    use ember_runtime::core::{DriverSource, ParamDriver, Transform};
+    let (mut sim, fox) = fox_sim(&fox_graph());
+    let mut a = (*sim.state.world.get::<Animator>(fox).unwrap()).clone();
+    a.drivers = vec![
+        ParamDriver {
+            smoothing: 0.0,
+            ..ParamDriver::new("speed", DriverSource::HorizontalSpeed)
+        },
+        ParamDriver::new("missing", DriverSource::TurnRate),
+    ];
+    sim.state.world.insert(fox, a).unwrap();
+    let speed = |sim: &Simulation| {
+        graph_snapshot(&sim.state, fox)
+            .unwrap()
+            .parameters
+            .iter()
+            .find(|p| p.name == "speed")
+            .unwrap()
+            .value
+    };
+    let mut x = 0.0f32;
+    let mut step = |sim: &mut Simulation, dx: f32| {
+        x += dx;
+        let mut t = *sim.state.world.get::<Transform>(fox).unwrap();
+        t.translation.x = x;
+        sim.state.world.insert(fox, t).unwrap();
+        update(&mut sim.state, DT);
+    };
+    step(&mut sim, 0.0);
+    // 3 m/s over the ground: walk and run share the blend.
+    for _ in 0..10 {
+        step(&mut sim, 3.0 * DT as f32);
+    }
+    assert!((speed(&sim) - 3.0).abs() < 1e-3, "{}", speed(&sim));
+    let w = weights(&sim, fox);
+    assert!(weight(&w, "Walk") > 0.3 && weight(&w, "Run") > 0.3, "{w:?}");
+    // Standing still.
+    step(&mut sim, 0.0);
+    assert!(speed(&sim).abs() < 1e-3);
+    // A teleport is not a sprint.
+    step(&mut sim, 1000.0);
+    assert!(speed(&sim).abs() < 1e-3, "{}", speed(&sim));
+    let warnings = sim
+        .state
+        .log
+        .entries()
+        .filter(|e| e.message.contains("\"missing\""))
+        .count();
+    assert_eq!(warnings, 1, "reported once");
+}

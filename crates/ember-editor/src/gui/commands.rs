@@ -1428,7 +1428,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 None => ("", None),
             };
             ui.dialog = Some(super::dialogs::new_anim_graph(
-                &super::dialogs::default_anim_graph_dir(&ui.assets.dir),
+                &super::dialogs::default_anim_graph_dir(&ui.assets.dir, &ui.assets.dirs),
                 model,
                 attach,
             ));

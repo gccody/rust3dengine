@@ -20,9 +20,15 @@ while the game runs.
    or **File → New Animation Graph…**). The new graph has one state per clip
    and, when the model has walk and run clips, a **Locomotion** blend space
    driven by a `speed` parameter (idle at 0, walk at 1.5, run at 5).
+   **New graph…** also drives `speed` by how the character moves (see
+   [Driving parameters](#driving-parameters-without-a-script)), so it walks
+   and runs as it moves with no script at all.
 3. The graph opens in its panel next to the scene view. Shift+drag from one
    state to another to add a transition, select it, and give it a condition.
-4. In a script on the character, set the parameters every frame:
+   **Preview** in the panel's tool bar plays it on the model right there
+   (see [Previewing](#previewing-without-playing)).
+4. For anything the drivers do not measure (a jump button, an attack), set the
+   parameters from a script:
 
 ```spark
 fn on_update(dt: float) {
@@ -205,6 +211,34 @@ The settings live in the model's `.import.ron` (`animation_sources: [(model:
 `model.retarget_report` (the bone matches) do the same over RPC. Borrowing is
 not transitive (a source's own borrowed clips are not followed), so it can
 never loop.
+
+## Driving parameters without a script
+
+An Animator's **Drive parameters** section sets graph parameters every frame
+from how the object moves, the way an Unreal animation blueprint reads the
+character's velocity. Each driver maps a parameter to one of:
+
+| Source | Value |
+|---|---|
+| Horizontal speed | speed over the ground (m/s): walk/run blend spaces |
+| Speed | speed in any direction (m/s): swimming, flying |
+| Vertical speed | up/down velocity (m/s): jump and fall states |
+| Forward speed | velocity along the object's forward axis (−Z; negative backwards) |
+| Sideways speed | velocity along its right axis (+X): strafing blend spaces |
+| Turn rate | degrees per second of turning (positive to the left) |
+| Grounded | 1 on the ground, 0 in the air (a character controller's own ground test; other objects count as grounded while not moving up or down) |
+
+Everything is measured from the object's world position and heading between
+frames, so it works for character controllers, physics bodies, navigation
+agents, scripts and root motion alike; a teleport reads as standing still.
+**Scale** multiplies the value (−1 for a model built facing backwards, 3.6
+for km/h) and **Smoothing** (seconds) hides the jitter of physics-driven
+movement. While the game runs, each driver shows its live value. Drivers set
+their parameters before the graph steps, after the scripts' `on_update`, so a
+driven parameter wins over a script setting the same one; scripts keep
+setting the others. In files: `drivers: [(parameter: "speed", source:
+HorizontalSpeed, scale: 1.0, smoothing: 0.1)]` on the `Animator`
+(`animgraph.assign` with `drive: true` adds the locomotion driver over RPC).
 
 ## Previewing without playing
 

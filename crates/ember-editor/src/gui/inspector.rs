@@ -1092,7 +1092,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
             InspectorAction::NewAnimGraph(model) => {
                 ui.dialog = Some(super::dialogs::new_anim_graph(
-                    &super::dialogs::default_anim_graph_dir(&ui.assets.dir),
+                    &super::dialogs::default_anim_graph_dir(&ui.assets.dir, &ui.assets.dirs),
                     &model,
                     Some(id),
                 ));
@@ -2306,6 +2306,9 @@ fn animator_ui(
         ),
         |u| widgets::checkbox(u, &mut a.unscaled_time).changed(),
     );
+    if !a.graph.is_empty() || !a.drivers.is_empty() {
+        c |= super::inspector_drivers::drivers_section(u, core, id, a);
+    }
     if !a.events.is_empty() && core.is_playing() {
         widgets::hint(
             u,

@@ -351,7 +351,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut Th
                 .clicked()
             {
                 ui.dialog = Some(super::dialogs::new_anim_graph(
-                    &super::dialogs::default_anim_graph_dir(&base),
+                    &super::dialogs::default_anim_graph_dir(&base, &ui.assets.dirs),
                     "",
                     None,
                 ));
@@ -1028,7 +1028,7 @@ fn model_context_items(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path
         .clicked()
     {
         ui.dialog = Some(super::dialogs::new_anim_graph(
-            &super::dialogs::default_anim_graph_dir(parent_dir(path)),
+            &super::dialogs::default_anim_graph_dir(parent_dir(path), &ui.assets.dirs),
             path,
             None,
         ));

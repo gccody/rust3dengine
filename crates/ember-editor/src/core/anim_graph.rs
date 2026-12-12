@@ -270,6 +270,44 @@ impl EditorCore {
         })
     }
 
+    /// Hooks a locomotion graph up to the motion of `id` (what "New graph…" does for a
+    /// model that walks and runs): when graph `path` has a float `speed` parameter that a
+    /// blend space uses and `id`'s animator drives no parameter yet, adds the driver
+    /// `speed` = horizontal speed, so the character blends from idle to run as it moves
+    /// without a script. Undoable. Returns whether the driver was added.
+    pub fn add_locomotion_driver(&mut self, id: EntityId, path: &str) -> EditorResult<bool> {
+        use ember_runtime::core::anim_graph::ParamKind;
+        use ember_runtime::core::{DriverSource, ParamDriver};
+        let graph = self.read_anim_graph(path)?;
+        let animator = self.animator(id)?;
+        let uses_speed = graph
+            .parameters
+            .iter()
+            .any(|p| p.name == "speed" && p.kind == ParamKind::Float)
+            && graph
+                .layers
+                .iter()
+                .flat_map(|l| &l.states)
+                .any(|s| match &s.motion {
+                    AnimMotion::Blend1D { parameter, .. } => parameter == "speed",
+                    AnimMotion::Blend2D { x, y, .. } => x == "speed" || y == "speed",
+                    AnimMotion::Clip { .. } => false,
+                });
+        if !uses_speed || !animator.drivers.is_empty() {
+            return Ok(false);
+        }
+        self.edit("Drive speed by motion", |w, _| {
+            let mut a = w
+                .get::<Animator>(id)
+                .map(|a| (*a).clone())
+                .ok_or_else(|| invalid(format!("entity {id} has no animator")))?;
+            a.drivers
+                .push(ParamDriver::new("speed", DriverSource::HorizontalSpeed));
+            w.insert(id, a).map_err(|e| invalid(e.to_string()))
+        })?;
+        Ok(true)
+    }
+
     /// Entities of the active world whose animator plays graph `path`, ascending.
     pub fn anim_graph_users(&self, path: &str) -> Vec<EntityId> {
         let world = self.active_world();
@@ -402,6 +440,61 @@ mod tests {
         core.set_audio_enabled(false);
         let fox = core.import_model("models/Fox.glb", None, None).unwrap();
         (dir, core, fox)
+    }
+
+    /// "New graph…" on a fox: the generated locomotion blend space follows the fox's motion
+    /// without a script, and the driven play mode blends to a run as the fox moves.
+    #[test]
+    fn new_locomotion_graphs_drive_speed_by_motion() {
+        use ember_runtime::core::{DriverSource, Transform};
+        let (_dir, mut core, fox) = fox_project();
+        let path = core
+            .create_anim_graph("anim/fox.animgraph.ron", Some("models/Fox.glb"))
+            .unwrap();
+        // A graph without a speed blend space gets nothing.
+        let mut plain = core.read_anim_graph(&path).unwrap();
+        plain.layers[0]
+            .states
+            .retain(|s| matches!(s.motion, AnimMotion::Clip { .. }));
+        plain.layers[0].entry = plain.layers[0].states[0].name.clone();
+        core.write_anim_graph("anim/plain.animgraph.ron", &plain, "Plain")
+            .unwrap();
+        assert!(
+            !core
+                .add_locomotion_driver(fox, "anim/plain.animgraph.ron")
+                .unwrap()
+        );
+        core.assign_anim_graph(fox, &path).unwrap();
+        assert!(core.add_locomotion_driver(fox, &path).unwrap());
+        let a = core.animator(fox).unwrap();
+        assert_eq!(a.drivers.len(), 1);
+        assert_eq!(a.drivers[0].parameter, "speed");
+        assert_eq!(a.drivers[0].source, DriverSource::HorizontalSpeed);
+        assert!(
+            !core.add_locomotion_driver(fox, &path).unwrap(),
+            "only once"
+        );
+        assert_eq!(core.history.undo_label(), Some("Drive speed by motion"));
+        core.undo().unwrap();
+        assert!(core.animator(fox).unwrap().drivers.is_empty());
+        core.redo().unwrap();
+        // Play: moving the fox at 5 m/s makes it run.
+        core.start_play().unwrap();
+        for i in 0..40 {
+            let w = &mut core.play.as_mut().unwrap().sim.state.world;
+            let mut t = *w.get::<Transform>(fox).unwrap();
+            t.translation.x = i as f32 * 5.0 / 60.0;
+            w.insert(fox, t).unwrap();
+            core.step(1, 1.0 / 60.0).unwrap();
+        }
+        let s = core.anim_graph_state(fox).unwrap();
+        let speed = s
+            .parameters
+            .iter()
+            .find(|p| p.name == "speed")
+            .unwrap()
+            .value;
+        assert!(speed > 2.0, "{speed}");
     }
 
     #[test]

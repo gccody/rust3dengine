@@ -104,7 +104,7 @@ pub mod vehicle;
 pub mod world;
 
 pub use activation::Inactive;
-pub use animation::{AnimationEvent, Animator, MorphWeights, Skin};
+pub use animation::{AnimationEvent, Animator, DriverSource, MorphWeights, ParamDriver, Skin};
 pub use audio::{AudioBusSettings, AudioEffectSettings, AudioProjectSettings, AudioRolloff};
 pub use blockout::{BLOCKOUT_PART_TAG, Blockout, BlockoutPivot, BlockoutShape};
 pub use changes::{ChangeCursor, Changes, ContentChanges, ContentCursor};

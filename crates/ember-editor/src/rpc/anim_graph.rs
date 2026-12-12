@@ -42,8 +42,8 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "animgraph.assign",
-        params: "id: int, path: string (\"\" removes the graph)",
-        doc: "Set the animation graph of an entity's animator (undoable).",
+        params: "id: int, path: string (\"\" removes the graph), drive?: bool",
+        doc: "Set the animation graph of an entity's animator (undoable). With drive: true and a graph whose blend space uses a float `speed`, also drives `speed` by the entity's horizontal speed (Animator drivers; only when the animator drives nothing yet). Returns {driven}.",
     },
     MethodDoc {
         name: "animgraph.users",
@@ -168,7 +168,10 @@ pub fn dispatch(core: &mut EditorCore, method: &str, p: &Value) -> Option<Result
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::invalid_params("missing string parameter `path`"))?;
             core.assign_anim_graph(id, path).map_err(from_editor)?;
-            Ok(json!({}))
+            let driven = param(p, "drive").and_then(Value::as_bool) == Some(true)
+                && !path.is_empty()
+                && core.add_locomotion_driver(id, path).map_err(from_editor)?;
+            Ok(json!({"driven": driven}))
         })(),
         "animgraph.users" => (|| {
             let path = req_str(p, "path")?;

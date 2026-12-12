@@ -197,10 +197,12 @@ impl AnimPreview {
             .map(|a| (*a).clone())
             .ok_or_else(|| invalid(format!("{} has no animations", self.model)))?;
         let animator = match &self.motion {
+            // The preview's parameters are set by hand: no drivers.
             PreviewMotion::Graph => Animator {
                 graph: self.graph.clone(),
                 root_motion: self.root_motion,
                 speed: 1.0,
+                drivers: Vec::new(),
                 ..animator
             },
             PreviewMotion::Clip(clip) => Animator {
@@ -209,6 +211,7 @@ impl AnimPreview {
                 looping: true,
                 root_motion: self.root_motion,
                 speed: 1.0,
+                drivers: Vec::new(),
                 ..animator
             },
         };
