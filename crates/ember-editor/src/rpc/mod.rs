@@ -8,6 +8,7 @@ pub mod debug;
 pub mod gameplay;
 pub mod level;
 pub mod lighting;
+pub mod mesh;
 pub mod methods;
 pub mod prefs;
 pub mod rendering;

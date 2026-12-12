@@ -377,7 +377,7 @@ pub fn shader_texture_assets(
     let mut out = BTreeSet::new();
     for (_, mr) in world.ecs().query::<(&Uid, &MeshRenderer)>().iter() {
         let used = match &mr.mesh {
-            MeshSource::Primitive(_) => true,
+            MeshSource::Primitive(_) | MeshSource::Editable(_) => true,
             MeshSource::Gltf { .. } => mr.material.override_asset,
         };
         if used {
@@ -396,7 +396,7 @@ pub fn scene_assets(world: &World) -> SceneAssets {
     let mut out = SceneAssets::default();
     for (_, mr) in world.ecs().query::<(&Uid, &MeshRenderer)>().iter() {
         let material_used = match &mr.mesh {
-            MeshSource::Primitive(_) => true,
+            MeshSource::Primitive(_) | MeshSource::Editable(_) => true,
             MeshSource::Gltf { path, .. } => {
                 out.models.insert(path.clone());
                 mr.material.override_asset

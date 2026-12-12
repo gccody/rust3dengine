@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use ember_core::MeshSource;
 use ember_core::assets::AssetSource;
+use ember_core::editable_mesh::EditableMesh;
 use ember_core::glam::Vec3;
 use ember_physics::{MeshGeometry, MeshProvider};
 use ember_renderer::MeshData;
@@ -127,6 +128,10 @@ impl AssetMeshProvider {
                 let g = self.mesh(source)?;
                 Ok(vec![u32::try_from(g.triangles.len()).unwrap_or(u32::MAX)])
             }
+            // One part per material slot up to the highest one used (unused
+            // slots are empty parts), so a part index is a slot like a glTF
+            // primitive's.
+            MeshSource::Editable(m) => Ok(editable_parts(m)),
             MeshSource::Gltf { path, node } => self.with_model(path, |model| {
                 model
                     .node_parts
@@ -155,6 +160,35 @@ impl AssetMeshProvider {
             .map_err(Clone::clone)?;
         f(model)
     }
+}
+
+/// The collision geometry of an editable mesh, its triangles ordered by
+/// material slot (what [`editable_parts`] counts).
+pub fn editable_geometry(mesh: &EditableMesh) -> MeshGeometry {
+    let (vertices, _) = mesh.collision_triangles();
+    let mut faces: Vec<usize> = (0..mesh.faces.len()).collect();
+    faces.sort_by_key(|&f| (mesh.faces[f].material, f));
+    let triangles = faces
+        .into_iter()
+        .flat_map(|f| mesh.face_triangles(f))
+        .collect();
+    MeshGeometry {
+        vertices,
+        triangles,
+    }
+}
+
+/// Triangle count per material slot of an editable mesh's
+/// [`editable_geometry`], from slot 0 to the highest slot used.
+pub fn editable_parts(mesh: &EditableMesh) -> Vec<u32> {
+    let mut parts = vec![0u32; mesh.max_material() as usize + 1];
+    for f in 0..mesh.faces.len() {
+        let n = mesh.face_triangles(f).len() as u32;
+        if let Some(p) = parts.get_mut(mesh.faces[f].material as usize) {
+            *p += n;
+        }
+    }
+    parts
 }
 
 /// Appends a renderer mesh (positions and triangles only) to `out`.
@@ -187,6 +221,7 @@ impl MeshProvider for AssetMeshProvider {
                 self.primitives.borrow_mut().insert(*p, geometry.clone());
                 Ok(geometry)
             }
+            MeshSource::Editable(m) => Ok(Arc::new(editable_geometry(m))),
             MeshSource::Gltf { path, node } => self.with_model(path, |model| {
                 let nodes = &model.nodes;
                 nodes

@@ -35,6 +35,7 @@ mod effects;
 mod find_lint;
 mod gameplay;
 mod input_actions;
+pub mod mesh_edit;
 pub mod scatter;
 mod script_attach;
 pub mod script_list;

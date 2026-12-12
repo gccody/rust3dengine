@@ -276,6 +276,20 @@ pub enum MeshSource {
         /// Node index inside the glTF document.
         node: usize,
     },
+    /// A polygon mesh stored in the scene itself (the editor's mesh edit
+    /// mode makes and changes these; see [`crate::editable_mesh`]). Shared
+    /// (`Arc`) so undo snapshots, colliders and copies do not duplicate it.
+    Editable(std::sync::Arc<crate::editable_mesh::EditableMesh>),
+}
+
+impl MeshSource {
+    /// The editable mesh, when this is one.
+    pub fn editable(&self) -> Option<&crate::editable_mesh::EditableMesh> {
+        match self {
+            MeshSource::Editable(m) => Some(m),
+            _ => None,
+        }
+    }
 }
 
 impl Default for MeshSource {

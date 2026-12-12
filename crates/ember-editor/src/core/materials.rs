@@ -1313,7 +1313,9 @@ impl EditorCore {
                 (prims.len(), Some((info, prims)))
             }
             MeshSource::Primitive(_) => (1, None),
+            MeshSource::Editable(m) => (m.max_material() as usize + 1, None),
         };
+        let editable = matches!(mr.mesh, MeshSource::Editable(_));
         drop(mr);
         if primitive >= count.max(1) {
             return Err(invalid(format!(
@@ -1324,6 +1326,16 @@ impl EditorCore {
         if count <= 1 {
             self.assign_material(id, &path)?;
             return Ok(false);
+        }
+        if editable {
+            // An editable mesh's slots are its faces' material numbers.
+            self.edit("Assign material to slot", move |w, _| {
+                if let Some(mut mr) = w.get_mut::<MeshRenderer>(id) {
+                    super::mesh_edit::set_slot_asset(&mut mr, primitive, Some(path));
+                }
+                Ok(())
+            })?;
+            return Ok(true);
         }
         // Keyed by the primitive's glTF material, so it stays on that material when a
         // re-export reorders the primitives.

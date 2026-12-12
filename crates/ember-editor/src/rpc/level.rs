@@ -40,7 +40,7 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "level.blockout_create",
-        params: "blockout?: object ({shape: {Stairs: {height, length, width, steps (0: from the height)}}}, {shape: {Ramp: {height, length, width}}} or {shape: {Wall: {length, height, thickness, opening_width, opening_height, sill, offset}}}, pivot?: \"LowEdge\"|\"Center\"; default stairs), position?: [x,y,z], yaw_degrees?: float, parent?: int",
+        params: "blockout?: object ({shape: {Stairs: {height, length, width, steps (0: from the height)}}}, {shape: {Ramp: {height, length, width}}} or {shape: {Wall: {length, height, thickness, opening_width, opening_height, sill, offset}}} or {shape: {Platform: {width, depth, height}}}, pivot?: \"LowEdge\"|\"Center\"; default stairs), position?: [x,y,z], yaw_degrees?: float, parent?: int",
         doc: "Create a parametric blockout piece: a static root with the `blockout` component and generated, collidable parts (tagged `blockout_part`) standing on its origin. Stairs and ramps climb along +Z, by default starting at the origin (pivot `LowEdge`; `Center` centres them on it). One undo step. Returns {id, parts}.",
     },
     MethodDoc {

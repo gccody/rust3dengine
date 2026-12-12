@@ -104,6 +104,15 @@ impl SceneRenderer {
                 };
                 self.instance_batches.push(batch(handle, &material));
             }
+            MeshSource::Editable(m) => {
+                let material = match asset {
+                    Some(m) => m,
+                    None => self.material(ctx, assets, &Material::default()),
+                };
+                for (_, handle) in self.editable(ctx, m) {
+                    self.instance_batches.push(batch(handle, &material));
+                }
+            }
             MeshSource::Gltf { path, node } => {
                 let Some(model) = self.model(ctx, assets, path) else {
                     return;

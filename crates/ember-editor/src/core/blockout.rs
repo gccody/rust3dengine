@@ -109,6 +109,15 @@ pub fn validate(shape: &BlockoutShape) -> Result<(), String> {
             }
             Ok(())
         }
+        BlockoutShape::Platform {
+            width,
+            depth,
+            height,
+        } => {
+            check("width", width, 0.01, 1000.0)?;
+            check("depth", depth, 0.01, 1000.0)?;
+            check("height", height, 0.01, 100.0)
+        }
         BlockoutShape::Wall {
             length,
             height,
@@ -210,6 +219,15 @@ pub fn sanitize(shape: BlockoutShape) -> BlockoutShape {
             }
         }
         wall @ BlockoutShape::Wall { .. } => fit_opening(wall),
+        BlockoutShape::Platform {
+            width,
+            depth,
+            height,
+        } => BlockoutShape::Platform {
+            width: bounded(width, 0.01, 1000.0, 4.0),
+            depth: bounded(depth, 0.01, 1000.0, 4.0),
+            height: bounded(height, 0.01, 100.0, 0.5),
+        },
     }
 }
 
@@ -382,6 +400,19 @@ pub fn part_specs(shape: &BlockoutShape) -> Result<Vec<PartSpec>, String> {
                 mesh: Primitive::Wedge,
             }]
         }
+        BlockoutShape::Platform {
+            width,
+            depth,
+            height,
+        } => {
+            let mut t = Transform::from_translation(Vec3::new(0.0, height * 0.5, 0.0));
+            t.scale = Vec3::new(width, height, depth);
+            vec![PartSpec {
+                name: "Deck".into(),
+                transform: t,
+                mesh: Primitive::Cube,
+            }]
+        }
         BlockoutShape::Wall {
             length,
             height,
@@ -421,6 +452,7 @@ pub fn piece_name(shape: &BlockoutShape) -> &'static str {
         BlockoutShape::Stairs { .. } => "Stairs",
         BlockoutShape::Ramp { .. } => "Ramp",
         BlockoutShape::Wall { .. } => "Wall",
+        BlockoutShape::Platform { .. } => "Platform",
     }
 }
 

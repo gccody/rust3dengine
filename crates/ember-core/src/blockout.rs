@@ -75,6 +75,17 @@ pub enum BlockoutShape {
         /// centre (local X).
         offset: f32,
     },
+    /// A solid box (a floor, deck or platform), centred on the entity
+    /// along X and Z and standing on its local XZ plane. Older scenes made
+    /// platforms as scaled cubes; those still load as they are.
+    Platform {
+        /// Size along local X.
+        width: f32,
+        /// Size along local Z.
+        depth: f32,
+        /// Thickness (local Y).
+        height: f32,
+    },
 }
 
 /// Where a stair or ramp piece sits relative to its entity's origin (walls
@@ -160,12 +171,20 @@ impl BlockoutShape {
         offset: 0.0,
     };
 
-    /// Short lowercase name (`"stairs"`, `"ramp"`, `"wall"`).
+    /// A 4 m × 4 m deck, 50 cm thick.
+    pub const DEFAULT_PLATFORM: BlockoutShape = BlockoutShape::Platform {
+        width: 4.0,
+        depth: 4.0,
+        height: 0.5,
+    };
+
+    /// Short lowercase name (`"stairs"`, `"ramp"`, `"wall"`, `"platform"`).
     pub fn name(&self) -> &'static str {
         match self {
             BlockoutShape::Stairs { .. } => "stairs",
             BlockoutShape::Ramp { .. } => "ramp",
             BlockoutShape::Wall { .. } => "wall",
+            BlockoutShape::Platform { .. } => "platform",
         }
     }
 
@@ -202,7 +221,10 @@ impl BlockoutShape {
 
     /// Does this shape climb (stairs and ramps; their pivot matters)?
     pub fn climbs(&self) -> bool {
-        !matches!(self, BlockoutShape::Wall { .. })
+        matches!(
+            self,
+            BlockoutShape::Stairs { .. } | BlockoutShape::Ramp { .. }
+        )
     }
 }
 
@@ -271,6 +293,11 @@ enum ShapeRepr {
         sill: f32,
         offset: f32,
     },
+    Platform {
+        width: f32,
+        depth: f32,
+        height: f32,
+    },
 }
 
 impl ShapeRepr {
@@ -283,7 +310,7 @@ impl ShapeRepr {
                 angle_degrees,
                 ..
             } => height.is_none() && angle_degrees.is_some(),
-            ShapeRepr::Wall { .. } => false,
+            ShapeRepr::Wall { .. } | ShapeRepr::Platform { .. } => false,
         }
     }
 }
@@ -353,6 +380,15 @@ impl From<ShapeRepr> for BlockoutShape {
                 sill,
                 offset,
             },
+            ShapeRepr::Platform {
+                width,
+                depth,
+                height,
+            } => BlockoutShape::Platform {
+                width,
+                depth,
+                height,
+            },
         }
     }
 }
@@ -415,6 +451,7 @@ mod tests {
             BlockoutShape::DEFAULT_DOOR_WALL,
             BlockoutShape::DEFAULT_WINDOW_WALL,
             BlockoutShape::DEFAULT_WALL,
+            BlockoutShape::DEFAULT_PLATFORM,
         ] {
             for pivot in BlockoutPivot::ALL {
                 let b = Blockout { shape, pivot };
@@ -433,6 +470,8 @@ mod tests {
         assert_eq!(BlockoutShape::DEFAULT_RAMP.name(), "ramp");
         assert_eq!(BlockoutShape::default().name(), "stairs");
         assert_eq!(BlockoutShape::DEFAULT_WINDOW_WALL.name(), "wall");
+        assert_eq!(BlockoutShape::DEFAULT_PLATFORM.name(), "platform");
+        assert!(!BlockoutShape::DEFAULT_PLATFORM.climbs());
     }
 
     #[test]

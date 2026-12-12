@@ -35,7 +35,7 @@ pub struct BlockoutEdit {
 }
 
 /// The shape kinds offered in the picker.
-const KINDS: [&str; 3] = ["Stairs", "Ramp", "Wall"];
+const KINDS: [&str; 4] = ["Stairs", "Ramp", "Wall", "Platform"];
 
 /// The openings a wall can have.
 const OPENINGS: [&str; 3] = ["None (solid)", "Door", "Window"];
@@ -46,6 +46,7 @@ fn kind_of(shape: &BlockoutShape) -> usize {
         BlockoutShape::Stairs { .. } => 0,
         BlockoutShape::Ramp { .. } => 1,
         BlockoutShape::Wall { .. } => 2,
+        BlockoutShape::Platform { .. } => 3,
     }
 }
 
@@ -126,8 +127,14 @@ pub fn switch_kind(shape: BlockoutShape, kind: usize) -> BlockoutShape {
             length,
         } => (width, Some((height, length))),
         BlockoutShape::Wall { length, .. } => (length, None),
+        BlockoutShape::Platform { width, .. } => (width, None),
     };
     let out = match kind {
+        3 => BlockoutShape::Platform {
+            width,
+            depth: climb.map_or(4.0, |(_, l)| l),
+            height: 0.5,
+        },
         2 => match BlockoutShape::DEFAULT_DOOR_WALL {
             BlockoutShape::Wall {
                 height,
@@ -198,6 +205,11 @@ pub fn summary(shape: &BlockoutShape) -> String {
                 )
             }
         }
+        BlockoutShape::Platform {
+            width,
+            depth,
+            height,
+        } => format!("Platform {width:.2} × {depth:.2} m, {height:.2} m thick"),
     }
 }
 
@@ -364,6 +376,30 @@ pub fn edit(u: &mut Ui, id: EntityId, b: &mut Blockout) -> BlockoutEdit {
                 widgets::drag_f32(u, thickness, 0.01, 0.01..=10.0).changed()
             });
             *c |= w;
+        }
+        BlockoutShape::Platform {
+            width,
+            depth,
+            height,
+        } => {
+            *c |= row_with_tip(
+                u,
+                "Width",
+                Some("Size along the piece's X axis (m)."),
+                |u| widgets::drag_f32(u, width, 0.05, 0.01..=1000.0).changed(),
+            );
+            *c |= row_with_tip(
+                u,
+                "Depth",
+                Some("Size along the piece's Z axis (m)."),
+                |u| widgets::drag_f32(u, depth, 0.05, 0.01..=1000.0).changed(),
+            );
+            *c |= row_with_tip(
+                u,
+                "Height",
+                Some("Thickness (m); the platform stands on its origin, its top this high."),
+                |u| widgets::drag_f32(u, height, 0.05, 0.01..=100.0).changed(),
+            );
         }
     }
     if matches!(b.shape, BlockoutShape::Wall { .. }) {

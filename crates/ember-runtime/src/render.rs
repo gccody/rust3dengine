@@ -75,8 +75,11 @@ use ember_renderer::{
     SpotLightDesc, TextureHandle, Tonemapper, UvTransform,
 };
 
+mod editable_meshes;
 mod model_loads;
 mod particle_draws;
+
+pub use editable_meshes::editable_mesh_parts;
 
 pub use model_loads::ModelLoad;
 
@@ -1318,6 +1321,8 @@ pub struct SceneRenderer {
     /// The underlying renderer.
     pub renderer: Renderer,
     primitives: HashMap<Primitive, MeshHandle>,
+    /// GPU meshes of the scene's editable meshes (see `editable_meshes`).
+    editable_meshes: editable_meshes::EditableCache,
     models: HashMap<String, CachedModel>,
     textures: HashMap<(String, TextureUse), CachedTexture>,
     environment: Option<EnvironmentKey>,
@@ -1729,6 +1734,7 @@ impl SceneRenderer {
         Ok(Self {
             renderer: Renderer::new(ctx, format)?,
             primitives: HashMap::new(),
+            editable_meshes: HashMap::new(),
             models: HashMap::new(),
             textures: HashMap::new(),
             environment: None,
@@ -2675,6 +2681,7 @@ impl SceneRenderer {
             }
         };
         self.extract_count += 1;
+        self.sweep_editable_meshes();
         let meshes = ember_core::profiler::scope("extract: meshes");
         // Only what changed since the last extraction of this view when the draws are still
         // there, else everything.
@@ -3803,6 +3810,37 @@ impl SceneRenderer {
                     lod: DrawLod::ALL,
                 });
             }
+            MeshSource::Editable(m) => {
+                // Slot 0 and slots without an asset use the renderer's own material
+                // (its asset or the inline one); slot `n` its `material_slots[n]` asset.
+                let main = self.asset_material(assets, mr).unwrap_or_else(|| {
+                    let mut m = mr.material.clone();
+                    mr.material_overrides.apply(&mut m);
+                    m
+                });
+                let main = self.material(ctx, assets, &main);
+                for (slot, handle) in self.editable(ctx, m) {
+                    let material = mr
+                        .material_slots
+                        .get(slot as usize)
+                        .and_then(|p| p.as_deref())
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string)
+                        .and_then(|p| self.slot_material(assets, mr, &p))
+                        .map_or(main, |m| self.material(ctx, assets, &m));
+                    self.draws.push(DrawItem {
+                        mesh: handle,
+                        material,
+                        transform,
+                        cast_shadows: mr.cast_shadows,
+                        single_sided_shadows: !mr.double_sided_shadows,
+                        decal_layers: mr.decal_layers,
+                        deform: None,
+                        fade,
+                        lod: DrawLod::ALL,
+                    });
+                }
+            }
             MeshSource::Gltf { path, node } => {
                 let Some(model) = self.model(ctx, assets, path) else {
                     return;
@@ -4648,6 +4686,10 @@ impl SceneRenderer {
             MeshSource::Primitive(p) => {
                 let h = self.primitive(ctx, *p);
                 self.renderer.mesh_bounds(h)
+            }
+            MeshSource::Editable(m) => {
+                let (min, max) = m.bounds()?;
+                Some(Aabb { min, max })
             }
             MeshSource::Gltf { path, node } => {
                 let model = self.model(ctx, assets, path)?;

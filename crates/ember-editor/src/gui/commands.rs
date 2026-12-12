@@ -3185,6 +3185,7 @@ pub fn create_blockout(
         "Wall" => Some(BlockoutShape::DEFAULT_WALL),
         "Wall with Door" => Some(BlockoutShape::DEFAULT_DOOR_WALL),
         "Wall with Window" => Some(BlockoutShape::DEFAULT_WINDOW_WALL),
+        "Platform" => Some(BlockoutShape::DEFAULT_PLATFORM),
         _ => None,
     };
     if let Some(shape) = parametric {
@@ -3200,6 +3201,9 @@ pub fn create_blockout(
             }
             BlockoutShape::Wall { .. } => {
                 format!("Created {preset} — size the opening in the inspector")
+            }
+            BlockoutShape::Platform { .. } => {
+                format!("Created {preset} — drag its handles or set width, depth and height")
             }
             _ => format!(
                 "Created {preset} — it climbs from where you placed it; the arrow points uphill"
@@ -3217,12 +3221,6 @@ pub fn create_blockout(
         let mut t = Transform::from_translation(ground);
         t.rotation = facing;
         match preset {
-            "Platform" => {
-                t.scale = Vec3::new(4.0, 0.5, 4.0);
-                t.translation.y += 0.25;
-                let _ = w.insert(root, MeshRenderer::primitive(Primitive::Cube, grey(0.6)));
-                solid(w, root);
-            }
             "Pillar" => {
                 t.scale = Vec3::new(0.5, 3.0, 0.5);
                 t.translation.y += 1.5;

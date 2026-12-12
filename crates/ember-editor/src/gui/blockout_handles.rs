@@ -136,6 +136,11 @@ pub fn extents(shape: &BlockoutShape) -> Vec3 {
             thickness,
             ..
         } => Vec3::new(length, height, thickness),
+        BlockoutShape::Platform {
+            width,
+            depth,
+            height,
+        } => Vec3::new(width, height, depth),
     }
 }
 
@@ -240,6 +245,23 @@ pub fn resized(shape: &BlockoutShape, h: Handle, value: f32) -> Option<BlockoutS
             }
             fit_opening(wall)
         }
+        BlockoutShape::Platform {
+            width,
+            depth,
+            height,
+        } => {
+            let (mut width, mut depth, mut height) = (width, depth, height);
+            match h {
+                Handle::Width | Handle::WidthStart => width = value.clamp(0.05, 1000.0),
+                Handle::Height => height = value.clamp(0.01, 100.0),
+                Handle::Length | Handle::LengthStart => depth = value.clamp(0.05, 1000.0),
+            }
+            BlockoutShape::Platform {
+                width,
+                depth,
+                height,
+            }
+        }
     };
     validate(&out).ok().map(|_| out)
 }
@@ -304,7 +326,7 @@ pub fn up_arrow(piece: &Blockout) -> Option<(Vec3, Vec3)> {
             let at = |z: f32| Vec3::new(0.0, (z - lo.z) / e.z * e.y + lift, z);
             (at(lo.z + margin), at(hi.z - margin))
         }
-        BlockoutShape::Wall { .. } => return None,
+        BlockoutShape::Wall { .. } | BlockoutShape::Platform { .. } => return None,
     })
 }
 
