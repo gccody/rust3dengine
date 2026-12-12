@@ -1366,3 +1366,57 @@ fn the_hierarchy_folds_and_packs_its_rows() {
     h.idle();
     assert_eq!(visible(&h), 0);
 }
+
+#[test]
+fn the_scatter_brush_shows_what_it_paints_and_where() {
+    use super::commands::Command;
+    let mut h = laptop();
+    // Two prefabs in the project.
+    for name in ["Crate", "Barrel"] {
+        let id = h.core.create_entity(name, None, None).unwrap();
+        h.core
+            .create_prefab(id, &format!("prefabs/{}.prefab.ron", name.to_lowercase()))
+            .unwrap();
+    }
+    super::assets::refresh(&mut h.core, &mut h.ui, true);
+    let ctx = h.ctx.clone();
+    super::commands::run(Command::ScatterTool, &ctx, &mut h.core, &mut h.ui);
+    // The panel sizes itself on its first frame.
+    h.idle();
+    h.idle();
+    assert!(h.ui.view_tools.scatter.on);
+    // One prefab starts ticked; the list names both and says how many.
+    assert_eq!(h.ui.view_tools.scatter.settings.prefabs.len(), 1);
+    assert!(
+        h.find_containing("1 of 2 painted").is_some(),
+        "{:?}",
+        h.texts().iter().map(|t| &t.0).collect::<Vec<_>>()
+    );
+    let barrel = h.find_containing("barrel").expect("the barrel row");
+    let crate_row = h.find_containing("crate").expect("the crate row");
+    assert!(barrel.height() > 0.0 && crate_row.height() > 0.0);
+    // The level-design filters are on, and named.
+    let s = &h.ui.view_tools.scatter.settings;
+    assert_eq!(
+        s.surfaces,
+        crate::core::scatter::ScatterSurfaces::StrokeStart
+    );
+    assert!(s.avoid_overlaps && s.max_slope <= 45.0);
+    assert!(h.find("Where the stroke starts").is_some());
+    assert!(h.find("Avoid overlapping objects").is_some());
+    assert!(h.find_containing("Max slope").is_some());
+    // Clicking a row ticks it; the count follows.
+    let untick = if h.ui.view_tools.scatter.settings.prefabs[0].contains("barrel") {
+        crate_row
+    } else {
+        barrel
+    };
+    h.click(untick.center());
+    h.idle();
+    assert_eq!(h.ui.view_tools.scatter.settings.prefabs.len(), 2);
+    assert!(h.find_containing("2 of 2 painted").is_some());
+    // The panel fits in the view.
+    let view = h.ui.viewport_rect;
+    let filters = h.find("Avoid overlapping objects").unwrap();
+    assert!(view.contains(filters.center()), "{filters:?} {view:?}");
+}

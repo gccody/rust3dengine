@@ -117,8 +117,14 @@ stays as it was and the drag sizes the new one (one **Undo**); a Shift+click
 without a drag adds nothing.
 
 **Tools → Scatter Props** (or the brush on the Place strip) paints prefabs
-onto surfaces: tick the prefabs, set the radius, density, size range, random
-rotation and alignment to the surface, and drag; **Shift+drag** erases.
+onto surfaces: tick the prefabs in the brush panel's list (painted ones are
+highlighted with a check, "1 of 3 painted"), set the radius, density, size
+range, random rotation and alignment to the surface, and drag; **Shift+drag**
+erases. Surface filters keep props where they belong: **Paint on** "Where the
+stroke starts" (the default: a stroke started on the floor leaves a wall's top
+alone), "Selected objects only" or "Anything under the brush"; **Max slope**
+(45° by default) skips steeper surfaces; **Avoid overlapping objects** skips
+spots where a prop would poke into a wall or another prop.
 Each stroke is one **Undo**, and the props go into a "Scatter: …" folder.
 A **prefab variant** (right-click a prefab in Assets → **Create variant**,
 or **Variant…** on a prefab instance in the inspector) is a new prefab that

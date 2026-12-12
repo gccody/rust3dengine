@@ -395,6 +395,45 @@ fn scatter_paints_and_erases_prefabs_one_stroke_per_step() {
         )
         .is_err()
     );
+    // Surface filters: only the selected Rock's top (none without a
+    // selection), only gentle slopes, no props poking into others.
+    for bad in [
+        json!({"prefabs": [path], "points": [[0, 0, 0]], "surfaces": "walls"}),
+        json!({"prefabs": [path], "points": [[0, 0, 0]], "max_slope": 120}),
+        json!({"prefabs": [path], "points": [[0, 0, 0]], "surfaces": "selected"}),
+    ] {
+        assert!(
+            call(&mut core, "level.scatter", bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+    // The Rock away from the default scene's cube.
+    core.world
+        .insert(
+            EntityId(rock),
+            Transform::from_translation(Vec3::new(-30.0, 0.5, 0.0)),
+        )
+        .unwrap();
+    core.world.update_global_transforms();
+    core.selection.set(Some(EntityId(rock)));
+    let r = ok(
+        &mut core,
+        "level.scatter",
+        json!({"prefabs": [path], "points": [[-30, 1, 0]], "radius": 3, "density": 5,
+               "surfaces": "selected", "max_slope": 30, "avoid_overlaps": true, "seed": 2}),
+    );
+    let on_rock = r["placed"].as_array().unwrap();
+    assert!(!on_rock.is_empty(), "{r}");
+    for id in on_rock {
+        let p = core
+            .world
+            .global_transform(EntityId(id.as_u64().unwrap()))
+            .translation();
+        assert!(
+            p.y > 1.4 && (p.x + 30.0).abs() <= 0.5 && p.z.abs() <= 0.5,
+            "{p}"
+        );
+    }
 }
 
 #[test]

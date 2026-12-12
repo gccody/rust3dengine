@@ -25,7 +25,7 @@ use ember_runtime::core::{EditorFlags, EntityId, Name, Tags, Transform, World};
 use serde::{Deserialize, Serialize};
 
 use super::{EditorCore, EditorResult, invalid, prefabs::prefab_error};
-use crate::snapping::surface_placement;
+use crate::snapping::{Aabb, surface_placement};
 
 /// Tag of the folders scattered props are put in.
 pub const SCATTER_TAG: &str = "scatter";
@@ -37,6 +37,39 @@ pub const MAX_DENSITY: f32 = 20.0;
 pub const MAX_PER_DAB: usize = 500;
 /// Most prefabs one brush paints with.
 pub const MAX_SOURCES: usize = 32;
+
+/// Which surfaces the brush paints on (Unreal's foliage filters).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScatterSurfaces {
+    /// Anything under the brush.
+    #[default]
+    Any,
+    /// Only the object the stroke starts on (the ground plane when it
+    /// starts there): painting the floor next to a wall leaves the wall's
+    /// top alone.
+    StrokeStart,
+    /// Only the selected objects (and their children).
+    Selected,
+}
+
+impl ScatterSurfaces {
+    /// Every choice, in menu order.
+    pub const ALL: [ScatterSurfaces; 3] = [
+        ScatterSurfaces::StrokeStart,
+        ScatterSurfaces::Selected,
+        ScatterSurfaces::Any,
+    ];
+
+    /// Display name.
+    pub fn label(self) -> &'static str {
+        match self {
+            ScatterSurfaces::Any => "Anything under the brush",
+            ScatterSurfaces::StrokeStart => "Where the stroke starts",
+            ScatterSurfaces::Selected => "Selected objects only",
+        }
+    }
+}
 
 /// How the brush scatters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -56,6 +89,13 @@ pub struct ScatterSettings {
     pub scale_max: f32,
     /// Tilt instances so their up follows the surface normal.
     pub align_to_normal: bool,
+    /// Which surfaces it paints on.
+    pub surfaces: ScatterSurfaces,
+    /// Steepest surface it paints on, in degrees from level (90: any).
+    pub max_slope: f32,
+    /// Skip spots where the prop would poke into another object (a wall,
+    /// a crate already there).
+    pub avoid_overlaps: bool,
 }
 
 impl Default for ScatterSettings {
@@ -68,6 +108,9 @@ impl Default for ScatterSettings {
             scale_min: 0.8,
             scale_max: 1.2,
             align_to_normal: false,
+            surfaces: ScatterSurfaces::Any,
+            max_slope: 90.0,
+            avoid_overlaps: false,
         }
     }
 }
@@ -91,6 +134,9 @@ impl ScatterSettings {
             return Err(invalid(
                 "scale_min and scale_max must be between 0.01 and 100, min ≤ max",
             ));
+        }
+        if !(s.max_slope.is_finite() && (0.0..=90.0).contains(&s.max_slope)) {
+            return Err(invalid("max_slope must be between 0 and 90 degrees"));
         }
         if s.prefabs.len() > MAX_SOURCES {
             return Err(invalid(format!("at most {MAX_SOURCES} prefabs per brush")));
@@ -151,6 +197,10 @@ pub struct ScatterStroke {
     /// The prefabs measured (path, saved root transform, geometry corners
     /// around the pivot), filled on the first dab.
     sources: Vec<(String, Transform, Vec<Vec3>)>,
+    /// The surface the stroke paints on with
+    /// [`ScatterSurfaces::StrokeStart`]: the object under the first dab
+    /// (`Some(None)`: the ground plane); `None` until the first dab.
+    start_surface: Option<Option<EntityId>>,
     /// Instances placed so far.
     pub placed: Vec<EntityId>,
     /// Instances erased so far.
@@ -165,6 +215,7 @@ impl ScatterStroke {
             rng: Rng::new(seed),
             folder: None,
             sources: Vec::new(),
+            start_surface: None,
             placed: Vec::new(),
             erased: 0,
         })
@@ -231,6 +282,47 @@ pub fn scattered(world: &World) -> Vec<EntityId> {
         .collect();
     out.sort();
     out
+}
+
+/// The object a hit on `entity` stands for when filtering surfaces: the
+/// one a click there selects (a blockout piece rather than its part, a
+/// prefab instance's root); `None` is the ground plane.
+fn surface_owner(world: &World, entity: Option<EntityId>) -> Option<EntityId> {
+    entity.map(|e| super::viewport::pick_target(world, e, &[]))
+}
+
+/// Is `entity` (a hit; `None` the ground plane) inside the subtree of one
+/// of `roots`?
+fn under_any(world: &World, entity: Option<EntityId>, roots: &BTreeSet<EntityId>) -> bool {
+    let mut at = entity;
+    while let Some(e) = at {
+        if roots.contains(&e) {
+            return true;
+        }
+        at = world.parent(e);
+    }
+    false
+}
+
+/// The slope of a surface with unit normal `n`, in degrees from level.
+pub fn slope_degrees(n: Vec3) -> f32 {
+    n.y.abs().clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+/// Does the box `prop` poke into any of `others` (by more than a
+/// centimetre, so resting on or touching one does not count)?
+fn overlaps_any(prop: Aabb, others: &[(EntityId, Aabb)], skip: Option<EntityId>) -> bool {
+    let e = Vec3::splat(0.01);
+    let (lo, hi) = (prop.min + e, prop.max - e);
+    others.iter().any(|(id, b)| {
+        Some(*id) != skip
+            && lo.x < b.max.x
+            && hi.x > b.min.x
+            && lo.y < b.max.y
+            && hi.y > b.min.y
+            && lo.z < b.max.z
+            && hi.z > b.min.z
+    })
 }
 
 /// A unit vector perpendicular to `n`.
@@ -339,6 +431,29 @@ impl EditorCore {
             .into_iter()
             .filter(|&f| is_scatter_folder(&self.world, f))
             .collect();
+        // Surface filters.
+        if s.surfaces == ScatterSurfaces::StrokeStart && stroke.start_surface.is_none() {
+            let under = self.raycast_surface(centre + n * lift, -n, &skip, true);
+            stroke.start_surface = Some(surface_owner(&self.world, under.and_then(|h| h.entity)));
+        }
+        let selected: BTreeSet<EntityId> = self.selection.ids().iter().copied().collect();
+        if s.surfaces == ScatterSurfaces::Selected && selected.is_empty() {
+            return Err(invalid(
+                "select the objects to paint on (the brush paints on selected objects only)",
+            ));
+        }
+        // Everything a prop must not poke into, props already scattered
+        // included (each new one joins the list).
+        let mut blockers = if s.avoid_overlaps {
+            let reach = Vec3::splat(s.radius + lift);
+            let near = Aabb {
+                min: centre - reach,
+                max: centre + reach,
+            };
+            self.mesh_boxes_near(&[], near)
+        } else {
+            Vec::new()
+        };
         let mut placed = 0;
         let tries = s.per_dab() * 3;
         for _ in 0..tries {
@@ -361,7 +476,18 @@ impl EditorCore {
             // heights still count as neighbours).
             if hit.distance > lift * 2.0
                 || taken.iter().any(|p| off_axis(*p, hit.point, n) < spacing)
+                || slope_degrees(hit.normal) > s.max_slope + 1e-3
             {
+                continue;
+            }
+            let on_surface = match s.surfaces {
+                ScatterSurfaces::Any => true,
+                ScatterSurfaces::StrokeStart => {
+                    stroke.start_surface == Some(surface_owner(&self.world, hit.entity))
+                }
+                ScatterSurfaces::Selected => under_any(&self.world, hit.entity, &selected),
+            };
+            if !on_surface {
                 continue;
             }
             let (path, saved, points) = &stroke.sources[pick];
@@ -374,6 +500,14 @@ impl EditorCore {
             let points: Vec<Vec3> = points.iter().map(|p| turn * (*p * size)).collect();
             let (pos, rotation) =
                 surface_placement(hit.point, hit.normal, start, s.align_to_normal, &points);
+            let mut prop_box = None;
+            if s.avoid_overlaps {
+                let delta = (rotation * start.inverse()).normalize();
+                prop_box = Aabb::from_points(points.iter().map(|p| pos + delta * *p));
+                if prop_box.is_some_and(|b| overlaps_any(b, &blockers, hit.entity)) {
+                    continue;
+                }
+            }
             let t = Transform {
                 translation: pos,
                 rotation,
@@ -388,6 +522,9 @@ impl EditorCore {
                 .set_parent_keep_world(root, Some(folder))
                 .map_err(|e| invalid(e.to_string()))?;
             taken.push(pos);
+            if let Some(b) = prop_box {
+                blockers.push((root, b));
+            }
             stroke.placed.push(root);
             placed += 1;
         }
@@ -740,5 +877,135 @@ mod tests {
         assert_eq!(core.history.undo_len(), undo);
         assert!(scattered(&core.world).is_empty());
         assert!(!core.is_editing());
+    }
+
+    /// A box mesh entity (a unit cube scaled) at `t`.
+    fn block(core: &mut EditorCore, name: &str, t: Transform) -> EntityId {
+        let id = core.create_entity(name, None, None).unwrap();
+        core.edit("block", |w, _| {
+            w.insert(
+                id,
+                MeshRenderer::primitive(Primitive::Cube, Default::default()),
+            )
+            .and_then(|_| w.insert(id, t))
+            .map_err(|e| invalid(e.to_string()))
+        })
+        .unwrap();
+        core.world.update_global_transforms();
+        id
+    }
+
+    #[test]
+    fn surface_filters_keep_props_off_walls_slopes_and_other_objects() {
+        let (_d, mut core, path) = project();
+        // A wall 2 m high beside where the brush paints the ground.
+        let wall = block(
+            &mut core,
+            "Wall",
+            Transform {
+                translation: Vec3::new(2.0, 1.0, 0.0),
+                scale: Vec3::new(1.0, 2.0, 8.0),
+                ..Default::default()
+            },
+        );
+        let wall_box = core.subtree_bounds(&[wall]).unwrap();
+        let s = ScatterSettings {
+            density: 2.0,
+            ..settings(&path)
+        };
+        let paint = |core: &mut EditorCore, s: &ScatterSettings| {
+            let (placed, _) = core
+                .scatter(s, &[(Vec3::ZERO, Vec3::Y)], 11, false)
+                .unwrap();
+            let boxes: Vec<Aabb> = placed
+                .iter()
+                .map(|&p| core.subtree_bounds(&[p]).unwrap())
+                .collect();
+            core.undo().unwrap();
+            boxes
+        };
+        let on_wall = |b: &Aabb| b.min.y > wall_box.max.y - 0.01;
+        let into_wall = |b: &Aabb| overlaps_any(*b, &[(wall, wall_box)], None);
+        // Anything under the brush: the wall's top gets props too, and
+        // some poke into the wall from the ground.
+        let any = paint(&mut core, &s);
+        assert!(any.iter().any(on_wall), "the brush covers the wall's top");
+        assert!(any.iter().any(|b| !on_wall(b) && into_wall(b)));
+        // Where the stroke starts (the ground): never the wall's top.
+        let start = ScatterSettings {
+            surfaces: ScatterSurfaces::StrokeStart,
+            ..s.clone()
+        };
+        let ground = paint(&mut core, &start);
+        assert!(!ground.is_empty());
+        assert!(!ground.iter().any(on_wall));
+        // Avoiding overlaps: nothing pokes into the wall.
+        let clear = paint(
+            &mut core,
+            &ScatterSettings {
+                avoid_overlaps: true,
+                ..start.clone()
+            },
+        );
+        assert!(!clear.is_empty());
+        assert!(!clear.iter().any(into_wall), "{clear:?}");
+        for (i, a) in clear.iter().enumerate() {
+            for b in &clear[i + 1..] {
+                assert!(
+                    !overlaps_any(*a, &[(wall, *b)], None),
+                    "props poke into each other: {a:?} {b:?}"
+                );
+            }
+        }
+        // Selected objects only: just the wall's top, and a clear error
+        // without a selection.
+        let selected = ScatterSettings {
+            surfaces: ScatterSurfaces::Selected,
+            ..s.clone()
+        };
+        core.selection.set(None);
+        let undo = core.history.undo_len();
+        assert!(
+            core.scatter(&selected, &[(Vec3::ZERO, Vec3::Y)], 1, false)
+                .is_err()
+        );
+        assert_eq!(
+            core.history.undo_len(),
+            undo,
+            "a refused stroke changes nothing"
+        );
+        core.selection.set(Some(wall));
+        let tops = paint(&mut core, &selected);
+        assert!(!tops.is_empty());
+        assert!(tops.iter().all(on_wall));
+        // A 50° slab (its ends slope 40°): painted with any slope, skipped
+        // when only gentle slopes are allowed.
+        let slab = block(
+            &mut core,
+            "Slab",
+            Transform {
+                translation: Vec3::new(40.0, 4.0, 0.0),
+                rotation: Quat::from_rotation_z(50f32.to_radians()),
+                scale: Vec3::new(8.0, 0.2, 8.0),
+            },
+        );
+        core.selection.set(Some(slab));
+        let at = [(Vec3::new(40.0, 4.0, 0.0), Vec3::Y)];
+        let (steep, _) = core.scatter(&selected, &at, 2, false).unwrap();
+        assert!(!steep.is_empty());
+        core.undo().unwrap();
+        let level_only = ScatterSettings {
+            max_slope: 30.0,
+            ..selected.clone()
+        };
+        let (none, _) = core.scatter(&level_only, &at, 2, false).unwrap();
+        assert!(none.is_empty());
+        assert!((slope_degrees(Vec3::new(0.0, 1.0, 0.0))).abs() < 1e-3);
+        // Bad slopes are refused.
+        let bad = ScatterSettings {
+            max_slope: f32::NAN,
+            ..s
+        };
+        assert!(bad.validated().is_err());
     }
 }

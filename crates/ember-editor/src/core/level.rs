@@ -633,6 +633,34 @@ impl EditorCore {
         reach: f32,
         max: usize,
     ) -> Vec<(EntityId, Aabb)> {
+        let mut out = self.mesh_boxes(exclude, near, reach);
+        let world = self.active_world();
+        for (_, id, _) in &mut out {
+            *id = super::viewport::pick_target(world, *id, &[]);
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        out.truncate(max);
+        out.into_iter().map(|(_, id, b)| (id, b)).collect()
+    }
+
+    /// World bounds of every visible, active mesh entity except `exclude`
+    /// (and their descendants) that touches the box `near`, each with the
+    /// mesh entity itself (what a surface ray cast reports as hit), in
+    /// ascending id order.
+    pub fn mesh_boxes_near(&mut self, exclude: &[EntityId], near: Aabb) -> Vec<(EntityId, Aabb)> {
+        let mut out = self.mesh_boxes(exclude, near, 0.0);
+        out.sort_by_key(|(_, id, _)| *id);
+        out.into_iter().map(|(_, id, b)| (id, b)).collect()
+    }
+
+    /// (distance to `near`, mesh entity, world bounds) of the visible,
+    /// active meshes but `exclude` within `reach` of `near`.
+    fn mesh_boxes(
+        &mut self,
+        exclude: &[EntityId],
+        near: Aabb,
+        reach: f32,
+    ) -> Vec<(f32, EntityId, Aabb)> {
         let (world, geo) = self.world_and_geometry();
         let skip = with_descendants(world, exclude);
         let mut out: Vec<(f32, EntityId, Aabb)> = Vec::new();
@@ -653,12 +681,10 @@ impl EditorCore {
             };
             let d = b.distance(near);
             if d <= reach {
-                out.push((d, super::viewport::pick_target(world, id, &[]), b));
+                out.push((d, id, b));
             }
         }
-        out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        out.truncate(max);
-        out.into_iter().map(|(_, id, b)| (id, b)).collect()
+        out
     }
 
     /// The scene vertex nearest to `point` within `max_distance`, ignoring
