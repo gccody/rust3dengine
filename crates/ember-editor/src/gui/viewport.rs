@@ -1580,48 +1580,30 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                     if snap_resp.clicked() {
                         commands::run(Command::ToggleSnap, &ctx, core, ui);
                     }
-                    snap_resp.context_menu(|m| {
-                        m.label(RichText::new("Snap increments").strong());
-                        let mut changed = false;
-                        m.horizontal(|m| {
-                            m.label(RichText::new("Move").small().color(PALETTE.text_dim));
-                            for v in [0.1f32, 0.25, 0.5, 1.0, 2.0] {
-                                let on = (ui.prefs.snap_translate - v).abs() < 1e-4;
-                                if m.add(egui::Button::new(format!("{v}")).selected(on))
-                                    .clicked()
-                                {
-                                    ui.prefs.snap_translate = v;
-                                    ui.prefs.snap = true;
-                                    changed = true;
-                                }
-                            }
-                        });
-                        changed |= widgets::f32_row(
-                            m,
-                            "Move",
-                            &mut ui.prefs.snap_translate,
-                            0.01,
-                            0.001..=1000.0,
-                        );
-                        changed |= widgets::f32_row(
-                            m,
-                            "Rotate (°)",
-                            &mut ui.prefs.snap_rotate,
-                            0.5,
-                            0.1..=180.0,
-                        );
-                        changed |= widgets::f32_row(
-                            m,
-                            "Scale",
-                            &mut ui.prefs.snap_scale,
-                            0.01,
-                            0.001..=100.0,
-                        );
-                        if changed {
-                            ui.prefs_dirty = true;
-                        }
-                    });
+                    // Clicks inside (presets, typed steps) keep it open.
+                    egui::Popup::context_menu(&snap_resp)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|m| snap_increments_menu(m, ui));
                     snap_step_fields(a, ui, bar.width() >= SNAP_FIELDS_WIDTH);
+                    // Every tool's increments and presets, whatever the
+                    // view's width (a laptop shows only the active tool's
+                    // field above).
+                    a.scope(|a| {
+                        a.spacing_mut().button_padding.x = 1.0;
+                        egui::containers::menu::MenuButton::from_button(
+                            egui::Button::new(
+                                RichText::new(icons::CARET_DOWN).size(11.0).color(PALETTE.text_dim),
+                            )
+                                .frame_when_inactive(false),
+                        )
+                        .config(
+                            egui::containers::menu::MenuConfig::new()
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                        )
+                        .ui(a, |m| snap_increments_menu(m, ui))
+                        .0
+                        .on_hover_text("Snap increments of move, rotate and scale, with presets");
+                    });
                     a.separator();
                     let surface = widgets::icon_toggle(
                         a,
@@ -1703,9 +1685,18 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
                         commands::run(quad, &ctx, core, ui);
                     }
                     view_tools::view_picker(a, core, ui);
-                    a.menu_button(RichText::new(format!("{}  View", icons::EYE)), |m| {
+                    // A narrow view (a laptop) shows the eye alone: both
+                    // toolbars fit side by side.
+                    let label = if bar.width() >= SNAP_FIELDS_WIDTH {
+                        format!("{}  View", icons::EYE)
+                    } else {
+                        icons::EYE.to_string()
+                    };
+                    a.menu_button(RichText::new(label), |m| {
                         super::view_menu::contents(m, core, ui);
-                    });
+                    })
+                    .response
+                    .on_hover_text("View options: shading, overlays, gizmos, camera");
                     let game_ui_tip = "Game UI preview: show the scene's menus and HUD in the \
                         view (they fade while a 3D object is selected; see View)";
                     if widgets::icon_toggle(a, ui.view.game_ui, icons::SQUARES_FOUR, game_ui_tip)
@@ -1741,6 +1732,68 @@ fn overlays(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, rect: Rect, bar
         place_palette::strip(&ctx, core, ui, band);
     }
     stats_overlay(&ctx, core, ui, rect);
+}
+
+/// The snapping popover (the caret beside the snap steps, or a right-click
+/// on the magnet): every tool's increment with presets, so rotate and scale
+/// steps are one click away in a narrow view too.
+fn snap_increments_menu(m: &mut Ui, ui: &mut UiState) {
+    m.label(RichText::new("Snap increments").strong());
+    let mut changed = false;
+    type Row<'a> = (&'a str, &'a [f32], &'a str);
+    let rows: [Row<'_>; 3] = [
+        ("Move", &[0.1, 0.25, 0.5, 1.0, 2.0], "m"),
+        ("Rotate", &[5.0, 15.0, 22.5, 45.0, 90.0], "°"),
+        ("Scale", &[0.05, 0.1, 0.25, 0.5, 1.0], "×"),
+    ];
+    for (i, (name, presets, unit)) in rows.into_iter().enumerate() {
+        let value = match i {
+            0 => &mut ui.prefs.snap_translate,
+            1 => &mut ui.prefs.snap_rotate,
+            _ => &mut ui.prefs.snap_scale,
+        };
+        m.horizontal(|m| {
+            m.add_sized(
+                [52.0, 18.0],
+                egui::Label::new(RichText::new(name).small().color(PALETTE.text_dim)),
+            );
+            for &v in presets {
+                let on = (*value - v).abs() < 1e-4;
+                if m.add(egui::Button::new(format!("{v}{unit}")).selected(on))
+                    .clicked()
+                {
+                    *value = v;
+                    ui.prefs.snap = true;
+                    changed = true;
+                }
+            }
+        });
+    }
+    m.separator();
+    changed |= widgets::f32_row(
+        m,
+        "Move (m)",
+        &mut ui.prefs.snap_translate,
+        0.01,
+        0.001..=1000.0,
+    );
+    changed |= widgets::f32_row(m, "Rotate (°)", &mut ui.prefs.snap_rotate, 0.5, 0.1..=180.0);
+    changed |= widgets::f32_row(
+        m,
+        "Scale (×)",
+        &mut ui.prefs.snap_scale,
+        0.01,
+        0.001..=100.0,
+    );
+    changed |= m
+        .checkbox(
+            &mut ui.prefs.snap,
+            "Snapping on (hold Ctrl while dragging for the opposite)",
+        )
+        .changed();
+    if changed {
+        ui.prefs_dirty = true;
+    }
 }
 
 /// The scene view width from which the toolbar shows the move, rotate and

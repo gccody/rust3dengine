@@ -230,7 +230,12 @@ fn dragging_a_splitter_sticks() {
 #[test]
 fn the_view_menu_fits_on_a_laptop_screen() {
     let mut h = laptop();
-    let view = h.find_containing("  View").expect("View menu");
+    // A laptop's View button is the eye alone (the toolbars fit side by side).
+    let bar = egui::Rect::from_min_max(
+        h.ui.viewport_rect.min - egui::vec2(0.0, 40.0),
+        egui::pos2(h.ui.viewport_rect.max.x, h.ui.viewport_rect.min.y + 40.0),
+    );
+    let view = h.find_in(super::icons::EYE, bar).expect("View menu");
     h.click(view.center());
     h.idle();
     let grid = h.find("Grid").expect("menu open");
@@ -1222,4 +1227,66 @@ fn a_crowded_tab_bar_lists_its_tabs_by_name_and_hides_stray_close_buttons() {
         (after.width() - before.width()).abs() < 0.5 && (after.min.x - before.min.x).abs() < 0.5,
         "{before:?} -> {after:?}"
     );
+}
+
+/// Priya on a laptop with the move tool active: the rotate and scale snap
+/// steps are one click away in the snapping popover.
+#[test]
+fn rotate_and_scale_snap_steps_are_reachable_on_a_laptop() {
+    let mut h = laptop();
+    assert!(h.ui.viewport_rect.width() < super::viewport::SNAP_FIELDS_WIDTH);
+    let view = h.ui.viewport_rect;
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(view.min.x, view.min.y - 40.0),
+        egui::pos2(view.max.x, view.min.y + 40.0),
+    );
+    let caret = h
+        .texts()
+        .iter()
+        .filter(|(t, r)| t == super::icons::CARET_DOWN && bar.contains(r.center()))
+        .map(|(_, r)| *r)
+        .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .expect("the snapping popover's caret in the toolbar");
+    h.click(caret.center());
+    h.idle();
+    assert!(
+        h.find("Rotate (°)").is_some(),
+        "the popover lists the rotate step"
+    );
+    let preset = h.find("15°").expect("a rotate preset");
+    h.click(preset.center());
+    h.idle();
+    assert_eq!(h.ui.prefs.snap_rotate, 15.0);
+    let scale = h.find("0.25×").expect("a scale preset");
+    h.click(scale.center());
+    h.idle();
+    assert_eq!(h.ui.prefs.snap_scale, 0.25);
+    assert!(h.ui.prefs.snap);
+}
+
+/// The scene view's two toolbars (tools on the left, view options on the
+/// right) never overlap on a laptop, whatever the active tool.
+#[test]
+fn the_scene_toolbars_fit_side_by_side_on_a_laptop() {
+    let mut h = laptop();
+    for mode in [
+        crate::gizmo::GizmoMode::Translate,
+        crate::gizmo::GizmoMode::Rotate,
+        crate::gizmo::GizmoMode::Scale,
+    ] {
+        h.ui.gizmo_mode = mode;
+        h.idle();
+        h.idle();
+        let rect = |id: &str| {
+            h.ctx
+                .memory(|m| m.area_rect(egui::Id::unique(id)))
+                .unwrap_or_else(|| panic!("{id}"))
+        };
+        let tools = rect("viewport_tools");
+        let view = rect("viewport_view");
+        assert!(
+            tools.max.x <= view.min.x,
+            "{mode:?}: tools {tools:?} run under the view options {view:?}"
+        );
+    }
 }

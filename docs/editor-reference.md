@@ -86,8 +86,10 @@ stretched; drag a piece's arrow handles to lengthen it from either end.
 Moves, turns and scales **snap** by default (like Unreal): the magnet in the
 Scene view's toolbar turns it off (**Tools → Toggle Snapping**), and the
 fields next to it are the move, rotate and scale increments (on a narrow view
-only the active tool's; `[` and `]` halve and double it, right-click the
-magnet for presets). Hold **Ctrl** while dragging to do the opposite for that
+only the active tool's; `[` and `]` halve and double it). The caret after
+them (or a right-click on the magnet) opens the snapping popover with every
+tool's increment and presets (0.5 m, 15°, 0.25×, …), so a laptop reaches the
+rotate and scale steps without switching tools. Hold **Ctrl** while dragging to do the opposite for that
 drag. Shift+drag and Alt+drag copies snap the same way.
 
 While you move pieces, **snap to objects** (the box toolbar button, **Tools →
