@@ -45,6 +45,7 @@ impl Tabs<'_> {
             Tab::Docs => format!("{}  Documentation", icons::BOOK_OPEN).into(),
             Tab::Library => format!("{}  Starter Content", icons::PACKAGE).into(),
             Tab::Connections => format!("{}  Connections", icons::LINK).into(),
+            Tab::Saves => format!("{}  Saves", icons::FLOPPY_DISK).into(),
             Tab::Profiler => {
                 let t = format!("{}  Profiler", icons::CHART_BAR);
                 if self.core.profiler.is_recording() {
@@ -163,6 +164,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Library => super::library::show(u, self.core, self.ui),
             Tab::Profiler => super::profiler_panel::show(u, self.core, self.ui),
             Tab::Connections => super::connections_panel::show(u, self.core, self.ui),
+            Tab::Saves => super::saves_panel::show(u, self.core, self.ui),
             Tab::Script(p) => {
                 let p = p.clone();
                 script_editor::show(u, self.core, self.ui, &p);
@@ -555,6 +557,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 Command::ShowDebug,
                 Command::ShowProfiler,
                 Command::ShowConnections,
+                Command::ShowSaves,
                 Command::ShowHistory,
             ] {
                 commands::menu_item(m, c, core, ui);
@@ -665,6 +668,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                     }
                 }
             });
+            commands::menu_item(m, Command::ShowSaves, core, ui);
         });
         m.menu_button("Help", |m| {
             commands::menu_item(m, Command::GettingStarted, core, ui);

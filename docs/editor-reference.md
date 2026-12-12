@@ -242,7 +242,9 @@ editor (or press **F9** on a line): a red dot marks a breakpoint. Press
 and the **Debug** panel shows the call stack, the local variables and the
 script's variables. Hover a name in the paused script to see its value;
 click a long value in the Debug panel to read all of it. Step with **F10**
-(over), **F11** (into) and **Shift+F11** (out), continue with **F5**. A step
+(over), **F11** (into) and **Shift+F11** (out), continue with **F5** (the
+Debug panel's buttons are labelled; hover a button, also the glyphs in the
+title bar, for its shortcut and what it does). A step
 past the end of a hook stops at the next line the game runs, and the Debug
 panel says where that is ("Now in camera.spk · on_update of Camera");
 stepping *out* of a hook simply continues. Right-click a line number for
@@ -269,7 +271,21 @@ skips the rest of that `on_update` every frame, so a HUD drawn after it
 disappears). **Console** shows the console; closing the banner hides it
 until the next error. An entity field (`export var target: entity`) that the
 script uses but that has no entity assigned shows a yellow "not set" note in
-the inspector. An enum field (`export var mode = Mode.Patrol`) is a dropdown
+the inspector.
+
+**Saves Inspector** (View → Saves, Play → Saves Inspector, or "save
+inspector" / "playerprefs" in the command palette) shows what the game has
+saved with `save.*` and `prefs.*`: every save slot of the play-mode store
+(newest first, with its display name, age, size, schema version and
+metadata) and the stored preferences, decoded into keys and values (lists,
+maps and structs unfold), with a filter. While the game runs it also shows
+the **working save** (what scripts have set but not committed yet) and the
+live preferences, refreshed every second. **Delete** removes a slot (click
+twice) and **Delete all saves…** starts fresh; the **Store** box picks where
+play mode keeps saves (in memory, the project's `.ember` folder, or the
+exported game's real player data folder).
+
+An enum field (`export var mode = Mode.Patrol`) is a dropdown
 of its variants, and an asset field (`export var enemy: prefab`, also
 `scene`, `material`, `sound`, `texture`, `model`) a file picker offering
 only that kind of file, which also takes files dragged from Assets; a saved

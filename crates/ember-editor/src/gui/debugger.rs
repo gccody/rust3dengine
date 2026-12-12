@@ -326,7 +326,7 @@ pub fn play_controls(m: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         };
         let b = egui::Button::new(RichText::new(cmd.icon()).size(16.0).color(color))
             .min_size(egui::vec2(32.0, 24.0));
-        let tip = format!("{} ({})", cmd.label(), cmd.shortcut_text(m.ctx()));
+        let tip = step_tooltip(cmd, m.ctx());
         if m.add(b).on_hover_text(tip).clicked() {
             let ctx = m.ctx().clone();
             commands::run(cmd, &ctx, core, ui);
@@ -557,22 +557,128 @@ fn signals(u: &mut Ui, core: &EditorCore) {
     });
 }
 
+/// Short button text of a debugger command ("Step Over").
+pub fn step_label(cmd: Command) -> &'static str {
+    match cmd {
+        Command::DebugContinue => "Continue",
+        Command::DebugPause => "Pause",
+        Command::DebugStepOver => "Step Over",
+        Command::DebugStepInto => "Step Into",
+        Command::DebugStepOut => "Step Out",
+        other => other.label(),
+    }
+}
+
+/// Tooltip of a debugger button: name, shortcut and what it does, so the
+/// glyph-only buttons of the title bar are learnable.
+pub fn step_tooltip(cmd: Command, ctx: &egui::Context) -> String {
+    let what = match cmd {
+        Command::DebugContinue => "Run until the next breakpoint.",
+        Command::DebugPause => "Stop the scripts at the next line they run.",
+        Command::DebugStepOver => {
+            "Run the current line and stop at the next one, without stopping inside the functions it calls."
+        }
+        Command::DebugStepInto => {
+            "Run to the first line of the function the current line calls (also through script handles), or to the next line."
+        }
+        Command::DebugStepOut => {
+            "Finish the current function and stop in the code that called it (for a signal, the function that emitted it)."
+        }
+        _ => "",
+    };
+    let name = step_label(cmd);
+    let head = match cmd.shortcut() {
+        Some(_) => format!("{name} ({})", cmd.shortcut_text(ctx)),
+        None => name.to_string(),
+    };
+    if what.is_empty() {
+        head
+    } else {
+        format!("{head}\n{what}")
+    }
+}
+
+/// The word of a debugger button in a narrow panel ("Over" for Step
+/// Over): the toolbar keeps a word beside every icon down to about
+/// 300 px, the width of a docked panel on a 1366 px laptop screen.
+pub fn step_word(cmd: Command) -> &'static str {
+    match cmd {
+        Command::DebugStepOver => "Over",
+        Command::DebugStepInto => "Into",
+        Command::DebugStepOut => "Out",
+        other => step_label(other),
+    }
+}
+
+/// How much text the Debug panel's buttons carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolbarText {
+    /// Icon and full name ("Step Over").
+    Full,
+    /// Icon and one word ("Over").
+    Short,
+    /// Icon only (the name is in the tooltip).
+    Icons,
+}
+
+const DEBUG_BUTTONS: [Command; 5] = [
+    Command::DebugContinue,
+    Command::DebugPause,
+    Command::DebugStepOver,
+    Command::DebugStepInto,
+    Command::DebugStepOut,
+];
+
+/// The most text that fits in `width` when the buttons' texts are
+/// `measure`d (`measure` gives a text's width in points): full names on
+/// one row when they fit, otherwise one word per button (wrapping to a
+/// second row in a narrow dock rather than dropping the words), and icons
+/// only when not even two short buttons fit on a row.
+pub fn toolbar_text(width: f32, spacing: f32, measure: impl Fn(&str) -> f32) -> ToolbarText {
+    let total = |word: fn(Command) -> &'static str| -> f32 {
+        DEBUG_BUTTONS
+            .iter()
+            .map(|&c| measure(&format!("{}  {}", c.icon(), word(c))) + 2.0 * BUTTON_PAD + spacing)
+            .sum()
+    };
+    let widest_two = 2.0
+        * DEBUG_BUTTONS
+            .iter()
+            .map(|&c| {
+                measure(&format!("{}  {}", c.icon(), step_word(c))) + 2.0 * BUTTON_PAD + spacing
+            })
+            .fold(0.0, f32::max);
+    if total(step_label) <= width {
+        ToolbarText::Full
+    } else if widest_two <= width {
+        ToolbarText::Short
+    } else {
+        ToolbarText::Icons
+    }
+}
+
+/// Horizontal padding egui adds inside a button (each side).
+const BUTTON_PAD: f32 = 4.0;
+
 fn toolbar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, ctx: &egui::Context) {
+    let font = egui::TextStyle::Button.resolve(u.style());
+    let spacing = u.spacing().item_spacing.x;
+    let mode = toolbar_text(u.available_width(), spacing, |t| {
+        u.painter()
+            .layout_no_wrap(t.to_string(), font.clone(), PALETTE.text)
+            .size()
+            .x
+    });
     u.horizontal_wrapped(|u| {
-        for cmd in [
-            Command::DebugContinue,
-            Command::DebugPause,
-            Command::DebugStepOver,
-            Command::DebugStepInto,
-            Command::DebugStepOut,
-        ] {
-            let tip = match cmd.shortcut() {
-                Some(_) => format!("{} ({})", cmd.label(), cmd.shortcut_text(ctx)),
-                None => cmd.label().to_string(),
-            };
+        for cmd in DEBUG_BUTTONS {
+            let tip = step_tooltip(cmd, ctx);
             let enabled = cmd.enabled(core);
-            let b = egui::Button::new(RichText::new(cmd.icon()).size(15.0))
-                .min_size(egui::vec2(28.0, 24.0));
+            let text = match mode {
+                ToolbarText::Full => RichText::new(format!("{}  {}", cmd.icon(), step_label(cmd))),
+                ToolbarText::Short => RichText::new(format!("{}  {}", cmd.icon(), step_word(cmd))),
+                ToolbarText::Icons => RichText::new(cmd.icon()).size(15.0),
+            };
+            let b = egui::Button::new(text).min_size(egui::vec2(28.0, 24.0));
             if u.add_enabled(enabled, b)
                 .on_hover_text(&tip)
                 .on_disabled_hover_text(&tip)
@@ -1280,6 +1386,25 @@ pub fn value_tooltip(u: &Ui, v: &DebugVar) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn debug_buttons_say_what_they_do_and_keep_words_when_narrow() {
+        use super::{ToolbarText, step_tooltip, toolbar_text};
+        let ctx = egui::Context::default();
+        let tip = step_tooltip(Command::DebugStepOut, &ctx);
+        assert!(tip.starts_with("Step Out ("), "{tip}");
+        assert!(tip.contains("called it"), "{tip}");
+        // About 7 points per character, like the default button font.
+        let measure = |t: &str| t.chars().count() as f32 * 7.0;
+        assert_eq!(toolbar_text(700.0, 4.0, measure), ToolbarText::Full);
+        assert_eq!(toolbar_text(350.0, 4.0, measure), ToolbarText::Short);
+        assert_eq!(
+            toolbar_text(290.0, 4.0, measure),
+            ToolbarText::Short,
+            "a docked panel at 1366 px keeps the words (on two rows)"
+        );
+        assert_eq!(toolbar_text(150.0, 4.0, measure), ToolbarText::Icons);
+    }
+
     use super::*;
     use ember_runtime::scripts::DebugFrame;
 

@@ -250,6 +250,9 @@ pub enum Command {
     /// Show the Connections panel (every signal connection of the scene
     /// and the prefabs).
     ShowConnections,
+    /// Show the Saves panel (the play-mode save slots and preferences, and
+    /// the running game's working save).
+    ShowSaves,
     /// Show the Undo History panel (every step; click one to go back to it).
     ShowHistory,
     /// Start or stop recording profiler frames.
@@ -452,6 +455,7 @@ impl Command {
         Command::ShowDebug,
         Command::ShowProfiler,
         Command::ShowConnections,
+        Command::ShowSaves,
         Command::ShowHistory,
         Command::ProfilerRecord,
         Command::ProfilerExport,
@@ -593,6 +597,7 @@ impl Command {
             Command::ShowDebug => "Show Debugger",
             Command::ShowProfiler => "Profiler",
             Command::ShowConnections => "Connections",
+            Command::ShowSaves => "Saves Inspector",
             Command::ShowHistory => "Undo History",
             Command::ProfilerRecord => "Start/Stop Profiler Recording",
             Command::ProfilerExport => "Export Profiler Trace",
@@ -782,6 +787,17 @@ impl Command {
                 "event dispatchers",
                 "broken connections",
             ],
+            Command::ShowSaves => &[
+                "save inspector",
+                "saves",
+                "save games",
+                "save data",
+                "save slots",
+                "player prefs",
+                "playerprefs",
+                "preferences data",
+                "prefs",
+            ],
             Command::ProfilerRecord => &["profile", "record frames", "capture"],
             Command::ProfilerExport => &["perfetto", "chrome tracing", "trace file"],
             Command::DebugToggleBreakpoint => &["break"],
@@ -903,6 +919,7 @@ impl Command {
             Command::ShowDebug => icons::BUG,
             Command::ShowProfiler => icons::CHART_BAR,
             Command::ShowConnections => icons::LINK,
+            Command::ShowSaves => icons::FLOPPY_DISK,
             Command::ShowHistory => icons::CLOCK,
             Command::ProfilerRecord => icons::RECORD,
             Command::ProfilerExport => icons::EXPORT,
@@ -1644,6 +1661,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
         | Command::DebugToggleBreakpoint
         | Command::ShowDebug => super::debugger::run(cmd, ctx, core, ui),
         Command::ShowConnections => super::connections_panel::run(cmd, ui),
+        Command::ShowSaves => super::saves_panel::run(cmd, ui),
         Command::ShowProfiler | Command::ProfilerRecord | Command::ProfilerExport => {
             super::profiler_panel::run(cmd, core, ui);
         }

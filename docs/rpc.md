@@ -115,7 +115,9 @@ written to the new store.
 `save.list`, `save.read` and `save.clear` inspect and reset whichever store
 is selected, with or without a running game; `save.write` seeds a slot (or
 the preferences) in the form `save.read` returns, so a test can start from a
-prepared save, and `save.delete` removes one slot.
+prepared save, and `save.delete` removes one slot. `save.working` returns
+the running game's document before it is committed. The editor's Saves
+panel (View → Saves, or Play → Saves Inspector) shows the same data.
 ## Animation
 
 `model.import` brings a glTF/GLB model into the scene; if it has animations its
@@ -644,6 +646,7 @@ ember-ctl -p my_game plugin.inspector '{"id": 412, "events": [{"plugin": "addons
 | `save.mode` | `mode?: "memory"\|"project"\|"user"` | Where play mode keeps saves and prefs (see above). Sets it when given; a running game switches at once (keeping its working save and preferences); fails, changing nothing, when the store is unavailable. Returns {mode}. |
 | `save.list` | `store?: "saves"\|"prefs" (saves)` | Slot names in the play-mode store. Returns {slots}. |
 | `save.read` | `slot: string, store?: "saves"\|"prefs" (saves)` | Decoded contents of a slot: {exists, values: {key: {type, value}}}. Corrupt slots are an error. |
+| `save.working` | `store?: "saves"\|"prefs" (saves)` | The running game's working save (what scripts set with `save.*`, before `save.commit`) or its preferences, in the `save.read` form: {playing, values}; values is empty when not playing. |
 | `save.write` | `slot: string, values: {key: {type, value}}, store?: "saves"\|"prefs" (saves), meta?: {string: string}, schema?: int, merge?: bool (false)` | Write a slot of the play-mode store, e.g. to seed a save before `play.start`. Values use the `save.read` form: types `int`, `float`, `bool`, `str`, `vec2`, `vec3`, `list` (value: `[{type, value}]`) and `map` (value: `{key: {type, value}}`). With `merge`, the values and metadata are added to the existing slot. The prefs store has the one slot `"prefs"` (the default there). Returns {slot, keys}. |
 | `save.delete` | `slot: string, store?: "saves"\|"prefs" (saves)` | Delete one slot of the play-mode store (and its backup). Returns {deleted}. |
 | `save.clear` | `store?: "saves"\|"prefs" (both)` | Delete every slot of the play-mode store. Returns {deleted}. |

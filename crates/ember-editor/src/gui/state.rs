@@ -43,6 +43,9 @@ pub enum Tab {
     Profiler,
     /// Every signal connection of the open document and the prefabs.
     Connections,
+    /// The Saves inspector: play-mode save slots, preferences and the
+    /// running game's working save.
+    Saves,
     /// An animation graph (`.animgraph.ron`) open in the graph editor.
     AnimGraph(String),
     /// A material graph (`.matgraph`) open in the node material editor.
@@ -321,6 +324,9 @@ pub struct ScriptDoc {
     /// Byte offset and line of the last right-click in the text (what the
     /// context menu acts on).
     pub context_at: Option<(usize, usize)>,
+    /// The run of edits Ctrl+Z currently undoes as one step (see
+    /// `script_editor::undo_boundary`).
+    pub undo_group: Option<super::script_editor::UndoGroup>,
 }
 
 impl ScriptDoc {
@@ -761,6 +767,8 @@ pub struct UiState {
     pub profiler: super::profiler_panel::ProfilerUi,
     /// The Connections panel's list and filter.
     pub connections: super::connections_panel::ConnectionsUi,
+    /// The Saves panel's selection and cached slot list.
+    pub saves: super::saves_panel::SavesUi,
     /// Pictures of the documentation window.
     pub doc_images: super::doc_images::DocImages,
     /// Who asked to read the system clipboard this frame (the app reads it
@@ -1036,6 +1044,7 @@ impl Default for UiState {
             extension_install: Default::default(),
             profiler: Default::default(),
             connections: Default::default(),
+            saves: Default::default(),
             doc_images: Default::default(),
             clipboard_wanted: None,
             clipboard_text: None,
@@ -1252,7 +1261,8 @@ impl UiState {
             | Tab::Library
             | Tab::Profiler
             | Tab::Sequence(_)
-            | Tab::Connections => Some(Tab::Console),
+            | Tab::Connections
+            | Tab::Saves => Some(Tab::Console),
             // Beside the scene view, so a tutorial is read while it is done.
             Tab::Hierarchy | Tab::Docs => None,
         };

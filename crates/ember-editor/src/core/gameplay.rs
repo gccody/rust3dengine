@@ -164,11 +164,35 @@ impl EditorCore {
 
     /// Reads and decodes one slot (`None` if it does not exist).
     pub fn read_save(&self, store: StoreKind, slot: &str) -> EditorResult<Option<SaveData>> {
+        Ok(self.read_save_sized(store, slot)?.map(|(data, _)| data))
+    }
+
+    /// Like [`EditorCore::read_save`], with the size of the slot's file in
+    /// bytes (for the Saves panel).
+    pub fn read_save_sized(
+        &self,
+        store: StoreKind,
+        slot: &str,
+    ) -> EditorResult<Option<(SaveData, usize)>> {
         let backend = self.play_save_backend()?;
         let bytes = backend.read(store, slot).map_err(save_error)?;
         bytes
-            .map(|b| SaveData::decode(&b).map_err(|e| EditorError::Io(e.to_string())))
+            .map(|b| {
+                SaveData::decode(&b)
+                    .map(|d| (d, b.len()))
+                    .map_err(|e| EditorError::Io(e.to_string()))
+            })
             .transpose()
+    }
+
+    /// The running game's working document: the save game scripts edit with
+    /// `save.*` (not yet committed to a slot) or its preferences (`prefs.*`).
+    /// `None` when not playing.
+    pub fn running_save(&self, store: StoreKind) -> Option<&SaveData> {
+        self.play.as_ref().map(|p| match store {
+            StoreKind::Saves => &p.sim.state.saves.data,
+            StoreKind::Prefs => &p.sim.state.saves.prefs,
+        })
     }
 
     /// Writes a decoded document to a slot of the play-mode store (seeding

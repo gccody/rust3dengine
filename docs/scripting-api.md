@@ -2069,7 +2069,7 @@ by older engines).
 map of field name to value, an array as a list, a map as a map (`int` and
 `bool` keys as text: `"3"`, `"true"`), an enum variant without values as
 its name (`"Hard"`) and one with values as `{"variant": "Hit", "values":
-[...]}`, a `quat` as a list of 4 floats; the editor's save inspector shows
+[...]}`, a `quat` as a list of 4 floats; the editor's Saves Inspector (View → Saves) shows
 them as such. Entities cannot be saved (handles change between runs): a
 type that contains `entity` is a compile error at the call. Nesting is
 limited to 16 levels of lists and maps.
