@@ -262,6 +262,14 @@ outdent the selected lines. Code blocks in the documentation have a
 **Copy** button, and Spark examples a **New script** button that puts the
 example in a new script and opens it.
 
+The editor's **⋮** menu (top right of a script) turns on **Soft wrap**
+(**Alt+Z**, as in VS Code): long lines continue on the next row instead of
+running off the edge. **Font ligatures** draws `->`, `!=`, `>=` … as joined
+symbols in code; they are off by default (every character shows as typed,
+like VS Code and the JetBrains IDEs) and never apply inside strings or
+comments, so `print("a -> b")` always shows the `->` you typed. Both are
+also in **File → Preferences → Script editor**.
+
 Prefer VS Code, Rider or another editor? **File → Preferences → External
 script editor** opens scripts there instead (double-click in Assets, console
 errors, the inspector's script button). Editors installed on your computer
@@ -279,7 +287,8 @@ Emacs, **Setup guide** opens [editor-setup.md](editor-setup.md).
 **Problems in a script.** If you make a mistake, the code is underlined with
 a red wavy line and the problem is listed below the code; click it to jump
 there (drag the handle above the list to show more problems or more code;
-double-click it for the default size). Hover the underlined code to read the message. Misspell a name — say
+double-click it for the default size). A script without problems keeps just
+one line there, so the code gets the room. Hover the underlined code to read the message. Misspell a name — say
 `self.positon` — and Spark suggests the one you meant ("did you mean
 `position`?"): click **Change to position** under the code to fix it. Yellow
 underlines are warnings: the script still runs, but something looks wrong,

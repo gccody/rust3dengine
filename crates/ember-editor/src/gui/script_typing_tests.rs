@@ -336,10 +336,19 @@ fn undo_after_typing_restores_the_text() {
 
 #[test]
 fn the_problems_strip_is_resized_by_dragging_its_handle() {
-    let mut h = editor();
+    // Enough problems to fill a taller strip (without any, it is one line).
+    let source: String = (0..9)
+        .map(|i| format!("fn f{i}() {{\n    let unused_{i} = {i}\n}}\n"))
+        .collect();
+    let mut h = Harness::new();
+    h.core.write_script(PATH, &source, false).unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, PATH);
+    for _ in 0..4 {
+        h.idle();
+    }
     let before = super::script_editor::problems_height(&h.ctx, 900.0);
     let strip = h
-        .find_containing("No problems in this script.")
+        .find_containing("unused variable `unused_0`")
         .expect("problems strip drawn");
     // The handle sits right above the strip's frame.
     let handle = egui::pos2(strip.center().x, strip.min.y - 4.0 - 3.0);
@@ -351,8 +360,41 @@ fn the_problems_strip_is_resized_by_dragging_its_handle() {
         "dragging up grew the strip: {before} -> {after}"
     );
     let moved = h
-        .find_containing("No problems in this script.")
+        .find_containing("unused variable `unused_0`")
         .expect("problems strip drawn");
     assert!(moved.min.y < strip.min.y - 100.0, "the strip starts higher");
-    assert_eq!(text(&h), FIRST, "the drag typed nothing");
+    assert_eq!(text(&h), source, "the drag typed nothing");
+}
+
+#[test]
+fn soft_wrap_keeps_long_lines_inside_the_editor() {
+    let mut h = Harness::new();
+    let long = format!("// {} end_of_the_long_line", "word ".repeat(80));
+    h.core.write_script(PATH, &long, false).unwrap();
+    super::script_editor::open(&mut h.core, &mut h.ui, PATH);
+    h.idle();
+    h.idle();
+    let panel = h.panel(&super::state::Tab::Script(PATH.into()));
+    let code = h.find_containing("end_of_the_long_line").unwrap();
+    assert!(
+        code.width() > panel.width(),
+        "off: the line runs past the edge"
+    );
+
+    let ctx = h.ctx.clone();
+    super::commands::run(
+        super::commands::Command::ToggleSoftWrap,
+        &ctx,
+        &mut h.core,
+        &mut h.ui,
+    );
+    assert!(h.ui.prefs.code_soft_wrap);
+    h.idle();
+    h.idle();
+    let code = h.find_containing("end_of_the_long_line").unwrap();
+    assert!(
+        code.right() <= panel.right() + 1.0,
+        "on: wrapped inside the panel ({code:?} in {panel:?})"
+    );
+    assert!(code.height() > 3.0 * 13.0, "on several rows: {code:?}");
 }

@@ -124,11 +124,14 @@ const MATCH_BG: Color32 = Color32::from_rgba_premultiplied(0x55, 0x31, 0x0e, 90)
 /// Background of the current find match.
 const CURRENT_MATCH_BG: Color32 = Color32::from_rgba_premultiplied(0xc2, 0x6e, 0x1f, 200);
 
-/// Builds a syntax-highlighted layout job for Spark source. `marks` are byte
-/// ranges to highlight (find matches); `current` is drawn more strongly.
 /// Words that are keywords only at the start of a top-level item.
 const CONTEXTUAL_KEYWORDS: [&str; 5] = ["pub", "signal", "interface", "implements", "test"];
 
+/// Builds a syntax-highlighted layout job for Spark source. `marks` are byte
+/// ranges to highlight (find matches); `current` is drawn more strongly.
+/// `font` draws the code; strings and comments always use the plain
+/// monospace font of its size, so ligatures (see
+/// [`super::theme::code_ligatures_family`]) never change text.
 pub fn highlight(
     source: &str,
     font: FontId,
@@ -138,7 +141,17 @@ pub fn highlight(
     let (tokens, _) = tokenize(source);
     let (in_type_args, generic_call) = type_arg_lists(&tokens);
     let mut job = LayoutJob::default();
-    let fmt = |color: Color32| TextFormat::simple(font.clone(), color);
+    // Strings and comments are text, not code: drawn without ligatures
+    // even when `font` has them (`"a -> b"` shows the `->` typed).
+    let plain = FontId::new(font.size, egui::FontFamily::Monospace);
+    let fmt = |color: Color32| {
+        let f = if color == syntax::STRING || color == syntax::COMMENT {
+            plain.clone()
+        } else {
+            font.clone()
+        };
+        TextFormat::simple(f, color)
+    };
     let mut pos = 0usize;
     let mut prev_kind: Option<&TokenKind> = None;
     let len = source.len();
@@ -849,6 +862,11 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
                 u.label(RichText::new("● unsaved").color(PALETTE.accent).small());
             }
             u.with_layout(egui::Layout::right_to_left(egui::Align::Center), |u| {
+                u.menu_button(RichText::new(icons::DOTS_THREE_VERTICAL).size(14.0), |m| {
+                    view_options_menu(m, &mut ui.prefs, &mut ui.prefs_save_now);
+                })
+                .response
+                .on_hover_text("Script editor options: soft wrap, font ligatures");
                 if widgets::icon_text_button(u, icons::FLOPPY_DISK, "Save")
                     .on_hover_text(super::commands::Command::Save.tip(u.ctx(), "Save and compile"))
                     .clicked()
@@ -937,6 +955,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     if has_focus {
         ui.debug.last_script = Some(path.to_string());
     }
+    let soft_wrap = ui.prefs.code_soft_wrap;
+    let font = code_font(ui.prefs.code_ligatures);
     let mut toggle_line: Option<usize> = None;
     let mut add_watch: Option<String> = None;
     // Gutter menu: edit the breakpoint at a line (`true`: as a logpoint).
@@ -1058,10 +1078,9 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
     // typing, which the user sets by dragging the handle above it (kept
     // with the editor's memory for every script).
     let avail = u.available_height();
-    let strip_h = problems_height(u.ctx(), avail);
+    let strip_h = strip_height(u.ctx(), avail, doc.diagnostics.len());
     let code_h = (avail - strip_h - 8.0 - SPLIT_H).max(80.0);
 
-    let font = FontId::monospace(13.0);
     let row_h = u.fonts_mut(|f| f.row_height(&font));
     // The diagnostics belong to the text last checked; the buffer is edited
     // below, so keep a copy (ranges that no longer fit are skipped).
@@ -1162,15 +1181,20 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
         typed_now = true;
     }
     let before = doc.text.clone();
-    let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, _wrap: f32| -> Arc<egui::Galley> {
+    let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, wrap: f32| -> Arc<egui::Galley> {
         let mut job = highlight(buf.as_str(), font.clone(), &marks, current);
+        if soft_wrap {
+            // Long lines continue on the next row, under the code (the
+            // gutter numbers only the first row of each line).
+            job.wrap.max_width = wrap;
+        }
         // Code that does nothing (an unused variable) is faded.
         diag::fade(&mut job, &diag::faded_ranges(buf.as_str(), &diagnostics));
         ui.fonts_mut(|f| f.layout_job(job))
     };
     let mut new_cursor: Option<usize> = None;
     let mut scroll_to: Option<egui::Rect> = None;
-    egui::ScrollArea::both()
+    egui::ScrollArea::new([!soft_wrap, true])
         .id_salt(("script_scroll", path))
         .max_height(code_h)
         .auto_shrink([false, false])
@@ -1705,7 +1729,12 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, path: &str) {
             }
         });
 
-    problems_splitter(u, avail);
+    if doc.diagnostics.is_empty() {
+        // One quiet line: nothing to resize.
+        u.add_space(SPLIT_H);
+    } else {
+        problems_splitter(u, avail, strip_h);
+    }
     // Diagnostics strip.
     let mut jump = None;
     let mut fix = None;
@@ -2153,6 +2182,51 @@ const SPLIT_H: f32 = 6.0;
 const DEFAULT_PROBLEMS_H: f32 = 84.0;
 /// Smallest problems strip (one line and its margins).
 const MIN_PROBLEMS_H: f32 = 32.0;
+/// Height of one problem line in the strip.
+const PROBLEM_ROW_H: f32 = 22.0;
+/// Size of the script editor's code font.
+pub const CODE_FONT_SIZE: f32 = 13.0;
+
+/// The script editor's code font: JetBrains Mono, with ligatures when
+/// Preferences → Font ligatures is on.
+pub fn code_font(ligatures: bool) -> FontId {
+    if ligatures {
+        FontId::new(CODE_FONT_SIZE, super::theme::code_ligatures_family())
+    } else {
+        FontId::monospace(CODE_FONT_SIZE)
+    }
+}
+
+/// The script editor's ⋮ menu: soft wrap and font ligatures (also in
+/// Preferences and the command palette).
+fn view_options_menu(m: &mut Ui, prefs: &mut super::state::Prefs, save: &mut bool) {
+    let wrap = super::commands::Command::ToggleSoftWrap.shortcut_text(m.ctx());
+    if m.checkbox(&mut prefs.code_soft_wrap, format!("Soft wrap  {wrap}"))
+        .on_hover_text("Wrap long lines at the editor's edge instead of scrolling sideways")
+        .changed()
+    {
+        *save = true;
+    }
+    if m.checkbox(&mut prefs.code_ligatures, "Font ligatures")
+        .on_hover_text(
+            "Draw -> != >= … as joined symbols in code (never inside strings or comments)",
+        )
+        .changed()
+    {
+        *save = true;
+    }
+}
+
+/// The problems strip's height for `count` problems: one line when there
+/// are none (the code gets the room), otherwise the user's height
+/// ([`problems_height`]) but no taller than the problems need.
+pub fn strip_height(ctx: &egui::Context, avail: f32, count: usize) -> f32 {
+    if count == 0 {
+        return MIN_PROBLEMS_H;
+    }
+    let need = 8.0 + (count as f32 + 1.0) * PROBLEM_ROW_H;
+    problems_height(ctx, avail).min(need.max(MIN_PROBLEMS_H))
+}
 
 fn problems_height_id() -> egui::Id {
     egui::Id::unique("script_problems_height")
@@ -2168,9 +2242,10 @@ pub fn problems_height(ctx: &egui::Context, avail: f32) -> f32 {
     h.clamp(MIN_PROBLEMS_H, max)
 }
 
-/// The drag handle above the problems strip: drag up for more problem
-/// lines, down for more code; a double click goes back to the default.
-fn problems_splitter(u: &mut Ui, avail: f32) {
+/// The drag handle above the problems strip (`shown` high now): drag up
+/// for more problem lines, down for more code; a double click goes back
+/// to the default.
+fn problems_splitter(u: &mut Ui, avail: f32, shown: f32) {
     let (rect, resp) = u.allocate_exact_size(
         egui::vec2(u.available_width(), SPLIT_H),
         egui::Sense::click_and_drag(),
@@ -2194,7 +2269,7 @@ fn problems_splitter(u: &mut Ui, avail: f32) {
     if resp.double_clicked() {
         ctx.data_mut(|d| d.insert_persisted(problems_height_id(), DEFAULT_PROBLEMS_H));
     } else if resp.dragged() {
-        let h = problems_height(&ctx, avail) - resp.drag_delta().y;
+        let h = shown - resp.drag_delta().y;
         let max = (avail - 120.0 - SPLIT_H).max(MIN_PROBLEMS_H);
         ctx.data_mut(|d| d.insert_persisted(problems_height_id(), h.clamp(MIN_PROBLEMS_H, max)));
     }
@@ -2824,6 +2899,51 @@ mod tests {
             .find(|s| s.byte_range.start.0 <= at && at < s.byte_range.end.0)
             .map(|s| s.format.color)
             .unwrap()
+    }
+
+    #[test]
+    fn ligatures_never_reach_strings_or_comments() {
+        let src = "let s = \"a -> b\" // x -> y\nif a != b { }";
+        let job = highlight(src, code_font(true), &[], None);
+        let family_of = |needle: &str| {
+            let at = src.find(needle).unwrap();
+            let section = job
+                .sections
+                .iter()
+                .find(|s| s.byte_range.start.0 <= at && at < s.byte_range.end.0)
+                .unwrap();
+            section.format.font_id.family.clone()
+        };
+        let ligatures = crate::gui::theme::code_ligatures_family();
+        assert_eq!(family_of("!="), ligatures, "code may join");
+        assert_eq!(
+            family_of("a -> b"),
+            egui::FontFamily::Monospace,
+            "strings never"
+        );
+        assert_eq!(
+            family_of("x -> y"),
+            egui::FontFamily::Monospace,
+            "comments never"
+        );
+        // Off (the default): plain everywhere.
+        let job = highlight(src, code_font(false), &[], None);
+        assert!(
+            job.sections
+                .iter()
+                .all(|s| s.format.font_id.family == egui::FontFamily::Monospace)
+        );
+    }
+
+    #[test]
+    fn the_problems_strip_is_one_line_without_problems() {
+        let ctx = egui::Context::default();
+        assert_eq!(strip_height(&ctx, 600.0, 0), MIN_PROBLEMS_H);
+        let one = strip_height(&ctx, 600.0, 1);
+        assert!(one > MIN_PROBLEMS_H && one <= DEFAULT_PROBLEMS_H, "{one}");
+        // Many problems get the user's height, never squeezing the code.
+        assert_eq!(strip_height(&ctx, 600.0, 40), DEFAULT_PROBLEMS_H);
+        assert!(strip_height(&ctx, 200.0, 40) <= 200.0 - 120.0);
     }
 
     #[test]

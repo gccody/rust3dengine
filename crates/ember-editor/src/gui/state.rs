@@ -388,6 +388,13 @@ pub struct Prefs {
     /// resume it on return. Off by default, like Unity: a game keeps
     /// running while you read docs or a chat next to it.
     pub pause_on_focus_loss: bool,
+    /// The script editor wraps long lines at its edge instead of scrolling
+    /// sideways (VS Code's word wrap, Alt+Z). Off by default.
+    pub code_soft_wrap: bool,
+    /// The script editor draws JetBrains Mono's ligatures (`->` as an
+    /// arrow) in code, never in strings or comments. Off by default, like
+    /// VS Code and the JetBrains IDEs: what you see is what you typed.
+    pub code_ligatures: bool,
     /// Orbiting turns around the selection (when it is in view) instead
     /// of the point the camera looks at.
     pub orbit_selection: bool,
@@ -477,6 +484,8 @@ impl Default for Prefs {
             surface_align: false,
             console_clear_on_play: true,
             pause_on_focus_loss: false,
+            code_soft_wrap: false,
+            code_ligatures: false,
             orbit_selection: true,
             direct_pick: false,
             hierarchy_compact: false,

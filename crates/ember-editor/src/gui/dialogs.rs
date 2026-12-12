@@ -1546,6 +1546,20 @@ pub fn show(ctx: &egui::Context, core: &mut EditorCore, ui: &mut UiState) {
                         c = true;
                     }
                     u.add_space(6.0);
+                    u.label(RichText::new("Script editor").color(PALETTE.text_dim));
+                    c |= widgets::row_with_tip(
+                        u,
+                        "Soft wrap long lines",
+                        Some("Wrap long lines at the editor's edge instead of scrolling sideways (Alt+Z, also in the editor's ⋮ menu)."),
+                        |u| widgets::checkbox(u, &mut ui.prefs.code_soft_wrap).changed(),
+                    );
+                    c |= widgets::row_with_tip(
+                        u,
+                        "Font ligatures",
+                        Some("Draw -> != >= … as joined symbols in code. Never inside strings or comments. Off by default: every character shows as typed."),
+                        |u| widgets::checkbox(u, &mut ui.prefs.code_ligatures).changed(),
+                    );
+                    u.add_space(6.0);
                     // Not sanitized while typing (an emptied command field would
                     // snap back); saved when the window closes.
                     if super::external_editor::prefs_section(u, ui) {

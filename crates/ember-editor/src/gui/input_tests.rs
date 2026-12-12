@@ -1648,7 +1648,12 @@ fn the_game_pauses_in_the_background_only_when_asked() {
 
     // Switched on from the Play menu's command: pauses, says why, resumes.
     let ctx = h.ctx.clone();
-    super::commands::run(Command::TogglePauseOnFocusLoss, &ctx, &mut h.core, &mut h.ui);
+    super::commands::run(
+        Command::TogglePauseOnFocusLoss,
+        &ctx,
+        &mut h.core,
+        &mut h.ui,
+    );
     assert!(h.ui.prefs.pause_on_focus_loss);
     window_focus_changed(&mut h.core, &mut h.ui, false);
     assert!(play_paused(&h));

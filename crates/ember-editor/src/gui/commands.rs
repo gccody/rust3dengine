@@ -312,6 +312,12 @@ pub enum Command {
     SignatureHelp,
     /// Script editor: comment or uncomment the selected lines.
     ToggleComment,
+    /// Script editor: wrap long lines at the panel's edge (or scroll
+    /// sideways).
+    ToggleSoftWrap,
+    /// Script editor: draw `->`, `!=`, `>=` … as ligatures (never inside
+    /// strings or comments).
+    ToggleCodeLigatures,
     /// A scene-view command (axis views, saved views, ruler, placement
     /// palette, grid height): see [`super::view_tools::ViewCmd`].
     View(ViewCmd),
@@ -505,6 +511,8 @@ impl Command {
         Command::RenameSymbol,
         Command::SignatureHelp,
         Command::ToggleComment,
+        Command::ToggleSoftWrap,
+        Command::ToggleCodeLigatures,
         Command::CloseTab,
         Command::ResetLayout,
         Command::CompactLayout,
@@ -657,6 +665,8 @@ impl Command {
             Command::RenameSymbol => "Rename Symbol…",
             Command::SignatureHelp => "Show Parameter Info",
             Command::ToggleComment => "Toggle Line Comment",
+            Command::ToggleSoftWrap => "Toggle Soft Wrap (Script Editor)",
+            Command::ToggleCodeLigatures => "Toggle Font Ligatures (Script Editor)",
             Command::View(v) => v.label(),
             Command::Mesh(m) => m.label(),
             Command::CloseTab => "Close Script Tab",
@@ -885,6 +895,8 @@ impl Command {
             Command::RenameSymbol => &["refactor"],
             Command::SignatureHelp => &["parameter hints", "arguments"],
             Command::ToggleComment => &["comment out", "uncomment"],
+            Command::ToggleSoftWrap => &["word wrap", "line wrap", "long lines"],
+            Command::ToggleCodeLigatures => &["ligatures", "arrow", "font"],
             Command::GettingStarted => &["tutorial", "help", "learn", "docs"],
             Command::InteractiveTutorial => {
                 &["tour", "walkthrough", "onboarding", "learn", "first game"]
@@ -1016,6 +1028,8 @@ impl Command {
             Command::RenameSymbol => icons::PENCIL_SIMPLE,
             Command::SignatureHelp => icons::INFO,
             Command::ToggleComment => icons::CODE,
+            Command::ToggleSoftWrap => icons::ARROW_U_UP_LEFT,
+            Command::ToggleCodeLigatures => icons::TEXT_AA,
             Command::View(v) => v.icon(),
             Command::Mesh(m) => m.icon(),
             Command::CloseTab => icons::X,
@@ -1091,6 +1105,8 @@ impl Command {
             Command::RenameSymbol => k(n, Key::F2),
             Command::SignatureHelp => k(cs, Key::Space),
             Command::ToggleComment => k(c, Key::Slash),
+            // VS Code's View: Toggle Word Wrap.
+            Command::ToggleSoftWrap => k(Modifiers::ALT, Key::Z),
             _ => None,
         }
     }
@@ -1200,7 +1216,8 @@ impl Command {
             | Command::FindReferences
             | Command::RenameSymbol
             | Command::SignatureHelp
-            | Command::ToggleComment => CommandScope::Script,
+            | Command::ToggleComment
+            | Command::ToggleSoftWrap => CommandScope::Script,
             _ => CommandScope::Global,
         }
     }
@@ -1836,6 +1853,24 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
             Some(path) => super::code_nav::run(cmd, ctx, core, ui, &path),
             None => ui.status(format!("{} works in a script tab", cmd.label())),
         },
+        Command::ToggleSoftWrap => {
+            ui.prefs.code_soft_wrap = !ui.prefs.code_soft_wrap;
+            ui.prefs_save_now = true;
+            ui.status(if ui.prefs.code_soft_wrap {
+                "Soft wrap on: long lines wrap at the script editor's edge"
+            } else {
+                "Soft wrap off: long lines scroll sideways"
+            });
+        }
+        Command::ToggleCodeLigatures => {
+            ui.prefs.code_ligatures = !ui.prefs.code_ligatures;
+            ui.prefs_save_now = true;
+            ui.status(if ui.prefs.code_ligatures {
+                "Font ligatures on (never inside strings or comments)"
+            } else {
+                "Font ligatures off: every character draws as typed"
+            });
+        }
         Command::CloseTab => match active_script(ui) {
             Some(path) => super::script_editor::request_close(ui, &path),
             None => ui.status("No script tab is active"),

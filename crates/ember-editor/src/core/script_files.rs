@@ -237,7 +237,10 @@ mod tests {
         )
         .unwrap();
         let notes = core.note_script_files(&changes(&["scripts/pickup.spk"]));
-        assert_eq!(notes, vec![ScriptFileNote::Added("scripts/pickup.spk".into())]);
+        assert_eq!(
+            notes,
+            vec![ScriptFileNote::Added("scripts/pickup.spk".into())]
+        );
         let last = core.log.entries().last().unwrap().clone();
         assert!(
             last.message
@@ -253,7 +256,10 @@ mod tests {
             .unwrap();
         std::fs::remove_file(dir.path().join("scripts/old.spk")).unwrap();
         let notes = core.note_script_files(&changes(&["scripts/old.spk"]));
-        assert_eq!(notes, vec![ScriptFileNote::Removed("scripts/old.spk".into())]);
+        assert_eq!(
+            notes,
+            vec![ScriptFileNote::Removed("scripts/old.spk".into())]
+        );
         let last = core.log.entries().last().unwrap().clone();
         assert_eq!(last.level, ember_runtime::LogLevel::Warn);
         assert_eq!(
@@ -275,7 +281,10 @@ mod tests {
                 .ends_with("(added outside the editor): no problems")
         );
         // Changes to other files cost nothing and say nothing.
-        assert!(core.note_script_files(&changes(&["textures/a.png"])).is_empty());
+        assert!(
+            core.note_script_files(&changes(&["textures/a.png"]))
+                .is_empty()
+        );
     }
 
     #[test]
@@ -284,7 +293,10 @@ mod tests {
         assert!(core.note_script_files(&changes(&[])).is_empty());
         core.write_asset_text("scripts/mine.spk", "fn on_start() {}\n")
             .unwrap();
-        assert!(core.note_script_files(&changes(&["scripts/mine.spk"])).is_empty());
+        assert!(
+            core.note_script_files(&changes(&["scripts/mine.spk"]))
+                .is_empty()
+        );
         core.rename_asset("scripts/mine.spk", "scripts/ours.spk")
             .unwrap();
         assert!(

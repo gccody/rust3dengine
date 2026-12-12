@@ -298,11 +298,8 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
     });
     u.separator();
 
-    let lines = console_lines_by_session(
-        &ui.console,
-        core.log.entries(),
-        core.play_session_starts(),
-    );
+    let lines =
+        console_lines_by_session(&ui.console, core.log.entries(), core.play_session_starts());
     // Forget expanded groups that no longer exist (log cleared).
     if !ui.console.expanded.is_empty() {
         let keys: BTreeSet<GroupKey> = lines.iter().map(group_key).collect();

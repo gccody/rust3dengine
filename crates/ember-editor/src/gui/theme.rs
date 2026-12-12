@@ -102,9 +102,47 @@ pub fn icon_family() -> FontFamily {
     FontFamily::Name("Icons".into())
 }
 
-/// Builds the font definitions: Inter for text, JetBrains Mono for code,
-/// Phosphor for icons (as a fallback in every family so icon glyphs can be
-/// mixed into any label).
+/// Font family of code with JetBrains Mono's ligatures (`->` drawn as an
+/// arrow, `!=` as a crossed `=`). Only the script editor uses it, and only
+/// for code outside strings and comments, when Preferences → Font
+/// ligatures is on; [`FontFamily::Monospace`] never joins characters.
+pub fn code_ligatures_family() -> FontFamily {
+    FontFamily::Name("CodeLigatures".into())
+}
+
+/// The bytes of a TrueType/OpenType font with its glyph substitutions
+/// (`GSUB`: JetBrains Mono's ligatures and contextual alternates) switched
+/// off, so every character draws as itself. The table stays in the file
+/// under the tag `GSUC`, which no shaper reads; that tag sorts right after
+/// `GSUB`, so the table directory stays sorted. Fonts without a `GSUB`
+/// table (or that do not parse) come back unchanged.
+pub fn without_ligatures(font: &[u8]) -> Vec<u8> {
+    let mut out = font.to_vec();
+    let Some(count) = font
+        .get(4..6)
+        .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+    else {
+        return out;
+    };
+    let tags = (0..count).map(|i| 12 + i * 16);
+    if tags
+        .clone()
+        .any(|at| font.get(at..at + 4) == Some(b"GSUC".as_slice()))
+    {
+        return out;
+    }
+    for at in tags {
+        if out.get(at..at + 4) == Some(b"GSUB".as_slice()) {
+            out[at..at + 4].copy_from_slice(b"GSUC");
+        }
+    }
+    out
+}
+
+/// Builds the font definitions: Inter for text, JetBrains Mono for code
+/// (without ligatures, plus [`code_ligatures_family`] with them), Phosphor
+/// for icons (as a fallback in every family so icon glyphs can be mixed
+/// into any label).
 pub fn fonts() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let add = |fonts: &mut FontDefinitions, name: &str, bytes: &'static [u8]| {
@@ -122,11 +160,12 @@ pub fn fonts() -> FontDefinitions {
         "InterSemiBold",
         include_bytes!("../../assets/fonts/Inter-SemiBold.ttf"),
     );
-    add(
-        &mut fonts,
-        "JetBrainsMono",
-        include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf"),
+    const MONO: &[u8] = include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
+    fonts.font_data.insert(
+        "JetBrainsMono".to_owned(),
+        FontData::from_owned(without_ligatures(MONO)).into(),
     );
+    add(&mut fonts, "JetBrainsMonoLigatures", MONO);
     let mut phosphor = FontData::from_static(include_bytes!("../../assets/fonts/Phosphor.ttf"));
     // Icons sit slightly low in the em box next to Inter; nudge them up.
     phosphor.tweak.y_offset_factor = 0.08;
@@ -154,6 +193,14 @@ pub fn fonts() -> FontDefinitions {
     fonts
         .families
         .insert(icon_family(), vec!["Phosphor".to_owned()]);
+    fonts.families.insert(
+        code_ligatures_family(),
+        vec![
+            "JetBrainsMonoLigatures".to_owned(),
+            "JetBrainsMono".to_owned(),
+            "Phosphor".to_owned(),
+        ],
+    );
     // Keep egui's bundled fonts (emoji, CJK-less fallback) after ours.
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         if let Some(list) = fonts.families.get(&family).cloned() {
@@ -168,6 +215,15 @@ pub fn fonts() -> FontDefinitions {
                 }
             }
             fonts.families.insert(bold_family(), bold);
+        }
+    }
+    // Code with ligatures falls back like the plain code font.
+    if let Some(list) = fonts.families.get(&FontFamily::Monospace).cloned() {
+        let code = fonts.families.entry(code_ligatures_family()).or_default();
+        for f in list {
+            if !code.contains(&f) {
+                code.push(f);
+            }
         }
     }
     fonts
@@ -305,6 +361,51 @@ pub fn linear_rgb(c: [f32; 3]) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How `text` draws in `family`: each glyph's atlas rectangle.
+    fn glyph_shapes(ctx: &egui::Context, text: &str, family: FontFamily) -> Vec<String> {
+        let galley = ctx.fonts_mut(|f| {
+            f.layout_no_wrap(text.to_owned(), FontId::new(13.0, family), Color32::WHITE)
+        });
+        galley.rows[0]
+            .glyphs
+            .iter()
+            .map(|g| format!("{:?}", g.uv_rect))
+            .collect()
+    }
+
+    #[test]
+    fn only_the_ligature_family_joins_characters() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        let plain = glyph_shapes(&ctx, "a -> b != c", FontFamily::Monospace);
+        let joined = glyph_shapes(&ctx, "a -> b != c", code_ligatures_family());
+        assert_eq!(plain.len(), joined.len(), "same columns either way");
+        assert_ne!(
+            plain, joined,
+            "the ligature font draws `->` and `!=` joined"
+        );
+        // Without ligatures `-` and `>` keep their own shapes: the same
+        // glyph sizes as when they stand apart.
+        let size = |g: &String| {
+            g.split("size:")
+                .nth(1)
+                .and_then(|r| r.split(']').next())
+                .map(str::to_owned)
+        };
+        let alone = glyph_shapes(&ctx, "- >", FontFamily::Monospace);
+        assert_eq!(size(&plain[2]), size(&alone[0]));
+        assert_eq!(size(&plain[3]), size(&alone[2]));
+        // A font without the table is untouched.
+        assert_eq!(without_ligatures(b"tiny"), b"tiny".to_vec());
+        // The glyphs drawn above are uploaded with the next frame.
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+    }
 
     #[test]
     fn fonts_register_every_family() {
