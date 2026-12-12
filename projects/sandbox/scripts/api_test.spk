@@ -58,6 +58,8 @@ var scores: {str: int}
 // asset type (`prefab`, `sound`, ...) a file picker; both are plain values
 // in code (asset paths are `str`).
 enum Stance { Guard, Roam, Flee }
+// The schema of assets/data/probe_item.data.ron (a data asset).
+struct ProbeItem { name: str = "?", count: int = 1, weight: float = 0.5, tint: color = vec3(0, 0, 0), stance: Stance = Stance.Guard, parts: [SaveItem] }
 export var stance = Stance.Roam
 export var crate_prefab: prefab = "prefabs/crate.prefab.ron"
 export var no_sound: sound
@@ -2226,6 +2228,14 @@ fn gameplay_services_checks() {
     check(save.delete("api_values"), "save.delete of script values")
     prefs.set_value("api_item", SaveItem { name: "lamp", count: 2 })
     check(prefs.get_value("api_item", SaveItem { name: "" }).count == 2 and prefs.remove("api_item"), "prefs.set_value / get_value")
+
+    // ---- data assets
+    let item = data.load<ProbeItem>("assets/data/probe_item.data.ron")
+    check(item.name == "Lantern" and item.count == 3 and item.tint.y == 0.75 and item.stance == Stance.Roam, "data.load of a typed data asset")
+    check(item.weight == 0.5 and item.parts.len() == 2 and item.parts[0].count == 1 and item.parts[1].count == 2, "data.load: missing fields take their defaults")
+    check(data.exists("assets/data/probe_item.data.ron") and not data.exists("assets/data/none.data.ron"), "data.exists")
+    check(data.list("assets/data").len() >= 1 and data.list("assets/data")[0] == "assets/data/probe_item.data.ron", "data.list")
+    check(save.get_value<SaveItem>("missing", SaveItem {}).count == 1, "a generic call can name its type")
 
     // ---- slot metadata, schema versions and background saves
     save.clear()

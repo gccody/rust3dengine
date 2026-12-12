@@ -202,6 +202,9 @@ pub struct FieldDef {
     pub(crate) ty: Type,
     /// The declared default (a constant) or the type's default.
     pub(crate) default: Value,
+    /// The host asset or value type the field was declared with (`icon:
+    /// texture`, `tint: color`), like [`ExportInfo::asset`](crate::ExportInfo::asset).
+    pub(crate) asset: Option<Rc<str>>,
 }
 
 impl FieldDef {
@@ -221,6 +224,14 @@ impl FieldDef {
     #[must_use]
     pub fn default(&self) -> &Value {
         &self.default
+    }
+
+    /// The host asset or value type the field was declared with
+    /// (`texture`, `prefab`, `color`): editors pick its widget by the name;
+    /// the field has the type it stands for.
+    #[must_use]
+    pub fn asset(&self) -> Option<&str> {
+        self.asset.as_deref()
     }
 }
 
@@ -860,11 +871,13 @@ pub(crate) fn unset_fn_type() -> Rc<StructType> {
                     name: Rc::from(FN_TAG_FIELD),
                     ty: Type::Int,
                     default: Value::Int(-1),
+                    asset: None,
                 },
                 FieldDef {
                     name: Rc::from(FN_DEPTH_FIELD),
                     ty: Type::Int,
                     default: Value::Int(0),
+                    asset: None,
                 },
             ],
         ));
@@ -1011,6 +1024,7 @@ mod tests {
                     name: Rc::from(*n),
                     ty: t.clone(),
                     default: t.default_value(),
+                    asset: None,
                 })
                 .collect(),
         ))

@@ -382,10 +382,12 @@ impl<'r, C> Checker<'r, C> {
                 Some(e) if ty != Type::Unit => self.field_default(&f.name, &ty, e),
                 _ => ty.default_value(),
             };
+            let asset = self.asset_type_of(&f.ty).map(|a| Rc::from(a.as_str()));
             fields.push(FieldDef {
                 name: Rc::from(f.name.name.as_str()),
                 ty,
                 default,
+                asset,
             });
         }
         Rc::new(StructType::new(name, self.unit().path.to_string(), fields))

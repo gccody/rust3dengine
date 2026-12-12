@@ -404,7 +404,7 @@ over RPC (`test.run`); see "Testing" in `docs/scripting-api.md`.
 
 An enum field (`export var mode = Mode.Patrol`) is a dropdown
 of its variants, and an asset field (`export var enemy: prefab`, also
-`scene`, `material`, `sound`, `texture`, `model`) a file picker offering
+`scene`, `material`, `sound`, `texture`, `model`, `data`) a file picker offering
 only that kind of file, which also takes files dragged from Assets; a saved
 choice that no longer exists (a deleted prefab, a renamed variant) is
 flagged in yellow (`script.exports` lists the fields with their choices

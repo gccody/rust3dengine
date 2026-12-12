@@ -412,6 +412,22 @@ fn value_typed_exports_name_their_kind_and_keep_their_type() {
     let m = compile_ok("struct color { r: float }\nexport var c: color");
     assert_eq!(m.exports()[0].name, "c.r");
     assert_eq!(m.exports()[0].asset, None);
+    // Struct fields keep the asset or value type they were declared with,
+    // for editors of data built from the struct.
+    let m = compile_ok("struct Item { tint: color, drop: prefab, n: int }");
+    let fields: Vec<(&str, Option<&str>, &Type)> = m.structs()[0]
+        .fields()
+        .iter()
+        .map(|f| (f.name(), f.asset(), f.ty()))
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            ("tint", Some("color"), &Type::Vec3),
+            ("drop", Some("prefab"), &Type::Str),
+            ("n", None, &Type::Int)
+        ]
+    );
 }
 
 #[test]

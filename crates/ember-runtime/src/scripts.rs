@@ -201,6 +201,8 @@ pub enum Hook {
     NetConnected,
     /// `on_disconnected(reason)`, when a client's online game ended
     NetDisconnected,
+    /// `on_data_changed(path)`, when a data asset the game loaded changed
+    DataChanged,
 }
 
 impl Hook {
@@ -233,6 +235,7 @@ impl Hook {
             Hook::PeerLeft => crate::net::PEER_LEFT_HOOK,
             Hook::NetConnected => crate::net::CONNECTED_HOOK,
             Hook::NetDisconnected => crate::net::DISCONNECTED_HOOK,
+            Hook::DataChanged => crate::bindings_data::DATA_CHANGED_HOOK,
         }
     }
 }
@@ -468,6 +471,7 @@ pub struct ScriptRuntime {
     on_montage_ended: HookId,
     /// `on_peer_joined`, `on_peer_left`, `on_connected`, `on_disconnected`.
     net_hooks: [HookId; 4],
+    on_data_changed: HookId,
     vm: Vm,
     modules: HashMap<String, CompiledScript>,
     /// Per entity, the kinds of runtime error it reported (at most
@@ -658,6 +662,7 @@ impl ScriptRuntime {
             .ok_or_else(|| "the on_late_update hook is not registered".to_string())?;
         let on_destination_reached = hook(crate::bindings_nav::DESTINATION_REACHED_HOOK)?;
         let on_montage_ended = hook(crate::montage::MONTAGE_ENDED_HOOK)?;
+        let on_data_changed = hook(crate::bindings_data::DATA_CHANGED_HOOK)?;
         let net_hooks = [
             hook(crate::net::PEER_JOINED_HOOK)?,
             hook(crate::net::PEER_LEFT_HOOK)?,
@@ -695,6 +700,7 @@ impl ScriptRuntime {
             sequence_hooks,
             on_montage_ended,
             net_hooks,
+            on_data_changed,
             vm,
             modules: HashMap::new(),
             last_errors: HashMap::new(),
@@ -980,6 +986,7 @@ impl ScriptRuntime {
             Hook::PeerLeft => self.net_hooks[1],
             Hook::NetConnected => self.net_hooks[2],
             Hook::NetDisconnected => self.net_hooks[3],
+            Hook::DataChanged => self.on_data_changed,
         }
     }
 

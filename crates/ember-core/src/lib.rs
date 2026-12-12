@@ -65,6 +65,7 @@ pub mod blockout;
 pub mod changes;
 pub mod compact;
 pub mod components;
+pub mod data_asset;
 pub mod decal;
 pub mod editable_mesh;
 pub mod editor_flags;

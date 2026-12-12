@@ -1254,6 +1254,7 @@ mod tests {
                 name: Rc::from(format!("f{i}").as_str()),
                 ty: Type::Int,
                 default: Value::Int(0),
+                asset: None,
             })
             .collect();
         Rc::new(StructType::new("P".into(), "t.spk".into(), fields))

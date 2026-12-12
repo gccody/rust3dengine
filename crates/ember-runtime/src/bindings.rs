@@ -387,6 +387,7 @@ pub const ASSET_TYPES: &[(&str, &[&str])] = &[
     ("sound", &[".wav", ".ogg", ".mp3", ".flac"]),
     ("texture", &[".png", ".jpg", ".jpeg"]),
     ("model", &[".glb", ".gltf"]),
+    ("data", &[ember_core::data_asset::DATA_EXTENSION]),
 ];
 
 /// The file extensions of asset type `name` (see [`ASSET_TYPES`]).
@@ -441,6 +442,7 @@ pub fn build_registry() -> Result<(HostRegistry<GameState>, StandardHooks), Stri
     crate::bindings_rebind::register(&mut r)?;
     crate::bindings_players::register(&mut r)?;
     crate::bindings_save::register(&mut r)?;
+    crate::bindings_data::register(&mut r)?;
     crate::bindings_steam::register(&mut r)?;
     crate::bindings_net::register(&mut r)?;
     crate::bindings_platform::register(&mut r)?;

@@ -298,6 +298,24 @@ pub fn sanitize_file_stem(name: &str) -> String {
     }
 }
 
+/// The shipped data assets (`.data.ron`) that cannot be read, one line each.
+fn data_asset_problems(source: &FsAssetSource) -> Vec<String> {
+    source
+        .list()
+        .into_iter()
+        .filter(|p| ember_core::data_asset::is_data_path(p) && is_packable(p))
+        .filter_map(|p| {
+            let text = match source.read_string(&p) {
+                Ok(t) => t,
+                Err(e) => return Some(format!("{p}: {e}")),
+            };
+            ember_core::data_asset::parse_data_asset(&text)
+                .err()
+                .map(|e| format!("{p}: {e}"))
+        })
+        .collect()
+}
+
 /// Returns `true` for project files that belong in the bundle.
 pub fn is_packable(path: &str) -> bool {
     let first = path.split('/').next().unwrap_or("");
@@ -368,6 +386,8 @@ pub fn export_game(
     {
         problems.push(e);
     }
+    // A broken data asset would stop the script that loads it.
+    problems.extend(data_asset_problems(&source));
     if !problems.is_empty() {
         return Err(ExportError::Validation(problems));
     }
@@ -1227,6 +1247,52 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(!tmp.path().join("out").exists());
+    }
+
+    #[test]
+    fn export_fails_on_broken_data_assets_and_ships_good_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        create_project(&proj, "G").unwrap();
+        std::fs::create_dir_all(proj.join("items")).unwrap();
+        std::fs::write(
+            proj.join("items/sword.data.ron"),
+            "(script: \"scripts/items.spk\", schema: \"Item\", values: {\"damage\": 3})",
+        )
+        .unwrap();
+        assert!(is_packable("items/sword.data.ron"));
+        std::fs::write(proj.join("items/bad.data.ron"), "(script: ").unwrap();
+        let err = export_game(
+            &options(
+                proj.clone(),
+                tmp.path().join("out"),
+                fake_player(tmp.path()),
+            ),
+            |_| Vec::new(),
+        )
+        .unwrap_err();
+        match err {
+            ExportError::Validation(v) => {
+                assert_eq!(v.len(), 1, "{v:?}");
+                assert!(
+                    v[0].starts_with("items/bad.data.ron: not a data asset"),
+                    "{v:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        std::fs::remove_file(proj.join("items/bad.data.ron")).unwrap();
+        let report = export_game(
+            &options(proj, tmp.path().join("out"), fake_player(tmp.path())),
+            |_| Vec::new(),
+        )
+        .unwrap();
+        let pak = PakAssetSource::open(&report.bundle).unwrap();
+        assert!(
+            pak.read_string("items/sword.data.ron")
+                .unwrap()
+                .contains("damage")
+        );
     }
 
     #[test]

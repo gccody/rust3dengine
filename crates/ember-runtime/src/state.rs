@@ -242,6 +242,8 @@ pub struct GameState {
     pub asset_uploads: AssetUploadQueue,
     pub(crate) scenes: SceneState,
     pub(crate) asset_watch: AssetWatch,
+    /// Data assets scripts loaded (`data.load`).
+    pub(crate) data: crate::bindings_data::DataCache,
     /// Outcome of the last finished background commit (`""` = success).
     pub(crate) save_error: String,
     /// The entity whose script hook is running (attributes sounds started
@@ -397,6 +399,7 @@ impl GameState {
             asset_uploads: AssetUploadQueue::default(),
             scenes: SceneState::default(),
             asset_watch: AssetWatch::default(),
+            data: crate::bindings_data::DataCache::default(),
             current_entity: None,
             text_input_owner: None,
             voice_owners: HashMap::new(),

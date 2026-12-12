@@ -1191,9 +1191,15 @@ impl Simulation {
         let assets = self.state.assets.clone();
         let files = self.state.asset_watch.changed(assets.as_ref());
         let mut models_changed = false;
+        let mut data_changed = Vec::new();
         for path in files {
             if path == self.settings.input_actions {
                 self.reload_input_actions();
+                changed.push(path);
+                continue;
+            }
+            if self.state.data.invalidate(&path) {
+                data_changed.push(path.clone());
                 changed.push(path);
                 continue;
             }
@@ -1226,6 +1232,11 @@ impl Simulation {
         }
         for p in &changed {
             self.state.log.info("engine", format!("reloaded {p}"));
+        }
+        // Scripts load changed data assets again (`on_data_changed`).
+        for p in data_changed {
+            self.scripts
+                .call_all(&mut self.state, Hook::DataChanged, &[Value::str(&p)]);
         }
         changed.sort();
         changed.dedup();

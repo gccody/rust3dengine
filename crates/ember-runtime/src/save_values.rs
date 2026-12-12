@@ -220,6 +220,26 @@ fn read(
         (SaveValue::Str(s), Type::Str) => Value::str(s),
         (SaveValue::Vec2(v), Type::Vec2) => Value::Vec2(Vec2::from_array(*v)),
         (SaveValue::Vec3(v), Type::Vec3) => Value::Vec3(Vec3::from_array(*v)),
+        // Data assets and hand-edited files write vectors as lists.
+        (SaveValue::List(c), Type::Vec2 | Type::Vec3) => {
+            let c: Vec<f32> = c
+                .iter()
+                .map(|v| match v {
+                    SaveValue::Float(f) => Some(*f as f32),
+                    SaveValue::Int(i) => Some(*i as f32),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            match (ty, &c[..]) {
+                (Type::Vec2, &[x, y]) if x.is_finite() && y.is_finite() => {
+                    Value::Vec2(Vec2::new(x, y))
+                }
+                (Type::Vec3, &[x, y, z]) if x.is_finite() && y.is_finite() && z.is_finite() => {
+                    Value::Vec3(Vec3::new(x, y, z))
+                }
+                _ => return None,
+            }
+        }
         (SaveValue::List(c), Type::Quat) => {
             let c: Vec<f32> = c
                 .iter()

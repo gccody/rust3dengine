@@ -1,0 +1,14 @@
+(
+  script: "scripts/api_test.spk",
+  schema: "ProbeItem",
+  values: {
+    "name": "Lantern",
+    "count": 3,
+    "tint": [1.0, 0.75, 0.5],
+    "stance": "Roam",
+    "parts": [
+      {"name": "wick"},
+      {"name": "glass", "count": 2},
+    ],
+  },
+)

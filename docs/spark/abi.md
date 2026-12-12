@@ -547,7 +547,7 @@ and the checker warns when a constant default does not end in one of the
 Errors: `InvalidName` (not an identifier), `Reserved` (a built-in type
 name), `Duplicate`. A script's own struct, enum or imported script of the
 same name takes precedence. Ember registers `prefab`, `scene`, `material`,
-`sound`, `texture` and `model` (`ember_runtime::bindings::ASSET_TYPES`).
+`sound`, `texture`, `model` and `data` (`ember_runtime::bindings::ASSET_TYPES`).
 
 **Value types.**
 

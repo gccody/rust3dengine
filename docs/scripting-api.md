@@ -50,6 +50,7 @@ entity the script is attached to (in ascending entity-id order).
 | `fn on_connected()` | This client joined the game (`net.id()` is its player id now). |
 | `fn on_disconnected(reason: str)` | This client could not join, was kicked or timed out, or the host ended the game. |
 | `fn on_net_message(from: int, msg: T)` | A network message of type `T` arrived from player `from` (`net.send`, `net.broadcast`). One handler per type; several kinds of message share an enum. |
+| `fn on_data_changed(path: str)` | A data asset the game loaded changed on disk while it runs (edited in the inspector or another program; never in an exported game): load it again. See [Data assets](#data-assets). |
 
 Network hooks run at the start of the frame too, after the UI hooks.
 
@@ -81,7 +82,7 @@ vector or entity picker, and three kinds that need a declaration:
   variants keeps every entity's choice; a variant renamed away is flagged
   under the field (the default runs until you pick another).
 * **Asset references.** The asset types `prefab`, `scene`, `material`,
-  `sound`, `texture` and `model` are paths (`str`) in code, but an
+  `sound`, `texture`, `model` and `data` ([data assets](#data-assets)) are paths (`str`) in code, but an
   exported one is a file picker offering only that kind of file, with
   search, Enter to pick, drag and drop from **Assets**, and a warning when
   the file has been moved or deleted. A default of the wrong kind
@@ -2392,6 +2393,69 @@ fn on_collision(other: entity) {
     }
 }
 ```
+
+## Data assets
+
+A *data asset* is a file of values for a script `struct`: item
+definitions, enemy stats, wave tables, dialogue lines (Unity's
+ScriptableObject, Godot's custom Resource). The struct is the schema,
+the file (`.data.ron`) holds one value of it, and designers edit it in
+the inspector with a widget per field instead of touching code.
+
+```spark
+enum Rarity { Common, Rare, Legendary }
+struct Item {
+    name: str = "Item"
+    damage: int = 1
+    cooldown: float = 0.5
+    tint: color = vec3(1, 1, 1)
+    rarity: Rarity = Rarity.Common
+    drop: prefab
+}
+
+export var item_file: data = "items/sword.data.ron"
+var item: Item
+
+fn on_start() {
+    item = data.load<Item>(item_file)
+    print(f"{item.name} hits for {item.damage}")
+}
+
+// Edited while the game runs: use the new values right away.
+fn on_data_changed(path: str) {
+    if path == item_file {
+        item = data.load<Item>(item_file)
+    }
+}
+```
+
+Create a data asset with **Assets → New → Data Asset…** (pick the struct,
+name the file), or `data.create` over RPC. Selecting it shows its fields
+in the inspector: numbers, text, check boxes, colour pickers for `color`,
+dropdowns for enums, file pickers for asset fields (`prefab`, `texture`,
+...), lists and nested structs. A field left at its declared default is
+not written to the file, so changing the default in the struct changes
+every asset that did not set it.
+
+`data.load<Item>(path)` names the struct, and the result is an ordinary
+`Item`. The struct can live in any script: one shared by several scripts
+usually has a file of its own (`scripts/items.spk`), which the others
+import and name as `data.load<items.Item>(path)`.
+
+| Function | |
+|---|---|
+| `data.load<T>(path: str) -> T` | The data asset at `path` as a `T`, which must be the struct the file names (else a script error), with no entities or functions in it. Fields the file lacks take their declared defaults; a field holding a value of the wrong type takes its default too, with one warning per file in the console, so a struct can gain, lose or change fields after its data exists. Files are read once and cached. |
+| `data.exists(path: str) -> bool` | Whether `path` is a data asset of the game. |
+| `data.list(folder: str) -> [str]` | The data assets in `folder` and its subfolders (`""` for all), sorted: load every item of `items/` without listing them in code. |
+
+`export var f: data` is a field that picks a `.data.ron` file (its value
+is the path). In the file, values are plain RON: numbers, `"text"`,
+`true`, lists `[...]`, maps `{"key": value}`; a `vec3` or `color` is a
+list of three numbers, an enum variant its name (`"Rare"`), a variant
+with values `{"variant": "Hit", "values": [3]}`, a nested struct a map of
+its fields. Data assets ship in exported games; export stops with the
+file and the reason when one cannot be read. The `on_data_changed` hook
+runs on every script, after the frame's asset changes were applied.
 
 ## `steam`
 

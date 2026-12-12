@@ -516,11 +516,13 @@ impl<C> Checker<'_, C> {
                 name: Rc::from(FN_TAG_FIELD),
                 ty: Type::Int,
                 default: Value::Int(-1),
+                asset: None,
             },
             FieldDef {
                 name: Rc::from(FN_DEPTH_FIELD),
                 ty: Type::Int,
                 default: Value::Int(0),
+                asset: None,
             },
         ];
         for (name, _, ty, _, _) in &captures {
@@ -528,6 +530,7 @@ impl<C> Checker<'_, C> {
                 name: Rc::from(name.as_str()),
                 ty: ty.clone(),
                 default: ty.default_value(),
+                asset: None,
             });
         }
         let unit_path = self.unit().path.to_string();

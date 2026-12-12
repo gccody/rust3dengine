@@ -490,7 +490,7 @@ let GRAVITY = 9.81               // immutable
   default before the script runs. Without an initializer an enum export
   starts at its first variant.
 * **Asset types.** A host may declare asset type names (Ember: `prefab`,
-  `scene`, `material`, `sound`, `texture`, `model`). They can be written
+  `scene`, `material`, `sound`, `texture`, `model`, `data`). They can be written
   wherever a type goes and mean `str` — a project path — so their values
   mix freely with strings (`world.instantiate(enemy, pos)`). Their purpose
   is the export: `export var enemy: prefab = "prefabs/grunt.prefab.ron"`

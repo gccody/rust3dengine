@@ -20,6 +20,7 @@ pub mod bindings;
 pub mod bindings_animation;
 pub mod bindings_audio;
 mod bindings_character;
+pub mod bindings_data;
 mod bindings_input;
 mod bindings_lighting;
 pub mod bindings_lookdev;
