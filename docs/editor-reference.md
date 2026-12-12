@@ -159,7 +159,9 @@ Alt+drag (Xfce, Cinnamon, MATE, Openbox…) both become **Ctrl+Alt+drag**
 (Ctrl then does not invert snapping), and the scene view says so while Alt is
 held over a handle. The editor reads the window manager's setting at start-up
 and also notices when the window moves under an Alt+drag, switching at once
-(Preferences › Scene View › Orbit modifier picks another combination). For exact moves press
+(Preferences › Scene View › Orbit modifier picks another combination; Help ›
+Keyboard Shortcuts lists the keys in effect). Holding the keys and pressing the
+button at the same moment on a lit handle duplicates too. For exact moves press
 **G** (grab), **Shift+E** (rotate) or **Shift+R** (scale) over the Scene
 view, then **X**, **Y** or **Z** to lock an axis (twice for the object's own
 axis), type a number such as `2` or `-90`, and **Enter** (or a click) to

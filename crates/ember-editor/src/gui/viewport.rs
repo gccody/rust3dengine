@@ -441,14 +441,16 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
         && !ui.view_tools.modal_release;
     // Alt+drag on a gizmo handle duplicates the selection and drags the
     // copies (Unreal) instead of orbiting: decided at the press, from the
-    // handle under the cursor.
+    // handle under the cursor. That is the one lit last frame, with or
+    // without the modifiers then: they often arrive in the same frame as
+    // the press (Kenji's Ctrl+Alt+drag orbited although the arrow was lit).
     if ctx.input(|i| i.pointer.primary_pressed()) && response.hovered() {
         ui.view_tools.alt_duplicate = view_tools::alt_duplicate_press(
             true,
             modifiers,
             ui.prefs.orbit_modifier.effective(),
             ui.gizmo_mode,
-            ui.view_tools.alt_handle,
+            ui.view_tools.alt_handle.or(ui.hovered_axis),
         );
     }
     let nav = if navigating_here {

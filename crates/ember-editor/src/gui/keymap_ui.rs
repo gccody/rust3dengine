@@ -361,24 +361,13 @@ fn body(u: &mut Ui, ui: &mut UiState, map: &Keymap) {
                 .striped(true)
                 .spacing([24.0, 4.0])
                 .show(u, |u| {
-                    for (k, v) in [
-                        ("Right mouse + drag", "Look around (WASD / Q E to fly, Shift faster, scroll = speed)"),
-                        ("Middle mouse + drag", "Pan (Shift: orbit, Ctrl: zoom; swap in Preferences → Middle drag)"),
-                        ("Alt + left drag", "Orbit around the selection"),
-                        ("Right drag (orthographic view)", "Pan"),
-                        ("Hold V (move tool)", "Vertex snap: drag a vertex onto another"),
-                        ("Hold S while moving", "Drop onto the surface under the cursor"),
-                        ("Right click (ruler)", "End the measurement"),
-                        ("Mouse wheel", "Zoom"),
-                        ("Double-click (hierarchy)", "Frame the entity"),
-                        ("Ctrl / Shift + click", "Add to selection"),
-                        ("Left drag on empty space", "Box select"),
-                        ("Hold Ctrl while dragging", "Snap"),
-                        ("X / Y / Z (grab, rotate, scale)", "Lock to the axis; again: its local axis; again: free"),
-                        ("Digits, - and Backspace (grab, rotate, scale)", "Type an exact distance, angle or factor"),
-                        ("Enter or click / Esc or right click", "Apply / cancel the grab, rotate or scale"),
-                        ("Shift + Esc", "Release the mouse from the game"),
-                    ] {
+                    for (k, v) in mouse_bindings(ui.prefs.orbit_modifier) {
+                        if !filter.is_empty()
+                            && !k.to_lowercase().contains(&filter)
+                            && !v.to_lowercase().contains(&filter)
+                        {
+                            continue;
+                        }
                         u.label(v);
                         u.label(RichText::new(k).monospace().color(PALETTE.accent));
                         u.end_row();
@@ -389,6 +378,71 @@ fn body(u: &mut Ui, ui: &mut UiState, map: &Keymap) {
                 "Scene commands (Select All, Delete, Duplicate, tools, Frame, …) work while the Scene view or the Hierarchy has the keyboard: click there first.",
             );
         });
+}
+
+/// The mouse bindings the shortcut list shows, `(binding, what it does)`,
+/// with the orbit and duplicate-drag modifiers in effect on this desktop
+/// (Ctrl+Alt where the window manager takes Alt+drag, or the
+/// Preferences choice).
+pub fn mouse_bindings(orbit: super::view_tools::OrbitModifier) -> Vec<(String, String)> {
+    let gesture = orbit.effective().label();
+    let rows: [(&str, &str); 18] = [
+        (
+            "Right mouse + drag",
+            "Look around (WASD / Q E to fly, Shift faster, scroll = speed)",
+        ),
+        (
+            "Middle mouse + drag",
+            "Pan (Shift: orbit, Ctrl: zoom; swap in Preferences → Middle drag)",
+        ),
+        (
+            "{G} + left drag",
+            "Orbit around the selection (Preferences → Scene View → Orbit modifier)",
+        ),
+        ("{G} + right drag", "Zoom"),
+        (
+            "Alt + middle drag",
+            "Orbit (always, whatever the orbit modifier)",
+        ),
+        (
+            "{G} + drag a gizmo handle",
+            "Duplicate the selection and drag the copies (move, rotate, scale)",
+        ),
+        ("Right drag (orthographic view)", "Pan"),
+        (
+            "Hold V (move tool)",
+            "Vertex snap: drag a vertex onto another",
+        ),
+        (
+            "Hold S while moving",
+            "Drop onto the surface under the cursor",
+        ),
+        ("Right click (ruler)", "End the measurement"),
+        ("Mouse wheel", "Zoom"),
+        ("Double-click (hierarchy)", "Frame the entity"),
+        ("Ctrl / Shift + click", "Add to selection"),
+        ("Left drag on empty space", "Box select"),
+        ("Hold Ctrl while dragging", "Snap"),
+        (
+            "X / Y / Z (grab, rotate, scale)",
+            "Lock to the axis; again: its local axis; again: free",
+        ),
+        (
+            "Digits, - and Backspace (grab, rotate, scale)",
+            "Type an exact distance, angle or factor",
+        ),
+        (
+            "Enter or click / Esc or right click",
+            "Apply / cancel the grab, rotate or scale",
+        ),
+    ];
+    rows.iter()
+        .map(|(k, v)| (k.replace("{G}", gesture), v.to_string()))
+        .chain(std::iter::once((
+            "Shift + Esc".to_string(),
+            "Release the mouse from the game".to_string(),
+        )))
+        .collect()
 }
 
 fn preset_row(u: &mut Ui, ui: &mut UiState) -> bool {
@@ -550,6 +604,29 @@ pub fn prefs_section(u: &mut Ui, ui: &mut UiState) -> bool {
 mod tests {
     use super::*;
     use egui::{Key, Modifiers};
+
+    #[test]
+    fn the_mouse_list_names_the_orbit_and_duplicate_keys_in_effect() {
+        use super::super::view_tools::OrbitModifier;
+        let find = |rows: &[(String, String)], what: &str| {
+            rows.iter()
+                .find(|(_, v)| v.starts_with(what))
+                .map(|(k, _)| k.clone())
+                .unwrap()
+        };
+        let rows = mouse_bindings(OrbitModifier::CtrlAlt);
+        assert_eq!(find(&rows, "Orbit around"), "Ctrl+Alt + left drag");
+        assert_eq!(find(&rows, "Duplicate"), "Ctrl+Alt + drag a gizmo handle");
+        assert!(rows.iter().all(|(k, _)| !k.starts_with("Alt + left")));
+        let rows = mouse_bindings(OrbitModifier::Alt);
+        assert_eq!(find(&rows, "Orbit around"), "Alt + left drag");
+        let rows = mouse_bindings(OrbitModifier::ShiftAlt);
+        assert_eq!(find(&rows, "Duplicate"), "Shift+Alt + drag a gizmo handle");
+        // Automatic follows the desktop.
+        let auto = OrbitModifier::Auto.effective().label();
+        let rows = mouse_bindings(OrbitModifier::Auto);
+        assert_eq!(find(&rows, "Orbit around"), format!("{auto} + left drag"));
+    }
 
     fn key(key: Key, modifiers: Modifiers) -> egui::Event {
         egui::Event::Key {

@@ -547,6 +547,64 @@ fn where_alt_drag_is_taken_ctrl_alt_drag_on_a_handle_duplicates() {
     assert_ne!(h.core.editor_camera.eye(), eye, "the camera orbited");
 }
 
+/// Kenji hovered the arrow (it lit up), then held Ctrl+Alt and dragged:
+/// the keys and the press reached the editor in the same frame, and the
+/// camera orbited. The handle under the cursor before the keys went down
+/// counts, on a plain object and on a blockout piece.
+#[test]
+fn ctrl_alt_pressed_with_the_button_on_a_hovered_handle_duplicates() {
+    use super::view_tools::OrbitModifier;
+    for blockout in [false, true] {
+        let mut h = Harness::with_screen(LAPTOP);
+        h.ui.prefs.orbit_modifier = OrbitModifier::CtrlAlt;
+        let id = if blockout {
+            place_wall(&mut h)
+        } else {
+            h.core.create_entity("Wall", None, None).unwrap()
+        };
+        h.core.selection.set(Some(id));
+        h.idle();
+        h.idle();
+        let at = h.core.world.global_transform(id).translation();
+        let count = h.core.world.len();
+        let eye = h.core.editor_camera.eye();
+        let (p, dir) = x_arrow(&h, at, 70.0);
+        let chord = Modifiers::ALT | Modifiers::COMMAND;
+        h.hover(p);
+        h.idle();
+        assert!(h.ui.hovered_axis.is_some(), "the arrow lights up");
+        h.frame(vec![
+            Event::ModifiersChanged(chord),
+            Event::PointerButton {
+                pos: p,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: chord,
+            },
+        ]);
+        let to = p + dir * 80.0;
+        for i in 1..=6 {
+            h.frame(vec![Event::PointerMoved(p + (to - p) * (i as f32 / 6.0))]);
+        }
+        h.frame(vec![Event::PointerButton {
+            pos: to,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: chord,
+        }]);
+        h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        assert_eq!(
+            h.core.world.len() > count,
+            true,
+            "Ctrl+Alt+drag duplicated (blockout: {blockout})"
+        );
+        assert_eq!(h.core.editor_camera.eye(), eye, "the camera stayed");
+        let copy = h.core.selection.primary().unwrap();
+        assert_ne!(copy, id);
+        assert!(h.core.world.global_transform(copy).translation().x > at.x + 0.1);
+    }
+}
+
 /// Places a wall from the Place strip at the view's centre (armed, one
 /// click) and returns it.
 fn place_wall(h: &mut Harness) -> ember_runtime::core::EntityId {
