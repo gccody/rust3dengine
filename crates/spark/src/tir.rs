@@ -385,6 +385,9 @@ pub(crate) struct TProgram {
     /// The root script's enum types by name (sorted), for watch
     /// expressions (`State.Idle`).
     pub(crate) enums: Vec<Rc<EnumType>>,
+    /// The root script's own (non-generic) struct types by name (sorted),
+    /// for hosts that build values of them (data files).
+    pub(crate) structs: Vec<Rc<StructType>>,
     /// Signals awaited by `wait_signal`: `(script path, signal name)`.
     pub(crate) wait_signals: Vec<(Rc<str>, Rc<str>)>,
     /// String constants the root script passes where a host function

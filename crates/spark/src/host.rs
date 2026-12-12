@@ -231,8 +231,10 @@ pub(crate) struct HostEntry<C> {
 /// The generic part of a [`HostEntry`]: `params[param]` is `T` (stored as
 /// `unit`, which no other parameter can have).
 pub(crate) struct GenericEntry<C> {
-    /// Index of the `T` parameter (receiver included).
-    pub(crate) param: usize,
+    /// Index of the `T` parameter (receiver included); `None` when only
+    /// the result has type `T`, which the call then names
+    /// (`data.load<Item>(path)`).
+    pub(crate) param: Option<usize>,
     /// The function returns `T` (`ret` is then `unit`).
     pub(crate) returns_param: bool,
     /// The types `T` may be.
@@ -248,7 +250,7 @@ impl<C> HostEntry<C> {
         match (&self.generic, ty) {
             (Some(g), Some(ty)) => {
                 let mut params = self.params.clone();
-                if let Some(p) = params.get_mut(g.param) {
+                if let Some(p) = g.param.and_then(|i| params.get_mut(i)) {
                     *p = ty.clone();
                 }
                 let ret = if g.returns_param {
@@ -271,7 +273,7 @@ impl<C> HostEntry<C> {
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                if generic.is_some_and(|g| g.param == i) {
+                if generic.is_some_and(|g| g.param == Some(i)) {
                     "T".to_string()
                 } else {
                     p.to_string()
@@ -607,11 +609,14 @@ impl<C> HostRegistry<C> {
     /// Registers a generic module function callable as `module.name(args)`
     /// with an argument of any script type for its type variable `T`.
     ///
-    /// Exactly one entry of `params` is `None`: that parameter has type `T`.
+    /// At most one entry of `params` is `None`: that parameter has type `T`.
     /// `ret` is the return type, or `None` for `T`. At each call the
-    /// compiler sets `T` to the static type of that argument (the argument
-    /// is checked without an expected type, so an empty `[]` or `{}` needs a
-    /// typed variable), asks `accepts` whether the function takes it (its
+    /// compiler sets `T` to the type the call names (`save.get_value<Stats>(
+    /// ...)`) or else to the static type of that argument (the argument is
+    /// checked without an expected type, so an empty `[]` or `{}` needs a
+    /// typed variable). A function whose parameters do not mention `T`
+    /// must return it, and every call names it (`data.load<Item>(path)`).
+    /// The compiler asks `accepts` whether the function takes `T` (its
     /// `Err` is reported at the call), and compiles the call as an import
     /// with the concrete signature, so `f` receives arguments and must
     /// return a value of exactly the instantiated types. `f` gets `T` as its
@@ -634,8 +639,9 @@ impl<C> HostRegistry<C> {
     /// ```
     ///
     /// # Errors
-    /// Fails like [`function`](Self::function), and if `params` does not
-    /// have exactly one `None`.
+    /// Fails like [`function`](Self::function), and if `params` has more
+    /// than one `None`, or none while `ret` is not `None` (nothing would
+    /// have type `T`).
     pub fn generic_function<F>(
         &mut self,
         module: &str,
@@ -653,11 +659,15 @@ impl<C> HostRegistry<C> {
             .enumerate()
             .filter_map(|(i, p)| p.is_none().then_some(i))
             .collect();
-        let [param] = generic[..] else {
-            return Err(RegistryError::InvalidType(format!(
-                "a generic function has exactly one parameter of type `T`, `{module}.{name}` has {}",
-                generic.len()
-            )));
+        let param = match generic[..] {
+            [] if ret.is_none() => None,
+            [param] => Some(param),
+            _ => {
+                return Err(RegistryError::InvalidType(format!(
+                    "a generic function has one parameter of type `T` (or none and returns `T`), `{module}.{name}` has {}",
+                    generic.len()
+                )));
+            }
         };
         let concrete: Vec<Type> = params.iter().flatten().cloned().collect();
         let returns_param = ret.is_none();
@@ -1386,6 +1396,26 @@ mod tests {
         assert_eq!(entry(plain).instantiate(Some(&at)), (vec![], Type::Int));
         // The stub never runs for a compiled call; calling it directly fails.
         assert!((entry(get).func)(&mut (), &[]).is_err());
+        // `T` only in the result: calls name it (`data.load<Item>(path)`).
+        let load = r
+            .generic_function("data", "load", &[Some(Type::Str)], None, |_| Ok(()), f)
+            .unwrap();
+        let entry = |id: HostFnId| r.entry(id.0).unwrap();
+        assert_eq!(entry(load).signature_text(), "(str) -> T");
+        assert_eq!(
+            entry(load).instantiate(Some(&at)),
+            (vec![Type::Str], at.clone())
+        );
+        // Nothing of type `T`, or two parameters of it, is refused.
+        for (params, ret) in [
+            (vec![Some(Type::Str)], Some(Type::Int)),
+            (vec![None, None], None),
+        ] {
+            assert!(matches!(
+                r.generic_function("data", "bad", &params, ret, |_| Ok(()), f),
+                Err(RegistryError::InvalidType(_))
+            ));
+        }
     }
 
     #[test]

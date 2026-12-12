@@ -1215,6 +1215,8 @@ pub struct Module<C> {
     pub(crate) consts: Vec<(String, Value)>,
     /// The script's enum types by name (sorted), for watch expressions.
     pub(crate) enums: Vec<Rc<EnumType>>,
+    /// The script's own non-generic struct types by name (sorted).
+    pub(crate) structs: Vec<Rc<StructType>>,
     /// The message handlers, one per message type, in declaration order.
     pub(crate) message_handlers: Vec<MessageHandler>,
     pub(crate) dependencies: Vec<Dependency>,
@@ -1373,6 +1375,14 @@ impl<C> Module<C> {
     #[must_use]
     pub fn exports(&self) -> &[ExportInfo] {
         &self.exports
+    }
+
+    /// The struct types the script declares (not imported ones, not
+    /// generic ones), sorted by name: a host builds values of them from
+    /// data files (see [`Value::new_struct`](crate::Value::new_struct)).
+    #[must_use]
+    pub fn structs(&self) -> &[Rc<StructType>] {
+        &self.structs
     }
 
     /// All global variables in declaration order.

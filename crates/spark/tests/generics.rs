@@ -111,6 +111,31 @@ fn registry() -> HostRegistry<Store> {
         },
     )
     .unwrap();
+    // `T` only in the result: `store.make<Item>("k")` builds a struct of
+    // it from its declared defaults, the stored value if it fits.
+    r.generic_function(
+        "store",
+        "make",
+        &[Some(Type::Str)],
+        None,
+        |t| match t {
+            Type::Struct(_) => Ok(()),
+            _ => Err("only structs can be made".into()),
+        },
+        |s: &mut Store, a: &[Value], ty: &Type| {
+            s.seen.push(ty.to_string());
+            let key = a[0].as_str().ok_or("key")?;
+            if let Some(v) = s.values.get(key).filter(|v| v.matches_type(ty)) {
+                return rebuild(v, ty).ok_or_else(|| "rebuild failed".into());
+            }
+            let Type::Struct(t) = ty else {
+                return Err("not a struct".into());
+            };
+            let fields: Vec<Value> = t.fields().iter().map(|f| f.default().clone()).collect();
+            Value::new_struct(t, &fields).ok_or_else(|| "bad defaults".into())
+        },
+    )
+    .unwrap();
     // Returns a value of the wrong type: the VM must catch it.
     r.generic_function(
         "store",
@@ -278,6 +303,64 @@ fn rejected_and_unknown_types_are_compile_errors() {
     // The result has the argument's type.
     let e = errors("fn f() -> str { return store.get(\"k\", 1) }");
     assert!(e.contains("int"), "{e}");
+}
+
+#[test]
+fn calls_can_name_the_type() {
+    let src = "struct Item { name: str = \"stick\", count: int = 1 }\nfn run() -> str {\n    let a = store.make<Item>(\"none\")\n    store.put(\"it\", Item { name: \"sword\", count: 4 })\n    let b = store.make<Item>(\"it\")\n    let c = store.get<Item>(\"it\", Item {})\n    let n = store.get<float>(\"n\", 2)\n    return f\"{a.name}{a.count} {b.name}{b.count} {c.name} {n}\"\n}\n";
+    let module = compile_script(src);
+    assert_eq!(
+        module
+            .structs()
+            .iter()
+            .map(|s| s.name())
+            .collect::<Vec<_>>(),
+        ["Item"],
+        "the script's own structs are listed for hosts"
+    );
+    for mode in [JitMode::Off, JitMode::Eager] {
+        let (r, store) = call(&module, mode, "run");
+        assert_eq!(
+            r.unwrap(),
+            Value::str("stick1 sword4 sword 2.0"),
+            "{mode:?}"
+        );
+        assert_eq!(store.seen, ["Item", "Item", "Item", "Item", "float"]);
+    }
+    // Without the type there is nothing to go by.
+    let e = errors("struct Item { n: int }\nfn f() { let a = store.make(\"k\") }");
+    assert!(
+        e.contains("`store.make` needs the type it returns: write it after the name, as in `store.make<Item>(...)`"),
+        "{e}"
+    );
+    let e = errors("fn f() { let a = store.make<int>(\"k\") }");
+    assert!(
+        e.contains("cannot take a value of type `int`: only structs can be made"),
+        "{e}"
+    );
+    let e = errors("struct Item { n: int }\nfn f() { let a = store.make<Item, int>(\"k\") }");
+    assert!(e.contains("takes one type argument, found 2"), "{e}");
+    let e = errors("fn f() { let a = store.make<Nope>(\"k\") }");
+    assert!(e.contains("Nope"), "{e}");
+    // The named type checks the argument too.
+    let e = errors("fn f() { store.put<str>(\"k\", 1) }");
+    assert!(e.contains("str"), "{e}");
+    // Other host functions still take no type arguments.
+    let mut r = registry();
+    r.function(
+        "store",
+        "count",
+        &[],
+        Type::Int,
+        |_: &mut Store, _: &[Value]| Ok(Value::Int(0)),
+    )
+    .unwrap();
+    let src = "fn f() -> int { return store.count<int>() }";
+    let e = match compile(src, "test.spk", &r) {
+        Ok(_) => panic!("type arguments on a plain host function"),
+        Err(d) => render_all(&d, src, "test.spk"),
+    };
+    assert!(e.contains("takes no type arguments"), "{e}");
 }
 
 #[test]

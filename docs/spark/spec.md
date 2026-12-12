@@ -1036,11 +1036,15 @@ except for the right operand of `and`/`or`.
 * `math.sin(x)`, `input.key_down("W")` — module functions. A host may
   register a *generic* module function with one parameter of the type
   variable `T` (shown as `T` in signature help, e.g. `save.get_value(key:
-  str, default: T) -> T`): `T` is the static type of that argument, which is
-  checked without an expected type (an empty `[]` or `{}` literal there is
-  an error; pass a typed variable), the host may reject the type at
-  compile time, and a result of type `T` has the argument's type. Each
-  distinct `T` is a separate host import (see `abi.md` §3.1.1).
+  str, default: T) -> T`), or with `T` only in its result (`data.load(path:
+  str) -> T`). A call may name `T` after the function's name
+  (`save.get_value<Stats>("k", Stats {})`, `data.load<Item>("items/sword.data.ron")`)
+  and must when no parameter has it; otherwise `T` is the static type of
+  that argument, which is checked without an expected type (an empty `[]`
+  or `{}` literal there is an error; pass a typed variable or name the
+  type). The host may reject the type at compile time, and a result of
+  type `T` has that type. Each distinct `T` is a separate host import (see
+  `abi.md` §3.1.1).
 * `f(x)` — script function, builtin function, host global function, or a
   variable of function type (§5.10); `expr(x)` calls any expression of
   function type.

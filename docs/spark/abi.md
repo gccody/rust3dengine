@@ -212,12 +212,19 @@ where F: Fn(&mut C, &[Value], &Type) -> Result<Value, String> + 'static;
 ```
 
 For functions that take values of any type, including script structs and
-enums (a save game, a serializer). Exactly one entry of `params` is
-`None`: that parameter has the type variable `T`; `ret: None` returns `T`
-(otherwise `InvalidType`). At each call the compiler:
+enums (a save game, a serializer, a data file loader). At most one entry
+of `params` is `None`: that parameter has the type variable `T`; `ret:
+None` returns `T`. A function with no `T` parameter must return `T`
+(otherwise `InvalidType`), and every call names it: `data.load<Item>(path)`.
+At each call the compiler:
 
-1. checks the argument in the `T` position without an expected type, so
-   `T` is its static type (`[]`/`{}` literals need a typed variable);
+1. takes `T` from the call's one type argument when it has one
+   (`save.get_value<Stats>("k", Stats {})`, the argument in the `T`
+   position is then checked against it), else checks the argument in the
+   `T` position without an expected type, so `T` is its static type
+   (`[]`/`{}` literals need a typed variable). A call of a function
+   without a `T` parameter that names no type, or names more than one, is
+   an error;
 2. rejects `unit` and asks `accepts(&T)`: an `Err(reason)` is a compile
    error at the argument (``store.put` cannot take a value of type
    `entity`: <reason>``);
@@ -228,8 +235,11 @@ enums (a save game, a serializer). Exactly one entry of `params` is
 
 `f` receives the arguments and the instantiated `T`, e.g. to walk struct
 fields (`StructType::fields()`) or build the return value
-(`Value::new_struct`). Completion and signature help show `T`:
-`(str, T) -> T`.
+(`Value::new_struct`, with `FieldDef::default()` for fields a source
+lacks). Completion and signature help show `T`: `(str, T) -> T`, `(str) ->
+T`. `Module::structs()` lists the struct types a script declares (sorted by
+name, not imported or generic ones), so a host can find the type a data
+file names.
 
 ```rust
 registry.generic_function(

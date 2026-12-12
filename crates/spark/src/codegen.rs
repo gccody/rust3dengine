@@ -223,6 +223,7 @@ pub(crate) fn generate<C>(
         variant_ctors: program.variant_ctors,
         consts: program.consts,
         enums: program.enums,
+        structs: program.structs,
         message_handlers: program
             .message_handlers
             .into_iter()

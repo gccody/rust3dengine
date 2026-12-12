@@ -845,6 +845,19 @@ impl<'r, C> Checker<'r, C> {
             })
             .collect();
         enums.sort_by(|a, b| a.name.cmp(&b.name));
+        let root_path = &graph.units[0].path;
+        let mut structs: Vec<Rc<StructType>> = self
+            .unit()
+            .types
+            .values()
+            .filter_map(|t| match t {
+                NamedType::Struct(s) if *s.module == **root_path && !s.name.contains('<') => {
+                    Some(Rc::clone(s))
+                }
+                _ => None,
+            })
+            .collect();
+        structs.sort_by(|a, b| a.name.cmp(&b.name));
 
         let global_types: Vec<Option<Type>> = self.globals.iter().map(|g| g.ty.clone()).collect();
         let interface = self.root_interface(&graph.units[0].program, &global_types);
@@ -863,6 +876,7 @@ impl<'r, C> Checker<'r, C> {
             message_handlers,
             consts,
             enums,
+            structs,
             wait_signals: std::mem::take(&mut self.wait_signals),
             named_literals,
         };
@@ -3105,7 +3119,7 @@ impl<'r, C> Checker<'r, C> {
             if self.const_context {
                 return self.const_call_error(name, span);
             }
-            return self.check_host_call(id, None, args, span);
+            return self.check_host_call(id, None, &[], args, span);
         }
         if let Some(t) = self.unit().types.get(name).cloned() {
             self.push_diag(
@@ -3209,6 +3223,7 @@ impl<'r, C> Checker<'r, C> {
         &mut self,
         entry_id: u32,
         receiver: Option<TExpr>,
+        type_args: &[TypeExpr],
         args: &[Expr],
         span: Span,
     ) -> TExpr {
@@ -3218,8 +3233,9 @@ impl<'r, C> Checker<'r, C> {
         };
         let skip = usize::from(receiver.is_some());
         if let Some(generic) = &entry.generic {
-            return self.check_generic_host_call(entry, generic, entry_id, args, span);
+            return self.check_generic_host_call(entry, generic, entry_id, type_args, args, span);
         }
+        self.deny_type_args(&entry.name, type_args);
         let params = &entry.params[skip.min(entry.params.len())..];
         let mut targs = Vec::with_capacity(args.len() + skip);
         targs.extend(receiver);
@@ -3252,17 +3268,68 @@ impl<'r, C> Checker<'r, C> {
         entry: &HostEntry<C>,
         generic: &GenericEntry<C>,
         entry_id: u32,
+        type_args: &[TypeExpr],
         args: &[Expr],
         span: Span,
     ) -> TExpr {
-        let mut targs = Vec::with_capacity(args.len());
-        let mut instance = None;
-        for (i, a) in args.iter().enumerate() {
-            if i == generic.param {
-                let t = self.check_expr(a, None);
-                if !t.is_error() {
-                    instance = Some((t.ty.clone(), a.span));
+        // `data.load<Item>(path)`: the call names `T`.
+        let mut named = None;
+        match type_args {
+            [] => {}
+            [t] => match self.resolve_value_type(t) {
+                Some(ty) => named = Some((ty, t.span)),
+                None => {
+                    for a in args {
+                        let _ = self.check_expr(a, None);
+                    }
+                    return TExpr::error(span);
                 }
+            },
+            [_, second, ..] => {
+                self.error(
+                    format!(
+                        "`{}` takes one type argument, found {}",
+                        entry.name,
+                        type_args.len()
+                    ),
+                    second.span,
+                );
+                for a in args {
+                    let _ = self.check_expr(a, None);
+                }
+                return TExpr::error(span);
+            }
+        }
+        if named.is_none() && generic.param.is_none() {
+            self.error(
+                format!(
+                    "`{}` needs the type it returns: write it after the name, as in `{}<Item>(...)`",
+                    entry.name, entry.name
+                ),
+                span,
+            );
+            for a in args {
+                let _ = self.check_expr(a, None);
+            }
+            return TExpr::error(span);
+        }
+        let mut targs = Vec::with_capacity(args.len());
+        let mut instance = named.clone();
+        for (i, a) in args.iter().enumerate() {
+            if generic.param == Some(i) {
+                let t = match &named {
+                    Some((ty, _)) => {
+                        let t = self.check_expr(a, Some(ty));
+                        self.coerce(t, ty)
+                    }
+                    None => {
+                        let t = self.check_expr(a, None);
+                        if !t.is_error() {
+                            instance = Some((t.ty.clone(), a.span));
+                        }
+                        t
+                    }
+                };
                 targs.push(t);
             } else {
                 let expected = entry.params.get(i);
@@ -3342,7 +3409,19 @@ impl<'r, C> Checker<'r, C> {
         // `items.map<str>(f)`: the array methods taking a function are
         // generic; any other method with type arguments is an error.
         let array_fn = prelude::ARRAY_FUNCTION_NAMES.contains(&method.name.as_str());
-        if !array_fn {
+        // A generic host module function takes its `T` (checked with it).
+        let host_generic = match &receiver.kind {
+            ExprKind::Ident(module)
+                if !self.is_variable(module) && self.host_modules.contains(module.as_str()) =>
+            {
+                self.reg
+                    .lookup_module_fn(module, &method.name)
+                    .and_then(|id| self.reg.entry(id))
+                    .is_some_and(|e| e.generic.is_some())
+            }
+            _ => false,
+        };
+        if !array_fn && !host_generic {
             self.deny_type_args(&method.name, type_args);
         }
         // Module calls: `math.sin(x)`, `input.key_down("W")`.
@@ -3375,7 +3454,7 @@ impl<'r, C> Checker<'r, C> {
                 return match self.reg.lookup_module_fn(module, &method.name) {
                     Some(id) => {
                         self.sym_host(SymbolKind::HostFunction, id, method.span);
-                        self.check_host_call(id, None, args, span)
+                        self.check_host_call(id, None, type_args, args, span)
                     }
                     None => match self.call_prelude_fn(
                         module,
@@ -3525,7 +3604,7 @@ impl<'r, C> Checker<'r, C> {
             if self.const_context {
                 return self.const_call_error(&method.name, span);
             }
-            return self.check_host_call(id, Some(recv), args, span);
+            return self.check_host_call(id, Some(recv), &[], args, span);
         }
         if let Some(Sig::Call {
             builtin,
