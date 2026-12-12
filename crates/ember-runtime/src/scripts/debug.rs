@@ -276,6 +276,51 @@ pub struct DebugPause {
     pub error: Option<String>,
     /// The call stack, innermost frame first.
     pub frames: Vec<DebugFrame>,
+    /// When the paused call is a function connected to a signal or a
+    /// message handler: where the signal was emitted or the message sent
+    /// (both are delivered after the sending call returns, so the sender
+    /// is not on the stack itself).
+    pub origin: Option<DebugOrigin>,
+}
+
+/// What called the paused function from elsewhere (see [`DebugOrigin`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginKind {
+    /// A signal it is connected to.
+    Signal,
+    /// A message its `on_message` handles.
+    Message,
+}
+
+/// Where the signal that called a connected function was emitted, or the
+/// message an `on_message` handler received was sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DebugOrigin {
+    /// Signal or message.
+    pub kind: OriginKind,
+    /// The signal's name, or the message's type (`combat.Hit`).
+    pub name: String,
+    /// The emitting or sending entity.
+    pub source: u64,
+    /// Its name when it emitted or sent.
+    pub source_name: String,
+    /// The script declaring the signal, or the sending script.
+    pub script: String,
+    /// The sending code's stack at the emit or send, innermost first. It
+    /// is recorded while the debugger is armed (breakpoints set or a step
+    /// pending); empty for code that ran before.
+    pub frames: Vec<DebugFrame>,
+}
+
+impl DebugOrigin {
+    /// "signal `opened` emitted" or "message `combat.Hit` sent".
+    pub fn describe(&self) -> String {
+        match self.kind {
+            OriginKind::Signal => format!("signal `{}` emitted", self.name),
+            OriginKind::Message => format!("message `{}` sent", self.name),
+        }
+    }
 }
 
 impl DebugPause {
@@ -298,6 +343,24 @@ impl DebugPause {
                 "    at {} ({}:{}:{})\n",
                 f.function, f.path, f.line, f.col
             ));
+        }
+        if let Some(o) = &self.origin {
+            out.push_str(&format!(
+                "  called by {} by entity {} ({}):\n",
+                o.describe(),
+                o.source,
+                o.source_name
+            ));
+            for f in &o.frames {
+                if f.function.is_empty() {
+                    out.push_str(&format!("    at {}:{}:{}\n", f.path, f.line, f.col));
+                } else {
+                    out.push_str(&format!(
+                        "    at {} ({}:{}:{})\n",
+                        f.function, f.path, f.line, f.col
+                    ));
+                }
+            }
         }
         out
     }
@@ -437,6 +500,23 @@ impl ScriptRuntime {
         self.set_debugging(true);
         if let Some(d) = self.vm.debugger_mut() {
             d.request_pause();
+        }
+    }
+
+    /// A step outlived the connected function or message handler it was
+    /// made in, and the next code to run is not another receiver of the
+    /// same emission or message: the sender has returned already (signals
+    /// and messages are delivered after it), so there is no caller to
+    /// return to. The step ends like a step out of a hook, instead of
+    /// stopping in unrelated code. A pause request stays. Returns whether
+    /// a step was ended.
+    pub(crate) fn end_step_after_delivery(&mut self) -> bool {
+        match self.vm.debugger_mut() {
+            Some(d) if d.is_line_step() => {
+                d.cancel_step();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -754,6 +834,9 @@ impl ScriptRuntime {
         let previous = state.current_entity.replace(id);
         let result = instance.resume(&mut self.vm, state, how);
         state.current_entity = previous;
+        if !matches!(result, Ok(CallOutcome::Paused)) {
+            self.call_origin = None;
+        }
         self.settle(
             state,
             (id, serial),
@@ -831,6 +914,7 @@ impl ScriptRuntime {
             reason: reason.to_string(),
             error,
             frames,
+            origin: self.call_origin.as_deref().cloned(),
         })
     }
 

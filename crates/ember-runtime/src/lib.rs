@@ -83,6 +83,7 @@ pub mod splash;
 pub mod state;
 pub mod submit;
 pub mod surface_recovery;
+pub mod testing;
 pub mod text_input;
 pub mod texture_cache;
 pub mod ui;

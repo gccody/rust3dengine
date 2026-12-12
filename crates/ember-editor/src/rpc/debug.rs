@@ -15,7 +15,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "debug.state",
         params: "",
-        doc: "Debugger state: {playing, paused, pause: {entity, entity_name, script, reason (breakpoint|step|pause|error|warning), error, frames: [{function, path, line, col}]}|null, breakpoints: {path: [line]}, rules: {path: {line: rule}}, pause_on_error, watches}.",
+        doc: "Debugger state: {playing, paused, pause: {entity, entity_name, script, reason (breakpoint|step|pause|error|warning), error, frames: [{function, path, line, col}], origin: {kind (signal|message), name, source, source_name, script, frames}|null}|null, breakpoints: {path: [line]}, rules: {path: {line: rule}}, pause_on_error, watches}.",
     },
     MethodDoc {
         name: "debug.set_breakpoints",
@@ -60,7 +60,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "debug.step_out",
         params: "",
-        doc: "Run until the paused function returns, stopping at the next line of its caller. Returns debug.state.",
+        doc: "Run until the paused function returns, stopping at the next line of its caller (a function a signal or message called has none: the game goes on). Returns debug.state.",
     },
     MethodDoc {
         name: "debug.pause",

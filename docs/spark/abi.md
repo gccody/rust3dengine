@@ -348,11 +348,14 @@ fn message_hook(&self) -> Option<&str>;
 
 * Scripts get `target.send(value)` (a builtin method of `entity`) and
   `broadcast(value)` for any non-`unit` value. Each call deep-copies the
-  value and queues a `Message { sender, target, value, site }` on the `Vm`
-  (`sender` is the calling instance's `self`; `target` is
+  value and queues a `Message { sender, target, value, site, trace }` on
+  the `Vm` (`sender` is the calling instance's `self`; `target` is
   `MessageTarget::Entity(id)` or `MessageTarget::Broadcast`; `site` is the
   `send` call's `SendSite { path, line, col }`, `None` for broadcasts, so
-  the host can report a message that reaches no one where it was sent).
+  the host can report a message that reaches no one where it was sent;
+  `trace` is the sending code's call stack, innermost first, recorded only
+  while the `Vm`'s debugger is armed, so a debugger stopped in the handler
+  can show where the message came from).
 * A script may define handlers `fn on_message(msg: T)` or
   `fn on_message(msg: T, from: entity)`, one per message type `T`
   (duplicates are compile errors). `Module::message_types()` lists them in
@@ -419,7 +422,11 @@ compiles to a host import that calls the function given to
 `Disconnect` the path of the script declaring the signal; `Connect::target`
 is the path of the connected function's script), `call.params` the
 parameter types of the variable, function or signal and `call.ret` the
-result type. The result must have that type, as for any host function;
+result type. For `Emit`, `call.site` is the emitting code's call stack
+(innermost first) while the `Vm`'s debugger is armed (breakpoints set or a
+step pending: every call then runs in the interpreter), empty otherwise;
+a host keeps it with the queued signal to show where a connected function
+was called from. The result must have that type, as for any host function;
 an `Err(message)` becomes a runtime error with exactly that message.
 
 The host function must not re-enter the calling VM (it is borrowed for the
@@ -543,6 +550,10 @@ pub fn compile<C>(source: &str, path: &str, registry: &HostRegistry<C>)
     -> Result<Module<C>, Vec<Diagnostic>>;
 pub fn compile_with_imports<C>(source: &str, path: &str, registry: &HostRegistry<C>,
     resolver: &mut dyn ImportResolver) -> Result<Module<C>, Vec<Diagnostic>>;
+pub fn compile_with_options<C>(source: &str, path: &str, registry: &HostRegistry<C>,
+    resolver: &mut dyn ImportResolver, options: &CompileOptions)
+    -> Result<Module<C>, Vec<Diagnostic>>;
+pub struct CompileOptions { pub tests: bool }
 
 pub trait ImportResolver {
     fn resolve(&mut self, from: &str, path: &str) -> Result<ResolvedImport, String>;
@@ -576,6 +587,15 @@ pub struct ResolvedImport { pub path: String, pub source: String }
   sorted by position and capped at `MAX_DIAGNOSTICS` (200). Syntax errors are
   all reported; if the file has none, all type errors are reported.
 * On success, warnings are available from `Module::warnings()`.
+* **Tests.** `compile_with_imports` leaves a file's `test "name" { ... }`
+  blocks out entirely (they are neither checked nor compiled; language
+  reference §5.12). With `CompileOptions { tests: true }` they are checked
+  and compiled, and `Module::tests()` lists them as `TestInfo { name,
+  function, line, col }` in source order; a host runs one with
+  `Instance::call(vm, &info.function, &[], ctx)` (the function is named
+  `test "name"`, which no script can call) and reports its result: `Ok`
+  passes, an `Err(RuntimeError)` fails with its message and trace. Tests
+  of imported modules are always left out.
 * `Diagnostic { severity: Severity, message: String, span: Span { start, end, line, col }, notes: Vec<String>, suggestion: Option<String>, unnecessary: bool, removal: Option<Span> }`
   — `start`/`end` are byte offsets, `line`/`col` are 1-based (columns count
   Unicode scalar values). `suggestion` is a quick fix: text that replaces the

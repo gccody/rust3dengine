@@ -263,6 +263,12 @@ impl Debugger {
         self.step.is_some()
     }
 
+    /// Is a step (not a pause request) pending?
+    #[must_use]
+    pub fn is_line_step(&self) -> bool {
+        matches!(self.step, Some(Step::Any | Step::Over(_) | Step::Out(_)))
+    }
+
     /// Is anything set that can stop a debuggable call at a line
     /// (breakpoints or a pending step)? Pause-on-error needs no line checks:
     /// the normal interpreter pauses at a fault by itself.

@@ -95,6 +95,10 @@ pub(crate) struct PendingSignal {
     pub(crate) signal: String,
     /// The values passed to `emit`.
     pub(crate) args: Vec<spark::Value>,
+    /// Where it was emitted: the emitting code's stack, innermost first
+    /// (empty when that code ran natively); the debugger shows it under
+    /// the stack of a connected function.
+    pub(crate) site: Vec<crate::scripts::DebugFrame>,
 }
 
 /// A connection made in code (`h.signal.connect(f)`), kept until the game

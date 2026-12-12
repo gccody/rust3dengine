@@ -59,6 +59,7 @@ this page is compiled by the test suite
 | `print(a, b)` | `print(a, b)` (goes to the editor console) |
 | `require("util")` | `import "scripts/util.spk"` (then `util.fn_name()`) |
 | `error("bad")` / `assert(x, "bad")` | `assert(false, "bad")` / `assert(x, "bad")` |
+| busted's `it("adds", function() assert.are.equal(5, add(2, 3)) end)` | `test "adds" { assert_eq(add(2, 3), 5) }` in the script itself (run by the Test Runner or `ember-editor test`) |
 
 ### Roblox
 

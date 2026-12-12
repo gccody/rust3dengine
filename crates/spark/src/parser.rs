@@ -20,6 +20,9 @@ use crate::span::Span;
 /// height accepted by the parser.
 pub const MAX_NESTING: u32 = 128;
 
+/// Longest test name (`test "name" { }`), in bytes.
+pub const MAX_TEST_NAME: usize = 200;
+
 /// A bitwise operator and its precedence (0 = loosest).
 fn bit_op(t: &TokenKind) -> Option<(BinaryOp, u8)> {
     Some(match t {
@@ -342,7 +345,7 @@ impl Parser<'_> {
                     | TokenKind::Struct
                     | TokenKind::Enum
                     | TokenKind::Import
-            ) || matches!(kind, TokenKind::Ident(w) if w == "pub" || w == "signal");
+            ) || matches!(kind, TokenKind::Ident(w) if w == "pub" || w == "signal" || w == "test");
             if depth == 0 && self.pos > start && item_start {
                 let prev = self.toks.get(self.pos - 1).map(|t| &t.kind);
                 if matches!(
@@ -429,6 +432,14 @@ impl Parser<'_> {
                         Err(Abort) => self.sync_item(),
                     }
                 }
+                TokenKind::Ident(w)
+                    if w == "test" && matches!(self.peek_nth(1), TokenKind::Str(_)) =>
+                {
+                    match self.test_decl() {
+                        Ok(f) => items.push(Item::Fn(f)),
+                        Err(Abort) => self.sync_item(),
+                    }
+                }
                 TokenKind::Export | TokenKind::Var | TokenKind::Let | TokenKind::Const => {
                     match self.global_decl() {
                         Ok(g) => items.push(Item::Global(g)),
@@ -454,7 +465,7 @@ impl Parser<'_> {
                     );
                     let span = self.span();
                     self.push_diag(Diagnostic::error(msg, span).with_note(
-                        "other top-level items are `const`, `struct`, `enum`, `import`, `signal`, `interface`, `implements` and `pub fn`",
+                        "other top-level items are `const`, `struct`, `enum`, `import`, `signal`, `interface`, `implements`, `pub fn` and `test \"name\" { }`",
                     ));
                     self.sync_item();
                 }
@@ -585,6 +596,52 @@ impl Parser<'_> {
     }
 
     /// `signal name(param: type, ...)` (`signal` is contextual).
+    /// `test "name" { body }` (`test` is contextual): a unit test.
+    fn test_decl(&mut self) -> PResult<FnDecl> {
+        let start = self.bump();
+        let TokenKind::Str(text) = self.peek().clone() else {
+            return Err(Abort);
+        };
+        let name_span = self.bump();
+        if text.trim().is_empty() || text.contains(['\n', '\r', '"']) || text.len() > MAX_TEST_NAME
+        {
+            self.push_diag(
+                Diagnostic::error("a test needs a name on one line", name_span).with_note(format!(
+                    "write a short description without quotes, at most {MAX_TEST_NAME} bytes: `test \"jump reaches the ledge\" {{ ... }}`"
+                )),
+            );
+        }
+        self.skip_newlines();
+        if !self.at(&TokenKind::LBrace) {
+            let span = self.span();
+            self.push_diag(
+                Diagnostic::error(
+                    format!(
+                        "expected `{{` after the test name, found {}",
+                        self.peek().describe()
+                    ),
+                    span,
+                )
+                .with_note("a test is a block: `test \"name\" { assert_eq(1 + 1, 2) }`"),
+            );
+            return Err(Abort);
+        }
+        let body = self.block()?;
+        let span = start.to(body.span);
+        Ok(FnDecl {
+            public: false,
+            test: true,
+            name: Ident {
+                name: crate::ast::test_function_name(&text),
+                span: name_span,
+            },
+            params: Vec::new(),
+            ret: None,
+            body,
+            span,
+        })
+    }
+
     fn signal_decl(&mut self) -> PResult<SignalDecl> {
         let start = self.bump();
         let name = self.expect_ident("signal name")?;
@@ -858,6 +915,7 @@ impl Parser<'_> {
         let span = start.to(body.span);
         Ok(FnDecl {
             public: false,
+            test: false,
             name,
             params,
             ret,

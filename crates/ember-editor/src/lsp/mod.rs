@@ -1440,7 +1440,7 @@ mod tests {
         }
         // Contextual item keywords are declarations with their own rules.
         let declarations = grammar["repository"]["declarations"]["patterns"].to_string();
-        for k in ["(pub)", "(signal)", "(interface)", "(implements)"] {
+        for k in ["(pub)", "(signal)", "(interface)", "(implements)", "(test)"] {
             assert!(declarations.contains(k), "{k}");
         }
     }

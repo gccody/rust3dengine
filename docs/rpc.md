@@ -298,7 +298,13 @@ and `debug.step_over` / `step_into` / `step_out` run it on; the rest of the
 frame follows unless another breakpoint is hit, and each returns the new
 `debug.state`. Stepping over the end of a hook stops at the next script line
 the game runs (usually in the next hook or frame); stepping *out* of a hook
-continues instead, since no script called it. A breakpoint can be
+continues instead, since no script called it. A function a signal or a
+message called has no caller on the stack either (both are delivered after
+the sending call returns): `pause.origin` says where it came from
+(`{kind: "signal"|"message", name, source, source_name, script, frames}`,
+the sender's stack at the emit or send, recorded while breakpoints are
+set), and stepping past its end continues the game unless the next
+receiver of the same emission or broadcast runs. A breakpoint can be
 conditional, stop only on some hits, or log instead of stopping (a
 logpoint), with `debug.set_breakpoint_rule`; a rule that says "do not stop"
 lets a step in progress finish where it would have. Only hooks the frame
@@ -704,7 +710,9 @@ ember-ctl -p my_game plugin.inspector '{"id": 412, "events": [{"plugin": "addons
 | `nav.clear` | `agent_type?: int` | Delete the baked assets of every agent type (or of `agent_type`); returns the first one's `{path, deleted}` and `cleared: [{agent_type, path, deleted}]`. |
 | `nav.path` | `from: [x,y,z], to: [x,y,z], agent?: int, agent_type?: int` | Debug path query without play mode (in play mode on the running game's navmesh); `agent` uses that entity's `nav_agent.area_mask` and `agent_type`, `agent_type` picks the navmesh (a type without one uses the default mesh, like agents). Returns `{found, agent_type, partial, length, points, kinds, polygons}`; `length` counts jump links at their arc length. |
 | `nav.debug` | `max_lines?: int (50000), max_triangles?: int (50000), agent_type?: int` | Debug geometry of the default (or `agent_type`'s) navmesh for overlays: `{lines: [[ax,ay,az, bx,by,bz, r,g,b,a]], triangles: [[ax,ay,az, bx,by,bz, cx,cy,cz, r,g,b,a]], total_lines, total_triangles}` (polygon edges, links — jump links as their arc, teleporters dashed —, obstacles; detail triangles colored by area). |
-| `debug.state` | — | Debugger state: {playing, paused, pause: {entity, entity_name, script, reason (breakpoint\|step\|pause\|error\|warning), error, frames: [{function, path, line, col}]}\|null, breakpoints: {path: [line]}, rules: {path: {line: {condition?, hit_count?, log?}}}, pause_on_error, watches}. |
+| `test.list` | — | The tests of the project's game scripts (`test "name" { }` blocks, outside editor/ and addons/): {tests: [{path, name, line}]}, by path then line. |
+| `test.run` | `path?: string, name?: string, filter?: string` | Run tests: all of them, one file's (`path`), one (`path` and `name`) or those whose name or path contains `filter`. Each runs in a fresh empty game of its own against the files on disk. Returns {ok, summary, passed, failed, results: [{path, name, line, passed, message, trace: [{path, line, col, function}], output, millis}], errors: [{path, message, line}]} (errors: files whose tests did not compile). |
+| `debug.state` | — | Debugger state: {playing, paused, pause: {entity, entity_name, script, reason (breakpoint\|step\|pause\|error\|warning), error, frames: [{function, path, line, col}], origin: {kind (signal\|message), name, source, source_name, script, frames}\|null}\|null, breakpoints: {path: [line]}, rules: {path: {line: {condition?, hit_count?, log?}}}, pause_on_error, watches}. |
 | `debug.set_breakpoints` | `path: string, lines: [int]` | Replace the breakpoints of a script (empty list clears). Lines without code move to the next line with code. Saved per project (.ember/debug.json) and applied to the running game. Returns {path, lines}. |
 | `debug.toggle_breakpoint` | `path: string, line: int` | Add or remove one breakpoint (a line without code means the next line with code). Returns {path, line, set} with the line actually used. |
 | `debug.set_breakpoint_rule` | `path: string, line: int, condition?: string, hit_count?: {equals\|at_least\|every: int}, log?: string` | Make the breakpoint at path:line conditional (stop only when `condition`, a watch expression, is true; one that fails or is not a bool stops with a warning), stop only on some hits (`hit_count`, counted while the condition holds, from the start of play or the rule's last change), or a logpoint (`log`: log the message to the console, each `{expression}` replaced by its value and `{{`/`}}` for braces, instead of stopping). Adds the breakpoint if needed; no rule fields make it a plain breakpoint again. Saved with the breakpoints (.ember/debug.json) and moved with them when the script is edited. Returns {path, line, rule}. |
@@ -713,7 +721,7 @@ ember-ctl -p my_game plugin.inspector '{"id": 412, "events": [{"plugin": "addons
 | `debug.continue` | — | Resume the paused script; the frame finishes unless it hits another breakpoint. Returns debug.state. |
 | `debug.step_over` | — | Run to the next line of the paused function (calls run through). Returns debug.state. |
 | `debug.step_into` | — | Run to the next line executed, entering called functions. Returns debug.state. |
-| `debug.step_out` | — | Run until the paused function returns, stopping at the next line of its caller. Returns debug.state. |
+| `debug.step_out` | — | Run until the paused function returns, stopping at the next line of its caller (a function a signal or message called has none: the game goes on). Returns debug.state. |
 | `debug.pause` | — | Pause at the next script line the running game executes (resumes a play-paused game so it can get there). Fails if a script is already paused. |
 | `debug.stack` | — | The paused call stack: {frames: [{function, path, line, col}], text} (innermost first; text is copyable). |
 | `debug.locals` | `frame?: int (0)` | Variables of a frame of the paused script: {frame, locals: [var], globals: [var]} where var = {name, ty, value, children?}; globals start with `self`. |

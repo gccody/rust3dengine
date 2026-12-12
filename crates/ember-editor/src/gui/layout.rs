@@ -46,6 +46,7 @@ impl Tabs<'_> {
             Tab::Library => format!("{}  Starter Content", icons::PACKAGE).into(),
             Tab::Connections => format!("{}  Connections", icons::LINK).into(),
             Tab::Saves => format!("{}  Saves", icons::FLOPPY_DISK).into(),
+            Tab::Tests => format!("{}  Tests", icons::CHECK_CIRCLE).into(),
             Tab::Profiler => {
                 let t = format!("{}  Profiler", icons::CHART_BAR);
                 if self.core.profiler.is_recording() {
@@ -165,6 +166,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Profiler => super::profiler_panel::show(u, self.core, self.ui),
             Tab::Connections => super::connections_panel::show(u, self.core, self.ui),
             Tab::Saves => super::saves_panel::show(u, self.core, self.ui),
+            Tab::Tests => super::test_panel::show(u, self.core, self.ui),
             Tab::Script(p) => {
                 let p = p.clone();
                 script_editor::show(u, self.core, self.ui, &p);
@@ -558,6 +560,7 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 Command::ShowProfiler,
                 Command::ShowConnections,
                 Command::ShowSaves,
+                Command::ShowTests,
                 Command::ShowHistory,
             ] {
                 commands::menu_item(m, c, core, ui);
@@ -640,6 +643,10 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                 Command::DebugPause,
                 Command::DebugToggleBreakpoint,
             ] {
+                commands::menu_item(m, c, core, ui);
+            }
+            m.separator();
+            for c in [Command::RunAllTests, Command::RunScriptTests, Command::ShowTests] {
                 commands::menu_item(m, c, core, ui);
             }
             m.separator();

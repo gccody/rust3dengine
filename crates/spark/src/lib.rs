@@ -86,7 +86,7 @@ mod vm;
 pub mod watch;
 
 pub use builtins::{MAX_ARRAY_LEN, MAX_MAP_LEN, MAX_STRING_LEN};
-pub use bytecode::{ExportInfo, GlobalInfo, JitStats, Module};
+pub use bytecode::{ExportInfo, GlobalInfo, JitStats, Module, TestInfo};
 pub use coroutine::{CoOutcome, CoroutineInfo, MAX_COROUTINES, Wait};
 pub use debug::{
     BreakpointError, CallOutcome, Debugger, PauseReason, Resume, StackFrame, VarNode, Variable,
@@ -165,6 +165,31 @@ pub fn compile_with_imports<C>(
     registry: &HostRegistry<C>,
     resolver: &mut dyn ImportResolver,
 ) -> Result<Module<C>, Vec<Diagnostic>> {
+    compile_with_options(source, path, registry, resolver, &CompileOptions::default())
+}
+
+/// How [`compile_with_options`] compiles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// Type check and compile the file's `test "name" { ... }` blocks
+    /// (listed by [`Module::tests`]). Off, they are left out entirely, as
+    /// for a game: neither checked nor compiled. Tests of imported modules
+    /// are always left out.
+    pub tests: bool,
+}
+
+/// [`compile_with_imports`] with options (see [`CompileOptions`]).
+///
+/// # Errors
+/// Returns the diagnostics if the source or an imported module contains any
+/// error.
+pub fn compile_with_options<C>(
+    source: &str,
+    path: &str,
+    registry: &HostRegistry<C>,
+    resolver: &mut dyn ImportResolver,
+    options: &CompileOptions,
+) -> Result<Module<C>, Vec<Diagnostic>> {
     if source.len() > MAX_SOURCE_LEN {
         return Err(vec![Diagnostic::error(
             format!(
@@ -174,7 +199,21 @@ pub fn compile_with_imports<C>(
             Span::new(0, 0, 1, 1),
         )]);
     }
-    let (program, diags) = parser::parse(source);
+    let (mut program, diags) = parser::parse(source);
+    let tests: Vec<TestInfo> = if options.tests {
+        program
+            .tests()
+            .map(|(name, f)| TestInfo {
+                name: name.to_string(),
+                function: f.name.name.clone(),
+                line: f.span.line,
+                col: f.span.col,
+            })
+            .collect()
+    } else {
+        program.strip_tests();
+        Vec::new()
+    };
     let mut graph = modules::load(path, source, program, diags, resolver);
     let interfaces = interface::extract_all(&mut graph, registry, resolver);
     if graph.has_errors() {
@@ -194,7 +233,10 @@ pub fn compile_with_imports<C>(
         return Err(finish_diagnostics(diags));
     }
     let warnings = finish_diagnostics(diags);
-    codegen::generate(typed, registry, path, warnings, dependencies).map_err(finish_diagnostics)
+    let mut module = codegen::generate(typed, registry, path, warnings, dependencies)
+        .map_err(finish_diagnostics)?;
+    module.tests = tests;
+    Ok(module)
 }
 
 fn finish_diagnostics(mut diags: Vec<Diagnostic>) -> Vec<Diagnostic> {

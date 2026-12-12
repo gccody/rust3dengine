@@ -31,6 +31,8 @@ pub(crate) const BUILTIN_FUNCTIONS: &[&str] = &[
     "float",
     "str",
     "assert",
+    "assert_eq",
+    "assert_ne",
     "broadcast",
 ];
 
@@ -155,6 +157,14 @@ pub(crate) enum Builtin {
     ToStrPrec,
     Assert,
     AssertMsg,
+    /// `assert_eq(a, b)`: `[a, b]` of one type.
+    AssertEq,
+    /// `assert_ne(a, b)`.
+    AssertNe,
+    /// `assert_eq(a, b, message)`.
+    AssertEqMsg,
+    /// `assert_ne(a, b, message)`.
+    AssertNeMsg,
     // math
     Sin,
     Cos,
@@ -459,6 +469,8 @@ impl Builtin {
             B::BoolToFloat | B::StrToFloat => "float",
             B::ToStr | B::ToStrPrec => "str",
             B::Assert | B::AssertMsg => "assert",
+            B::AssertEq | B::AssertEqMsg => "assert_eq",
+            B::AssertNe | B::AssertNeMsg => "assert_ne",
             B::Sin => "math.sin",
             B::Cos => "math.cos",
             B::Tan => "math.tan",
@@ -541,6 +553,10 @@ impl Builtin {
                 | Builtin::Seed
                 | Builtin::Assert
                 | Builtin::AssertMsg
+                | Builtin::AssertEq
+                | Builtin::AssertNe
+                | Builtin::AssertEqMsg
+                | Builtin::AssertNeMsg
                 | Builtin::ArrayPush
                 | Builtin::ArrayPop
                 | Builtin::ArrayClear
@@ -807,6 +823,61 @@ fn int(args: &[Value], i: usize) -> Result<i64, String> {
         Some(Value::Int(v)) => Ok(*v),
         _ => fault(),
     }
+}
+
+/// `Some(true)` for the `assert_eq` builtins, `Some(false)` for
+/// `assert_ne`.
+fn b_kind(b: Builtin) -> Option<bool> {
+    match b {
+        Builtin::AssertEq | Builtin::AssertEqMsg => Some(true),
+        Builtin::AssertNe | Builtin::AssertNeMsg => Some(false),
+        _ => None,
+    }
+}
+
+/// Longest value shown in an `assert_eq`/`assert_ne` failure, in bytes.
+const MAX_ASSERT_SHOWN: usize = 300;
+
+/// A value as an assertion failure shows it: strings quoted, long values
+/// cut.
+fn assert_shown(v: &Value) -> String {
+    let mut text = match v {
+        Value::Str(s) => format!("{:?}", &**s),
+        other => other.to_string(),
+    };
+    if text.len() > MAX_ASSERT_SHOWN {
+        let mut end = MAX_ASSERT_SHOWN;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str("...");
+    }
+    text
+}
+
+/// The failure of `assert_eq(left, right)` (`equal`) or `assert_ne`:
+/// what was expected and both values, one per line.
+pub(crate) fn assert_cmp_message(
+    equal: bool,
+    left: &Value,
+    right: &Value,
+    message: Option<&str>,
+) -> String {
+    let what = if equal {
+        "assert_eq failed: the values differ"
+    } else {
+        "assert_ne failed: the values are equal"
+    };
+    let head = match message {
+        Some(m) => format!("{what}: {m}"),
+        None => what.to_string(),
+    };
+    format!(
+        "{head}\n  left:  {}\n  right: {}",
+        assert_shown(left),
+        assert_shown(right)
+    )
 }
 
 fn boolean(args: &[Value], i: usize) -> Result<bool, String> {
@@ -1114,6 +1185,21 @@ pub(crate) fn exec(
         B::AssertMsg => {
             if !boolean(args, 0)? {
                 return Err(format!("assertion failed: {}", s(args, 1)?));
+            }
+            Value::Unit
+        }
+        B::AssertEq | B::AssertNe | B::AssertEqMsg | B::AssertNeMsg => {
+            let (left, right) = match args {
+                [x, y, ..] => (x, y),
+                _ => return Err(TYPE_FAULT.to_string()),
+            };
+            let want_equal = matches!(b_kind(b), Some(true));
+            if meter.compare(left, right)? != want_equal {
+                let message = match b {
+                    B::AssertEqMsg | B::AssertNeMsg => Some(s(args, 2)?),
+                    _ => None,
+                };
+                return Err(assert_cmp_message(want_equal, left, right, message));
             }
             Value::Unit
         }

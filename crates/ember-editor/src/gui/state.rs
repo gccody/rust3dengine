@@ -46,6 +46,8 @@ pub enum Tab {
     /// The Saves inspector: play-mode save slots, preferences and the
     /// running game's working save.
     Saves,
+    /// The Test Runner: the project's Spark tests and their results.
+    Tests,
     /// An animation graph (`.animgraph.ron`) open in the graph editor.
     AnimGraph(String),
     /// A material graph (`.matgraph`) open in the node material editor.
@@ -769,6 +771,8 @@ pub struct UiState {
     pub connections: super::connections_panel::ConnectionsUi,
     /// The Saves panel's selection and cached slot list.
     pub saves: super::saves_panel::SavesUi,
+    /// The Test Runner's test list and results.
+    pub tests: super::test_panel::TestsUi,
     /// Pictures of the documentation window.
     pub doc_images: super::doc_images::DocImages,
     /// Who asked to read the system clipboard this frame (the app reads it
@@ -1045,6 +1049,7 @@ impl Default for UiState {
             profiler: Default::default(),
             connections: Default::default(),
             saves: Default::default(),
+            tests: Default::default(),
             doc_images: Default::default(),
             clipboard_wanted: None,
             clipboard_text: None,
@@ -1262,7 +1267,8 @@ impl UiState {
             | Tab::Profiler
             | Tab::Sequence(_)
             | Tab::Connections
-            | Tab::Saves => Some(Tab::Console),
+            | Tab::Saves
+            | Tab::Tests => Some(Tab::Console),
             // Beside the scene view, so a tutorial is read while it is done.
             Tab::Hierarchy | Tab::Docs => None,
         };

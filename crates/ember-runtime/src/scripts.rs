@@ -30,7 +30,8 @@ mod coroutines;
 pub use coroutines::CoroutineEntry;
 mod debug;
 pub use debug::{
-    BreakpointRule, DebugFrame, DebugPause, DebugScopes, DebugVar, Flow, HitCount, MAX_LOG_MESSAGE,
+    BreakpointRule, DebugFrame, DebugOrigin, DebugPause, DebugScopes, DebugVar, Flow, HitCount,
+    MAX_LOG_MESSAGE, OriginKind,
 };
 
 use crate::bindings::{build_registry, field_value};
@@ -437,6 +438,10 @@ pub struct ScriptRuntime {
     stats: BTreeMap<String, ScriptStats>,
     /// The hook paused in the debugger, if any (see [`debug`]).
     paused: Option<debug::PausedCall>,
+    /// Where the signal whose connected function is running was emitted,
+    /// or the message being handled sent (set by the simulation around
+    /// those calls, kept while one pauses).
+    pub(crate) call_origin: Option<Rc<DebugOrigin>>,
     /// Hooks dispatched with `call_debuggable` may pause (off while the
     /// simulation runs nested work).
     allow_pause: bool,
@@ -647,6 +652,7 @@ impl ScriptRuntime {
             errors: ScriptErrorSummary::default(),
             stats: BTreeMap::new(),
             paused: None,
+            call_origin: None,
             allow_pause: true,
             rules: debug::Rules::default(),
             span_names: HashMap::new(),
@@ -729,6 +735,52 @@ impl ScriptRuntime {
         spark::compile_with_imports(source, path, &self.registry, &mut resolver)
             .map(Rc::new)
             .map_err(|d| script_diagnostics(path, source, &d))
+    }
+
+    /// Compiles a script with its `test` blocks (see [`crate::testing`]),
+    /// resolving `import`s against `assets`.
+    pub fn compile_tests(
+        &self,
+        assets: &dyn AssetSource,
+        path: &str,
+        source: &str,
+    ) -> Result<Rc<Module>, Vec<ScriptDiagnostic>> {
+        self.compile_tests_with(assets, &HashMap::new(), path, source)
+    }
+
+    /// [`ScriptRuntime::compile_tests`] with `overrides` (script path →
+    /// text) replacing files on disk when imports are resolved.
+    pub fn compile_tests_with(
+        &self,
+        assets: &dyn AssetSource,
+        overrides: &HashMap<String, String>,
+        path: &str,
+        source: &str,
+    ) -> Result<Rc<Module>, Vec<ScriptDiagnostic>> {
+        let mut resolver = AssetResolver { assets, overrides };
+        let options = spark::CompileOptions { tests: true };
+        spark::compile_with_options(source, path, &self.registry, &mut resolver, &options)
+            .map(Rc::new)
+            .map_err(|d| script_diagnostics(path, source, &d))
+    }
+
+    /// [`ScriptRuntime::lint_with`] that also checks the script's `test`
+    /// blocks (games compile without them), so an editor shows their
+    /// errors while they are written.
+    pub fn lint_tests_with(
+        &self,
+        assets: &dyn AssetSource,
+        overrides: &HashMap<String, String>,
+        path: &str,
+        source: &str,
+    ) -> (Option<Rc<Module>>, Vec<ScriptDiagnostic>) {
+        match self.compile_tests_with(assets, overrides, path, source) {
+            Ok(m) => {
+                let warnings = script_diagnostics(path, source, m.warnings());
+                (Some(m), warnings)
+            }
+            Err(d) => (None, d),
+        }
     }
 
     /// The members available after the `.` that ends right before byte

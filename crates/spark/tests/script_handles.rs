@@ -17,6 +17,8 @@ struct Host {
     log: Vec<String>,
     hp: f64,
     fail: bool,
+    /// The emitting stack of each `emit` (`function:line`, innermost first).
+    sites: Vec<Vec<String>>,
 }
 
 fn op_text(op: &ScriptOp) -> String {
@@ -51,6 +53,11 @@ fn registry(handles: bool) -> HostRegistry<Host> {
     if handles {
         r.enable_script_handles(|host: &mut Host, call, args| {
             let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            if matches!(call.op, ScriptOp::Emit(_)) {
+                let site = call.site.iter();
+                host.sites
+                    .push(site.map(|f| format!("{}:{}", f.function, f.line)).collect());
+            }
             host.log.push(format!(
                 "{} {} [{}]",
                 call.script,
@@ -218,6 +225,47 @@ fn go(e: entity) {
             "scripts/main.spk connect opened -> scripts/main.spk:ping [entity(5), entity(5)]",
         ]
     );
+}
+
+/// While a debugger is armed, an `emit` tells the host where it was
+/// emitted and a `send` records the sender's stack (both are delivered
+/// after the call returns, so a debugger stopped in the receiver shows
+/// them); without one neither costs anything.
+#[test]
+fn emits_and_sends_carry_the_senders_stack_while_a_debugger_is_armed() {
+    let src = "\
+signal opened(by: entity)
+fn ring(e: entity) {
+    opened.emit(e)
+    e.send(3)
+}
+fn go(e: entity) {
+    ring(e)
+}
+";
+    let m = build(src);
+    let mut host = Host::default();
+    let mut vm = Vm::new();
+    let mut inst = Instance::new(m, 5);
+    inst.init_globals(&mut vm, &mut host).unwrap();
+    inst.call(&mut vm, "go", &[Value::Entity(2)], &mut host)
+        .unwrap();
+    assert_eq!(host.sites, [Vec::<String>::new()]);
+    assert!(vm.take_messages()[0].trace.is_empty());
+    // A breakpoint in another file arms the debugger for every call.
+    let mut d = spark::Debugger::new();
+    d.set_breakpoints("scripts/other.spk", [1]).unwrap();
+    vm.set_debugger(Some(d));
+    inst.call(&mut vm, "go", &[Value::Entity(2)], &mut host)
+        .unwrap();
+    assert_eq!(host.sites[1], ["ring:3", "go:7"]);
+    let sent = vm.take_messages();
+    let trace: Vec<(&str, u32)> = sent[0]
+        .trace
+        .iter()
+        .map(|f| (f.function.as_str(), f.line))
+        .collect();
+    assert_eq!(trace, [("ring", 4), ("go", 7)]);
 }
 
 #[test]

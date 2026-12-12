@@ -112,6 +112,12 @@ pub struct ScriptCall<'a> {
     pub params: &'a [Type],
     /// The result type (`unit` except for `Valid`, `Get` and `Call`).
     pub ret: &'a Type,
+    /// For `Emit`: the call stack of the emitting code, innermost frame
+    /// first, so a host can show where a signal came from (a debugger
+    /// stopped in a connected function). Recorded while the VM's debugger
+    /// is armed (breakpoints set or a step pending); empty otherwise and
+    /// for other operations.
+    pub site: &'a [crate::vm::TraceFrame],
 }
 
 /// The host side of script handles: receives the host context, the

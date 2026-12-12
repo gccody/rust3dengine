@@ -41,6 +41,7 @@ mod name_check;
 pub mod scatter;
 mod script_attach;
 pub mod script_list;
+mod script_tests;
 pub mod sky_presets;
 pub use collider_fit::{FitShape, fit_shape};
 pub use script_attach::{AttachOutcome, body_label, body_name};
@@ -1556,7 +1557,11 @@ impl EditorCore {
         if let Some(p) = editor_script(path) {
             return self.lint_plugin_source(&p, source, &std::collections::HashMap::new());
         }
-        let (module, mut diags) = self.checker.lint_in(self.assets.as_ref(), path, source);
+        // `test` blocks are checked too (games compile without them).
+        let no_overrides = std::collections::HashMap::new();
+        let (module, mut diags) =
+            self.checker
+                .lint_tests_with(self.assets.as_ref(), &no_overrides, path, source);
         if let Some(module) = &module {
             diags.extend(self.project_lints(path, source, module));
         }
@@ -1578,7 +1583,7 @@ impl EditorCore {
         }
         let (module, mut diags) =
             self.checker
-                .lint_with(self.assets.as_ref(), overrides, path, source);
+                .lint_tests_with(self.assets.as_ref(), overrides, path, source);
         if let Some(module) = &module {
             diags.extend(self.project_lints(path, source, module));
         }

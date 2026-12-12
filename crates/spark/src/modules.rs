@@ -551,7 +551,9 @@ impl Loader<'_> {
             return None;
         }
         self.total_source += resolved.source.len();
-        let (program, diags) = crate::parser::parse(&resolved.source);
+        let (mut program, diags) = crate::parser::parse(&resolved.source);
+        // Only the file being tested runs its tests.
+        program.strip_tests();
         let canonical: Rc<str> = Rc::from(resolved.path.as_str());
         if program.is_script() {
             self.script_paths

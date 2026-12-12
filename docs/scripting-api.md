@@ -2186,6 +2186,56 @@ fn apply_settings(mode: str, fps: int, music: float) {
 }
 ```
 
+## Testing
+
+Write unit tests next to the code they check, in any game script or
+module, as `test "name" { ... }` blocks (language reference §5.12):
+
+```spark
+export var coins: int = 0
+const COIN_VALUE = 5
+
+fn pick_up() {
+    coins += COIN_VALUE
+}
+
+test "a coin is worth five" {
+    pick_up()
+    pick_up()
+    assert_eq(coins, 10)
+}
+
+test "the player starts on the ground" {
+    on_update(0.016)
+    assert(self.position.y >= 0.0, f"y is {self.position.y}")
+}
+```
+
+* `assert_eq(a, b)` and `assert_ne(a, b)` compare two values of one type
+  like `==`; a failure shows both (`assert_eq failed: the values differ`,
+  then `left:  1` and `right: 2`). Both, and `assert(cond)`, take an
+  optional message: `assert_eq(hp, 0, "the spike kills")`.
+* Each test runs on its own, in a fresh, empty game: one entity named
+  `Test` is `self`, the file's variables start at their initial values
+  (exported ones at their defaults), and engine functions act on that game
+  (`world.spawn(...)`, `self.position`, physics queries), so nothing one
+  test does is seen by the next. Hooks do not run by themselves: call them
+  (`on_start()`, `on_update(0.5)`) to drive the code. A test cannot wait;
+  `print` output is shown with its result.
+* A test fails at the first runtime error, with the message and the line
+  (and the call stack when the failure is in a function it called). An
+  instruction budget stops a test whose loop never ends.
+* Games never contain tests: play mode and exports compile scripts without
+  them, so a broken test does not stop the game. The script editor checks
+  them as you type.
+* Run them from **Play → Run All Tests** (or **Run Tests in This Script**,
+  or the ▶ next to a file or a test in **View → Test Runner**), from a
+  terminal or CI with `ember-editor test --project <dir>` (optionally a
+  script path, a test name and `--filter <text>`; the exit code is non-zero
+  when a test fails), or over RPC (`test.list`, `test.run`). Tests run
+  against the saved files; scripts in `editor/` and `addons/` (editor
+  plugins) are not searched.
+
 ## Script templates
 
 **New Script** and **Attach new script…** offer finished, commented scripts

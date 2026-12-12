@@ -280,6 +280,8 @@ pub(super) fn builtin_arity(b: Builtin) -> usize {
         | B::EntityValid => 1,
         B::ToStrPrec
         | B::AssertMsg
+        | B::AssertEq
+        | B::AssertNe
         | B::RandomRangeInt
         | B::RandomRangeFloat
         | B::QuatFromAxisAngle
@@ -301,7 +303,9 @@ pub(super) fn builtin_arity(b: Builtin) -> usize {
         | B::StrReplace
         | B::ArrayInsert
         | B::MapGet
-        | B::MapSet => 3,
+        | B::MapSet
+        | B::AssertEqMsg
+        | B::AssertNeMsg => 3,
         // Plain builtins returned above.
         _ => 0,
     }

@@ -15,6 +15,7 @@ use ember_runtime::core::scene::{SceneFile, SceneSettings};
 use ember_runtime::core::{
     EntityId, FloatRange, ParticleEmitter, Script, ScriptEntry, Transform, World,
 };
+use ember_runtime::scripts::OriginKind;
 use ember_runtime::spark::{Resume, Value};
 use ember_runtime::{LogLevel, Simulation, particles};
 
@@ -974,5 +975,188 @@ fn breakpoint_conditions_hit_counts_and_logpoints() {
         )
         .is_err()
     );
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+/// Priya's report: stopped in a function a signal called, the stack had
+/// one frame and stepping off its end landed in an unrelated script.
+#[test]
+fn a_signal_handler_shows_its_emitter_and_stepping_off_it_does_not_wander() {
+    let door = "\
+signal opened(by: entity)
+export var ticks: int = 0
+fn on_update(dt: float) {
+    ticks += 1
+    announce()
+}
+fn announce() {
+    opened.emit(self)
+}
+";
+    let alarm = "\
+import \"door.spk\"
+export var gate: entity
+export var heard: int = 0
+fn on_start() {
+    gate.script(door).opened.connect(on_open)
+}
+fn on_open(by: entity) {
+    heard += 1
+    let twice = heard * 2
+}
+";
+    let other = "\
+export var n: int = 0
+fn on_update(dt: float) {
+    n += 1
+}
+";
+    let mut w = World::new();
+    let d = w.spawn_named("Door");
+    w.insert(d, Script::new("door.spk")).unwrap();
+    let a = w.spawn_named("Alarm");
+    let mut script = Script::new("alarm.spk");
+    script
+        .fields
+        .insert("gate".into(), ember_runtime::core::FieldValue::Entity(d));
+    w.insert(a, script).unwrap();
+    let o = w.spawn_named("Other");
+    w.insert(o, Script::new("other.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(
+        &sc,
+        &[
+            ("door.spk", door),
+            ("alarm.spk", alarm),
+            ("other.spk", other),
+        ],
+    );
+    s.set_breakpoints("alarm.spk", &[8]).unwrap();
+    s.frame(DT);
+    let p = s.debug_pause().expect("paused in the connected function");
+    assert_eq!((p.entity, p.frames[0].line), (a.0, 8));
+    assert_eq!(p.frames.len(), 1, "the connected function runs on its own");
+    let origin = p.origin.clone().expect("the emitter is shown");
+    assert_eq!(
+        (origin.kind, origin.name.as_str()),
+        (OriginKind::Signal, "opened")
+    );
+    assert_eq!((origin.source, origin.source_name.as_str()), (d.0, "Door"));
+    let where_: Vec<(&str, u32)> = origin
+        .frames
+        .iter()
+        .map(|f| (f.function.as_str(), f.line))
+        .collect();
+    assert_eq!(where_, [("announce", 8), ("on_update", 5)]);
+    assert!(
+        p.stack_text()
+            .contains("called by signal `opened` emitted by entity"),
+        "{}",
+        p.stack_text()
+    );
+    // Step over to the end of the handler, then off it: the emitter has
+    // returned, so the game goes on instead of stopping in `other.spk`.
+    s.set_breakpoints("alarm.spk", &[]).unwrap();
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(s.debug_pause().unwrap().frames[0].line, 9);
+    assert!(!s.debug_resume(Resume::StepOver));
+    assert!(!s.is_debug_paused());
+    s.frame(DT);
+    assert!(!s.is_debug_paused(), "{:?}", s.debug_pause());
+    assert_eq!(int(&s, o, "n"), 2);
+    assert_eq!(int(&s, a, "heard"), 2);
+    assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+}
+
+/// The same for a message handler: the sender's lines are shown, and
+/// stepping off the handler goes on with the game (the next receiver of a
+/// broadcast is still where a step stops).
+#[test]
+fn a_message_handler_shows_its_sender_and_stepping_off_it_does_not_wander() {
+    let sender = "\
+import \"hits.spk\"
+export var target: entity
+fn on_update(dt: float) {
+    strike()
+}
+fn strike() {
+    target.send(hits.Hit { damage: 3 })
+}
+";
+    let receiver = "\
+import \"hits.spk\"
+export var hp: int = 100
+fn on_message(msg: hits.Hit) {
+    hp -= msg.damage
+    let left = hp
+}
+";
+    let other = "\
+export var n: int = 0
+fn on_update(dt: float) {
+    n += 1
+}
+";
+    let mut w = World::new();
+    let r = w.spawn_named("Target");
+    w.insert(r, Script::new("receiver.spk")).unwrap();
+    let a = w.spawn_named("Attacker");
+    let mut script = Script::new("attacker.spk");
+    script
+        .fields
+        .insert("target".into(), ember_runtime::core::FieldValue::Entity(r));
+    w.insert(a, script).unwrap();
+    let o = w.spawn_named("Other");
+    w.insert(o, Script::new("other.spk")).unwrap();
+    let sc = SceneFile::from_world(&w, "Test", SceneSettings::default());
+    let mut s = sim(
+        &sc,
+        &[
+            ("hits.spk", "struct Hit { damage: int }"),
+            ("attacker.spk", sender),
+            ("receiver.spk", receiver),
+            ("other.spk", other),
+        ],
+    );
+    s.set_breakpoints("receiver.spk", &[4]).unwrap();
+    s.frame(DT);
+    let p = s.debug_pause().expect("paused in the handler");
+    assert_eq!((p.entity, p.frames[0].line), (r.0, 4));
+    let origin = p.origin.clone().expect("the sender is shown");
+    assert_eq!(
+        (origin.kind, origin.name.as_str()),
+        (OriginKind::Message, "hits.Hit")
+    );
+    assert_eq!(
+        (origin.source, origin.source_name.as_str()),
+        (a.0, "Attacker")
+    );
+    let where_: Vec<(&str, u32)> = origin
+        .frames
+        .iter()
+        .map(|f| (f.function.as_str(), f.line))
+        .collect();
+    assert_eq!(where_, [("strike", 7), ("on_update", 4)]);
+    assert!(
+        p.stack_text()
+            .contains("called by message `hits.Hit` sent by entity"),
+        "{}",
+        p.stack_text()
+    );
+    s.set_breakpoints("receiver.spk", &[]).unwrap();
+    assert!(s.debug_resume(Resume::StepOver));
+    assert_eq!(s.debug_pause().unwrap().frames[0].line, 5);
+    assert!(!s.debug_resume(Resume::StepOver));
+    assert!(!s.is_debug_paused());
+    let said = s
+        .state
+        .log
+        .entries()
+        .any(|e| e.message.contains("stepped out of an `on_message` handler"));
+    assert!(said, "the console says why the game went on");
+    s.frame(DT);
+    assert!(!s.is_debug_paused(), "{:?}", s.debug_pause());
+    assert_eq!(int(&s, o, "n"), 2);
+    assert_eq!(int(&s, r, "hp"), 94);
     assert!(errors(&s).is_empty(), "{:?}", errors(&s));
 }

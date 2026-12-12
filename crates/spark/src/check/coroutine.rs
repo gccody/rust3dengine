@@ -52,6 +52,8 @@ pub(super) enum NoWait {
     PubFnWithResult,
     /// A function used as a value (the name, or `lambda`).
     FnValue(String),
+    /// A `test` block (the runner calls it and checks it at once).
+    Test,
 }
 
 /// A function that must not suspend, found while checking declarations.
@@ -454,6 +456,11 @@ impl<C> Checker<'_, C> {
                 .with_note(format!(
                     "`{name}` runs every time the engine calls it and must finish right away; start a coroutine instead: `start(my_sequence)` (in `on_start`, or once when something happens)"
                 )),
+                NoWait::Test => Diagnostic::error(
+                    format!("a test cannot wait: {why}"),
+                    nw.span,
+                )
+                .with_note("a test runs to its end at once; call the steps a coroutine would take yourself (for example the function it waits in, or `on_update(0.5)`)"),
                 NoWait::Method => Diagnostic::error(
                     format!("a method cannot wait: {why}"),
                     nw.span,

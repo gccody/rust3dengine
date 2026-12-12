@@ -208,6 +208,7 @@ pub(crate) fn generate<C>(
         })
     });
     let module = Module {
+        tests: Vec::new(),
         jit,
         source_paths: source_paths.into_boxed_slice(),
         path: root_path,

@@ -565,6 +565,7 @@ pub(super) fn exec<C>(s: &mut St<'_, C>, f: &Function, pc: usize) -> Step {
                     line: sp.line,
                     col: sp.col,
                 }),
+                trace: Vec::new(),
             });
         }
         Instr::Broadcast { src } => {
@@ -580,6 +581,7 @@ pub(super) fn exec<C>(s: &mut St<'_, C>, f: &Function, pc: usize) -> Step {
                 target: MessageTarget::Broadcast,
                 value: value.deep_clone(),
                 site: None,
+                trace: Vec::new(),
             });
         }
         Instr::CheckSame { a, b } => {

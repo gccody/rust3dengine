@@ -31,6 +31,7 @@
 //! on hash order.
 
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 use ember_core::{EntityId, FieldValue, Script, SignalConnection};
 use spark::{HostRegistry, ScriptCall, ScriptOp, Type, Value, Vm, VmConfig};
@@ -51,6 +52,10 @@ pub const MAX_SIGNAL_CALLS_PER_FRAME: usize = 16_384;
 
 /// Most connections made in code that can exist at once.
 pub const MAX_CODE_CONNECTIONS: usize = 65_536;
+
+/// Frames of the sending code kept with a signal or message for the
+/// debugger.
+pub const MAX_ORIGIN_FRAMES: usize = 16;
 
 /// Signal deliveries remembered for the debugger ([`GameState::recent_signals`]).
 pub const SIGNAL_LOG_LEN: usize = 64;
@@ -235,6 +240,7 @@ fn handle_op(
                 source_name,
                 signal: signal.to_string(),
                 args: args[1..].iter().map(Value::deep_clone).collect(),
+                site: origin_frames(call.site),
             });
             Ok(Value::Unit)
         }
@@ -370,6 +376,21 @@ fn call_through_handle(
     })
 }
 
+/// The sending code's stack kept with a signal or message for the
+/// debugger (its innermost [`MAX_ORIGIN_FRAMES`] frames).
+pub(crate) fn origin_frames(trace: &[spark::TraceFrame]) -> Vec<crate::scripts::DebugFrame> {
+    trace
+        .iter()
+        .take(MAX_ORIGIN_FRAMES)
+        .map(|f| crate::scripts::DebugFrame {
+            function: f.function.clone(),
+            path: f.path.clone(),
+            line: f.line,
+            col: f.col,
+        })
+        .collect()
+}
+
 /// Forgets the code connections from or to an entity that went away.
 pub(crate) fn forget_entity(state: &mut GameState, id: EntityId) {
     if state.code_connections.is_empty() {
@@ -425,6 +446,11 @@ pub(crate) type SignalCall = (EntityId, u64, String, Vec<Value>);
 pub(crate) struct SignalPump {
     pending: VecDeque<PendingSignal>,
     calls: VecDeque<SignalCall>,
+    /// Where the signal whose functions `calls` holds was emitted.
+    origin: Option<Rc<crate::scripts::DebugOrigin>>,
+    /// A connected function of this pump ran (so a pending step began in
+    /// one, see `ScriptRuntime::end_step_after_signal`).
+    pub(crate) ran: bool,
 }
 
 impl SignalPump {
@@ -433,6 +459,8 @@ impl SignalPump {
         Box::new(Self {
             pending: std::mem::take(&mut state.signals),
             calls: VecDeque::new(),
+            origin: None,
+            ran: false,
         })
     }
 
@@ -441,7 +469,15 @@ impl SignalPump {
         Box::new(Self {
             pending: VecDeque::new(),
             calls: calls.into(),
+            origin: None,
+            ran: false,
         })
+    }
+
+    /// Where the signal of the call [`SignalPump::next`] returned last was
+    /// emitted (`None` for sequence event keys).
+    pub(crate) fn origin(&self) -> Option<Rc<crate::scripts::DebugOrigin>> {
+        self.origin.clone()
     }
 
     /// The next connected function to call, or `None` when every signal
@@ -473,6 +509,14 @@ impl SignalPump {
                 &signal.signal,
             );
             self.calls = receivers(state, &signal).into();
+            self.origin = Some(Rc::new(crate::scripts::DebugOrigin {
+                kind: crate::scripts::OriginKind::Signal,
+                name: signal.signal.clone(),
+                source: signal.source.0,
+                source_name: signal.source_name.clone(),
+                script: signal.script.clone(),
+                frames: signal.site,
+            }));
         }
     }
 }

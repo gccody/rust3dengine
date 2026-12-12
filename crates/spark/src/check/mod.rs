@@ -717,6 +717,8 @@ impl<'r, C> Checker<'r, C> {
                 if let Some(idx) = p.idx {
                     let why = if p.method.is_some() {
                         Some(coroutine::NoWait::Method)
+                    } else if p.decl.test {
+                        Some(coroutine::NoWait::Test)
                     } else if !self.is_root() {
                         None
                     } else if self.reg.hook_decl(&p.decl.name.name).is_some()
@@ -920,7 +922,15 @@ impl<'r, C> Checker<'r, C> {
                 .with_note(format!("calls to `{name}` here call this function; rename it to use the builtin (see \"Coroutines\" in docs/spark/spec.md)")),
             );
         }
-        if method.is_none() {
+        if f.test {
+            if self.unit().funcs.contains_key(name) {
+                self.error(
+                    format!("two tests are named `{}`", crate::ast::test_name(name)),
+                    f.name.span,
+                );
+                ok = false;
+            }
+        } else if method.is_none() {
             if builtins::BUILTIN_FUNCTIONS.contains(&name.as_str()) {
                 self.error(
                     format!("`{name}` is a builtin function and cannot be redefined"),
@@ -985,7 +995,7 @@ impl<'r, C> Checker<'r, C> {
             None => format!("{}{name}", self.unit().prefix),
         };
         let idx = u32::try_from(self.funcs.len()).unwrap_or(u32::MAX);
-        if self.symbols.is_some() {
+        if self.symbols.is_some() && !f.test {
             self.sym_fn_decl(f, idx, method.map(|(t, _)| t), &params, &ret);
         }
         self.funcs.push(FuncSig {
@@ -2716,6 +2726,73 @@ impl<'r, C> Checker<'r, C> {
             .collect()
     }
 
+    /// `assert_eq(a, b)` / `assert_ne(a, b)`, optionally with a message:
+    /// two values of one type, compared like `==`.
+    fn check_assert_cmp(&mut self, name: &str, args: &[Expr], span: Span) -> TExpr {
+        if self.const_context {
+            return self.const_call_error(name, span);
+        }
+        if !(2..=3).contains(&args.len()) {
+            self.push_diag(
+                Diagnostic::error(
+                    format!(
+                        "`{name}` expects two values and an optional message, found {}",
+                        plural(args.len(), "argument")
+                    ),
+                    span,
+                )
+                .with_note(format!(
+                    "example: `{name}(score, 3)` or `{name}(score, 3, \"after one coin\")`"
+                )),
+            );
+            for a in args {
+                let _ = self.check_expr(a, None);
+            }
+            return TExpr::error(span);
+        }
+        let left = self.check_expr(&args[0], None);
+        let right = if left.is_error() {
+            self.check_expr(&args[1], None)
+        } else {
+            let ty = left.ty.clone();
+            let t = self.check_expr(&args[1], Some(&ty));
+            self.coerce(t, &ty)
+        };
+        let mut targs = vec![left, right];
+        if targs.iter().any(TExpr::is_error) {
+            return TExpr::error(span);
+        }
+        let ty = &targs[0].ty;
+        if *ty == Type::Unit || ty.contains_func() {
+            self.error(
+                format!("`{name}` cannot compare values of type `{ty}`"),
+                targs[0].span,
+            );
+            return TExpr::error(span);
+        }
+        let equal = name == "assert_eq";
+        let builtin = match (equal, args.get(2)) {
+            (true, None) => Builtin::AssertEq,
+            (false, None) => Builtin::AssertNe,
+            (true, Some(_)) => Builtin::AssertEqMsg,
+            (false, Some(_)) => Builtin::AssertNeMsg,
+        };
+        if let Some(m) = args.get(2) {
+            let t = self.check_expr(m, Some(&Type::Str));
+            let t = self.coerce(t, &Type::Str);
+            if t.is_error() {
+                return TExpr::error(span);
+            }
+            targs.push(t);
+        }
+        Self::finish_call(
+            |a| TExprKind::CallBuiltin(builtin, a),
+            targs,
+            Type::Unit,
+            span,
+        )
+    }
+
     fn arity_ok(
         &mut self,
         kind: &str,
@@ -2871,8 +2948,10 @@ impl<'r, C> Checker<'r, C> {
             return self.const_call_error(name, span);
         }
         if self.symbols.is_some()
-            && (matches!(name, "print" | "int" | "float" | "str" | "broadcast")
-                || coroutine::COROUTINE_FUNCTIONS.contains(&name)
+            && (matches!(
+                name,
+                "print" | "int" | "float" | "str" | "broadcast" | "assert_eq" | "assert_ne"
+            ) || coroutine::COROUTINE_FUNCTIONS.contains(&name)
                 || builtins::global_fn(name, args.len()).is_some())
         {
             self.sym_engine(
@@ -2911,6 +2990,7 @@ impl<'r, C> Checker<'r, C> {
             }
             "int" | "float" | "str" => return self.check_conversion(name, args, span),
             "broadcast" => return self.check_broadcast(args, span),
+            "assert_eq" | "assert_ne" => return self.check_assert_cmp(name, args, span),
             _ => {}
         }
         if let Some(Sig::Call {

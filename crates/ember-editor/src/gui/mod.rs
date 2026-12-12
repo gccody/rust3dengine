@@ -126,6 +126,7 @@ pub mod simple_mode;
 pub mod sound_status;
 pub mod stable_ids;
 pub mod state;
+pub mod test_panel;
 pub mod texture_ui;
 pub mod theme;
 pub mod tour;

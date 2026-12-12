@@ -76,7 +76,7 @@ const CURRENT_MATCH_BG: Color32 = Color32::from_rgba_premultiplied(0xc2, 0x6e, 0
 /// Builds a syntax-highlighted layout job for Spark source. `marks` are byte
 /// ranges to highlight (find matches); `current` is drawn more strongly.
 /// Words that are keywords only at the start of a top-level item.
-const CONTEXTUAL_KEYWORDS: [&str; 4] = ["pub", "signal", "interface", "implements"];
+const CONTEXTUAL_KEYWORDS: [&str; 5] = ["pub", "signal", "interface", "implements", "test"];
 
 pub fn highlight(
     source: &str,
@@ -165,6 +165,10 @@ pub fn highlight(
                 ) || (name != "pub"
                     && matches!(prev_kind, Some(TokenKind::Ident(p)) if p == "pub"));
                 let next_starts_item = tokens.get(i + 1).is_some_and(|n| {
+                    if name == "test" {
+                        // `test "name" { ... }`
+                        return matches!(n.kind, TokenKind::Str(_));
+                    }
                     matches!(
                         n.kind,
                         TokenKind::Ident(_) | TokenKind::Fn | TokenKind::Var | TokenKind::Let
@@ -2710,10 +2714,10 @@ mod tests {
 
     #[test]
     fn highlights_contextual_keywords_only_where_they_start_items() {
-        let src = "import \"shared.spk\"\nimplements shared.Damageable\ninterface Usable {\n    fn use(by: entity)\n}\nsignal died()\npub fn hurt(amount: float) {\n    let signal = 1\n    let f = fn(x: int) => x\n}\n";
+        let src = "import \"shared.spk\"\nimplements shared.Damageable\ninterface Usable {\n    fn use(by: entity)\n}\nsignal died()\npub fn hurt(amount: float) {\n    let signal = 1\n    let f = fn(x: int) => x\n}\ntest \"hurts\" {\n    let test = 2\n}\n";
         let job = highlight(src, FontId::monospace(13.0), &[], None);
         // The first occurrence of each word is the item keyword.
-        for kw in ["implements", "interface", "signal", "pub"] {
+        for kw in ["implements", "interface", "signal", "pub", "test"] {
             assert_eq!(colors(&job, src, kw), syntax::KEYWORD, "{kw}");
         }
         let local = src.find("let signal").unwrap() + 4;
@@ -2727,6 +2731,13 @@ mod tests {
             Some(syntax::TEXT),
             "a local named `signal` is a name"
         );
+        let local = src.find("let test").unwrap() + 4;
+        let color = job
+            .sections
+            .iter()
+            .find(|s| s.byte_range.start.0 <= local && local < s.byte_range.end.0)
+            .map(|s| s.format.color);
+        assert_eq!(color, Some(syntax::TEXT), "a local named `test` is a name");
     }
 
     #[test]

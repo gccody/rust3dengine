@@ -206,6 +206,7 @@ fn every_broadcast_receiver_gets_its_own_copy() {
         target: MessageTarget::Broadcast,
         value: Value::array(vec![Value::Int(1)]),
         site: None,
+        trace: Vec::new(),
     };
     for e in 1..=3 {
         let mut r = Instance::new(Rc::clone(&arrays), e);

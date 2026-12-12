@@ -34,7 +34,11 @@ unchanged.
 
 Even in `Auto` and `Eager`, the interpreter runs alone in these cases:
 
-- Debug interpretation: breakpoints, stepping, or `pause_on_error`.
+- Debug interpretation: breakpoints, stepping, or `pause_on_error`. While
+  the VM's debugger is armed (any breakpoint set, or a step pending) every
+  call of that VM stays in the interpreter, also calls of files without
+  breakpoints, so emitted signals and sent messages carry the sender's
+  stack for the debugger.
 - Critical write-back sequences in progress: the interpreter polls only
   outside them.
 - Functions the JIT declines to compile: over a compile budget (see

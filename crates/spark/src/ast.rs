@@ -59,6 +59,20 @@ pub struct ImplementsDecl {
 }
 
 impl Program {
+    /// Removes the `test` blocks (code that is not being tested compiles
+    /// without them).
+    pub fn strip_tests(&mut self) {
+        self.items.retain(|i| !matches!(i, Item::Fn(f) if f.test));
+    }
+
+    /// The `test` blocks: `(name as written, declaration)` in source order.
+    pub fn tests(&self) -> impl Iterator<Item = (&str, &FnDecl)> {
+        self.items.iter().filter_map(|i| match i {
+            Item::Fn(f) if f.test => Some((test_name(&f.name.name), f)),
+            _ => None,
+        })
+    }
+
     /// Is the file a *script* — something attached to entities, with
     /// per-instance state — rather than a module of shared functions,
     /// constants and types? A script declares a variable (`var`,
@@ -73,6 +87,23 @@ impl Program {
                 Item::Global(g) => !g.constant && (g.mutable || g.export || g.public),
             })
     }
+}
+
+/// The name of a test as its author wrote it, from its function name
+/// (`test "adds up"` gives `adds up`); other names are returned as they
+/// are.
+#[must_use]
+pub fn test_name(function: &str) -> &str {
+    function
+        .strip_prefix("test \"")
+        .and_then(|n| n.strip_suffix('"'))
+        .unwrap_or(function)
+}
+
+/// The function name of the test called `name` (`test "name"`).
+#[must_use]
+pub fn test_function_name(name: &str) -> String {
+    format!("test \"{name}\"")
 }
 
 /// `signal name(params)`: an event the script emits (`name.emit(...)`) and
@@ -249,6 +280,11 @@ pub struct FnDecl {
     /// `pub fn`: callable through the script's handle by other scripts
     /// (top-level functions of scripts only).
     pub public: bool,
+    /// A `test "name" { ... }` block: a function without parameters that
+    /// only the test runner calls. Its `name` is `test "name"` (spanning
+    /// the string), which no code can call, and it is compiled only when
+    /// tests are asked for (see `CompileOptions::tests`).
+    pub test: bool,
     /// Function name.
     pub name: Ident,
     /// Parameters (types are mandatory).

@@ -66,6 +66,10 @@
           }
         },
         {
+          "match": "^\\s*(test)(?=\\s+\")",
+          "captures": { "1": { "name": "storage.type.test.spark" } }
+        },
+        {
           "match": "^\\s*(implements)\\s+([A-Za-z_][A-Za-z0-9_.]*)",
           "captures": {
             "1": { "name": "storage.modifier.implements.spark" },
@@ -136,7 +140,7 @@
           "name": "support.class.module.spark"
         },
         {
-          "match": "\\b(print|assert|int|float|str|vec2|vec3|quat|wait|wait_realtime|wait_frames|wait_until|wait_signal|start|stop_coroutines)\\b(?=\\s*\\()",
+          "match": "\\b(print|assert|assert_eq|assert_ne|int|float|str|vec2|vec3|quat|wait|wait_realtime|wait_frames|wait_until|wait_signal|start|stop_coroutines)\\b(?=\\s*\\()",
           "name": "support.function.builtin.spark"
         },
         {

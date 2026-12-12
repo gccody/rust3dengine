@@ -181,8 +181,9 @@ Type names (`int`, `float`, `bool`, `str`, `vec2`, `vec3`, `quat`, `entity`,
 range in `for`), `as` (after an import path), `mut` (before `fn` in a type
 body), `pub` (before a top-level `fn`, `var` or `let`), `signal`,
 `interface` and `implements` (at the start of a top-level item followed by
-a name) and `this` (inside methods) are *contextual*: they keep their meaning
-as ordinary names everywhere else.
+a name), `test` (at the start of a top-level item followed by a string) and
+`this` (inside methods) are *contextual*: they keep their meaning as
+ordinary names everywhere else.
 
 ### 2.4 Literals
 
@@ -244,13 +245,14 @@ EBNF. `NL` is a newline token, `term` a statement terminator.
 program      = { NL | ";" | item } EOF ;
 item         = [ "pub" ] fn_decl | global_decl | const_decl | import_decl
              | struct_decl | enum_decl | signal_decl
-             | interface_decl | implements_decl ;
+             | interface_decl | implements_decl | test_decl ;
 
 global_decl  = [ "export" | "pub" ] ( "var" | "let" ) ident [ ":" type ] [ "=" expr ] term ;
 signal_decl  = "signal" ident "(" [ param { "," param } [ "," ] ] ")" term ;
 interface_decl = "interface" ident "{" { NL | ";" | "," | iface_fn } "}" ;
 iface_fn     = "fn" ident "(" [ param { "," param } [ "," ] ] ")" [ "->" type ] ;
 implements_decl = "implements" ident [ "." ident ] term ;
+test_decl    = "test" string block ;
 const_decl   = "const" ident [ ":" type ] "=" expr term ;
 import_decl  = "import" string [ "as" ident ] term ;
 fn_decl      = "fn" ident "(" [ param { "," param } [ "," ] ] ")"
@@ -859,6 +861,38 @@ fn on_collision(other: entity) {
   and have `.entity`, as script handles do. An interface handle cannot
   be an `export var` (the editor picks entities for a concrete script).
 
+### 5.12 Tests
+
+A `test` block is a unit test, written next to the code it checks, in a
+script or a module:
+
+```spark
+fn add(a: int, b: int) -> int { return a + b }
+
+test "adds two numbers" {
+    assert_eq(add(2, 3), 5)
+    assert_ne(add(2, 3), 6, "addition is not multiplication")
+}
+```
+
+* The name is a string literal on one line, at most 200 bytes, without
+  quotes; two tests of a file may not share a name.
+* The block is a function without parameters or result that only a test
+  runner calls: no code can call it, and it is not a hook. It sees the
+  file's functions, constants, types and variables like any function of
+  the file. It cannot wait (§8.1): a test runs to its end at once.
+* A test passes when its block finishes and fails at the first runtime
+  error: a failing `assert`, `assert_eq` or `assert_ne` (§9.1), or any
+  other fault, reported with its message and line.
+* Tests are compiled only when asked for (`CompileOptions::tests` in the
+  host API, `docs/spark/abi.md`). A normal compile, as for a game or play
+  mode, leaves them out entirely (neither checked nor compiled), so a
+  broken test never stops a game and an exported game contains none. The
+  tests of imported modules are always left out: each file runs its own.
+* Ember runs every test in a fresh, empty game (see "Testing" in
+  `docs/scripting-api.md`): the Test Runner panel, `ember-editor test`
+  and the `test.*` RPC methods.
+
 ---
 
 ## 6. Expressions
@@ -1208,6 +1242,8 @@ when it started (captures are copies, §5.10). A lambda used as a value
 | `quat(x, y, z, w)` | `(float, float, float, float) -> quat` (raw components) |
 | `int(x)`, `float(x)`, `str(x)` | conversions (§4.2) |
 | `assert(cond)` / `assert(cond, msg)` | runtime error `assertion failed[: msg]` if `cond` is false |
+| `assert_eq(a, b)` / `assert_eq(a, b, msg)` | `a` and `b` of one type (not `unit`, no functions), compared like `==`; when they differ, the runtime error `assert_eq failed: the values differ[: msg]` with both values on the next lines (`  left:  1` / `  right: 2`, strings quoted) |
+| `assert_ne(a, b)` / `assert_ne(a, b, msg)` | the same, failing when they are equal (`assert_ne failed: the values are equal[: msg]`) |
 | `wait(s)`, `wait_realtime(s)`, `wait_frames(n)`, `wait_until(c)`, `wait_signal(sig)`, `start(f, ...)`, `stop_coroutines()` | coroutines (§8.1) |
 
 ### 9.2 `math`

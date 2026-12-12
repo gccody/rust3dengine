@@ -579,10 +579,10 @@ pub fn step_tooltip(cmd: Command, ctx: &egui::Context) -> String {
             "Run the current line and stop at the next one, without stopping inside the functions it calls."
         }
         Command::DebugStepInto => {
-            "Run to the first line of the function the current line calls (also through script handles), or to the next line."
+            "Run to the first line of the function the current line calls, or to the next line (a function called through a script handle runs to its end)."
         }
         Command::DebugStepOut => {
-            "Finish the current function and stop in the code that called it (for a signal, the function that emitted it)."
+            "Finish the current function and stop in the code that called it (a function a signal or message called has no caller there: the game goes on)."
         }
         _ => "",
     };
@@ -712,6 +712,23 @@ fn section(u: &mut Ui, id: &str, title: &str, count: Option<usize>, body: impl F
         .show(u, body);
 }
 
+/// The line above the sender's frames of a paused signal receiver or
+/// message handler.
+pub fn origin_heading(o: &ember_runtime::scripts::DebugOrigin) -> String {
+    let script = o.script.rsplit('/').next().unwrap_or(&o.script);
+    let mut s = format!(
+        "{}  {} by {} (#{}, {script})",
+        icons::LINK,
+        o.describe(),
+        o.source_name,
+        o.source
+    );
+    if o.frames.is_empty() {
+        s.push_str(" — before breakpoints were set, so its lines were not recorded");
+    }
+    s
+}
+
 fn call_stack(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, p: &DebugPause) {
     let mut open: Option<(String, u32, u32)> = None;
     let mut select = None;
@@ -754,6 +771,42 @@ fn call_stack(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, p: &DebugPaus
                     m.close();
                 }
             });
+        }
+        // A connected function or message handler: the code that emitted
+        // the signal or sent the message (it has returned already; its
+        // lines open, its variables are gone).
+        if let Some(o) = &p.origin {
+            u.add_space(2.0);
+            u.add(
+                egui::Label::new(
+                    RichText::new(origin_heading(o))
+                        .small()
+                        .color(PALETTE.text_dim),
+                )
+                .wrap(),
+            )
+            .on_hover_text(
+                "Signals and messages are delivered after the call that sent them returns, so the sender's frames are shown as they were at the emit or send (click one to open its line).",
+            );
+            for f in &o.frames {
+                let text = RichText::new(format!(
+                    "  {}   {}",
+                    if f.function.is_empty() {
+                        "send"
+                    } else {
+                        &f.function
+                    },
+                    location(&f.path, f.line)
+                ))
+                .monospace()
+                .color(PALETTE.text_dim);
+                if u.selectable_label(false, text)
+                    .on_hover_text(format!("{}:{}:{} (sent from here)", f.path, f.line, f.col))
+                    .clicked()
+                {
+                    open = Some((f.path.clone(), f.line, f.col));
+                }
+            }
         }
     });
     if let Some(i) = select {
@@ -1461,7 +1514,35 @@ mod tests {
                 f("on_update", "scripts/p.spk", 12),
                 f("on_update2", "scripts/p.spk", 20),
             ],
+            origin: None,
         }
+    }
+
+    #[test]
+    fn origin_headings_name_the_signal_or_message_and_its_sender() {
+        use ember_runtime::scripts::{DebugOrigin, OriginKind};
+        let mut o = DebugOrigin {
+            kind: OriginKind::Signal,
+            name: "opened".into(),
+            source: 4,
+            source_name: "Door".into(),
+            script: "scripts/door.spk".into(),
+            frames: pause().frames,
+        };
+        let h = origin_heading(&o);
+        assert!(
+            h.ends_with("signal `opened` emitted by Door (#4, door.spk)"),
+            "{h}"
+        );
+        o.kind = OriginKind::Message;
+        o.name = "combat.Hit".into();
+        o.frames.clear();
+        let h = origin_heading(&o);
+        assert!(
+            h.contains("message `combat.Hit` sent by Door (#4, door.spk)")
+                && h.contains("not recorded"),
+            "{h}"
+        );
     }
 
     #[test]
