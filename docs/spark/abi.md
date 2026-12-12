@@ -444,6 +444,13 @@ compiled module reports its own through `Module::interface()` and
 params)` is the rule editors use to offer compatible functions for a
 signal.
 
+`ScriptOp::ConnectValue { signal, target, function }` connects a
+function value (`args = [source, connecting entity, value]`): when the
+signal is emitted, call the connecting script's `function` (callable by
+name) with the value followed by the signal's values. Drop these
+connections when the connecting script is reloaded or its entity goes
+away; there is no matching disconnect.
+
 ### 3.8 Asset types
 
 ```rust

@@ -88,7 +88,7 @@ pub(crate) struct PendingSignal {
 
 /// A connection made in code (`h.signal.connect(f)`), kept until the game
 /// ends or either entity is destroyed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CodeConnection {
     pub(crate) source: EntityId,
     /// Script declaring the signal.
@@ -98,6 +98,10 @@ pub(crate) struct CodeConnection {
     /// Script declaring `function`.
     pub(crate) target_script: String,
     pub(crate) function: String,
+    /// A connected function value (lambda): passed to `function` (its
+    /// dispatcher) before the signal's values. Dropped when the target
+    /// script is reloaded, since the value belongs to its old code.
+    pub(crate) value: Option<spark::Value>,
 }
 
 /// Spare VMs for calls through script handles (one per nesting level), so

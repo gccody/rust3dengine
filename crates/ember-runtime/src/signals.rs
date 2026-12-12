@@ -251,6 +251,7 @@ fn handle_op(
                 target: target_id,
                 target_script: target.to_string(),
                 function: function.to_string(),
+                value: None,
             };
             if !state.code_connections.contains(&c) {
                 if state.code_connections.len() >= MAX_CODE_CONNECTIONS {
@@ -260,6 +261,32 @@ fn handle_op(
                 }
                 state.code_connections.push(c);
             }
+            Ok(Value::Unit)
+        }
+        ScriptOp::ConnectValue {
+            signal,
+            target,
+            function,
+        } => {
+            let source = entity_arg(args, 0)?;
+            let target_id = entity_arg(args, 1)?;
+            find_slot(state, source, call.script)?;
+            let value = args.get(2).cloned().unwrap_or_default();
+            let c = CodeConnection {
+                source,
+                script: call.script.to_string(),
+                signal: signal.to_string(),
+                target: target_id,
+                target_script: target.to_string(),
+                function: function.to_string(),
+                value: Some(value),
+            };
+            if state.code_connections.len() >= MAX_CODE_CONNECTIONS {
+                return Err(format!(
+                    "too many signal connections made in code (at most {MAX_CODE_CONNECTIONS})"
+                ));
+            }
+            state.code_connections.push(c);
             Ok(Value::Unit)
         }
         ScriptOp::Disconnect {
@@ -344,6 +371,14 @@ pub(crate) fn forget_entity(state: &mut GameState, id: EntityId) {
     state
         .code_connections
         .retain(|c| c.source != id && c.target != id);
+}
+
+/// Forgets the function values a reloaded script connected (they belong
+/// to its old code).
+pub(crate) fn forget_function_values(state: &mut GameState, target: EntityId, script: &str) {
+    state
+        .code_connections
+        .retain(|c| c.value.is_none() || c.target != target || c.target_script != script);
 }
 
 /// The type a constant connection argument has in Spark.
@@ -590,10 +625,15 @@ fn receivers(state: &mut GameState, signal: &PendingSignal) -> Vec<SignalCall> {
         else {
             continue;
         };
-        let args = if params.is_empty() {
-            Some(Vec::new())
-        } else {
-            fit(signal.args.clone(), &params)
+        let args = match &c.value {
+            // A function value: its dispatcher takes it first.
+            Some(f) => params.get(1..).and_then(|rest| {
+                let mut all = vec![f.clone()];
+                all.extend(fit(signal.args.clone(), rest)?);
+                Some(all)
+            }),
+            None if params.is_empty() => Some(Vec::new()),
+            None => fit(signal.args.clone(), &params),
         };
         if let Some(args) = args {
             record(state, c.target, &target_script, &c.function, false);

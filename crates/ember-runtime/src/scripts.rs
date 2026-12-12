@@ -1361,6 +1361,7 @@ impl ScriptRuntime {
                 continue;
             };
             state.signal_waits |= module.waits_for_signals();
+            crate::signals::forget_function_values(state, id, path);
             let new_instance = match old.migrate(module.clone(), &mut self.vm, state) {
                 Ok((inst, report)) => {
                     for reset in report.reset.iter().chain(&report.removed) {

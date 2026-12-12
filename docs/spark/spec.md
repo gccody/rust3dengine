@@ -714,8 +714,11 @@ fn on_collision(other: entity) {
 * **Signals.** `signal name(params)` declares an event the script emits
   with `name.emit(args)`; only the declaring script can emit it. Other
   code subscribes functions with `h.name.connect(f)` (and removes them
-  with `disconnect`), where `f` is a function of the connecting script or
-  `other_handle.f` for a `pub fn` of another; the editor's Events section
+  with `disconnect`), where `f` is a function of the connecting script,
+  `other_handle.f` for a `pub fn` of another, or a function value taking
+  exactly the signal's values (`h.died.connect(fn(by) { score += 1 })`;
+  function values cannot be disconnected, and a hot reload of the
+  connecting script drops its function-value connections); the editor's Events section
   connects them without code and can add constant arguments. A connected
   function takes exactly the signal's parameters, followed by the bound
   constant arguments if any, or only the bound arguments (an `int` value

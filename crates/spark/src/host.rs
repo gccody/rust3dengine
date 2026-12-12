@@ -72,6 +72,21 @@ pub enum ScriptOp {
         /// The connected function.
         function: Rc<str>,
     },
+    /// `source.signal.connect(f)` where `f` is a function value (a lambda
+    /// or a function used as a value): `args = [source entity, the
+    /// connecting entity, f]`. `target` is the connecting script; calling
+    /// its function `function` with `f` followed by the signal's values
+    /// calls `f`. Function values belong to the code that made them, so a
+    /// host drops these connections when that script is reloaded.
+    ConnectValue {
+        /// The signal.
+        signal: Rc<str>,
+        /// Path of the connecting script.
+        target: Rc<str>,
+        /// The function that calls the value (its function type's
+        /// dispatcher).
+        function: Rc<str>,
+    },
     /// `source.signal.disconnect(target.function)` (as for `Connect`).
     Disconnect {
         /// The signal.

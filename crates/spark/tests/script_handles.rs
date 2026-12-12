@@ -36,6 +36,11 @@ fn op_text(op: &ScriptOp) -> String {
             target,
             function,
         } => format!("disconnect {signal} -> {target}:{function}"),
+        ScriptOp::ConnectValue {
+            signal,
+            target,
+            function,
+        } => format!("connect {signal} -> {target}:{function} (value)"),
     }
 }
 

@@ -260,6 +260,7 @@ fn script_import_name(op: &ScriptImportKey) -> String {
         ScriptOp::Connect {
             signal, function, ..
         } => format!("{s}.{signal}.connect({function})"),
+        ScriptOp::ConnectValue { signal, .. } => format!("{s}.{signal}.connect(<function value>)"),
         ScriptOp::Disconnect {
             signal, function, ..
         } => {
@@ -274,6 +275,7 @@ fn script_import_argc(op: &ScriptImportKey) -> usize {
     match &op.op {
         ScriptOp::Valid | ScriptOp::Get(_) => 1,
         ScriptOp::Set(_) | ScriptOp::Connect { .. } | ScriptOp::Disconnect { .. } => 2,
+        ScriptOp::ConnectValue { .. } => 3,
         ScriptOp::Call(_) | ScriptOp::Emit(_) => 1 + op.params.len(),
     }
 }

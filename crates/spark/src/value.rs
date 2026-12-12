@@ -654,6 +654,14 @@ impl Value {
     pub fn shallow_matches(&self, ty: &Type) -> bool {
         match (self, ty) {
             (Value::Struct(s), Type::Struct(t)) => *s.ty == **t,
+            // A function value (see `check::lambda`): any function's.
+            (Value::Struct(s), Type::Func(_)) => {
+                s.ty.name == "fn"
+                    && s.ty
+                        .fields
+                        .first()
+                        .is_some_and(|f| &*f.name == crate::types::FN_TAG_FIELD)
+            }
             (Value::Enum(e), Type::Enum(t)) => *e.ty == **t,
             _ => matches!(
                 (self, ty),

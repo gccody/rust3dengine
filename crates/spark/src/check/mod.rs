@@ -323,6 +323,9 @@ struct Checker<'r, C> {
     /// Functions that must not wait found while checking expressions
     /// (functions used as values).
     extra_no_wait: Vec<coroutine::NoWaitFn>,
+    /// Dispatchers the host calls by name (signals connected to function
+    /// values).
+    named_dispatchers: Vec<u32>,
 }
 
 /// Whether evaluating `t` as a statement does something besides computing
@@ -485,6 +488,7 @@ impl<'r, C> Checker<'r, C> {
             fn_dispatch: Vec::new(),
             extra_fns: Vec::new(),
             extra_no_wait: Vec::new(),
+            named_dispatchers: Vec::new(),
         }
     }
 
@@ -741,6 +745,7 @@ impl<'r, C> Checker<'r, C> {
         if !self.interface_only {
             self.build_dispatchers();
             self.take_extra_fns(&mut functions, &mut no_wait);
+            root_functions.extend(self.named_dispatchers.iter().copied());
         }
         if !self.interface_only {
             self.suspension_pass(&mut functions, &no_wait, &tglobals);

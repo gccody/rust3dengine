@@ -262,6 +262,19 @@ impl<C> Checker<'_, C> {
         }
     }
 
+    /// The name of the dispatcher of function type `ty` (a `Type::Func`),
+    /// made callable by name so the host can call connected function
+    /// values through it.
+    pub(super) fn connect_dispatcher(&mut self, ty: &Type) -> Option<String> {
+        let Type::Func(ft) = ty else { return None };
+        let d = self.dispatch_index(ft);
+        let func = self.fn_dispatch[d].func;
+        if !self.named_dispatchers.contains(&func) {
+            self.named_dispatchers.push(func);
+        }
+        Some(ty.to_string())
+    }
+
     /// `start(f, args)` where `f` is a function value: the dispatcher runs
     /// as the coroutine (function values do not wait, so this only defers
     /// the call to the coroutine pass).

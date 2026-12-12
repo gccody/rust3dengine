@@ -217,3 +217,20 @@ fn nested_lambdas_capture_through_each_level() {
     );
     assert_eq!(v, Value::Int(111));
 }
+
+#[test]
+fn signals_connect_function_values_but_cannot_disconnect_them() {
+    let (reg, _) = registry();
+    let ok = "signal hit(n: int)\nvar total = 0\nfn on_start() { let k = 2\n hit.connect(fn(n) { total += n * k }) }";
+    if let Err(d) = spark::compile(ok, "test.spark", &reg) {
+        panic!("{}", spark::render_all(&d, ok, "test.spark"));
+    }
+    has_error(
+        "signal hit(n: int)\nfn on_start() { hit.disconnect(fn(n: int) {}) }",
+        "a function value cannot be disconnected",
+    );
+    has_error(
+        "signal hit(n: int)\nfn on_start() { let f = fn(s: str) {}\n hit.connect(f) }",
+        "a connected function value must be a `fn(int)`",
+    );
+}
