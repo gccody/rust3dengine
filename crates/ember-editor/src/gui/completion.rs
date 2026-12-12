@@ -481,11 +481,56 @@ pub fn api_entry(name: &str) -> Option<Item> {
         }
         return cat.members.iter().find(|i| i.label == member).cloned();
     }
-    cat.members
-        .iter()
-        .chain(cat.modules.iter().flat_map(|(_, f)| f.iter()))
-        .find(|i| i.label == name)
-        .cloned()
+    // A bare name is a free function of the language (`vec3(x, y, z)`) or
+    // a member; never a module's function of the same name (`tween.vec3`),
+    // which is always written with its module.
+    if let Some((label, sig, doc)) = BUILTIN_FUNCTIONS.iter().find(|(n, _, _)| *n == name) {
+        return Some(Item {
+            label: label.to_string(),
+            insert: format!("{label}("),
+            detail: sig.to_string(),
+            doc: doc.to_string(),
+        });
+    }
+    cat.members.iter().find(|i| i.label == name).cloned()
+}
+
+/// Can the reference's signature `documented` (`"(a: vec3, b: vec3)"`)
+/// describe the checked signature `exact` (`"lerp(vec3, vec3) -> vec3"`)?
+/// Same-named functions of different receivers or modules have different
+/// parameter counts; a list the checker leaves open (`"(...)"`) or a
+/// variadic one matches anything.
+pub fn same_arity(documented: &str, exact: &str) -> bool {
+    match (param_count(documented), param_count(exact)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// The number of parameters of the first parenthesised list in `sig`, or
+/// `None` when it is open-ended (`...`) or there is none.
+fn param_count(sig: &str) -> Option<usize> {
+    let open = sig.find('(')?;
+    let mut depth = 0usize;
+    let mut count = 0usize;
+    let mut any = false;
+    for (i, c) in sig[open + 1..].char_indices() {
+        match c {
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' if depth > 0 => depth -= 1,
+            ')' => {
+                let inner = &sig[open + 1..open + 1 + i];
+                if inner.contains("...") {
+                    return None;
+                }
+                return Some(if any { count + 1 } else { 0 });
+            }
+            ',' if depth == 0 => count += 1,
+            c if !c.is_whitespace() => any = true,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Completion candidates for the word at `cursor` (byte offset).

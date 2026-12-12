@@ -239,6 +239,49 @@ fn signature_help_shows_the_parameters_of_the_call_being_typed() {
 }
 
 #[test]
+fn same_named_functions_show_their_own_signature() {
+    // `vec3(...)` is the language's constructor, not `tween.vec3` (whose
+    // reference row has the same short name).
+    let h = editor();
+    let text = "export var spin: vec3 = vec3(0, 150, 0)\n\nfn on_update(dt: float) {\n    self.position = tween.vec3(vec3(0, 0, 0), spin, 0.5, \"linear\")\n}\n";
+    let overrides = std::collections::HashMap::new();
+    let sig_at = |needle: &str| {
+        let at = text.find(needle).unwrap() + needle.len();
+        super::code_nav::signature_at(&h.core, text, MAIN, &overrides, at, &mut None).unwrap()
+    };
+    let ctor = sig_at("vec3(0, 1");
+    assert_eq!(ctor.label, "vec3(x: float, y: float, z: float) -> vec3");
+    assert_eq!(ctor.active, 1, "the caret is in the second argument");
+    let tween = sig_at("tween.vec3(vec3(0, 0, 0), sp");
+    assert!(
+        tween.label.starts_with("vec3(a: vec3, b: vec3, t: float"),
+        "{}",
+        tween.label
+    );
+    assert_eq!(tween.active, 1);
+    // The reference lookups agree: a bare name never finds a module's
+    // function, and a documented signature with another parameter count is
+    // not taken for the checked one.
+    assert_eq!(
+        super::completion::api_entry("vec3").unwrap().detail,
+        "(x: float, y: float, z: float) -> vec3"
+    );
+    assert!(super::completion::same_arity(
+        "(a: vec3, b: vec3)",
+        "lerp(vec3, vec3) -> vec3"
+    ));
+    assert!(!super::completion::same_arity(
+        "(a: vec3, b: vec3, t: float, curve: str)",
+        "vec3(float, float, float)"
+    ));
+    assert!(super::completion::same_arity(
+        "(values...)",
+        "print(int, int)"
+    ));
+    assert!(super::completion::same_arity("()", "stop()"));
+}
+
+#[test]
 fn hover_describes_symbols_with_their_doc_comment() {
     let mut h = editor();
     let overrides = std::collections::HashMap::new();
