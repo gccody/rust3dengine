@@ -237,7 +237,7 @@ pub fn toggle(core: &mut EditorCore, doc: &mut GraphDoc) {
 
 /// The models of the project the preview can show (files with clips are not checked
 /// here: picking one without animations reports it).
-fn model_files(files: &[String]) -> Vec<&String> {
+pub(crate) fn model_files(files: &[String]) -> Vec<&String> {
     files
         .iter()
         .filter(|f| {
@@ -459,9 +459,10 @@ pub fn column(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState, doc: &mut Gra
         (PreviewMotion::Clip(_), Some(c)) => {
             let mut t = c.time;
             let r = u.add(
+                // Shown to the hundredth but not rounded: a rounding slider reports a
+                // change every frame the time is off the hundredth, pausing playback.
                 egui::Slider::new(&mut t, 0.0..=c.duration.max(0.001))
-                    .suffix(" s")
-                    .max_decimals(2),
+                    .custom_formatter(|v, _| format!("{v:.2} s")),
             );
             if r.changed() {
                 let _ = preview.seek(t);

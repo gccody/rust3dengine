@@ -133,7 +133,7 @@ impl std::fmt::Debug for AnimPreview {
 
 /// The preview world's settings: the neutral studio sky (shown, so the model stands in a
 /// grey room rather than a void), no fog, fixed exposure.
-fn stage_settings() -> SceneSettings {
+pub(super) fn stage_settings() -> SceneSettings {
     let mut settings = SceneSettings::default();
     let mut env = crate::asset_preview::PreviewStage::studio().environment;
     env.show_skybox = true;
@@ -142,7 +142,7 @@ fn stage_settings() -> SceneSettings {
 }
 
 /// Adds the floor and the key light to `world`.
-fn stage_world(world: &mut World) {
+pub(super) fn stage_world(world: &mut World) {
     let floor = world.spawn_named("Preview floor");
     let _ = world.insert(
         floor,
@@ -181,6 +181,34 @@ fn stage_world(world: &mut World) {
             },
         );
     }
+}
+
+/// The bones of every skin in `world` as lines (joint to parent joint) in `color`.
+pub(super) fn skeleton_lines(world: &World, color: Vec4) -> Vec<DebugLine> {
+    let mut joints: Vec<EntityId> = world
+        .entities()
+        .into_iter()
+        .filter_map(|id| world.get::<Skin>(id).map(|s| s.joints.clone()))
+        .flatten()
+        .filter(|j| world.contains(*j))
+        .collect();
+    joints.sort_unstable();
+    joints.dedup();
+    let mut lines = Vec::with_capacity(joints.len());
+    for &j in &joints {
+        let Some(parent) = world.parent(j) else {
+            continue;
+        };
+        if joints.binary_search(&parent).is_err() {
+            continue;
+        }
+        lines.push(DebugLine {
+            a: world.global_transform(parent).translation(),
+            b: world.global_transform(j).translation(),
+            color,
+        });
+    }
+    lines
 }
 
 impl AnimPreview {
@@ -381,31 +409,7 @@ impl AnimPreview {
 
     /// The bones as lines (joint to parent joint) in `color`, for the skeleton display.
     pub fn skeleton_lines(&self, color: Vec4) -> Vec<DebugLine> {
-        let world = &self.state.world;
-        let mut joints: Vec<EntityId> = world
-            .entities()
-            .into_iter()
-            .filter_map(|id| world.get::<Skin>(id).map(|s| s.joints.clone()))
-            .flatten()
-            .filter(|j| world.contains(*j))
-            .collect();
-        joints.sort_unstable();
-        joints.dedup();
-        let mut lines = Vec::with_capacity(joints.len());
-        for &j in &joints {
-            let Some(parent) = world.parent(j) else {
-                continue;
-            };
-            if joints.binary_search(&parent).is_err() {
-                continue;
-            }
-            lines.push(DebugLine {
-                a: world.global_transform(parent).translation(),
-                b: world.global_transform(j).translation(),
-                color,
-            });
-        }
-        lines
+        skeleton_lines(&self.state.world, color)
     }
 
     /// The preview's state for the RPC method.

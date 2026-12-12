@@ -598,6 +598,8 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ] {
                 commands::menu_item(m, c, core, ui);
             }
+            m.separator();
+            commands::menu_item(m, Command::RetargetAnimations, core, ui);
             m.menu_button(format!("{}  Mesh", icons::POLYGON), |m| {
                 use super::mesh_edit_ui::MeshCmd;
                 for c in MeshCmd::ALL {
@@ -1193,6 +1195,7 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     }
     super::sequence_ui::begin_frame(ui);
     super::sequence_render::poll(&ctx, core, ui);
+    super::retarget_ui::show(&ctx, core, ui);
     // Keys still held for the game never reach the editor's widgets.
     super::input_guard::begin_frame(&ctx, &mut ui.input_guard, ui.game_input);
     super::play_follow::update(core, ui);

@@ -296,6 +296,19 @@ The panel holds the brush: **Colour** and **Erase** colour (swap them with the a
 such as the far side of a wall, are left alone). **Fill** fills the whole target.
 Colours are stored as picked: 50% grey is a 0.5 mask. Over RPC: `paint.*`.
 
+## Retargeting animations
+
+**Tools → Retarget Animations…** (palette: "retarget", "mixamo") plays one model's
+clips on another model's skeleton side by side: pick the **Source** (the clips) and the
+**Target** (it opens on the selected object's model). The source plays on the left, the
+target the same clip retargeted on the right, in lockstep; pick the clip, scrub, show
+the bones. The **Bone map** below is the import settings' (bones match by name; pick a
+source bone where they do not), and every pick shows at once. **Use on <target>** saves
+the source in the target's import settings; **Bake clips** writes the retargeted clips to
+a `.glb` of their own that plays without the source (one undo step), and **Use baked
+clips** switches the target to it. See Retargeting in `docs/animation.md`. Over
+RPC: `retarget.*`.
+
 ## The script editor
 
 In a script, **Ctrl+F** finds, **Ctrl+H** replaces and **Ctrl+W** closes the

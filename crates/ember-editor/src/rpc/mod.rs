@@ -17,6 +17,7 @@ pub mod paths;
 pub mod plugins;
 pub mod prefs;
 pub mod rendering;
+pub mod retarget;
 pub mod script_tests;
 pub mod sequence;
 pub mod server;

@@ -53,6 +53,8 @@ pub enum Command {
     NewMaterial,
     /// New animation graph asset.
     NewAnimGraph,
+    /// Open the Retarget Animations window (one model's clips on another's skeleton).
+    RetargetAnimations,
     /// New material graph asset (node material).
     NewMaterialGraph,
     /// New material function asset (a reusable piece of graphs, or a material layer).
@@ -343,6 +345,7 @@ impl Command {
         Command::NewScript,
         Command::NewMaterial,
         Command::NewAnimGraph,
+        Command::RetargetAnimations,
         Command::NewMaterialGraph,
         Command::NewMaterialFunction,
         Command::NewSequence,
@@ -552,6 +555,7 @@ impl Command {
             Command::Import => "Import…",
             Command::NewMaterial => "New Material…",
             Command::NewAnimGraph => "New Animation Graph…",
+            Command::RetargetAnimations => "Retarget Animations…",
             Command::NewMaterialGraph => "New Material Graph…",
             Command::NewMaterialFunction => "New Material Function…",
             Command::NewSequence => "New Sequence…",
@@ -752,6 +756,15 @@ impl Command {
                 "cinematic",
                 "frames",
                 "movie render queue",
+            ],
+            Command::RetargetAnimations => &[
+                "retarget",
+                "ik retargeter",
+                "avatar",
+                "humanoid",
+                "bone map",
+                "mixamo",
+                "bake animations",
             ],
             Command::NewAnimGraph => &[
                 "state machine",
@@ -964,6 +977,7 @@ impl Command {
             Command::Import => icons::DOWNLOAD_SIMPLE,
             Command::NewMaterial => icons::PALETTE,
             Command::NewAnimGraph => icons::GRAPH,
+            Command::RetargetAnimations => icons::PERSON_SIMPLE_RUN,
             Command::NewMaterialGraph | Command::NewMaterialFunction => icons::CIRCLE_HALF,
             Command::NewSequence => icons::FILM_STRIP,
             Command::RenderSequence => icons::RECORD,
@@ -1619,6 +1633,7 @@ pub fn run(cmd: Command, ctx: &egui::Context, core: &mut EditorCore, ui: &mut Ui
                 layer: false,
             })
         }
+        Command::RetargetAnimations => super::retarget_ui::open(core, ui),
         Command::NewAnimGraph => {
             // From a selected animated model: a graph for its clips, assigned to it.
             let animated = core.selection.primary().and_then(|id| {

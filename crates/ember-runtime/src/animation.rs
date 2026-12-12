@@ -218,6 +218,12 @@ impl ClipLibrary {
         &self.node_names
     }
 
+    /// Each node's parent in asset order (`None` for scene roots).
+    #[must_use]
+    pub fn node_parents(&self) -> &[Option<usize>] {
+        &self.node_parents
+    }
+
     /// The node root motion is taken from when the animator does not choose one.
     #[must_use]
     pub fn default_root_motion_node(&self) -> Option<usize> {
@@ -438,6 +444,30 @@ pub fn load_library(assets: &dyn AssetSource, path: &str) -> Result<ClipLibrary,
             Err(e) => library.warnings.push(e),
         }
     }
+    Ok(library)
+}
+
+/// The clips of `source.model` retargeted onto the model `path` with `source`'s bone map and
+/// clip choice, and nothing else: the model's own clips and the animation sources in its
+/// saved import settings are left out, so a retarget being set up can be previewed and
+/// baked before it is saved. The library has the model's nodes (names, parents, rest pose);
+/// problems are in [`ClipLibrary::warnings`].
+///
+/// # Errors
+/// Either model cannot be loaded, or `source` is `path` itself.
+pub fn retargeted_library(
+    assets: &dyn AssetSource,
+    path: &str,
+    source: &ember_core::import_settings::AnimationSource,
+) -> Result<ClipLibrary, String> {
+    let parsed =
+        crate::asset_import::parse_model(assets, path, crate::asset_import::ModelDetail::Layout)?;
+    let mut library = ClipLibrary::from_scene(&parsed.scene);
+    library.clips.clear();
+    library.clip_origins.clear();
+    library.root_motion_node = None;
+    let from = load_animation_source(assets, path, &source.model)?;
+    library.add_retargeted(&from, &source.model, source);
     Ok(library)
 }
 
@@ -873,6 +903,14 @@ impl Animations {
         };
         self.libraries.insert(path.to_owned(), entry.clone());
         entry
+    }
+
+    /// Uses `library` as the library of `path` instead of loading it from the file (tools
+    /// previewing clips that are not saved yet, such as the editor's retarget preview).
+    /// Animators that already play `path` keep the library they started with.
+    pub fn provide_library(&mut self, path: &str, library: Arc<ClipLibrary>) {
+        self.compiled.retain(|(_, source), _| source != path);
+        self.libraries.insert(path.to_owned(), Some(library));
     }
 
     /// The animation graph `path` compiled for the clips of `library` (`source`), loaded

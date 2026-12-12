@@ -212,6 +212,38 @@ The settings live in the model's `.import.ron` (`animation_sources: [(model:
 not transitive (a source's own borrowed clips are not followed), so it can
 never loop.
 
+### The Retarget Animations window
+
+**Tools → Retarget Animations…** (or the command palette: "retarget") sets the
+same thing up while you watch it work, as Unreal's IK Retargeter does. It opens
+on the selected object's model (or the model selected in the Assets panel) as
+the **Target**; pick the **Source** whose clips to use.
+
+* **Side by side.** The source plays a clip on the left in its own animation,
+  the target plays the same clip retargeted on the right, in lockstep. Pick the
+  clip, pause, scrub both with the time bar, change the speed, show the bones
+  (the bone button), orbit, pan and zoom like the scene view. A clip that moves
+  no matched bone of the target is marked "does not retarget".
+* **Fix the map.** Below the picture are the import settings' rows: the clips
+  taken, "12 of 14 bones matched", the problems and the **Bone map**. Every
+  pick re-runs the retarget on the preview at once (nothing is saved yet), so a
+  leg left standing or a twisted arm is seen and fixed in one go.
+* **Use on <target>** stores the source, with its bone map and clip choice, in
+  the target's import settings: from then on every instance of the target plays
+  the clips (retargeted each time it loads).
+* **Bake clips** writes the retargeted clips to a `.glb` of their own (default
+  `<target>_from_<source>.glb` next to the target; type another path in the
+  field): the target's skeleton (its nodes and rest pose, no meshes) and the
+  clips, as Unreal exports retargeted animations to new sequences. Borrowed
+  from, every bone matches by name, so the clips play exactly as previewed
+  without the source model, which can then leave the project; models built
+  like the target can borrow them too. **Use baked clips on <target>** switches
+  the target from the source to the baked file. Baking is one undo step.
+
+Over RPC: `retarget.preview` (open or update the preview, scrub and step it),
+`retarget.apply`, `retarget.bake` and `retarget.close`; see
+[rpc.md](rpc.md#animation-retargeting).
+
 ## Driving parameters without a script
 
 An Animator's **Drive parameters** section sets graph parameters every frame
@@ -349,9 +381,10 @@ what it can and logs each problem once.
   montages (`play_montage`, `stop_montage`, `on_montage_ended`, ...); see
   [scripting-api.md](scripting-api.md#animation-graphs-state-machines).
 * Editor RPC: `animgraph.create`, `get`, `set`, `check`, `clips`, `assign`,
-  `users`, `preview_blend`, `state`, `set_parameter`; `model.retarget_report`
-  and the `animation_sources` of `model.set_import_settings` for
-  [retargeting](#retargeting); see [rpc.md](rpc.md).
+  `users`, `preview_blend`, `state`, `set_parameter`; `model.retarget_report`,
+  the `animation_sources` of `model.set_import_settings` and the `retarget.*`
+  methods (preview, apply, bake) for [retargeting](#retargeting); see
+  [rpc.md](rpc.md).
 
 ## Runtime behaviour
 
