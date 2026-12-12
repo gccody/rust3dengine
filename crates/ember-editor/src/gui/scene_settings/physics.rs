@@ -51,6 +51,7 @@ fn body(u: &mut Ui, ctx: &mut SectionCtx<'_, '_>) -> bool {
             let text = preset_name(*g).unwrap_or("Custom");
             egui::ComboBox::from_id_salt("scene_gravity_preset")
                 .selected_text(text)
+                .truncate()
                 .width((u.available_width() - 4.0).clamp(60.0, 240.0))
                 .show_ui(u, |u| {
                     for (name, value) in GRAVITY_PRESETS {

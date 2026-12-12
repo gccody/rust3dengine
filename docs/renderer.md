@@ -1133,7 +1133,10 @@ The module docs of `lighting.rs` explain the choices; in short:
   scene (on the TPS demo about 0.2 ms of CPU in a batch and 0.7 ms of GPU per probe; see
   *Performance*).
 - **Area lights.** Rectangles and discs (`AreaLightShape`), one- or two-sided, with a
-  range. Both terms integrate the polygon (a disc is an octagon of the same area) edge by
+  range. `intensity` is the luminous intensity straight in front of the panel (Ember units,
+  like a point light's); the editor shows and takes it as the panel's luminance in nits
+  (cd/m², for its size in the scene, entity scale included) and lists the total output in
+  lumens (π · intensity per emitting face) in the row's tooltip. Both terms integrate the polygon (a disc is an octagon of the same area) edge by
   edge. Diffuse light is its exact form factor. Specular light uses linearly transformed
   cosines (LTC; Heitz, Dupuy, Hill and Neubelt, SIGGRAPH 2016): in the frame of the normal
   and the view direction, the polygon is transformed by the fitted inverse matrix for the

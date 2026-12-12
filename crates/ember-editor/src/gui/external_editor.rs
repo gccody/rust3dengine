@@ -594,6 +594,7 @@ pub fn prefs_section(u: &mut Ui, ui: &mut UiState) -> bool {
             let current = choice_name(&p.command, &detected);
             egui::ComboBox::from_id_salt("external_editor_preset")
                 .selected_text(current)
+                .truncate()
                 .show_ui(u, |u| {
                     if !detected.is_empty() {
                         u.label(RichText::new("Installed").small().color(PALETTE.text_dim));

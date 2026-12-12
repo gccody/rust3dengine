@@ -1517,9 +1517,15 @@ fn component_body(
                     }
                     MeshSource::Gltf { path, node } => {
                         row(u, "Model", |u| {
-                            u.label(
-                                RichText::new(format!("{}  {}", icons::CUBE_TRANSPARENT, path))
-                                    .color(PALETTE.text),
+                            // The file name, cut to the column (the tooltip has the path):
+                            // a deep folder must not widen the whole inspector.
+                            let file = path.rsplit('/').next().unwrap_or(path.as_str());
+                            u.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{}  {file}", icons::CUBE_TRANSPARENT))
+                                        .color(PALETTE.text),
+                                )
+                                .truncate(),
                             )
                             .on_hover_text(format!("{path}, node {node}"));
                         });
@@ -2000,7 +2006,14 @@ fn component_body(
         }
         "area_light" => {
             if let Some(j) = json.get_mut(&kind) {
-                c |= super::lighting_ui::area_light_ui(u, id, j, ctx);
+                let scale = core
+                    .active_world()
+                    .get::<ember_runtime::core::GlobalTransform>(id)
+                    .map_or((1.0, 1.0), |g| {
+                        let (s, _, _) = g.0.to_scale_rotation_translation();
+                        (s.x, s.y)
+                    });
+                c |= super::lighting_ui::area_light_ui(u, id, j, scale, ctx);
             }
         }
         "two_bone_ik" => {
@@ -2615,6 +2628,7 @@ pub(super) fn layer_mask_row(
         };
         egui::ComboBox::from_id_salt(id)
             .selected_text(text)
+            .truncate()
             .width((u.available_width() - 30.0).clamp(60.0, 240.0))
             .show_ui(u, |u| {
                 if u.button("Everything").clicked() {

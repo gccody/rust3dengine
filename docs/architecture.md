@@ -1219,15 +1219,21 @@ lift/gamma/gain colour wheels from `gui/color_wheels.rs`, LUT, lens) is the
 same code in Scene Settings and on post-process volumes. Every colour field
 is `gui/color_field.rs` (swatch, picker, a hex field that commits a typed
 6-digit value). Lights share `gui/inspector_lights.rs` (colour,
-temperature in Kelvin with presets, intensity in Ember units or lux/cd,
-range, cone angles, elevation/azimuth, shadows); lights turn in local space
+temperature in Kelvin with presets, intensity in Ember units or lux/cd
+(area lights: nits for their size, lumens in the tooltip), range, cone angles, elevation/azimuth, shadows); lights turn in local space
 under the rotate gizmo so the pitch ring changes elevation alone.
 
 **Stable widget ids.** Inspector rows scope their widgets' ids by the row
 label and its occurrence (`gui/stable_ids.rs`), not by position: two cards
 with a "Colour" row (a light and a particle emitter on one entity) once
 shared one hex field's text buffer, and rows appearing above a field moved
-typed text into another field.
+typed text into another field. Each component card also draws in its own id
+scope (`widgets::component_card`), so collapsible sections of different cards
+never clash (a material's and a collider's "Layers" headers once did, and egui
+painted its red "First use of widget ID" warning over the inspector);
+`gui/inspector_tests.rs` opens every section of an entity carrying every
+component and fails on any id clash or on text cut off by a 1366-point
+laptop's inspector column.
 
 ## Editor ↔ AI control
 

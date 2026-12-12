@@ -334,6 +334,7 @@ pub fn choice<T: Copy + PartialEq + std::fmt::Debug>(
         let mut changed = false;
         egui::ComboBox::from_id_salt(id)
             .selected_text(text)
+            .truncate()
             .width((u.available_width() - 4.0).clamp(60.0, 240.0))
             .show_ui(u, |u| {
                 for (o, name, explain) in options {

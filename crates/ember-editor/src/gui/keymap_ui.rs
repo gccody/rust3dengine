@@ -397,6 +397,7 @@ fn preset_row(u: &mut Ui, ui: &mut UiState) -> bool {
         let current = ui.prefs.keymap.preset;
         egui::ComboBox::from_id_salt("keymap_preset")
             .selected_text(current.label())
+            .truncate()
             .show_ui(u, |u| {
                 for p in KeymapPreset::ALL {
                     if u.selectable_label(p == current, p.label())

@@ -511,6 +511,7 @@ fn debug_combo(u: &mut Ui, core: &EditorCore, doc: &mut GraphDoc) {
     };
     egui::ComboBox::from_id_salt(("anim_graph_debug", &doc.path))
         .selected_text(label)
+        .truncate()
         .width(180.0)
         .show_ui(u, |u| {
             for id in &users {
@@ -1486,6 +1487,7 @@ fn layer_details(u: &mut Ui, core: &EditorCore, doc: &mut GraphDoc, files: &[Str
             };
             egui::ComboBox::from_id_salt("anim_graph_model")
                 .selected_text(current)
+                .truncate()
                 .width((u.available_width() - 8.0).max(80.0))
                 .show_ui(u, |u| {
                     if u.selectable_label(graph.model.is_empty(), "(none)")
@@ -1924,6 +1926,7 @@ fn clip_combo(
         };
         egui::ComboBox::from_id_salt(id)
             .selected_text(text)
+            .truncate()
             .width((u.available_width() - 8.0).max(80.0))
             .height(360.0)
             .show_ui(u, |u| {
@@ -1970,6 +1973,7 @@ fn param_combo(
         };
         egui::ComboBox::from_id_salt(id)
             .selected_text(text)
+            .truncate()
             .width((u.available_width() - 8.0).max(80.0))
             .show_ui(u, |u| {
                 if u.selectable_label(value.is_empty(), "(none)").clicked() {
@@ -2188,6 +2192,7 @@ fn condition_row(u: &mut Ui, c: &mut AnimCondition, params: &[(String, ParamKind
     };
     egui::ComboBox::from_id_salt("param")
         .selected_text(text)
+        .truncate()
         .width(96.0)
         .show_ui(u, |u| {
             for (n, k) in params {
@@ -2208,6 +2213,7 @@ fn condition_row(u: &mut Ui, c: &mut AnimCondition, params: &[(String, ParamKind
     if ops.len() > 1 {
         egui::ComboBox::from_id_salt("op")
             .selected_text(c.op.label())
+            .truncate()
             .width(44.0)
             .show_ui(u, |u| {
                 for op in ops {
@@ -2573,6 +2579,7 @@ fn small_clip_combo(u: &mut Ui, clip: &mut String, clips: &[(String, f32)]) -> b
     };
     egui::ComboBox::from_id_salt("clip")
         .selected_text(text)
+        .truncate()
         .width(110.0)
         .height(320.0)
         .show_ui(u, |u| {

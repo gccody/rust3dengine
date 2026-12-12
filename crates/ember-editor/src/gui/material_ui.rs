@@ -439,7 +439,8 @@ fn slot_rows(
             apply_primitive_slots(&info, mr, node, &slots);
         }
     }
-    u.horizontal(|u| {
+    // Wraps onto two lines in a narrow inspector rather than widening it.
+    u.horizontal_wrapped(|u| {
         if remap_is_empty(core, model)
             && u.button(format!("{}  Extract materials", icons::EXPORT))
                 .on_hover_text(

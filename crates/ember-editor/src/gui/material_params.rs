@@ -364,6 +364,7 @@ fn alpha_widget(u: &mut Ui, salt: u64, mode: &mut AlphaMode) -> bool {
     let mut changed = false;
     egui::ComboBox::from_id_salt(("material_param_alpha", salt))
         .selected_text(names[current])
+        .truncate()
         .width(100.0)
         .show_ui(u, |u| {
             for (i, n) in names.iter().enumerate() {

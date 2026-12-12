@@ -1028,6 +1028,7 @@ pub fn edit_dialog(
                 |u| {
                     egui::ComboBox::from_id_salt("bp_hit_kind")
                         .selected_text(e.hit.label())
+                        .truncate()
                         .show_ui(u, |u| {
                             for k in HitKind::ALL {
                                 u.selectable_value(&mut e.hit, k, k.label());

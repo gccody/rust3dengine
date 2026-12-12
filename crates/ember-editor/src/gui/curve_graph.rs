@@ -643,6 +643,7 @@ pub fn curve_editor_along(
                 .unwrap_or(0);
             egui::ComboBox::from_id_salt(("interp", salt))
                 .selected_text(curve.interpolation.label())
+                .truncate()
                 .width(76.0)
                 .show_ui(u, |u| {
                     for (i, m) in CurveInterpolation::ALL.iter().enumerate() {
