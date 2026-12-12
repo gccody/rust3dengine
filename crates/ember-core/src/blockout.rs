@@ -86,6 +86,19 @@ pub enum BlockoutShape {
         /// Thickness (local Y).
         height: f32,
     },
+    /// A free-standing column (pillar, post, pier), centred on the entity
+    /// along X and Z and standing on its local XZ plane: a box, or a round
+    /// column whose width and depth are its diameters (equal for a circle).
+    Pillar {
+        /// Size along local X (the diameter of a round pillar).
+        width: f32,
+        /// Size along local Z.
+        depth: f32,
+        /// Height (local Y).
+        height: f32,
+        /// A round column instead of a square one.
+        round: bool,
+    },
 }
 
 /// Where a stair or ramp piece sits relative to its entity's origin (walls
@@ -178,13 +191,23 @@ impl BlockoutShape {
         height: 0.5,
     };
 
-    /// Short lowercase name (`"stairs"`, `"ramp"`, `"wall"`, `"platform"`).
+    /// A 50 cm square pillar, 3 m tall (a storey).
+    pub const DEFAULT_PILLAR: BlockoutShape = BlockoutShape::Pillar {
+        width: 0.5,
+        depth: 0.5,
+        height: 3.0,
+        round: false,
+    };
+
+    /// Short lowercase name (`"stairs"`, `"ramp"`, `"wall"`, `"platform"`,
+    /// `"pillar"`).
     pub fn name(&self) -> &'static str {
         match self {
             BlockoutShape::Stairs { .. } => "stairs",
             BlockoutShape::Ramp { .. } => "ramp",
             BlockoutShape::Wall { .. } => "wall",
             BlockoutShape::Platform { .. } => "platform",
+            BlockoutShape::Pillar { .. } => "pillar",
         }
     }
 
@@ -298,6 +321,13 @@ enum ShapeRepr {
         depth: f32,
         height: f32,
     },
+    Pillar {
+        width: f32,
+        depth: f32,
+        height: f32,
+        #[serde(default)]
+        round: bool,
+    },
 }
 
 impl ShapeRepr {
@@ -310,7 +340,7 @@ impl ShapeRepr {
                 angle_degrees,
                 ..
             } => height.is_none() && angle_degrees.is_some(),
-            ShapeRepr::Wall { .. } | ShapeRepr::Platform { .. } => false,
+            ShapeRepr::Wall { .. } | ShapeRepr::Platform { .. } | ShapeRepr::Pillar { .. } => false,
         }
     }
 }
@@ -389,6 +419,17 @@ impl From<ShapeRepr> for BlockoutShape {
                 depth,
                 height,
             },
+            ShapeRepr::Pillar {
+                width,
+                depth,
+                height,
+                round,
+            } => BlockoutShape::Pillar {
+                width,
+                depth,
+                height,
+                round,
+            },
         }
     }
 }
@@ -452,6 +493,13 @@ mod tests {
             BlockoutShape::DEFAULT_WINDOW_WALL,
             BlockoutShape::DEFAULT_WALL,
             BlockoutShape::DEFAULT_PLATFORM,
+            BlockoutShape::DEFAULT_PILLAR,
+            BlockoutShape::Pillar {
+                width: 0.8,
+                depth: 0.8,
+                height: 4.0,
+                round: true,
+            },
         ] {
             for pivot in BlockoutPivot::ALL {
                 let b = Blockout { shape, pivot };
@@ -472,6 +520,14 @@ mod tests {
         assert_eq!(BlockoutShape::DEFAULT_WINDOW_WALL.name(), "wall");
         assert_eq!(BlockoutShape::DEFAULT_PLATFORM.name(), "platform");
         assert!(!BlockoutShape::DEFAULT_PLATFORM.climbs());
+        assert_eq!(BlockoutShape::DEFAULT_PILLAR.name(), "pillar");
+        // A pillar written without `round` is square.
+        let square: Blockout =
+            ron::from_str("(shape: Pillar(width: 1.0, depth: 1.0, height: 2.0))").unwrap();
+        assert!(matches!(
+            square.shape,
+            BlockoutShape::Pillar { round: false, .. }
+        ));
     }
 
     #[test]

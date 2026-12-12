@@ -3060,7 +3060,8 @@ pub const PRESETS: &[(&str, &str, &[(&str, &str)])] = &[
             ("Platform", icons::SQUARES_FOUR),
             ("Ramp", icons::TRIANGLE),
             ("Stairs", icons::STACK),
-            ("Pillar", icons::CYLINDER),
+            ("Pillar", icons::SQUARE),
+            ("Round Pillar", icons::CYLINDER),
         ],
     ),
     (
@@ -3342,7 +3343,14 @@ pub fn create_preset(
 pub fn is_blockout_preset(preset: &str) -> bool {
     matches!(
         preset,
-        "Wall" | "Wall with Door" | "Wall with Window" | "Platform" | "Ramp" | "Stairs" | "Pillar"
+        "Wall"
+            | "Wall with Door"
+            | "Wall with Window"
+            | "Platform"
+            | "Ramp"
+            | "Stairs"
+            | "Pillar"
+            | "Round Pillar"
     )
 }
 
@@ -3816,17 +3824,6 @@ pub fn create_blockout(
     let ground = at.ground;
     // Ramps and stairs rise along local +Z: away from the camera.
     let facing = Quat::from_rotation_y(at.yaw);
-    let grey = crate::core::blockout::grid_material;
-    let solid = |w: &mut World, id: EntityId| {
-        let _ = w.insert(
-            id,
-            RigidBody {
-                body_type: BodyType::Fixed,
-                ..RigidBody::default()
-            },
-        );
-        let _ = w.insert(id, Collider::default());
-    };
     // Stairs, ramps and walls (plain or with an opening) are parametric
     // pieces (regenerated from the inspector when a parameter changes).
     let parametric = match preset {
@@ -3836,6 +3833,13 @@ pub fn create_blockout(
         "Wall with Door" => Some(BlockoutShape::DEFAULT_DOOR_WALL),
         "Wall with Window" => Some(BlockoutShape::DEFAULT_WINDOW_WALL),
         "Platform" => Some(BlockoutShape::DEFAULT_PLATFORM),
+        "Pillar" => Some(BlockoutShape::DEFAULT_PILLAR),
+        "Round Pillar" => Some(BlockoutShape::Pillar {
+            width: 0.6,
+            depth: 0.6,
+            height: 3.0,
+            round: true,
+        }),
         _ => None,
     };
     if let Some(shape) = parametric {
@@ -3852,7 +3856,7 @@ pub fn create_blockout(
             BlockoutShape::Wall { .. } => {
                 format!("Created {preset} — size the opening in the inspector")
             }
-            BlockoutShape::Platform { .. } => {
+            BlockoutShape::Platform { .. } | BlockoutShape::Pillar { .. } => {
                 format!("Created {preset} — drag its handles or set width, depth and height")
             }
             _ => format!(
@@ -3870,12 +3874,6 @@ pub fn create_blockout(
         };
         let mut t = Transform::from_translation(ground);
         t.rotation = facing;
-        if preset == "Pillar" {
-            t.scale = Vec3::new(0.5, 3.0, 0.5);
-            t.translation.y += 1.5;
-            let _ = w.insert(root, MeshRenderer::primitive(Primitive::Cube, grey(0.65)));
-            solid(w, root);
-        }
         w.insert(root, t)
             .map_err(|e| EditorError::Invalid(e.to_string()))?;
         if let Some(p) = parent {

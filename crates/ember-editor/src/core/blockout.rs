@@ -118,6 +118,16 @@ pub fn validate(shape: &BlockoutShape) -> Result<(), String> {
             check("depth", depth, 0.01, 1000.0)?;
             check("height", height, 0.01, 100.0)
         }
+        BlockoutShape::Pillar {
+            width,
+            depth,
+            height,
+            ..
+        } => {
+            check("width", width, 0.01, 100.0)?;
+            check("depth", depth, 0.01, 100.0)?;
+            check("height", height, 0.01, 1000.0)
+        }
         BlockoutShape::Wall {
             length,
             height,
@@ -227,6 +237,17 @@ pub fn sanitize(shape: BlockoutShape) -> BlockoutShape {
             width: bounded(width, 0.01, 1000.0, 4.0),
             depth: bounded(depth, 0.01, 1000.0, 4.0),
             height: bounded(height, 0.01, 100.0, 0.5),
+        },
+        BlockoutShape::Pillar {
+            width,
+            depth,
+            height,
+            round,
+        } => BlockoutShape::Pillar {
+            width: bounded(width, 0.01, 100.0, 0.5),
+            depth: bounded(depth, 0.01, 100.0, 0.5),
+            height: bounded(height, 0.01, 1000.0, 3.0),
+            round,
         },
     }
 }
@@ -413,6 +434,26 @@ pub fn part_specs(shape: &BlockoutShape) -> Result<Vec<PartSpec>, String> {
                 mesh: Primitive::Cube,
             }]
         }
+        BlockoutShape::Pillar {
+            width,
+            depth,
+            height,
+            round,
+        } => {
+            // One part: a unit cube or cylinder scaled to the size (the
+            // grid material stays a metre grid at any size).
+            let mut t = Transform::from_translation(Vec3::new(0.0, height * 0.5, 0.0));
+            t.scale = Vec3::new(width, height, depth);
+            vec![PartSpec {
+                name: "Column".into(),
+                transform: t,
+                mesh: if round {
+                    Primitive::Cylinder
+                } else {
+                    Primitive::Cube
+                },
+            }]
+        }
         BlockoutShape::Wall {
             length,
             height,
@@ -453,6 +494,7 @@ pub fn piece_name(shape: &BlockoutShape) -> &'static str {
         BlockoutShape::Ramp { .. } => "Ramp",
         BlockoutShape::Wall { .. } => "Wall",
         BlockoutShape::Platform { .. } => "Platform",
+        BlockoutShape::Pillar { .. } => "Pillar",
     }
 }
 
@@ -534,14 +576,15 @@ pub fn regenerate(world: &mut World, id: EntityId) -> Result<Vec<EntityId>, Stri
             w.insert(part, spec.transform)?;
             w.insert(part, look)?;
             w.insert(part, collider)?;
-            // A wedge collides as its exact convex hull; boxes use the
-            // collider's own (default box) shape.
-            if spec.mesh == Primitive::Wedge {
+            // A wedge or a round column collides as its exact convex
+            // hull (also when scaled to an oval); boxes use the collider's
+            // own (default box) shape.
+            if matches!(spec.mesh, Primitive::Wedge | Primitive::Cylinder) {
                 w.insert(
                     part,
                     MeshCollider {
                         shape: MeshColliderShape::ConvexHull {
-                            mesh: MeshSource::Primitive(Primitive::Wedge),
+                            mesh: MeshSource::Primitive(spec.mesh),
                         },
                     },
                 )?;
@@ -859,6 +902,12 @@ pub fn piece_extents(shape: &BlockoutShape) -> Vec3 {
             width,
             depth,
             height,
+        }
+        | BlockoutShape::Pillar {
+            width,
+            depth,
+            height,
+            ..
         } => Vec3::new(width, height, depth),
     }
 }
@@ -915,6 +964,14 @@ pub fn extruded_piece(
             width: if x_side { d } else { e.x },
             depth: if z_side { d } else { e.z },
             height: if side == ExtrudeSide::Top { d } else { e.y },
+        },
+        // A pillar grows another column of its kind (stacked on top, or
+        // beside it).
+        BlockoutShape::Pillar { round, .. } => BlockoutShape::Pillar {
+            width: if x_side { d } else { e.x },
+            depth: if z_side { d } else { e.z },
+            height: if side == ExtrudeSide::Top { d } else { e.y },
+            round,
         },
         BlockoutShape::Wall { .. } => BlockoutShape::Wall {
             length: if x_side { d } else { e.x },
@@ -1044,6 +1101,107 @@ impl EditorCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pillars_are_sized_columns_with_a_matching_collider_and_the_grid() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        let id = core
+            .create_blockout(BlockoutShape::DEFAULT_PILLAR, None, Transform::default())
+            .unwrap();
+        let w = core.active_world();
+        assert_eq!(w.name(id), "Pillar");
+        assert_eq!(
+            *w.get::<Transform>(id).unwrap(),
+            Transform::default(),
+            "no scale"
+        );
+        let part = parts(w, id);
+        assert_eq!(part.len(), 1);
+        let t = *w.get::<Transform>(part[0]).unwrap();
+        assert_eq!(t.scale, Vec3::new(0.5, 3.0, 0.5));
+        assert_eq!(
+            t.translation,
+            Vec3::new(0.0, 1.5, 0.0),
+            "stands on its origin"
+        );
+        let look = (*w.get::<MeshRenderer>(part[0]).unwrap()).clone();
+        assert_eq!(look.mesh, MeshSource::Primitive(Primitive::Cube));
+        assert_eq!(look.material.shader.as_deref(), Some(GRID_SHADER));
+        assert!(w.get::<MeshCollider>(part[0]).is_none(), "a box collider");
+        // Round: a cylinder colliding as its hull, the grid kept.
+        core.set_blockout(
+            id,
+            BlockoutShape::Pillar {
+                width: 1.0,
+                depth: 0.6,
+                height: 4.0,
+                round: true,
+            },
+        )
+        .unwrap();
+        let w = core.active_world();
+        let part = parts(w, id);
+        assert_eq!(part.len(), 1);
+        assert_eq!(
+            w.get::<MeshRenderer>(part[0]).unwrap().mesh,
+            MeshSource::Primitive(Primitive::Cylinder)
+        );
+        assert_eq!(
+            w.get::<Transform>(part[0]).unwrap().scale,
+            Vec3::new(1.0, 4.0, 0.6)
+        );
+        assert!(matches!(
+            w.get::<MeshCollider>(part[0]).unwrap().shape,
+            MeshColliderShape::ConvexHull {
+                mesh: MeshSource::Primitive(Primitive::Cylinder)
+            }
+        ));
+        assert_eq!(
+            w.get::<MeshRenderer>(part[0])
+                .unwrap()
+                .material
+                .shader
+                .as_deref(),
+            Some(GRID_SHADER)
+        );
+        // Back to square drops the hull collider.
+        core.set_blockout(id, BlockoutShape::DEFAULT_PILLAR)
+            .unwrap();
+        let w = core.active_world();
+        assert!(w.get::<MeshCollider>(parts(w, id)[0]).is_none());
+        // Bad sizes are refused and repaired.
+        assert!(
+            validate(&BlockoutShape::Pillar {
+                width: 0.0,
+                depth: 1.0,
+                height: 1.0,
+                round: false
+            })
+            .is_err()
+        );
+        assert!(
+            validate(&sanitize(BlockoutShape::Pillar {
+                width: f32::NAN,
+                depth: -1.0,
+                height: f32::INFINITY,
+                round: true
+            }))
+            .is_ok()
+        );
+        // Extruding the top stacks another pillar of the same section.
+        let piece = Blockout::new(BlockoutShape::Pillar {
+            width: 0.8,
+            depth: 0.8,
+            height: 3.0,
+            round: true,
+        });
+        let (p, at) = extruded_piece(&piece, ExtrudeSide::Top, 1.0).unwrap();
+        assert!(
+            matches!(p.shape, BlockoutShape::Pillar { height, round: true, .. } if height == 1.0)
+        );
+        assert_eq!(at, Vec3::new(0.0, 3.0, 0.0));
+    }
 
     #[test]
     fn extrusions_touch_the_side_they_grow_from() {

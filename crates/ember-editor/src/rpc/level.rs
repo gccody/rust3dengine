@@ -40,7 +40,7 @@ pub const METHODS: &[MethodDoc] = &[
     },
     MethodDoc {
         name: "level.blockout_create",
-        params: "blockout?: object ({shape: {Stairs: {height, length, width, steps (0: from the height)}}}, {shape: {Ramp: {height, length, width}}} or {shape: {Wall: {length, height, thickness, opening_width, opening_height, sill, offset}}} or {shape: {Platform: {width, depth, height}}}, pivot?: \"LowEdge\"|\"Center\"; default stairs), position?: [x,y,z], yaw_degrees?: float, parent?: int",
+        params: "blockout?: object ({shape: {Stairs: {height, length, width, steps (0: from the height)}}}, {shape: {Ramp: {height, length, width}}} or {shape: {Wall: {length, height, thickness, opening_width, opening_height, sill, offset}}} or {shape: {Platform: {width, depth, height}}} or {shape: {Pillar: {width, depth, height, round}}}, pivot?: \"LowEdge\"|\"Center\"; default stairs), position?: [x,y,z], yaw_degrees?: float, parent?: int",
         doc: "Create a parametric blockout piece: a static root with the `blockout` component and generated, collidable parts (tagged `blockout_part`) standing on its origin. Stairs and ramps climb along +Z, by default starting at the origin (pivot `LowEdge`; `Center` centres them on it). One undo step. Returns {id, parts}.",
     },
     MethodDoc {
@@ -61,7 +61,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "level.extrude_blockout",
         params: "id: int, side: \"+x\"|\"-x\"|\"top\"|\"+z\"|\"-z\", distance: float (0.01..=1000, local units)",
-        doc: "ProBuilder-style extrusion of a parametric blockout piece: add a new piece `distance` deep touching that side of it (local axes; +z is a ramp's or stair flight's high end), with the same rotation and scale. Platforms grow a platform from any side (stacked on the top); walls continue along their length (no opening), rise on top or thicken; the high end of a ramp or stairs grows a landing level with its top and their sides another flight. One undo step. Returns {id} of the new piece.",
+        doc: "ProBuilder-style extrusion of a parametric blockout piece: add a new piece `distance` deep touching that side of it (local axes; +z is a ramp's or stair flight's high end), with the same rotation and scale. Platforms grow a platform from any side (stacked on the top), pillars a pillar; walls continue along their length (no opening), rise on top or thicken; the high end of a ramp or stairs grows a landing level with its top and their sides another flight. One undo step. Returns {id} of the new piece.",
     },
     MethodDoc {
         name: "level.scatter",

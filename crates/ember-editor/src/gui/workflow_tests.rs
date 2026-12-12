@@ -876,3 +876,37 @@ fn prefab_parts_say_who_owns_them_and_deleted_ones_come_back_from_the_row() {
     h.idle();
     assert!(h.find_in("Panel", panel).is_some());
 }
+
+#[test]
+fn create_pillar_makes_a_parametric_column_sized_in_the_inspector() {
+    use ember_runtime::core::{Blockout, BlockoutShape, Transform};
+    let mut h = Harness::new();
+    for (preset, round) in [("Pillar", false), ("Round Pillar", true)] {
+        let id = super::commands::create_preset_at(&mut h.core, &mut h.ui, preset, None, None)
+            .expect("created");
+        let w = h.core.active_world();
+        let b = *w.get::<Blockout>(id).expect("a parametric piece");
+        assert!(
+            matches!(b.shape, BlockoutShape::Pillar { round: r, height, .. } if r == round && height == 3.0),
+            "{b:?}"
+        );
+        assert_eq!(
+            w.get::<Transform>(id).unwrap().scale,
+            ember_runtime::core::glam::Vec3::ONE,
+            "sized by parameters, not scale (the grid stays 1 m)"
+        );
+    }
+    // The inspector offers the section and the three sizes.
+    h.ui.focus_tab(Tab::Inspector);
+    for _ in 0..3 {
+        h.idle();
+    }
+    let inspector = h.panel(&Tab::Inspector);
+    for label in ["Section", "Width", "Depth", "Height"] {
+        assert!(h.find_in(label, inspector).is_some(), "{label}");
+    }
+    assert!(
+        h.find_containing("Round pillar Ø 0.60 m, 3.00 m tall")
+            .is_some()
+    );
+}

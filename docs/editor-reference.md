@@ -102,6 +102,11 @@ so it walks through them and up the default ramps and stairs. Blockout pieces
 and plain walls are parametric (sizes in the inspector, not scale) and use a
 world-space grid material whose 1 m squares stay square however a piece is
 stretched; drag a piece's arrow handles to lengthen it from either end.
+**Pillars** (Create → Blockout → Pillar or Round Pillar, and the Place strip)
+are parametric too: **Width**, **Depth** and **Height** in metres and a
+**Section** of Square or Round (a round pillar's width is its diameter;
+different width and depth make an oval), standing on their origin with a
+collider that matches the shape.
 
 Moves, turns and scales **snap** by default (like Unreal): the magnet in the
 Scene view's toolbar turns it off (**Tools → Toggle Snapping**), and the
