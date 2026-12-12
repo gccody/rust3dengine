@@ -49,7 +49,8 @@ panel's drop targets docks it there.
 Double-click any panel's tab, or press **Shift+Space** over
 the Scene view, to maximize it; a maximized Scene view floats a small
 inspector with the selection's position, rotation, scale and blockout
-parameters. While flying, the mouse wheel changes the fly speed, and flying
+parameters (in the quad view it starts folded to its header, and unfolded it
+keeps to a corner of the pane). While flying, the mouse wheel changes the fly speed, and flying
 slows down close to what you look at.
 
 ## Building a level

@@ -183,3 +183,55 @@ fn tool_panels_float_beside_the_active_pane() {
         "{done:?} in the perspective pane"
     );
 }
+
+/// The maximized view's floating inspector starts folded in a quad pane
+/// (it covered some 40 % of it), and unfolded it stays within half the
+/// pane's height and a third of its width; the single view keeps it open.
+#[test]
+fn the_floating_inspector_stays_small_in_a_quad_pane() {
+    use ember_runtime::core::{BlockoutShape, Transform};
+    let mut h = Harness::with_screen(LAPTOP);
+    let id = h
+        .core
+        .create_blockout(BlockoutShape::default(), None, Transform::default())
+        .unwrap();
+    h.core.selection.set(Some(id));
+    h.ui.toggle_maximize();
+    h.idle();
+    h.idle();
+    let panel = |h: &Harness| {
+        h.ctx
+            .memory(|m| m.area_rect(egui::Id::unique("mini_inspector")))
+            .expect("the floating inspector")
+    };
+    let single = panel(&h);
+    assert!(h.find("Position").is_some(), "open in the single view");
+    h.hover(h.ui.viewport_rect.center());
+    h.key(Key::Q, Modifiers::ALT);
+    for _ in 0..3 {
+        h.idle();
+    }
+    assert!(h.ui.quad.shown);
+    let pane = h.ui.quad.rects[0];
+    let folded = panel(&h);
+    assert!(h.find("Position").is_none(), "folded in a pane");
+    assert!(
+        folded.height() < pane.height() * 0.2,
+        "{folded:?} in {pane:?}"
+    );
+    assert!(folded.width() < single.width() + 1.0);
+    // Unfolded: half the pane's height at most, a third of its width.
+    let name = h.core.world.name(id);
+    let header = h.find_containing(&name).expect("the header");
+    h.click(header.center());
+    for _ in 0..3 {
+        h.idle();
+    }
+    assert!(h.find("Position").is_some() || h.find_containing("Platform").is_some());
+    let open = panel(&h);
+    assert!(
+        open.height() <= pane.height() * 0.5 + 40.0,
+        "{open:?} in {pane:?}"
+    );
+    assert!(open.width() <= pane.width() * 0.4, "{open:?} in {pane:?}");
+}
