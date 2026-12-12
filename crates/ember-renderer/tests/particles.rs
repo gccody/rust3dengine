@@ -263,6 +263,18 @@ fn data_views_skip_particles_and_lit_views_with_msaa_draw_them() {
     let batches = [batch(ParticleBlendMode::Additive, 0, 1)];
     let (cx, cy) = project(&camera(), 64, 64, Vec3::ZERO);
     for view in DebugView::ALL {
+        // "Drawn" means the particle changes the pixel compared with the same view without
+        // it: views such as False Color remap a bright particle to a dim colour.
+        let empty = render(
+            &mut renderer,
+            &ctx,
+            &FrameDesc {
+                debug_view: view,
+                ..FrameDesc::new(camera(), &settings)
+            },
+            64,
+            64,
+        );
         let frame = FrameDesc {
             particle_batches: &batches,
             particles: &particles,
@@ -270,7 +282,9 @@ fn data_views_skip_particles_and_lit_views_with_msaa_draw_them() {
             ..FrameDesc::new(camera(), &settings)
         };
         let img = render(&mut renderer, &ctx, &frame, 64, 64);
-        let drawn = img.luma(cx, cy) > 200.0;
+        let (a, b) = (img.pixel(cx, cy), empty.pixel(cx, cy));
+        let change: i32 = (0..3).map(|i| (a[i] as i32 - b[i] as i32).abs()).sum();
+        let drawn = change > 60;
         let expected = !view.is_data_view() && view != DebugView::Overdraw;
         assert_eq!(drawn, expected, "{view:?}");
     }
