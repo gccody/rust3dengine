@@ -440,6 +440,21 @@ pub fn edit_value(
     v: &mut Value,
     ctx: &mut FieldCtx<'_>,
 ) -> bool {
+    // The field's meaning and unit on its label (taken by the row drawn
+    // next; cleared after, so it never lands on another row).
+    widgets::set_next_row_tip(ui.ctx(), super::field_docs::field_doc(path, key));
+    let changed = edit_value_inner(ui, path, key, v, ctx);
+    widgets::set_next_row_tip(ui.ctx(), None);
+    changed
+}
+
+fn edit_value_inner(
+    ui: &mut Ui,
+    path: &str,
+    key: &str,
+    v: &mut Value,
+    ctx: &mut FieldCtx<'_>,
+) -> bool {
     let label = pretty(key);
     let id = format!("{path}.{key}");
     if let Some(h) = field_hints::hint(path, key)

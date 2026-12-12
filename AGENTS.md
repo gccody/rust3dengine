@@ -138,7 +138,9 @@ cargo run -p ember-editor -- export --project projects/sandbox --out dist/sandbo
 `#[serde(default)]`, `Default`), add one line to `define_components!` in
 `world.rs` (this gives scene I/O, JSON reflection, undo and RPC support),
 extract it where it matters (physics/render/runtime), add an inspector
-section in `ember-editor/src/gui/inspector.rs`, document it, and add tests.
+section in `ember-editor/src/gui/inspector.rs`, document it, run
+`python3 tools/make_field_docs.py` (the inspector's field tooltips come from
+the fields' doc comments; a test fails for undocumented fields), and add tests.
 
 **Add a Spark binding:** register it in `ember-runtime/src/bindings.rs` with a
 static signature, validate arguments (`finite3`, `alive`), document it in

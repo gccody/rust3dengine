@@ -1146,3 +1146,39 @@ fn typing_collider_and_enter_adds_the_collider() {
     h.idle();
     assert!(h.core.active_world().has_component(id, second));
 }
+
+/// Lena hovered NavMesh Bounds and learned nothing: every field label
+/// says what it means and in which unit, in the generic inspector and in
+/// hand-made ones (the Transform's Position).
+#[test]
+fn field_labels_explain_themselves_on_hover() {
+    use ember_runtime::core::ComponentKind;
+    let mut h = Harness::with_screen(LAPTOP);
+    let id = h.core.create_entity("NavMesh", None, None).unwrap();
+    h.core
+        .edit("nav", |w, _| {
+            w.add_default_component(id, ComponentKind::from_name("nav_mesh_surface").unwrap())
+                .map_err(|e| crate::core::EditorError::Invalid(e.to_string()))
+        })
+        .unwrap();
+    h.core.selection.set(Some(id));
+    h.idle();
+    h.idle();
+    let hover_tip = |h: &mut Harness, label: &str, needle: &str| {
+        let inspector = h.panel(&Tab::Inspector);
+        let at = h
+            .find_in(label, inspector)
+            .unwrap_or_else(|| panic!("no {label} row"));
+        h.hover(at.center());
+        for _ in 0..90 {
+            h.idle();
+            if h.find_containing(needle).is_some() {
+                return;
+            }
+        }
+        panic!("no tooltip {needle:?} on {label}");
+    };
+    hover_tip(&mut h, "Bounds", "bake box");
+    hover_tip(&mut h, "Cell size", "voxel size (m)");
+    hover_tip(&mut h, "Position", "metres");
+}

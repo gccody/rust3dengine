@@ -748,6 +748,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                                 }),
                             );
                         }
+                        widgets::set_card_component(u.ctx(), Some(kind.name()));
                         component_body(
                             u,
                             core,
@@ -764,6 +765,7 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
                         )
                     },
                 );
+                widgets::set_card_component(u.ctx(), None);
                 let touches = super::mixed::take_touched(u.ctx());
                 super::mixed::set_rows(u.ctx(), None);
                 if !touches.is_empty()

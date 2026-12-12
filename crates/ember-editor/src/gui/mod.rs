@@ -34,6 +34,7 @@ pub mod draw_tool;
 pub mod error_banner;
 pub mod export_dialog;
 pub mod external_editor;
+pub mod field_docs;
 pub mod field_hints;
 pub mod find;
 pub mod float_windows;
