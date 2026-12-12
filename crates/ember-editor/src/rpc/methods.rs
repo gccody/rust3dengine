@@ -790,7 +790,7 @@ pub const METHODS: &[MethodDoc] = &[
     MethodDoc {
         name: "asset.preview",
         params: "path: string, size?: int, out?: string",
-        doc: "Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model or an .hdr sky to a PNG (`out`: a `.png` path, absolute or project-relative and not hidden, replaced atomically; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}.",
+        doc: "Render the picture the asset browser shows for a material (on a sphere), a .glb/.gltf model, a prefab (everything it draws, framed; an error for one that draws nothing) or an .hdr sky to a PNG (`out`: a `.png` path, absolute or project-relative and not hidden, replaced atomically; default .ember/preview.png). `size` 16-1024, default 256. Returns {path, width, height}.",
     },
     MethodDoc {
         name: "asset.preview_environment",

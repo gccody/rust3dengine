@@ -1086,8 +1086,11 @@ active sun by default, or a studio or chosen HDRI
 (`core::PreviewEnvironment`, per project in `.ember/viewport.ron`,
 `asset.preview_environment` over RPC). Pictures are cached by the
 modification times of the asset and its dependencies (textures, `.gltf`
-buffers and images, import settings, extracted materials) and the stage's
-fingerprint, least recently shown first out. A `notify` watcher on the
+buffers and images, import settings, extracted materials; for a prefab its
+nested prefabs and the models and materials it places) and the stage's
+fingerprint, least recently shown first out. A prefab's picture is a plain
+copy of its expansion at the origin, framed by what it draws; a prefab that
+draws nothing keeps its icon. A `notify` watcher on the
 project folder (`core::watcher`, started by `EditorCore::watch_disk` in the
 GUI and in headless mode) wakes the idle editor when another program
 changes a file: the asset list refreshes, changed image thumbnails decode

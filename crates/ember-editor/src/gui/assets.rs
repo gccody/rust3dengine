@@ -646,7 +646,7 @@ fn thumbnail(
 ) -> Option<egui::TextureId> {
     use ember_runtime::core::assets::AssetSource;
     if super::previews::PreviewKind::of(path).is_some() {
-        // Materials, models and skies are rendered (see `previews`).
+        // Materials, models, prefabs and skies are rendered (see `previews`).
         return previews.request(core, path, super::previews::THUMBNAIL_SIZE);
     }
     let kind = kind_of(path);

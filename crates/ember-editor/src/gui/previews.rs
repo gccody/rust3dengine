@@ -1,5 +1,5 @@
-//! Rendered previews of materials, models and HDRI skies: asset browser thumbnails and the
-//! material inspector's preview sphere.
+//! Rendered previews of materials, models, prefabs and HDRI skies: asset browser thumbnails
+//! and the material inspector's preview sphere.
 //!
 //! Users could not tell assets apart by name alone ("which of these twelve
 //! `.material.ron` files is the rusty one?"), so these assets get a picture drawn by the
@@ -171,6 +171,9 @@ pub struct Previews {
     clock: u64,
     /// A `.gltf`'s external files by model path, with the model's modification time.
     gltf_deps: HashMap<String, (Option<SystemTime>, Vec<String>)>,
+    /// A prefab's dependencies by prefab path ([`crate::asset_preview::prefab_dependencies`]),
+    /// with the state of the prefab files they were found in.
+    prefab_deps: HashMap<String, (Signature, Vec<String>)>,
     worker: Option<Worker>,
     /// Jobs at the worker.
     in_flight: usize,
@@ -241,17 +244,18 @@ impl Previews {
                     files.extend(m.texture_paths().map(str::to_string));
                 }
             }
-            Some(PreviewKind::Model) => {
-                let settings = format!("{path}{IMPORT_SUFFIX}");
-                if core.assets.exists(&settings)
-                    && let Ok(s) = core.model_import_settings(path)
-                {
-                    for m in s.materials.iter().flatten() {
-                        material_files(&mut files, m);
+            Some(PreviewKind::Model) => self.model_files(core, path, &mut files),
+            Some(PreviewKind::Prefab) => {
+                for dep in self.prefab_dependencies(core, path) {
+                    match PreviewKind::of(&dep) {
+                        Some(PreviewKind::Material) => material_files(&mut files, &dep),
+                        Some(PreviewKind::Model) => {
+                            files.push(dep.clone());
+                            self.model_files(core, &dep, &mut files);
+                        }
+                        _ => files.push(dep),
                     }
                 }
-                files.push(settings);
-                files.extend(self.gltf_dependencies(core.assets.as_ref(), path));
             }
             _ => {}
         }
@@ -263,6 +267,54 @@ impl Previews {
                 (f, t)
             })
             .collect()
+    }
+
+    /// Adds what a model's picture depends on besides the model file: its import settings,
+    /// their extracted materials (with their parents and textures) and a `.gltf`'s
+    /// external files.
+    fn model_files(&mut self, core: &EditorCore, path: &str, files: &mut Vec<String>) {
+        let settings = format!("{path}{IMPORT_SUFFIX}");
+        if core.assets.exists(&settings)
+            && let Ok(s) = core.model_import_settings(path)
+        {
+            for m in s.materials.iter().flatten() {
+                files.extend(core.material_files(m));
+                if let Ok(material) = core.cached_material(m) {
+                    files.extend(material.texture_paths().map(str::to_string));
+                }
+            }
+        }
+        files.push(settings);
+        files.extend(self.gltf_dependencies(core.assets.as_ref(), path));
+    }
+
+    /// The files a prefab's picture depends on (nested prefabs, models, material assets),
+    /// found again only when the prefab or one of its nested prefabs changes.
+    fn prefab_dependencies(&mut self, core: &EditorCore, path: &str) -> Vec<String> {
+        let assets = core.assets.as_ref();
+        if let Some((prefabs, deps)) = self.prefab_deps.get(path)
+            && prefabs.iter().all(|(f, t)| assets.modified(f) == *t)
+        {
+            return deps.clone();
+        }
+        let shared: Arc<dyn AssetSource> = core.assets.clone();
+        let Ok(expanded) = ember_runtime::core::prefab::PrefabCache::new(shared).expand(path)
+        else {
+            // Unreadable: the prefab file alone (its fix renders it again).
+            return Vec::new();
+        };
+        let prefabs: Signature = expanded
+            .dependencies
+            .iter()
+            .map(|f| (f.clone(), assets.modified(f)))
+            .collect();
+        let deps = crate::asset_preview::prefab_dependencies(&expanded);
+        if self.prefab_deps.len() >= MAX_GLTF_DEPS {
+            self.prefab_deps.clear();
+        }
+        self.prefab_deps
+            .insert(path.to_string(), (prefabs, deps.clone()));
+        deps
     }
 
     /// The external files of a `.gltf` model (none for `.glb`), read again only when the
@@ -706,6 +758,19 @@ mod tests {
             job.materials,
             vec![Some("mats/wood.material.ron".to_string())]
         );
+
+        // A prefab's picture depends on the models it places and their materials (and
+        // their textures), found again when the prefab changes.
+        let id = core.import_model("models/crate.glb", None, None).unwrap();
+        core.create_prefab(id, "prefabs/crate.prefab.ron").unwrap();
+        let names = files(&p.signature(&core, "prefabs/crate.prefab.ron"));
+        assert_eq!(names[0], "prefabs/crate.prefab.ron");
+        assert!(names.contains(&"models/crate.glb".to_string()), "{names:?}");
+        assert!(
+            names.contains(&"mats/wood.material.ron".to_string()),
+            "{names:?}"
+        );
+        assert!(names.contains(&"tex/w.png".to_string()), "{names:?}");
     }
 
     /// A full cache drops the least recently shown picture, not everything.
