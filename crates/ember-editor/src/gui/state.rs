@@ -1019,6 +1019,13 @@ pub struct HierarchyState {
     pub anchor: Option<EntityId>,
     /// Scroll the primary selection into view on the next frame.
     pub reveal: bool,
+    /// Scroll this row into view on the next frame instead of the
+    /// selection (a folder made active without selecting it).
+    pub reveal_target: Option<EntityId>,
+    /// Frames the current reveal has scrolled so far: it scrolls again
+    /// until the row is fully in view (a row just added lies past the end
+    /// the list had last frame), a few times at most.
+    pub reveal_tries: u8,
     /// Entities the user collapsed.
     pub collapsed: std::collections::HashSet<EntityId>,
     /// Entities the user expanded that start collapsed (imported models,

@@ -2649,6 +2649,13 @@ pub fn set_active_folder(core: &mut EditorCore, ui: &mut UiState, folder: Option
         return;
     }
     let r = core.set_active_folder(folder);
+    if r.is_ok()
+        && let Some(f) = folder
+    {
+        // Where new objects will go is in view (and stays open).
+        super::hierarchy::reveal_row(core.active_world(), ui, f);
+        super::hierarchy::set_open(ui, f, true);
+    }
     let name = folder.map(|f| core.active_world().name(f).to_string());
     ui.report(r, |_| match name {
         Some(n) => format!("New objects now go into the folder \"{n}\""),

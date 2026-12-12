@@ -298,8 +298,18 @@ fn flatten(world: &World, ui: &UiState) -> Vec<Row> {
     rows
 }
 
-/// Expands every ancestor of `id` so it becomes visible.
+/// Opens the rows above `id` and scrolls the hierarchy to it on the next
+/// frame without selecting it (the active folder when it changes).
+pub fn reveal_row(world: &World, ui: &mut UiState, id: EntityId) {
+    reveal(world, ui, id);
+    ui.hierarchy.reveal_target = Some(id);
+}
+
+/// Expands every ancestor of `id` so it becomes visible (and scrolls the
+/// hierarchy to the selection on the next frame).
 pub fn reveal(world: &World, ui: &mut UiState, id: EntityId) {
+    // The newest reveal wins over one still scrolling.
+    ui.hierarchy.reveal_target = None;
     let mut p = world.parent(id);
     while let Some(pid) = p {
         if !is_open(world, ui, pid) {
@@ -457,6 +467,10 @@ pub fn finish_rename(
 /// The tag drawn after the active folder's name.
 pub const ACTIVE_FOLDER_TAG: &str = "adding here";
 
+/// Room kept at a row's right end for the visibility eye, which the active
+/// folder's mark stays clear of.
+const ACTIVE_FOLDER_EYE_ROOM: f32 = 26.0;
+
 /// The bar under the hierarchy's search line while a folder is active:
 /// where new objects go, the folder's name (a click selects and reveals
 /// it) and a ✕ that sends new objects back to the scene root.
@@ -573,12 +587,22 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
 
     let mut drop_target: Option<Drop> = None;
     let dragging = ui.hierarchy.dragging.clone();
-    let reveal_id = if ui.hierarchy.reveal {
-        ui.hierarchy.reveal = false;
-        core.selection.primary()
-    } else {
-        None
+    let reveal_id = match ui.hierarchy.reveal_target.take() {
+        Some(target) => {
+            if ui.hierarchy.reveal {
+                ui.hierarchy.reveal_tries = 0;
+            }
+            ui.hierarchy.reveal = false;
+            Some(target)
+        }
+        None if ui.hierarchy.reveal => {
+            ui.hierarchy.reveal = false;
+            ui.hierarchy.reveal_tries = 0;
+            core.selection.primary()
+        }
+        None => None,
     };
+    let mut reveal_again: Option<EntityId> = None;
     let scroll = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .id_salt("hierarchy_scroll");
@@ -599,25 +623,30 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
             u.ctx().request_repaint();
         }
+        // Scrolled to unless the row is fully in view (the first and last
+        // rows of the range may be cut by the edges).
         if let Some(rid) = reveal_id
             && let Some(i) = rows.iter().position(|r| r.id == rid)
-            && !range.contains(&i)
         {
-            // Scroll so the revealed row is visible next frame. The rows
-            // ui starts at the first visible row, not at the content top.
+            // The rows ui starts at the first visible row, not at the
+            // content top.
             let pitch = row_h + u.spacing().item_spacing.y;
             let top = u.min_rect().top() - range.start as f32 * pitch;
-            let y = i as f32 * pitch;
-            // At once: the row is drawn (and can be clicked) where it will
-            // stay, rather than sliding through the list.
-            u.scroll_to_rect_animation(
-                Rect::from_min_size(
-                    Pos2::new(u.min_rect().left(), top + y),
-                    egui::vec2(1.0, row_h),
-                ),
-                Some(egui::Align::Center),
-                egui::style::ScrollAnimation::none(),
+            let row_rect = Rect::from_min_size(
+                Pos2::new(u.min_rect().left(), top + i as f32 * pitch),
+                egui::vec2(1.0, row_h),
             );
+            let clip = u.clip_rect();
+            if row_rect.top() < clip.top() - 0.5 || row_rect.bottom() > clip.bottom() + 0.5 {
+                // At once: the row is drawn (and can be clicked) where it
+                // will stay, rather than sliding through the list.
+                u.scroll_to_rect_animation(
+                    row_rect,
+                    Some(egui::Align::Center),
+                    egui::style::ScrollAnimation::none(),
+                );
+                reveal_again = Some(rid);
+            }
         }
         for i in range {
             let Some(row) = rows.get(i) else { break };
@@ -627,6 +656,15 @@ pub fn show(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             }
         }
     });
+    // Not fully in view yet (egui clamps a scroll to last frame's list
+    // length, which a just-added row is past): again next frame.
+    if let Some(rid) = reveal_again
+        && ui.hierarchy.reveal_tries < 3
+    {
+        ui.hierarchy.reveal_tries += 1;
+        ui.hierarchy.reveal_target = Some(rid);
+        u.ctx().request_repaint();
+    }
     // The empty area below the rows: drop to root, click to deselect.
     let rest = u.allocate_response(
         egui::vec2(u.available_width(), u.available_height().max(8.0)),
@@ -951,13 +989,31 @@ fn draw_row(
             );
         }
         if active_folder {
-            painter.text(
-                Pos2::new(extra_x, rect.center().y),
-                Align2::LEFT_CENTER,
-                ACTIVE_FOLDER_TAG,
+            // The words when they fit before the eye column, else the
+            // compact mark at the row's end (a long name in a narrow
+            // panel); the "Adding to" bar names the folder either way.
+            let tag = painter.layout_no_wrap(
+                ACTIVE_FOLDER_TAG.to_string(),
                 FontId::proportional(10.5),
                 PALETTE.accent,
             );
+            let room = rect.max.x - ACTIVE_FOLDER_EYE_ROOM - extra_x;
+            if tag.size().x <= room {
+                painter.galley(
+                    Pos2::new(extra_x, rect.center().y - tag.size().y / 2.0),
+                    tag,
+                    PALETTE.accent,
+                );
+            } else {
+                let at = Pos2::new(rect.max.x - ACTIVE_FOLDER_EYE_ROOM, rect.center().y);
+                painter.text(
+                    at,
+                    Align2::RIGHT_CENTER,
+                    icons::DOWNLOAD_SIMPLE,
+                    FontId::proportional(12.0),
+                    PALETTE.accent,
+                );
+            }
         }
     }
     // Visibility toggle (meshes, and every row with meshes under it):

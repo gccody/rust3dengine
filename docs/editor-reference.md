@@ -80,10 +80,12 @@ folder* (Blender's active collection): everything new (the Create menus,
 the Place strip, prefabs, models, sounds and Starter Content dropped into
 the scene view, new folders) goes into it, whatever you select afterwards,
 until you click another folder. The folder's row is tinted and says *adding
-here*, a bar under the Hierarchy's search line says **Adding to
+here* (a small down-arrow mark when the panel is too narrow for the words), a bar under the Hierarchy's search line says **Adding to
 …**, and the Create menu starts with **Into …**. The bar's ✕, or
 right-click → **Clear Active Folder**, sends new objects back to the scene
 root (**Set as Active Folder** is there too, and in the command palette).
+Setting the active folder opens it and scrolls the Hierarchy to it, and every
+object you create scrolls into view, even at the bottom of a long list.
 Build a level one area at a time: make an "Area 1" folder,
 click it, and fill it.
 

@@ -1513,3 +1513,86 @@ fn the_place_strip_shows_names_on_a_laptop() {
         assert!(band.contains_rect(r), "{name} {r:?} in {band:?}");
     }
 }
+
+/// In a long hierarchy on a laptop: making a folder active (by command,
+/// not by clicking its row) scrolls to it; objects created into it while
+/// it is far below are scrolled to, fully in view; the row's "adding
+/// here" mark never runs off a narrow panel.
+#[test]
+fn the_active_folder_and_new_objects_scroll_into_view() {
+    let mut h = Harness::with_screen(LAPTOP);
+    for i in 0..60 {
+        h.core
+            .create_entity(&format!("Filler {i}"), None, None)
+            .unwrap();
+    }
+    let folder = h
+        .core
+        .create_scene_folder("Kenji Blockout Area", None, &[])
+        .unwrap();
+    h.core.selection.clear();
+    h.idle();
+    let panel = h.panel(&Tab::Hierarchy);
+    let to_top = |h: &mut Harness| {
+        h.hover(panel.center());
+        h.frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 5000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }]);
+        // The wheel scrolls smoothly: let it settle.
+        for _ in 0..60 {
+            h.idle();
+        }
+    };
+    to_top(&mut h);
+    assert!(
+        h.find_in("Kenji Blockout Area", panel).is_none(),
+        "far below"
+    );
+    super::commands::set_active_folder(&mut h.core, &mut h.ui, Some(folder));
+    for _ in 0..3 {
+        h.idle();
+    }
+    // The folder's row in the list (not its name in the "Adding to" bar).
+    let list_row = |h: &Harness, name: &str| {
+        let bar = h
+            .find_containing("Adding to")
+            .map_or(0.0, |b| b.max.y + 4.0);
+        h.texts()
+            .iter()
+            .find(|(t, r)| t == name && panel.contains(r.center()) && r.min.y > bar)
+            .map(|(_, r)| *r)
+    };
+    let row = list_row(&h, "Kenji Blockout Area").expect("the active folder is scrolled to");
+    assert!(panel.contains_rect(row), "{row:?} in {panel:?}");
+    // Scroll back to the top, then create into the folder.
+    to_top(&mut h);
+    assert!(list_row(&h, "Kenji Blockout Area").is_none());
+    for n in 0..3 {
+        let id = super::commands::create_preset_at(&mut h.core, &mut h.ui, "Cube", None, None)
+            .expect("created");
+        assert_eq!(h.core.active_world().parent(id), Some(folder));
+        for _ in 0..3 {
+            h.idle();
+        }
+        let name = h.core.active_world().name(id);
+        let row =
+            list_row(&h, &name).unwrap_or_else(|| panic!("new object {n} ({name}) is scrolled to"));
+        assert!(
+            panel.contains_rect(row.expand2(egui::vec2(0.0, 2.0))),
+            "{row:?} fully in {panel:?}"
+        );
+    }
+    // The mark fits the row: whole, or the compact icon.
+    let folder_row = list_row(&h, "Kenji Blockout Area");
+    if let Some(r) = folder_row {
+        for (t, rect) in h.texts() {
+            if t.contains("adding") && (rect.center().y - r.center().y).abs() < 6.0 {
+                assert!(rect.max.x <= panel.max.x, "{t} {rect:?} in {panel:?}");
+            }
+        }
+    }
+}
