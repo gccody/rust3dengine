@@ -29,7 +29,7 @@ full-height columns, sized for your screen (a 1366×768 laptop included).
 Drag any splitter or tab to rearrange the panels: the layout is kept per
 project. **View → Layout** switches to the **compact layout** (a bigger
 Scene view: the Hierarchy above the Inspector on the right, the bottom panel
-collapsed) or back to the default, and **Save Layout As…** keeps your own arrangement under a name,
+collapsed) or back to the default (**Reset Layout to Default**), and **Save Layout As…** keeps your own arrangement under a name,
 listed in that menu in every project (**Delete Layout** removes one).
 The panel under the Scene view (Assets, Starter Content, Console) collapses
 to its tab bar with the chevron at the right end of its tabs or **Ctrl+J**
@@ -39,6 +39,12 @@ shows the inactive tabs as icons (hover one for its name), and the list
 button at its right end names every tab of the panel: click a name to open
 it. A tab shows its close button (✕) when it is the panel's open tab or
 under the pointer; middle-click closes any tab, icons included.
+A closed panel comes back from the **View** menu (**Show Hierarchy**,
+**Show Console**, …) exactly where it was: in the same panel among the same
+tabs, or on the same side with the same size when it had a panel of its own.
+**View → Reset Layout to Default** (right under the panel list, also in the
+command palette) puts every panel back in the default layout, keeping open
+scripts and graphs.
 Drag a tab out of its panel and drop it away from a dock target to float it
 in its own window (handy for a material or animation graph next to the
 Scene view). A floating window always stays inside the editor window, even

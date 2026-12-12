@@ -282,6 +282,14 @@ impl TabViewer for Tabs<'_> {
         {
             self.ui.error(format!("{p}: {e}"));
         }
+        if !tab.is_document() {
+            // Where it comes back from (and where it will be).
+            let full = self.full_title(tab).text().to_string();
+            let name = full.split_once("  ").map_or(full.as_str(), |(_, n)| n);
+            self.ui.status(format!(
+                "Closed {name}: the View menu shows it again where it was (View › Reset Layout to Default puts every panel back)"
+            ));
+        }
         OnCloseResponse::Close
     }
 
@@ -632,6 +640,8 @@ fn menu_bar(u: &mut Ui, core: &mut EditorCore, ui: &mut UiState) {
             ] {
                 commands::menu_item(m, c, core, ui);
             }
+            // Right under the panels: every panel back where it started.
+            commands::menu_item(m, Command::ResetLayout, core, ui);
             m.separator();
             m.checkbox(&mut ui.view.grid, "Grid");
             m.checkbox(&mut ui.view.icons, "Scene icons");
@@ -1321,6 +1331,9 @@ pub fn draw(root: &mut Ui, core: &mut EditorCore, ui: &mut UiState, thumbs: &mut
     ui.dock_active = super::layouts::reveal_active_tabs(&mut dock, &rects, &ui.dock_active);
     ui.dock_tab_rects = rects;
     ui.dock = dock;
+    if ui.maximized.is_none() {
+        super::layouts::remember_homes(&ui.dock, &mut ui.panel_homes);
+    }
     super::float_windows::dock_buttons(&ctx, ui);
     super::float_windows::apply_requests(ui);
     if let Some(tab) = ui.expand_request.take() {

@@ -868,6 +868,10 @@ pub struct UiState {
     pub tab_close_requests: Vec<Tab>,
     /// The full layout while the scene view is maximized.
     pub maximized: Option<DockState<Tab>>,
+    /// Where each panel last sat in the dock, so closing one and showing
+    /// it again from the View menu puts it back there (see
+    /// `gui::layouts::remember_homes`).
+    pub panel_homes: Vec<(Tab, super::layouts::PanelHome)>,
     /// A dock tab title was double-clicked: maximize that panel (or restore)
     /// once the dock is drawn.
     pub maximize_request: Option<Tab>,
@@ -1134,6 +1138,7 @@ impl Default for UiState {
             tab_requests: Vec::new(),
             tab_close_requests: Vec::new(),
             maximized: None,
+            panel_homes: Vec::new(),
             layout_auto: false,
             layout_auto_state: Default::default(),
             dock_tab_rects: Vec::new(),
@@ -1321,6 +1326,13 @@ impl UiState {
     /// panels in the leaf that hosts the most similar panel.
     pub(crate) fn open_tab_now(&mut self, tab: Tab) {
         if self.dock.iter_all_tabs().any(|(_, t)| *t == tab) {
+            self.focus_tab_now(tab);
+            return;
+        }
+        // A panel closed earlier goes back where it was.
+        if self.maximized.is_none()
+            && super::layouts::restore_home(&mut self.dock, &self.panel_homes, &tab)
+        {
             self.focus_tab_now(tab);
             return;
         }

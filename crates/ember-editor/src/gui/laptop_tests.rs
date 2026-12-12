@@ -1535,7 +1535,7 @@ fn the_active_folder_and_new_objects_scroll_into_view() {
     let panel = h.panel(&Tab::Hierarchy);
     let to_top = |h: &mut Harness| {
         h.hover(panel.center());
-        h.frame(vec![egui::Event::MouseWheel {
+        h.frame(vec![Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, 5000.0),
             phase: egui::TouchPhase::Move,
@@ -1595,4 +1595,68 @@ fn the_active_folder_and_new_objects_scroll_into_view() {
             }
         }
     }
+}
+
+/// Maya's lost Hierarchy: a panel closed from its tab comes back from the
+/// View menu where it was (not wherever a related panel sits), and the
+/// status bar says how; Reset Layout to Default sits in the View menu.
+#[test]
+fn view_show_puts_a_closed_panel_back_where_it_was() {
+    use super::commands::Command;
+    let mut h = Harness::with_screen(LAPTOP);
+    h.idle();
+    h.idle();
+    // Move the Console into the Hierarchy's column, like a user would.
+    h.ui.close_tab_now(&Tab::Console);
+    let (hier_leaf, _) = h.ui.dock.find_main_surface_tab(&Tab::Hierarchy).unwrap();
+    if let egui_dock::Node::Leaf(l) = &mut h.ui.dock.main_surface_mut()[hier_leaf] {
+        l.tabs.push(Tab::Console);
+    }
+    h.idle();
+    h.idle();
+    let hierarchy = h.panel(&Tab::Hierarchy);
+    for tab in [Tab::Console, Tab::Hierarchy] {
+        // Its tab must be the bar's open one for a full title; a middle
+        // click closes it either way.
+        h.click_with(tab_rect(&h, &tab).center(), PointerButton::Middle);
+        h.idle();
+        assert!(!h.ui.has_tab(&tab), "{tab:?} closed");
+    }
+    let status =
+        h.ui.status
+            .as_ref()
+            .map(|s| s.0.clone())
+            .unwrap_or_default();
+    assert!(
+        status.contains("Closed Hierarchy") && status.contains("View menu"),
+        "{status}"
+    );
+    let ctx = h.ctx.clone();
+    for (cmd, tab) in [
+        (Command::ShowHierarchy, Tab::Hierarchy),
+        (Command::ShowConsole, Tab::Console),
+    ] {
+        super::commands::run(cmd, &ctx, &mut h.core, &mut h.ui);
+        h.idle();
+        h.idle();
+        assert!(h.ui.has_tab(&tab));
+    }
+    let back = h.panel(&Tab::Hierarchy);
+    assert!(
+        (back.left() - hierarchy.left()).abs() < 2.0
+            && (back.width() - hierarchy.width()).abs() < 4.0,
+        "{back:?} vs {hierarchy:?}"
+    );
+    let (c_leaf, _) = h.ui.dock.find_main_surface_tab(&Tab::Console).unwrap();
+    let (h_leaf, _) = h.ui.dock.find_main_surface_tab(&Tab::Hierarchy).unwrap();
+    assert_eq!(
+        c_leaf, h_leaf,
+        "the Console is back in the Hierarchy's panel"
+    );
+
+    // The View menu offers the reset right under the panels.
+    let view = h.find("View").expect("View menu");
+    h.click(view.center());
+    h.idle();
+    assert!(h.find_containing("Reset Layout to Default").is_some());
 }

@@ -28,6 +28,156 @@ use egui_dock::{DockState, NodeIndex};
 
 use super::state::{Tab, UiState};
 
+/// Where a panel sat in the main dock area: the tabs it shared a leaf
+/// with, and, when it had a leaf of its own, the side of the split it was
+/// on and the panels on the other side. Showing a closed panel again
+/// (View › Show …) puts it back from this, like Godot's docks and
+/// Unity's windows return to their slot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelHome {
+    /// Other tabs of its leaf, in order.
+    pub siblings: Vec<Tab>,
+    /// Its position among them.
+    pub index: usize,
+    /// When it was alone in its leaf: the side it was on, the share of
+    /// the split's first (left or top) child, and the tabs on the other
+    /// side of the split.
+    pub split: Option<(egui_dock::Split, f32, Vec<Tab>)>,
+}
+
+/// Records where every open panel sits in the main dock area (called
+/// each frame after the dock is drawn, so the place a panel had just
+/// before it closed is kept). Documents (scripts, graphs) and panels in
+/// floating windows are left out.
+pub fn remember_homes(dock: &DockState<Tab>, homes: &mut Vec<(Tab, PanelHome)>) {
+    let tree = dock.main_surface();
+    for (i, node) in tree.iter().enumerate() {
+        let Some(tabs) = node.tabs() else {
+            continue;
+        };
+        let index = NodeIndex(i);
+        for (pos, tab) in tabs.iter().enumerate() {
+            if tab.is_document() {
+                continue;
+            }
+            let siblings: Vec<Tab> = tabs.iter().filter(|t| *t != tab).cloned().collect();
+            let split = if siblings.is_empty() {
+                index.parent().and_then(|parent| {
+                    let (horizontal, fraction) = match &tree[parent] {
+                        egui_dock::Node::Horizontal(s) => (true, s.fraction),
+                        egui_dock::Node::Vertical(s) => (false, s.fraction),
+                        _ => return None,
+                    };
+                    let other = if index.is_left() {
+                        parent.right()
+                    } else {
+                        parent.left()
+                    };
+                    let side = match (horizontal, index.is_left()) {
+                        (true, true) => egui_dock::Split::Left,
+                        (true, false) => egui_dock::Split::Right,
+                        (false, true) => egui_dock::Split::Above,
+                        (false, false) => egui_dock::Split::Below,
+                    };
+                    Some((side, fraction, subtree_tabs(tree, other)))
+                })
+            } else {
+                None
+            };
+            let home = PanelHome {
+                siblings,
+                index: pos,
+                split,
+            };
+            match homes.iter_mut().find(|(t, _)| t == tab) {
+                Some((_, h)) => *h = home,
+                None => homes.push((tab.clone(), home)),
+            }
+        }
+    }
+}
+
+/// Every tab under `node`.
+fn subtree_tabs(tree: &egui_dock::Tree<Tab>, node: NodeIndex) -> Vec<Tab> {
+    let mut out = Vec::new();
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if n.0 >= tree.len() {
+            continue;
+        }
+        match &tree[n] {
+            egui_dock::Node::Leaf(leaf) => out.extend(leaf.tabs.iter().cloned()),
+            egui_dock::Node::Horizontal(_) | egui_dock::Node::Vertical(_) => {
+                stack.push(n.left());
+                stack.push(n.right());
+            }
+            egui_dock::Node::Empty => {}
+        }
+    }
+    out
+}
+
+/// Puts `tab` back where [`remember_homes`] last saw it: into the leaf of
+/// a panel it shared one with, else beside the panels it was split from,
+/// on the same side and with the same share. `false` when none of them
+/// is open any more (the caller then picks a usual place).
+pub fn restore_home(dock: &mut DockState<Tab>, homes: &[(Tab, PanelHome)], tab: &Tab) -> bool {
+    let Some((_, home)) = homes.iter().find(|(t, _)| t == tab) else {
+        return false;
+    };
+    let tree = dock.main_surface_mut();
+    // Shared a leaf: back into it, at its old position.
+    for s in &home.siblings {
+        if let Some((node, _)) = tree.find_tab(s)
+            && let Ok(leaf) = tree.leaf_mut(node)
+        {
+            let at = home.index.min(leaf.tabs.len());
+            leaf.tabs.insert(at, tab.clone());
+            let _ = leaf.set_active_tab(egui_dock::TabIndex(at));
+            return true;
+        }
+    }
+    // Had its own leaf: split the smallest part of the layout that holds
+    // the panels that were on the other side.
+    let Some((side, fraction, others)) = &home.split else {
+        return false;
+    };
+    let nodes: Vec<NodeIndex> = others
+        .iter()
+        .filter_map(|t| tree.find_tab(t).map(|(n, _)| n))
+        .collect();
+    let Some(&first) = nodes.first() else {
+        return false;
+    };
+    let mut target = first;
+    while !nodes.iter().all(|n| is_under(*n, target)) {
+        match target.parent() {
+            Some(p) => target = p,
+            None => break,
+        }
+    }
+    let fraction = fraction.clamp(0.05, 0.95);
+    tree.split(
+        target,
+        *side,
+        fraction,
+        egui_dock::Node::leaf_with(vec![tab.clone()]),
+    );
+    true
+}
+
+/// Is `node` `ancestor` or below it?
+fn is_under(node: NodeIndex, ancestor: NodeIndex) -> bool {
+    let mut n = Some(node);
+    while let Some(x) = n {
+        if x == ancestor {
+            return true;
+        }
+        n = x.parent();
+    }
+    false
+}
+
 /// A dock layout preset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutPreset {
@@ -385,6 +535,78 @@ pub fn reveal_active_tabs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where `tab` is: its leaf's tabs and, for a leaf of its own, the
+    /// side and share of its split.
+    fn place(dock: &DockState<Tab>, tab: &Tab) -> PanelHome {
+        let mut homes = Vec::new();
+        remember_homes(dock, &mut homes);
+        homes.into_iter().find(|(t, _)| t == tab).unwrap().1
+    }
+
+    fn close(dock: &mut DockState<Tab>, tab: &Tab) {
+        let path = dock.find_tab(tab).unwrap();
+        dock.remove_tab(path);
+    }
+
+    #[test]
+    fn a_closed_panel_comes_back_where_it_was() {
+        // The Hierarchy moved to the right of the scene view (the usual
+        // place would be a left column) and the Console into the
+        // Inspector's panel.
+        let mut dock = DockState::new(vec![Tab::Scene]);
+        let tree = dock.main_surface_mut();
+        let [scene, _] = tree.split_right(NodeIndex::root(), 0.8, vec![Tab::Hierarchy]);
+        tree.split_left(scene, 0.25, vec![Tab::Inspector, Tab::Console, Tab::World]);
+        let hierarchy = place(&dock, &Tab::Hierarchy);
+        let console = place(&dock, &Tab::Console);
+        let mut homes = Vec::new();
+        remember_homes(&dock, &mut homes);
+
+        close(&mut dock, &Tab::Hierarchy);
+        close(&mut dock, &Tab::Console);
+        assert!(dock.find_tab(&Tab::Hierarchy).is_none());
+        // Homes are kept for closed panels while the open ones update.
+        remember_homes(&dock, &mut homes);
+        assert!(restore_home(&mut dock, &homes, &Tab::Console));
+        assert_eq!(
+            place(&dock, &Tab::Console),
+            console,
+            "same panel, same spot"
+        );
+        assert!(restore_home(&mut dock, &homes, &Tab::Hierarchy));
+        assert_eq!(
+            place(&dock, &Tab::Hierarchy),
+            hierarchy,
+            "same side and share"
+        );
+        // Nothing known, or nothing left to put it beside: the caller decides.
+        assert!(!restore_home(&mut dock, &homes, &Tab::Profiler));
+        let mut alone = DockState::new(vec![Tab::Scene]);
+        assert!(!restore_home(&mut alone, &homes, &Tab::Console));
+    }
+
+    #[test]
+    fn a_panel_split_from_a_group_goes_back_beside_the_whole_group() {
+        // Scene over Assets, with the Inspector column to the right of both.
+        let mut dock = DockState::new(vec![Tab::Scene]);
+        let tree = dock.main_surface_mut();
+        let [left, _] = tree.split_right(NodeIndex::root(), 0.7, vec![Tab::Inspector]);
+        tree.split_below(left, 0.6, vec![Tab::Assets]);
+        let inspector = place(&dock, &Tab::Inspector);
+        let mut homes = Vec::new();
+        remember_homes(&dock, &mut homes);
+        close(&mut dock, &Tab::Inspector);
+        assert!(restore_home(&mut dock, &homes, &Tab::Inspector));
+        assert_eq!(place(&dock, &Tab::Inspector), inspector);
+        let scene = dock.main_surface().find_tab(&Tab::Scene).unwrap().0;
+        let inspector_node = dock.main_surface().find_tab(&Tab::Inspector).unwrap().0;
+        assert_eq!(
+            scene.parent().and_then(NodeIndex::parent),
+            inspector_node.parent(),
+            "a full-height column again"
+        );
+    }
 
     #[test]
     fn small_screens_are_recognised() {
