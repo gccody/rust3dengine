@@ -593,9 +593,8 @@ fn ctrl_alt_pressed_with_the_button_on_a_hovered_handle_duplicates() {
             modifiers: chord,
         }]);
         h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
-        assert_eq!(
+        assert!(
             h.core.world.len() > count,
-            true,
             "Ctrl+Alt+drag duplicated (blockout: {blockout})"
         );
         assert_eq!(h.core.editor_camera.eye(), eye, "the camera stayed");

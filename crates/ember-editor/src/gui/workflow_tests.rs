@@ -807,11 +807,11 @@ fn prefab_parts_say_who_owns_them_and_deleted_ones_come_back_from_the_row() {
     let gate_row = h.find_in("Gate", panel).expect("gate row");
     let chip = h
         .texts()
-        .into_iter()
+        .iter()
         .find(|(t, r)| {
             *t == format!("{} 1", icons::MINUS) && (r.center().y - gate_row.center().y).abs() < 6.0
         })
-        .map(|(_, r)| r)
+        .map(|(_, r)| *r)
         .expect("the deleted-part chip on the Gate row");
     h.click(chip.center());
     h.idle();

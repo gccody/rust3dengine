@@ -1711,7 +1711,7 @@ fn deleting_many_objects_asks_first() {
     use ember_runtime::core::EntityId;
     let mut w = ember_runtime::core::World::new();
     let ids: Vec<EntityId> = (0..CONFIRM_DELETE_OVER + 3)
-        .map(|i| w.spawn_named(&format!("E{i}")))
+        .map(|i| w.spawn_named(format!("E{i}")))
         .collect();
     assert!(!needs_delete_confirmation(&w, &ids[..1]));
     assert!(!needs_delete_confirmation(&w, &ids[..CONFIRM_DELETE_OVER]));
@@ -1722,9 +1722,7 @@ fn deleting_many_objects_asks_first() {
     assert!(needs_delete_confirmation(&w, &ids));
     // Every top-level object of a small scene.
     let mut small = ember_runtime::core::World::new();
-    let few: Vec<EntityId> = (0..3)
-        .map(|i| small.spawn_named(&format!("S{i}")))
-        .collect();
+    let few: Vec<EntityId> = (0..3).map(|i| small.spawn_named(format!("S{i}"))).collect();
     assert!(needs_delete_confirmation(&small, &few));
     assert!(!needs_delete_confirmation(&small, &few[..2]));
 }
