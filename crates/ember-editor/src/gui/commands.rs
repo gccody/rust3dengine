@@ -3555,6 +3555,27 @@ pub fn drop_asset(
             }
             return;
         }
+        // Starter Content coins, flags and spikes arrive as the gameplay
+        // piece they picture (a collectible, the goal, a hazard).
+        if onto.is_none()
+            && !core.is_playing()
+            && crate::core::starter_gameplay::starter_role(path).is_some()
+        {
+            let at = at.unwrap_or_else(|| spawn_point_snapped(core, ui.prefs.snap_translate));
+            let nest = core.placement_nest();
+            let r = core.place_starter_piece(path, at, nest);
+            if let Some(Some(id)) = ui.report(r, |id| {
+                let piece = id.map_or_else(String::new, |id| core.world.name(id).to_string());
+                format!(
+                    "Placed {piece}, ready to play: it has its trigger and script. To use the model \
+                     as scenery, remove the Script in the inspector"
+                )
+            }) {
+                core.selection.set(Some(id));
+                super::hierarchy::reveal(core.active_world(), ui, id);
+            }
+            return;
+        }
         ui.actions.push(Action::ImportModel(
             path.to_string(),
             at.or_else(|| Some(spawn_point_snapped(core, ui.prefs.snap_translate))),

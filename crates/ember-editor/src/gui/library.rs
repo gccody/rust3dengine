@@ -433,18 +433,31 @@ mod tests {
     #[test]
     fn placing_a_model_adds_it_and_places_it() {
         let (dir, mut core, mut ui) = project();
-        let coin = starter_content::item("models/coin.glb").unwrap();
-        use_item(&mut core, &mut ui, coin);
-        assert!(dir.path().join("assets/starter/models/coin.glb").exists());
+        let tree = starter_content::item("models/tree.glb").unwrap();
+        use_item(&mut core, &mut ui, tree);
+        assert!(dir.path().join("assets/starter/models/tree.glb").exists());
         assert!(
             ui.actions.iter().any(|a| matches!(
                 a,
-                crate::gui::state::Action::ImportModel(p, Some(_)) if p == "assets/starter/models/coin.glb"
+                crate::gui::state::Action::ImportModel(p, Some(_)) if p == "assets/starter/models/tree.glb"
             )),
-            "the coin is placed in the scene"
+            "the tree is placed in the scene"
         );
         let status = ui.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert!(!status.is_empty());
+        // A coin arrives as a collectible, selected, with its script.
+        let coin = starter_content::item("models/coin.glb").unwrap();
+        use_item(&mut core, &mut ui, coin);
+        let id = core.selection.primary().unwrap();
+        assert_eq!(core.world.name(id), "Coin");
+        assert_eq!(
+            core.world
+                .get::<ember_runtime::core::Script>(id)
+                .map(|s| s.path.clone()),
+            Some("scripts/coin.spk".to_string())
+        );
+        let status = ui.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(status.contains("ready to play"), "{status}");
     }
 
     #[test]

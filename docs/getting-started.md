@@ -729,8 +729,9 @@ like shiny plastic gets a **Make matte** button in its material section.
 
 The **Starter Content** tab (next to **Assets**; **View → Show Starter
 Content** or **Assets → New → From Starter Content…** also open it) holds
-free models, materials, sounds and music that come with the editor: a coin,
-a gem, a heart, a key, a crate, a tree, a rock, spikes and a flag; grid
+free models, materials, sounds and music that come with the editor: a
+character, a coin, a gem, a heart, a key, a crate, a tree, a rock, spikes
+and a flag; grid
 "prototype" materials for blocking out levels, and wood, stone, grass, gold
 and lava; jump, pickup, hurt, checkpoint, win and lose sounds and more; two
 music loops. They are all CC0, so you can use them in any game.
@@ -743,6 +744,14 @@ music loops. They are all CC0, so you can use them in any game.
   material goes onto the selected objects, a sound plays (so does the play
   button on its tile).
 * **Add to project** only copies the file.
+
+Some models arrive ready to play, as the piece they picture: the **coin**
+and the **gem** as collectibles, the **key** as a pickup named Key, the
+**flag** as the Goal and the **spikes** as a hazard that hurts and knocks
+the player back. Each has its trigger and script, like the pieces of
+**Create → Gameplay**; remove the script in the inspector to keep only the
+look. The **character** is what new Player Characters wear; drop it onto
+another character to dress it.
 
 Whatever you use is copied into your project, under `assets/starter/`, and
 exported with your game; a tile with a check mark is already there. A drag

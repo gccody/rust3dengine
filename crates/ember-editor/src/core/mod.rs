@@ -52,6 +52,7 @@ pub use gameplay_presets::GameplayPreset;
 pub use project_settings::ProjectSettings;
 mod music;
 mod sound_log;
+pub mod starter_gameplay;
 pub mod steam;
 pub use music::{looks_like_music, music_source};
 pub use sound_log::{PlayingSound, SOUND_LOG_SOURCE};
