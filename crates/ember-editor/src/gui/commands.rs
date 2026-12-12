@@ -3298,7 +3298,7 @@ fn create_preset_object(
         return create_effect(core, ui, effect, parent, at);
     }
     if let Some(piece) = crate::core::GameplayPreset::from_name(preset) {
-        let (_, script) = piece.template();
+        let script = core.gameplay_script_path(piece);
         let nest = nest.unwrap_or(Nest {
             parent,
             index: None,

@@ -415,7 +415,57 @@ fn network_player_prefab() -> EditorResult<String> {
         .map_err(err)
 }
 
+/// Is `source` a copy of the template `template_source` (possibly edited
+/// since)? Templates start with a comment naming the piece ("// Enemy
+/// chaser: runs after the player…"); a project's own script of the same
+/// file name (`scripts/enemy.spk` written by hand) does not.
+pub fn is_template_copy(source: &str, template_source: &str) -> bool {
+    let first = |s: &str| {
+        s.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_string)
+    };
+    match (first(source), first(template_source)) {
+        (Some(a), Some(b)) => a == b && b.starts_with("//"),
+        _ => false,
+    }
+}
+
 impl EditorCore {
+    /// The script file a new `preset` piece uses: its usual file
+    /// (`scripts/enemy.spk`) when that is missing or a copy of the piece's
+    /// template (see [`is_template_copy`]); otherwise, since the project
+    /// has its own script of that name, a file named after the template
+    /// (`scripts/enemy_chaser.spk`, then `scripts/enemy_chaser_2.spk`, …)
+    /// under the same rule. A piece never binds a user's unrelated script.
+    pub fn gameplay_script_path(&self, preset: GameplayPreset) -> String {
+        let (template_name, usual) = preset.template();
+        let source = script_templates::source(template_name);
+        let usable = |path: &str| {
+            !self.assets.exists(path)
+                || self
+                    .assets
+                    .read_string(path)
+                    .is_ok_and(|text| is_template_copy(&text, source))
+        };
+        if usable(usual) {
+            return usual.to_string();
+        }
+        let stem = template_name.to_lowercase().replace([' ', '-'], "_");
+        for n in 1..1000 {
+            let candidate = if n == 1 {
+                format!("scripts/{stem}.spk")
+            } else {
+                format!("scripts/{stem}_{n}.spk")
+            };
+            if candidate != usual && usable(&candidate) {
+                return candidate;
+            }
+        }
+        usual.to_string()
+    }
+
     /// Creates a Create → Gameplay object standing at `at` (under `parent` when given,
     /// keeping its world placement), writing its script template to its file first when
     /// that file does not exist yet. The object is one undo step. Returns the new
@@ -466,11 +516,13 @@ impl EditorCore {
         } else {
             at
         };
-        let (template_name, path) = preset.template();
+        let (template_name, _) = preset.template();
         let template = script_templates::SCRIPT_TEMPLATES
             .iter()
             .find(|t| t.name == template_name)
             .ok_or_else(|| invalid(format!("no script template called {template_name}")))?;
+        let path_buf = self.gameplay_script_path(preset);
+        let path = path_buf.as_str();
         if !self.assets.exists(path) {
             self.write_script(path, template.source, true)?;
         }
@@ -979,6 +1031,59 @@ mod tests {
         assert_eq!(collectible_noun(["Key"]), "Keys");
         assert_eq!(collectible_noun(["Stars"]), "Stars");
         assert_eq!(collectible_noun(["Gem", "Coin"]), "Coins", "mixed");
+    }
+
+    #[test]
+    fn a_piece_never_binds_the_projects_own_script_of_the_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut core = EditorCore::open(dir.path(), true).unwrap();
+        // Lena's own enemy, written before using Create → Gameplay → Enemy.
+        let mine = "// My enemy with a state machine.\nexport var hp: int = 3\n";
+        core.write_script("scripts/enemy.spk", mine, true).unwrap();
+        let a = core
+            .create_gameplay(GameplayPreset::Enemy, Vec3::new(5.0, 0.0, 5.0), None)
+            .unwrap();
+        let path = core.world.get::<Script>(a).unwrap().path.clone();
+        assert_eq!(path, "scripts/enemy_chaser.spk");
+        assert_eq!(
+            core.assets.read_string(&path).unwrap(),
+            script_templates::source("Enemy chaser")
+        );
+        assert_eq!(core.assets.read_string("scripts/enemy.spk").unwrap(), mine);
+        // A second enemy reuses the piece's own file, edits included.
+        let edited = format!("{}\n// tuned\n", script_templates::source("Enemy chaser"));
+        core.write_script(&path, &edited, true).unwrap();
+        let b = core
+            .create_gameplay(GameplayPreset::Enemy, Vec3::new(-5.0, 0.0, 5.0), None)
+            .unwrap();
+        assert_eq!(core.world.get::<Script>(b).unwrap().path, path);
+        assert_eq!(core.assets.read_string(&path).unwrap(), edited);
+        // A project whose usual file is the template (edited) keeps using it.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut core2 = EditorCore::open(dir2.path(), true).unwrap();
+        let tuned = format!("{}\n// faster\n", script_templates::source("Collectible"));
+        core2
+            .write_script("scripts/coin.spk", &tuned, true)
+            .unwrap();
+        let c = core2
+            .create_gameplay(GameplayPreset::Coin, Vec3::ZERO, None)
+            .unwrap();
+        assert_eq!(
+            core2.world.get::<Script>(c).unwrap().path,
+            "scripts/coin.spk"
+        );
+        assert!(is_template_copy(
+            &tuned,
+            script_templates::source("Collectible")
+        ));
+        assert!(!is_template_copy(
+            mine,
+            script_templates::source("Enemy chaser")
+        ));
+        assert!(!is_template_copy(
+            "",
+            script_templates::source("Enemy chaser")
+        ));
     }
 
     #[test]
