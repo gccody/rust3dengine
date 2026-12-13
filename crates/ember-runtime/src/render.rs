@@ -1515,10 +1515,12 @@ struct CachedDraws {
 
 impl CachedDraws {
     /// Whether these draws were made for an entity with this mesh renderer and level of
-    /// detail (and still hold: same asset epoch).
+    /// detail (and still hold: same asset epoch). The mesh renderer's fade does not
+    /// count: copies of the draws take the current one (a script cross-fading meshes
+    /// changes it every frame).
     fn made_for(&self, epoch: u64, mr: &MeshRenderer, lod: Option<&Lod>) -> bool {
         self.epoch == epoch
-            && self.mesh_renderer == *mr
+            && self.mesh_renderer.same_except_fade(mr)
             && self.lod.as_ref().map(|l| &l.component) == lod
     }
 }
@@ -1643,6 +1645,9 @@ struct CachedFill<'a> {
     items: &'a [DrawItem],
     transform: Mat4,
     deform: Option<Deform>,
+    /// The mesh renderer's current fade (`None`: levels of detail, whose fades are
+    /// placed after the copy).
+    fade: Option<f32>,
 }
 
 /// Replaces `draws` with the draws of `fills` (`owners`: the fill of each draw). Each draw
@@ -1651,10 +1656,12 @@ struct CachedFill<'a> {
 fn fill_draws(draws: &mut Vec<DrawItem>, fills: &[CachedFill<'_>], owners: &[u32]) {
     let draw = |i: usize| {
         let fill = &fills[owners[i] as usize];
+        let item = &fill.items[i - fill.first];
         DrawItem {
             transform: fill.transform,
             deform: fill.deform,
-            ..fill.items[i - fill.first]
+            fade: fill.fade.unwrap_or(item.fade),
+            ..*item
         }
     };
     if owners.len() >= PARALLEL_FILL {
@@ -3155,7 +3162,8 @@ impl SceneRenderer {
             let mut total = 0usize;
             // Entities with levels of detail choose them once the draws are copied.
             let mut lods: Vec<(usize, &CachedLod, Mat4, EntityId)> = Vec::new();
-            for (&(id, _, transform, _, skinned, handle), cached) in renderables.iter().zip(&hits) {
+            for (&(id, mr, transform, _, skinned, handle), cached) in renderables.iter().zip(&hits)
+            {
                 let Some(cached) = *cached else { continue };
                 if let Some(lod) = &cached.lod {
                     lods.push((total, lod, transform, id));
@@ -3191,6 +3199,7 @@ impl SceneRenderer {
                     items: &cached.items,
                     transform,
                     deform,
+                    fade: cached.lod.is_none().then_some(mr.fade),
                 });
                 total += count;
             }
@@ -3744,7 +3753,7 @@ impl SceneRenderer {
         renderable: Renderable<'_>,
         hit: bool,
     ) -> DrawKind {
-        let (id, _, transform, _, skinned, _) = renderable;
+        let (id, mr, transform, _, skinned, _) = renderable;
         // Resolving an earlier entity may have replaced an asset (a new epoch). One
         // lookup per hit: the cache, the draw list and the deformation buffers are
         // borrowed side by side.
@@ -3781,9 +3790,11 @@ impl SceneRenderer {
                 self.deform_frame
                     .reserve(world, id, skinned, model, *node, transform)
             });
+            let fade = mr.fade;
             self.draws.extend(cached.items.iter().map(|item| DrawItem {
                 transform,
                 deform,
+                fade,
                 ..*item
             }));
             return if cached.deform.is_some() {
@@ -3825,7 +3836,9 @@ impl SceneRenderer {
             }
             None => (Some(&mr.mesh), None),
         };
-        let (fade_in, fade_out) = fading.map_or((0.0, 0.0), |(_, fades)| fades);
+        // Without a level of detail the mesh renderer's own fade (set by scripts) applies.
+        let own_fade = if lod.is_none() { mr.fade } else { 0.0 };
+        let (fade_in, fade_out) = fading.map_or((own_fade, 0.0), |(_, fades)| fades);
         if let Some(mesh) = mesh {
             self.push_mesh(ctx, world, assets, id, mr, mesh, transform, fade_in);
         }

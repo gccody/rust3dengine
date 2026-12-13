@@ -148,19 +148,21 @@ fn settle_all(sim: &mut Simulation) {
             && !boolean(sim, world, "horizon_streaming")
             && int(sim, world, "visible_chunks") == int(sim, world, "near_chunks")
             && int(sim, world, "tiles_drawn") == int(sim, world, "tiles")
+            && int(sim, world, "fading") == 0
         {
             return;
         }
         sim.step_frames(1, DT);
     }
     panic!(
-        "the view and the far land never finished streaming: streaming {}, far land {}, chunks {} of {}, tiles {} of {}",
+        "the view and the far land never finished streaming: streaming {}, far land {}, chunks {} of {}, tiles {} of {}, {} fading",
         boolean(sim, world, "streaming"),
         boolean(sim, world, "horizon_streaming"),
         int(sim, world, "visible_chunks"),
         int(sim, world, "near_chunks"),
         int(sim, world, "tiles_drawn"),
-        int(sim, world, "tiles")
+        int(sim, world, "tiles"),
+        int(sim, world, "fading")
     );
 }
 
@@ -295,13 +297,24 @@ fn drawn_at(sim: &mut Simulation, x: i64, z: i64) -> i64 {
         .unwrap()
 }
 
+/// How world column (x, z) is drawn, counting cross-fades: 1 whole, 2 by
+/// a cross-fade that leaves no pixel empty, 0 with empty pixels.
+fn coverage_at(sim: &mut Simulation, x: i64, z: i64) -> i64 {
+    let world = id(sim, "World");
+    call(sim, world, "coverage_at", &[Value::Int(x), Value::Int(z)])
+        .as_int()
+        .unwrap()
+}
+
 /// Asserts that the land is drawn all around the player, out to the edge
-/// of the view, and returns the level drawn at each sampled distance
-/// (the largest found over the directions).
-fn assert_no_holes(sim: &mut Simulation, context: &str) -> Vec<i64> {
+/// of the view, with no pixel left empty by a cross-fade, and returns the
+/// level drawn at each sampled distance (the largest found over the
+/// directions) and how many samples were mid cross-fade.
+fn assert_no_holes(sim: &mut Simulation, context: &str) -> (Vec<i64>, usize) {
     let ([x, z], _) = player_column(sim);
     let distances = [20, 150, 230, 400, 700, 1000, 1500, REACH - 150];
     let mut levels = vec![0; distances.len()];
+    let mut fading = 0;
     for k in 0..24 {
         let a = std::f64::consts::TAU * k as f64 / 24.0;
         for (i, d) in distances.iter().enumerate() {
@@ -313,9 +326,16 @@ fn assert_no_holes(sim: &mut Simulation, context: &str) -> Vec<i64> {
                 "{context}: nothing drawn {d} blocks out at {px}, {pz}"
             );
             levels[i] = levels[i].max(level);
+            match coverage_at(sim, px, pz) {
+                1 => {}
+                2 => fading += 1,
+                _ => panic!(
+                    "{context}: a cross-fade leaves pixels empty {d} blocks out at {px}, {pz}"
+                ),
+            }
         }
     }
-    levels
+    (levels, fading)
 }
 
 #[test]
@@ -448,7 +468,8 @@ fn the_world_streams_in_around_the_player() {
     assert!((100..800).contains(&tiles), "{tiles} far-land tiles");
     assert_eq!(drawn(&sim, "Far land"), tiles);
     assert_eq!(int(&sim, world, "tile_entities"), tiles);
-    let levels = assert_no_holes(&mut sim, "after loading");
+    let (levels, fading) = assert_no_holes(&mut sim, "after loading");
+    assert_eq!(fading, 0, "settled: nothing is mid cross-fade");
     assert_eq!(levels[0], 0, "chunks around the player");
     assert!(levels.windows(2).all(|w| w[0] <= w[1]), "{levels:?}");
     assert!(levels[levels.len() - 1] >= 4, "{levels:?}");
@@ -666,7 +687,7 @@ fn the_world_has_no_edges() {
     assert_eq!(drawn_chunks(&sim), view);
     assert_eq!(drawn(&sim, "Far land"), int(&sim, world, "tiles"));
     assert!(
-        int(&sim, world, "tile_entities") <= tile_entities + 40,
+        int(&sim, world, "tile_entities") <= tile_entities + tile_entities / 8,
         "far-land entities are reused"
     );
     assert_no_holes(&mut sim, "after running");
@@ -697,7 +718,11 @@ fn the_world_has_no_edges() {
     assert_eq!(drawn_chunks(&sim), view);
     // The far land out there, from the same entities.
     assert_no_holes(&mut sim, "after the teleport");
-    assert!(int(&sim, world, "tile_entities") <= tiles_before + 40);
+    let tiles_after = int(&sim, world, "tile_entities");
+    assert!(
+        tiles_after <= tiles_before + tiles_before / 8,
+        "{tiles_before} then {tiles_after} far-land entities"
+    );
 
     // Digging works out there too.
     sim.state.input.add_mouse_motion(Vec2::new(0.0, 2000.0));
@@ -727,12 +752,17 @@ fn flying_fast_never_opens_a_hole() {
     sim.state.input.release_key(Key::Space);
     sim.state.input.press_key(Key::W);
     let (start_col, _) = player_column(&sim);
+    let mut crossfading = 0;
     for frame in 0..900 {
         sim.step_frames(1, DT);
         if frame % 15 == 0 {
-            assert_no_holes(&mut sim, &format!("flying, frame {frame}"));
+            crossfading += assert_no_holes(&mut sim, &format!("flying, frame {frame}")).1;
         }
     }
+    assert!(
+        crossfading > 100,
+        "the checks saw cross-fades ({crossfading} samples)"
+    );
     let (col, _) = player_column(&sim);
     let flown = (((col[0] - start_col[0]).pow(2) + (col[1] - start_col[1]).pow(2)) as f64).sqrt();
     assert!(flown > 400.0, "flew {flown} blocks");
@@ -740,6 +770,9 @@ fn flying_fast_never_opens_a_hole() {
         int(&sim, world, "tiles_built") > built + 30,
         "tiles were replaced on the way"
     );
+    // Stop (cross-fades take longer than crossing a chunk at this speed).
+    sim.state.input.release_key(Key::W);
+    sim.state.input.release_key(Key::Shift);
     settle_all(&mut sim);
     assert_no_holes(&mut sim, "after flying");
     assert_clean(&sim);

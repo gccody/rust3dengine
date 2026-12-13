@@ -982,6 +982,18 @@ fn register_entity(r: &mut HostRegistry<GameState>) -> Result<(), String> {
             edit_mesh(s, entity(a, 0)?, |m| m.visible = v)
         }
     ));
+    reg!(r.property(
+        e.clone(),
+        "fade",
+        Type::Float,
+        |s: &mut GameState, a: &[Value]| Ok(Value::Float(f64::from(
+            mesh_renderer(s, entity(a, 0)?)?.fade
+        ))),
+        |s: &mut GameState, a: &[Value]| {
+            let v = finite_f32(float(a, 1)?, "fade")?.clamp(-1.0, 1.0);
+            edit_mesh(s, entity(a, 0)?, |m| m.fade = v)
+        }
+    ));
     reg!(r.method(
         e.clone(),
         "set_mesh",

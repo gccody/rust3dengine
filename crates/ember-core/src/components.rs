@@ -530,6 +530,14 @@ pub struct MeshRenderer {
     pub decal_layers: u8,
     /// Whether the mesh is drawn at all.
     pub visible: bool,
+    /// Dithered cross-fade, set at run time (scripts' `fade`; not saved): `0` draws the
+    /// whole mesh; `t` in `(0, 1)` only the pixels whose screen-space dither value is below
+    /// `t`, and `-t` the others, so a mesh fading in at `t` and one fading out at `-t`
+    /// cover every pixel exactly once (swapping script-built levels of detail without a
+    /// pop). Fading meshes render alpha-tested. Ignored on entities with a [`crate::Lod`]:
+    /// their levels cross-fade on their own.
+    #[serde(skip)]
+    pub fade: f32,
     /// Optional `.material.ron` asset. When set (and loadable) it replaces `material`,
     /// except that `material.base_color` still tints it, `material.emissive ×
     /// emissive_strength` is added, and a non-opaque `material.alpha_mode` overrides the
@@ -620,6 +628,7 @@ impl Default for MeshRenderer {
             double_sided_shadows: true,
             decal_layers: DEFAULT_DECAL_LAYERS,
             visible: true,
+            fade: 0.0,
             material_asset: None,
             material_slots: Vec::new(),
             material_slot_names: Vec::new(),
@@ -627,6 +636,42 @@ impl Default for MeshRenderer {
             lightmap: MeshLightmap::default(),
             vertex_paint: crate::vertex_paint::VertexPaint::default(),
         }
+    }
+}
+
+impl MeshRenderer {
+    /// Whether `other` draws the same as this mesh renderer apart from its
+    /// [`Self::fade`] (a renderer can keep its draws and only change their fade).
+    #[must_use]
+    pub fn same_except_fade(&self, other: &Self) -> bool {
+        // Destructured in full: a new field must be compared here too.
+        let Self {
+            mesh,
+            material,
+            cast_shadows,
+            double_sided_shadows,
+            decal_layers,
+            visible,
+            fade: _,
+            material_asset,
+            material_slots,
+            material_slot_names,
+            material_overrides,
+            lightmap,
+            vertex_paint,
+        } = self;
+        *mesh == other.mesh
+            && *material == other.material
+            && *cast_shadows == other.cast_shadows
+            && *double_sided_shadows == other.double_sided_shadows
+            && *decal_layers == other.decal_layers
+            && *visible == other.visible
+            && *material_asset == other.material_asset
+            && *material_slots == other.material_slots
+            && *material_slot_names == other.material_slot_names
+            && *material_overrides == other.material_overrides
+            && *lightmap == other.lightmap
+            && *vertex_paint == other.vertex_paint
     }
 }
 
@@ -1465,6 +1510,27 @@ impl Default for AudioListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mesh_renderers_fade_is_run_time_state() {
+        let mr = MeshRenderer::default();
+        let mut fading = mr.clone();
+        fading.fade = 0.5;
+        // Never saved: a scene loads whole meshes.
+        let text = ron::to_string(&fading).unwrap();
+        assert!(!text.contains("fade"), "{text}");
+        let loaded: MeshRenderer = ron::from_str(&text).unwrap();
+        assert_eq!(loaded.fade, 0.0);
+        // Draws the same mesh, only faded.
+        assert!(mr.same_except_fade(&fading));
+        assert_ne!(mr, fading);
+        let mut hidden = fading.clone();
+        hidden.visible = false;
+        assert!(!mr.same_except_fade(&hidden));
+        let mut tinted = mr.clone();
+        tinted.material.base_color.x = 0.5;
+        assert!(!mr.same_except_fade(&tinted));
+    }
 
     #[test]
     fn mesh_lightmaps_are_off_and_unwritten_by_default() {

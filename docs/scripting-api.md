@@ -739,6 +739,7 @@ fn vanish() {
 | `metallic`, `roughness` | `float` | PBR parameters in [0, 1]. |
 | `emissive` | `vec3` | Emissive color (HDR, values > 1 bloom). |
 | `visible` | `bool` | Mesh visibility. |
+| `fade` | `float` | Dithered cross-fade (run time only, not saved): `0` draws the whole mesh; `t` in (0, 1) draws only the pixels whose screen-space dither value is below `t`, and `-t` the other pixels, so a mesh fading in at `t` and one fading out at `-t` cover every pixel exactly once. Swaps script-built levels of detail without a pop: step `t` from 0 to 1 over a few tenths of a second, setting the new mesh to `t` and the old one to `-t`, then hide the old one and set the new one back to 0. Clamped to [-1, 1]; ignored on entities with a level-of-detail component. |
 | `light_color` | `vec3` | Point, spot, directional or area light color. |
 | `light_intensity` | `float` | Point, spot, directional or area light intensity in Ember units (point/spot: luminous intensity, illuminance `I / d²`; directional: illuminance; area: luminous intensity straight in front of the panel, spread over its surface). 1 unit = 39,321.6 cd or lux (`docs/renderer.md`, light units). |
 | `light_temperature` | `float` | Black-body color temperature in Kelvin multiplied into the light color (clamped to 1000–40000); `0` turns it off (reads `0` when off). Any light type, area lights included. |
@@ -883,7 +884,8 @@ a mesher that runs often can keep its arrays between meshes, write in
 place (`pos[n] = p`) while `n < pos.len()`, push only past the end and
 `pop()` the surplus. Give colliders only to the meshes something can touch, and
 reuse entities instead of spawning new ones. `projects/voxel` streams an
-endless block world this way, with far-land tiles out to 2048 blocks. The mesh draws with the entity's
+endless block world this way, with far-land tiles out to 2048 blocks that
+replace each other with cross-fades (`fade`) instead of popping. The mesh draws with the entity's
 material (`material_asset`, `color`, ...); a pixel-art texture atlas
 wants a material asset with `filter: Nearest` for crisp texels. The scene keeps the mesh if it
 is saved while one exists (Godot's `ArrayMesh`, Unity's `Mesh.SetVertices`).

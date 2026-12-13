@@ -259,6 +259,8 @@ fn renderer_draws_vertex_colours_and_frees_replaced_versions() {
     };
     let red = shoot(&mut renderer, &world);
     assert_eq!(dominant(&red), 0, "red vertex colours");
+    shoot(&mut renderer, &world);
+    let invalidations = renderer.draw_cache_invalidations();
 
     // Replace the mesh again and again (a chunk remeshed on every block placed).
     for i in 0..10 {
@@ -276,6 +278,9 @@ fn renderer_draws_vertex_colours_and_frees_replaced_versions() {
             renderer.generated_gpu_meshes()
         );
     }
+    // Freeing the replaced versions left the other cached draws valid (it
+    // used to make the next frame resolve every entity again).
+    assert_eq!(renderer.draw_cache_invalidations(), invalidations);
     // A fresh renderer draws the same picture as the one that kept its draws.
     let kept = shoot(&mut renderer, &world);
     let mut fresh = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
@@ -350,5 +355,115 @@ fn meshes_on_screen_are_uploaded_once_and_hidden_ones_freed() {
     world.get_mut::<MeshRenderer>(e).unwrap().visible = true;
     shoot(&mut renderer, &world, 1);
     assert_eq!(renderer.generated_uploads(), 2);
+    assert!(renderer.take_errors().is_empty());
+}
+
+/// A script cross-fades two meshes (an old level of detail and its
+/// replacement) with `fade`: at `t` and `-t` they split the pixels between
+/// them, every pixel drawn by exactly one, and a change of the fade reaches
+/// the renderer's kept draws on the next frame.
+#[test]
+fn complementary_fades_split_the_pixels_between_two_meshes() {
+    let ctx = match GpuContext::new_headless() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let files = FsAssetSource::new(dir.path());
+    let mut settings = SceneSettings::default();
+    let env = &mut settings.environment;
+    env.show_skybox = false;
+    env.clear_color = Vec3::ZERO;
+    env.bloom.enabled = false;
+    env.ssao.enabled = false;
+    env.auto_exposure.enabled = false;
+    let mut world = World::new();
+    let sun = world.spawn_named("Sun");
+    world.insert(sun, DirectionalLight::default()).unwrap();
+    world
+        .insert(
+            sun,
+            Transform {
+                rotation: Quat::from_rotation_x(-1.2),
+                ..Transform::default()
+            },
+        )
+        .unwrap();
+    let material = Material {
+        base_color: Vec4::ONE,
+        ..Material::default()
+    };
+    // The new mesh above the old one: unfaded, it would hide it.
+    let mut layer = |name: &str, y: f32, color: Vec4| {
+        let e = world.spawn_named(name);
+        world.insert(e, Transform::default()).unwrap();
+        world
+            .insert(
+                e,
+                MeshRenderer {
+                    mesh: quad(y, color),
+                    material: material.clone(),
+                    ..MeshRenderer::default()
+                },
+            )
+            .unwrap();
+        e
+    };
+    let new = layer("New", 0.0, Vec4::new(1.0, 0.0, 0.0, 1.0));
+    let old = layer("Old", -0.5, Vec4::new(0.0, 1.0, 0.0, 1.0));
+    world.update_global_transforms();
+    let camera = CameraDesc::look_at(Vec3::new(0.0, 6.0, 0.01), Vec3::ZERO, 0.5, 0.1, 100.0);
+    let mut renderer = SceneRenderer::new(&ctx, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    const SIZE: u32 = 32;
+    // (red, green, black) pixels: the quads fill the whole view, so black
+    // ones are holes (anti-aliasing blends neighbouring dither cells into
+    // pixels that are neither red nor green, which is fine).
+    let mut shoot = |world: &World| {
+        let img = renderer
+            .render_to_rgba(&ctx, world, &settings, &files, camera, &[], &[], SIZE, SIZE)
+            .unwrap();
+        let (mut red, mut green, mut black) = (0, 0, 0);
+        for px in img.as_chunks::<4>().0 {
+            if px[0] > 40 && px[0] > px[1] + 30 {
+                red += 1;
+            } else if px[1] > 40 && px[1] > px[0] + 30 {
+                green += 1;
+            } else if u16::from(px[0]) + u16::from(px[1]) < 40 {
+                black += 1;
+            }
+        }
+        (red, green, black)
+    };
+    let all = (SIZE * SIZE) as i32;
+    assert_eq!(
+        shoot(&world),
+        (all, 0, 0),
+        "unfaded, the new mesh hides the old"
+    );
+    let set = |world: &World, t: f32| {
+        world.get_mut::<MeshRenderer>(new).unwrap().fade = t;
+        world.get_mut::<MeshRenderer>(old).unwrap().fade = -t;
+    };
+    set(&world, 0.25);
+    let (red, green, black) = shoot(&world);
+    assert_eq!(black, 0, "every pixel is drawn");
+    assert!(
+        red > all / 8 && green > all / 2 && red < green,
+        "a quarter in: {red} red, {green} green"
+    );
+    set(&world, 0.75);
+    let (red, green, black) = shoot(&world);
+    assert_eq!(black, 0);
+    assert!(
+        red > green && green > all / 8,
+        "three quarters in: {red} red, {green} green"
+    );
+    // Done: the old mesh goes, the new one is whole again.
+    world.get_mut::<MeshRenderer>(old).unwrap().visible = false;
+    world.get_mut::<MeshRenderer>(new).unwrap().fade = 0.0;
+    assert_eq!(shoot(&world), (all, 0, 0));
     assert!(renderer.take_errors().is_empty());
 }

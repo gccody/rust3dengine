@@ -36,11 +36,11 @@ cargo run --release -p ember-runtime --bin ember-player -- --project projects/vo
 * `scripts/horizon.spk` (a module): the far land. Beyond the chunks the
   land is drawn from its ground heights alone, in tiles of a quadtree:
   a level-l tile is 16 << l blocks wide and drawn as 32 × 32 stepped
-  cells of its surface block (2-block cells next to the chunks, 16-block
-  ones at the edge of the view), with tree crowns as raised leaf cells
-  on the nearer tiles. A tile closer than `lod_detail` (2.5) times its
-  size splits into four; a level-1 tile within the detail range splits
-  into its chunks. A test walks the whole view to check that every point
+  cells of its surface block (single blocks next to the chunks, 8-block
+  cells at the edge of the view), with tree crowns as raised leaf cells.
+  A tile closer than `lod_detail` (4) times its size splits into four, so
+  a cell always covers about the same few pixels on screen; a level-1
+  tile within the detail range splits into its chunks. A test walks the whole view to check that every point
   is drawn by exactly one tile or chunk. Tiles hang skirts to the bottom
   of the world along their borders, which hides the cracks where tiles
   of different levels meet.
@@ -51,14 +51,20 @@ cargo run --release -p ember-runtime --bin ember-player -- --project projects/vo
     and entities go to the next chunks that load, so memory, entities and
     GPU meshes stay bounded wherever the player goes.
   * **Far land.** Out to `view_distance` (128 chunks, 2048 blocks) the
-    view is a few hundred far-land tiles, planned again whenever the
-    player enters a new chunk and built nearest first, two per frame,
-    from a pool of entities. Nothing leaves the screen before what
-    replaces it is drawn: a chunk that leaves the detail range stays until
-    the tile over it is built, a tile that splits stays until its finer
-    tiles and chunks are, a tile that merges until its parent is. So the
-    view never opens a hole, even flying at full speed (a test checks
-    every few frames). Fog fades the land into the sky at the edge.
+    view is about 700 far-land tiles, planned again whenever the player
+    enters a new chunk and built nearest first from a pool of entities,
+    for up to `tile_budget_ms` (2 ms) a frame (`fill_budget_ms`, 8 ms,
+    while most of it is missing, after starting or a teleport). Nothing
+    leaves the screen before what replaces it is built: a chunk that
+    leaves the detail range stays until the tile over it is built, a tile
+    that splits stays until its finer tiles and chunks are, a tile that
+    merges until its parent is. Then the two cross-fade over `fade_time`
+    (0.6 s) instead of popping: the new one is drawn at `fade = t` and
+    the old one at `-t`, the renderer's dithered fade, which splits the
+    pixels between them so neither flickers nor leaves a pixel empty. So
+    the view never opens a hole, even flying at full speed (a test checks
+    every few frames, counting the dither of every cross-fade). Fog fades
+    the land into the sky at the edge.
   * **No edges.** Block coordinates are ints. The engine's float
     coordinates stay small through a floating origin: chunk entities sit
     at their corner minus the origin, and when the player is
@@ -100,7 +106,8 @@ cargo run --release -p ember-runtime --bin ember-player -- --project projects/vo
 `crates/ember-runtime/tests/voxel.rs` plays it headless: the view streams
 in with colliders only near the player and the far land fills it out to
 the horizon, the player walks, breaks, places and flies, runs and flies
-fast while no hole ever opens in the view, runs until the origin moves and
+fast while no hole ever opens in the view (nor a pixel in a cross-fade),
+runs until the origin moves and
 chunks are recycled, teleports three billion blocks out and digs there,
 and its edits and position survive a restart. With `--ignored` it measures streaming while flying at
 36 m/s:

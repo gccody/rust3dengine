@@ -101,6 +101,13 @@ impl SceneRenderer {
         self.generated_meshes.len()
     }
 
+    /// How many times every cached draw was invalidated (an asset replaced,
+    /// a mesh freed that draws could still use) so far: diagnostics and
+    /// tests (each costs the next frame a resolve of every entity).
+    pub fn draw_cache_invalidations(&self) -> u64 {
+        self.draw_epoch
+    }
+
     /// Number of generated mesh versions uploaded to the GPU so far
     /// (diagnostics and tests: a mesh that stays on screen is uploaded once).
     pub fn generated_uploads(&self) -> u64 {
@@ -109,7 +116,16 @@ impl SceneRenderer {
 
     /// Frees the GPU meshes of versions nothing else holds any more (every
     /// extraction) and of versions no draw used for a while; cached draws
-    /// are made again when anything was freed.
+    /// are made again when one of the latter was freed.
+    ///
+    /// A version only this cache holds is in no cached draw (the draw cache
+    /// keeps the mesh renderer it resolved, and with it the version, until it
+    /// resolves the entity again) nor in the last frame's draws (made from
+    /// the same mesh renderers after the last sweep), so freeing it leaves
+    /// every cached draw valid. That is the common case, a script replacing
+    /// meshes (a block world remeshing chunks, rebuilding far-land tiles),
+    /// and invalidating the draw cache for it made the next frame resolve
+    /// every entity again (9 ms with a couple of thousand).
     pub(super) fn sweep_generated_meshes(&mut self) {
         let now = self.extract_count;
         let check_unused = now.is_multiple_of(SWEEP_EVERY);
@@ -121,23 +137,25 @@ impl SceneRenderer {
                 }
             }
         }
-        let stale: Vec<usize> = self
+        // (key, still held elsewhere)
+        let stale: Vec<(usize, bool)> = self
             .generated_meshes
             .iter()
-            .filter(|(_, e)| {
-                Arc::strong_count(&e.mesh) == 1 || (check_unused && e.last_used + KEEP_UNUSED < now)
+            .filter_map(|(k, e)| {
+                let held = Arc::strong_count(&e.mesh) > 1;
+                (!held || (check_unused && e.last_used + KEEP_UNUSED < now)).then_some((*k, held))
             })
-            .map(|(k, _)| *k)
             .collect();
-        if stale.is_empty() {
-            return;
-        }
-        for key in stale {
+        let mut held_freed = false;
+        for (key, held) in stale {
             if let Some(entry) = self.generated_meshes.remove(&key) {
                 self.renderer.destroy_mesh(entry.handle);
+                held_freed |= held;
             }
         }
-        self.draw_epoch += 1;
+        if held_freed {
+            self.draw_epoch += 1;
+        }
     }
 }
 

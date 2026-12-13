@@ -1010,7 +1010,14 @@ streamed in chunks around the player with a floating origin, and drawn
 out to 2048 blocks by quadtree tiles of ground heights beyond the chunks.
 The renderer keeps the GPU copy of a generated mesh that is still drawn
 even when frames reuse their draw lists (`render::drawn_meshes`), so
-hundreds of static tiles are uploaded once.
+hundreds of static tiles are uploaded once, and freeing a replaced version
+leaves the other cached draws valid (only this cache held it, so no cached
+draw can use it). Strata swaps its chunks and tiles with dithered
+cross-fades: `MeshRenderer::fade` is run-time state (never saved) that
+scripts set as `entity.fade`, drawn like a level-of-detail fade
+(`DrawItem::fade`); cached draws ignore it and copies take the current
+value, so a script fading hundreds of meshes every frame resolves none of
+them again.
 
 **Scene view.** The editor camera (`ember_editor::camera`) is perspective
 or orthographic; orthographic axis views keep the eye at the orbit

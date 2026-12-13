@@ -415,6 +415,12 @@ fn on_start() {
     blank.transparent = false
     check(blank.alpha_mode == "opaque", "transparent off")
     check(not blank.visible, "visible")
+    check(blank.fade == 0.0, "fade starts opaque")
+    blank.fade = -0.25
+    check(near(blank.fade, -0.25), "fade")
+    blank.fade = 3.0
+    check(blank.fade == 1.0, "fade clamped")
+    blank.fade = 0.0
     blank.add_box_collider(vec3(0.5, 0.5, 0.5))
     blank.set_sensor(true)
     blank.remove_component("collider")

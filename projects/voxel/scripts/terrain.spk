@@ -8,9 +8,11 @@
 // land beyond, out to `view_distance` (2048 blocks), is drawn as tiles of
 // ground heights that get coarser with distance (horizon.spk). A chunk or
 // tile the view no longer wants stays on screen until what replaces it is
-// drawn, so streaming never opens a hole. Terrain is a pure function of the
-// seed and the column (see blocks.spk), so a chunk that comes back into
-// view is simply generated again; only the player's edits are kept.
+// built, so streaming never opens a hole, and then the two cross-fade (a
+// dithered `fade`, `fade_time` long) instead of popping. Terrain is a pure
+// function of the seed and the column (see blocks.spk), so a chunk that
+// comes back into view is simply generated again; only the player's edits
+// are kept.
 //
 // Block coordinates are ints and can be huge. The engine's float
 // coordinates are not: they are kept small by a floating origin. A chunk
@@ -47,9 +49,15 @@ export var view_distance: int = 128
 export var detail_distance: int = 12
 /// A far-land tile splits into four finer ones closer than this many times
 /// its size: higher is finer far land and more triangles.
-export var lod_detail: float = 2.5
-/// Far-land tiles built per frame.
-export var tiles_per_frame: int = 2
+export var lod_detail: float = 4.0
+/// Milliseconds a frame may spend building far-land tiles (at least one
+/// tile a frame while some wait)...
+export var tile_budget_ms: float = 2.0
+/// ... and while most of the far land is missing (after starting or a
+/// teleport), so it fills in within a second or two at 60 fps.
+export var fill_budget_ms: float = 8.0
+/// Seconds a chunk or tile takes to cross-fade with what it replaces.
+export var fade_time: float = 0.6
 /// Chunks around the player's chunk that have colliders.
 export var collider_distance: int = 1
 /// Colliders are also built ahead, one chunk further out, one per frame,
@@ -98,6 +106,7 @@ export var tiles_built: int = 0
 export var tile_entities: int = 0
 export var tile_triangles: int = 0
 export var horizon_streaming: bool = true
+export var fading: int = 0            // chunks and tiles waiting to fade or fading
 
 const SAVE_VERSION = 2
 const MAX_EDITS = 262144        // four save arrays of 65536 cells
@@ -132,6 +141,8 @@ var slot_drawn: [bool] = []     // has a mesh renderer
 var slot_shown: [bool] = []     // ... that is visible
 var slot_collides: [bool] = []
 var slot_stale: [bool] = []     // shown, out of the detail range
+var slot_phase: [int] = []      // PHASE_*: cross-fade state
+var slot_fade_from: [float] = []
 var free_slots: [int] = []
 var slot_at: {int: int} = {}
 
@@ -151,6 +162,8 @@ var t_shown: [bool] = []
 var t_drawn: [bool] = []        // has a mesh renderer
 var t_tris: [int] = []
 var t_entity: [entity] = []
+var t_phase: [int] = []
+var t_fade_from: [float] = []
 var free_tiles: [int] = []
 var tile_at: {int: int} = {}
 var tile_queue: [int] = []
@@ -158,6 +171,26 @@ var queue_next = 0
 // What is on screen but no longer wanted, until what replaces it is.
 var stale_tiles: [int] = []
 var stale_chunks: [int] = []
+
+// Cross-fades. A new chunk or tile is built hidden (pending) and waits
+// while a stale chunk or tile over it is still waiting for the rest of its
+// replacement; when that one starts fading out, the new ones fade in with
+// it. Fading in at `t` and out at `-t` (the renderer's dithered `fade`),
+// the two split the pixels between them, so nothing flickers and no pixel
+// is ever left empty: a chunk or tile always starts fading in no later
+// than anything it covers starts fading out.
+const PHASE_NONE = 0            // whole when shown, else hidden
+const PHASE_PENDING = 1         // built, hidden until it may fade in
+const PHASE_IN = 2
+const PHASE_OUT = 3
+const MIN_FADE = 0.004          // about the dither's first step
+var clock = 0.0
+var pending_chunks: [int] = []
+var pending_tiles: [int] = []
+var in_chunks: [int] = []
+var in_tiles: [int] = []
+var out_chunks: [int] = []
+var out_tiles: [int] = []
 // The point the view is planned around (the centre chunk's middle).
 var focus_x = 0
 var focus_z = 0
@@ -235,9 +268,13 @@ fn on_update(dt: float) {
     }
     stream()
     if ready {
-        build_tiles(tiles_per_frame)
+        if tile_queue.len() - queue_next > tiles / 4 {
+            build_tiles(fill_budget_ms)
+        } else {
+            build_tiles(tile_budget_ms)
+        }
     }
-    retire_stale()
+    update_fades(dt)
     if not colliders_settled {
         prefetch_collider()
     }
@@ -372,17 +409,24 @@ fn ring_of(s: int) -> int {
     return math.max(math.abs(slot_cx[s] - center_x), math.abs(slot_cz[s] - center_z))
 }
 
-/// Shows slot `s` when it is in the detail range (one that left it stays
-/// until the far land covers it, see `retire_stale`), and gives it a
-/// collider when it is next to the centre; drops colliders that are
-/// beyond the prefetch ring.
+/// Shows slot `s` when it is in the detail range (fading in, see
+/// `update_fades`; one that left it stays until the far land covers it),
+/// and gives it a collider when it is next to the centre; drops colliders
+/// that are beyond the prefetch ring.
 fn fit_slot(s: int) {
     let near = horizon.near_chunk(slot_cx[s], slot_cz[s], focus_x, focus_z, detail_blocks())
-    if near and not slot_shown[s] {
-        slot_entity[s].visible = true
-        slot_shown[s] = true
-        visible_chunks += 1
-    } else if not near and slot_shown[s] and not slot_stale[s] {
+    if near {
+        if slot_phase[s] == PHASE_OUT {
+            // Turned back: whole again at once.
+            slot_phase[s] = PHASE_NONE
+            slot_entity[s].fade = 0.0
+        } else if not slot_shown[s] and slot_phase[s] != PHASE_PENDING {
+            slot_phase[s] = PHASE_PENDING
+            pending_chunks.push(s)
+        }
+    } else if slot_phase[s] == PHASE_PENDING {
+        slot_phase[s] = PHASE_NONE
+    } else if slot_shown[s] and not slot_stale[s] and slot_phase[s] != PHASE_OUT {
         slot_stale[s] = true
         stale_chunks.push(s)
     }
@@ -467,11 +511,21 @@ fn plan_tiles() {
     let reach = reach_blocks()
     stale_tiles.clear()
     for t in 0..t_state.len() {
-        if t_state[t] == TILE_FREE or t_wanted[t] {
+        if t_state[t] == TILE_FREE {
+            continue
+        }
+        if t_wanted[t] {
+            if t_phase[t] == PHASE_OUT {
+                // Wanted again while fading out: whole again at once.
+                t_phase[t] = PHASE_NONE
+                t_entity[t].fade = 0.0
+            }
             continue
         }
         if t_shown[t] and horizon.distance2(t_level[t], t_x[t], t_z[t], focus_x, focus_z) <= reach * reach {
-            stale_tiles.push(t)
+            if t_phase[t] != PHASE_OUT {
+                stale_tiles.push(t)
+            }
         } else {
             free_tile(t)
         }
@@ -536,6 +590,8 @@ fn new_tile(level: int, nx: int, nz: int) -> int {
         t_drawn.push(false)
         t_tris.push(0)
         t_entity.push(world.spawn("Far land"))
+        t_phase.push(PHASE_NONE)
+        t_fade_from.push(0.0)
         tile_entities += 1
     }
     t_level[t] = level
@@ -555,6 +611,7 @@ fn free_tile(t: int) {
         t_shown[t] = false
         tiles_drawn -= 1
     }
+    t_phase[t] = PHASE_NONE
     tile_triangles -= t_tris[t]
     t_tris[t] = 0
     t_state[t] = TILE_FREE
@@ -567,15 +624,20 @@ fn tile_position(t: int) -> vec3 {
     return vec3(float(t_x[t] * size - origin_x), 0, float(t_z[t] * size - origin_z))
 }
 
-/// Builds the next `budget` queued tiles.
-fn build_tiles(budget: int) {
-    var left = budget
-    while left > 0 and queue_next < tile_queue.len() {
+/// Builds queued tiles, nearest first, for up to `budget_ms` (at least
+/// one).
+fn build_tiles(budget_ms: float) {
+    let start = time.clock()
+    var built = 0
+    while queue_next < tile_queue.len() {
+        if built > 0 and (time.clock() - start) * 1000.0 >= budget_ms {
+            break
+        }
         let t = tile_queue[queue_next]
         queue_next += 1
         if t_state[t] == TILE_WANTED and t_wanted[t] {
             build_tile(t)
-            left -= 1
+            built += 1
         }
     }
     horizon_streaming = queue_next < tile_queue.len()
@@ -593,9 +655,10 @@ fn build_tile(t: int) {
         t_drawn[t] = true
     }
     if not t_shown[t] {
-        e.visible = true
-        t_shown[t] = true
-        tiles_drawn += 1
+        // Hidden until it may fade in.
+        e.visible = false
+        t_phase[t] = PHASE_PENDING
+        pending_tiles.push(t)
     }
     let tris = m_idx.len() / 3
     tile_triangles += tris - t_tris[t]
@@ -604,29 +667,28 @@ fn build_tile(t: int) {
     tiles_built += 1
 }
 
-/// Takes off screen what the view no longer wants once what replaces it
-/// is drawn: stale chunks once the far land over them is, stale tiles once
-/// the finer tiles and chunks inside them, or the coarser tile around
-/// them, are.
-fn retire_stale() {
+/// Runs the cross-fades: stale chunks and tiles whose replacement is
+/// built start fading out, pending ones fade in once nothing over them
+/// still waits, and finished fades leave the new one whole and take the
+/// old one off screen.
+fn update_fades(dt: float) {
+    clock += dt
     var i = 0
     while i < stale_chunks.len() {
         let s = stale_chunks[i]
-        var done = slot_state[s] == FREE or not slot_shown[s]
+        var done = slot_state[s] == FREE or not slot_shown[s] or slot_phase[s] == PHASE_OUT
         if not done and horizon.near_chunk(slot_cx[s], slot_cz[s], focus_x, focus_z, detail_blocks()) {
             // Back in the detail range.
             done = true
-        } else if not done and area_ready(1, slot_cx[s] >> 1, slot_cz[s] >> 1) {
-            slot_entity[s].visible = false
-            slot_shown[s] = false
-            visible_chunks -= 1
+        } else if not done and slot_phase[s] != PHASE_IN and area_ready(1, slot_cx[s] >> 1, slot_cz[s] >> 1) {
+            slot_phase[s] = PHASE_OUT
+            slot_fade_from[s] = clock
+            slot_entity[s].fade = -MIN_FADE
+            out_chunks.push(s)
             done = true
         }
         if done {
             slot_stale[s] = false
-            if slot_state[s] != FREE and not slot_shown[s] and beyond_keep(s) {
-                free_slot(s)
-            }
             stale_chunks[i] = stale_chunks[stale_chunks.len() - 1]
             stale_chunks.pop()
         } else {
@@ -636,9 +698,12 @@ fn retire_stale() {
     i = 0
     while i < stale_tiles.len() {
         let t = stale_tiles[i]
-        var done = t_state[t] == TILE_FREE or t_wanted[t]
-        if not done and area_ready(t_level[t], t_x[t], t_z[t]) {
-            free_tile(t)
+        var done = t_state[t] == TILE_FREE or t_wanted[t] or not t_shown[t] or t_phase[t] == PHASE_OUT
+        if not done and t_phase[t] != PHASE_IN and area_ready(t_level[t], t_x[t], t_z[t]) {
+            t_phase[t] = PHASE_OUT
+            t_fade_from[t] = clock
+            t_entity[t].fade = -MIN_FADE
+            out_tiles.push(t)
             done = true
         }
         if done {
@@ -648,11 +713,206 @@ fn retire_stale() {
             i += 1
         }
     }
+    i = 0
+    while i < pending_chunks.len() {
+        let s = pending_chunks[i]
+        var done = slot_phase[s] != PHASE_PENDING
+        if not done {
+            let from = fade_in_start(slot_cx[s] << blocks.CHUNK_SHIFT, slot_cz[s] << blocks.CHUNK_SHIFT, blocks.CHUNK)
+            if from >= 0.0 {
+                slot_phase[s] = PHASE_IN
+                slot_fade_from[s] = from
+                let e = slot_entity[s]
+                e.fade = fade_in_value(from)
+                e.visible = true
+                slot_shown[s] = true
+                visible_chunks += 1
+                in_chunks.push(s)
+                done = true
+            }
+        }
+        if done {
+            pending_chunks[i] = pending_chunks[pending_chunks.len() - 1]
+            pending_chunks.pop()
+        } else {
+            i += 1
+        }
+    }
+    i = 0
+    while i < pending_tiles.len() {
+        let t = pending_tiles[i]
+        var done = t_phase[t] != PHASE_PENDING
+        if not done {
+            let size = horizon.size_of(t_level[t])
+            let from = fade_in_start(t_x[t] * size, t_z[t] * size, size)
+            if from >= 0.0 {
+                t_phase[t] = PHASE_IN
+                t_fade_from[t] = from
+                let e = t_entity[t]
+                e.fade = fade_in_value(from)
+                e.visible = true
+                t_shown[t] = true
+                tiles_drawn += 1
+                in_tiles.push(t)
+                done = true
+            }
+        }
+        if done {
+            pending_tiles[i] = pending_tiles[pending_tiles.len() - 1]
+            pending_tiles.pop()
+        } else {
+            i += 1
+        }
+    }
+    i = 0
+    while i < in_chunks.len() {
+        let s = in_chunks[i]
+        var done = slot_phase[s] != PHASE_IN
+        if not done {
+            let f = fade_in_value(slot_fade_from[s])
+            if f >= 1.0 {
+                slot_phase[s] = PHASE_NONE
+                slot_entity[s].fade = 0.0
+                done = true
+            } else {
+                slot_entity[s].fade = f
+            }
+        }
+        if done {
+            in_chunks[i] = in_chunks[in_chunks.len() - 1]
+            in_chunks.pop()
+        } else {
+            i += 1
+        }
+    }
+    i = 0
+    while i < in_tiles.len() {
+        let t = in_tiles[i]
+        var done = t_phase[t] != PHASE_IN
+        if not done {
+            let f = fade_in_value(t_fade_from[t])
+            if f >= 1.0 {
+                t_phase[t] = PHASE_NONE
+                t_entity[t].fade = 0.0
+                done = true
+            } else {
+                t_entity[t].fade = f
+            }
+        }
+        if done {
+            in_tiles[i] = in_tiles[in_tiles.len() - 1]
+            in_tiles.pop()
+        } else {
+            i += 1
+        }
+    }
+    i = 0
+    while i < out_chunks.len() {
+        let s = out_chunks[i]
+        var done = slot_phase[s] != PHASE_OUT
+        if not done {
+            let f = fade_in_value(slot_fade_from[s])
+            if f >= 1.0 {
+                let e = slot_entity[s]
+                e.visible = false
+                e.fade = 0.0
+                slot_shown[s] = false
+                slot_phase[s] = PHASE_NONE
+                visible_chunks -= 1
+                if beyond_keep(s) {
+                    free_slot(s)
+                }
+                done = true
+            } else {
+                slot_entity[s].fade = -f
+            }
+        }
+        if done {
+            out_chunks[i] = out_chunks[out_chunks.len() - 1]
+            out_chunks.pop()
+        } else {
+            i += 1
+        }
+    }
+    i = 0
+    while i < out_tiles.len() {
+        let t = out_tiles[i]
+        var done = t_phase[t] != PHASE_OUT
+        if not done {
+            let f = fade_in_value(t_fade_from[t])
+            if f >= 1.0 {
+                t_entity[t].fade = 0.0
+                free_tile(t)
+                done = true
+            } else {
+                t_entity[t].fade = -f
+            }
+        }
+        if done {
+            out_tiles[i] = out_tiles[out_tiles.len() - 1]
+            out_tiles.pop()
+        } else {
+            i += 1
+        }
+    }
+    fading = pending_chunks.len() + pending_tiles.len() + in_chunks.len() + in_tiles.len() + out_chunks.len() + out_tiles.len()
 }
 
-/// Whether everything the view wants inside tile (level, nx, nz) is on
-/// screen: the wanted tile itself, the finer tiles and chunks it splits
-/// into, or the coarser wanted tile it lies in.
+/// How far a fade that started at `from` is: MIN_FADE to 1 (done).
+fn fade_in_value(from: float) -> float {
+    if fade_time <= 0.0 {
+        return 1.0
+    }
+    let f = (clock - from) / fade_time
+    if f >= 1.0 {
+        return 1.0
+    }
+    return math.max(f, MIN_FADE)
+}
+
+/// When a pending chunk or tile covering the square (x0, z0, size) in
+/// blocks may start fading in: -1 while a stale chunk or tile over it
+/// still waits to fade out; otherwise now, or when the earliest one over it
+/// that is fading out started (so the two fades are complementary).
+fn fade_in_start(x0: int, z0: int, size: int) -> float {
+    for s in stale_chunks {
+        if slot_shown[s] and slot_phase[s] != PHASE_OUT and overlaps(x0, z0, size, slot_cx[s] << blocks.CHUNK_SHIFT, slot_cz[s] << blocks.CHUNK_SHIFT, blocks.CHUNK) {
+            return -1.0
+        }
+    }
+    for t in stale_tiles {
+        if t_shown[t] and t_phase[t] != PHASE_OUT {
+            let ts = horizon.size_of(t_level[t])
+            if overlaps(x0, z0, size, t_x[t] * ts, t_z[t] * ts, ts) {
+                return -1.0
+            }
+        }
+    }
+    var from = clock
+    for s in out_chunks {
+        if slot_phase[s] == PHASE_OUT and slot_fade_from[s] < from and overlaps(x0, z0, size, slot_cx[s] << blocks.CHUNK_SHIFT, slot_cz[s] << blocks.CHUNK_SHIFT, blocks.CHUNK) {
+            from = slot_fade_from[s]
+        }
+    }
+    for t in out_tiles {
+        if t_phase[t] == PHASE_OUT and t_fade_from[t] < from {
+            let ts = horizon.size_of(t_level[t])
+            if overlaps(x0, z0, size, t_x[t] * ts, t_z[t] * ts, ts) {
+                from = t_fade_from[t]
+            }
+        }
+    }
+    return from
+}
+
+/// Whether two squares (corner and size, in blocks) overlap.
+fn overlaps(ax: int, az: int, asize: int, bx: int, bz: int, bsize: int) -> bool {
+    return ax < bx + bsize and bx < ax + asize and az < bz + bsize and bz < az + asize
+}
+
+/// Whether everything the view wants inside tile (level, nx, nz) is built
+/// (on screen, or waiting to fade in): the wanted tile itself, the finer
+/// tiles and chunks it splits into, or the coarser wanted tile it lies in.
 fn area_ready(level: int, nx: int, nz: int) -> bool {
     let d2 = horizon.distance2(level, nx, nz, focus_x, focus_z)
     let reach = reach_blocks()
@@ -671,7 +931,7 @@ fn area_ready(level: int, nx: int, nz: int) -> bool {
             let z = nz * 2 + (c >> 1)
             if level == 1 {
                 let s = slot_of(x, z)
-                if s < 0 or slot_state[s] != MESHED or not slot_shown[s] {
+                if s < 0 or slot_state[s] != MESHED or not (slot_shown[s] or slot_phase[s] == PHASE_PENDING) {
                     return false
                 }
             } else if not area_ready(level - 1, x, z) {
@@ -704,6 +964,44 @@ pub fn drawn_at(x: int, z: int) -> int {
         }
     }
     return -1
+}
+
+/// How column (x, z) is drawn now, counting the cross-fades' dither from
+/// the entities' own `fade`: 1 whole (by a chunk or tile that is not
+/// fading), 2 by a cross-fade that leaves no pixel empty (one fading in at
+/// t and one fading out at -t' with t >= t'), 0 with pixels left empty.
+pub fn coverage_at(x: int, z: int) -> int {
+    var drawn_in = 0.0     // the largest share drawn by ones fading in
+    var out_from = 2.0     // ones fading out draw the dither values from here
+    let s = slot_of(x >> blocks.CHUNK_SHIFT, z >> blocks.CHUNK_SHIFT)
+    if s >= 0 and slot_shown[s] {
+        let f = slot_entity[s].fade
+        if f == 0.0 {
+            return 1
+        } else if f > 0.0 {
+            drawn_in = f
+        } else {
+            out_from = -f
+        }
+    }
+    for level in 1..horizon.MAX_LEVEL + 1 {
+        let shift = blocks.CHUNK_SHIFT + level
+        let t = tile_at.get(horizon.key_of(level, x >> shift, z >> shift), -1)
+        if t >= 0 and t_shown[t] and t_level[t] == level and t_x[t] == x >> shift and t_z[t] == z >> shift {
+            let f = t_entity[t].fade
+            if f == 0.0 {
+                return 1
+            } else if f > 0.0 {
+                drawn_in = math.max(drawn_in, f)
+            } else {
+                out_from = math.min(out_from, -f)
+            }
+        }
+    }
+    if drawn_in > 0.0 and drawn_in >= out_from {
+        return 2
+    }
+    return 0
 }
 
 // ---------------------------------------------------------------- slots
@@ -743,6 +1041,8 @@ fn load_chunk(cx: int, cz: int) {
         slot_shown.push(false)
         slot_collides.push(false)
         slot_stale.push(false)
+        slot_phase.push(PHASE_NONE)
+        slot_fade_from.push(0.0)
         chunk_entities += 1
     }
     slot_cx[s] = cx
@@ -779,6 +1079,8 @@ fn free_slot(s: int) {
         }
         slot_shown[s] = false
     }
+    slot_phase[s] = PHASE_NONE
+    slot_stale[s] = false
     triangles -= slot_tris[s]
     slot_tris[s] = 0
     free_slots.push(s)
@@ -1371,11 +1673,11 @@ fn mesh_slot(s: int) {
     let e = slot_entity[s]
     e.set_mesh_data(pos, no_normals, uv, col, idx)
     if not slot_drawn[s] {
-        // A new mesh renderer: the block material, visible.
+        // A new mesh renderer: the block material, hidden until it fades
+        // in (fit_slot).
         e.material_asset = block_material
+        e.visible = false
         slot_drawn[s] = true
-        slot_shown[s] = true
-        visible_chunks += 1
     }
     let tris = idx.len() / 3
     triangles += tris - slot_tris[s]

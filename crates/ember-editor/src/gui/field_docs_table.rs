@@ -1634,6 +1634,11 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "lod.levels.mesh",
+        "Generated",
+        "A triangle mesh made by code at run time (a script's entity.set_mesh_data; see crate::generated_mesh). Shared (Arc) and replaced, never changed, so caches keyed by the version see edits.",
+    ),
+    (
+        "lod.levels.mesh",
         "Gltf",
         "One node of a glTF/GLB asset (all of the node's primitives).",
     ),
@@ -1835,6 +1840,11 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "mesh",
+        "Generated",
+        "A triangle mesh made by code at run time (a script's entity.set_mesh_data; see crate::generated_mesh). Shared (Arc) and replaced, never changed, so caches keyed by the version see edits.",
+    ),
+    (
+        "mesh",
         "Gltf",
         "One node of a glTF/GLB asset (all of the node's primitives).",
     ),
@@ -1942,6 +1952,11 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
         "mesh_collider.shape.mesh",
         "Editable",
         "A polygon mesh stored in the scene itself (the editor's mesh edit mode makes and changes these; see crate::editable_mesh). Shared (Arc) so undo snapshots, colliders and copies do not duplicate it.",
+    ),
+    (
+        "mesh_collider.shape.mesh",
+        "Generated",
+        "A triangle mesh made by code at run time (a script's entity.set_mesh_data; see crate::generated_mesh). Shared (Arc) and replaced, never changed, so caches keyed by the version see edits.",
     ),
     (
         "mesh_collider.shape.mesh",
@@ -2760,6 +2775,11 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
         "mesh_renderer.mesh",
         "Editable",
         "A polygon mesh stored in the scene itself (the editor's mesh edit mode makes and changes these; see crate::editable_mesh). Shared (Arc) so undo snapshots, colliders and copies do not duplicate it.",
+    ),
+    (
+        "mesh_renderer.mesh",
+        "Generated",
+        "A triangle mesh made by code at run time (a script's entity.set_mesh_data; see crate::generated_mesh). Shared (Arc) and replaced, never changed, so caches keyed by the version see edits.",
     ),
     (
         "mesh_renderer.mesh",
@@ -3823,6 +3843,11 @@ pub(super) const FIELD_DOCS: &[(&str, &str, &str)] = &[
         "particle_emitter.mesh.mesh",
         "Editable",
         "A polygon mesh stored in the scene itself (the editor's mesh edit mode makes and changes these; see crate::editable_mesh). Shared (Arc) so undo snapshots, colliders and copies do not duplicate it.",
+    ),
+    (
+        "particle_emitter.mesh.mesh",
+        "Generated",
+        "A triangle mesh made by code at run time (a script's entity.set_mesh_data; see crate::generated_mesh). Shared (Arc) and replaced, never changed, so caches keyed by the version see edits.",
     ),
     (
         "particle_emitter.mesh.mesh",
