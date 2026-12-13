@@ -344,17 +344,31 @@ const ATLAS_SPAN: f32 = 1024.0;
 // `uv_transforms[0].w`, rows in `[1].w`, inset in `[2].w`) read the UV's cell and repeat
 // within it, with the gradients of the unwrapped position so seams between repeats pick
 // the mip level of their neighbours; the others apply the slot's UV transform.
+//
+// An atlas footprint is capped where the cell's margin shrinks to half a texel: past that
+// mip level a texel would mix in the neighbouring cells (a far, densely repeated face then
+// shows the cell's coarsest clean level instead of a blend of the whole atlas).
 fn material_texel(t: texture_2d<f32>, s: sampler, slot: u32, uv: vec2<f32>) -> vec4<f32> {
     let grid = vec2<f32>(uv_transforms[0].w, uv_transforms[1].w);
     if grid.x < 0.5 {
         return textureSample(t, s, material_uv(slot, uv));
     }
-    let cell = floor(uv / ATLAS_SPAN);
+    // Rounded with half a repeat to spare: multisampled edge pixels interpolate a little
+    // outside the triangle, and a position just below 0 still belongs to its own cell
+    // (`fract` wraps it to the far side of the repeat).
+    let cell = floor((uv + vec2<f32>(0.5)) / ATLAS_SPAN);
     let local = uv - cell * ATLAS_SPAN;
     let inset = uv_transforms[2].w;
     let scale = (1.0 - 2.0 * inset) / grid;
     let at = (cell + vec2<f32>(inset)) / grid + fract(local) * scale;
-    return textureSampleGrad(t, s, at, dpdx(local) * scale, dpdy(local) * scale);
+    let dims = vec2<f32>(textureDimensions(t));
+    let gx = dpdx(local) * scale;
+    let gy = dpdy(local) * scale;
+    let footprint = max(length(gx * dims), length(gy * dims));
+    let cell_texels = min(dims.x / grid.x, dims.y / grid.y);
+    let widest = max(cell_texels * 2.0 * inset, 1.0);
+    let k = min(1.0, widest / max(footprint, 1e-8));
+    return textureSampleGrad(t, s, at, gx * k, gy * k);
 }
 
 const MAX_LOCAL_LIGHTS: u32 = 128u;

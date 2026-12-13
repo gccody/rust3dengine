@@ -130,13 +130,18 @@ fn plan(fx: int, fz: int, reach: int, detail: int, lod_detail: float, levels: [i
     }
 }
 
-/// Builds the mesh of tile (level, nx, nz) into the four lists (cleared
-/// first), relative to the tile's corner: per cell its top face and the
+/// Builds the mesh of tile (level, nx, nz) into the four lists (cut to
+/// size), relative to the tile's corner: the cells' top faces and the
 /// walls down to lower neighbours, along the border skirts to the bottom
-/// of the world. `tile_uv` is the atlas tile of every block face (block *
-/// 6 + face) and `corner_pos` / `corner_uv` the unit corners of each face,
-/// as the chunk mesher has them.
-fn build_mesh(level: int, nx: int, nz: int, seed: int, tile_uv: [vec2], corner_pos: [vec3], corner_uv: [vec2], pos: [vec3], uv: [vec2], col: [vec3], idx: [int]) {
+/// of the world. `cell_uv` is the atlas cell of every block face (block *
+/// 6 + face), `faces` the face table (blocks.face_table); `done` is
+/// CELLS * CELLS false flags, scratch kept between tiles.
+///
+/// Greedy: equal neighbouring tops (height and block) merge into
+/// rectangles, and walls with the same bottom, top and block merge along
+/// their run, each one quad repeating its block's tile once a block. A
+/// quad spans less than 1024 blocks (the atlas material's limit).
+fn build_mesh(level: int, nx: int, nz: int, seed: int, done: [bool], cell_uv: [vec2], faces: [vec3], pos: [vec3], uv: [vec2], col: [vec3], idx: [int]) {
     let size = size_of(level)
     let step = size / CELLS
     let n = CELLS + 2
@@ -154,101 +159,151 @@ fn build_mesh(level: int, nx: int, nz: int, seed: int, tile_uv: [vec2], corner_p
     if level <= TREE_LEVEL {
         raise_crowns(top, kind, sx0, sz0, step, n, seed)
     }
-    // The lists are reused from tile to tile: written in place up to their
-    // length and pushed past it (pushing is the slow way to grow an array
-    // in compiled code), then cut to what this tile used.
-    var nv = 0
-    var ni = 0
+    let longest = math.max(1, (int(blocks.ATLAS_SPAN) - 1) / step)
+    // Quads overlap their neighbours by this much (blocks.put_face),
+    // which also closes the slivers along tile borders. The slivers widen
+    // with distance, and so do cells: a tile is at least 64 cells away, so
+    // the overlap stays under a pixel wherever it is drawn.
+    let grow = float(step) / 16.0
+    var q = merge_tops(top, kind, done, step, longest, grow, cell_uv, faces, pos, uv, col, idx)
+    q = merge_walls(top, kind, step, longest, grow, q, cell_uv, faces, pos, uv, col, idx)
+    blocks.trim_quads(pos, uv, col, idx, q)
+}
+
+/// The top faces of a tile's cells, equal neighbours merged into
+/// rectangles of at most `longest` cells a side. `done` is CELLS * CELLS
+/// false flags, scratch (false again afterwards). Returns the quad count.
+fn merge_tops(top: [int], kind: [int], done: [bool], step: int, longest: int, grow: float, cell_uv: [vec2], faces: [vec3], pos: [vec3], uv: [vec2], col: [vec3], idx: [int]) -> int {
+    let n = CELLS + 2
+    let shade = [vec3(1, 1, 1)]
     let w = float(step)
-    let lit = vec3(1, 1, 1)
-    let low = vec3(0.72, 0.72, 0.76)
+    let f = blocks.FACE_PY
+    var nq = 0
     for j in 0..CELLS {
         for i in 0..CELLS {
+            if done[j * CELLS + i] {
+                continue
+            }
             let g = (j + 1) * n + i + 1
             let t = top[g]
             let b = kind[g]
-            let x = float(i * step)
-            let z = float(j * step)
-            let ceil = t + 1
-            // The top face, then the walls (+X, -X, +Z, -Z) down to the
-            // neighbour's top, or to the bottom of the world along the
-            // tile's border.
-            for f in 0..6 {
-                if f == blocks.FACE_NY {
+            var cw = 1
+            while i + cw < CELLS and cw < longest and not done[j * CELLS + i + cw] and top[g + cw] == t and kind[g + cw] == b {
+                cw += 1
+            }
+            var ch = 1
+            var rows = true
+            while rows and j + ch < CELLS and ch < longest {
+                for k in 0..cw {
+                    let gk = g + ch * n + k
+                    if done[(j + ch) * CELLS + i + k] or top[gk] != t or kind[gk] != b {
+                        rows = false
+                    }
+                }
+                if rows {
+                    ch += 1
+                }
+            }
+            for r in 0..ch {
+                for k in 0..cw {
+                    done[(j + r) * CELLS + i + k] = true
+                }
+            }
+            let at = vec3(float(i) * w, float(t), float(j) * w)
+            let extent = vec3(float(cw) * w, 1, float(ch) * w)
+            blocks.put_face(pos, uv, col, idx, nq, at, extent, faces, f, cell_uv[b * 6 + f], shade, 0, 0, grow)
+            nq += 1
+        }
+    }
+    for g in 0..CELLS * CELLS {
+        done[g] = false
+    }
+    return nq
+}
+
+/// The walls of a tile's cells (+X, -X, +Z, -Z), runs of equal walls
+/// (bottom, top, block) along a row merged, at most `longest` cells.
+/// Quads from `nq0` on; returns the quad count.
+fn merge_walls(top: [int], kind: [int], step: int, longest: int, grow: float, nq0: int, cell_uv: [vec2], faces: [vec3], pos: [vec3], uv: [vec2], col: [vec3], idx: [int]) -> int {
+    let n = CELLS + 2
+    // The foot of a wall a little darker, like the corner shading of the
+    // blocks near by.
+    let shade = [vec3(0.72, 0.72, 0.76), vec3(1, 1, 1)]
+    let w = float(step)
+    var nq = nq0
+    for f in [blocks.FACE_PX, blocks.FACE_NX, blocks.FACE_PZ, blocks.FACE_NZ] {
+        let along_z = f == blocks.FACE_PX or f == blocks.FACE_NX
+        var shades = 0
+        for k in 0..4 {
+            if faces[f * blocks.FACE_TABLE + k].y > 0.5 {
+                shades = shades | (1 << (k * 2))
+            }
+        }
+        // The neighbour the wall looks at, and the line of cells along the
+        // tile's border whose walls are skirts down to the bottom of the
+        // world.
+        var facing = 1
+        var border = CELLS - 1
+        if f == blocks.FACE_NX {
+            facing = -1
+            border = 0
+        } else if f == blocks.FACE_PZ {
+            facing = n
+        } else if f == blocks.FACE_NZ {
+            facing = -n
+            border = 0
+        }
+        var gstep = n
+        if not along_z {
+            gstep = 1
+        }
+        for line in 0..CELLS {
+            let skirt = line == border
+            var a = 0
+            while a < CELLS {
+                var i = a
+                var j = line
+                if along_z {
+                    i = line
+                    j = a
+                }
+                let g = (j + 1) * n + i + 1
+                let ceil = top[g] + 1
+                var bottom = 0
+                if not skirt {
+                    bottom = top[g + facing] + 1
+                }
+                if bottom >= ceil {
+                    a += 1
                     continue
                 }
-                var bottom = t
-                if f != blocks.FACE_PY {
-                    var gn = g + 1
-                    var edge = i == CELLS - 1
-                    if f == blocks.FACE_NX {
-                        gn = g - 1
-                        edge = i == 0
-                    } else if f == blocks.FACE_PZ {
-                        gn = g + n
-                        edge = j == CELLS - 1
-                    } else if f == blocks.FACE_NZ {
-                        gn = g - n
-                        edge = j == 0
+                let b = kind[g]
+                var run = 1
+                var more = true
+                while more and a + run < CELLS and run < longest {
+                    let gn = g + run * gstep
+                    var nb = 0
+                    if not skirt {
+                        nb = top[gn + facing] + 1
                     }
-                    bottom = top[gn] + 1
-                    if edge {
-                        bottom = 0
-                    }
-                    if bottom >= ceil {
-                        continue
-                    }
-                }
-                let hgt = float(ceil - bottom)
-                let tile = tile_uv[b * 6 + f]
-                let v = nv
-                for k in 0..4 {
-                    let c = corner_pos[f * 4 + k]
-                    let p = vec3(x + c.x * w, float(bottom) + c.y * hgt, z + c.z * w)
-                    let q = tile + corner_uv[k]
-                    // The foot of a wall a little darker, like the corner
-                    // shading of the blocks near by.
-                    var shade = lit
-                    if c.y < 0.5 and f != blocks.FACE_PY {
-                        shade = low
-                    }
-                    if nv < pos.len() {
-                        pos[nv] = p
-                        uv[nv] = q
-                        col[nv] = shade
+                    if top[gn] + 1 == ceil and kind[gn] == b and nb == bottom {
+                        run += 1
                     } else {
-                        pos.push(p)
-                        uv.push(q)
-                        col.push(shade)
+                        more = false
                     }
-                    nv += 1
                 }
-                for k in 0..6 {
-                    // v, v + 1, v + 2, v, v + 2, v + 3
-                    var o = k
-                    if k == 3 {
-                        o = 0
-                    } else if k > 3 {
-                        o = k - 2
-                    }
-                    if ni < idx.len() {
-                        idx[ni] = v + o
-                    } else {
-                        idx.push(v + o)
-                    }
-                    ni += 1
+                let at = vec3(float(i) * w, float(bottom), float(j) * w)
+                var extent = vec3(float(run) * w, float(ceil - bottom), w)
+                if along_z {
+                    extent = vec3(w, float(ceil - bottom), float(run) * w)
                 }
+                blocks.put_face(pos, uv, col, idx, nq, at, extent, faces, f, cell_uv[b * 6 + f], shade, shades, 0, grow)
+                nq += 1
+                a += run
             }
         }
     }
-    while pos.len() > nv {
-        pos.pop()
-        uv.pop()
-        col.pop()
-    }
-    while idx.len() > ni {
-        idx.pop()
-    }
+    return nq
 }
 
 /// Raises the grid cells whose middle a tree crown covers to the crown's
@@ -342,5 +397,51 @@ test "the plan covers the view exactly once" {
             }
             z += 37
         }
+    }
+}
+
+test "far-land tiles merge their faces and repeat a tile a block" {
+    let faces = blocks.face_table()
+    var cells: [vec2] = []
+    for b in 0..blocks.BLOCK_TYPES {
+        for f in 0..6 {
+            cells.push(blocks.tile_cell(blocks.tile_of(b, f)))
+        }
+    }
+    var done: [bool] = []
+    for _g in 0..CELLS * CELLS {
+        done.push(false)
+    }
+    for level in [1, 3, MAX_LEVEL] {
+        var pos: [vec3] = []
+        var uv: [vec2] = []
+        var col: [vec3] = []
+        var idx: [int] = []
+        build_mesh(level, 5, -2, 1337, done, cells, faces, pos, uv, col, idx)
+        let quads = pos.len() / 4
+        assert_eq(idx.len(), quads * 6)
+        let grow = float(size_of(level) / CELLS) / 16.0
+        // The tops cover the tile once: their areas add up to it, fewer
+        // quads than cells.
+        var area = 0.0
+        var tops = 0
+        for qd in 0..quads {
+            let p0 = pos[qd * 4]
+            let p1 = pos[qd * 4 + 1]
+            let p3 = pos[qd * 4 + 3]
+            // Quads reach a sixteenth of a cell past their edges.
+            let a = (p1 - p0).length() - 2.0 * grow
+            let b = (p0 - p3).length() - 2.0 * grow
+            assert(a < 1024.0 and b < 1024.0)
+            assert_eq((uv[qd * 4 + 1] - uv[qd * 4]).length(), a)
+            assert_eq((uv[qd * 4] - uv[qd * 4 + 3]).length(), b)
+            if (p1 - p0).cross(p0 - p3).y < -0.5 {
+                area += a * b
+                tops += 1
+            }
+        }
+        let side = float(size_of(level))
+        assert_eq(area, side * side, f"level {level}")
+        assert(tops < CELLS * CELLS, f"level {level}: {tops} tops")
     }
 }

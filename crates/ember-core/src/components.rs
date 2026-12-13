@@ -347,8 +347,8 @@ impl AlphaMode {
 ///
 /// A UV's whole part divided by [`TextureAtlas::SPAN`] (1024) picks the cell (`u` its
 /// column, `v` its row, from the top left) and the rest is the position within it in
-/// repeats: `u = column * 1024 + x`, `v = row * 1024 + y`, `x` and `y` below 1024 (split
-/// longer quads). At most 64 cells a side. Each repeat shows the cell
+/// repeats: `u = column * 1024 + x`, `v = row * 1024 + y`, `x` and `y` from 0 to 1023
+/// (split longer quads). At most 64 cells a side. Each repeat shows the cell
 /// without its `inset` margin (the padding an atlas keeps around each texture so mipmaps
 /// do not bleed between cells). The UV transforms do not apply to an atlas material.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]

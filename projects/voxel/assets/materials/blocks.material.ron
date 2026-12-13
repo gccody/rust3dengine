@@ -1,7 +1,10 @@
 // The block atlas (tools/make_atlas.py): nearest filtering keeps the texels crisp.
+// An atlas material: 4 x 4 cells of 32 px, each a 16 px tile with an 8 px margin,
+// repeated per block over merged faces (blocks.tile_cell).
 (
   metallic: 0.0,
   roughness: 0.92,
   base_color_texture: "assets/textures/atlas.png",
   filter: Nearest,
+  atlas: (columns: 4, rows: 4, inset: 0.25),
 )

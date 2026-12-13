@@ -171,3 +171,30 @@ fn an_atlas_quad_repeats_its_cell_like_separate_quads() {
     let plain = shoot(&mut renderer, &ctx, &one, texture, None);
     assert_ne!(plain.pixels, repeated.pixels);
 }
+
+#[test]
+fn far_repeats_keep_to_their_cell() {
+    let Some((ctx, mut renderer)) = setup() else {
+        return;
+    };
+    let size = (CELL * 2) as u32;
+    let texture = renderer
+        .create_texture_rgba8(&ctx, size, size, &atlas_pixels(), true)
+        .unwrap();
+    let atlas = TextureAtlas {
+        columns: 2,
+        rows: 2,
+        inset: 0.25,
+    };
+    // 768 x 512 repeats over 96 x 64 pixels: eight repeats a pixel, far past the mip level
+    // where a texel of this atlas spans several cells. Green and yellow average to a
+    // yellowish green; every other cell holds blue.
+    let far = mesh(vec![quad(0.0, 0.0, 3.0, 2.0, |l| {
+        TextureAtlas::uv(1, 0, l * 256.0)
+    })]);
+    let image = shoot(&mut renderer, &ctx, &far, texture, Some(atlas));
+    image.save("texture_atlas_far");
+    for p in image.pixels.chunks(4) {
+        assert!(p[2] < 8 && p[1] > 128, "{p:?} mixes in other cells");
+    }
+}

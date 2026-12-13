@@ -38,11 +38,13 @@ const FACE_NY = 3
 const FACE_PZ = 4
 const FACE_NZ = 5
 
-// ---- atlas: 4x4 cells of 32 px, a 16 px tile centred in each (128 px)
+// ---- atlas: 4x4 cells of 32 px, a 16 px tile centred in each (128 px).
+// The block material is an atlas material (`atlas: (columns: 4, rows: 4,
+// inset: 0.25)`): a UV of `cell * 1024 + local` shows the cell's tile
+// repeated over `local`, one repeat a block, so a merged face of many
+// blocks is still one quad.
 const ATLAS_GRID = 4
-const TILE_UV = 0.125           // 16 / 128
-const PAD_UV = 0.0625           // 8 / 128
-const CELL_UV = 0.25            // 32 / 128
+const ATLAS_SPAN = 1024.0
 
 // ---- terrain
 const ROLLING_SCALE = 0.025     // hills about 40 blocks across
@@ -101,11 +103,126 @@ fn tile_of(b: int, face: int) -> int {
     return 8
 }
 
-/// Top-left texture coordinate of atlas tile `t`.
-fn tile_origin(t: int) -> vec2 {
+/// The atlas UV of tile `t`'s cell (add the position within it, in
+/// repeats).
+fn tile_cell(t: int) -> vec2 {
     let col = t % ATLAS_GRID
     let row = t / ATLAS_GRID
-    return vec2(float(col) * CELL_UV + PAD_UV, float(row) * CELL_UV + PAD_UV)
+    return vec2(float(col) * ATLAS_SPAN, float(row) * ATLAS_SPAN)
+}
+
+/// Vectors per face in a face table (`face_table`).
+const FACE_TABLE = 12
+
+/// The face table of the block meshers: per face (+X, -X, +Y, -Y, +Z, -Z)
+/// its four unit corners (0/1 offsets in the block, counter-clockwise
+/// seen from outside, starting bottom-left as the texture is seen), then
+/// per corner the axis its texture u is measured along times its u (0 or
+/// 1), then the same for v. A corner's place in its atlas cell is then
+/// `vec2(u . size, v . size)` for a face of `size` blocks: one repeat a
+/// block.
+fn face_table() -> [vec3] {
+    let corners = [
+        1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1,
+        0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0,
+        0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0,
+        0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1,
+        0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1,
+        1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0,
+    ]
+    // Texture u runs from corner 0 to 1, v from corner 3 to 0 (the
+    // texture's top is v = 0).
+    let corner_u = [0.0, 1.0, 1.0, 0.0]
+    let corner_v = [1.0, 1.0, 0.0, 0.0]
+    var table: [vec3] = []
+    for f in 0..6 {
+        var c: [vec3] = []
+        for k in 0..4 {
+            let i = f * 12 + k * 3
+            c.push(vec3(float(corners[i]), float(corners[i + 1]), float(corners[i + 2])))
+        }
+        let du = c[1] - c[0]
+        let dv = c[0] - c[3]
+        let au = vec3(math.abs(du.x), math.abs(du.y), math.abs(du.z))
+        let av = vec3(math.abs(dv.x), math.abs(dv.y), math.abs(dv.z))
+        for k in 0..4 {
+            table.push(c[k])
+        }
+        for k in 0..4 {
+            table.push(au * corner_u[k])
+        }
+        for k in 0..4 {
+            table.push(av * corner_v[k])
+        }
+    }
+    return table
+}
+
+/// Writes quad `q` of a mesh: face `f` of the face table `faces`,
+/// stretched to `size` blocks and placed at `at`, the atlas cell `cell`
+/// repeated once a block, corner k shaded `shade[(shades >> 2k) & 3]`.
+/// `turn` 1 splits the quad along its other diagonal. The arrays are
+/// written in place up to their length and pushed past it (quads in
+/// order).
+///
+/// `grow` widens the quad by that much on every side in its plane (its
+/// texture stays put). A merged quad's long edge meets the corners of the
+/// smaller quads beside it (a T-junction), and the GPU, rounding those
+/// corners and the edge's ends separately, can leave a sliver between
+/// them that shows the sky through a whole line of pixels; a hair of
+/// overlap closes it.
+fn put_face(pos: [vec3], uv: [vec2], col: [vec3], idx: [int], q: int, at: vec3, size: vec3, faces: [vec3], f: int, cell: vec2, shade: [vec3], shades: int, turn: int, grow: float) {
+    let b0 = f * FACE_TABLE
+    // Corner 1 is (1, 1) on the texture: its u and v mark both plane axes.
+    let plane = faces[b0 + 5] + faces[b0 + 9]
+    let start = at - plane * grow
+    let span = size + plane * (2.0 * grow)
+    var nv = q * 4
+    for k in 0..4 {
+        let p = start + faces[b0 + k] * span
+        let t = cell + vec2(faces[b0 + 4 + k].dot(size), faces[b0 + 8 + k].dot(size))
+        let c = shade[(shades >> (k * 2)) & 3]
+        if nv < pos.len() {
+            pos[nv] = p
+            uv[nv] = t
+            col[nv] = c
+        } else {
+            pos.push(p)
+            uv.push(t)
+            col.push(c)
+        }
+        nv += 1
+    }
+    // v, v + 1, v + 2, v, v + 2, v + 3, turned by `turn` corners.
+    var ni = q * 6
+    let v = q * 4
+    for k in 0..6 {
+        var o = k
+        if k == 3 {
+            o = 0
+        } else if k > 3 {
+            o = k - 2
+        }
+        let i = v + (o + turn) % 4
+        if ni < idx.len() {
+            idx[ni] = i
+        } else {
+            idx.push(i)
+        }
+        ni += 1
+    }
+}
+
+/// Cuts the mesh arrays to `q` quads.
+fn trim_quads(pos: [vec3], uv: [vec2], col: [vec3], idx: [int], q: int) {
+    while pos.len() > q * 4 {
+        pos.pop()
+        uv.pop()
+        col.pop()
+    }
+    while idx.len() > q * 6 {
+        idx.pop()
+    }
 }
 
 /// Display name of a block type (HUD).
@@ -338,11 +455,29 @@ fn trunk_of(x: int, z: int, seed: int) -> int {
     return 4 + int(hash2(z, x, seed + 5) * 2.0)
 }
 
+test "the face table spans each face's plane" {
+    let t = face_table()
+    assert_eq(t.len(), 6 * FACE_TABLE)
+    // Normal of each face from its corners, and the texture axes lie in
+    // the face (perpendicular to it), u and v different.
+    let normals = [vec3(1, 0, 0), vec3(-1, 0, 0), vec3(0, 1, 0), vec3(0, -1, 0), vec3(0, 0, 1), vec3(0, 0, -1)]
+    for f in 0..6 {
+        let b = f * FACE_TABLE
+        let n = (t[b + 1] - t[b]).cross(t[b + 2] - t[b])
+        assert_eq(n, normals[f], f"face {f}")
+        assert_eq(t[b + 5].dot(normals[f]), 0.0)
+        assert_eq(t[b + 9].dot(normals[f]), 0.0)
+        assert_eq(t[b + 5].dot(t[b + 9]), 0.0)
+        assert_eq(t[b + 4], vec3(0, 0, 0), "corner 0 is u = 0")
+        assert_eq(t[b + 10], vec3(0, 0, 0), "corner 2 is v = 0")
+    }
+}
+
 test "atlas tiles" {
     assert_eq(tile_of(MOSS, FACE_PY), 0)
     assert_eq(tile_of(MOSS, FACE_PX), 4)
     assert_eq(tile_of(BARK, FACE_NY), 6)
-    assert_eq(tile_origin(5), vec2(0.3125, 0.3125))
+    assert_eq(tile_cell(6), vec2(2048, 1024))
 }
 
 test "noise stays in range and is deterministic" {

@@ -43,7 +43,9 @@ cargo run --release -p ember-runtime --bin ember-player -- --project projects/vo
   tile within the detail range splits into its chunks. A test walks the whole view to check that every point
   is drawn by exactly one tile or chunk. Tiles hang skirts to the bottom
   of the world along their borders, which hides the cracks where tiles
-  of different levels meet.
+  of different levels meet. Like the chunks (below), tiles are greedy
+  meshed: equal neighbouring tops merge into rectangles and equal walls
+  into runs, each one quad repeating its block's tile once a block.
 * `scripts/terrain.spk` (on "World") streams the world:
   * **Streaming.** Chunks within `detail_distance` (12 chunks, 192
     blocks) of the player are generated and meshed nearest first, a few
@@ -76,10 +78,20 @@ cargo run --release -p ember-runtime --bin ember-player -- --project projects/vo
     stop fitting their 32-bit half of a chunk key).
   * **Meshing.** A chunk and a one-block border copied from its
     neighbours make a padded grid, so the hot loop reads fixed offsets
-    with no bounds checks; each block face that touches air becomes a quad
-    with atlas coordinates and per-corner ambient occlusion in its vertex
-    colours. Layers under the lowest ground of the 3 × 3 chunks are buried
-    and skipped. The hot functions keep their arrays in locals so the JIT
+    with no bounds checks; each block face that touches air gets atlas
+    coordinates and per-corner ambient occlusion in its vertex colours.
+    Layers under the lowest ground of the 3 × 3 chunks are buried and
+    skipped. Faces are then **greedy meshed**: neighbours of the same
+    block, direction and corner shading merge into one quad, which the
+    block material (an atlas material, `atlas: (columns: 4, rows: 4,
+    inset: 0.25)`) textures with its block's tile repeated once a block.
+    A quad can only blend its four corners' shades, so evenly shaded
+    faces merge into rectangles, faces shaded along one axis (the foot of
+    a wall) into runs, and inner corners stay single. Merged quads reach
+    a hair past their edges, which closes the one-pixel slivers the GPU
+    can leave where a long edge meets the corners of smaller quads (a
+    T-junction). That is about a third fewer triangles near by and in the
+    far land. The hot functions keep their arrays in locals so the JIT
     compiles them. The meshers reuse their arrays, writing in place and
     pushing only past the end (a push is the slow way to grow an array in
     compiled code).
@@ -98,10 +110,11 @@ cargo run --release -p ember-runtime --bin ember-player -- --project projects/vo
 * `tools/make_atlas.py` regenerates `assets/textures/atlas.png` and the
   hotbar icons. Every texture is procedural and original; each 16 px tile
   sits in a 32 px cell with its edges repeated outwards, so mipmaps never
-  bleed one tile into the next. The smallest mipmaps (which the far land
-  samples at grazing angles) do average neighbouring cells, so the cells
-  are grouped by colour in quarters and the spare cells repeat a tile of
-  their quarter.
+  bleed one tile into the next. The atlas material stops at the mipmap
+  where that margin is half a texel, so even the far land's densely
+  repeated tiles never sample a neighbouring cell (the cells are also
+  grouped by colour in quarters and the spare cells repeat a tile of
+  their quarter).
 
 `crates/ember-runtime/tests/voxel.rs` plays it headless: the view streams
 in with colliders only near the player and the far land fills it out to
@@ -110,7 +123,7 @@ fast while no hole ever opens in the view (nor a pixel in a cross-fade),
 runs until the origin moves and
 chunks are recycled, teleports three billion blocks out and digs there,
 and its edits and position survive a restart. With `--ignored` it measures streaming while flying at
-36 m/s:
+36 m/s and the GPU cost of the landed view at 1080p:
 
 ```sh
 cargo test --release -p ember-runtime --test voxel -- --ignored --nocapture

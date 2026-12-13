@@ -303,7 +303,8 @@ impl Default for MaterialParams {
 /// A UV's whole part divided by [`TextureAtlas::SPAN`] picks the cell (`u` its column, `v`
 /// its row, from the top left) and the rest is the position within it in repeats: `(2 *
 /// 1024 + 3.5, 1 * 1024 + 0.25)` is a quarter down and halfway across a repeat of the cell
-/// in column 2, row 1. A quad spans less than `SPAN` repeats (split longer ones), and an
+/// in column 2, row 1. Positions run from 0 to `SPAN - 1` (a quad spanning more repeats is
+/// split; half a repeat beyond either end is still read as the same cell), and an
 /// atlas has at most [`TextureAtlas::MAX_CELLS`] cells a side: UVs stay small enough for
 /// `f32` to place texels exactly. Each repeat shows the cell's texture without its `inset` margin (the
 /// padding atlases keep around a texture so mipmaps do not bleed between cells). Sampling

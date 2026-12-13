@@ -891,8 +891,10 @@ wants a material asset with `filter: Nearest` for crisp texels. A material with 
 (`atlas: (columns: 4, rows: 4, inset: 0.25)`) lets one quad repeat an atlas cell across it,
 so a greedy mesher can merge a 5 x 3 patch of equal block faces into one quad that still
 shows fifteen block textures: give the corners `vec2(column * 1024 + x, row * 1024 + y)`
-with `x` and `y` running over the quad in blocks (below 1024; `inset` is the padding around
-each cell's texture, as a fraction of the cell). The scene keeps the mesh if it
+with `x` and `y` running over the quad in blocks (0 to 1023; `inset` is the padding around
+each cell's texture, as a fraction of the cell; `projects/voxel` meshes its chunks and
+far land this way, see its README for the T-junction overlap that goes with merged
+quads). The scene keeps the mesh if it
 is saved while one exists (Godot's `ArrayMesh`, Unity's `Mesh.SetVertices`).
 
 ## `world`
