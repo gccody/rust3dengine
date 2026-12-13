@@ -878,9 +878,12 @@ into the script that fills the arrays. Keep that script compiled by the
 JIT ([spark/jit.md](spark/jit.md)): in its loops, read arrays through
 local variables or parameters rather than globals (`let pos = m_pos`, then
 `pos.push(...)`), since a global read in a loop keeps the function in the
-interpreter. Give colliders only to the meshes something can touch, and
+interpreter. Pushing is the slow way to grow an array in compiled code:
+a mesher that runs often can keep its arrays between meshes, write in
+place (`pos[n] = p`) while `n < pos.len()`, push only past the end and
+`pop()` the surplus. Give colliders only to the meshes something can touch, and
 reuse entities instead of spawning new ones. `projects/voxel` streams an
-endless block world this way. The mesh draws with the entity's
+endless block world this way, with far-land tiles out to 2048 blocks. The mesh draws with the entity's
 material (`material_asset`, `color`, ...); a pixel-art texture atlas
 wants a material asset with `filter: Nearest` for crisp texels. The scene keeps the mesh if it
 is saved while one exists (Godot's `ArrayMesh`, Unity's `Mesh.SetVertices`).

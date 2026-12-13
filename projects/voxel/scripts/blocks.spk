@@ -75,29 +75,30 @@ fn solid(b: int) -> bool {
     return b != AIR
 }
 
-/// The atlas tile of face `face` of block `b` (see tools/make_atlas.py).
+/// The atlas tile of face `face` of block `b` (see tools/make_atlas.py:
+/// the tiles are grouped by colour in quarters of the atlas).
 fn tile_of(b: int, face: int) -> int {
     if b == MOSS {
         if face == FACE_PY { return 0 }
         if face == FACE_NY { return 2 }
-        return 1
+        return 4
     }
     if b == SOIL { return 2 }
-    if b == ROCK { return 3 }
-    if b == DUNE { return 4 }
+    if b == ROCK { return 8 }
+    if b == DUNE { return 10 }
     if b == BARK {
         if face == FACE_PY or face == FACE_NY { return 6 }
-        return 5
+        return 3
     }
-    if b == CANOPY { return 7 }
-    if b == BOARDS { return 8 }
-    if b == BRICKS { return 9 }
+    if b == CANOPY { return 1 }
+    if b == BOARDS { return 7 }
+    if b == BRICKS { return 11 }
     if b == FROST {
-        if face == FACE_PY { return 10 }
-        if face == FACE_NY { return 3 }
-        return 11
+        if face == FACE_PY { return 12 }
+        if face == FACE_NY { return 8 }
+        return 9
     }
-    return 3
+    return 8
 }
 
 /// Top-left texture coordinate of atlas tile `t`.
@@ -211,54 +212,76 @@ fn height_of(rolling: float, ridges: float, region: float) -> int {
 /// instead of four times per column, and nothing is a function call in
 /// the inner loops: about ten times faster.
 fn chunk_heights(x0: int, z0: int, seed: int) -> [int] {
-    let rolling = fbm_grid(x0, z0, ROLLING_SCALE, 0.0, 0.0, seed, ROLLING_OCTAVES)
-    let ridges = fbm_grid(x0, z0, RIDGE_SCALE, RIDGE_DX, RIDGE_DZ, seed + 7, RIDGE_OCTAVES)
-    let region = fbm_grid(x0, z0, REGION_SCALE, REGION_DX, REGION_DZ, seed + 13, REGION_OCTAVES)
+    return height_grid(x0, z0, 1, CHUNK, seed)
+}
+
+/// Ground heights of the n x n columns (x0 + i * step, z0 + j * step), at
+/// index j * n + i: the far land's tiles (horizon.spk) sample the terrain
+/// this way. With step 1 they are exactly `ground_height`'s. Octaves of
+/// noise finer than two steps would only alias on a coarse grid (a hill
+/// sampled once per period comes out as random spikes), so they are left
+/// out and their average put in instead: the coarse land keeps the shape
+/// and the mean height of the fine one.
+fn height_grid(x0: int, z0: int, step: int, n: int, seed: int) -> [int] {
+    let rolling = fbm_grid(x0, z0, step, n, ROLLING_SCALE, 0.0, 0.0, seed, ROLLING_OCTAVES)
+    let ridges = fbm_grid(x0, z0, step, n, RIDGE_SCALE, RIDGE_DX, RIDGE_DZ, seed + 7, RIDGE_OCTAVES)
+    let region = fbm_grid(x0, z0, step, n, REGION_SCALE, REGION_DX, REGION_DZ, seed + 13, REGION_OCTAVES)
     var out: [int] = []
-    for i in 0..CHUNK * CHUNK {
+    for i in 0..n * n {
         out.push(height_of(rolling[i], ridges[i], region[i]))
     }
     return out
 }
 
-/// `fbm(fx * scale + dx, fz * scale + dz, seed, octaves)` for the 16 x 16
-/// columns of a chunk, step for step as `fbm` and `value_noise` do it.
-fn fbm_grid(x0: int, z0: int, scale: float, dx: float, dz: float, seed: int, octaves: int) -> [float] {
+/// `fbm(fx * scale + dx, fz * scale + dz, seed, octaves)` for the n x n
+/// columns (x0 + i * step, z0 + j * step), step for step as `fbm` and
+/// `value_noise` do it, except that octaves with a period under two steps
+/// count as their mean (0.5).
+fn fbm_grid(x0: int, z0: int, step: int, n: int, scale: float, dx: float, dz: float, seed: int, octaves: int) -> [float] {
     var xs: [float] = []
     var zs: [float] = []
-    for i in 0..CHUNK {
-        xs.push(float(x0 + i) * scale + dx)
-        zs.push(float(z0 + i) * scale + dz)
+    for i in 0..n {
+        xs.push(float(x0 + i * step) * scale + dx)
+        zs.push(float(z0 + i * step) * scale + dz)
     }
     var sum: [float] = []
-    for _i in 0..CHUNK * CHUNK {
+    for _i in 0..n * n {
         sum.push(0.0)
     }
     var lattice: [float] = []
     var amp = 0.5
     var norm = 0.0
+    var mean = 0.0
     var f = 1.0
     for o in 0..octaves {
+        if scale * f * float(step) * 2.0 > 1.0 {
+            // Finer than two steps: its average.
+            mean += 0.5 * amp
+            norm += amp
+            amp *= 0.5
+            f *= 2.0
+            continue
+        }
         let s = seed + o * 31
-        // The lattice cells the chunk's samples fall in (x and z grow with
-        // the column, so the first and last columns bound them).
+        // The lattice cells the samples fall in (x and z grow with the
+        // column, so the first and last columns bound them).
         let ix0 = int(math.floor(xs[0] * f))
         let iz0 = int(math.floor(zs[0] * f))
-        let w = int(math.floor(xs[CHUNK - 1] * f)) - ix0 + 2
-        let h = int(math.floor(zs[CHUNK - 1] * f)) - iz0 + 2
+        let w = int(math.floor(xs[n - 1] * f)) - ix0 + 2
+        let h = int(math.floor(zs[n - 1] * f)) - iz0 + 2
         lattice.clear()
         for j in 0..h {
             for i in 0..w {
                 lattice.push(hash2(ix0 + i, iz0 + j, s))
             }
         }
-        for lz in 0..CHUNK {
+        for lz in 0..n {
             let z = zs[lz] * f
             let fz = math.floor(z)
             let tz0 = z - fz
             let tz = tz0 * tz0 * (3.0 - 2.0 * tz0)
             let row = (int(fz) - iz0) * w
-            for lx in 0..CHUNK {
+            for lx in 0..n {
                 let x = xs[lx] * f
                 let fx = math.floor(x)
                 let tx0 = x - fx
@@ -270,7 +293,7 @@ fn fbm_grid(x0: int, z0: int, scale: float, dx: float, dz: float, seed: int, oct
                 let d = lattice[k + w + 1]
                 let top = a + (b - a) * tx
                 let bottom = c + (d - c) * tx
-                let i = lz * CHUNK + lx
+                let i = lz * n + lx
                 sum[i] = sum[i] + (top + (bottom - top) * tz) * amp
             }
         }
@@ -278,8 +301,8 @@ fn fbm_grid(x0: int, z0: int, scale: float, dx: float, dz: float, seed: int, oct
         amp *= 0.5
         f *= 2.0
     }
-    for i in 0..CHUNK * CHUNK {
-        sum[i] = sum[i] / norm
+    for i in 0..n * n {
+        sum[i] = (sum[i] + mean) / norm
     }
     return sum
 }
@@ -317,7 +340,7 @@ fn trunk_of(x: int, z: int, seed: int) -> int {
 
 test "atlas tiles" {
     assert_eq(tile_of(MOSS, FACE_PY), 0)
-    assert_eq(tile_of(MOSS, FACE_PX), 1)
+    assert_eq(tile_of(MOSS, FACE_PX), 4)
     assert_eq(tile_of(BARK, FACE_NY), 6)
     assert_eq(tile_origin(5), vec2(0.3125, 0.3125))
 }
@@ -375,4 +398,31 @@ test "columns" {
     assert_eq(column_block(21, 20), AIR)
     assert_eq(column_block(12, 12), DUNE)
     assert_eq(column_block(40, 40), FROST)
+}
+
+test "coarse height grids keep the land's shape" {
+    // Two-block steps still sample every octave: the exact heights.
+    let fine = height_grid(-70, 33, 2, 20, 1337)
+    for j in 0..20 {
+        for i in 0..20 {
+            assert_eq(fine[j * 20 + i], ground_height(-70 + i * 2, 33 + j * 2, 1337))
+        }
+    }
+    // Coarser steps (the far land's cells are up to 16 blocks wide) leave
+    // the finest octaves out: close to the real heights, never far off.
+    for step in [4, 8, 16] {
+        let n = 24
+        let coarse = height_grid(5000, -9000, step, n, 1337)
+        var off = 0
+        var worst = 0
+        for j in 0..n {
+            for i in 0..n {
+                let d = math.abs(coarse[j * n + i] - ground_height(5000 + i * step, -9000 + j * step, 1337))
+                off += d
+                worst = math.max(worst, d)
+            }
+        }
+        assert(off <= n * n * 3, f"step {step}: {off} blocks off in all")
+        assert(worst <= 12, f"step {step}: {worst} blocks off at worst")
+    }
 }

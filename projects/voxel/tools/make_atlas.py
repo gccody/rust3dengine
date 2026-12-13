@@ -212,39 +212,48 @@ def frost_side():
     return tile
 
 
-# Tile index -> generator (atlas cells left to right, top to bottom).
+# Tile index -> generator (atlas cells left to right, top to bottom). The
+# cells are grouped by colour in 2 x 2 quarters (greens, browns, greys and
+# whites, sand), and the four cells no block uses repeat a tile of their
+# quarter: the smallest mipmaps average a quarter, and the far land seen at
+# a grazing angle samples them, so a quarter must not mix snow with grass
+# (or with a placeholder colour).
 TILES = [
     moss_top,    # 0
-    moss_side,   # 1
+    canopy,      # 1
     soil,        # 2
-    rock,        # 3
-    dune,        # 4
-    bark_side,   # 5
+    bark_side,   # 3
+    moss_side,   # 4
+    moss_top,    # 5 (repeat)
     bark_top,    # 6
-    canopy,      # 7
-    boards,      # 8
-    bricks,      # 9
-    frost_top,   # 10
-    frost_side,  # 11
+    boards,      # 7
+    rock,        # 8
+    frost_side,  # 9
+    dune,        # 10
+    bricks,      # 11
+    frost_top,   # 12
+    frost_top,   # 13 (repeat)
+    dune,        # 14 (repeat)
+    dune,        # 15 (repeat)
 ]
 
 # Hotbar icons: (file name, tile index).
 ICONS = [
-    ("moss", 1),
+    ("moss", 4),
     ("soil", 2),
-    ("rock", 3),
-    ("dune", 4),
-    ("bark", 5),
-    ("canopy", 7),
-    ("boards", 8),
-    ("bricks", 9),
-    ("frost", 10),
+    ("rock", 8),
+    ("dune", 10),
+    ("bark", 3),
+    ("canopy", 1),
+    ("boards", 7),
+    ("bricks", 11),
+    ("frost", 12),
 ]
 
 
 def main():
     size = CELL * GRID
-    atlas = [[(255, 0, 255, 255)] * size for _ in range(size)]
+    atlas = [[(0, 0, 0, 255)] * size for _ in range(size)]
     tiles = [make() for make in TILES]
     for index, tile in enumerate(tiles):
         cx, cy = (index % GRID) * CELL, (index // GRID) * CELL

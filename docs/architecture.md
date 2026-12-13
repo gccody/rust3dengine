@@ -1006,7 +1006,11 @@ the physics shape cache keys a generated mesh by a hash of its collision
 geometry taken once when the key is made (`shapes::GeneratedKey`), so
 cache lookups and rehashes never walk the vertices again.
 `projects/voxel` (Strata) is the worked example: an endless world
-streamed in chunks around the player with a floating origin.
+streamed in chunks around the player with a floating origin, and drawn
+out to 2048 blocks by quadtree tiles of ground heights beyond the chunks.
+The renderer keeps the GPU copy of a generated mesh that is still drawn
+even when frames reuse their draw lists (`render::drawn_meshes`), so
+hundreds of static tiles are uploaded once.
 
 **Scene view.** The editor camera (`ember_editor::camera`) is perspective
 or orthographic; orthographic axis views keep the eye at the orbit

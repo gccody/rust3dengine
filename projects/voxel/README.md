@@ -2,7 +2,8 @@
 
 An endless block-world sandbox: rolling hills, frost-capped ridges, dune
 lowlands and forests that go on in every direction, streamed in around you
-as you walk or fly, that you can dig into and build on. It is Ember's
+as you walk or fly, that you can dig into and build on, and that you can
+see 2048 blocks (128 chunks) out to the horizon. It is Ember's
 worked example of **meshes built by scripts at run time**
 (`entity.set_mesh_data`, see "Generated meshes" in
 `docs/scripting-api.md`) and of streaming a world that has no edges.
@@ -27,21 +28,43 @@ cargo run --release -p ember-runtime --bin ember-player -- --project projects/vo
   (16 × 64 × 16 blocks), the atlas and the terrain noise. The terrain is a
   pure function of the seed and the column, so any chunk can be generated
   on its own, in any order, as often as it comes back into view;
-  `chunk_heights` computes a whole chunk's heights with each noise lattice
-  value hashed once (and gives exactly `ground_height`'s numbers, which a
-  test checks). Its `test` blocks run in the editor's Test Runner.
+  `height_grid` computes a whole grid of heights with each noise lattice
+  value hashed once: a chunk's (exactly `ground_height`'s numbers, which a
+  test checks), or a far-land tile's at a coarser step, where octaves too
+  fine for the step are averaged out instead of aliasing. Its `test`
+  blocks run in the editor's Test Runner.
+* `scripts/horizon.spk` (a module): the far land. Beyond the chunks the
+  land is drawn from its ground heights alone, in tiles of a quadtree:
+  a level-l tile is 16 << l blocks wide and drawn as 32 × 32 stepped
+  cells of its surface block (2-block cells next to the chunks, 16-block
+  ones at the edge of the view), with tree crowns as raised leaf cells
+  on the nearer tiles. A tile closer than `lod_detail` (2.5) times its
+  size splits into four; a level-1 tile within the detail range splits
+  into its chunks. A test walks the whole view to check that every point
+  is drawn by exactly one tile or chunk. Tiles hang skirts to the bottom
+  of the world along their borders, which hides the cracks where tiles
+  of different levels meet.
 * `scripts/terrain.spk` (on "World") streams the world:
-  * **Streaming.** Chunks within `view_distance` (10 chunks, 160 blocks)
-    of the player are generated and meshed nearest first, a few per frame;
-    chunks two beyond the view are dropped, and their block arrays and
-    entities go to the next chunks that load, so memory, entities and GPU
-    meshes stay bounded wherever the player goes. Chunks just outside the
-    view stay meshed but hidden, so turning back shows them at once.
+  * **Streaming.** Chunks within `detail_distance` (12 chunks, 192
+    blocks) of the player are generated and meshed nearest first, a few
+    per frame; chunks five beyond that are dropped, and their block arrays
+    and entities go to the next chunks that load, so memory, entities and
+    GPU meshes stay bounded wherever the player goes.
+  * **Far land.** Out to `view_distance` (128 chunks, 2048 blocks) the
+    view is a few hundred far-land tiles, planned again whenever the
+    player enters a new chunk and built nearest first, two per frame,
+    from a pool of entities. Nothing leaves the screen before what
+    replaces it is drawn: a chunk that leaves the detail range stays until
+    the tile over it is built, a tile that splits stays until its finer
+    tiles and chunks are, a tile that merges until its parent is. So the
+    view never opens a hole, even flying at full speed (a test checks
+    every few frames). Fog fades the land into the sky at the edge.
   * **No edges.** Block coordinates are ints. The engine's float
     coordinates stay small through a floating origin: chunk entities sit
     at their corner minus the origin, and when the player is
     `recenter_distance` (256) blocks from the engine's zero the origin,
-    every chunk and the player move back together by whole chunks. Physics
+    every chunk and tile and the player move back together by whole
+    chunks. Physics
     and rendering always work near zero at full precision, billions of
     blocks out (the limit is ±34 billion blocks, where chunk coordinates
     stop fitting their 32-bit half of a chunk key).
@@ -51,7 +74,9 @@ cargo run --release -p ember-runtime --bin ember-player -- --project projects/vo
     with atlas coordinates and per-corner ambient occlusion in its vertex
     colours. Layers under the lowest ground of the 3 × 3 chunks are buried
     and skipped. The hot functions keep their arrays in locals so the JIT
-    compiles them.
+    compiles them. The meshers reuse their arrays, writing in place and
+    pushing only past the end (a push is the slow way to grow an array in
+    compiled code).
   * **Colliders** exist only on the 3 × 3 chunks around the player (the
     ring around that is built ahead, one chunk per frame), and follow
     every rebuilt mesh.
@@ -67,13 +92,17 @@ cargo run --release -p ember-runtime --bin ember-player -- --project projects/vo
 * `tools/make_atlas.py` regenerates `assets/textures/atlas.png` and the
   hotbar icons. Every texture is procedural and original; each 16 px tile
   sits in a 32 px cell with its edges repeated outwards, so mipmaps never
-  bleed one tile into the next.
+  bleed one tile into the next. The smallest mipmaps (which the far land
+  samples at grazing angles) do average neighbouring cells, so the cells
+  are grouped by colour in quarters and the spare cells repeat a tile of
+  their quarter.
 
 `crates/ember-runtime/tests/voxel.rs` plays it headless: the view streams
-in with colliders only near the player, the player walks, breaks, places
-and flies, runs until the origin moves and chunks are recycled, teleports
-three billion blocks out and digs there, and its edits and position
-survive a restart. With `--ignored` it measures streaming while flying at
+in with colliders only near the player and the far land fills it out to
+the horizon, the player walks, breaks, places and flies, runs and flies
+fast while no hole ever opens in the view, runs until the origin moves and
+chunks are recycled, teleports three billion blocks out and digs there,
+and its edits and position survive a restart. With `--ignored` it measures streaming while flying at
 36 m/s:
 
 ```sh

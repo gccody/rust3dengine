@@ -1,10 +1,12 @@
 //! Plays Strata (projects/voxel), the endless block world built on
 //! generated meshes, headless: chunks stream in around the player nearest
 //! first (meshed through `set_mesh_data`, colliders only near the player),
-//! the player walks, breaks and places blocks, runs far enough that the
-//! floating origin moves and the chunks behind it are recycled, teleports
-//! billions of blocks out and lands there, and its edits and position
-//! survive a restart.
+//! the far land beyond them fills the view out to 2048 blocks in coarser
+//! and coarser tiles, the player walks, breaks and places blocks, runs far
+//! enough that the floating origin moves and the chunks and tiles behind it
+//! are recycled without ever opening a hole in the view, teleports billions
+//! of blocks out and lands there, and its edits and position survive a
+//! restart.
 //!
 //! `cargo test --release -p ember-runtime --test voxel -- --ignored
 //! --nocapture` measures the streaming cost per frame while flying fast.
@@ -27,8 +29,10 @@ use ember_runtime::testing::{TestSelection, run_tests};
 use ember_runtime::{LogLevel, ScriptRuntime, Simulation};
 
 const DT: f64 = 1.0 / 60.0;
-/// `view_distance` of scripts/terrain.spk.
-const VIEW: i64 = 10;
+/// `detail_distance` of scripts/terrain.spk: chunks drawn block by block.
+const DETAIL: i64 = 12;
+/// `view_distance` of scripts/terrain.spk in blocks: how far the land goes.
+const REACH: i64 = 128 * 16;
 
 fn voxel_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../projects/voxel")
@@ -135,6 +139,31 @@ fn settle(sim: &mut Simulation) {
     panic!("the view never finished streaming");
 }
 
+/// Steps until the chunks and the far land are all on screen and nothing
+/// replaced is left.
+fn settle_all(sim: &mut Simulation) {
+    let world = id(sim, "World");
+    for _ in 0..1200 {
+        if !boolean(sim, world, "streaming")
+            && !boolean(sim, world, "horizon_streaming")
+            && int(sim, world, "visible_chunks") == int(sim, world, "near_chunks")
+            && int(sim, world, "tiles_drawn") == int(sim, world, "tiles")
+        {
+            return;
+        }
+        sim.step_frames(1, DT);
+    }
+    panic!(
+        "the view and the far land never finished streaming: streaming {}, far land {}, chunks {} of {}, tiles {} of {}",
+        boolean(sim, world, "streaming"),
+        boolean(sim, world, "horizon_streaming"),
+        int(sim, world, "visible_chunks"),
+        int(sim, world, "near_chunks"),
+        int(sim, world, "tiles_drawn"),
+        int(sim, world, "tiles")
+    );
+}
+
 fn click(sim: &mut Simulation, button: MouseButton) {
     sim.state.input.press_mouse(button);
     sim.step_frames(1, DT);
@@ -196,28 +225,97 @@ fn block(sim: &mut Simulation, [x, y, z]: [i64; 3]) -> i64 {
     call(sim, world, "block", &args).as_int().unwrap()
 }
 
-/// Visible generated chunk meshes in the world (freed chunks have none).
-fn drawn_chunks(sim: &Simulation) -> i64 {
-    sim.state
-        .world
-        .ecs()
-        .query::<&MeshRenderer>()
-        .iter()
-        .filter(|mr| mr.visible && matches!(mr.mesh, MeshSource::Generated(_)))
+/// Visible generated meshes of entities whose name starts with `prefix`
+/// ("Chunk " or "Far land").
+fn drawn(sim: &Simulation, prefix: &str) -> i64 {
+    let w = &sim.state.world;
+    w.entities()
+        .into_iter()
+        .filter(|&e| w.name(e).starts_with(prefix))
+        .filter(|&e| {
+            w.get::<MeshRenderer>(e)
+                .is_some_and(|mr| mr.visible && matches!(mr.mesh, MeshSource::Generated(_)))
+        })
         .count() as i64
 }
 
-/// Chunks within `VIEW` of the centre.
-fn view_chunks() -> i64 {
+fn drawn_chunks(sim: &Simulation) -> i64 {
+    drawn(sim, "Chunk ")
+}
+
+/// Whether chunk offset (dx, dz) from the centre chunk is drawn block by
+/// block: the pair-of-chunks tile it is in lies within the detail range of
+/// the centre chunk's middle (horizon.spk's `near_chunk`).
+fn near(center: [i64; 2], dx: i64, dz: i64) -> bool {
+    let f = [center[0] * 16 + 8, center[1] * 16 + 8];
+    let c = [center[0] + dx, center[1] + dz];
+    let gap = |k: usize| {
+        let x0 = (c[k] >> 1) * 32;
+        (x0 - f[k]).max(f[k] - x0 - 32).max(0)
+    };
+    gap(0).pow(2) + gap(1).pow(2) < (DETAIL * 16).pow(2)
+}
+
+/// Chunks drawn block by block around centre chunk `center`.
+fn view_chunks(center: [i64; 2]) -> i64 {
+    let r = DETAIL + 3;
     let mut n = 0;
-    for dz in -VIEW..=VIEW {
-        for dx in -VIEW..=VIEW {
-            if dx * dx + dz * dz <= VIEW * VIEW {
-                n += 1;
-            }
+    for dz in -r..=r {
+        for dx in -r..=r {
+            n += i64::from(near(center, dx, dz));
         }
     }
     n
+}
+
+/// Chunks within five of the detail range (what streaming keeps loaded,
+/// at most), with the ring of neighbours.
+fn keep_disc() -> i64 {
+    let r = DETAIL + 6;
+    let mut n = 0;
+    for dz in -r..=r {
+        for dx in -r..=r {
+            n += i64::from(dx * dx + dz * dz <= r * r);
+        }
+    }
+    n
+}
+
+fn center(sim: &Simulation) -> [i64; 2] {
+    let world = id(sim, "World");
+    [int(sim, world, "center_x"), int(sim, world, "center_z")]
+}
+
+/// What draws world column (x, z): 0 a chunk, a far-land tile's level, -1
+/// nothing.
+fn drawn_at(sim: &mut Simulation, x: i64, z: i64) -> i64 {
+    let world = id(sim, "World");
+    call(sim, world, "drawn_at", &[Value::Int(x), Value::Int(z)])
+        .as_int()
+        .unwrap()
+}
+
+/// Asserts that the land is drawn all around the player, out to the edge
+/// of the view, and returns the level drawn at each sampled distance
+/// (the largest found over the directions).
+fn assert_no_holes(sim: &mut Simulation, context: &str) -> Vec<i64> {
+    let ([x, z], _) = player_column(sim);
+    let distances = [20, 150, 230, 400, 700, 1000, 1500, REACH - 150];
+    let mut levels = vec![0; distances.len()];
+    for k in 0..24 {
+        let a = std::f64::consts::TAU * k as f64 / 24.0;
+        for (i, d) in distances.iter().enumerate() {
+            let px = x + (a.cos() * *d as f64) as i64;
+            let pz = z + (a.sin() * *d as f64) as i64;
+            let level = drawn_at(sim, px, pz);
+            assert!(
+                level >= 0,
+                "{context}: nothing drawn {d} blocks out at {px}, {pz}"
+            );
+            levels[i] = levels[i].max(level);
+        }
+    }
+    levels
 }
 
 #[test]
@@ -273,24 +371,36 @@ fn the_world_streams_in_around_the_player() {
     land(&mut sim);
     let world = id(&sim, "World");
     settle(&mut sim);
-    assert_eq!(int(&sim, world, "meshed_chunks"), view_chunks());
+    let view = view_chunks(center(&sim));
+    assert!(view > 400, "{view} chunks in the detail range");
+    assert_eq!(int(&sim, world, "near_chunks"), view);
+    assert_eq!(int(&sim, world, "meshed_chunks"), view);
     let loaded = int(&sim, world, "loaded_chunks");
     assert!(
-        loaded > view_chunks() && loaded <= view_chunks() + 8 * (VIEW + 1),
-        "{loaded} chunks loaded: the view and the ring of neighbours around it"
+        loaded > view && loaded <= view + 8 * (DETAIL + 4),
+        "{loaded} chunks loaded: the detail range and the ring of neighbours around it"
     );
     assert_eq!(int(&sim, world, "chunk_entities"), loaded);
-    assert_eq!(drawn_chunks(&sim), view_chunks());
+    assert_eq!(drawn_chunks(&sim), view);
 
     // Every chunk in view is a generated mesh with the block material; only
     // the 5 x 5 around the player's chunk collide (the 3 x 3 at once, the
     // ring around it built ahead), with the drawn mesh.
-    let (cx, cz) = (int(&sim, world, "center_x"), int(&sim, world, "center_z"));
+    let [cx, cz] = center(&sim);
     let mut total = 0;
     let mut colliders = 0;
-    for dz in -VIEW..=VIEW {
-        for dx in -VIEW..=VIEW {
-            if dx * dx + dz * dz > VIEW * VIEW {
+    for dz in -(DETAIL + 3)..=DETAIL + 3 {
+        for dx in -(DETAIL + 3)..=DETAIL + 3 {
+            if !near([cx, cz], dx, dz) {
+                assert!(
+                    chunk(&mut sim, cx + dx, cz + dz).is_none_or(|e| !sim
+                        .state
+                        .world
+                        .get::<MeshRenderer>(e)
+                        .unwrap()
+                        .visible),
+                    "chunk {dx},{dz} is beyond the detail range"
+                );
                 continue;
             }
             let e = chunk(&mut sim, cx + dx, cz + dz).expect("a meshed chunk");
@@ -330,6 +440,45 @@ fn the_world_streams_in_around_the_player() {
         (100_000..5_000_000).contains(&total),
         "{total} triangles in view"
     );
+
+    // The far land: a few hundred tiles out to the edge of the view, with
+    // nothing missing and cells coarser further out.
+    settle_all(&mut sim);
+    let tiles = int(&sim, world, "tiles");
+    assert!((100..800).contains(&tiles), "{tiles} far-land tiles");
+    assert_eq!(drawn(&sim, "Far land"), tiles);
+    assert_eq!(int(&sim, world, "tile_entities"), tiles);
+    let levels = assert_no_holes(&mut sim, "after loading");
+    assert_eq!(levels[0], 0, "chunks around the player");
+    assert!(levels.windows(2).all(|w| w[0] <= w[1]), "{levels:?}");
+    assert!(levels[levels.len() - 1] >= 4, "{levels:?}");
+    let far_tris = int(&sim, world, "tile_triangles");
+    assert!(
+        (100_000..8_000_000).contains(&far_tris),
+        "{far_tris} far-land triangles"
+    );
+    let mut counted = 0;
+    let w = &sim.state.world;
+    for e in w.entities() {
+        if !w.name(e).starts_with("Far land") {
+            continue;
+        }
+        let mr = w.get::<MeshRenderer>(e).unwrap();
+        let MeshSource::Generated(mesh) = &mr.mesh else {
+            panic!("far land is a generated mesh");
+        };
+        assert!(mesh.validate().is_ok());
+        assert_eq!(
+            mr.material_asset.as_deref(),
+            Some("assets/materials/blocks.material.ron")
+        );
+        assert!(
+            w.get::<MeshCollider>(e).is_none(),
+            "the far land is only drawn"
+        );
+        counted += mesh.triangle_count() as i64;
+    }
+    assert_eq!(counted, far_tris);
     assert_clean(&sim);
 }
 
@@ -465,10 +614,11 @@ fn the_world_has_no_edges() {
     // origin.
     let mut sim = start_with(&[("World", "recenter_distance", FieldValue::Int(40))], None);
     land(&mut sim);
-    settle(&mut sim);
+    settle_all(&mut sim);
     let world = id(&sim, "World");
     let player = id(&sim, "Player");
     let entities = int(&sim, world, "chunk_entities");
+    let tile_entities = int(&sim, world, "tile_entities");
 
     // Sprint ahead for ten seconds, jumping over steps. The world column
     // under the player moves smoothly across every recentring while the
@@ -478,8 +628,11 @@ fn the_world_has_no_edges() {
     sim.state.input.press_key(Key::Space);
     let (mut last, _) = player_column(&sim);
     let first = last;
-    for _ in 0..600 {
+    for frame in 0..600 {
         sim.step_frames(1, DT);
+        if frame % 10 == 0 {
+            assert_no_holes(&mut sim, &format!("running, frame {frame}"));
+        }
         let (col, pos) = player_column(&sim);
         let step = (col[0] - last[0]).abs().max((col[1] - last[1]).abs());
         assert!(step <= 1, "the player jumped from {last:?} to {col:?}");
@@ -495,18 +648,28 @@ fn the_world_has_no_edges() {
     let ran = (((last[0] - first[0]).pow(2) + (last[1] - first[1]).pow(2)) as f64).sqrt();
     assert!(ran > 40.0, "ran {ran} blocks");
     assert!(int(&sim, player, "recenters") >= 1, "the origin moved");
-    settle(&mut sim);
+    settle_all(&mut sim);
     assert!(
         int(&sim, world, "chunks_unloaded") > 0,
         "chunks behind the player were dropped"
     );
-    assert!(int(&sim, world, "meshed_chunks") >= view_chunks());
-    assert_eq!(int(&sim, world, "visible_chunks"), view_chunks());
+    let view = view_chunks(center(&sim));
+    assert!(int(&sim, world, "meshed_chunks") >= view);
+    assert_eq!(int(&sim, world, "visible_chunks"), view);
+    // Chunks are kept to five beyond the detail range (turning back finds
+    // them), and the pool never outgrows that disc.
+    let pool = int(&sim, world, "chunk_entities");
     assert!(
-        int(&sim, world, "chunk_entities") <= entities + 4 * VIEW,
-        "chunk entities are reused"
+        pool > entities && pool <= keep_disc(),
+        "{entities} then {pool} chunk entities: reused, bounded"
     );
-    assert_eq!(drawn_chunks(&sim), view_chunks());
+    assert_eq!(drawn_chunks(&sim), view);
+    assert_eq!(drawn(&sim, "Far land"), int(&sim, world, "tiles"));
+    assert!(
+        int(&sim, world, "tile_entities") <= tile_entities + 40,
+        "far-land entities are reused"
+    );
+    assert_no_holes(&mut sim, "after running");
     assert_clean(&sim);
 
     // Billions of blocks out (on the negative side of z): the whole view is
@@ -520,16 +683,21 @@ fn the_world_has_no_edges() {
     );
     assert!(!boolean(&sim, player, "spawned"));
     let unloaded = int(&sim, world, "chunks_unloaded");
+    let tiles_before = int(&sim, world, "tile_entities");
     land(&mut sim);
-    settle(&mut sim);
+    settle_all(&mut sim);
     let (col, pos) = player_column(&sim);
     assert_eq!(col, far);
     assert!(pos.x.abs() < 16.0 && pos.z.abs() < 16.0, "{pos}");
-    assert!(int(&sim, world, "chunks_unloaded") >= unloaded + view_chunks());
-    assert_eq!(int(&sim, world, "meshed_chunks"), view_chunks());
-    assert_eq!(int(&sim, world, "visible_chunks"), view_chunks());
-    assert!(int(&sim, world, "chunk_entities") <= entities + 4 * VIEW + 16);
-    assert_eq!(drawn_chunks(&sim), view_chunks());
+    let view = view_chunks(center(&sim));
+    assert!(int(&sim, world, "chunks_unloaded") >= unloaded + view);
+    assert_eq!(int(&sim, world, "meshed_chunks"), view);
+    assert_eq!(int(&sim, world, "visible_chunks"), view);
+    assert!(int(&sim, world, "chunk_entities") <= keep_disc());
+    assert_eq!(drawn_chunks(&sim), view);
+    // The far land out there, from the same entities.
+    assert_no_holes(&mut sim, "after the teleport");
+    assert!(int(&sim, world, "tile_entities") <= tiles_before + 40);
 
     // Digging works out there too.
     sim.state.input.add_mouse_motion(Vec2::new(0.0, 2000.0));
@@ -539,6 +707,41 @@ fn the_world_has_no_edges() {
     click(&mut sim, MouseButton::Left);
     assert_eq!(block(&mut sim, below), 0);
     assert_eq!(int(&sim, world, "edit_count"), 1);
+    assert_clean(&sim);
+}
+
+/// Flying as fast as flight goes, the far land is replaced tile by tile
+/// and the chunks ahead stream in, and at no frame does a hole open: what
+/// leaves the view stays until what replaces it is drawn.
+#[test]
+fn flying_fast_never_opens_a_hole() {
+    let mut sim = start();
+    land(&mut sim);
+    settle_all(&mut sim);
+    let world = id(&sim, "World");
+    let built = int(&sim, world, "tiles_built");
+    tap(&mut sim, Key::F);
+    sim.state.input.press_key(Key::Space);
+    sim.state.input.press_key(Key::Shift);
+    sim.step_frames(120, DT);
+    sim.state.input.release_key(Key::Space);
+    sim.state.input.press_key(Key::W);
+    let (start_col, _) = player_column(&sim);
+    for frame in 0..900 {
+        sim.step_frames(1, DT);
+        if frame % 15 == 0 {
+            assert_no_holes(&mut sim, &format!("flying, frame {frame}"));
+        }
+    }
+    let (col, _) = player_column(&sim);
+    let flown = (((col[0] - start_col[0]).pow(2) + (col[1] - start_col[1]).pow(2)) as f64).sqrt();
+    assert!(flown > 400.0, "flew {flown} blocks");
+    assert!(
+        int(&sim, world, "tiles_built") > built + 30,
+        "tiles were replaced on the way"
+    );
+    settle_all(&mut sim);
+    assert_no_holes(&mut sim, "after flying");
     assert_clean(&sim);
 }
 
@@ -600,6 +803,8 @@ fn streaming_cost_while_flying() {
     let settle_start = Instant::now();
     settle(&mut sim);
     let full_view = settle_start.elapsed();
+    settle_all(&mut sim);
+    let far_land = settle_start.elapsed();
 
     // Fly above the mountains, then straight ahead as fast as flight goes
     // (36 m/s: a new row of chunks every half second).
@@ -613,6 +818,7 @@ fn streaming_cost_while_flying() {
     let mut times = Vec::with_capacity(frames);
     let built = int(&sim, world, "meshes_built");
     let generated = int(&sim, world, "chunks_generated");
+    let tiles_built = int(&sim, world, "tiles_built");
     for _ in 0..frames {
         let t = Instant::now();
         sim.step_frames(1, DT);
@@ -626,24 +832,29 @@ fn streaming_cost_while_flying() {
     #[allow(clippy::print_stdout)]
     {
         println!(
-            "landed after {:.0} ms; the rest of the view ({} chunks) {:.0} ms later",
+            "landed after {:.0} ms; the rest of the chunks ({}) {:.0} ms later, the far land ({} tiles) after {:.0} ms",
             first_view.as_secs_f64() * 1000.0,
-            view_chunks(),
-            full_view.as_secs_f64() * 1000.0
+            int(&sim, world, "near_chunks"),
+            full_view.as_secs_f64() * 1000.0,
+            int(&sim, world, "tiles"),
+            far_land.as_secs_f64() * 1000.0
         );
         println!(
-            "flying {frames} frames to {col:?}: {} chunks generated, {} meshes built",
+            "flying {frames} frames to {col:?}: {} chunks generated, {} meshes built, {} tiles built",
             int(&sim, world, "chunks_generated") - generated,
-            int(&sim, world, "meshes_built") - built
+            int(&sim, world, "meshes_built") - built,
+            int(&sim, world, "tiles_built") - tiles_built
         );
         println!(
             "frame (simulation + scripts): mean {mean:.2} ms, p99 {p99:.2} ms, max {max:.2} ms"
         );
         println!(
-            "{} chunk entities, {} loaded, {} triangles",
+            "{} chunk entities, {} loaded, {} triangles; {} tile entities, {} far triangles",
             int(&sim, world, "chunk_entities"),
             int(&sim, world, "loaded_chunks"),
-            int(&sim, world, "triangles")
+            int(&sim, world, "triangles"),
+            int(&sim, world, "tile_entities"),
+            int(&sim, world, "tile_triangles")
         );
     }
     assert_clean(&sim);

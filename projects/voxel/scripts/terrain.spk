@@ -1,10 +1,14 @@
 // Strata - the endless block world: chunk streaming, generation, meshes,
-// edits and saving.
+// the far land, edits and saving.
 //
 // The world has no edges. Chunks (16 x 64 x 16 blocks) are generated and
 // meshed around the player, nearest first, a few a frame, and dropped again
 // once they are well behind it, so memory, entities and GPU meshes stay
-// bounded however far the player goes. Terrain is a pure function of the
+// bounded however far the player goes. Chunks reach `detail_distance`; the
+// land beyond, out to `view_distance` (2048 blocks), is drawn as tiles of
+// ground heights that get coarser with distance (horizon.spk). A chunk or
+// tile the view no longer wants stays on screen until what replaces it is
+// drawn, so streaming never opens a hole. Terrain is a pure function of the
 // seed and the column (see blocks.spk), so a chunk that comes back into
 // view is simply generated again; only the player's edits are kept.
 //
@@ -32,11 +36,20 @@
 // millisecond, a few of each per frame.
 
 import "scripts/blocks.spk"
+import "scripts/horizon.spk"
 
 export var seed: int = 1337
 export var block_material: material = "assets/materials/blocks.material.ron"
-/// Chunks drawn around the player (radius).
-export var view_distance: int = 10
+/// How far the land is drawn, in chunks (radius): block by block within
+/// `detail_distance`, as far-land tiles beyond.
+export var view_distance: int = 128
+/// Chunks (radius) drawn block by block, solid and editable.
+export var detail_distance: int = 12
+/// A far-land tile splits into four finer ones closer than this many times
+/// its size: higher is finer far land and more triangles.
+export var lod_detail: float = 2.5
+/// Far-land tiles built per frame.
+export var tiles_per_frame: int = 2
 /// Chunks around the player's chunk that have colliders.
 export var collider_distance: int = 1
 /// Colliders are also built ahead, one chunk further out, one per frame,
@@ -78,6 +91,13 @@ export var meshes_built: int = 0
 export var triangles: int = 0
 export var edit_count: int = 0
 export var loaded_save: bool = false
+export var near_chunks: int = 0       // chunks the view draws block by block
+export var tiles: int = 0             // far-land tiles the view wants
+export var tiles_drawn: int = 0       // ... on screen (wanted or replaced)
+export var tiles_built: int = 0
+export var tile_entities: int = 0
+export var tile_triangles: int = 0
+export var horizon_streaming: bool = true
 
 const SAVE_VERSION = 2
 const MAX_EDITS = 262144        // four save arrays of 65536 cells
@@ -111,8 +131,36 @@ var slot_entity: [entity] = []
 var slot_drawn: [bool] = []     // has a mesh renderer
 var slot_shown: [bool] = []     // ... that is visible
 var slot_collides: [bool] = []
+var slot_stale: [bool] = []     // shown, out of the detail range
 var free_slots: [int] = []
 var slot_at: {int: int} = {}
+
+// Far-land tiles, pooled like the chunk slots: tile t is tile (t_level,
+// t_x, t_z) of horizon.spk, drawn by t_entity[t]; tile_at maps a tile key
+// to its slot. The view's plan marks the tiles it wants; unbuilt ones wait
+// in `tile_queue`, nearest first.
+const TILE_FREE = 0
+const TILE_WANTED = 1           // in the plan, not built yet
+const TILE_BUILT = 2
+var t_level: [int] = []
+var t_x: [int] = []
+var t_z: [int] = []
+var t_state: [int] = []
+var t_wanted: [bool] = []
+var t_shown: [bool] = []
+var t_drawn: [bool] = []        // has a mesh renderer
+var t_tris: [int] = []
+var t_entity: [entity] = []
+var free_tiles: [int] = []
+var tile_at: {int: int} = {}
+var tile_queue: [int] = []
+var queue_next = 0
+// What is on screen but no longer wanted, until what replaces it is.
+var stale_tiles: [int] = []
+var stale_chunks: [int] = []
+// The point the view is planned around (the centre chunk's middle).
+var focus_x = 0
+var focus_z = 0
 
 // Chunk offsets within the view, nearest first; `cursor` is the first one
 // that may still need work since the centre last moved.
@@ -180,11 +228,16 @@ fn on_update(dt: float) {
         center_z = cz
         centred = true
         cursor = 0
+        plan_tiles()
         unload_far()
         refit_slots()
         colliders_settled = false
     }
     stream()
+    if ready {
+        build_tiles(tiles_per_frame)
+    }
+    retire_stale()
     if not colliders_settled {
         prefetch_collider()
     }
@@ -192,9 +245,11 @@ fn on_update(dt: float) {
 
 // ------------------------------------------------------------ streaming
 
-/// Chunk offsets within `view_distance`, sorted by distance.
+/// Chunk offsets that may be in the detail range, sorted by distance (a
+/// chunk is in it when its pair-of-chunks tile is, so up to three chunks
+/// beyond `detail_distance`).
 fn build_ring() {
-    let r = math.max(view_distance, 1)
+    let r = math.max(detail_distance, 1) + 3
     var dxs: [int] = []
     var dzs: [int] = []
     var d2s: [int] = []
@@ -240,6 +295,10 @@ fn stream() {
             cursor += 1
             continue
         }
+        if not horizon.near_chunk(cx, cz, focus_x, focus_z, detail_blocks()) {
+            cursor += 1
+            continue
+        }
         // A mesh needs the blocks of its eight neighbours (faces and
         // corner shading at its edges).
         gen = load_around(cx, cz, gen)
@@ -278,19 +337,23 @@ fn load_around(cx: int, cz: int, budget: int) -> int {
     return left
 }
 
-/// Frees the chunks two or more chunks beyond the view.
+/// Frees the chunks well beyond the detail range (not the ones still on
+/// screen until the far land replaces them).
 fn unload_far() {
-    let keep = view_distance + 2
     for s in 0..slot_state.len() {
-        if slot_state[s] == FREE {
-            continue
-        }
-        let dx = slot_cx[s] - center_x
-        let dz = slot_cz[s] - center_z
-        if dx * dx + dz * dz > keep * keep {
+        if slot_state[s] != FREE and not slot_shown[s] and beyond_keep(s) {
             free_slot(s)
         }
     }
+}
+
+/// Whether slot `s` is more than five chunks beyond the detail range.
+fn beyond_keep(s: int) -> bool {
+    let keep = detail_distance + 5
+    // Clamped: a teleport leaves chunks billions of blocks behind.
+    let dx = math.min(math.abs(slot_cx[s] - center_x), 1 << 30)
+    let dz = math.min(math.abs(slot_cz[s] - center_z), 1 << 30)
+    return dx * dx + dz * dz > keep * keep
 }
 
 /// Shows the meshed chunks in view and hides the others (kept meshed
@@ -309,21 +372,19 @@ fn ring_of(s: int) -> int {
     return math.max(math.abs(slot_cx[s] - center_x), math.abs(slot_cz[s] - center_z))
 }
 
-/// Shows or hides slot `s` and gives it a collider when it is next to the
-/// centre; drops colliders that are beyond the prefetch ring.
+/// Shows slot `s` when it is in the detail range (one that left it stays
+/// until the far land covers it, see `retire_stale`), and gives it a
+/// collider when it is next to the centre; drops colliders that are
+/// beyond the prefetch ring.
 fn fit_slot(s: int) {
-    let dx = slot_cx[s] - center_x
-    let dz = slot_cz[s] - center_z
-    let e = slot_entity[s]
-    let show = dx * dx + dz * dz <= view_distance * view_distance
-    if show != slot_shown[s] {
-        e.visible = show
-        slot_shown[s] = show
-        if show {
-            visible_chunks += 1
-        } else {
-            visible_chunks -= 1
-        }
+    let near = horizon.near_chunk(slot_cx[s], slot_cz[s], focus_x, focus_z, detail_blocks())
+    if near and not slot_shown[s] {
+        slot_entity[s].visible = true
+        slot_shown[s] = true
+        visible_chunks += 1
+    } else if not near and slot_shown[s] and not slot_stale[s] {
+        slot_stale[s] = true
+        stale_chunks.push(s)
     }
     let ring = ring_of(s)
     if slot_tris[s] > 0 and ring <= collider_distance {
@@ -364,6 +425,287 @@ fn prefetch_collider() {
     colliders_settled = true
 }
 
+// ------------------------------------------------------------- far land
+
+/// The detail range in blocks.
+fn detail_blocks() -> int {
+    return math.max(detail_distance, 1) << blocks.CHUNK_SHIFT
+}
+
+/// The view's reach in blocks (never short of the detail range).
+fn reach_blocks() -> int {
+    return math.max(view_distance << blocks.CHUNK_SHIFT, detail_blocks())
+}
+
+/// Plans the far land around the new centre: marks the tiles the view
+/// wants (new ones queued, nearest first), drops unbuilt ones it no longer
+/// wants, and leaves built ones on screen as stale until what replaces
+/// them is drawn.
+fn plan_tiles() {
+    focus_x = (center_x << blocks.CHUNK_SHIFT) + (blocks.CHUNK >> 1)
+    focus_z = (center_z << blocks.CHUNK_SHIFT) + (blocks.CHUNK >> 1)
+    let detail = detail_blocks()
+    var levels: [int] = []
+    var xs: [int] = []
+    var zs: [int] = []
+    var d2s: [int] = []
+    horizon.plan(focus_x, focus_z, reach_blocks(), detail, lod_detail, levels, xs, zs, d2s)
+    for t in 0..t_state.len() {
+        t_wanted[t] = false
+    }
+    var slots: [int] = []
+    for i in 0..levels.len() {
+        let t = tile_slot(levels[i], xs[i], zs[i])
+        if t >= 0 {
+            t_wanted[t] = true
+        }
+        slots.push(t)
+    }
+    // What the plan dropped goes first, so new tiles reuse its entities:
+    // unbuilt tiles and tiles now out of view at once, built ones in view
+    // when what replaces them is drawn.
+    let reach = reach_blocks()
+    stale_tiles.clear()
+    for t in 0..t_state.len() {
+        if t_state[t] == TILE_FREE or t_wanted[t] {
+            continue
+        }
+        if t_shown[t] and horizon.distance2(t_level[t], t_x[t], t_z[t], focus_x, focus_z) <= reach * reach {
+            stale_tiles.push(t)
+        } else {
+            free_tile(t)
+        }
+    }
+    var queued: [int] = []
+    var queued_d2: [int] = []
+    for i in 0..levels.len() {
+        var t = slots[i]
+        if t < 0 {
+            t = new_tile(levels[i], xs[i], zs[i])
+            t_wanted[t] = true
+        }
+        if t_state[t] == TILE_WANTED {
+            queued.push(t)
+            queued_d2.push(d2s[i])
+        }
+    }
+    tile_queue.clear()
+    for i in queued_d2.sorted_indices() {
+        tile_queue.push(queued[i])
+    }
+    queue_next = 0
+    horizon_streaming = tile_queue.len() > 0
+    tiles = levels.len()
+    // Chunks in the detail range (the ring holds every candidate).
+    near_chunks = 0
+    for i in 0..view_count {
+        if horizon.near_chunk(center_x + ring_dx[i], center_z + ring_dz[i], focus_x, focus_z, detail) {
+            near_chunks += 1
+        }
+    }
+}
+
+/// The slot of tile (level, nx, nz), or -1. A slot found under the same
+/// key for another tile (one far away, before a teleport) is freed.
+fn tile_slot(level: int, nx: int, nz: int) -> int {
+    let key = horizon.key_of(level, nx, nz)
+    let t = tile_at.get(key, -1)
+    if t < 0 {
+        return -1
+    }
+    if t_level[t] == level and t_x[t] == nx and t_z[t] == nz {
+        return t
+    }
+    free_tile(t)
+    return -1
+}
+
+/// A slot for tile (level, nx, nz), not built yet.
+fn new_tile(level: int, nx: int, nz: int) -> int {
+    var t = 0
+    if free_tiles.len() > 0 {
+        t = free_tiles.pop()
+    } else {
+        t = t_state.len()
+        t_level.push(0)
+        t_x.push(0)
+        t_z.push(0)
+        t_state.push(TILE_FREE)
+        t_wanted.push(false)
+        t_shown.push(false)
+        t_drawn.push(false)
+        t_tris.push(0)
+        t_entity.push(world.spawn("Far land"))
+        tile_entities += 1
+    }
+    t_level[t] = level
+    t_x[t] = nx
+    t_z[t] = nz
+    t_state[t] = TILE_WANTED
+    tile_at[horizon.key_of(level, nx, nz)] = t
+    return t
+}
+
+/// Returns tile slot `t` to the pool, hidden (its entity keeps the mesh
+/// renderer for the next tile it draws).
+fn free_tile(t: int) {
+    tile_at.remove(horizon.key_of(t_level[t], t_x[t], t_z[t]))
+    if t_shown[t] {
+        t_entity[t].visible = false
+        t_shown[t] = false
+        tiles_drawn -= 1
+    }
+    tile_triangles -= t_tris[t]
+    t_tris[t] = 0
+    t_state[t] = TILE_FREE
+    t_wanted[t] = false
+    free_tiles.push(t)
+}
+
+fn tile_position(t: int) -> vec3 {
+    let size = horizon.size_of(t_level[t])
+    return vec3(float(t_x[t] * size - origin_x), 0, float(t_z[t] * size - origin_z))
+}
+
+/// Builds the next `budget` queued tiles.
+fn build_tiles(budget: int) {
+    var left = budget
+    while left > 0 and queue_next < tile_queue.len() {
+        let t = tile_queue[queue_next]
+        queue_next += 1
+        if t_state[t] == TILE_WANTED and t_wanted[t] {
+            build_tile(t)
+            left -= 1
+        }
+    }
+    horizon_streaming = queue_next < tile_queue.len()
+}
+
+fn build_tile(t: int) {
+    let level = t_level[t]
+    horizon.build_mesh(level, t_x[t], t_z[t], seed, tile_uv, corner_pos, corner_uv, m_pos, m_uv, m_col, m_idx)
+    let e = t_entity[t]
+    e.name = f"Far land {level}: {t_x[t]},{t_z[t]}"
+    e.position = tile_position(t)
+    e.set_mesh_data(m_pos, no_normals, m_uv, m_col, m_idx)
+    if not t_drawn[t] {
+        e.material_asset = block_material
+        t_drawn[t] = true
+    }
+    if not t_shown[t] {
+        e.visible = true
+        t_shown[t] = true
+        tiles_drawn += 1
+    }
+    let tris = m_idx.len() / 3
+    tile_triangles += tris - t_tris[t]
+    t_tris[t] = tris
+    t_state[t] = TILE_BUILT
+    tiles_built += 1
+}
+
+/// Takes off screen what the view no longer wants once what replaces it
+/// is drawn: stale chunks once the far land over them is, stale tiles once
+/// the finer tiles and chunks inside them, or the coarser tile around
+/// them, are.
+fn retire_stale() {
+    var i = 0
+    while i < stale_chunks.len() {
+        let s = stale_chunks[i]
+        var done = slot_state[s] == FREE or not slot_shown[s]
+        if not done and horizon.near_chunk(slot_cx[s], slot_cz[s], focus_x, focus_z, detail_blocks()) {
+            // Back in the detail range.
+            done = true
+        } else if not done and area_ready(1, slot_cx[s] >> 1, slot_cz[s] >> 1) {
+            slot_entity[s].visible = false
+            slot_shown[s] = false
+            visible_chunks -= 1
+            done = true
+        }
+        if done {
+            slot_stale[s] = false
+            if slot_state[s] != FREE and not slot_shown[s] and beyond_keep(s) {
+                free_slot(s)
+            }
+            stale_chunks[i] = stale_chunks[stale_chunks.len() - 1]
+            stale_chunks.pop()
+        } else {
+            i += 1
+        }
+    }
+    i = 0
+    while i < stale_tiles.len() {
+        let t = stale_tiles[i]
+        var done = t_state[t] == TILE_FREE or t_wanted[t]
+        if not done and area_ready(t_level[t], t_x[t], t_z[t]) {
+            free_tile(t)
+            done = true
+        }
+        if done {
+            stale_tiles[i] = stale_tiles[stale_tiles.len() - 1]
+            stale_tiles.pop()
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Whether everything the view wants inside tile (level, nx, nz) is on
+/// screen: the wanted tile itself, the finer tiles and chunks it splits
+/// into, or the coarser wanted tile it lies in.
+fn area_ready(level: int, nx: int, nz: int) -> bool {
+    let d2 = horizon.distance2(level, nx, nz, focus_x, focus_z)
+    let reach = reach_blocks()
+    if d2 > reach * reach {
+        // Out of view: nothing is drawn there.
+        return true
+    }
+    let t = tile_slot(level, nx, nz)
+    if t >= 0 and t_wanted[t] {
+        return t_state[t] == TILE_BUILT
+    }
+    let split = horizon.split_distance(level, detail_blocks(), lod_detail)
+    if d2 < split * split {
+        for c in 0..4 {
+            let x = nx * 2 + (c & 1)
+            let z = nz * 2 + (c >> 1)
+            if level == 1 {
+                let s = slot_of(x, z)
+                if s < 0 or slot_state[s] != MESHED or not slot_shown[s] {
+                    return false
+                }
+            } else if not area_ready(level - 1, x, z) {
+                return false
+            }
+        }
+        return true
+    }
+    for up in level + 1..horizon.MAX_LEVEL + 1 {
+        let a = tile_slot(up, nx >> (up - level), nz >> (up - level))
+        if a >= 0 and t_wanted[a] {
+            return t_state[a] == TILE_BUILT
+        }
+    }
+    return true
+}
+
+/// What draws column (x, z) now: 0 for a chunk, a tile's level, or -1 for
+/// nothing (the tests check that streaming never opens holes).
+pub fn drawn_at(x: int, z: int) -> int {
+    let s = slot_of(x >> blocks.CHUNK_SHIFT, z >> blocks.CHUNK_SHIFT)
+    if s >= 0 and slot_shown[s] {
+        return 0
+    }
+    for level in 1..horizon.MAX_LEVEL + 1 {
+        let shift = blocks.CHUNK_SHIFT + level
+        let t = tile_at.get(horizon.key_of(level, x >> shift, z >> shift), -1)
+        if t >= 0 and t_shown[t] and t_level[t] == level and t_x[t] == x >> shift and t_z[t] == z >> shift {
+            return level
+        }
+    }
+    return -1
+}
+
 // ---------------------------------------------------------------- slots
 
 /// The slot of chunk (cx, cz), or -1 when it is not loaded.
@@ -400,6 +742,7 @@ fn load_chunk(cx: int, cz: int) {
         slot_drawn.push(false)
         slot_shown.push(false)
         slot_collides.push(false)
+        slot_stale.push(false)
         chunk_entities += 1
     }
     slot_cx[s] = cx
@@ -451,6 +794,11 @@ fn set_origin(x: int, z: int) {
     for s in 0..slot_state.len() {
         if slot_state[s] != FREE {
             slot_entity[s].position = chunk_position(s)
+        }
+    }
+    for t in 0..t_state.len() {
+        if t_state[t] == TILE_BUILT {
+            t_entity[t].position = tile_position(t)
         }
     }
 }
@@ -938,10 +1286,10 @@ fn mesh_slot(s: int) {
     let tuv = tile_uv
     let cuv = corner_uv
     let shade = ao_shade
-    pos.clear()
-    uv.clear()
-    col.clear()
-    idx.clear()
+    // Written in place up to the arrays' length, pushed past it, cut to
+    // size at the end (pushing is the slow way to grow an array).
+    var nv = 0
+    var ni = 0
     let air = blocks.AIR
     for y in y0..y1 + 1 {
         let fy = float(y)
@@ -963,37 +1311,62 @@ fn mesh_slot(s: int) {
                         let a3 = corner_ao(pd, q, aa[k0 + 3], ab[k0 + 3])
                         let at = vec3(float(lx), fy, fz)
                         let tile = tuv[b * 6 + f]
-                        let v = pos.len()
+                        let v = nv
                         for k in 0..4 {
-                            pos.push(at + cpos[k0 + k])
-                            uv.push(tile + cuv[k])
+                            var a = a0
+                            if k == 1 {
+                                a = a1
+                            } else if k == 2 {
+                                a = a2
+                            } else if k == 3 {
+                                a = a3
+                            }
+                            if nv < pos.len() {
+                                pos[nv] = at + cpos[k0 + k]
+                                uv[nv] = tile + cuv[k]
+                                col[nv] = shade[a]
+                            } else {
+                                pos.push(at + cpos[k0 + k])
+                                uv.push(tile + cuv[k])
+                                col.push(shade[a])
+                            }
+                            nv += 1
                         }
-                        col.push(shade[a0])
-                        col.push(shade[a1])
-                        col.push(shade[a2])
-                        col.push(shade[a3])
                         // Split along the brighter diagonal so corner
-                        // shading stays symmetric.
-                        if a0 + a2 >= a1 + a3 {
-                            idx.push(v)
-                            idx.push(v + 1)
-                            idx.push(v + 2)
-                            idx.push(v)
-                            idx.push(v + 2)
-                            idx.push(v + 3)
-                        } else {
-                            idx.push(v + 1)
-                            idx.push(v + 2)
-                            idx.push(v + 3)
-                            idx.push(v + 1)
-                            idx.push(v + 3)
-                            idx.push(v)
+                        // shading stays symmetric: v, v+1, v+2, v, v+2,
+                        // v+3, or the same turned by one corner.
+                        var turn = 0
+                        if a0 + a2 < a1 + a3 {
+                            turn = 1
+                        }
+                        for k in 0..6 {
+                            var o = k
+                            if k == 3 {
+                                o = 0
+                            } else if k > 3 {
+                                o = k - 2
+                            }
+                            let i = v + (o + turn) % 4
+                            if ni < idx.len() {
+                                idx[ni] = i
+                            } else {
+                                idx.push(i)
+                            }
+                            ni += 1
                         }
                     }
                 }
                 p += 1
             }
         }
+    }
+    while pos.len() > nv {
+        pos.pop()
+        uv.pop()
+        col.pop()
+    }
+    while idx.len() > ni {
+        idx.pop()
     }
     let e = slot_entity[s]
     e.set_mesh_data(pos, no_normals, uv, col, idx)
@@ -1018,7 +1391,7 @@ fn mesh_slot(s: int) {
 
 test "chunk offsets are sorted by distance" {
     // The ring of a fresh instance (built in on_start; build it here).
-    view_distance = 4
+    detail_distance = 4
     ready_distance = 1
     build_ring()
     assert_eq(ring_dx[0], 0)
@@ -1027,7 +1400,7 @@ test "chunk offsets are sorted by distance" {
     var last = 0
     for i in 0..view_count {
         let d2 = ring_dx[i] * ring_dx[i] + ring_dz[i] * ring_dz[i]
-        assert(d2 >= last and d2 <= 16)
+        assert(d2 >= last and d2 <= 49)
         last = d2
     }
 }

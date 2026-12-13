@@ -1,0 +1,346 @@
+// Strata - the far land: level-of-detail tiles of the terrain beyond the
+// chunks drawn block by block. A module (no state): terrain.spk keeps the
+// tiles, this file says which ones a view needs and builds their meshes.
+//
+// Chunks cost 16 x 64 x 16 blocks of memory and a mesh of every block face,
+// so only the land near the player (`detail_distance`) is chunks. Beyond it
+// the land is drawn from its ground heights alone, in square tiles of a
+// quadtree: a tile of level l is 16 << l blocks wide and is drawn as
+// 32 x 32 cells, each a column of the surface block stepped like the
+// blocks near by, so a level-2 tile (64 blocks) has 2-block cells and the
+// farthest tiles of a 2048-block view (level 5) 16-block ones. A tile
+// nearer than `lod_detail` times its size splits into its four children; a
+// level-1 tile nearer than the detail distance splits into its four
+// chunks. Cells stay about the
+// same size on screen wherever they are, and a 2048-block view is a few
+// hundred tiles instead of fifty thousand chunks.
+//
+// The plan covers every point of the view exactly once: walking down the
+// tree from the root over a point, every tile on the way is at least as
+// near as the point, so it ends at one drawn tile or at one chunk. Tiles of
+// different levels meet with different heights along their edge, so every
+// tile hangs a skirt down to the bottom of the world along its border,
+// which closes the cracks from either side. Tree crowns show on the nearer
+// tiles as raised leaf cells where a crown covers the cell's middle.
+
+import "scripts/blocks.spk"
+
+/// Cells along a tile's side.
+const CELLS = 32
+/// The coarsest tiles (2048 blocks).
+const MAX_LEVEL = 7
+/// Tiles up to this level show tree crowns (cells up to 8 blocks).
+const TREE_LEVEL = 4
+
+/// Side of a tile of `level`, in blocks (level 0 would be a chunk).
+fn size_of(level: int) -> int {
+    return blocks.CHUNK << level
+}
+
+/// Map key of tile (level, nx, nz). The coordinates are kept modulo 2^29
+/// tiles, so the few hundred tiles around one place never share a key
+/// (callers still compare the coordinates of what they find).
+fn key_of(level: int, nx: int, nz: int) -> int {
+    return ((nx & 0x1FFFFFFF) << 32) | ((nz & 0x1FFFFFFF) << 3) | level
+}
+
+/// Squared distance, in blocks, from (fx, fz) to the nearest point of tile
+/// (level, nx, nz). Each axis counts at most 2^30 blocks, so tiles left
+/// behind by a teleport billions of blocks away come out far, not
+/// overflowed.
+fn distance2(level: int, nx: int, nz: int, fx: int, fz: int) -> int {
+    let s = size_of(level)
+    let x0 = nx * s
+    let z0 = nz * s
+    var dx = 0
+    if fx < x0 {
+        dx = x0 - fx
+    } else if fx > x0 + s {
+        dx = fx - x0 - s
+    }
+    var dz = 0
+    if fz < z0 {
+        dz = z0 - fz
+    } else if fz > z0 + s {
+        dz = fz - z0 - s
+    }
+    dx = math.min(dx, 1 << 30)
+    dz = math.min(dz, 1 << 30)
+    return dx * dx + dz * dz
+}
+
+/// Distance (blocks) under which a tile of `level` splits: into its four
+/// chunks at level 1 (`detail`, the chunks' reach), into four tiles of the
+/// next level above. Never less than `detail`, and never less at a higher
+/// level, so a split tile's parent is split too.
+fn split_distance(level: int, detail: int, lod_detail: float) -> int {
+    if level <= 1 {
+        return detail
+    }
+    return math.max(int(lod_detail * float(size_of(level))), detail)
+}
+
+/// Whether chunk (cx, cz) is drawn block by block in a view centred on
+/// (fx, fz): its level-1 tile (it and three neighbours) is split.
+fn near_chunk(cx: int, cz: int, fx: int, fz: int, detail: int) -> bool {
+    return distance2(1, cx >> 1, cz >> 1, fx, fz) < detail * detail
+}
+
+/// The tiles a view centred on (fx, fz) draws out to `reach` blocks
+/// (`reach` at least `detail`), pushed as (level, nx, nz, squared distance)
+/// onto the four lists. With the chunks of `near_chunk` they cover every
+/// point within `reach` exactly once.
+fn plan(fx: int, fz: int, reach: int, detail: int, lod_detail: float, levels: [int], xs: [int], zs: [int], d2s: [int]) {
+    var st_l: [int] = []
+    var st_x: [int] = []
+    var st_z: [int] = []
+    let shift = blocks.CHUNK_SHIFT + MAX_LEVEL
+    for nz in (fz - reach) >> shift..((fz + reach) >> shift) + 1 {
+        for nx in (fx - reach) >> shift..((fx + reach) >> shift) + 1 {
+            st_l.push(MAX_LEVEL)
+            st_x.push(nx)
+            st_z.push(nz)
+        }
+    }
+    let r2 = reach * reach
+    while st_l.len() > 0 {
+        let l = st_l.pop()
+        let nx = st_x.pop()
+        let nz = st_z.pop()
+        let d2 = distance2(l, nx, nz, fx, fz)
+        if d2 > r2 {
+            continue
+        }
+        let t = split_distance(l, detail, lod_detail)
+        if d2 < t * t {
+            // Split: into chunks at level 1 (the terrain's), else tiles.
+            if l > 1 {
+                for c in 0..4 {
+                    st_l.push(l - 1)
+                    st_x.push(nx * 2 + (c & 1))
+                    st_z.push(nz * 2 + (c >> 1))
+                }
+            }
+            continue
+        }
+        levels.push(l)
+        xs.push(nx)
+        zs.push(nz)
+        d2s.push(d2)
+    }
+}
+
+/// Builds the mesh of tile (level, nx, nz) into the four lists (cleared
+/// first), relative to the tile's corner: per cell its top face and the
+/// walls down to lower neighbours, along the border skirts to the bottom
+/// of the world. `tile_uv` is the atlas tile of every block face (block *
+/// 6 + face) and `corner_pos` / `corner_uv` the unit corners of each face,
+/// as the chunk mesher has them.
+fn build_mesh(level: int, nx: int, nz: int, seed: int, tile_uv: [vec2], corner_pos: [vec3], corner_uv: [vec2], pos: [vec3], uv: [vec2], col: [vec3], idx: [int]) {
+    let size = size_of(level)
+    let step = size / CELLS
+    let n = CELLS + 2
+    let x0 = nx * size
+    let z0 = nz * size
+    // A cell shows the column at its middle; one cell of border on every
+    // side gives the walls of the edge cells their neighbours.
+    let sx0 = x0 - step + (step >> 1)
+    let sz0 = z0 - step + (step >> 1)
+    let top = blocks.height_grid(sx0, sz0, step, n, seed)
+    var kind: [int] = []
+    for g in 0..n * n {
+        kind.push(blocks.column_block(top[g], top[g]))
+    }
+    if level <= TREE_LEVEL {
+        raise_crowns(top, kind, sx0, sz0, step, n, seed)
+    }
+    // The lists are reused from tile to tile: written in place up to their
+    // length and pushed past it (pushing is the slow way to grow an array
+    // in compiled code), then cut to what this tile used.
+    var nv = 0
+    var ni = 0
+    let w = float(step)
+    let lit = vec3(1, 1, 1)
+    let low = vec3(0.72, 0.72, 0.76)
+    for j in 0..CELLS {
+        for i in 0..CELLS {
+            let g = (j + 1) * n + i + 1
+            let t = top[g]
+            let b = kind[g]
+            let x = float(i * step)
+            let z = float(j * step)
+            let ceil = t + 1
+            // The top face, then the walls (+X, -X, +Z, -Z) down to the
+            // neighbour's top, or to the bottom of the world along the
+            // tile's border.
+            for f in 0..6 {
+                if f == blocks.FACE_NY {
+                    continue
+                }
+                var bottom = t
+                if f != blocks.FACE_PY {
+                    var gn = g + 1
+                    var edge = i == CELLS - 1
+                    if f == blocks.FACE_NX {
+                        gn = g - 1
+                        edge = i == 0
+                    } else if f == blocks.FACE_PZ {
+                        gn = g + n
+                        edge = j == CELLS - 1
+                    } else if f == blocks.FACE_NZ {
+                        gn = g - n
+                        edge = j == 0
+                    }
+                    bottom = top[gn] + 1
+                    if edge {
+                        bottom = 0
+                    }
+                    if bottom >= ceil {
+                        continue
+                    }
+                }
+                let hgt = float(ceil - bottom)
+                let tile = tile_uv[b * 6 + f]
+                let v = nv
+                for k in 0..4 {
+                    let c = corner_pos[f * 4 + k]
+                    let p = vec3(x + c.x * w, float(bottom) + c.y * hgt, z + c.z * w)
+                    let q = tile + corner_uv[k]
+                    // The foot of a wall a little darker, like the corner
+                    // shading of the blocks near by.
+                    var shade = lit
+                    if c.y < 0.5 and f != blocks.FACE_PY {
+                        shade = low
+                    }
+                    if nv < pos.len() {
+                        pos[nv] = p
+                        uv[nv] = q
+                        col[nv] = shade
+                    } else {
+                        pos.push(p)
+                        uv.push(q)
+                        col.push(shade)
+                    }
+                    nv += 1
+                }
+                for k in 0..6 {
+                    // v, v + 1, v + 2, v, v + 2, v + 3
+                    var o = k
+                    if k == 3 {
+                        o = 0
+                    } else if k > 3 {
+                        o = k - 2
+                    }
+                    if ni < idx.len() {
+                        idx[ni] = v + o
+                    } else {
+                        idx.push(v + o)
+                    }
+                    ni += 1
+                }
+            }
+        }
+    }
+    while pos.len() > nv {
+        pos.pop()
+        uv.pop()
+        col.pop()
+    }
+    while idx.len() > ni {
+        idx.pop()
+    }
+}
+
+/// Raises the grid cells whose middle a tree crown covers to the crown's
+/// top, as leaves. Trees are looked for in the 5 x 5 columns around each
+/// cell's middle (a crown reaches two blocks from its trunk); a column's
+/// ground is taken to be the cell's.
+fn raise_crowns(top: [int], kind: [int], sx0: int, sz0: int, step: int, n: int, seed: int) {
+    let tree_seed = seed + 99
+    for j in 0..n {
+        let cz = sz0 + j * step
+        for i in 0..n {
+            let cx = sx0 + i * step
+            let g = j * n + i
+            let ground = top[g]
+            var crown = -1
+            for dz in -2..3 {
+                for dx in -2..3 {
+                    if blocks.hash2(cx + dx, cz + dz, tree_seed) >= blocks.TREE_CHANCE {
+                        continue
+                    }
+                    if math.abs(dx) == 2 and math.abs(dz) == 2 {
+                        continue
+                    }
+                    if blocks.has_tree(cx + dx, cz + dz, ground, seed) {
+                        crown = math.max(crown, ground + blocks.trunk_of(cx + dx, cz + dz, seed) + 1)
+                    }
+                }
+            }
+            if crown > ground {
+                top[g] = crown
+                kind[g] = blocks.CANOPY
+            }
+        }
+    }
+}
+
+test "tile keys and distances" {
+    assert(key_of(1, 3, 4) != key_of(2, 3, 4))
+    assert(key_of(1, -1, 0) != key_of(1, 0, -1))
+    assert_eq(size_of(1), 32)
+    assert_eq(distance2(2, 0, 0, 10, 10), 0)
+    assert_eq(distance2(2, 0, 0, -3, 70), 9 + 36)
+    assert_eq(distance2(1, -1, 0, 5, 5), 25)
+    // Billions of blocks apart: far, not overflowed.
+    assert(distance2(1, 0, 0, 3000000000, -3000000000) > 2048 * 2048)
+    // Splitting is monotonic: a tile splits only if its parent does.
+    for l in 1..MAX_LEVEL {
+        assert(split_distance(l + 1, 192, 2.5) >= split_distance(l, 192, 2.5))
+    }
+}
+
+test "the plan covers the view exactly once" {
+    let detail = 192
+    let reach = 2048
+    for centre in [8, 24, -1000008, 3000000008] {
+        let fx = centre
+        let fz = 8 - centre
+        var levels: [int] = []
+        var xs: [int] = []
+        var zs: [int] = []
+        var d2s: [int] = []
+        plan(fx, fz, reach, detail, 2.5, levels, xs, zs, d2s)
+        assert(levels.len() > 50 and levels.len() < 1000, f"{levels.len()} tiles")
+        var wanted: {int: bool} = {}
+        for t in 0..levels.len() {
+            assert(levels[t] >= 1 and levels[t] <= MAX_LEVEL)
+            assert_eq(d2s[t], distance2(levels[t], xs[t], zs[t], fx, fz))
+            wanted[key_of(levels[t], xs[t], zs[t])] = true
+        }
+        // Every 37th block within reach: exactly one drawn tile or chunk.
+        var z = fz - reach
+        while z <= fz + reach {
+            var x = fx - reach
+            while x <= fx + reach {
+                let dx = x - fx
+                let dz = z - fz
+                if dx * dx + dz * dz <= reach * reach {
+                    var count = 0
+                    if near_chunk(x >> blocks.CHUNK_SHIFT, z >> blocks.CHUNK_SHIFT, fx, fz, detail) {
+                        count += 1
+                    }
+                    for l in 1..MAX_LEVEL + 1 {
+                        let shift = blocks.CHUNK_SHIFT + l
+                        if wanted.get(key_of(l, x >> shift, z >> shift), false) {
+                            count += 1
+                        }
+                    }
+                    assert_eq(count, 1, f"{x}, {z} drawn {count} times")
+                }
+                x += 37
+            }
+            z += 37
+        }
+    }
+}
