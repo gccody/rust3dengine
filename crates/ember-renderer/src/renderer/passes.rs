@@ -51,11 +51,12 @@ use crate::uniforms::{
     UvTransformUniform, ViewUniform, clamp_radiance, merge_batches, sort_items,
 };
 
-/// The vertex and index buffers bound in a pass: a pool page or one mesh's own.
+/// The vertex and index buffers bound in a pass: a pool page or one mesh's own, and
+/// whether the vertex buffer is the slim stream ([`crate::mesh::SlimVertex`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Bound {
-    Page(u32),
-    Mesh(u32),
+    Page(u32, bool),
+    Mesh(u32, bool),
 }
 
 /// Deformed draws from which their culling data is computed on rayon's thread pool.
@@ -2117,22 +2118,33 @@ impl Renderer {
         batches: &[Batch],
         scratch: &Scratch,
     ) {
-        let mut current: Option<(bool, bool, u32, usize)> = None;
+        let mut current: Option<(bool, bool, u32, usize, bool)> = None;
         let mut bound = None;
         for batch in batches {
             let Some(set) = self.pipelines.shadow_for(batch.shader, batch.deformed) else {
                 continue;
             };
+            // Opaque rigid casters read only positions, from the slim stream.
+            let slim = set
+                .slim
+                .as_ref()
+                .filter(|_| !batch.masked && self.has_slim_stream(batch));
             // Casters are marked double sided unless they are closed or single sided; the
             // latter use the closed pipeline of the other winding (see `prepare_draw`).
-            let state = (batch.masked, batch.deformed, batch.shader, batch.variant());
+            let state = (
+                batch.masked,
+                batch.deformed,
+                batch.shader,
+                batch.variant(),
+                slim.is_some(),
+            );
             if current != Some(state) {
-                pass.set_pipeline(if batch.masked {
-                    &set.shadow_mask
-                } else if batch.double_sided {
-                    &set.shadow
-                } else {
-                    &set.shadow_closed[usize::from(batch.mirrored)]
+                pass.set_pipeline(match slim {
+                    _ if batch.masked => &set.shadow_mask,
+                    Some(slim) if batch.double_sided => &slim.shadow,
+                    Some(slim) => &slim.shadow_closed[usize::from(batch.mirrored)],
+                    None if batch.double_sided => &set.shadow,
+                    None => &set.shadow_closed[usize::from(batch.mirrored)],
                 });
                 current = Some(state);
             }
@@ -2140,7 +2152,13 @@ impl Renderer {
             if batch.masked || batch.shader != 0 {
                 pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
             }
-            self.draw_batch(pass, batch, &mut bound);
+            self.draw_batch_from(
+                pass,
+                batch,
+                batch.first..batch.first + batch.count,
+                &mut bound,
+                slim.is_some(),
+            );
         }
     }
 
@@ -2260,7 +2278,7 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.view_group, &[0]);
-            let mut current: Option<(bool, bool, usize, u32)> = None;
+            let mut current: Option<(bool, bool, usize, u32, bool)> = None;
             let mut bound = None;
             for batch in &plan.main_batches {
                 let Some(set) =
@@ -2269,19 +2287,36 @@ impl Renderer {
                 else {
                     continue;
                 };
-                let state = (batch.masked, batch.deformed, batch.variant(), batch.shader);
+                // Opaque rigid draws read positions and normals from the slim stream.
+                let slim = set
+                    .prepass_slim
+                    .as_ref()
+                    .filter(|_| !batch.masked && self.has_slim_stream(batch));
+                let state = (
+                    batch.masked,
+                    batch.deformed,
+                    batch.variant(),
+                    batch.shader,
+                    slim.is_some(),
+                );
                 if current != Some(state) {
-                    pass.set_pipeline(if batch.masked {
-                        &set.prepass_mask[batch.variant()]
-                    } else {
-                        &set.prepass[batch.variant()]
+                    pass.set_pipeline(match slim {
+                        _ if batch.masked => &set.prepass_mask[batch.variant()],
+                        Some(slim) => &slim[batch.variant()],
+                        None => &set.prepass[batch.variant()],
                     });
                     current = Some(state);
                 }
                 if batch.masked || batch.shader != 0 {
                     pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
                 }
-                self.draw_batch(&mut pass, batch, &mut bound);
+                self.draw_batch_from(
+                    &mut pass,
+                    batch,
+                    batch.first..batch.first + batch.count,
+                    &mut bound,
+                    slim.is_some(),
+                );
             }
         }
         if let Some(ms) = &targets.msaa
@@ -2878,35 +2913,68 @@ impl Renderer {
     /// Binds the vertex and index buffers of mesh `index` unless `bound` says they already
     /// are (consecutive meshes of one pool page), and returns its `base_vertex` and first
     /// index.
+    ///
+    /// With `slim` the vertex buffer is the mesh's slim stream (see
+    /// [`Self::has_slim_stream`]); a mesh without one is not drawn.
     fn bind_mesh(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         index: u32,
         mesh: &GpuMesh,
         bound: &mut Option<Bound>,
+        slim: bool,
     ) -> Option<(i32, u32)> {
         match mesh.geometry.as_ref()? {
             Geometry::Own {
                 vertex,
                 index: indices,
+                slim: slim_vertex,
             } => {
-                if *bound != Some(Bound::Mesh(index)) {
+                if *bound != Some(Bound::Mesh(index, slim)) {
+                    let vertex = if slim { slim_vertex.as_ref()? } else { vertex };
                     pass.set_vertex_buffer(0, vertex.slice(..));
                     pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                    *bound = Some(Bound::Mesh(index));
+                    *bound = Some(Bound::Mesh(index, slim));
                 }
                 Some((0, 0))
             }
             Geometry::Pooled(slot) => {
-                if *bound != Some(Bound::Page(slot.page)) {
-                    let page = self.mesh_pool.page(slot.page)?;
-                    pass.set_vertex_buffer(0, page.vertex.slice(..));
-                    pass.set_index_buffer(page.index.slice(..), wgpu::IndexFormat::Uint32);
-                    *bound = Some(Bound::Page(slot.page));
+                match *bound {
+                    Some(Bound::Page(page, was_slim)) if page == slot.page => {
+                        // Same page, the other stream: only the vertex buffer changes.
+                        if was_slim != slim {
+                            let page = self.mesh_pool.page(slot.page)?;
+                            let vertex = if slim { &page.slim } else { &page.vertex };
+                            pass.set_vertex_buffer(0, vertex.slice(..));
+                            *bound = Some(Bound::Page(slot.page, slim));
+                        }
+                    }
+                    _ => {
+                        let page = self.mesh_pool.page(slot.page)?;
+                        let vertex = if slim { &page.slim } else { &page.vertex };
+                        pass.set_vertex_buffer(0, vertex.slice(..));
+                        pass.set_index_buffer(page.index.slice(..), wgpu::IndexFormat::Uint32);
+                        *bound = Some(Bound::Page(slot.page, slim));
+                    }
                 }
                 Some((i32::try_from(slot.base_vertex).ok()?, slot.first_index))
             }
         }
+    }
+
+    /// Whether a batch can be drawn from the slim vertex stream: rigid, with the stream
+    /// uploaded (pooled meshes always; own buffers when they have vertices).
+    fn has_slim_stream(&self, batch: &Batch) -> bool {
+        self.slim_streams
+            && !batch.deformed
+            && self
+                .meshes
+                .get_index(batch.mesh as u32)
+                .and_then(|mesh| mesh.geometry.as_ref())
+                .is_some_and(|geometry| match geometry {
+                    Geometry::Own { slim, .. } => slim.is_some(),
+                    Geometry::Pooled(_) => true,
+                })
     }
 
     /// [`Self::draw_batch`] of a forward draw, bracketed by timestamps when draw timing is
@@ -2959,6 +3027,19 @@ impl Renderer {
         instances: std::ops::Range<u32>,
         bound: &mut Option<Bound>,
     ) {
+        self.draw_batch_from(pass, batch, instances, bound, false);
+    }
+
+    /// [`Self::draw_batch_instances`] from the full vertex stream or, with `slim`, the
+    /// slim one (rigid batches whose pipeline reads [`crate::mesh::SlimVertex`]).
+    fn draw_batch_from(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        batch: &Batch,
+        instances: std::ops::Range<u32>,
+        bound: &mut Option<Bound>,
+        slim: bool,
+    ) {
         let Some(mesh) = self.meshes.get_index(batch.mesh as u32) else {
             return;
         };
@@ -2969,7 +3050,8 @@ impl Renderer {
             pass.set_vertex_buffer(1, deform.skin_stream.slice(..));
             pass.set_bind_group(3, &deform.group, &[]);
         }
-        let Some((base_vertex, first_index)) = self.bind_mesh(pass, batch.mesh as u32, mesh, bound)
+        let Some((base_vertex, first_index)) =
+            self.bind_mesh(pass, batch.mesh as u32, mesh, bound, slim)
         else {
             return;
         };
@@ -2981,6 +3063,9 @@ impl Renderer {
         if !self.capturing {
             self.draw_counter
                 .add(mesh.index_count, instances.len() as u32);
+            if slim {
+                self.draw_counter.add_slim();
+            }
         }
     }
 

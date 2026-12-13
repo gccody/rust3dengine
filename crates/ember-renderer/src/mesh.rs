@@ -65,6 +65,55 @@ impl Vertex {
     pub const STRIDE: u64 = size_of::<Self>() as u64;
 }
 
+/// The part of a [`Vertex`] that the depth prepass and shadow casters of opaque rigid
+/// meshes read (20 bytes instead of 64), uploaded as a second copy of the vertex stream.
+///
+/// Those passes draw every visible mesh again (the prepass once, each shadow view once
+/// more) and need only where a vertex is and which way it faces, so fetching the whole
+/// vertex would spend most of their memory traffic on attributes they discard. The
+/// position stays exact (`Float32x3`, so the prepass depth matches the forward pass bit
+/// for bit); the normal is `Snorm16x4` (`w` unused), about 0.002° from the original.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct SlimVertex {
+    /// Object-space position, a copy of [`Vertex::position`].
+    pub position: [f32; 3],
+    /// Object-space normal as signed normalized 16-bit integers (`w` is zero).
+    pub normal: [i16; 4],
+}
+
+impl SlimVertex {
+    /// Byte stride of one slim vertex.
+    pub const STRIDE: u64 = size_of::<Self>() as u64;
+
+    /// The slim copy of a vertex. A normal component that is not finite becomes zero.
+    #[must_use]
+    pub fn from_vertex(v: &Vertex) -> Self {
+        let snorm = |x: f32| {
+            if x.is_finite() {
+                (x.clamp(-1.0, 1.0) * 32767.0).round() as i16
+            } else {
+                0
+            }
+        };
+        Self {
+            position: v.position,
+            normal: [
+                snorm(v.normal[0]),
+                snorm(v.normal[1]),
+                snorm(v.normal[2]),
+                0,
+            ],
+        }
+    }
+
+    /// The slim copies of `vertices`, in order.
+    #[must_use]
+    pub fn from_vertices(vertices: &[Vertex]) -> Vec<Self> {
+        vertices.iter().map(Self::from_vertex).collect()
+    }
+}
+
 /// Largest number of morph targets per mesh.
 pub const MAX_MORPH_TARGETS: usize = 256;
 
@@ -903,6 +952,29 @@ pub fn rgba(r: f32, g: f32, b: f32, a: f32) -> Vec4 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slim_vertices_keep_the_position_and_a_close_normal() {
+        assert_eq!(SlimVertex::STRIDE, 20);
+        let n = Vec3::new(0.3, -0.5, 0.8).normalize();
+        let v = Vertex::new(Vec3::new(1.0e6 + 0.125, -3.5, 7.0), n, Vec2::ZERO);
+        let slim = SlimVertex::from_vertex(&v);
+        assert_eq!(slim.position, v.position);
+        let back = Vec3::new(
+            f32::from(slim.normal[0]),
+            f32::from(slim.normal[1]),
+            f32::from(slim.normal[2]),
+        ) / 32767.0;
+        assert!(back.angle_between(n) < 1e-4, "{back} vs {n}");
+        assert_eq!(slim.normal[3], 0);
+        // Out-of-range and non-finite normals cannot wrap around.
+        let mut odd = v;
+        odd.normal = [2.0, f32::NAN, -f32::INFINITY];
+        assert_eq!(SlimVertex::from_vertex(&odd).normal, [32767, 0, 0, 0]);
+        let all = SlimVertex::from_vertices(&[v, odd]);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0], slim);
+    }
 
     #[test]
     fn closed_meshes_are_detected_across_seams() {

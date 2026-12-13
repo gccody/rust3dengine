@@ -65,7 +65,7 @@ use crate::gpu_util::{self, GpuTexture, MipGenerator};
 use crate::ibl::{Environment, EnvironmentOptions, FilteredEnvironment, IblGenerator};
 use crate::image_data::{ProceduralSky, Rgba8Image, RgbaF32Image, decode_hdr, decode_rgba8};
 use crate::lut::ColorLut;
-use crate::mesh::{Aabb, MeshData, SkinVertex, Vertex};
+use crate::mesh::{Aabb, MeshData, SkinVertex, SlimVertex, Vertex};
 use crate::mesh_pool::{MeshPool, PoolSlot};
 use crate::pipelines::{Pipelines, Samplers};
 use crate::pool::Pool;
@@ -249,6 +249,8 @@ enum Geometry {
     Own {
         vertex: wgpu::Buffer,
         index: wgpu::Buffer,
+        /// The [`crate::mesh::SlimVertex`] stream of a rigid mesh (none for deformed ones).
+        slim: Option<wgpu::Buffer>,
     },
     /// Ranges of a shared page ([`crate::mesh_pool`]).
     Pooled(PoolSlot),
@@ -1180,7 +1182,10 @@ pub struct Renderer {
     /// Draw calls and triangles of the frame being encoded.
     draw_counter: stats::DrawCounter,
     /// Draw calls and triangles of the last finished frame.
-    last_counts: (u32, u64),
+    last_counts: (u32, u64, u32),
+    /// Opaque rigid draws of the prepass and shadow passes read the slim vertex stream
+    /// ([`Self::set_slim_vertex_streams`]).
+    slim_streams: bool,
     /// The local shadow tiles of the last planned frame.
     last_shadow_tiles: Vec<ShadowTileStats>,
     /// CPU phases of the last frame (see [`FrameStats::cpu`]).
@@ -1480,7 +1485,8 @@ impl Renderer {
             fx: screen_fx::ScreenFxState::new(device),
             settle: settle::Settle::default(),
             draw_counter: stats::DrawCounter::default(),
-            last_counts: (0, 0),
+            last_counts: (0, 0, 0),
+            slim_streams: true,
             last_shadow_tiles: Vec::new(),
             cpu_timings: Vec::new(),
             gpu_timer: None,
@@ -1618,6 +1624,7 @@ impl Renderer {
 
     /// Uploads a mesh's vertices and indices: into the shared pool when `pooled` (rigid
     /// meshes; [`crate::mesh_pool`]) and it has room, otherwise into buffers of its own.
+    /// Rigid meshes also get their slim vertex stream (see [`SlimVertex`]).
     fn upload_geometry(&mut self, ctx: &GpuContext, data: &MeshData, pooled: bool) -> Geometry {
         let counts = u32::try_from(data.vertices.len())
             .ok()
@@ -1635,6 +1642,11 @@ impl Renderer {
                 bytemuck::cast_slice(&data.vertices),
             );
             ctx.queue.write_buffer(
+                &page.slim,
+                u64::from(slot.base_vertex) * SlimVertex::STRIDE,
+                bytemuck::cast_slice(&SlimVertex::from_vertices(&data.vertices)),
+            );
+            ctx.queue.write_buffer(
                 &page.index,
                 u64::from(slot.first_index) * 4,
                 bytemuck::cast_slice(&data.indices),
@@ -1642,6 +1654,14 @@ impl Renderer {
             return Geometry::Pooled(slot);
         }
         Geometry::Own {
+            slim: (pooled && !data.vertices.is_empty()).then(|| {
+                ctx.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("mesh slim vertices"),
+                        contents: bytemuck::cast_slice(&SlimVertex::from_vertices(&data.vertices)),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    })
+            }),
             vertex: ctx
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2355,6 +2375,14 @@ impl Renderer {
         }
     }
 
+    /// Whether the depth prepass and shadow casters of opaque rigid meshes read the slim
+    /// vertex stream ([`SlimVertex`]: position and normal, 20 bytes a vertex) instead of
+    /// the whole vertex (64 bytes). On by default; switching it off draws the same image
+    /// from the whole vertices, for comparisons and measurements.
+    pub fn set_slim_vertex_streams(&mut self, enabled: bool) {
+        self.slim_streams = enabled;
+    }
+
     /// What the last rendered frame cost: draw calls, triangles and (while
     /// GPU timing is on and the GPU supports timestamp queries) GPU time per
     /// pass group and of the passes inside them (shadow cascades, forward
@@ -2364,6 +2392,7 @@ impl Renderer {
         FrameStats {
             draw_calls: self.last_counts.0,
             triangles: self.last_counts.1,
+            slim_draw_calls: self.last_counts.2,
             gpu_passes: latest.map(|m| m.groups.clone()),
             gpu_details: latest.map(|m| m.details.clone()),
             gpu_draws: latest.and_then(|m| m.draws.clone()),

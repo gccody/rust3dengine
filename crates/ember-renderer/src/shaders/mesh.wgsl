@@ -114,6 +114,48 @@ fn vs_shadow(in: VertexIn) -> @builtin(position) vec4<f32> {
     return view.view_proj * displaced_world(instance_indices[in.instance], in.position, in.normal, in.uv, in.color);
 }
 
+// The slim vertex stream (`SlimVertex`): what the prepass and shadow casters of opaque
+// rigid meshes read with the built-in shader (no custom `vertex` hook), 20 bytes a vertex
+// instead of 64.
+struct SlimIn {
+    @location(0) position: vec3<f32>,
+    // Snorm16x4, w unused.
+    @location(1) normal: vec4<f32>,
+    @builtin(instance_index) instance: u32,
+};
+
+// Only the position of the slim stream (shadow casters).
+struct SlimPositionIn {
+    @location(0) position: vec3<f32>,
+    @builtin(instance_index) instance: u32,
+};
+
+struct SlimOut {
+    // Computed exactly as in `finish_vertex`, so the forward pass meets the same depth.
+    @builtin(position) @invariant clip: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) @interpolate(flat) draw: u32,
+};
+
+@vertex
+fn vs_prepass_slim(in: SlimIn) -> SlimOut {
+    let draw = instance_indices[in.instance];
+    let d = draws[draw];
+    let world = displaced_world(draw, in.position, in.normal.xyz, vec2<f32>(0.0), vec4<f32>(1.0));
+    let nm = mat3x3<f32>(d.normal_matrix[0].xyz, d.normal_matrix[1].xyz, d.normal_matrix[2].xyz);
+    var out: SlimOut;
+    out.clip = view.view_proj * world;
+    out.normal = nm * in.normal.xyz;
+    out.draw = draw;
+    return out;
+}
+
+@vertex
+fn vs_shadow_slim(in: SlimPositionIn) -> @builtin(position) vec4<f32> {
+    let draw = instance_indices[in.instance];
+    return view.view_proj * displaced_world(draw, in.position, vec3<f32>(0.0, 1.0, 0.0), vec2<f32>(0.0), vec4<f32>(1.0));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Skinning and morph targets.
 
@@ -246,18 +288,29 @@ fn vs_outline_deformed(in: DeformedIn) -> OutlineOut {
 
 // Depth + view-space normal prepass (feeds SSAO).
 fn prepass_normal(in: VertexOut, front: bool) -> vec4<f32> {
-    var n = normalize(in.normal);
+    return pack_world_normal(in.normal, in.draw, front);
+}
+
+fn pack_world_normal(normal: vec3<f32>, draw: u32, front: bool) -> vec4<f32> {
+    var n = normalize(normal);
     if !front {
         n = -n;
     }
     let vn = normalize((view.view * vec4<f32>(n, 0.0)).xyz);
     // Octahedral normal and the draw's decal layers (`normal_pack.wgsl`).
-    return pack_prepass_normal(vn, u32(draws[in.draw].emissive.w));
+    return pack_prepass_normal(vn, u32(draws[draw].emissive.w));
 }
 
 @fragment
 fn fs_prepass(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     return prepass_normal(in, facing(in, front));
+}
+
+// The prepass of the slim stream. Rigid vertices are never mirrored by skinning, so the
+// rasterizer's facing is the surface's (see `facing`).
+@fragment
+fn fs_prepass_slim(in: SlimOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return pack_world_normal(in.normal, in.draw, front);
 }
 
 // ---------------------------------------------------------------------------------------------

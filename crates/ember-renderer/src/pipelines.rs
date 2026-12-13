@@ -20,7 +20,7 @@ use crate::gpu_util::{
     HDR_FORMAT, NORMAL_FORMAT, SHADOW_FORMAT, float_texture, fullscreen_pipeline, layout,
     sampler_entry, shader, src, storage_entry, texture_entry, uniform_entry,
 };
-use crate::mesh::{SkinVertex, Vertex};
+use crate::mesh::{SkinVertex, SlimVertex, Vertex};
 use crate::uniforms::LineVertex;
 
 /// Fragment stage of a mesh pipeline: entry point, color target format (none for
@@ -79,6 +79,18 @@ pub(crate) struct ShadowPipelines {
     pub shadow_closed: [wgpu::RenderPipeline; 2],
     /// Shadow casters with alpha-masked materials.
     pub shadow_mask: wgpu::RenderPipeline,
+    /// `shadow` and `shadow_closed` reading the slim vertex stream ([`SlimVertex`]): the
+    /// built-in rigid flavour only (custom `vertex` hooks need the whole vertex).
+    pub slim: Option<SlimShadowPipelines>,
+}
+
+/// Shadow pipelines of opaque rigid casters that read the slim vertex stream.
+#[derive(Debug)]
+pub(crate) struct SlimShadowPipelines {
+    /// Like [`ShadowPipelines::shadow`].
+    pub shadow: wgpu::RenderPipeline,
+    /// Like [`ShadowPipelines::shadow_closed`].
+    pub shadow_closed: [wgpu::RenderPipeline; 2],
 }
 
 /// Forward-pass pipelines of one vertex flavour and sample count.
@@ -88,6 +100,9 @@ pub(crate) struct ForwardPipelines {
     pub prepass: [wgpu::RenderPipeline; 4],
     /// Prepass for alpha-masked materials (alpha test, needs the material group).
     pub prepass_mask: [wgpu::RenderPipeline; 4],
+    /// `prepass` reading the slim vertex stream ([`SlimVertex`]): the built-in rigid
+    /// flavour only (custom `vertex` hooks need the whole vertex).
+    pub prepass_slim: Option<[wgpu::RenderPipeline; 4]>,
     pub main: [wgpu::RenderPipeline; 4],
     /// Alpha-blended materials (premultiplied, no depth writes).
     pub blend: [wgpu::RenderPipeline; 4],
@@ -326,6 +341,17 @@ const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
     4 => Float32x4
 ];
 
+/// The slim stream ([`SlimVertex`]): position and normal.
+const SLIM_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
+    0 => Float32x3,
+    1 => Snorm16x4
+];
+
+/// The slim stream's position only (shadow casters).
+const SLIM_POSITION_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![
+    0 => Float32x3
+];
+
 const SKIN_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![
     5 => Uint16x4,
     6 => Float32x4
@@ -445,6 +471,10 @@ enum VertexStage {
     /// Projected into a tile of a surface capture atlas (`vs_surface`, see
     /// `renderer/gi_surface.rs`).
     Surface,
+    /// Prepass of the slim stream (`vs_prepass_slim`; rigid meshes only).
+    SlimPrepass,
+    /// Shadow casters of the slim stream (`vs_shadow_slim`; rigid meshes only).
+    SlimShadow,
 }
 
 impl Pipelines {
@@ -462,12 +492,24 @@ impl Pipelines {
                 attributes: &SKIN_ATTRIBUTES,
             }),
         ];
-        let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] = if d.deformed {
-            &deformed_buffers
-        } else {
-            &rigid_buffers
+        let slim_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: SlimVertex::STRIDE,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: if d.vertex == VertexStage::SlimShadow {
+                &SLIM_POSITION_ATTRIBUTES
+            } else {
+                &SLIM_ATTRIBUTES
+            },
+        })];
+        let buffers: &[Option<wgpu::VertexBufferLayout<'_>>] = match d.vertex {
+            VertexStage::SlimPrepass | VertexStage::SlimShadow => &slim_buffers,
+            _ if d.deformed => &deformed_buffers,
+            _ => &rigid_buffers,
         };
         let vs = match (d.deformed, d.vertex) {
+            // Built for rigid flavours only (`build_forward`, `build_shadow`).
+            (_, VertexStage::SlimPrepass) => "vs_prepass_slim",
+            (_, VertexStage::SlimShadow) => "vs_shadow_slim",
             (false, VertexStage::Main) => "vs_main",
             (false, VertexStage::Shadow) => "vs_shadow",
             (false, VertexStage::Wire) => "vs_wire",
@@ -1257,40 +1299,55 @@ impl Pipelines {
         };
         // Open casters render both faces (the winding of mirrored transforms is irrelevant);
         // closed ones cull the faces towards the light.
-        let depth_only = |label: &str, cull: Option<wgpu::Face>, front: wgpu::FrontFace| {
-            Self::mesh_pipeline(
-                device,
-                &MeshPipelineDesc {
-                    label,
-                    module,
-                    layout: if custom {
-                        &layouts.masked
-                    } else {
-                        &layouts.depth_only
+        let depth_only =
+            |label: &str, cull: Option<wgpu::Face>, front: wgpu::FrontFace, vertex: VertexStage| {
+                Self::mesh_pipeline(
+                    device,
+                    &MeshPipelineDesc {
+                        label,
+                        module,
+                        layout: if custom {
+                            &layouts.masked
+                        } else {
+                            &layouts.depth_only
+                        },
+                        fragment: None,
+                        depth: shadow_depth.clone(),
+                        raster: (cull, front),
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        deformed,
+                        vertex,
+                        samples: 1,
                     },
-                    fragment: None,
-                    depth: shadow_depth.clone(),
-                    raster: (cull, front),
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    deformed,
-                    vertex: VertexStage::Shadow,
-                    samples: 1,
-                },
+                )
+            };
+        let shadow_set = |vertex: VertexStage| {
+            (
+                depth_only("shadow pipeline", None, wgpu::FrontFace::Ccw, vertex),
+                [
+                    depth_only(
+                        "closed shadow pipeline",
+                        Some(wgpu::Face::Front),
+                        wgpu::FrontFace::Ccw,
+                        vertex,
+                    ),
+                    depth_only(
+                        "closed mirrored shadow pipeline",
+                        Some(wgpu::Face::Front),
+                        wgpu::FrontFace::Cw,
+                        vertex,
+                    ),
+                ],
             )
         };
-        let shadow = depth_only("shadow pipeline", None, wgpu::FrontFace::Ccw);
-        let shadow_closed = [
-            depth_only(
-                "closed shadow pipeline",
-                Some(wgpu::Face::Front),
-                wgpu::FrontFace::Ccw,
-            ),
-            depth_only(
-                "closed mirrored shadow pipeline",
-                Some(wgpu::Face::Front),
-                wgpu::FrontFace::Cw,
-            ),
-        ];
+        let (shadow, shadow_closed) = shadow_set(VertexStage::Shadow);
+        let slim = (!deformed && !custom).then(|| {
+            let (shadow, shadow_closed) = shadow_set(VertexStage::SlimShadow);
+            SlimShadowPipelines {
+                shadow,
+                shadow_closed,
+            }
+        });
         let shadow_mask = Self::mesh_pipeline(
             device,
             &MeshPipelineDesc {
@@ -1315,6 +1372,7 @@ impl Pipelines {
             shadow,
             shadow_closed,
             shadow_mask,
+            slim,
         }
     }
 
@@ -1328,12 +1386,13 @@ impl Pipelines {
     ) -> ForwardPipelines {
         let reversed_write = depth_state(true, wgpu::CompareFunction::Greater);
         let reversed_test = depth_state(false, wgpu::CompareFunction::GreaterEqual);
-        let build = |label: &str,
-                     pl: &wgpu::PipelineLayout,
-                     entry: &str,
-                     format: wgpu::TextureFormat,
-                     blend: Option<wgpu::BlendState>,
-                     depth: &wgpu::DepthStencilState| {
+        let build_with = |label: &str,
+                          pl: &wgpu::PipelineLayout,
+                          entry: &str,
+                          format: wgpu::TextureFormat,
+                          blend: Option<wgpu::BlendState>,
+                          depth: &wgpu::DepthStencilState,
+                          vertex: VertexStage| {
             MESH_VARIANTS.map(|raster| {
                 Self::mesh_pipeline(
                     device,
@@ -1351,13 +1410,32 @@ impl Pipelines {
                         raster,
                         topology: wgpu::PrimitiveTopology::TriangleList,
                         deformed,
-                        vertex: VertexStage::Main,
+                        vertex,
                         samples,
                     },
                 )
             })
         };
+        let build = |label: &str,
+                     pl: &wgpu::PipelineLayout,
+                     entry: &str,
+                     format: wgpu::TextureFormat,
+                     blend: Option<wgpu::BlendState>,
+                     depth: &wgpu::DepthStencilState| {
+            build_with(label, pl, entry, format, blend, depth, VertexStage::Main)
+        };
         ForwardPipelines {
+            prepass_slim: (!deformed && !custom).then(|| {
+                build_with(
+                    "slim prepass pipeline",
+                    &layouts.depth_only,
+                    "fs_prepass_slim",
+                    NORMAL_FORMAT,
+                    None,
+                    &reversed_write,
+                    VertexStage::SlimPrepass,
+                )
+            }),
             prepass: build(
                 "prepass pipeline",
                 if custom {

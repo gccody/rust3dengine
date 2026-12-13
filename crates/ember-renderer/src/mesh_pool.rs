@@ -14,10 +14,14 @@
 //! a page of its own. Freed ranges are reused (first fit, neighbours merged) and a page
 //! with nothing left in it is released, except the newest.
 //!
+//! Each page also holds a [`SlimVertex`] copy of its vertices at the same positions, the
+//! stream the depth prepass and shadow casters of opaque rigid meshes read (a third of the
+//! bytes per vertex; see `SlimVertex`).
+//!
 //! Deformed meshes keep their own buffers: their skin stream and morph deltas are indexed
 //! from vertex 0, and a `base_vertex` would shift those reads too.
 
-use crate::mesh::Vertex;
+use crate::mesh::{SlimVertex, Vertex};
 
 /// Vertices of the first page (4 MiB).
 const FIRST_PAGE_VERTICES: u32 = 1 << 16;
@@ -99,6 +103,8 @@ impl Ranges {
 #[derive(Debug)]
 pub(crate) struct Page {
     pub vertex: wgpu::Buffer,
+    /// The [`SlimVertex`] copies of `vertex`, at the same vertex positions.
+    pub slim: wgpu::Buffer,
     pub index: wgpu::Buffer,
     vertices: Ranges,
     indices: Ranges,
@@ -155,6 +161,12 @@ impl MeshPool {
             vertex: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mesh pool vertices"),
                 size: u64::from(page_vertices) * vertex_size,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            slim: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mesh pool slim vertices"),
+                size: u64::from(page_vertices) * SlimVertex::STRIDE,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),

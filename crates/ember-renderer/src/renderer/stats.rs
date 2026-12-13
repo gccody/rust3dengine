@@ -198,6 +198,9 @@ pub struct FrameStats {
     pub draw_calls: u32,
     /// Triangles submitted by those draws (instances included).
     pub triangles: u64,
+    /// Those draw calls that read the slim vertex stream (`SlimVertex`): depth prepass and
+    /// shadow draws of opaque rigid meshes.
+    pub slim_draw_calls: u32,
     /// GPU time per pass group of a recent frame, or `None` when the device
     /// cannot measure it (or no measurement has arrived yet).
     pub gpu_passes: Option<Vec<PassTiming>>,
@@ -233,6 +236,7 @@ impl FrameStats {
 pub(crate) struct DrawCounter {
     draws: AtomicU32,
     triangles: AtomicU64,
+    slim: AtomicU32,
 }
 
 impl DrawCounter {
@@ -240,6 +244,12 @@ impl DrawCounter {
     pub(crate) fn reset(&self) {
         self.draws.store(0, Ordering::Relaxed);
         self.triangles.store(0, Ordering::Relaxed);
+        self.slim.store(0, Ordering::Relaxed);
+    }
+
+    /// Counts one of the draws as reading the slim vertex stream.
+    pub(crate) fn add_slim(&self) {
+        self.slim.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts one draw of `instances` instances of `index_count` indices.
@@ -251,11 +261,12 @@ impl DrawCounter {
         );
     }
 
-    /// The counts so far.
-    pub(crate) fn get(&self) -> (u32, u64) {
+    /// The counts so far: draws, triangles, slim draws.
+    pub(crate) fn get(&self) -> (u32, u64, u32) {
         (
             self.draws.load(Ordering::Relaxed),
             self.triangles.load(Ordering::Relaxed),
+            self.slim.load(Ordering::Relaxed),
         )
     }
 }
@@ -953,9 +964,10 @@ mod tests {
         let c = DrawCounter::default();
         c.add(36, 10);
         c.add(6, 1);
-        assert_eq!(c.get(), (2, 122));
+        c.add_slim();
+        assert_eq!(c.get(), (2, 122, 1));
         c.reset();
-        assert_eq!(c.get(), (0, 0));
+        assert_eq!(c.get(), (0, 0, 0));
     }
 
     #[test]

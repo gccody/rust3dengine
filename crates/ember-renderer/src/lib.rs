@@ -105,7 +105,7 @@ pub use lighting::{
     IrradianceVolumeDesc, IrradianceVolumeHandle, LightingQuality, MAX_FOG_TILES, ProbeSh,
     ScreenSpaceGiSettings, ScreenSpaceReflectionSettings, VolumetricFogSettings,
 };
-pub use mesh::{Aabb, MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, Vertex};
+pub use mesh::{Aabb, MAX_MORPH_TARGETS, MeshData, MorphTarget, SkinVertex, SlimVertex, Vertex};
 pub use particles::{MAX_SOFT_DISTANCE, ParticleBatch, ParticleBlendMode, ParticleInstance};
 pub use settings::{
     AutoExposureSettings, BloomSettings, ColorGradingSettings, DepthOfFieldSettings, DofQuality,

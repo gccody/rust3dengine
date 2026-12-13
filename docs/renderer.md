@@ -42,6 +42,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `render_with_format(..)` | The same, for a target with another color format (pipelines are created on first use) |
 | `render_to_rgba(ctx, frame, w, h)` | Offscreen render and readback: tightly packed sRGB RGBA8 |
 | `frame_stats()` | `FrameStats { draw_calls, triangles, gpu_passes, gpu_details, gpu_draws, … }` of the last frame (see *Frame statistics*) |
+| `set_slim_vertex_streams(bool)` | Prepass and shadow draws of opaque rigid meshes read the 20-byte slim vertex stream: on by default; off draws the same image from the whole vertex (see *Batching* under the frame steps) |
 | `set_draw_timing(bool)` / `request_draw_timing()` | Per-draw GPU timings of the forward draws: off by default (see *Frame statistics*) |
 | `set_gpu_timing(GpuTiming)` / `request_gpu_timing()` / `gpu_timing_active()` | GPU pass timing: off by default, on while asked for (see *Frame statistics*) |
 | `set_color_lut(ctx, Option<&ColorLut>)` | The 3D LUT of the color grading (`ColorLut::from_cube`, `from_strip_image`, `from_file_bytes`, `identity`; `with_input(LutInput::AcesCct)` makes it an HDR LUT, see *Color grading*) |
@@ -164,6 +165,21 @@ strip parsing).
    is the newest. Creating a pooled mesh writes through the queue, so it calls the queue gate
    (see *Preparing and recording separately*). Deformed meshes keep their own buffers: their
    skin stream and morph deltas are indexed from vertex 0.
+   Rigid meshes also upload a **slim vertex stream** (`SlimVertex`, 20 bytes: the position as
+   `Float32x3` and the normal as `Snorm16x4`) next to the whole vertex (64 bytes), at the same
+   vertex positions of the page. The depth prepass and the shadow casters of opaque rigid
+   draws with the built-in shader read it (`vs_prepass_slim`, `vs_shadow_slim`); masked
+   materials (which sample the base color), fading draws (masked), deformed meshes and custom
+   shaders (whose `vertex` hook sees every attribute) keep the whole vertex, in the same passes.
+   Those passes draw every visible mesh again and need only where a vertex is and which way it
+   faces, so they fetched mostly attributes they threw away. The position is copied exactly
+   and transformed with the same expression as `vs_main` (`@invariant`), so the forward pass
+   meets the prepass depth bit for bit. Strata on an RTX 3080: depth prepass 0.197 -> 0.174
+   ms standing, 0.300 -> 0.273 ms flying (the shadow passes there are not bound by vertex
+   fetch and did not change); it costs 20 more bytes of video memory per rigid vertex.
+   `Renderer::set_slim_vertex_streams(false)` draws from the whole vertex instead (for
+   comparisons; `tests/slim_streams.rs` checks both give the same image) and
+   `FrameStats::slim_draw_calls` counts the draws that read the slim stream.
 3. **Uniforms.** A dynamic-offset uniform buffer holds 69 view slots: the camera, one slot per
    cascade and one per local shadow atlas tile. Other uniform blocks are lights (sun, cascades,
    4 extra directional lights, 128 local lights, 64 shadow tiles; ~15 KiB), fog, SSAO, bloom,
@@ -636,7 +652,8 @@ budget here; a bake with saved surfaces skips them).
 
 `Renderer::frame_stats()` reports the last frame (reflection probe captures excluded):
 `draw_calls` and `triangles` count the mesh draws of the shadow, depth prepass, forward and
-outline passes (instances included; full-screen passes are not counted),
+outline passes (instances included; full-screen passes are not counted), `slim_draw_calls`
+those of them that read the slim vertex stream,
 `shadow_cascades_rendered` the sun cascades rendered (unchanged ones keep their depth, see
 *Reused cascades*), and `gpu_passes`
 holds the GPU time of seven pass groups (`GPU_PASS_GROUPS`: shadows, depth prepass, ambient
