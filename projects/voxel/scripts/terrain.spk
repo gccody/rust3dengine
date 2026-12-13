@@ -1,60 +1,141 @@
-// Strata - the block world: generation, chunk meshes, edits and saving.
+// Strata - the endless block world: chunk streaming, generation, meshes,
+// edits and saving.
 //
-// The world is one flat array of block types (128 x 48 x 128). It is
-// generated a few hundred columns per frame (value-noise hills, ridges of
-// frost-capped rock, dune lowlands, trees), then cut into 16 x 16 chunks,
-// each an entity whose mesh this script builds with `set_mesh_data`: one
-// quad per block face that touches air, textured from the atlas and
-// darkened at its corners by the blocks around it (ambient occlusion). A
-// chunk's mesh collider follows each rebuilt mesh, so the player walks on
-// exactly what is drawn.
+// The world has no edges. Chunks (16 x 64 x 16 blocks) are generated and
+// meshed around the player, nearest first, a few a frame, and dropped again
+// once they are well behind it, so memory, entities and GPU meshes stay
+// bounded however far the player goes. Terrain is a pure function of the
+// seed and the column (see blocks.spk), so a chunk that comes back into
+// view is simply generated again; only the player's edits are kept.
 //
-// Edits (`set_block`) rebuild the chunk and the neighbours whose faces or
-// shading the block touches, before any other queued chunk. Only edits are
-// saved: the terrain comes back from the seed.
+// Block coordinates are ints and can be huge. The engine's float
+// coordinates are not: they are kept small by a floating origin. A chunk
+// entity sits at its chunk's corner minus `origin`, and when the player
+// strays `recenter_distance` blocks from the engine's zero the origin moves
+// with it (`shift_origin`): every chunk entity and the player move back by
+// the same whole number of chunks in one step, which nothing on screen
+// shows. Physics and rendering therefore always work near zero, at full
+// float precision, even billions of blocks out.
+//
+// Speed. Generation takes a whole chunk's ground heights at once
+// (blocks.chunk_heights) and fills the array column by column; trees are
+// only looked for where a cheap hash allows one. Meshing first copies the
+// chunk and a one-block border from its eight neighbours into a padded
+// scratch grid, so the hot loop reads only fixed offsets (no bounds
+// checks, no chunk lookups), skips the layers buried under the lowest
+// ground, and ambient occlusion is a few table lookups per corner. The hot
+// functions read arrays through locals, which keeps them compiled by the
+// JIT. Only chunks around the player get mesh colliders (rebuilt with
+// their meshes, the next ring built ahead one per frame); the rest are
+// only drawn. Freed chunks hand their arrays and entities to the next
+// chunk that loads. Generating and meshing a chunk takes well under a
+// millisecond, a few of each per frame.
 
 import "scripts/blocks.spk"
 
 export var seed: int = 1337
 export var block_material: material = "assets/materials/blocks.material.ron"
-export var columns_per_frame: int = 1024
-export var chunks_per_frame: int = 4
+/// Chunks drawn around the player (radius).
+export var view_distance: int = 10
+/// Chunks around the player's chunk that have colliders.
+export var collider_distance: int = 1
+/// Colliders are also built ahead, one chunk further out, one per frame,
+/// so crossing into a chunk finds them ready instead of building three at
+/// once.
+export var collider_prefetch: int = 1
+/// Chunk generations and meshes per frame while playing.
+export var generate_per_frame: int = 3
+export var mesh_per_frame: int = 3
+/// The same while the loading screen shows.
+export var loading_per_frame: int = 16
+/// Chunks (radius) meshed before play starts.
+export var ready_distance: int = 3
+/// Distance (blocks) from the engine's zero that moves the origin.
+export var recenter_distance: int = 256
+/// The entity the world streams around.
+export var focus_name: str = "Player"
+/// Where a new world starts (block column).
+export var spawn_x: int = 8
+export var spawn_z: int = 8
 export var save_slot: str = "world"
 
 // Read by the player, the HUD and the tests.
 export var ready: bool = false
 export var progress: float = 0.0
-export var chunks_meshed: int = 0
+export var origin_x: int = 0
+export var origin_z: int = 0
+export var center_x: int = 0
+export var center_z: int = 0
+export var streaming: bool = true
+export var loaded_chunks: int = 0
+export var meshed_chunks: int = 0
+export var visible_chunks: int = 0
+export var collider_chunks: int = 0
+export var chunk_entities: int = 0
+export var chunks_generated: int = 0
+export var chunks_unloaded: int = 0
 export var meshes_built: int = 0
 export var triangles: int = 0
 export var edit_count: int = 0
 export var loaded_save: bool = false
 
-const MAX_EDITS = 32000         // two ints each in one save array (65536)
-const CHUNK_COUNT = 64          // CHUNKS_X * CHUNKS_Z
+const SAVE_VERSION = 2
+const MAX_EDITS = 262144        // four save arrays of 65536 cells
+const SAVE_PART = 65536
+const MAX_EDITED_CHUNKS = 21845 // three ints each in one save array
 
-var voxels: [int] = []
-var chunks: [entity] = []
-var chunk_triangles: [int] = []
-var queued: [bool] = []
-var queue: [int] = []
-var gen_column = 0
-var generated = false
-var edits: {int: int} = {}
+// Slot states.
+const FREE = 0
+const LOADED = 1                // blocks generated
+const MESHED = 2                // blocks and mesh
 
-// Per face (+X, -X, +Y, -Y, +Z, -Z): the normal, then the four corners
-// (0/1 offsets in the block, counter-clockwise seen from outside, starting
-// bottom-left as the texture is seen).
-var normals: [int] = [1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 1, 0, 0, -1]
-var corners: [int] = [
-    1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1,
-    0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0,
-    0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0,
-    0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1,
-    0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1,
-    1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0,
-]
-// Texture coordinates of the corners within a tile (bottom-left first).
+// The padded scratch grid: a chunk plus a one-block border, plus a solid
+// layer under the world and an empty one over it.
+const PAD = 18
+const PAD_LAYER = 324           // PAD * PAD
+const PAD_SIZE = 21384          // PAD_LAYER * (HEIGHT + 2)
+
+// Chunk storage. Slot s owns the blocks chunk_data[s] (16 x 64 x 16,
+// see blocks.local_index) and entity slot_entity[s]; slot_at maps a chunk
+// key to its slot. A new slot's blocks are a copy of `empty_chunk` (one
+// bulk copy, not 16384 pushes).
+var chunk_data: [[int]] = []
+var empty_chunk: [int] = []
+var slot_cx: [int] = []
+var slot_cz: [int] = []
+var slot_state: [int] = []
+var slot_top: [int] = []        // highest y that may hold a block
+var slot_floor: [int] = []      // every block at or under this y is solid
+var slot_tris: [int] = []
+var slot_entity: [entity] = []
+var slot_drawn: [bool] = []     // has a mesh renderer
+var slot_shown: [bool] = []     // ... that is visible
+var slot_collides: [bool] = []
+var free_slots: [int] = []
+var slot_at: {int: int} = {}
+
+// Chunk offsets within the view, nearest first; `cursor` is the first one
+// that may still need work since the centre last moved.
+var ring_dx: [int] = []
+var ring_dz: [int] = []
+var view_count = 0
+var ready_count = 0
+var cursor = 0
+var centred = false
+var colliders_settled = false   // every collider wanted ahead is built
+var focus: entity
+var no_entity: entity
+
+// Edits by chunk key: packed (local index << 4 | block).
+var edits: {int: [int]} = {}
+
+// Meshing tables (see build_tables).
+var pad: [int] = []
+var face_step: [int] = []
+var corner_pos: [vec3] = []
+var ao_a: [int] = []
+var ao_b: [int] = []
+var tile_uv: [vec2] = []
 var corner_uv: [vec2] = [vec2(0, 0.125), vec2(0.125, 0.125), vec2(0.125, 0), vec2(0, 0)]
 // Brightness by ambient occlusion level (0: corner boxed in, 3: open).
 var ao_shade: [vec3] = [vec3(0.42, 0.42, 0.46), vec3(0.6, 0.6, 0.63), vec3(0.8, 0.8, 0.82), vec3(1, 1, 1)]
@@ -67,140 +148,481 @@ var m_idx: [int] = []
 var no_normals: [vec3] = []
 
 fn on_start() {
-    let total = blocks.LAYER * blocks.HEIGHT
-    for i in 0..total {
-        voxels.push(0)
-    }
-    for c in 0..CHUNK_COUNT {
-        let cx = c % blocks.CHUNKS_X
-        let cz = c / blocks.CHUNKS_X
-        let e = world.spawn(f"Chunk {cx},{cz}")
-        e.position = vec3(float(cx * blocks.CHUNK), 0, float(cz * blocks.CHUNK))
-        chunks.push(e)
-        chunk_triangles.push(0)
-        queued.push(false)
-    }
+    focus = world.find(focus_name)
+    build_tables()
+    build_ring()
     if save.load(save_slot) {
-        loaded_save = true
-        seed = save.get_int("seed", seed)
-        let empty: [int] = []
-        let flat = save.get_ints("edits", empty)
-        for k in 0..flat.len() / 2 {
-            edits[flat[k * 2]] = flat[k * 2 + 1]
+        if save.schema_version() == SAVE_VERSION {
+            loaded_save = true
+            seed = save.get_int("seed", seed)
+            spawn_x = save.get_int("x", spawn_x)
+            spawn_z = save.get_int("z", spawn_z)
+            load_edits()
+        } else {
+            print(f"Strata: the save in slot {save_slot} is from an older version; starting a new world")
         }
-        edit_count = edits.len()
     }
+    let limit = blocks.CHUNK_LIMIT << blocks.CHUNK_SHIFT
+    spawn_x = math.clamp(spawn_x, -limit, limit)
+    spawn_z = math.clamp(spawn_z, -limit, limit)
+    place_focus(spawn_x, spawn_z)
 }
 
 fn on_update(dt: float) {
-    if not generated {
-        generate_some()
+    if not focus.valid() {
         return
     }
-    var built = 0
-    while built < chunks_per_frame and queue.len() > 0 {
-        let c = queue.remove(0)
-        queued[c] = false
-        mesh_chunk(c)
-        built += 1
+    let p = focus.position
+    let cx = (origin_x + int(math.floor(p.x))) >> blocks.CHUNK_SHIFT
+    let cz = (origin_z + int(math.floor(p.z))) >> blocks.CHUNK_SHIFT
+    if not centred or cx != center_x or cz != center_z {
+        center_x = cx
+        center_z = cz
+        centred = true
+        cursor = 0
+        unload_far()
+        refit_slots()
+        colliders_settled = false
     }
-    if not ready and queue.len() == 0 {
-        ready = true
+    stream()
+    if not colliders_settled {
+        prefetch_collider()
     }
+}
+
+// ------------------------------------------------------------ streaming
+
+/// Chunk offsets within `view_distance`, sorted by distance.
+fn build_ring() {
+    let r = math.max(view_distance, 1)
+    var dxs: [int] = []
+    var dzs: [int] = []
+    var d2s: [int] = []
+    for dz in -r..r + 1 {
+        for dx in -r..r + 1 {
+            let d2 = dx * dx + dz * dz
+            if d2 <= r * r {
+                dxs.push(dx)
+                dzs.push(dz)
+                d2s.push(d2)
+            }
+        }
+    }
+    let ready_r = math.min(ready_distance, r)
+    for i in d2s.sorted_indices() {
+        ring_dx.push(dxs[i])
+        ring_dz.push(dzs[i])
+        if d2s[i] <= ready_r * ready_r {
+            ready_count += 1
+        }
+    }
+    view_count = ring_dx.len()
+}
+
+/// Generates and meshes the next chunks the view still lacks, nearest
+/// first, within this frame's budget.
+fn stream() {
+    var gen = generate_per_frame
+    var mesh = mesh_per_frame
     if not ready {
-        progress = 0.5 + 0.5 * float(chunks_meshed) / float(CHUNK_COUNT)
+        gen = loading_per_frame
+        mesh = loading_per_frame
+    }
+    while cursor < view_count and mesh > 0 {
+        let cx = center_x + ring_dx[cursor]
+        let cz = center_z + ring_dz[cursor]
+        let s = slot_of(cx, cz)
+        if s >= 0 and slot_state[s] == MESHED {
+            cursor += 1
+            continue
+        }
+        if math.abs(cx) > blocks.CHUNK_LIMIT or math.abs(cz) > blocks.CHUNK_LIMIT {
+            cursor += 1
+            continue
+        }
+        // A mesh needs the blocks of its eight neighbours (faces and
+        // corner shading at its edges).
+        gen = load_around(cx, cz, gen)
+        if gen < 0 {
+            break
+        }
+        mesh_slot(slot_of(cx, cz))
+        mesh -= 1
+        cursor += 1
+    }
+    streaming = cursor < view_count
+    if not ready {
+        progress = math.min(1.0, float(cursor) / float(math.max(ready_count, 1)))
+        if cursor >= ready_count {
+            ready = true
+        }
     }
 }
 
-// ------------------------------------------------------------- generation
-
-fn generate_some() {
-    let columns = blocks.SIZE_X * blocks.SIZE_Z
-    let end = math.min(gen_column + columns_per_frame, columns)
-    for c in gen_column..end {
-        let x = c % blocks.SIZE_X
-        let z = c / blocks.SIZE_X
-        let top = blocks.ground_height(x, z, seed)
-        var i = blocks.index(x, 0, z)
-        for y in 0..top + 1 {
-            voxels[i] = blocks.column_block(y, top)
-            i += blocks.LAYER
+/// Generates the missing chunks of the 3 x 3 around (cx, cz) with at most
+/// `budget` generations. Returns the budget left, or -1 if it ran out
+/// before all nine were there.
+fn load_around(cx: int, cz: int, budget: int) -> int {
+    var left = budget
+    for dz in -1..2 {
+        for dx in -1..2 {
+            if slot_of(cx + dx, cz + dz) < 0 {
+                if left == 0 {
+                    return -1
+                }
+                load_chunk(cx + dx, cz + dz)
+                left -= 1
+            }
         }
     }
-    gen_column = end
-    progress = 0.5 * float(gen_column) / float(columns)
-    if gen_column < columns {
+    return left
+}
+
+/// Frees the chunks two or more chunks beyond the view.
+fn unload_far() {
+    let keep = view_distance + 2
+    for s in 0..slot_state.len() {
+        if slot_state[s] == FREE {
+            continue
+        }
+        let dx = slot_cx[s] - center_x
+        let dz = slot_cz[s] - center_z
+        if dx * dx + dz * dz > keep * keep {
+            free_slot(s)
+        }
+    }
+}
+
+/// Shows the meshed chunks in view and hides the others (kept meshed
+/// until they unload, so turning back shows them at once), and gives the
+/// ones next to the centre colliders.
+fn refit_slots() {
+    for s in 0..slot_state.len() {
+        if slot_state[s] == MESHED {
+            fit_slot(s)
+        }
+    }
+}
+
+/// Chebyshev distance (in chunks) of slot `s` from the centre.
+fn ring_of(s: int) -> int {
+    return math.max(math.abs(slot_cx[s] - center_x), math.abs(slot_cz[s] - center_z))
+}
+
+/// Shows or hides slot `s` and gives it a collider when it is next to the
+/// centre; drops colliders that are beyond the prefetch ring.
+fn fit_slot(s: int) {
+    let dx = slot_cx[s] - center_x
+    let dz = slot_cz[s] - center_z
+    let e = slot_entity[s]
+    let show = dx * dx + dz * dz <= view_distance * view_distance
+    if show != slot_shown[s] {
+        e.visible = show
+        slot_shown[s] = show
+        if show {
+            visible_chunks += 1
+        } else {
+            visible_chunks -= 1
+        }
+    }
+    let ring = ring_of(s)
+    if slot_tris[s] > 0 and ring <= collider_distance {
+        set_collider(s, true)
+    } else if slot_tris[s] == 0 or ring > collider_distance + collider_prefetch {
+        set_collider(s, false)
+    }
+}
+
+fn set_collider(s: int, on: bool) {
+    if on == slot_collides[s] {
         return
     }
-    plant_trees()
-    for i, b in edits {
-        if i >= 0 and i < voxels.len() {
-            voxels[i] = b
-        }
+    let e = slot_entity[s]
+    if on {
+        e.add_mesh_collider("trimesh")
+        collider_chunks += 1
+    } else {
+        e.remove_component("mesh_collider")
+        collider_chunks -= 1
     }
-    // Chunks nearest the middle (where the player starts) first.
-    var order: [int] = []
-    var dist: [int] = []
-    for c in 0..CHUNK_COUNT {
-        let dx = c % blocks.CHUNKS_X * 2 - blocks.CHUNKS_X + 1
-        let dz = c / blocks.CHUNKS_X * 2 - blocks.CHUNKS_Z + 1
-        order.push(c)
-        dist.push(dx * dx + dz * dz)
-    }
-    for c in dist.sorted_indices() {
-        enqueue(order[c], false)
-    }
-    generated = true
+    slot_collides[s] = on
 }
 
-fn plant_trees() {
-    for z in 3..blocks.SIZE_Z - 3 {
-        for x in 3..blocks.SIZE_X - 3 {
-            if blocks.hash2(x, z, seed + 99) > 0.012 {
+/// Builds one missing collider of the prefetch ring, if any (the mesh of
+/// a chunk being meshed gets its collider later).
+fn prefetch_collider() {
+    let r = collider_distance + collider_prefetch
+    for dz in -r..r + 1 {
+        for dx in -r..r + 1 {
+            let s = slot_of(center_x + dx, center_z + dz)
+            if s >= 0 and slot_state[s] == MESHED and slot_tris[s] > 0 and not slot_collides[s] {
+                set_collider(s, true)
+                return
+            }
+        }
+    }
+    colliders_settled = true
+}
+
+// ---------------------------------------------------------------- slots
+
+/// The slot of chunk (cx, cz), or -1 when it is not loaded.
+fn slot_of(cx: int, cz: int) -> int {
+    return slot_at.get(blocks.chunk_key(cx, cz), -1)
+}
+
+fn chunk_position(s: int) -> vec3 {
+    let x = (slot_cx[s] << blocks.CHUNK_SHIFT) - origin_x
+    let z = (slot_cz[s] << blocks.CHUNK_SHIFT) - origin_z
+    return vec3(float(x), 0, float(z))
+}
+
+/// Loads chunk (cx, cz) into a free slot (or a new one) and generates it.
+fn load_chunk(cx: int, cz: int) {
+    var s = 0
+    if free_slots.len() > 0 {
+        s = free_slots.pop()
+    } else {
+        s = slot_state.len()
+        if empty_chunk.len() == 0 {
+            for i in 0..blocks.CHUNK_VOLUME {
+                empty_chunk.push(blocks.AIR)
+            }
+        }
+        chunk_data.push(empty_chunk.copy())
+        slot_cx.push(0)
+        slot_cz.push(0)
+        slot_state.push(FREE)
+        slot_top.push(0)
+        slot_floor.push(0)
+        slot_tris.push(0)
+        slot_entity.push(world.spawn("Chunk"))
+        slot_drawn.push(false)
+        slot_shown.push(false)
+        slot_collides.push(false)
+        chunk_entities += 1
+    }
+    slot_cx[s] = cx
+    slot_cz[s] = cz
+    slot_state[s] = LOADED
+    slot_at[blocks.chunk_key(cx, cz)] = s
+    let e = slot_entity[s]
+    e.name = f"Chunk {cx},{cz}"
+    e.position = chunk_position(s)
+    generate(s, cx, cz)
+    loaded_chunks += 1
+    chunks_generated += 1
+}
+
+/// Returns slot `s` to the pool: its entity loses its mesh and collider.
+fn free_slot(s: int) {
+    slot_at.remove(blocks.chunk_key(slot_cx[s], slot_cz[s]))
+    if slot_state[s] == MESHED {
+        meshed_chunks -= 1
+    }
+    slot_state[s] = FREE
+    let e = slot_entity[s]
+    e.name = "Chunk (free)"
+    if slot_collides[s] {
+        e.remove_component("mesh_collider")
+        slot_collides[s] = false
+        collider_chunks -= 1
+    }
+    if slot_drawn[s] {
+        e.remove_component("mesh_renderer")
+        slot_drawn[s] = false
+        if slot_shown[s] {
+            visible_chunks -= 1
+        }
+        slot_shown[s] = false
+    }
+    triangles -= slot_tris[s]
+    slot_tris[s] = 0
+    free_slots.push(s)
+    loaded_chunks -= 1
+    chunks_unloaded += 1
+}
+
+/// Moves the origin to (x, z) (rounded down to a chunk corner) and every
+/// chunk entity with it.
+fn set_origin(x: int, z: int) {
+    origin_x = (x >> blocks.CHUNK_SHIFT) << blocks.CHUNK_SHIFT
+    origin_z = (z >> blocks.CHUNK_SHIFT) << blocks.CHUNK_SHIFT
+    for s in 0..slot_state.len() {
+        if slot_state[s] != FREE {
+            slot_entity[s].position = chunk_position(s)
+        }
+    }
+}
+
+/// Puts the focus entity high over column (x, z), with the origin there.
+fn place_focus(x: int, z: int) {
+    set_origin(x, z)
+    if focus.valid() {
+        let fx = float(x - origin_x) + 0.5
+        let fz = float(z - origin_z) + 0.5
+        focus.position = vec3(fx, float(blocks.HEIGHT + 2), fz)
+    }
+}
+
+/// Moves the origin by (dx, dz) blocks (whole chunks), and the chunks with
+/// it. The caller moves the focus entity by the same amount.
+pub fn shift_origin(dx: int, dz: int) {
+    set_origin(origin_x + dx, origin_z + dz)
+}
+
+/// Sends the focus to column (x, z), however far: the origin moves there,
+/// the chunks around it stream in, and the focus waits high above the
+/// ground until they have (see `ground_ready`).
+pub fn teleport(x: int, z: int) {
+    let limit = blocks.CHUNK_LIMIT << blocks.CHUNK_SHIFT
+    place_focus(math.clamp(x, -limit, limit), math.clamp(z, -limit, limit))
+}
+
+// ----------------------------------------------------------- generation
+
+/// Fills slot `s` with chunk (cx, cz): terrain, trees, then the edits.
+///
+/// Hot code here and in the mesher reads arrays through locals and
+/// parameters, not globals: a global read inside a loop goes through a
+/// helper, which keeps the JIT from compiling the function.
+fn generate(s: int, cx: int, cz: int) {
+    let vx = chunk_data[s]
+    let x0 = cx << blocks.CHUNK_SHIFT
+    let z0 = cz << blocks.CHUNK_SHIFT
+    let old_top = slot_top[s]
+    let world_seed = seed
+    var top_max = 0
+    var floor = blocks.HEIGHT
+    let heights = blocks.chunk_heights(x0, z0, world_seed)
+    for lz in 0..blocks.CHUNK {
+        for lx in 0..blocks.CHUNK {
+            let top = heights[(lz << 4) + lx]
+            top_max = math.max(top_max, top)
+            floor = math.min(floor, top)
+            fill_column(vx, (lz << 4) + lx, top, old_top)
+        }
+    }
+    // Trees rooted up to two blocks outside the chunk reach into it.
+    for z in z0 - 2..z0 + blocks.CHUNK + 2 {
+        for x in x0 - 2..x0 + blocks.CHUNK + 2 {
+            if blocks.hash2(x, z, world_seed + 99) >= blocks.TREE_CHANCE {
                 continue
             }
-            let top = blocks.ground_height(x, z, seed)
-            if voxels[blocks.index(x, top, z)] != blocks.MOSS {
+            let top = blocks.ground_height(x, z, world_seed)
+            if blocks.has_tree(x, z, top, world_seed) {
+                let trunk = blocks.trunk_of(x, z, world_seed)
+                grow_tree(vx, x - x0, z - z0, top, trunk)
+                top_max = math.max(top_max, top + trunk + 2)
+            }
+        }
+    }
+    let empty: [int] = []
+    for cell in edits.get(blocks.chunk_key(cx, cz), empty) {
+        let li = cell >> 4
+        let b = cell & 15
+        vx[li] = b
+        if b != blocks.AIR {
+            top_max = math.max(top_max, li >> 8)
+        } else {
+            floor = math.min(floor, (li >> 8) - 1)
+        }
+    }
+    slot_top[s] = top_max
+    slot_floor[s] = floor
+}
+
+/// Writes one column whose ground is at `top`, clearing what a previous
+/// chunk left up to `old_top`.
+fn fill_column(vx: [int], start: int, top: int, old_top: int) {
+    var i = start
+    var upper = blocks.SOIL
+    var surface = blocks.MOSS
+    var rock_end = math.max(top - 3, 0)
+    if top <= blocks.DUNE_LINE {
+        upper = blocks.DUNE
+        surface = blocks.DUNE
+    } else if top >= blocks.FROST_LINE {
+        upper = blocks.ROCK
+        surface = blocks.FROST
+        rock_end = top
+    }
+    for y in 0..rock_end {
+        vx[i] = blocks.ROCK
+        i += 256
+    }
+    for y in rock_end..top {
+        vx[i] = upper
+        i += 256
+    }
+    vx[i] = surface
+    for y in top + 1..old_top + 1 {
+        i += 256
+        vx[i] = blocks.AIR
+    }
+}
+
+/// Writes the part of a tree rooted at local column (lx, lz) (possibly
+/// outside the chunk) that is inside the chunk.
+fn grow_tree(vx: [int], lx: int, lz: int, top: int, trunk: int) {
+    let inside = lx >= 0 and lx < blocks.CHUNK and lz >= 0 and lz < blocks.CHUNK
+    if inside {
+        for y in top + 1..top + 1 + trunk {
+            vx[blocks.local_index(lx, y, lz)] = blocks.BARK
+        }
+    }
+    let crown = top + trunk
+    for dy in -1..2 {
+        var r = 2
+        if dy == 1 { r = 1 }
+        for dz in -r..r + 1 {
+            let tz = lz + dz
+            if tz < 0 or tz >= blocks.CHUNK {
                 continue
             }
-            let trunk = 4 + int(blocks.hash2(z, x, seed + 5) * 2.0)
-            for y in top + 1..top + 1 + trunk {
-                voxels[blocks.index(x, y, z)] = blocks.BARK
-            }
-            let crown = top + trunk
-            for dy in -1..2 {
-                var r = 2
-                if dy == 1 { r = 1 }
-                for dz in -r..r + 1 {
-                    for dx in -r..r + 1 {
-                        if math.abs(dx) == r and math.abs(dz) == r and dy >= 0 {
-                            continue
-                        }
-                        let i = blocks.index(x + dx, crown + dy, z + dz)
-                        if voxels[i] == blocks.AIR {
-                            voxels[i] = blocks.CANOPY
-                        }
-                    }
+            for dx in -r..r + 1 {
+                let tx = lx + dx
+                if tx < 0 or tx >= blocks.CHUNK {
+                    continue
+                }
+                if math.abs(dx) == r and math.abs(dz) == r and dy >= 0 {
+                    continue
+                }
+                let i = blocks.local_index(tx, crown + dy, tz)
+                if vx[i] == blocks.AIR {
+                    vx[i] = blocks.CANOPY
                 }
             }
-            voxels[blocks.index(x, crown + 2, z)] = blocks.CANOPY
         }
     }
+    if inside {
+        vx[blocks.local_index(lx, crown + 2, lz)] = blocks.CANOPY
+    }
 }
 
-// ----------------------------------------------------------------- access
+// --------------------------------------------------------------- access
 
-/// The block at (x, y, z); air outside the world.
+/// The block at (x, y, z); air where the world is not loaded.
 pub fn block(x: int, y: int, z: int) -> int {
-    if not blocks.inside(x, y, z) {
+    if y < 0 or y >= blocks.HEIGHT {
         return blocks.AIR
     }
-    return voxels[blocks.index(x, y, z)]
+    let s = slot_of(x >> blocks.CHUNK_SHIFT, z >> blocks.CHUNK_SHIFT)
+    if s < 0 {
+        return blocks.AIR
+    }
+    let li = blocks.local_index(x & blocks.CHUNK_MASK, y, z & blocks.CHUNK_MASK)
+    return chunk_data[s][li]
 }
 
-/// The height just above the highest solid block of column (x, z).
+/// The height just above the highest solid block of column (x, z), or -1
+/// when its chunk is not loaded.
 pub fn surface_y(x: int, z: int) -> int {
-    var y = blocks.HEIGHT - 1
+    let s = slot_of(x >> blocks.CHUNK_SHIFT, z >> blocks.CHUNK_SHIFT)
+    if s < 0 {
+        return -1
+    }
+    var y = slot_top[s]
     while y >= 0 {
         if block(x, y, z) != blocks.AIR {
             return y + 1
@@ -210,219 +632,431 @@ pub fn surface_y(x: int, z: int) -> int {
     return 0
 }
 
+/// Whether the chunk of column (x, z) is meshed and solid to walk on.
+pub fn ground_ready(x: int, z: int) -> bool {
+    let s = slot_of(x >> blocks.CHUNK_SHIFT, z >> blocks.CHUNK_SHIFT)
+    return s >= 0 and slot_state[s] == MESHED and slot_collides[s]
+}
+
+/// The entity drawing chunk (cx, cz), or an invalid one when it is not
+/// meshed.
+pub fn chunk_entity(cx: int, cz: int) -> entity {
+    let s = slot_of(cx, cz)
+    if s < 0 or slot_state[s] != MESHED {
+        return no_entity
+    }
+    return slot_entity[s]
+}
+
 /// Places block `b` (air breaks) at (x, y, z) and rebuilds the chunks it
-/// shows in. The bottom layer cannot be broken. Returns whether the world
-/// changed.
+/// shows in right away. The bottom layer cannot be broken, and only loaded
+/// chunks change. Returns whether the world changed.
 pub fn set_block(x: int, y: int, z: int, b: int) -> bool {
-    if not ready or not blocks.inside(x, y, z) or y == 0 {
+    if not ready or y <= 0 or y >= blocks.HEIGHT or b < 0 or b >= blocks.BLOCK_TYPES {
         return false
     }
-    if b < 0 or b >= blocks.BLOCK_TYPES {
+    let cx = x >> blocks.CHUNK_SHIFT
+    let cz = z >> blocks.CHUNK_SHIFT
+    let s = slot_of(cx, cz)
+    if s < 0 {
         return false
     }
-    let i = blocks.index(x, y, z)
-    if voxels[i] == b {
+    let lx = x & blocks.CHUNK_MASK
+    let lz = z & blocks.CHUNK_MASK
+    let li = blocks.local_index(lx, y, lz)
+    let vx = chunk_data[s]
+    if vx[li] == b {
         return false
     }
-    if not edits.has(i) and edits.len() >= MAX_EDITS {
+    if not record_edit(blocks.chunk_key(cx, cz), li, b) {
         return false
     }
-    voxels[i] = b
-    edits[i] = b
-    edit_count = edits.len()
+    vx[li] = b
+    if b != blocks.AIR and y > slot_top[s] {
+        slot_top[s] = y
+    }
+    if b == blocks.AIR and y - 1 < slot_floor[s] {
+        slot_floor[s] = y - 1
+    }
     // The block's own chunk, then the neighbours whose faces or corner
     // shading it touches (one block across a chunk edge).
-    let cx = x / blocks.CHUNK
-    let cz = z / blocks.CHUNK
-    let lx = x % blocks.CHUNK
-    let lz = z % blocks.CHUNK
     var near_x = 0
     if lx == 0 { near_x = -1 }
-    if lx == blocks.CHUNK - 1 { near_x = 1 }
+    if lx == blocks.CHUNK_MASK { near_x = 1 }
     var near_z = 0
     if lz == 0 { near_z = -1 }
-    if lz == blocks.CHUNK - 1 { near_z = 1 }
-    enqueue_at(cx, cz, true)
-    if near_x != 0 { enqueue_at(cx + near_x, cz, true) }
-    if near_z != 0 { enqueue_at(cx, cz + near_z, true) }
-    if near_x != 0 and near_z != 0 { enqueue_at(cx + near_x, cz + near_z, true) }
+    if lz == blocks.CHUNK_MASK { near_z = 1 }
+    remesh(cx, cz)
+    if near_x != 0 { remesh(cx + near_x, cz) }
+    if near_z != 0 { remesh(cx, cz + near_z) }
+    if near_x != 0 and near_z != 0 { remesh(cx + near_x, cz + near_z) }
     return true
 }
 
-/// Writes the seed and the edits to the save slot.
-pub fn save_world() -> bool {
-    var flat: [int] = []
-    for i, b in edits {
-        flat.push(i)
-        flat.push(b)
+/// Notes block `b` at local index `li` of chunk `key`. False when the edit
+/// limits are reached.
+fn record_edit(key: int, li: int, b: int) -> bool {
+    if not edits.has(key) {
+        if edits.len() >= MAX_EDITED_CHUNKS or edit_count >= MAX_EDITS {
+            return false
+        }
+        let list: [int] = []
+        edits[key] = list
     }
+    let list = edits[key]
+    for j, cell in list {
+        if cell >> 4 == li {
+            list[j] = (li << 4) | b
+            return true
+        }
+    }
+    if edit_count >= MAX_EDITS {
+        return false
+    }
+    list.push((li << 4) | b)
+    edit_count += 1
+    return true
+}
+
+fn remesh(cx: int, cz: int) {
+    let s = slot_of(cx, cz)
+    if s >= 0 and slot_state[s] == MESHED {
+        mesh_slot(s)
+    }
+}
+
+// --------------------------------------------------------------- saving
+
+/// Writes the seed, column (x, z) to come back to and the edits to the
+/// save slot.
+pub fn save_world(x: int, z: int) -> bool {
+    var chunk_list: [int] = []
+    var cells: [int] = []
+    for key, list in edits {
+        if list.len() == 0 {
+            continue
+        }
+        chunk_list.push(key >> 32)
+        chunk_list.push((key << 32) >> 32)
+        chunk_list.push(list.len())
+        for cell in list {
+            cells.push(cell)
+        }
+    }
+    save.clear()
+    save.set_schema_version(SAVE_VERSION)
     save.set_int("seed", seed)
-    save.set_ints("edits", flat)
+    save.set_int("x", x)
+    save.set_int("z", z)
+    save.set_ints("chunks", chunk_list)
+    var parts = 0
+    var start = 0
+    while start < cells.len() {
+        let end = math.min(start + SAVE_PART, cells.len())
+        var part: [int] = []
+        for i in start..end {
+            part.push(cells[i])
+        }
+        save.set_ints(f"cells{parts}", part)
+        parts += 1
+        start = end
+    }
+    save.set_int("cell_parts", parts)
     return save.commit(save_slot)
 }
 
-fn enqueue_at(cx: int, cz: int, urgent: bool) {
-    if cx < 0 or cz < 0 or cx >= blocks.CHUNKS_X or cz >= blocks.CHUNKS_Z {
-        return
-    }
-    enqueue(cz * blocks.CHUNKS_X + cx, urgent)
-}
-
-fn enqueue(c: int, urgent: bool) {
-    if queued[c] {
-        if urgent {
-            queue.remove(queue.find(fn(q) => q == c))
-            queue.insert(0, c)
+/// Reads the edits of a loaded save, skipping anything malformed.
+fn load_edits() {
+    let empty: [int] = []
+    var cells: [int] = []
+    let parts = math.clamp(save.get_int("cell_parts", 0), 0, MAX_EDITS / SAVE_PART)
+    for p in 0..parts {
+        for cell in save.get_ints(f"cells{p}", empty) {
+            cells.push(cell)
         }
-        return
     }
-    queued[c] = true
-    if urgent {
-        queue.insert(0, c)
-    } else {
-        queue.push(c)
-    }
-}
-
-// ---------------------------------------------------------------- meshing
-
-/// 1 when (x, y, z) holds a block, else 0 (outside the world: open).
-fn occ(x: int, y: int, z: int) -> int {
-    if not blocks.inside(x, y, z) {
-        return 0
-    }
-    if voxels[blocks.index(x, y, z)] != blocks.AIR {
-        return 1
-    }
-    return 0
-}
-
-/// Ambient occlusion level (0 dark .. 3 open) of corner `k` of face `f`
-/// whose block's front neighbour is (fx, fy, fz).
-fn corner_ao(f: int, k: int, fx: int, fy: int, fz: int) -> int {
-    let c = f * 12 + k * 3
-    let n = f * 3
-    // Step towards the corner along the two axes in the face's plane.
-    var ax = 0
-    var ay = 0
-    var az = 0
-    var bx = 0
-    var by = 0
-    var bz = 0
-    if normals[n] != 0 {
-        ay = corners[c + 1] * 2 - 1
-        bz = corners[c + 2] * 2 - 1
-    } else if normals[n + 1] != 0 {
-        ax = corners[c] * 2 - 1
-        bz = corners[c + 2] * 2 - 1
-    } else {
-        ax = corners[c] * 2 - 1
-        by = corners[c + 1] * 2 - 1
-    }
-    let s1 = occ(fx + ax, fy + ay, fz + az)
-    let s2 = occ(fx + bx, fy + by, fz + bz)
-    if s1 == 1 and s2 == 1 {
-        return 0
-    }
-    return 3 - s1 - s2 - occ(fx + ax + bx, fy + ay + by, fz + az + bz)
-}
-
-fn emit_face(f: int, x: int, y: int, z: int, lx: int, lz: int, b: int) {
-    let n = f * 3
-    let fx = x + normals[n]
-    let fy = y + normals[n + 1]
-    let fz = z + normals[n + 2]
-    let a0 = corner_ao(f, 0, fx, fy, fz)
-    let a1 = corner_ao(f, 1, fx, fy, fz)
-    let a2 = corner_ao(f, 2, fx, fy, fz)
-    let a3 = corner_ao(f, 3, fx, fy, fz)
-    let origin = blocks.tile_origin(blocks.tile_of(b, f))
-    let base = m_pos.len()
-    for k in 0..4 {
-        let c = f * 12 + k * 3
-        m_pos.push(vec3(float(lx + corners[c]), float(y + corners[c + 1]), float(lz + corners[c + 2])))
-        m_uv.push(origin + corner_uv[k])
-    }
-    m_col.push(ao_shade[a0])
-    m_col.push(ao_shade[a1])
-    m_col.push(ao_shade[a2])
-    m_col.push(ao_shade[a3])
-    // Split along the brighter diagonal so corner shading stays symmetric.
-    if a0 + a2 >= a1 + a3 {
-        m_idx.push(base)
-        m_idx.push(base + 1)
-        m_idx.push(base + 2)
-        m_idx.push(base)
-        m_idx.push(base + 2)
-        m_idx.push(base + 3)
-    } else {
-        m_idx.push(base + 1)
-        m_idx.push(base + 2)
-        m_idx.push(base + 3)
-        m_idx.push(base + 1)
-        m_idx.push(base + 3)
-        m_idx.push(base)
-    }
-}
-
-fn mesh_chunk(c: int) {
-    let cx = c % blocks.CHUNKS_X
-    let cz = c / blocks.CHUNKS_X
-    let x0 = cx * blocks.CHUNK
-    let z0 = cz * blocks.CHUNK
-    m_pos.clear()
-    m_uv.clear()
-    m_col.clear()
-    m_idx.clear()
-    let layer = blocks.LAYER
-    let row = blocks.SIZE_X
-    for y in 0..blocks.HEIGHT {
-        for lz in 0..blocks.CHUNK {
-            let z = z0 + lz
-            var i = blocks.index(x0, y, z)
-            for lx in 0..blocks.CHUNK {
-                let b = voxels[i]
-                if b != blocks.AIR {
-                    let x = x0 + lx
-                    if x + 1 >= blocks.SIZE_X or voxels[i + 1] == blocks.AIR {
-                        emit_face(0, x, y, z, lx, lz, b)
-                    }
-                    if x == 0 or voxels[i - 1] == blocks.AIR {
-                        emit_face(1, x, y, z, lx, lz, b)
-                    }
-                    if y + 1 >= blocks.HEIGHT or voxels[i + layer] == blocks.AIR {
-                        emit_face(2, x, y, z, lx, lz, b)
-                    }
-                    if y > 0 and voxels[i - layer] == blocks.AIR {
-                        emit_face(3, x, y, z, lx, lz, b)
-                    }
-                    if z + 1 >= blocks.SIZE_Z or voxels[i + row] == blocks.AIR {
-                        emit_face(4, x, y, z, lx, lz, b)
-                    }
-                    if z == 0 or voxels[i - row] == blocks.AIR {
-                        emit_face(5, x, y, z, lx, lz, b)
-                    }
+    let chunk_list = save.get_ints("chunks", empty)
+    var next = 0
+    for k in 0..chunk_list.len() / 3 {
+        let cx = chunk_list[k * 3]
+        let cz = chunk_list[k * 3 + 1]
+        let n = chunk_list[k * 3 + 2]
+        if n < 0 or next + n > cells.len() {
+            break
+        }
+        if math.abs(cx) <= blocks.CHUNK_LIMIT and math.abs(cz) <= blocks.CHUNK_LIMIT {
+            let key = blocks.chunk_key(cx, cz)
+            for i in next..next + n {
+                let cell = cells[i]
+                let li = cell >> 4
+                if li >= 0 and li < blocks.CHUNK_VOLUME and (cell & 15) < blocks.BLOCK_TYPES {
+                    record_edit(key, li, cell & 15)
                 }
-                i += 1
+            }
+        }
+        next += n
+    }
+}
+
+// -------------------------------------------------------------- meshing
+
+/// Fills the meshing tables: pad index steps per face, corner positions,
+/// the two in-plane steps towards each corner (ambient occlusion) and the
+/// atlas tile of every block face.
+fn build_tables() {
+    for i in 0..PAD_SIZE {
+        pad.push(blocks.AIR)
+    }
+    // Under the world: solid, so its bottom faces are never built.
+    for i in 0..PAD_LAYER {
+        pad[i] = blocks.ROCK
+    }
+    face_step = [1, -1, PAD_LAYER, -PAD_LAYER, PAD, -PAD]
+    // Per face (+X, -X, +Y, -Y, +Z, -Z) the four corners (0/1 offsets in
+    // the block), counter-clockwise seen from outside, starting bottom-left
+    // as the texture is seen.
+    let corners = [
+        1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1,
+        0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0,
+        0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0,
+        0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1,
+        0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1,
+        1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0,
+    ]
+    for f in 0..6 {
+        for k in 0..4 {
+            let c = f * 12 + k * 3
+            let x = corners[c] * 2 - 1
+            let y = corners[c + 1] * 2 - 1
+            let z = corners[c + 2] * 2 - 1
+            corner_pos.push(vec3(float(corners[c]), float(corners[c + 1]), float(corners[c + 2])))
+            // Step towards the corner along the two axes in the face's plane.
+            if f < 2 {
+                ao_a.push(y * PAD_LAYER)
+                ao_b.push(z * PAD)
+            } else if f < 4 {
+                ao_a.push(x)
+                ao_b.push(z * PAD)
+            } else {
+                ao_a.push(x)
+                ao_b.push(y * PAD_LAYER)
             }
         }
     }
-    let e = chunks[c]
-    let had_mesh = e.has_component("mesh_renderer")
-    e.set_mesh_data(m_pos, no_normals, m_uv, m_col, m_idx)
-    if not had_mesh {
+    for b in 0..blocks.BLOCK_TYPES {
+        for f in 0..6 {
+            tile_uv.push(blocks.tile_origin(blocks.tile_of(b, f)))
+        }
+    }
+}
+
+/// Copies chunk slot `s` and a one-block border from its neighbours into
+/// the padded grid, layers `y0` to `y1`.
+fn fill_pad(s: int, y0: int, y1: int) {
+    let pd = pad
+    let cx = slot_cx[s]
+    let cz = slot_cz[s]
+    for nz in -1..2 {
+        var sz0 = 0
+        var sz1 = blocks.CHUNK
+        var pz0 = 1
+        if nz < 0 {
+            sz0 = blocks.CHUNK_MASK
+            pz0 = 0
+        } else if nz > 0 {
+            sz1 = 1
+            pz0 = PAD - 1
+        }
+        for nx in -1..2 {
+            var sx0 = 0
+            var sx1 = blocks.CHUNK
+            var px0 = 1
+            if nx < 0 {
+                sx0 = blocks.CHUNK_MASK
+                px0 = 0
+            } else if nx > 0 {
+                sx1 = 1
+                px0 = PAD - 1
+            }
+            let vx = chunk_data[slot_of(cx + nx, cz + nz)]
+            for y in y0..y1 + 1 {
+                for z in sz0..sz1 {
+                    var src = (y << 8) + (z << 4) + sx0
+                    var dst = (y + 1) * PAD_LAYER + (pz0 + z - sz0) * PAD + px0
+                    for x in sx0..sx1 {
+                        pd[dst] = vx[src]
+                        src += 1
+                        dst += 1
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Ambient occlusion level (0 dark .. 3 open) of a face corner: `q` is the
+/// pad cell the face looks into, `a` and `b` the steps towards the corner
+/// along the face's two axes.
+fn corner_ao(pd: [int], q: int, a: int, b: int) -> int {
+    var s1 = 0
+    var s2 = 0
+    var c = 0
+    if pd[q + a] != blocks.AIR { s1 = 1 }
+    if pd[q + b] != blocks.AIR { s2 = 1 }
+    if s1 == 1 and s2 == 1 {
+        return 0
+    }
+    if pd[q + a + b] != blocks.AIR { c = 1 }
+    return 3 - s1 - s2 - c
+}
+
+/// Builds the mesh of slot `s`: one quad per block face that touches air,
+/// with atlas coordinates and per-corner shading. All eight neighbours
+/// must be loaded. Layers under the 3 x 3 chunks' floor are buried and
+/// skipped.
+fn mesh_slot(s: int) {
+    let cx = slot_cx[s]
+    let cz = slot_cz[s]
+    var floor = slot_floor[s]
+    for nz in -1..2 {
+        for nx in -1..2 {
+            floor = math.min(floor, slot_floor[slot_of(cx + nx, cz + nz)])
+        }
+    }
+    let y0 = math.max(floor, 0)
+    let y1 = slot_top[s]
+    fill_pad(s, math.max(y0 - 1, 0), math.min(y1 + 1, blocks.HEIGHT - 1))
+    let pd = pad
+    let pos = m_pos
+    let uv = m_uv
+    let col = m_col
+    let idx = m_idx
+    let steps = face_step
+    let cpos = corner_pos
+    let aa = ao_a
+    let ab = ao_b
+    let tuv = tile_uv
+    let cuv = corner_uv
+    let shade = ao_shade
+    pos.clear()
+    uv.clear()
+    col.clear()
+    idx.clear()
+    let air = blocks.AIR
+    for y in y0..y1 + 1 {
+        let fy = float(y)
+        for lz in 0..blocks.CHUNK {
+            let fz = float(lz)
+            var p = (y + 1) * PAD_LAYER + (lz + 1) * PAD + 1
+            for lx in 0..blocks.CHUNK {
+                let b = pd[p]
+                if b != air {
+                    for f in 0..6 {
+                        let q = p + steps[f]
+                        if pd[q] != air {
+                            continue
+                        }
+                        let k0 = f * 4
+                        let a0 = corner_ao(pd, q, aa[k0], ab[k0])
+                        let a1 = corner_ao(pd, q, aa[k0 + 1], ab[k0 + 1])
+                        let a2 = corner_ao(pd, q, aa[k0 + 2], ab[k0 + 2])
+                        let a3 = corner_ao(pd, q, aa[k0 + 3], ab[k0 + 3])
+                        let at = vec3(float(lx), fy, fz)
+                        let tile = tuv[b * 6 + f]
+                        let v = pos.len()
+                        for k in 0..4 {
+                            pos.push(at + cpos[k0 + k])
+                            uv.push(tile + cuv[k])
+                        }
+                        col.push(shade[a0])
+                        col.push(shade[a1])
+                        col.push(shade[a2])
+                        col.push(shade[a3])
+                        // Split along the brighter diagonal so corner
+                        // shading stays symmetric.
+                        if a0 + a2 >= a1 + a3 {
+                            idx.push(v)
+                            idx.push(v + 1)
+                            idx.push(v + 2)
+                            idx.push(v)
+                            idx.push(v + 2)
+                            idx.push(v + 3)
+                        } else {
+                            idx.push(v + 1)
+                            idx.push(v + 2)
+                            idx.push(v + 3)
+                            idx.push(v + 1)
+                            idx.push(v + 3)
+                            idx.push(v)
+                        }
+                    }
+                }
+                p += 1
+            }
+        }
+    }
+    let e = slot_entity[s]
+    e.set_mesh_data(pos, no_normals, uv, col, idx)
+    if not slot_drawn[s] {
+        // A new mesh renderer: the block material, visible.
         e.material_asset = block_material
+        slot_drawn[s] = true
+        slot_shown[s] = true
+        visible_chunks += 1
     }
-    let tris = m_idx.len() / 3
-    if tris > 0 and not e.has_component("mesh_collider") {
-        e.add_mesh_collider("trimesh")
-    } else if tris == 0 and e.has_component("mesh_collider") {
-        e.remove_component("mesh_collider")
+    let tris = idx.len() / 3
+    triangles += tris - slot_tris[s]
+    slot_tris[s] = tris
+    if slot_state[s] != MESHED {
+        slot_state[s] = MESHED
+        meshed_chunks += 1
     }
-    triangles += tris - chunk_triangles[c]
-    if chunk_triangles[c] == 0 and tris > 0 {
-        chunks_meshed += 1
-    }
-    chunk_triangles[c] = tris
     meshes_built += 1
+    fit_slot(s)
+    colliders_settled = false
+}
+
+test "chunk offsets are sorted by distance" {
+    // The ring of a fresh instance (built in on_start; build it here).
+    view_distance = 4
+    ready_distance = 1
+    build_ring()
+    assert_eq(ring_dx[0], 0)
+    assert_eq(ring_dz[0], 0)
+    assert_eq(ready_count, 5)
+    var last = 0
+    for i in 0..view_count {
+        let d2 = ring_dx[i] * ring_dx[i] + ring_dz[i] * ring_dz[i]
+        assert(d2 >= last and d2 <= 16)
+        last = d2
+    }
+}
+
+test "a chunk meshes, and edits rebuild it" {
+    build_tables()
+    assert_eq(load_around(0, 0, 9), 0)
+    assert_eq(loaded_chunks, 9)
+    let s = slot_of(0, 0)
+    mesh_slot(s)
+    assert_eq(meshed_chunks, 1)
+    assert(slot_tris[s] >= 512)
+    assert_eq(triangles, slot_tris[s])
+    // Edits work across zero (chunk -1, -1) and the bottom layer stays.
+    ready = true
+    let y = surface_y(-1, -1) - 1
+    assert(y > 0 and block(-1, y, -1) != blocks.AIR)
+    assert(not set_block(-1, 0, -1, blocks.AIR))
+    assert(set_block(-1, y, -1, blocks.AIR))
+    assert_eq(block(-1, y, -1), blocks.AIR)
+    assert_eq(edit_count, 1)
+    // Chunk -1, -1 is not meshed (its neighbours are not all loaded), so
+    // only the meshed chunk 0, 0 touching it on a corner was rebuilt.
+    assert_eq(meshes_built, 2)
+    assert(set_block(-1, y, -1, blocks.BRICKS))
+    assert_eq(edit_count, 1, "the same block again")
+    // Freed and generated again, the chunk keeps its edit.
+    free_slot(slot_of(-1, -1))
+    assert_eq(slot_of(-1, -1), -1)
+    load_chunk(-1, -1)
+    assert_eq(block(-1, y, -1), blocks.BRICKS)
 }

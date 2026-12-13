@@ -1185,6 +1185,14 @@ pub(crate) fn vec3_list(
             list.len()
         ));
     }
+    // A script's `[vec3]` stores its elements unboxed: copy them at once
+    // (a large generated mesh passes tens of thousands).
+    if let spark::array::Array::Vec3(v) = &*list {
+        if let Some(p) = v.iter().find(|p| !p.is_finite()) {
+            finite3(*p, what)?;
+        }
+        return Ok(v.clone());
+    }
     list.iter()
         .enumerate()
         .map(|(k, v)| {

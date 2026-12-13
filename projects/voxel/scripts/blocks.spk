@@ -1,14 +1,21 @@
-// Strata - block types, world dimensions, the texture atlas layout and the
-// terrain noise. A module (no state): the terrain and the player import it.
+// Strata - block types, chunk layout, the texture atlas and the terrain
+// noise. A module (no state): the terrain and the player import it.
+//
+// The world has no edges: block coordinates are plain ints, a chunk is the
+// 16 x 16 column of blocks at (x >> 4, z >> 4) (shifts and masks round
+// towards minus infinity, so negative coordinates need no special cases),
+// and the terrain is a pure function of the seed and the column, so any
+// chunk can be generated on its own, in any order, as often as needed.
 
-// ---- world size (in blocks)
+// ---- chunks (in blocks)
 const CHUNK = 16
-const CHUNKS_X = 8
-const CHUNKS_Z = 8
-const SIZE_X = 128              // CHUNK * CHUNKS_X
-const SIZE_Z = 128              // CHUNK * CHUNKS_Z
-const HEIGHT = 48
-const LAYER = 16384             // SIZE_X * SIZE_Z: index step of one block up
+const CHUNK_SHIFT = 4
+const CHUNK_MASK = 15
+const HEIGHT = 64
+const CHUNK_VOLUME = 16384      // CHUNK * CHUNK * HEIGHT
+// Chunk coordinates are kept within 32 bits (packed into one int key):
+// ±2^31 chunks is ±34 billion blocks in each direction.
+const CHUNK_LIMIT = 2147483000
 
 // ---- block types
 const AIR = 0
@@ -37,14 +44,30 @@ const TILE_UV = 0.125           // 16 / 128
 const PAD_UV = 0.0625           // 8 / 128
 const CELL_UV = 0.25            // 32 / 128
 
-/// Index of block (x, y, z) in the world array (no bounds check).
-fn index(x: int, y: int, z: int) -> int {
-    return (y * SIZE_Z + z) * SIZE_X + x
+// ---- terrain
+const ROLLING_SCALE = 0.025     // hills about 40 blocks across
+const ROLLING_OCTAVES = 4
+const RIDGE_SCALE = 0.012
+const RIDGE_DX = 40.0
+const RIDGE_DZ = -17.0
+const RIDGE_OCTAVES = 3
+const REGION_SCALE = 0.004      // regions a few hundred blocks across
+const REGION_DX = -9.0
+const REGION_DZ = 23.0
+const REGION_OCTAVES = 2
+const DUNE_LINE = 13            // columns this low are sand
+const FROST_LINE = 38           // columns this high are frost-capped rock
+const TREE_CHANCE = 0.012       // per moss column
+
+/// The key of chunk (cx, cz): both coordinates in one int.
+fn chunk_key(cx: int, cz: int) -> int {
+    return (cx << 32) | (cz & 0xFFFFFFFF)
 }
 
-/// Whether (x, y, z) is inside the world.
-fn inside(x: int, y: int, z: int) -> bool {
-    return x >= 0 and x < SIZE_X and y >= 0 and y < HEIGHT and z >= 0 and z < SIZE_Z
+/// Index of block (lx, y, lz) of a chunk in its 16 x 64 x 16 array (x
+/// fastest, then z, then y).
+fn local_index(lx: int, y: int, lz: int) -> int {
+    return (y << 8) | (lz << 4) | lx
 }
 
 /// Blocks you can stand on and that hide the faces behind them.
@@ -113,7 +136,8 @@ fn icon_of(b: int) -> str {
 
 // ---- noise
 
-/// A pseudo-random value in [0, 1) for integer lattice point (x, z).
+/// A pseudo-random value in [0, 1) for integer lattice point (x, z). Any
+/// ints work (the arithmetic wraps).
 fn hash2(x: int, z: int, seed: int) -> float {
     var h = x * 374761393 + z * 668265263 + seed * 144269504
     h = (h ^ (h >> 13)) * 1274126177
@@ -158,28 +182,117 @@ fn fbm(x: float, z: float, seed: int, octaves: int) -> float {
     return sum / norm
 }
 
-/// Height of the ground (the top solid block) at column (x, z).
+/// Height of the ground (the top solid block) at column (x, z): rolling
+/// hills, ridges that rise into frost-capped mountains, and regions a few
+/// hundred blocks across that are flatter or wilder, so walking in any
+/// direction keeps changing the land.
 fn ground_height(x: int, z: int, seed: int) -> int {
     let fx = float(x)
     let fz = float(z)
-    let rolling = fbm(fx * 0.025, fz * 0.025, seed, 4)
-    let ridges = fbm(fx * 0.012 + 40.0, fz * 0.012 - 17.0, seed + 7, 3)
-    var h = 10.0 + rolling * 16.0
-    if ridges > 0.52 {
-        h += (ridges - 0.52) * 70.0
+    let rolling = fbm(fx * ROLLING_SCALE, fz * ROLLING_SCALE, seed, ROLLING_OCTAVES)
+    let ridges = fbm(fx * RIDGE_SCALE + RIDGE_DX, fz * RIDGE_SCALE + RIDGE_DZ, seed + 7, RIDGE_OCTAVES)
+    let region = fbm(fx * REGION_SCALE + REGION_DX, fz * REGION_SCALE + REGION_DZ, seed + 13, REGION_OCTAVES)
+    return height_of(rolling, ridges, region)
+}
+
+/// The ground height made of the three noise layers of a column.
+fn height_of(rolling: float, ridges: float, region: float) -> int {
+    var h = 6.0 + rolling * 14.0 + region * 12.0
+    let ridge_start = 0.58 - region * 0.14
+    if ridges > ridge_start {
+        h += (ridges - ridge_start) * (60.0 + region * 60.0)
     }
     return math.clamp(int(h), 2, HEIGHT - 9)
+}
+
+/// `ground_height` of the 16 x 16 columns of the chunk whose corner is
+/// (x0, z0), at index lz * 16 + lx. The same numbers, computed the same
+/// way, but each lattice value of each octave is hashed once per chunk
+/// instead of four times per column, and nothing is a function call in
+/// the inner loops: about ten times faster.
+fn chunk_heights(x0: int, z0: int, seed: int) -> [int] {
+    let rolling = fbm_grid(x0, z0, ROLLING_SCALE, 0.0, 0.0, seed, ROLLING_OCTAVES)
+    let ridges = fbm_grid(x0, z0, RIDGE_SCALE, RIDGE_DX, RIDGE_DZ, seed + 7, RIDGE_OCTAVES)
+    let region = fbm_grid(x0, z0, REGION_SCALE, REGION_DX, REGION_DZ, seed + 13, REGION_OCTAVES)
+    var out: [int] = []
+    for i in 0..CHUNK * CHUNK {
+        out.push(height_of(rolling[i], ridges[i], region[i]))
+    }
+    return out
+}
+
+/// `fbm(fx * scale + dx, fz * scale + dz, seed, octaves)` for the 16 x 16
+/// columns of a chunk, step for step as `fbm` and `value_noise` do it.
+fn fbm_grid(x0: int, z0: int, scale: float, dx: float, dz: float, seed: int, octaves: int) -> [float] {
+    var xs: [float] = []
+    var zs: [float] = []
+    for i in 0..CHUNK {
+        xs.push(float(x0 + i) * scale + dx)
+        zs.push(float(z0 + i) * scale + dz)
+    }
+    var sum: [float] = []
+    for i in 0..CHUNK * CHUNK {
+        sum.push(0.0)
+    }
+    var lattice: [float] = []
+    var amp = 0.5
+    var norm = 0.0
+    var f = 1.0
+    for o in 0..octaves {
+        let s = seed + o * 31
+        // The lattice cells the chunk's samples fall in (x and z grow with
+        // the column, so the first and last columns bound them).
+        let ix0 = int(math.floor(xs[0] * f))
+        let iz0 = int(math.floor(zs[0] * f))
+        let w = int(math.floor(xs[CHUNK - 1] * f)) - ix0 + 2
+        let h = int(math.floor(zs[CHUNK - 1] * f)) - iz0 + 2
+        lattice.clear()
+        for j in 0..h {
+            for i in 0..w {
+                lattice.push(hash2(ix0 + i, iz0 + j, s))
+            }
+        }
+        for lz in 0..CHUNK {
+            let z = zs[lz] * f
+            let fz = math.floor(z)
+            let tz0 = z - fz
+            let tz = tz0 * tz0 * (3.0 - 2.0 * tz0)
+            let row = (int(fz) - iz0) * w
+            for lx in 0..CHUNK {
+                let x = xs[lx] * f
+                let fx = math.floor(x)
+                let tx0 = x - fx
+                let tx = tx0 * tx0 * (3.0 - 2.0 * tx0)
+                let k = row + int(fx) - ix0
+                let a = lattice[k]
+                let b = lattice[k + 1]
+                let c = lattice[k + w]
+                let d = lattice[k + w + 1]
+                let top = a + (b - a) * tx
+                let bottom = c + (d - c) * tx
+                let i = lz * CHUNK + lx
+                sum[i] = sum[i] + (top + (bottom - top) * tz) * amp
+            }
+        }
+        norm += amp
+        amp *= 0.5
+        f *= 2.0
+    }
+    for i in 0..CHUNK * CHUNK {
+        sum[i] = sum[i] / norm
+    }
+    return sum
 }
 
 /// The block at height y of a column whose ground is at `top`.
 fn column_block(y: int, top: int) -> int {
     if y > top { return AIR }
-    if top <= 13 {
+    if top <= DUNE_LINE {
         // Low ground: dunes.
         if y >= top - 3 { return DUNE }
         return ROCK
     }
-    if top >= 33 {
+    if top >= FROST_LINE {
         // High ground: bare rock under frost.
         if y == top { return FROST }
         return ROCK
@@ -187,6 +300,19 @@ fn column_block(y: int, top: int) -> int {
     if y == top { return MOSS }
     if y >= top - 3 { return SOIL }
     return ROCK
+}
+
+/// Whether a tree grows on column (x, z) whose ground is at `top`.
+fn has_tree(x: int, z: int, top: int, seed: int) -> bool {
+    if top <= DUNE_LINE or top >= FROST_LINE {
+        return false
+    }
+    return hash2(x, z, seed + 99) < TREE_CHANCE
+}
+
+/// Trunk height of the tree on column (x, z).
+fn trunk_of(x: int, z: int, seed: int) -> int {
+    return 4 + int(hash2(z, x, seed + 5) * 2.0)
 }
 
 test "atlas tiles" {
@@ -204,10 +330,49 @@ test "noise stays in range and is deterministic" {
     assert_eq(ground_height(10, 20, 1), ground_height(10, 20, 1))
 }
 
+test "the terrain goes on far from the start" {
+    // Far out, on both sides of zero, heights stay in range and vary.
+    var low = HEIGHT
+    var high = 0
+    for i in 0..400 {
+        let x = 3000000000 - i * 977
+        let z = -5000000000 + i * 613
+        let h = ground_height(x, z, 1337)
+        assert(h >= 2 and h <= HEIGHT - 9)
+        low = math.min(low, h)
+        high = math.max(high, h)
+    }
+    assert(high - low > 10)
+}
+
+test "chunk heights are the column heights" {
+    let corners = [0, 0, -16, -16, 48, -112, 3000000000, -2000000000, -123456784, 987654320]
+    for k in 0..corners.len() / 2 {
+        let x0 = corners[k * 2]
+        let z0 = corners[k * 2 + 1]
+        let heights = chunk_heights(x0, z0, 1337)
+        for lz in 0..CHUNK {
+            for lx in 0..CHUNK {
+                assert_eq(heights[lz * CHUNK + lx], ground_height(x0 + lx, z0 + lz, 1337))
+            }
+        }
+    }
+}
+
+test "chunk keys and local indices" {
+    assert(chunk_key(1, 2) != chunk_key(2, 1))
+    assert(chunk_key(-1, 0) != chunk_key(0, -1))
+    assert(chunk_key(-1, -1) != chunk_key(1, 1))
+    assert_eq((-1) >> CHUNK_SHIFT, -1)
+    assert_eq((-17) >> CHUNK_SHIFT, -2)
+    assert_eq((-1) & CHUNK_MASK, 15)
+    assert_eq(local_index(15, HEIGHT - 1, 15), CHUNK_VOLUME - 1)
+}
+
 test "columns" {
     assert_eq(column_block(20, 20), MOSS)
     assert_eq(column_block(18, 20), SOIL)
     assert_eq(column_block(21, 20), AIR)
     assert_eq(column_block(12, 12), DUNE)
-    assert_eq(column_block(35, 35), FROST)
+    assert_eq(column_block(40, 40), FROST)
 }

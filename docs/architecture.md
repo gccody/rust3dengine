@@ -1000,8 +1000,13 @@ them they are replaced often (a block world remeshes a chunk on every
 edit), so `render::generated_meshes` frees a version's GPU mesh at the
 first extraction where its cache holds the last reference, and the binding
 points a mesh collider built from the previous version at the new one.
-The editor shows them read-only. `projects/voxel` (Strata) is the
-worked example.
+The editor shows them read-only. Because a streamed world keeps hundreds
+of them alive, the binding copies typed script arrays as whole slices, and
+the physics shape cache keys a generated mesh by a hash of its collision
+geometry taken once when the key is made (`shapes::GeneratedKey`), so
+cache lookups and rehashes never walk the vertices again.
+`projects/voxel` (Strata) is the worked example: an endless world
+streamed in chunks around the player with a floating origin.
 
 **Scene view.** The editor camera (`ember_editor::camera`) is perspective
 or orthographic; orthographic axis views keep the eye at the orbit

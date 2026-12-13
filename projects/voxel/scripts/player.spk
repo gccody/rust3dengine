@@ -5,7 +5,16 @@
 // grid along the view ray (Amanatides & Woo), not by a physics ray, so
 // thin gaps and block edges are exact. Left click breaks it, right click
 // places the selected hotbar block against the face it was hit on (never
-// inside the player), 1-9 or the mouse wheel pick a block, F5 saves.
+// inside the player), 1-9 or the mouse wheel pick a block, F5 saves, F3
+// shows the streaming statistics, F switches between walking and flying.
+//
+// Positions in the engine are relative to the terrain's floating origin;
+// block coordinates (the grid walk, edits, the HUD) are world coordinates,
+// origin + engine position. Every fixed step that leaves the player more
+// than `recenter_distance` from the engine's zero moves the origin, the
+// chunks and the player back together. The player waits, unmoving, while
+// its chunk is not yet solid (after a teleport, or if it ever outran the
+// streaming).
 
 import "scripts/blocks.spk"
 import "scripts/terrain.spk"
@@ -15,6 +24,8 @@ export var sprint_speed: float = 7.5
 export var sensitivity: float = 0.0025
 export var reach: float = 6.0
 export var jump_height: float = 1.3
+export var fly_speed: float = 12.0
+export var fly_fast_speed: float = 36.0
 
 // Read by the tests.
 export var spawned: bool = false
@@ -22,11 +33,20 @@ export var yaw: float = 0.0
 export var pitch: float = -0.35
 export var slot: int = 0
 export var has_target: bool = false
-export var target: vec3 = vec3(0, 0, 0)
-export var place_at: vec3 = vec3(0, 0, 0)
+// The block under the crosshair and the cell a placed block goes to, in
+// world block coordinates.
+export var target_x: int = 0
+export var target_y: int = 0
+export var target_z: int = 0
+export var place_x: int = 0
+export var place_y: int = 0
+export var place_z: int = 0
 export var broken: int = 0
 export var placed: int = 0
 export var saves: int = 0
+export var recenters: int = 0
+export var flying: bool = false
+export var show_stats: bool = false
 
 const HALF_HEIGHT = 0.9
 const RADIUS = 0.3
@@ -37,12 +57,9 @@ var head: entity
 var selection: entity
 var note = ""
 var note_t = 0.0
-var target_x = 0
-var target_y = 0
-var target_z = 0
-var place_x = 0
-var place_y = 0
-var place_z = 0
+var fps = 60.0
+// The target relative to the origin (where the selection box goes).
+var target_local = vec3(0, 0, 0)
 
 fn on_start() {
     head = world.find("Head")
@@ -56,15 +73,44 @@ fn on_start() {
     }
 }
 
-fn spawn_point() -> vec3 {
-    let x = blocks.SIZE_X / 2
-    let z = blocks.SIZE_Z / 2
-    return vec3(float(x) + 0.5, float(land.surface_y(x, z)) + HALF_HEIGHT + 0.05, float(z) + 0.5)
+/// The world block column the player stands in.
+fn column_x() -> int {
+    return land.origin_x + int(math.floor(self.position.x))
 }
 
+fn column_z() -> int {
+    return land.origin_z + int(math.floor(self.position.z))
+}
+
+/// Puts the player on top of the ground of the column it is over.
 fn respawn() {
-    self.position = spawn_point()
+    let p = self.position
+    let ground = land.surface_y(column_x(), column_z())
+    self.position = vec3(p.x, float(ground) + HALF_HEIGHT + 0.05, p.z)
     self.character_velocity = vec3(0, 0, 0)
+}
+
+/// Sends the player to world column (x, z), however far away; it lands
+/// once the ground there has streamed in.
+pub fn teleport(x: int, z: int) {
+    land.teleport(x, z)
+    self.character_velocity = vec3(0, 0, 0)
+    spawned = false
+}
+
+/// Moves the origin (and with it the chunks and the player) when the
+/// player is far from the engine's zero, keeping engine coordinates small.
+fn recenter() {
+    let p = self.position
+    let limit = float(land.recenter_distance)
+    if math.abs(p.x) <= limit and math.abs(p.z) <= limit {
+        return
+    }
+    let dx = (int(math.floor(p.x)) >> blocks.CHUNK_SHIFT) << blocks.CHUNK_SHIFT
+    let dz = (int(math.floor(p.z)) >> blocks.CHUNK_SHIFT) << blocks.CHUNK_SHIFT
+    land.shift_origin(dx, dz)
+    self.position = p - vec3(float(dx), 0, float(dz))
+    recenters += 1
 }
 
 fn flat_forward() -> vec3 {
@@ -76,16 +122,22 @@ fn flat_right() -> vec3 {
 }
 
 fn on_fixed_update(dt: float) {
+    if not land.ready or not land.ground_ready(column_x(), column_z()) {
+        // Nothing solid here yet: wait where we are.
+        return
+    }
     if not spawned {
-        if not land.ready {
-            return
-        }
         respawn()
         spawned = true
     }
+    recenter()
     var wish = flat_forward() * input.axis("S", "W") + flat_right() * input.axis("A", "D")
     if wish.length_squared() > 1.0 {
         wish = wish.normalized()
+    }
+    if flying {
+        fly(wish, dt)
+        return
     }
     var speed = walk_speed
     if input.key_down("Shift") {
@@ -98,6 +150,24 @@ fn on_fixed_update(dt: float) {
     if self.position.y < -16.0 {
         respawn()
     }
+}
+
+/// Free flight: no gravity, Space rises, C sinks, Shift is fast; still
+/// stopped by the blocks around the player.
+fn fly(wish: vec3, dt: float) {
+    var speed = fly_speed
+    if input.key_down("Shift") {
+        speed = fly_fast_speed
+    }
+    var climb = 0.0
+    if input.key_down("Space") {
+        climb += 1.0
+    }
+    if input.key_down("C") {
+        climb -= 1.0
+    }
+    self.move_and_slide(wish * speed + vec3(0, climb * speed * 0.6, 0), dt)
+    self.character_velocity = vec3(0, 0, 0)
 }
 
 fn on_update(dt: float) {
@@ -116,7 +186,7 @@ fn on_update(dt: float) {
             }
         }
         if input.key_pressed("F5") {
-            if land.save_world() {
+            if land.save_world(column_x(), column_z()) {
                 saves += 1
                 say("World saved")
             } else {
@@ -124,8 +194,22 @@ fn on_update(dt: float) {
             }
         }
     }
+    if input.key_pressed("F3") {
+        show_stats = not show_stats
+    }
+    if input.key_pressed("F") and spawned {
+        flying = not flying
+        if flying {
+            say("Flying: Space up, C down, Shift fast")
+        } else {
+            say("Walking")
+        }
+    }
     if note_t > 0.0 {
         note_t -= dt
+    }
+    if dt > 0.0 {
+        fps += (1.0 / dt - fps) * 0.05
     }
     draw_hud()
 }
@@ -160,12 +244,15 @@ fn choose_slot() {
     }
 }
 
-/// Whether a block at (x, y, z) would overlap the player's capsule box.
+/// Whether a block at world (x, y, z) would overlap the player's capsule
+/// box.
 fn overlaps_player(x: int, y: int, z: int) -> bool {
     let p = self.position
-    let in_x = float(x) < p.x + RADIUS and float(x + 1) > p.x - RADIUS
+    let lx = float(x - land.origin_x)
+    let lz = float(z - land.origin_z)
+    let in_x = lx < p.x + RADIUS and lx + 1.0 > p.x - RADIUS
     let in_y = float(y) < p.y + HALF_HEIGHT and float(y + 1) > p.y - HALF_HEIGHT
-    let in_z = float(z) < p.z + RADIUS and float(z + 1) > p.z - RADIUS
+    let in_z = lz < p.z + RADIUS and lz + 1.0 > p.z - RADIUS
     return in_x and in_y and in_z
 }
 
@@ -196,8 +283,12 @@ fn pick() {
         update_selection()
         return
     }
+    // The ray is walked in engine (origin-relative) cells, where floats
+    // are exact enough; blocks are looked up at origin + cell, in ints.
     let o = head.world_position
     let d = head.forward.normalized()
+    let ox = land.origin_x
+    let oz = land.origin_z
     var x = int(math.floor(o.x))
     var y = int(math.floor(o.y))
     var z = int(math.floor(o.z))
@@ -215,16 +306,15 @@ fn pick() {
     var pz = z
     var t = 0.0
     while t <= reach {
-        if land.block(x, y, z) != blocks.AIR {
+        if land.block(ox + x, y, oz + z) != blocks.AIR {
             has_target = true
-            target_x = x
+            target_x = ox + x
             target_y = y
-            target_z = z
-            place_x = px
+            target_z = oz + z
+            place_x = ox + px
             place_y = py
-            place_z = pz
-            target = vec3(float(x), float(y), float(z))
-            place_at = vec3(float(px), float(py), float(pz))
+            place_z = oz + pz
+            target_local = vec3(float(x), float(y), float(z))
             break
         }
         px = x
@@ -253,7 +343,7 @@ fn update_selection() {
     }
     selection.visible = has_target
     if has_target {
-        selection.position = target + vec3(0.5, 0.5, 0.5)
+        selection.position = target_local + vec3(0.5, 0.5, 0.5)
     }
 }
 
@@ -268,7 +358,7 @@ fn draw_hud() {
         let left = size.x * 0.5 - w * 0.5
         ui.rect(vec2(left, size.y * 0.5), vec2(w, 10), vec3(0.2, 0.25, 0.28), 1.0)
         ui.rect(vec2(left, size.y * 0.5), vec2(w * land.progress, 10), vec3(0.45, 0.8, 0.55), 1.0)
-        ui.text_centered("Shaping the world...", vec2(size.x * 0.5, size.y * 0.5 + 24.0), 18.0, vec3(0.7, 0.8, 0.78))
+        ui.text_centered("Shaping the land...", vec2(size.x * 0.5, size.y * 0.5 + 24.0), 18.0, vec3(0.7, 0.8, 0.78))
         return
     }
     // Crosshair.
@@ -294,9 +384,21 @@ fn draw_hud() {
     ui.text_centered(blocks.name_of(hotbar[slot]), vec2(size.x * 0.5, top - 30.0), 18.0, vec3(0.95, 0.97, 0.9))
     // Status.
     let p = self.position
+    let feet = int(math.floor(p.y - HALF_HEIGHT))
     ui.text("STRATA", vec2(16, 14), 20.0, vec3(0.85, 0.95, 0.9))
-    ui.text(f"{p.x:.1} {p.y - HALF_HEIGHT:.1} {p.z:.1}   blocks changed: {land.edit_count}", vec2(16, 40), 14.0, vec3(0.8, 0.85, 0.85))
-    ui.text("WASD move · Space jump · Shift run · LMB break · RMB place · 1-9 / wheel pick · F5 save", vec2(16, 60), 14.0, vec3(0.7, 0.75, 0.78))
+    ui.text(f"{column_x()}, {feet}, {column_z()}   blocks changed: {land.edit_count}", vec2(16, 40), 14.0, vec3(0.8, 0.85, 0.85))
+    ui.text("WASD move · Space jump · Shift run · F fly · LMB break · RMB place · 1-9 / wheel pick · F5 save · F3 stats", vec2(16, 60), 14.0, vec3(0.7, 0.75, 0.78))
+    if show_stats {
+        let dim = vec3(0.75, 0.85, 0.8)
+        ui.text(f"chunk {land.center_x}, {land.center_z}   origin {land.origin_x}, {land.origin_z}", vec2(16, 84), 14.0, dim)
+        ui.text(f"chunks: {land.meshed_chunks} drawn, {land.loaded_chunks} loaded, {land.collider_chunks} solid, {land.chunk_entities} entities", vec2(16, 102), 14.0, dim)
+        ui.text(f"generated {land.chunks_generated}, unloaded {land.chunks_unloaded}, meshes built {land.meshes_built}", vec2(16, 120), 14.0, dim)
+        var state = "all in view"
+        if land.streaming {
+            state = "streaming"
+        }
+        ui.text(f"{land.triangles} triangles   {state}   fps {fps:.0}", vec2(16, 138), 14.0, dim)
+    }
     if note_t > 0.0 {
         ui.text_centered_alpha(note, vec2(size.x * 0.5, size.y * 0.3), 22.0, vec3(1, 1, 0.9), math.min(1.0, note_t))
     }

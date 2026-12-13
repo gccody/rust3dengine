@@ -1,6 +1,7 @@
 #![enable(implicit_some)]
-// Strata: a block world built at run time by scripts/terrain.spk (chunk
-// meshes through entity.set_mesh_data) and explored by scripts/player.spk.
+// Strata: an endless block world streamed in around the player by
+// scripts/terrain.spk (chunk meshes through entity.set_mesh_data) and
+// explored by scripts/player.spk. The chunk entities are made at run time.
 (
   version: 2,
   name: "Strata",
@@ -16,7 +17,7 @@
       bloom: (enabled: true, threshold: 1.2, intensity: 0.08),
       ssao: (enabled: true, radius: 0.6, intensity: 0.8, direct_lighting: 0.2),
       shadows: (enabled: true, cascades: 3, resolution: 2048, max_distance: 70.0, pcf_radius: 1.5),
-      fog: (enabled: true, mode: Exponential, color: (0.66, 0.78, 0.86), density: 0.012, start: 30.0, sky_tint: 0.7, sun_scattering: 0.3, max_opacity: 0.95),
+      fog: (enabled: true, mode: Linear, color: (0.66, 0.78, 0.86), start: 60.0, end: 145.0, sky_tint: 0.7, sun_scattering: 0.3, max_opacity: 1.0),
       grading: (temperature: -2.0, contrast: 1.08, saturation: 1.15, vignette_intensity: 0.15, vignette_smoothness: 0.6),
       msaa_samples: 4,
       fxaa: false,
@@ -39,7 +40,7 @@
       id: 3,
       name: "Player",
       tags: ["player"],
-      transform: (translation: (64.5, 60.0, 64.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+      transform: (translation: (8.5, 66.0, 8.5), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
       rigid_body: (body_type: KinematicPosition),
       collider: (shape: Capsule(half_height: 0.6, radius: 0.3), friction: 0.0),
       character_controller: (),
@@ -50,7 +51,7 @@
       name: "Head",
       parent: 3,
       transform: (translation: (0.0, 0.65, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
-      camera: (fov_y_degrees: 70.0, near: 0.05, far: 300.0, primary: true),
+      camera: (fov_y_degrees: 70.0, near: 0.05, far: 240.0, primary: true),
       audio_listener: (volume: 1.0),
     ),
     (

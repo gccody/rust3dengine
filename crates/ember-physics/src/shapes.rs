@@ -8,7 +8,10 @@
 //! this module only validates and converts plain triangle lists. Inline
 //! shapes (point lists and triangle lists stored in the scene) need no
 //! provider; they are cached by content, so every instance of a prefab
-//! shares one built shape.
+//! shares one built shape. So are meshes scripts generate: a block world
+//! keeps hundreds of them, each with thousands of triangles, so their key
+//! hashes the geometry once when it is made, never again when the cache
+//! looks it up or grows.
 //!
 //! All geometry is untrusted (it comes from asset files or scene data):
 //! every check that parry would answer with a panic (NaN vertices,
@@ -19,6 +22,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use ember_core::generated_mesh::GeneratedMesh;
 use ember_core::glam::Vec3;
 use ember_core::physics::{MAX_HEIGHTFIELD_SAMPLES, MAX_HEIGHTFIELD_SIDE};
 use ember_core::{ColliderShape, MeshColliderShape, MeshSource};
@@ -102,6 +106,57 @@ pub(crate) enum GeometryKey {
     GltfMesh(String, usize),
     /// Geometry stored in the scene.
     Inline(InlineKey),
+    /// A mesh built by a script.
+    Generated(GeneratedKey),
+}
+
+/// A script-generated mesh identified by its collision geometry (positions
+/// and indices; colours and texture coordinates do not change the shape).
+/// Like [`InlineKey`] it is hashed once, when the key is made: hashing the
+/// mesh itself would walk every vertex on each lookup and on each rehash of
+/// the cache.
+#[derive(Clone, Debug)]
+pub(crate) struct GeneratedKey {
+    hash: u64,
+    mesh: Arc<GeneratedMesh>,
+}
+
+impl GeneratedKey {
+    fn new(mesh: &Arc<GeneratedMesh>) -> Self {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        mesh.positions.len().hash(&mut h);
+        for p in &mesh.positions {
+            [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()].hash(&mut h);
+        }
+        mesh.indices.hash(&mut h);
+        Self {
+            hash: h.finish(),
+            mesh: mesh.clone(),
+        }
+    }
+}
+
+impl PartialEq for GeneratedKey {
+    fn eq(&self, other: &Self) -> bool {
+        let (a, b) = (&self.mesh, &other.mesh);
+        let same_positions = || {
+            a.positions.len() == b.positions.len()
+                && a.positions
+                    .iter()
+                    .zip(&b.positions)
+                    .all(|(x, y)| x.to_array().map(f32::to_bits) == y.to_array().map(f32::to_bits))
+        };
+        self.hash == other.hash
+            && (Arc::ptr_eq(a, b) || (a.indices == b.indices && same_positions()))
+    }
+}
+
+impl Eq for GeneratedKey {}
+
+impl Hash for GeneratedKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
 }
 
 /// Inline geometry identified by its content: two components loaded from
@@ -182,6 +237,12 @@ impl MeshShapeKey {
     /// not cached).
     pub(crate) fn of(shape: &MeshColliderShape, bucket: [i32; 3]) -> Option<Self> {
         let geometry = match shape {
+            MeshColliderShape::TriMesh {
+                mesh: MeshSource::Generated(mesh),
+            }
+            | MeshColliderShape::ConvexHull {
+                mesh: MeshSource::Generated(mesh),
+            } => GeometryKey::Generated(GeneratedKey::new(mesh)),
             MeshColliderShape::TriMesh { mesh } | MeshColliderShape::ConvexHull { mesh } => {
                 GeometryKey::Source(mesh.clone())
             }
@@ -718,6 +779,45 @@ mod tests {
             size: Vec3::ONE,
         };
         assert!(MeshShapeKey::of(&hf, one).is_none());
+    }
+
+    #[test]
+    fn generated_keys_compare_by_collision_geometry() {
+        use ember_core::glam::{Vec2, Vec4};
+        let mesh = |y: f32, color: f32| {
+            let positions = vec![Vec3::ZERO, Vec3::X, Vec3::new(0.0, y, 1.0)];
+            let colors = vec![Vec4::splat(color); 3];
+            let m = GeneratedMesh::new(
+                positions,
+                vec![],
+                vec![Vec2::ZERO; 3],
+                colors,
+                vec![0, 1, 2],
+            );
+            MeshSource::Generated(Arc::new(m.unwrap()))
+        };
+        let key = |m: MeshSource, convex: bool| {
+            let shape = if convex {
+                MeshColliderShape::ConvexHull { mesh: m }
+            } else {
+                MeshColliderShape::TriMesh { mesh: m }
+            };
+            MeshShapeKey::of(&shape, [0; 3]).unwrap()
+        };
+        let hash = |k: &MeshShapeKey| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            k.hash(&mut h);
+            h.finish()
+        };
+        let a = key(mesh(0.0, 1.0), false);
+        assert!(matches!(a.geometry, GeometryKey::Generated(_)));
+        // Another allocation with the same geometry (colours aside) shares
+        // the shape; other geometry or another kind does not.
+        let same = key(mesh(0.0, 0.5), false);
+        assert_eq!(a, same);
+        assert_eq!(hash(&a), hash(&same));
+        assert_ne!(a, key(mesh(2.0, 1.0), false));
+        assert_ne!(a, key(mesh(0.0, 1.0), true));
     }
 
     #[test]

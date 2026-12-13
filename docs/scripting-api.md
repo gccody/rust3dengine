@@ -869,7 +869,18 @@ self.add_mesh_collider("trimesh")
 
 Vertices are not shared between faces unless the script shares them, so
 flat-shaded geometry (blocks) lists each face's corners separately and
-smooth geometry (terrain) shares them. The mesh draws with the entity's
+smooth geometry (terrain) shares them.
+
+Many meshes, rebuilt often (a streamed world): `[vec3]`, `[vec2]` and
+`[int]` arrays cross into the engine as whole blocks, so a chunk of a few
+thousand vertices costs tens of microseconds to hand over; the time goes
+into the script that fills the arrays. Keep that script compiled by the
+JIT ([spark/jit.md](spark/jit.md)): in its loops, read arrays through
+local variables or parameters rather than globals (`let pos = m_pos`, then
+`pos.push(...)`), since a global read in a loop keeps the function in the
+interpreter. Give colliders only to the meshes something can touch, and
+reuse entities instead of spawning new ones. `projects/voxel` streams an
+endless block world this way. The mesh draws with the entity's
 material (`material_asset`, `color`, ...); a pixel-art texture atlas
 wants a material asset with `filter: Nearest` for crisp texels. The scene keeps the mesh if it
 is saved while one exists (Godot's `ArrayMesh`, Unity's `Mesh.SetVertices`).

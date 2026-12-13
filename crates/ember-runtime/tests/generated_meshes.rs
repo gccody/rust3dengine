@@ -145,6 +145,10 @@ fn bad_mesh_data_is_a_script_error() {
             "self.set_mesh_data([vec3(0, 0, 0), vec3(1, 0, 0), vec3(0, 0, 1.0 / zero)], n, uv, c, [0, 1, 2])",
             "positions must be finite",
         ),
+        (
+            "self.set_mesh_data(p, n, [vec2(0, 0), vec2(1.0 / zero, 0), vec2(0, 1)], c, [0, 1, 2])",
+            "uvs 1 is not a finite vec2",
+        ),
     ];
     for (call, expected) in cases {
         let script = format!(

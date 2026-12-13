@@ -161,21 +161,19 @@ impl GeneratedMesh {
                 return Err(GeneratedMeshError::AttributeLength { what, len, count });
             }
         }
-        let finite = |what, mut ok: Box<dyn Iterator<Item = bool> + '_>| {
-            ok.position(|ok| !ok).map_or(Ok(()), |index| {
+        fn finite<T>(
+            what: &'static str,
+            values: &[T],
+            ok: impl Fn(&T) -> bool,
+        ) -> Result<(), GeneratedMeshError> {
+            values.iter().position(|v| !ok(v)).map_or(Ok(()), |index| {
                 Err(GeneratedMeshError::NonFinite { what, index })
             })
-        };
-        finite(
-            "position",
-            Box::new(self.positions.iter().map(|p| p.is_finite())),
-        )?;
-        finite(
-            "normal",
-            Box::new(self.normals.iter().map(|p| p.is_finite())),
-        )?;
-        finite("uv", Box::new(self.uvs.iter().map(|p| p.is_finite())))?;
-        finite("color", Box::new(self.colors.iter().map(|p| p.is_finite())))?;
+        }
+        finite("position", &self.positions, |p| p.is_finite())?;
+        finite("normal", &self.normals, |p| p.is_finite())?;
+        finite("uv", &self.uvs, |p| p.is_finite())?;
+        finite("color", &self.colors, |p| p.is_finite())?;
         if let Some((position, &index)) = self
             .indices
             .iter()
