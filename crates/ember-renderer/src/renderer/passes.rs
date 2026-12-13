@@ -577,12 +577,18 @@ impl Renderer {
             self.upload_lines(ctx, frame, scratch);
         self.cpu_phase("prepare: uploads & effects", uploads);
 
+        let main_eyes = self.facing_eyes(
+            &main_batches,
+            scratch,
+            view.ortho_half_height.is_none().then_some(view.position),
+        );
         FramePlan {
             output,
             ldr_output,
             samples,
             debug,
             main_batches,
+            main_eyes,
             transparent_batches,
             outline_batches,
             flood_batches,
@@ -2158,6 +2164,7 @@ impl Renderer {
                 batch.first..batch.first + batch.count,
                 &mut bound,
                 slim.is_some(),
+                None,
             );
         }
     }
@@ -2280,7 +2287,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.view_group, &[0]);
             let mut current: Option<(bool, bool, usize, u32, bool)> = None;
             let mut bound = None;
-            for batch in &plan.main_batches {
+            for (i, batch) in plan.main_batches.iter().enumerate() {
                 let Some(set) =
                     self.pipelines
                         .forward_for(batch.shader, batch.deformed, plan.samples)
@@ -2316,6 +2323,7 @@ impl Renderer {
                     batch.first..batch.first + batch.count,
                     &mut bound,
                     slim.is_some(),
+                    plan.main_eyes.get(i).copied().flatten(),
                 );
             }
         }
@@ -2599,13 +2607,14 @@ impl Renderer {
         let mut current_pipeline: Option<(u32, bool, usize)> = None;
         let mut current_material: Option<usize> = None;
         let mut bound = None;
-        for batch in &plan.main_batches {
+        for (i, batch) in plan.main_batches.iter().enumerate() {
             let Some(set) = self
                 .pipelines
                 .forward_for(batch.shader, batch.deformed, plan.samples)
             else {
                 continue;
             };
+            let eye = plan.main_eyes.get(i).copied().flatten();
             let state = (batch.shader, batch.deformed, batch.variant());
             if current_pipeline != Some(state) {
                 pass.set_pipeline(&set.main[batch.variant()]);
@@ -2615,7 +2624,7 @@ impl Renderer {
                 pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
                 current_material = Some(batch.material);
             }
-            self.draw_timed_batch(&mut pass, batch, &mut bound, timer, false);
+            self.draw_timed_batch(&mut pass, batch, &mut bound, timer, false, eye);
         }
         if let Some(t) = timer {
             t.pass_detail_end(&mut pass, timed);
@@ -2718,7 +2727,7 @@ impl Renderer {
                 pass.set_bind_group(1, self.material_group(scratch, batch.material), &[]);
                 current_material = Some(batch.material);
             }
-            self.draw_timed_batch(&mut pass, batch, &mut bound, timer, true);
+            self.draw_timed_batch(&mut pass, batch, &mut bound, timer, true, None);
         }
         if let Some(t) = timer {
             t.pass_detail_end(&mut pass, timed);
@@ -2986,6 +2995,7 @@ impl Renderer {
         bound: &mut Option<Bound>,
         timer: Option<&stats::GpuTimer>,
         transparent: bool,
+        eye: Option<Vec3>,
     ) {
         let mark = timer.filter(|t| t.times_draws()).and_then(|t| {
             let mesh = self.meshes.get_index(batch.mesh as u32)?;
@@ -3000,7 +3010,14 @@ impl Renderer {
             };
             t.draw_start(pass, info)
         });
-        self.draw_batch(pass, batch, bound);
+        self.draw_batch_from(
+            pass,
+            batch,
+            batch.first..batch.first + batch.count,
+            bound,
+            false,
+            eye,
+        );
         if let Some(t) = timer {
             t.draw_end(pass, mark);
         }
@@ -3027,11 +3044,41 @@ impl Renderer {
         instances: std::ops::Range<u32>,
         bound: &mut Option<Bound>,
     ) {
-        self.draw_batch_from(pass, batch, instances, bound, false);
+        self.draw_batch_from(pass, batch, instances, bound, false, None);
+    }
+
+    /// The camera in the mesh space of each batch whose draw can leave out the faces
+    /// facing away from it (`crate::facing`): single-sided, rigid, one instance, a mesh
+    /// with facing groups and an invertible transform. Empty when facing culling is off
+    /// or the camera has no position (orthographic).
+    fn facing_eyes(
+        &self,
+        batches: &[Batch],
+        scratch: &Scratch,
+        eye: Option<Vec3>,
+    ) -> Vec<Option<Vec3>> {
+        let Some(eye) = eye.filter(|e| self.facing_culling && e.is_finite()) else {
+            return Vec::new();
+        };
+        batches
+            .iter()
+            .map(|batch| {
+                if batch.double_sided || batch.deformed || batch.count != 1 {
+                    return None;
+                }
+                self.meshes.get_index(batch.mesh as u32)?.facing.as_ref()?;
+                let draw = *scratch.instances.get(batch.first as usize)? as usize;
+                let model = Mat4::from_cols_array_2d(&scratch.draws.get(draw)?.model);
+                let local = model.inverse().transform_point3(eye);
+                local.is_finite().then_some(local)
+            })
+            .collect()
     }
 
     /// [`Self::draw_batch_instances`] from the full vertex stream or, with `slim`, the
-    /// slim one (rigid batches whose pipeline reads [`crate::mesh::SlimVertex`]).
+    /// slim one (rigid batches whose pipeline reads [`crate::mesh::SlimVertex`]). With
+    /// `eye` (the camera in the mesh's space, see [`Self::facing_eyes`]) only the facing
+    /// groups that can face it are drawn.
     fn draw_batch_from(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -3039,6 +3086,7 @@ impl Renderer {
         instances: std::ops::Range<u32>,
         bound: &mut Option<Bound>,
         slim: bool,
+        eye: Option<Vec3>,
     ) {
         let Some(mesh) = self.meshes.get_index(batch.mesh as u32) else {
             return;
@@ -3055,17 +3103,32 @@ impl Renderer {
         else {
             return;
         };
-        pass.draw_indexed(
-            first_index..first_index + mesh.index_count,
-            base_vertex,
-            instances.clone(),
-        );
-        if !self.capturing {
-            self.draw_counter
-                .add(mesh.index_count, instances.len() as u32);
-            if slim {
-                self.draw_counter.add_slim();
+        let whole = [(0, mesh.index_count)];
+        let (facing, shown) = match (eye, &mesh.facing) {
+            (Some(eye), Some(groups)) => groups.visible_ranges(eye),
+            _ => ([(0, 0); 4], 0),
+        };
+        let ranges: &[(u32, u32)] = if eye.is_some() && mesh.facing.is_some() {
+            &facing[..shown]
+        } else {
+            &whole
+        };
+        let mut drawn = 0;
+        for &(first, count) in ranges {
+            let first = first_index + first;
+            pass.draw_indexed(first..first + count, base_vertex, instances.clone());
+            if !self.capturing {
+                self.draw_counter.add(count, instances.len() as u32);
+                if slim {
+                    self.draw_counter.add_slim();
+                }
             }
+            drawn += count;
+        }
+        if !self.capturing && drawn < mesh.index_count {
+            self.draw_counter.add_facing_culled(
+                u64::from((mesh.index_count - drawn) / 3) * instances.len() as u64,
+            );
         }
     }
 
@@ -3133,6 +3196,9 @@ pub(super) struct FramePlan {
     samples: u32,
     debug: DebugView,
     pub(super) main_batches: Vec<Batch>,
+    /// For each of `main_batches`: the camera in its mesh's space when the depth prepass
+    /// and the opaque pass draw only the faces that can face it (`crate::facing`).
+    main_eyes: Vec<Option<Vec3>>,
     /// Alpha-blended draws, back to front.
     transparent_batches: Vec<Batch>,
     /// Inverted hulls of outlined opaque/masked draws.

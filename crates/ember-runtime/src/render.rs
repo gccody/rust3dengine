@@ -4340,6 +4340,18 @@ impl SceneRenderer {
         self.renderer.set_gpu_timing(timing);
     }
 
+    /// Whether draws leave out the faces facing away from the camera by direction (on by
+    /// default; see [`ember_renderer::Renderer::set_facing_culling`]).
+    pub fn set_facing_culling(&mut self, enabled: bool) {
+        self.renderer.set_facing_culling(enabled);
+    }
+
+    /// Whether the prepass and shadow draws of opaque rigid meshes read the slim vertex
+    /// stream (on by default; see [`ember_renderer::Renderer::set_slim_vertex_streams`]).
+    pub fn set_slim_vertex_streams(&mut self, enabled: bool) {
+        self.renderer.set_slim_vertex_streams(enabled);
+    }
+
     /// Renders live frames ([`Self::prepare`] / [`Self::prepare_extracted`] and
     /// [`Self::record`]) at `scale` times the target's resolution and resamples them to it;
     /// the HUD is drawn over the result at full resolution. See

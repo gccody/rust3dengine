@@ -42,6 +42,7 @@ runtime / editor ──► FrameDesc { camera, sun, directional_lights, point_li
 | `render_with_format(..)` | The same, for a target with another color format (pipelines are created on first use) |
 | `render_to_rgba(ctx, frame, w, h)` | Offscreen render and readback: tightly packed sRGB RGBA8 |
 | `frame_stats()` | `FrameStats { draw_calls, triangles, gpu_passes, gpu_details, gpu_draws, … }` of the last frame (see *Frame statistics*) |
+| `set_facing_culling(bool)` | Single-sided draws of meshes made mostly of axis-aligned faces skip the directions facing away from the camera: on by default; off draws whole meshes (same image; see *Batching*) |
 | `set_slim_vertex_streams(bool)` | Prepass and shadow draws of opaque rigid meshes read the 20-byte slim vertex stream: on by default; off draws the same image from the whole vertex (see *Batching* under the frame steps) |
 | `set_draw_timing(bool)` / `request_draw_timing()` | Per-draw GPU timings of the forward draws: off by default (see *Frame statistics*) |
 | `set_gpu_timing(GpuTiming)` / `request_gpu_timing()` / `gpu_timing_active()` | GPU pass timing: off by default, on while asked for (see *Frame statistics*) |
@@ -180,6 +181,26 @@ strip parsing).
    `Renderer::set_slim_vertex_streams(false)` draws from the whole vertex instead (for
    comparisons; `tests/slim_streams.rs` checks both give the same image) and
    `FrameStats::slim_draw_calls` counts the draws that read the slim stream.
+   Rigid meshes made mostly of **axis-aligned faces** (at least half of 64 or more
+   triangles: voxel terrain, buildings, crates) are uploaded with their triangles sorted into
+   **facing groups** (`facing.rs`): -Y, +X, +Z, +Y, other, -Z, -X, with the outermost plane of
+   each direction. A single-sided draw of one instance of such a mesh, in the depth prepass
+   and the opaque forward pass, moves the camera into the mesh's space (the inverse of its
+   transform) and draws only the groups the camera is in front of, as at most four index
+   ranges (one or two from above, thanks to the order). A face is back facing when the camera
+   is behind its plane, and a group is left out only when the camera is behind every plane in
+   it, so the left-out triangles are exactly ones the rasterizer would have culled after
+   running the vertex shader on them; the image is the same pixel for pixel
+   (`tests/facing.rs`, mirrored transforms included). Shadow passes, double-sided materials,
+   deformed meshes, instanced batches and orthographic cameras draw everything. On Strata
+   (RTX 3080) it leaves out 27 % of the triangles standing and 24 % flying: GPU 0.757 -> 0.707
+   ms and 1.407 -> 1.365 ms, at the price of 50 % more draw calls (758 -> 1,152; the frame
+   still got faster); on an Apple M1 at 1080p, 17.9 -> 16.5 ms a frame (GPU 16.7 -> 15.7 ms),
+   where the slim vertex stream saves another 10 % of GPU time (17.5 -> 15.7 ms). Measure
+   both on any machine with `cargo test --release -p ember-runtime --test voxel
+   render_cost -- --ignored --nocapture` (offscreen, no window).
+   `Renderer::set_facing_culling(false)` draws whole meshes;
+   `FrameStats::facing_culled_triangles` counts what was left out.
 3. **Uniforms.** A dynamic-offset uniform buffer holds 69 view slots: the camera, one slot per
    cascade and one per local shadow atlas tile. Other uniform blocks are lights (sun, cascades,
    4 extra directional lights, 128 local lights, 64 shadow tiles; ~15 KiB), fog, SSAO, bloom,
@@ -653,7 +674,8 @@ budget here; a bake with saved surfaces skips them).
 `Renderer::frame_stats()` reports the last frame (reflection probe captures excluded):
 `draw_calls` and `triangles` count the mesh draws of the shadow, depth prepass, forward and
 outline passes (instances included; full-screen passes are not counted), `slim_draw_calls`
-those of them that read the slim vertex stream,
+those of them that read the slim vertex stream, `facing_culled_triangles` the triangles facing
+culling left out (not in `triangles`),
 `shadow_cascades_rendered` the sun cascades rendered (unchanged ones keep their depth, see
 *Reused cascades*), and `gpu_passes`
 holds the GPU time of seven pass groups (`GPU_PASS_GROUPS`: shadows, depth prepass, ambient

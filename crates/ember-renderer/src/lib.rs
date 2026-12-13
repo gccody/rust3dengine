@@ -24,6 +24,7 @@ mod context;
 pub mod custom_shader;
 pub mod effects;
 pub mod error;
+mod facing;
 pub mod frame;
 pub mod geometry_cache;
 pub mod glb;

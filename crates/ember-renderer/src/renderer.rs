@@ -239,6 +239,9 @@ struct GpuMesh {
     wire: Option<(wgpu::Buffer, u32)>,
     /// Building the edge list was attempted (it is never retried, even if it failed).
     wire_tried: bool,
+    /// The index buffer sorted by the direction its faces face (rigid meshes mostly made
+    /// of axis-aligned faces; see [`crate::facing`]).
+    facing: Option<crate::facing::FacingGroups>,
 }
 
 /// Where a mesh's vertices and indices are.
@@ -1182,10 +1185,13 @@ pub struct Renderer {
     /// Draw calls and triangles of the frame being encoded.
     draw_counter: stats::DrawCounter,
     /// Draw calls and triangles of the last finished frame.
-    last_counts: (u32, u64, u32),
+    last_counts: (u32, u64, u32, u64),
     /// Opaque rigid draws of the prepass and shadow passes read the slim vertex stream
     /// ([`Self::set_slim_vertex_streams`]).
     slim_streams: bool,
+    /// Single-sided draws of meshes with facing groups leave out the directions facing away
+    /// from the camera ([`Self::set_facing_culling`]).
+    facing_culling: bool,
     /// The local shadow tiles of the last planned frame.
     last_shadow_tiles: Vec<ShadowTileStats>,
     /// CPU phases of the last frame (see [`FrameStats::cpu`]).
@@ -1485,8 +1491,9 @@ impl Renderer {
             fx: screen_fx::ScreenFxState::new(device),
             settle: settle::Settle::default(),
             draw_counter: stats::DrawCounter::default(),
-            last_counts: (0, 0, 0),
+            last_counts: (0, 0, 0, 0),
             slim_streams: true,
+            facing_culling: true,
             last_shadow_tiles: Vec::new(),
             cpu_timings: Vec::new(),
             gpu_timer: None,
@@ -1575,6 +1582,7 @@ impl Renderer {
                     deform: None,
                     wire: None,
                     wire_tried: false,
+                    facing: None,
                 })
             }
         }
@@ -1602,10 +1610,20 @@ impl Renderer {
         } else {
             None
         };
+        // Rigid meshes mostly made of axis-aligned faces draw only the directions that can
+        // face the camera (`facing`); their indices are uploaded sorted by direction.
+        let (indices, facing) = match deform
+            .is_none()
+            .then(|| crate::facing::FacingGroups::build(&data.vertices, &data.indices))
+            .flatten()
+        {
+            Some((sorted, groups)) => (std::borrow::Cow::Owned(sorted), Some(groups)),
+            None => (std::borrow::Cow::Borrowed(data.indices.as_slice()), None),
+        };
         let geometry = if data.indices.is_empty() {
             None
         } else {
-            Some(self.upload_geometry(ctx, data, deform.is_none()))
+            Some(self.upload_geometry(ctx, data, &indices, deform.is_none()))
         };
         Ok(self.insert_mesh(GpuMesh {
             geometry,
@@ -1619,16 +1637,23 @@ impl Renderer {
             deform,
             wire: None,
             wire_tried: false,
+            facing,
         }))
     }
 
     /// Uploads a mesh's vertices and indices: into the shared pool when `pooled` (rigid
     /// meshes; [`crate::mesh_pool`]) and it has room, otherwise into buffers of its own.
     /// Rigid meshes also get their slim vertex stream (see [`SlimVertex`]).
-    fn upload_geometry(&mut self, ctx: &GpuContext, data: &MeshData, pooled: bool) -> Geometry {
+    fn upload_geometry(
+        &mut self,
+        ctx: &GpuContext,
+        data: &MeshData,
+        index_data: &[u32],
+        pooled: bool,
+    ) -> Geometry {
         let counts = u32::try_from(data.vertices.len())
             .ok()
-            .zip(u32::try_from(data.indices.len()).ok());
+            .zip(u32::try_from(index_data.len()).ok());
         if pooled
             && let Some((vertices, indices)) = counts
             && let Some(slot) = self.mesh_pool.alloc(&ctx.device, vertices, indices)
@@ -1649,7 +1674,7 @@ impl Renderer {
             ctx.queue.write_buffer(
                 &page.index,
                 u64::from(slot.first_index) * 4,
-                bytemuck::cast_slice(&data.indices),
+                bytemuck::cast_slice(index_data),
             );
             return Geometry::Pooled(slot);
         }
@@ -1673,7 +1698,7 @@ impl Renderer {
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("mesh indices"),
-                    contents: bytemuck::cast_slice(&data.indices),
+                    contents: bytemuck::cast_slice(index_data),
                     // COPY_SRC: read back once to build the wireframe edge list.
                     usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_SRC,
                 }),
@@ -2383,6 +2408,17 @@ impl Renderer {
         self.slim_streams = enabled;
     }
 
+    /// Whether the depth prepass and the opaque forward pass leave out the faces of a mesh
+    /// that face away from the camera, by direction. Rigid meshes made mostly of faces
+    /// perpendicular to an axis (voxel terrain, buildings) are uploaded with their
+    /// triangles sorted into six directions; a single-sided draw of one then skips the
+    /// directions the camera is behind instead of transforming their vertices only for
+    /// the rasterizer to cull them. The image is the same. On by default; off for
+    /// comparisons (`FrameStats::facing_culled_triangles` counts what it leaves out).
+    pub fn set_facing_culling(&mut self, enabled: bool) {
+        self.facing_culling = enabled;
+    }
+
     /// What the last rendered frame cost: draw calls, triangles and (while
     /// GPU timing is on and the GPU supports timestamp queries) GPU time per
     /// pass group and of the passes inside them (shadow cascades, forward
@@ -2393,6 +2429,7 @@ impl Renderer {
             draw_calls: self.last_counts.0,
             triangles: self.last_counts.1,
             slim_draw_calls: self.last_counts.2,
+            facing_culled_triangles: self.last_counts.3,
             gpu_passes: latest.map(|m| m.groups.clone()),
             gpu_details: latest.map(|m| m.details.clone()),
             gpu_draws: latest.and_then(|m| m.draws.clone()),

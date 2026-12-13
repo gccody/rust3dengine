@@ -201,6 +201,9 @@ pub struct FrameStats {
     /// Those draw calls that read the slim vertex stream (`SlimVertex`): depth prepass and
     /// shadow draws of opaque rigid meshes.
     pub slim_draw_calls: u32,
+    /// Triangles left out of the depth prepass and the opaque forward pass because they
+    /// face away from the camera (see `Renderer::set_facing_culling`); not in `triangles`.
+    pub facing_culled_triangles: u64,
     /// GPU time per pass group of a recent frame, or `None` when the device
     /// cannot measure it (or no measurement has arrived yet).
     pub gpu_passes: Option<Vec<PassTiming>>,
@@ -237,6 +240,7 @@ pub(crate) struct DrawCounter {
     draws: AtomicU32,
     triangles: AtomicU64,
     slim: AtomicU32,
+    facing_culled: AtomicU64,
 }
 
 impl DrawCounter {
@@ -245,6 +249,12 @@ impl DrawCounter {
         self.draws.store(0, Ordering::Relaxed);
         self.triangles.store(0, Ordering::Relaxed);
         self.slim.store(0, Ordering::Relaxed);
+        self.facing_culled.store(0, Ordering::Relaxed);
+    }
+
+    /// Counts triangles a draw left out because they face away from the camera.
+    pub(crate) fn add_facing_culled(&self, triangles: u64) {
+        self.facing_culled.fetch_add(triangles, Ordering::Relaxed);
     }
 
     /// Counts one of the draws as reading the slim vertex stream.
@@ -261,12 +271,13 @@ impl DrawCounter {
         );
     }
 
-    /// The counts so far: draws, triangles, slim draws.
-    pub(crate) fn get(&self) -> (u32, u64, u32) {
+    /// The counts so far: draws, triangles, slim draws, triangles left out by facing.
+    pub(crate) fn get(&self) -> (u32, u64, u32, u64) {
         (
             self.draws.load(Ordering::Relaxed),
             self.triangles.load(Ordering::Relaxed),
             self.slim.load(Ordering::Relaxed),
+            self.facing_culled.load(Ordering::Relaxed),
         )
     }
 }
@@ -965,9 +976,10 @@ mod tests {
         c.add(36, 10);
         c.add(6, 1);
         c.add_slim();
-        assert_eq!(c.get(), (2, 122, 1));
+        c.add_facing_culled(7);
+        assert_eq!(c.get(), (2, 122, 1, 7));
         c.reset();
-        assert_eq!(c.get(), (0, 0, 0));
+        assert_eq!(c.get(), (0, 0, 0, 0));
     }
 
     #[test]

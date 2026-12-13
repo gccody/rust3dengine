@@ -9,7 +9,9 @@
 //! restart.
 //!
 //! `cargo test --release -p ember-runtime --test voxel -- --ignored
-//! --nocapture` measures the streaming cost per frame while flying fast.
+//! --nocapture` measures the streaming cost per frame while flying fast,
+//! and what a frame of the landed view costs to render offscreen with the
+//! renderer's facing culling and slim vertex streams on and off.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,6 +26,8 @@ use ember_runtime::core::save::{MemorySaveBackend, SaveBackend, StoreKind};
 use ember_runtime::core::{
     EntityId, FieldValue, MeshCollider, MeshColliderShape, MeshRenderer, MeshSource, Script,
 };
+use ember_runtime::render::{SceneRenderer, game_camera};
+use ember_runtime::renderer::{GpuContext, GpuTiming, wgpu};
 use ember_runtime::spark::Value;
 use ember_runtime::testing::{TestSelection, run_tests};
 use ember_runtime::{LogLevel, ScriptRuntime, Simulation};
@@ -889,6 +893,116 @@ fn streaming_cost_while_flying() {
             int(&sim, world, "tile_entities"),
             int(&sim, world, "tile_triangles")
         );
+    }
+    assert_clean(&sim);
+}
+
+/// What a frame of the landed view costs to render offscreen (1920 x 1080,
+/// no window) with the renderer's facing culling and slim vertex streams on
+/// and off, alternating so drift in clocks and heat hits every setting (run
+/// in release with `--ignored --nocapture`; skipped without a GPU).
+#[test]
+#[ignore = "benchmark: run in release with --ignored --nocapture"]
+fn render_cost_of_the_landed_view() {
+    let Ok(ctx) = GpuContext::new_headless() else {
+        #[allow(clippy::print_stdout)]
+        {
+            println!("no GPU adapter: skipped");
+        }
+        return;
+    };
+    let mut sim = start();
+    land(&mut sim);
+    settle_all(&mut sim);
+    let files = FsAssetSource::new(voxel_dir());
+    let (width, height) = (1920, 1080);
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("benchmark target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut renderer = SceneRenderer::new(&ctx, format).unwrap();
+    renderer.set_gpu_timing(GpuTiming::On);
+    let configs: [(&str, bool, bool); 3] = [
+        ("facing culling + slim streams", true, true),
+        ("no facing culling", false, true),
+        ("no slim streams", true, false),
+    ];
+    let frames = 120;
+    let rounds = 5;
+    let mut wall: Vec<Vec<f64>> = vec![Vec::new(); configs.len()];
+    let mut gpu: Vec<Vec<f64>> = vec![Vec::new(); configs.len()];
+    let mut triangles = vec![0u64; configs.len()];
+    let mut draws = vec![0u32; configs.len()];
+    for round in 0..=rounds {
+        for (i, &(_, facing, slim)) in configs.iter().enumerate() {
+            renderer.set_facing_culling(facing);
+            renderer.set_slim_vertex_streams(slim);
+            let start = Instant::now();
+            let mut gpu_sum = 0.0;
+            let mut gpu_n = 0;
+            for _ in 0..frames {
+                let camera = game_camera(&sim.state.world);
+                renderer.render(
+                    &ctx,
+                    &sim.state.world,
+                    &sim.state.settings,
+                    &files,
+                    camera,
+                    &[],
+                    &[],
+                    &[],
+                    &view,
+                    width,
+                    height,
+                );
+                if let Some(ms) = renderer.frame_stats().gpu_total_ms() {
+                    gpu_sum += f64::from(ms);
+                    gpu_n += 1;
+                }
+            }
+            let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+            // The first round warms caches and pipelines up.
+            if round > 0 {
+                wall[i].push(start.elapsed().as_secs_f64() * 1000.0 / f64::from(frames));
+                if gpu_n > 0 {
+                    gpu[i].push(gpu_sum / f64::from(gpu_n));
+                }
+                let stats = renderer.frame_stats();
+                triangles[i] = stats.triangles;
+                draws[i] = stats.draw_calls;
+            }
+        }
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied()
+    };
+    #[allow(clippy::print_stdout)]
+    {
+        println!("{}", ctx.adapter.get_info().name);
+        for (i, (name, _, _)) in configs.iter().enumerate() {
+            let gpu_ms = median(&mut gpu[i])
+                .map(|g| format!("{g:.3} ms"))
+                .unwrap_or_else(|| "n/a".into());
+            println!(
+                "{name:32} frame {:.3} ms, gpu {gpu_ms}, {} triangles, {} draws",
+                median(&mut wall[i]).unwrap_or(0.0),
+                triangles[i],
+                draws[i]
+            );
+        }
     }
     assert_clean(&sim);
 }
